@@ -272,6 +272,56 @@ func FeedbackFixSaveHolds(report FeedbackReport, save FeedbackFixCheckSave, merg
 		merged && FeedbackCommitID(currentMergeCommit) && currentMergeCommit == save.MergeCommit
 }
 
+// FeedbackFixSaveWrite is what one save writes, as PlanFeedbackFixCheckSave
+// plans it. Nothing is written when Applied is false.
+type FeedbackFixSaveWrite struct {
+	// Applied is FeedbackFixSaveHolds: the save still applies to the report.
+	Applied bool
+	// Changed is true when the stored check changed, and Check is then the
+	// check to store.
+	Changed bool
+	Check   FeedbackFixCheck
+	// Returned is true when the save stored the answer that returns the
+	// report to the Inbox (invariant 32). Report then holds InInbox true and
+	// CameBackAt, and Event is the one came_back event of the return.
+	Returned bool
+	Report   FeedbackReport
+	Event    core.Event
+}
+
+// PlanFeedbackFixCheckSave plans one save under the report write lock, from
+// the report as the transaction read it, the fix task's merge facts read in
+// the same transaction, the checked entry with its stored time, and the
+// save's moment at. Every backend writes exactly this plan.
+//
+//   - A save for stated values that are no longer the latest, for another fix
+//     task, or for another merge commit writes nothing (FeedbackFixSaveHolds).
+//   - Otherwise the entry is merged as ApplyFeedbackFixCheck merges it.
+//   - When the save stores a new answer for the report's latest entry, the
+//     rule of invariant 32 is applied to the report with that answer. A save
+//     that keeps an answer already stored applies no rule: the write that
+//     stored it, or the entry that made the rule hold, applied it then. A
+//     return is dated by the save, the stored time of the answer, and
+//     appends one came_back event with the system as its actor.
+func PlanFeedbackFixCheckSave(report FeedbackReport, save FeedbackFixCheckSave, entry FeedbackFixCheckEntry, merged bool, mergeCommit string, at time.Time) FeedbackFixSaveWrite {
+	if !FeedbackFixSaveHolds(report, save, merged, mergeCommit) {
+		return FeedbackFixSaveWrite{}
+	}
+	stored, kept := FeedbackFixLookup(report, mergeCommit, at)
+	answered := kept && stored.Answer != ""
+	check, changed := ApplyFeedbackFixCheck(report.FixCheck, entry, at)
+	write := FeedbackFixSaveWrite{Applied: true, Changed: changed, Check: check, Report: report}
+	if changed {
+		write.Report.FixCheck = &check
+	}
+	if !answered && entry.Answer != "" && FeedbackReportReturns(write.Report, mergeCommit, at) {
+		returnFeedbackReport(&write.Report, entry.At)
+		write.Returned = true
+		write.Event = FeedbackReportCameBackEventFor(write.Report)
+	}
+	return write
+}
+
 // ApplyFeedbackFixCheck merges one entry into the stored check at the exact
 // time now and reports whether it changed. Every backend writes exactly this
 // result under the report write lock.
@@ -397,7 +447,8 @@ func cloneFeedbackFixCheck(check *FeedbackFixCheck) *FeedbackFixCheck {
 // ReportFixCheckStore keeps the fix check of reports
 // (component-feedback-reports invariants 30 and 31;
 // feature-production-feedback-fixes FX-1). Every operation is scoped to the
-// context's workspace. It appends no event and changes no task, work order,
+// context's workspace. Only a save that returns a report to the Inbox
+// appends an event (invariant 32; FX-2). It changes no task, work order,
 // gate, or next action (invariant 1; DEC-149(1)).
 type ReportFixCheckStore interface {
 	// ClaimFeedbackFixCheck takes one fix check of a report, under the lock
@@ -409,12 +460,15 @@ type ReportFixCheckStore interface {
 	// answers ErrNotFound.
 	ClaimFeedbackFixCheck(ctx context.Context, claim FeedbackFixCheckClaim) (FeedbackReport, bool, error)
 	// SaveFeedbackFixCheck stores one answer or reason, under the report
-	// write lock, as ApplyFeedbackFixCheck merges it at the save's time. It
+	// write lock, as PlanFeedbackFixCheckSave plans it at the save's time. It
 	// reads the fix task's latest merge event in the same transaction and
-	// writes only when FeedbackFixSaveHolds. It answers whether the save
-	// applied: false when the report moved on, with nothing written, and
-	// true when the save applied, also when a stored answer was kept. A
-	// report the workspace does not hold answers ErrNotFound.
+	// writes only when FeedbackFixSaveHolds. When the plan returns the report
+	// to the Inbox, the same transaction sets in_inbox and came_back_at and
+	// appends the came_back event, and a failed append writes nothing. It
+	// answers whether the save applied: false when the report moved on, with
+	// nothing written, and true when the save applied, also when a stored
+	// answer was kept. A report the workspace does not hold answers
+	// ErrNotFound.
 	SaveFeedbackFixCheck(ctx context.Context, save FeedbackFixCheckSave) (bool, error)
 	// ListDueFeedbackFixChecks returns the reports the query selects in one
 	// environment of the workspace that have a fix task and whose fix check

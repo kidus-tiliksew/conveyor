@@ -50,7 +50,7 @@ const (
 // (component-feedback-reports invariant 9; req-environments AC-2.4).
 const FeedbackSourceReport = "report"
 
-// The seven workspace event kinds of component-feedback-reports. Each names
+// The eight workspace event kinds of component-feedback-reports. Each names
 // no task, carries the report's ID and the environment's ID, and holds no
 // text of the report (invariant 20).
 const (
@@ -61,14 +61,18 @@ const (
 	FeedbackReportLinkRemovedEvent   = "feedback_report.link_removed"
 	FeedbackReportClosedEvent        = "feedback_report.closed"
 	FeedbackReportFixTaskSetEvent    = "feedback_report.fix_task_set"
+	// FeedbackReportCameBackEvent records a return to the Inbox of
+	// invariant 32, with the system as its actor and the fix task's ID
+	// (feature-production-feedback-fixes FX-2).
+	FeedbackReportCameBackEvent = "feedback_report.came_back"
 )
 
-// FeedbackReportEventKinds lists the seven kinds in the order the design
+// FeedbackReportEventKinds lists the eight kinds in the order the design
 // names them.
 var FeedbackReportEventKinds = []string{
 	FeedbackReportOpenedEvent, FeedbackReportReopenedEvent, FeedbackReportLinkedEvent,
 	FeedbackReportLinkConfirmedEvent, FeedbackReportLinkRemovedEvent, FeedbackReportClosedEvent,
-	FeedbackReportFixTaskSetEvent,
+	FeedbackReportFixTaskSetEvent, FeedbackReportCameBackEvent,
 }
 
 // ErrOpenReportLimit refuses a whole request that would store a new report
@@ -483,12 +487,17 @@ func FeedbackReportOriginFor(label string) FeedbackReportOrigin {
 }
 
 // FeedbackReportChange is what one entry changes. Exactly one of New,
-// Reopened, and Updated is true, and Report is the record to store.
+// Reopened, and Updated is true, and Report is the record to store. Returned
+// is set beside Reopened or Updated when the entry also returns the report to
+// the Inbox (invariant 32): the record then holds InInbox true and
+// CameBackAt, and the change appends the return event after any reopened
+// event.
 type FeedbackReportChange struct {
 	Report   FeedbackReport
 	New      bool
 	Reopened bool
 	Updated  bool
+	Returned bool
 }
 
 // FeedbackReportPlan is what one request changes, in entry order.
@@ -508,23 +517,23 @@ func (p FeedbackReportPlan) NewReports() int {
 }
 
 // Events are the events the plan appends: one opened event for each new
-// report and one reopened event for each reopening, with the report's ID
-// and the environment's ID and no text of the report. An entry that only
-// updates a report appends none (invariant 20).
+// report, one reopened event for each reopening, and one came_back event for
+// each return, after the reopened event when one entry makes both, each with
+// the report's ID and the environment's ID and no text of the report. An
+// entry that only updates a report appends none (invariant 20).
 func (p FeedbackReportPlan) Events(at time.Time) []core.Event {
 	events := []core.Event{}
+	system := SystemActor()
 	for _, change := range p.Changes {
-		kind := ""
 		switch {
 		case change.New:
-			kind = FeedbackReportOpenedEvent
+			events = append(events, core.Event{Kind: FeedbackReportOpenedEvent, ActorID: system.ID, ActorRole: system.Role, At: EnvironmentTime(at), Payload: FeedbackReportEventPayload(change.Report)})
 		case change.Reopened:
-			kind = FeedbackReportReopenedEvent
-		default:
-			continue
+			events = append(events, core.Event{Kind: FeedbackReportReopenedEvent, ActorID: system.ID, ActorRole: system.Role, At: EnvironmentTime(at), Payload: FeedbackReportEventPayload(change.Report)})
 		}
-		system := SystemActor()
-		events = append(events, core.Event{Kind: kind, ActorID: system.ID, ActorRole: system.Role, At: EnvironmentTime(at), Payload: FeedbackReportEventPayload(change.Report)})
+		if change.Returned && change.Report.CameBackAt != nil {
+			events = append(events, FeedbackReportCameBackEventFor(change.Report))
+		}
 	}
 	return events
 }
@@ -532,6 +541,80 @@ func (p FeedbackReportPlan) Events(at time.Time) []core.Event {
 // FeedbackReportEventPayload is the payload of an opened or reopened event.
 func FeedbackReportEventPayload(report FeedbackReport) json.RawMessage {
 	return core.JSONPayload(map[string]string{"report_id": report.ID, "environment_id": report.EnvironmentID})
+}
+
+// FeedbackFixMerges holds, by fix task ID, the commit of the latest merge
+// event of each fix task that is merged, as a backend read it in the
+// transaction of a write. A task that is not merged has no entry, and a
+// merge event without a full commit ID has an entry that no answer matches
+// (component-production-feedback invariant 26).
+type FeedbackFixMerges map[string]string
+
+// FeedbackReportReturns is the rule of component-feedback-reports invariant
+// 32, with no I/O. A report returns to the Inbox when four things hold: the
+// report is open; the stored answer for its latest entry, for its fix task
+// and that task's merge commit, is that the commit contains the fix
+// (FeedbackFixLookup); that entry arrived after the fix task was recorded;
+// and the report holds no came_back_at. The arrival and the recording are
+// compared as stored, so a tie does not count as after, on every backend and
+// on both writes that apply the rule. An answer is kept for good, so now
+// decides nothing here. Live status is not read: a build can contain the fix
+// while no service runs it.
+func FeedbackReportReturns(report FeedbackReport, mergeCommit string, now time.Time) bool {
+	if report.State != FeedbackReportOpen || report.CameBackAt != nil || report.FixTaskID == "" || report.FixTaskSetAt == nil || report.LatestArrivedAt == nil {
+		return false
+	}
+	if !report.LatestArrivedAt.After(*report.FixTaskSetAt) {
+		return false
+	}
+	entry, kept := FeedbackFixLookup(report, mergeCommit, now)
+	return kept && entry.Answer == FeedbackFixContains
+}
+
+// returnFeedbackReport applies a return to the record: it sets the Inbox flag
+// and stores at, cut to the stored precision, as came_back_at. It writes no
+// other member (invariant 32).
+func returnFeedbackReport(report *FeedbackReport, at time.Time) {
+	cameBack := EnvironmentTime(at)
+	report.InInbox, report.CameBackAt = true, &cameBack
+}
+
+// FeedbackReportCameBackEventFor is the one event of a return: a task-less
+// workspace event with the system as its actor, at the time of the return,
+// whose payload holds the report's ID, the environment's ID, and the fix
+// task's ID as task_id, as the fix-task act names it, and no text of the
+// report (invariants 20 and 32).
+func FeedbackReportCameBackEventFor(report FeedbackReport) core.Event {
+	system := SystemActor()
+	at := time.Time{}
+	if report.CameBackAt != nil {
+		at = *report.CameBackAt
+	}
+	return core.Event{Kind: FeedbackReportCameBackEvent, ActorID: system.ID, ActorRole: system.Role, At: at,
+		Payload: core.JSONPayload(map[string]string{"report_id": report.ID, "environment_id": report.EnvironmentID, "task_id": report.FixTaskID})}
+}
+
+// ApplyReturns applies the rule of invariant 32 to each change of the plan
+// that updates or reopens a report, after PlanFeedbackReports set the latest
+// entry, the time it arrived, and any reopening by the entry, so a reopening
+// and a return can share one write. merges holds the merge commits of the
+// fix tasks of the stored reports, read by the backend under the same lock
+// as the reports. A return is dated by the entry's arrival, the time the
+// request was accepted (invariants 4 and 32), as a reopening by a report is.
+// A new report has no fix task and never returns. Every backend calls it
+// before it writes the plan.
+func (p *FeedbackReportPlan) ApplyReturns(merges FeedbackFixMerges) {
+	for i, change := range p.Changes {
+		if change.New || change.Report.LatestArrivedAt == nil {
+			continue
+		}
+		commit, merged := merges[change.Report.FixTaskID]
+		if !merged || !FeedbackReportReturns(change.Report, commit, *change.Report.LatestArrivedAt) {
+			continue
+		}
+		returnFeedbackReport(&p.Changes[i].Report, *change.Report.LatestArrivedAt)
+		p.Changes[i].Returned = true
+	}
 }
 
 // addFeedbackCount adds an entry's count to a stored count. The sum is kept

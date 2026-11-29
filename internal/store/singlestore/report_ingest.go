@@ -213,6 +213,20 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 		if err != nil {
 			return err
 		}
+		// The return to the Inbox is decided under the same claim, with the
+		// merge commit of each stored report's fix task
+		// (component-feedback-reports invariant 32).
+		merges := store.FeedbackFixMerges{}
+		for _, taskID := range store.FeedbackFixTaskIDs(matched) {
+			merged, commit, err := feedbackFixMerge(ctx, tx, ws, taskID)
+			if err != nil {
+				return err
+			}
+			if merged {
+				merges[taskID] = commit
+			}
+		}
+		plan.ApplyReturns(merges)
 		for _, change := range plan.Changes {
 			if err := writeFeedbackReport(ctx, tx, ws, change); err != nil {
 				return err
@@ -231,9 +245,30 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 }
 
 // writeFeedbackReport inserts a new report or writes the members that a
-// later entry changes: the count, the times, latest, and for a reopening
-// the state, the Inbox flag, the closing, and the reopening.
+// later entry changes: the count, the times, latest, for a reopening the
+// state, the Inbox flag, the closing, and the reopening, and for a return
+// the Inbox flag and came_back_at.
 func writeFeedbackReport(ctx context.Context, tx *sql.Tx, ws string, change store.FeedbackReportChange) error {
+	if err := writeFeedbackReportEntry(ctx, tx, ws, change); err != nil {
+		return err
+	}
+	if !change.Returned {
+		return nil
+	}
+	return writeFeedbackReportReturn(ctx, tx, ws, change.Report)
+}
+
+// writeFeedbackReportReturn writes the two members a return owns: the Inbox
+// flag and came_back_at (component-feedback-reports invariant 32).
+func writeFeedbackReportReturn(ctx context.Context, tx *sql.Tx, ws string, r store.FeedbackReport) error {
+	if r.CameBackAt == nil {
+		return fmt.Errorf("return of feedback report %s: no came_back_at", r.ID)
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET in_inbox=1,came_back_at=? WHERE workspace_id=? AND id=?`, *r.CameBackAt, ws, r.ID)
+	return err
+}
+
+func writeFeedbackReportEntry(ctx context.Context, tx *sql.Tx, ws string, change store.FeedbackReportChange) error {
 	r := change.Report
 	if change.New {
 		var line any
