@@ -2868,11 +2868,38 @@ export interface FeedbackReport {
   closed: FeedbackReportClosed | null
   reopened_at: string | null
   in_inbox: boolean
+  // Served only while the open report is in the Inbox, and left out
+  // otherwise (component-feedback-reports invariant 19).
+  in_inbox_since?: string
+  in_inbox_reason?: FeedbackReportInboxReason | string
   links: FeedbackReportLink[]
   links_pending: boolean
   notes: FeedbackReportNote[]
   fix_task: FeedbackReportTaskRef | null
+  // Left out when the report has no fix task (invariant 30). A server older
+  // than the dashboard leaves it out too.
+  fix_status?: FeedbackFixStatus
+  // The time of the return to the Inbox for the current fix task, or null
+  // (invariant 32). Optional, so an older server that leaves it out reads safely.
+  came_back_at?: string | null
   created_at: string
+}
+
+// Why an open report is in the Inbox (component-feedback-reports invariant 19).
+export type FeedbackReportInboxReason = 'new' | 'reopened' | 'came_back'
+
+export type FeedbackFixState = 'not_live_yet' | 'quiet_since_live' | 'came_back' | 'unknown'
+
+// The fix status of a report that has a fix task (component-feedback-reports
+// invariant 30). `live_since` is served only for `quiet_since_live`, and
+// `reason` only for `unknown`. `pending` is true exactly while the reason is
+// `pending`.
+export interface FeedbackFixStatus {
+  state: FeedbackFixState | string
+  fix_merged: boolean
+  live_since?: string
+  reason?: string
+  pending: boolean
 }
 
 // The filters of `GET /v1/feedback-reports` (invariant 21).

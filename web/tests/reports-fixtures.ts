@@ -10,6 +10,7 @@ import type {
   CrateDetail,
   CrateEnvironmentLine,
   EnvironmentRow,
+  FeedbackFixStatus,
   FeedbackReport,
   FeedbackReportLink,
 } from '../src/lib/types'
@@ -63,8 +64,12 @@ export const deploy = {
   source: 'signal',
 }
 
+// A report in the shape the merged server writes (component-feedback-reports
+// invariants 19, 30, and 32): `came_back_at` is null when the report holds
+// none, `fix_status` is left out with no fix task, and `in_inbox_since` and
+// `in_inbox_reason` are served only while the open report is in the Inbox.
 export function report(id: string, overrides: Partial<FeedbackReport> = {}): FeedbackReport {
-  return {
+  const served: FeedbackReport = {
     id,
     kind: 'error',
     key: `checkout.timeout.${id}`,
@@ -86,9 +91,22 @@ export function report(id: string, overrides: Partial<FeedbackReport> = {}): Fee
     links_pending: false,
     notes: [],
     fix_task: null,
+    came_back_at: null,
     created_at: '2026-11-27T11:58:05Z',
     ...overrides,
   }
+  if (served.state === 'open' && served.in_inbox && !('in_inbox_reason' in overrides)) {
+    served.in_inbox_since = served.created_at
+    served.in_inbox_reason = 'new'
+  }
+  return served
+}
+
+export const fixTask = { id: '261127-fix', title: 'Fix the checkout timeout' }
+
+/** A served fix status (component-feedback-reports invariant 30). */
+export function fixStatus(state: string, overrides: Partial<FeedbackFixStatus> = {}): FeedbackFixStatus {
+  return { state, fix_merged: state !== 'not_live_yet', pending: false, ...overrides }
 }
 
 export function environmentRow(id: string, name: string): EnvironmentRow {
@@ -388,6 +406,8 @@ function applyAct(
     }
   }
   current.in_inbox = false
+  delete current.in_inbox_since
+  delete current.in_inbox_reason
   state.reports[index] = current
   return { status: 200, json: current }
 }

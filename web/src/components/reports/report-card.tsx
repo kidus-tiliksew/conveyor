@@ -224,9 +224,97 @@ export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: 
           </TaskLink>
         </p>
       )}
+      <FixStatusLine report={report} />
       {canAct && <CardActStatus act={act} />}
       {canAct && <ReportActs report={report} act={act} />}
     </article>
+  )
+}
+
+/**
+ * The reason of an `unknown` fix status in words, one closed entry for each
+ * reason the server keeps (component-feedback-reports invariant 31): no
+ * commit, another repository, and each unresolved reason of
+ * component-production-feedback, each forge failure category included. A
+ * reason not in this list prints nothing more than the general sentence, so
+ * the page never prints a raw reason value.
+ */
+const fixReasonSentences: Record<string, string> = {
+  no_commit: 'The latest entry states no commit and no version.',
+  other_repository: 'The commit of the latest entry is not in the GitHub repository of the fix.',
+  no_github_app: 'The workspace has no GitHub App that can read the repository.',
+  no_repository: 'No configured repository has a GitHub repository that can hold the commit or version.',
+  no_version_rule: 'The latest entry states only a version, and this environment has no version rule.',
+  version_rule_mismatch: 'The version of the latest entry does not fit the version rule of this environment.',
+  no_match: 'No configured repository holds the commit or version of the latest entry.',
+  ambiguous: 'More than one configured repository holds the commit or version of the latest entry.',
+  forge_request: 'A request to GitHub got no answer.',
+  forge_status: 'GitHub answered a request with an error.',
+  forge_response: 'GitHub sent an answer that Conveyor cannot read.',
+  forge_rate_limited: 'GitHub refused a request because of its request limit.',
+  forge_permission: 'The GitHub App has no permission to read the repository.',
+}
+
+function fixReasonSentence(reason: string | undefined) {
+  return reason !== undefined && Object.hasOwn(fixReasonSentences, reason) ? fixReasonSentences[reason] : ''
+}
+
+/**
+ * The fix status in one line after the fix task (component-feedback-reports
+ * invariant 33; req-production-feedback AC-6.1, AC-8.1). It prints the served
+ * `fix_status` and derives nothing: while `pending` is true it says that
+ * Conveyor is still checking, and otherwise it states the served state. A
+ * report with no fix task, or with no served status, prints no line, and so
+ * does a state this page does not know. No line says that the fix worked or
+ * that it failed.
+ */
+function FixStatusLine({ report }: { report: FeedbackReport }) {
+  const status = report.fix_status
+  if (!report.fix_task || !status) return null
+  let kind: string
+  let text: ReactNode
+  if (status.pending === true) {
+    kind = 'pending'
+    text = 'Conveyor is still checking.'
+  } else if (status.state === 'not_live_yet' && status.fix_merged !== true) {
+    kind = 'not_merged'
+    text = 'The fix is not merged.'
+  } else if (status.state === 'not_live_yet') {
+    kind = 'not_live_yet'
+    text = 'The fix is merged and is not live in this environment yet.'
+  } else if (status.state === 'quiet_since_live') {
+    kind = 'quiet_since_live'
+    text = (
+      <>
+        The latest entry is from a build without the fix.
+        {status.live_since && (
+          <>
+            {' '}
+            The fix went live <ServedTime value={status.live_since} />.
+          </>
+        )}
+      </>
+    )
+  } else if (status.state === 'came_back') {
+    kind = 'came_back'
+    text = (
+      <>
+        The latest entry is from a build with the fix. The watcher last saw the problem{' '}
+        <ServedTime value={report.last_seen} />.
+      </>
+    )
+  } else if (status.state === 'unknown') {
+    kind = 'unknown'
+    const reason = fixReasonSentence(status.reason)
+    text = `The fix is live, but Conveyor cannot tell if the latest entry is from a build with the fix.${reason ? ` ${reason}` : ''}`
+  } else {
+    return null
+  }
+  return (
+    <p data-report-fix-status={kind} className="min-w-0 text-xs">
+      <span className="text-faint">Fix status: </span>
+      {text}
+    </p>
   )
 }
 

@@ -4,6 +4,7 @@ import type { InboxItem } from '../../lib/types'
 import { cn, fullTime } from '../../lib/utils'
 import { useWorkspaceSelection } from '../app-shell'
 import { Untrusted } from '../reports/report-card'
+import { reportInboxReasonText } from '../reports/report-inbox-reason'
 import { InlineMarkdown } from '../ui/markdown-prose'
 import { pullRequestLabel } from './decision-card'
 import { Kbd } from './inbox-keyboard'
@@ -15,7 +16,7 @@ import { knownTier, proposalAge, tierLabels } from './proposal-card'
 // The Inbox's decision list (req-operator-next-action AC-2.8; DEC-82). One
 // compact row per item, in the server's order (DEC-82(2)): the kind's icon in
 // its tone and the kind, a proposal's version, the age, the title clamped to two
-// lines, and a meta line of urgency marks and the pull request only when there
+// lines, why a reopened or returned report is back, and a meta line of urgency marks and the pull request only when there
 // is one to show (req-operator-next-action AC-2.1). A row the header counts as urgent carries one urgent
 // mark, so the count can be traced to its rows. A row carries no choice
 // control (DEC-82(1)); it is a link that names the item in `selected`, so the
@@ -136,6 +137,11 @@ function InboxRow({
               Markdown (component-feedback-reports invariant 5). */}
           {row.plain ? <Untrusted>{row.title}</Untrusted> : <InlineMarkdown>{row.title}</InlineMarkdown>}
         </span>
+        {row.reason && (
+          <span data-row-reason={row.reasonKey} className="mt-0.5 block text-xs text-muted">
+            {row.reason}
+          </span>
+        )}
       </Link>
       {(urgent || row.blocks > 0 || row.deadline || pullRequest) && (
         <span className="mt-1 flex min-w-0 flex-wrap items-center gap-1.5 text-xs">
@@ -197,6 +203,10 @@ function describeRow(item: InboxItem, now: number) {
     return {
       kind: reportRowKinds[report.kind] ?? 'Production report',
       title: reportRowTitle(report.summary),
+      // Why a reopened or returned report is back, from the served reason
+      // alone (component-feedback-reports invariant 33).
+      reason: reportInboxReasonText(report.in_inbox_reason),
+      reasonKey: report.in_inbox_reason,
       plain: true,
       version: '',
       blocks: 0,
@@ -215,6 +225,8 @@ function describeRow(item: InboxItem, now: number) {
     return {
       kind,
       title: proposal.title,
+      reason: '',
+      reasonKey: undefined,
       plain: false,
       version: proposal.version == null ? '' : `v${proposal.version}`,
       blocks: 0,
@@ -226,6 +238,8 @@ function describeRow(item: InboxItem, now: number) {
   return {
     kind: item.next_action?.label ?? 'Decision',
     title: item.task?.title ?? '',
+    reason: '',
+    reasonKey: undefined,
     plain: false,
     version: '',
     blocks: item.next_action?.blocks?.length ?? 0,
