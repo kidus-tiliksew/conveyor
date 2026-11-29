@@ -254,11 +254,88 @@ Every route and the MCP read serve the same report:
 | `in_inbox` | True while the report waits for a person's first act |
 | `links`, `links_pending`, `notes` | The possible and confirmed links with their evidence. A removed link is not served |
 | `fix_task` | `id` and `title` of the fix task, or `null` |
+| `fix_status` | Whether the fix held, as [Fix status](#fix-status) states, or `null` when the report has no fix task |
 | `created_at` | The time Conveyor stored the report |
 
 A link holds `id`, `state`, `task` (`id`, `title`, and its `crate`) or `crate`
 (`id`, `name`), `evidence`, and, once confirmed, `confirmed_by` and
 `confirmed_at`.
+
+### Fix status
+
+A report with a fix task carries `fix_status`. It tells whether the problem
+stopped after the fix went live in the report's environment. It is a record
+for people. It does not say that the fix worked or that it failed, and no
+gate, queue, claim, merge, or review reads it.
+
+`fix_status` holds these members:
+
+| Member | Meaning |
+| --- | --- |
+| `state` | `not_live_yet`, `quiet_since_live`, `came_back`, or `unknown` |
+| `fix_merged` | True when the fix task is merged |
+| `live_since` | Only for `quiet_since_live`: the time the fix went live in the environment. It is the same time as the fix task's live status line |
+| `reason` | Only for `unknown`: why Conveyor cannot tell |
+| `pending` | True while `reason` is `pending`, so Conveyor is still checking |
+
+The state is the first of these that is true:
+
+| State | When |
+| --- | --- |
+| `not_live_yet`, `fix_merged` false | The fix task is not merged. A fix task closed without merging stays here |
+| `came_back` | The latest entry's commit contains the fix task's merge commit |
+| `unknown`, reason `pending` | The fix task's live status in the environment waits for an answer from GitHub |
+| `not_live_yet`, `fix_merged` true | The fix is not live in the environment. An archived environment, an environment that holds no deploy of the fix task's repository, and a merge event with no full commit ID count as not live |
+| `quiet_since_live` | The fix is live there, and the latest entry's commit does not contain it |
+| `unknown` | The fix is live there, and Conveyor has no answer for the latest entry |
+
+The latest entry is the one that arrived last, also when it states no commit
+and no version. A closed report keeps its fix status.
+
+`reason` for `unknown` is one of these:
+
+| Reason | Meaning |
+| --- | --- |
+| `pending` | No answer and no reason is kept yet. Conveyor checks in the background |
+| `no_commit` | The latest entry states no commit and no version, so nothing can be checked |
+| `other_repository` | The commit resolved, but not in the GitHub repository that the fix task's merge event names, or that event names none |
+| `no_match` | No configured repository holds the commit or the version |
+| `ambiguous` | More than one configured repository holds it |
+| `no_version_rule` | The entry states only a version, and the environment has no version rule |
+| `version_rule_mismatch` | The environment's version rule does not match the version |
+| `no_repository` | No configured repository with a GitHub repository can hold it |
+| `no_github_app` | The workspace has no GitHub App that can read the repository |
+| `forge_request`, `forge_status`, `forge_response`, `forge_rate_limited`, `forge_permission` | A read of GitHub failed with this category |
+
+#### The fix check
+
+Conveyor works out the answer for the latest entry in the background, never
+in a route or a read. It resolves the entry's repository, commit, and version
+as live status resolves a version, with the report's service and the
+environment's version rule. The commit contains the fix when it resolved in the
+GitHub repository of the fix task's latest merge event and it equals the merge
+commit, or GitHub's comparison of the merge commit with it is `identical` or
+`ahead`. Any other comparison answers that it does not contain the fix.
+
+- An answer is kept for good. A reason from a failed read of GitHub is kept for
+  10 minutes, and no shorter than a retry time GitHub states. Every other
+  reason is kept for 24 hours. Then Conveyor checks again when it is asked.
+- A report keeps at most 10 answers and reasons, one for each stated
+  repository, commit, and version, and drops the oldest. An answer is used
+  only for the fix task and the merge commit it was worked out for.
+  Recording another fix task discards them all.
+- Each read of GitHub counts against the workspace's 60 requests a minute and
+  waits while GitHub's retry time after a rate limit has not passed. A read
+  that this refuses stores nothing, and the next check reads again.
+- A report entry, an accepted watcher signal of the environment, the
+  recording of a fix task, and every read that serves the report ask for the
+  check. Conveyor checks one report at most once a minute. A check for a fix
+  task that is not merged, or whose merge event holds no full commit ID, reads
+  nothing and stores nothing.
+- A check stores its answer only when the report's latest entry, its fix task,
+  and that task's merge commit are still the ones it began with.
+
+No read serves the answers, the reasons, or the time of the next check.
 
 ### Acts
 
@@ -299,7 +376,7 @@ A closed report refuses every act but reopening with 409 `report_closed`.
 | 409 `task_not_merged` | A link or a cause names a task that is not merged |
 | 409 `report_closed` | The report is closed. Reopen it first |
 | 413 | The body is over 16 KiB |
-| 500 | The store failed before the act was recorded, or the answer of the commit itself was lost. The answer holds no detail and does not ask you to send the request again. Read the report to learn whether the act is there |
+| 500 | The store failed before the act was recorded, the answer of the commit itself was lost, or the read of the fix task's merge facts and live status for the answer failed after the act was recorded. The answer holds no detail and does not ask you to send the request again. Read the report to learn whether the act is there |
 | 503 `retryable` | Nothing was recorded, and the store asks for the request to be sent again. `Retry-After` is `1` |
 
 Every refusal records nothing.
@@ -311,7 +388,9 @@ recorded act answers 200 with that served report. Two cases are the
 exception: if the answer to the commit itself is lost, Conveyor cannot know
 whether the act was recorded and answers 500; if the connection closes while
 the answer is sent, the act stays recorded and no answer arrives. Neither
-asks you to send the request again. 503 `retryable` always means that nothing
+asks you to send the request again. The fix status of the answer comes from a
+read after the commit, as every read serves it. When that read fails, the act
+stays recorded and the answer is 500. 503 `retryable` always means that nothing
 was recorded. An act that changes nothing answers 200 in the same way, and a
 refusal answers its refusal. The answer has the same shape on all five act
 routes.
@@ -334,7 +413,7 @@ belong to the crate. A line with none shows 0.
 
 `list_feedback_reports` lists served reports with the filters `state`,
 `environment_id`, `task_id`, and `crate_id`, under the standard MCP bounds and
-paging. It changes nothing. No MCP tool changes a report, a link, or a fix
+paging. Each item carries `fix_status`. It changes nothing. No MCP tool changes a report, a link, or a fix
 task. See [MCP](mcp.md).
 
 ## Events

@@ -328,9 +328,6 @@ func (c *feedbackFixCheck) resolve(ctx context.Context, environment store.Enviro
 		stated := store.FeedbackFixStatedDigest(latest)
 		for _, candidate := range plan.Reads {
 			if result, ok := c.prepare(ctx); !ok {
-				if result.saves() {
-					return "", "", result, nil
-				}
 				return "", "", result, nil
 			}
 			slug := reports.CandidateSlug(candidate)
@@ -396,8 +393,13 @@ func (c *feedbackFixCheck) compare(ctx context.Context, slug, commit string) (fe
 		return feedbackFixResult{}, err
 	}
 	for _, comparison := range stored {
+		// A stored comparison is used only with one of the comparison
+		// statuses. Any other stored value proves nothing, and GitHub is
+		// read as if none were stored.
 		if comparison.FeedbackComparisonKey == key {
-			return feedbackFixAnswer(comparison), nil
+			if checked, err := store.NormalizeFeedbackComparison(comparison); err == nil {
+				return feedbackFixAnswer(checked), nil
+			}
 		}
 	}
 	if result, ok := c.prepare(ctx); !ok {

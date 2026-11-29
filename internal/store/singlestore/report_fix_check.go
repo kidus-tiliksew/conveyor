@@ -25,25 +25,6 @@ var feedbackReportFixCheckColumns = []nullableColumn{
 	{"feedback_reports", "came_back_at", "DATETIME(6) NULL"},
 }
 
-// migrateFeedbackReportFixCheck adds the fix check's columns and the index
-// of reports by fix task, each behind an information_schema check, because
-// SingleStore DDL commits implicitly and has no IF NOT EXISTS for either. An
-// interrupted startup runs it again.
-func (s *Store) migrateFeedbackReportFixCheck(ctx context.Context) error {
-	if err := s.addNullableColumns(ctx, feedbackReportFixCheckColumns...); err != nil {
-		return err
-	}
-	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='feedback_reports' AND index_name='feedback_reports_fix_task_idx'`).Scan(&exists); err != nil {
-		return err
-	}
-	if exists != 0 {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `ALTER TABLE feedback_reports ADD INDEX feedback_reports_fix_task_idx (workspace_id, fix_task_id)`)
-	return err
-}
-
 // ClaimFeedbackFixCheck implements store.ReportFixCheckStore under the
 // workspace environment claim, the lock every report write of the workspace
 // takes.

@@ -469,6 +469,25 @@ LIMIT ?`, 8)
 	return err
 }
 
+// migrateFeedbackReportFixCheck adds the fix check's columns and the index
+// of reports by fix task, each behind an information_schema check, because
+// SingleStore DDL commits implicitly and has no IF NOT EXISTS for either. An
+// interrupted startup runs it again.
+func (s *Store) migrateFeedbackReportFixCheck(ctx context.Context) error {
+	if err := s.addNullableColumns(ctx, feedbackReportFixCheckColumns...); err != nil {
+		return err
+	}
+	var exists int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='feedback_reports' AND index_name='feedback_reports_fix_task_idx'`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists != 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `ALTER TABLE feedback_reports ADD INDEX feedback_reports_fix_task_idx (workspace_id, fix_task_id)`)
+	return err
+}
+
 type nullableColumn struct{ table, name, definition string }
 
 // addNullableColumns adds each missing column behind an information_schema
