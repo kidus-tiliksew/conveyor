@@ -483,12 +483,97 @@ test('a crate with no environment shows the page as before and reads on no timer
 // The pending reads (component-production-feedback invariant 23;
 // req-production-feedback AC-3.2). While an answer carries
 // environments_pending true, the page reads again after 10 seconds, at most
-// six times in a row. The clock runs at its natural pace between the steps,
-// so each step jumps over a whole delay and then lets the answer settle.
+// six times in a row. These cases pause the browser clock before the page
+// starts. Only the driver below moves it, so no wait in real time decides how
+// many reads the page sends.
 
-// settle lets a served answer render and the page set its next timer.
-async function settle(page: Page) {
-  await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)))
+// The browser probe records each timer that the live-status refresh hook arms,
+// with its delay and the clock times it was armed, fired, or cleared. It also
+// records each GET of a watched read path with its clock time at dispatch.
+interface RefreshTimer {
+  delay: number
+  armedAt: number
+  firedAt?: number
+  clearedAt?: number
+}
+
+interface Probe {
+  now: number
+  clockFirst: boolean
+  timers: RefreshTimer[]
+  reads: { path: string; at: number }[]
+}
+
+// watchPendingReads installs the probe. Call it after page.clock.install, so
+// the probe wraps the fake timers. The refresh hook arms a timer of 10 or 60
+// seconds, and the probe knows it by that delay and by the hook module in the
+// stack.
+async function watchPendingReads(page: Page, readPaths: string[]) {
+  await page.addInitScript((paths: string[]) => {
+    type Timer = { delay: number; armedAt: number; firedAt?: number; clearedAt?: number }
+    const holder = window as unknown as {
+      __liveStatusProbe?: { clockFirst: boolean; timers: Timer[]; reads: { path: string; at: number }[] }
+    }
+    if (holder.__liveStatusProbe) return
+    const probe = {
+      clockFirst: (Date as unknown as { isFake?: boolean }).isFake === true,
+      timers: [] as Timer[],
+      reads: [] as { path: string; at: number }[],
+    }
+    holder.__liveStatusProbe = probe
+    const byId = new Map<number, Timer>()
+    const innerSet = window.setTimeout
+    const innerClear = window.clearTimeout
+    const probeSet = (handler: TimerHandler, delay?: number, ...args: unknown[]) => {
+      const refresh =
+        typeof handler === 'function' &&
+        (delay === 10_000 || delay === 60_000) &&
+        (new Error().stack ?? '').includes('use-live-status-refresh')
+      if (!refresh) return innerSet.call(window, handler, delay, ...args)
+      const timer: Timer = { delay, armedAt: Date.now() }
+      probe.timers.push(timer)
+      const id = innerSet.call(
+        window,
+        (...values: unknown[]) => {
+          timer.firedAt = Date.now()
+          handler(...values)
+        },
+        delay,
+        ...args,
+      )
+      byId.set(id, timer)
+      return id
+    }
+    window.setTimeout = probeSet as typeof window.setTimeout
+    window.clearTimeout = ((id?: number) => {
+      const timer = id === undefined ? undefined : byId.get(id)
+      if (timer && timer.firedAt === undefined && timer.clearedAt === undefined) timer.clearedAt = Date.now()
+      innerClear.call(window, id)
+    }) as typeof window.clearTimeout
+    const innerFetch = window.fetch
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? input : undefined
+      const url = new URL(request ? request.url : String(input), window.location.href)
+      const method = (init?.method ?? request?.method ?? 'GET').toUpperCase()
+      if (method === 'GET' && paths.includes(url.pathname)) probe.reads.push({ path: url.pathname, at: Date.now() })
+      return innerFetch.call(window, input, init)
+    }
+  }, readPaths)
+}
+
+async function readProbe(page: Page): Promise<Probe> {
+  return page.evaluate(() => {
+    const probe = (window as unknown as { __liveStatusProbe: Omit<Probe, 'now'> }).__liveStatusProbe
+    return { now: Date.now(), clockFirst: probe.clockFirst, timers: probe.timers, reads: probe.reads }
+  })
+}
+
+// liveTimer returns the one refresh timer that is armed and has neither fired
+// nor been cleared.
+function liveTimer(probe: Probe) {
+  const live = probe.timers.filter((timer) => timer.firedAt === undefined && timer.clearedAt === undefined)
+  expect(live.length).toBeLessThanOrEqual(1)
+  return live[0]
 }
 
 type MockState = Awaited<ReturnType<typeof mockServer>>
@@ -542,48 +627,147 @@ const surfaces: Surface[] = [
   },
 ]
 
-async function openSurface(page: Page, surface: Surface, state: MockState) {
-  await page.goto(surface.path)
-  await expect.poll(() => surface.reads(state)).toBeGreaterThanOrEqual(1)
-  await settle(page)
-  return surface.reads(state)
+// pauseForPendingReads installs the clock, pauses it before the page starts,
+// and installs the probe for every surface's read path.
+async function pauseForPendingReads(page: Page) {
+  await page.clock.install({ time: new Date('2026-11-26T09:59:59Z') })
+  await page.clock.pauseAt(new Date('2026-11-26T10:00:00Z'))
+  await watchPendingReads(
+    page,
+    surfaces.map((surface) => surface.readPath),
+  )
 }
 
-// step jumps the clock and checks how many reads of the surface it caused.
-async function step(page: Page, surface: Surface, state: MockState, ms: number, reads: number) {
-  const before = surface.reads(state)
-  await page.clock.fastForward(ms)
-  if (reads > 0) await expect.poll(() => surface.reads(state)).toBe(before + reads)
-  await settle(page)
-  expect(surface.reads(state)).toBe(before + reads)
+// The clock ledger of one open surface. Splits count from the clock time at
+// which the live refresh timer was armed, so the 1 ms ticks that settle spends
+// before that time never shift a split. Each step checks that the clock stands
+// at the ledger's time.
+interface PendingReads {
+  page: Page
+  surface: Surface
+  state: MockState
+  anchor: number
+  split: number
+}
+
+// One settle may spend at most this many 1 ms ticks. The bound keeps settle
+// far from the 10-second delay.
+const settleTickLimit = 400
+
+const surfaceReads = (probe: Probe, surface: Surface) => probe.reads.filter((read) => read.path === surface.readPath)
+
+// settle waits until ready holds. The page handles a served answer through
+// TanStack Query notifications on zero-delay timers, so between checks settle
+// moves the paused clock by 1 ms. A tick never reaches the due time of a live
+// refresh timer, and a wait in real time never moves the clock.
+async function settle(read: PendingReads, ready: (probe: Probe) => Promise<boolean> | boolean) {
+  for (let ticks = 0; ; ticks++) {
+    const probe = await readProbe(read.page)
+    expect(probe.clockFirst).toBe(true)
+    if (await ready(probe)) return probe
+    expect(ticks, 'settle spent its tick limit').toBeLessThan(settleTickLimit)
+    const timer = liveTimer(probe)
+    if (timer) expect(probe.now + 1).toBeLessThan(timer.armedAt + timer.delay)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    await read.page.clock.runFor(1)
+  }
+}
+
+// armedAfter is true when a refresh timer is live and was armed at or after
+// the newest read of the surface, so the page has handled that read's answer.
+function armedAfter(probe: Probe, surface: Surface) {
+  const timer = liveTimer(probe)
+  const newest = surfaceReads(probe, surface).at(-1)
+  return timer !== undefined && newest !== undefined && timer.armedAt >= newest.at
+}
+
+// anchorAt starts the splits of the next steps at the live timer's arm time.
+function anchorAt(read: PendingReads, probe: Probe) {
+  read.anchor = liveTimer(probe)?.armedAt ?? probe.now
+  read.split = 0
+}
+
+// openSurface opens the surface on the paused clock and waits until its first
+// answer arms a refresh timer.
+async function openSurface(page: Page, surface: Surface, state: MockState): Promise<PendingReads> {
+  const read: PendingReads = { page, surface, state, anchor: 0, split: 0 }
+  await page.goto(surface.path)
+  const probe = await settle(read, (current) => armedAfter(current, surface))
+  expect(surfaceReads(probe, surface)).toHaveLength(1)
+  expect(surface.reads(state)).toBe(1)
+  anchorAt(read, probe)
+  return read
+}
+
+// step moves the paused clock to the next split and checks the reads that
+// the move caused. A step with no read ends before the live timer is due, and
+// the dispatch log after the move shows no new read. A step with one read
+// ends at the live timer's due time, so the split sum equals the timer's
+// delay. It then waits for the answer: by default until the page arms its next
+// timer, or until `handled` holds when the answer arms no timer.
+async function step(read: PendingReads, ms: number, reads: 0 | 1, handled?: (page: Page) => Promise<boolean>) {
+  const { page, surface, state } = read
+  const before = await readProbe(page)
+  const routed = surface.reads(state)
+  const dispatched = surfaceReads(before, surface).length
+  const timer = liveTimer(before)
+  read.split += ms
+  const target = read.anchor + read.split
+  expect(target).toBeGreaterThanOrEqual(before.now)
+  if (reads === 0) {
+    if (timer) expect(target).toBeLessThan(timer.armedAt + timer.delay)
+    await page.clock.fastForward(target - before.now)
+    const after = await readProbe(page)
+    expect(after.now).toBe(target)
+    expect(surfaceReads(after, surface)).toHaveLength(dispatched)
+    if (timer) expect(liveTimer(after)).toEqual(timer)
+    expect(surface.reads(state)).toBe(routed)
+    return
+  }
+  expect(timer, 'a read step needs a live refresh timer').toBeDefined()
+  const due = (timer as RefreshTimer).armedAt + (timer as RefreshTimer).delay
+  expect(read.split).toBe((timer as RefreshTimer).delay)
+  await page.clock.fastForward(target - before.now)
+  const after = await settle(read, async (probe) => {
+    if (surfaceReads(probe, surface).length < dispatched + 1) return false
+    return handled ? handled(page) : armedAfter(probe, surface)
+  })
+  const sent = surfaceReads(after, surface)
+  expect(sent).toHaveLength(dispatched + 1)
+  expect(sent.at(-1)?.at).toBe(due)
+  expect(after.timers.find((item) => item.armedAt === timer?.armedAt && item.delay === timer?.delay)?.firedAt).toBe(due)
+  expect(surface.reads(state)).toBe(routed + 1)
+  if (handled) expect(liveTimer(after)).toBeUndefined()
+  anchorAt(read, after)
 }
 
 // One pending-read case: the task page shows a line that arrives on the
 // second read.
 test('the task page shows a line that arrives on the second read without reopening', async ({ page }) => {
   const surface = surfaces[0]
-  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
+  await pauseForPendingReads(page)
   const state = await mockServer(page)
   surface.serve(state, false, true)
-  await openSurface(page, surface, state)
+  const read = await openSurface(page, surface, state)
   await expect(page.getByRole('region', { name: 'Live status' })).toHaveCount(0)
 
   surface.serve(state, true, false)
-  await step(page, surface, state, 9_000, 0)
-  await step(page, surface, state, 1_000, 1)
+  await step(read, 9_000, 0)
+  await step(read, 1_000, 1)
   await expect(surface.lines(page)).toHaveCount(1)
   await expect(surface.lines(page).first()).toContainText('production')
 
   // The answer is not pending and shows a line, so the 60-second rule
   // applies again.
-  await step(page, surface, state, 50_000, 0)
-  await step(page, surface, state, 10_000, 1)
+  await step(read, 50_000, 0)
+  await step(read, 10_000, 1)
 
-  // Leaving the page stops the timer.
+  // A pending answer from a 60-second read starts no new 10-second reads, and
+  // an empty answer arms no timer. Leaving the page then reads nothing.
   surface.serve(state, false, true)
-  await step(page, surface, state, 60_000, 1)
+  await step(read, 60_000, 1, async (current) => (await surface.lines(current).count()) === 0)
   await surface.leave(page)
-  await step(page, surface, state, 130_000, 0)
+  await step(read, 130_000, 0)
 })
 
 const deploymentReportsText: Record<DeploymentReportsState, string[]> = {
@@ -678,14 +862,14 @@ test.describe('visual check', () => {
 
     test(`a status line that arrived on the second read at ${width} px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })
-      await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
+      await pauseForPendingReads(page)
       const state = await mockServer(page)
       for (const surface of surfaces) {
         surface.serve(state, false, true)
-        await openSurface(page, surface, state)
+        const read = await openSurface(page, surface, state)
         await expect(page.getByRole('region', { name: 'Live status' })).toHaveCount(0)
         surface.serve(state, true, false)
-        await step(page, surface, state, 10_000, 1)
+        await step(read, 10_000, 1)
         const region = page.getByRole('region', { name: 'Live status' })
         await expect(surface.lines(page)).toHaveCount(1)
         await region.scrollIntoViewIfNeeded()
