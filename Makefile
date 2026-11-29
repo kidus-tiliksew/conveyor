@@ -195,7 +195,7 @@ test: $(TEST_PREREQUISITES)
 # CI splits make test into test-go and PLAYWRIGHT_SHARD_COUNT Playwright
 # shards. Together they run the same prerequisites, Go tests, Biome lint, and
 # Playwright suite; make test stays the local aggregate.
-PLAYWRIGHT_SHARD_COUNT = 1
+PLAYWRIGHT_SHARD_COUNT = 2
 PLAYWRIGHT_SHARD ?=
 .PHONY: test-go test-playwright-shard
 test-go: $(TEST_PREREQUISITES)
@@ -219,18 +219,26 @@ compose-check:
 	$(VALIDATION_CHILD_ENV) python3 scripts/validate_compose_isolation.py
 
 # The PostgreSQL gate is the union of its shards, each one go test command
-# built from the shard's packages and optional -run pattern. The store shard
-# runs the whole PostgreSQL store package. The runtime shard runs only the
-# tests named with Integration in the command and dispatch packages, because
-# make test-go already runs their other tests. CI runs one shard per job by
-# setting POSTGRES_INTEGRATION_SHARD; an empty value runs every shard in
-# order. No shard runs the VK-10 browser scenario, so no shard builds the CLI
-# or installs Chromium; VK-10 runs on the memory backend in make test-go.
-POSTGRES_INTEGRATION_SHARDS = store runtime
+# built from the shard's packages and optional -run and -skip patterns. The
+# store-conformance shard runs only TestPostgresConformanceIntegration, and
+# the store shard runs every other test of the PostgreSQL store package. One
+# shared pattern is the -run of the first and the -skip of the second, so
+# together they run the whole package and no test twice. The runtime shard
+# runs only the tests named with Integration in the command and dispatch
+# packages, because make test-go already runs their other tests. CI runs one
+# shard per job by setting POSTGRES_INTEGRATION_SHARD. An empty value runs
+# every shard in order. No shard runs the VK-10 browser scenario, so no shard
+# builds the CLI or installs Chromium. VK-10 runs on the memory backend in
+# make test-go.
+POSTGRES_INTEGRATION_SHARDS = store-conformance store runtime
+POSTGRES_CONFORMANCE_TEST = ^TestPostgresConformanceIntegration$$
+POSTGRES_INTEGRATION_PACKAGES_store-conformance = ./internal/store/postgres
+POSTGRES_INTEGRATION_RUN_store-conformance = $(POSTGRES_CONFORMANCE_TEST)
 POSTGRES_INTEGRATION_PACKAGES_store = ./internal/store/postgres
+POSTGRES_INTEGRATION_SKIP_store = $(POSTGRES_CONFORMANCE_TEST)
 POSTGRES_INTEGRATION_PACKAGES_runtime = ./cmd/conveyor ./cmd/conveyord ./internal/dispatch
 POSTGRES_INTEGRATION_RUN_runtime = Integration
-postgres_integration_args = $(POSTGRES_INTEGRATION_PACKAGES_$(1))$(if $(POSTGRES_INTEGRATION_RUN_$(1)), -run '$(POSTGRES_INTEGRATION_RUN_$(1))')
+postgres_integration_args = $(POSTGRES_INTEGRATION_PACKAGES_$(1))$(if $(POSTGRES_INTEGRATION_RUN_$(1)), -run '$(POSTGRES_INTEGRATION_RUN_$(1))')$(if $(POSTGRES_INTEGRATION_SKIP_$(1)), -skip '$(POSTGRES_INTEGRATION_SKIP_$(1))')
 POSTGRES_INTEGRATION_SHARD ?=
 postgres_integration_selected = $(or $(POSTGRES_INTEGRATION_SHARD),$(POSTGRES_INTEGRATION_SHARDS))
 
@@ -321,28 +329,82 @@ dev: db-up
 
 # The SingleStore gate is the union of its shards, each one go test command
 # built from the shard's packages, -run and -skip patterns, and timeout.
-# The two conformance shards select complementary subtests of
-# TestSingleStoreConformanceIntegration through one shared pattern. The
-# packages shard skips the conformance test, so together they run exactly the
-# three store packages. The commands shard keeps the command and daemon cases.
-# CI runs one shard per job through SINGLESTORE_INTEGRATION_SHARD; an empty
-# value runs every shard in order. No shard runs the VK-10 browser scenario,
-# so no shard builds the CLI or installs Chromium. RunAll registers every
-# suite in each conformance shard, so its registration audit runs in both.
-# make singlestore-shard-union-check proves the union.
-SINGLESTORE_INTEGRATION_SHARDS = conformance-1 conformance-2 packages commands
+# The three conformance shards select complementary subtests of
+# TestSingleStoreConformanceIntegration. conformance-1 and conformance-2 each
+# run one list of top-level suites. conformance-3 runs the conformance test
+# and skips the suites of both lists, so it runs every other suite. Each list
+# is defined once and used in its own shard's -run and in conformance-3's
+# -skip. The two packages shards run the same three store packages and skip
+# the conformance test. One list of test names is the -run of packages-1 and
+# part of the -skip of packages-2, so each test runs in exactly one of them.
+# Each list names tests in all three packages, because a shard fails when a
+# package runs no test. The commands shard keeps the command and daemon
+# cases. CI runs one shard per job through SINGLESTORE_INTEGRATION_SHARD. An
+# empty value runs every shard in order. No shard runs the VK-10 browser
+# scenario, so no shard builds the CLI or installs Chromium. RunAll registers
+# every suite in each conformance shard, so its registration audit runs in
+# all three. make singlestore-shard-union-check proves the union.
+SINGLESTORE_INTEGRATION_SHARDS = conformance-1 conformance-2 conformance-3 packages-1 packages-2 commands
 SINGLESTORE_CONFORMANCE_TEST = ^TestSingleStoreConformanceIntegration$$
-SINGLESTORE_CONFORMANCE_FIRST = ^(Verification|Requirements|NextAction|SystemDesignDrift|Lineage|OAuth)$$
+# Joins a list of names, written one or more per line, into one regular
+# expression alternation, such as A|B|C.
+singlestore_pattern_space := $(subst ,, )
+singlestore_pattern_list = $(subst $(singlestore_pattern_space),|,$(strip $(1)))
+SINGLESTORE_CONFORMANCE_SUITES_1 = $(call singlestore_pattern_list, \
+	ArtifactRepair Blueprint ChangeNotices CommandRefusals \
+	DocumentationGate FeatureRetirement FeedbackReports HeadRiskOrders \
+	PlanRiskOrders PlanningReads ReconcileReads RequirementDetailReads \
+	ReviewPolicyStatuses StagePreferences TaskApprovals TaskDetailReads \
+	Verification)
+SINGLESTORE_CONFORMANCE_SUITES_2 = $(call singlestore_pattern_list, \
+	ActivityMarkerReviewRounds ApprovalRefresh ClaimFailureStall \
+	ContextFreshness Decisions Feedback FeedbackReportActs \
+	FeedbackReportLinking GitHubApps InvitationSessions Lineage NextAction \
+	ReferenceDocuments RequirementInsight ReviewFailFast RiskRatings \
+	SystemDesignDrift TaskStartOver Tokens WorkOrders WorkspaceControl)
 SINGLESTORE_INTEGRATION_PACKAGES_conformance-1 = ./internal/store/singlestore
-SINGLESTORE_INTEGRATION_RUN_conformance-1 = $(SINGLESTORE_CONFORMANCE_TEST)/$(SINGLESTORE_CONFORMANCE_FIRST)
+SINGLESTORE_INTEGRATION_RUN_conformance-1 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_1))$$
 SINGLESTORE_INTEGRATION_TIMEOUT_conformance-1 = 20m
 SINGLESTORE_INTEGRATION_PACKAGES_conformance-2 = ./internal/store/singlestore
-SINGLESTORE_INTEGRATION_RUN_conformance-2 = $(SINGLESTORE_CONFORMANCE_TEST)
-SINGLESTORE_INTEGRATION_SKIP_conformance-2 = $(SINGLESTORE_CONFORMANCE_TEST)/$(SINGLESTORE_CONFORMANCE_FIRST)
+SINGLESTORE_INTEGRATION_RUN_conformance-2 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_2))$$
 SINGLESTORE_INTEGRATION_TIMEOUT_conformance-2 = 20m
-SINGLESTORE_INTEGRATION_PACKAGES_packages = ./internal/eventlog/s2log ./internal/store/storetest ./internal/store/singlestore
-SINGLESTORE_INTEGRATION_SKIP_packages = $(SINGLESTORE_CONFORMANCE_TEST)
-SINGLESTORE_INTEGRATION_TIMEOUT_packages = 20m
+SINGLESTORE_INTEGRATION_PACKAGES_conformance-3 = ./internal/store/singlestore
+SINGLESTORE_INTEGRATION_RUN_conformance-3 = $(SINGLESTORE_CONFORMANCE_TEST)
+SINGLESTORE_INTEGRATION_SKIP_conformance-3 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_1)|$(SINGLESTORE_CONFORMANCE_SUITES_2))$$
+SINGLESTORE_INTEGRATION_TIMEOUT_conformance-3 = 20m
+SINGLESTORE_PACKAGES_TESTS_1 = $(call singlestore_pattern_list, \
+	TestAutomaticMergeCheckStatusOutcomesSingleStoreIntegration \
+	TestAutomaticPublicationRecoverySingleStoreIntegration \
+	TestAutomaticRecoveryOverlappingTicksIntegration TestBackendCoverage \
+	TestCallerTransactionIntegration \
+	TestCheckStatusDeadlineSingleStoreIntegration \
+	TestCheckStatusReadRetrySingleStoreIntegration \
+	TestConcurrentStartupAndConnectionSettingsIntegration \
+	TestCrateMemberKeyMigrationIntegration \
+	TestDocumentDismissalArchivalMigrationIntegration \
+	TestFixtureTaskIDsAreDistinct \
+	TestLeaseInstantArithmeticMatchesGoDecode \
+	TestMarkerLifecycleJobBatchesIntegration \
+	TestMergeFailureTakeoverSingleStoreIntegration \
+	TestNextActionHistorySelectsBoundedRowsIntegration \
+	TestReviewSummaryStressRoundsRejectsInvalidValues \
+	TestSingleStoreDocumentTitleRollsBackWithConfirmationIntegration \
+	TestSingleStoreDocumentsIntegration \
+	TestSingleStoreFillJobIndexMatchesFold \
+	TestSingleStoreLargeGovernanceClaimIntegration \
+	TestSingleStorePeerCheckIdleDaemonIntegration \
+	TestSingleStoreTaskEventPruneBacklogIntegration \
+	TestStaleMintScenarioSingleStoreIntegration \
+	TestSubmissionGovernanceLockOrderIntegration \
+	TestTaskListHydrationQueryBoundIntegration \
+	TestTaskOperationsStatementBoundIntegration)
+SINGLESTORE_INTEGRATION_PACKAGES_packages-1 = ./internal/eventlog/s2log ./internal/store/storetest ./internal/store/singlestore
+SINGLESTORE_INTEGRATION_RUN_packages-1 = ^($(SINGLESTORE_PACKAGES_TESTS_1))$$
+SINGLESTORE_INTEGRATION_SKIP_packages-1 = $(SINGLESTORE_CONFORMANCE_TEST)
+SINGLESTORE_INTEGRATION_TIMEOUT_packages-1 = 20m
+SINGLESTORE_INTEGRATION_PACKAGES_packages-2 = ./internal/eventlog/s2log ./internal/store/storetest ./internal/store/singlestore
+SINGLESTORE_INTEGRATION_SKIP_packages-2 = $(SINGLESTORE_CONFORMANCE_TEST)|^($(SINGLESTORE_PACKAGES_TESTS_1))$$
+SINGLESTORE_INTEGRATION_TIMEOUT_packages-2 = 20m
 SINGLESTORE_INTEGRATION_PACKAGES_commands = ./cmd/conveyor ./cmd/conveyord
 SINGLESTORE_INTEGRATION_RUN_commands = TestSingleStoreInitAndUserIntegration|TestConveyordDurableStartupIntegration
 SINGLESTORE_INTEGRATION_TIMEOUT_commands = 10m
