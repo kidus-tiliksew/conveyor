@@ -428,76 +428,83 @@ async function fixture(
 
 const entries = (page: Page) => page.getByRole('article', { name: 'Verification', exact: true })
 
-for (const width of [1366, 390]) {
-  test(`verification entry, folds and history at ${width}px`, async ({ page }) => {
-    await page.setViewportSize({ width, height: 900 })
-    const { counts, release } = await fixture(page)
-    await page.goto('/w/demo/tasks/verification-fixture/full')
-    const entry = entries(page).filter({ hasText: 'Verification passed' })
-    await expect(entry).toBeVisible()
-    await expect(entry).toContainText('1 of 2 assertions passed')
-    await expect(entry).toContainText('fixture-kit')
-    await expect(entry).toContainText('fixture-exercise · required-state')
-    await expect(entry).toContainText('fixture-exercise · optional-detail')
-    await expect(entry).toContainText('optional')
-    await expect(entry).toContainText('retrying')
-    await expect(entry).toContainText('generation 3')
-    // The standalone section is gone: verification lives in the timeline.
-    await expect(page.getByRole('region', { name: 'Verification', exact: true })).toHaveCount(0)
-    // Earlier runs are their own entries, marked as superseded; the oldest
-    // sits on the second summary page and is paged in for its entry.
-    const superseded = entries(page).filter({ hasText: 'superseded by a later revision' })
-    await expect(superseded).toHaveCount(2)
-    await expect(superseded.filter({ hasText: `at ${'b'.repeat(7)}` })).toBeVisible()
-    await expect(superseded.filter({ hasText: `at ${'c'.repeat(7)}` })).toBeVisible()
-    // Retained screenshots are the first thing shown; the strip reads the
-    // bounded evidence list and each capture on its own.
-    const strip = entry.getByRole('list', { name: 'Retained screenshots' })
-    await expect(strip.getByRole('img')).toHaveCount(1)
-    await expect(strip.getByRole('img')).toHaveAttribute('alt', /Integrations page/)
-    const root = '/v1/tasks/verification-fixture/verification'
-    expect(counts.get(`${root}/contexts/current/evidence/cap-1/artifacts/shot-1`)).toBeTruthy()
-    expect(counts.get(`${root}/contexts/current/evidence/e1`)).toBeUndefined()
-    expect(counts.get(`${root}/contexts/current/evidence/assert-required`)).toBeUndefined()
-    const initialSummaryRequests = counts.get(root)
-    release()
-    await expect.poll(() => counts.get('/v1/tasks/verification-fixture/activity') ?? 0).toBeGreaterThan(1)
-    expect(counts.get(root)).toBe(initialSummaryRequests)
-    // The verifier's report and the collection pages stay folded until asked.
-    await expect(entry).not.toContainText(report)
-    await entry.locator('summary', { hasText: "Verifier's report" }).click()
-    await expect(entry).toContainText(report)
-    await entry.locator('summary', { hasText: /^Details$/ }).click()
-    await expect(entry).toContainText(sha)
-    await entry.locator('summary', { hasText: /^Attempts$/ }).click()
-    await expect(entry).toContainText('1.2.0')
-    // An assertion opens to what it checked and the evidence it cites: the
-    // capture as an image, the observation as its value, the record behind a fold.
-    await entry.getByRole('button', { name: 'Show evidence', exact: true }).first().click()
-    await expect(entry).toContainText('Selected account is shown')
-    await expect(entry).toContainText('One selected account')
-    await expect(entry.getByRole('figure').getByRole('img')).toHaveAttribute('alt', 'Integrations page')
-    await expect(entry).toContainText('Structured retained observation')
-    expect(counts.get(`${root}/contexts/current/evidence/e1`)).toBeTruthy()
-    expect(counts.get(`${root}/contexts/current/evidence/assert-required`)).toBeTruthy()
-    await expect(entry.getByLabel('Structured evidence')).toBeHidden()
-    await entry.locator('summary', { hasText: /^Raw record$/ }).click()
-    await expect(entry.getByLabel('Structured evidence')).toBeVisible()
-    await expect(entry.getByLabel('Structured evidence')).toContainText('required-state')
-    // A thumbnail opens the full capture in a lightbox.
-    await strip.getByRole('button').first().click()
-    await expect(entry.locator('dialog[open]').getByRole('img')).toBeVisible()
-    await page.keyboard.press('Escape')
-    await expect(entry.locator('dialog[open]')).toHaveCount(0)
-    await entry.locator('summary', { hasText: /^Evidence$/ }).click()
-    await entry.getByRole('button', { name: 'Load more evidence', exact: true }).click()
-    await entry.getByRole('button', { name: 'Open evidence e2', exact: true }).click()
-    expect(counts.get(`${root}/contexts/current/evidence/e2/artifacts/artifact-1`)).toBeUndefined()
-    await entry.getByRole('button', { name: 'Open artifact (text/plain)', exact: true }).last().click()
-    await expect(entry.getByLabel('Artifact content')).toContainText('Retained artifact content')
-    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
-  })
+// A desktop width and a phone width, one test each.
+async function expectVerificationEntry(page: Page, width: number) {
+  await page.setViewportSize({ width, height: 900 })
+  const { counts, release } = await fixture(page)
+  await page.goto('/w/demo/tasks/verification-fixture/full')
+  const entry = entries(page).filter({ hasText: 'Verification passed' })
+  await expect(entry).toBeVisible()
+  await expect(entry).toContainText('1 of 2 assertions passed')
+  await expect(entry).toContainText('fixture-kit')
+  await expect(entry).toContainText('fixture-exercise · required-state')
+  await expect(entry).toContainText('fixture-exercise · optional-detail')
+  await expect(entry).toContainText('optional')
+  await expect(entry).toContainText('retrying')
+  await expect(entry).toContainText('generation 3')
+  // The standalone section is gone: verification lives in the timeline.
+  await expect(page.getByRole('region', { name: 'Verification', exact: true })).toHaveCount(0)
+  // Earlier runs are their own entries, marked as superseded; the oldest
+  // sits on the second summary page and is paged in for its entry.
+  const superseded = entries(page).filter({ hasText: 'superseded by a later revision' })
+  await expect(superseded).toHaveCount(2)
+  await expect(superseded.filter({ hasText: `at ${'b'.repeat(7)}` })).toBeVisible()
+  await expect(superseded.filter({ hasText: `at ${'c'.repeat(7)}` })).toBeVisible()
+  // Retained screenshots are the first thing shown; the strip reads the
+  // bounded evidence list and each capture on its own.
+  const strip = entry.getByRole('list', { name: 'Retained screenshots' })
+  await expect(strip.getByRole('img')).toHaveCount(1)
+  await expect(strip.getByRole('img')).toHaveAttribute('alt', /Integrations page/)
+  const root = '/v1/tasks/verification-fixture/verification'
+  expect(counts.get(`${root}/contexts/current/evidence/cap-1/artifacts/shot-1`)).toBeTruthy()
+  expect(counts.get(`${root}/contexts/current/evidence/e1`)).toBeUndefined()
+  expect(counts.get(`${root}/contexts/current/evidence/assert-required`)).toBeUndefined()
+  const initialSummaryRequests = counts.get(root)
+  release()
+  await expect.poll(() => counts.get('/v1/tasks/verification-fixture/activity') ?? 0).toBeGreaterThan(1)
+  expect(counts.get(root)).toBe(initialSummaryRequests)
+  // The verifier's report and the collection pages stay folded until asked.
+  await expect(entry).not.toContainText(report)
+  await entry.locator('summary', { hasText: "Verifier's report" }).click()
+  await expect(entry).toContainText(report)
+  await entry.locator('summary', { hasText: /^Details$/ }).click()
+  await expect(entry).toContainText(sha)
+  await entry.locator('summary', { hasText: /^Attempts$/ }).click()
+  await expect(entry).toContainText('1.2.0')
+  // An assertion opens to what it checked and the evidence it cites: the
+  // capture as an image, the observation as its value, the record behind a fold.
+  await entry.getByRole('button', { name: 'Show evidence', exact: true }).first().click()
+  await expect(entry).toContainText('Selected account is shown')
+  await expect(entry).toContainText('One selected account')
+  await expect(entry.getByRole('figure').getByRole('img')).toHaveAttribute('alt', 'Integrations page')
+  await expect(entry).toContainText('Structured retained observation')
+  expect(counts.get(`${root}/contexts/current/evidence/e1`)).toBeTruthy()
+  expect(counts.get(`${root}/contexts/current/evidence/assert-required`)).toBeTruthy()
+  await expect(entry.getByLabel('Structured evidence')).toBeHidden()
+  await entry.locator('summary', { hasText: /^Raw record$/ }).click()
+  await expect(entry.getByLabel('Structured evidence')).toBeVisible()
+  await expect(entry.getByLabel('Structured evidence')).toContainText('required-state')
+  // A thumbnail opens the full capture in a lightbox.
+  await strip.getByRole('button').first().click()
+  await expect(entry.locator('dialog[open]').getByRole('img')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(entry.locator('dialog[open]')).toHaveCount(0)
+  await entry.locator('summary', { hasText: /^Evidence$/ }).click()
+  await entry.getByRole('button', { name: 'Load more evidence', exact: true }).click()
+  await entry.getByRole('button', { name: 'Open evidence e2', exact: true }).click()
+  expect(counts.get(`${root}/contexts/current/evidence/e2/artifacts/artifact-1`)).toBeUndefined()
+  await entry.getByRole('button', { name: 'Open artifact (text/plain)', exact: true }).last().click()
+  await expect(entry.getByLabel('Artifact content')).toContainText('Retained artifact content')
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
 }
+
+test('verification entry, folds and history at 1366px', async ({ page }) => {
+  await expectVerificationEntry(page, 1366)
+})
+
+test('verification entry, folds and history at 390px', async ({ page }) => {
+  await expectVerificationEntry(page, 390)
+})
 
 // component-review invariant 23; DEC-111(1): each drifted kit pin shows next
 // to its kit with the document, the kit's pinned version, and the

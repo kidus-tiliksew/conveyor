@@ -133,47 +133,54 @@ async function mockApp(page: Page, role = 'operator') {
   return state
 }
 
-for (const organization of ['', 'demo-org']) {
-  test(`connect posts a top-level manifest form for ${organization || 'a personal account'}`, async ({ page }) => {
-    const state = await mockApp(page)
-    let submitted: { url: string; method: string; body: string | null; navigation: boolean } | undefined
-    await page.route('https://github.com/**', async (route) => {
-      const request = route.request()
-      submitted = {
-        url: request.url(),
-        method: request.method(),
-        body: request.postData(),
-        navigation: request.isNavigationRequest(),
-      }
-      await route.fulfill({ contentType: 'text/html', body: '<h1>GitHub app registration</h1>' })
-    })
-    await page.goto('/w/demo/settings')
-    await openSettingsRow(page, 'GitHub App')
-    await expect(page.getByText('GitHub App', { exact: true })).toBeVisible()
-    // A disconnected App has no webhook to set up.
-    await expect(page.getByRole('region', { name: 'Webhook delivery' })).toHaveCount(0)
-    await expect(page.getByLabel('GitHub token', { exact: true })).toHaveCount(0)
-    await expect(page.getByLabel('Workspace GitHub token', { exact: true })).toHaveCount(0)
-    await page.getByLabel('Organization (optional)').fill(organization)
-    await page.getByRole('button', { name: 'Connect GitHub', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'GitHub app registration' })).toBeVisible()
-    const target = organization
-      ? `https://github.com/organizations/${organization}/settings/apps/new`
-      : 'https://github.com/settings/apps/new'
-    expect(submitted?.url).toBe(`${target}?state=manifest%2Fstate%2Bvalue`)
-    expect(submitted?.method).toBe('POST')
-    expect(submitted?.navigation).toBe(true)
-    const posted = JSON.parse(new URLSearchParams(submitted?.body ?? '').get('manifest') ?? '{}')
-    expect(posted).toEqual(manifest)
-    // Check GitHub's required URLs independently of mock/POST equality.
-    expect(posted.url).toBe('https://conveyor.example')
-    expect(posted.redirect_url).toBe('https://conveyor.example/v1/workspaces/demo/github-app/callback')
-    expect(posted.setup_url).toBe('https://conveyor.example/v1/workspaces/demo/github-app/setup')
-    expect(posted.hook_attributes.url).toBe(receiverURL)
-    expect(posted.hook_attributes.active).toBe(true)
-    expect(state.posts).toBe(1)
+// A personal account and an organization, one test each.
+async function expectManifestFormPosted(page: Page, organization: string) {
+  const state = await mockApp(page)
+  let submitted: { url: string; method: string; body: string | null; navigation: boolean } | undefined
+  await page.route('https://github.com/**', async (route) => {
+    const request = route.request()
+    submitted = {
+      url: request.url(),
+      method: request.method(),
+      body: request.postData(),
+      navigation: request.isNavigationRequest(),
+    }
+    await route.fulfill({ contentType: 'text/html', body: '<h1>GitHub app registration</h1>' })
   })
+  await page.goto('/w/demo/settings')
+  await openSettingsRow(page, 'GitHub App')
+  await expect(page.getByText('GitHub App', { exact: true })).toBeVisible()
+  // A disconnected App has no webhook to set up.
+  await expect(page.getByRole('region', { name: 'Webhook delivery' })).toHaveCount(0)
+  await expect(page.getByLabel('GitHub token', { exact: true })).toHaveCount(0)
+  await expect(page.getByLabel('Workspace GitHub token', { exact: true })).toHaveCount(0)
+  await page.getByLabel('Organization (optional)').fill(organization)
+  await page.getByRole('button', { name: 'Connect GitHub', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'GitHub app registration' })).toBeVisible()
+  const target = organization
+    ? `https://github.com/organizations/${organization}/settings/apps/new`
+    : 'https://github.com/settings/apps/new'
+  expect(submitted?.url).toBe(`${target}?state=manifest%2Fstate%2Bvalue`)
+  expect(submitted?.method).toBe('POST')
+  expect(submitted?.navigation).toBe(true)
+  const posted = JSON.parse(new URLSearchParams(submitted?.body ?? '').get('manifest') ?? '{}')
+  expect(posted).toEqual(manifest)
+  // Check GitHub's required URLs independently of mock/POST equality.
+  expect(posted.url).toBe('https://conveyor.example')
+  expect(posted.redirect_url).toBe('https://conveyor.example/v1/workspaces/demo/github-app/callback')
+  expect(posted.setup_url).toBe('https://conveyor.example/v1/workspaces/demo/github-app/setup')
+  expect(posted.hook_attributes.url).toBe(receiverURL)
+  expect(posted.hook_attributes.active).toBe(true)
+  expect(state.posts).toBe(1)
 }
+
+test('connect posts a top-level manifest form for a personal account', async ({ page }) => {
+  await expectManifestFormPosted(page, '')
+})
+
+test('connect posts a top-level manifest form for demo-org', async ({ page }) => {
+  await expectManifestFormPosted(page, 'demo-org')
+})
 
 test('connected status shows mixed coverage and disconnect requires confirmation and refetches', async ({ page }) => {
   const state = await mockApp(page)

@@ -632,68 +632,6 @@ test('suggestions on a later page show, and their create and ignore controls wor
   await expect(page.locator('[data-environment-suggestion]')).toHaveCount(200)
 })
 
-test('a suggestion past 10,000 rows can be reached, created from, and ignored', async ({ page }) => {
-  // The page renders more than 10,000 rows, so waits get more time.
-  test.setTimeout(240_000)
-  // 10,002 suggestions: 51 pages of at most 200 rows. The last two sit past
-  // the 50-page bound the read had before.
-  const many: EnvironmentSuggestion[] = Array.from({ length: 10_000 }, (_, index) => ({
-    github_environment: `bulk-${String(index).padStart(5, '0')}`,
-    repository: 'web-app',
-    last_reported_at: '2026-11-25T08:00:00Z',
-  }))
-  const farCanary: EnvironmentSuggestion = {
-    github_environment: 'far-canary',
-    repository: 'conveyor',
-    last_reported_at: '2026-11-26T09:00:00Z',
-  }
-  const farEdge: EnvironmentSuggestion = {
-    github_environment: 'far-edge',
-    repository: 'web-app',
-    last_reported_at: '2026-11-26T09:30:00Z',
-  }
-  const state = await mockServer(page, { suggestions: [...many, farCanary, farEdge] })
-  await openEnvironmentsTab(page)
-  const canary = page.locator('[data-environment-suggestion="far-canary"]')
-  const edge = page.locator('[data-environment-suggestion="far-edge"]')
-  await expect(canary).toContainText('conveyor', { timeout: 90_000 })
-  await expect(edge).toContainText('web-app')
-  await expect(page.locator('[data-environment-suggestion]')).toHaveCount(10_002, { timeout: 90_000 })
-  const offsets = state.gets
-    .filter((path) => path.startsWith('/v1/environments/suggestions'))
-    .map((path) => new URL(path, 'http://x').searchParams.get('offset'))
-  expect(offsets).toHaveLength(51)
-  expect(offsets.at(-1)).toBe('10000')
-
-  // Create fills the form, writes nothing until sent, and the suggestion
-  // leaves the list once the environment lists its name.
-  await canary.getByRole('button', { name: 'Create environment' }).click()
-  const form = page.getByRole('form', { name: 'Add environment' })
-  await expect(form.getByLabel('Name', { exact: true })).toHaveValue('far-canary')
-  await expect(form.getByLabel('GitHub environment names')).toHaveValue('far-canary')
-  expect(state.writes).toHaveLength(0)
-  await form.getByRole('button', { name: 'Add environment' }).click()
-  await expect(form).toHaveCount(0, { timeout: 90_000 })
-  expect(state.writes).toEqual([
-    {
-      method: 'POST',
-      path: '/v1/environments',
-      body: { name: 'far-canary', tracked_branches: {}, github_environments: ['far-canary'] },
-    },
-  ])
-  await expect(card(page, 'env-far-canary')).toBeVisible({ timeout: 90_000 })
-  await expect(canary).toHaveCount(0, { timeout: 90_000 })
-
-  // Ignore reaches the other row past the old bound.
-  await edge.getByRole('button', { name: 'Ignore far-edge' }).click()
-  await expect(edge).toHaveCount(0, { timeout: 90_000 })
-  expect(state.writes.at(-1)).toEqual({
-    method: 'POST',
-    path: '/v1/environments/suggestions/ignore',
-    body: { github_environment: 'far-edge' },
-  })
-})
-
 test('a suggestions read whose pages stop before the total says so and shows no partial list', async ({ page }) => {
   const late: EnvironmentSuggestion[] = Array.from({ length: 3 }, (_, index) => ({
     github_environment: `stop-${index}`,
@@ -848,7 +786,9 @@ test.describe('visual check', () => {
       await card(page, 'env-production').getByRole('button', { name: 'Revoke key prod watcher' }).click()
       await capture(page, 'environment-key-revoke', width)
     })
+  }
 
+  for (const width of [375, 1280]) {
     test(`environments for a viewer and an empty workspace at ${width} px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })
       await mockServer(page, { role: 'viewer' })

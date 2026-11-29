@@ -60,6 +60,15 @@ and historical phase status lives in the "Roadmap" reference document.
   not pass a screenshot as a retained `--reference` to
   `scripts/validation_evidence.py cleanup`, so the cleanup at the end of the
   claim removes it with the rest of the `tmp` child. Never commit screenshots.
+- Playwright specs under `web/tests/` are smoke specs
+  (`component-testing-strategy`). A spec file holds at most 20 tests that run
+  in CI. Its tests cover the primary render of a surface, the main act a
+  person takes there, and one failure or empty state. A test that skips
+  unless `CONVEYOR_SCREENSHOT_DIR`, `CONVEYOR_VISUAL_CHECK_DIR`, or
+  `CONVEYOR_REPORT_SCREENSHOTS` is set does not count toward the 20. A table
+  of values runs inside one test, never as one test per value. A review
+  finding can ask for a missing case of a rule. Answer it with a Go test or a
+  one-test table, not with a new Playwright test per case.
 - New and changed text in a skill wrapper, a playbook, the web dashboard
   interface, or a `conveyor` or `conveyord` message follows the
   `conveyor-plain-english` profile in

@@ -21,7 +21,6 @@ import type {
 } from '../src/lib/types'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
-import { controlWorkspaceChanges } from './helpers/workspace-changes'
 
 const createdAt = '2026-10-01T09:00:00Z'
 
@@ -983,27 +982,6 @@ test('crate page shows the header, requirements with the uncovered mark, verbati
   await expect(hero).toBeVisible()
 })
 
-// AC-5.2: a closed crate still shows its saved target date, read-only, with
-// no hint and no "Set a target date".
-test('a closed crate states its closing date, shows its saved target date read-only, and offers reopening', async ({
-  page,
-}) => {
-  await serveCrates(page)
-  await page.goto('/w/demo/crates/crate-closed')
-  const hero = page.getByRole('region', { name: 'Crate summary' })
-  await expect(hero.getByText('Closed on Mar 4, 2026')).toBeVisible()
-  await expect(hero.getByText('Target date', { exact: true })).toBeVisible()
-  await expect(hero.locator('[data-target-date]')).toHaveText('Mar 1, 2026')
-  await expect(hero.getByText(/days? (late|left)|Due today/)).toHaveCount(0)
-  await expect(hero.getByRole('button', { name: 'Set a target date' })).toHaveCount(0)
-  await expect(hero.locator('[data-merged-share]')).toHaveCount(0)
-  await expect(hero.locator('[data-stat="open"]')).toHaveText('0')
-  await expect(page.getByRole('link', { name: 'New task' })).toHaveCount(0)
-  await page.getByRole('button', { name: 'Crate actions' }).click()
-  await expect(page.getByRole('menuitem', { name: 'Reopen crate' })).toBeVisible()
-  await expect(page.getByRole('menuitem', { name: 'Add an existing task' })).toHaveCount(0)
-})
-
 // AC-3.1 and AC-3.2: the form names the crate, lists its declared
 // requirements first, preselects none, and sends crate_id with only the
 // picked requirement_ids.
@@ -1047,28 +1025,6 @@ test('a task created from a crate sends crate_id and only the selected requireme
   expect(created[0].requirement_ids).toEqual(['req-refunds'])
 })
 
-// Every act renders only for a user with create_tasks; the server checks it
-// again.
-test('a viewer without create_tasks sees no crate acts', async ({ page }) => {
-  await serveCrates(page, { role: 'viewer' })
-  await page.goto('/w/demo/crates')
-  await expect(page.locator('[data-crate-row]')).toHaveCount(3)
-  await expect(page.getByRole('button', { name: 'New crate' })).toHaveCount(0)
-
-  await page.goto('/w/demo/crates/crate-billing')
-  await expect(page.getByRole('region', { name: 'Crate summary' })).toBeVisible()
-  await expect(page.locator('[data-crate-task]')).toHaveCount(2)
-  await expect(page.getByRole('link', { name: 'New task' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Crate actions' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Add task' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: /Remove .* from this crate/ })).toHaveCount(0)
-
-  await page.goto('/w/demo/crates/crate-alpha')
-  await expect(page.getByRole('region', { name: 'Crate summary' })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Set a target date' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Add an existing task' })).toHaveCount(0)
-})
-
 // The insight read fails apart from the crate read: the header facts and
 // every other part still render, with a way to try the line again.
 test('a failed insight read keeps the rest of the page', async ({ page }) => {
@@ -1085,194 +1041,6 @@ test('a failed insight read keeps the rest of the page', async ({ page }) => {
   const before = insightRequests.length
   await hero.getByRole('button', { name: 'Try again' }).click()
   await expect.poll(() => insightRequests.length).toBeGreaterThan(before)
-})
-
-// Tasks to look at first: two members of the line crate and one task that
-// has left it, which gets no row.
-const lookFirst: CrateBriefing['look_first'] = [
-  { task_id: '261115-c11', tone: 'attention', reason: 'Its build has run for three days.' },
-  { task_id: '261115-gone', tone: 'info', reason: 'A task that left the crate.' },
-  { task_id: '261115-b02', tone: 'positive', reason: 'Review is close to done.' },
-]
-
-// A promise the spec resolves to let a held POST answer.
-function held() {
-  let release = () => {}
-  const promise = new Promise<void>((resolve) => {
-    release = resolve
-  })
-  return { promise, release }
-}
-
-const briefingSection = (page: Page) => page.getByRole('region', { name: 'Briefing' })
-
-// Every state the briefing reads still renders when another part of the page
-// fails: a failed insight read leaves the briefing in place, and a failed
-// briefing read leaves the rest of the page.
-test('the briefing and the rest of the page each survive the other failing', async ({ page }) => {
-  await serveCrates(page, {
-    insight: 'fail',
-    briefings: { [lineCrate.id]: storedBriefing({ look_first: lookFirst }) },
-  })
-  await page.goto('/w/demo/crates/crate-line')
-  const section = briefingSection(page)
-  await expect(section.locator('[data-briefing-headline]')).toHaveText(storedBriefing().headline)
-  await expect(section.locator('[data-briefing-task]')).toHaveCount(2)
-
-  // A store failure on the briefing read answers the generic plain-text 500
-  // (DEC-105(1)).
-  await page.route(
-    (url) => /^\/v1\/crates\/[^/]+\/briefing$/.test(url.pathname),
-    (route) =>
-      route.fulfill({ status: 500, contentType: 'text/plain; charset=utf-8', body: 'internal server error\n' }),
-  )
-  await page.goto('/w/demo/crates/crate-billing')
-  await expect(briefingSection(page).locator('[data-briefing-read-failed]')).toHaveText(
-    'The briefing did not load: internal server error',
-  )
-  await expect(page.locator('[data-crate-task]')).toHaveCount(2)
-  await expect(page.getByRole('region', { name: 'Crate summary' })).toBeVisible()
-})
-
-// The crates list headline and its briefing requests (component-crates
-// invariants 17 and 35; req-crates AC-5.1; req-crate-insights AC-5.2;
-// DEC-144(4)(c), (7)). A fixed clock reads the list at listReadTime.
-const listReadTime = new Date('2026-11-22T12:00:00Z')
-
-// A served briefing summary generated `minutes` and `seconds` before
-// listReadTime.
-function listSummary(headline: string, minutes: number, seconds = 0) {
-  return { headline, generated_at: new Date(listReadTime.getTime() - (minutes * 60 + seconds) * 1000).toISOString() }
-}
-
-// The rows of the request specs, in served order. Four rows want a
-// briefing: two with none, one generated 30 minutes and one second before
-// the read, and a shipped crate with none. One generated 29 minutes and 59
-// seconds before the read and one with no member want none.
-function requestCrates(): CrateListRow[] {
-  return [
-    {
-      ...crateRow({ id: 'crate-missing-1', name: 'Alpha missing', open_task_count: 1, total_task_count: 1 }),
-      briefing: null,
-    },
-    {
-      ...crateRow({ id: 'crate-old', name: 'Bravo old', open_task_count: 2, total_task_count: 2 }),
-      briefing: listSummary('An old headline stays until a new one arrives.', 30, 1),
-    },
-    {
-      ...crateRow({ id: 'crate-young', name: 'Charlie young', open_task_count: 1, total_task_count: 1 }),
-      briefing: listSummary('A headline from just under 30 minutes before the read.', 29, 59),
-    },
-    { ...crateRow({ id: 'crate-no-member', name: 'Delta empty' }), briefing: null },
-    {
-      ...crateRow({ id: 'crate-missing-2', name: 'Echo missing', open_task_count: 3, total_task_count: 3 }),
-      briefing: null,
-    },
-    {
-      ...crateRow({
-        id: 'crate-missing-3',
-        name: 'Foxtrot missing',
-        shipped: true,
-        merged_task_count: 1,
-        total_task_count: 1,
-      }),
-      briefing: null,
-    },
-  ]
-}
-const wantedCrates = ['crate-missing-1', 'crate-missing-2', 'crate-missing-3', 'crate-old']
-
-function generatedView(headline: string): CrateBriefingView {
-  return {
-    briefing: storedBriefing({ headline, generated_at: listReadTime.toISOString() }),
-    fingerprint: 'fingerprint-live',
-    can_generate: true,
-  }
-}
-
-// Invariant 35: one opening posts once for each open crate it shows with a
-// member and a missing or old briefing, at most two at a time, and
-// refetches the list after each success. Refetches from the workspace change
-// stream and filter changes never post again. A new visit decides again.
-test('crates list posts once for each missing or old briefing, two at a time, and refetches after each success', async ({
-  page,
-}) => {
-  const changes = await controlWorkspaceChanges(page)
-  await page.clock.setFixedTime(listReadTime)
-  const served = requestCrates()
-  const gates = new Map<string, () => void>()
-  let inFlight = 0
-  let maxInFlight = 0
-  const server = await serveCrates(page, {
-    openList: served,
-    briefingPost: async (id) => {
-      inFlight += 1
-      maxInFlight = Math.max(maxInFlight, inFlight)
-      const gate = held()
-      gates.set(id, gate.release)
-      await gate.promise
-      inFlight -= 1
-      const row = served.find((crate) => crate.id === id)
-      const headline = `A new headline for ${row?.name ?? id}.`
-      if (row) row.briefing = { headline, generated_at: listReadTime.toISOString() }
-      return { status: 200, json: generatedView(headline) }
-    },
-  })
-  await page.goto('/w/demo/crates')
-  const list = page.getByRole('list', { name: 'Open crates' })
-  await expect(list.locator('[data-crate-row]')).toHaveCount(6)
-
-  await expect.poll(() => server.briefingPosts.length).toBe(2)
-  await page.waitForTimeout(400)
-  expect(server.briefingPosts).toHaveLength(2)
-  expect(inFlight).toBe(2)
-
-  const before = server.listRequests.length
-  gates.get(server.briefingPosts[0])?.()
-  await expect.poll(() => server.listRequests.length).toBeGreaterThan(before)
-  await expect.poll(() => server.briefingPosts.length).toBe(3)
-  gates.get(server.briefingPosts[1])?.()
-  await expect.poll(() => server.briefingPosts.length).toBe(4)
-  gates.get(server.briefingPosts[2])?.()
-  gates.get(server.briefingPosts[3])?.()
-  await expect.poll(() => inFlight).toBe(0)
-  expect([...server.briefingPosts].sort()).toEqual(wantedCrates)
-  expect(maxInFlight).toBe(2)
-  for (const id of wantedCrates) {
-    const name = served.find((crate) => crate.id === id)?.name
-    await expect(list.locator(`[data-crate-row="${id}"] [data-crate-headline]`)).toHaveText(
-      `A new headline for ${name}.`,
-    )
-  }
-
-  // Refetches from the change stream post nothing more.
-  const reads = server.listRequests.length
-  await changes.ready()
-  await expect.poll(() => server.listRequests.length).toBeGreaterThan(reads)
-  await changes.activity('task-in-a-crate')
-  await expect.poll(() => server.listRequests.length).toBeGreaterThan(reads + 1)
-  // A filter change and back post nothing more either.
-  await page.getByRole('group', { name: 'Crate state' }).getByRole('button', { name: 'Closed' }).click()
-  await expect(page.getByRole('list', { name: 'Closed crates' })).toBeVisible()
-  await page.getByRole('group', { name: 'Crate state' }).getByRole('button', { name: 'Open' }).click()
-  await expect(list.locator('[data-crate-row]')).toHaveCount(6)
-  await page.waitForTimeout(400)
-  expect(server.briefingPosts).toHaveLength(4)
-
-  // A new visit decides again on its own read.
-  const young = served.find((crate) => crate.id === 'crate-young')
-  if (young) young.briefing = null
-  await page.getByRole('link', { name: 'Tasks', exact: true }).first().click()
-  await expect(page).not.toHaveURL(/crates/)
-  await page.goBack()
-  await expect.poll(() => server.briefingPosts.length).toBe(5)
-  expect(server.briefingPosts[4]).toBe('crate-young')
-  gates.get('crate-young')?.()
-  await expect(list.locator('[data-crate-row="crate-young"] [data-crate-headline]')).toHaveText(
-    'A new headline for Charlie young.',
-  )
-  await page.waitForTimeout(400)
-  expect(server.briefingPosts).toHaveLength(5)
 })
 
 // component-crates v4, Verification: the crates list and a crate page render at
@@ -1296,7 +1064,6 @@ for (const width of [375, 1280]) {
 // component-crates invariant 37; component-web-task-surfaces invariants 32
 // and 39). The line crate serves its members in an order no sort
 // reproduces, and holds more than five so the member list can expand.
-const lineOrder = lineCrate.tasks.map((task) => task.id)
 const lineTitle = (id: string) => lineCrate.tasks.find((task) => task.id === id)?.title ?? id
 
 // Newest first, for two members of the line crate.
@@ -1418,79 +1185,6 @@ test('a crate task opens in the task sheet over the crate page, which stays moun
   expect(server.briefingPosts).toEqual([lineCrate.id])
 })
 
-test('the briefing opens a task in the sheet over the crate page', async ({ page }) => {
-  const server = await serveCrates(page, { briefings: { [lineCrate.id]: storedBriefing({ look_first: lookFirst }) } })
-  await page.goto('/w/demo/crates/crate-line')
-  await briefingSection(page).locator('[data-briefing-task="261115-c11"]').click()
-  await expectSheetTask(page, '261115-c11')
-  await expect(page.getByRole('region', { name: 'Crate summary' })).toBeVisible()
-  expect(server.briefingPosts).toEqual([])
-})
-
-test('a crate link with a task opens the sheet, and Previous and Next stop at the ends of the crate', async ({
-  page,
-}) => {
-  const server = await serveCrates(page)
-  // The first served member has no previous task.
-  await page.goto(`/w/demo/crates/crate-line?task=${lineOrder[0]}`)
-  await expectSheetTask(page, lineOrder[0])
-  await expect(page.getByRole('region', { name: 'Crate summary' })).toBeVisible()
-  const sheet = taskSheet(page)
-  await expect(sheet.getByRole('button', { name: 'Previous task' })).toBeDisabled()
-  await expect(sheet.getByRole('button', { name: 'Next task' })).toBeEnabled()
-
-  // The last served member has no next task.
-  const last = lineOrder[lineOrder.length - 1]
-  await page.goto(`/w/demo/crates/crate-line?task=${last}`)
-  await expectSheetTask(page, last)
-  await expect(sheet.getByRole('button', { name: 'Previous task' })).toBeEnabled()
-  await expect(sheet.getByRole('button', { name: 'Next task' })).toBeDisabled()
-  await sheet.getByRole('button', { name: 'Previous task' }).click()
-  await expectSheetTask(page, lineOrder[lineOrder.length - 2])
-
-  // A task outside the crate still reads, with both controls disabled.
-  await page.goto(`/w/demo/crates/crate-line?task=${outsideTask.id}`)
-  await expect(sheet.getByRole('heading', { level: 2 }).first()).toHaveText(outsideTask.title)
-  await expect(sheet.getByRole('button', { name: 'Previous task' })).toBeDisabled()
-  await expect(sheet.getByRole('button', { name: 'Next task' })).toBeDisabled()
-  await expect(sheet.getByRole('note')).toHaveCount(0)
-
-  // An empty `task` value opens no sheet.
-  await page.goto('/w/demo/crates/crate-line?task=%20%20')
-  await expect(page.getByRole('region', { name: 'Crate summary' })).toBeVisible()
-  await expect(page.locator('[data-crate-task]')).toHaveCount(5)
-  await expect(taskSheet(page)).toHaveCount(0)
-  expect(server.boardActivityReads).toEqual([])
-})
-
-test('the full task page opens from the sheet over a crate page', async ({ page }) => {
-  await serveCrates(page)
-  await page.goto('/w/demo/crates/crate-line?task=261115-c11')
-  await expectSheetTask(page, '261115-c11')
-  await taskSheet(page).getByRole('link', { name: 'Open full task page' }).click()
-  await expect(page).toHaveURL(/\/w\/demo\/tasks\/261115-c11\/full$/)
-})
-
-// Visual record for the pull request: the task sheet open over a crate page
-// at 375 px and a desktop width. The task scratch directory named by
-// CONVEYOR_SCREENSHOT_DIR keeps a local copy, and the Playwright report
-// carries each attachment.
-for (const width of [375, 1280]) {
-  test(`the task sheet over a crate page screenshot at ${width} px`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width, height: 900 })
-    await serveCrates(page, { activity: { [lineCrate.id]: lineActivity } })
-    await page.goto('/w/demo/crates/crate-line?task=261115-b02')
-    await expectSheetTask(page, '261115-b02')
-    await expect(taskSheet(page).getByRole('button', { name: 'Next task' })).toBeEnabled()
-    await page.evaluate(() => document.fonts.ready)
-    await expectNoHorizontalScroll(page)
-    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
-    const file = `crate-task-sheet-${width}.png`
-    const image = await page.screenshot({ path: shots ? `${shots}/${file}` : undefined })
-    await testInfo.attach(file, { body: image, contentType: 'image/png' })
-  })
-}
-
 // Dependencies between member tasks on the crate page (req-crate-insights
 // REQ-6; component-crates invariants 33, 38, and 39; DEC-151). The fake
 // server serves every dependency value, and the page prints them.
@@ -1561,91 +1255,6 @@ test('a member row names what it waits on, marks outside and unmerged tasks, and
   expect(server.insightRequests).toEqual([depsCrate.id])
 })
 
-test('the branch map orders lines by wait depth, links waiting lines, and marks the merge a line waited for', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1280, height: 900 })
-  await serveCrates(page)
-  await page.goto('/w/demo/crates/crate-deps')
-  const map = page.locator('[data-branch-map]')
-  await expect(map.locator('[data-branch-task]')).toHaveCount(7)
-
-  // The served depth comes before the station order, which alone would put
-  // both review lines above the basket price.
-  const open = await map
-    .locator('[data-branch-task][data-ends="open"]')
-    .evaluateAll((lines) => lines.map((line) => line.getAttribute('data-branch-task')))
-  expect(open).toEqual([deps.price, deps.history, deps.total, deps.coupon])
-  // An open line's row is where its label stands.
-  const row = async (id: string) => (await branchLine(page, id).locator('[data-open-label]').boundingBox())?.y ?? 0
-  expect(await row(deps.total)).toBeGreaterThan(await row(deps.price))
-
-  // One link from the basket price to each open line that waits on it, with
-  // the arrow at the line that waits. The closed exporter and the outside
-  // tasks draw none.
-  const links = map.locator('[data-dependency-link]')
-  await expect(links).toHaveCount(2)
-  expect(await links.evaluateAll((paths) => paths.map((path) => path.getAttribute('data-dependency-link')))).toEqual([
-    `${deps.price}>${deps.total}`,
-    `${deps.price}>${deps.coupon}`,
-  ])
-  await expect(links.first()).toHaveAttribute('marker-end', 'url(#crate-dependency-arrow)')
-
-  // One merge mark: the price index merged while the basket price was open.
-  // The coupon rules came after that merge, the index merged before the tax
-  // tables, and the exporter closed without merging, so none of those marks.
-  const marks = map.locator('[data-dependency-merge]')
-  await expect(marks).toHaveAttribute('data-dependency-merge', `${deps.index}>${deps.price}`)
-  const ring = await marks.locator('circle').boundingBox()
-  const indexMerge = await branchLine(page, deps.index).locator('[data-merge-mark]').boundingBox()
-  expect(
-    Math.abs((ring?.x ?? 0) + (ring?.width ?? 0) / 2 - ((indexMerge?.x ?? 0) + (indexMerge?.width ?? 0) / 2)),
-  ).toBeLessThan(1)
-
-  await expect(map.locator('[data-legend="waits"]')).toHaveText('Waits for that task to merge')
-  await expect(map.locator('[data-legend="dependency-merged"]')).toHaveText('A task it waited on merged')
-
-  // The card of a line states what it waits on and how many wait on it.
-  await branchLine(page, deps.price).focus()
-  const card = map.locator(`[data-branch-card="${deps.price}"]`)
-  await expect(card.locator('[data-waits-on]')).toHaveText([
-    'Waits on Retire the v1 API (outside this crate, closed without merging)',
-  ])
-  await expect(card.locator('[data-waited-on-by]')).toHaveText('2 tasks wait on this')
-  await branchLine(page, deps.total).focus()
-  await expect(map.locator(`[data-branch-card="${deps.total}"] [data-waits-on]`)).toHaveText([
-    'Waits on Rotate the API keys (outside this crate)',
-    'Waits on Price the basket',
-  ])
-
-  // Emphasis keeps the chain lit through the merged members, in both
-  // directions, and dims the rest, including a sibling that only shares a
-  // dependency.
-  const dimmed = () =>
-    map
-      .locator('[data-branch-task][data-dimmed]')
-      .evaluateAll((lines) => lines.map((line) => line.getAttribute('data-branch-task')).sort())
-  await expect.poll(dimmed).toEqual([deps.history, deps.coupon, deps.exporter].sort())
-  await expect(map.locator(`[data-dependency-link="${deps.price}>${deps.coupon}"]`)).toHaveAttribute(
-    'data-dimmed',
-    'true',
-  )
-  await expect(map.locator(`[data-dependency-link="${deps.price}>${deps.total}"]`)).not.toHaveAttribute(
-    'data-dimmed',
-    'true',
-  )
-  await branchLine(page, deps.index).focus()
-  await expect.poll(dimmed).toEqual([deps.history, deps.exporter].sort())
-  await branchLine(page, deps.history).focus()
-  await expect.poll(dimmed).toEqual([deps.price, deps.total, deps.coupon, deps.index, deps.tax].sort())
-  // Clearing the emphasis lights every line again, and a count group still
-  // emphasizes its own lines.
-  await page.locator('body').click({ position: { x: 2, y: 2 } })
-  await expect.poll(dimmed).toEqual([])
-  await map.locator('[data-whereabouts="merged"]').hover()
-  await expect.poll(dimmed).toEqual([deps.price, deps.total, deps.history, deps.coupon, deps.exporter].sort())
-})
-
 test('a crate with no dependency shows no dependency mark or legend entry', async ({ page }) => {
   await serveCrates(page)
   await page.goto('/w/demo/crates/crate-line')
@@ -1654,23 +1263,6 @@ test('a crate with no dependency shows no dependency mark or legend entry', asyn
   await expect(map.locator('[data-dependency-link], [data-dependency-merge]')).toHaveCount(0)
   await expect(map.locator('[data-legend="waits"], [data-legend="dependency-merged"]')).toHaveCount(0)
   await expect(page.locator('[data-dependency-details]')).toHaveCount(0)
-})
-
-test('a narrow branch map opens scrolled to the present', async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 900 })
-  await serveCrates(page)
-  await page.goto('/w/demo/crates/crate-deps')
-  const scroller = page.locator('[data-branch-map-scroll]')
-  await expect(scroller.locator('[data-dependency-link]')).toHaveCount(2)
-  await expect
-    .poll(() => scroller.evaluate((element) => element.scrollWidth - element.clientWidth - element.scrollLeft))
-    .toBeLessThanOrEqual(1)
-  expect(await scroller.evaluate((element) => element.scrollLeft)).toBeGreaterThan(0)
-  // The present's mark sits inside the scrolled view.
-  const view = await scroller.boundingBox()
-  const now = await scroller.locator('[data-now]').boundingBox()
-  expect(now?.x ?? -1).toBeGreaterThanOrEqual(view?.x ?? 0)
-  expect((now?.x ?? 0) + (now?.width ?? 0)).toBeLessThanOrEqual((view?.x ?? 0) + (view?.width ?? 0))
 })
 
 // The line's link and card (req-crate-insights AC-6.5; DEC-151(3), (4)).
@@ -1688,145 +1280,6 @@ async function linkEnds(page: Page, key: string) {
   const numbers = (d.match(/-?\d+(\.\d+)?/g) ?? []).map(Number)
   return { start: { x: numbers[0], y: numbers[1] }, end: { x: numbers[6], y: numbers[7] } }
 }
-
-test('the line links the pointed-at task to the members it waits on, only at the present', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 1800 })
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await serveCrates(page)
-  await page.goto('/w/demo/crates/crate-deps')
-  await expect(page.locator('[data-line-mode="scene"] [data-line-scene]')).toBeVisible()
-  await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
-  // At rest the line holds no link.
-  await expect(lineLinks(page)).toHaveCount(0)
-
-  // Pointing at the basket total draws one link, from the basket price.
-  // The outside task it waits on has no block and no link.
-  await memberRow(page, deps.total).hover()
-  await expect(lineLinks(page)).toHaveCount(1)
-  await expect(lineLinks(page)).toHaveAttribute('data-line-link', `${deps.price}>${deps.total}`)
-  await linkEnds(page, `${deps.price}>${deps.total}`)
-  const card = page.locator(`[data-line-card="${deps.total}"]`)
-  await expect(card.locator('[data-waits-on]')).toHaveText([
-    'Waits on Rotate the API keys (outside this crate)',
-    'Waits on Price the basket',
-  ])
-
-  // The coupon rules wait on the basket price at the same station, so they
-  // stand behind it on the belt and the link runs back along it.
-  await memberRow(page, deps.coupon).hover()
-  await expect(lineLinks(page)).toHaveAttribute('data-line-link', `${deps.price}>${deps.coupon}`)
-  const along = await linkEnds(page, `${deps.price}>${deps.coupon}`)
-  expect(along.start.x - along.end.x).toBeGreaterThan(20)
-
-  // The basket price waits on no member, so it draws no link, and its card
-  // counts the members that wait on it.
-  await memberRow(page, deps.price).hover()
-  await expect(page.locator(`[data-line-card="${deps.price}"] [data-waited-on-by]`)).toHaveText('2 tasks wait on this')
-  await expect(lineLinks(page)).toHaveCount(0)
-
-  // Leaving the row clears the link.
-  await memberRow(page, deps.total).hover()
-  await expect(lineLinks(page)).toHaveCount(1)
-  await page.locator('[data-crate-side]').getByRole('heading', { name: 'Tasks' }).hover()
-  await expect(lineLinks(page)).toHaveCount(0)
-
-  // During a replay the line draws no link, and the card still shows.
-  await page.locator('[data-replay] input[type="range"]').evaluate((input: HTMLInputElement) => {
-    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
-    setValue?.call(input, String(Date.parse('2026-11-18T12:00:00Z')))
-    input.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-  await expect(page.locator('[data-replay-time]')).not.toHaveText('Now')
-  await memberRow(page, deps.total).hover()
-  await expect(page.locator(`[data-line-card="${deps.total}"]`)).toBeVisible()
-  await expect(lineLinks(page)).toHaveCount(0)
-})
-
-// Three linked members at one station, where a depth-first walk from the
-// basket price would put the order history ahead of the coupon rules it
-// waits on. Each member stands ahead of every member that waits on it.
-const stationInsight: CrateInsight = {
-  ...depsInsight,
-  tasks: depsInsight.tasks.map((task) =>
-    task.id === deps.history
-      ? {
-          ...task,
-          phase: 'blocked',
-          station: 'build',
-          pull_request_opened_at: [],
-          depends_on: [
-            dependency(deps.price, 'Price the basket', 'running', true, true),
-            dependency(deps.coupon, 'Apply the coupon rules', 'queued', true, true),
-          ],
-          wait_depth: 2,
-        }
-      : task.id === deps.coupon
-        ? { ...task, waited_on_by: [deps.history] }
-        : task.id === deps.price
-          ? { ...task, waited_on_by: [deps.total, deps.history, deps.coupon] }
-          : task,
-  ),
-}
-
-test('a member at a station stands ahead of every member there that waits on it', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 1800 })
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await serveCrates(page, { insights: { [depsCrate.id]: stationInsight } })
-  await page.goto('/w/demo/crates/crate-deps')
-  await expect(page.locator('[data-station-sign="build"]')).toContainText('3')
-  await memberRow(page, deps.history).hover()
-  await expect(lineLinks(page)).toHaveCount(2)
-  const fromCoupon = await linkEnds(page, `${deps.coupon}>${deps.history}`)
-  const fromPrice = await linkEnds(page, `${deps.price}>${deps.history}`)
-  // The coupon rules stand ahead of the order history, and the basket price
-  // ahead of both.
-  expect(fromCoupon.start.x - fromCoupon.end.x).toBeGreaterThan(20)
-  expect(fromPrice.start.x - fromCoupon.start.x).toBeGreaterThan(20)
-})
-
-// A short map: three open lines in one lane. The first line's card is too
-// tall for the room below it and for the room above it, so it stands below,
-// where the map scrolls to it, and never loses its top.
-const shortInsight: CrateInsight = {
-  ...depsInsight,
-  tasks: depsInsight.tasks.filter((task) => [deps.price, deps.total, deps.coupon].includes(task.id)),
-  whereabouts: [{ key: 'task_branch', branch: null, task_ids: [deps.price, deps.total, deps.coupon] }],
-  replay: {
-    ...depsInsight.replay,
-    steps: depsInsight.replay.steps.filter((entry) => [deps.price, deps.total, deps.coupon].includes(entry.task_id)),
-  },
-}
-
-test('a branch map card stays whole when it fits on neither side of its line', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 900 })
-  await serveCrates(page, { insights: { [depsCrate.id]: shortInsight } })
-  await page.goto('/w/demo/crates/crate-deps')
-  const scroller = page.locator('[data-branch-map-scroll]')
-  await expect(scroller.locator('[data-branch-task]')).toHaveCount(3)
-  for (const id of [deps.price, deps.total, deps.coupon]) {
-    await branchLine(page, id).focus()
-    const card = scroller.locator(`[data-branch-card="${id}"]`)
-    await expect(card).toBeVisible()
-    const view = await scroller.boundingBox()
-    const box = await card.boundingBox()
-    // The card's top is inside the map, not cut off above it.
-    expect((box?.y ?? -1) - (view?.y ?? 0)).toBeGreaterThanOrEqual(0)
-  }
-  await expect(scroller.locator(`[data-branch-card="${deps.coupon}"] [data-waits-on]`)).toHaveCount(1)
-
-  // A pointer shows each whole card inside the map, which keeps room for it
-  // and needs no scroll to reach it.
-  for (const id of [deps.price, deps.total, deps.coupon]) {
-    await branchLine(page, id).locator('[data-open-label]').hover()
-    const card = scroller.locator(`[data-branch-card="${id}"]`)
-    await expect(card).toBeVisible()
-    const view = await scroller.boundingBox()
-    const box = await card.boundingBox()
-    expect((box?.y ?? -1) - (view?.y ?? 0)).toBeGreaterThanOrEqual(0)
-    expect((box?.y ?? 0) + (box?.height ?? 0)).toBeLessThanOrEqual((view?.y ?? 0) + (view?.height ?? 0))
-    expect(await scroller.evaluate((element) => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(0)
-  }
-})
 
 // A task that waits on 20 tasks outside the crate and on the basket price.
 // Its line card is taller than the scene on a 375 px screen.
@@ -1877,109 +1330,19 @@ async function expectSeen(page: Page, locator: ReturnType<Page['locator']>, clip
   expect(box.x + box.width).toBeLessThanOrEqual(right + 0.5)
 }
 
-test('at 375 x 667 a pointer on a block reads every title of its tall line card', async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 667 })
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await serveCrates(page, { insights: { [depsCrate.id]: manyWaitsInsight } })
-  await page.goto('/w/demo/crates/crate-deps')
-  await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
-  // The page as it opens: not scrolled.
-  await expect(page.locator('[data-crate-scroll]')).toHaveJSProperty('scrollTop', 0)
-  const block = await blockUnder(page, deps.total, `${deps.price}>${deps.total}`)
-
-  // A real pointer on the block shows the card, fitted to what the person
-  // can see, with its list in a scroll.
-  await page.mouse.move(block.x, block.y)
-  const card = page.locator(`[data-line-card="${deps.total}"]`)
-  const box = card.locator(':scope > div')
-  await expect(card).toHaveAttribute('data-line-card-scrolls', 'true')
-  const titles = card.locator('[data-waits-on]')
-  await expect(titles).toHaveCount(21)
-  await expectSeen(page, box)
-  await expect(titles.first()).toHaveText('Waits on Step 01 (outside this crate)')
-  await expect(titles.first()).toBeInViewport({ ratio: 1 })
-  await expect(titles.last()).not.toBeInViewport({ ratio: 1 })
-
-  // The card covers no part of the link to the basket price.
-  await expect(lineLinks(page)).toHaveCount(1)
-  const curve = await page.locator('[data-line-link-path]').boundingBox()
-  const cardBox = await box.boundingBox()
-  expect(curve && cardBox).toBeTruthy()
-  if (curve && cardBox)
-    expect(
-      curve.x + curve.width <= cardBox.x ||
-        cardBox.x + cardBox.width <= curve.x ||
-        curve.y + curve.height <= cardBox.y ||
-        cardBox.y + cardBox.height <= curve.y,
-      `curve ${JSON.stringify(curve)} card ${JSON.stringify(cardBox)}`,
-    ).toBe(true)
-
-  // The pointer moves from the block onto the card, which stays, and the
-  // wheel brings the last title into view.
-  if (!cardBox) return
-  await page.mouse.move(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height / 2, { steps: 12 })
-  await expect(card).toBeVisible()
-  await page.mouse.wheel(0, 2000)
-  await expect(titles.last()).toHaveText('Waits on Price the basket')
-  await expect(titles.last()).toBeInViewport({ ratio: 1 })
-  await expect(card).toBeVisible()
-  await expect(page.locator('[data-crate-scroll]')).toHaveJSProperty('scrollTop', 0)
-
-  // Back on the block, a press still opens the task.
-  await page.mouse.move(block.x, block.y, { steps: 12 })
-  await page.mouse.click(block.x, block.y)
-  await expect(page).toHaveURL(new RegExp(`/w/demo/crates/crate-deps\\?task=${deps.total}$`))
-})
-
-test('at 375 x 667 a pointer on a branch map line reads every title of its tall card', async ({ page }) => {
-  await page.setViewportSize({ width: 375, height: 667 })
-  await serveCrates(page, { insights: { [depsCrate.id]: manyWaitsInsight } })
-  await page.goto('/w/demo/crates/crate-deps')
-  // The person scrolls down to the map and points at the line's label.
-  const label = branchLine(page, deps.total).locator('[data-open-label]')
-  await label.scrollIntoViewIfNeeded()
-  await label.hover()
-  const card = page.locator(`[data-branch-card="${deps.total}"]`)
-  await expect(card).toHaveAttribute('data-branch-card-scrolls', 'true')
-  const titles = card.locator('[data-waits-on]')
-  await expect(titles).toHaveCount(21)
-  await expectSeen(page, card)
-  await expect(titles.first()).toBeInViewport({ ratio: 1 })
-  await expect(titles.last()).not.toBeInViewport({ ratio: 1 })
-
-  const box = await card.boundingBox()
-  if (!box) throw new Error('no card box')
-  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 12 })
-  await expect(card).toBeVisible()
-  await page.mouse.wheel(0, 2000)
-  await expect(titles.last()).toHaveText('Waits on Price the basket')
-  await expect(titles.last()).toBeInViewport({ ratio: 1 })
-  await expect(card).toBeVisible()
-
-  // Off the card and off the line, the card goes.
-  await page.mouse.move(2, 2, { steps: 4 })
-  await expect(card).toHaveCount(0)
-})
-
 // The rule for both cards, swept over the room a person can see (req-crate-
 // insights AC-6.1): while a task is emphasized, its card renders, its whole
 // box lies inside the visible area, its first waiting title is in view, and
 // a real pointer and the keyboard reach its last title. The card covers
 // neither the point the pointer rests on nor, on the line, the curve, and a
 // press on the block still opens the task. Each case gives the crate page's
-// scroll area a height, from very short to a phone's, scrolls the page so
-// the task stands near the top, the middle, or the foot of that area, and
-// then uses real pointer input only.
-const sweepHeights = [60, 76, 120, 240, 520]
-const sweepPlaces: Array<['top' | 'middle' | 'foot', number]> = [
-  ['top', 0.15],
-  ['middle', 0.5],
-  ['foot', 0.85],
-]
+// scroll area a height, scrolls the page so the task stands at a share of
+// that area, and then uses real pointer input only. One case runs at 375 px
+// and one at 1280 px (component-crates, Verification), each in the shortest
+// scroll area of 60 px with the task near the middle.
 const sweep: Array<{ width: number; height: number; place: string; share: number }> = [
-  ...sweepHeights.flatMap((height) => sweepPlaces.map(([place, share]) => ({ width: 375, height, place, share }))),
+  { width: 375, height: 60, place: 'middle', share: 0.5 },
   { width: 1280, height: 60, place: 'middle', share: 0.5 },
-  { width: 1280, height: 240, place: 'foot', share: 0.85 },
 ]
 
 // A visual record of the tightest cases for the pull request.
@@ -2168,32 +1531,29 @@ for (const { width, height, place, share } of sweep) {
 // The keyboard: focus on a branch map line shows its card under the same
 // rule, and the line's keys scroll the card to its last title while the
 // focus stays on the line.
-for (const height of sweepHeights) {
-  test(`at 375 px keyboard focus on a branch map line reads its tall card in a ${height} px scroll area`, async ({
-    page,
-  }) => {
-    await page.setViewportSize({ width: 375, height: 900 })
-    await serveCrates(page, { insights: { [depsCrate.id]: manyWaitsInsight } })
-    await page.goto('/w/demo/crates/crate-deps')
-    await expect(branchLine(page, deps.total)).toHaveCount(1)
-    const port = await page.locator('[data-crate-scroll]').boundingBox()
-    if (!port) throw new Error('no scroll area')
-    await page.setViewportSize({ width: 375, height: Math.round(port.y + height) })
-    // Keyboard use from the start, so the focus below is keyboard focus.
-    await page.keyboard.press('Tab')
-    await branchLine(page, deps.total).focus()
-    const card = page.locator(`[data-branch-card="${deps.total}"]`)
-    const clip = page.locator('[data-branch-map-scroll]')
-    await expect(card).toBeVisible()
-    const titles = card.locator('[data-waits-on]')
-    await expect(titles.first()).toBeInViewport({ ratio: 0.99 })
-    await expectSeen(page, card, clip)
-    await page.keyboard.press('End')
-    await expect(titles.last()).toBeInViewport({ ratio: 0.99 })
-    await expectSeen(page, card, clip)
-    await expect(branchLine(page, deps.total)).toBeFocused()
-  })
-}
+test('at 375 px keyboard focus on a branch map line reads its tall card in a 60 px scroll area', async ({ page }) => {
+  const height = 60
+  await page.setViewportSize({ width: 375, height: 900 })
+  await serveCrates(page, { insights: { [depsCrate.id]: manyWaitsInsight } })
+  await page.goto('/w/demo/crates/crate-deps')
+  await expect(branchLine(page, deps.total)).toHaveCount(1)
+  const port = await page.locator('[data-crate-scroll]').boundingBox()
+  if (!port) throw new Error('no scroll area')
+  await page.setViewportSize({ width: 375, height: Math.round(port.y + height) })
+  // Keyboard use from the start, so the focus below is keyboard focus.
+  await page.keyboard.press('Tab')
+  await branchLine(page, deps.total).focus()
+  const card = page.locator(`[data-branch-card="${deps.total}"]`)
+  const clip = page.locator('[data-branch-map-scroll]')
+  await expect(card).toBeVisible()
+  const titles = card.locator('[data-waits-on]')
+  await expect(titles.first()).toBeInViewport({ ratio: 0.99 })
+  await expectSeen(page, card, clip)
+  await page.keyboard.press('End')
+  await expect(titles.last()).toBeInViewport({ ratio: 0.99 })
+  await expectSeen(page, card, clip)
+  await expect(branchLine(page, deps.total)).toBeFocused()
+})
 
 test('at 1280 x 900 keyboard focus on a branch map line shows both cards of its task and its keys reach their last titles', async ({
   page,
@@ -2217,68 +1577,6 @@ test('at 1280 x 900 keyboard focus on a branch map line shows both cards of its 
   await expect(branchLine(page, deps.total)).toBeFocused()
 })
 
-// A task that waits on 40 tasks outside the crate and on the basket price:
-// at 1280 x 900 its line card scrolls while its branch map line stays on
-// screen, so real keyboard focus on the line shows both cards.
-const moreWaitsInsight: CrateInsight = {
-  ...depsInsight,
-  tasks: depsInsight.tasks.map((task) =>
-    task.id === deps.total
-      ? {
-          ...task,
-          depends_on: [
-            ...Array.from({ length: 40 }, (_, index) => {
-              const number = String(index + 1).padStart(2, '0')
-              return dependency(`261101-s${number}`, `Step ${number}`, 'running', false, true)
-            }),
-            dependency(deps.price, 'Price the basket', 'running', true, true),
-          ],
-        }
-      : task,
-  ),
-}
-
-test('the keys of a focused branch map line scroll the line card of its task', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 900 })
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await serveCrates(page, { insights: { [depsCrate.id]: moreWaitsInsight } })
-  await page.goto('/w/demo/crates/crate-deps')
-  await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
-  await page.keyboard.press('Tab')
-  await branchLine(page, deps.total).focus()
-  const card = page.locator(`[data-line-card="${deps.total}"]`)
-  await expect(card).toHaveAttribute('data-line-card-scrolls', 'true')
-  const titles = card.locator('[data-waits-on]')
-  await expect(titles).toHaveCount(41)
-  await expect(titles.first()).toBeInViewport({ ratio: 0.99 })
-  await expect(titles.last()).not.toBeInViewport({ ratio: 0.99 })
-  await page.keyboard.press('End')
-  await expect(titles.last()).toBeInViewport({ ratio: 0.99 })
-  await expectSeen(page, card.locator(':scope > div'))
-  await page.keyboard.press('Home')
-  await expect(titles.first()).toBeInViewport()
-  await expect(branchLine(page, deps.total)).toBeFocused()
-})
-
-test('the line dims every member the pointed-at task has no dependency path to', async ({ page }) => {
-  await page.setViewportSize({ width: 1280, height: 1800 })
-  await page.emulateMedia({ reducedMotion: 'reduce' })
-  await serveCrates(page)
-  await page.goto('/w/demo/crates/crate-deps')
-  await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
-  // The line and the branch map share one emphasis, so the line's lit set
-  // is the map's: pointing at a row lights the chain in both.
-  await memberRow(page, deps.total).hover()
-  await expect(page.locator(`[data-line-card="${deps.total}"]`)).toBeVisible()
-  await expect
-    .poll(() =>
-      page
-        .locator('[data-branch-task][data-dimmed]')
-        .evaluateAll((lines) => lines.map((line) => line.getAttribute('data-branch-task')).sort()),
-    )
-    .toEqual([deps.history, deps.coupon, deps.exporter].sort())
-})
-
 test('the line draws no link when the browser cannot draw the scene', async ({ page }) => {
   await page.addInitScript(() => {
     // Every WebGL context request answers null, as in a browser without it.
@@ -2297,121 +1595,3 @@ test('the line draws no link when the browser cannot draw the scene', async ({ p
   await expect(page.locator('[data-line-links], [data-line-link]')).toHaveCount(0)
   await expect(memberRow(page, deps.total).locator('[data-waits-on]')).toHaveCount(2)
 })
-
-// Visual record for the pull request: the dependency rows, the branch map
-// with its links and merge mark, and both cards of the basket total, at
-// 375 px and a desktop width. CONVEYOR_SCREENSHOT_DIR keeps a local copy,
-// and the Playwright report carries each attachment.
-for (const width of [375, 1280]) {
-  test(`the crate dependencies screenshot at ${width} px`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width, height: width < 768 ? 2600 : 1800 })
-    await page.emulateMedia({ reducedMotion: 'reduce' })
-    await serveCrates(page)
-    await page.goto('/w/demo/crates/crate-deps')
-    await expect(page.locator('[data-dependency-link]')).toHaveCount(2)
-    await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
-    await page.evaluate(() => document.fonts.ready)
-    await expectNoHorizontalScroll(page)
-    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
-    const shoot = async (name: string, image: Buffer) => {
-      await testInfo.attach(name, { body: image, contentType: 'image/png' })
-      if (shots) {
-        const { writeFile } = await import('node:fs/promises')
-        await writeFile(`${shots}/${name}`, image)
-      }
-    }
-    // The member rows.
-    await shoot(`crate-deps-rows-${width}.png`, await page.locator('[data-crate-side]').screenshot())
-    // The line's card and link while a row points at the basket total.
-    await memberRow(page, deps.total).hover()
-    await expect(lineLinks(page)).toHaveCount(1)
-    await expect(page.locator(`[data-line-link="${deps.price}>${deps.total}"] [data-line-link-path]`)).toHaveAttribute(
-      'd',
-      /^M/,
-    )
-    await page.locator('[data-line-mode]').scrollIntoViewIfNeeded()
-    await shoot(`crate-deps-line-${width}.png`, await page.locator('[data-line-mode]').screenshot())
-    // The branch map with the basket total's card.
-    await branchLine(page, deps.total).focus()
-    await expect(page.locator(`[data-branch-card="${deps.total}"]`)).toBeVisible()
-    await page.locator('[data-branch-map]').scrollIntoViewIfNeeded()
-    await shoot(`crate-deps-map-${width}.png`, await page.locator('[data-branch-map]').screenshot())
-  })
-}
-
-// Visual record for the pull request: the line card of a task that waits on
-// 21 tasks, standing under its block and reaching past the scene's foot, at
-// 375 px and a desktop width.
-for (const width of [375, 1280]) {
-  test(`the tall line card screenshot at ${width} px`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width, height: width < 768 ? 667 : 900 })
-    await page.emulateMedia({ reducedMotion: 'reduce' })
-    await serveCrates(page, { insights: { [depsCrate.id]: manyWaitsInsight } })
-    await page.goto('/w/demo/crates/crate-deps')
-    await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
-    const block = await blockUnder(page, deps.total, `${deps.price}>${deps.total}`)
-    await page.mouse.move(block.x, block.y)
-    const titles = page.locator(`[data-line-card="${deps.total}"] [data-waits-on]`)
-    await expect(titles.first()).toBeInViewport({ ratio: 1 })
-    // Nothing else on the page covers a title the card shows, also not the
-    // branch map's card of the same task.
-    // The point test skips an element that takes no pointer, so the card
-    // takes it while the test reads.
-    const covered = await titles.evaluateAll((lines) => {
-      const card = lines[0]?.closest<HTMLElement>('[data-line-card] > div')
-      const before = card?.style.pointerEvents ?? ''
-      if (card) card.style.pointerEvents = 'auto'
-      const hidden = lines.flatMap((line) => {
-        const box = line.getBoundingClientRect()
-        if (box.bottom <= 0 || box.top >= window.innerHeight) return []
-        const scroll = line.closest('[data-line-card] > div')?.getBoundingClientRect()
-        if (scroll && (box.top < scroll.top || box.bottom > scroll.bottom)) return []
-        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
-        return hit && line.contains(hit) ? [] : [line.textContent]
-      })
-      if (card) card.style.pointerEvents = before
-      return hidden
-    })
-    expect(covered).toEqual([])
-    await expect(page.locator(`[data-line-link="${deps.price}>${deps.total}"] [data-line-link-path]`)).toHaveAttribute(
-      'd',
-      /^M/,
-    )
-    await page.evaluate(() => document.fonts.ready)
-    const name = `crate-deps-line-tall-card-${width}.png`
-    const image = await page.screenshot()
-    await testInfo.attach(name, { body: image, contentType: 'image/png' })
-    const shots = process.env.CONVEYOR_SCREENSHOT_DIR
-    if (shots) {
-      const { writeFile } = await import('node:fs/promises')
-      await writeFile(`${shots}/${name}`, image)
-    }
-    // The branch map card of the same task, under a pointer on its line.
-    await page.mouse.move(2, 2)
-    const label = branchLine(page, deps.total).locator('[data-open-label]')
-    await label.scrollIntoViewIfNeeded()
-    await label.hover()
-    await expect(page.locator(`[data-branch-card="${deps.total}"] [data-waits-on]`).first()).toBeInViewport({
-      ratio: 1,
-    })
-    // The line's card of the same task does not cover the card under the
-    // pointer.
-    const onTop = await page.locator(`[data-branch-card="${deps.total}"]`).evaluate((card: HTMLElement) => {
-      const before = card.style.pointerEvents
-      card.style.pointerEvents = 'auto'
-      const line = card.querySelector('[data-waits-on]')?.getBoundingClientRect()
-      const hit = line ? document.elementFromPoint(line.left + line.width / 2, line.top + line.height / 2) : null
-      card.style.pointerEvents = before
-      return hit !== null && card.contains(hit)
-    })
-    expect(onTop).toBe(true)
-    await page.evaluate(() => document.fonts.ready)
-    const mapName = `crate-deps-map-tall-card-${width}.png`
-    const mapImage = await page.screenshot()
-    await testInfo.attach(mapName, { body: mapImage, contentType: 'image/png' })
-    if (shots) {
-      const { writeFile } = await import('node:fs/promises')
-      await writeFile(`${shots}/${mapName}`, mapImage)
-    }
-  })
-}

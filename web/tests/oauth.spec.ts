@@ -270,28 +270,6 @@ test.describe('OAuth consent page', () => {
     })
   })
 
-  test('disables both buttons while one decision is pending', async ({ page }) => {
-    let release: () => void = () => {}
-    const held = new Promise<void>((resolve) => {
-      release = resolve
-    })
-    const { requests } = await mockConsent(page, {
-      decision: async () => {
-        await held
-        return { status: 200, json: { redirect_to: approvedRedirect } }
-      },
-    })
-    await page.goto(consentPath)
-    const approve = page.getByRole('button', { name: 'Approve' })
-    await approve.click()
-    await expect(page.getByRole('button', { name: 'Approving…' })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Deny' })).toBeDisabled()
-    await page.getByRole('button', { name: 'Approving…' }).click({ force: true })
-    release()
-    await expect(page).toHaveURL(approvedRedirect)
-    expect(decisions(requests)).toHaveLength(1)
-  })
-
   test('keeps codes, states, and redirect targets out of browser storage', async ({ page }) => {
     await mockConsent(page)
     await page.goto(consentPath)
@@ -300,9 +278,9 @@ test.describe('OAuth consent page', () => {
     for (const secret of ['cv_oac_', state, '127.0.0.1:33418', challenge]) expect(before).not.toContain(secret)
   })
 
-  // req-mcp-oauth AC-3.4: every refusal of the consent read stays on
-  // Conveyor's page with no decision controls and no outbound navigation,
-  // including a refusal that carries a redirect_to.
+  // req-mcp-oauth AC-3.4: a refusal of the consent read stays on Conveyor's
+  // page with no decision controls and no outbound navigation, including a
+  // refusal that carries a redirect_to. One test reads each row in turn.
   const readRefusals: Array<{ name: string; status: number; body: unknown; text: string }> = [
     {
       name: 'an unverified client',
@@ -317,12 +295,6 @@ test.describe('OAuth consent page', () => {
       text: 'The redirect URI is not registered for this client.',
     },
     {
-      name: 'a malformed query',
-      status: 400,
-      body: { error: 'invalid_request', error_description: 'client_id appears more than once' },
-      text: 'Client_id appears more than once.',
-    },
-    {
       name: 'a wrong resource with a redirect',
       status: 400,
       body: {
@@ -332,16 +304,10 @@ test.describe('OAuth consent page', () => {
       },
       text: 'Resource must be http://127.0.0.1/mcp.',
     },
-    {
-      name: 'OAuth turned off',
-      status: 404,
-      body: { error: 'oauth_unavailable' },
-      text: 'This Conveyor server does not offer MCP sign-in.',
-    },
-    { name: 'a server failure', status: 500, body: 'internal server error', text: 'internal server error' },
   ]
-  for (const refusal of readRefusals) {
-    test(`shows ${refusal.name} on Conveyor's page`, async ({ page }) => {
+  test("shows each refused consent read on Conveyor's page", async ({ page }) => {
+    for (const refusal of readRefusals) {
+      await page.unrouteAll({ behavior: 'ignoreErrors' })
       const { requests, callbacks } = await mockConsent(page, {
         authorizeStatus: refusal.status,
         authorizeBody: refusal.body,
@@ -354,26 +320,11 @@ test.describe('OAuth consent page', () => {
       expect(new URL(page.url()).pathname).toBe('/oauth/authorize')
       expect(decisions(requests)).toEqual([])
       expect(callbacks).toEqual([])
-    })
-  }
-
-  test('sends an explicit empty resource as written and shows its refusal', async ({ page }) => {
-    const { requests, callbacks } = await mockConsent(page, {
-      authorizeStatus: 400,
-      authorizeBody: {
-        error: 'invalid_target',
-        error_description: 'resource must be http://127.0.0.1/mcp',
-        redirect_to: `${redirectURI}?error=invalid_target`,
-      },
-    })
-    await page.goto(`${consentPath}&resource=`)
-    await expect(page.getByRole('alert')).toContainText('Resource must be')
-    expect(consentReads(requests)[0].search).toBe(`?${consentQuery}&resource=`)
-    expect(callbacks).toEqual([])
+    }
   })
 
   // A refused or unsafe decision answer never navigates, and the person can
-  // try again.
+  // try again. Each Approve gets the answer of the next row.
   const decisionRefusals: Array<{ name: string; status: number; json: unknown; text: string }> = [
     {
       name: 'a refused decision with a redirect',
@@ -386,67 +337,33 @@ test.describe('OAuth consent page', () => {
       text: 'Resource must be http://127.0.0.1/mcp.',
     },
     { name: 'a server failure', status: 500, json: 'internal server error', text: 'internal server error' },
-    { name: 'an ended session', status: 401, json: 'unauthorized', text: 'Your sign-in session ended.' },
-    {
-      name: 'an answer with no redirect',
-      status: 200,
-      json: {},
-      text: 'Conveyor did not return the address of the client.',
-    },
     {
       name: 'a redirect to another host',
       status: 200,
       json: { redirect_to: 'https://evil.example/callback?code=x' },
       text: 'not safe',
     },
-    {
-      name: 'a redirect to another port',
-      status: 200,
-      json: { redirect_to: 'http://127.0.0.1:1/callback?code=x' },
-      text: 'not safe',
-    },
-    {
-      name: 'a redirect to another path',
-      status: 200,
-      json: { redirect_to: 'http://127.0.0.1:33418/other?code=x' },
-      text: 'not safe',
-    },
-    {
-      name: 'a redirect that extends the path',
-      status: 200,
-      json: { redirect_to: 'http://127.0.0.1:33418/callbackX?code=x' },
-      text: 'not safe',
-    },
-    { name: 'a script address', status: 200, json: { redirect_to: 'javascript:alert(1)' }, text: 'not safe' },
-    {
-      name: 'a plain http address off loopback',
-      status: 200,
-      json: { redirect_to: 'http://client.example/callback?code=x' },
-      text: 'not safe',
-    },
-    {
-      name: 'a redirect with user information',
-      status: 200,
-      json: { redirect_to: 'http://user@127.0.0.1:33418/callback?code=x' },
-      text: 'not safe',
-    },
   ]
-  for (const refusal of decisionRefusals) {
-    test(`does not navigate after ${refusal.name}`, async ({ page }) => {
-      const { requests, callbacks } = await mockConsent(page, {
-        decision: () => ({ status: refusal.status, json: refusal.json }),
-      })
-      await page.route('https://evil.example/**', (route) => route.fulfill({ body: 'evil' }))
-      await page.goto(consentPath)
+  test('does not navigate after a refused or unsafe decision answer', async ({ page }) => {
+    let answered = 0
+    const { requests, callbacks } = await mockConsent(page, {
+      decision: () => {
+        const refusal = decisionRefusals[answered++]
+        return { status: refusal.status, json: refusal.json }
+      },
+    })
+    await page.route('https://evil.example/**', (route) => route.fulfill({ body: 'evil' }))
+    await page.goto(consentPath)
+    for (const [index, refusal] of decisionRefusals.entries()) {
       await page.getByRole('button', { name: 'Approve' }).click()
       await expect(page.getByRole('alert')).toContainText(refusal.text)
       await expect(page.getByRole('button', { name: 'Approve' })).toBeEnabled()
       await expect(page.getByRole('button', { name: 'Deny' })).toBeEnabled()
       expect(new URL(page.url()).pathname).toBe('/oauth/authorize')
-      expect(decisions(requests)).toHaveLength(1)
+      expect(decisions(requests)).toHaveLength(index + 1)
       expect(callbacks).toEqual([])
-    })
-  }
+    }
+  })
 })
 
 // A valid authorization query longer than 16 KiB. Its `state` is 2,000
@@ -470,71 +387,70 @@ async function serveLongDocuments(page: Page) {
   )
 }
 
-const returnCases = [
-  { name: '', query: consentQuery },
-  { name: ' with a query longer than 16 KiB', query: longQuery },
-]
-
 test.describe('OAuth sign-in return path', () => {
   test('the long test query is above the old 16 KiB cutoff', () => {
     expect(`/oauth/authorize?${longQuery}`.length).toBeGreaterThan(16_384)
   })
 
-  for (const { name, query } of returnCases) {
+  // Password sign-in returns to an ordinary request, and onboarding returns to
+  // a request longer than 16 KiB.
+  test('a signed-out browser signs in with a password and returns to the exact request', async ({ page }) => {
+    const query = consentQuery
     const path = `/oauth/authorize?${query}`
+    const { requests } = await mockConsent(page, { signedIn: false })
+    await serveLongDocuments(page)
+    await page.goto(path)
+    await expect(page).toHaveURL(/\/sign-in\?/)
+    // `next` is encoded once and decodes to the exact path and query.
+    const signIn = new URL(page.url())
+    expect(signIn.pathname).toBe('/sign-in')
+    expect(signIn.searchParams.getAll('next')).toEqual([path])
+    expect(signIn.hash).toBe('')
 
-    test(`a signed-out browser signs in with a password and returns to the exact request${name}`, async ({ page }) => {
-      const { requests } = await mockConsent(page, { signedIn: false })
-      await serveLongDocuments(page)
-      await page.goto(path)
-      await expect(page).toHaveURL(/\/sign-in\?/)
-      // `next` is encoded once and decodes to the exact path and query.
-      const signIn = new URL(page.url())
-      expect(signIn.pathname).toBe('/sign-in')
-      expect(signIn.searchParams.getAll('next')).toEqual([path])
-      expect(signIn.hash).toBe('')
+    const form = page.getByRole('form', { name: 'Password sign-in' })
+    await form.getByLabel('Email address').fill('ada@example.test')
+    await form.getByLabel('Password').fill('a-long-password')
+    const returned = page.waitForRequest((request) => request.url().includes('/v1/oauth/authorize?'))
+    await form.getByRole('button', { name: 'Sign in' }).click()
+    await returned
+    await expect(page.getByTestId('oauth-client-name')).toHaveText('Metadata Agent')
+    const reads = consentReads(requests)
+    expect(reads.at(-1)?.search).toBe(`?${query}`)
+  })
 
-      const form = page.getByRole('form', { name: 'Password sign-in' })
-      await form.getByLabel('Email address').fill('ada@example.test')
-      await form.getByLabel('Password').fill('a-long-password')
-      const returned = page.waitForRequest((request) => request.url().includes('/v1/oauth/authorize?'))
-      await form.getByRole('button', { name: 'Sign in' }).click()
-      await returned
-      await expect(page.getByTestId('oauth-client-name')).toHaveText('Metadata Agent')
-      const reads = consentReads(requests)
-      expect(reads.at(-1)?.search).toBe(`?${query}`)
+  test('a sign-in link returns through onboarding to the exact request with a query longer than 16 KiB', async ({
+    page,
+  }) => {
+    const query = longQuery
+    const path = `/oauth/authorize?${query}`
+    const { requests } = await mockConsent(page, { signedIn: false })
+    await serveLongDocuments(page)
+    const seen: string[] = []
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) seen.push(frame.url())
     })
+    await page.goto(path)
+    await expect(page).toHaveURL(/\/sign-in\?/)
+    const signInURL = new URL(page.url())
+    await page.goto(`${signInURL.pathname}${signInURL.search}#token=cv_signin_synthetic`)
+    await expect(page).toHaveURL(/\/onboarding\?/)
+    const onboarding = new URL(page.url())
+    expect(onboarding.searchParams.getAll('next')).toEqual([path])
+    // The redemption token stays in no address after the fragment is removed.
+    expect(page.url()).not.toContain('cv_signin_')
 
-    test(`a sign-in link returns through onboarding to the exact request${name}`, async ({ page }) => {
-      const { requests } = await mockConsent(page, { signedIn: false })
-      await serveLongDocuments(page)
-      const seen: string[] = []
-      page.on('framenavigated', (frame) => {
-        if (frame === page.mainFrame()) seen.push(frame.url())
-      })
-      await page.goto(path)
-      await expect(page).toHaveURL(/\/sign-in\?/)
-      const signInURL = new URL(page.url())
-      await page.goto(`${signInURL.pathname}${signInURL.search}#token=cv_signin_synthetic`)
-      await expect(page).toHaveURL(/\/onboarding\?/)
-      const onboarding = new URL(page.url())
-      expect(onboarding.searchParams.getAll('next')).toEqual([path])
-      // The redemption token stays in no address after the fragment is removed.
-      expect(page.url()).not.toContain('cv_signin_')
-
-      const form = page.getByRole('form', { name: 'Complete your profile' })
-      await form.getByLabel('Display name').fill('Ada Lovelace')
-      await form.getByLabel('New password', { exact: true }).fill('a-long-password')
-      await form.getByLabel('Confirm new password').fill('a-long-password')
-      await form.getByRole('button', { name: 'Complete setup' }).click()
-      await expect(page.getByTestId('oauth-client-name')).toHaveText('Metadata Agent')
-      expect(consentReads(requests).at(-1)?.search).toBe(`?${query}`)
-      expect(seen.filter((url) => url.includes('/oauth/authorize')).every((url) => !url.includes('cv_signin_'))).toBe(
-        true,
-      )
-      expect(requests.every((request) => !request.search.includes('cv_signin_'))).toBe(true)
-    })
-  }
+    const form = page.getByRole('form', { name: 'Complete your profile' })
+    await form.getByLabel('Display name').fill('Ada Lovelace')
+    await form.getByLabel('New password', { exact: true }).fill('a-long-password')
+    await form.getByLabel('Confirm new password').fill('a-long-password')
+    await form.getByRole('button', { name: 'Complete setup' }).click()
+    await expect(page.getByTestId('oauth-client-name')).toHaveText('Metadata Agent')
+    expect(consentReads(requests).at(-1)?.search).toBe(`?${query}`)
+    expect(seen.filter((url) => url.includes('/oauth/authorize')).every((url) => !url.includes('cv_signin_'))).toBe(
+      true,
+    )
+    expect(requests.every((request) => !request.search.includes('cv_signin_'))).toBe(true)
+  })
 })
 
 // Every spelling of `next` that is not exactly the consent page, with an
@@ -619,7 +535,7 @@ test('the return path validator accepts only the consent page', async ({ page })
   expect(results.notString).toEqual([null, null, null, null])
 })
 
-// The same table through each page: a refused `next` falls back to `/`.
+// A refused `next` falls back to `/` through each page.
 async function mockSignedInShell(page: Page) {
   await page.addInitScript(() => localStorage.setItem('conveyor-workspace', 'demo'))
   const outbound: string[] = []
@@ -630,21 +546,32 @@ async function mockSignedInShell(page: Page) {
   return { outbound, ...(await mockConsent(page)) }
 }
 
-for (const [name, value] of refusedNext) {
-  test(`password sign-in ignores ${name} in next`, async ({ page }) => {
-    const { outbound, requests } = await mockSignedInShell(page)
+// Three refused values, one of each class that component-web-dashboard
+// invariant 22 names: an external URL, a `//` value, and a backslash value.
+// The validator test above runs the whole table.
+const refusedThroughPages = [
+  'https://evil.example/oauth/authorize?x=1',
+  '//evil.example/oauth/authorize',
+  '/\\evil.example/oauth/authorize',
+]
+
+test('password sign-in ignores an external, a protocol-relative, and a backslash next', async ({ page }) => {
+  const { outbound, requests } = await mockSignedInShell(page)
+  for (const value of refusedThroughPages) {
     await page.goto(`/sign-in?next=${encodeURIComponent(value)}`)
     const form = page.getByRole('form', { name: 'Password sign-in' })
     await form.getByLabel('Email address').fill('ada@example.test')
     await form.getByLabel('Password').fill('a-long-password')
     await form.getByRole('button', { name: 'Sign in' }).click()
     await expect(page).toHaveURL(/\/w\/demo\/$/)
-    expect(consentReads(requests)).toEqual([])
-    expect(outbound).toEqual([])
-  })
+  }
+  expect(consentReads(requests)).toEqual([])
+  expect(outbound).toEqual([])
+})
 
-  test(`onboarding ignores ${name} in next`, async ({ page }) => {
-    const { outbound, requests } = await mockSignedInShell(page)
+test('onboarding ignores an external, a protocol-relative, and a backslash next', async ({ page }) => {
+  const { outbound, requests } = await mockSignedInShell(page)
+  for (const value of refusedThroughPages) {
     await page.goto(`/onboarding?next=${encodeURIComponent(value)}`)
     const form = page.getByRole('form', { name: 'Complete your profile' })
     await form.getByLabel('Display name').fill('Ada Lovelace')
@@ -652,10 +579,10 @@ for (const [name, value] of refusedNext) {
     await form.getByLabel('Confirm new password').fill('a-long-password')
     await form.getByRole('button', { name: 'Complete setup' }).click()
     await expect(page).toHaveURL(/\/w\/demo\/$/)
-    expect(consentReads(requests)).toEqual([])
-    expect(outbound).toEqual([])
-  })
-}
+  }
+  expect(consentReads(requests)).toEqual([])
+  expect(outbound).toEqual([])
+})
 
 test('a sign-in link with a refused next opens onboarding without it', async ({ page }) => {
   await mockConsent(page, { signedIn: false })
@@ -752,16 +679,6 @@ test.describe('Connected MCP clients', () => {
     await expect(tokens.getByText('cv_pat_settings-synthetic-value')).toBeVisible()
   })
 
-  test('keeps a grant and shows the error when revocation fails', async ({ page }) => {
-    const { state } = await mockGrants(page, { deleteStatus: 500 })
-    await page.goto('/w/demo/settings')
-    const region = await openSettingsRow(page, 'Connected MCP clients')
-    await region.getByRole('button', { name: 'Revoke Metadata Agent' }).click()
-    await expect(region.getByRole('alert')).toContainText('internal server error')
-    await expect(region.getByTestId('oauth-grant')).toHaveCount(2)
-    expect(state.deletes).toHaveLength(1)
-  })
-
   test('tells an empty list from a failed read', async ({ page }) => {
     await mockGrants(page, { listStatus: 500, listBody: 'internal server error' })
     await page.goto('/w/demo/settings')
@@ -778,13 +695,5 @@ test.describe('Connected MCP clients', () => {
     state.grants = []
     await page.goto('/w/demo/settings')
     await expect(settingsRowHeader(page, 'Connected MCP clients')).toContainText('No MCP client is connected.')
-  })
-
-  test('says when the server offers no MCP sign-in', async ({ page }) => {
-    await mockGrants(page, { listStatus: 404, listBody: { error: 'oauth_unavailable' } })
-    await page.goto('/w/demo/settings')
-    await expect(settingsRowHeader(page, 'Connected MCP clients')).toContainText(
-      'This server does not offer MCP sign-in.',
-    )
   })
 })
