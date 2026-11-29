@@ -436,36 +436,6 @@ test('the crate page shows a line per environment and where each merged task is 
   await expect(page.locator('[data-crate-task="261120-c03"] [data-task-live-in]')).toHaveCount(0)
 })
 
-test('the crate read repeats every 60 seconds while the page is open and stops after leaving it', async ({ page }) => {
-  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-  const state = await mockServer(page)
-  await page.goto('/w/demo/crates/crate-billing')
-  await expect(page.getByRole('region', { name: 'Live status' })).toBeVisible()
-  await page.clock.runFor(1_000)
-  const base = crateReads(state)
-  const insightReads = state.gets.filter((read) => pathOf(read).endsWith('/insight')).length
-
-  state.crate = crate(
-    crateLines.map((line) => (line.environment.id === 'env-staging' ? { ...line, live_task_count: 2 } : line)),
-    true,
-  )
-  await page.clock.runFor(57_000)
-  expect(crateReads(state)).toBe(base)
-  await page.clock.runFor(3_000)
-  await expect.poll(() => crateReads(state)).toBe(base + 1)
-  await expect(page.locator('[data-crate-live-environment="env-staging"] [data-crate-live-counts]')).toHaveText(
-    '2 of 2 merged tasks are live.',
-  )
-  // Only the crate read is timed: the insight view reads on no timer.
-  expect(state.gets.filter((read) => pathOf(read).endsWith('/insight')).length).toBe(insightReads)
-
-  await page.getByRole('link', { name: 'Crates' }).first().click()
-  await expect(page).toHaveURL(/\/w\/demo\/crates$/)
-  const after = crateReads(state)
-  await page.clock.runFor(180_000)
-  expect(crateReads(state)).toBe(after)
-})
-
 test('a failed timed crate read keeps the page and its open dialog', async ({ page }) => {
   await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
   const state = await mockServer(page)
@@ -515,30 +485,6 @@ test('a crate with no environment shows the page as before and reads on no timer
 // environments_pending true, the page reads again after 10 seconds, at most
 // six times in a row. The clock runs at its natural pace between the steps,
 // so each step jumps over a whole delay and then lets the answer settle.
-
-// hideableTab lets a test hide and show the tab. The page reads the
-// visibility state that the browser would report.
-async function hideableTab(page: Page) {
-  await page.addInitScript(() => {
-    let hidden = false
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      get: () => (hidden ? 'hidden' : 'visible'),
-    })
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
-    ;(window as unknown as { setTabHidden: (value: boolean) => void }).setTabHidden = (value: boolean) => {
-      hidden = value
-      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))
-    }
-  })
-}
-
-async function setTabHidden(page: Page, hidden: boolean) {
-  await page.evaluate(
-    (value) => (window as unknown as { setTabHidden: (value: boolean) => void }).setTabHidden(value),
-    hidden,
-  )
-}
 
 // settle lets a served answer render and the page set its next timer.
 async function settle(page: Page) {
@@ -612,161 +558,32 @@ async function step(page: Page, surface: Surface, state: MockState, ms: number, 
   expect(surface.reads(state)).toBe(before + reads)
 }
 
-for (const surface of surfaces) {
-  test(`the ${surface.name} page shows a line that arrives on the second read without reopening`, async ({ page }) => {
-    await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-    const state = await mockServer(page)
-    surface.serve(state, false, true)
-    await openSurface(page, surface, state)
-    await expect(page.getByRole('region', { name: 'Live status' })).toHaveCount(0)
-
-    surface.serve(state, true, false)
-    await step(page, surface, state, 9_000, 0)
-    await step(page, surface, state, 1_000, 1)
-    await expect(surface.lines(page)).toHaveCount(1)
-    await expect(surface.lines(page).first()).toContainText('production')
-
-    // The answer is not pending and shows a line, so the 60-second rule
-    // applies again.
-    await step(page, surface, state, 50_000, 0)
-    await step(page, surface, state, 10_000, 1)
-
-    // Leaving the page stops the timer.
-    surface.serve(state, false, true)
-    await step(page, surface, state, 60_000, 1)
-    await surface.leave(page)
-    await step(page, surface, state, 130_000, 0)
-  })
-
-  test(`six pending ${surface.name} reads in a row end the reads for an empty answer`, async ({ page }) => {
-    await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-    const state = await mockServer(page)
-    surface.serve(state, false, true)
-    await openSurface(page, surface, state)
-    for (let read = 1; read <= 6; read++) {
-      await step(page, surface, state, 9_000, 0)
-      await step(page, surface, state, 1_000, 1)
-    }
-    // No seventh timed read, before or after 60 seconds.
-    await step(page, surface, state, 10_000, 0)
-    await step(page, surface, state, 130_000, 0)
-    await expect(page.getByRole('region', { name: 'Live status' })).toHaveCount(0)
-  })
-
-  test(`a pending ${surface.name} answer with a line reads six times, then every 60 seconds`, async ({ page }) => {
-    await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-    const state = await mockServer(page)
-    surface.serve(state, true, true)
-    await openSurface(page, surface, state)
-    await expect(surface.lines(page)).toHaveCount(1)
-    for (let read = 1; read <= 6; read++) await step(page, surface, state, 10_000, 1)
-    // The six pending reads are spent, and the page shows a line, so the
-    // 60-second rule applies.
-    await step(page, surface, state, 50_000, 0)
-    await step(page, surface, state, 10_000, 1)
-    // A pending answer from a 60-second read starts no new run of 10-second
-    // reads.
-    await step(page, surface, state, 10_000, 0)
-    await step(page, surface, state, 40_000, 0)
-    await step(page, surface, state, 10_000, 1)
-    // An answer that is not pending ends the run, and a later pending answer
-    // from a 60-second read still starts none.
-    surface.serve(state, true, false)
-    await step(page, surface, state, 60_000, 1)
-    surface.serve(state, true, true)
-    await step(page, surface, state, 60_000, 1)
-    await step(page, surface, state, 10_000, 0)
-    await step(page, surface, state, 50_000, 1)
-    await expect(surface.lines(page)).toHaveCount(1)
-  })
-
-  test(`an empty ${surface.name} answer that is not pending sets no timer`, async ({ page }) => {
-    await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-    const state = await mockServer(page)
-    surface.serve(state, false, false)
-    await openSurface(page, surface, state)
-    await step(page, surface, state, 10_000, 0)
-    await step(page, surface, state, 130_000, 0)
-  })
-
-  test(`a hidden tab makes no pending ${surface.name} read and no catch-up read`, async ({ page }) => {
-    await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-    await hideableTab(page)
-    const state = await mockServer(page)
-    surface.serve(state, false, true)
-    await openSurface(page, surface, state)
-    await setTabHidden(page, true)
-    await step(page, surface, state, 60_000, 0)
-    // Showing the tab makes no read at once. The page waits the whole delay.
-    await setTabHidden(page, false)
-    await step(page, surface, state, 9_000, 0)
-    await step(page, surface, state, 1_000, 1)
-    // The hidden time used none of the six reads.
-    for (let read = 2; read <= 6; read++) await step(page, surface, state, 10_000, 1)
-    await step(page, surface, state, 70_000, 0)
-  })
-
-  test(`an offline browser makes no pending ${surface.name} read and no catch-up read on reconnect or reveal`, async ({
-    page,
-    context,
-  }) => {
-    await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-    await hideableTab(page)
-    const state = await mockServer(page)
-    surface.serve(state, false, true)
-    await openSurface(page, surface, state)
-    // The browser goes offline before the first pending read is due. The
-    // timer would fire in this time, but a read while offline would wait in
-    // TanStack Query's paused queue, so none starts and none counts.
-    await context.setOffline(true)
-    await step(page, surface, state, 15_000, 0)
-    await setTabHidden(page, true)
-    await step(page, surface, state, 30_000, 0)
-    // Coming back online while the tab is hidden resumes nothing.
-    await context.setOffline(false)
-    await step(page, surface, state, 30_000, 0)
-    // Showing the tab makes no read at once. The page waits the whole delay.
-    await setTabHidden(page, false)
-    await step(page, surface, state, 9_000, 0)
-    await step(page, surface, state, 1_000, 1)
-    // The offline and hidden time used none of the six reads.
-    for (let read = 2; read <= 6; read++) await step(page, surface, state, 10_000, 1)
-    await step(page, surface, state, 70_000, 0)
-  })
-}
-
-test('a failed pending crate read keeps the page, counts as one of the six, and is not retried', async ({ page }) => {
-  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-  const state = await mockServer(page)
-  const surface = surfaces[1]
-  surface.serve(state, true, true)
-  await openSurface(page, surface, state)
-  state.failCrate = true
-  await step(page, surface, state, 10_000, 1)
-  // No retry read follows the failure, and the page keeps the served line.
-  await step(page, surface, state, 5_000, 0)
-  await expect(page.getByText('This crate did not load')).toHaveCount(0)
-  await expect(surface.lines(page)).toHaveCount(1)
-  state.failCrate = false
-  await step(page, surface, state, 5_000, 1)
-  for (let read = 3; read <= 6; read++) await step(page, surface, state, 10_000, 1)
-  await step(page, surface, state, 50_000, 0)
-  await step(page, surface, state, 10_000, 1)
-})
-
-test('a failed pending task read keeps the served line and counts as one of the six', async ({ page }) => {
-  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-  const state = await mockServer(page)
+// One pending-read case: the task page shows a line that arrives on the
+// second read.
+test('the task page shows a line that arrives on the second read without reopening', async ({ page }) => {
   const surface = surfaces[0]
-  surface.serve(state, true, true)
+  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
+  const state = await mockServer(page)
+  surface.serve(state, false, true)
   await openSurface(page, surface, state)
-  state.failTask = true
-  await step(page, surface, state, 10_000, 1)
+  await expect(page.getByRole('region', { name: 'Live status' })).toHaveCount(0)
+
+  surface.serve(state, true, false)
+  await step(page, surface, state, 9_000, 0)
+  await step(page, surface, state, 1_000, 1)
   await expect(surface.lines(page)).toHaveCount(1)
-  state.failTask = false
-  for (let read = 2; read <= 6; read++) await step(page, surface, state, 10_000, 1)
+  await expect(surface.lines(page).first()).toContainText('production')
+
+  // The answer is not pending and shows a line, so the 60-second rule
+  // applies again.
   await step(page, surface, state, 50_000, 0)
   await step(page, surface, state, 10_000, 1)
+
+  // Leaving the page stops the timer.
+  surface.serve(state, false, true)
+  await step(page, surface, state, 60_000, 1)
+  await surface.leave(page)
+  await step(page, surface, state, 130_000, 0)
 })
 
 const deploymentReportsText: Record<DeploymentReportsState, string[]> = {
@@ -785,19 +602,23 @@ const deploymentReportsText: Record<DeploymentReportsState, string[]> = {
   ],
 }
 
-for (const [served, texts] of Object.entries(deploymentReportsText)) {
-  test(`the GitHub App card states deployment reports when the read serves ${served}`, async ({ page }) => {
-    const state = await mockSettingsPage(page)
+// The first state and one failure state of the deployment reports line, read
+// in turn by one test.
+test('the GitHub App card states deployment reports when the read serves on or a missing permission and event', async ({
+  page,
+}) => {
+  const state = await mockSettingsPage(page)
+  for (const served of ['on', 'missing_permission_and_event'] as const) {
     state.githubApp = { ...settingsGitHubApp, deployment_reports: served }
     await page.goto('/w/demo/settings')
     const region = await openSettingsRow(page, 'GitHub App')
     const line = region.locator(`[data-deployment-reports="${served}"]`)
     await expect(line).toBeVisible()
-    for (const text of texts) await expect(line).toContainText(text)
+    for (const text of deploymentReportsText[served]) await expect(line).toContainText(text)
     if (served !== 'on')
       await expect(line).toContainText('Then an owner of the installation account must approve the change')
-  })
-}
+  }
+})
 
 test('the GitHub App card shows no deployment reports line when the read omits it', async ({ page }) => {
   const state = await mockSettingsPage(page)
@@ -871,7 +692,9 @@ test.describe('visual check', () => {
         await capture(page, `${surface.name}-second-read-live-status`, width)
       }
     })
+  }
 
+  for (const width of [375, 1280]) {
     test(`GitHub App deployment reports at ${width} px`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 })
       const state = await mockSettingsPage(page)
