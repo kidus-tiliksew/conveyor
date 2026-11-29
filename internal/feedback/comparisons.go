@@ -70,6 +70,13 @@ func outcomeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // job.
 var ErrRateLimited = errors.New("GitHub rate-limited the request; the rest of the work stays pending")
 
+// ErrWorkspaceHeld marks a rate limit whose workspace hold the work already
+// set at the forge boundary through Work.HoldRateLimit. The job stop then
+// sets no second hold for it, so a hold never outlasts GitHub's time by the
+// fallback because the stop came after that time (component-production-
+// feedback invariant 28).
+var ErrWorkspaceHeld = errors.New("the workspace hold for this rate limit is already set")
+
 // rateLimited wraps a rate-limited forge failure in ErrRateLimited.
 func rateLimited(err error) error {
 	return fmt.Errorf("%w: %w", ErrRateLimited, err)
@@ -222,14 +229,16 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 		if slug == "" {
 			continue
 		}
-		// One clock read decides the hold and the admission.
-		now := w.now()
-		if w.Held != nil && w.Held(now) {
+		// A held workspace gets no token and no admission.
+		if w.Held != nil && w.Held(w.now()) {
 			return nil
 		}
 		if w.ready(ctx) != nil {
 			return nil
 		}
+		// One clock read, after readiness, decides the admission, records
+		// the attempt, and decides the hold just before the read.
+		now := w.now()
 		admitted, err := w.Store.AdmitFeedbackFill(ctx, ref, answer.ResolvedCommit, now)
 		if err != nil {
 			return err
@@ -237,12 +246,22 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 		if !admitted {
 			continue
 		}
+		// Another job can hold the workspace while this one waits for its
+		// admission. The hold is checked again just before the read, so no
+		// request starts before GitHub's time; the admitted attempt is spent
+		// and the version waits its 10 minutes.
+		if w.Held != nil && w.Held(now) {
+			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=deferred reason=workspace_held", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service))
+			return nil
+		}
 		proof, proveErr := prover.ProveCommit(ctx, slug, answer.ResolvedCommit)
 		// A rate limit holds the workspace at once, before any store call
 		// or other wait, so no other job of the workspace sends a request
 		// before GitHub's time while this one saves what it learned.
+		held := false
 		if w.HoldRateLimit != nil && isRateLimited(proveErr) {
 			w.HoldRateLimit(proveErr)
+			held = true
 		}
 		retryAt := proof.RetryAt
 		if proveErr != nil {
@@ -267,10 +286,14 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 			}
 			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=unproven category=%s", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), category)
 			if isRateLimited(proveErr) {
-				if retryErr != nil {
-					return errors.Join(rateLimited(proveErr), retryErr)
+				limited := rateLimited(proveErr)
+				if held {
+					limited = errors.Join(limited, ErrWorkspaceHeld)
 				}
-				return rateLimited(proveErr)
+				if retryErr != nil {
+					return errors.Join(limited, retryErr)
+				}
+				return limited
 			}
 			if retryErr != nil {
 				return retryErr

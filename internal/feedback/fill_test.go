@@ -622,3 +622,87 @@ func TestFillHoldsTheWorkspaceBeforeAnyStoreCall(t *testing.T) {
 		})
 	}
 }
+
+// TestFillRechecksTheHoldBeforeTheRead covers a hold another job sets
+// while this one waits for its admission: the hold is checked again just
+// before the proof read, no request is sent, and the admitted attempt is
+// spent, so the version waits its 10 minutes.
+func TestFillRechecksTheHoldBeforeTheRead(t *testing.T) {
+	f := newFillFixture(t)
+	checks := 0
+	f.held = func(time.Time) bool {
+		checks++
+		// Free at the first check, held by the time of the second.
+		return checks > 1
+	}
+	f.mustRun()
+	if checks != 2 || f.prover.proofCount() != 0 {
+		t.Fatalf("checks=%d proofs=%d, want the hold checked again and no read", checks, f.prover.proofCount())
+	}
+	if admitted, err := f.st.AdmitFeedbackFill(f.ctx, f.ref, fillCommit, f.clock()); err != nil || admitted {
+		t.Fatalf("admitted=%v err=%v, want the attempt spent", admitted, err)
+	}
+}
+
+// slowReadyForge is a proof forge whose readiness check takes time on the
+// fixture's clock, as an installation token request does.
+type slowReadyForge struct {
+	*proofForge
+	f    *fillFixture
+	took time.Duration
+}
+
+func (s slowReadyForge) Ready(context.Context) error {
+	s.f.advance(s.took)
+	return nil
+}
+
+// TestFillAdmitsAtTheTimeTheReadCanStart covers the admission time: the
+// clock is read after readiness, so the attempt counts and is recorded
+// when the read can start, and the 10 minutes run from then.
+func TestFillAdmitsAtTheTimeTheReadCanStart(t *testing.T) {
+	f := newFillFixture(t)
+	start := f.clock()
+	f.prover.answerWith(failWith(github.StatusError(502, errors.New("bad gateway"))))
+	work := f.fillWork()
+	work.Forge = slowReadyForge{proofForge: f.prover, f: f, took: 2 * time.Second}
+	signal := f.record()
+	if err := work.ProcessSignal(f.ctx, SignalRequest{Signal: signal, Environment: f.environment, Repositories: f.repos}); err != nil {
+		t.Fatal(err)
+	}
+	if f.prover.proofCount() != 1 {
+		t.Fatalf("proofs=%d, want one", f.prover.proofCount())
+	}
+	// The attempt was recorded at start+2s: refused 1 µs before start+2s+10m,
+	// admitted exactly then.
+	recorded := start.Add(2 * time.Second)
+	if admitted, err := f.st.AdmitFeedbackFill(f.ctx, f.ref, fillCommit, recorded.Add(10*time.Minute-time.Microsecond)); err != nil || admitted {
+		t.Fatalf("admitted=%v err=%v before 10 minutes from the read's start", admitted, err)
+	}
+	if admitted, err := f.st.AdmitFeedbackFill(f.ctx, f.ref, fillCommit, recorded.Add(10*time.Minute)); err != nil || !admitted {
+		t.Fatalf("admitted=%v err=%v at 10 minutes from the read's start", admitted, err)
+	}
+}
+
+// TestFillMarksTheHoldItSet covers the job stop: a rate limit whose hold
+// the fill set at the proof boundary carries ErrWorkspaceHeld, so the stop
+// sets no second hold; without a hold setter it carries none, so the stop
+// still holds the workspace.
+func TestFillMarksTheHoldItSet(t *testing.T) {
+	for _, withSetter := range []bool{true, false} {
+		f := newFillFixture(t)
+		f.prover.answerWith(failWith(github.RateLimitedError(statusBase.Add(time.Hour), errors.New("rate limit"))))
+		signal := f.record()
+		work := f.fillWork()
+		if withSetter {
+			work.HoldRateLimit = func(error) {}
+		}
+		err := work.ProcessSignal(f.ctx, SignalRequest{Signal: signal, Environment: f.environment, Repositories: f.repos})
+		if !errors.Is(err, ErrRateLimited) || errors.Is(err, ErrWorkspaceHeld) != withSetter {
+			t.Fatalf("setter=%v err=%v, want rate limited and marked held %v", withSetter, err, withSetter)
+		}
+		if retryAt, ok := github.RateLimitRetryAt(err); !ok || !retryAt.Equal(statusBase.Add(time.Hour)) {
+			t.Fatalf("retry time %v ok=%v", retryAt, ok)
+		}
+	}
+}

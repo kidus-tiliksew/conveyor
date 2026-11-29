@@ -62,7 +62,9 @@ func requireFeedbackFillChange(t *testing.T, before, after feedbackFillState, se
 	}
 	for i := range before.deploys {
 		a, b := after.deploys[i], before.deploys[i]
-		if a.ID != b.ID || a.Service != b.Service || a.FeedbackVersion != b.FeedbackVersion || a.Resolved != b.Resolved || !a.DeployedAt.Equal(b.DeployedAt) || (a.StoppedAt == nil) != (b.StoppedAt == nil) {
+		stopChanged := (a.StoppedAt == nil) != (b.StoppedAt == nil) || (a.StoppedAt != nil && !a.StoppedAt.Equal(*b.StoppedAt))
+		stopOriginChanged := (a.StopOrigin == nil) != (b.StopOrigin == nil) || (a.StopOrigin != nil && *a.StopOrigin != *b.StopOrigin)
+		if a.ID != b.ID || a.Service != b.Service || a.FeedbackVersion != b.FeedbackVersion || a.Resolved != b.Resolved || !a.DeployedAt.Equal(b.DeployedAt) || a.Origin != b.Origin || stopChanged || stopOriginChanged {
 			t.Fatalf("deploy %d after=%+v, want %+v", i, a, b)
 		}
 	}

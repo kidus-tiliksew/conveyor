@@ -1963,10 +1963,17 @@ func TestFeedbackFillHoldsBeforeTheRetrySave(t *testing.T) {
 	env.store = paused
 	env.forge = prover
 	done := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(paused.release) })
+		<-done
+	}
 	go func() {
 		defer close(done)
 		runFeedbackJob(feedbackJob{key: "fill-paused-retry", workspace: "alpha", signal: &signal, env: env})
 	}()
+	// Every exit, a failed assertion included, unblocks and joins the job.
+	t.Cleanup(release)
 	select {
 	case <-paused.entered:
 	case <-time.After(10 * time.Second):
@@ -1977,8 +1984,6 @@ func TestFeedbackFillHoldsBeforeTheRetrySave(t *testing.T) {
 	h.acceptReport(reportBody(lineEntry("crash")))
 	h.settle()
 	if calls := h.forge.calls(); calls != [3]int{0, 0, 0} {
-		close(paused.release)
-		<-done
 		t.Fatalf("calls=%v, want no GitHub request while the fill's retry save waits", calls)
 	}
 	report := h.reportByKey("crash")
@@ -1988,8 +1993,7 @@ func TestFeedbackFillHoldsBeforeTheRetrySave(t *testing.T) {
 	if until, held := h.server.feedbackJobEnv().backoff.forgeHold("alpha", h.clock()); !held || !until.Equal(retryAt) {
 		t.Fatalf("hold=%v held=%v during the save, want GitHub's time %v", until, held, retryAt)
 	}
-	close(paused.release)
-	<-done
+	release()
 	if prover.proofs.Load() != 1 {
 		t.Fatalf("proofs=%d, want one", prover.proofs.Load())
 	}
@@ -2018,5 +2022,41 @@ func TestFeedbackFillHoldsForARateLimitWithNoTime(t *testing.T) {
 	h.settle()
 	if calls := h.forge.calls(); calls != [3]int{0, 0, 0} {
 		t.Fatalf("calls=%v, want none during the fallback hold", calls)
+	}
+}
+
+// slowFillRetryBackend moves the harness clock forward while it saves a
+// fill retry time, as a slow store does.
+type slowFillRetryBackend struct {
+	store.Backend
+	h    *linkingHarness
+	took time.Duration
+}
+
+func (s slowFillRetryBackend) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	s.h.advance(s.took)
+	return s.Backend.RecordFeedbackFillRetry(ctx, ref, retryAt)
+}
+
+// TestFeedbackFillHoldEndsAtGitHubsTime covers the job stop after a hold
+// the fill set at its proof boundary: GitHub's time is five seconds away,
+// and the retry save takes ten. The job stop sets no second hold from its
+// later clock, so the hold ends exactly at GitHub's time and not a
+// fallback minute after the stop (component-production-feedback invariant
+// 28).
+func TestFeedbackFillHoldEndsAtGitHubsTime(t *testing.T) {
+	h := newLinkingHarness(t)
+	signal := h.legacyFillVersion()
+	retryAt := h.clock().Add(5 * time.Second)
+	prover := &rateLimitedProver{Forge: h.forge, retryAt: retryAt}
+	env := h.server.feedbackJobEnv()
+	env.store = slowFillRetryBackend{Backend: h.st, h: h, took: 10 * time.Second}
+	env.forge = prover
+	runFeedbackJob(feedbackJob{key: "fill-slow-retry", workspace: "alpha", signal: &signal, env: env})
+	if until, held := env.backoff.forgeHold("alpha", retryAt.Add(-time.Nanosecond)); !held || !until.Equal(retryAt) {
+		t.Fatalf("hold=%v held=%v, want GitHub's time %v", until, held, retryAt)
+	}
+	if until, held := env.backoff.forgeHold("alpha", retryAt); held {
+		t.Fatalf("hold until %v outlasts GitHub's time %v", until, retryAt)
 	}
 }

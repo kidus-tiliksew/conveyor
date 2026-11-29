@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -209,5 +210,59 @@ func TestProveCommitIsNeverResent(t *testing.T) {
 	}
 	if ErrorCategory(err) != ForgeRequest || proof != (CommitProof{}) {
 		t.Fatalf("proof=%+v err=%v category %q, want forge_request", proof, err, ErrorCategory(err))
+	}
+}
+
+// TestProveCommitKeepsARedirectWithAnInvalidLocation covers a redirect
+// whose Location does not parse: the proof still answers from that first
+// response, a forge_status failure with its status and stated retry time,
+// after one request.
+func TestProveCommitKeepsARedirectWithAnInvalidLocation(t *testing.T) {
+	var asked atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		w.Header().Set("Location", "%")
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer server.Close()
+	before := time.Now()
+	proof, err := proveCommit(t.Context(), "acme/app", feedbackSHA, newRESTRunner(server.Client(), server.URL, "workspace-token", "workspace demo GitHub App"))
+	if asked.Load() != 1 || ErrorCategory(err) != ForgeStatus || HTTPStatus(err) != http.StatusFound || proof != (CommitProof{}) {
+		t.Fatalf("requests=%d proof=%+v err=%v category %q status %d, want one request and a forge_status 302", asked.Load(), proof, err, ErrorCategory(err), HTTPStatus(err))
+	}
+	if retryAt := StatedRetryAt(err); retryAt.Before(before.Add(119*time.Second)) || retryAt.After(time.Now().Add(121*time.Second)) {
+		t.Fatalf("retry time %v, want the redirect's stated 120 seconds", retryAt)
+	}
+}
+
+// TestProveCommitSpeaksHTTP1 covers the HTTP/2 resend: Go's HTTP/2
+// transport sends a request again when the server refuses its stream. The
+// proof never speaks HTTP/2, so that resend cannot happen, while an
+// ordinary read on the same client still uses HTTP/2.
+func TestProveCommitSpeaksHTTP1(t *testing.T) {
+	protocols := map[string]int{}
+	var mu sync.Mutex
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protocols[r.URL.EscapedPath()] = r.ProtoMajor
+		mu.Unlock()
+		fmt.Fprint(w, `{"sha":"`+feedbackSHA+`"}`)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	run := newRESTRunner(server.Client(), server.URL, "workspace-token", "workspace demo GitHub App")
+	if _, err := readCommit(t.Context(), "acme/app", "main", run); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := proveCommit(t.Context(), "acme/app", feedbackSHA, run)
+	if err != nil || proof.Commit != feedbackSHA {
+		t.Fatalf("proof=%+v err=%v", proof, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if protocols["/repos/acme/app/commits/main"] != 2 || protocols["/repos/acme/app/commits/"+feedbackSHA] != 1 {
+		t.Fatalf("protocols=%v, want HTTP/2 for the ordinary read and HTTP/1.1 for the proof", protocols)
 	}
 }

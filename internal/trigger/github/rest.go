@@ -3,6 +3,7 @@ package github
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -391,12 +392,13 @@ const graphqlRetryEnvelope = "--retry-envelope"
 const restFirstResponse = "--first-response"
 
 // firstResponseClient is the client of a restFirstResponse read: the
-// configured client with redirects refused, so a 3xx comes back as the
-// answer with its own retry signals, and, when its transport is Go's
-// *http.Transport (the production default), a copy of that transport with
-// keep-alives off, so no connection is reused and its retry of a request
-// written on a reused connection cannot happen. Another RoundTripper is
-// used as configured.
+// configured client with redirects refused, and a transport that hands any
+// 3xx back as the answer with its own status and retry signals. When the
+// transport is Go's *http.Transport (the production default), it is a copy
+// with keep-alives off and HTTP/2 off: no connection is reused, so the
+// HTTP/1.1 resend of a request written on a reused connection cannot
+// happen, and the HTTP/2 resend of a refused stream cannot happen either.
+// Another RoundTripper is used as configured.
 func (c *restClient) firstResponseClient() *http.Client {
 	client := *c.http
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -407,9 +409,35 @@ func (c *restClient) firstResponseClient() *http.Client {
 	if base, ok := transport.(*http.Transport); ok {
 		own := base.Clone()
 		own.DisableKeepAlives = true
-		client.Transport = own
+		own.ForceAttemptHTTP2 = false
+		own.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		// TLS offers only HTTP/1.1, so a server that speaks HTTP/2 never
+		// selects it for the proof.
+		if own.TLSClientConfig == nil {
+			own.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		own.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		transport = own
 	}
+	client.Transport = firstResponseTransport{next: transport}
 	return &client
+}
+
+// firstResponseTransport removes the Location header of a 3xx answer
+// before the client sees it. The client parses Location before it asks
+// CheckRedirect, and an unparsable one would fail the read with no
+// response, losing the answer's status and retry signals; a 3xx with no
+// Location is returned to the caller as is.
+type firstResponseTransport struct {
+	next http.RoundTripper
+}
+
+func (t firstResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := t.next.RoundTrip(req)
+	if response != nil && response.StatusCode >= 300 && response.StatusCode < 400 {
+		response.Header.Del("Location")
+	}
+	return response, err
 }
 
 // graphqlEnvelope is the answer of a GraphQL call made with

@@ -280,7 +280,9 @@ func logFeedbackJobStop(workspace, step string, err error) {
 // rate-limited, so the linking work of the workspace sends no request and
 // asks for no comparison before it, and then logs the stop.
 func recordFeedbackJobStop(env feedbackJobEnv, workspace, step string, err error) {
-	if errors.Is(err, feedback.ErrRateLimited) {
+	// A rate limit whose hold the work already set at the forge boundary
+	// is only logged, so the hold stays at GitHub's time.
+	if errors.Is(err, feedback.ErrRateLimited) && !errors.Is(err, feedback.ErrWorkspaceHeld) {
 		env.backoff.recordRateLimit(workspace, err, env.clock())
 	}
 	logFeedbackJobStopAt(workspace, step, err)
