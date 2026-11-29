@@ -142,7 +142,7 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 		// holds the workspace environment claim.
 		at := store.FeedbackFixLockedTime(save.At, waited)
 		current := entry
-		current.At = store.EnvironmentTime(at)
+		current.At = store.FeedbackFixEntryTime(at)
 		merged, commit, err := feedbackFixMerge(ctx, tx, ws, report.FixTaskID)
 		if err != nil {
 			return err

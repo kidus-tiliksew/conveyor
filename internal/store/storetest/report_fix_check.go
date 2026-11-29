@@ -491,25 +491,41 @@ func runFixCheckStaleSaves(t *testing.T, x Fixture) {
 	})
 }
 
-// runFixCheckLatestArrival proves that every entry stores its request's
-// arrival as the time the latest entry arrived, also one that states no
-// commit and no version and one with an older last-seen time.
+// runFixCheckLatestArrival proves that every entry stores, as the time the
+// latest entry arrived, the moment it is stored: the request's RecordingAt,
+// read after its arrival, plus the store's wait for its lock. The arrival
+// still dates the report's other times. It holds also for an entry that
+// states no commit and no version and one with an older last-seen time.
 func runFixCheckLatestArrival(t *testing.T, x Fixture) {
 	env := newFeedbackEnvironment(t, x, "Production arrivals", "watcher")
-	env.sendReports(t, 0, reportEntry("crash"))
-	if report := env.reportByKey(t, "crash"); report.LatestArrivedAt == nil || !report.LatestArrivedAt.Equal(store.EnvironmentTime(feedbackTime(0))) {
-		t.Fatalf("a new report's arrival=%v", report.LatestArrivedAt)
+	requireStoredAt := func(name string, report store.FeedbackReport, recording time.Time) {
+		t.Helper()
+		if report.LatestArrivedAt == nil || report.LatestArrivedAt.Before(store.EnvironmentTime(recording)) || !report.LatestArrivedAt.Before(recording.Add(time.Second)) {
+			t.Fatalf("%s: latest arrival=%v, want the store time from %v", name, report.LatestArrivedAt, recording)
+		}
+	}
+	// The clock moves 20 seconds between the arrival and the store call.
+	first := env.reportBatch(0, reportEntry("crash"))
+	first.RecordingAt = feedbackTime(20 * time.Second)
+	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, first))
+	report := env.reportByKey(t, "crash")
+	requireStoredAt("a new report", report, first.RecordingAt)
+	if !report.CreatedAt.Equal(store.EnvironmentTime(feedbackTime(0))) || !report.LastSeen.Equal(store.EnvironmentTime(feedbackTime(0))) {
+		t.Fatalf("created_at=%v last_seen=%v, want the arrival", report.CreatedAt, report.LastSeen)
 	}
 	older := reportEntry("crash")
 	older.FirstSeen, older.LastSeen = feedbackReportTimePtr(-2*time.Hour), feedbackReportTimePtr(-time.Hour)
-	env.sendReports(t, time.Minute, older)
-	report := env.reportByKey(t, "crash")
-	if report.LatestArrivedAt == nil || !report.LatestArrivedAt.Equal(store.EnvironmentTime(feedbackTime(time.Minute))) {
-		t.Fatalf("a later entry with an older last-seen time left the arrival at %v", report.LatestArrivedAt)
-	}
+	later := env.reportBatch(time.Minute, older)
+	later.RecordingAt = feedbackTime(time.Minute + 20*time.Second)
+	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, later))
+	report = env.reportByKey(t, "crash")
+	requireStoredAt("a later entry with an older last-seen time", report, later.RecordingAt)
 	if !report.LastSeen.Equal(store.EnvironmentTime(feedbackTime(0))) {
 		t.Fatalf("last_seen=%v moved back", report.LastSeen)
 	}
+	// Without a recording time the arrival is the base.
+	env.sendReports(t, 2*time.Minute, reportEntry("crash"))
+	requireStoredAt("an entry with no recording time", env.reportByKey(t, "crash"), feedbackTime(2*time.Minute))
 }
 
 // runFixCheckIsolation proves that the claim, the save, and the due list

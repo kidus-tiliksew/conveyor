@@ -107,7 +107,7 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 		// holds the row lock.
 		at := store.FeedbackFixLockedTime(save.At, waited)
 		locked := entry
-		locked.At = store.EnvironmentTime(at)
+		locked.At = store.FeedbackFixEntryTime(at)
 		merged, commit, err := feedbackFixMerge(ctx, tx, workspaceID, report.FixTaskID)
 		if err != nil {
 			return err

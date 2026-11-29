@@ -86,7 +86,7 @@ func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save Feedback
 	// The save records and drops expired reasons at the moment it holds
 	// the lock.
 	at := FeedbackFixLockedTime(save.At, waited)
-	entry.At = EnvironmentTime(at)
+	entry.At = FeedbackFixEntryTime(at)
 	scope, key, report, found := m.feedbackReportLocked(workspace, save.ReportID)
 	if !found {
 		return false, fmt.Errorf("%w: feedback report %s", ErrNotFound, save.ReportID)

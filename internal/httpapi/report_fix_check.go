@@ -157,9 +157,6 @@ type feedbackFixCheck struct {
 	report   store.FeedbackReport
 	merge    store.FeedbackMergedTask
 	forge    *feedbackAttemptForge
-	// now is the attempt's one clock read, taken for the claim. The saved
-	// entry carries it as its time.
-	now time.Time
 	// ready is set once the forge proved it can start a request.
 	ready bool
 	step  string
@@ -197,8 +194,9 @@ func runFeedbackFixCheck(ctx context.Context, job feedbackJob) {
 	if !found || !store.FeedbackCommitID(merge.MergeCommit) {
 		return
 	}
-	now := job.env.clock()
-	report, claimed, err := reportStore.ClaimFeedbackFixCheck(ctx, store.FeedbackFixCheckClaim{ReportID: request.reportID, FixTaskID: request.fixTaskID, MergeCommit: merge.MergeCommit, Now: now})
+	// The claim time is the job clock read when the claim is taken. The
+	// store adds its wait for the report write lock.
+	report, claimed, err := reportStore.ClaimFeedbackFixCheck(ctx, store.FeedbackFixCheckClaim{ReportID: request.reportID, FixTaskID: request.fixTaskID, MergeCommit: merge.MergeCommit, Now: job.env.clock()})
 	if err != nil {
 		logFeedbackFixCheck(job.workspace, "", request.reportID, "failed", "claim", err)
 		return
@@ -206,7 +204,7 @@ func runFeedbackFixCheck(ctx context.Context, job feedbackJob) {
 	if !claimed {
 		return
 	}
-	check := feedbackFixCheck{job: job, reports: reportStore, feedback: feedbackStore, report: report, merge: merge, now: now,
+	check := feedbackFixCheck{job: job, reports: reportStore, feedback: feedbackStore, report: report, merge: merge,
 		forge: &feedbackAttemptForge{inner: job.env.lazyForge(job.workspace), env: job.env, workspace: job.workspace}}
 	result, err := check.run(ctx)
 	if err != nil {
@@ -217,8 +215,12 @@ func runFeedbackFixCheck(ctx context.Context, job feedbackJob) {
 		logFeedbackFixCheck(job.workspace, report.EnvironmentID, report.ID, "pending:"+result.waiting, check.step, nil)
 		return
 	}
+	// The save time is the job clock read once the outcome exists, after
+	// every forge read of the attempt, never the claim's time: a reason is
+	// kept for its full interval from the save. The store adds its wait for
+	// the report write lock. GitHub's retry time is kept as GitHub stated it.
 	save := store.FeedbackFixCheckSave{ReportID: report.ID, Latest: report.Latest, FixTaskID: report.FixTaskID, MergeCommit: merge.MergeCommit,
-		Answer: result.answer, Reason: result.reason, RetryAt: result.retryAt, At: now}
+		Answer: result.answer, Reason: result.reason, RetryAt: result.retryAt, At: job.env.clock()}
 	var applied bool
 	if err := recordFeedbackReportOutcome(ctx, func(writeCtx context.Context) error {
 		var err error

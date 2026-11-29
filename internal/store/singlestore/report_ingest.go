@@ -144,6 +144,7 @@ func (s *Store) CheckFeedbackReportRepositories(ctx context.Context, batch store
 // 8; component-persistence invariant 8).
 func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordFeedbackReports")
+	waited := time.Now()
 	// A request without an actor is refused before any write
 	// (component-persistence, Actor context).
 	if _, err := store.RequireActor(ctx); err != nil {
@@ -166,6 +167,9 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 		if err != nil {
 			return err
 		}
+		// The entries are stored at the moment the workspace environment
+		// claim is held.
+		prepared.RecordingAt = store.FeedbackReportRecordingTime(batch, waited)
 		label, err := environmentKeyLabel(ctx, tx, ws, prepared.EnvironmentID, prepared.KeyID)
 		if err != nil {
 			return err

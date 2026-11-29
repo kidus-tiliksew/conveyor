@@ -178,6 +178,12 @@ func FeedbackFixCheckNextAttempt(now time.Time) time.Time {
 	return feedbackFixStoredNoSooner(now.UTC().Add(FeedbackFixCheckRetry))
 }
 
+// FeedbackFixEntryTime is the time a saved answer or reason is stored with:
+// the save's moment under the report write lock, rounded up to the stored
+// microsecond, so a reason is never dropped before its full interval from
+// the save.
+func FeedbackFixEntryTime(at time.Time) time.Time { return feedbackFixStoredNoSooner(at) }
+
 // feedbackFixStoredNoSooner is a time at the stored microsecond, rounded up,
 // so a stored lower bound is never earlier than the exact time it bounds.
 func feedbackFixStoredNoSooner(at time.Time) time.Time {
@@ -189,8 +195,10 @@ func feedbackFixStoredNoSooner(at time.Time) time.Time {
 }
 
 // FeedbackFixLockedTime is the time a claim or a save decides with and
-// records: the caller's time plus the real time the backend spent from
-// waited, at the start of the call, until it held the report write lock. A
+// records, and the time a report entry is stored with as the time the latest
+// entry arrived: the caller's clock read immediately before the call plus the
+// real time the backend spent from waited, at the start of the call, until it
+// held the lock that stores it. A
 // call that waits for the lock therefore never decides or records a time
 // older than the moment it holds the lock, as FeedbackAdmissionTime does for
 // an admission. It keeps the exact time; a stored time is cut or rounded only
@@ -238,7 +246,7 @@ func NormalizeFeedbackFixCheckSave(save FeedbackFixCheckSave) (FeedbackFixCheckE
 		return FeedbackFixCheckEntry{}, fmt.Errorf("a fix check save needs a report, an entry that states a commit or a version, and its time")
 	}
 	entry := FeedbackFixCheckEntry{Stated: FeedbackFixStatedDigest(save.Latest), FixTaskID: save.FixTaskID, MergeCommit: save.MergeCommit,
-		Answer: save.Answer, Reason: save.Reason, At: EnvironmentTime(save.At)}
+		Answer: save.Answer, Reason: save.Reason, At: FeedbackFixEntryTime(save.At)}
 	if save.RetryAt != nil && !save.RetryAt.IsZero() {
 		// GitHub's retry time is a lower bound: it is rounded up to the
 		// stored microsecond, so the reason is never dropped before it.
