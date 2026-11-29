@@ -1473,34 +1473,100 @@ func lineChangeRetryAt(signals graphqlEnvelope, rateLimited bool) time.Time {
 // Every return of readLineChange goes through it.
 func withLineChangeRetry(change LineChange, err error, signals graphqlEnvelope) (LineChange, error) {
 	if err != nil {
-		err = forgeCallError(err)
-		var failure *Error
-		errors.As(err, &failure)
-		// A refused status decides the category by itself, from the status
-		// line and headers taken before the body was read. So a body that
-		// cannot be read or is cut short does not turn a rate limit, a
-		// permission refusal, or a status failure into a malformed answer,
-		// and a rate limit keeps its reset or the caller's fallback.
-		category, status := failure.Category, failure.status
-		if signals.Category != "" {
-			category, status = signals.Category, signals.Status
-		}
-		// When a response arrived, its retry time comes from the signals
-		// alone, each read on its own and bounded, and never from the time
-		// the shared transport worked out for other callers, which reads the
-		// headers more loosely. Only a failure with no response, such as a
-		// stub's, keeps the time it carries.
-		retryAt := failure.RetryAt
-		if signals.Received {
-			retryAt = lineChangeRetryAt(signals, category == ForgeRateLimited)
-		}
-		if category == failure.Category && retryAt.Equal(failure.RetryAt) {
-			return LineChange{}, err
-		}
-		return LineChange{}, &Error{Category: category, status: status, RetryAt: retryAt, Err: err}
+		return LineChange{}, withStatedRetry(err, signals)
 	}
 	change.RetryAt = lineChangeRetryAt(signals, false)
 	return change, nil
+}
+
+// withStatedRetry attaches to a failure of an enveloped read the category
+// its response's status decided and the retry time that response stated.
+// The line read and the commit proof share it.
+func withStatedRetry(err error, signals graphqlEnvelope) error {
+	err = forgeCallError(err)
+	var failure *Error
+	errors.As(err, &failure)
+	// A refused status decides the category by itself, from the status
+	// line and headers taken before the body was read. So a body that
+	// cannot be read or is cut short does not turn a rate limit, a
+	// permission refusal, or a status failure into a malformed answer,
+	// and a rate limit keeps its reset or the caller's fallback.
+	category, status := failure.Category, failure.status
+	if signals.Category != "" {
+		category, status = signals.Category, signals.Status
+	}
+	// When a response arrived, its retry time comes from the signals
+	// alone, each read on its own and bounded, and never from the time
+	// the shared transport worked out for other callers, which reads the
+	// headers more loosely. Only a failure with no response, such as a
+	// stub's, keeps the time it carries.
+	retryAt := failure.RetryAt
+	if signals.Received {
+		retryAt = lineChangeRetryAt(signals, category == ForgeRateLimited)
+	}
+	if category == failure.Category && retryAt.Equal(failure.RetryAt) {
+		return err
+	}
+	return &Error{Category: category, status: status, RetryAt: retryAt, Err: err}
+}
+
+// CommitProof is GitHub's answer to one exact commit read
+// (ProveCommit). Commit is the full commit ID GitHub answered, in lower
+// case. RetryAt is the time GitHub allows the next request when the
+// response stated one (lineChangeRetryAt), and zero otherwise.
+type CommitProof struct {
+	Commit  string
+	RetryAt time.Time
+}
+
+// ProveCommit reads one full commit ID in a repository with exactly one
+// request to repos/{repository}/commits/{commit}, through the workspace App
+// token bound in ctx (component-production-feedback invariants 8 and 9;
+// DEC-149(4)). It is the proof mode of ReadCommit: it reads no repository
+// to tell a missing commit from missing access, so a 404 or a 422 is a
+// forge_status failure that proves nothing. It follows no redirect: a 3xx
+// of any kind is a forge_status failure with its stated retry time, so no
+// other repository can answer for the one asked. The request is never sent
+// a second time (restFirstResponse). A malformed or missing commit
+// ID in a successful answer is a forge_response failure. Whatever it
+// returns carries the retry time its response stated: CommitProof.RetryAt
+// on an answer, StatedRetryAt on a failure, including a refused status
+// whose body could not be read. The caller compares Commit with the commit
+// it asked for. ReadCommit is unchanged.
+func ProveCommit(ctx context.Context, repo, commit string) (CommitProof, error) {
+	return proveCommit(ctx, repo, commit, gh)
+}
+
+func proveCommit(ctx context.Context, repo, commit string, run ghRunner) (CommitProof, error) {
+	if !lineChangeSlug(repo) || !fullCommitID(commit) {
+		return CommitProof{}, &Error{Category: ForgeRequest, Err: errors.New("a commit proof needs a repository slug and a full commit ID")}
+	}
+	// One request, answered by the first response: a redirect to another
+	// repository is a forge_status failure that proves nothing, never an
+	// answer from that repository.
+	enveloped, err := run(ctx, "api", "repos/"+repo+"/commits/"+commit, graphqlRetryEnvelope, restFirstResponse)
+	var signals graphqlEnvelope
+	if len(enveloped) > 0 && json.Unmarshal(enveloped, &signals) != nil {
+		signals = graphqlEnvelope{}
+		if err == nil {
+			err = forgeResponseError("prove commit: malformed answer")
+		}
+	}
+	if err != nil {
+		return CommitProof{}, withStatedRetry(fmt.Errorf("prove commit: %w", forgeCallError(err)), signals)
+	}
+	retryAt := lineChangeRetryAt(signals, false)
+	var answer struct {
+		SHA string `json:"sha"`
+	}
+	sha := ""
+	if json.Unmarshal(signals.Body, &answer) == nil {
+		sha = strings.ToLower(answer.SHA)
+	}
+	if !fullCommitID(sha) {
+		return CommitProof{}, &Error{Category: ForgeResponse, RetryAt: retryAt, Err: errors.New("prove commit: missing or malformed commit ID")}
+	}
+	return CommitProof{Commit: sha, RetryAt: retryAt}, nil
 }
 
 // askLineChange sends the one query and interprets its answer. It returns

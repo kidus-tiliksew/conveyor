@@ -221,6 +221,122 @@ type FeedbackStatusStore interface {
 	// ListFeedbackMergedTasks returns merged tasks, newest merge first, then by
 	// event ID and task ID.
 	ListFeedbackMergedTasks(ctx context.Context, query FeedbackMergedTaskQuery) ([]FeedbackMergedTask, error)
+	// AdmitFeedbackFill admits the one GitHub read that may fill the GitHub
+	// repository of a resolved version (component-production-feedback
+	// invariant 8). Like AdmitFeedbackComparisons, it takes the workspace's
+	// admission lock and then reads its time as FeedbackAdmissionTime: the
+	// caller's now plus the real time the call waited for the lock, so a
+	// call that waited counts and records when its request can start. With
+	// that time it lets admissions older than FeedbackAttemptMemory and
+	// retry times that have passed lapse, and it admits only while the
+	// stored answer is resolved to exactly commit and holds no GitHub
+	// repository, the workspace's allowance in the minute before that time
+	// has room, the version's last fill attempt is at least
+	// FeedbackResolutionRetry before it, and no retry time GitHub stated for
+	// the version is after it. An admission records the attempt at that
+	// time, which counts against the allowance; a refusal records no
+	// attempt. Admissions of one workspace are serialized with
+	// AdmitFeedbackComparisons.
+	AdmitFeedbackFill(ctx context.Context, ref FeedbackVersionRef, commit string, now time.Time) (bool, error)
+	// RecordFeedbackFillRetry keeps a retry time GitHub stated for the
+	// version's fill read. The later of the stored and the given time is
+	// kept. It never counts against the allowance, and it lapses at that
+	// time.
+	RecordFeedbackFillRetry(ctx context.Context, ref FeedbackVersionRef, retryAt time.Time) error
+	// FillFeedbackGitHubRepository stores slug, in canonical form, as the
+	// GitHub repository of a resolved version whose stored commit equals
+	// commit and whose stored GitHub repository is empty. It changes no other
+	// field of any row, and it answers whether it wrote. An absent row, an
+	// unresolved row, another commit, and a GitHub repository already stored
+	// write nothing.
+	FillFeedbackGitHubRepository(ctx context.Context, ref FeedbackVersionRef, commit, slug string) (bool, error)
+}
+
+type feedbackFillLockHeldKey struct{}
+
+// WithFeedbackFillLockHeldForTest installs a conformance seam that every
+// backend's AdmitFeedbackFill reaches while it holds the workspace's
+// admission lock, right after it reads its admission time. The callback may
+// block, so a test can hold the lock while another admission waits for it.
+// Without this context value the seam does nothing.
+func WithFeedbackFillLockHeldForTest(ctx context.Context, held func()) context.Context {
+	return context.WithValue(ctx, feedbackFillLockHeldKey{}, held)
+}
+
+// FeedbackFillLockHeld runs the seam WithFeedbackFillLockHeldForTest
+// installed, when there is one. Backends call it in AdmitFeedbackFill right
+// after they take the workspace's admission lock and read the admission
+// time.
+func FeedbackFillLockHeld(ctx context.Context) {
+	if held, ok := ctx.Value(feedbackFillLockHeldKey{}).(func()); ok {
+		held()
+	}
+}
+
+// Reserved admission keys of the GitHub repository fill. Each names a
+// version by its full stored identity within the workspace: the environment
+// ID as the base, and the service and version digests as the head. Their
+// repository starts with "~", which no GitHub owner/name slug holds, and
+// NormalizeFeedbackComparisonKeys drops every key with that prefix, so no
+// comparison, branch read, or report read can ever be admitted, counted, or
+// recorded under them (component-production-feedback invariants 8 and 28).
+const (
+	// FeedbackFillAttemptRepository marks the last fill attempt of a
+	// version. It counts against the workspace's allowance like any other
+	// admitted request.
+	FeedbackFillAttemptRepository = "~fill"
+	// FeedbackFillRetryRepository marks a retry time GitHub stated for a
+	// version's fill read. Its admitted_at is that time. It is never counted
+	// against the allowance, and the fill admission removes it once the time
+	// has passed.
+	FeedbackFillRetryRepository = "~fill-retry"
+)
+
+// feedbackReservedAdmission reports whether an admission repository is
+// reserved for the fill.
+func feedbackReservedAdmission(repository string) bool { return strings.HasPrefix(repository, "~") }
+
+// FeedbackFillKeys returns the attempt key and the retry key of a version's
+// fill.
+func FeedbackFillKeys(ref FeedbackVersionRef) (attempt, retry FeedbackComparisonKey) {
+	head := FeedbackServiceDigest(ref.Service) + ":" + ref.Digest()
+	return FeedbackComparisonKey{Repository: FeedbackFillAttemptRepository, Base: ref.EnvironmentID, Head: head},
+		FeedbackComparisonKey{Repository: FeedbackFillRetryRepository, Base: ref.EnvironmentID, Head: head}
+}
+
+// CheckFeedbackFill checks the version and commit of a fill admission or a
+// fill write before a backend reads anything.
+func CheckFeedbackFill(ref FeedbackVersionRef, commit string) error {
+	if ref.EnvironmentID == "" || ref.Service == "" || !FeedbackCommitID(commit) {
+		return fmt.Errorf("a feedback fill needs its environment, its service, and a full commit ID")
+	}
+	return nil
+}
+
+// FeedbackFillEligible reports whether a stored answer can gain its GitHub
+// repository from a read of commit: it is resolved to exactly that commit
+// and holds no GitHub repository.
+func FeedbackFillEligible(stored FeedbackResolution, found bool, commit string) bool {
+	return found && stored.Resolved() && stored.ResolvedCommit == commit && stored.ResolvedGitHubRepository == ""
+}
+
+// FeedbackFillAdmissible decides one fill admission from exact values: the
+// admission time now, which the backend read after it took the workspace's
+// admission lock, the version's last fill attempt when attempted is true,
+// the retry time GitHub stated for it or zero, and the workspace's requests
+// counted in the minute before now. The 10-minute limit and the
+// retry time each admit at their exact boundary. Every backend admits
+// exactly this result (component-production-feedback invariant 8).
+func FeedbackFillAdmissible(now time.Time, attempted bool, lastAttempt, retryAt time.Time, used int) bool {
+	switch {
+	case used >= FeedbackComparisonsPerMinute:
+		return false
+	case attempted && now.Before(lastAttempt.Add(FeedbackResolutionRetry)):
+		return false
+	case now.Before(retryAt):
+		return false
+	}
+	return true
 }
 
 // FeedbackRepository is the canonical form of a GitHub slug in a comparison
@@ -295,13 +411,15 @@ func NormalizeFeedbackComparison(comparison FeedbackComparison) (FeedbackCompari
 }
 
 // NormalizeFeedbackComparisonKeys canonicalizes keys and drops repeats,
-// keeping the first.
+// keeping the first. It drops every key whose repository is reserved for the
+// fill.
 func NormalizeFeedbackComparisonKeys(keys []FeedbackComparisonKey) []FeedbackComparisonKey {
 	out := make([]FeedbackComparisonKey, 0, len(keys))
 	seen := make(map[FeedbackComparisonKey]bool, len(keys))
 	for _, key := range keys {
 		key.Repository = FeedbackRepository(key.Repository)
-		if key.Repository == "" || key.Head == "" || seen[key] {
+		// A reserved fill key is never a request of this kind.
+		if key.Repository == "" || key.Head == "" || feedbackReservedAdmission(key.Repository) || seen[key] {
 			continue
 		}
 		seen[key] = true

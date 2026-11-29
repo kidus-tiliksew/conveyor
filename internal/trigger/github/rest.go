@@ -3,6 +3,7 @@ package github
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -228,7 +229,7 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 	}
 	method, endpoint, accept := http.MethodGet, "", "application/vnd.github+json"
 	fields := map[string]any{}
-	paginate, slurp := false, false
+	paginate, slurp, envelope, first := false, false, false, false
 	// maxPages bounds a --paginate walk; 0 leaves it unbounded. A walk that
 	// reaches the bound while GitHub still names a next page fails instead of
 	// returning a truncated list, so a caller never reads absence from pages
@@ -250,6 +251,10 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 			if i < len(args) {
 				method = strings.ToUpper(args[i])
 			}
+		case graphqlRetryEnvelope:
+			envelope = true
+		case restFirstResponse:
+			first = true
 		case "--paginate":
 			paginate = true
 		case "--slurp":
@@ -279,6 +284,26 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 	if method == http.MethodGet && len(fields) != 0 {
 		endpoint = addQuery(endpoint, fields)
 		fields = nil
+	}
+	if envelope && !paginate {
+		// As for the GraphQL call, the envelope comes back whenever GitHub
+		// answered, also beside the error of a refused status or of a body
+		// that could not be read. No answer has no signals.
+		api := c
+		if first {
+			own := *c
+			own.http = c.firstResponseClient()
+			api = &own
+		}
+		raw, signals, err := api.exchange(ctx, method, endpoint, accept, fields)
+		if !signals.Received {
+			return nil, err
+		}
+		encoded, encodeErr := json.Marshal(lineEnvelope(raw, signals))
+		if encodeErr != nil {
+			return nil, &Error{Category: ForgeResponse, Err: fmt.Errorf("encode GitHub REST answer: %w", encodeErr)}
+		}
+		return encoded, err
 	}
 	if !paginate {
 		raw, _, _, err := c.request(ctx, method, endpoint, accept, fields)
@@ -352,9 +377,68 @@ func nextLink(header string) string {
 }
 
 // graphqlRetryEnvelope is the flag with which a caller asks the GraphQL
-// call for GitHub's retry signals beside the body. Only the line read
-// passes it. Every other caller gets the body alone, as before.
+// call, or one REST read, for GitHub's retry signals beside the body. Only
+// the line read and the commit proof pass it. Every other caller gets the
+// body alone, as before.
 const graphqlRetryEnvelope = "--retry-envelope"
+
+// restFirstResponse is the flag with which the commit proof asks one REST
+// read to answer from the first response GitHub sends to exactly that
+// request: no redirect is followed, whatever its status, and the request
+// goes out on a connection of its own, so the transport never sends it a
+// second time after a reused connection fails (component-production-
+// feedback invariant 8). Only the commit proof passes it; every other read
+// keeps the client's own redirect and connection behavior.
+const restFirstResponse = "--first-response"
+
+// firstResponseClient is the client of a restFirstResponse read: the
+// configured client with redirects refused, and a transport that hands any
+// 3xx back as the answer with its own status and retry signals. When the
+// transport is Go's *http.Transport (the production default), it is a copy
+// with keep-alives off and HTTP/2 off: no connection is reused, so the
+// HTTP/1.1 resend of a request written on a reused connection cannot
+// happen, and the HTTP/2 resend of a refused stream cannot happen either.
+// Another RoundTripper is used as configured.
+func (c *restClient) firstResponseClient() *http.Client {
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if base, ok := transport.(*http.Transport); ok {
+		own := base.Clone()
+		own.DisableKeepAlives = true
+		own.ForceAttemptHTTP2 = false
+		own.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		// TLS offers only HTTP/1.1, so a server that speaks HTTP/2 never
+		// selects it for the proof.
+		if own.TLSClientConfig == nil {
+			own.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		own.TLSClientConfig.NextProtos = []string{"http/1.1"}
+		transport = own
+	}
+	client.Transport = firstResponseTransport{next: transport}
+	return &client
+}
+
+// firstResponseTransport removes the Location header of a 3xx answer
+// before the client sees it. The client parses Location before it asks
+// CheckRedirect, and an unparsable one would fail the read with no
+// response, losing the answer's status and retry signals; a 3xx with no
+// Location is returned to the caller as is.
+type firstResponseTransport struct {
+	next http.RoundTripper
+}
+
+func (t firstResponseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := t.next.RoundTrip(req)
+	if response != nil && response.StatusCode >= 300 && response.StatusCode < 400 {
+		response.Header.Del("Location")
+	}
+	return response, err
+}
 
 // graphqlEnvelope is the answer of a GraphQL call made with
 // graphqlRetryEnvelope: the body as GitHub sent it, and the signals of the

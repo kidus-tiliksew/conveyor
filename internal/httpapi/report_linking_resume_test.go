@@ -1670,3 +1670,393 @@ func TestFeedbackReportLineReadTransportHolds(t *testing.T) {
 		})
 	}
 }
+
+// provingForge adds the commit proof of the GitHub repository fill to a
+// test forge. Every proof answers the commit it asks for, and each one is
+// recorded as slug|commit.
+type provingForge struct {
+	feedback.Forge
+	mu     sync.Mutex
+	proofs []string
+}
+
+func (f *provingForge) ProveCommit(_ context.Context, slug, commit string) (github.CommitProof, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.proofs = append(f.proofs, slug+"|"+commit)
+	return github.CommitProof{Commit: commit}, nil
+}
+
+func (f *provingForge) recorded() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := slices.Clone(f.proofs)
+	slices.Sort(out)
+	return out
+}
+
+// TestFeedbackReportTimingComparesAfterTheFill is the timing regression of
+// the GitHub repository fill (component-feedback-reports invariant 13;
+// component-production-feedback invariant 8; req-production-feedback AC-5.2
+// and AC-1.4). Two versions of api resolved under the name app before the
+// GitHub repository was recorded. A report whose deploy qualifies gives
+// deploy_not_compared. A watcher signal that names both versions again
+// changes no deploy, and its background work fills each version with the
+// GitHub repository that app names, from one commit read each. A report
+// that arrives after the fill compares the deploy and its predecessor from
+// their stored answers and links the task the deploy newly introduced.
+func TestFeedbackReportTimingComparesAfterTheFill(t *testing.T) {
+	h := newLinkingHarness(t)
+	prover := &provingForge{Forge: h.forge}
+	h.server.feedbackForge = prover
+	h.setRepositories(map[string]string{"app": "acme/old"})
+	system := store.WithActor(h.ctx, store.SystemActor())
+	// Version 1 deploys 10 minutes before the clock. Five minutes before it
+	// version 2 deploys beside version 1, so a later signal that names both
+	// changes no deploy.
+	for i, versions := range [][]string{{"1"}, {"1", "2"}} {
+		stated := []store.FeedbackSignalVersion{}
+		for _, version := range versions {
+			stated = append(stated, store.FeedbackSignalVersion{Version: version})
+		}
+		signal := store.FeedbackSignal{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock().Add(time.Duration(i-2) * 5 * time.Minute), NextSignalSeconds: 10,
+			Services: []store.FeedbackSignalService{{Name: "api", Versions: stated}}}
+		if err := h.st.RecordFeedbackSignal(system, signal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, version := range []string{"1", "2"} {
+		resolution := store.FeedbackResolution{FeedbackVersionRef: store.FeedbackVersionRef{EnvironmentID: h.environment.ID, Service: "api", FeedbackVersion: store.FeedbackVersion{Version: version}},
+			ResolvedRepository: "app", ResolvedCommit: readsCommit("a" + version), AttemptedAt: h.clock().Add(-10 * time.Minute)}
+		if err := h.st.RecordFeedbackResolution(system, resolution); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := h.mergedTaskIn("acme/old", readsCommit("c9"), 9)
+	h.storeComparisonsIn("acme/old", readsCommit("c9"), map[string]bool{"1": false, "2": true})
+	deploysBefore, err := h.st.ListFeedbackDeploys(h.ctx, h.environment.ID)
+	if err != nil || len(deploysBefore) != 2 {
+		t.Fatalf("deploys=%+v err=%v", deploysBefore, err)
+	}
+
+	// Before the fill the qualifying deploy is not compared.
+	h.acceptReport(reportBody(reportEntryJSON("before", `"service":"api"`)))
+	h.settle()
+	before := h.reportByKey("before")
+	if notes := h.notes(before.ID); before.LinkingEndedAt == nil || len(h.links(before.ID)) != 0 || len(notes) != 1 || notes[0].Kind != store.FeedbackNoteDeployNotCompare || notes[0].Deploy == nil || notes[0].Deploy.Version.Version != "2" {
+		t.Fatalf("ended=%v links=%v notes=%+v, want deploy_not_compared for version 2", before.LinkingEndedAt != nil, h.links(before.ID), notes)
+	}
+	if got := prover.recorded(); len(got) != 0 {
+		t.Fatalf("proofs=%v before any signal named the versions", got)
+	}
+
+	// The watcher names both versions again, and the background work fills
+	// each one.
+	h.accept(`{"next_signal_seconds":10,"services":[{"name":"api","versions":[{"version":"1"},{"version":"2"}]}]}`)
+	h.settle()
+	if got := prover.recorded(); !slices.Equal(got, []string{"acme/old|" + readsCommit("a1"), "acme/old|" + readsCommit("a2")}) {
+		t.Fatalf("proofs=%v, want one read of each stored commit in acme/old", got)
+	}
+	inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, resolution := range inputs.Resolutions {
+		if resolution.ResolvedGitHubRepository != "acme/old" || resolution.ResolvedRepository != "app" || resolution.ResolvedCommit != readsCommit("a"+resolution.Version) {
+			t.Fatalf("resolution=%+v, want acme/old filled and nothing else changed", resolution)
+		}
+	}
+	if deploys, err := h.st.ListFeedbackDeploys(h.ctx, h.environment.ID); err != nil || len(deploys) != len(deploysBefore) {
+		t.Fatalf("deploys=%+v err=%v, want the deploy history unchanged", deploys, err)
+	}
+	// The report from before the fill is never linked again.
+	if len(h.links(before.ID)) != 0 {
+		t.Fatalf("the earlier report gained links %v", h.links(before.ID))
+	}
+
+	// After the fill, once the watcher stops listening, a new report's
+	// qualifying deploy is compared from the stored answers.
+	h.advance(time.Minute)
+	h.acceptReport(reportBody(reportEntryJSON("after", `"service":"api"`)))
+	h.settle()
+	after := h.reportByKey("after")
+	links := h.links(after.ID)
+	if after.LinkingEndedAt == nil || len(links) != 1 {
+		t.Fatalf("ended=%v links=%v notes=%+v, want the task version 2 newly introduced", after.LinkingEndedAt != nil, links, h.notes(after.ID))
+	}
+	if _, linked := links[task]; !linked {
+		t.Fatalf("links=%v, want task %s", links, task)
+	}
+	for _, note := range h.notes(after.ID) {
+		if note.Kind == store.FeedbackNoteDeployNotCompare {
+			t.Fatalf("notes=%+v, want no deploy_not_compared after the fill", h.notes(after.ID))
+		}
+	}
+}
+
+// failingFillRetryBackend fails every save of a fill retry time.
+type failingFillRetryBackend struct {
+	store.Backend
+	err error
+}
+
+func (s failingFillRetryBackend) RecordFeedbackFillRetry(context.Context, store.FeedbackVersionRef, time.Time) error {
+	return s.err
+}
+
+// rateLimitedProver answers every proof with a GitHub rate limit at
+// retryAt.
+type rateLimitedProver struct {
+	feedback.Forge
+	retryAt time.Time
+	proofs  atomic.Int32
+}
+
+func (f *rateLimitedProver) ProveCommit(context.Context, string, string) (github.CommitProof, error) {
+	f.proofs.Add(1)
+	return github.CommitProof{}, github.RateLimitedError(f.retryAt, errors.New("API rate limit exceeded"))
+}
+
+// legacyFillVersion stores version 1 of api resolved under the name app
+// with no GitHub repository, and returns a watcher signal that names it.
+func (h *linkingHarness) legacyFillVersion() store.FeedbackSignal {
+	h.t.Helper()
+	system := store.WithActor(h.ctx, store.SystemActor())
+	signal := store.FeedbackSignal{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock(), NextSignalSeconds: 60,
+		Services: []store.FeedbackSignalService{{Name: "api", Versions: []store.FeedbackSignalVersion{{Version: "1"}}}}}
+	if err := h.st.RecordFeedbackSignal(system, signal); err != nil {
+		h.t.Fatal(err)
+	}
+	ref := store.FeedbackVersionRef{EnvironmentID: h.environment.ID, Service: "api", FeedbackVersion: store.FeedbackVersion{Version: "1"}}
+	if err := h.st.RecordFeedbackResolution(system, store.FeedbackResolution{FeedbackVersionRef: ref, ResolvedRepository: "app", ResolvedCommit: readsCommit("a1"), AttemptedAt: h.clock()}); err != nil {
+		h.t.Fatal(err)
+	}
+	signal.ArrivedAt = store.EnvironmentTime(signal.ArrivedAt)
+	return signal
+}
+
+func (h *linkingHarness) legacyFillSlug() string {
+	h.t.Helper()
+	inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+	if err != nil || len(inputs.Resolutions) != 1 {
+		h.t.Fatalf("resolutions=%+v err=%v", inputs.Resolutions, err)
+	}
+	return inputs.Resolutions[0].ResolvedGitHubRepository
+}
+
+// TestFeedbackFillRateLimitHoldsWithAFailedRetryWrite covers review round
+// 1 finding 2 through the job: GitHub rate-limits the fill's proof with a
+// retry time, and saving that time for the version fails. The job still
+// stops as rate-limited, and the workspace holds until GitHub's time, so
+// no linking job sends a request before it (component-production-feedback
+// invariant 28).
+func TestFeedbackFillRateLimitHoldsWithAFailedRetryWrite(t *testing.T) {
+	h := newLinkingHarness(t)
+	signal := h.legacyFillVersion()
+	retryAt := h.clock().Add(30 * time.Minute)
+	prover := &rateLimitedProver{Forge: h.forge, retryAt: retryAt}
+	env := h.server.feedbackJobEnv()
+	env.store = failingFillRetryBackend{Backend: h.st, err: errors.New("store unavailable")}
+	env.forge = prover
+	runFeedbackJob(feedbackJob{key: "fill-retry-write", workspace: "alpha", signal: &signal, env: env})
+	if prover.proofs.Load() != 1 {
+		t.Fatalf("proofs=%d, want one", prover.proofs.Load())
+	}
+	if until, held := env.backoff.forgeHold("alpha", h.clock()); !held || !until.Equal(retryAt) {
+		t.Fatalf("hold=%v held=%v, want the workspace held until GitHub's time %v", until, held, retryAt)
+	}
+	if _, held := env.backoff.forgeHold("alpha", retryAt); held {
+		t.Fatal("the hold outlived GitHub's time")
+	}
+	if got := h.legacyFillSlug(); got != "" {
+		t.Fatalf("stored repository=%q, want none", got)
+	}
+}
+
+// realProofForge resolves and compares with the linking stub and sends
+// every commit proof through the production forge, the REST boundary and
+// the default HTTP client.
+type realProofForge struct {
+	*linkingForge
+	real githubFeedbackForge
+}
+
+func (f realProofForge) ProveCommit(ctx context.Context, slug, commit string) (github.CommitProof, error) {
+	return f.real.ProveCommit(ctx, slug, commit)
+}
+
+// TestFeedbackFillStoresNothingFromARedirect covers review round 1 finding
+// 1 from the HTTP response to the store, through the real REST boundary:
+// GitHub answers the proof in the configured repository with a redirect,
+// of each kind, to another repository that holds the exact commit. The job
+// sends one request, reads nothing from the other repository, stores no
+// GitHub repository, and spends the version's attempt.
+func TestFeedbackFillStoresNothingFromARedirect(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			h := newLinkingHarness(t)
+			signal := h.legacyFillVersion()
+			commit := readsCommit("a1")
+			var asked, moved atomic.Int32
+			github := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.EscapedPath() {
+				case "/repos/acme/app/commits/" + commit:
+					asked.Add(1)
+					w.Header().Set("Location", "/repos/other/moved/commits/"+commit)
+					w.WriteHeader(status)
+				case "/repos/other/moved/commits/" + commit:
+					moved.Add(1)
+					fmt.Fprint(w, `{"sha":"`+commit+`"}`)
+				default:
+					t.Errorf("request %s", r.URL.EscapedPath())
+				}
+			}))
+			defer github.Close()
+			redirectGitHubAPI(t, github.URL)
+			env := h.server.feedbackJobEnv()
+			env.forge = realProofForge{linkingForge: h.forge, real: githubFeedbackForge{token: "workspace-token", identity: "workspace alpha GitHub App"}}
+			runFeedbackJob(feedbackJob{key: "fill-redirect", workspace: "alpha", signal: &signal, env: env})
+			if asked.Load() != 1 || moved.Load() != 0 {
+				t.Fatalf("requests asked=%d moved=%d, want one request and no read of the other repository", asked.Load(), moved.Load())
+			}
+			if got := h.legacyFillSlug(); got != "" {
+				t.Fatalf("stored repository=%q, want none from a redirect", got)
+			}
+			ref := store.FeedbackVersionRef{EnvironmentID: h.environment.ID, Service: "api", FeedbackVersion: store.FeedbackVersion{Version: "1"}}
+			if admitted, err := h.st.AdmitFeedbackFill(h.ctx, ref, commit, h.clock()); err != nil || admitted {
+				t.Fatalf("admitted=%v err=%v, want the attempt spent", admitted, err)
+			}
+		})
+	}
+}
+
+// pausedFillRetryBackend holds every save of a fill retry time until
+// release closes, and closes entered when the first one starts.
+type pausedFillRetryBackend struct {
+	store.Backend
+	entered chan struct{}
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (s pausedFillRetryBackend) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+	return s.Backend.RecordFeedbackFillRetry(ctx, ref, retryAt)
+}
+
+// TestFeedbackFillHoldsBeforeTheRetrySave covers review round 2: GitHub
+// rate-limits the fill's proof with a retry time, and the save of that
+// time for the version is paused. While it waits, a report arrives and the
+// other worker runs its linking attempt for the same workspace. The hold
+// already took effect when the proof returned, so the linking attempt
+// sends GitHub no request, and the report stays unanswered. After the save
+// finishes, the workspace stays held until GitHub's time
+// (component-production-feedback invariant 28).
+func TestFeedbackFillHoldsBeforeTheRetrySave(t *testing.T) {
+	h := newLinkingHarness(t)
+	signal := h.legacyFillVersion()
+	retryAt := h.clock().Add(30 * time.Minute)
+	prover := &rateLimitedProver{Forge: h.forge, retryAt: retryAt}
+	paused := pausedFillRetryBackend{Backend: h.st, entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+	env := h.server.feedbackJobEnv()
+	env.store = paused
+	env.forge = prover
+	done := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(paused.release) })
+		<-done
+	}
+	go func() {
+		defer close(done)
+		runFeedbackJob(feedbackJob{key: "fill-paused-retry", workspace: "alpha", signal: &signal, env: env})
+	}()
+	// Every exit, a failed assertion included, unblocks and joins the job.
+	t.Cleanup(release)
+	select {
+	case <-paused.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fill never started its retry save")
+	}
+	// The retry save waits. A report arrives, and the worker runs its
+	// linking attempt for the same workspace now.
+	h.acceptReport(reportBody(lineEntry("crash")))
+	h.settle()
+	if calls := h.forge.calls(); calls != [3]int{0, 0, 0} {
+		t.Fatalf("calls=%v, want no GitHub request while the fill's retry save waits", calls)
+	}
+	report := h.reportByKey("crash")
+	if report.LinkingEndedAt != nil {
+		t.Fatal("the report was answered during the hold")
+	}
+	if until, held := h.server.feedbackJobEnv().backoff.forgeHold("alpha", h.clock()); !held || !until.Equal(retryAt) {
+		t.Fatalf("hold=%v held=%v during the save, want GitHub's time %v", until, held, retryAt)
+	}
+	release()
+	if prover.proofs.Load() != 1 {
+		t.Fatalf("proofs=%d, want one", prover.proofs.Load())
+	}
+	if until, held := env.backoff.forgeHold("alpha", h.clock()); !held || !until.Equal(retryAt) {
+		t.Fatalf("hold=%v held=%v after the job, want GitHub's time %v", until, held, retryAt)
+	}
+}
+
+// TestFeedbackFillHoldsForARateLimitWithNoTime covers the rate limit
+// with no stated time: the hold takes effect at the proof boundary for the
+// one-minute fallback, no retry time is saved, and a linking read of the
+// workspace sends nothing until the fallback ends.
+func TestFeedbackFillHoldsForARateLimitWithNoTime(t *testing.T) {
+	h := newLinkingHarness(t)
+	signal := h.legacyFillVersion()
+	prover := &rateLimitedProver{Forge: h.forge}
+	env := h.server.feedbackJobEnv()
+	env.store = failingFillRetryBackend{Backend: h.st, err: errors.New("a retry save was attempted")}
+	env.forge = prover
+	start := h.clock()
+	runFeedbackJob(feedbackJob{key: "fill-no-time", workspace: "alpha", signal: &signal, env: env})
+	if until, held := env.backoff.forgeHold("alpha", start); !held || !until.Equal(start.Add(feedbackTokenRetry)) {
+		t.Fatalf("hold=%v held=%v, want the one-minute fallback from %v", until, held, start)
+	}
+	h.acceptReport(reportBody(lineEntry("crash")))
+	h.settle()
+	if calls := h.forge.calls(); calls != [3]int{0, 0, 0} {
+		t.Fatalf("calls=%v, want none during the fallback hold", calls)
+	}
+}
+
+// slowFillRetryBackend moves the harness clock forward while it saves a
+// fill retry time, as a slow store does.
+type slowFillRetryBackend struct {
+	store.Backend
+	h    *linkingHarness
+	took time.Duration
+}
+
+func (s slowFillRetryBackend) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	s.h.advance(s.took)
+	return s.Backend.RecordFeedbackFillRetry(ctx, ref, retryAt)
+}
+
+// TestFeedbackFillHoldEndsAtGitHubsTime covers the job stop after a hold
+// the fill set at its proof boundary: GitHub's time is five seconds away,
+// and the retry save takes ten. The job stop sets no second hold from its
+// later clock, so the hold ends exactly at GitHub's time and not a
+// fallback minute after the stop (component-production-feedback invariant
+// 28).
+func TestFeedbackFillHoldEndsAtGitHubsTime(t *testing.T) {
+	h := newLinkingHarness(t)
+	signal := h.legacyFillVersion()
+	retryAt := h.clock().Add(5 * time.Second)
+	prover := &rateLimitedProver{Forge: h.forge, retryAt: retryAt}
+	env := h.server.feedbackJobEnv()
+	env.store = slowFillRetryBackend{Backend: h.st, h: h, took: 10 * time.Second}
+	env.forge = prover
+	runFeedbackJob(feedbackJob{key: "fill-slow-retry", workspace: "alpha", signal: &signal, env: env})
+	if until, held := env.backoff.forgeHold("alpha", retryAt.Add(-time.Nanosecond)); !held || !until.Equal(retryAt) {
+		t.Fatalf("hold=%v held=%v, want GitHub's time %v", until, held, retryAt)
+	}
+	if until, held := env.backoff.forgeHold("alpha", retryAt); held {
+		t.Fatalf("hold until %v outlasts GitHub's time %v", until, retryAt)
+	}
+}

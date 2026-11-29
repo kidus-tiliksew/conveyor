@@ -248,3 +248,49 @@ func TestFeedbackDeploymentLongAliasLiveStatus(t *testing.T) {
 		t.Fatalf("staging status=%+v, want live under the whole alias as of the report", staging)
 	}
 }
+
+// TestFeedbackDeploymentReportFillsTheGitHubRepository proves that a
+// GitHub deployment report is a source of the GitHub repository fill as a
+// watcher signal is (component-production-feedback invariant 8). A version
+// resolved before the repository was recorded, named by a successful
+// report, gains the repository the configuration gives for its name from
+// one commit read, and the deploy is recorded as before.
+func TestFeedbackDeploymentReportFillsTheGitHubRepository(t *testing.T) {
+	deployed := readsCommit("c3c3c3c3c3c3")
+	h := newReadsHarness(t, deployed)
+	prover := &provingForge{Forge: h.forge}
+	h.server.feedbackForge = prover
+	environment, err := h.st.CreateEnvironment(h.ctx, store.EnvironmentInput{Name: "Staging", GitHubEnvironments: []string{"staging"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reportedAt := time.Date(2026, 11, 26, 9, 30, 0, 0, time.UTC)
+	signal, err := store.FeedbackGitHubDeploySignal(store.FeedbackGitHubDeploy{EnvironmentID: environment.ID, Repository: "app", Commit: deployed, ReportedAt: reportedAt})
+	if err != nil || len(signal.Services) != 1 || len(signal.Services[0].Versions) != 1 {
+		t.Fatalf("signal=%+v err=%v", signal, err)
+	}
+	service := signal.Services[0]
+	ref := store.FeedbackVersionRef{EnvironmentID: environment.ID, Service: service.Name, FeedbackVersion: store.FeedbackVersion{Repository: service.Repository, Commit: service.Versions[0].Commit, Version: service.Versions[0].Version}}
+	system := store.WithActor(h.ctx, store.SystemActor())
+	if err := h.st.RecordFeedbackResolution(system, store.FeedbackResolution{FeedbackVersionRef: ref, ResolvedRepository: "app", ResolvedCommit: deployed, AttemptedAt: reportedAt.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	apply := h.server.FeedbackDeploymentReports()
+	if err := apply(h.ctx, "acme/app", github.DeploymentStatus{State: "success", Environment: "staging", Commit: deployed, ReportedAt: reportedAt}); err != nil {
+		t.Fatal(err)
+	}
+	h.settle()
+	if got := prover.recorded(); !slices.Equal(got, []string{"acme/app|" + deployed}) {
+		t.Fatalf("proofs=%v, want one read of the stored commit in acme/app", got)
+	}
+	inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{environment.ID})
+	if err != nil || len(inputs.Resolutions) != 1 {
+		t.Fatalf("resolutions=%+v err=%v", inputs.Resolutions, err)
+	}
+	if got := inputs.Resolutions[0]; got.FeedbackVersionRef != ref || got.ResolvedGitHubRepository != "acme/app" || got.ResolvedRepository != "app" || got.ResolvedCommit != deployed || !got.AttemptedAt.Equal(reportedAt.Add(-time.Hour)) {
+		t.Fatalf("resolution=%+v, want acme/app filled and nothing else changed", got)
+	}
+	if deploys := inputs.Deploys[environment.ID]; len(deploys) != 1 || deploys[0].Origin.Source != store.FeedbackSourceGitHub {
+		t.Fatalf("deploys=%+v, want the GitHub deploy recorded", deploys)
+	}
+}
