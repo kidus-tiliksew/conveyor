@@ -1019,6 +1019,10 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		return Context{}, err
 	}
 	task.Crate = nil
+	// The review role file has no room for the fix_reports note under the
+	// review order's size bound, so only a review order that carries the
+	// field receives it here (feature-production-feedback-fixes FX-4).
+	role = withFixReportsReviewNote(role, order.Stage, fixReports)
 	result := Context{Order: order, Task: task, AuthoritySource: authoritySource, RolePrompt: role, ServedRequirements: servedRequirements, GovernanceSnapshot: governance, PlanRevision: planRevision, Crate: crate,
 		FixReports: fixReports, FixReportsTruncated: fixReportsTruncated}
 	result.ProgressReportIntervalSeconds = config.ProgressReportIntervalSeconds(cfg)

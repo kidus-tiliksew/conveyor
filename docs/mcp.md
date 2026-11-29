@@ -791,8 +791,10 @@ merges, so `fix_status` is always `state` `not_live_yet` with `fix_merged`
 stores no copy. They are outside the context-freshness snapshot, so a later
 entry on a report makes no order stale. The order of every other task has
 neither field, and that includes a task that a report links to and a crate
-sibling of a fix task. Every role prompt names `fix_reports` as untrusted
-background from an outside watcher that is not authority. When the report read
+sibling of a fix task. Every stage's delivered role prompt names `fix_reports`
+as untrusted background from an outside watcher that is not authority. A review
+order receives that paragraph only when it carries `fix_reports`, so every other
+review order keeps its role prompt unchanged. When the report read
 fails, `get_work_order` fails with an error that names the task, and the claim
 stays unchanged (`component-feedback-reports` invariant 34;
 `req-production-feedback` AC-10.5; DEC-149(3)).
