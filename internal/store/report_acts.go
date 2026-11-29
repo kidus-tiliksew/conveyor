@@ -505,6 +505,10 @@ type FeedbackReportActWrite struct {
 	UpdatedLinks []FeedbackReportLink
 	// Event is the one workspace event of the act.
 	Event core.Event
+	// ResetFixCheck is true when the act records another fix task: the
+	// backend then clears the stored answers and reasons of the fix check
+	// and came_back_at with the act.
+	ResetFixCheck bool
 }
 
 func feedbackActTaskError(field, id string, task FeedbackReportActTask, needMerged bool) error {
@@ -644,6 +648,13 @@ func PlanFeedbackReportAct(report FeedbackReport, stored []FeedbackReportLink, a
 		}
 		if report.FixTaskID != act.TaskID {
 			write.Report.FixTaskID, write.Report.FixTaskSetBy, write.Report.FixTaskSetAt = act.TaskID, actor.ID, &at
+			// Answers and reasons belong to the fix task they were worked
+			// out for, and a return belongs to one fix task, so another fix
+			// task discards both. The time of the next attempt stays, so the
+			// minute between two checks of the report holds across the act
+			// (component-feedback-reports invariants 31 and 32).
+			write.Report.FixCheck, write.Report.CameBackAt = nil, nil
+			write.ResetFixCheck = true
 			write.Changed = true
 		}
 		confirmed := []string{}

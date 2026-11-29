@@ -674,6 +674,13 @@ reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,fix_task_i
 				r.State, r.InInbox, r.ClosedAt, closedBy, closeReason, r.ReopenedAt, reopenSource, reopenLabel, reopenActor, fixTaskID, fixTaskSetBy, r.FixTaskSetAt, ws, r.ID); err != nil {
 				return err
 			}
+			// Another fix task discards the fix check's answers and the
+			// return (component-feedback-reports invariants 31 and 32).
+			if write.ResetFixCheck {
+				if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET fix_check_answers=NULL,came_back_at=NULL WHERE workspace_id=? AND id=?`, ws, r.ID); err != nil {
+					return err
+				}
+			}
 			if err := insertWorkspaceEvent(ctx, tx, write.Event); err != nil {
 				return err
 			}

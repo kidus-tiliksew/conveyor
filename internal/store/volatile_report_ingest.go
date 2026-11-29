@@ -253,6 +253,16 @@ func cloneFeedbackReport(report FeedbackReport) FeedbackReport {
 		at := *report.FixTaskSetAt
 		report.FixTaskSetAt = &at
 	}
+	for _, at := range []**time.Time{&report.LatestArrivedAt, &report.FixCheckNextAttemptAt, &report.CameBackAt} {
+		if *at != nil {
+			copied := **at
+			*at = &copied
+		}
+	}
+	// The fix check is copied through its stored form and checked as the
+	// durable backends check their column, so every backend decodes the same
+	// value the same way.
+	report.FixCheck = cloneFeedbackFixCheck(report.FixCheck)
 	if report.LineProgress != nil {
 		progress := CheckStoredFeedbackLineProgress(cloneFeedbackLineProgress(*report.LineProgress))
 		report.LineProgress = &progress

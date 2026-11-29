@@ -257,6 +257,11 @@ func (s *Server) callMCPRead(r *http.Request, name string, args map[string]any) 
 		return nil, fmt.Errorf("workspace_not_found: workspace not found")
 	}
 	ctx := store.WithWorkspace(r.Context(), workspace)
+	if name == "list_feedback_reports" {
+		// A fresh read keeps its fix view here for the admitted page's
+		// follow-up work (requestServedMCPLinking).
+		ctx = withFeedbackFixViewHolder(ctx)
+	}
 	if name == "get_board" {
 		page, _, err := s.readBoardPage(ctx, limit, offset)
 		return page, err

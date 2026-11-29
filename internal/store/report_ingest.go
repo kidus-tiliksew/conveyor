@@ -174,6 +174,18 @@ type FeedbackReport struct {
 	// recorded the fix task (component-feedback-reports invariant 18).
 	FixTaskSetBy string     `json:"fix_task_set_by"`
 	FixTaskSetAt *time.Time `json:"fix_task_set_at"`
+	// LatestArrivedAt is the arrival time of the request whose entry set
+	// latest, stored at the backend's precision, and nil for a report stored
+	// before the time was kept (component-feedback-reports, Storage).
+	LatestArrivedAt *time.Time `json:"-"`
+	// FixCheck and FixCheckNextAttemptAt are the stored answers and reasons of
+	// the fix check and the time of its next attempt (invariant 31). No route
+	// or served read exposes either.
+	FixCheck              *FeedbackFixCheck `json:"-"`
+	FixCheckNextAttemptAt *time.Time        `json:"-"`
+	// CameBackAt is the time of a return to the Inbox for the current fix
+	// task (invariant 32). Recording another fix task clears it.
+	CameBackAt *time.Time `json:"-"`
 }
 
 // ReportStore keeps feedback reports (component-feedback-reports;
@@ -204,6 +216,9 @@ type ReportStore interface {
 	// ReportReadStore keeps the reads and acts of reports for people
 	// (feature-production-feedback-listening FR-3).
 	ReportReadStore
+	// ReportFixCheckStore keeps the fix check of reports
+	// (feature-production-feedback-fixes FX-1).
+	ReportFixCheckStore
 }
 
 // FeedbackReportField is the path that a refusal of an entry's member names.
@@ -563,6 +578,10 @@ func PlanFeedbackReports(ctx context.Context, prepared PreparedFeedbackReports, 
 	if added > 0 && open+added > MaxOpenFeedbackReports {
 		return FeedbackReportPlan{}, ErrOpenReportLimit
 	}
+	// Every entry sets latest, so each one stores the request's arrival as
+	// the time the latest entry arrived, also when it states no commit and
+	// no version or an older last-seen time (invariants 6 and 30).
+	arrivedAt := EnvironmentTime(arrived)
 	draw, assigned := feedbackReportIDDraw(ctx), map[string]bool{}
 	plan := FeedbackReportPlan{Changes: make([]FeedbackReportChange, 0, len(prepared.Entries))}
 	for i, entry := range prepared.Entries {
@@ -573,12 +592,13 @@ func PlanFeedbackReports(ctx context.Context, prepared PreparedFeedbackReports, 
 			if err != nil {
 				return FeedbackReportPlan{}, err
 			}
+			newArrivedAt := arrivedAt
 			plan.Changes = append(plan.Changes, FeedbackReportChange{New: true, Report: FeedbackReport{
 				ID: id, EnvironmentID: prepared.EnvironmentID, Kind: entry.Kind, Key: entry.Key,
 				Summary: entry.Summary, SummaryRedactions: prepared.Redactions[i], Service: entry.Service,
 				Count: entry.Count, FirstSeen: EnvironmentTime(*entry.FirstSeen), LastSeen: EnvironmentTime(*entry.LastSeen), FirstEntrySeen: EnvironmentTime(*entry.FirstSeen),
 				File: entry.File, Line: entry.Line, First: stated, Latest: stated,
-				State: FeedbackReportOpen, InInbox: true, Origin: origin, CreatedAt: EnvironmentTime(arrived),
+				State: FeedbackReportOpen, InInbox: true, Origin: origin, CreatedAt: EnvironmentTime(arrived), LatestArrivedAt: &newArrivedAt,
 			}})
 			continue
 		}
@@ -593,6 +613,8 @@ func PlanFeedbackReports(ctx context.Context, prepared PreparedFeedbackReports, 
 			report.LastSeen = EnvironmentTime(*entry.LastSeen)
 		}
 		report.Latest = stated
+		latestArrivedAt := arrivedAt
+		report.LatestArrivedAt = &latestArrivedAt
 		// The entry's exact last-seen time is compared with the closing
 		// time, so a time strictly after the closing reopens the report even
 		// within the same microsecond (invariant 7; AC-4.4).

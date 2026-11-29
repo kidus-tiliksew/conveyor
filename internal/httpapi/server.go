@@ -88,7 +88,12 @@ type Server struct {
 	// list_feedback_reports makes, with the page the store answered
 	// (component-feedback-reports invariant 24).
 	feedbackReportsListed func(query store.FeedbackReportQuery, page store.FeedbackReportPage)
-	feedbackKeyTimeout    time.Duration
+	// feedbackFixAsked, when set by a test, observes each report a read asks
+	// the fix check for, and feedbackFixReads each store read the fix status
+	// of one answer makes (component-feedback-reports invariants 30 and 31).
+	feedbackFixAsked   func(workspace, reportID string)
+	feedbackFixReads   func(read string)
+	feedbackKeyTimeout time.Duration
 	// feedbackWork runs resolving and comparing in the background, after the
 	// signal route answers and when a read finds an answer missing.
 	// feedbackForge replaces the workspace App's GitHub reads in tests.

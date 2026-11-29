@@ -137,7 +137,7 @@ func requireJSONError(t *testing.T, response *httptest.ResponseRecorder, status 
 // served report (component-feedback-reports, Public surfaces). Every served
 // field name is read against this list.
 var servedFieldNames = map[string][]string{
-	"report":      {"id", "kind", "key", "summary", "environment", "service", "count", "first_seen", "last_seen", "file", "line", "first", "latest", "state", "closed", "reopened_at", "in_inbox", "links", "links_pending", "notes", "fix_task", "created_at"},
+	"report":      {"id", "kind", "key", "summary", "environment", "service", "count", "first_seen", "last_seen", "file", "line", "first", "latest", "state", "closed", "reopened_at", "in_inbox", "links", "links_pending", "notes", "fix_task", "fix_status", "created_at"},
 	"environment": {"id", "name", "listening", "last_signal_at"},
 	"version":     {"repository", "commit", "version"},
 	"closed":      {"at", "by", "reason"},
@@ -148,6 +148,10 @@ var servedFieldNames = map[string][]string{
 	"note":        {"kind", "deploy", "task_count", "rule", "reason", "file", "commit"},
 	"deploy":      {"service", "version", "deployed_at", "source"},
 	"fix_task":    {"id", "title"},
+	// fix_status holds live_since only for quiet_since_live and reason only
+	// for unknown (invariant 30). The stored answers, the time of the next
+	// attempt, and the claim time are never served.
+	"fix_status": {"state", "fix_merged", "live_since", "reason", "pending"},
 }
 
 // requireServedFieldNames walks a served report and fails on any member the
@@ -171,7 +175,7 @@ func requireServedFieldNames(t *testing.T, report map[string]any) map[string]map
 			}
 			seen[kind][name] = true
 			child := map[string]string{"report.environment": "environment", "report.first": "version", "report.latest": "version", "report.closed": "closed",
-				"report.fix_task": "fix_task", "link.task": "link_task", "link.crate": "crate", "link_task.crate": "crate", "evidence.version": "version",
+				"report.fix_task": "fix_task", "report.fix_status": "fix_status", "link.task": "link_task", "link.crate": "crate", "link_task.crate": "crate", "evidence.version": "version",
 				"note.deploy": "deploy", "deploy.version": "version"}[kind+"."+name]
 			switch {
 			case child != "":
@@ -251,7 +255,9 @@ func TestFeedbackReportServedFields(t *testing.T) {
 		for _, name := range names {
 			// The two notes served name a deploy, a task count, a rule, and a
 			// reason, and no file.
-			if kind == "note" {
+			// A fix status holds live_since or reason by its state; the fix
+			// status test serves each state.
+			if kind == "note" || kind == "fix_status" {
 				continue
 			}
 			if !seen[kind][name] {
@@ -260,7 +266,8 @@ func TestFeedbackReportServedFields(t *testing.T) {
 		}
 	}
 	raw, _ := json.Marshal(served)
-	for _, never := range []string{"line_progress", "timing_result", "summary_redactions", "origin", "linking_last_attempt_at", "linking_ended_at", "fix_task_set_by", "removed", removed.ID, "dep-1", "unknown_kind", "ghp_"} {
+	for _, never := range []string{"line_progress", "timing_result", "summary_redactions", "origin", "linking_last_attempt_at", "linking_ended_at", "fix_task_set_by", "removed", removed.ID, "dep-1", "unknown_kind", "ghp_",
+		"fix_check", "next_attempt", "latest_arrived_at", "came_back_at", "merge_commit", "stated", "retry_at"} {
 		if strings.Contains(string(raw), never) {
 			t.Fatalf("served report holds %q: %s", never, raw)
 		}
