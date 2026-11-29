@@ -45,6 +45,9 @@ func TestDeriveFixStatus(t *testing.T) {
 		// environment, or a merge event with no full commit ID), or any
 		// status but live.
 		{"no status in the environment", FixStatusInput{Report: stated, Merged: true, Check: answer(store.FeedbackFixDoesNotContain)}, &FixStatus{State: FixNotLiveYet, FixMerged: true}},
+		{"an archived environment gives no status", FixStatusInput{Report: stated, Merged: true, Live: nil}, &FixStatus{State: FixNotLiveYet, FixMerged: true}},
+		{"an environment not relevant to the fix task gives no status", FixStatusInput{Report: stated, Merged: true, Live: nil, LivePending: false}, &FixStatus{State: FixNotLiveYet, FixMerged: true}},
+		{"a merge event with no full commit ID gives no status and no answer", FixStatusInput{Report: stated, Merged: true}, &FixStatus{State: FixNotLiveYet, FixMerged: true}},
 		{"not live yet", FixStatusInput{Report: stated, Merged: true, Live: notLive}, &FixStatus{State: FixNotLiveYet, FixMerged: true}},
 		{"no longer live", FixStatusInput{Report: stated, Merged: true, Live: noLonger, Check: answer(store.FeedbackFixDoesNotContain)}, &FixStatus{State: FixNotLiveYet, FixMerged: true}},
 		{"merge commit missing from the repository", FixStatusInput{Report: stated, Merged: true, Live: unknownLive}, &FixStatus{State: FixNotLiveYet, FixMerged: true}},

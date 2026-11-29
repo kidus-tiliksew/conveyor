@@ -174,6 +174,13 @@ func fixEntries(report store.FeedbackReport) []store.FeedbackFixCheckEntry {
 	return report.FixCheck.Entries
 }
 
+func (h *fixHarness) setRule(rule *store.EnvironmentVersionRule) {
+	h.t.Helper()
+	if _, err := h.st.UpdateEnvironment(h.ctx, h.environment.ID, store.EnvironmentPatch{VersionRuleSet: true, VersionRule: rule}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 func (h *fixHarness) setRepos(repos ...config.Repo) {
 	h.t.Helper()
 	current, err := h.st.WorkspaceConfig(h.ctx)
@@ -245,6 +252,15 @@ func TestFeedbackFixCheckOutcomes(t *testing.T) {
 		}, edit: func(e *store.FeedbackReportEntry) { e.Repository = "" }, reason: store.FeedbackReasonAmbiguous, reads: 2},
 		{name: "no version rule", setup: func(h *fixHarness) core.Task { return h.fixTask("acme/app", fixMerge) },
 			edit: func(e *store.FeedbackReportEntry) { e.Commit, e.Version = "", "1.2.3" }, reason: store.FeedbackReasonNoVersionRule},
+		{name: "version rule mismatch", setup: func(h *fixHarness) core.Task {
+			h.setRule(&store.EnvironmentVersionRule{Kind: store.EnvironmentCommitPattern, Text: "build-{commit}"})
+			return h.fixTask("acme/app", fixMerge)
+		}, edit: func(e *store.FeedbackReportEntry) { e.Commit, e.Version = "", "1.2.3" }, reason: store.FeedbackReasonRuleMismatch},
+		{name: "a version read through the tag template contains", setup: func(h *fixHarness) core.Task {
+			h.setRule(&store.EnvironmentVersionRule{Kind: store.EnvironmentTagTemplate, Text: "v{version}"})
+			h.fix.commits["acme/app|tags/v1.2.3"] = fixResolved
+			return h.fixTask("acme/app", fixResolved)
+		}, edit: func(e *store.FeedbackReportEntry) { e.Commit, e.Version = "", "1.2.3" }, answer: store.FeedbackFixContains, reads: 1},
 		{name: "no repository", setup: func(h *fixHarness) core.Task {
 			h.setRepos(config.Repo{Name: "app", URL: "https://example.test/app", Base: "main"})
 			return h.fixTask("acme/app", fixMerge)
@@ -828,5 +844,78 @@ func TestFeedbackFixCheckAsks(t *testing.T) {
 	h.settle()
 	if entry, kept := store.FeedbackFixLookup(h.reportByKey("second"), fixResolved, h.clock()); !kept || entry.Answer != store.FeedbackFixDoesNotContain {
 		t.Fatalf("after a watcher signal=%+v kept=%v", entry, kept)
+	}
+}
+
+// TestFeedbackFixStatusNotLiveCases proves, through the one read, the cases
+// that invariant 30 counts as not live: an archived environment, an
+// environment that holds no deploy of the fix task's repository, and a fix
+// task whose latest merge event holds no full commit ID. Each serves
+// not_live_yet with fix_merged true.
+func TestFeedbackFixStatusNotLiveCases(t *testing.T) {
+	early, merge, deployed := readsCommit("a1a1a1a1"), readsCommit("b2b2b2b2"), readsCommit("c3c3c3c3")
+	h := &fixHarness{reportRoutesHarness: &reportRoutesHarness{readsHarness: newReadsHarness(t, early, merge, deployed)}}
+	h.userCtx = store.WithActor(h.ctx, store.Actor{ID: "user:usr-operator", Role: core.ActorUser})
+	t.Cleanup(h.settle)
+	fix := h.merged(h.ctx, merge, "")
+	noCommit := h.merged(h.ctx, "not-a-commit", "")
+	staging := h.create(`{"name":"Staging"}`)
+	stagingKey := h.issue(staging.ID)
+	quiet := h.create(`{"name":"QA"}`)
+	quietKey := h.issue(quiet.ID)
+	// Production and staging run a version that contains the fix.
+	h.advance(feedbackSignalWindow)
+	h.accept(feedbackSignalBody("api", deployed))
+	if code := h.signal(stagingKey.Value, feedbackSignalBody("api", deployed)).Code; code != http.StatusAccepted {
+		t.Fatalf("staging signal=%d", code)
+	}
+	h.settle()
+	record := func(environmentID, keyID, key string) store.FeedbackReport {
+		t.Helper()
+		if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environmentID, KeyID: keyID, ArrivedAt: h.clock(),
+			Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: key, Summary: "Failed " + key, Repository: "app", Commit: early[:12]}}}); err != nil {
+			t.Fatal(err)
+		}
+		listed, err := h.st.ListEnvironmentFeedbackReports(h.ctx, environmentID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, report := range listed {
+			if report.Key == key {
+				return report
+			}
+		}
+		t.Fatalf("no report %s", key)
+		return store.FeedbackReport{}
+	}
+	archived := record(staging.ID, stagingKey.ID, "archived")
+	irrelevant := record(quiet.ID, quietKey.ID, "irrelevant")
+	production := record(h.environment.ID, h.key.ID, "production")
+	unusable := record(h.environment.ID, h.key.ID, "unusable")
+	for _, report := range []store.FeedbackReport{archived, irrelevant, production} {
+		h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: report.ID, TaskID: fix.ID})
+	}
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: unusable.ID, TaskID: noCommit.ID})
+	archive := true
+	if _, err := h.st.UpdateEnvironment(h.ctx, staging.ID, store.EnvironmentPatch{Archived: &archive}); err != nil {
+		t.Fatal(err)
+	}
+	h.detail(production.ID)
+	h.settle()
+	for name, report := range map[string]store.FeedbackReport{"archived environment": archived, "no deploy of the repository": irrelevant, "merge event without a commit": unusable} {
+		status, _ := h.detail(report.ID)["fix_status"].(map[string]any)
+		if status["state"] != reports.FixNotLiveYet || status["fix_merged"] != true || status["pending"] != false {
+			t.Fatalf("%s: fix_status=%v, want not_live_yet with fix_merged true", name, status)
+		}
+	}
+	if status, _ := h.detail(production.ID)["fix_status"].(map[string]any); status["state"] != reports.FixQuietSinceLive {
+		t.Fatalf("production fix_status=%v, want quiet_since_live", status)
+	}
+	h.settle()
+	// The reads ask for the checks of the archived and irrelevant reports,
+	// which run in the background. A fix task with no usable merge commit
+	// has no check: nothing is claimed for it.
+	if after := h.reportByKey("unusable"); after.FixCheckNextAttemptAt != nil || after.FixCheck != nil {
+		t.Fatalf("a fix task without a merge commit was checked: %+v %+v", after.FixCheckNextAttemptAt, after.FixCheck)
 	}
 }
