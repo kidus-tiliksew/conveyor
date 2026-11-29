@@ -34,7 +34,7 @@ const servedCapabilities: Record<string, readonly string[]> = {
 }
 
 // Example capability list the server serves for a governed role.
-export function capabilitiesForRole(role: string): string[] {
+function capabilitiesForRole(role: string): string[] {
   return [...(servedCapabilities[role] ?? [])].sort()
 }
 

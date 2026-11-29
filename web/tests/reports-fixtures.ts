@@ -23,7 +23,7 @@ export function environment(id: string, name: string, listening: boolean, lastSi
   return { id, name, listening, last_signal_at: lastSignalAt }
 }
 
-export const production = environment('env-production', 'production', true, '2026-11-27T11:59:00Z')
+const production = environment('env-production', 'production', true, '2026-11-27T11:59:00Z')
 export const staging = environment('env-staging', 'staging', false, '2026-11-26T18:00:00Z')
 export const qa = environment('env-qa', 'qa', false, null)
 
@@ -644,10 +644,6 @@ export function listReads(state: Server) {
 
 export function reportReads(state: Server, id: string) {
   return state.gets.filter((read) => pathOf(read) === `/v1/feedback-reports/${id}`).length
-}
-
-export function crateReads(state: Server) {
-  return state.gets.filter((read) => pathOf(read) === '/v1/crates/crate-billing').length
 }
 
 /** A gate that holds answers until `open` runs. */
