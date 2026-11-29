@@ -2208,10 +2208,11 @@ func runFeedbackFixTaskReports(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	// The second report by ID holds a possible link with two pieces of
 	// evidence, a confirmed crate link, a removed link, and a link to a task
-	// the workspace does not hold.
-	seed := func(n int, taskID, crateID, state string, evidence ...store.FeedbackReportEvidence) {
+	// the workspace does not hold. The seeded links name tasks only, as
+	// every backend's seed helper stores them.
+	seed := func(n int, taskID, state string, evidence ...store.FeedbackReportEvidence) {
 		at := feedbackTime(time.Minute)
-		link := store.FeedbackReportLink{ID: store.FeedbackReportLinkID(ids[1], n), ReportID: ids[1], TaskID: taskID, CrateID: crateID, State: state,
+		link := store.FeedbackReportLink{ID: store.FeedbackReportLinkID(ids[1], n), ReportID: ids[1], TaskID: taskID, State: state,
 			Evidence: append([]store.FeedbackReportEvidence{}, evidence...), CreatedAt: at, CreatedBy: store.SystemActor().ID}
 		switch state {
 		case store.FeedbackReportLinkConfirmed:
@@ -2222,10 +2223,13 @@ func runFeedbackFixTaskReports(t *testing.T, x Fixture) {
 		x.SeedFeedbackReportLink(t, x.Context, link)
 	}
 	prior := feedbackTime(-time.Minute)
-	seed(4, member.ID, "", store.FeedbackReportLinkPossible, lineEvidence(feedbackCommit("ab")), timingEvidence("deploy-1", 3, &prior))
-	seed(1, "", crate.ID, store.FeedbackReportLinkConfirmed)
-	seed(2, removed.ID, "", store.FeedbackReportLinkRemoved, lineEvidence(feedbackCommit("cd")))
-	seed(3, "task-missing", "", store.FeedbackReportLinkPossible)
+	seed(4, member.ID, store.FeedbackReportLinkPossible, lineEvidence(feedbackCommit("ab")), timingEvidence("deploy-1", 3, &prior))
+	seed(2, removed.ID, store.FeedbackReportLinkRemoved, lineEvidence(feedbackCommit("cd")))
+	seed(3, "task-missing", store.FeedbackReportLinkPossible)
+	// The crate link is recorded by a person's act, as every crate link is.
+	// It takes the first free link number, 1.
+	_, err = x.Backend.RecordFeedbackReportAct(ctx, store.FeedbackReportAct{Kind: store.FeedbackReportActLink, ReportID: ids[1], CrateID: crate.ID, At: feedbackTime(time.Hour)})
+	requireOK(t, err)
 
 	read, err := x.Backend.ReadFixTaskFeedbackReports(x.Context, fix.ID)
 	requireOK(t, err)
