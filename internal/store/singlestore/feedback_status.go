@@ -543,18 +543,27 @@ func (s *Store) AdmitFeedbackFill(ctx context.Context, ref store.FeedbackVersion
 	if err := store.CheckFeedbackFill(ref, commit); err != nil {
 		return false, err
 	}
-	now = store.EnvironmentTime(now)
+	waited, asked := time.Now(), now
 	attemptKey, retryKey := store.FeedbackFillKeys(ref)
 	admitted := false
 	err := s.withFeedbackStatusClaim(ctx, func(tx *sql.Tx, ws string) error {
 		admitted = false
-		stored, found, err := readFeedbackResolution(ctx, tx, ws, ref)
-		if err != nil || !store.FeedbackFillEligible(stored, found, commit) {
+		// The time is read after the claim is held, as
+		// AdmitFeedbackComparisons reads it, so a call that waited counts
+		// and records when its request can start.
+		now := store.FeedbackAdmissionTime(asked, waited)
+		store.FeedbackFillLockHeld(ctx)
+		// Admissions older than the attempt memory lapse, as in
+		// AdmitFeedbackComparisons, and a retry time that has passed lapses.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=? AND admitted_at<=?`, ws, now.Add(-store.FeedbackAttemptMemory)); err != nil {
 			return err
 		}
-		// A retry time that has passed lapses.
 		if _, err := tx.ExecContext(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=? AND repository=? AND base_commit=? AND head_ref=? AND admitted_at<=?`,
 			ws, retryKey.Repository, retryKey.Base, retryKey.Head, now); err != nil {
+			return err
+		}
+		stored, found, err := readFeedbackResolution(ctx, tx, ws, ref)
+		if err != nil || !store.FeedbackFillEligible(stored, found, commit) {
 			return err
 		}
 		used, err := countFeedbackAdmissions(ctx, tx, ws, now)

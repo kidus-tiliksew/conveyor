@@ -223,14 +223,20 @@ type FeedbackStatusStore interface {
 	ListFeedbackMergedTasks(ctx context.Context, query FeedbackMergedTaskQuery) ([]FeedbackMergedTask, error)
 	// AdmitFeedbackFill admits the one GitHub read that may fill the GitHub
 	// repository of a resolved version (component-production-feedback
-	// invariant 8). It admits only while the stored answer is resolved to
-	// exactly commit and holds no GitHub repository, the workspace's
-	// allowance in the minute before now has room, the version's last fill
-	// attempt is at least FeedbackResolutionRetry before now, and no retry
-	// time GitHub stated for the version is after now. Every comparison uses
-	// now as given. An admission records the attempt at now, which counts
-	// against the allowance; a refusal records nothing. Admissions of one
-	// workspace are serialized with AdmitFeedbackComparisons.
+	// invariant 8). Like AdmitFeedbackComparisons, it takes the workspace's
+	// admission lock and then reads its time as FeedbackAdmissionTime: the
+	// caller's now plus the real time the call waited for the lock, so a
+	// call that waited counts and records when its request can start. With
+	// that time it lets admissions older than FeedbackAttemptMemory and
+	// retry times that have passed lapse, and it admits only while the
+	// stored answer is resolved to exactly commit and holds no GitHub
+	// repository, the workspace's allowance in the minute before that time
+	// has room, the version's last fill attempt is at least
+	// FeedbackResolutionRetry before it, and no retry time GitHub stated for
+	// the version is after it. An admission records the attempt at that
+	// time, which counts against the allowance; a refusal records no
+	// attempt. Admissions of one workspace are serialized with
+	// AdmitFeedbackComparisons.
 	AdmitFeedbackFill(ctx context.Context, ref FeedbackVersionRef, commit string, now time.Time) (bool, error)
 	// RecordFeedbackFillRetry keeps a retry time GitHub stated for the
 	// version's fill read. The later of the stored and the given time is
@@ -244,6 +250,27 @@ type FeedbackStatusStore interface {
 	// unresolved row, another commit, and a GitHub repository already stored
 	// write nothing.
 	FillFeedbackGitHubRepository(ctx context.Context, ref FeedbackVersionRef, commit, slug string) (bool, error)
+}
+
+type feedbackFillLockHeldKey struct{}
+
+// WithFeedbackFillLockHeldForTest installs a conformance seam that every
+// backend's AdmitFeedbackFill reaches while it holds the workspace's
+// admission lock, right after it reads its admission time. The callback may
+// block, so a test can hold the lock while another admission waits for it.
+// Without this context value the seam does nothing.
+func WithFeedbackFillLockHeldForTest(ctx context.Context, held func()) context.Context {
+	return context.WithValue(ctx, feedbackFillLockHeldKey{}, held)
+}
+
+// FeedbackFillLockHeld runs the seam WithFeedbackFillLockHeldForTest
+// installed, when there is one. Backends call it in AdmitFeedbackFill right
+// after they take the workspace's admission lock and read the admission
+// time.
+func FeedbackFillLockHeld(ctx context.Context) {
+	if held, ok := ctx.Value(feedbackFillLockHeldKey{}).(func()); ok {
+		held()
+	}
 }
 
 // Reserved admission keys of the GitHub repository fill. Each names a
@@ -294,9 +321,10 @@ func FeedbackFillEligible(stored FeedbackResolution, found bool, commit string) 
 }
 
 // FeedbackFillAdmissible decides one fill admission from exact values: the
-// caller's one time now, the version's last fill attempt when attempted is
-// true, the retry time GitHub stated for it or zero, and the workspace's
-// requests counted in the minute before now. The 10-minute limit and the
+// admission time now, which the backend read after it took the workspace's
+// admission lock, the version's last fill attempt when attempted is true,
+// the retry time GitHub stated for it or zero, and the workspace's requests
+// counted in the minute before now. The 10-minute limit and the
 // retry time each admit at their exact boundary. Every backend admits
 // exactly this result (component-production-feedback invariant 8).
 func FeedbackFillAdmissible(now time.Time, attempted bool, lastAttempt, retryAt time.Time, used int) bool {

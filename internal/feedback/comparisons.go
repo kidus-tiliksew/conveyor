@@ -236,10 +236,10 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 		if w.ready(ctx) != nil {
 			return nil
 		}
-		// One clock read, after readiness, decides the admission, records
-		// the attempt, and decides the hold just before the read.
-		now := w.now()
-		admitted, err := w.Store.AdmitFeedbackFill(ctx, ref, answer.ResolvedCommit, now)
+		// The clock is read after readiness. The store adds the time it
+		// waited for the workspace's admission lock, as the comparison
+		// admission does, and decides and records the attempt at that time.
+		admitted, err := w.Store.AdmitFeedbackFill(ctx, ref, answer.ResolvedCommit, w.now())
 		if err != nil {
 			return err
 		}
@@ -247,10 +247,11 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 			continue
 		}
 		// Another job can hold the workspace while this one waits for its
-		// admission. The hold is checked again just before the read, so no
-		// request starts before GitHub's time; the admitted attempt is spent
-		// and the version waits its 10 minutes.
-		if w.Held != nil && w.Held(now) {
+		// admission. The hold is checked again, with the clock read after
+		// the admission, just before the read, so no request starts before
+		// GitHub's time; the admitted attempt is spent and the version waits
+		// its 10 minutes.
+		if w.Held != nil && w.Held(w.now()) {
 			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=deferred reason=workspace_held", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service))
 			return nil
 		}
@@ -272,8 +273,10 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 		// rate limit still stops the job with ErrRateLimited and GitHub's
 		// time, so the job stop holds the workspace (component-production-
 		// feedback invariant 28).
+		// A retry time is saved when it is still ahead of the clock read
+		// when the read returned, the clock the admission's time comes from.
 		var retryErr error
-		if retryAt.After(now) {
+		if retryAt.After(w.now()) {
 			if err := recordOutcome(ctx, func(writeCtx context.Context) error { return w.Store.RecordFeedbackFillRetry(writeCtx, ref, retryAt) }); err != nil {
 				retryErr = fmt.Errorf("record the fill retry time: %w", err)
 				w.logf("feedback_fill environment_id=%s service_digest=%s outcome=store_failed step=retry_time error=%v", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), err)

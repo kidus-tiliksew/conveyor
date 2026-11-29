@@ -304,24 +304,34 @@ func (m *volatileMemory) AdmitFeedbackFill(ctx context.Context, ref FeedbackVers
 		return false, err
 	}
 	workspace := workspaceOrDefault(ctx, "")
-	now = EnvironmentTime(now)
+	waited := time.Now()
 	attemptKey, retryKey := FeedbackFillKeys(ref)
 	attemptScope, retryScope := feedbackComparisonScope{workspace: workspace, key: attemptKey}, feedbackComparisonScope{workspace: workspace, key: retryKey}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// The time is read after the lock is held, as AdmitFeedbackComparisons
+	// reads it, so a call that waited counts and records when its request
+	// can start.
+	now = FeedbackAdmissionTime(now, waited)
+	FeedbackFillLockHeld(ctx)
+	// Admissions older than the attempt memory lapse, as in
+	// AdmitFeedbackComparisons, and a retry time that has passed lapses.
+	used := 0
+	for scope, at := range m.feedbackState.status.admissions {
+		if scope.workspace != workspace {
+			continue
+		}
+		if !at.After(now.Add(-FeedbackAttemptMemory)) || (scope.key.Repository == FeedbackFillRetryRepository && !at.After(now)) {
+			delete(m.feedbackState.status.admissions, scope)
+			continue
+		}
+		if at.After(now.Add(-FeedbackComparisonWindow)) && scope.key.Repository != FeedbackFillRetryRepository {
+			used++
+		}
+	}
 	stored, found := m.feedbackState.status.resolutions[feedbackResolutionKeyOf(workspace, ref)]
 	if !FeedbackFillEligible(stored, found, commit) {
 		return false, nil
-	}
-	// A retry time that has passed lapses.
-	if at, ok := m.feedbackState.status.admissions[retryScope]; ok && !at.After(now) {
-		delete(m.feedbackState.status.admissions, retryScope)
-	}
-	used := 0
-	for scope, at := range m.feedbackState.status.admissions {
-		if scope.workspace == workspace && scope.key.Repository != FeedbackFillRetryRepository && at.After(now.Add(-FeedbackComparisonWindow)) {
-			used++
-		}
 	}
 	last, attempted := m.feedbackState.status.admissions[attemptScope]
 	retryAt := m.feedbackState.status.admissions[retryScope]

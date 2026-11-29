@@ -413,7 +413,7 @@ func (s *Store) AdmitFeedbackFill(ctx context.Context, ref store.FeedbackVersion
 	if err := store.CheckFeedbackFill(ref, commit); err != nil {
 		return false, err
 	}
-	now = store.EnvironmentTime(now)
+	waited, asked := time.Now(), now
 	attemptKey, retryKey := store.FeedbackFillKeys(ref)
 	workspaceID := workspace(ctx)
 	admitted := false
@@ -422,14 +422,23 @@ func (s *Store) AdmitFeedbackFill(ctx context.Context, ref store.FeedbackVersion
 		if err := lockFeedbackAdmissions(ctx, tx, workspaceID); err != nil {
 			return err
 		}
+		// The time is read after the lock is held, as
+		// AdmitFeedbackComparisons reads it, so a call that waited counts
+		// and records when its request can start.
+		now := store.FeedbackAdmissionTime(asked, waited)
+		store.FeedbackFillLockHeld(ctx)
+		// Admissions older than the attempt memory lapse, as in
+		// AdmitFeedbackComparisons, and a retry time that has passed lapses.
+		if _, err := tx.Exec(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=$1 AND admitted_at <= $2`, workspaceID, now.Add(-store.FeedbackAttemptMemory)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=$1 AND repository=$2 AND base_commit=$3 AND head_ref=$4 AND admitted_at <= $5`,
+			workspaceID, retryKey.Repository, retryKey.Base, retryKey.Head, now); err != nil {
+			return err
+		}
 		var eligible bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM feedback_resolutions WHERE `+feedbackFillEligibleSQL+`)`,
 			workspaceID, ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), ref.Digest(), commit).Scan(&eligible); err != nil || !eligible {
-			return err
-		}
-		// A retry time that has passed lapses.
-		if _, err := tx.Exec(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=$1 AND repository=$2 AND base_commit=$3 AND head_ref=$4 AND admitted_at <= $5`,
-			workspaceID, retryKey.Repository, retryKey.Base, retryKey.Head, now); err != nil {
 			return err
 		}
 		used, err := countFeedbackAdmissions(ctx, tx, workspaceID, now)

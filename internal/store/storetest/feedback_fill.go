@@ -224,26 +224,33 @@ func runFeedbackFillAdmission(t *testing.T, x Fixture) {
 		return admitted
 	}
 	start := feedbackTime(time.Hour)
+	// An admission records its own time: the caller's time plus the real
+	// time the call waited for the workspace's admission lock, as the
+	// comparison admission does. A boundary measured from the caller's time
+	// of an earlier attempt therefore keeps slack for that wait.
+	// FeedbackFillAdmissible's own boundaries are exact (store unit tests).
+	const slack = time.Second
 
 	// Not resolved to this commit: nothing is admitted or charged.
 	if admit(unresolved, commit, start) || admit(ref, feedbackCommit("def"), start) || admit(feedbackRef(environment.id, "worker", "abc1234"), commit, start) {
 		t.Fatal("a fill was admitted for a version not resolved to the commit")
 	}
-	// The 10-minute limit, at its exact boundary.
+	// The 10-minute limit, from the attempt's admission time.
 	if !admit(ref, commit, start) {
 		t.Fatal("the first fill attempt was refused")
 	}
-	if admit(ref, commit, start) || admit(ref, commit, start.Add(store.FeedbackResolutionRetry-time.Microsecond)) {
+	if admit(ref, commit, start) || admit(ref, commit, start.Add(store.FeedbackResolutionRetry-slack)) {
 		t.Fatal("a fill attempt inside 10 minutes of the last was admitted")
 	}
-	if !admit(ref, commit, start.Add(store.FeedbackResolutionRetry)) {
-		t.Fatal("a fill attempt exactly 10 minutes after the last was refused")
+	if !admit(ref, commit, start.Add(store.FeedbackResolutionRetry+slack)) {
+		t.Fatal("a fill attempt 10 minutes after the last was refused")
 	}
-	// GitHub's retry time, at its exact boundary, and the later time kept.
+	// GitHub's retry time, and the later time kept. The retry time is
+	// GitHub's own, so an admission at exactly that time is admitted.
 	retryAt := start.Add(store.FeedbackResolutionRetry + 25*time.Minute)
 	requireOK(t, x.Backend.RecordFeedbackFillRetry(x.Context, ref, retryAt))
 	requireOK(t, x.Backend.RecordFeedbackFillRetry(x.Context, ref, start.Add(store.FeedbackResolutionRetry+15*time.Minute)))
-	if admit(ref, commit, start.Add(2*store.FeedbackResolutionRetry)) || admit(ref, commit, retryAt.Add(-time.Microsecond)) {
+	if admit(ref, commit, start.Add(2*store.FeedbackResolutionRetry)) || admit(ref, commit, retryAt.Add(-slack)) {
 		t.Fatal("a fill attempt before GitHub's retry time was admitted")
 	}
 	if !admit(ref, commit, retryAt) {
@@ -251,8 +258,8 @@ func runFeedbackFillAdmission(t *testing.T, x Fixture) {
 	}
 	// A lapsed retry time no longer holds: the next attempt waits only for
 	// the 10 minutes.
-	if admit(ref, commit, retryAt.Add(store.FeedbackResolutionRetry-time.Microsecond)) || !admit(ref, commit, retryAt.Add(store.FeedbackResolutionRetry)) {
-		t.Fatal("the 10-minute limit after a lapsed retry time did not hold exactly")
+	if admit(ref, commit, retryAt.Add(store.FeedbackResolutionRetry-slack)) || !admit(ref, commit, retryAt.Add(store.FeedbackResolutionRetry+slack)) {
+		t.Fatal("the 10-minute limit after a lapsed retry time did not hold")
 	}
 	// Refused input records nothing.
 	if err := x.Backend.RecordFeedbackFillRetry(x.Context, feedbackRef("", "api", "abc1234"), retryAt); err == nil {
@@ -401,5 +408,83 @@ func runFeedbackFillConcurrent(t *testing.T, x Fixture) {
 	}
 	if got := readFeedbackFillState(t, x, environment.id).resolutions["api"]; got.ResolvedGitHubRepository != fmt.Sprintf("acme/app%d", winner) {
 		t.Fatalf("stored repository=%q, want the one fill that wrote, acme/app%d", got.ResolvedGitHubRepository, winner)
+	}
+}
+
+// runFeedbackFillContended is the contended admission of review round 3:
+// one fill admission holds the workspace's admission lock while a second
+// one, asked at the same time, waits for it. The waiting admission records
+// the time it could start, its caller's time plus the wait, as the
+// comparison admission does. So the version's 10-minute limit and the
+// workspace's minute allowance both run from that later time
+// (component-production-feedback invariants 8 and 28).
+func runFeedbackFillContended(t *testing.T, x Fixture) {
+	environment := newFeedbackEnvironment(t, x, "Production", "watcher")
+	environment.send(t, 0, feedbackService("api", "abc1234"), feedbackService("web", "abc1234"))
+	commit := feedbackCommit("abc1234")
+	ref, holder := feedbackRef(environment.id, "api", "abc1234"), feedbackRef(environment.id, "web", "abc1234")
+	for _, r := range []store.FeedbackVersionRef{ref, holder} {
+		requireOK(t, x.Backend.RecordFeedbackResolution(x.Context, store.FeedbackResolution{FeedbackVersionRef: r, ResolvedRepository: "app", ResolvedCommit: commit, AttemptedAt: feedbackTime(0)}))
+	}
+	start := feedbackTime(time.Hour)
+	const wait = 2 * time.Second
+	entered, release := make(chan struct{}), make(chan struct{})
+	holding := store.WithFeedbackFillLockHeldForTest(x.Context, func() {
+		close(entered)
+		<-release
+	})
+	type result struct {
+		admitted bool
+		took     time.Duration
+		err      error
+	}
+	held, waited := make(chan result, 1), make(chan result, 1)
+	go func() {
+		admitted, err := x.Backend.AdmitFeedbackFill(holding, holder, commit, start)
+		held <- result{admitted: admitted, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the holding admission never took the lock")
+	}
+	go func() {
+		began := time.Now()
+		admitted, err := x.Backend.AdmitFeedbackFill(x.Context, ref, commit, start)
+		waited <- result{admitted: admitted, took: time.Since(began), err: err}
+	}()
+	time.Sleep(wait)
+	close(release)
+	first, second := <-held, <-waited
+	requireOK(t, first.err)
+	requireOK(t, second.err)
+	if !first.admitted || !second.admitted {
+		t.Fatalf("admitted holder=%v waiter=%v, want both", first.admitted, second.admitted)
+	}
+	if second.took < wait {
+		t.Fatalf("the waiting admission took %v, want at least the %v the lock was held", second.took, wait)
+	}
+	// The minute allowance: half the wait past a minute after start, the
+	// holder's attempt (recorded at start) has left the window, and the
+	// waiter's attempt (recorded at start plus the wait) still counts, so
+	// 59 of 60 comparisons are admitted. An attempt recorded at its
+	// caller's time would leave 60.
+	keys := make([]store.FeedbackComparisonKey, store.FeedbackComparisonsPerMinute)
+	for i := range keys {
+		keys[i] = store.FeedbackComparisonKey{Repository: "acme/app", Base: feedbackCommit(fmt.Sprintf("c%02x", i)), Head: commit}
+	}
+	admitted, err := x.Backend.AdmitFeedbackComparisons(x.Context, keys, start.Add(time.Minute+wait/2), 0)
+	requireOK(t, err)
+	if len(admitted) != store.FeedbackComparisonsPerMinute-1 {
+		t.Fatalf("comparisons admitted=%d, want %d beside the waiting attempt, which counts from when it could start", len(admitted), store.FeedbackComparisonsPerMinute-1)
+	}
+	// The 10-minute limit: half the wait past 10 minutes after start is
+	// still inside 10 minutes of the waiter's attempt, and the whole wait
+	// the call took past them is not.
+	if again, err := x.Backend.AdmitFeedbackFill(x.Context, ref, commit, start.Add(store.FeedbackResolutionRetry+wait/2)); err != nil || again {
+		t.Fatalf("admitted=%v err=%v inside 10 minutes of the waiting attempt's admission time", again, err)
+	}
+	if again, err := x.Backend.AdmitFeedbackFill(x.Context, ref, commit, start.Add(store.FeedbackResolutionRetry+second.took)); err != nil || !again {
+		t.Fatalf("admitted=%v err=%v 10 minutes after the waiting attempt's admission time", again, err)
 	}
 }

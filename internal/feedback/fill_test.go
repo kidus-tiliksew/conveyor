@@ -244,14 +244,20 @@ func TestFillOutcomes(t *testing.T) {
 				}
 				return
 			}
-			// One microsecond before the next allowed time nothing is read;
-			// at that exact time the read runs.
-			f.setClock(start.Add(next - time.Microsecond))
+			// Before the next allowed time nothing is read. The attempt is
+			// recorded at the store's admission time, a moment after start,
+			// so the 10-minute limit keeps a second of slack; GitHub's retry
+			// time is its own, so the read runs at exactly that time.
+			f.setClock(start.Add(next - time.Second))
 			f.mustRun()
 			if f.prover.proofCount() != reads {
 				t.Fatalf("a read ran before %v after the spent attempt", next)
 			}
-			f.setClock(start.Add(next))
+			allowed := start.Add(next)
+			if tc.retry <= 10*time.Minute {
+				allowed = allowed.Add(time.Second)
+			}
+			f.setClock(allowed)
 			f.mustRun()
 			if f.prover.proofCount() != reads+1 || f.stored().ResolvedGitHubRepository != "acme/conveyor" {
 				t.Fatalf("no fill at exactly %v after the spent attempt: proofs=%d stored=%+v", next, f.prover.proofCount(), f.stored())
@@ -673,13 +679,14 @@ func TestFillAdmitsAtTheTimeTheReadCanStart(t *testing.T) {
 	if f.prover.proofCount() != 1 {
 		t.Fatalf("proofs=%d, want one", f.prover.proofCount())
 	}
-	// The attempt was recorded at start+2s: refused 1 µs before start+2s+10m,
-	// admitted exactly then.
+	// The attempt was recorded at start+2s, plus the moment the store took:
+	// refused half a second before start+2s+10m, which an attempt recorded
+	// at start would admit, and admitted a second after it.
 	recorded := start.Add(2 * time.Second)
-	if admitted, err := f.st.AdmitFeedbackFill(f.ctx, f.ref, fillCommit, recorded.Add(10*time.Minute-time.Microsecond)); err != nil || admitted {
+	if admitted, err := f.st.AdmitFeedbackFill(f.ctx, f.ref, fillCommit, recorded.Add(10*time.Minute-500*time.Millisecond)); err != nil || admitted {
 		t.Fatalf("admitted=%v err=%v before 10 minutes from the read's start", admitted, err)
 	}
-	if admitted, err := f.st.AdmitFeedbackFill(f.ctx, f.ref, fillCommit, recorded.Add(10*time.Minute)); err != nil || !admitted {
+	if admitted, err := f.st.AdmitFeedbackFill(f.ctx, f.ref, fillCommit, recorded.Add(10*time.Minute+time.Second)); err != nil || !admitted {
 		t.Fatalf("admitted=%v err=%v at 10 minutes from the read's start", admitted, err)
 	}
 }

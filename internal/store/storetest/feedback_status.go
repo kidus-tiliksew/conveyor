@@ -40,6 +40,7 @@ func runFeedbackStatus(t *testing.T, factory Factory) {
 		{"GitHubRepositoryFill", runFeedbackFill},
 		{"GitHubRepositoryFillAdmission", runFeedbackFillAdmission},
 		{"ConcurrentGitHubRepositoryFill", runFeedbackFillConcurrent},
+		{"ContendedGitHubRepositoryFillAdmission", runFeedbackFillContended},
 	} {
 		t.Run(c.name, func(t *testing.T) { c.run(t, factory.fresh(t, nil)) })
 	}
