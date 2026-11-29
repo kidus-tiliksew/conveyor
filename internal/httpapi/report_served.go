@@ -19,31 +19,66 @@ import (
 
 // servedFeedbackReport is one served report.
 type servedFeedbackReport struct {
-	ID           string                       `json:"id"`
-	Kind         string                       `json:"kind"`
-	Key          string                       `json:"key"`
-	Summary      string                       `json:"summary"`
-	Environment  servedFeedbackEnvironment    `json:"environment"`
-	Service      *string                      `json:"service"`
-	Count        int64                        `json:"count"`
-	FirstSeen    time.Time                    `json:"first_seen"`
-	LastSeen     time.Time                    `json:"last_seen"`
-	File         *string                      `json:"file"`
-	Line         *int                         `json:"line"`
-	First        servedFeedbackVersion        `json:"first"`
-	Latest       servedFeedbackVersion        `json:"latest"`
-	State        string                       `json:"state"`
-	Closed       *servedFeedbackClosed        `json:"closed"`
-	ReopenedAt   *time.Time                   `json:"reopened_at"`
-	InInbox      bool                         `json:"in_inbox"`
-	Links        []servedFeedbackLink         `json:"links"`
-	LinksPending bool                         `json:"links_pending"`
-	Notes        []servedFeedbackNote         `json:"notes"`
-	FixTask      *servedFeedbackTaskReference `json:"fix_task"`
+	ID          string                    `json:"id"`
+	Kind        string                    `json:"kind"`
+	Key         string                    `json:"key"`
+	Summary     string                    `json:"summary"`
+	Environment servedFeedbackEnvironment `json:"environment"`
+	Service     *string                   `json:"service"`
+	Count       int64                     `json:"count"`
+	FirstSeen   time.Time                 `json:"first_seen"`
+	LastSeen    time.Time                 `json:"last_seen"`
+	File        *string                   `json:"file"`
+	Line        *int                      `json:"line"`
+	First       servedFeedbackVersion     `json:"first"`
+	Latest      servedFeedbackVersion     `json:"latest"`
+	State       string                    `json:"state"`
+	Closed      *servedFeedbackClosed     `json:"closed"`
+	ReopenedAt  *time.Time                `json:"reopened_at"`
+	InInbox     bool                      `json:"in_inbox"`
+	// InInboxSince and InInboxReason are served only while the open report
+	// is in the Inbox, and left out otherwise (invariant 19).
+	InInboxSince  *time.Time                   `json:"in_inbox_since,omitempty"`
+	InInboxReason string                       `json:"in_inbox_reason,omitempty"`
+	Links         []servedFeedbackLink         `json:"links"`
+	LinksPending  bool                         `json:"links_pending"`
+	Notes         []servedFeedbackNote         `json:"notes"`
+	FixTask       *servedFeedbackTaskReference `json:"fix_task"`
 	// FixStatus is the fix status of invariant 30, derived at the read. A
 	// report with no fix task carries none: the member is left out.
 	FixStatus *reports.FixStatus `json:"fix_status,omitempty"`
-	CreatedAt time.Time          `json:"created_at"`
+	// CameBackAt is the time of the return to the Inbox for the current fix
+	// task (invariant 32), served whether or not the report is in the Inbox
+	// now, and null, as reopened_at is, when the report holds none.
+	CameBackAt *time.Time `json:"came_back_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// The reasons a report is in the Inbox (component-feedback-reports invariant
+// 19): its creation, its reopening by a report, or its return.
+const (
+	feedbackInboxReasonNew      = "new"
+	feedbackInboxReasonReopened = "reopened"
+	feedbackInboxReasonCameBack = "came_back"
+)
+
+// feedbackReportInboxSince is the time a report entered the Inbox and why,
+// derived from the stored record alone (component-feedback-reports invariant
+// 19; component-next-action invariant 22): the latest of its creation, its
+// reopening by a report, and its return. At equal times a return comes
+// before a reopening, and a reopening before the creation. A reopening by a
+// person is not one of the three, because it takes the report out of the
+// Inbox (invariant 17). The served report and the Inbox item's last_event_at
+// take the time from this one function.
+func feedbackReportInboxSince(report store.FeedbackReport) (time.Time, string) {
+	since, reason := report.CreatedAt.UTC(), feedbackInboxReasonNew
+	if report.ReopenedAt != nil && report.ReopenOrigin != nil && report.ReopenOrigin.Source == store.FeedbackSourceReport && !report.ReopenedAt.Before(since) {
+		since, reason = report.ReopenedAt.UTC(), feedbackInboxReasonReopened
+	}
+	if report.CameBackAt != nil && !report.CameBackAt.Before(since) {
+		since, reason = report.CameBackAt.UTC(), feedbackInboxReasonCameBack
+	}
+	return since, reason
 }
 
 // servedFeedbackEnvironment is the report's environment with whether a
@@ -283,6 +318,14 @@ func buildServedFeedbackReport(report store.FeedbackReport, details store.Feedba
 	if report.ReopenedAt != nil {
 		at := report.ReopenedAt.UTC()
 		served.ReopenedAt = &at
+	}
+	if served.InInbox {
+		since, reason := feedbackReportInboxSince(report)
+		served.InInboxSince, served.InInboxReason = &since, reason
+	}
+	if report.CameBackAt != nil {
+		at := report.CameBackAt.UTC()
+		served.CameBackAt = &at
 	}
 	for _, link := range details.Links[report.ID] {
 		if link.ReportID != report.ID {

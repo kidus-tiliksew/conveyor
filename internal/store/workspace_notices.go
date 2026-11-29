@@ -44,6 +44,9 @@ var workspaceNoticeEventKinds = map[string]bool{
 	FeedbackReportLinkRemovedEvent:   true,
 	FeedbackReportClosedEvent:        true,
 	FeedbackReportFixTaskSetEvent:    true,
+	// A return to the Inbox raises its own notice
+	// (component-feedback-reports invariants 20 and 32).
+	FeedbackReportCameBackEvent: true,
 }
 
 // WorkspaceEventRaisesNotice reports whether a committed task-less event of

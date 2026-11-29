@@ -1,11 +1,14 @@
 package storetest
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -15,7 +18,9 @@ import (
 // (feature-production-feedback-fixes FX-1): the claim at most once a minute,
 // the due list, the guarded save, the limit of ten, the drop of an expired
 // reason, the discard by another fix task, the arrival time of the latest
-// entry, workspace and environment isolation, and the concurrent pairs.
+// entry, workspace and environment isolation, and the concurrent pairs. It
+// also holds them to the return to the Inbox of invariant 32 (FX-2) on both
+// writes that apply it: the entry and the saved answer.
 func runFeedbackReportFixCheck(t *testing.T, factory Factory) {
 	for _, c := range []struct {
 		name string
@@ -37,6 +42,23 @@ func runFeedbackReportFixCheck(t *testing.T, factory Factory) {
 		{"SaveAgainstTheFixTaskAct", runFixCheckSaveAgainstAct},
 		{"SaveAgainstTheLinkingWrite", runFixCheckSaveAgainstLinking},
 		{"SignatureLeavesTheCheckOut", runFixCheckSignature},
+		// The return to the Inbox (invariant 32;
+		// feature-production-feedback-fixes FX-2).
+		{"ReturnOnAnEntry", runFixReturnOnEntry},
+		{"ReturnOnAnAnswer", runFixReturnOnAnswer},
+		{"ReturnNeedsAnEntryAfterTheFixTask", runFixReturnArrival},
+		{"ReturnOncePerFixTask", runFixReturnOnce},
+		{"ReturnNeedsTheLatestEntry", runFixReturnLatestEntry},
+		{"ReturnNeedsTheCurrentFixTask", runFixReturnStaleFixTask},
+		{"ReturnNeedsAnOpenReport", runFixReturnClosed},
+		{"ReturnWithAReopeningEntry", runFixReturnReopeningEntry},
+		{"ReturnNotOnAPersonsReopening", runFixReturnPersonReopen},
+		{"ReturnAgainForAnotherFixTask", runFixReturnAnotherFixTask},
+		{"ReturnWhileTheFixIsNotLive", runFixReturnNotLive},
+		{"ReturnEntryAgainstAnswer", runFixReturnEntryAgainstAnswer},
+		{"ReturnSameWriteTwice", runFixReturnSameWriteTwice},
+		{"ReturnAgainstAPersonsAct", runFixReturnAgainstAct},
+		{"ReturnByALateAnswer", runFixReturnLateAnswer},
 	} {
 		t.Run(c.name, func(t *testing.T) { c.run(t, factory.fresh(t, nil)) })
 	}
@@ -725,6 +747,634 @@ func runFixCheckDueListByKeys(t *testing.T, x Fixture) {
 	} {
 		if _, err := x.Backend.ListDueFeedbackFixChecks(x.Context, query); err == nil {
 			t.Fatalf("%s: the query was accepted", name)
+		}
+	}
+}
+
+// fixStated is an entry under the fixture's key that states app and commit.
+func (f *fixFixture) fixStated(commit string) store.FeedbackReportEntry {
+	entry := reportEntry(f.key)
+	entry.Repository, entry.Commit = "app", commit
+	return entry
+}
+
+// sendStated sends an entry that states app and commit, arriving at offset.
+func (f *fixFixture) sendStated(arrival time.Duration, commit string) {
+	f.t.Helper()
+	f.env.sendReports(f.t, arrival, f.fixStated(commit))
+}
+
+// act records a person's act on the fixture's report.
+func (f *fixFixture) act(act store.FeedbackReportAct) {
+	f.t.Helper()
+	act.ReportID = f.report.ID
+	if _, err := f.x.Backend.RecordFeedbackReportAct(actContext(f.x), act); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
+// replaceFixTask records another merged fix task, with the fixture's merge
+// commit unless commit is set, and makes it the fixture's fix task.
+func (f *fixFixture) replaceFixTask(at time.Time, commit string) {
+	f.t.Helper()
+	if commit == "" {
+		commit = f.merge
+	}
+	task := feedbackMergedTask(f.t, f.x, "app", "", feedbackMergeEventAt("merge.confirmed", commit, feedbackTime(-time.Hour)))
+	f.setFixTask(task.ID, at)
+	f.task, f.merge = task, commit
+}
+
+// cameBackEvents returns the workspace's came_back events in the order the
+// fixture reads them: by event time, then ID.
+func cameBackEvents(t *testing.T, x Fixture) []core.Event {
+	t.Helper()
+	out := []core.Event{}
+	for _, event := range reportEvents(t, x) {
+		if event.Kind == store.FeedbackReportCameBackEvent {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+// reportCameBackEvents returns the came_back events of one report.
+func reportCameBackEvents(t *testing.T, x Fixture, reportID string) []core.Event {
+	t.Helper()
+	out := []core.Event{}
+	for _, event := range cameBackEvents(t, x) {
+		var payload map[string]any
+		requireOK(t, json.Unmarshal(event.Payload, &payload))
+		if payload["report_id"] == reportID {
+			out = append(out, event)
+		}
+	}
+	return out
+}
+
+// requireCameBack checks a returned report and its one event: the report is
+// in the Inbox with came_back_at at the time of the return, and the event
+// is task-less, by the system, at that time, with exactly the report's ID,
+// the environment's ID, and the fix task's ID, and no text of the report.
+func requireCameBack(t *testing.T, report store.FeedbackReport, event core.Event, fixTaskID string, at time.Time) {
+	t.Helper()
+	if !report.InInbox || report.CameBackAt == nil || !report.CameBackAt.Equal(at) {
+		t.Fatalf("returned report in_inbox=%v came_back_at=%v, want true at %v", report.InInbox, report.CameBackAt, at)
+	}
+	if event.Kind != store.FeedbackReportCameBackEvent || event.TaskID != "" || event.ActorID != store.SystemActor().ID || event.ActorRole != core.ActorSystem || !event.At.Equal(at) {
+		t.Fatalf("came_back event=%+v, want a task-less event by the system at %v", event, at)
+	}
+	var payload map[string]any
+	requireOK(t, json.Unmarshal(event.Payload, &payload))
+	want := map[string]any{"report_id": report.ID, "environment_id": report.EnvironmentID, "task_id": fixTaskID}
+	if fmt.Sprint(payload) != fmt.Sprint(want) {
+		t.Fatalf("came_back payload=%v, want exactly %v", payload, want)
+	}
+	for _, text := range []string{report.Key, report.Summary} {
+		if strings.Contains(string(event.Payload), text) {
+			t.Fatalf("came_back payload %s holds report text %q", event.Payload, text)
+		}
+	}
+}
+
+// requireNoReturn checks that the report holds no return and that the
+// workspace holds want came_back events.
+func requireNoReturn(t *testing.T, x Fixture, report store.FeedbackReport, want int, what string) {
+	t.Helper()
+	if report.CameBackAt != nil {
+		t.Fatalf("%s: came_back_at=%v, want none", what, report.CameBackAt)
+	}
+	if got := len(cameBackEvents(t, x)); got != want {
+		t.Fatalf("%s: %d came_back events, want %d", what, got, want)
+	}
+}
+
+// runFixReturnOnEntry proves the return on the entry path: an answer that
+// the commit contains the fix is stored before the entry, for an entry that
+// arrived before the fix task was recorded, so the save returns nothing. A
+// later entry that states the same values arrives after the recording and
+// returns the open report in its own transaction, dated by its arrival, with
+// one event and one workspace notice. It changes nothing else an entry does
+// not change.
+func runFixReturnOnEntry(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "entry")
+	if !f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute)) {
+		t.Fatal("the save did not apply")
+	}
+	before := f.stored()
+	if before.InInbox {
+		t.Fatal("the report is in the Inbox after the fix-task act")
+	}
+	requireNoReturn(t, x, before, 0, "an answer for an entry that arrived before the fix task")
+	notices := x.Backend.Changes().Subscribe(x.Workspace, changes.Workspace)
+	defer notices.Close()
+	settle(notices)
+	f.sendStated(time.Hour, "abcdef0")
+	if n := awaitNotice(t, notices, "workspace notice after a return"); n.Kind != changes.Workspace || n.Workspace != x.Workspace {
+		t.Fatalf("notice=%+v", n)
+	}
+	after := f.stored()
+	events := cameBackEvents(t, x)
+	if len(events) != 1 {
+		t.Fatalf("came_back events=%+v, want one", events)
+	}
+	requireCameBack(t, after, events[0], f.task.ID, store.EnvironmentTime(feedbackTime(time.Hour)))
+	// Only what an entry changes and what the return owns differ.
+	want := before
+	want.Count, want.LastSeen, want.LatestArrivedAt = before.Count+1, store.EnvironmentTime(feedbackTime(time.Hour)), after.LatestArrivedAt
+	want.InInbox, want.CameBackAt = true, after.CameBackAt
+	requireReport(t, after, want)
+	if after.State != store.FeedbackReportOpen || after.ReopenedAt != nil || after.FixTaskID != f.task.ID {
+		t.Fatalf("the return changed the state, a reopening, or the fix task: %+v", after)
+	}
+}
+
+// runFixReturnOnAnswer proves the return on the answer path: an entry that
+// arrived after the fix task was recorded has no answer yet, so it returns
+// nothing; the save of the answer that its commit contains the fix returns
+// the report in the save's transaction, dated by the save, with one event
+// and one notice.
+func runFixReturnOnAnswer(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "answer")
+	f.sendStated(time.Hour, "abcdef0")
+	requireNoReturn(t, x, f.stored(), 0, "an entry without an answer")
+	notices := x.Backend.Changes().Subscribe(x.Workspace, changes.Workspace)
+	defer notices.Close()
+	settle(notices)
+	if !f.save(store.FeedbackFixContains, "", feedbackTime(2*time.Hour)) {
+		t.Fatal("the save did not apply")
+	}
+	if n := awaitNotice(t, notices, "workspace notice after a return"); n.Kind != changes.Workspace || n.Workspace != x.Workspace {
+		t.Fatalf("notice=%+v", n)
+	}
+	after := f.stored()
+	entries := f.entries()
+	events := cameBackEvents(t, x)
+	if len(entries) != 1 || len(events) != 1 {
+		t.Fatalf("entries=%+v events=%+v, want one each", entries, events)
+	}
+	// The return is dated by the save: the stored time of the answer.
+	requireCameBack(t, after, events[0], f.task.ID, entries[0].At)
+	if entries[0].At.Before(store.EnvironmentTime(feedbackTime(2 * time.Hour))) {
+		t.Fatalf("the save stored %v, before its time", entries[0].At)
+	}
+	// An answer that the commit does not contain the fix returns nothing.
+	g := newFixFixture(t, x, "quiet")
+	g.sendStated(time.Hour, "abcdef0")
+	g.save(store.FeedbackFixDoesNotContain, "", feedbackTime(2*time.Hour))
+	requireNoReturn(t, x, g.stored(), 1, "an answer that the commit does not contain the fix")
+	// A reason returns nothing.
+	h := newFixFixture(t, x, "reason")
+	h.sendStated(time.Hour, "abcdef0")
+	h.save("", "forge_status", feedbackTime(2*time.Hour))
+	requireNoReturn(t, x, h.stored(), 1, "a reason")
+}
+
+// runFixReturnArrival proves that the entry must arrive after the fix task
+// was recorded: an entry that arrived before it, and one that arrived at the
+// same stored time, return nothing, on both writes; the next entry, one
+// microsecond later, returns the report.
+func runFixReturnArrival(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "arrival")
+	recorded := feedbackTime(time.Hour)
+	f.replaceFixTask(recorded, "")
+	// Arrived before the recording: neither write returns.
+	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour-time.Microsecond, f.fixStated("abcdef0"))))
+	f.save(store.FeedbackFixContains, "", feedbackTime(2*time.Hour))
+	requireNoReturn(t, x, f.stored(), 0, "an entry that arrived before the fix task")
+	// Arrived at the recording: a tie is not after.
+	f.sendStated(time.Hour, "abcdef0")
+	report := f.stored()
+	if !report.LatestArrivedAt.Equal(*report.FixTaskSetAt) {
+		t.Fatalf("latest arrival=%v, fix task recorded at %v: want a tie", report.LatestArrivedAt, report.FixTaskSetAt)
+	}
+	requireNoReturn(t, x, report, 0, "an entry that arrived at the recording")
+	// Arrived one microsecond after: the stored answer returns the report.
+	f.sendStated(time.Hour+time.Microsecond, "abcdef0")
+	events := cameBackEvents(t, x)
+	if len(events) != 1 {
+		t.Fatalf("came_back events=%+v, want one", events)
+	}
+	requireCameBack(t, f.stored(), events[0], f.task.ID, store.EnvironmentTime(feedbackTime(time.Hour+time.Microsecond)))
+
+	// The answer path decides the same way: a save for a tied entry returns
+	// nothing.
+	g := newFixFixture(t, x, "tied-answer")
+	g.replaceFixTask(recorded, "")
+	g.sendStated(time.Hour, "abcdef0")
+	g.save(store.FeedbackFixContains, "", feedbackTime(2*time.Hour))
+	requireNoReturn(t, x, g.stored(), 1, "an answer for an entry that arrived at the recording")
+}
+
+// runFixReturnOnce proves one return for each fix task: a second containing
+// entry and a second save record nothing while the report holds
+// came_back_at: no event, no notice, and no change of in_inbox, also after a
+// person's act took the report out of the Inbox.
+func runFixReturnOnce(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "once")
+	f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+	f.sendStated(time.Hour, "abcdef0")
+	returned := f.stored()
+	if returned.CameBackAt == nil || len(cameBackEvents(t, x)) != 1 {
+		t.Fatalf("first return=%+v", returned)
+	}
+	notices := x.Backend.Changes().Subscribe(x.Workspace, changes.Workspace)
+	defer notices.Close()
+	settle(notices)
+	// A second containing entry while the report is in the Inbox.
+	f.sendStated(2*time.Hour, "abcdef0")
+	expectQuiet(t, notices, "a second containing entry")
+	if after := f.stored(); !after.InInbox || after.CameBackAt == nil || !after.CameBackAt.Equal(*returned.CameBackAt) || len(cameBackEvents(t, x)) != 1 {
+		t.Fatalf("a second containing entry recorded a return: %+v", after)
+	}
+	// A person's act takes the report out of the Inbox, as it does today.
+	f.act(store.FeedbackReportAct{Kind: store.FeedbackReportActLink, TaskID: mergedActTask(t, x, "").ID, At: feedbackTime(3 * time.Hour)})
+	if after := f.stored(); after.InInbox || after.CameBackAt == nil {
+		t.Fatalf("after a person's act=%+v, want out of the Inbox with came_back_at kept", after)
+	}
+	settle(notices)
+	// Later entries and saves for the same fix task do not set it again.
+	f.sendStated(4*time.Hour, "abcdef0")
+	f.save(store.FeedbackFixContains, "", feedbackTime(5*time.Hour))
+	f.sendStated(6*time.Hour, "abcdef1")
+	f.save(store.FeedbackFixContains, "", feedbackTime(7*time.Hour))
+	expectQuiet(t, notices, "containing entries and answers after a return")
+	if after := f.stored(); after.InInbox || after.CameBackAt == nil || !after.CameBackAt.Equal(*returned.CameBackAt) || len(cameBackEvents(t, x)) != 1 {
+		t.Fatalf("a later entry or answer for the same fix task recorded a return: %+v", after)
+	}
+}
+
+// runFixReturnLatestEntry proves that only the answer for the latest entry
+// counts: a kept answer for older stated values stays cached and returns
+// nothing for a newer entry, a save for stated values that are no longer the
+// latest writes nothing, and an entry that states the answered values again
+// returns the report.
+func runFixReturnLatestEntry(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "latest")
+	f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+	older := f.stored().Latest
+	// A newer entry states other values after the recording.
+	f.sendStated(time.Hour, "abcdef1")
+	requireNoReturn(t, x, f.stored(), 0, "a newer entry with no answer of its own")
+	if entries := f.entries(); len(entries) != 1 || entries[0].Stated != store.FeedbackFixStatedDigest(older) {
+		t.Fatalf("the answer for the older values is not kept: %+v", entries)
+	}
+	// A save for the older values writes nothing.
+	if f.saveFor(older, store.FeedbackFixContains, "", nil, feedbackTime(2*time.Hour)) {
+		t.Fatal("a save for older stated values applied")
+	}
+	requireNoReturn(t, x, f.stored(), 0, "a save for older stated values")
+	// The older values stated again: the kept answer returns the report.
+	f.sendStated(3*time.Hour, "abcdef0")
+	events := cameBackEvents(t, x)
+	if len(events) != 1 {
+		t.Fatalf("came_back events=%+v, want one", events)
+	}
+	requireCameBack(t, f.stored(), events[0], f.task.ID, store.EnvironmentTime(feedbackTime(3*time.Hour)))
+}
+
+// runFixReturnStaleFixTask proves that an answer for a fix task that was
+// replaced, or for another merge commit, returns nothing, and that a kept
+// answer of the earlier fix task never returns the report for the new one.
+func runFixReturnStaleFixTask(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "stale")
+	staleTask, staleMerge := f.task, f.merge
+	f.sendStated(time.Hour, "abcdef0")
+	f.replaceFixTask(feedbackTime(2*time.Hour), feedbackCommit("c4"))
+	applied, err := x.Backend.SaveFeedbackFixCheck(x.Context, store.FeedbackFixCheckSave{ReportID: f.report.ID, Latest: f.stored().Latest, FixTaskID: staleTask.ID, MergeCommit: staleMerge,
+		Answer: store.FeedbackFixContains, At: feedbackTime(3 * time.Hour)})
+	requireOK(t, err)
+	if applied {
+		t.Fatal("a save for the replaced fix task applied")
+	}
+	// A save for the current fix task but the earlier merge commit.
+	applied, err = x.Backend.SaveFeedbackFixCheck(x.Context, store.FeedbackFixCheckSave{ReportID: f.report.ID, Latest: f.stored().Latest, FixTaskID: f.task.ID, MergeCommit: staleMerge,
+		Answer: store.FeedbackFixContains, At: feedbackTime(3 * time.Hour)})
+	requireOK(t, err)
+	if applied {
+		t.Fatal("a save for another merge commit applied")
+	}
+	f.sendStated(4*time.Hour, "abcdef0")
+	requireNoReturn(t, x, f.stored(), 0, "answers for a replaced fix task or another merge commit")
+}
+
+// runFixReturnClosed proves that a closed report records no return and
+// stores no came_back_at: neither an entry that is not later than the
+// closing nor a containing answer for it.
+func runFixReturnClosed(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "closed")
+	f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+	f.act(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, Reason: "fixed", At: feedbackTime(2 * time.Hour)})
+	// An entry that arrived after the recording, last seen before the
+	// closing, leaves the report closed.
+	entry := f.fixStated("abcdef0")
+	entry.FirstSeen, entry.LastSeen = feedbackReportTimePtr(time.Hour), feedbackReportTimePtr(time.Hour)
+	f.env.sendReports(t, 3*time.Hour, entry)
+	report := f.stored()
+	if report.State != store.FeedbackReportClosed || report.InInbox {
+		t.Fatalf("the entry reopened the report: %+v", report)
+	}
+	requireNoReturn(t, x, report, 0, "a containing entry for a closed report")
+	// A containing answer saved for a closed report's latest entry.
+	other := f.fixStated("abcdef1")
+	other.FirstSeen, other.LastSeen = feedbackReportTimePtr(time.Hour), feedbackReportTimePtr(time.Hour)
+	f.env.sendReports(t, 4*time.Hour, other)
+	if !f.save(store.FeedbackFixContains, "", feedbackTime(5*time.Hour)) {
+		t.Fatal("the save for a closed report did not apply")
+	}
+	report = f.stored()
+	if report.State != store.FeedbackReportClosed || report.InInbox {
+		t.Fatalf("the save opened the report: %+v", report)
+	}
+	requireNoReturn(t, x, report, 0, "a containing answer for a closed report")
+}
+
+// runFixReturnReopeningEntry proves that an entry later than the closing
+// reopens the report and applies the rule in the same transaction: the
+// report is open in the Inbox, came_back_at equals the reopening time, and
+// the reopened event comes before the came_back event, at one time.
+func runFixReturnReopeningEntry(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "reopening")
+	f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+	f.act(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, Reason: "fixed", At: feedbackTime(2 * time.Hour)})
+	before := len(reportEvents(t, x))
+	entry := f.fixStated("abcdef0")
+	entry.FirstSeen, entry.LastSeen = feedbackReportTimePtr(3*time.Hour), feedbackReportTimePtr(3*time.Hour)
+	f.env.sendReports(t, 4*time.Hour, entry)
+	report := f.stored()
+	at := store.EnvironmentTime(feedbackTime(4 * time.Hour))
+	if report.State != store.FeedbackReportOpen || report.ReopenedAt == nil || !report.ReopenedAt.Equal(at) || report.ReopenOrigin == nil || report.ReopenOrigin.Source != store.FeedbackSourceReport {
+		t.Fatalf("the entry did not reopen the report at %v: %+v", at, report)
+	}
+	all := reportEvents(t, x)
+	added := all[before:]
+	if len(added) != 2 || added[0].Kind != store.FeedbackReportReopenedEvent || added[1].Kind != store.FeedbackReportCameBackEvent || !added[0].At.Equal(added[1].At) {
+		t.Fatalf("events of a reopening entry that returns=%+v, want reopened then came_back at one time", added)
+	}
+	requireReportEvent(t, added[0], store.FeedbackReportReopenedEvent, report)
+	requireCameBack(t, report, added[1], f.task.ID, at)
+}
+
+// runFixReturnPersonReopen proves that a reopening by a person records no
+// return, though the four conditions then hold, and that the next entry
+// returns the report.
+func runFixReturnPersonReopen(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "person")
+	f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+	f.act(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, Reason: "fixed", At: feedbackTime(2 * time.Hour)})
+	entry := f.fixStated("abcdef0")
+	entry.FirstSeen, entry.LastSeen = feedbackReportTimePtr(time.Hour), feedbackReportTimePtr(time.Hour)
+	f.env.sendReports(t, 3*time.Hour, entry)
+	f.act(store.FeedbackReportAct{Kind: store.FeedbackReportActReopen, At: feedbackTime(4 * time.Hour)})
+	report := f.stored()
+	if report.State != store.FeedbackReportOpen || report.InInbox {
+		t.Fatalf("after a person's reopening=%+v, want open and out of the Inbox", report)
+	}
+	requireNoReturn(t, x, report, 0, "a person's reopening")
+	// A save that keeps the stored answer does not make the rule hold.
+	f.save(store.FeedbackFixContains, "", feedbackTime(5*time.Hour))
+	requireNoReturn(t, x, f.stored(), 0, "a save that keeps the stored answer")
+	f.sendStated(6*time.Hour, "abcdef0")
+	events := cameBackEvents(t, x)
+	if len(events) != 1 {
+		t.Fatalf("came_back events=%+v, want one", events)
+	}
+	requireCameBack(t, f.stored(), events[0], f.task.ID, store.EnvironmentTime(feedbackTime(6*time.Hour)))
+}
+
+// runFixReturnAnotherFixTask proves that recording another fix task clears
+// came_back_at with no event, that an entry that arrived before the new
+// recording does not return the report for it, and that the report then
+// returns once for the new fix task.
+func runFixReturnAnotherFixTask(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "another")
+	first := f.task
+	f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+	f.sendStated(time.Hour, "abcdef0")
+	if f.stored().CameBackAt == nil {
+		t.Fatal("no first return")
+	}
+	f.replaceFixTask(feedbackTime(2*time.Hour), feedbackCommit("c5"))
+	report := f.stored()
+	if report.CameBackAt != nil || report.InInbox || len(cameBackEvents(t, x)) != 1 {
+		t.Fatalf("after another fix task=%+v, want came_back_at cleared and no event", report)
+	}
+	// The latest entry arrived before the new recording.
+	f.save(store.FeedbackFixContains, "", feedbackTime(3*time.Hour))
+	requireNoReturn(t, x, f.stored(), 1, "an answer for an entry before the new fix task")
+	f.sendStated(4*time.Hour, "abcdef0")
+	events := cameBackEvents(t, x)
+	if len(events) != 2 {
+		t.Fatalf("came_back events=%+v, want two", events)
+	}
+	requireCameBack(t, f.stored(), events[1], f.task.ID, store.EnvironmentTime(feedbackTime(4*time.Hour)))
+	var payload map[string]string
+	requireOK(t, json.Unmarshal(events[0].Payload, &payload))
+	if payload["task_id"] != first.ID {
+		t.Fatalf("the first return names %q, want %s", payload["task_id"], first.ID)
+	}
+	// Recording the same fix task again keeps came_back_at.
+	f.setFixTask(f.task.ID, feedbackTime(5*time.Hour))
+	if f.stored().CameBackAt == nil {
+		t.Fatal("recording the same fix task again cleared came_back_at")
+	}
+}
+
+// runFixReturnNotLive proves that a containing answer returns the report
+// while the fix task is not live in the environment: a watcher reports a
+// service whose version does not contain the fix, and the report returns.
+func runFixReturnNotLive(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "not-live")
+	f.env.send(t, 30*time.Minute, feedbackService("api", "abcdef9"))
+	f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+	f.sendStated(time.Hour, "abcdef0")
+	events := cameBackEvents(t, x)
+	if len(events) != 1 {
+		t.Fatalf("came_back events=%+v, want one while the fix is not live", events)
+	}
+	requireCameBack(t, f.stored(), events[0], f.task.ID, store.EnvironmentTime(feedbackTime(time.Hour)))
+}
+
+// runFixReturnEntryAgainstAnswer runs a containing entry and the save of
+// its answer at once. Both are serialized under the report write lock, and
+// whichever runs second makes the four conditions hold: exactly one return,
+// one event, and the entry's count kept.
+func runFixReturnEntryAgainstAnswer(t *testing.T, x Fixture) {
+	for round := range 3 {
+		before := len(cameBackEvents(t, x))
+		f := newFixFixture(t, x, fmt.Sprintf("race-%d", round))
+		began := f.stored()
+		errs := runConcurrently(
+			func() error {
+				_, err := x.Backend.SaveFeedbackFixCheck(x.Context, store.FeedbackFixCheckSave{ReportID: began.ID, Latest: began.Latest, FixTaskID: f.task.ID, MergeCommit: f.merge, Answer: store.FeedbackFixContains, At: feedbackTime(time.Minute)})
+				return err
+			},
+			func() error {
+				return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0")))
+			},
+		)
+		for _, err := range errs {
+			requireOK(t, err)
+		}
+		after := f.stored()
+		events := reportCameBackEvents(t, x, f.report.ID)
+		if after.Count != began.Count+1 || len(cameBackEvents(t, x)) != before+1 || len(events) != 1 || after.CameBackAt == nil || !after.InInbox {
+			t.Fatalf("round %d: count=%d events=%d report=%+v, want the entry kept and one return", round, after.Count, len(events), after)
+		}
+		// Whichever write runs second makes the return. The entry dates it by
+		// its arrival at 1:00:00, and the answer write, whose own time is
+		// 0:01:00 plus the lock wait, dates it by that later arrival.
+		requireCameBack(t, after, events[0], f.task.ID, store.EnvironmentTime(feedbackTime(time.Hour)))
+	}
+}
+
+// runFixReturnLateAnswer is the order the review of round 1 named: a newer
+// entry with the same stated values wins the write order and reopens the
+// report, and then the answer is saved with a time its worker read before
+// that entry arrived. The return and its event are dated by the entry's
+// arrival, not by the older answer time, so the return is not dated before
+// the entry that caused it and equals the reopening's time. The answer keeps
+// its own stored time.
+func runFixReturnLateAnswer(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "late-answer")
+	f.act(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, Reason: "fixed", At: feedbackTime(2 * time.Hour)})
+	// The entry arrives at 4:00:00, after the closing, and reopens the
+	// report. No answer is stored yet, so it returns nothing.
+	entry := f.fixStated("abcdef0")
+	entry.FirstSeen, entry.LastSeen = feedbackReportTimePtr(3*time.Hour), feedbackReportTimePtr(3*time.Hour)
+	f.env.sendReports(t, 4*time.Hour, entry)
+	arrived := store.EnvironmentTime(feedbackTime(4 * time.Hour))
+	reopened := f.stored()
+	if reopened.State != store.FeedbackReportOpen || reopened.ReopenedAt == nil || !reopened.ReopenedAt.Equal(arrived) {
+		t.Fatalf("the entry did not reopen the report at %v: %+v", arrived, reopened)
+	}
+	requireNoReturn(t, x, reopened, 0, "a reopening entry with no answer")
+	// The answer carries 1:00:00, a time read before the entry arrived.
+	answered := feedbackTime(time.Hour)
+	if !f.saveFor(reopened.Latest, store.FeedbackFixContains, "", nil, answered) {
+		t.Fatal("the late save did not apply")
+	}
+	after := f.stored()
+	events := reportCameBackEvents(t, x, f.report.ID)
+	if len(events) != 1 {
+		t.Fatalf("came_back events=%+v, want one", events)
+	}
+	requireCameBack(t, after, events[0], f.task.ID, arrived)
+	if after.ReopenedAt == nil || !after.CameBackAt.Equal(*after.ReopenedAt) {
+		t.Fatalf("came_back_at=%v, reopened_at=%v: want the return at the reopening's time", after.CameBackAt, after.ReopenedAt)
+	}
+	// The answer keeps the save's own time, before the entry's arrival.
+	if entries := f.entries(); len(entries) != 1 || entries[0].At.Before(store.EnvironmentTime(answered)) || !entries[0].At.Before(arrived) {
+		t.Fatalf("stored answer=%+v, want the save's own time from %v and before %v", entries, store.EnvironmentTime(answered), arrived)
+	}
+}
+
+// runFixReturnSameWriteTwice runs the same containing entry twice at once,
+// and the same containing save twice at once: one return each, one event.
+func runFixReturnSameWriteTwice(t *testing.T, x Fixture) {
+	for round := range 3 {
+		before := len(cameBackEvents(t, x))
+		f := newFixFixture(t, x, fmt.Sprintf("entries-%d", round))
+		f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
+		began := f.stored()
+		send := func() error {
+			return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0")))
+		}
+		for _, err := range runConcurrently(send, send) {
+			requireOK(t, err)
+		}
+		if after := f.stored(); after.Count != began.Count+2 || len(cameBackEvents(t, x)) != before+1 || after.CameBackAt == nil {
+			t.Fatalf("round %d: two entries at once: count=%d events=%d", round, after.Count, len(cameBackEvents(t, x))-before)
+		}
+
+		before = len(cameBackEvents(t, x))
+		g := newFixFixture(t, x, fmt.Sprintf("saves-%d", round))
+		g.sendStated(time.Hour, "abcdef0")
+		latest := g.stored().Latest
+		save := func() error {
+			_, err := x.Backend.SaveFeedbackFixCheck(x.Context, store.FeedbackFixCheckSave{ReportID: g.report.ID, Latest: latest, FixTaskID: g.task.ID, MergeCommit: g.merge, Answer: store.FeedbackFixContains, At: feedbackTime(2 * time.Hour)})
+			return err
+		}
+		for _, err := range runConcurrently(save, save) {
+			requireOK(t, err)
+		}
+		if after := g.stored(); len(cameBackEvents(t, x)) != before+1 || after.CameBackAt == nil || len(g.entries()) != 1 {
+			t.Fatalf("round %d: two saves at once: events=%d report=%+v", round, len(cameBackEvents(t, x))-before, after)
+		}
+	}
+}
+
+// runFixReturnAgainstAct runs each write that can return a report against a
+// person's act that the return must never outlast: closing the report, and
+// recording another fix task. Whichever runs first, the result is that of
+// one order, and it is the same for both orders: the act's state stands,
+// the report is out of the Inbox, and a closed report or a replaced fix
+// task holds no stale return. A return recorded first keeps its one event.
+func runFixReturnAgainstAct(t *testing.T, x Fixture) {
+	type writer struct {
+		name  string
+		setup func(f *fixFixture)
+		write func(f *fixFixture) error
+	}
+	writers := []writer{
+		{"the answer", func(f *fixFixture) { f.sendStated(time.Hour, "abcdef0") }, func(f *fixFixture) error {
+			_, err := x.Backend.SaveFeedbackFixCheck(x.Context, store.FeedbackFixCheckSave{ReportID: f.report.ID, Latest: f.report.Latest, FixTaskID: f.task.ID, MergeCommit: f.merge, Answer: store.FeedbackFixContains, At: feedbackTime(2 * time.Hour)})
+			return err
+		}},
+		{"the entry", func(f *fixFixture) { f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute)) }, func(f *fixFixture) error {
+			return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0")))
+		}},
+	}
+	for _, w := range writers {
+		for round := range 3 {
+			t.Run(fmt.Sprintf("%s against closing %d", w.name, round), func(t *testing.T) {
+				f := newFixFixture(t, x, fmt.Sprintf("close-%s-%d", strings.ReplaceAll(w.name, " ", "-"), round))
+				w.setup(f)
+				f.report = f.stored()
+				errs := runConcurrently(
+					func() error { return w.write(f) },
+					func() error {
+						_, err := x.Backend.RecordFeedbackReportAct(actContext(x), store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: f.report.ID, Reason: "fixed", At: feedbackTime(90 * time.Minute)})
+						return err
+					},
+				)
+				for _, err := range errs {
+					requireOK(t, err)
+				}
+				after := f.stored()
+				events := reportCameBackEvents(t, x, f.report.ID)
+				if after.State != store.FeedbackReportClosed || after.InInbox || len(events) > 1 || (len(events) == 1) != (after.CameBackAt != nil) {
+					t.Fatalf("after %s and a close at once: state=%s in_inbox=%v came_back_at=%v events=%d", w.name, after.State, after.InInbox, after.CameBackAt, len(events))
+				}
+			})
+			t.Run(fmt.Sprintf("%s against another fix task %d", w.name, round), func(t *testing.T) {
+				f := newFixFixture(t, x, fmt.Sprintf("fix-%s-%d", strings.ReplaceAll(w.name, " ", "-"), round))
+				w.setup(f)
+				f.report = f.stored()
+				other := feedbackMergedTask(t, x, "app", "", feedbackMergeEventAt("merge.confirmed", feedbackCommit("c6"), feedbackTime(-time.Hour)))
+				errs := runConcurrently(
+					func() error { return w.write(f) },
+					func() error {
+						_, err := x.Backend.RecordFeedbackReportAct(actContext(x), store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: f.report.ID, TaskID: other.ID, At: feedbackTime(90 * time.Minute)})
+						return err
+					},
+				)
+				for _, err := range errs {
+					requireOK(t, err)
+				}
+				after := f.stored()
+				events := reportCameBackEvents(t, x, f.report.ID)
+				if after.FixTaskID != other.ID || after.InInbox || after.CameBackAt != nil || len(events) > 1 {
+					t.Fatalf("after %s and another fix task at once: fix task=%s in_inbox=%v came_back_at=%v events=%d", w.name, after.FixTaskID, after.InInbox, after.CameBackAt, len(events))
+				}
+				for _, event := range events {
+					var payload map[string]any
+					requireOK(t, json.Unmarshal(event.Payload, &payload))
+					if payload["task_id"] != f.task.ID {
+						t.Fatalf("a return names %v, want the earlier fix task %s", payload["task_id"], f.task.ID)
+					}
+				}
+			})
 		}
 	}
 }

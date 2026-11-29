@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -161,7 +162,14 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 		for i, key := range keys {
 			digests[i] = store.FeedbackReportKeyDigest(key)
 		}
-		matched, err := queryFeedbackReports(ctx, tx, `SELECT `+feedbackReportColumns+` FROM feedback_reports WHERE workspace_id=$1 AND environment_id=$2 AND key_digest=ANY($3::text[])`,
+		// The stored reports are read under their row locks, the lock a fix
+		// check's save, an act, and the linking work take, so the plan rests
+		// on the rows as they stand until this request commits: no save or
+		// act lands between the read and the write (component-feedback-reports
+		// invariants 6 and 32). The environment row lock is taken first, as
+		// every report writer that takes both takes them, and the rows are
+		// locked in ID order.
+		matched, err := queryFeedbackReports(ctx, tx, `SELECT `+feedbackReportColumns+` FROM feedback_reports WHERE workspace_id=$1 AND environment_id=$2 AND key_digest=ANY($3::text[]) ORDER BY id FOR UPDATE`,
 			workspaceID, prepared.EnvironmentID, digests)
 		if err != nil {
 			return err
@@ -178,6 +186,20 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 		if err != nil {
 			return err
 		}
+		// The return to the Inbox is decided in the same transaction, with
+		// the merge commit of the fix task of each report that may return
+		// (invariant 32).
+		merges := store.FeedbackFixMerges{}
+		for _, taskID := range plan.ReturnFixTasks() {
+			merged, commit, err := feedbackFixMerge(ctx, tx, workspaceID, taskID)
+			if err != nil {
+				return err
+			}
+			if merged {
+				merges[taskID] = commit
+			}
+		}
+		plan.ApplyReturns(merges)
 		for _, change := range plan.Changes {
 			if err := writeFeedbackReport(ctx, tx, workspaceID, change); err != nil {
 				return err
@@ -217,9 +239,35 @@ func feedbackReportIDTaken(ctx context.Context, tx pgx.Tx, workspaceID string) s
 
 // writeFeedbackReport inserts a new report or writes the members that a
 // later entry changes: the count, the times, latest and the time it
-// arrived, and for a reopening
-// the state, the Inbox flag, the closing, and the reopening.
+// arrived, for a reopening the state, the Inbox flag, the closing, and the
+// reopening, and for a return the Inbox flag and came_back_at.
 func writeFeedbackReport(ctx context.Context, tx pgx.Tx, workspaceID string, change store.FeedbackReportChange) error {
+	if err := writeFeedbackReportEntry(ctx, tx, workspaceID, change); err != nil {
+		return err
+	}
+	if !change.Returned {
+		return nil
+	}
+	return writeFeedbackReportReturn(ctx, tx, workspaceID, change.Report)
+}
+
+// writeFeedbackReportReturn writes the two members a return owns: the Inbox
+// flag and came_back_at (component-feedback-reports invariant 32).
+func writeFeedbackReportReturn(ctx context.Context, tx pgx.Tx, workspaceID string, r store.FeedbackReport) error {
+	if r.CameBackAt == nil {
+		return fmt.Errorf("return of feedback report %s: no came_back_at", r.ID)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE feedback_reports SET in_inbox=true, came_back_at=$3 WHERE workspace_id=$1 AND id=$2`, workspaceID, r.ID, *r.CameBackAt)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("return of feedback report %s: %d rows changed", r.ID, tag.RowsAffected())
+	}
+	return nil
+}
+
+func writeFeedbackReportEntry(ctx context.Context, tx pgx.Tx, workspaceID string, change store.FeedbackReportChange) error {
 	r := change.Report
 	if change.New {
 		var line *int

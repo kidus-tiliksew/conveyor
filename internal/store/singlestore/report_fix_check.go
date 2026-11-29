@@ -147,14 +147,27 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 		if err != nil {
 			return err
 		}
-		if !store.FeedbackFixSaveHolds(report, save, merged, commit) {
+		write := store.PlanFeedbackFixCheckSave(report, save, current, merged, commit, at)
+		if !write.Applied {
 			return nil
 		}
-		check, changed := store.ApplyFeedbackFixCheck(report.FixCheck, current, at)
-		if changed {
-			if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET fix_check_answers=? WHERE workspace_id=? AND id=?`, store.FeedbackFixCheckJSON(check), ws, report.ID); err != nil {
+		if write.Changed {
+			if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET fix_check_answers=? WHERE workspace_id=? AND id=?`, store.FeedbackFixCheckJSON(write.Check), ws, report.ID); err != nil {
 				return err
 			}
+		}
+		// A return writes the Inbox flag and came_back_at and appends its
+		// event in the same transaction, so a failed append writes nothing
+		// (component-feedback-reports invariant 32).
+		if write.Returned {
+			if err := writeFeedbackReportReturn(ctx, tx, ws, write.Report); err != nil {
+				return err
+			}
+			if err := insertWorkspaceEvent(ctx, tx, write.Event); err != nil {
+				return err
+			}
+		}
+		if write.Changed || write.Returned {
 			if err := lock.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
 				return err
 			}

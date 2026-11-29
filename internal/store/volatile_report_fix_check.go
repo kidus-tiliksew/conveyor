@@ -70,7 +70,7 @@ func (m *volatileMemory) ClaimFeedbackFixCheck(ctx context.Context, claim Feedba
 }
 
 // SaveFeedbackFixCheck implements ReportFixCheckStore. The guard, the merge
-// read, and the merge run under the mutex before the write.
+// read, the merge, and the return rule run under the mutex before the write.
 func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save FeedbackFixCheckSave) (bool, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return false, err
@@ -93,13 +93,17 @@ func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save Feedback
 	}
 	report = cloneFeedbackReport(report)
 	merged, commit := m.feedbackFixMergeLocked(workspace, report.FixTaskID)
-	if !FeedbackFixSaveHolds(report, save, merged, commit) {
+	write := PlanFeedbackFixCheckSave(report, save, entry, merged, commit, at)
+	if !write.Applied {
 		return false, nil
 	}
-	check, changed := ApplyFeedbackFixCheck(report.FixCheck, entry, at)
-	if changed {
-		report.FixCheck = &check
-		m.feedbackReportState.reports[scope][key] = cloneFeedbackReport(report)
+	if write.Changed || write.Returned {
+		m.feedbackReportState.reports[scope][key] = cloneFeedbackReport(write.Report)
+	}
+	// A return appends its one event under the same mutex
+	// (component-feedback-reports invariant 32).
+	if write.Returned {
+		m.appendEventLocked(ctx, write.Event)
 	}
 	return true, nil
 }

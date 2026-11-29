@@ -196,6 +196,16 @@ func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch Feedba
 	if err != nil {
 		return err
 	}
+	// The return to the Inbox is decided under the same mutex, with the
+	// merge commits of the fix tasks of the reports that may return
+	// (component-feedback-reports invariant 32).
+	merges := FeedbackFixMerges{}
+	for _, taskID := range plan.ReturnFixTasks() {
+		if ok, commit := m.feedbackFixMergeLocked(workspace, taskID); ok {
+			merges[taskID] = commit
+		}
+	}
+	plan.ApplyReturns(merges)
 	if stored == nil {
 		stored = map[string]FeedbackReport{}
 		m.feedbackReportState.reports[scope] = stored

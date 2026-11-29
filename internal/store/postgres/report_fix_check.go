@@ -97,7 +97,7 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 	workspaceID := workspace(ctx)
 	applied := false
 	waited := time.Now()
-	err = s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		applied = false
 		report, err := lockFeedbackReport(ctx, tx, workspaceID, save.ReportID)
 		if err != nil {
@@ -112,12 +112,23 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 		if err != nil {
 			return err
 		}
-		if !store.FeedbackFixSaveHolds(report, save, merged, commit) {
+		write := store.PlanFeedbackFixCheckSave(report, save, locked, merged, commit, at)
+		if !write.Applied {
 			return nil
 		}
-		check, changed := store.ApplyFeedbackFixCheck(report.FixCheck, locked, at)
-		if changed {
-			if _, err := tx.Exec(ctx, `UPDATE feedback_reports SET fix_check_answers=$3::text::jsonb WHERE workspace_id=$1 AND id=$2`, workspaceID, report.ID, store.FeedbackFixCheckJSON(check)); err != nil {
+		if write.Changed {
+			if _, err := tx.Exec(ctx, `UPDATE feedback_reports SET fix_check_answers=$3::text::jsonb WHERE workspace_id=$1 AND id=$2`, workspaceID, report.ID, store.FeedbackFixCheckJSON(write.Check)); err != nil {
+				return err
+			}
+		}
+		// A return writes the Inbox flag and came_back_at and appends its
+		// event in the same transaction, so a failed append writes nothing
+		// (component-feedback-reports invariant 32).
+		if write.Returned {
+			if err := writeFeedbackReportReturn(ctx, tx, workspaceID, write.Report); err != nil {
+				return err
+			}
+			if err := insertWorkspaceEvent(ctx, q, write.Event); err != nil {
 				return err
 			}
 		}
