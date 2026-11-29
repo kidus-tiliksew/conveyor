@@ -3,7 +3,7 @@ name: Soak
 # Nightly and on-demand SingleStore soak (component-testing-strategy,
 # Configuration). Pull-request CI runs the SingleStore ReviewSummary stress
 # cases at 50 rounds and the peer-check tests on an injected ticker; this job
-# runs the conformance-2 shard, which holds the ReviewSummary suite, at 500
+# runs the conformance-3 shard, which holds the ReviewSummary suite, at 500
 # rounds and the peer-check tests on the real 30-second interval, so a rarer
 # regression shows up here first.
 on:
@@ -53,17 +53,17 @@ jobs:
         env:
           SINGLESTORE_ROOT_PASSWORD: ${{ secrets.SINGLESTORE_ROOT_PASSWORD }}
         run: test -n "$SINGLESTORE_ROOT_PASSWORD" || { echo 'SINGLESTORE_ROOT_PASSWORD repository secret is required' >&2; exit 1; }
-      - name: ReviewSummary stress at 500 rounds (conformance-2)
-        run: make test-integration-singlestore-ci SINGLESTORE_INTEGRATION_SHARD=conformance-2
+      - name: ReviewSummary stress at 500 rounds (conformance-3)
+        run: make test-integration-singlestore-ci SINGLESTORE_INTEGRATION_SHARD=conformance-3
         env:
           CONVEYOR_REVIEW_SUMMARY_STRESS_ROUNDS: "500"
           CONVEYOR_FIXTURE_STATE: ${{ runner.temp }}/soak-stress-fixture
-      # conformance-2 runs one package, so its -run can be replaced by the
-      # peer-check tests alone; its -skip names only conformance suites. It
+      # conformance-3 runs one package, so its -run can be replaced by the
+      # peer-check tests alone. Its -skip names only conformance suites. It
       # runs even when the stress step fails, so one night reports both.
       - name: Peer-check tests on the real interval
         if: ${{ !cancelled() }}
-        run: make test-integration-singlestore-ci SINGLESTORE_INTEGRATION_SHARD=conformance-2 GO_INTEGRATION_FLAGS=-run=^TestSingleStorePeerCheck
+        run: make test-integration-singlestore-ci SINGLESTORE_INTEGRATION_SHARD=conformance-3 GO_INTEGRATION_FLAGS=-run=^TestSingleStorePeerCheck
         env:
           CONVEYOR_PEER_CHECK_REAL_TIME: "1"
           CONVEYOR_FIXTURE_STATE: ${{ runner.temp }}/soak-peer-check-fixture

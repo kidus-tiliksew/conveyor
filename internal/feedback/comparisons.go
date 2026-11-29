@@ -25,6 +25,25 @@ type Work struct {
 	// Logf records each forge failure with its category. It is never nil
 	// after defaults.
 	Logf func(format string, args ...any)
+	// Held reports whether the workspace is under a retry hold at now: a
+	// retry time a rate-limited forge call of the workspace returned that
+	// has not passed (component-production-feedback invariant 28). While it
+	// is, the GitHub repository fill sends nothing. Nil holds nothing.
+	Held func(now time.Time) bool
+	// HoldRateLimit holds the workspace for a rate-limited forge failure
+	// the moment the GitHub repository fill's proof read returns it: until
+	// GitHub's stated time, or for the fallback when it stated none. It is
+	// the same hold that Held reads and that the linking reads set at
+	// their forge boundary (component-production-feedback invariant 28).
+	// Nil holds nothing.
+	HoldRateLimit func(err error)
+}
+
+// CommitProver is a forge that can prove a stored full commit ID in one
+// GitHub repository with exactly one read (github.ProveCommit). A forge
+// without it fills no GitHub repository.
+type CommitProver interface {
+	ProveCommit(ctx context.Context, slug, commit string) (github.CommitProof, error)
 }
 
 // OutcomeWriteTimeout bounds each save of an outcome that a forge call
@@ -50,6 +69,13 @@ func outcomeContext(ctx context.Context) (context.Context, context.CancelFunc) {
 // it, wrapped with GitHub's failure, and each caller stops the rest of its
 // job.
 var ErrRateLimited = errors.New("GitHub rate-limited the request; the rest of the work stays pending")
+
+// ErrWorkspaceHeld marks a rate limit whose workspace hold the work already
+// set at the forge boundary through Work.HoldRateLimit. The job stop then
+// sets no second hold for it, so a hold never outlasts GitHub's time by the
+// fallback because the stop came after that time (component-production-
+// feedback invariant 28).
+var ErrWorkspaceHeld = errors.New("the workspace hold for this rate limit is already set")
 
 // rateLimited wraps a rate-limited forge failure in ErrRateLimited.
 func rateLimited(err error) error {
@@ -143,7 +169,167 @@ func (w Work) ProcessSignal(ctx context.Context, request SignalRequest) error {
 	if request.NoApp || ctx.Err() != nil {
 		return nil
 	}
-	return w.compareSignal(ctx, request, refs)
+	inputs, err := w.Store.ReadFeedbackInputs(ctx, []string{request.Signal.EnvironmentID})
+	if err != nil {
+		return err
+	}
+	if err := w.fillGitHubRepositories(ctx, request, refs, inputs); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return w.compareSignal(ctx, request, refs, inputs)
+}
+
+// fillGitHubRepositories gives each resolved version the signal names that
+// holds no GitHub repository the repository its commit is in, from one read
+// of that commit in the GitHub repository the workspace's configuration
+// gives for its stored repository name now (component-production-feedback
+// invariant 8; component-feedback-reports invariant 13; req-production-
+// feedback AC-1.4). Only a read that returns exactly the stored full commit
+// ID stores the repository, and it changes nothing else. A removed or
+// malformed mapping, a stored commit that is no full commit ID, a workspace
+// without a usable App, and a workspace under a retry hold send nothing and
+// spend nothing. A read the store admits is charged against the workspace's
+// 60 a minute and spends the version's attempt for 10 minutes, whatever it
+// returns. A retry time GitHub states is kept for the version, and a rate
+// limit stops the job and returns ErrRateLimited.
+func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest, refs []store.FeedbackVersionRef, inputs store.FeedbackInputs) error {
+	prover, ok := w.Forge.(CommitProver)
+	if !ok {
+		return nil
+	}
+	stored := map[store.FeedbackVersionRef]store.FeedbackResolution{}
+	for _, resolution := range inputs.Resolutions {
+		stored[resolution.FeedbackVersionRef] = resolution
+	}
+	slugs := map[string]string{}
+	for _, repository := range request.Repositories {
+		slugs[repository.Name] = repository.Slug
+	}
+	for _, ref := range refs {
+		if ctx.Err() != nil {
+			return nil
+		}
+		answer, found := stored[ref]
+		// An unresolved or absent version takes the resolving path, and a
+		// version that holds its GitHub repository needs nothing.
+		if !found || !answer.Resolved() || answer.ResolvedGitHubRepository != "" {
+			continue
+		}
+		// The stored commit and the mapped owner and name are identity.
+		// Each is checked where it is read, and a malformed one proves
+		// nothing and reads nothing.
+		if !store.FeedbackCommitID(answer.ResolvedCommit) {
+			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=skipped reason=malformed_commit", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service))
+			continue
+		}
+		slug := store.FeedbackRepositorySlug(slugs[answer.ResolvedRepository])
+		if slug == "" {
+			continue
+		}
+		// A held workspace gets no token and no admission.
+		if w.Held != nil && w.Held(w.now()) {
+			return nil
+		}
+		if w.ready(ctx) != nil {
+			return nil
+		}
+		// The clock is read after readiness. The store adds the time it
+		// waited for the workspace's admission lock, as the comparison
+		// admission does, and decides and records the attempt at that time.
+		admitted, err := w.Store.AdmitFeedbackFill(ctx, ref, answer.ResolvedCommit, w.now())
+		if err != nil {
+			return err
+		}
+		if !admitted {
+			continue
+		}
+		// Another job can hold the workspace while this one waits for its
+		// admission. The hold is checked again, with the clock read after
+		// the admission, just before the read, so no request starts before
+		// GitHub's time; the admitted attempt is spent and the version waits
+		// its 10 minutes.
+		if w.Held != nil && w.Held(w.now()) {
+			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=deferred reason=workspace_held", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service))
+			return nil
+		}
+		proof, proveErr := prover.ProveCommit(ctx, slug, answer.ResolvedCommit)
+		// A rate limit holds the workspace at once, before any store call
+		// or other wait, so no other job of the workspace sends a request
+		// before GitHub's time while this one saves what it learned.
+		held := false
+		if w.HoldRateLimit != nil && isRateLimited(proveErr) {
+			w.HoldRateLimit(proveErr)
+			held = true
+		}
+		retryAt := proof.RetryAt
+		if proveErr != nil {
+			retryAt = github.StatedRetryAt(proveErr)
+		}
+		// The retry record is a store write. Its failure is logged and
+		// returned beside the forge outcome and never in place of it: a
+		// rate limit still stops the job with ErrRateLimited and GitHub's
+		// time, so the job stop holds the workspace (component-production-
+		// feedback invariant 28).
+		// A retry time is saved when it is still ahead of the clock read
+		// when the read returned, the clock the admission's time comes from.
+		var retryErr error
+		if retryAt.After(w.now()) {
+			if err := recordOutcome(ctx, func(writeCtx context.Context) error { return w.Store.RecordFeedbackFillRetry(writeCtx, ref, retryAt) }); err != nil {
+				retryErr = fmt.Errorf("record the fill retry time: %w", err)
+				w.logf("feedback_fill environment_id=%s service_digest=%s outcome=store_failed step=retry_time error=%v", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), err)
+			}
+		}
+		if proveErr != nil {
+			category := github.ErrorCategory(github.CategorizeError(proveErr))
+			if errors.Is(proveErr, ErrNoGitHubApp) {
+				category = store.FeedbackReasonNoGitHubApp
+			}
+			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=unproven category=%s", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), category)
+			if isRateLimited(proveErr) {
+				limited := rateLimited(proveErr)
+				if held {
+					limited = errors.Join(limited, ErrWorkspaceHeld)
+				}
+				if retryErr != nil {
+					return errors.Join(limited, retryErr)
+				}
+				return limited
+			}
+			if retryErr != nil {
+				return retryErr
+			}
+			continue
+		}
+		if proof.Commit != answer.ResolvedCommit {
+			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=unproven reason=other_commit", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service))
+			if retryErr != nil {
+				return retryErr
+			}
+			continue
+		}
+		// The exact proof stands even when its retry record failed, so the
+		// repository is still stored, and both store failures are returned.
+		var filled bool
+		if err := recordOutcome(ctx, func(writeCtx context.Context) error {
+			var err error
+			filled, err = w.Store.FillFeedbackGitHubRepository(writeCtx, ref, answer.ResolvedCommit, slug)
+			return err
+		}); err != nil {
+			return errors.Join(err, retryErr)
+		}
+		outcome := "filled"
+		if !filled {
+			outcome = "unchanged"
+		}
+		w.logf("feedback_fill environment_id=%s service_digest=%s outcome=%s", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), outcome)
+		if retryErr != nil {
+			return retryErr
+		}
+	}
+	return nil
 }
 
 // ready reports whether the forge can start a request. A forge that cannot,
@@ -165,11 +351,7 @@ func (w Work) ready(ctx context.Context) error {
 // compareSignal compares each resolved version the signal names with the
 // merged tasks of its repository. A rate limit stops it before the next
 // version.
-func (w Work) compareSignal(ctx context.Context, request SignalRequest, refs []store.FeedbackVersionRef) error {
-	inputs, err := w.Store.ReadFeedbackInputs(ctx, []string{request.Signal.EnvironmentID})
-	if err != nil {
-		return err
-	}
+func (w Work) compareSignal(ctx context.Context, request SignalRequest, refs []store.FeedbackVersionRef, inputs store.FeedbackInputs) error {
 	resolved := map[store.FeedbackVersionRef]store.FeedbackResolution{}
 	for _, resolution := range inputs.Resolutions {
 		if resolution.Resolved() {

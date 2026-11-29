@@ -101,7 +101,9 @@ for (const width of widths) {
     await expect(page.getByTestId('oauth-client-dynamic')).toBeVisible()
     await capture(page, 'consent-dynamic', width)
   })
+}
 
+for (const width of widths) {
   test(`visual: invalid request error at ${width} px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
     await mockConsentScreen(page, {
@@ -120,7 +122,9 @@ for (const width of widths) {
     await expect(page.getByRole('form', { name: 'Password sign-in' })).toBeVisible()
     await capture(page, 'sign-in-return', width)
   })
+}
 
+for (const width of widths) {
   test(`visual: onboarding with a return path at ${width} px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
     await mockConsentScreen(page, { status: 200, json: consentView })
@@ -144,7 +148,9 @@ for (const width of widths) {
     await page.getByTestId('connect-agent-token-option').scrollIntoViewIfNeeded()
     await capture(page, 'settings-token-option', width)
   })
+}
 
+for (const width of widths) {
   test(`visual: Settings welcome card at ${width} px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 1400 })
     await mockSettingsPage(page)

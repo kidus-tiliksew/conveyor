@@ -257,7 +257,10 @@ func runFeedbackJob(job feedbackJob) {
 	if job.linking {
 		forge = &feedbackAttemptForge{inner: forge, env: job.env, workspace: job.workspace}
 	}
-	work := feedback.Work{Store: backend, Forge: forge, Now: job.env.clock, Logf: log.Printf}
+	// The GitHub repository fill honors the workspace's retry hold, which
+	// the rate limit of any job of the workspace sets
+	// (component-production-feedback invariants 8 and 28).
+	work := feedback.Work{Store: backend, Forge: forge, Now: job.env.clock, Logf: log.Printf, Held: job.env.forgeHeld(job.workspace), HoldRateLimit: job.env.holdRateLimit(job.workspace)}
 	if job.signal == nil {
 		// A rate limit on a branch read stops the job before any comparison
 		// starts. The branches not read and every comparison stay eligible
@@ -291,7 +294,9 @@ func logFeedbackJobStop(workspace, step string, err error) {
 // rate-limited, so the linking work of the workspace sends no request and
 // asks for no comparison before it, and then logs the stop.
 func recordFeedbackJobStop(env feedbackJobEnv, workspace, step string, err error) {
-	if errors.Is(err, feedback.ErrRateLimited) {
+	// A rate limit whose hold the work already set at the forge boundary
+	// is only logged, so the hold stays at GitHub's time.
+	if errors.Is(err, feedback.ErrRateLimited) && !errors.Is(err, feedback.ErrWorkspaceHeld) {
 		env.backoff.recordRateLimit(workspace, err, env.clock())
 	}
 	logFeedbackJobStopAt(workspace, step, err)
@@ -472,6 +477,25 @@ func (b *feedbackTokenBackoff) record(workspace string, err error, now time.Time
 	b.until[workspace] = feedbackTokenFailure{err: err, until: until}
 }
 
+// forgeHeld returns the check of the workspace's retry hold at a time the
+// caller read once.
+func (env feedbackJobEnv) forgeHeld(workspace string) func(time.Time) bool {
+	return func(now time.Time) bool {
+		_, held := env.backoff.forgeHold(workspace, now)
+		return held
+	}
+}
+
+// holdRateLimit returns the setter of the workspace's retry hold that the
+// GitHub repository fill calls at its proof boundary: the existing backoff,
+// at the time the rate limit returned, as the linking reads set it at
+// theirs.
+func (env feedbackJobEnv) holdRateLimit(workspace string) func(error) {
+	return func(err error) {
+		env.backoff.recordRateLimit(workspace, err, env.clock())
+	}
+}
+
 // lazyForge returns the job's forge. A test forge is used as is. Otherwise
 // the forge binds the workspace App's installation token at its first
 // request (DEC-59(3)).
@@ -528,6 +552,20 @@ func (f *lazyFeedbackForge) ReadCommit(ctx context.Context, slug, ref string) (s
 	return forge.ReadCommit(ctx, slug, ref)
 }
 
+// ProveCommit implements feedback.CommitProver through the installation
+// token the forge binds.
+func (f *lazyFeedbackForge) ProveCommit(ctx context.Context, slug, commit string) (github.CommitProof, error) {
+	forge, err := f.acquire(ctx)
+	if err != nil {
+		return github.CommitProof{}, err
+	}
+	prover, ok := forge.(feedback.CommitProver)
+	if !ok {
+		return github.CommitProof{}, &github.Error{Category: github.ForgeRequest, Err: errors.New("the forge cannot prove a commit")}
+	}
+	return prover.ProveCommit(ctx, slug, commit)
+}
+
 func (f *lazyFeedbackForge) Compare(ctx context.Context, slug, base, head string, arrived int) (feedback.CompareResult, error) {
 	forge, err := f.acquire(ctx)
 	if err != nil {
@@ -553,6 +591,12 @@ type githubFeedbackForge struct {
 
 func (f githubFeedbackForge) ReadCommit(ctx context.Context, slug, ref string) (string, error) {
 	return github.ReadCommit(github.WithCredential(ctx, f.token, f.identity), slug, ref)
+}
+
+// ProveCommit implements feedback.CommitProver: one read of the full commit
+// ID with the workspace's installation token, and no repository read.
+func (f githubFeedbackForge) ProveCommit(ctx context.Context, slug, commit string) (github.CommitProof, error) {
+	return github.ProveCommit(github.WithCredential(ctx, f.token, f.identity), slug, commit)
 }
 
 func (f githubFeedbackForge) Compare(ctx context.Context, slug, base, head string, arrived int) (feedback.CompareResult, error) {

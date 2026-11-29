@@ -691,17 +691,24 @@ test('a detail refresh refreshes an opted-in card stripe', async ({ page }) => {
   await expect(stripe).toHaveAttribute('data-status', 'done')
 })
 
-for (const theme of ['light', 'dark'] as const) {
-  test(`cards render in the ${theme} theme`, async ({ page }) => {
-    await page.addInitScript((value) => localStorage.setItem('conveyor-theme', value), theme)
-    await mockBoard(page)
-    await page.goto('/')
-    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
-    const operator = cardFor(page, 'Confirm the dashboard proposal')
-    await expect(operator.locator('[data-status-mark="operator"]')).toBeVisible()
-    await expect(operator.locator('[data-next-action-label]')).toHaveClass(/text-attention/)
-  })
+// The light and the dark theme, one test each.
+async function expectCardsInTheme(page: Page, theme: 'light' | 'dark') {
+  await page.addInitScript((value) => localStorage.setItem('conveyor-theme', value), theme)
+  await mockBoard(page)
+  await page.goto('/')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+  const operator = cardFor(page, 'Confirm the dashboard proposal')
+  await expect(operator.locator('[data-status-mark="operator"]')).toBeVisible()
+  await expect(operator.locator('[data-next-action-label]')).toHaveClass(/text-attention/)
 }
+
+test('cards render in the light theme', async ({ page }) => {
+  await expectCardsInTheme(page, 'light')
+})
+
+test('cards render in the dark theme', async ({ page }) => {
+  await expectCardsInTheme(page, 'dark')
+})
 
 test.describe('at 390 px', () => {
   test.use({ viewport: { width: 390, height: 844 } })
