@@ -357,11 +357,12 @@ SINGLESTORE_CONFORMANCE_SUITES_1 = $(call singlestore_pattern_list, \
 	ReviewPolicyStatuses RiskRatings TaskDetailReads Verification)
 SINGLESTORE_CONFORMANCE_SUITES_2 = $(call singlestore_pattern_list, \
 	ActivityMarkerReviewRounds BoardConformance CommandRefusals \
-	ContextFreshness Crates DocumentationGate FeatureRetirement \
+	ContextFreshness Crates DocumentationGate FeatureRetirement Feedback \
 	FeedbackReportActs FeedbackReportLinking FeedbackReports \
-	HeadRiskOrders InvitationSessions PlanningReads ProjectionReads \
-	RequirementDetailReads Requirements StagePreferences SystemDesignDrift \
-	TaskApprovals TaskStartOver WorkOrders WorkspaceControl)
+	HeadRiskOrders InvitationSessions Monitor PlanningReads \
+	ProjectionReads RequirementDetailReads Requirements StagePreferences \
+	SystemDesignDrift TaskApprovals TaskStartOver WorkOrders \
+	WorkspaceControl)
 SINGLESTORE_INTEGRATION_PACKAGES_conformance-1 = ./internal/store/singlestore
 SINGLESTORE_INTEGRATION_RUN_conformance-1 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_1))$$
 SINGLESTORE_INTEGRATION_TIMEOUT_conformance-1 = 20m
