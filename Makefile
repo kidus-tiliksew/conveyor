@@ -351,17 +351,17 @@ SINGLESTORE_CONFORMANCE_TEST = ^TestSingleStoreConformanceIntegration$$
 singlestore_pattern_space := $(subst ,, )
 singlestore_pattern_list = $(subst $(singlestore_pattern_space),|,$(strip $(1)))
 SINGLESTORE_CONFORMANCE_SUITES_1 = $(call singlestore_pattern_list, \
-	ArtifactRepair Blueprint ChangeNotices CommandRefusals \
-	DocumentationGate FeatureRetirement FeedbackReports HeadRiskOrders \
-	PlanRiskOrders PlanningReads ReconcileReads RequirementDetailReads \
-	ReviewPolicyStatuses StagePreferences TaskApprovals TaskDetailReads \
-	Verification)
+	AutomaticPublicationRecovery ChangeNotices CheckStatusDeadline \
+	EventRecency FeedbackStatus ListPages MonitorPullRequestEvents OAuth \
+	PlanningBundles RepositoryInstall RequirementInsight \
+	ReviewPolicyStatuses RiskRatings TaskDetailReads Verification)
 SINGLESTORE_CONFORMANCE_SUITES_2 = $(call singlestore_pattern_list, \
-	ActivityMarkerReviewRounds ApprovalRefresh ClaimFailureStall \
-	ContextFreshness Decisions Feedback FeedbackReportActs \
-	FeedbackReportLinking GitHubApps InvitationSessions Lineage NextAction \
-	ReferenceDocuments RequirementInsight ReviewFailFast RiskRatings \
-	SystemDesignDrift TaskStartOver Tokens WorkOrders WorkspaceControl)
+	ActivityMarkerReviewRounds BoardConformance CommandRefusals \
+	ContextFreshness Crates DocumentationGate FeatureRetirement \
+	FeedbackReportActs FeedbackReportLinking FeedbackReports \
+	HeadRiskOrders InvitationSessions PlanningReads ProjectionReads \
+	RequirementDetailReads Requirements StagePreferences SystemDesignDrift \
+	TaskApprovals TaskStartOver WorkOrders WorkspaceControl)
 SINGLESTORE_INTEGRATION_PACKAGES_conformance-1 = ./internal/store/singlestore
 SINGLESTORE_INTEGRATION_RUN_conformance-1 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_1))$$
 SINGLESTORE_INTEGRATION_TIMEOUT_conformance-1 = 20m
