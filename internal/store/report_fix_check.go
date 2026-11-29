@@ -301,8 +301,10 @@ type FeedbackFixSaveWrite struct {
 //     rule of invariant 32 is applied to the report with that answer. A save
 //     that keeps an answer already stored applies no rule: the write that
 //     stored it, or the entry that made the rule hold, applied it then. A
-//     return is dated by the save, the stored time of the answer, and
-//     appends one came_back event with the system as its actor.
+//     return is dated by the answer write (FeedbackFixReturnTime): the
+//     stored time of the answer, or the qualifying entry's stored arrival
+//     when that is later, and appends one came_back event at that time
+//     with the system as its actor.
 func PlanFeedbackFixCheckSave(report FeedbackReport, save FeedbackFixCheckSave, entry FeedbackFixCheckEntry, merged bool, mergeCommit string, at time.Time) FeedbackFixSaveWrite {
 	if !FeedbackFixSaveHolds(report, save, merged, mergeCommit) {
 		return FeedbackFixSaveWrite{}
@@ -315,11 +317,29 @@ func PlanFeedbackFixCheckSave(report FeedbackReport, save FeedbackFixCheckSave, 
 		write.Report.FixCheck = &check
 	}
 	if !answered && entry.Answer != "" && FeedbackReportReturns(write.Report, mergeCommit, at) {
-		returnFeedbackReport(&write.Report, entry.At)
+		returnFeedbackReport(&write.Report, FeedbackFixReturnTime(write.Report, entry.At))
 		write.Returned = true
 		write.Event = FeedbackReportCameBackEventFor(write.Report)
 	}
 	return write
+}
+
+// FeedbackFixReturnTime is the time an answer write dates a return with: the
+// answer's stored time, or the stored arrival of the report's latest entry,
+// the entry that qualifies the return, when that is later. A worker reads its
+// clock before it calls the store, and the lock wait that
+// FeedbackFixLockedTime adds does not cover the time before the call, so a
+// newer entry with the same stated values can commit in that gap with a
+// later arrival. The return then takes that arrival, so it is never dated
+// before the entry that caused it, and a reopening by that entry, dated by
+// the same arrival, comes before it by the tie rule of invariant 19
+// (component-feedback-reports invariants 19 and 32). The stored time of the
+// answer itself is unchanged.
+func FeedbackFixReturnTime(report FeedbackReport, answeredAt time.Time) time.Time {
+	if report.LatestArrivedAt != nil && report.LatestArrivedAt.After(answeredAt) {
+		return *report.LatestArrivedAt
+	}
+	return answeredAt
 }
 
 // ApplyFeedbackFixCheck merges one entry into the stored check at the exact

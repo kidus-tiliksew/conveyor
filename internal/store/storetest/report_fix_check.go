@@ -58,6 +58,7 @@ func runFeedbackReportFixCheck(t *testing.T, factory Factory) {
 		{"ReturnEntryAgainstAnswer", runFixReturnEntryAgainstAnswer},
 		{"ReturnSameWriteTwice", runFixReturnSameWriteTwice},
 		{"ReturnAgainstAPersonsAct", runFixReturnAgainstAct},
+		{"ReturnByALateAnswer", runFixReturnLateAnswer},
 	} {
 		t.Run(c.name, func(t *testing.T) { c.run(t, factory.fresh(t, nil)) })
 	}
@@ -1220,7 +1221,51 @@ func runFixReturnEntryAgainstAnswer(t *testing.T, x Fixture) {
 		if after.Count != began.Count+1 || len(cameBackEvents(t, x)) != before+1 || len(events) != 1 || after.CameBackAt == nil || !after.InInbox {
 			t.Fatalf("round %d: count=%d events=%d report=%+v, want the entry kept and one return", round, after.Count, len(events), after)
 		}
-		requireCameBack(t, after, events[0], f.task.ID, *after.CameBackAt)
+		// Whichever write runs second makes the return. The entry dates it by
+		// its arrival at 1:00:00, and the answer write, whose own time is
+		// 0:01:00 plus the lock wait, dates it by that later arrival.
+		requireCameBack(t, after, events[0], f.task.ID, store.EnvironmentTime(feedbackTime(time.Hour)))
+	}
+}
+
+// runFixReturnLateAnswer is the order the review of round 1 named: a newer
+// entry with the same stated values wins the write order and reopens the
+// report, and then the answer is saved with a time its worker read before
+// that entry arrived. The return and its event are dated by the entry's
+// arrival, not by the older answer time, so the return is not dated before
+// the entry that caused it and equals the reopening's time. The answer keeps
+// its own stored time.
+func runFixReturnLateAnswer(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "late-answer")
+	f.act(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, Reason: "fixed", At: feedbackTime(2 * time.Hour)})
+	// The entry arrives at 4:00:00, after the closing, and reopens the
+	// report. No answer is stored yet, so it returns nothing.
+	entry := f.fixStated("abcdef0")
+	entry.FirstSeen, entry.LastSeen = feedbackReportTimePtr(3*time.Hour), feedbackReportTimePtr(3*time.Hour)
+	f.env.sendReports(t, 4*time.Hour, entry)
+	arrived := store.EnvironmentTime(feedbackTime(4 * time.Hour))
+	reopened := f.stored()
+	if reopened.State != store.FeedbackReportOpen || reopened.ReopenedAt == nil || !reopened.ReopenedAt.Equal(arrived) {
+		t.Fatalf("the entry did not reopen the report at %v: %+v", arrived, reopened)
+	}
+	requireNoReturn(t, x, reopened, 0, "a reopening entry with no answer")
+	// The answer carries 1:00:00, a time read before the entry arrived.
+	answered := feedbackTime(time.Hour)
+	if !f.saveFor(reopened.Latest, store.FeedbackFixContains, "", nil, answered) {
+		t.Fatal("the late save did not apply")
+	}
+	after := f.stored()
+	events := reportCameBackEvents(t, x, f.report.ID)
+	if len(events) != 1 {
+		t.Fatalf("came_back events=%+v, want one", events)
+	}
+	requireCameBack(t, after, events[0], f.task.ID, arrived)
+	if after.ReopenedAt == nil || !after.CameBackAt.Equal(*after.ReopenedAt) {
+		t.Fatalf("came_back_at=%v, reopened_at=%v: want the return at the reopening's time", after.CameBackAt, after.ReopenedAt)
+	}
+	// The answer keeps the save's own time, before the entry's arrival.
+	if entries := f.entries(); len(entries) != 1 || entries[0].At.Before(store.EnvironmentTime(answered)) || !entries[0].At.Before(arrived) {
+		t.Fatalf("stored answer=%+v, want the save's own time from %v and before %v", entries, store.EnvironmentTime(answered), arrived)
 	}
 }
 

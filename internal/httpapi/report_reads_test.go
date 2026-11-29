@@ -844,4 +844,29 @@ func TestFeedbackReportInboxFields(t *testing.T) {
 	if both.ReopenedAt == nil || both.CameBackAt == nil || !both.ReopenedAt.Equal(*both.CameBackAt) || served["in_inbox_reason"] != "came_back" || served["in_inbox_since"] != both.CameBackAt.UTC().Format(time.RFC3339Nano) {
 		t.Fatalf("a report reopened and returned by one entry=%+v served=%v", both, served)
 	}
+	// A late answer: its worker read its clock before a newer entry with the
+	// same stated values arrived, and that entry reopened the report first.
+	// The return takes the entry's arrival, so the served reason is
+	// came_back at the reopening's time, not reopened.
+	stated := func(entry *store.FeedbackReportEntry) { entry.Repository, entry.Commit = "app", "abcdef0" }
+	late := h.storeReport("late", stated)
+	lateMerge := readsCommit("e2")
+	lateFix := h.merged(h.ctx, lateMerge, "")
+	h.advance(time.Second)
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: late.ID, TaskID: lateFix.ID})
+	answeredAt := h.clock()
+	h.advance(time.Second)
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: late.ID, Reason: "done"})
+	late = h.storeReport("late", stated)
+	arrived := store.EnvironmentTime(h.clock()).UTC().Format(time.RFC3339Nano)
+	if late.ReopenedAt == nil || late.CameBackAt != nil {
+		t.Fatalf("the newer entry did not reopen the report without a return: %+v", late)
+	}
+	if applied, err := h.st.SaveFeedbackFixCheck(h.ctx, store.FeedbackFixCheckSave{ReportID: late.ID, Latest: late.Latest, FixTaskID: lateFix.ID, MergeCommit: lateMerge, Answer: store.FeedbackFixContains, At: answeredAt}); err != nil || !applied {
+		t.Fatalf("save the late answer: applied=%v err=%v", applied, err)
+	}
+	served = h.detail(late.ID)
+	if served["in_inbox_reason"] != "came_back" || served["in_inbox_since"] != arrived || served["came_back_at"] != arrived || served["reopened_at"] != arrived {
+		t.Fatalf("a report returned by a late answer=%v, want came_back at the entry's arrival %s", served, arrived)
+	}
 }

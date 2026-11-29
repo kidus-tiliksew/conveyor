@@ -353,7 +353,9 @@ Conveyor applies this rule in the write that records an entry and in the write
 that stores an answer, whichever makes the four hold. A return sets `in_inbox`,
 stores `came_back_at`, and appends one `feedback_report.came_back` event, in
 that write's transaction. A return by an entry is dated by the request's
-arrival. A return by an answer is dated by the time the answer is stored.
+arrival. A return by an answer is dated by the time the answer is stored, or by
+the arrival of the entry that the answer is for when that arrival is later, so
+a return is never dated before the entry that caused it.
 
 - A report returns once for each fix task. While it holds `came_back_at`, a
   later entry or answer records nothing: no event, no notice, and no change of
