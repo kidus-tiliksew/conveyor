@@ -13,7 +13,7 @@ import (
 )
 
 // TestFeedbackFixCheckTimesFollowTheirOwnEvents covers review round 2: each
-// time the fix check stores is read when its own event happens. The job
+// time the fix check stores dates its own event. The job
 // clock moves 20 seconds during a forge read. The claim's next attempt
 // counts from the claim; the saved reason's time is read after the outcome
 // exists, so the reason is kept for its full interval from the save; and a
@@ -85,7 +85,7 @@ func TestFeedbackFixCheckTimesFollowTheirOwnEvents(t *testing.T) {
 	}
 }
 
-// arrivalStore moves the harness clock while the report route checks the
+// arrivalStore runs during while the report route checks the
 // repositories, a step between the request's arrival and its store write.
 type arrivalStore struct {
 	store.Backend
@@ -97,28 +97,43 @@ func (s *arrivalStore) CheckFeedbackReportRepositories(ctx context.Context, batc
 	return s.Backend.CheckFeedbackReportRepositories(ctx, batch)
 }
 
-// TestFeedbackReportArrivalReadWhenStored proves that the time the latest
-// entry arrived is read when the entry is stored: the clock moves 20 seconds
-// between the request's arrival and the store write, and the stored time
-// follows the write, while the arrival still dates the report's other times.
-func TestFeedbackReportArrivalReadWhenStored(t *testing.T) {
+// TestFeedbackReportDelayedWriteKeepsArrival covers review round 3: the time
+// the latest entry arrived is the request's arrival, read before the key is
+// checked (component-feedback-reports invariant 4; FX-1). The request
+// arrives, a person records a fix task 10 seconds later, and the request's
+// write is stored 20 seconds after its arrival. The stored time stays the
+// arrival, so the entry does not count as reported after the fix task
+// (invariant 32).
+func TestFeedbackReportDelayedWriteKeepsArrival(t *testing.T) {
 	h := newFixHarness(t)
-	const moved = 20 * time.Second
-	h.server.Store = &arrivalStore{Backend: h.st, during: func() { h.advance(moved) }}
+	task := h.fixTask("acme/app", fixMerge)
+	report := h.storeReport("crash", func(entry *store.FeedbackReportEntry) { entry.Repository, entry.Commit = "app", fixResolved[:7] })
+	var recorded time.Time
+	h.server.Store = &arrivalStore{Backend: h.st, during: func() {
+		h.advance(10 * time.Second)
+		recorded = h.clock()
+		h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: report.ID, TaskID: task.ID, At: recorded})
+		h.advance(10 * time.Second)
+	}}
 	h.advance(feedbackSignalWindow)
 	arrived := h.clock()
-	response := h.sendReport(h.key.Value, reportBody(reportEntryJSON("crash", `"repository":"app","commit":"abcdef0"`)))
+	response := h.sendReport(h.key.Value, reportBody(reportEntryJSON("crash", `"repository":"app","commit":"`+fixResolved[:7]+`"`)))
 	var answer map[string]time.Time
 	if response.Code != http.StatusAccepted || json.Unmarshal(response.Body.Bytes(), &answer) != nil || !answer["accepted_at"].Equal(store.EnvironmentTime(arrived)) {
 		t.Fatalf("report status=%d body=%s, want 202 accepted at the arrival %v", response.Code, response.Body, arrived)
 	}
 	h.settle()
-	report := h.reportByKey("crash")
-	storedFrom := arrived.Add(moved)
-	if report.LatestArrivedAt == nil || report.LatestArrivedAt.Before(store.EnvironmentTime(storedFrom)) || !report.LatestArrivedAt.Before(storedFrom.Add(time.Second)) {
-		t.Fatalf("latest arrival=%v, want the store write's time from %v, not the arrival %v", report.LatestArrivedAt, storedFrom, arrived)
+	if !h.clock().Equal(arrived.Add(20 * time.Second)) {
+		t.Fatalf("clock=%v, want the write 20 seconds after the arrival %v", h.clock(), arrived)
 	}
-	if !report.CreatedAt.Equal(store.EnvironmentTime(arrived)) || !report.LastSeen.Equal(store.EnvironmentTime(arrived)) {
-		t.Fatalf("created_at=%v last_seen=%v, want the arrival %v", report.CreatedAt, report.LastSeen, arrived)
+	stored := h.reportByKey("crash")
+	if stored.LatestArrivedAt == nil || !stored.LatestArrivedAt.Equal(store.EnvironmentTime(arrived)) {
+		t.Fatalf("latest arrival=%v, want the request's arrival %v, not its write", stored.LatestArrivedAt, arrived)
+	}
+	if !stored.LastSeen.Equal(store.EnvironmentTime(arrived)) {
+		t.Fatalf("last_seen=%v, want the arrival %v", stored.LastSeen, arrived)
+	}
+	if stored.FixTaskID != task.ID || stored.FixTaskSetAt == nil || !stored.FixTaskSetAt.Equal(store.EnvironmentTime(recorded)) || !stored.LatestArrivedAt.Before(*stored.FixTaskSetAt) {
+		t.Fatalf("fix task %q recorded at %v, latest arrival %v: the entry counts as reported after the fix task", stored.FixTaskID, stored.FixTaskSetAt, stored.LatestArrivedAt)
 	}
 }

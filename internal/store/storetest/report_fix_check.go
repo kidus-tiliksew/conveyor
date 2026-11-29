@@ -491,41 +491,46 @@ func runFixCheckStaleSaves(t *testing.T, x Fixture) {
 	})
 }
 
-// runFixCheckLatestArrival proves that every entry stores, as the time the
-// latest entry arrived, the moment it is stored: the request's RecordingAt,
-// read after its arrival, plus the store's wait for its lock. The arrival
-// still dates the report's other times. It holds also for an entry that
-// states no commit and no version and one with an older last-seen time.
+// runFixCheckLatestArrival proves that every entry stores its request's
+// arrival as the time the latest entry arrived (component-feedback-reports
+// invariant 4; FX-1), also one that states no commit and no version and one
+// with an older last-seen time. A write that is stored after a fix task is
+// recorded, for a request that arrived before it, keeps the earlier arrival,
+// so the entry does not count as reported after the fix task (invariant 32).
 func runFixCheckLatestArrival(t *testing.T, x Fixture) {
-	env := newFeedbackEnvironment(t, x, "Production arrivals", "watcher")
-	requireStoredAt := func(name string, report store.FeedbackReport, recording time.Time) {
+	requireArrival := func(name string, report store.FeedbackReport, arrived time.Time) {
 		t.Helper()
-		if report.LatestArrivedAt == nil || report.LatestArrivedAt.Before(store.EnvironmentTime(recording)) || !report.LatestArrivedAt.Before(recording.Add(time.Second)) {
-			t.Fatalf("%s: latest arrival=%v, want the store time from %v", name, report.LatestArrivedAt, recording)
+		if report.LatestArrivedAt == nil || !report.LatestArrivedAt.Equal(store.EnvironmentTime(arrived)) {
+			t.Fatalf("%s: latest arrival=%v, want the request's arrival %v", name, report.LatestArrivedAt, store.EnvironmentTime(arrived))
 		}
 	}
-	// The clock moves 20 seconds between the arrival and the store call.
-	first := env.reportBatch(0, reportEntry("crash"))
-	first.RecordingAt = feedbackTime(20 * time.Second)
-	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, first))
-	report := env.reportByKey(t, "crash")
-	requireStoredAt("a new report", report, first.RecordingAt)
-	if !report.CreatedAt.Equal(store.EnvironmentTime(feedbackTime(0))) || !report.LastSeen.Equal(store.EnvironmentTime(feedbackTime(0))) {
-		t.Fatalf("created_at=%v last_seen=%v, want the arrival", report.CreatedAt, report.LastSeen)
-	}
+	env := newFeedbackEnvironment(t, x, "Production arrivals", "watcher")
+	env.sendReports(t, 0, reportEntry("crash"))
+	requireArrival("a new report", env.reportByKey(t, "crash"), feedbackTime(0))
 	older := reportEntry("crash")
 	older.FirstSeen, older.LastSeen = feedbackReportTimePtr(-2*time.Hour), feedbackReportTimePtr(-time.Hour)
-	later := env.reportBatch(time.Minute, older)
-	later.RecordingAt = feedbackTime(time.Minute + 20*time.Second)
-	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, later))
-	report = env.reportByKey(t, "crash")
-	requireStoredAt("a later entry with an older last-seen time", report, later.RecordingAt)
+	env.sendReports(t, time.Minute, older)
+	report := env.reportByKey(t, "crash")
+	requireArrival("a later entry with an older last-seen time", report, feedbackTime(time.Minute))
 	if !report.LastSeen.Equal(store.EnvironmentTime(feedbackTime(0))) {
 		t.Fatalf("last_seen=%v moved back", report.LastSeen)
 	}
-	// Without a recording time the arrival is the base.
-	env.sendReports(t, 2*time.Minute, reportEntry("crash"))
-	requireStoredAt("an entry with no recording time", env.reportByKey(t, "crash"), feedbackTime(2*time.Minute))
+
+	// A request arrives at 2:00, a person records a fix task at 2:10, and
+	// the request's write is stored after the act.
+	f := newFixFixture(t, x, "delayed")
+	arrived := feedbackTime(2 * time.Minute)
+	recorded := arrived.Add(10 * time.Second)
+	other := feedbackMergedTask(t, x, "app", "", feedbackMergeEventAt("merge.confirmed", feedbackCommit("b3"), feedbackTime(-time.Hour)))
+	f.setFixTask(other.ID, recorded)
+	entry := reportEntry("delayed")
+	entry.Repository, entry.Commit = "app", "abcdef0"
+	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(2*time.Minute, entry)))
+	report = f.stored()
+	requireArrival("a write stored after the fix task", report, arrived)
+	if report.FixTaskID != other.ID || report.FixTaskSetAt == nil || !report.FixTaskSetAt.Equal(store.EnvironmentTime(recorded)) || !report.LatestArrivedAt.Before(*report.FixTaskSetAt) {
+		t.Fatalf("latest arrival=%v, fix task recorded at %v: the entry counts as reported after the fix task", report.LatestArrivedAt, report.FixTaskSetAt)
+	}
 }
 
 // runFixCheckIsolation proves that the claim, the save, and the due list

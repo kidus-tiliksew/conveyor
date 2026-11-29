@@ -195,10 +195,11 @@ func feedbackFixStoredNoSooner(at time.Time) time.Time {
 }
 
 // FeedbackFixLockedTime is the time a claim or a save decides with and
-// records, and the time a report entry is stored with as the time the latest
-// entry arrived: the caller's clock read immediately before the call plus the
-// real time the backend spent from waited, at the start of the call, until it
-// held the lock that stores it. A
+// records: the caller's clock read immediately before the call plus the real
+// time the backend spent from waited, at the start of the call, until it held
+// the report write lock. A claim is taken, and a save stores, at that moment
+// (component-feedback-reports invariant 31). A report entry is not dated this
+// way: it stores its request's arrival (invariant 4). A
 // call that waits for the lock therefore never decides or records a time
 // older than the moment it holds the lock, as FeedbackAdmissionTime does for
 // an admission. It keeps the exact time; a stored time is cut or rounded only

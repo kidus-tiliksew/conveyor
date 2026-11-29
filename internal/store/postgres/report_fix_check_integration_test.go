@@ -60,7 +60,7 @@ AND column_name IN ('latest_arrived_at','fix_check_answers','fix_check_next_atte
 		t.Fatalf("reports=%+v err=%v", reports, err)
 	}
 	report := reports[0]
-	if report.LatestArrivedAt == nil || report.LatestArrivedAt.Before(store.EnvironmentTime(arrived)) || !report.LatestArrivedAt.Before(arrived.Add(time.Second)) {
+	if report.LatestArrivedAt == nil || !report.LatestArrivedAt.Equal(store.EnvironmentTime(arrived)) {
 		t.Fatalf("latest arrival=%v", report.LatestArrivedAt)
 	}
 	signature := func() string {

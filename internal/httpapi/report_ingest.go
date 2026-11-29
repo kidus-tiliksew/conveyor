@@ -105,11 +105,6 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 	// reservation and opens no window, so an immediate resend is admitted
 	// (component-feedback-reports, Refusals; component-persistence invariant
 	// 8).
-	// The time the latest entry arrived is read when the entries are
-	// stored: this clock read, just before the write, plus the store's wait
-	// for its lock. The arrival dates everything else the request causes
-	// (component-feedback-reports invariant 4).
-	batch.RecordingAt = s.feedbackNow()
 	if err := backend.RecordFeedbackReports(r.Context(), batch); err != nil {
 		writeFeedbackReportError(w, r, err)
 		return

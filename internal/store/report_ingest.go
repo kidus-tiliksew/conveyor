@@ -104,14 +104,7 @@ type FeedbackReportBatch struct {
 	EnvironmentID string
 	KeyID         string
 	ArrivedAt     time.Time
-	// RecordingAt is the route's clock read immediately before it hands the
-	// request to the store. A backend adds the real time it waits for the
-	// lock that serializes the environment's writes (FeedbackFixLockedTime),
-	// so the time the latest entry arrived is read when the entry is stored,
-	// under that lock, and no earlier step of the request dates it. Zero
-	// means the arrival.
-	RecordingAt time.Time
-	Entries     []FeedbackReportEntry
+	Entries       []FeedbackReportEntry
 }
 
 // FeedbackReportVersion is the repository, commit, and version an entry
@@ -585,15 +578,10 @@ func PlanFeedbackReports(ctx context.Context, prepared PreparedFeedbackReports, 
 	if added > 0 && open+added > MaxOpenFeedbackReports {
 		return FeedbackReportPlan{}, ErrOpenReportLimit
 	}
-	// Every entry sets latest, so each one stores the time the latest entry
-	// arrived, also when it states no commit and no version or an older
-	// last-seen time (invariants 6 and 30). That time is the moment the
-	// entry is stored: the backend's RecordingAt, read under the write lock,
-	// and never earlier than the arrival.
+	// Every entry sets latest, so each one stores the request's arrival as
+	// the time the latest entry arrived, also when it states no commit and
+	// no version or an older last-seen time (invariants 6 and 30).
 	arrivedAt := EnvironmentTime(arrived)
-	if prepared.RecordingAt.After(arrived) {
-		arrivedAt = EnvironmentTime(prepared.RecordingAt)
-	}
 	draw, assigned := feedbackReportIDDraw(ctx), map[string]bool{}
 	plan := FeedbackReportPlan{Changes: make([]FeedbackReportChange, 0, len(prepared.Entries))}
 	for i, entry := range prepared.Entries {
@@ -641,22 +629,6 @@ func PlanFeedbackReports(ctx context.Context, prepared PreparedFeedbackReports, 
 		plan.Changes = append(plan.Changes, change)
 	}
 	return plan, nil
-}
-
-// feedbackReportRecordingBase is the clock read a backend adds its lock
-// wait to: the route's RecordingAt, or the arrival when the caller set none.
-func feedbackReportRecordingBase(batch FeedbackReportBatch) time.Time {
-	if batch.RecordingAt.IsZero() {
-		return batch.ArrivedAt
-	}
-	return batch.RecordingAt
-}
-
-// FeedbackReportRecordingTime is the time a backend stores a request's
-// entries at, once it holds the write lock: the base clock read plus the
-// real time spent from waited until the lock is held.
-func FeedbackReportRecordingTime(batch FeedbackReportBatch, waited time.Time) time.Time {
-	return FeedbackFixLockedTime(feedbackReportRecordingBase(batch), waited)
 }
 
 // FeedbackReportRedactionsJSON renders the removals for a durable backend's
