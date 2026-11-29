@@ -491,6 +491,7 @@ test('a crate with no environment shows the page as before and reads on no timer
 // with its delay and the clock times it was armed, fired, or cleared. It also
 // records each GET of a watched read path with its clock time at dispatch.
 interface RefreshTimer {
+  id: number
   delay: number
   armedAt: number
   firedAt?: number
@@ -505,12 +506,12 @@ interface Probe {
 }
 
 // watchPendingReads installs the probe. Call it after page.clock.install, so
-// the probe wraps the fake timers. The refresh hook arms a timer of 10 or 60
-// seconds, and the probe knows it by that delay and by the hook module in the
-// stack.
+// the probe wraps the fake timers. The probe records every timer whose direct
+// caller is the refresh hook module, whatever its delay. A timer that a
+// refresh callback starts deeper in TanStack Query has another direct caller.
 async function watchPendingReads(page: Page, readPaths: string[]) {
   await page.addInitScript((paths: string[]) => {
-    type Timer = { delay: number; armedAt: number; firedAt?: number; clearedAt?: number }
+    type Timer = { id: number; delay: number; armedAt: number; firedAt?: number; clearedAt?: number }
     const holder = window as unknown as {
       __liveStatusProbe?: { clockFirst: boolean; timers: Timer[]; reads: { path: string; at: number }[] }
     }
@@ -525,12 +526,12 @@ async function watchPendingReads(page: Page, readPaths: string[]) {
     const innerSet = window.setTimeout
     const innerClear = window.clearTimeout
     const probeSet = (handler: TimerHandler, delay?: number, ...args: unknown[]) => {
-      const refresh =
-        typeof handler === 'function' &&
-        (delay === 10_000 || delay === 60_000) &&
-        (new Error().stack ?? '').includes('use-live-status-refresh')
-      if (!refresh) return innerSet.call(window, handler, delay, ...args)
-      const timer: Timer = { delay, armedAt: Date.now() }
+      // Stack line 0 is the message, line 1 is probeSet, and line 2 is the
+      // direct caller.
+      const caller = (new Error().stack ?? '').split('\n')[2] ?? ''
+      if (typeof handler !== 'function' || !caller.includes('use-live-status-refresh'))
+        return innerSet.call(window, handler, delay, ...args)
+      const timer: Timer = { id: probe.timers.length, delay: delay ?? 0, armedAt: Date.now() }
       probe.timers.push(timer)
       const id = innerSet.call(
         window,
@@ -628,9 +629,11 @@ const surfaces: Surface[] = [
 ]
 
 // pauseForPendingReads installs the clock, pauses it before the page starts,
-// and installs the probe for every surface's read path.
+// and installs the probe for every surface's read path. The pause target is
+// 60 seconds after the install time, so setup latency does not pass it. No
+// page has started yet, so no timer is due before it.
 async function pauseForPendingReads(page: Page) {
-  await page.clock.install({ time: new Date('2026-11-26T09:59:59Z') })
+  await page.clock.install({ time: new Date('2026-11-26T09:59:00Z') })
   await page.clock.pauseAt(new Date('2026-11-26T10:00:00Z'))
   await watchPendingReads(
     page,
@@ -735,7 +738,7 @@ async function step(read: PendingReads, ms: number, reads: 0 | 1, handled?: (pag
   const sent = surfaceReads(after, surface)
   expect(sent).toHaveLength(dispatched + 1)
   expect(sent.at(-1)?.at).toBe(due)
-  expect(after.timers.find((item) => item.armedAt === timer?.armedAt && item.delay === timer?.delay)?.firedAt).toBe(due)
+  expect(after.timers.find((item) => item.id === timer?.id)?.firedAt).toBe(due)
   expect(surface.reads(state)).toBe(routed + 1)
   if (handled) expect(liveTimer(after)).toBeUndefined()
   anchorAt(read, after)
