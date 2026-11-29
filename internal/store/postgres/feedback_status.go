@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -145,7 +146,7 @@ func (s *Store) AdmitFeedbackComparisons(ctx context.Context, keys []store.Feedb
 	workspaceID := workspace(ctx)
 	var admitted []store.FeedbackComparisonKey
 	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
-		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('feedback_admissions:' || $1, 0))`, workspaceID); err != nil {
+		if err := lockFeedbackAdmissions(ctx, tx, workspaceID); err != nil {
 			return err
 		}
 		// The time is read after the lock is held, so a call that waited
@@ -154,8 +155,8 @@ func (s *Store) AdmitFeedbackComparisons(ctx context.Context, keys []store.Feedb
 		if _, err := tx.Exec(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=$1 AND admitted_at <= $2`, workspaceID, now.Add(-store.FeedbackAttemptMemory)); err != nil {
 			return err
 		}
-		var used int
-		if err := tx.QueryRow(ctx, `SELECT count(*) FROM feedback_admissions WHERE workspace_id=$1 AND admitted_at > $2`, workspaceID, now.Add(-store.FeedbackComparisonWindow)).Scan(&used); err != nil {
+		used, err := countFeedbackAdmissions(ctx, tx, workspaceID, now)
+		if err != nil {
 			return err
 		}
 		attempts := map[store.FeedbackComparisonKey]time.Time{}
@@ -366,4 +367,138 @@ WHERE t.workspace_id=$1 AND t.state='merged'
 	}
 	store.SortFeedbackMergedTasks(out)
 	return out, nil
+}
+
+// lockFeedbackAdmissions takes the transaction advisory lock that
+// serializes every admission of one workspace.
+func lockFeedbackAdmissions(ctx context.Context, tx pgx.Tx, workspaceID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('feedback_admissions:' || $1, 0))`, workspaceID)
+	return err
+}
+
+// countFeedbackAdmissions counts the workspace's requests admitted in the
+// minute before now. A fill retry time is no request and is never counted.
+func countFeedbackAdmissions(ctx context.Context, tx pgx.Tx, workspaceID string, now time.Time) (int, error) {
+	var used int
+	err := tx.QueryRow(ctx, `SELECT count(*) FROM feedback_admissions WHERE workspace_id=$1 AND admitted_at > $2 AND repository <> $3`,
+		workspaceID, now.Add(-store.FeedbackComparisonWindow), store.FeedbackFillRetryRepository).Scan(&used)
+	return used, err
+}
+
+// readFeedbackAdmission reads the time stored for one admission key.
+func readFeedbackAdmission(ctx context.Context, tx pgx.Tx, workspaceID string, key store.FeedbackComparisonKey) (time.Time, bool, error) {
+	var at time.Time
+	err := tx.QueryRow(ctx, `SELECT admitted_at FROM feedback_admissions WHERE workspace_id=$1 AND repository=$2 AND base_commit=$3 AND head_ref=$4`,
+		workspaceID, key.Repository, key.Base, key.Head).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return store.EnvironmentTime(at), true, nil
+}
+
+// feedbackFillEligibleSQL selects a stored answer that a fill of the commit
+// can change: resolved to exactly that commit and holding no GitHub
+// repository.
+const feedbackFillEligibleSQL = `workspace_id=$1 AND environment_id=$2 AND service_digest=$3 AND version_digest=$4 AND resolved_commit=$5 AND resolved_commit <> '' AND COALESCE(resolved_github_repository, '') = ''`
+
+// AdmitFeedbackFill implements store.FeedbackStatusStore. The workspace
+// admission lock serializes it with AdmitFeedbackComparisons, so the
+// allowance and the version's 10-minute limit hold across workers and
+// replicas.
+func (s *Store) AdmitFeedbackFill(ctx context.Context, ref store.FeedbackVersionRef, commit string, now time.Time) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AdmitFeedbackFill")
+	if err := store.CheckFeedbackFill(ref, commit); err != nil {
+		return false, err
+	}
+	waited, asked := time.Now(), now
+	attemptKey, retryKey := store.FeedbackFillKeys(ref)
+	workspaceID := workspace(ctx)
+	admitted := false
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		admitted = false
+		if err := lockFeedbackAdmissions(ctx, tx, workspaceID); err != nil {
+			return err
+		}
+		// The time is read after the lock is held, as
+		// AdmitFeedbackComparisons reads it, so a call that waited counts
+		// and records when its request can start.
+		now := store.FeedbackAdmissionTime(asked, waited)
+		store.FeedbackFillLockHeld(ctx)
+		// Admissions older than the attempt memory lapse, as in
+		// AdmitFeedbackComparisons, and a retry time that has passed lapses.
+		if _, err := tx.Exec(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=$1 AND admitted_at <= $2`, workspaceID, now.Add(-store.FeedbackAttemptMemory)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=$1 AND repository=$2 AND base_commit=$3 AND head_ref=$4 AND admitted_at <= $5`,
+			workspaceID, retryKey.Repository, retryKey.Base, retryKey.Head, now); err != nil {
+			return err
+		}
+		var eligible bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM feedback_resolutions WHERE `+feedbackFillEligibleSQL+`)`,
+			workspaceID, ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), ref.Digest(), commit).Scan(&eligible); err != nil || !eligible {
+			return err
+		}
+		used, err := countFeedbackAdmissions(ctx, tx, workspaceID, now)
+		if err != nil {
+			return err
+		}
+		last, attempted, err := readFeedbackAdmission(ctx, tx, workspaceID, attemptKey)
+		if err != nil {
+			return err
+		}
+		retryAt, _, err := readFeedbackAdmission(ctx, tx, workspaceID, retryKey)
+		if err != nil {
+			return err
+		}
+		if !store.FeedbackFillAdmissible(now, attempted, last, retryAt, used) {
+			return nil
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO feedback_admissions (workspace_id, repository, base_commit, head_ref, admitted_at) VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (workspace_id, repository, base_commit, head_ref) DO UPDATE SET admitted_at=EXCLUDED.admitted_at`, workspaceID, attemptKey.Repository, attemptKey.Base, attemptKey.Head, now); err != nil {
+			return err
+		}
+		admitted = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return admitted, nil
+}
+
+// RecordFeedbackFillRetry implements store.FeedbackStatusStore. One
+// statement keeps the later time when two outcomes race.
+func (s *Store) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	ctx = dbmetrics.WithReadLabel(ctx, "RecordFeedbackFillRetry")
+	if ref.EnvironmentID == "" || ref.Service == "" || retryAt.IsZero() {
+		return fmt.Errorf("a feedback fill retry time needs its environment, its service, and a time")
+	}
+	_, retryKey := store.FeedbackFillKeys(ref)
+	_, err := s.boundary.Exec(ctx, `INSERT INTO feedback_admissions (workspace_id, repository, base_commit, head_ref, admitted_at) VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (workspace_id, repository, base_commit, head_ref) DO UPDATE SET admitted_at=GREATEST(feedback_admissions.admitted_at, EXCLUDED.admitted_at)`,
+		workspace(ctx), retryKey.Repository, retryKey.Base, retryKey.Head, store.EnvironmentTime(retryAt))
+	return err
+}
+
+// FillFeedbackGitHubRepository implements store.FeedbackStatusStore. One
+// guarded statement sets only the GitHub repository, so a changed commit or
+// a repository another job stored first makes it a no-op.
+func (s *Store) FillFeedbackGitHubRepository(ctx context.Context, ref store.FeedbackVersionRef, commit, slug string) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "FillFeedbackGitHubRepository")
+	if err := store.CheckFeedbackFill(ref, commit); err != nil {
+		return false, err
+	}
+	canonical := store.FeedbackRepositorySlug(slug)
+	if canonical == "" {
+		return false, fmt.Errorf("a feedback fill needs an owner/name GitHub repository")
+	}
+	tag, err := s.boundary.Exec(ctx, `UPDATE feedback_resolutions SET resolved_github_repository=$6 WHERE `+feedbackFillEligibleSQL,
+		workspace(ctx), ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), ref.Digest(), commit, canonical)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
