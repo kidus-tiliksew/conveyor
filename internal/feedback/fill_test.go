@@ -431,3 +431,103 @@ func TestFillAgainstAnOrdinaryResolution(t *testing.T) {
 		t.Fatalf("proofs=%d, want none for a version resolved with its repository", prover.proofCount())
 	}
 }
+
+// failingFillStore fails the named store calls of the fill step.
+type failingFillStore struct {
+	store.FeedbackStore
+	admit, retry, fill error
+}
+
+func (s failingFillStore) AdmitFeedbackFill(ctx context.Context, ref store.FeedbackVersionRef, commit string, now time.Time) (bool, error) {
+	if s.admit != nil {
+		return false, s.admit
+	}
+	return s.FeedbackStore.AdmitFeedbackFill(ctx, ref, commit, now)
+}
+
+func (s failingFillStore) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	if s.retry != nil {
+		return s.retry
+	}
+	return s.FeedbackStore.RecordFeedbackFillRetry(ctx, ref, retryAt)
+}
+
+func (s failingFillStore) FillFeedbackGitHubRepository(ctx context.Context, ref store.FeedbackVersionRef, commit, slug string) (bool, error) {
+	if s.fill != nil {
+		return false, s.fill
+	}
+	return s.FeedbackStore.FillFeedbackGitHubRepository(ctx, ref, commit, slug)
+}
+
+// TestFillStoreFailuresKeepTheForgeOutcome covers review round 1 finding 2
+// and every other store call of the fill step: a store failure is
+// returned and logged, and it never replaces or drops the forge outcome
+// the job stop needs. A rate limit with a failed retry record still
+// returns ErrRateLimited with GitHub's time, so the job stop holds the
+// workspace; an exact proof still stores its repository when only its
+// retry record failed; and a failed admission sends no read.
+func TestFillStoreFailuresKeepTheForgeOutcome(t *testing.T) {
+	down := errors.New("store unavailable")
+	for _, tc := range []struct {
+		name   string
+		store  failingFillStore
+		answer func(slug, commit string) (github.CommitProof, error)
+		// read is whether the proof read is sent; limited whether the job
+		// stops with ErrRateLimited at GitHub's time; slug the stored
+		// repository after the run; logged whether the store failure is
+		// logged by the fill step.
+		read, limited, logged bool
+		slug                  string
+	}{
+		{name: "rate limit with a failed retry record", store: failingFillStore{retry: down}, answer: failWith(github.RateLimitedError(statusBase.Add(time.Second+30*time.Minute), errors.New("rate limit"))), read: true, limited: true, logged: true},
+		{name: "status failure with a failed retry record", store: failingFillStore{retry: down}, answer: failWith(&github.Error{Category: github.ForgeStatus, RetryAt: statusBase.Add(time.Second + 20*time.Minute), Err: errors.New("unavailable")}), read: true, logged: true},
+		{name: "another commit with a failed retry record", store: failingFillStore{retry: down}, answer: func(string, string) (github.CommitProof, error) {
+			return github.CommitProof{Commit: sha("fff"), RetryAt: statusBase.Add(time.Second + 20*time.Minute)}, nil
+		}, read: true, logged: true},
+		{name: "exact commit with a failed retry record", store: failingFillStore{retry: down}, answer: func(_, commit string) (github.CommitProof, error) {
+			return github.CommitProof{Commit: commit, RetryAt: statusBase.Add(time.Second + 20*time.Minute)}, nil
+		}, read: true, logged: true, slug: "acme/conveyor"},
+		{name: "exact commit with a failed fill write", store: failingFillStore{fill: down}, read: true},
+		{name: "failed admission", store: failingFillStore{admit: down}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFillFixture(t)
+			if tc.answer != nil {
+				f.prover.answerWith(tc.answer)
+			}
+			tc.store.FeedbackStore = f.st
+			signal := f.record()
+			work := f.fillWork()
+			work.Store = tc.store
+			err := work.ProcessSignal(f.ctx, SignalRequest{Signal: signal, Environment: f.environment, Repositories: f.repos})
+			if !errors.Is(err, down) {
+				t.Fatalf("err=%v, want the store failure reported", err)
+			}
+			if limited := errors.Is(err, ErrRateLimited); limited != tc.limited {
+				t.Fatalf("err=%v rate limited=%v, want %v", err, limited, tc.limited)
+			}
+			if tc.limited {
+				if retryAt, ok := github.RateLimitRetryAt(err); !ok || !retryAt.Equal(statusBase.Add(time.Second+30*time.Minute)) {
+					t.Fatalf("retry time %v ok=%v, want GitHub's time kept", retryAt, ok)
+				}
+			}
+			if got := f.prover.proofCount(); got != map[bool]int{true: 1, false: 0}[tc.read] {
+				t.Fatalf("proofs=%d, want read %v", got, tc.read)
+			}
+			if got := f.stored().ResolvedGitHubRepository; got != tc.slug {
+				t.Fatalf("stored repository=%q, want %q", got, tc.slug)
+			}
+			logged := false
+			f.mu.Lock()
+			for _, line := range f.logs {
+				if strings.Contains(line, "outcome=store_failed step=retry_time") {
+					logged = true
+				}
+			}
+			f.mu.Unlock()
+			if logged != tc.logged {
+				t.Fatalf("logs=%v, want the retry store failure logged %v", f.logs, tc.logged)
+			}
+		})
+	}
+}

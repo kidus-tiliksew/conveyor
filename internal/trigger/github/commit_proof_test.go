@@ -2,7 +2,9 @@ package github
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -110,5 +112,102 @@ func TestProveCommitRefusesInputBeforeAnyRequest(t *testing.T) {
 	}
 	if sent != 0 {
 		t.Fatalf("%d requests sent for refused input", sent)
+	}
+}
+
+// TestProveCommitFollowsNoRedirect covers review round 1 finding 1: the
+// configured repository answers the proof with a redirect of each kind to
+// another repository that holds the exact commit. The proof sends exactly
+// one request, never reads the other repository, answers a forge_status
+// failure that proves nothing, and keeps the retry time the redirect
+// stated. The ordinary commit read still follows the redirect, as before.
+func TestProveCommitFollowsNoRedirect(t *testing.T) {
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var asked, moved atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.EscapedPath() {
+				case "/repos/acme/app/commits/" + feedbackSHA:
+					asked.Add(1)
+					w.Header().Set("Location", "/repos/other/moved/commits/"+feedbackSHA)
+					w.Header().Set("Retry-After", "120")
+					w.WriteHeader(status)
+				case "/repos/other/moved/commits/" + feedbackSHA:
+					moved.Add(1)
+					fmt.Fprint(w, `{"sha":"`+feedbackSHA+`"}`)
+				default:
+					t.Errorf("request %s", r.URL.EscapedPath())
+				}
+			}))
+			defer server.Close()
+			before := time.Now()
+			proof, err := proveCommit(t.Context(), "acme/app", feedbackSHA, newRESTRunner(server.Client(), server.URL, "workspace-token", "workspace demo GitHub App"))
+			if asked.Load() != 1 || moved.Load() != 0 {
+				t.Fatalf("requests asked=%d moved=%d, want one request and no read of the other repository", asked.Load(), moved.Load())
+			}
+			if ErrorCategory(err) != ForgeStatus || HTTPStatus(err) != status || proof != (CommitProof{}) {
+				t.Fatalf("proof=%+v err=%v category %q status %d, want a forge_status failure with status %d", proof, err, ErrorCategory(err), HTTPStatus(err), status)
+			}
+			if retryAt := StatedRetryAt(err); retryAt.Before(before.Add(119*time.Second)) || retryAt.After(time.Now().Add(121*time.Second)) {
+				t.Fatalf("retry time %v, want the redirect's stated 120 seconds", retryAt)
+			}
+			// The ordinary commit read keeps the client's redirect behavior.
+			if status == http.StatusMovedPermanently {
+				commit, err := readCommit(t.Context(), "acme/app", feedbackSHA, newRESTRunner(server.Client(), server.URL, "workspace-token", "workspace demo GitHub App"))
+				if err != nil || commit != feedbackSHA || moved.Load() != 1 {
+					t.Fatalf("ordinary read commit=%q err=%v moved=%d, want it to follow the redirect", commit, err, moved.Load())
+				}
+			}
+		})
+	}
+}
+
+// TestProveCommitIsNeverResent covers the rest of the proof's request
+// path: GitHub reads the proof on a connection the client used before and
+// closes it without an answer. Go's transport sends a replayable request
+// again on a new connection in that case, as the ordinary commit read
+// shows. The proof goes out on a connection of its own, so it is sent
+// exactly once and answers forge_request.
+func TestProveCommitIsNeverResent(t *testing.T) {
+	var proofs, warm atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.EscapedPath() {
+		case "/repos/acme/app/commits/warm":
+			warm.Add(1)
+			fmt.Fprint(w, `{"sha":"`+feedbackSHA+`"}`)
+		case "/repos/acme/app/commits/" + feedbackSHA:
+			proofs.Add(1)
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		default:
+			t.Errorf("request %s", r.URL.EscapedPath())
+		}
+	}))
+	defer server.Close()
+	run := newRESTRunner(server.Client(), server.URL, "workspace-token", "workspace demo GitHub App")
+	// The control: an ordinary read on a reused connection is sent twice.
+	if _, err := readCommit(t.Context(), "acme/app", "warm", run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCommit(t.Context(), "acme/app", feedbackSHA, run); err == nil {
+		t.Fatal("the ordinary read of a closed connection answered")
+	}
+	if proofs.Load() != 2 {
+		t.Fatalf("ordinary read requests=%d, want the transport to resend it once", proofs.Load())
+	}
+	proofs.Store(0)
+	if _, err := readCommit(t.Context(), "acme/app", "warm", run); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := proveCommit(t.Context(), "acme/app", feedbackSHA, run)
+	if proofs.Load() != 1 {
+		t.Fatalf("proof requests=%d, want exactly one", proofs.Load())
+	}
+	if ErrorCategory(err) != ForgeRequest || proof != (CommitProof{}) {
+		t.Fatalf("proof=%+v err=%v category %q, want forge_request", proof, err, ErrorCategory(err))
 	}
 }

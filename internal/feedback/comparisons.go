@@ -230,44 +230,65 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 		if !admitted {
 			continue
 		}
-		proof, err := prover.ProveCommit(ctx, slug, answer.ResolvedCommit)
+		proof, proveErr := prover.ProveCommit(ctx, slug, answer.ResolvedCommit)
 		retryAt := proof.RetryAt
-		if err != nil {
-			retryAt = github.StatedRetryAt(err)
+		if proveErr != nil {
+			retryAt = github.StatedRetryAt(proveErr)
 		}
+		// The retry record is a store write. Its failure is logged and
+		// returned beside the forge outcome and never in place of it: a
+		// rate limit still stops the job with ErrRateLimited and GitHub's
+		// time, so the job stop holds the workspace (component-production-
+		// feedback invariant 28).
+		var retryErr error
 		if retryAt.After(now) {
 			if err := recordOutcome(ctx, func(writeCtx context.Context) error { return w.Store.RecordFeedbackFillRetry(writeCtx, ref, retryAt) }); err != nil {
-				return err
+				retryErr = fmt.Errorf("record the fill retry time: %w", err)
+				w.logf("feedback_fill environment_id=%s service_digest=%s outcome=store_failed step=retry_time error=%v", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), err)
 			}
 		}
-		if err != nil {
-			category := github.ErrorCategory(github.CategorizeError(err))
-			if errors.Is(err, ErrNoGitHubApp) {
+		if proveErr != nil {
+			category := github.ErrorCategory(github.CategorizeError(proveErr))
+			if errors.Is(proveErr, ErrNoGitHubApp) {
 				category = store.FeedbackReasonNoGitHubApp
 			}
 			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=unproven category=%s", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), category)
-			if isRateLimited(err) {
-				return rateLimited(err)
+			if isRateLimited(proveErr) {
+				if retryErr != nil {
+					return errors.Join(rateLimited(proveErr), retryErr)
+				}
+				return rateLimited(proveErr)
+			}
+			if retryErr != nil {
+				return retryErr
 			}
 			continue
 		}
 		if proof.Commit != answer.ResolvedCommit {
 			w.logf("feedback_fill environment_id=%s service_digest=%s outcome=unproven reason=other_commit", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service))
+			if retryErr != nil {
+				return retryErr
+			}
 			continue
 		}
+		// The exact proof stands even when its retry record failed, so the
+		// repository is still stored, and both store failures are returned.
 		var filled bool
 		if err := recordOutcome(ctx, func(writeCtx context.Context) error {
 			var err error
 			filled, err = w.Store.FillFeedbackGitHubRepository(writeCtx, ref, answer.ResolvedCommit, slug)
 			return err
 		}); err != nil {
-			return err
+			return errors.Join(err, retryErr)
 		}
 		outcome := "filled"
 		if !filled {
 			outcome = "unchanged"
 		}
 		w.logf("feedback_fill environment_id=%s service_digest=%s outcome=%s", ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), outcome)
+		if retryErr != nil {
+			return retryErr
+		}
 	}
 	return nil
 }

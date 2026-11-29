@@ -1524,7 +1524,10 @@ type CommitProof struct {
 // token bound in ctx (component-production-feedback invariants 8 and 9;
 // DEC-149(4)). It is the proof mode of ReadCommit: it reads no repository
 // to tell a missing commit from missing access, so a 404 or a 422 is a
-// forge_status failure that proves nothing. A malformed or missing commit
+// forge_status failure that proves nothing. It follows no redirect: a 3xx
+// of any kind is a forge_status failure with its stated retry time, so no
+// other repository can answer for the one asked. The request is never sent
+// a second time (restFirstResponse). A malformed or missing commit
 // ID in a successful answer is a forge_response failure. Whatever it
 // returns carries the retry time its response stated: CommitProof.RetryAt
 // on an answer, StatedRetryAt on a failure, including a refused status
@@ -1538,7 +1541,10 @@ func proveCommit(ctx context.Context, repo, commit string, run ghRunner) (Commit
 	if !lineChangeSlug(repo) || !fullCommitID(commit) {
 		return CommitProof{}, &Error{Category: ForgeRequest, Err: errors.New("a commit proof needs a repository slug and a full commit ID")}
 	}
-	enveloped, err := run(ctx, "api", "repos/"+repo+"/commits/"+commit, graphqlRetryEnvelope)
+	// One request, answered by the first response: a redirect to another
+	// repository is a forge_status failure that proves nothing, never an
+	// answer from that repository.
+	enveloped, err := run(ctx, "api", "repos/"+repo+"/commits/"+commit, graphqlRetryEnvelope, restFirstResponse)
 	var signals graphqlEnvelope
 	if len(enveloped) > 0 && json.Unmarshal(enveloped, &signals) != nil {
 		signals = graphqlEnvelope{}

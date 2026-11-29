@@ -228,7 +228,7 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 	}
 	method, endpoint, accept := http.MethodGet, "", "application/vnd.github+json"
 	fields := map[string]any{}
-	paginate, slurp, envelope := false, false, false
+	paginate, slurp, envelope, first := false, false, false, false
 	// maxPages bounds a --paginate walk; 0 leaves it unbounded. A walk that
 	// reaches the bound while GitHub still names a next page fails instead of
 	// returning a truncated list, so a caller never reads absence from pages
@@ -252,6 +252,8 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 			}
 		case graphqlRetryEnvelope:
 			envelope = true
+		case restFirstResponse:
+			first = true
 		case "--paginate":
 			paginate = true
 		case "--slurp":
@@ -286,7 +288,13 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 		// As for the GraphQL call, the envelope comes back whenever GitHub
 		// answered, also beside the error of a refused status or of a body
 		// that could not be read. No answer has no signals.
-		raw, signals, err := c.exchange(ctx, method, endpoint, accept, fields)
+		api := c
+		if first {
+			own := *c
+			own.http = c.firstResponseClient()
+			api = &own
+		}
+		raw, signals, err := api.exchange(ctx, method, endpoint, accept, fields)
 		if !signals.Received {
 			return nil, err
 		}
@@ -372,6 +380,37 @@ func nextLink(header string) string {
 // the line read and the commit proof pass it. Every other caller gets the
 // body alone, as before.
 const graphqlRetryEnvelope = "--retry-envelope"
+
+// restFirstResponse is the flag with which the commit proof asks one REST
+// read to answer from the first response GitHub sends to exactly that
+// request: no redirect is followed, whatever its status, and the request
+// goes out on a connection of its own, so the transport never sends it a
+// second time after a reused connection fails (component-production-
+// feedback invariant 8). Only the commit proof passes it; every other read
+// keeps the client's own redirect and connection behavior.
+const restFirstResponse = "--first-response"
+
+// firstResponseClient is the client of a restFirstResponse read: the
+// configured client with redirects refused, so a 3xx comes back as the
+// answer with its own retry signals, and, when its transport is Go's
+// *http.Transport (the production default), a copy of that transport with
+// keep-alives off, so no connection is reused and its retry of a request
+// written on a reused connection cannot happen. Another RoundTripper is
+// used as configured.
+func (c *restClient) firstResponseClient() *http.Client {
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if base, ok := transport.(*http.Transport); ok {
+		own := base.Clone()
+		own.DisableKeepAlives = true
+		client.Transport = own
+	}
+	return &client
+}
 
 // graphqlEnvelope is the answer of a GraphQL call made with
 // graphqlRetryEnvelope: the body as GitHub sent it, and the signals of the
