@@ -2546,7 +2546,9 @@ test.describe('the selection rule after an act on a report', () => {
     // 200 starts, which still lists report A.
     retitleB(setup.fixture, 'Payment queue after the act')
     const reads = setup.harness.inboxRequests.length
-    await reportDetail(page).getByRole('button', { name: /Confirm the link/ }).click()
+    await reportDetail(page)
+      .getByRole('button', { name: /Confirm the link/ })
+      .click()
     await expect.poll(() => actsSent(setup.harness).length).toBe(1)
     expect(new URL(actsSent(setup.harness)[0].url()).pathname).toBe(`/v1/feedback-reports/${REPORT_A}/links`)
     await expect.poll(() => setup.harness.inboxRequests.length).toBeGreaterThan(reads)
