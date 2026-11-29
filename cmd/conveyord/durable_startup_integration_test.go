@@ -76,7 +76,13 @@ func TestConveyordDurableStartupIntegration(t *testing.T) {
 			// The file names only the backend, as conveyor init writes it, and the
 			// environment value is padded: the checks below open raw itself and
 			// find what this daemon wrote (req-deployment-and-releases AC-2.3).
-			daemon := start(t, "  "+raw+" \n", cfgPath, 45*time.Second)
+			// This first start runs every migration. SingleStore migrations take
+			// close to 45 seconds on CI runners, so its first start gets 120.
+			firstStart := 45 * time.Second
+			if name == "singlestore" {
+				firstStart = 120 * time.Second
+			}
+			daemon := start(t, "  "+raw+" \n", cfgPath, firstStart)
 			if code, body := daemon.post(t, "/v1/workspaces", durableStartupToken, `{"id":"created","name":"Created","document":{"repos":[]}}`); code != http.StatusCreated {
 				t.Fatalf("create workspace status=%d body=%s", code, body)
 			}
