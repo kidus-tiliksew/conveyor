@@ -39,6 +39,7 @@ func (s *Store) ClaimFeedbackFixCheck(ctx context.Context, claim store.FeedbackF
 	}
 	var report store.FeedbackReport
 	claimed := false
+	waited := time.Now()
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		claimed = false
 		lock, locked, err := lockFeedbackReport(ctx, tx, ws, claim.ReportID)
@@ -46,10 +47,14 @@ func (s *Store) ClaimFeedbackFixCheck(ctx context.Context, claim store.FeedbackF
 			return err
 		}
 		report = locked
-		if !store.FeedbackFixCheckClaimable(report, claim) {
+		// The claim decides and records at the moment it holds the
+		// workspace environment claim.
+		current := claim
+		current.Now = store.FeedbackFixLockedTime(claim.Now, waited)
+		if !store.FeedbackFixCheckClaimable(report, current) {
 			return nil
 		}
-		next := store.FeedbackFixCheckNextAttempt(claim.Now)
+		next := store.FeedbackFixCheckNextAttempt(current.Now)
 		if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET fix_check_next_attempt_at=? WHERE workspace_id=? AND id=?`, next, ws, claim.ReportID); err != nil {
 			return err
 		}
@@ -126,12 +131,18 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 		return false, err
 	}
 	applied := false
+	waited := time.Now()
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		applied = false
 		lock, report, err := lockFeedbackReport(ctx, tx, ws, save.ReportID)
 		if err != nil {
 			return err
 		}
+		// The save records and drops expired reasons at the moment it
+		// holds the workspace environment claim.
+		at := store.FeedbackFixLockedTime(save.At, waited)
+		current := entry
+		current.At = store.EnvironmentTime(at)
 		merged, commit, err := feedbackFixMerge(ctx, tx, ws, report.FixTaskID)
 		if err != nil {
 			return err
@@ -139,7 +150,7 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 		if !store.FeedbackFixSaveHolds(report, save, merged, commit) {
 			return nil
 		}
-		check, changed := store.ApplyFeedbackFixCheck(report.FixCheck, entry, save.At)
+		check, changed := store.ApplyFeedbackFixCheck(report.FixCheck, current, at)
 		if changed {
 			if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET fix_check_answers=? WHERE workspace_id=? AND id=?`, store.FeedbackFixCheckJSON(check), ws, report.ID); err != nil {
 				return err

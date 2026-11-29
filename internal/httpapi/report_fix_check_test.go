@@ -333,7 +333,9 @@ func TestFeedbackFixCheckOutcomes(t *testing.T) {
 			if (entries[0].RetryAt == nil) != (c.retryAt == nil) || (c.retryAt != nil && !entries[0].RetryAt.Equal(*c.retryAt)) {
 				t.Fatalf("retry_at=%v, want %v", entries[0].RetryAt, c.retryAt)
 			}
-			if !entries[0].At.Equal(store.EnvironmentTime(h.clock())) || entries[0].FixTaskID != task.ID {
+			// The save records the moment it holds the report write lock:
+			// the attempt's time plus the real wait, cut to the microsecond.
+			if entries[0].At.Before(store.EnvironmentTime(h.clock())) || !entries[0].At.Before(h.clock().Add(time.Second)) || entries[0].FixTaskID != task.ID {
 				t.Fatalf("entry=%+v, want the attempt's time and fix task", entries[0])
 			}
 			if reads, compares := h.fix.calls(); reads != c.reads || compares != c.compares {

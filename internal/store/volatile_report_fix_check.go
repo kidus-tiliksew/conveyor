@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -49,8 +50,11 @@ func (m *volatileMemory) ClaimFeedbackFixCheck(ctx context.Context, claim Feedba
 		return FeedbackReport{}, false, err
 	}
 	workspace := workspaceOrDefault(ctx, "")
+	waited := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// The claim decides and records at the moment it holds the lock.
+	claim.Now = FeedbackFixLockedTime(claim.Now, waited)
 	scope, key, report, found := m.feedbackReportLocked(workspace, claim.ReportID)
 	if !found {
 		return FeedbackReport{}, false, fmt.Errorf("%w: feedback report %s", ErrNotFound, claim.ReportID)
@@ -76,8 +80,13 @@ func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save Feedback
 		return false, err
 	}
 	workspace := workspaceOrDefault(ctx, "")
+	waited := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// The save records and drops expired reasons at the moment it holds
+	// the lock.
+	at := FeedbackFixLockedTime(save.At, waited)
+	entry.At = EnvironmentTime(at)
 	scope, key, report, found := m.feedbackReportLocked(workspace, save.ReportID)
 	if !found {
 		return false, fmt.Errorf("%w: feedback report %s", ErrNotFound, save.ReportID)
@@ -87,7 +96,7 @@ func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save Feedback
 	if !FeedbackFixSaveHolds(report, save, merged, commit) {
 		return false, nil
 	}
-	check, changed := ApplyFeedbackFixCheck(report.FixCheck, entry, save.At)
+	check, changed := ApplyFeedbackFixCheck(report.FixCheck, entry, at)
 	if changed {
 		report.FixCheck = &check
 		m.feedbackReportState.reports[scope][key] = cloneFeedbackReport(report)

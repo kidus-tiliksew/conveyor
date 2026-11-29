@@ -188,8 +188,21 @@ func feedbackFixStoredNoSooner(at time.Time) time.Time {
 	return at
 }
 
+// FeedbackFixLockedTime is the time a claim or a save decides with and
+// records: the caller's time plus the real time the backend spent from
+// waited, at the start of the call, until it held the report write lock. A
+// call that waits for the lock therefore never decides or records a time
+// older than the moment it holds the lock, as FeedbackAdmissionTime does for
+// an admission. It keeps the exact time; a stored time is cut or rounded only
+// when it is written.
+func FeedbackFixLockedTime(now, waited time.Time) time.Time {
+	return now.UTC().Add(time.Since(waited))
+}
+
 // FeedbackFixCheckClaim is one claim of a fix check: the report, and the fix
-// task and its merge commit as the attempt read them before it claimed.
+// task and its merge commit as the attempt read them before it claimed. Now
+// is the attempt's clock read; a backend moves it to the moment it holds the
+// report write lock (FeedbackFixLockedTime) before it decides or records.
 type FeedbackFixCheckClaim struct {
 	ReportID    string
 	FixTaskID   string

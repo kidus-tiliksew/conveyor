@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 func fixCheckCommit(seed string) string { return (seed + strings.Repeat("0", 40))[:40] }
@@ -332,4 +334,67 @@ func slicesContains(values []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// TestFeedbackFixCheckContendedClaimAndSave proves on the memory backend that
+// a claim and a save that wait for the report write lock decide and record
+// at the moment they hold it: the next attempt time is a minute after a
+// moment no earlier than the end of the wait, and the saved entry's time is
+// no earlier than it. The durable backends prove the same in their own
+// integration tests.
+func TestFeedbackFixCheckContendedClaimAndSave(t *testing.T) {
+	backend := NewVolatileBackend()
+	t.Cleanup(backend.Close)
+	m := backend.(*volatileMemory)
+	ctx := WithActor(WithWorkspace(t.Context(), "alpha"), SystemActor())
+	merge := fixCheckCommit("b2")
+	latest := FeedbackReportVersion{Repository: "app", Commit: "abcdef0"}
+	scope := memoryScopedKey{workspace: "alpha", id: "env-1"}
+	report := FeedbackReport{ID: "rpt-261125-000001", EnvironmentID: "env-1", Key: "crash", Kind: FeedbackReportError, Summary: "s", Count: 1, State: FeedbackReportOpen, FixTaskID: "fix-1", Latest: latest}
+	m.mu.Lock()
+	m.feedbackReportState.reports[scope] = map[string]FeedbackReport{report.Key: report}
+	m.feedbackReportState.byID[memoryScopedKey{workspace: "alpha", id: report.ID}] = feedbackReportLocation{scope: scope, key: report.Key}
+	m.tasks["fix-1"] = core.Task{ID: "fix-1", Workspace: "alpha", State: core.TaskMerged}
+	m.events["fix-1"] = []core.Event{{ID: 1, TaskID: "fix-1", Kind: "merge.confirmed", At: fixCheckBase, Payload: core.JSONPayload(map[string]any{"merge_commit_sha": merge})}}
+	m.mu.Unlock()
+	const held = 200 * time.Millisecond
+	contended := func(call func()) {
+		t.Helper()
+		m.mu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			call()
+		}()
+		time.Sleep(held)
+		m.mu.Unlock()
+		<-done
+	}
+	now := fixCheckBase
+	var claimed FeedbackReport
+	var ok bool
+	var claimErr error
+	contended(func() {
+		claimed, ok, claimErr = m.ClaimFeedbackFixCheck(ctx, FeedbackFixCheckClaim{ReportID: report.ID, FixTaskID: "fix-1", MergeCommit: merge, Now: now})
+	})
+	if claimErr != nil || !ok || claimed.FixCheckNextAttemptAt == nil {
+		t.Fatalf("contended claim=%+v ok=%v err=%v", claimed.FixCheckNextAttemptAt, ok, claimErr)
+	}
+	if least := now.Add(time.Minute + held); claimed.FixCheckNextAttemptAt.Before(least) {
+		t.Fatalf("next attempt %v is earlier than a minute after the end of the wait (%v): the claim read its time before the lock", claimed.FixCheckNextAttemptAt, least)
+	}
+	var applied bool
+	var saveErr error
+	contended(func() {
+		applied, saveErr = m.SaveFeedbackFixCheck(ctx, FeedbackFixCheckSave{ReportID: report.ID, Latest: latest, FixTaskID: "fix-1", MergeCommit: merge, Reason: "forge_status", At: now})
+	})
+	if saveErr != nil || !applied {
+		t.Fatalf("contended save applied=%v err=%v", applied, saveErr)
+	}
+	m.mu.RLock()
+	stored := cloneFeedbackReport(m.feedbackReportState.reports[scope][report.Key])
+	m.mu.RUnlock()
+	if stored.FixCheck == nil || len(stored.FixCheck.Entries) != 1 || stored.FixCheck.Entries[0].At.Before(EnvironmentTime(now.Add(held))) {
+		t.Fatalf("saved entry=%+v, want a time no earlier than the end of the wait %v", stored.FixCheck, now.Add(held))
+	}
 }

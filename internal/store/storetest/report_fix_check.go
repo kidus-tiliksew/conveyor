@@ -136,15 +136,22 @@ func runFixCheckClaim(t *testing.T, x Fixture) {
 	}
 	first := feedbackTime(time.Minute).Add(789 * time.Nanosecond)
 	claimed, ok := f.claimAt(first)
-	next := store.FeedbackFixCheckNextAttempt(first)
-	if !ok || claimed.FixCheckNextAttemptAt == nil || !claimed.FixCheckNextAttemptAt.Equal(next) {
-		t.Fatalf("first claim=%+v ok=%v, want next attempt %v", claimed.FixCheckNextAttemptAt, ok, next)
+	// The claim decides and records at the moment it holds the report write
+	// lock: the caller's time plus the real time it waited, so the next
+	// attempt is a minute after a moment no earlier than first, rounded up
+	// to the stored microsecond.
+	least := store.FeedbackFixCheckNextAttempt(first)
+	if !ok || claimed.FixCheckNextAttemptAt == nil || claimed.FixCheckNextAttemptAt.Before(least) || !claimed.FixCheckNextAttemptAt.Before(least.Add(time.Second)) {
+		t.Fatalf("first claim=%+v ok=%v, want a next attempt from %v", claimed.FixCheckNextAttemptAt, ok, least)
 	}
+	next := *claimed.FixCheckNextAttemptAt
 	if stored := f.stored(); stored.FixCheckNextAttemptAt == nil || !stored.FixCheckNextAttemptAt.Equal(next) {
 		t.Fatalf("stored next attempt=%v, want %v", stored.FixCheckNextAttemptAt, next)
 	}
-	if _, ok := f.claimAt(next.Add(-time.Nanosecond)); ok {
-		t.Fatal("a claim 1 ns before the next attempt succeeded")
+	// A claim a second before the stored next attempt is refused: the real
+	// wait for the lock is far shorter than a second.
+	if _, ok := f.claimAt(next.Add(-time.Second)); ok {
+		t.Fatal("a claim a second before the next attempt succeeded")
 	}
 	if stored := f.stored(); !stored.FixCheckNextAttemptAt.Equal(next) {
 		t.Fatalf("a refused claim wrote %v", stored.FixCheckNextAttemptAt)
@@ -262,8 +269,8 @@ func runFixCheckDueList(t *testing.T, x Fixture) {
 		t.Fatalf("due=%v, want %v", got, want)
 	}
 	// A claim moves the next attempt, and the report is due again at it.
-	f.claimAt(now)
-	next := store.FeedbackFixCheckNextAttempt(now)
+	claimed, _ := f.claimAt(now)
+	next := *claimed.FixCheckNextAttemptAt
 	without := []string{versionOnly.ID, closed.ID}
 	sortStrings(without)
 	if got := f.due(next.Add(-time.Nanosecond)); fmt.Sprint(got) != fmt.Sprint(without) {
@@ -300,10 +307,16 @@ func runFixCheckSavedAnswer(t *testing.T, x Fixture) {
 		t.Fatal("the save did not apply")
 	}
 	entries := f.entries()
-	want := store.FeedbackFixCheckEntry{Stated: store.FeedbackFixStatedDigest(f.report.Latest), FixTaskID: f.task.ID, MergeCommit: f.merge, Answer: store.FeedbackFixContains, At: store.EnvironmentTime(at)}
-	if len(entries) != 1 || fmt.Sprint(entries[0]) != fmt.Sprint(want) || !entries[0].At.Equal(want.At) {
-		t.Fatalf("stored entries=%+v, want %+v", entries, want)
+	// The save records the moment it holds the report write lock, cut to
+	// the stored microsecond: no earlier than the attempt's time.
+	want := store.FeedbackFixCheckEntry{Stated: store.FeedbackFixStatedDigest(f.report.Latest), FixTaskID: f.task.ID, MergeCommit: f.merge, Answer: store.FeedbackFixContains}
+	if len(entries) == 1 {
+		want.At = entries[0].At
 	}
+	if len(entries) != 1 || fmt.Sprint(entries[0]) != fmt.Sprint(want) || entries[0].At.Before(store.EnvironmentTime(at)) || !entries[0].At.Before(at.Add(time.Second)) || !entries[0].At.Equal(store.EnvironmentTime(entries[0].At)) {
+		t.Fatalf("stored entries=%+v, want %+v at a time from %v", entries, want, store.EnvironmentTime(at))
+	}
+	savedAt := entries[0].At
 	if entry, kept := store.FeedbackFixLookup(f.stored(), f.merge, at.Add(1000*time.Hour)); !kept || entry.Answer != store.FeedbackFixContains {
 		t.Fatalf("lookup=%+v kept=%v", entry, kept)
 	}
@@ -311,7 +324,7 @@ func runFixCheckSavedAnswer(t *testing.T, x Fixture) {
 	if !f.save("", "forge_status", at.Add(time.Minute)) {
 		t.Fatal("the second save did not apply")
 	}
-	if entries := f.entries(); len(entries) != 1 || entries[0].Answer != store.FeedbackFixContains || !entries[0].At.Equal(want.At) {
+	if entries := f.entries(); len(entries) != 1 || entries[0].Answer != store.FeedbackFixContains || !entries[0].At.Equal(savedAt) {
 		t.Fatalf("after a second save=%+v", entries)
 	}
 	// A reason with a retry time is stored with it.
@@ -363,7 +376,9 @@ func runFixCheckExpiredReason(t *testing.T, x Fixture) {
 	if !f.save("", "forge_status", at) {
 		t.Fatal("the save did not apply")
 	}
-	until := store.EnvironmentTime(at).Add(store.FeedbackFixForgeReasonKeep)
+	// The reason is kept from the time the save recorded, the moment it
+	// held the report write lock.
+	until := f.entries()[0].At.Add(store.FeedbackFixForgeReasonKeep)
 	if got := f.due(until.Add(-time.Nanosecond)); len(got) != 0 {
 		t.Fatalf("due while the reason is kept=%v", got)
 	}
@@ -389,7 +404,7 @@ func runFixCheckExpiredReason(t *testing.T, x Fixture) {
 func runFixCheckAnotherFixTask(t *testing.T, x Fixture) {
 	f := newFixFixture(t, x, "crash")
 	at := feedbackTime(time.Minute)
-	f.claimAt(at)
+	claimed, _ := f.claimAt(at)
 	f.save(store.FeedbackFixContains, "", at)
 	f.setFixTask(f.task.ID, at.Add(time.Second))
 	if entries := f.entries(); len(entries) != 1 {
@@ -401,7 +416,7 @@ func runFixCheckAnotherFixTask(t *testing.T, x Fixture) {
 	if stored.FixTaskID != other.ID || stored.FixCheck != nil || stored.CameBackAt != nil {
 		t.Fatalf("after another fix task=%+v", stored)
 	}
-	if stored.FixCheckNextAttemptAt == nil || !stored.FixCheckNextAttemptAt.Equal(store.FeedbackFixCheckNextAttempt(at)) {
+	if stored.FixCheckNextAttemptAt == nil || !stored.FixCheckNextAttemptAt.Equal(*claimed.FixCheckNextAttemptAt) {
 		t.Fatalf("the act moved the next attempt to %v", stored.FixCheckNextAttemptAt)
 	}
 }

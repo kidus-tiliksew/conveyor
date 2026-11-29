@@ -26,6 +26,7 @@ func (s *Store) ClaimFeedbackFixCheck(ctx context.Context, claim store.FeedbackF
 	workspaceID := workspace(ctx)
 	var report store.FeedbackReport
 	claimed := false
+	waited := time.Now()
 	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
 		var err error
 		claimed = false
@@ -33,10 +34,14 @@ func (s *Store) ClaimFeedbackFixCheck(ctx context.Context, claim store.FeedbackF
 		if err != nil {
 			return err
 		}
-		if !store.FeedbackFixCheckClaimable(report, claim) {
+		// The claim decides and records at the moment it holds the row
+		// lock.
+		locked := claim
+		locked.Now = store.FeedbackFixLockedTime(claim.Now, waited)
+		if !store.FeedbackFixCheckClaimable(report, locked) {
 			return nil
 		}
-		next := store.FeedbackFixCheckNextAttempt(claim.Now)
+		next := store.FeedbackFixCheckNextAttempt(locked.Now)
 		tag, err := tx.Exec(ctx, `UPDATE feedback_reports SET fix_check_next_attempt_at=$3 WHERE workspace_id=$1 AND id=$2`, workspaceID, claim.ReportID, next)
 		if err != nil {
 			return err
@@ -91,12 +96,18 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 	}
 	workspaceID := workspace(ctx)
 	applied := false
+	waited := time.Now()
 	err = s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
 		applied = false
 		report, err := lockFeedbackReport(ctx, tx, workspaceID, save.ReportID)
 		if err != nil {
 			return err
 		}
+		// The save records and drops expired reasons at the moment it
+		// holds the row lock.
+		at := store.FeedbackFixLockedTime(save.At, waited)
+		locked := entry
+		locked.At = store.EnvironmentTime(at)
 		merged, commit, err := feedbackFixMerge(ctx, tx, workspaceID, report.FixTaskID)
 		if err != nil {
 			return err
@@ -104,7 +115,7 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 		if !store.FeedbackFixSaveHolds(report, save, merged, commit) {
 			return nil
 		}
-		check, changed := store.ApplyFeedbackFixCheck(report.FixCheck, entry, save.At)
+		check, changed := store.ApplyFeedbackFixCheck(report.FixCheck, locked, at)
 		if changed {
 			if _, err := tx.Exec(ctx, `UPDATE feedback_reports SET fix_check_answers=$3::text::jsonb WHERE workspace_id=$1 AND id=$2`, workspaceID, report.ID, store.FeedbackFixCheckJSON(check)); err != nil {
 				return err
