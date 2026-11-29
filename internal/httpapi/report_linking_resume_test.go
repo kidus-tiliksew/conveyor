@@ -1670,3 +1670,126 @@ func TestFeedbackReportLineReadTransportHolds(t *testing.T) {
 		})
 	}
 }
+
+// provingForge adds the commit proof of the GitHub repository fill to a
+// test forge. Every proof answers the commit it asks for, and each one is
+// recorded as slug|commit.
+type provingForge struct {
+	feedback.Forge
+	mu     sync.Mutex
+	proofs []string
+}
+
+func (f *provingForge) ProveCommit(_ context.Context, slug, commit string) (github.CommitProof, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.proofs = append(f.proofs, slug+"|"+commit)
+	return github.CommitProof{Commit: commit}, nil
+}
+
+func (f *provingForge) recorded() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := slices.Clone(f.proofs)
+	slices.Sort(out)
+	return out
+}
+
+// TestFeedbackReportTimingComparesAfterTheFill is the timing regression of
+// the GitHub repository fill (component-feedback-reports invariant 13;
+// component-production-feedback invariant 8; req-production-feedback AC-5.2
+// and AC-1.4). Two versions of api resolved under the name app before the
+// GitHub repository was recorded. A report whose deploy qualifies gives
+// deploy_not_compared. A watcher signal that names both versions again
+// changes no deploy, and its background work fills each version with the
+// GitHub repository that app names, from one commit read each. A report
+// that arrives after the fill compares the deploy and its predecessor from
+// their stored answers and links the task the deploy newly introduced.
+func TestFeedbackReportTimingComparesAfterTheFill(t *testing.T) {
+	h := newLinkingHarness(t)
+	prover := &provingForge{Forge: h.forge}
+	h.server.feedbackForge = prover
+	h.setRepositories(map[string]string{"app": "acme/old"})
+	system := store.WithActor(h.ctx, store.SystemActor())
+	// Version 1 deploys 10 minutes before the clock. Five minutes before it
+	// version 2 deploys beside version 1, so a later signal that names both
+	// changes no deploy.
+	for i, versions := range [][]string{{"1"}, {"1", "2"}} {
+		stated := []store.FeedbackSignalVersion{}
+		for _, version := range versions {
+			stated = append(stated, store.FeedbackSignalVersion{Version: version})
+		}
+		signal := store.FeedbackSignal{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock().Add(time.Duration(i-2) * 5 * time.Minute), NextSignalSeconds: 10,
+			Services: []store.FeedbackSignalService{{Name: "api", Versions: stated}}}
+		if err := h.st.RecordFeedbackSignal(system, signal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, version := range []string{"1", "2"} {
+		resolution := store.FeedbackResolution{FeedbackVersionRef: store.FeedbackVersionRef{EnvironmentID: h.environment.ID, Service: "api", FeedbackVersion: store.FeedbackVersion{Version: version}},
+			ResolvedRepository: "app", ResolvedCommit: readsCommit("a" + version), AttemptedAt: h.clock().Add(-10 * time.Minute)}
+		if err := h.st.RecordFeedbackResolution(system, resolution); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := h.mergedTaskIn("acme/old", readsCommit("c9"), 9)
+	h.storeComparisonsIn("acme/old", readsCommit("c9"), map[string]bool{"1": false, "2": true})
+	deploysBefore, err := h.st.ListFeedbackDeploys(h.ctx, h.environment.ID)
+	if err != nil || len(deploysBefore) != 2 {
+		t.Fatalf("deploys=%+v err=%v", deploysBefore, err)
+	}
+
+	// Before the fill the qualifying deploy is not compared.
+	h.acceptReport(reportBody(reportEntryJSON("before", `"service":"api"`)))
+	h.settle()
+	before := h.reportByKey("before")
+	if notes := h.notes(before.ID); before.LinkingEndedAt == nil || len(h.links(before.ID)) != 0 || len(notes) != 1 || notes[0].Kind != store.FeedbackNoteDeployNotCompare || notes[0].Deploy == nil || notes[0].Deploy.Version.Version != "2" {
+		t.Fatalf("ended=%v links=%v notes=%+v, want deploy_not_compared for version 2", before.LinkingEndedAt != nil, h.links(before.ID), notes)
+	}
+	if got := prover.recorded(); len(got) != 0 {
+		t.Fatalf("proofs=%v before any signal named the versions", got)
+	}
+
+	// The watcher names both versions again, and the background work fills
+	// each one.
+	h.accept(`{"next_signal_seconds":10,"services":[{"name":"api","versions":[{"version":"1"},{"version":"2"}]}]}`)
+	h.settle()
+	if got := prover.recorded(); !slices.Equal(got, []string{"acme/old|" + readsCommit("a1"), "acme/old|" + readsCommit("a2")}) {
+		t.Fatalf("proofs=%v, want one read of each stored commit in acme/old", got)
+	}
+	inputs, err := h.st.ReadFeedbackInputs(h.ctx, []string{h.environment.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, resolution := range inputs.Resolutions {
+		if resolution.ResolvedGitHubRepository != "acme/old" || resolution.ResolvedRepository != "app" || resolution.ResolvedCommit != readsCommit("a"+resolution.Version) {
+			t.Fatalf("resolution=%+v, want acme/old filled and nothing else changed", resolution)
+		}
+	}
+	if deploys, err := h.st.ListFeedbackDeploys(h.ctx, h.environment.ID); err != nil || len(deploys) != len(deploysBefore) {
+		t.Fatalf("deploys=%+v err=%v, want the deploy history unchanged", deploys, err)
+	}
+	// The report from before the fill is never linked again.
+	if len(h.links(before.ID)) != 0 {
+		t.Fatalf("the earlier report gained links %v", h.links(before.ID))
+	}
+
+	// After the fill, once the watcher stops listening, a new report's
+	// qualifying deploy is compared from the stored answers.
+	h.advance(time.Minute)
+	h.acceptReport(reportBody(reportEntryJSON("after", `"service":"api"`)))
+	h.settle()
+	after := h.reportByKey("after")
+	links := h.links(after.ID)
+	if after.LinkingEndedAt == nil || len(links) != 1 {
+		t.Fatalf("ended=%v links=%v notes=%+v, want the task version 2 newly introduced", after.LinkingEndedAt != nil, links, h.notes(after.ID))
+	}
+	if _, linked := links[task]; !linked {
+		t.Fatalf("links=%v, want task %s", links, task)
+	}
+	for _, note := range h.notes(after.ID) {
+		if note.Kind == store.FeedbackNoteDeployNotCompare {
+			t.Fatalf("notes=%+v, want no deploy_not_compared after the fill", h.notes(after.ID))
+		}
+	}
+}

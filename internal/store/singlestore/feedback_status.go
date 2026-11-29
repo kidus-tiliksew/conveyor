@@ -246,8 +246,8 @@ func (s *Store) AdmitFeedbackComparisons(ctx context.Context, keys []store.Feedb
 		if _, err := tx.ExecContext(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=? AND admitted_at<=?`, ws, now.Add(-store.FeedbackAttemptMemory)); err != nil {
 			return err
 		}
-		var used int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM feedback_admissions WHERE workspace_id=? AND admitted_at>?`, ws, now.Add(-store.FeedbackComparisonWindow)).Scan(&used); err != nil {
+		used, err := countFeedbackAdmissions(ctx, tx, ws, now)
+		if err != nil {
 			return err
 		}
 		attempts := map[store.FeedbackComparisonKey]time.Time{}
@@ -509,4 +509,137 @@ func (s *Store) ListFeedbackMergedTasks(ctx context.Context, query store.Feedbac
 	}
 	store.SortFeedbackMergedTasks(tasks)
 	return tasks, nil
+}
+
+// countFeedbackAdmissions counts the workspace's requests admitted in the
+// minute before now. A fill retry time is no request and is never counted.
+func countFeedbackAdmissions(ctx context.Context, tx *sql.Tx, ws string, now time.Time) (int, error) {
+	var used int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM feedback_admissions WHERE workspace_id=? AND admitted_at>? AND repository<>?`,
+		ws, now.Add(-store.FeedbackComparisonWindow), store.FeedbackFillRetryRepository).Scan(&used)
+	return used, err
+}
+
+// readFeedbackAdmission reads the time stored for one admission key.
+func readFeedbackAdmission(ctx context.Context, tx *sql.Tx, ws string, key store.FeedbackComparisonKey) (time.Time, bool, error) {
+	var at time.Time
+	err := tx.QueryRowContext(ctx, `SELECT admitted_at FROM feedback_admissions WHERE workspace_id=? AND repository=? AND base_commit=? AND head_ref=?`,
+		ws, key.Repository, key.Base, key.Head).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return store.EnvironmentTime(at), true, nil
+}
+
+// AdmitFeedbackFill implements store.FeedbackStatusStore. The workspace
+// feedback claim serializes it with AdmitFeedbackComparisons and with every
+// resolution write, so the allowance and the version's 10-minute limit hold
+// across workers and replicas.
+func (s *Store) AdmitFeedbackFill(ctx context.Context, ref store.FeedbackVersionRef, commit string, now time.Time) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AdmitFeedbackFill")
+	if err := store.CheckFeedbackFill(ref, commit); err != nil {
+		return false, err
+	}
+	now = store.EnvironmentTime(now)
+	attemptKey, retryKey := store.FeedbackFillKeys(ref)
+	admitted := false
+	err := s.withFeedbackStatusClaim(ctx, func(tx *sql.Tx, ws string) error {
+		admitted = false
+		stored, found, err := readFeedbackResolution(ctx, tx, ws, ref)
+		if err != nil || !store.FeedbackFillEligible(stored, found, commit) {
+			return err
+		}
+		// A retry time that has passed lapses.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM feedback_admissions WHERE workspace_id=? AND repository=? AND base_commit=? AND head_ref=? AND admitted_at<=?`,
+			ws, retryKey.Repository, retryKey.Base, retryKey.Head, now); err != nil {
+			return err
+		}
+		used, err := countFeedbackAdmissions(ctx, tx, ws, now)
+		if err != nil {
+			return err
+		}
+		last, attempted, err := readFeedbackAdmission(ctx, tx, ws, attemptKey)
+		if err != nil {
+			return err
+		}
+		retryAt, _, err := readFeedbackAdmission(ctx, tx, ws, retryKey)
+		if err != nil {
+			return err
+		}
+		if !store.FeedbackFillAdmissible(now, attempted, last, retryAt, used) {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO feedback_admissions (workspace_id,repository,base_commit,head_ref,admitted_at) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE admitted_at=VALUES(admitted_at)`,
+			ws, attemptKey.Repository, attemptKey.Base, attemptKey.Head, now); err != nil {
+			return err
+		}
+		admitted = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return admitted, nil
+}
+
+// RecordFeedbackFillRetry implements store.FeedbackStatusStore. The
+// workspace feedback claim serializes it, and the later time is kept when
+// two outcomes race.
+func (s *Store) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	ctx = dbmetrics.WithReadLabel(ctx, "RecordFeedbackFillRetry")
+	if ref.EnvironmentID == "" || ref.Service == "" || retryAt.IsZero() {
+		return fmt.Errorf("a feedback fill retry time needs its environment, its service, and a time")
+	}
+	_, retryKey := store.FeedbackFillKeys(ref)
+	retryAt = store.EnvironmentTime(retryAt)
+	return s.withFeedbackStatusClaim(ctx, func(tx *sql.Tx, ws string) error {
+		stored, found, err := readFeedbackAdmission(ctx, tx, ws, retryKey)
+		if err != nil || (found && !stored.Before(retryAt)) {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO feedback_admissions (workspace_id,repository,base_commit,head_ref,admitted_at) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE admitted_at=VALUES(admitted_at)`,
+			ws, retryKey.Repository, retryKey.Base, retryKey.Head, retryAt)
+		return err
+	})
+}
+
+// FillFeedbackGitHubRepository implements store.FeedbackStatusStore. Under
+// the workspace feedback claim it reads the stored answer, and it sets only
+// the GitHub repository with a statement guarded on the same commit and an
+// empty repository.
+func (s *Store) FillFeedbackGitHubRepository(ctx context.Context, ref store.FeedbackVersionRef, commit, slug string) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "FillFeedbackGitHubRepository")
+	if err := store.CheckFeedbackFill(ref, commit); err != nil {
+		return false, err
+	}
+	canonical := store.FeedbackRepositorySlug(slug)
+	if canonical == "" {
+		return false, fmt.Errorf("a feedback fill needs an owner/name GitHub repository")
+	}
+	filled := false
+	err := s.withFeedbackStatusClaim(ctx, func(tx *sql.Tx, ws string) error {
+		filled = false
+		stored, found, err := readFeedbackResolution(ctx, tx, ws, ref)
+		if err != nil || !store.FeedbackFillEligible(stored, found, commit) {
+			return err
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE feedback_resolutions SET resolved_github_repository=? WHERE workspace_id=? AND environment_id=? AND service_digest=? AND version_digest=? AND resolved_commit=? AND COALESCE(resolved_github_repository,'')=''`,
+			canonical, ws, ref.EnvironmentID, store.FeedbackServiceDigest(ref.Service), ref.Digest(), commit)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		filled = affected == 1
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return filled, nil
 }

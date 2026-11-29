@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"time"
 
@@ -167,7 +168,7 @@ func (m *volatileMemory) AdmitFeedbackComparisons(ctx context.Context, keys []Fe
 			delete(m.feedbackState.status.admissions, scope)
 			continue
 		}
-		if at.After(now.Add(-FeedbackComparisonWindow)) {
+		if at.After(now.Add(-FeedbackComparisonWindow)) && scope.key.Repository != FeedbackFillRetryRepository {
 			used++
 		}
 	}
@@ -294,4 +295,77 @@ func (m *volatileMemory) ListFeedbackMergedTasks(ctx context.Context, query Feed
 	}
 	SortFeedbackMergedTasks(out)
 	return out, nil
+}
+
+// AdmitFeedbackFill implements FeedbackStatusStore. The memory write mutex
+// serializes it with every other admission and write of the workspace.
+func (m *volatileMemory) AdmitFeedbackFill(ctx context.Context, ref FeedbackVersionRef, commit string, now time.Time) (bool, error) {
+	if err := CheckFeedbackFill(ref, commit); err != nil {
+		return false, err
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	now = EnvironmentTime(now)
+	attemptKey, retryKey := FeedbackFillKeys(ref)
+	attemptScope, retryScope := feedbackComparisonScope{workspace: workspace, key: attemptKey}, feedbackComparisonScope{workspace: workspace, key: retryKey}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stored, found := m.feedbackState.status.resolutions[feedbackResolutionKeyOf(workspace, ref)]
+	if !FeedbackFillEligible(stored, found, commit) {
+		return false, nil
+	}
+	// A retry time that has passed lapses.
+	if at, ok := m.feedbackState.status.admissions[retryScope]; ok && !at.After(now) {
+		delete(m.feedbackState.status.admissions, retryScope)
+	}
+	used := 0
+	for scope, at := range m.feedbackState.status.admissions {
+		if scope.workspace == workspace && scope.key.Repository != FeedbackFillRetryRepository && at.After(now.Add(-FeedbackComparisonWindow)) {
+			used++
+		}
+	}
+	last, attempted := m.feedbackState.status.admissions[attemptScope]
+	retryAt := m.feedbackState.status.admissions[retryScope]
+	if !FeedbackFillAdmissible(now, attempted, last, retryAt, used) {
+		return false, nil
+	}
+	m.feedbackState.status.admissions[attemptScope] = now
+	return true, nil
+}
+
+// RecordFeedbackFillRetry implements FeedbackStatusStore.
+func (m *volatileMemory) RecordFeedbackFillRetry(ctx context.Context, ref FeedbackVersionRef, retryAt time.Time) error {
+	if ref.EnvironmentID == "" || ref.Service == "" || retryAt.IsZero() {
+		return fmt.Errorf("a feedback fill retry time needs its environment, its service, and a time")
+	}
+	_, retryKey := FeedbackFillKeys(ref)
+	scope := feedbackComparisonScope{workspace: workspaceOrDefault(ctx, ""), key: retryKey}
+	retryAt = EnvironmentTime(retryAt)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if stored, ok := m.feedbackState.status.admissions[scope]; ok && !stored.Before(retryAt) {
+		return nil
+	}
+	m.feedbackState.status.admissions[scope] = retryAt
+	return nil
+}
+
+// FillFeedbackGitHubRepository implements FeedbackStatusStore.
+func (m *volatileMemory) FillFeedbackGitHubRepository(ctx context.Context, ref FeedbackVersionRef, commit, slug string) (bool, error) {
+	if err := CheckFeedbackFill(ref, commit); err != nil {
+		return false, err
+	}
+	canonical := FeedbackRepositorySlug(slug)
+	if canonical == "" {
+		return false, fmt.Errorf("a feedback fill needs an owner/name GitHub repository")
+	}
+	key := feedbackResolutionKeyOf(workspaceOrDefault(ctx, ""), ref)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stored, found := m.feedbackState.status.resolutions[key]
+	if !FeedbackFillEligible(stored, found, commit) {
+		return false, nil
+	}
+	stored.ResolvedGitHubRepository = canonical
+	m.feedbackState.status.resolutions[key] = stored
+	return true, nil
 }

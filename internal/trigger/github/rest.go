@@ -228,7 +228,7 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 	}
 	method, endpoint, accept := http.MethodGet, "", "application/vnd.github+json"
 	fields := map[string]any{}
-	paginate, slurp := false, false
+	paginate, slurp, envelope := false, false, false
 	// maxPages bounds a --paginate walk; 0 leaves it unbounded. A walk that
 	// reaches the bound while GitHub still names a next page fails instead of
 	// returning a truncated list, so a caller never reads absence from pages
@@ -250,6 +250,8 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 			if i < len(args) {
 				method = strings.ToUpper(args[i])
 			}
+		case graphqlRetryEnvelope:
+			envelope = true
 		case "--paginate":
 			paginate = true
 		case "--slurp":
@@ -279,6 +281,20 @@ func (c *restClient) api(ctx context.Context, args ...string) ([]byte, error) {
 	if method == http.MethodGet && len(fields) != 0 {
 		endpoint = addQuery(endpoint, fields)
 		fields = nil
+	}
+	if envelope && !paginate {
+		// As for the GraphQL call, the envelope comes back whenever GitHub
+		// answered, also beside the error of a refused status or of a body
+		// that could not be read. No answer has no signals.
+		raw, signals, err := c.exchange(ctx, method, endpoint, accept, fields)
+		if !signals.Received {
+			return nil, err
+		}
+		encoded, encodeErr := json.Marshal(lineEnvelope(raw, signals))
+		if encodeErr != nil {
+			return nil, &Error{Category: ForgeResponse, Err: fmt.Errorf("encode GitHub REST answer: %w", encodeErr)}
+		}
+		return encoded, err
 	}
 	if !paginate {
 		raw, _, _, err := c.request(ctx, method, endpoint, accept, fields)
@@ -352,8 +368,9 @@ func nextLink(header string) string {
 }
 
 // graphqlRetryEnvelope is the flag with which a caller asks the GraphQL
-// call for GitHub's retry signals beside the body. Only the line read
-// passes it. Every other caller gets the body alone, as before.
+// call, or one REST read, for GitHub's retry signals beside the body. Only
+// the line read and the commit proof pass it. Every other caller gets the
+// body alone, as before.
 const graphqlRetryEnvelope = "--retry-envelope"
 
 // graphqlEnvelope is the answer of a GraphQL call made with
