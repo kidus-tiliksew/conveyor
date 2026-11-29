@@ -138,9 +138,13 @@ export function MonitorReports() {
             environments.
           </p>
         )}
+        {/* The notice names what the filter offers: the Archived group above
+            shows under the same condition (req-production-feedback AC-6.3). */}
         {environments.error != null && (
           <p role="status" className="text-xs text-failure">
-            The environments did not load, so the filter shows only All environments.
+            {archivedRows.length > 0
+              ? 'The active environments did not load. The filter offers All environments and the archived environments.'
+              : 'The environments did not load, so the filter shows only All environments.'}
           </p>
         )}
         {environments.error == null && archivedEnvironments.error != null && (
