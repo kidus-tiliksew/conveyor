@@ -531,3 +531,94 @@ func TestFillStoreFailuresKeepTheForgeOutcome(t *testing.T) {
 		})
 	}
 }
+
+// orderingFillStore records each store call of the fill step after the
+// proof read, in order, on events, and fails the named ones.
+type orderingFillStore struct {
+	store.FeedbackStore
+	events      *[]string
+	admit       error
+	retry, fill error
+}
+
+func (s orderingFillStore) AdmitFeedbackFill(ctx context.Context, ref store.FeedbackVersionRef, commit string, now time.Time) (bool, error) {
+	if s.admit != nil {
+		return false, s.admit
+	}
+	return s.FeedbackStore.AdmitFeedbackFill(ctx, ref, commit, now)
+}
+
+func (s orderingFillStore) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	*s.events = append(*s.events, "retry")
+	if s.retry != nil {
+		return s.retry
+	}
+	return s.FeedbackStore.RecordFeedbackFillRetry(ctx, ref, retryAt)
+}
+
+func (s orderingFillStore) FillFeedbackGitHubRepository(ctx context.Context, ref store.FeedbackVersionRef, commit, slug string) (bool, error) {
+	*s.events = append(*s.events, "fill")
+	if s.fill != nil {
+		return false, s.fill
+	}
+	return s.FeedbackStore.FillFeedbackGitHubRepository(ctx, ref, commit, slug)
+}
+
+// TestFillHoldsTheWorkspaceBeforeAnyStoreCall covers review round 2: the
+// workspace hold takes effect the moment the proof read returns a rate
+// limit, before any store call. Each outcome of the read is listed with
+// the order of the hold and the store calls after the read: a rate limit
+// with a stated time holds before its retry save, also when that save
+// fails, and keeps both errors; a rate limit with no time holds and saves
+// nothing; an outcome that is no rate limit sets no hold; a failed
+// admission sends no read and sets no hold; and a failed fill write
+// follows only an exact proof, never a rate limit.
+func TestFillHoldsTheWorkspaceBeforeAnyStoreCall(t *testing.T) {
+	down := errors.New("store unavailable")
+	limitedAt := statusBase.Add(time.Second + 30*time.Minute)
+	for _, tc := range []struct {
+		name               string
+		admit, retry, fill error
+		answer             func(slug, commit string) (github.CommitProof, error)
+		events             []string
+		limited, storeErr  bool
+	}{
+		{name: "rate limit with a stated time", answer: failWith(github.RateLimitedError(limitedAt, errors.New("rate limit"))), events: []string{"hold", "retry"}, limited: true},
+		{name: "rate limit with a stated time and a failed retry save", retry: down, answer: failWith(github.RateLimitedError(limitedAt, errors.New("rate limit"))), events: []string{"hold", "retry"}, limited: true, storeErr: true},
+		{name: "rate limit with no stated time", answer: failWith(github.RateLimitedError(time.Time{}, errors.New("rate limit"))), events: []string{"hold"}, limited: true},
+		{name: "rate limit with no stated time and a failing store", retry: down, fill: down, answer: failWith(github.RateLimitedError(time.Time{}, errors.New("rate limit"))), events: []string{"hold"}, limited: true},
+		{name: "status failure with a stated time", answer: failWith(&github.Error{Category: github.ForgeStatus, RetryAt: limitedAt, Err: errors.New("unavailable")}), events: []string{"retry"}},
+		{name: "failed admission", admit: down, answer: failWith(github.RateLimitedError(limitedAt, errors.New("rate limit"))), events: []string{}, storeErr: true},
+		{name: "exact commit and a failed fill write", fill: down, events: []string{"fill"}, storeErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFillFixture(t)
+			if tc.answer != nil {
+				f.prover.answerWith(tc.answer)
+			}
+			events := []string{}
+			signal := f.record()
+			work := f.fillWork()
+			work.Store = orderingFillStore{FeedbackStore: f.st, events: &events, admit: tc.admit, retry: tc.retry, fill: tc.fill}
+			var held []error
+			work.HoldRateLimit = func(err error) {
+				events = append(events, "hold")
+				held = append(held, err)
+			}
+			err := work.ProcessSignal(f.ctx, SignalRequest{Signal: signal, Environment: f.environment, Repositories: f.repos})
+			if fmt.Sprint(events) != fmt.Sprint(tc.events) {
+				t.Fatalf("events=%v, want %v", events, tc.events)
+			}
+			if errors.Is(err, ErrRateLimited) != tc.limited || errors.Is(err, down) != tc.storeErr {
+				t.Fatalf("err=%v, want rate limited %v and store failure %v", err, tc.limited, tc.storeErr)
+			}
+			if tc.limited {
+				retryAt, ok := github.RateLimitRetryAt(held[0])
+				want, _ := github.RateLimitRetryAt(err)
+				if len(held) != 1 || !ok || !retryAt.Equal(want) {
+					t.Fatalf("held=%v, want the rate limit with GitHub's time %v", held, want)
+				}
+			}
+		})
+	}
+}

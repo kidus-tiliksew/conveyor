@@ -246,7 +246,7 @@ func runFeedbackJob(job feedbackJob) {
 	// The GitHub repository fill honors the workspace's retry hold, which
 	// the rate limit of any job of the workspace sets
 	// (component-production-feedback invariants 8 and 28).
-	work := feedback.Work{Store: backend, Forge: forge, Now: job.env.clock, Logf: log.Printf, Held: job.env.forgeHeld(job.workspace)}
+	work := feedback.Work{Store: backend, Forge: forge, Now: job.env.clock, Logf: log.Printf, Held: job.env.forgeHeld(job.workspace), HoldRateLimit: job.env.holdRateLimit(job.workspace)}
 	if job.signal == nil {
 		// A rate limit on a branch read stops the job before any comparison
 		// starts. The branches not read and every comparison stay eligible
@@ -467,6 +467,16 @@ func (env feedbackJobEnv) forgeHeld(workspace string) func(time.Time) bool {
 	return func(now time.Time) bool {
 		_, held := env.backoff.forgeHold(workspace, now)
 		return held
+	}
+}
+
+// holdRateLimit returns the setter of the workspace's retry hold that the
+// GitHub repository fill calls at its proof boundary: the existing backoff,
+// at the time the rate limit returned, as the linking reads set it at
+// theirs.
+func (env feedbackJobEnv) holdRateLimit(workspace string) func(error) {
+	return func(err error) {
+		env.backoff.recordRateLimit(workspace, err, env.clock())
 	}
 }
 

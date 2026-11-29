@@ -30,6 +30,13 @@ type Work struct {
 	// has not passed (component-production-feedback invariant 28). While it
 	// is, the GitHub repository fill sends nothing. Nil holds nothing.
 	Held func(now time.Time) bool
+	// HoldRateLimit holds the workspace for a rate-limited forge failure
+	// the moment the GitHub repository fill's proof read returns it: until
+	// GitHub's stated time, or for the fallback when it stated none. It is
+	// the same hold that Held reads and that the linking reads set at
+	// their forge boundary (component-production-feedback invariant 28).
+	// Nil holds nothing.
+	HoldRateLimit func(err error)
 }
 
 // CommitProver is a forge that can prove a stored full commit ID in one
@@ -231,6 +238,12 @@ func (w Work) fillGitHubRepositories(ctx context.Context, request SignalRequest,
 			continue
 		}
 		proof, proveErr := prover.ProveCommit(ctx, slug, answer.ResolvedCommit)
+		// A rate limit holds the workspace at once, before any store call
+		// or other wait, so no other job of the workspace sends a request
+		// before GitHub's time while this one saves what it learned.
+		if w.HoldRateLimit != nil && isRateLimited(proveErr) {
+			w.HoldRateLimit(proveErr)
+		}
 		retryAt := proof.RetryAt
 		if proveErr != nil {
 			retryAt = github.StatedRetryAt(proveErr)

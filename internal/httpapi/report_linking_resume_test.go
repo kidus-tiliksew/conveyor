@@ -1929,3 +1929,94 @@ func TestFeedbackFillStoresNothingFromARedirect(t *testing.T) {
 		})
 	}
 }
+
+// pausedFillRetryBackend holds every save of a fill retry time until
+// release closes, and closes entered when the first one starts.
+type pausedFillRetryBackend struct {
+	store.Backend
+	entered chan struct{}
+	release chan struct{}
+	once    *sync.Once
+}
+
+func (s pausedFillRetryBackend) RecordFeedbackFillRetry(ctx context.Context, ref store.FeedbackVersionRef, retryAt time.Time) error {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+	return s.Backend.RecordFeedbackFillRetry(ctx, ref, retryAt)
+}
+
+// TestFeedbackFillHoldsBeforeTheRetrySave covers review round 2: GitHub
+// rate-limits the fill's proof with a retry time, and the save of that
+// time for the version is paused. While it waits, a report arrives and the
+// other worker runs its linking attempt for the same workspace. The hold
+// already took effect when the proof returned, so the linking attempt
+// sends GitHub no request, and the report stays unanswered. After the save
+// finishes, the workspace stays held until GitHub's time
+// (component-production-feedback invariant 28).
+func TestFeedbackFillHoldsBeforeTheRetrySave(t *testing.T) {
+	h := newLinkingHarness(t)
+	signal := h.legacyFillVersion()
+	retryAt := h.clock().Add(30 * time.Minute)
+	prover := &rateLimitedProver{Forge: h.forge, retryAt: retryAt}
+	paused := pausedFillRetryBackend{Backend: h.st, entered: make(chan struct{}), release: make(chan struct{}), once: &sync.Once{}}
+	env := h.server.feedbackJobEnv()
+	env.store = paused
+	env.forge = prover
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runFeedbackJob(feedbackJob{key: "fill-paused-retry", workspace: "alpha", signal: &signal, env: env})
+	}()
+	select {
+	case <-paused.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fill never started its retry save")
+	}
+	// The retry save waits. A report arrives, and the worker runs its
+	// linking attempt for the same workspace now.
+	h.acceptReport(reportBody(lineEntry("crash")))
+	h.settle()
+	if calls := h.forge.calls(); calls != [3]int{0, 0, 0} {
+		close(paused.release)
+		<-done
+		t.Fatalf("calls=%v, want no GitHub request while the fill's retry save waits", calls)
+	}
+	report := h.reportByKey("crash")
+	if report.LinkingEndedAt != nil {
+		t.Fatal("the report was answered during the hold")
+	}
+	if until, held := h.server.feedbackJobEnv().backoff.forgeHold("alpha", h.clock()); !held || !until.Equal(retryAt) {
+		t.Fatalf("hold=%v held=%v during the save, want GitHub's time %v", until, held, retryAt)
+	}
+	close(paused.release)
+	<-done
+	if prover.proofs.Load() != 1 {
+		t.Fatalf("proofs=%d, want one", prover.proofs.Load())
+	}
+	if until, held := env.backoff.forgeHold("alpha", h.clock()); !held || !until.Equal(retryAt) {
+		t.Fatalf("hold=%v held=%v after the job, want GitHub's time %v", until, held, retryAt)
+	}
+}
+
+// TestFeedbackFillHoldsForARateLimitWithNoTime covers the rate limit
+// with no stated time: the hold takes effect at the proof boundary for the
+// one-minute fallback, no retry time is saved, and a linking read of the
+// workspace sends nothing until the fallback ends.
+func TestFeedbackFillHoldsForARateLimitWithNoTime(t *testing.T) {
+	h := newLinkingHarness(t)
+	signal := h.legacyFillVersion()
+	prover := &rateLimitedProver{Forge: h.forge}
+	env := h.server.feedbackJobEnv()
+	env.store = failingFillRetryBackend{Backend: h.st, err: errors.New("a retry save was attempted")}
+	env.forge = prover
+	start := h.clock()
+	runFeedbackJob(feedbackJob{key: "fill-no-time", workspace: "alpha", signal: &signal, env: env})
+	if until, held := env.backoff.forgeHold("alpha", start); !held || !until.Equal(start.Add(feedbackTokenRetry)) {
+		t.Fatalf("hold=%v held=%v, want the one-minute fallback from %v", until, held, start)
+	}
+	h.acceptReport(reportBody(lineEntry("crash")))
+	h.settle()
+	if calls := h.forge.calls(); calls != [3]int{0, 0, 0} {
+		t.Fatalf("calls=%v, want none during the fallback hold", calls)
+	}
+}
