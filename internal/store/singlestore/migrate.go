@@ -261,6 +261,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == feedbackReportFixCheckMigrationVersion {
+			if err := s.migrateFeedbackReportFixCheck(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == crateMigrationVersion {
 			if err := s.addNullableColumns(ctx, crateTaskColumn); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)

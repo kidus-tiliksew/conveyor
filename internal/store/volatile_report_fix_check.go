@@ -1,0 +1,116 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+)
+
+var _ ReportFixCheckStore = (*volatileMemory)(nil)
+
+// feedbackFixMergeLocked answers whether a task of the workspace is merged
+// and the commit of its latest merge.confirmed or merge.reconciled event,
+// under the held mutex, as ListFeedbackMergedTasks chooses it: the latest
+// event wins before its commit is checked, and its merge_commit_sha member is
+// decoded once by the shared decoder (component-production-feedback
+// invariant 26).
+func (m *volatileMemory) feedbackFixMergeLocked(workspace, taskID string) (bool, string) {
+	task, ok := m.tasks[taskID]
+	if !ok || task.Workspace != workspace || task.State != core.TaskMerged {
+		return false, ""
+	}
+	var latest core.Event
+	found := false
+	for _, event := range m.events[taskID] {
+		if event.Kind != "merge.confirmed" && event.Kind != "merge.reconciled" {
+			continue
+		}
+		if !found || TaskEventBefore(latest, event) {
+			latest, found = event, true
+		}
+	}
+	if !found {
+		return true, ""
+	}
+	var payload struct {
+		MergeCommitSHA json.RawMessage `json:"merge_commit_sha"`
+	}
+	_ = json.Unmarshal(latest.Payload, &payload)
+	return true, FeedbackMergeCommitJSON(string(payload.MergeCommitSHA))
+}
+
+// ClaimFeedbackFixCheck implements ReportFixCheckStore. The memory write
+// mutex is the report write lock.
+func (m *volatileMemory) ClaimFeedbackFixCheck(ctx context.Context, claim FeedbackFixCheckClaim) (FeedbackReport, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return FeedbackReport{}, false, err
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	scope, key, report, found := m.feedbackReportLocked(workspace, claim.ReportID)
+	if !found {
+		return FeedbackReport{}, false, fmt.Errorf("%w: feedback report %s", ErrNotFound, claim.ReportID)
+	}
+	report = cloneFeedbackReport(report)
+	if !FeedbackFixCheckClaimable(report, claim) {
+		return report, false, nil
+	}
+	next := FeedbackFixCheckNextAttempt(claim.Now)
+	report.FixCheckNextAttemptAt = &next
+	m.feedbackReportState.reports[scope][key] = cloneFeedbackReport(report)
+	return cloneFeedbackReport(report), true, nil
+}
+
+// SaveFeedbackFixCheck implements ReportFixCheckStore. The guard, the merge
+// read, and the merge run under the mutex before the write.
+func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save FeedbackFixCheckSave) (bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return false, err
+	}
+	entry, err := NormalizeFeedbackFixCheckSave(save)
+	if err != nil {
+		return false, err
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	scope, key, report, found := m.feedbackReportLocked(workspace, save.ReportID)
+	if !found {
+		return false, fmt.Errorf("%w: feedback report %s", ErrNotFound, save.ReportID)
+	}
+	report = cloneFeedbackReport(report)
+	merged, commit := m.feedbackFixMergeLocked(workspace, report.FixTaskID)
+	if !FeedbackFixSaveHolds(report, save, merged, commit) {
+		return false, nil
+	}
+	check, changed := ApplyFeedbackFixCheck(report.FixCheck, entry, save.At)
+	if changed {
+		report.FixCheck = &check
+		m.feedbackReportState.reports[scope][key] = cloneFeedbackReport(report)
+	}
+	return true, nil
+}
+
+// ListDueFeedbackFixChecks implements ReportFixCheckStore.
+func (m *volatileMemory) ListDueFeedbackFixChecks(ctx context.Context, environmentID string, now time.Time) ([]FeedbackReport, error) {
+	workspace := workspaceOrDefault(ctx, "")
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	candidates := []FeedbackReport{}
+	for _, report := range m.feedbackReportState.reports[memoryScopedKey{workspace: workspace, id: environmentID}] {
+		if report.FixTaskID != "" && (report.FixCheckNextAttemptAt == nil || !now.Before(*report.FixCheckNextAttemptAt)) {
+			candidates = append(candidates, cloneFeedbackReport(report))
+		}
+	}
+	merged := []FeedbackMergedTask{}
+	for _, taskID := range FeedbackFixTaskIDs(candidates) {
+		if ok, commit := m.feedbackFixMergeLocked(workspace, taskID); ok {
+			merged = append(merged, FeedbackMergedTask{TaskID: taskID, MergeCommit: commit})
+		}
+	}
+	return DueFeedbackFixChecks(candidates, merged, now), nil
+}

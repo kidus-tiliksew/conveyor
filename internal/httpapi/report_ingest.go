@@ -122,6 +122,7 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 		flusher.Flush()
 	}
 	s.enqueueFeedbackReports(scope.key.Workspace, batch)
+	s.enqueueFeedbackFixCheckReports(scope.key.Workspace, batch)
 }
 
 // checkFeedbackReportsBeforeReservation runs every check that can refuse a

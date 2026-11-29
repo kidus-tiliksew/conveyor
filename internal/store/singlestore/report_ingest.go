@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
@@ -14,7 +15,8 @@ var _ store.ReportStore = (*Store)(nil)
 
 const feedbackReportColumns = `id,environment_id,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,line,
 first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,state,in_inbox,source,source_label,actor_id,created_at,
-closed_at,closed_by,close_reason,reopened_at,reopen_source,reopen_source_label,reopen_actor_id,linking_ended_at,fix_task_id,linking_last_attempt_at,line_progress,timing_result,fix_task_set_by,fix_task_set_at`
+closed_at,closed_by,close_reason,reopened_at,reopen_source,reopen_source_label,reopen_actor_id,linking_ended_at,fix_task_id,linking_last_attempt_at,line_progress,timing_result,fix_task_set_by,fix_task_set_at,
+latest_arrived_at,fix_check_answers,fix_check_next_attempt_at,came_back_at`
 
 func collectFeedbackReports(rows environmentRows) ([]store.FeedbackReport, error) {
 	defer rows.Close()
@@ -37,13 +39,14 @@ func decodeFeedbackReportRow(rows environmentRows, extra ...any) (store.Feedback
 	{
 		var redactions string
 		var line sql.NullInt64
-		var closedAt, reopenedAt, linkingEndedAt, linkingAttemptAt, fixTaskSetAt sql.NullTime
-		var closedBy, closeReason, reopenSource, reopenLabel, reopenActor, fixTask, lineProgress, timingResult, fixTaskSetBy sql.NullString
+		var closedAt, reopenedAt, linkingEndedAt, linkingAttemptAt, fixTaskSetAt, latestArrivedAt, fixCheckNextAt, cameBackAt sql.NullTime
+		var closedBy, closeReason, reopenSource, reopenLabel, reopenActor, fixTask, lineProgress, timingResult, fixTaskSetBy, fixCheck sql.NullString
 		if err := rows.Scan(append([]any{&report.ID, &report.EnvironmentID, &report.Key, &report.Kind, &report.Summary, &redactions, &report.Service, &report.Count,
 			&report.FirstSeen, &report.LastSeen, &report.FirstEntrySeen, &report.File, &line,
 			&report.First.Repository, &report.First.Commit, &report.First.Version, &report.Latest.Repository, &report.Latest.Commit, &report.Latest.Version,
 			&report.State, &report.InInbox, &report.Origin.Source, &report.Origin.Label, &report.Origin.Actor, &report.CreatedAt,
-			&closedAt, &closedBy, &closeReason, &reopenedAt, &reopenSource, &reopenLabel, &reopenActor, &linkingEndedAt, &fixTask, &linkingAttemptAt, &lineProgress, &timingResult, &fixTaskSetBy, &fixTaskSetAt}, extra...)...); err != nil {
+			&closedAt, &closedBy, &closeReason, &reopenedAt, &reopenSource, &reopenLabel, &reopenActor, &linkingEndedAt, &fixTask, &linkingAttemptAt, &lineProgress, &timingResult, &fixTaskSetBy, &fixTaskSetAt,
+			&latestArrivedAt, &fixCheck, &fixCheckNextAt, &cameBackAt}, extra...)...); err != nil {
 			return store.FeedbackReport{}, err
 		}
 		if err := store.ApplyFeedbackReportRedactions(&report, []byte(redactions)); err != nil {
@@ -77,6 +80,14 @@ func decodeFeedbackReportRow(rows environmentRows, extra ...any) (store.Feedback
 			at := store.EnvironmentTime(fixTaskSetAt.Time)
 			report.FixTaskID, report.FixTaskSetBy, report.FixTaskSetAt = fixTask.String, fixTaskSetBy.String, &at
 		}
+		report.LatestArrivedAt = optionalFeedbackReportTime(latestArrivedAt)
+		report.FixCheckNextAttemptAt = optionalFeedbackReportTime(fixCheckNextAt)
+		report.CameBackAt = optionalFeedbackReportTime(cameBackAt)
+		// The fix check is decoded once here and checked by the shared
+		// rule, so a malformed entry proves nothing on every backend.
+		if fixCheck.Valid {
+			report.FixCheck = store.ParseFeedbackFixCheck([]byte(fixCheck.String))
+		}
 		var err error
 		if lineProgress.Valid {
 			if report.LineProgress, err = store.ParseFeedbackLineProgress([]byte(lineProgress.String)); err != nil {
@@ -90,6 +101,16 @@ func decodeFeedbackReportRow(rows environmentRows, extra ...any) (store.Feedback
 		}
 	}
 	return report, nil
+}
+
+// optionalFeedbackReportTime is a nullable report time at the stored
+// precision.
+func optionalFeedbackReportTime(value sql.NullTime) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	at := store.EnvironmentTime(value.Time)
+	return &at
 }
 
 // CheckFeedbackReportRepositories implements store.ReportStore.
@@ -221,21 +242,21 @@ func writeFeedbackReport(ctx context.Context, tx *sql.Tx, ws string, change stor
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,
 first_seen,last_seen,first_entry_seen,file,line,first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,
-state,in_inbox,source,source_label,actor_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+state,in_inbox,source,source_label,actor_id,created_at,latest_arrived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ws, r.ID, r.EnvironmentID, store.FeedbackReportKeyDigest(r.Key), r.Key, r.Kind, r.Summary, store.FeedbackReportRedactionsJSON(r.SummaryRedactions), r.Service, r.Count,
 			r.FirstSeen, r.LastSeen, r.FirstEntrySeen, r.File, line, r.First.Repository, r.First.Commit, r.First.Version, r.Latest.Repository, r.Latest.Commit, r.Latest.Version,
-			r.State, r.InInbox, r.Origin.Source, r.Origin.Label, r.Origin.Actor, r.CreatedAt)
+			r.State, r.InInbox, r.Origin.Source, r.Origin.Label, r.Origin.Actor, r.CreatedAt, r.LatestArrivedAt)
 		return err
 	}
 	if change.Reopened {
 		_, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET occurrence_count=?,first_seen=?,last_seen=?,latest_repository=?,latest_commit=?,latest_version=?,
-state='open',in_inbox=1,closed_at=NULL,closed_by=NULL,close_reason=NULL,reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=? WHERE workspace_id=? AND id=?`,
+state='open',in_inbox=1,closed_at=NULL,closed_by=NULL,close_reason=NULL,reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,latest_arrived_at=? WHERE workspace_id=? AND id=?`,
 			r.Count, r.FirstSeen, r.LastSeen, r.Latest.Repository, r.Latest.Commit, r.Latest.Version,
-			*r.ReopenedAt, r.ReopenOrigin.Source, r.ReopenOrigin.Label, r.ReopenOrigin.Actor, ws, r.ID)
+			*r.ReopenedAt, r.ReopenOrigin.Source, r.ReopenOrigin.Label, r.ReopenOrigin.Actor, r.LatestArrivedAt, ws, r.ID)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET occurrence_count=?,first_seen=?,last_seen=?,latest_repository=?,latest_commit=?,latest_version=? WHERE workspace_id=? AND id=?`,
-		r.Count, r.FirstSeen, r.LastSeen, r.Latest.Repository, r.Latest.Commit, r.Latest.Version, ws, r.ID)
+	_, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET occurrence_count=?,first_seen=?,last_seen=?,latest_repository=?,latest_commit=?,latest_version=?,latest_arrived_at=? WHERE workspace_id=? AND id=?`,
+		r.Count, r.FirstSeen, r.LastSeen, r.Latest.Repository, r.Latest.Commit, r.Latest.Version, r.LatestArrivedAt, ws, r.ID)
 	return err
 }
 

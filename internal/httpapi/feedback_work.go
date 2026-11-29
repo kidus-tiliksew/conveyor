@@ -41,6 +41,11 @@ type feedbackJob struct {
 	// (component-feedback-reports invariant 15).
 	reports *feedbackReportsRequest
 	report  string
+	// fixChecks asks for the fix checks of an environment's due reports, and
+	// fixCheck runs one fix check of one report (component-feedback-reports
+	// invariant 31).
+	fixChecks *feedbackFixChecksRequest
+	fixCheck  *feedbackFixCheckRequest
 	// linking marks a read job that the linking work queued. Its forge calls
 	// honor the workspace's retry hold.
 	linking bool
@@ -152,6 +157,9 @@ func (s *Server) enqueueFeedbackSignal(workspace string, signal store.FeedbackSi
 	// report is not a watcher signal and asks for none.
 	if signal.KeyID != "" {
 		s.enqueueFeedbackPendingReports(workspace, signal.EnvironmentID, nil)
+		// It also asks for the fix checks of the environment's due reports,
+		// read in the background (component-feedback-reports invariant 31).
+		s.enqueueFeedbackFixChecks(workspace, signal.EnvironmentID, nil)
 	}
 }
 
@@ -232,6 +240,12 @@ func runFeedbackJob(job feedbackJob) {
 		return
 	case job.report != "":
 		runFeedbackReportLinking(ctx, job)
+		return
+	case job.fixChecks != nil:
+		runFeedbackFixChecks(ctx, job)
+		return
+	case job.fixCheck != nil:
+		runFeedbackFixCheck(ctx, job)
 		return
 	}
 	// The forge gets the installation token at its first request. For a

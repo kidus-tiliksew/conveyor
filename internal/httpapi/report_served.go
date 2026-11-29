@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/reports"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -39,7 +40,10 @@ type servedFeedbackReport struct {
 	LinksPending bool                         `json:"links_pending"`
 	Notes        []servedFeedbackNote         `json:"notes"`
 	FixTask      *servedFeedbackTaskReference `json:"fix_task"`
-	CreatedAt    time.Time                    `json:"created_at"`
+	// FixStatus is the fix status of invariant 30, derived at the read, and
+	// null for a report with no fix task.
+	FixStatus *reports.FixStatus `json:"fix_status"`
+	CreatedAt time.Time          `json:"created_at"`
 }
 
 // servedFeedbackEnvironment is the report's environment with whether a
@@ -246,9 +250,10 @@ func servedLink(link store.FeedbackReportLink, details store.FeedbackReportDetai
 }
 
 // buildServedFeedbackReport builds one served report from its stored
-// record, its details, its environment, and the environment's newest signal
-// at the read clock now. It reads nothing and writes nothing.
-func buildServedFeedbackReport(report store.FeedbackReport, details store.FeedbackReportDetails, environment store.Environment, signal *store.FeedbackSignalState, now time.Time) servedFeedbackReport {
+// record, its details, its environment, the environment's newest signal at
+// the read clock now, and its fix status as loadFeedbackFixView derived it.
+// It reads nothing and writes nothing.
+func buildServedFeedbackReport(report store.FeedbackReport, details store.FeedbackReportDetails, environment store.Environment, signal *store.FeedbackSignalState, now time.Time, fix *reports.FixStatus) servedFeedbackReport {
 	served := servedFeedbackReport{
 		ID: report.ID, Kind: report.Kind, Key: report.Key, Summary: report.Summary,
 		Environment: servedFeedbackEnvironment{ID: environment.ID, Name: environment.Name},
@@ -258,6 +263,11 @@ func buildServedFeedbackReport(report store.FeedbackReport, details store.Feedba
 		State: report.State, InInbox: report.InInbox && report.State == store.FeedbackReportOpen,
 		Links: []servedFeedbackLink{}, LinksPending: report.LinkingEndedAt == nil, Notes: []servedFeedbackNote{},
 		CreatedAt: report.CreatedAt.UTC(),
+	}
+	// A report with no fix task carries no fix status (invariant 30).
+	if report.FixTaskID != "" && fix != nil {
+		copied := *fix
+		served.FixStatus = &copied
 	}
 	if signal != nil && !signal.LastSignalAt.IsZero() {
 		at := signal.LastSignalAt.UTC()
@@ -303,15 +313,15 @@ func (s *Server) loadServedFeedbackReports(ctx context.Context, backend store.Re
 	if len(reportIDs) == 0 {
 		return []servedFeedbackReport{}, nil
 	}
-	reports, details, err := backend.ReadFeedbackReports(s.feedbackReadContext(ctx), reportIDs)
+	listed, details, err := backend.ReadFeedbackReports(s.feedbackReadContext(ctx), reportIDs)
 	if err != nil {
 		return nil, err
 	}
-	served, err := s.servedFeedbackReports(ctx, reports, details)
+	served, err := s.servedFeedbackReports(ctx, listed, details)
 	if err != nil {
 		return nil, err
 	}
-	s.requestPendingFeedbackLinking(ctx, reports)
+	s.requestPendingFeedbackLinking(ctx, listed)
 	return served, nil
 }
 
@@ -322,25 +332,52 @@ func (s *Server) feedbackReadContext(ctx context.Context) context.Context {
 }
 
 // servedFeedbackReports builds the served form of stored reports from the
-// details read with them. The environment, its newest signal, and the read
-// clock come from the details, each read once for the answer
-// (component-feedback-reports v4 invariant 21). A report whose environment
-// the details do not hold is a store failure, and a failure serves no
-// partial list.
-func (s *Server) servedFeedbackReports(ctx context.Context, reports []store.FeedbackReport, details store.FeedbackReportDetails) ([]servedFeedbackReport, error) {
-	served := make([]servedFeedbackReport, 0, len(reports))
+// details read with them, and asks for the fix work of exactly the reports
+// it serves: the live status answers storage lacks and each due fix check,
+// once for each report (component-feedback-reports invariants 30 and 31).
+// Every surface that serves reports to a caller uses it: the HTTP list and
+// read, every act answer, the Inbox, and loadServedFeedbackReports. The read
+// never waits for the asked work. A failure serves no partial list and asks
+// for nothing.
+func (s *Server) servedFeedbackReports(ctx context.Context, listed []store.FeedbackReport, details store.FeedbackReportDetails) ([]servedFeedbackReport, error) {
+	served, fix, err := s.buildServedFeedbackReports(ctx, listed, details)
+	if err != nil {
+		return nil, err
+	}
+	s.requestFeedbackFixWork(ctx, fix)
+	return served, nil
+}
+
+// buildServedFeedbackReports builds the served form of stored reports from
+// the details read with them and asks for nothing. The environment, its
+// newest signal, and the read clock come from the details, each read once for
+// the answer (component-feedback-reports v4 invariant 21). The fix status of
+// every report comes from loadFeedbackFixView at the same read clock, with a
+// fixed number of store reads and no forge call (invariant 30). The MCP read
+// builds its candidate set with it, and its admitted page asks for the fix
+// work (requestServedMCPFixWork). A report whose environment the details do
+// not hold is a store failure, and a failure, the fix status reads included,
+// serves no partial list.
+func (s *Server) buildServedFeedbackReports(ctx context.Context, listed []store.FeedbackReport, details store.FeedbackReportDetails) ([]servedFeedbackReport, feedbackFixView, error) {
+	served := make([]servedFeedbackReport, 0, len(listed))
 	now := details.ReadAt
 	if now.IsZero() {
 		now = s.feedbackNow()
 	}
-	for _, report := range reports {
-		environment, ok := details.Environments[report.EnvironmentID]
-		if !ok {
-			return nil, fmt.Errorf("feedback report %s names environment %s that the workspace does not hold", report.ID, report.EnvironmentID)
+	for _, report := range listed {
+		if _, ok := details.Environments[report.EnvironmentID]; !ok {
+			return nil, feedbackFixView{}, fmt.Errorf("feedback report %s names environment %s that the workspace does not hold", report.ID, report.EnvironmentID)
 		}
-		served = append(served, buildServedFeedbackReport(report, details, store.Environment{ID: environment.ID, Name: environment.Name}, environment.Signal, now))
 	}
-	return served, nil
+	fix, err := s.loadFeedbackFixView(ctx, listed, now)
+	if err != nil {
+		return nil, feedbackFixView{}, err
+	}
+	for _, report := range listed {
+		environment := details.Environments[report.EnvironmentID]
+		served = append(served, buildServedFeedbackReport(report, details, store.Environment{ID: environment.ID, Name: environment.Name}, environment.Signal, now, fix.statuses[report.ID]))
+	}
+	return served, fix, nil
 }
 
 // requestPendingFeedbackLinking asks the linking job again for each served

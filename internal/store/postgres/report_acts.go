@@ -516,6 +516,13 @@ WHERE workspace_id=$1 AND id=$2`,
 			if tag.RowsAffected() != 1 {
 				return fmt.Errorf("update feedback report %s: %d rows changed", r.ID, tag.RowsAffected())
 			}
+			// Another fix task discards the fix check's answers and the
+			// return (component-feedback-reports invariants 31 and 32).
+			if write.ResetFixCheck {
+				if _, err := tx.Exec(ctx, `UPDATE feedback_reports SET fix_check_answers=NULL, came_back_at=NULL WHERE workspace_id=$1 AND id=$2`, workspaceID, r.ID); err != nil {
+					return err
+				}
+			}
 			if err := insertWorkspaceEvent(ctx, q, write.Event); err != nil {
 				return err
 			}

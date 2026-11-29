@@ -1,0 +1,17 @@
+-- component-feedback-reports invariants 30 to 32 and Storage, and
+-- feature-production-feedback-fixes FX-1. migrate.go runs the Go step of this
+-- version when it applies this file: SingleStore DDL commits implicitly and has
+-- no ADD COLUMN IF NOT EXISTS, so each add lives in Go behind an
+-- information_schema check, and an interrupted startup can run it again. The
+-- step adds four nullable columns to feedback_reports: latest_arrived_at
+-- DATETIME(6), the arrival time of the request whose entry set latest;
+-- fix_check_answers JSON, the fix check's answers and reasons by the digest
+-- of the stated repository, commit, and version, with the fix task, the merge
+-- commit, and the time, at most 10, holding no report text and never served;
+-- fix_check_next_attempt_at DATETIME(6), the earliest time of the next fix
+-- check, never served; and came_back_at DATETIME(6), the time of a return to
+-- the Inbox for the current fix task. It also adds the index
+-- feedback_reports_fix_task_idx on (workspace_id, fix_task_id). SingleStore
+-- has no events scope check, so the feedback_report.came_back kind needs no
+-- change here. No backfill: every new column starts NULL.
+SELECT 1;
