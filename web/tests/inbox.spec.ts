@@ -1,5 +1,5 @@
 import { expect, type Locator, type Page, type Request, type Route } from '@playwright/test'
-import { test } from './helpers/bounded-detail'
+import { installBoundedDetail, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
 import { controlWorkspaceChanges } from './helpers/workspace-changes'
@@ -1249,4 +1249,342 @@ test.describe('the selection rule after an act on a report', () => {
     await expect(title(page)).toHaveText('Zeta plan everyone waits on')
     expect(actsSent(setup.harness)).toHaveLength(0)
   })
+})
+
+// The same rule for a task and a document proposal, case by case
+// (component-next-action v19 invariant 37; req-operator-next-action AC-2.10).
+// The page keeps it on an older path than `ReportHold`: the `acted` mark in
+// web/src/pages/inbox.tsx. The decisions mix both kinds in an order that is
+// not alphabetical. The first row, T-zeta, is the stale-selection fallback,
+// which leaves the old address in the URL; a neighbour the rule selects is
+// written into the URL. Each step runs on its own page over fresh mocked
+// state.
+const selectionTitles: Record<string, string> = {
+  'T-zeta': 'Zeta plan everyone waits on',
+  'requirement:req-omega:2': 'Omega requirement',
+  'T-alpha': 'Alpha plan',
+  'requirement:req-beta:1': 'Beta requirement',
+  'T-mid': 'Mid plan',
+  'requirement:req-kappa:3': 'Kappa requirement',
+  'T-gamma': 'Gamma plan',
+}
+
+function selectionFixture(): Fixture {
+  const items: Fixture['items'] = []
+  const actions: Fixture['actions'] = {}
+  const documents: NonNullable<Fixture['documents']> = {}
+  for (const [key, title] of Object.entries(selectionTitles)) {
+    const [tier, id, version] = key.split(':')
+    if (!id) {
+      items.push({
+        band: 'decisions',
+        task: task(key, title),
+        next_action: {
+          kind: 'plan_approval',
+          label: 'Approve the plan',
+          actor: 'operator',
+          judgment: true,
+          summary: 'The plan is ready.',
+        },
+      })
+      actions[key] = {
+        kind: 'plan_approval',
+        label: 'Approve the plan',
+        actor: 'operator',
+        judgment: true,
+        summary: 'The plan is ready.',
+        choices: [
+          choice('approve', 'Approve plan', `/v1/tasks/${key}/spec/review`),
+          choice('reject', 'Reject plan', `/v1/tasks/${key}/spec/review`),
+        ],
+        deadline: null,
+        details: { gate_kind: 'spec' },
+      }
+      continue
+    }
+    items.push({
+      band: 'decisions',
+      kind: 'document_proposal',
+      label: 'Requirement proposal',
+      proposal: {
+        id,
+        title,
+        tier,
+        version: Number(version),
+        origin_type: 'operator',
+        proposed_at: proposedAt,
+        age_seconds: 3600,
+      },
+    })
+    documents[`/v1/requirements/${id}`] = versionView('requirement', id, null, Number(version))
+  }
+  return { operatorDecisions: items.length, items, actions, documents }
+}
+
+const selectionKey = (item: Fixture['items'][number]) => {
+  const proposal = item.proposal as { id: string; tier: string; version: number } | undefined
+  return proposal ? `${proposal.tier}:${proposal.id}:${proposal.version}` : (item.task?.id ?? '')
+}
+const withoutDecisions = (fixture: Fixture, keys: string[]) => {
+  fixture.items = fixture.items.filter((item) => !keys.includes(selectionKey(item)))
+}
+
+test('the selection rule after an act on a task or a document proposal', async ({ context }) => {
+  test.setTimeout(240_000)
+  // For each kind: the acted item, its next item, the step past a next item
+  // that left elsewhere, the step back when every later item and the
+  // previous one left elsewhere, the previous item when it is last, and a row
+  // the person selects meanwhile. Each expected row differs from the first.
+  const kinds = [
+    {
+      name: 'task',
+      acted: 'T-mid',
+      actPath: '/v1/tasks/T-mid/spec/review',
+      // A refused choice shows the server's message.
+      refused: 'The item changed before your act.',
+      next: 'requirement:req-kappa:3',
+      skip: { gone: ['requirement:req-kappa:3'], selects: 'T-gamma' },
+      back: { gone: ['requirement:req-kappa:3', 'T-gamma', 'requirement:req-beta:1'], selects: 'T-alpha' },
+      previous: 'requirement:req-beta:1',
+      alternate: 'requirement:req-omega:2',
+      act: (page: Page) => decisionDetail(page).getByRole('button', { name: 'Approve plan' }).click(),
+      cancel: async (page: Page) => {
+        await decisionDetail(page).getByRole('button', { name: 'Reject plan' }).click()
+        const note = decisionDetail(page).getByRole('textbox', { name: 'Rejection note' })
+        await note.fill('Not this one.')
+        await decisionDetail(page).getByRole('button', { name: 'Cancel' }).click()
+        await expect(note).toHaveCount(0)
+      },
+    },
+    {
+      name: 'proposal',
+      acted: 'requirement:req-beta:1',
+      actPath: '/v1/requirements/req-beta/versions/1/confirm',
+      // A refused version confirm states its own conflict sentence.
+      refused: 'This requirement changed while you were reviewing it.',
+      next: 'T-mid',
+      skip: { gone: ['T-mid'], selects: 'requirement:req-kappa:3' },
+      back: { gone: ['T-mid', 'requirement:req-kappa:3', 'T-gamma', 'T-alpha'], selects: 'requirement:req-omega:2' },
+      previous: 'T-alpha',
+      alternate: 'T-gamma',
+      act: (page: Page) =>
+        decisionDetail(page).locator('[data-decision-footer]').getByRole('button', { name: 'Confirm' }).click(),
+      cancel: async (page: Page) => {
+        await decisionDetail(page).locator('[data-decision-footer]').getByRole('button', { name: 'Dismiss' }).click()
+        const dialog = page.getByRole('dialog')
+        await expect(dialog).toContainText('Dismiss version 1?')
+        await dialog.getByRole('button', { name: 'Cancel' }).click()
+        await expect(dialog).toHaveCount(0)
+      },
+    },
+  ]
+  const fallback = 'T-zeta'
+
+  type Case = {
+    page: Page
+    fixture: Fixture
+    harness: Harness
+    acts: () => number
+    // The next Inbox read waits until the returned release runs.
+    hold: () => () => void
+    // One stream frame and the Inbox read it starts.
+    frame: () => Promise<void>
+  }
+  const address = (page: Page) => new URL(page.url()).searchParams.get('selected')
+  const title = (page: Page) => decisionDetail(page).locator('[data-detail-title]')
+  const row = (page: Page, key: string) => page.locator(`[data-inbox-row="${key}"]`)
+  // The rule selected `key`: the URL names it, its row is current, and the
+  // detail shows it.
+  const expectSelected = async (page: Page, key: string) => {
+    await expect.poll(() => address(page)).toBe(key)
+    await expect(row(page, key)).toHaveAttribute('aria-current', /.+/)
+    await expect(title(page)).toHaveText(selectionTitles[key])
+  }
+  // The item left without counting as resolved: the URL keeps its address and
+  // the first row shows.
+  const expectFallback = async (page: Page, acted: string) => {
+    await expect(row(page, acted)).toHaveCount(0)
+    await expect(row(page, fallback)).toHaveAttribute('aria-current', /.+/)
+    await expect(title(page)).toHaveText(selectionTitles[fallback])
+    expect(address(page)).toBe(acted)
+  }
+  // Runs one case on a new page with the acted item selected. `answer` is the
+  // act's answer: `resolve` removes keys from the fixture before the read the
+  // act starts, `refuse` answers 409.
+  async function inCase(
+    kind: (typeof kinds)[number],
+    options: { arrange?: (fixture: Fixture) => void; answer?: { resolve: string[] } | 'refuse' },
+    run: (setup: Case) => Promise<void>,
+  ) {
+    const page = await context.newPage()
+    const releases: (() => void)[] = []
+    try {
+      await installBoundedDetail(page)
+      const stream = await controlWorkspaceChanges(page)
+      const fixture = selectionFixture()
+      options.arrange?.(fixture)
+      const harness = await serve(page, fixture, (_request, path) => {
+        if (path !== kind.actPath) return undefined
+        if (options.answer === 'refuse')
+          return { status: 409, error: 'conflict', message: 'The item changed before your act.' }
+        if (options.answer) withoutDecisions(fixture, options.answer.resolve)
+        return undefined
+      })
+      await page.goto(`/w/demo/inbox?selected=${encodeURIComponent(kind.acted)}`)
+      await expect(title(page)).toHaveText(selectionTitles[kind.acted])
+      const reads = harness.inboxRequests.length
+      await stream.ready()
+      await expect.poll(() => harness.inboxRequests.length).toBeGreaterThan(reads)
+      await expect(row(page, kind.acted)).toHaveAttribute('aria-current', /.+/)
+      await run({
+        page,
+        fixture,
+        harness,
+        acts: () => harness.posts.filter((request) => new URL(request.url()).pathname === kind.actPath).length,
+        hold: () => {
+          let release = () => {}
+          harness.holdInbox = new Promise<void>((resolve) => {
+            release = () => {
+              harness.holdInbox = undefined
+              resolve()
+            }
+          })
+          releases.push(release)
+          return release
+        },
+        frame: async () => {
+          const before = harness.inboxRequests.length
+          await stream.activity()
+          await expect.poll(() => harness.inboxRequests.length).toBeGreaterThan(before)
+        },
+      })
+    } finally {
+      for (const release of releases) release()
+      await page.close()
+    }
+  }
+  // Acts and waits for the act and the Inbox read it starts.
+  const actAndRead = async (kind: (typeof kinds)[number], setup: Case) => {
+    const reads = setup.harness.inboxRequests.length
+    await kind.act(setup.page)
+    await expect.poll(setup.acts).toBe(1)
+    await expect.poll(() => setup.harness.inboxRequests.length).toBeGreaterThan(reads)
+  }
+
+  for (const kind of kinds) {
+    const resolved = { resolve: [kind.acted] }
+    await test.step(`${kind.name}: a resolved middle item selects the next item`, () =>
+      inCase(kind, { answer: resolved }, async (setup) => {
+        await actAndRead(kind, setup)
+        await expectSelected(setup.page, kind.next)
+        expect(setup.acts()).toBe(1)
+      }))
+
+    await test.step(`${kind.name}: a resolved last item selects the previous item`, () =>
+      inCase(
+        kind,
+        {
+          answer: resolved,
+          arrange: (fixture) => {
+            const order = fixture.items.map(selectionKey)
+            withoutDecisions(fixture, order.slice(order.indexOf(kind.acted) + 1))
+          },
+        },
+        async (setup) => {
+          await actAndRead(kind, setup)
+          await expectSelected(setup.page, kind.previous)
+        },
+      ))
+
+    await test.step(`${kind.name}: reads that still list the item keep it, and the first read without it decides`, () =>
+      inCase(kind, { answer: { resolve: [] } }, async (setup) => {
+        // The read the act starts still lists the item and retitles T-zeta,
+        // so the case knows when the page has applied it.
+        setup.fixture.items = setup.fixture.items.map((item) =>
+          item.task?.id === fallback ? { ...item, task: { ...item.task, title: 'Zeta plan, read again' } } : item,
+        )
+        await actAndRead(kind, setup)
+        await expect(row(setup.page, fallback).locator('[data-row-title]')).toHaveText('Zeta plan, read again')
+        await expect(row(setup.page, kind.acted)).toHaveCount(1)
+        expect(address(setup.page)).toBe(kind.acted)
+        await expect(title(setup.page)).toHaveText(selectionTitles[kind.acted])
+        withoutDecisions(setup.fixture, [kind.acted])
+        await setup.frame()
+        await expectSelected(setup.page, kind.next)
+      }))
+
+    await test.step(`${kind.name}: when the next item left elsewhere, the next surviving item is selected`, () =>
+      inCase(kind, { answer: { resolve: [kind.acted, ...kind.skip.gone] } }, async (setup) => {
+        await actAndRead(kind, setup)
+        await expectSelected(setup.page, kind.skip.selects)
+      }))
+
+    await test.step(`${kind.name}: when every later item left elsewhere, the nearest surviving earlier item is selected`, () =>
+      inCase(kind, { answer: { resolve: [kind.acted, ...kind.back.gone] } }, async (setup) => {
+        await actAndRead(kind, setup)
+        await expectSelected(setup.page, kind.back.selects)
+      }))
+
+    await test.step(`${kind.name}: a row the person selects before the deciding read stays selected`, () =>
+      inCase(kind, { answer: resolved }, async (setup) => {
+        const release = setup.hold()
+        await actAndRead(kind, setup)
+        // The act answered 200 and its read waits: the item stays selected.
+        expect(address(setup.page)).toBe(kind.acted)
+        await expect(title(setup.page)).toHaveText(selectionTitles[kind.acted])
+        await select(setup.page, selectionTitles[kind.alternate])
+        release()
+        await expect(row(setup.page, kind.acted)).toHaveCount(0)
+        await expectSelected(setup.page, kind.alternate)
+      }))
+
+    await test.step(`${kind.name}: an item resolved elsewhere falls back without a neighbour`, () =>
+      inCase(kind, {}, async (setup) => {
+        withoutDecisions(setup.fixture, [kind.acted])
+        await setup.frame()
+        await expectFallback(setup.page, kind.acted)
+        expect(setup.harness.posts).toHaveLength(0)
+      }))
+
+    await test.step(`${kind.name}: a refused act moves nothing, also when the item then leaves elsewhere`, () =>
+      inCase(kind, { answer: 'refuse' }, async (setup) => {
+        await kind.act(setup.page)
+        await expect(decisionDetail(setup.page)).toContainText(kind.refused)
+        expect(setup.acts()).toBe(1)
+        expect(address(setup.page)).toBe(kind.acted)
+        await expect(title(setup.page)).toHaveText(selectionTitles[kind.acted])
+        withoutDecisions(setup.fixture, [kind.acted])
+        await setup.frame()
+        await expectFallback(setup.page, kind.acted)
+        expect(setup.acts()).toBe(1)
+      }))
+
+    await test.step(`${kind.name}: a cancelled act sends nothing and moves nothing when the item then leaves`, () =>
+      inCase(kind, { answer: resolved }, async (setup) => {
+        await kind.cancel(setup.page)
+        expect(setup.harness.posts).toHaveLength(0)
+        withoutDecisions(setup.fixture, [kind.acted])
+        await setup.frame()
+        await expectFallback(setup.page, kind.acted)
+        expect(setup.harness.posts).toHaveLength(0)
+      }))
+
+    await test.step(`${kind.name}: resolving the only decision shows the empty state`, () =>
+      inCase(
+        kind,
+        {
+          answer: resolved,
+          arrange: (fixture) =>
+            withoutDecisions(
+              fixture,
+              Object.keys(selectionTitles).filter((key) => key !== kind.acted),
+            ),
+        },
+        async (setup) => {
+          await actAndRead(kind, setup)
+          await expect(setup.page.locator('[data-no-decisions]')).toContainText('No decisions are waiting.')
+          expect(setup.acts()).toBe(1)
+        },
+      ))
+  }
 })
