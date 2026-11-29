@@ -775,6 +775,95 @@ async function openTask(page: Page, server: Server) {
   await settle(page)
 }
 
+// The filter reads the active and the archived environments with two reads.
+// When the active read fails, the notice names what the filter still offers
+// (req-production-feedback AC-6.3; component-feedback-reports invariant 26).
+const environmentReadRows: Array<{
+  name: string
+  failActive: boolean
+  archived: 'served' | 'failed' | 'empty'
+  options: string[]
+  archivedOptions: string[]
+  notice: string
+  shot?: string
+}> = [
+  {
+    name: 'the active read fails and the archived read returns legacy',
+    failActive: true,
+    archived: 'served',
+    options: ['All environments', 'legacy'],
+    archivedOptions: ['legacy'],
+    notice: 'The active environments did not load. The filter offers All environments and the archived environments.',
+    shot: 'monitor-active-failed-archived-offered',
+  },
+  {
+    name: 'both reads fail',
+    failActive: true,
+    archived: 'failed',
+    options: ['All environments'],
+    archivedOptions: [],
+    notice: 'The environments did not load, so the filter shows only All environments.',
+    shot: 'monitor-environments-failed',
+  },
+  {
+    name: 'the active read fails and the archived read returns none',
+    failActive: true,
+    archived: 'empty',
+    options: ['All environments'],
+    archivedOptions: [],
+    notice: 'The environments did not load, so the filter shows only All environments.',
+  },
+  {
+    name: 'only the archived read fails',
+    failActive: false,
+    archived: 'failed',
+    options: ['All environments', 'production', 'staging'],
+    archivedOptions: [],
+    notice: 'The archived environments did not load, so the filter does not offer them.',
+  },
+]
+const environmentNotices = [...new Set(environmentReadRows.map((row) => row.notice))]
+
+test.describe('the Monitor environment filter', () => {
+  test('a failed environment read names what the filter offers, and the reports still show', async ({ page }) => {
+    await page.clock.setFixedTime(now)
+    const server = await mockReportServer(page, { reports: [lineLinked] })
+    const environmentRead = (archived: boolean) =>
+      page.waitForResponse((response) => {
+        const url = new URL(response.url())
+        return url.pathname === '/v1/environments' && url.searchParams.get('archived') === String(archived)
+      })
+    for (const row of environmentReadRows) {
+      await test.step(row.name, async () => {
+        server.failActiveEnvironments = row.failActive
+        server.failArchivedEnvironments = row.archived === 'failed'
+        server.emptyArchivedEnvironments = row.archived === 'empty'
+        // Screenshots for the pull request repeat the asserted state at 375 px
+        // and 1280 px. Without CONVEYOR_REPORT_SCREENSHOTS the step runs once.
+        const widths = screenshotDir && row.shot ? [375, 1280] : [undefined]
+        for (const width of widths) {
+          if (width) await page.setViewportSize({ width, height: 1000 })
+          const reads = Promise.all([environmentRead(false), environmentRead(true)])
+          await page.goto('/w/demo/monitor')
+          await reads
+          const picker = page.getByRole('combobox', { name: 'Environment' })
+          await expect(picker).toHaveValue('')
+          await expect(picker.locator('option')).toHaveText(row.options)
+          await expect(picker.locator('optgroup[label="Archived"] option')).toHaveText(row.archivedOptions)
+          for (const notice of environmentNotices)
+            await expect(page.getByText(notice, { exact: true })).toHaveCount(notice === row.notice ? 1 : 0)
+          // The report list reads and shows its report in every row.
+          await expect(card(page, lineLinked.id).getByText(lineLinked.summary)).toBeVisible()
+          if (width && row.shot) {
+            await page.locator('[data-monitor-reports]').scrollIntoViewIfNeeded()
+            await page.screenshot({ path: `${screenshotDir}/${row.shot}-${width}.png`, fullPage: true })
+          }
+        }
+      })
+    }
+  })
+})
+
 test.describe('report timers', () => {
   test('an open report reads again every 60 seconds while the tab is visible, and stops after the page is left', async ({
     page,

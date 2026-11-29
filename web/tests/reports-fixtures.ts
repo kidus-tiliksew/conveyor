@@ -288,6 +288,10 @@ export interface Server {
   attachments: string[][]
   // Fails the read of the archived environments.
   failArchivedEnvironments: boolean
+  // Answers the read of the archived environments with an empty list.
+  emptyArchivedEnvironments: boolean
+  // Fails the read of the active environments.
+  failActiveEnvironments: boolean
   // The request and task stored under each intake key.
   intakeRequests: Map<string, { id: string; request: string }>
 }
@@ -426,6 +430,8 @@ export async function mockReportServer(page: Page, options: ServerOptions = {}):
     refuseCreateStatus: 400,
     attachments: [],
     failArchivedEnvironments: false,
+    emptyArchivedEnvironments: false,
+    failActiveEnvironments: false,
     intakeRequests: new Map(),
   }
   const role = options.role ?? 'operator'
@@ -494,12 +500,15 @@ export async function mockReportServer(page: Page, options: ServerOptions = {}):
     // One archived environment, which reports can still name.
     if (path === '/v1/environments' && url.searchParams.get('archived') === 'true') {
       if (state.failArchivedEnvironments) return route.fulfill({ status: 500, json: { error: 'internal error' } })
+      if (state.emptyArchivedEnvironments) return route.fulfill({ json: [] })
       return route.fulfill({ json: [{ ...environmentRow('env-legacy', 'legacy'), archived: true }] })
     }
-    if (path === '/v1/environments')
+    if (path === '/v1/environments') {
+      if (state.failActiveEnvironments) return route.fulfill({ status: 500, json: { error: 'internal error' } })
       return route.fulfill({
         json: [environmentRow('env-production', 'production'), environmentRow('env-staging', 'staging')],
       })
+    }
     if (path === '/v1/feedback-reports' && method === 'GET') {
       if (state.listGate) await state.listGate
       const replaced = state.listAnswer?.(url)
