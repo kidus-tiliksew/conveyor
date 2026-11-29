@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/feedback"
@@ -119,15 +120,19 @@ func runFeedbackFixChecks(ctx context.Context, job feedbackJob) {
 	if !ok || job.env.worker == nil {
 		return
 	}
-	due, err := backend.ListDueFeedbackFixChecks(ctx, job.fixChecks.environmentID, job.env.clock())
+	// A report request selects only the reports of its own keys in the
+	// store, before any merge fact is read. Only an accepted watcher signal
+	// selects the whole environment.
+	query := store.FeedbackFixCheckDueQuery{EnvironmentID: job.fixChecks.environmentID, Keys: job.fixChecks.keys, WholeEnvironment: job.fixChecks.keys == nil, Now: job.env.clock()}
+	if !query.WholeEnvironment && len(query.Keys) == 0 {
+		return
+	}
+	due, err := backend.ListDueFeedbackFixChecks(ctx, query)
 	if err != nil {
 		logFeedbackFixCheck(job.workspace, job.fixChecks.environmentID, "", "failed", "due", err)
 		return
 	}
 	for _, report := range due {
-		if job.fixChecks.keys != nil && !slices.Contains(job.fixChecks.keys, report.Key) {
-			continue
-		}
 		job.env.checkFix(job.workspace, report.ID, report.FixTaskID)
 	}
 }
@@ -323,30 +328,51 @@ func (c *feedbackFixCheck) resolve(ctx context.Context, environment store.Enviro
 		Service: c.report.Service, Rule: environment.VersionRule, Repositories: repositories}
 	progress := store.FeedbackLineProgress{}
 	plan := reports.PlanResolve(request, &progress)
+	// failure is the failure of a candidate read that was sent. Once a read
+	// was sent, its outcome is what the attempt ends with unless a later
+	// read of this attempt decides resolving: no later refusal, hold, store
+	// failure, or timeout replaces or drops it.
 	var failure *feedbackFixResult
+	ended := func(result feedbackFixResult) feedbackFixResult {
+		if failure != nil {
+			return *failure
+		}
+		return result
+	}
 	if plan.Final == nil {
 		stated := store.FeedbackFixStatedDigest(latest)
 		for _, candidate := range plan.Reads {
 			if result, ok := c.prepare(ctx); !ok {
-				return "", "", result, nil
+				return "", "", ended(result), nil
 			}
 			slug := reports.CandidateSlug(candidate)
 			admitted, err := c.admit(ctx, store.FeedbackComparisonKey{Repository: slug, Head: feedbackFixResolvePrefix + c.report.ID + ":" + stated})
 			if err != nil {
+				if failure != nil {
+					logFeedbackFixCheck(c.job.workspace, c.report.EnvironmentID, c.report.ID, "pending", "admit", err)
+					return "", "", *failure, nil
+				}
 				return "", "", feedbackFixResult{}, err
 			}
 			if !admitted {
-				return "", "", feedbackFixResult{waiting: feedbackWaitingAllowance}, nil
+				return "", "", ended(feedbackFixResult{waiting: feedbackWaitingAllowance}), nil
 			}
 			commit, err := c.forge.ReadCommit(ctx, slug, plan.Ref)
 			answer, definitive := reports.CandidateAnswer(plan.Prefix, commit, err)
 			if !definitive {
 				outcome, stores := feedbackFixFailure(ctx, err)
 				if !stores {
+					return "", "", ended(outcome), nil
+				}
+				// A rate limit ends the attempt at once with its category and
+				// GitHub's retry time. feedbackAttemptForge set the
+				// workspace hold when the read returned, before any store
+				// call, so no further candidate is admitted or sent.
+				if outcome.reason == string(github.ForgeRateLimited) {
 					return "", "", outcome, nil
 				}
-				// The failure with the latest retry time decides, as
-				// feedback.Resolve keeps it.
+				// Any other failure: the one with the latest retry time
+				// decides, as feedback.Resolve keeps it.
 				if failure == nil || laterFixRetry(outcome.retryAt, failure.retryAt) {
 					failure = &outcome
 				}
@@ -415,27 +441,37 @@ func (c *feedbackFixCheck) compare(ctx context.Context, slug, commit string) (fe
 	answer, err := c.forge.Compare(ctx, slug, c.merge.MergeCommit, commit, 0)
 	status := answer.Status
 	if err != nil {
+		// The comparison was sent, so its outcome is what the attempt ends
+		// with unless the merge commit read below proves the commit
+		// missing. feedbackAttemptForge set the workspace hold on a rate
+		// limit when the comparison returned, before any store call.
+		compared, _ := feedbackFixFailure(ctx, err)
 		if github.HTTPStatus(err) != http.StatusNotFound || errors.Is(err, errFeedbackForgeHeld) {
-			result, _ := feedbackFixFailure(ctx, err)
-			return result, nil
+			return compared, nil
 		}
 		admitted, admitErr := c.admit(ctx, store.FeedbackComparisonKey{Repository: slug, Head: feedbackFixBasePrefix + c.merge.MergeCommit})
 		if admitErr != nil {
-			return feedbackFixResult{}, admitErr
+			logFeedbackFixCheck(c.job.workspace, c.report.EnvironmentID, c.report.ID, "pending", "admit", admitErr)
+			return compared, nil
 		}
 		if !admitted {
-			return feedbackFixResult{waiting: feedbackWaitingAllowance}, nil
+			return compared, nil
 		}
 		_, readErr := c.forge.ReadCommit(ctx, slug, c.merge.MergeCommit)
 		if !errors.Is(readErr, github.ErrCommitNotFound) {
 			if readErr == nil {
 				// The merge commit exists, so the 404 proves nothing about
 				// the pair: the failure of the comparison is kept.
-				result, _ := feedbackFixFailure(ctx, err)
-				return result, nil
+				return compared, nil
 			}
-			result, _ := feedbackFixFailure(ctx, readErr)
-			return result, nil
+			// A merge commit read that was sent ends the attempt with its
+			// own failure, a rate limit included. One that the hold refused
+			// or that ran out of time was not sent, and the comparison's
+			// failure stays.
+			if read, stores := feedbackFixFailure(ctx, readErr); stores {
+				return read, nil
+			}
+			return compared, nil
 		}
 		status = store.FeedbackCompareMissing
 	}
@@ -445,10 +481,12 @@ func (c *feedbackFixCheck) compare(ctx context.Context, slug, commit string) (fe
 		// proves nothing.
 		return feedbackFixResult{reason: string(github.ForgeResponse)}, nil
 	}
+	// GitHub's answer is what the attempt ends with. A failed write of the
+	// shared comparison record is logged and does not drop the answer.
 	if err := recordFeedbackReportOutcome(ctx, func(writeCtx context.Context) error {
 		return c.feedback.RecordFeedbackComparisons(writeCtx, []store.FeedbackComparison{comparison})
 	}); err != nil {
-		return feedbackFixResult{}, err
+		logFeedbackFixCheck(c.job.workspace, c.report.EnvironmentID, c.report.ID, "pending", "record_comparison", err)
 	}
 	return feedbackFixAnswer(comparison), nil
 }
@@ -473,6 +511,30 @@ type feedbackFixView struct {
 	statuses map[string]*reports.FixStatus
 	missing  feedback.Missing
 	asks     []feedbackFixAsk
+	// missingByReport is the part of missing that each report's own
+	// environment lacks, so a view can be narrowed to the reports a page
+	// serves (only).
+	missingByReport map[string]feedback.Missing
+}
+
+// only narrows the view's asks and missing answers to the given reports,
+// such as the admitted page of a fresh MCP read. It reads nothing.
+func (v feedbackFixView) only(reportIDs map[string]bool) feedbackFixView {
+	out := feedbackFixView{statuses: v.statuses, missingByReport: map[string]feedback.Missing{}}
+	for _, ask := range v.asks {
+		if reportIDs[ask.reportID] {
+			out.asks = append(out.asks, ask)
+		}
+	}
+	for id, missing := range v.missingByReport {
+		if !reportIDs[id] {
+			continue
+		}
+		out.missingByReport[id] = missing
+		out.missing.Comparisons = append(out.missing.Comparisons, missing.Comparisons...)
+		out.missing.Branches = append(out.missing.Branches, missing.Branches...)
+	}
+	return out
 }
 
 // loadFeedbackFixView works out the fix status of each report from stored
@@ -486,7 +548,7 @@ type feedbackFixView struct {
 // checks of the reports it serves (component-feedback-reports invariants 21,
 // 30, and 31; component-production-feedback invariant 20).
 func (s *Server) loadFeedbackFixView(ctx context.Context, reportList []store.FeedbackReport, now time.Time) (feedbackFixView, error) {
-	view := feedbackFixView{statuses: map[string]*reports.FixStatus{}}
+	view := feedbackFixView{statuses: map[string]*reports.FixStatus{}, missingByReport: map[string]feedback.Missing{}}
 	ids := store.FeedbackFixTaskIDs(reportList)
 	if len(ids) == 0 {
 		return view, nil
@@ -541,6 +603,7 @@ func (s *Server) loadFeedbackFixView(ctx context.Context, reportList []store.Fee
 				in.LivePending = pending
 				view.missing.Comparisons = append(view.missing.Comparisons, missing.Comparisons...)
 				view.missing.Branches = append(view.missing.Branches, missing.Branches...)
+				view.missingByReport[report.ID] = missing
 			}
 			if entry, kept := store.FeedbackFixLookup(report, task.MergeCommit, now); kept {
 				in.Check = &entry
@@ -652,11 +715,52 @@ func (s *Server) requestFeedbackFixWork(ctx context.Context, view feedbackFixVie
 	}
 }
 
+// feedbackFixViewHolder carries the fix view a fresh list_feedback_reports
+// read loaded for its candidate set to the hook that runs once the page is
+// admitted, within one call. A snapshot follow-up reads nothing fresh, so its
+// holder stays empty.
+type feedbackFixViewHolder struct {
+	mu   sync.Mutex
+	view *feedbackFixView
+}
+
+type feedbackFixViewHolderKey struct{}
+
+// withFeedbackFixViewHolder gives one MCP read call an empty holder.
+func withFeedbackFixViewHolder(ctx context.Context) context.Context {
+	return context.WithValue(ctx, feedbackFixViewHolderKey{}, &feedbackFixViewHolder{})
+}
+
+// keepFeedbackFixView keeps the view of a fresh read in the call's holder.
+func keepFeedbackFixView(ctx context.Context, view feedbackFixView) {
+	if holder, ok := ctx.Value(feedbackFixViewHolderKey{}).(*feedbackFixViewHolder); ok {
+		holder.mu.Lock()
+		defer holder.mu.Unlock()
+		holder.view = &view
+	}
+}
+
+// keptFeedbackFixView answers the view a fresh read of this call kept.
+func keptFeedbackFixView(ctx context.Context) (feedbackFixView, bool) {
+	holder, ok := ctx.Value(feedbackFixViewHolderKey{}).(*feedbackFixViewHolder)
+	if !ok {
+		return feedbackFixView{}, false
+	}
+	holder.mu.Lock()
+	defer holder.mu.Unlock()
+	if holder.view == nil {
+		return feedbackFixView{}, false
+	}
+	return *holder.view, true
+}
+
 // requestServedMCPFixWork asks for the fix work of an admitted
-// list_feedback_reports page, on a fresh read and on a snapshot follow-up
-// alike. It takes the IDs of the page's reports that carry a fix status and
-// reads their current records in one workspace-scoped batch, so a refused
-// read, and a report outside the page, ask for nothing.
+// list_feedback_reports page, for the page's reports that carry a fix status
+// and no other. A fresh read reuses the view it loaded for its candidate
+// set, narrowed to the admitted IDs, so one answer loads the merge facts and
+// the live inputs once. A snapshot follow-up serves cached items, so it reads
+// the page's current records in one workspace-scoped batch. A refused read,
+// and a report outside the page, ask for nothing.
 func (s *Server) requestServedMCPFixWork(ctx context.Context, items []json.RawMessage) {
 	backend, ok := s.Store.(store.ReportStore)
 	if !ok {
@@ -673,6 +777,14 @@ func (s *Server) requestServedMCPFixWork(ctx context.Context, items []json.RawMe
 		}
 	}
 	if len(ids) == 0 {
+		return
+	}
+	if fresh, kept := keptFeedbackFixView(ctx); kept {
+		admitted := map[string]bool{}
+		for _, id := range ids {
+			admitted[id] = true
+		}
+		s.requestFeedbackFixWork(ctx, fresh.only(admitted))
 		return
 	}
 	listed, details, err := backend.ReadFeedbackReports(s.feedbackReadContext(ctx), ids)

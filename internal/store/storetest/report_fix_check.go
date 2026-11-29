@@ -25,6 +25,7 @@ func runFeedbackReportFixCheck(t *testing.T, factory Factory) {
 		{"ClaimNeedsADueCheck", runFixCheckClaimEligibility},
 		{"TwoClaimsAtOnce", runFixCheckConcurrentClaims},
 		{"DueList", runFixCheckDueList},
+		{"DueListByKeys", runFixCheckDueListByKeys},
 		{"SavedAnswerKept", runFixCheckSavedAnswer},
 		{"LimitOfTen", runFixCheckLimit},
 		{"ExpiredReasonDropped", runFixCheckExpiredReason},
@@ -106,7 +107,7 @@ func (f *fixFixture) save(answer, reason string, at time.Time) bool {
 
 func (f *fixFixture) due(now time.Time) []string {
 	f.t.Helper()
-	due, err := f.x.Backend.ListDueFeedbackFixChecks(f.x.Context, f.env.id, now)
+	due, err := f.x.Backend.ListDueFeedbackFixChecks(f.x.Context, store.FeedbackFixCheckDueQuery{EnvironmentID: f.env.id, WholeEnvironment: true, Now: now})
 	requireOK(f.t, err)
 	ids := make([]string, len(due))
 	for i, report := range due {
@@ -323,7 +324,7 @@ func runFixCheckSavedAnswer(t *testing.T, x Fixture) {
 	if !f.saveFor(f.stored().Latest, "", "forge_rate_limited", &retry, at.Add(2*time.Hour)) {
 		t.Fatal("the reason save did not apply")
 	}
-	if entries := f.entries(); len(entries) != 2 || entries[1].Reason != "forge_rate_limited" || entries[1].RetryAt == nil || !entries[1].RetryAt.Equal(store.EnvironmentTime(retry)) {
+	if entries := f.entries(); len(entries) != 2 || entries[1].Reason != "forge_rate_limited" || entries[1].RetryAt == nil || !entries[1].RetryAt.Equal(store.EnvironmentTime(retry).Add(time.Microsecond)) || entries[1].RetryAt.Before(retry) {
 		t.Fatalf("after a reason=%+v", entries)
 	}
 }
@@ -502,11 +503,11 @@ func runFixCheckIsolation(t *testing.T, x Fixture) {
 	f := newFixFixture(t, x, "crash")
 	now := feedbackTime(time.Minute)
 	other := newFeedbackEnvironment(t, x, "Staging isolation", "watcher")
-	if due, err := x.Backend.ListDueFeedbackFixChecks(x.Context, other.id, now); err != nil || len(due) != 0 {
+	if due, err := x.Backend.ListDueFeedbackFixChecks(x.Context, store.FeedbackFixCheckDueQuery{EnvironmentID: other.id, WholeEnvironment: true, Now: now}); err != nil || len(due) != 0 {
 		t.Fatalf("another environment's due list=%+v err=%v", due, err)
 	}
 	foreign := foreignContext(t, x)
-	if due, err := x.Backend.ListDueFeedbackFixChecks(foreign, f.env.id, now); err != nil || len(due) != 0 {
+	if due, err := x.Backend.ListDueFeedbackFixChecks(foreign, store.FeedbackFixCheckDueQuery{EnvironmentID: f.env.id, WholeEnvironment: true, Now: now}); err != nil || len(due) != 0 {
 		t.Fatalf("another workspace's due list=%+v err=%v", due, err)
 	}
 	if _, _, err := x.Backend.ClaimFeedbackFixCheck(foreign, store.FeedbackFixCheckClaim{ReportID: f.report.ID, FixTaskID: f.task.ID, MergeCommit: f.merge, Now: now}); !errors.Is(err, store.ErrNotFound) {
@@ -638,5 +639,56 @@ func runFixCheckSignature(t *testing.T, x Fixture) {
 	f.env.sendReports(t, time.Hour, reportEntry(f.key))
 	if after := read(); after.Signature == before.Signature {
 		t.Fatal("a later entry left the activity signature unchanged")
+	}
+}
+
+// runFixCheckDueListByKeys proves that a keyed due query, the one a report
+// request makes, selects only the reports of its keys in its environment,
+// before any merge fact is read, and that a query must name its keys or the
+// whole environment.
+func runFixCheckDueListByKeys(t *testing.T, x Fixture) {
+	f := newFixFixture(t, x, "named")
+	now := feedbackTime(time.Minute)
+	other := reportEntry("unnamed")
+	other.Repository, other.Commit = "app", "abcdef0"
+	f.env.sendReports(t, 0, other)
+	unnamed := f.env.reportByKey(t, "unnamed")
+	if _, err := x.Backend.RecordFeedbackReportAct(actContext(x), store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: unnamed.ID, TaskID: f.task.ID, At: feedbackTime(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	// The same key in another environment is not selected.
+	elsewhere := newFeedbackEnvironment(t, x, "Elsewhere keyed", "watcher")
+	named := reportEntry("named")
+	named.Repository, named.Commit = "app", "abcdef0"
+	elsewhere.sendReports(t, 0, named)
+	if _, err := x.Backend.RecordFeedbackReportAct(actContext(x), store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: elsewhere.reportByKey(t, "named").ID, TaskID: f.task.ID, At: feedbackTime(time.Second)}); err != nil {
+		t.Fatal(err)
+	}
+	ids := func(query store.FeedbackFixCheckDueQuery) []string {
+		t.Helper()
+		due, err := x.Backend.ListDueFeedbackFixChecks(x.Context, query)
+		requireOK(t, err)
+		out := []string{}
+		for _, report := range due {
+			out = append(out, report.ID)
+		}
+		return out
+	}
+	if got := ids(store.FeedbackFixCheckDueQuery{EnvironmentID: f.env.id, Keys: []string{"named", "no-such-key", "named"}, Now: now}); fmt.Sprint(got) != fmt.Sprint([]string{f.report.ID}) {
+		t.Fatalf("keyed due list=%v, want only %s", got, f.report.ID)
+	}
+	want := []string{f.report.ID, unnamed.ID}
+	sortStrings(want)
+	if got := ids(store.FeedbackFixCheckDueQuery{EnvironmentID: f.env.id, WholeEnvironment: true, Now: now}); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("whole environment due list=%v, want %v", got, want)
+	}
+	for name, query := range map[string]store.FeedbackFixCheckDueQuery{
+		"neither keys nor the environment": {EnvironmentID: f.env.id, Now: now},
+		"both keys and the environment":    {EnvironmentID: f.env.id, Keys: []string{"named"}, WholeEnvironment: true, Now: now},
+		"no environment":                   {Keys: []string{"named"}, Now: now},
+	} {
+		if _, err := x.Backend.ListDueFeedbackFixChecks(x.Context, query); err == nil {
+			t.Fatalf("%s: the query was accepted", name)
+		}
 	}
 }

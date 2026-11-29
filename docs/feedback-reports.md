@@ -254,7 +254,7 @@ Every route and the MCP read serve the same report:
 | `in_inbox` | True while the report waits for a person's first act |
 | `links`, `links_pending`, `notes` | The possible and confirmed links with their evidence. A removed link is not served |
 | `fix_task` | `id` and `title` of the fix task, or `null` |
-| `fix_status` | Whether the fix held, as [Fix status](#fix-status) states, or `null` when the report has no fix task |
+| `fix_status` | Whether the fix held, as [Fix status](#fix-status) states. A report with no fix task has no `fix_status` member |
 | `created_at` | The time Conveyor stored the report |
 
 A link holds `id`, `state`, `task` (`id`, `title`, and its `crate`) or `crate`
@@ -263,7 +263,7 @@ A link holds `id`, `state`, `task` (`id`, `title`, and its `crate`) or `crate`
 
 ### Fix status
 
-A report with a fix task carries `fix_status`. It tells whether the problem
+A report with a fix task carries `fix_status`, and a report with no fix task leaves the member out. It tells whether the problem
 stopped after the fix went live in the report's environment. It is a record
 for people. It does not say that the fix worked or that it failed, and no
 gate, queue, claim, merge, or review reads it.
@@ -413,7 +413,7 @@ belong to the crate. A line with none shows 0.
 
 `list_feedback_reports` lists served reports with the filters `state`,
 `environment_id`, `task_id`, and `crate_id`, under the standard MCP bounds and
-paging. Each item carries `fix_status`. It changes nothing. No MCP tool changes a report, a link, or a fix
+paging. Each item with a fix task carries `fix_status`. It changes nothing. No MCP tool changes a report, a link, or a fix
 task. See [MCP](mcp.md).
 
 ## Events

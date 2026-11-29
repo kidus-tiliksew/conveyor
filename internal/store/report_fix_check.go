@@ -175,11 +175,17 @@ func FeedbackFixCheckDue(report FeedbackReport, mergeCommit string, now time.Tim
 // stores: a minute after now, rounded up to the stored microsecond, so the
 // stored time is never less than a minute after the claim.
 func FeedbackFixCheckNextAttempt(now time.Time) time.Time {
-	next := now.UTC().Add(FeedbackFixCheckRetry)
-	if cut := EnvironmentTime(next); !cut.Equal(next) {
+	return feedbackFixStoredNoSooner(now.UTC().Add(FeedbackFixCheckRetry))
+}
+
+// feedbackFixStoredNoSooner is a time at the stored microsecond, rounded up,
+// so a stored lower bound is never earlier than the exact time it bounds.
+func feedbackFixStoredNoSooner(at time.Time) time.Time {
+	at = at.UTC()
+	if cut := EnvironmentTime(at); !cut.Equal(at) {
 		return cut.Add(time.Microsecond)
 	}
-	return next
+	return at
 }
 
 // FeedbackFixCheckClaim is one claim of a fix check: the report, and the fix
@@ -221,7 +227,9 @@ func NormalizeFeedbackFixCheckSave(save FeedbackFixCheckSave) (FeedbackFixCheckE
 	entry := FeedbackFixCheckEntry{Stated: FeedbackFixStatedDigest(save.Latest), FixTaskID: save.FixTaskID, MergeCommit: save.MergeCommit,
 		Answer: save.Answer, Reason: save.Reason, At: EnvironmentTime(save.At)}
 	if save.RetryAt != nil && !save.RetryAt.IsZero() {
-		at := EnvironmentTime(*save.RetryAt)
+		// GitHub's retry time is a lower bound: it is rounded up to the
+		// stored microsecond, so the reason is never dropped before it.
+		at := feedbackFixStoredNoSooner(*save.RetryAt)
 		entry.RetryAt = &at
 	}
 	if _, ok := checkFeedbackFixCheckEntry(entry); !ok {
@@ -386,13 +394,49 @@ type ReportFixCheckStore interface {
 	// true when the save applied, also when a stored answer was kept. A
 	// report the workspace does not hold answers ErrNotFound.
 	SaveFeedbackFixCheck(ctx context.Context, save FeedbackFixCheckSave) (bool, error)
-	// ListDueFeedbackFixChecks returns the reports of one environment of the
-	// workspace that have a fix task and whose fix check is due at the exact
-	// time now (FeedbackFixCheckDue) for the commit of the fix task's latest
-	// merge event, open and closed, ordered by ID. A fix task that is not
-	// merged, or whose latest merge event holds no full commit ID, makes no
-	// report due.
-	ListDueFeedbackFixChecks(ctx context.Context, environmentID string, now time.Time) ([]FeedbackReport, error)
+	// ListDueFeedbackFixChecks returns the reports the query selects in one
+	// environment of the workspace that have a fix task and whose fix check
+	// is due at the exact time now (FeedbackFixCheckDue) for the commit of the
+	// fix task's latest merge event, open and closed, ordered by ID. The
+	// selection is bounded before any merge fact is read: by the problem keys
+	// a report request named, or to the whole environment only for an
+	// accepted watcher signal. A fix task that is not merged, or whose latest
+	// merge event holds no full commit ID, makes no report due.
+	ListDueFeedbackFixChecks(ctx context.Context, query FeedbackFixCheckDueQuery) ([]FeedbackReport, error)
+}
+
+// FeedbackFixCheckDueQuery bounds the due list. EnvironmentID is required.
+// Keys selects the reports of those problem keys, at most
+// MaxFeedbackReportEntries of them, as one report request names them.
+// WholeEnvironment selects every report of the environment instead, which
+// only an accepted watcher signal asks for. Exactly one of the two is set.
+type FeedbackFixCheckDueQuery struct {
+	EnvironmentID    string
+	Keys             []string
+	WholeEnvironment bool
+	Now              time.Time
+}
+
+// NormalizeFeedbackFixCheckDueQuery checks a due query before a backend
+// reads, and answers the digests of its distinct keys, by which every
+// backend keys its reports.
+func NormalizeFeedbackFixCheckDueQuery(query FeedbackFixCheckDueQuery) ([]string, error) {
+	if query.EnvironmentID == "" || query.Now.IsZero() {
+		return nil, fmt.Errorf("a fix check due query needs its environment and time")
+	}
+	if query.WholeEnvironment == (len(query.Keys) > 0) {
+		return nil, fmt.Errorf("a fix check due query names its problem keys or the whole environment")
+	}
+	if len(query.Keys) > MaxFeedbackReportEntries {
+		return nil, fmt.Errorf("a fix check due query names at most %d problem keys", MaxFeedbackReportEntries)
+	}
+	digests := []string{}
+	for _, key := range query.Keys {
+		if digest := FeedbackReportKeyDigest(key); !slices.Contains(digests, digest) {
+			digests = append(digests, digest)
+		}
+	}
+	return digests, nil
 }
 
 // DueFeedbackFixChecks filters candidate reports with the merge facts of

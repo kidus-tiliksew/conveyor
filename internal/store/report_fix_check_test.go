@@ -231,7 +231,7 @@ func TestFeedbackFixCheckDecode(t *testing.T) {
 		t.Fatal("a pending reason was accepted")
 	}
 	entry, err := NormalizeFeedbackFixCheckSave(FeedbackFixCheckSave{ReportID: "r", Latest: FeedbackReportVersion{Commit: "abcdef0"}, FixTaskID: "fix-1", MergeCommit: merge, Reason: "forge_status", RetryAt: &fixCheckBase, At: fixCheckBase})
-	if err != nil || !entry.At.Equal(EnvironmentTime(fixCheckBase)) || !entry.RetryAt.Equal(EnvironmentTime(fixCheckBase)) {
+	if err != nil || !entry.At.Equal(EnvironmentTime(fixCheckBase)) || !entry.RetryAt.Equal(EnvironmentTime(fixCheckBase).Add(time.Microsecond)) || entry.RetryAt.Before(fixCheckBase) {
 		t.Fatalf("normalized entry=%+v err=%v", entry, err)
 	}
 }

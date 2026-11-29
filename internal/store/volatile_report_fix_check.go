@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"time"
+	"slices"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -95,14 +95,31 @@ func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save Feedback
 	return true, nil
 }
 
-// ListDueFeedbackFixChecks implements ReportFixCheckStore.
-func (m *volatileMemory) ListDueFeedbackFixChecks(ctx context.Context, environmentID string, now time.Time) ([]FeedbackReport, error) {
+// ListDueFeedbackFixChecks implements ReportFixCheckStore. A keyed query
+// reads only the reports of its keys from the environment's map.
+func (m *volatileMemory) ListDueFeedbackFixChecks(ctx context.Context, query FeedbackFixCheckDueQuery) ([]FeedbackReport, error) {
+	if _, err := NormalizeFeedbackFixCheckDueQuery(query); err != nil {
+		return nil, err
+	}
 	workspace := workspaceOrDefault(ctx, "")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	stored := m.feedbackReportState.reports[memoryScopedKey{workspace: workspace, id: query.EnvironmentID}]
+	selected := []FeedbackReport{}
+	if query.WholeEnvironment {
+		for _, report := range stored {
+			selected = append(selected, report)
+		}
+	} else {
+		for _, key := range query.Keys {
+			if report, ok := stored[key]; ok && !slices.ContainsFunc(selected, func(held FeedbackReport) bool { return held.ID == report.ID }) {
+				selected = append(selected, report)
+			}
+		}
+	}
 	candidates := []FeedbackReport{}
-	for _, report := range m.feedbackReportState.reports[memoryScopedKey{workspace: workspace, id: environmentID}] {
-		if report.FixTaskID != "" && (report.FixCheckNextAttemptAt == nil || !now.Before(*report.FixCheckNextAttemptAt)) {
+	for _, report := range selected {
+		if report.FixTaskID != "" && (report.FixCheckNextAttemptAt == nil || !query.Now.Before(*report.FixCheckNextAttemptAt)) {
 			candidates = append(candidates, cloneFeedbackReport(report))
 		}
 	}
@@ -112,5 +129,5 @@ func (m *volatileMemory) ListDueFeedbackFixChecks(ctx context.Context, environme
 			merged = append(merged, FeedbackMergedTask{TaskID: taskID, MergeCommit: commit})
 		}
 	}
-	return DueFeedbackFixChecks(candidates, merged, now), nil
+	return DueFeedbackFixChecks(candidates, merged, query.Now), nil
 }

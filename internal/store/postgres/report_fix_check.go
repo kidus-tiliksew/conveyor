@@ -120,17 +120,22 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 }
 
 // ListDueFeedbackFixChecks implements store.ReportFixCheckStore. The query
-// keeps the workspace and the environment, and selects the reports with a
-// fix task whose next attempt time has passed, with now rounded up to the
-// stored microsecond so it drops no report the exact rule admits. The shared
-// rule then decides each one against the merge facts of its fix task, read by
-// ID.
-func (s *Store) ListDueFeedbackFixChecks(ctx context.Context, environmentID string, now time.Time) ([]store.FeedbackReport, error) {
+// keeps the workspace, the environment, and, for a report request, the
+// digests of its problem keys, and selects the reports with a fix task whose
+// next attempt time has passed, with now rounded up to the stored
+// microsecond so it drops no report the exact rule admits. The shared rule
+// then decides each one against the merge facts of its fix task, read by ID.
+func (s *Store) ListDueFeedbackFixChecks(ctx context.Context, query store.FeedbackFixCheckDueQuery) ([]store.FeedbackReport, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListDueFeedbackFixChecks")
-	bound := store.EnvironmentTime(now).Add(time.Microsecond)
+	digests, err := store.NormalizeFeedbackFixCheckDueQuery(query)
+	if err != nil {
+		return nil, err
+	}
+	bound := store.EnvironmentTime(query.Now).Add(time.Microsecond)
 	candidates, err := queryFeedbackReports(ctx, s.boundary, `SELECT `+feedbackReportColumns+` FROM feedback_reports
-WHERE workspace_id=$1 AND environment_id=$2 AND fix_task_id IS NOT NULL AND (fix_check_next_attempt_at IS NULL OR fix_check_next_attempt_at <= $3) ORDER BY id`,
-		workspace(ctx), environmentID, bound)
+WHERE workspace_id=$1 AND environment_id=$2 AND ($4::boolean OR key_digest=ANY($5::text[]))
+AND fix_task_id IS NOT NULL AND (fix_check_next_attempt_at IS NULL OR fix_check_next_attempt_at <= $3) ORDER BY id`,
+		workspace(ctx), query.EnvironmentID, bound, query.WholeEnvironment, digests)
 	if err != nil {
 		return nil, err
 	}
@@ -142,5 +147,5 @@ WHERE workspace_id=$1 AND environment_id=$2 AND fix_task_id IS NOT NULL AND (fix
 	if err != nil {
 		return nil, err
 	}
-	return store.DueFeedbackFixChecks(candidates, merged, now), nil
+	return store.DueFeedbackFixChecks(candidates, merged, query.Now), nil
 }

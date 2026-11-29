@@ -33,6 +33,10 @@ type fixForge struct {
 	compares    int
 	gate        chan struct{}
 	entered     chan struct{}
+	// afterRead and afterCompare run after a commit read or a comparison
+	// returns, as another job of the workspace can act between two reads.
+	afterRead    func(slug, ref string)
+	afterCompare func()
 }
 
 func newFixForge() *fixForge {
@@ -49,7 +53,18 @@ func (f *fixForge) wait() {
 	}
 }
 
-func (f *fixForge) ReadCommit(_ context.Context, slug, ref string) (string, error) {
+func (f *fixForge) ReadCommit(ctx context.Context, slug, ref string) (string, error) {
+	commit, err := f.readCommit(ctx, slug, ref)
+	f.mu.Lock()
+	hook := f.afterRead
+	f.mu.Unlock()
+	if hook != nil {
+		hook(slug, ref)
+	}
+	return commit, err
+}
+
+func (f *fixForge) readCommit(_ context.Context, slug, ref string) (string, error) {
 	f.wait()
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -71,7 +86,18 @@ func (f *fixForge) ReadCommit(_ context.Context, slug, ref string) (string, erro
 	return "", github.CommitNotFoundError(ref)
 }
 
-func (f *fixForge) Compare(_ context.Context, _, base, head string, _ int) (feedback.CompareResult, error) {
+func (f *fixForge) Compare(ctx context.Context, slug, base, head string, arrived int) (feedback.CompareResult, error) {
+	result, err := f.compare(ctx, slug, base, head, arrived)
+	f.mu.Lock()
+	hook := f.afterCompare
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return result, err
+}
+
+func (f *fixForge) compare(_ context.Context, _, base, head string, _ int) (feedback.CompareResult, error) {
 	f.wait()
 	f.mu.Lock()
 	defer f.mu.Unlock()

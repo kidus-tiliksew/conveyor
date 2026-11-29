@@ -40,9 +40,9 @@ type servedFeedbackReport struct {
 	LinksPending bool                         `json:"links_pending"`
 	Notes        []servedFeedbackNote         `json:"notes"`
 	FixTask      *servedFeedbackTaskReference `json:"fix_task"`
-	// FixStatus is the fix status of invariant 30, derived at the read, and
-	// null for a report with no fix task.
-	FixStatus *reports.FixStatus `json:"fix_status"`
+	// FixStatus is the fix status of invariant 30, derived at the read. A
+	// report with no fix task carries none: the member is left out.
+	FixStatus *reports.FixStatus `json:"fix_status,omitempty"`
 	CreatedAt time.Time          `json:"created_at"`
 }
 
