@@ -196,3 +196,50 @@ func TestInboxPrintsFeedbackReportOnOneLine(t *testing.T) {
 		t.Fatalf("line = %q", got)
 	}
 }
+
+// The line of a report states why it is in the Inbox after its ID: reopened,
+// or seen on a build with the fix, and nothing for a new report or a reason
+// this client does not know. The other text stays escaped, and --json keeps
+// the server's body (component-feedback-reports invariants 19 and 33;
+// feature-production-feedback-fixes FX-2).
+func TestInboxPrintsFeedbackReportReason(t *testing.T) {
+	for _, tc := range []struct {
+		reason, want string
+	}{
+		{"new", `  feedback_report rpt-261129-abc123 environment "Prod": untrusted summary "Crash"`},
+		{"reopened", `  feedback_report rpt-261129-abc123 reopened, environment "Prod": untrusted summary "Crash"`},
+		{"came_back", `  feedback_report rpt-261129-abc123 seen on a build with the fix, environment "Prod": untrusted summary "Crash"`},
+		{"", `  feedback_report rpt-261129-abc123 environment "Prod": untrusted summary "Crash"`},
+		{"unknown\x1b[31m", `  feedback_report rpt-261129-abc123 environment "Prod": untrusted summary "Crash"`},
+	} {
+		item := map[string]any{"kind": "feedback_report", "band": "decisions", "report": map[string]any{
+			"id": "rpt-261129-abc123", "summary": "Crash", "environment": map[string]any{"id": "env-1", "name": "Prod"}, "in_inbox_reason": tc.reason,
+		}}
+		body, err := json.Marshal(map[string]any{"items": []any{item}, "acts": []any{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := serveInbox(t, string(body), "1")
+		var out bytes.Buffer
+		if err := runInbox(c, &out, inboxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		want := "decisions\n" + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"
+		if out.String() != want {
+			t.Fatalf("reason %q: stdout =\n%q\nwant\n%q", tc.reason, out.String(), want)
+		}
+		// --json prints the server's body unchanged, the reason included.
+		c, _ = serveInbox(t, string(body)+"\n", "1")
+		out.Reset()
+		if err := runInbox(c, &out, inboxOptions{asJSON: true}); err != nil {
+			t.Fatal(err)
+		}
+		if out.String() != string(body)+"\n" {
+			t.Fatalf("reason %q: --json stdout =\n%s\nwant\n%s", tc.reason, out.String(), body)
+		}
+	}
+	// Escaped text stays escaped beside a reason.
+	if got := inboxReportLine("feedback_report", inboxReportView{ID: "rpt-1", Summary: "a\nb", Environment: inboxReportEnvironmentView{Name: "\x1b[2J"}, InInboxReason: "came_back"}); got != `  feedback_report rpt-1 seen on a build with the fix, environment "\x1b[2J": untrusted summary "a\nb"` {
+		t.Fatalf("line = %q", got)
+	}
+}

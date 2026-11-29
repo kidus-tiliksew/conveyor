@@ -1054,3 +1054,65 @@ func TestFeedbackInboxLimitsMCPPageOutput(t *testing.T) {
 		t.Fatalf("attention = %+v, want 60", attention)
 	}
 }
+
+// A returned report is one Inbox decision whose last_event_at is its
+// in_inbox_since, the time of the return, so the existing comparator orders
+// it by that time among the other items. The attention count follows the
+// return, and a person's act takes the report out again
+// (component-next-action invariants 21, 22, and 24; component-feedback-reports
+// invariants 19 and 32; feature-production-feedback-fixes FX-2).
+func TestFeedbackInboxReturnedReport(t *testing.T) {
+	h := newReportRoutesHarness(t)
+	h.server.UseReadMemoClock(h.clock)
+	first := h.storeReport("first", nil)
+	// The returned report is created before second, so before its return it
+	// would sort before second by its creation. Its fix task is recorded
+	// after its first entry, and the answer that the stated commit contains
+	// the fix is stored for that entry, so nothing returns yet.
+	stated := func(entry *store.FeedbackReportEntry) { entry.Repository, entry.Commit = "app", "abcdef0" }
+	returned := h.storeReport("returned", stated)
+	merge := readsCommit("d00d")
+	fix := h.merged(h.ctx, merge, "")
+	h.advance(time.Second)
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: returned.ID, TaskID: fix.ID})
+	if applied, err := h.st.SaveFeedbackFixCheck(h.ctx, store.FeedbackFixCheckSave{ReportID: returned.ID, Latest: returned.Latest, FixTaskID: fix.ID, MergeCommit: merge, Answer: store.FeedbackFixContains, At: h.clock()}); err != nil || !applied {
+		t.Fatalf("save the answer: applied=%v err=%v", applied, err)
+	}
+	second := h.storeReport("second", nil)
+	h.requireFeedbackInbox([]string{first.ID, second.ID})
+	before := h.attention()
+
+	returned = h.storeReport("returned", stated)
+	if returned.CameBackAt == nil || !returned.CameBackAt.After(second.CreatedAt) {
+		t.Fatalf("returned=%+v, want a return after %v", returned, second.CreatedAt)
+	}
+	read := h.requireFeedbackInbox([]string{first.ID, second.ID, returned.ID})
+	if after := h.attention(); after.OperatorDecisions != before.OperatorDecisions+1 {
+		t.Fatalf("attention after a return=%+v, before=%+v", after, before)
+	}
+	item := read.items[len(read.items)-1]
+	var lastEventAt time.Time
+	var report servedFeedbackReport
+	if err := json.Unmarshal(item["last_event_at"], &lastEventAt); err != nil {
+		t.Fatalf("last_event_at=%s: %v", item["last_event_at"], err)
+	}
+	if err := json.Unmarshal(item["report"], &report); err != nil {
+		t.Fatal(err)
+	}
+	if !lastEventAt.Equal(*returned.CameBackAt) || report.InInboxSince == nil || !report.InInboxSince.Equal(lastEventAt) || report.InInboxReason != "came_back" {
+		t.Fatalf("item last_event_at=%v in_inbox_since=%v reason=%q, want the return %v", lastEventAt, report.InInboxSince, report.InInboxReason, *returned.CameBackAt)
+	}
+	// The other items keep their creation as their time.
+	for i, want := range []store.FeedbackReport{first, second} {
+		var at time.Time
+		if err := json.Unmarshal(read.items[i]["last_event_at"], &at); err != nil || !at.Equal(want.CreatedAt) {
+			t.Fatalf("item %d last_event_at=%s, want %v", i, read.items[i]["last_event_at"], want.CreatedAt)
+		}
+	}
+	// A person's act takes it out again.
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: returned.ID, Reason: "done"})
+	h.requireFeedbackInbox([]string{first.ID, second.ID})
+	if after := h.attention(); after.OperatorDecisions != before.OperatorDecisions {
+		t.Fatalf("attention after the act=%+v, before the return=%+v", after, before)
+	}
+}

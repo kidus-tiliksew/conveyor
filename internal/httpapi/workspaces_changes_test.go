@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -310,4 +311,100 @@ func TestFeedbackWorkspaceStreamWritesWorkspaceNotices(t *testing.T) {
 	if got := hubSubscriptions(hub); got != idle {
 		t.Fatalf("after close %d subscriptions stay open", got-idle)
 	}
+}
+
+// A return to the Inbox is a real write that changes no task and appends one
+// feedback_report.came_back event: the workspace stream writes one activity
+// frame for it. The same save again keeps the stored answer and records no
+// return, so it writes no frame (component-feedback-reports invariants 20 and
+// 32; feature-production-feedback-fixes FX-2).
+func TestFeedbackWorkspaceStreamWritesOneFrameForAReturn(t *testing.T) {
+	base := store.NewVolatileBackend()
+	t.Cleanup(base.Close)
+	ctx := store.WithActor(context.Background(), store.SystemActor())
+	demo := store.WithWorkspace(ctx, historyWorkspace)
+	person := store.WithActor(demo, store.Actor{ID: "user:usr_a", Role: core.ActorUser})
+	if _, err := base.BootstrapWorkspaceConfig(demo, &config.Config{Workspace: historyWorkspace, Repos: []config.Repo{{Name: "app", URL: "https://example.test/app", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	environment, err := base.CreateEnvironment(demo, store.EnvironmentInput{Name: "Production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := base.IssueEnvironmentKey(demo, environment.ID, "watcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	merge := readsCommit("ca11")
+	fix := core.Task{ID: "ws-fix", Workspace: historyWorkspace, Repo: "app", Title: "Fix", State: core.TaskMerged, NextStage: core.StageImplement, CreatedAt: historyEpoch}
+	if err := base.CreateTask(demo, fix); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.AppendEvent(demo, core.Event{TaskID: fix.ID, Kind: "merge.confirmed", At: historyEpoch, Payload: core.JSONPayload(map[string]any{"repository": "acme/app", "merge_commit_sha": merge})}); err != nil {
+		t.Fatal(err)
+	}
+	entry := store.FeedbackReportEntry{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash", Commit: "abcdef0"}
+	send := func(arrived time.Time) {
+		t.Helper()
+		if err := base.RecordFeedbackReports(demo, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived, Entries: []store.FeedbackReportEntry{entry}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	send(historyEpoch.Add(time.Minute))
+	reports, err := base.ListEnvironmentFeedbackReports(demo, environment.ID)
+	if err != nil || len(reports) != 1 {
+		t.Fatalf("reports=%+v err=%v", reports, err)
+	}
+	report := reports[0]
+	if _, err := base.RecordFeedbackReportAct(person, store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: report.ID, TaskID: fix.ID, At: historyEpoch.Add(2 * time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	// The entry that arrived after the fix task has no answer yet.
+	send(historyEpoch.Add(3 * time.Minute))
+	save := func() {
+		t.Helper()
+		applied, err := base.SaveFeedbackFixCheck(demo, store.FeedbackFixCheckSave{ReportID: report.ID, Latest: store.FeedbackReportVersion{Commit: "abcdef0"}, FixTaskID: fix.ID, MergeCommit: merge, Answer: store.FeedbackFixContains, At: historyEpoch.Add(4 * time.Minute)})
+		if err != nil || !applied {
+			t.Fatalf("save: applied=%v err=%v", applied, err)
+		}
+	}
+
+	h := newHistoryHarness(t, base)
+	hub := memoryHub(t, base)
+	h.srv.Changes = hub
+	keepalive := make(chan time.Time)
+	h.srv.StreamKeepalive = func() (<-chan time.Time, func()) { return keepalive, func() {} }
+	h.handler = h.srv.Handler()
+	connection := openWorkspaceChanges(h, historyWorkspace, historyTokenA)
+	connection.flusher.waitFlushes(t, 1)
+	// The save stores the answer and returns the report: one event.
+	save()
+	if frame := <-connection.recorder.flushes; frame != readyFrame {
+		t.Fatalf("first frame=%q", frame)
+	}
+	if frame := <-connection.recorder.flushes; frame != activityFrame {
+		t.Fatalf("return frame=%q, want %q", frame, activityFrame)
+	}
+	// The same save again records no return and writes no frame: the next
+	// flush is the keep-alive.
+	save()
+	keepalive <- time.Time{}
+	if frame := <-connection.recorder.flushes; frame != keepaliveComment {
+		t.Fatalf("frame after a save that records no return=%q", frame)
+	}
+	events, err := base.ListEvents(demo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	returns := 0
+	for _, event := range events {
+		if event.Kind == store.FeedbackReportCameBackEvent {
+			returns++
+		}
+	}
+	if returns != 1 {
+		t.Fatalf("%d came_back events, want 1", returns)
+	}
+	connection.cancel()
+	<-connection.done
 }

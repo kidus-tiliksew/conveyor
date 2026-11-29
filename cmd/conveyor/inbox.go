@@ -52,6 +52,20 @@ type inboxReportView struct {
 	ID          string                     `json:"id"`
 	Summary     string                     `json:"summary"`
 	Environment inboxReportEnvironmentView `json:"environment"`
+	// InInboxReason is why the report is in the Inbox: new, reopened, or
+	// came_back (component-feedback-reports invariant 19).
+	InInboxReason string `json:"in_inbox_reason"`
+}
+
+// inboxReportReasons are the fixed phrases the terminal line prints after a
+// report's ID for a reopened and for a returned report. A returned report is
+// stated as a past fact, because the report card's fix status follows the
+// latest entry and can differ (component-feedback-reports invariant 33;
+// component-next-action invariant 22). A new report, and a reason this
+// client does not know, print nothing: a raw reason value is never printed.
+var inboxReportReasons = map[string]string{
+	"reopened":  "reopened",
+	"came_back": "seen on a build with the fix",
 }
 
 type inboxItemView struct {
@@ -195,8 +209,10 @@ func writeInbox(w io.Writer, page inboxPage, total string, listActs bool) error 
 }
 
 // inboxReportLine is the one line of a feedback report item: its kind, ID,
-// environment, and summary, labelled as untrusted data
-// (feature-production-feedback-listening FR-5). The environment name and the
+// why it is in the Inbox when it was reopened or seen on a build with the
+// fix, environment, and summary, labelled as untrusted data
+// (feature-production-feedback-listening FR-5;
+// feature-production-feedback-fixes FX-2). The environment name and the
 // summary are quoted with escapes, so a line break, a tab, a terminal escape
 // sequence, another control character, or a direction mark in them prints
 // as an escape and never starts a line or changes the terminal. The kind and
@@ -209,8 +225,12 @@ func inboxReportLine(kind string, report inboxReportView) string {
 	if environment == "" {
 		environment = report.Environment.ID
 	}
-	return fmt.Sprintf("  %s %s environment %s: untrusted summary %s",
-		terminalToken(kind), terminalToken(report.ID), strconv.QuoteToASCII(environment), strconv.QuoteToASCII(report.Summary))
+	reason := ""
+	if phrase, ok := inboxReportReasons[report.InInboxReason]; ok {
+		reason = " " + phrase + ","
+	}
+	return fmt.Sprintf("  %s %s%s environment %s: untrusted summary %s",
+		terminalToken(kind), terminalToken(report.ID), reason, strconv.QuoteToASCII(environment), strconv.QuoteToASCII(report.Summary))
 }
 
 // terminalToken prints an identifier as it is when it holds only ASCII

@@ -137,7 +137,7 @@ func requireJSONError(t *testing.T, response *httptest.ResponseRecorder, status 
 // served report (component-feedback-reports, Public surfaces). Every served
 // field name is read against this list.
 var servedFieldNames = map[string][]string{
-	"report":      {"id", "kind", "key", "summary", "environment", "service", "count", "first_seen", "last_seen", "file", "line", "first", "latest", "state", "closed", "reopened_at", "in_inbox", "links", "links_pending", "notes", "fix_task", "fix_status", "created_at"},
+	"report":      {"id", "kind", "key", "summary", "environment", "service", "count", "first_seen", "last_seen", "file", "line", "first", "latest", "state", "closed", "reopened_at", "in_inbox", "in_inbox_since", "in_inbox_reason", "links", "links_pending", "notes", "fix_task", "fix_status", "came_back_at", "created_at"},
 	"environment": {"id", "name", "listening", "last_signal_at"},
 	"version":     {"repository", "commit", "version"},
 	"closed":      {"at", "by", "reason"},
@@ -257,7 +257,10 @@ func TestFeedbackReportServedFields(t *testing.T) {
 			// reason, and no file.
 			// A fix status holds live_since or reason by its state; the fix
 			// status test serves each state.
-			if kind == "note" || kind == "fix_status" {
+			// in_inbox_since and in_inbox_reason are served only while the
+			// report is in the Inbox, and this report is closed; the Inbox
+			// field test serves them.
+			if kind == "note" || kind == "fix_status" || (kind == "report" && (name == "in_inbox_since" || name == "in_inbox_reason")) {
 				continue
 			}
 			if !seen[kind][name] {
@@ -267,7 +270,7 @@ func TestFeedbackReportServedFields(t *testing.T) {
 	}
 	raw, _ := json.Marshal(served)
 	for _, never := range []string{"line_progress", "timing_result", "summary_redactions", "origin", "linking_last_attempt_at", "linking_ended_at", "fix_task_set_by", "removed", removed.ID, "dep-1", "unknown_kind", "ghp_",
-		"fix_check", "next_attempt", "latest_arrived_at", "came_back_at", "merge_commit", "stated", "retry_at"} {
+		"fix_check", "next_attempt", "latest_arrived_at", "merge_commit", "stated", "retry_at", "in_inbox_since", "in_inbox_reason"} {
 		if strings.Contains(string(raw), never) {
 			t.Fatalf("served report holds %q: %s", never, raw)
 		}
@@ -695,5 +698,150 @@ func TestFeedbackReportReadsAskForServedPendingReports(t *testing.T) {
 	h.settle()
 	if after := h.reportByKey("pending-1"); after.LinkingLastAttemptAt == nil {
 		t.Fatal("the linking job claimed no attempt of an asked report")
+	}
+}
+
+// returnReport stores a report under key that states app and abcdef0,
+// records a merged fix task after it, stores the answer that the commit
+// contains the fix, and sends a later entry that states the same values, so
+// the entry returns the report to the Inbox (component-feedback-reports
+// invariant 32). It answers the returned report and the fix task.
+func (h *reportRoutesHarness) returnReport(key string) (store.FeedbackReport, core.Task) {
+	h.t.Helper()
+	stated := func(entry *store.FeedbackReportEntry) { entry.Repository, entry.Commit = "app", "abcdef0" }
+	report := h.storeReport(key, stated)
+	merge := readsCommit(fmt.Sprintf("f%07x", readsTaskSequence.Load()+1))
+	fix := h.merged(h.ctx, merge, "")
+	h.advance(time.Second)
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: report.ID, TaskID: fix.ID})
+	applied, err := h.st.SaveFeedbackFixCheck(h.ctx, store.FeedbackFixCheckSave{ReportID: report.ID, Latest: report.Latest, FixTaskID: fix.ID, MergeCommit: merge, Answer: store.FeedbackFixContains, At: h.clock()})
+	if err != nil || !applied {
+		h.t.Fatalf("save the answer: applied=%v err=%v", applied, err)
+	}
+	returned := h.storeReport(key, stated)
+	if !returned.InInbox || returned.CameBackAt == nil {
+		h.t.Fatalf("the report did not return: %+v", returned)
+	}
+	return returned, fix
+}
+
+// The served report carries came_back_at, and in_inbox_since and
+// in_inbox_reason only while the open report is in the Inbox: the latest of
+// its creation, its reopening by a report, and its return, with a return
+// before a reopening and a reopening before the creation at equal times. A
+// reopening by a person is not one of the three (component-feedback-reports
+// invariants 19 and 32; feature-production-feedback-fixes FX-2).
+func TestFeedbackReportInboxFields(t *testing.T) {
+	created := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	at := func(minutes int) *time.Time {
+		value := created.Add(time.Duration(minutes) * time.Minute)
+		return &value
+	}
+	byReport := &store.FeedbackReportOrigin{Source: store.FeedbackSourceReport, Label: "watcher", Actor: store.SystemActor().ID}
+	byPerson := &store.FeedbackReportOrigin{Source: store.FeedbackSourceUser, Actor: "user:usr-operator"}
+	for _, row := range []struct {
+		name       string
+		edit       func(*store.FeedbackReport)
+		since      *time.Time
+		reason     string
+		cameBackAt *time.Time
+	}{
+		{"new", func(*store.FeedbackReport) {}, &created, "new", nil},
+		{"reopened by a report", func(r *store.FeedbackReport) { r.ReopenedAt, r.ReopenOrigin = at(1), byReport }, at(1), "reopened", nil},
+		{"a return after a reopening", func(r *store.FeedbackReport) { r.ReopenedAt, r.ReopenOrigin, r.CameBackAt = at(1), byReport, at(2) }, at(2), "came_back", at(2)},
+		{"a reopening after a return", func(r *store.FeedbackReport) { r.CameBackAt, r.ReopenedAt, r.ReopenOrigin = at(1), at(2), byReport }, at(2), "reopened", at(1)},
+		{"a return and a reopening at one time", func(r *store.FeedbackReport) { r.ReopenedAt, r.ReopenOrigin, r.CameBackAt = at(1), byReport, at(1) }, at(1), "came_back", at(1)},
+		{"a reopening at the creation", func(r *store.FeedbackReport) { r.ReopenedAt, r.ReopenOrigin = at(0), byReport }, &created, "reopened", nil},
+		{"a return at the creation", func(r *store.FeedbackReport) { r.CameBackAt = at(0) }, &created, "came_back", at(0)},
+		{"a person's later reopening is not one", func(r *store.FeedbackReport) { r.CameBackAt, r.ReopenedAt, r.ReopenOrigin = at(1), at(2), byPerson }, at(1), "came_back", at(1)},
+		{"a person's reopening alone is not one", func(r *store.FeedbackReport) { r.ReopenedAt, r.ReopenOrigin = at(2), byPerson }, &created, "new", nil},
+		{"out of the Inbox", func(r *store.FeedbackReport) { r.InInbox, r.CameBackAt = false, at(1) }, nil, "", at(1)},
+		{"closed", func(r *store.FeedbackReport) {
+			r.State, r.ClosedAt, r.ClosedBy, r.CloseReason, r.CameBackAt = store.FeedbackReportClosed, at(3), "user:usr-operator", "done", at(1)
+		}, nil, "", at(1)},
+	} {
+		report := store.FeedbackReport{ID: "rpt-261129-000001", EnvironmentID: "env-1", Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash", Count: 1,
+			FirstSeen: created, LastSeen: created, State: store.FeedbackReportOpen, InInbox: true, CreatedAt: created}
+		row.edit(&report)
+		served := buildServedFeedbackReport(report, store.NewFeedbackReportDetails(), store.Environment{ID: "env-1", Name: "Production"}, nil, created, nil)
+		raw, err := json.Marshal(served)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fields := decodeFields(t, raw)
+		if row.since == nil {
+			if _, ok := fields["in_inbox_since"]; ok {
+				t.Fatalf("%s: in_inbox_since served out of the Inbox: %s", row.name, raw)
+			}
+			if _, ok := fields["in_inbox_reason"]; ok {
+				t.Fatalf("%s: in_inbox_reason served out of the Inbox: %s", row.name, raw)
+			}
+		} else {
+			if served.InInboxSince == nil || !served.InInboxSince.Equal(*row.since) || served.InInboxReason != row.reason {
+				t.Fatalf("%s: in_inbox_since=%v in_inbox_reason=%q, want %v %q", row.name, served.InInboxSince, served.InInboxReason, *row.since, row.reason)
+			}
+			if entry := feedbackReportInboxEntry(report); !entry.Equal(*row.since) {
+				t.Fatalf("%s: the Inbox item's time=%v, want in_inbox_since %v", row.name, entry, *row.since)
+			}
+		}
+		// came_back_at is served in and out of the Inbox, and null, as
+		// reopened_at is, when the report holds none.
+		if row.cameBackAt == nil {
+			if got := string(fields["came_back_at"]); got != "null" {
+				t.Fatalf("%s: came_back_at=%s, want null", row.name, got)
+			}
+		} else if served.CameBackAt == nil || !served.CameBackAt.Equal(*row.cameBackAt) {
+			t.Fatalf("%s: came_back_at=%v, want %v", row.name, served.CameBackAt, *row.cameBackAt)
+		}
+	}
+
+	// The same fields through the route, from records the store wrote.
+	h := newReportRoutesHarness(t)
+	fresh := h.storeReport("fresh", nil)
+	if served := h.detail(fresh.ID); served["in_inbox_reason"] != "new" || served["in_inbox_since"] != fresh.CreatedAt.UTC().Format(time.RFC3339Nano) || served["came_back_at"] != nil {
+		t.Fatalf("a new report=%v", served)
+	}
+	returned, _ := h.returnReport("returned")
+	served := h.detail(returned.ID)
+	if served["in_inbox_reason"] != "came_back" || served["in_inbox_since"] != returned.CameBackAt.UTC().Format(time.RFC3339Nano) || served["came_back_at"] != served["in_inbox_since"] {
+		t.Fatalf("a returned report=%v", served)
+	}
+	// A person's act takes it out of the Inbox: the two fields are left out,
+	// and came_back_at stays.
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActLink, ReportID: returned.ID, TaskID: h.mergedTask("").ID})
+	served = h.detail(returned.ID)
+	if _, ok := served["in_inbox_since"]; ok || served["in_inbox"] != false || served["came_back_at"] != returned.CameBackAt.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("a returned report after an act=%v", served)
+	}
+	if _, ok := served["in_inbox_reason"]; ok {
+		t.Fatalf("a returned report after an act serves in_inbox_reason: %v", served)
+	}
+	// A reopening by a report.
+	reopened := h.storeReport("reopened", nil)
+	h.advance(time.Second)
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: reopened.ID, Reason: "done"})
+	reopened = h.storeReport("reopened", nil)
+	if served := h.detail(reopened.ID); reopened.ReopenedAt == nil || served["in_inbox_reason"] != "reopened" || served["in_inbox_since"] != reopened.ReopenedAt.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("a report reopened by a report=%v", served)
+	}
+	// An entry that reopens a closed report and returns it in one write: the
+	// return comes first at the one time.
+	both, _ := h.returnReport("both")
+	// Another fix task clears came_back_at. Its answer is stored for the
+	// latest entry, which arrived before it was recorded, so the save
+	// returns nothing.
+	merge := readsCommit("e1")
+	fix := h.merged(h.ctx, merge, "")
+	h.advance(time.Second)
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: both.ID, TaskID: fix.ID})
+	if applied, err := h.st.SaveFeedbackFixCheck(h.ctx, store.FeedbackFixCheckSave{ReportID: both.ID, Latest: both.Latest, FixTaskID: fix.ID, MergeCommit: merge, Answer: store.FeedbackFixContains, At: h.clock()}); err != nil || !applied {
+		t.Fatalf("save the second answer: applied=%v err=%v", applied, err)
+	}
+	h.advance(time.Second)
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: both.ID, Reason: "done"})
+	both = h.storeReport("both", func(entry *store.FeedbackReportEntry) { entry.Repository, entry.Commit = "app", "abcdef0" })
+	served = h.detail(both.ID)
+	if both.ReopenedAt == nil || both.CameBackAt == nil || !both.ReopenedAt.Equal(*both.CameBackAt) || served["in_inbox_reason"] != "came_back" || served["in_inbox_since"] != both.CameBackAt.UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("a report reopened and returned by one entry=%+v served=%v", both, served)
 	}
 }

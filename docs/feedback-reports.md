@@ -251,10 +251,12 @@ Every route and the MCP read serve the same report:
 | `count`, `first_seen`, `last_seen` | The occurrences and the times |
 | `first`, `latest` | The `repository`, `commit`, and `version` of the first and the latest entry |
 | `state`, `closed`, `reopened_at` | `open` or `closed`. `closed` holds `at`, `by`, and `reason` while the report is closed |
-| `in_inbox` | True while the report waits for a person's first act |
+| `in_inbox` | True while the report waits for a person's act: from its creation, from a reopening by a report, and from a [return to the Inbox](#the-return-to-the-inbox), until a person records an act |
+| `in_inbox_since`, `in_inbox_reason` | Served only while `in_inbox` is true, and left out otherwise. `in_inbox_since` is the latest of the creation, the reopening by a report, and the return. `in_inbox_reason` names it: `new`, `reopened`, or `came_back`. At equal times a return comes before a reopening, and a reopening before the creation. A reopening by a person is not one of the three |
 | `links`, `links_pending`, `notes` | The possible and confirmed links with their evidence. A removed link is not served |
 | `fix_task` | `id` and `title` of the fix task, or `null` |
 | `fix_status` | Whether the fix held, as [Fix status](#fix-status) states. A report with no fix task has no `fix_status` member |
+| `came_back_at` | The time of the return to the Inbox for the current fix task, also after a person's act took the report out again, or `null` |
 | `created_at` | The time Conveyor stored the report |
 
 A link holds `id`, `state`, `task` (`id`, `title`, and its `crate`) or `crate`
@@ -336,6 +338,41 @@ commit, or GitHub's comparison of the merge commit with it is `identical` or
   and that task's merge commit are still the ones it began with.
 
 No read serves the answers, the reasons, or the time of the next check.
+
+#### The return to the Inbox
+
+A report returns to the Inbox when four things hold:
+
+- the report is open;
+- the stored answer for its latest entry is that the commit contains the fix;
+- that entry arrived after the fix task was recorded, by the time Conveyor
+  stores for each; an entry that arrived at the same time does not count;
+- the report holds no `came_back_at`.
+
+Conveyor applies this rule in the write that records an entry and in the write
+that stores an answer, whichever makes the four hold. A return sets `in_inbox`,
+stores `came_back_at`, and appends one `feedback_report.came_back` event, in
+that write's transaction. A return by an entry is dated by the request's
+arrival. A return by an answer is dated by the time the answer is stored.
+
+- A report returns once for each fix task. While it holds `came_back_at`, a
+  later entry or answer records nothing: no event, no notice, and no change of
+  `in_inbox`.
+- Recording another fix task clears `came_back_at`, and the report can return
+  once for that task.
+- A closed report records no return. An entry later than the closing reopens
+  the report, and the same write applies the rule, so one entry can append
+  `feedback_report.reopened` and then `feedback_report.came_back`.
+- A reopening by a person records no return. The next entry can.
+- A person's act takes a returned report out of the Inbox, as it takes any
+  report out.
+- The fix does not have to be live in the environment: a build can contain it
+  while no service runs it.
+
+A return changes no link, closes or opens nothing, creates no task, and
+changes no task. In the Inbox, the item's `last_event_at` is the report's
+`in_inbox_since`, and `conveyor inbox` prints `reopened` or `seen on a build
+with the fix` after the report's ID.
 
 ### Acts
 
@@ -423,6 +460,9 @@ reopening by a report appends one `feedback_report.reopened` event. The end of
 the search for links appends one `feedback_report.linked` event. A person's
 acts append `feedback_report.link_confirmed`, `feedback_report.link_removed`,
 `feedback_report.closed`, `feedback_report.reopened`, and
-`feedback_report.fix_task_set`, with that person as the actor. Each event names
-the report's ID, the environment's ID, and the IDs the change names, and holds
-no text of the report. An entry that only updates a report appends no event.
+`feedback_report.fix_task_set`, with that person as the actor. A return to the
+Inbox appends one `feedback_report.came_back` event with the system as its
+actor and the fix task's ID as `task_id`. Each event names the report's ID, the
+environment's ID, and the IDs the change names, and holds no text of the
+report. Each raises one `workspace` notice. An entry that only updates a report
+appends no event.

@@ -513,15 +513,14 @@ func (s *Server) readInboxFeedbackReports(ctx context.Context) ([]inboxItem, err
 	return items, nil
 }
 
-// feedbackReportInboxEntry is the time a report entered the Inbox: its
-// creation, or its latest reopening. in_inbox becomes true only when a
-// report is stored or reopened by a report, and a person's reopening sets it
-// false (component-feedback-reports invariants 17, 19), so a report in the
-// Inbox with a reopening time entered at that reopening. last_seen is not
+// feedbackReportInboxEntry is the time a report entered the Inbox, its
+// in_inbox_since: the latest of its creation, its reopening by a report, and
+// its return (component-next-action invariant 22; component-feedback-reports
+// invariant 19; feature-production-feedback-fixes FX-2). The served report
+// derives in_inbox_since with the same function, so the item's
+// last_event_at and the report it carries state one time. last_seen is not
 // used, because a later entry changes it.
 func feedbackReportInboxEntry(report store.FeedbackReport) time.Time {
-	if report.ReopenedAt != nil {
-		return report.ReopenedAt.UTC()
-	}
-	return report.CreatedAt.UTC()
+	since, _ := feedbackReportInboxSince(report)
+	return since
 }
