@@ -226,9 +226,11 @@ type ReportStore interface {
 	// ReadFixTaskFeedbackReports answers the reports of the context's
 	// workspace whose fix task is taskID, open and closed, ordered by ID, at
 	// most MaxFixTaskFeedbackReportsRead of them, with their served links and
-	// the names of their environments, as one view of the store. It reads
-	// through the index on the workspace and the fix task, and reads no
-	// count, note, signal, or report outside the result. A task that is no
+	// the names of their environments, as one view of the store. PostgreSQL
+	// and SingleStore read through the index on the workspace and the fix
+	// task, and the memory backend keeps at most that many references while
+	// it selects. No backend reads a count, note, or signal, or loads a
+	// report record outside the result. A task that is no
 	// report's fix task answers no report. An empty taskID is refused
 	// (component-feedback-reports invariant 34;
 	// feature-production-feedback-fixes FX-4).

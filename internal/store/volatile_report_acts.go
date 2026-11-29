@@ -479,8 +479,9 @@ func (m *volatileMemory) RecordFeedbackReportAct(ctx context.Context, act Feedba
 // ReadFixTaskFeedbackReports implements ReportStore under one read lock: the
 // reports of the workspace whose fix task is taskID, ordered by ID, at most
 // MaxFixTaskFeedbackReportsRead, with their served links and environment
-// names. It copies only the fields the answer names, and reads no note,
-// signal, or count (component-feedback-reports invariant 34).
+// names. It keeps at most that many references while it selects, copies only
+// the fields the answer names, and reads no note, signal, or count
+// (component-feedback-reports invariant 34).
 func (m *volatileMemory) ReadFixTaskFeedbackReports(ctx context.Context, taskID string) (FixTaskFeedbackReports, error) {
 	if taskID == "" {
 		return FixTaskFeedbackReports{}, fmt.Errorf("a fix task report read needs a task ID")
@@ -489,19 +490,33 @@ func (m *volatileMemory) ReadFixTaskFeedbackReports(ctx context.Context, taskID 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	result := NewFixTaskFeedbackReports()
+	// The memory backend keeps no fix-task index, so it selects by scanning
+	// the workspace's reports under the read lock, as the Inbox read does.
+	// It keeps at most MaxFixTaskFeedbackReportsRead references, the lowest
+	// IDs so far, and copies only the records it answers.
+	kept := make([]feedbackReportLocation, 0, MaxFixTaskFeedbackReportsRead+1)
+	keptIDs := make([]string, 0, MaxFixTaskFeedbackReportsRead+1)
 	for scope, stored := range m.feedbackReportState.reports {
 		if scope.workspace != workspace {
 			continue
 		}
-		for _, report := range stored {
-			if report.FixTaskID == taskID {
-				result.Reports = append(result.Reports, fixTaskFeedbackReportFields(report))
+		for key, report := range stored {
+			if report.FixTaskID != taskID {
+				continue
+			}
+			at, _ := slices.BinarySearch(keptIDs, report.ID)
+			if at >= MaxFixTaskFeedbackReportsRead {
+				continue
+			}
+			keptIDs = slices.Insert(keptIDs, at, report.ID)
+			kept = slices.Insert(kept, at, feedbackReportLocation{scope: scope, key: key})
+			if len(keptIDs) > MaxFixTaskFeedbackReportsRead {
+				keptIDs, kept = keptIDs[:MaxFixTaskFeedbackReportsRead], kept[:MaxFixTaskFeedbackReportsRead]
 			}
 		}
 	}
-	slices.SortFunc(result.Reports, func(a, b FeedbackReport) int { return strings.Compare(a.ID, b.ID) })
-	if len(result.Reports) > MaxFixTaskFeedbackReportsRead {
-		result.Reports = result.Reports[:MaxFixTaskFeedbackReportsRead]
+	for _, location := range kept {
+		result.Reports = append(result.Reports, fixTaskFeedbackReportFields(m.feedbackReportState.reports[location.scope][location.key]))
 	}
 	m.feedbackReportState.readCopies.Add(int64(len(result.Reports)))
 	stored := map[string][]FeedbackReportLink{}
