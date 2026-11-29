@@ -5,12 +5,14 @@
 // internal/httpapi writes (reports-fixtures.ts). The page prints what the
 // served report holds and derives no state of its own.
 import { expect, type Locator, type Page, test } from '@playwright/test'
-import type { FeedbackReport } from '../src/lib/types'
+import type { FeedbackFixStatus, FeedbackReport } from '../src/lib/types'
 import {
   type Act,
   crate,
   crateLine,
   deploy,
+  fixStatus,
+  fixTask,
   gate,
   lineEvidence,
   listReads,
@@ -636,6 +638,137 @@ test.describe('the three pages', () => {
   })
 })
 
+// The fix status line after the fix task (component-feedback-reports v7
+// invariants 30 and 33; req-production-feedback AC-6.1, AC-8.1). One report
+// for each line: every state, the pending check, each reason the server keeps
+// in words, the general sentence for a reason the page does not know or no
+// reason, a report with no fix task, and a fix task with no served status, as
+// an older server serves it. Each report links to a task of the crate, so all
+// three pages list it.
+const fixLiveSince = '2026-11-25T12:00:00Z'
+const fixLastSeen = '2026-11-27T11:59:40Z'
+const cannotTell =
+  'Fix status: The fix is live, but Conveyor cannot tell if the latest entry is from a build with the fix.'
+const fixReasons: Array<[string, string]> = [
+  ['no_commit', 'The latest entry states no commit and no version.'],
+  ['other_repository', 'The commit of the latest entry is not in the GitHub repository of the fix.'],
+  ['no_github_app', 'The workspace has no GitHub App that can read the repository.'],
+  ['no_repository', 'No configured repository has a GitHub repository that can hold the commit or version.'],
+  ['no_version_rule', 'The latest entry states only a version, and this environment has no version rule.'],
+  ['version_rule_mismatch', 'The version of the latest entry does not fit the version rule of this environment.'],
+  ['no_match', 'No configured repository holds the commit or version of the latest entry.'],
+  ['ambiguous', 'More than one configured repository holds the commit or version of the latest entry.'],
+  ['forge_request', 'A request to GitHub got no answer.'],
+  ['forge_status', 'GitHub answered a request with an error.'],
+  ['forge_response', 'GitHub sent an answer that Conveyor cannot read.'],
+  ['forge_rate_limited', 'GitHub refused a request because of its request limit.'],
+  ['forge_permission', 'The GitHub App has no permission to read the repository.'],
+]
+const fixRows: Array<{
+  name: string
+  status?: FeedbackFixStatus
+  noFixTask?: true
+  line: string | null
+  time?: string
+}> = [
+  {
+    name: 'not merged',
+    status: fixStatus('not_live_yet', { fix_merged: false }),
+    line: 'Fix status: The fix is not merged.',
+  },
+  {
+    name: 'merged and not live yet',
+    status: fixStatus('not_live_yet', { fix_merged: true }),
+    line: 'Fix status: The fix is merged and is not live in this environment yet.',
+  },
+  {
+    name: 'a build without the fix',
+    status: fixStatus('quiet_since_live', { live_since: fixLiveSince }),
+    line: 'Fix status: The latest entry is from a build without the fix. The fix went live 2 days ago.',
+    time: fixLiveSince,
+  },
+  {
+    name: 'a build without the fix and no live time',
+    status: fixStatus('quiet_since_live'),
+    line: 'Fix status: The latest entry is from a build without the fix.',
+  },
+  {
+    name: 'a build with the fix',
+    status: fixStatus('came_back'),
+    line: 'Fix status: The latest entry is from a build with the fix. The watcher last saw the problem 20 seconds ago.',
+    time: fixLastSeen,
+  },
+  {
+    name: 'still checking',
+    status: fixStatus('unknown', { reason: 'pending', pending: true }),
+    line: 'Fix status: Conveyor is still checking.',
+  },
+  ...fixReasons.map(([reason, sentence]) => ({
+    name: `cannot tell: ${reason}`,
+    status: fixStatus('unknown', { reason }),
+    line: `${cannotTell} ${sentence}`,
+  })),
+  {
+    name: 'cannot tell: a reason the page does not know',
+    status: fixStatus('unknown', { reason: 'forge_teapot' }),
+    line: cannotTell,
+  },
+  { name: 'cannot tell: no reason', status: fixStatus('unknown'), line: cannotTell },
+  { name: 'no fix task', noFixTask: true, line: null },
+  { name: 'a fix task with no served status', line: null },
+]
+const fixReports = fixRows.map((row, index) =>
+  report(`rpt-261129-f${String(index).padStart(5, '0')}`, {
+    summary: `Fix status: ${row.name}`,
+    last_seen: fixLastSeen,
+    links: [
+      taskLink(
+        `lnk-fix-${index}`,
+        '261120-a01',
+        'Send invoices by email',
+        {},
+        { id: 'crate-billing', name: 'Billing v2' },
+      ),
+    ],
+    fix_task: row.noFixTask ? null : fixTask,
+    ...(row.status ? { fix_status: row.status } : {}),
+  }),
+)
+
+test.describe('the fix status', () => {
+  test('each fix status line on the task, crate, and Monitor pages', async ({ page }) => {
+    await page.clock.setFixedTime(now)
+    await mockReportServer(page, { reports: fixReports })
+    const pages: Array<[string, string]> = [
+      ['task detail', '/w/demo/tasks/261120-a01/full'],
+      ['crate page', '/w/demo/crates/crate-billing'],
+      ['Monitor page', '/w/demo/monitor'],
+    ]
+    for (const [name, address] of pages) {
+      await test.step(name, async () => {
+        await page.goto(address)
+        for (const [index, row] of fixRows.entries()) {
+          const item = card(page, fixReports[index].id)
+          await expect(item, row.name).toBeVisible()
+          const line = item.locator('[data-report-fix-status]')
+          if (row.line === null) {
+            await expect(line, row.name).toHaveCount(0)
+            continue
+          }
+          await expect(line, row.name).toHaveText(row.line)
+          // The line comes right after the fix task.
+          await expect(item.locator('[data-report-fix-task] + [data-report-fix-status]'), row.name).toHaveCount(1)
+          if (row.time) await expect(line.locator('time'), row.name).toHaveAttribute('datetime', row.time)
+          else await expect(line.locator('time'), row.name).toHaveCount(0)
+          // No line prints a raw reason or says that the fix worked or failed.
+          await expect(line, row.name).not.toContainText('_')
+          await expect(line, row.name).not.toContainText(/worked|failed|succeeded/i)
+        }
+      })
+    }
+  })
+})
+
 // The address (class 6). Each row: the address the person opens, what the
 // filters show, and the address the page keeps.
 interface AddressRow {
@@ -865,7 +998,7 @@ test.describe('the Monitor environment filter', () => {
 })
 
 test.describe('report timers', () => {
-  test('an open report reads again every 60 seconds while the tab is visible, and stops after the page is left', async ({
+  test('an open report reads again every 60 seconds while the tab is visible, stops after the page is left, and a pending report reads after 10 seconds at most six times', async ({
     page,
   }) => {
     await page.clock.install({ time: now })
@@ -891,6 +1024,53 @@ test.describe('report timers', () => {
     await page.getByRole('link', { name: 'Crates' }).first().click()
     await expect(page).toHaveURL('/w/demo/crates')
     await step(page, reads, 200_000, 0)
+
+    // A pending fix status reads the list again after 10 seconds, and it
+    // shares the six reads with pending links (component-feedback-reports
+    // invariant 27). The served flags change between reads.
+    const set = (change: Partial<FeedbackReport>) => {
+      server.reports[0] = { ...server.reports[0], ...change }
+    }
+    const fixPending = { fix_task: fixTask, fix_status: fixStatus('unknown', { reason: 'pending', pending: true }) }
+    const fixDone = { fix_task: fixTask, fix_status: fixStatus('not_live_yet', { fix_merged: true }) }
+    const reopen = async () => {
+      const before = reads()
+      await page.goto('/w/demo/tasks/261120-a01/full')
+      await expect.poll(reads).toBe(before + 1)
+      await settle(page)
+    }
+    await test.step('pending fix status and pending links share six reads', async () => {
+      set({ ...fixPending, links_pending: false })
+      await reopen()
+      await step(page, reads, 10_000, 1)
+      // Switching to pending links keeps the count.
+      set({ ...fixDone, links_pending: true })
+      await step(page, reads, 10_000, 1)
+      // Both flags read once in each 10 seconds, not twice.
+      set({ ...fixPending, links_pending: true })
+      await step(page, reads, 10_000, 1)
+      set({ ...fixPending, links_pending: false })
+      await step(page, reads, 10_000, 1)
+      await step(page, reads, 10_000, 1)
+      await step(page, reads, 10_000, 1)
+      // After the sixth read the status is still pending, and the next
+      // 10 seconds have no read. The 60-second read follows.
+      await step(page, reads, 10_000, 0)
+      await step(page, reads, 40_000, 0)
+      await step(page, reads, 10_000, 1)
+      // A pending answer of a 60-second read starts no new 10-second reads.
+      await step(page, reads, 10_000, 0)
+    })
+    await test.step('the 10-second reads stop early when both flags clear', async () => {
+      set({ ...fixPending, links_pending: false })
+      await reopen()
+      await step(page, reads, 10_000, 1)
+      set({ ...fixDone, links_pending: false })
+      await step(page, reads, 10_000, 1)
+      await step(page, reads, 10_000, 0)
+      await step(page, reads, 40_000, 0)
+      await step(page, reads, 10_000, 1)
+    })
   })
 })
 
@@ -950,6 +1130,32 @@ test.describe('screenshots', () => {
         }
         await page.locator(ready).first().scrollIntoViewIfNeeded()
         await page.screenshot({ path: `${screenshotDir}/${name}-${width}.png`, fullPage: name !== 'fix-task-sheet' })
+      }
+    })
+  }
+})
+
+test.describe('screenshots of the fix status', () => {
+  test.skip(!screenshotDir, 'CONVEYOR_REPORT_SCREENSHOTS is not set')
+  for (const width of [375, 1280]) {
+    test(`renders one card for each kind of fix status line at ${width} px`, async ({ page }) => {
+      await page.clock.setFixedTime(now)
+      // A tall view holds every card, also on the pages that scroll inside.
+      await page.setViewportSize({ width, height: 2600 })
+      const kinds = ['not merged', 'a build without the fix', 'a build with the fix', 'still checking']
+      const shown = fixReports.filter((_, index) => kinds.includes(fixRows[index].name))
+      shown.push(fixReports[fixRows.findIndex((row) => row.name === 'cannot tell: forge_rate_limited')])
+      await mockReportServer(page, { reports: shown })
+      const shots: Array<[string, string]> = [
+        ['fix-status-task-detail', '/w/demo/tasks/261120-a01/full'],
+        ['fix-status-crate', '/w/demo/crates/crate-billing'],
+        ['fix-status-monitor', '/w/demo/monitor'],
+      ]
+      for (const [name, address] of shots) {
+        await page.goto(address)
+        await expect(page.locator('[data-report-fix-status]')).toHaveCount(shown.length)
+        await page.locator('[data-report-card]').first().scrollIntoViewIfNeeded()
+        await page.screenshot({ path: `${screenshotDir}/${name}-${width}.png` })
       }
     })
   }

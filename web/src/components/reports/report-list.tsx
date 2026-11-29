@@ -12,6 +12,15 @@ import { feedbackReportListQueryKey } from './query-keys'
 import { ReportCard, ReportTaskLinkContext, type ReportTaskLinkProps } from './report-card'
 
 /**
+ * True while a served report asks for the 10-second re-read of invariant 27:
+ * its links are still looked for, or its fix status is pending. A field that
+ * an older server leaves out reads as false.
+ */
+export function reportPending(report: FeedbackReport) {
+  return report.links_pending === true || report.fix_status?.pending === true
+}
+
+/**
  * One page of a report list and its refresh (component-feedback-reports
  * invariants 26 and 27). The page is one read of 50 reports at the shown
  * offset, so every report it shows comes from one answer, and the served
@@ -23,10 +32,12 @@ import { ReportCard, ReportTaskLinkContext, type ReportTaskLinkProps } from './r
  * - A frame of the workspace stream refreshes it through the
  *   `['feedback-reports', workspace]` prefix. While it shows at least one
  *   open report and the tab is visible it reads again every 60 seconds.
- *   While a served report carries `links_pending` it reads again after 10
- *   seconds, at most six times in a row. A read that shows no report sets no
- *   timer. The timer is `useLiveStatusRefresh`, so the visibility, online,
- *   in-flight, and unmount rules of the live-status reads hold here too. No
+ *   While a served report carries `links_pending`, or a `fix_status` whose
+ *   `pending` is true, it reads again after 10 seconds, at most six times in
+ *   a row. The two share those six reads, so no second timer runs. A read
+ *   that shows no report sets no timer. The timer is
+ *   `useLiveStatusRefresh`, so the visibility, online, in-flight, and
+ *   unmount rules of the live-status reads hold here too. No
  *   focus, reconnect, or automatic retry read runs, so nothing skips that
  *   budget.
  * - A refresh keeps the position. When the served total no longer reaches the
@@ -62,7 +73,7 @@ export function useReportList(filter: FeedbackReportFilter) {
   useLiveStatusRefresh({
     queryKey,
     shown: items.filter((report) => report.state === 'open').length,
-    pending: items.some((report) => report.links_pending),
+    pending: items.some(reportPending),
     hasAnswer: page !== undefined,
     dataUpdatedAt: reports.dataUpdatedAt,
     errorUpdatedAt: reports.errorUpdatedAt,

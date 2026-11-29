@@ -3,7 +3,7 @@ import { installBoundedDetail, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
 import { controlWorkspaceChanges } from './helpers/workspace-changes'
-import { report as reportFixture } from './reports-fixtures'
+import { fixStatus, fixTask, report as reportFixture } from './reports-fixtures'
 
 // The operator inbox (feature-operator-next-action NA-6; REQ-2) over stubbed
 // GET /v1/next-actions, GET /v1/tasks/{id}/next-action and the retired
@@ -848,14 +848,47 @@ async function closeSelectedReport(page: Page, reason = 'Fixed by the last deplo
   await detail.locator('form').getByRole('button', { name: 'Close report' }).click()
 }
 
+// Report A holds an older return, so only the served reason tells that it
+// was reopened. Report B returned, and its latest entry is from a build
+// without the fix, so its card says so beside the past fact
+// (component-feedback-reports v7 invariants 19 and 33).
+function backInInbox(fixture: Fixture) {
+  replaceReport(
+    fixture,
+    servedReport(REPORT_A, {
+      summary: 'Checkout request timed out after 30 seconds\nStack: pay.go:214',
+      created_at: '2026-11-27T09:00:00Z',
+      reopened_at: '2026-11-27T11:00:00Z',
+      fix_task: fixTask,
+      fix_status: fixStatus('came_back'),
+      came_back_at: '2026-11-27T10:00:00Z',
+      in_inbox_since: '2026-11-27T11:00:00Z',
+      in_inbox_reason: 'reopened',
+    }),
+  )
+  replaceReport(
+    fixture,
+    servedReport(REPORT_B, {
+      kind: 'alert',
+      summary: 'Payment queue depth is above 10,000',
+      fix_task: fixTask,
+      fix_status: fixStatus('quiet_since_live', { live_since: '2026-11-27T11:45:00Z' }),
+      came_back_at: '2026-11-27T11:30:00Z',
+      in_inbox_since: '2026-11-27T11:30:00Z',
+      in_inbox_reason: 'came_back',
+    }),
+  )
+}
+
 const actsSent = (harness: Harness) =>
   harness.posts.filter((request) => new URL(request.url()).pathname.startsWith('/v1/feedback-reports/'))
 
 test.describe('reports from production in the Inbox', () => {
-  test('a report is one decision row with its kind, plain first line, and age, and its card in the detail', async ({
+  test('a report is one decision row with its kind, plain first line, age, and why it is back, and its card in the detail', async ({
     page,
   }) => {
-    await serve(page, reportsFixture())
+    const fixture = reportsFixture()
+    await serve(page, fixture)
     await page.goto('/w/demo/inbox')
     await expect(decisionRows(page)).toHaveCount(5)
     const keys = await decisionRows(page).evaluateAll((rows) => rows.map((row) => row.getAttribute('data-inbox-row')))
@@ -885,6 +918,114 @@ test.describe('reports from production in the Inbox', () => {
       await expect(card.getByRole('button', { name })).toBeEnabled()
     }
     await expect(card.locator('[data-report-start-fix-task]')).toBeVisible()
+
+    // Why a report is back, from the served in_inbox_reason alone
+    // (component-feedback-reports v7 invariants 19 and 33;
+    // req-production-feedback AC-6.5). A new report keeps its text.
+    await test.step('a new report states no reason', async () => {
+      await expect(row.locator('[data-row-reason]')).toHaveCount(0)
+      await expect(reportRow(page, REPORT_B).locator('[data-row-reason]')).toHaveCount(0)
+      await expect(detail.locator('[data-report-inbox-reason]')).toHaveCount(0)
+    })
+    await test.step('a reopened and a returned report state why in the row and the header', async () => {
+      backInInbox(fixture)
+      await page.goto(`/w/demo/inbox?selected=${REPORT_A}`)
+      await expect(reportRow(page, REPORT_A).locator('[data-row-reason]')).toHaveText(
+        'A new entry reopened this report.',
+      )
+      await expect(reportRow(page, REPORT_B).locator('[data-row-reason]')).toHaveText(
+        'The watcher saw this problem on a build with the fix.',
+      )
+      await expect(detail.locator('[data-report-inbox-reason]')).toHaveText('A new entry reopened this report.')
+      await reportRow(page, REPORT_B).click()
+      await expect(detail.locator('[data-report-inbox-reason]')).toHaveText(
+        'The watcher saw this problem on a build with the fix.',
+      )
+      await expect(detail.locator(`[data-report-card="${REPORT_B}"] [data-report-fix-status]`)).toContainText(
+        'Fix status: The latest entry is from a build without the fix. The fix went live',
+      )
+    })
+    await test.step('a reason the page does not know, or none, keeps the text', async () => {
+      replaceReport(
+        fixture,
+        servedReport(REPORT_A, { in_inbox_since: '2026-11-27T11:00:00Z', in_inbox_reason: 'snoozed' }),
+      )
+      const older = servedReport(REPORT_B, { kind: 'alert', summary: 'Payment queue depth is above 10,000' })
+      delete older.in_inbox_since
+      delete older.in_inbox_reason
+      replaceReport(fixture, older)
+      await page.goto(`/w/demo/inbox?selected=${REPORT_A}`)
+      await expect(reportDetail(page).locator(`[data-report-card="${REPORT_A}"]`)).toBeVisible()
+      await expect(page.locator('[data-row-reason]')).toHaveCount(0)
+      await expect(detail.locator('[data-report-inbox-reason]')).toHaveCount(0)
+      await expect(reportRow(page, REPORT_A)).not.toContainText('snoozed')
+      await expect(detail).not.toContainText('snoozed')
+    })
+  })
+
+  test('the selected report reads again after 10 seconds while its fix status is pending, sharing six reads with pending links', async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date('2026-11-27T12:00:00Z') })
+    await controlWorkspaceChanges(page)
+    const fixture = reportsFixture()
+    const harness = await serve(page, fixture)
+    const fixPending = { fix_task: fixTask, fix_status: fixStatus('unknown', { reason: 'pending', pending: true }) }
+    const fixDone = { fix_task: fixTask, fix_status: fixStatus('not_live_yet', { fix_merged: true }) }
+    const set = (change: Record<string, unknown>) =>
+      replaceReport(fixture, { ...(fixture.reports?.[REPORT_A] as Record<string, unknown>), ...change })
+    const reads = () => harness.reportReads.filter((id) => id === REPORT_A).length
+    const pause = () => page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 200)))
+    const step = async (ms: number, expected: number) => {
+      const before = reads()
+      await page.clock.fastForward(ms)
+      if (expected > 0) await expect.poll(reads).toBe(before + expected)
+      await pause()
+      expect(reads()).toBe(before + expected)
+    }
+    // The Inbox answer seeds the card, so the first read is the Inbox's. The
+    // workspace stream stays connecting, so no stream frame reads the report.
+    const open = async () => {
+      const before = reads()
+      await page.goto(`/w/demo/inbox?selected=${REPORT_A}`)
+      await expect(reportDetail(page).locator(`[data-report-card="${REPORT_A}"]`)).toBeVisible()
+      await pause()
+      expect(reads()).toBe(before)
+    }
+    await test.step('pending fix status and pending links share six reads', async () => {
+      set({ ...fixPending, links_pending: false })
+      await open()
+      await expect(reportDetail(page).locator('[data-report-fix-status]')).toHaveText(
+        'Fix status: Conveyor is still checking.',
+      )
+      await step(10_000, 1)
+      // Switching to pending links keeps the count.
+      set({ ...fixDone, links_pending: true })
+      await step(10_000, 1)
+      // Both flags read once in each 10 seconds, not twice.
+      set({ ...fixPending, links_pending: true })
+      await step(10_000, 1)
+      set({ ...fixPending, links_pending: false })
+      await step(10_000, 1)
+      await step(10_000, 1)
+      await step(10_000, 1)
+      // After the sixth read the status is still pending, and the next
+      // 10 seconds have no read. The 60-second read follows.
+      await step(10_000, 0)
+      await step(40_000, 0)
+      await step(10_000, 1)
+      await step(10_000, 0)
+    })
+    await test.step('the 10-second reads stop early when both flags clear', async () => {
+      set({ ...fixPending, links_pending: false })
+      await open()
+      await step(10_000, 1)
+      set({ ...fixDone, links_pending: false })
+      await step(10_000, 1)
+      await step(10_000, 0)
+      await step(40_000, 0)
+      await step(10_000, 1)
+    })
   })
 
   test('the address selects a report by its ID, also after a reload', async ({ page }) => {
@@ -1586,5 +1727,32 @@ test('the selection rule after an act on a task or a document proposal', async (
           expect(setup.acts()).toBe(1)
         },
       ))
+  }
+})
+
+// Screenshots for the pull request: set CONVEYOR_REPORT_SCREENSHOTS to a
+// directory outside the checkout to write them. They are never committed.
+const reportScreenshotDir = process.env.CONVEYOR_REPORT_SCREENSHOTS
+test.describe('screenshots of reports back in the Inbox', () => {
+  test.skip(!reportScreenshotDir, 'CONVEYOR_REPORT_SCREENSHOTS is not set')
+  for (const width of [375, 1280]) {
+    test(`renders a reopened and a returned report at ${width} px`, async ({ page }) => {
+      await page.clock.setFixedTime(new Date('2026-11-27T12:00:00Z'))
+      await page.setViewportSize({ width, height: 1000 })
+      const fixture = reportsFixture()
+      backInInbox(fixture)
+      await serve(page, fixture)
+      await page.goto('/w/demo/inbox')
+      await expect(reportRow(page, REPORT_B).locator('[data-row-reason]')).toBeVisible()
+      await page.screenshot({ path: `${reportScreenshotDir}/inbox-rows-${width}.png`, fullPage: true })
+      for (const [name, id] of [
+        ['inbox-reopened', REPORT_A],
+        ['inbox-returned', REPORT_B],
+      ]) {
+        await page.goto(`/w/demo/inbox?selected=${id}`)
+        await expect(reportDetail(page).locator('[data-report-inbox-reason]')).toBeVisible()
+        await page.screenshot({ path: `${reportScreenshotDir}/${name}-${width}.png`, fullPage: true })
+      }
+    })
   }
 })

@@ -8,6 +8,8 @@ import { cn, fullTime, relativeTime } from '../../lib/utils'
 import { useLiveStatusRefresh } from '../feedback/use-live-status-refresh'
 import { feedbackReportQueryKey } from '../reports/query-keys'
 import { ReportCard, Untrusted } from '../reports/report-card'
+import { reportInboxReasonText } from '../reports/report-inbox-reason'
+import { reportPending } from '../reports/report-list'
 import { reportActBlocked, useReportAct } from '../reports/use-report-act'
 import { withQuerySignal } from '../task/use-task-detail'
 import { DecisionDetail } from './decision-card'
@@ -90,9 +92,15 @@ const reportDetailKinds: Record<string, string> = {
  * invariants 25 and 26; req-operator-next-action AC-2.12). The card reads its
  * report through the shared `['feedback-reports', workspace]` prefix, so an
  * act, a stream frame, and the read after an unknown answer refresh it as
- * they refresh every other copy, and the 60-second and pending-link reads of
- * invariant 27 time it. The Inbox answer seeds it, and a newer Inbox answer
- * replaces an older read.
+ * they refresh every other copy, and the 60-second and pending reads of
+ * invariant 27 time it: a pending link search and a pending fix status share
+ * the six 10-second reads. The Inbox answer seeds it, and a newer Inbox
+ * answer replaces an older read.
+ *
+ * The header states why a reopened or returned report is in the Inbox, from
+ * the served `in_inbox_reason` alone (invariant 33). A returned report says
+ * that the problem was seen on a build with the fix, as a past fact, because
+ * the card's fix status follows the latest entry and can differ.
  *
  * No shortcut key reaches the card: it carries no `data-shortcut` control.
  * `ReportActWatcher` follows the card's acts.
@@ -123,7 +131,7 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
   useLiveStatusRefresh({
     queryKey,
     shown: shown.state === 'open' ? 1 : 0,
-    pending: shown.links_pending,
+    pending: reportPending(shown),
     hasAnswer: query.data !== undefined,
     dataUpdatedAt: query.dataUpdatedAt,
     errorUpdatedAt: query.errorUpdatedAt,
@@ -133,6 +141,7 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
   })
 
   const title = reportRowTitle(shown.summary)
+  const inboxReason = reportInboxReasonText(shown.in_inbox_reason)
   return (
     <article
       data-inbox-item="feedback_report"
@@ -163,6 +172,11 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
         >
           <Untrusted>{title}</Untrusted>
         </h2>
+        {inboxReason && (
+          <p data-report-inbox-reason={shown.in_inbox_reason} className="text-sm text-muted">
+            {inboxReason}
+          </p>
+        )}
         <ReportCard report={shown} />
       </div>
     </article>
