@@ -2321,7 +2321,13 @@ test.describe('the order of events for a selected report', () => {
 // report A, T-mid, report B unless a case says otherwise; report A is
 // selected and closed.
 test.describe('the selection rule after an act on a report', () => {
-  type Setup = { stream: Awaited<ReturnType<typeof controlWorkspaceChanges>>; fixture: Fixture; harness: Harness }
+  type Setup = {
+    stream: Awaited<ReturnType<typeof controlWorkspaceChanges>>
+    fixture: Fixture
+    harness: Harness
+    // The served report the server answers a close of report A with.
+    answer: { close: () => Record<string, unknown> }
+  }
   const without = (fixture: Fixture, keys: string[]) => {
     fixture.items = fixture.items.filter((item) => {
       const key = (item.report as { id?: string } | undefined)?.id ?? item.task?.id ?? ''
@@ -2332,10 +2338,11 @@ test.describe('the selection rule after an act on a report', () => {
     const stream = await controlWorkspaceChanges(page)
     const fixture = reportsFixture()
     arrange?.(fixture)
+    const answer = {
+      close: () => ({ ...(fixture.reports?.[REPORT_A] as Record<string, unknown>), ...closedChange('Fixed.') }),
+    }
     const harness = await serve(page, fixture, (_request, path) =>
-      path === `/v1/feedback-reports/${REPORT_A}/close`
-        ? { ...(fixture.reports?.[REPORT_A] as Record<string, unknown>), ...closedChange('Fixed.') }
-        : undefined,
+      path === `/v1/feedback-reports/${REPORT_A}/close` ? answer.close() : undefined,
     )
     await page.goto(`/w/demo/inbox?selected=${REPORT_A}`)
     await expect(reportDetail(page).locator(`[data-report-card="${REPORT_A}"]`)).toBeVisible()
@@ -2345,7 +2352,7 @@ test.describe('the selection rule after an act on a report', () => {
     await stream.ready()
     await expect.poll(() => harness.inboxRequests.length).toBeGreaterThan(reads)
     await expect(reportRow(page, REPORT_A)).toHaveCount(1)
-    return { stream, fixture, harness }
+    return { stream, fixture, harness, answer }
   }
   // Sends the close and waits for its 200; the Inbox read the answer starts
   // answers from the fixture as `beforeRead` leaves it.
@@ -2503,6 +2510,55 @@ test.describe('the selection rule after an act on a report', () => {
     await expect(reportRow(page, REPORT_A)).toHaveCount(0)
     await expect(page).toHaveURL(/selected=T-mid/)
     await expect(title(page)).toHaveText('Mid item without a deadline')
+  })
+
+  // component-next-action v18 invariant 37: "An act on a feedback report
+  // that the server answers with 200 counts as resolving, also when it
+  // changed nothing because the same act was already recorded." The
+  // reviewer's sequence: another tab closes the report first, the Inbox reads
+  // still list it, this stale card sends the same close, and the server
+  // answers 200 with the served report as already recorded.
+  test('an accepted act that changed nothing counts as resolving: the read that drops the report selects T-mid, not the first item', async ({
+    page,
+  }) => {
+    const setup = await start(page)
+    const closedElsewhere = {
+      ...(setup.fixture.reports?.[REPORT_A] as Record<string, unknown>),
+      state: 'closed',
+      closed: { at: '2026-11-27T11:00:00Z', by: 'usr_other', reason: 'Closed in another tab.' },
+    }
+    setup.fixture.reports = { ...setup.fixture.reports, [REPORT_A]: closedElsewhere }
+    setup.answer.close = () => closedElsewhere
+    await close(page, setup, () => {})
+    // The 200 recorded nothing new, and the read it starts still lists the
+    // report: the report stays selected.
+    await expect(reportRow(page, REPORT_A)).toHaveCount(1)
+    await expect(page).toHaveURL(new RegExp(`selected=${REPORT_A}`))
+    without(setup.fixture, [REPORT_A])
+    await frame(setup)
+    await expect(reportRow(page, REPORT_A)).toHaveCount(0)
+    await expect(page).toHaveURL(/selected=T-mid/)
+    await expect(title(page)).toHaveText('Mid item without a deadline')
+  })
+
+  // The other half of invariant 37: a cancelled act sends nothing and
+  // resolves nothing, so a report that then leaves through someone else's
+  // act is a stale selection and the first item shows.
+  test('a cancelled act resolves nothing: the report leaving afterwards falls back to the first item', async ({
+    page,
+  }) => {
+    const setup = await start(page)
+    const detail = reportDetail(page)
+    await detail.getByRole('button', { name: 'Close report' }).click()
+    await detail.getByLabel('Reason to close the report').fill('Fixed.')
+    await detail.locator('form').getByRole('button', { name: 'Cancel' }).click()
+    await expect(detail.getByLabel('Reason to close the report')).toHaveCount(0)
+    expect(actsSent(setup.harness)).toHaveLength(0)
+    leaveInbox(setup.fixture, REPORT_A, closedChange('Closed in another tab.'))
+    await frame(setup)
+    await expect(reportRow(page, REPORT_A)).toHaveCount(0)
+    await expect(title(page)).toHaveText('Zeta plan everyone waits on')
+    expect(actsSent(setup.harness)).toHaveLength(0)
   })
 
   // Line 6: a failed read decides nothing. The Inbox query retries a failed

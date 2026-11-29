@@ -69,7 +69,7 @@ export function InboxPage() {
   // stays on the list (AC-2.8).
   const keys = decisions.map(inboxItemKey)
   // The selection after an act on a report (AC-2.10; component-next-action
-  // invariant 37) follows the rule stated at `ReportHold`: the mark of the
+  // v18 invariant 37) follows the rule stated at `ReportHold`: the mark of the
   // task and proposal path below, plus the order and the card kept from the
   // click, because a report can leave the list before its act answers.
   const [holds, setHolds] = useState<Record<string, ReportHold>>({})
@@ -393,7 +393,7 @@ function EmptyDecisions() {
 }
 
 // The rule for the selection after an act on a report (AC-2.10;
-// component-next-action invariant 37). It is the task and proposal rule (a
+// component-next-action v18 invariant 37). It is the task and proposal rule (a
 // mark set by a local act that stays until the item leaves, then the
 // surviving neighbour in the earlier order), with two additions: the order
 // and the card are kept from the click, because the report can leave the
@@ -402,12 +402,14 @@ function EmptyDecisions() {
 // 1. When the person sends an act on the selected report, the page keeps the
 //    order of the list as it showed it then and the report's place in it,
 //    and keeps the report's card in view.
-// 2. Nothing is chosen when the act answers. After a 200, the first list the
-//    page shows that no longer lists the report decides: it is the answer of
-//    an existing refresh (the read the 200 starts, a workspace stream frame,
-//    or window focus), or the list already shown at the 200 when a refresh
-//    dropped the report before the answer. Until then the report stays
-//    selected and in view, through any number of reads that still list it.
+// 2. Nothing is chosen when the act answers. A 200 counts as resolving, also
+//    when it changed nothing because the same act was already recorded.
+//    After a 200, the first list the page shows that no longer lists the
+//    report decides: it is the answer of an existing refresh (the read the
+//    200 starts, a workspace stream frame, or window focus), or the list
+//    already shown at the 200 when a refresh dropped the report before the
+//    answer. Until then the report stays selected and in view, through any
+//    number of reads that still list it.
 // 3. From that list: the nearest item after the report's place in the order
 //    at the click that the list still lists; if none, the nearest item before
 //    it; if the list holds no decision, the empty state.
@@ -416,9 +418,9 @@ function EmptyDecisions() {
 //    the page's behaviour for that change applies.
 // 6. A read that fails changes no list: the page shows the failure as it
 //    does for any read, and the next list decides.
-// 7. A refused, retryable, unknown (500), or failed act, and an item that
-//    leaves through someone else's act, end or never start the rule: the
-//    stale-selection fallback applies.
+// 7. A refused, retryable, unknown (500), or failed act, a cancelled act
+//    (no act sent), and an item that leaves through someone else's act, end
+//    or never start the rule: the stale-selection fallback applies.
 interface ReportHold {
   workspace: string
   key: string
@@ -426,7 +428,7 @@ interface ReportHold {
   order: string[]
   address: string | undefined
   view: string
-  // Set by a 200.
+  // Set by a 200, also one that changed nothing.
   recorded: boolean
 }
 

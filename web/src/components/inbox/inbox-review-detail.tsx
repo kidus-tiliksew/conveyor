@@ -176,9 +176,11 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
  * list refresh dropped the report: the page keeps it mounted while the act
  * holds its report. `onStarted` runs when an act is sent. When an act that
  * was on its way or unresolved ends, the Inbox and the attention count of the
- * captured workspace read again. `recorded` is true only for an act this page
- * sent that the server recorded (200). A refusal, a retryable answer, and an
- * unknown answer resolve nothing (component-next-action invariant 37).
+ * captured workspace read again. `recorded` is true for an act this page
+ * sent that the server answered with 200, also when it changed nothing
+ * because the same act was already recorded. A refusal, a retryable answer,
+ * an unknown answer, and a cancelled act (none sent) resolve nothing
+ * (component-next-action v18 invariant 37).
  */
 export function ReportActWatcher({
   workspace,
@@ -211,7 +213,8 @@ export function ReportActWatcher({
     // answer whose read again failed (stale). A stale report stays blocked
     // for every act until a read answers; it is not a 200.
     if (!actInFlight(before) || actInFlight(state)) return
-    // A 200 ends `sending` with `idle`; every other answer ends it another way.
+    // A 200 ends `sending` with `idle`, also one that changed nothing; every
+    // other answer ends it another way.
     settled.current(before.phase === 'sending' && state.phase === 'idle')
     void queryClient.invalidateQueries({ queryKey: nextActionsQueryKey(workspace) })
     void queryClient.invalidateQueries({ queryKey: ['pending-proposals', workspace] })
