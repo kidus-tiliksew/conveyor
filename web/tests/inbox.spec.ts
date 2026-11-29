@@ -2325,8 +2325,8 @@ test.describe('the selection rule after an act on a report', () => {
     stream: Awaited<ReturnType<typeof controlWorkspaceChanges>>
     fixture: Fixture
     harness: Harness
-    // The served report the server answers a close of report A with.
-    answer: { close: () => Record<string, unknown> }
+    // The served report the server answers an act with, by path.
+    answer: Record<string, () => Record<string, unknown>>
   }
   const without = (fixture: Fixture, keys: string[]) => {
     fixture.items = fixture.items.filter((item) => {
@@ -2338,12 +2338,13 @@ test.describe('the selection rule after an act on a report', () => {
     const stream = await controlWorkspaceChanges(page)
     const fixture = reportsFixture()
     arrange?.(fixture)
-    const answer = {
-      close: () => ({ ...(fixture.reports?.[REPORT_A] as Record<string, unknown>), ...closedChange('Fixed.') }),
+    const answer: Setup['answer'] = {
+      [`/v1/feedback-reports/${REPORT_A}/close`]: () => ({
+        ...(fixture.reports?.[REPORT_A] as Record<string, unknown>),
+        ...closedChange('Fixed.'),
+      }),
     }
-    const harness = await serve(page, fixture, (_request, path) =>
-      path === `/v1/feedback-reports/${REPORT_A}/close` ? answer.close() : undefined,
-    )
+    const harness = await serve(page, fixture, (_request, path) => answer[path]?.())
     await page.goto(`/w/demo/inbox?selected=${REPORT_A}`)
     await expect(reportDetail(page).locator(`[data-report-card="${REPORT_A}"]`)).toBeVisible()
     // The stream's ready frame reads the Inbox once; wait for that read so it
@@ -2476,12 +2477,15 @@ test.describe('the selection rule after an act on a report', () => {
   // list for a while); the first list that drops it decides. Each listed
   // read shows a new title for report B, so the case waits until the page
   // has applied that read.
-  const listedRead = async (page: Page, setup: Setup, n: number) => {
-    setup.fixture.items = setup.fixture.items.map((item) =>
+  const retitleB = (fixture: Fixture, summary: string) => {
+    fixture.items = fixture.items.map((item) =>
       (item.report as { id?: string } | undefined)?.id === REPORT_B
-        ? { ...item, report: { ...(item.report as Record<string, unknown>), summary: `Payment queue read ${n}` } }
+        ? { ...item, report: { ...(item.report as Record<string, unknown>), summary } }
         : item,
     )
+  }
+  const listedRead = async (page: Page, setup: Setup, n: number) => {
+    retitleB(setup.fixture, `Payment queue read ${n}`)
     await frame(setup)
     await expect(reportRow(page, REPORT_B).locator('[data-row-title]')).toHaveText(`Payment queue read ${n}`)
     await expect(reportRow(page, REPORT_A)).toHaveCount(1)
@@ -2515,23 +2519,38 @@ test.describe('the selection rule after an act on a report', () => {
   // component-next-action v18 invariant 37: "An act on a feedback report
   // that the server answers with 200 counts as resolving, also when it
   // changed nothing because the same act was already recorded." The
-  // reviewer's sequence: another tab closes the report first, the Inbox reads
-  // still list it, this stale card sends the same close, and the server
-  // answers 200 with the served report as already recorded.
+  // reviewer's sequence: another tab confirms report A's possible link
+  // first, the Inbox reads still list the report, this stale card sends the
+  // same confirmation, and the server answers 200 with the served report as
+  // already recorded. (A closed report refuses every act but reopening with
+  // 409, so a repeated close is a refusal, not a 200.)
   test('an accepted act that changed nothing counts as resolving: the read that drops the report selects T-mid, not the first item', async ({
     page,
   }) => {
-    const setup = await start(page)
-    const closedElsewhere = {
-      ...(setup.fixture.reports?.[REPORT_A] as Record<string, unknown>),
-      state: 'closed',
-      closed: { at: '2026-11-27T11:00:00Z', by: 'usr_other', reason: 'Closed in another tab.' },
+    const possible = {
+      id: `lnk-${REPORT_A}`,
+      state: 'possible',
+      task: { id: 'T-cause', title: 'Cause', crate: null },
+      evidence: [],
     }
-    setup.fixture.reports = { ...setup.fixture.reports, [REPORT_A]: closedElsewhere }
-    setup.answer.close = () => closedElsewhere
-    await close(page, setup, () => {})
-    // The 200 recorded nothing new, and the read it starts still lists the
-    // report: the report stays selected.
+    const setup = await start(page, (fixture) =>
+      replaceReport(fixture, { ...(fixture.reports?.[REPORT_A] as Record<string, unknown>), links: [possible] }),
+    )
+    const confirmedElsewhere = {
+      ...(setup.fixture.reports?.[REPORT_A] as Record<string, unknown>),
+      links: [{ ...possible, state: 'confirmed', confirmed_by: 'usr_other', confirmed_at: '2026-11-27T11:40:00Z' }],
+    }
+    setup.fixture.reports = { ...setup.fixture.reports, [REPORT_A]: confirmedElsewhere }
+    setup.answer[`/v1/feedback-reports/${REPORT_A}/links`] = () => confirmedElsewhere
+    // A new title for report B shows when the page has applied the read the
+    // 200 starts, which still lists report A.
+    retitleB(setup.fixture, 'Payment queue after the act')
+    const reads = setup.harness.inboxRequests.length
+    await reportDetail(page).getByRole('button', { name: /Confirm the link/ }).click()
+    await expect.poll(() => actsSent(setup.harness).length).toBe(1)
+    expect(new URL(actsSent(setup.harness)[0].url()).pathname).toBe(`/v1/feedback-reports/${REPORT_A}/links`)
+    await expect.poll(() => setup.harness.inboxRequests.length).toBeGreaterThan(reads)
+    await expect(reportRow(page, REPORT_B).locator('[data-row-title]')).toHaveText('Payment queue after the act')
     await expect(reportRow(page, REPORT_A)).toHaveCount(1)
     await expect(page).toHaveURL(new RegExp(`selected=${REPORT_A}`))
     without(setup.fixture, [REPORT_A])
