@@ -561,14 +561,33 @@ type FeedbackFixMerges map[string]string
 // decides nothing here. Live status is not read: a build can contain the fix
 // while no service runs it.
 func FeedbackReportReturns(report FeedbackReport, mergeCommit string, now time.Time) bool {
-	if report.State != FeedbackReportOpen || report.CameBackAt != nil || report.FixTaskID == "" || report.FixTaskSetAt == nil || report.LatestArrivedAt == nil {
-		return false
-	}
-	if !report.LatestArrivedAt.After(*report.FixTaskSetAt) {
+	if !feedbackReportMayReturn(report) {
 		return false
 	}
 	entry, kept := FeedbackFixLookup(report, mergeCommit, now)
 	return kept && entry.Answer == FeedbackFixContains
+}
+
+// feedbackReportMayReturn is every part of FeedbackReportReturns that needs
+// no merge commit: the report is open and holds no came_back_at, its latest
+// entry arrived after the fix task was recorded, and it holds the answer
+// contains for the latest stated values and the fix task, for some merge
+// commit. A report that fails it cannot return whatever the merge commit
+// is, so a write reads no merge facts for it.
+func feedbackReportMayReturn(report FeedbackReport) bool {
+	if report.State != FeedbackReportOpen || report.CameBackAt != nil || report.FixTaskID == "" || report.FixTaskSetAt == nil || report.LatestArrivedAt == nil {
+		return false
+	}
+	if !report.LatestArrivedAt.After(*report.FixTaskSetAt) || report.FixCheck == nil || !FeedbackFixStated(report.Latest) {
+		return false
+	}
+	stated := FeedbackFixStatedDigest(report.Latest)
+	for _, entry := range report.FixCheck.Entries {
+		if entry.Stated == stated && entry.FixTaskID == report.FixTaskID && entry.Answer == FeedbackFixContains {
+			return true
+		}
+	}
+	return false
 }
 
 // returnFeedbackReport applies a return to the record: it sets the Inbox flag
@@ -594,12 +613,27 @@ func FeedbackReportCameBackEventFor(report FeedbackReport) core.Event {
 		Payload: core.JSONPayload(map[string]string{"report_id": report.ID, "environment_id": report.EnvironmentID, "task_id": report.FixTaskID})}
 }
 
+// ReturnFixTasks lists, in plan order and once each, the fix tasks of the
+// changes that may return a report: those that update or reopen a report
+// whose planned record passes every part of the rule that needs no merge
+// commit. A backend reads the merge commits of exactly these tasks for
+// ApplyReturns, and no merge facts for a report that cannot return.
+func (p FeedbackReportPlan) ReturnFixTasks() []string {
+	candidates := []FeedbackReport{}
+	for _, change := range p.Changes {
+		if !change.New && feedbackReportMayReturn(change.Report) {
+			candidates = append(candidates, change.Report)
+		}
+	}
+	return FeedbackFixTaskIDs(candidates)
+}
+
 // ApplyReturns applies the rule of invariant 32 to each change of the plan
 // that updates or reopens a report, after PlanFeedbackReports set the latest
 // entry, the time it arrived, and any reopening by the entry, so a reopening
 // and a return can share one write. merges holds the merge commits of the
-// fix tasks of the stored reports, read by the backend under the same lock
-// as the reports. A return is dated by the entry's arrival, the time the
+// fix tasks ReturnFixTasks names, read by the backend under the same lock as
+// the reports. A return is dated by the entry's arrival, the time the
 // request was accepted (invariants 4 and 32), as a reopening by a report is.
 // A new report has no fix task and never returns. Every backend calls it
 // before it writes the plan.

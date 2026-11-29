@@ -187,9 +187,10 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 			return err
 		}
 		// The return to the Inbox is decided in the same transaction, with
-		// the merge commit of each stored report's fix task (invariant 32).
+		// the merge commit of the fix task of each report that may return
+		// (invariant 32).
 		merges := store.FeedbackFixMerges{}
-		for _, taskID := range store.FeedbackFixTaskIDs(matched) {
+		for _, taskID := range plan.ReturnFixTasks() {
 			merged, commit, err := feedbackFixMerge(ctx, tx, workspaceID, taskID)
 			if err != nil {
 				return err

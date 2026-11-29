@@ -983,7 +983,7 @@ func runFixReturnOnce(t *testing.T, x Fixture) {
 	// A second containing entry while the report is in the Inbox.
 	f.sendStated(2*time.Hour, "abcdef0")
 	expectQuiet(t, notices, "a second containing entry")
-	if after := f.stored(); !after.InInbox || !after.CameBackAt.Equal(*returned.CameBackAt) || len(cameBackEvents(t, x)) != 1 {
+	if after := f.stored(); !after.InInbox || after.CameBackAt == nil || !after.CameBackAt.Equal(*returned.CameBackAt) || len(cameBackEvents(t, x)) != 1 {
 		t.Fatalf("a second containing entry recorded a return: %+v", after)
 	}
 	// A person's act takes the report out of the Inbox, as it does today.
@@ -998,7 +998,7 @@ func runFixReturnOnce(t *testing.T, x Fixture) {
 	f.sendStated(6*time.Hour, "abcdef1")
 	f.save(store.FeedbackFixContains, "", feedbackTime(7*time.Hour))
 	expectQuiet(t, notices, "containing entries and answers after a return")
-	if after := f.stored(); after.InInbox || !after.CameBackAt.Equal(*returned.CameBackAt) || len(cameBackEvents(t, x)) != 1 {
+	if after := f.stored(); after.InInbox || after.CameBackAt == nil || !after.CameBackAt.Equal(*returned.CameBackAt) || len(cameBackEvents(t, x)) != 1 {
 		t.Fatalf("a later entry or answer for the same fix task recorded a return: %+v", after)
 	}
 }

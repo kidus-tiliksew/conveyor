@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"encoding/json"
-	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -198,10 +197,10 @@ func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch Feedba
 		return err
 	}
 	// The return to the Inbox is decided under the same mutex, with the
-	// merge commits of the stored reports' fix tasks (component-feedback-reports
-	// invariant 32).
+	// merge commits of the fix tasks of the reports that may return
+	// (component-feedback-reports invariant 32).
 	merges := FeedbackFixMerges{}
-	for _, taskID := range FeedbackFixTaskIDs(slices.Collect(maps.Values(matched))) {
+	for _, taskID := range plan.ReturnFixTasks() {
 		if ok, commit := m.feedbackFixMergeLocked(workspace, taskID); ok {
 			merges[taskID] = commit
 		}
