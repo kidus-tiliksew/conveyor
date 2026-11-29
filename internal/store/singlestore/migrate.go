@@ -470,21 +470,33 @@ LIMIT ?`, 8)
 }
 
 // migrateFeedbackReportFixCheck adds the fix check's columns and the index
-// of reports by fix task, each behind an information_schema check, because
-// SingleStore DDL commits implicitly and has no IF NOT EXISTS for either. An
-// interrupted startup runs it again.
+// of reports by fix task in one ALTER TABLE, as migrateHotReadTable adds
+// missing columns and keys, so startup runs one DDL statement. Each column
+// and the index are checked in information_schema first, because SingleStore
+// DDL commits implicitly and has no IF NOT EXISTS for either: an interrupted
+// startup runs it again and adds only what is missing.
 func (s *Store) migrateFeedbackReportFixCheck(ctx context.Context) error {
-	if err := s.addNullableColumns(ctx, feedbackReportFixCheckColumns...); err != nil {
+	clauses := []string{}
+	for _, column := range feedbackReportFixCheckColumns {
+		var exists int
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name=? AND column_name=?`, column.table, column.name).Scan(&exists); err != nil {
+			return err
+		}
+		if exists == 0 {
+			clauses = append(clauses, "ADD COLUMN "+column.name+" "+column.definition)
+		}
+	}
+	var indexed int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='feedback_reports' AND index_name='feedback_reports_fix_task_idx'`).Scan(&indexed); err != nil {
 		return err
 	}
-	var exists int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema=DATABASE() AND table_name='feedback_reports' AND index_name='feedback_reports_fix_task_idx'`).Scan(&exists); err != nil {
-		return err
+	if indexed == 0 {
+		clauses = append(clauses, "ADD KEY feedback_reports_fix_task_idx (workspace_id, fix_task_id)")
 	}
-	if exists != 0 {
+	if len(clauses) == 0 {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `ALTER TABLE feedback_reports ADD INDEX feedback_reports_fix_task_idx (workspace_id, fix_task_id)`)
+	_, err := s.db.ExecContext(ctx, "ALTER TABLE feedback_reports "+strings.Join(clauses, ", "))
 	return err
 }
 
