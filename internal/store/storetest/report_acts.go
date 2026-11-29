@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -66,6 +67,7 @@ func runFeedbackReportActs(t *testing.T, factory Factory) {
 		{"ActAnswersTheReportAfterTheAct", runFeedbackActAnswer},
 		{"InboxMembership", runFeedbackInboxMembership},
 		{"InboxMembershipHasNoRowCeiling", runFeedbackInboxNoCeiling},
+		{"FixTaskReports", runFeedbackFixTaskReports},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			x := factory.fresh(t, nil)
@@ -2135,5 +2137,175 @@ func runFeedbackInboxNoCeiling(t *testing.T, x Fixture) {
 	}
 	if page := inboxRead(t, x, x.Context); page.Total != total-2 {
 		t.Fatalf("inbox read after two closes lists %d reports, want %d", page.Total, total-2)
+	}
+}
+
+// runFeedbackFixTaskReports holds every backend to the read of a fix task's
+// reports: exactly the reports of the workspace whose fix task is the task,
+// open and closed, ordered by ID, at most 11; only the fields the read
+// names; each report's served links in link ID order with their evidence,
+// and only the tasks and crates they name; the names of the reports'
+// environments; and no report of another fix task, of a task a report only
+// links to, or of another workspace (component-feedback-reports invariant
+// 34; feature-production-feedback-fixes FX-4; req-production-feedback
+// AC-10.5).
+func runFeedbackFixTaskReports(t *testing.T, x Fixture) {
+	ctx := actContext(x)
+	production := newFeedbackEnvironment(t, x, "Production", "watcher")
+	staging := newFeedbackEnvironment(t, x, "Staging", "watcher")
+	fix, otherFix, linkedOnly := openActTask(t, x), openActTask(t, x), mergedActTask(t, x, "")
+	crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Spring"})
+	requireOK(t, err)
+	member, removed := mergedActTask(t, x, crate.ID), mergedActTask(t, x, "")
+
+	// No report names the task yet.
+	empty, err := x.Backend.ReadFixTaskFeedbackReports(x.Context, fix.ID)
+	requireOK(t, err)
+	if len(empty.Reports) != 0 || empty.Links == nil || empty.Tasks == nil || empty.Crates == nil || empty.EnvironmentNames == nil {
+		t.Fatalf("read of a task that is no report's fix task=%+v", empty)
+	}
+	if _, err := x.Backend.ReadFixTaskFeedbackReports(x.Context, ""); err == nil {
+		t.Fatal("a read with no task ID was accepted")
+	}
+
+	// Twelve reports of the fix task across two environments, one report of
+	// another fix task, and one report that only links to linkedOnly.
+	keys := []string{}
+	for i := range 12 {
+		keys = append(keys, fmt.Sprintf("fix-%02d", i))
+	}
+	entries := func(from, to int) []store.FeedbackReportEntry {
+		out := []store.FeedbackReportEntry{}
+		for _, key := range keys[from:to] {
+			entry := reportEntry(key)
+			entry.Service = "api"
+			out = append(out, entry)
+		}
+		return out
+	}
+	production.sendReports(t, 0, entries(0, 7)...)
+	staging.sendReports(t, time.Minute, entries(7, 12)...)
+	production.sendReports(t, 0, reportEntry("other-fix"), reportEntry("linked-only"))
+	stored := map[string]store.FeedbackReport{}
+	for i, key := range keys {
+		environment := production
+		if i >= 7 {
+			environment = staging
+		}
+		report := environment.reportByKey(t, key)
+		stored[report.ID] = report
+		_, err := x.Backend.RecordFeedbackReportAct(ctx, store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: report.ID, TaskID: fix.ID, At: feedbackTime(time.Hour)})
+		requireOK(t, err)
+	}
+	ids := slices.Sorted(maps.Keys(stored))
+	otherReport, linkedReport := production.reportByKey(t, "other-fix"), production.reportByKey(t, "linked-only")
+	_, err = x.Backend.RecordFeedbackReportAct(ctx, store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: otherReport.ID, TaskID: otherFix.ID, At: feedbackTime(time.Hour)})
+	requireOK(t, err)
+	_, err = x.Backend.RecordFeedbackReportAct(ctx, store.FeedbackReportAct{Kind: store.FeedbackReportActLink, ReportID: linkedReport.ID, TaskID: linkedOnly.ID, At: feedbackTime(time.Hour)})
+	requireOK(t, err)
+	// The first report by ID is closed, and it stays in the read.
+	_, err = x.Backend.RecordFeedbackReportAct(ctx, store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: ids[0], Reason: "done", At: feedbackTime(2 * time.Hour)})
+	requireOK(t, err)
+	// The second report by ID holds a possible link with two pieces of
+	// evidence, a confirmed crate link, a removed link, and a link to a task
+	// the workspace does not hold.
+	seed := func(n int, taskID, crateID, state string, evidence ...store.FeedbackReportEvidence) {
+		at := feedbackTime(time.Minute)
+		link := store.FeedbackReportLink{ID: store.FeedbackReportLinkID(ids[1], n), ReportID: ids[1], TaskID: taskID, CrateID: crateID, State: state,
+			Evidence: append([]store.FeedbackReportEvidence{}, evidence...), CreatedAt: at, CreatedBy: store.SystemActor().ID}
+		switch state {
+		case store.FeedbackReportLinkConfirmed:
+			link.ConfirmedBy, link.ConfirmedAt = actUser.ID, &at
+		case store.FeedbackReportLinkRemoved:
+			link.RemovedBy, link.RemovedAt = actUser.ID, &at
+		}
+		x.SeedFeedbackReportLink(t, x.Context, link)
+	}
+	prior := feedbackTime(-time.Minute)
+	seed(4, member.ID, "", store.FeedbackReportLinkPossible, lineEvidence(feedbackCommit("ab")), timingEvidence("deploy-1", 3, &prior))
+	seed(1, "", crate.ID, store.FeedbackReportLinkConfirmed)
+	seed(2, removed.ID, "", store.FeedbackReportLinkRemoved, lineEvidence(feedbackCommit("cd")))
+	seed(3, "task-missing", "", store.FeedbackReportLinkPossible)
+
+	read, err := x.Backend.ReadFixTaskFeedbackReports(x.Context, fix.ID)
+	requireOK(t, err)
+	if len(read.Reports) != store.MaxFixTaskFeedbackReportsRead {
+		t.Fatalf("read %d reports of 12, want %d", len(read.Reports), store.MaxFixTaskFeedbackReportsRead)
+	}
+	for i, report := range read.Reports {
+		want := stored[ids[i]]
+		state := store.FeedbackReportOpen
+		if i == 0 {
+			state = store.FeedbackReportClosed
+		}
+		expected := store.FeedbackReport{ID: want.ID, EnvironmentID: want.EnvironmentID, Kind: want.Kind, Summary: want.Summary, Service: want.Service,
+			Count: want.Count, FirstSeen: want.FirstSeen, LastSeen: want.LastSeen, State: state, FixTaskID: fix.ID}
+		if !reflect.DeepEqual(report, expected) {
+			t.Fatalf("report %d=%+v\nwant %+v", i, report, expected)
+		}
+	}
+	if want := map[string]string{production.id: "Production", staging.id: "Staging"}; !reflect.DeepEqual(read.EnvironmentNames, want) {
+		t.Fatalf("environment names=%v, want %v", read.EnvironmentNames, want)
+	}
+	for i, id := range ids[:store.MaxFixTaskFeedbackReportsRead] {
+		links, ok := read.Links[id]
+		if !ok || links == nil {
+			t.Fatalf("report %s has no link list", id)
+		}
+		if i != 1 && len(links) != 0 {
+			t.Fatalf("report %s links=%+v, want none", id, links)
+		}
+	}
+	links := read.Links[ids[1]]
+	if len(links) != 2 || links[0].ID != store.FeedbackReportLinkID(ids[1], 1) || links[0].CrateID != crate.ID || links[0].State != store.FeedbackReportLinkConfirmed ||
+		links[1].ID != store.FeedbackReportLinkID(ids[1], 4) || links[1].TaskID != member.ID || links[1].State != store.FeedbackReportLinkPossible {
+		t.Fatalf("served links=%+v, want the crate link and the member link in link ID order", links)
+	}
+	if want := []store.FeedbackReportEvidence{lineEvidence(feedbackCommit("ab")), timingEvidence("deploy-1", 3, &prior)}; len(links[1].Evidence) != 2 ||
+		links[1].Evidence[0].Commit != want[0].Commit || links[1].Evidence[1].Deploy == nil || links[1].Evidence[1].Deploy.ID != "deploy-1" || *links[1].Evidence[1].ElapsedMinutes != 3 {
+		t.Fatalf("evidence=%+v", links[1].Evidence)
+	}
+	if want := map[string]store.FeedbackReportTaskRef{member.ID: {ID: member.ID, Title: member.Title}}; !reflect.DeepEqual(read.Tasks, want) {
+		t.Fatalf("tasks=%+v, want only the served member link's task", read.Tasks)
+	}
+	if want := map[string]store.FeedbackReportCrateRef{crate.ID: {ID: crate.ID, Name: "Spring"}}; !reflect.DeepEqual(read.Crates, want) {
+		t.Fatalf("crates=%+v, want only the served crate link's crate", read.Crates)
+	}
+
+	// Another fix task reads only its own report, a task a report links to
+	// reads none, and another workspace reads none of these reports.
+	other, err := x.Backend.ReadFixTaskFeedbackReports(x.Context, otherFix.ID)
+	requireOK(t, err)
+	if len(other.Reports) != 1 || other.Reports[0].ID != otherReport.ID {
+		t.Fatalf("read of the other fix task=%+v", other.Reports)
+	}
+	for _, taskID := range []string{linkedOnly.ID, member.ID} {
+		none, err := x.Backend.ReadFixTaskFeedbackReports(x.Context, taskID)
+		requireOK(t, err)
+		if len(none.Reports) != 0 {
+			t.Fatalf("a task that reports only link to reads %+v", none.Reports)
+		}
+	}
+	foreign := foreignContext(t, x)
+	for _, taskID := range []string{fix.ID, otherFix.ID} {
+		none, err := x.Backend.ReadFixTaskFeedbackReports(foreign, taskID)
+		requireOK(t, err)
+		if len(none.Reports) != 0 || len(none.EnvironmentNames) != 0 {
+			t.Fatalf("another workspace reads %+v", none)
+		}
+	}
+
+	// With exactly 11 reports the read answers all 11; a twelfth past the
+	// limit is never read.
+	_, err = x.Backend.RecordFeedbackReportAct(ctx, store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: ids[len(ids)-1], TaskID: otherFix.ID, At: feedbackTime(3 * time.Hour)})
+	requireOK(t, err)
+	read, err = x.Backend.ReadFixTaskFeedbackReports(x.Context, fix.ID)
+	requireOK(t, err)
+	got := []string{}
+	for _, report := range read.Reports {
+		got = append(got, report.ID)
+	}
+	if !slices.Equal(got, ids[:11]) {
+		t.Fatalf("read with 11 reports=%v, want %v", got, ids[:11])
 	}
 }

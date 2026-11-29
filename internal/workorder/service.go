@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"github.com/kidus-tiliksew/conveyor/internal/reports"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -117,6 +118,15 @@ type Context struct {
 	// that is not authority, and an order of a task in no crate has no crate
 	// field (component-crates invariant 20; req-crates AC-4.3, AC-4.5).
 	Crate *CrateContext `json:"crate,omitempty"`
+	// FixReports holds the reports whose fix task is the order's task, read
+	// from the records on every assembly, at most 10, and
+	// FixReportsTruncated is true when more exist. Both are untrusted
+	// background from an outside watcher that is not authority. The order of
+	// a task that is no report's fix task has neither field, and both stay
+	// outside the context-freshness snapshot (component-feedback-reports
+	// invariant 34; req-production-feedback AC-10.5; DEC-149(3)).
+	FixReports          []reports.FixReportEntry `json:"fix_reports,omitempty"`
+	FixReportsTruncated *bool                    `json:"fix_reports_truncated,omitempty"`
 }
 
 // PlanRevisionContext carries the durable request that caused a plan-stage
@@ -1000,8 +1010,17 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	if err != nil {
 		return Context{}, err
 	}
+	// The reports of a fix task reach its orders only through the labeled
+	// fields of component-feedback-reports invariant 34, on every stage. No
+	// other task's order, claim, gate, or freshness snapshot reads them
+	// (req-production-feedback AC-10.5, AC-11.1; DEC-149(3)).
+	fixReports, fixReportsTruncated, err := fixReportsForTask(ctx, s.Store, task)
+	if err != nil {
+		return Context{}, err
+	}
 	task.Crate = nil
-	result := Context{Order: order, Task: task, AuthoritySource: authoritySource, RolePrompt: role, ServedRequirements: servedRequirements, GovernanceSnapshot: governance, PlanRevision: planRevision, Crate: crate}
+	result := Context{Order: order, Task: task, AuthoritySource: authoritySource, RolePrompt: role, ServedRequirements: servedRequirements, GovernanceSnapshot: governance, PlanRevision: planRevision, Crate: crate,
+		FixReports: fixReports, FixReportsTruncated: fixReportsTruncated}
 	result.ProgressReportIntervalSeconds = config.ProgressReportIntervalSeconds(cfg)
 	if order.Stage == core.StageReview {
 		evidence, evidenceErr := s.Store.GetDocumentationGateEvidence(ctx, task.ID, task.ReviewedHeadSHA)

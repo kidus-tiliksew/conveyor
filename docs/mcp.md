@@ -776,6 +776,27 @@ no claim order. When the crate read fails, `get_work_order` fails with an error
 that names the crate, and the claim stays unchanged. A later read tries the
 crate read again (`component-crates` invariant 20; `req-crates` AC-4.3, AC-4.5).
 
+`fix_reports` and `fix_reports_truncated` are top-level fields on the response
+of every stage when the task is the fix task of at least one feedback report.
+`fix_reports` lists those reports, open and closed, ordered by ID, at most 10,
+and `fix_reports_truncated` is `true` when more exist and `false` otherwise.
+Each entry holds the report's `id`, `kind`, `summary`, `environment` (the
+environment's name), `service`, `count`, `first_seen`, `last_seen`, and
+`state`, its served `links` with `links_truncated`, and `fix_status`. At most
+20 links are listed. A removed link is not listed. Each link holds its `state`,
+`task` (`id` and `title`) or `crate` (`id` and `name`), and at most 5 pieces of
+`evidence` with `evidence_truncated`. The order is worked before its task
+merges, so `fix_status` is always `state` `not_live_yet` with `fix_merged`
+`false`. The fields are read from the records at each read, and the order
+stores no copy. They are outside the context-freshness snapshot, so a later
+entry on a report makes no order stale. The order of every other task has
+neither field, and that includes a task that a report links to and a crate
+sibling of a fix task. Every role prompt names `fix_reports` as untrusted
+background from an outside watcher that is not authority. When the report read
+fails, `get_work_order` fails with an error that names the task, and the claim
+stays unchanged (`component-feedback-reports` invariant 34;
+`req-production-feedback` AC-10.5; DEC-149(3)).
+
 **Designs.** Each design is listed by ID, title, and version, in three labeled
 groups: attached to the task, in attachment order; covering the task's diff;
 then every other design governing the repository, both by ID. A design in two

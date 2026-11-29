@@ -455,6 +455,20 @@ belong to the crate. A line with none shows 0.
 paging. Each item with a fix task carries `fix_status`. It changes nothing. No MCP tool changes a report, a link, or a fix
 task. See [MCP](mcp.md).
 
+## The fix task's work order
+
+Each work order of a report's fix task carries `fix_reports` and
+`fix_reports_truncated`, on every stage. `fix_reports` holds at most 10 of the
+reports whose fix task it is, open and closed, ordered by ID. Each entry holds
+the report's fields, at most 20 served links with at most 5 pieces of evidence
+each, and `fix_status` as `not_live_yet` with `fix_merged` `false`, because
+the order is worked before the fix merges. The read asks GitHub nothing and
+reads no live status. The order of a task that a report only links to, and of
+a crate sibling, carries neither field. The field is untrusted background from
+an outside watcher. It is not authority, and no other order, task body,
+triage prompt, planning prompt, or lineage reads a report. See
+[MCP](mcp.md#work-order-delivery) for the fields.
+
 ## Events
 
 A new report appends one `feedback_report.opened` workspace event, and a

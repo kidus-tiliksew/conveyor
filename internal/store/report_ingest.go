@@ -223,6 +223,81 @@ type ReportStore interface {
 	// ReportFixCheckStore keeps the fix check of reports
 	// (feature-production-feedback-fixes FX-1).
 	ReportFixCheckStore
+	// ReadFixTaskFeedbackReports answers the reports of the context's
+	// workspace whose fix task is taskID, open and closed, ordered by ID, at
+	// most MaxFixTaskFeedbackReportsRead of them, with their served links and
+	// the names of their environments, as one view of the store. It reads
+	// through the index on the workspace and the fix task, and reads no
+	// count, note, signal, or report outside the result. A task that is no
+	// report's fix task answers no report. An empty taskID is refused
+	// (component-feedback-reports invariant 34;
+	// feature-production-feedback-fixes FX-4).
+	ReadFixTaskFeedbackReports(ctx context.Context, taskID string) (FixTaskFeedbackReports, error)
+}
+
+// MaxFixTaskFeedbackReportsRead bounds ReadFixTaskFeedbackReports: an order
+// context holds at most 10 reports, and an eleventh proves that more exist
+// (component-feedback-reports invariant 34; feature-production-feedback-fixes
+// FX-4).
+const MaxFixTaskFeedbackReportsRead = 11
+
+// FixTaskFeedbackReports is the answer of ReadFixTaskFeedbackReports.
+// Reports holds the records, ordered by ID, with ID, EnvironmentID, Kind,
+// Summary, Service, Count, FirstSeen, LastSeen, State, and FixTaskID set and
+// no other field. Links holds each report's served links, ordered by link ID
+// (FeedbackReportServed): a report with none has an empty list. Tasks holds
+// the ID and title of each task those links name, and Crates the ID and name
+// of each crate they name. EnvironmentNames holds the name of each report's
+// environment by ID.
+type FixTaskFeedbackReports struct {
+	Reports          []FeedbackReport
+	Links            map[string][]FeedbackReportLink
+	Tasks            map[string]FeedbackReportTaskRef
+	Crates           map[string]FeedbackReportCrateRef
+	EnvironmentNames map[string]string
+}
+
+// ErrFixTaskReportEnvironmentMissing reports a report whose environment the
+// workspace does not hold. The read fails, so no entry loses its
+// environment without notice.
+var ErrFixTaskReportEnvironmentMissing = errors.New("a fix task's report names an environment the workspace does not hold")
+
+// NewFixTaskFeedbackReports answers a result with no report and every map
+// empty.
+func NewFixTaskFeedbackReports() FixTaskFeedbackReports {
+	return FixTaskFeedbackReports{Reports: []FeedbackReport{}, Links: map[string][]FeedbackReportLink{},
+		Tasks: map[string]FeedbackReportTaskRef{}, Crates: map[string]FeedbackReportCrateRef{}, EnvironmentNames: map[string]string{}}
+}
+
+// FinishFixTaskFeedbackReports completes a backend's read from the stored
+// links of the reports, ordered by ID: it keeps each report's served links
+// and only the tasks and crates they name, each task with its ID and title
+// alone, and checks that the workspace holds each report's environment.
+// Every backend applies the same rule, so every backend answers the same
+// value.
+func FinishFixTaskFeedbackReports(result *FixTaskFeedbackReports, stored map[string][]FeedbackReportLink) error {
+	tasks, crates := map[string]FeedbackReportTaskRef{}, map[string]FeedbackReportCrateRef{}
+	for _, report := range result.Reports {
+		if _, ok := result.EnvironmentNames[report.EnvironmentID]; !ok {
+			return fmt.Errorf("%w: report %s", ErrFixTaskReportEnvironmentMissing, report.ID)
+		}
+		served := []FeedbackReportLink{}
+		for _, link := range stored[report.ID] {
+			if !FeedbackReportServed(link, result.Tasks, result.Crates) {
+				continue
+			}
+			served = append(served, link)
+			if link.TaskID != "" {
+				ref := result.Tasks[link.TaskID]
+				tasks[link.TaskID] = FeedbackReportTaskRef{ID: ref.ID, Title: ref.Title}
+			} else {
+				crates[link.CrateID] = result.Crates[link.CrateID]
+			}
+		}
+		result.Links[report.ID] = served
+	}
+	result.Tasks, result.Crates = tasks, crates
+	return nil
 }
 
 // FeedbackReportField is the path that a refusal of an entry's member names.
@@ -768,4 +843,11 @@ func FeedbackReportKeys(prepared PreparedFeedbackReports) []string {
 		keys[i] = entry.Key
 	}
 	return keys
+}
+
+// fixTaskFeedbackReportFields keeps the fields of a report that
+// ReadFixTaskFeedbackReports answers and clears every other field.
+func fixTaskFeedbackReportFields(report FeedbackReport) FeedbackReport {
+	return FeedbackReport{ID: report.ID, EnvironmentID: report.EnvironmentID, Kind: report.Kind, Summary: report.Summary, Service: report.Service,
+		Count: report.Count, FirstSeen: report.FirstSeen, LastSeen: report.LastSeen, State: report.State, FixTaskID: report.FixTaskID}
 }

@@ -727,3 +727,197 @@ func readFeedbackReportActAnswer(ctx context.Context, tx *sql.Tx, ws, reportID s
 	details.ReadAt = store.FeedbackReadClock(ctx)
 	return reports[0], details, nil
 }
+
+// ReadFixTaskFeedbackReports implements store.ReportStore: the reports whose
+// fix task is taskID, through feedback_reports_fix_task_idx, ordered by ID
+// with LIMIT, their links, the tasks and crates the links name, and the names
+// of their environments. It reads no count, note, or signal. A first
+// statement looks for one such report without a claim, so the order context
+// of a task that is no report's fix task takes no lock. Otherwise the read
+// takes the guard of readFeedbackReportView: the workspace environment claim,
+// which every write of a report, a link, and a fix task takes, and the task
+// event position read first and last, with the read run again at most
+// feedbackReportViewAttempts times when a task change commits in between
+// (component-feedback-reports invariants 21 and 34;
+// feature-production-feedback-fixes FX-4).
+func (s *Store) ReadFixTaskFeedbackReports(ctx context.Context, taskID string) (store.FixTaskFeedbackReports, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReadFixTaskFeedbackReports")
+	if taskID == "" {
+		return store.FixTaskFeedbackReports{}, fmt.Errorf("a fix task report read needs a task ID")
+	}
+	ws, err := workspace(ctx)
+	if err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	var probe string
+	switch err := documentRow(ctx, s.db, `SELECT id FROM feedback_reports WHERE workspace_id=? AND fix_task_id=? LIMIT 1`, ws, taskID).Scan(&probe); {
+	case errors.Is(err, sql.ErrNoRows):
+		return store.NewFixTaskFeedbackReports(), nil
+	case err != nil:
+		return store.FixTaskFeedbackReports{}, err
+	}
+	for range feedbackReportViewAttempts {
+		result, err := s.readFixTaskFeedbackReportsOnce(ctx, ws, taskID)
+		if !errors.Is(err, errFeedbackReportViewMoved) {
+			return result, err
+		}
+	}
+	return store.FixTaskFeedbackReports{}, fmt.Errorf("%w: %v", store.ErrRetryable, errFeedbackReportViewMoved)
+}
+
+func (s *Store) readFixTaskFeedbackReportsOnce(ctx context.Context, ws, taskID string) (store.FixTaskFeedbackReports, error) {
+	var result store.FixTaskFeedbackReports
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		result = store.NewFixTaskFeedbackReports()
+		if _, err := claimEnvironments(ctx, tx, ws); err != nil {
+			return err
+		}
+		before, err := feedbackReportTaskPosition(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		if err := readFixTaskFeedbackReportsTx(ctx, tx, ws, taskID, &result); err != nil {
+			return err
+		}
+		after, err := feedbackReportTaskPosition(ctx, tx, ws)
+		if err != nil {
+			return err
+		}
+		if after != before {
+			return errFeedbackReportViewMoved
+		}
+		return nil
+	})
+	if err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	return result, nil
+}
+
+// readFixTaskFeedbackReportsTx reads the records, links, tasks, crates, and
+// environment names of ReadFixTaskFeedbackReports in the caller's
+// transaction.
+func readFixTaskFeedbackReportsTx(ctx context.Context, tx *sql.Tx, ws, taskID string, result *store.FixTaskFeedbackReports) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id,environment_id,kind,summary,service,occurrence_count,first_seen,last_seen,state,fix_task_id
+FROM feedback_reports WHERE workspace_id=? AND fix_task_id=? ORDER BY id LIMIT ?`, ws, taskID, store.MaxFixTaskFeedbackReportsRead)
+	if err != nil {
+		return err
+	}
+	err = func() error {
+		defer rows.Close()
+		for rows.Next() {
+			var report store.FeedbackReport
+			if err := rows.Scan(&report.ID, &report.EnvironmentID, &report.Kind, &report.Summary, &report.Service, &report.Count,
+				&report.FirstSeen, &report.LastSeen, &report.State, &report.FixTaskID); err != nil {
+				return err
+			}
+			report.FirstSeen, report.LastSeen = store.EnvironmentTime(report.FirstSeen), store.EnvironmentTime(report.LastSeen)
+			result.Reports = append(result.Reports, report)
+		}
+		return rows.Err()
+	}()
+	if err != nil || len(result.Reports) == 0 {
+		return err
+	}
+	reportArgs, environmentArgs := []any{ws}, []any{ws}
+	seen := map[string]bool{}
+	for _, report := range result.Reports {
+		reportArgs = append(reportArgs, report.ID)
+		if !seen[report.EnvironmentID] {
+			seen[report.EnvironmentID] = true
+			environmentArgs = append(environmentArgs, report.EnvironmentID)
+		}
+	}
+	linkRows, err := tx.QueryContext(ctx, `SELECT id,report_id,task_id,crate_id,state,evidence,created_at,created_by,confirmed_by,confirmed_at,removed_by,removed_at
+FROM feedback_report_links WHERE workspace_id=? AND report_id IN (`+inList(len(result.Reports))+`) AND state IN ('possible','confirmed') ORDER BY report_id, id`, reportArgs...)
+	if err != nil {
+		return err
+	}
+	links, err := collectFeedbackReportLinks(linkRows)
+	if err != nil {
+		return err
+	}
+	stored := map[string][]store.FeedbackReportLink{}
+	taskIDs, crateIDs := []string{}, []string{}
+	for _, link := range links {
+		stored[link.ReportID] = append(stored[link.ReportID], link)
+		if link.TaskID != "" {
+			taskIDs = append(taskIDs, link.TaskID)
+		}
+		if link.CrateID != "" {
+			crateIDs = append(crateIDs, link.CrateID)
+		}
+	}
+	if err := readFixTaskReportRefs(ctx, tx, ws, taskIDs, crateIDs, result); err != nil {
+		return err
+	}
+	environmentRows, err := tx.QueryContext(ctx, `SELECT id,name FROM environments WHERE workspace_id=? AND id IN (`+inList(len(environmentArgs)-1)+`)`, environmentArgs...)
+	if err != nil {
+		return err
+	}
+	err = func() error {
+		defer environmentRows.Close()
+		for environmentRows.Next() {
+			var id, name string
+			if err := environmentRows.Scan(&id, &name); err != nil {
+				return err
+			}
+			result.EnvironmentNames[id] = name
+		}
+		return environmentRows.Err()
+	}()
+	if err != nil {
+		return err
+	}
+	return store.FinishFixTaskFeedbackReports(result, stored)
+}
+
+// readFixTaskReportRefs reads the titles of the tasks and the names of the
+// crates the given IDs name. A task or crate the workspace does not hold has
+// no entry.
+func readFixTaskReportRefs(ctx context.Context, tx *sql.Tx, ws string, taskIDs, crateIDs []string, result *store.FixTaskFeedbackReports) error {
+	if len(taskIDs) > 0 {
+		args := []any{ws}
+		for _, id := range taskIDs {
+			args = append(args, id)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id,title FROM tasks WHERE workspace_id=? AND id IN (`+inList(len(taskIDs))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		err = func() error {
+			defer rows.Close()
+			for rows.Next() {
+				var ref store.FeedbackReportTaskRef
+				if err := rows.Scan(&ref.ID, &ref.Title); err != nil {
+					return err
+				}
+				result.Tasks[ref.ID] = ref
+			}
+			return rows.Err()
+		}()
+		if err != nil {
+			return err
+		}
+	}
+	if len(crateIDs) > 0 {
+		args := []any{ws}
+		for _, id := range crateIDs {
+			args = append(args, id)
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id,name FROM crates WHERE workspace_id=? AND id IN (`+inList(len(crateIDs))+`)`, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var ref store.FeedbackReportCrateRef
+			if err := rows.Scan(&ref.ID, &ref.Name); err != nil {
+				return err
+			}
+			result.Crates[ref.ID] = ref
+		}
+		return rows.Err()
+	}
+	return nil
+}
