@@ -244,7 +244,11 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
       // revokes the crate's link.
       const after = latest()
       if (after.capable && after.open && interruptions.current === startedAt) {
-        setShown({ id: issued.id, value })
+        // The ref is written at once, so the cache subscription can drop the
+        // value before React renders it.
+        const next = { id: issued.id, value }
+        shownRef.current = next
+        setShown(next)
         setNotice(null)
       }
       void queryClient.invalidateQueries({ queryKey })
