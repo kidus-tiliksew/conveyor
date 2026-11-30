@@ -95,17 +95,23 @@ func TestReplyLinkMigrationIntegration(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, want := range []struct{ name, columnType, nullable, defaultValue string }{
-		{"environment_id", "varchar(64)", "NO", ""},
-		{"message_type", "varchar(16)", "YES", ""},
-		{"revision", "bigint", "NO", "0"},
+	for _, want := range []struct {
+		name, columnType, nullable string
+		defaultValue               sql.NullString
+	}{
+		{"environment_id", "varchar(64)", "NO", sql.NullString{}},
+		{"message_type", "varchar(16)", "YES", sql.NullString{}},
+		{"revision", "bigint", "NO", sql.NullString{String: "0", Valid: true}},
 	} {
 		var columnType, nullable string
 		var defaultValue sql.NullString
 		if err := st.db.QueryRowContext(ctx, `SELECT LOWER(COLUMN_TYPE), IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='feedback_reports' AND column_name=?`, want.name).Scan(&columnType, &nullable, &defaultValue); err != nil {
 			t.Fatalf("column %s: %v", want.name, err)
 		}
-		if !strings.HasPrefix(columnType, want.columnType) || nullable != want.nullable || defaultValue.String != want.defaultValue {
+		// environment_id is not a column of the step, so only its type and
+		// nullability are checked. The step's two columns must also report
+		// exactly the default the guard accepts: SQL NULL and 0.
+		if !strings.HasPrefix(columnType, want.columnType) || nullable != want.nullable || (want.name != "environment_id" && defaultValue != want.defaultValue) {
 			t.Fatalf("column %s = %s nullable=%s default=%v", want.name, columnType, nullable, defaultValue)
 		}
 	}
@@ -139,26 +145,43 @@ VALUES ('replies',?,'',?,'reply','message','Hello','{}','',1,?,?,?,'','','','','
 	}
 }
 
-// TestReplyLinkMigrationRefusesAnUnknownDefinition proves that the step stops
-// on a column whose stored definition is not its final form.
+// TestReplyLinkMigrationRefusesAnUnknownDefinition proves that the step
+// skips a column only in its final form and stops on any other: each part of
+// each guarded column, its type, nullability, and default, has a refusal case
+// (component-persistence invariant 36; plan version 4, "Verify the expected
+// column definition before skipping an already applied step").
 func TestReplyLinkMigrationRefusesAnUnknownDefinition(t *testing.T) {
+	messageType, revision := replyLinkReportColumns[0], replyLinkReportColumns[1]
+	if messageType.name != "message_type" || revision.name != "revision" || len(replyLinkReportColumns) != 2 {
+		t.Fatalf("guarded columns = %+v", replyLinkReportColumns)
+	}
+	null := sql.NullString{}
+	value := func(v string) sql.NullString { return sql.NullString{String: v, Valid: true} }
 	for _, c := range []struct {
+		name               string
 		column             replyLinkReportColumn
 		columnType, isNull string
 		defaultValue       sql.NullString
 		fails              bool
 	}{
-		{replyLinkReportColumns[0], "varchar(16)", "YES", sql.NullString{}, false},
-		{replyLinkReportColumns[0], "varchar(16)", "NO", sql.NullString{}, true},
-		{replyLinkReportColumns[0], "varchar(64)", "YES", sql.NullString{}, true},
-		{replyLinkReportColumns[1], "bigint(20)", "NO", sql.NullString{String: "0", Valid: true}, false},
-		{replyLinkReportColumns[1], "bigint", "NO", sql.NullString{String: "0", Valid: true}, false},
-		{replyLinkReportColumns[1], "bigint(20)", "YES", sql.NullString{}, true},
-		{replyLinkReportColumns[1], "bigint(20)", "NO", sql.NullString{String: "1", Valid: true}, true},
-		{replyLinkReportColumns[1], "int(11)", "NO", sql.NullString{String: "0", Valid: true}, true},
+		{"message_type in its final form", messageType, "varchar(16)", "YES", null, false},
+		{"message_type of another type", messageType, "varchar(64)", "YES", null, true},
+		{"message_type as text", messageType, "longtext", "YES", null, true},
+		{"message_type NOT NULL", messageType, "varchar(16)", "NO", null, true},
+		{"message_type with a non-NULL default", messageType, "varchar(16)", "YES", value("problem"), true},
+		{"message_type with an empty default", messageType, "varchar(16)", "YES", value(""), true},
+		{"message_type with the text NULL as default", messageType, "varchar(16)", "YES", value("NULL"), true},
+		{"revision in its final form", revision, "bigint(20)", "NO", value("0"), false},
+		{"revision with no display width", revision, "bigint", "NO", value("0"), false},
+		{"revision of another type", revision, "int(11)", "NO", value("0"), true},
+		{"revision unsigned", revision, "bigint(20) unsigned", "NO", value("0"), true},
+		{"revision with an empty width", revision, "bigint()", "NO", value("0"), true},
+		{"revision nullable", revision, "bigint(20)", "YES", value("0"), true},
+		{"revision with another default", revision, "bigint(20)", "NO", value("1"), true},
+		{"revision with no default", revision, "bigint(20)", "NO", null, true},
 	} {
 		if err := c.column.check(c.columnType, c.isNull, c.defaultValue); (err != nil) != c.fails {
-			t.Errorf("%s %s nullable=%s: err=%v, want fails=%v", c.column.name, c.columnType, c.isNull, err, c.fails)
+			t.Errorf("%s: err=%v, want fails=%v", c.name, err, c.fails)
 		}
 	}
 }

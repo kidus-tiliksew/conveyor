@@ -20,8 +20,8 @@ import (
 
 // runReplyLinks holds every backend to component-reply-links v1 invariants 2
 // to 4 and 16: create, replace, two creates at once, revoke, a revoke with no
-// link, the closed-crate refusal, the close of a crate, workspace isolation,
-// and both reads (feature-production-feedback-people PE-2;
+// link, the closed-crate refusal, the close of a crate, a close that races a
+// create, workspace isolation, and both reads (feature-production-feedback-people PE-2;
 // req-production-feedback AC-9.1, AC-9.6; req-security-boundaries AC-2.8).
 // ReplyLinkStore is optional on store.Store and is not a Backend method set,
 // so the suite reads it from the backend and fails when a backend lacks it. Each case starts from a fresh
@@ -38,6 +38,7 @@ func runReplyLinks(t *testing.T, factory Factory) {
 		{"RevokeWithNoLinkRecordsNothing", runReplyLinkRevokeNone},
 		{"ClosedAndMissingCrates", runReplyLinkRefusals},
 		{"CloseRevokesAndReopenCreatesNone", runReplyLinkClose},
+		{"CloseRacesCreate", runReplyLinkCloseRace},
 		{"WorkspaceIsolation", runReplyLinkIsolation},
 		{"ActorRequired", runReplyLinkActor},
 	} {
@@ -410,6 +411,114 @@ func runReplyLinkClose(t *testing.T, x Fixture) {
 	if count != 0 {
 		t.Fatalf("closing a crate with no link recorded %d reply-link events", count)
 	}
+}
+
+// runReplyLinkCloseRace runs a crate close and a link create at the same time
+// on fresh crates (component-reply-links invariants 2 and 4;
+// req-production-feedback AC-9.6). Whatever order the backend gives them, a
+// close that succeeds leaves no unrevoked link. A create ordered after the
+// close is CrateClosedError and records nothing. A create ordered before the
+// close is revoked by the closing user, and its revoke event follows the
+// close event. On SingleStore a write may ask the caller to send it again
+// when its predecessor is not visible in time. It then wrote nothing, so the
+// close is sent again and the create counts as not stored.
+func runReplyLinkCloseRace(t *testing.T, x Fixture) {
+	links := replyLinks(t, x)
+	closing := replyLinkUser(x, "carol")
+	closed := store.CrateClosed
+	const rounds = 6
+	outcomes := map[string]int{}
+	for round := range rounds {
+		crate := replyLinkCrate(t, x)
+		var issued store.IssuedReplyLink
+		var createErr, closeErr error
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		// Alternate which side starts 2ms later. A backend whose write takes
+		// longer than that still runs the two at the same time, and a backend
+		// that finishes sooner meets both orders.
+		createDelay, closeDelay := time.Duration(0), 2*time.Millisecond
+		if round%2 == 1 {
+			createDelay, closeDelay = closeDelay, createDelay
+		}
+		go func() {
+			defer wg.Done()
+			<-start
+			time.Sleep(createDelay)
+			issued, createErr = links.CreateReplyLink(replyLinkUser(x, "alice"), crate.ID)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			time.Sleep(closeDelay)
+			_, closeErr = x.Backend.UpdateCrate(closing, crate.ID, store.CratePatch{State: &closed})
+		}()
+		close(start)
+		wg.Wait()
+		for attempt := 0; errors.Is(closeErr, store.ErrRetryable) && attempt < 5; attempt++ {
+			_, closeErr = x.Backend.UpdateCrate(closing, crate.ID, store.CratePatch{State: &closed})
+		}
+		requireOK(t, closeErr)
+		if active, err := links.ActiveReplyLink(x.Context, crate.ID); err != nil || active != nil {
+			t.Fatalf("round %d: link after a successful close = %+v err=%v, want none", round, active, err)
+		}
+		kinds, linkEvents := replyLinkCrateEvents(t, x, crate.ID)
+		var closedErr *store.CrateClosedError
+		switch {
+		case createErr == nil:
+			// The create was ordered before the close: the close revoked it.
+			outcomes["create first"]++
+			record := requireReplyLinkRecord(t, x, issued, crate.ID)
+			if record.Active() || record.RevokedBy != "user:usr-carol" {
+				t.Fatalf("round %d: link created before the close = %+v, want revoked by the closing user", round, record)
+			}
+			want := []string{store.CrateCreatedEvent, store.CrateReplyLinkCreatedEvent, store.CrateClosedEvent, store.CrateReplyLinkRevokedEvent}
+			if strings.Join(kinds, " ") != strings.Join(want, " ") {
+				t.Fatalf("round %d: crate events = %v, want %v", round, kinds, want)
+			}
+			if revoked := linkEvents[len(linkEvents)-1]; revoked.ActorID != "user:usr-carol" || !strings.Contains(string(revoked.Payload), issued.ID) {
+				t.Fatalf("round %d: revoke event = %+v, want carol revoking %s", round, revoked, issued.ID)
+			}
+		case errors.As(createErr, &closedErr) && closedErr.ID == crate.ID:
+			// The create was ordered after the close: it stored nothing.
+			outcomes["close first"]++
+			want := []string{store.CrateCreatedEvent, store.CrateClosedEvent}
+			if strings.Join(kinds, " ") != strings.Join(want, " ") || len(linkEvents) != 0 {
+				t.Fatalf("round %d: crate events = %v, want %v and no reply-link event", round, kinds, want)
+			}
+		case errors.Is(createErr, store.ErrRetryable):
+			outcomes["create retryable"]++
+			if len(linkEvents) != 0 {
+				t.Fatalf("round %d: a create asked to send again recorded %v", round, kinds)
+			}
+		default:
+			t.Fatalf("round %d: create = %v, want success or CrateClosedError", round, createErr)
+		}
+	}
+	t.Logf("close and create outcomes over %d rounds: %v", rounds, outcomes)
+}
+
+// replyLinkCrateEvents returns the kinds of the crate events of one crate in
+// order, and its reply-link events.
+func replyLinkCrateEvents(t *testing.T, x Fixture, crateID string) ([]string, []core.Event) {
+	t.Helper()
+	kinds := []string{}
+	linkEvents := []core.Event{}
+	for _, event := range crateEvents(t, x) {
+		var payload struct {
+			CrateID string `json:"crate_id"`
+		}
+		requireOK(t, jsonUnmarshal(event.Payload, &payload))
+		if payload.CrateID != crateID {
+			continue
+		}
+		kinds = append(kinds, event.Kind)
+		if strings.HasPrefix(event.Kind, "crate.reply_link_") {
+			linkEvents = append(linkEvents, event)
+		}
+	}
+	return kinds, linkEvents
 }
 
 func runReplyLinkIsolation(t *testing.T, x Fixture) {

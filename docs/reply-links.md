@@ -5,14 +5,15 @@ The link needs no account and gives no access to the workspace. Each crate has
 at most one active link. `req-production-feedback` REQ-9 and
 `component-reply-links` hold the rules.
 
-This page lists the link format, the two acts, who may record them, what
-closing a crate does, and the events. The routes that read a link's form and
-send a message are not built yet.
+This page lists the link format, the two routes that create and revoke a link,
+who may call them, what closing a crate does, and the events. A person who can
+create tasks in the workspace calls the two routes. The crate page's reply-link
+panel is not part of this change.
 
 ## The link
 
-The dashboard shows the link as `<origin>/reply#<value>`. The value has the
-form `cv_reply_<link id>_<secret>`:
+The create route returns the value, which has the form
+`cv_reply_<link id>_<secret>`:
 
 - The link ID has the form `reply_<16 characters>`.
 - The secret is 32 random bytes from the system's secure source, in base64url.

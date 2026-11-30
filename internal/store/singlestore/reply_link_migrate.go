@@ -15,8 +15,10 @@ import (
 const replyLinkMigrationVersion = 56
 
 // replyLinkReportColumn is one column the step adds to feedback_reports: its
-// type as information_schema states it, its nullability and default, and the
-// clause that adds it.
+// type as information_schema states it, its nullability, its default as
+// information_schema states it (an invalid NullString is SQL NULL, which
+// SingleStore reports for a column with no default), and the clause that adds
+// it.
 type replyLinkReportColumn struct {
 	name, columnType string
 	nullable         bool
@@ -63,10 +65,20 @@ func (s *Store) migrateReplyLinks(ctx context.Context) error {
 	return nil
 }
 
-// check accepts only the column's final definition.
+// check accepts only the column's final definition: the exact type, the
+// nullability, and the default, so a step whose column exists in any other
+// form is never skipped (component-persistence invariant 36). For
+// message_type that is VARCHAR(16), nullable, with no default: a non-NULL
+// default would reach every watcher row, because the report write does not
+// name the column. For revision that is a signed BIGINT, of any display width,
+// NOT NULL with the default 0.
 func (c replyLinkReportColumn) check(columnType, nullable string, defaultValue sql.NullString) error {
-	typeMatches := columnType == c.columnType || (c.columnType == "bigint" && strings.HasPrefix(columnType, "bigint("))
-	if typeMatches && (nullable == "YES") == c.nullable && (c.nullable || defaultValue == c.defaultValue) {
+	typeMatches := columnType == c.columnType
+	if c.columnType == "bigint" && !typeMatches {
+		width := strings.TrimSuffix(strings.TrimPrefix(columnType, "bigint("), ")")
+		typeMatches = width != columnType && width != "" && strings.Trim(width, "0123456789") == "" && columnType == "bigint("+width+")"
+	}
+	if typeMatches && (nullable == "YES") == c.nullable && defaultValue == c.defaultValue {
 		return nil
 	}
 	return fmt.Errorf("feedback_reports.%s has the definition %s nullable=%s default=%v, not the one migration %d expects", c.name, columnType, nullable, defaultValue, replyLinkMigrationVersion)
