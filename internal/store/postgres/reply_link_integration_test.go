@@ -127,7 +127,7 @@ func TestReplyLinkStoredRowIntegration(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, `SELECT row_to_json(l)::text, digest FROM crate_reply_links l WHERE workspace_id='replies'`).Scan(&row, &digest); err != nil {
 		t.Fatal(err)
 	}
-	secret := issued.Value[strings.LastIndexByte(issued.Value, '_')+1:]
+	secret := strings.TrimPrefix(issued.Value, store.ReplyLinkPrefix+issued.ID+"_")
 	if string(digest) != string(store.ReplyLinkDigest(issued.Value)) || strings.Contains(row, secret) || strings.Contains(row, issued.Value) {
 		t.Fatalf("stored row %s holds the value or no digest of it", row)
 	}

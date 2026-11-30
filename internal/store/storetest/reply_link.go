@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"sync"
@@ -86,12 +87,16 @@ func decodeReplyLinkPayload(t *testing.T, event core.Event) (created store.Reply
 }
 
 // requireNoReplyLinkValue fails when raw holds the value, its secret, or its
-// digest in any form.
+// digest as bytes, base64, or hex. The secret is the part after the
+// cv_reply_<link id>_ prefix, because base64url text can itself hold "_".
 func requireNoReplyLinkValue(t *testing.T, what string, raw []byte, issued store.IssuedReplyLink) {
 	t.Helper()
-	secret := issued.Value[strings.LastIndexByte(issued.Value, '_')+1:]
+	secret := strings.TrimPrefix(issued.Value, store.ReplyLinkPrefix+issued.ID+"_")
+	if secret == issued.Value || len(secret) < 40 {
+		t.Fatalf("value %q has no secret after its link ID", issued.Value)
+	}
 	digest := store.ReplyLinkDigest(issued.Value)
-	for _, needle := range [][]byte{[]byte(issued.Value), []byte(secret), digest, []byte(base64.StdEncoding.EncodeToString(digest)), []byte(strings.ToLower(string(digest)))} {
+	for _, needle := range [][]byte{[]byte(issued.Value), []byte(secret), digest, []byte(base64.StdEncoding.EncodeToString(digest)), []byte(hex.EncodeToString(digest))} {
 		if bytes.Contains(raw, needle) {
 			t.Fatalf("%s holds the link value, its secret, or its digest: %s", what, raw)
 		}

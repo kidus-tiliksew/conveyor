@@ -150,8 +150,9 @@ func TestReplyLinkRoutes(t *testing.T) {
 		if strings.HasPrefix(event.Kind, "crate.reply_link_") {
 			kinds = append(kinds, event.Kind)
 		}
-		for _, value := range []string{first.Value, second.Value} {
-			if strings.Contains(string(event.Payload), value) || strings.Contains(string(event.Payload), value[strings.LastIndexByte(value, '_')+1:]) {
+		for _, link := range []replyLinkCreatedResponse{first, second} {
+			secret := strings.TrimPrefix(link.Value, store.ReplyLinkPrefix+link.ID+"_")
+			if strings.Contains(string(event.Payload), link.Value) || strings.Contains(string(event.Payload), secret) {
 				t.Fatalf("event %s holds a link value", event.Kind)
 			}
 		}

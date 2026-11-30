@@ -179,7 +179,7 @@ func TestReplyLinkStoredRowHoldsNoValueIntegration(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT id, crate_id, digest, created_by, revision FROM crate_reply_links WHERE workspace_id=?`, ws).Scan(&id, &crateID, &digest, &createdBy, &revision); err != nil {
 		t.Fatal(err)
 	}
-	secret := issued.Value[strings.LastIndexByte(issued.Value, '_')+1:]
+	secret := strings.TrimPrefix(issued.Value, store.ReplyLinkPrefix+issued.ID+"_")
 	if id != issued.ID || crateID != crate.ID || string(digest) != string(store.ReplyLinkDigest(issued.Value)) || revision != 1 {
 		t.Fatalf("stored row id=%s crate=%s revision=%d", id, crateID, revision)
 	}
