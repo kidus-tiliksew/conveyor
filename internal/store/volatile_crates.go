@@ -77,6 +77,13 @@ func (m *memory) UpdateCrate(ctx context.Context, id string, patch CratePatch) (
 	if kind != "" {
 		m.crates[key] = cloneCrate(next)
 		m.appendEventLocked(ctx, core.Event{Kind: kind, At: CrateTime(now), Payload: payload})
+		if kind == CrateClosedEvent {
+			// Closing a crate revokes its reply link under the same mutex,
+			// after the close event (component-reply-links invariant 4;
+			// req-production-feedback AC-9.6).
+			actor, _ := RequireActor(ctx)
+			m.revokeReplyLinkLocked(ctx, workspace, key.id, actor.ID, CrateTime(now), true)
+		}
 	}
 	return m.crateWithCountsLocked(next), nil
 }

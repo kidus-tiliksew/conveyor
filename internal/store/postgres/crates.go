@@ -136,6 +136,16 @@ WHERE workspace_id=$1 AND id=$2`, workspaceID, id, next.Name, next.TargetDate, s
 			}); err != nil {
 				return err
 			}
+			if kind == store.CrateClosedEvent {
+				// Closing the crate revokes its reply link in this
+				// transaction, after the close event. Every lock above
+				// keeps its order, and the reply-link row lock comes last
+				// (component-reply-links invariant 4; req-production-feedback
+				// AC-9.6).
+				if _, err := revokeReplyLinkTx(ctx, tx, q, workspaceID, id, actor, store.CrateTime(now), true); err != nil {
+					return err
+				}
+			}
 		}
 		states, err := crateMemberStatesTx(ctx, tx, workspaceID, id)
 		if err != nil {
