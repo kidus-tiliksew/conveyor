@@ -606,7 +606,7 @@ test.describe('screenshots of the reply page and the panel', () => {
         await context.grantPermissions(['clipboard-read', 'clipboard-write'])
         const page = await context.newPage()
         const shot = (name: string, fullPage = true) =>
-          page.screenshot({ path: `${screenshotDir}/${name}-${width}.png`, fullPage })
+          page.screenshot({ path: `${screenshotDir}/${name}-${width}.png`, fullPage, animations: 'disabled' })
 
         const server = await servePublic(page, {
           form: [{ status: 200, json: { crate_name: 'Billing v2: invoices and refunds for the spring launch' } }],
@@ -637,10 +637,10 @@ test.describe('screenshots of the reply page and the panel', () => {
         await page.clock.setFixedTime(now)
         await openCrate(page)
         await panel(page).scrollIntoViewIfNeeded()
-        await panel(page).screenshot({ path: `${screenshotDir}/panel-none-${width}.png` })
+        await panel(page).screenshot({ path: `${screenshotDir}/panel-none-${width}.png`, animations: 'disabled' })
         await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
         await expect(panel(page).locator('[data-reply-link-address]')).toBeVisible()
-        await panel(page).screenshot({ path: `${screenshotDir}/panel-fresh-${width}.png` })
+        await panel(page).screenshot({ path: `${screenshotDir}/panel-fresh-${width}.png`, animations: 'disabled' })
         await panel(page).getByRole('button', { name: 'Create a new link' }).click()
         await expect(page.getByRole('dialog')).toBeVisible()
         await shot('panel-replace-dialog', false)
@@ -651,7 +651,7 @@ test.describe('screenshots of the reply page and the panel', () => {
         panelServer.crate = { ...panelServer.crate, reply_link: servedLink('reply_Somebody0002') }
         await panelServer.activity()
         await expect(panel(page).locator('[data-reply-link-notice]')).toBeVisible()
-        await panel(page).screenshot({ path: `${screenshotDir}/panel-replaced-${width}.png` })
+        await panel(page).screenshot({ path: `${screenshotDir}/panel-replaced-${width}.png`, animations: 'disabled' })
         await shot('crate-page-with-panel')
         await context.close()
       })
