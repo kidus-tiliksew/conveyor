@@ -498,6 +498,23 @@ const panel = (page: Page) => page.getByRole('region', { name: 'Reply link' })
 const mintedAddress = (page: Page, minted: number) =>
   `${new URL(page.url()).origin}/reply#cv_reply_reply_Minted${String(minted).padStart(10, '0')}_c3ludGhldGljLXZhbHVlLW51bWJlci0${minted}`
 
+// The crate page also mounts the three.js scene of its line, which is a
+// second React root. The query client probe keeps the last committed root,
+// so this keeps only commits of the application's own root, the one in
+// `#root`, where the QueryClientProvider is.
+async function installAppProbe(page: Page) {
+  await installQueryClientProbe(page)
+  await page.addInitScript(() => {
+    const hook = (window as unknown as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ as {
+      onCommitFiberRoot(id: number, root: { containerInfo?: unknown }): void
+    }
+    const original = hook.onCommitFiberRoot.bind(hook)
+    hook.onCommitFiberRoot = (id, root) => {
+      if (root.containerInfo === document.getElementById('root')) original(id, root)
+    }
+  })
+}
+
 // A gate that holds answers until `open` runs.
 function hold() {
   let open = () => {}
@@ -507,16 +524,14 @@ function hold() {
   return { promise, open }
 }
 
-// Reads the caller's identity again, as a focus or a workspace change does.
+// Reads the caller's identity again the way the page already does: the
+// identity is a slow read that stays fresh for five minutes, and the page
+// reads it again when the person comes back to the tab after that. The test
+// lets that time pass on the page's clock and shows the tab again. Only the
+// server's answer changes the identity, never the cache.
 async function readIdentityAgain(page: Page) {
-  await withQueryClient(
-    page,
-    (client) =>
-      (client as unknown as { invalidateQueries(filter: unknown): Promise<void> }).invalidateQueries({
-        queryKey: ['caller-identity'],
-      }),
-    null,
-  )
+  await page.clock.fastForward('05:01')
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
 }
 
 // Changes the latest successful read in the cache and clicks a panel control
@@ -550,19 +565,11 @@ async function changeThenClick(page: Page, change: 'capability' | 'closed', butt
 }
 
 // Reads the identity and the crate again from the server, which ends a
-// change that changeThenClick made only in the cache.
-async function readAllAgain(page: Page) {
-  await withQueryClient(
-    page,
-    (client) => {
-      const cache = client as unknown as { invalidateQueries(filter: unknown): Promise<void> }
-      return Promise.all([
-        cache.invalidateQueries({ queryKey: ['caller-identity'] }),
-        cache.invalidateQueries({ queryKey: ['crates'] }),
-      ])
-    },
-    null,
-  )
+// change that changeThenClick made only in the cache: the identity as
+// readIdentityAgain does, and the crate through the workspace change stream.
+async function readAllAgain(page: Page, server: PanelServer) {
+  await readIdentityAgain(page)
+  await server.activity()
 }
 
 async function openCrate(page: Page) {
@@ -636,7 +643,7 @@ test.describe('the reply-link panel', () => {
 
   test('creates a link and shows it once, with a control that copies it', async ({ page, context }) => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write'])
-    await installQueryClientProbe(page)
+    await installAppProbe(page)
     const server = await servePanel(page)
     await openCrate(page)
     // With no link known, Create reads the crate first. The refresh after the
@@ -686,7 +693,9 @@ test.describe('the reply-link panel', () => {
   })
 
   test('replacing asks first, and a later read with another link or none ends the link shown', async ({ page }) => {
-    await installQueryClientProbe(page)
+    // The page's clock lets the identity's five minutes of freshness pass.
+    await page.clock.install()
+    await installAppProbe(page)
     const server = await servePanel(page, { link: servedLink('reply_Existing0001') })
     await openCrate(page)
     const state = panel(page).locator('[data-reply-link-state]')
@@ -857,7 +866,9 @@ test.describe('the reply-link panel', () => {
   })
 
   test('a refused, failed, or late act shows no value, and a lost capability drops the value', async ({ page }) => {
-    await installQueryClientProbe(page)
+    // The page's clock lets the identity's five minutes of freshness pass.
+    await page.clock.install()
+    await installAppProbe(page)
     const server = await servePanel(page, { link: servedLink('reply_Existing0001') })
     await openCrate(page)
     const rows: Array<{ button: string; answer: PanelServer['answers'][number]; alert: string }> = [
@@ -1003,7 +1014,7 @@ test.describe('the reply-link panel', () => {
         expect(await page.evaluate(() => navigator.clipboard.readText()), row.name).toBe('sentinel')
         await expect(fresh, row.name).toHaveCount(0)
       }
-      await readAllAgain(page)
+      await readAllAgain(page, server)
       await expect(panel(page).getByRole('button', { name: 'Revoke link' }), row.name).toBeVisible()
     }
 
