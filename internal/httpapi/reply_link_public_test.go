@@ -549,8 +549,11 @@ func TestFeedbackReplyLinkCheckOrder(t *testing.T) {
 		t.Parallel()
 		h := newReplyPublicHarness(t, 0, func(limits *replyLinkLimits) { roomy(limits); limits.sourceBudget = 1 })
 		requireReplyStatus(t, "first", h.form(""), http.StatusOK)
+		// Each request is past the source budget and over the size bound,
+		// declared or streamed: the source rule answers.
 		for _, path := range []string{"/v1/reply/form", "/v1/reply/messages"} {
 			requireReplyStatus(t, path+" oversize past the source budget", h.post(path, oversize, "", nil), http.StatusTooManyRequests)
+			requireReplyStatus(t, path+" streamed oversize past the source budget", h.post(path, "", "", streamed), http.StatusTooManyRequests)
 		}
 		if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "GetCrate"}) {
 			t.Fatalf("reads = %v", calls)
@@ -578,8 +581,14 @@ func TestFeedbackReplyLinkCheckOrder(t *testing.T) {
 		t.Parallel()
 		h := newReplyPublicHarness(t, 0, roomy)
 		unknown, _, _ := store.MintReplyLink("crate", "user", time.Now())
+		// A new link for the crate revokes the harness link.
+		revoked := h.link.Value
+		createReplyLinkAs(t, h.environmentHarness, h.crate.ID)
+		// Each body has a link that is not active and fields that are not
+		// valid: the link answers.
 		for _, body := range []string{
 			`{"link":"` + unknown.Value + `","type":"other","extra":1}`,
+			`{"link":"` + revoked + `","type":null,"text":""}`,
 			`{"link":null,"type":null}`,
 			`{"extra":1}`,
 		} {
@@ -588,31 +597,45 @@ func TestFeedbackReplyLinkCheckOrder(t *testing.T) {
 	})
 	t.Run("fields before link rules and rules before write", func(t *testing.T) {
 		t.Parallel()
-		h := newReplyPublicHarness(t, 0, func(limits *replyLinkLimits) { roomy(limits); limits.pairBudget = 1 })
-		source := replyLinkSourceKey("192.0.2.1")
+		h := newReplyPublicHarness(t, 0, func(limits *replyLinkLimits) { roomy(limits); limits.pairBudget, limits.linkBudget = 1, 1 })
+		a, b := replyLinkSourceKey("192.0.2.1"), replyLinkSourceKey("192.0.2.2")
+		badFields := `{"link":"` + h.link.Value + `","type":"other","text":"x"}`
 		// Bad fields spend neither rule by link.
 		for i := 0; i < 3; i++ {
-			requireReplyStatus(t, "bad fields", h.post("/v1/reply/messages", `{"link":"`+h.link.Value+`","type":"other","text":"x"}`, "", nil), http.StatusBadRequest)
+			requireReplyStatus(t, "bad fields", h.post("/v1/reply/messages", badFields, "", nil), http.StatusBadRequest)
 		}
-		if _, pairs, links := h.counts(source, h.link.ID); pairs != 0 || links != 0 {
+		if _, pairs, links := h.counts(a, h.link.ID); pairs != 0 || links != 0 {
 			t.Fatalf("bad fields counted: pair=%d link=%d", pairs, links)
 		}
 		requireReplyStatus(t, "first message", h.send(h.link.Value, "", "one"), http.StatusAccepted)
 		h.double.takeCalls()
-		// The pair budget is spent; bad fields still answer 400.
-		requireReplyStatus(t, "bad fields after the budget", h.post("/v1/reply/messages", `{"link":"`+h.link.Value+`","type":"problem"}`, "", nil), http.StatusBadRequest)
-		// A valid message answers 429 and reaches no write.
-		requireReplyStatus(t, "past the budget", h.send(h.link.Value, "", "two"), http.StatusTooManyRequests)
-		if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "ReplyLinkByDigest"}) {
-			t.Fatalf("calls = %v, want no write", calls)
+		// Fields versus the rules by link: the pair budget of a and the
+		// link's budget are spent, so a valid message of a, and one of b,
+		// would meet a rate rule; with bad fields the fields answer.
+		requireReplyStatus(t, "bad fields, spent pair", h.post("/v1/reply/messages", `{"link":"`+h.link.Value+`","type":"problem"}`, "", nil), http.StatusBadRequest)
+		requireReplyStatus(t, "bad fields, spent link", h.post("/v1/reply/messages", badFields, "192.0.2.2:1", nil), http.StatusBadRequest)
+		// The rules by link versus the write: the write would fail with a
+		// retryable error, and a rate rule refuses first, so the answer is
+		// 429, not 503, and the write is never called.
+		h.double.recordErr = store.ErrRetryable
+		requireReplyStatus(t, "spent pair, failing write", h.send(h.link.Value, "", "two"), http.StatusTooManyRequests)
+		requireReplyStatus(t, "spent link, failing write", h.send(h.link.Value, "192.0.2.2:1", "three"), http.StatusTooManyRequests)
+		h.double.recordErr = nil
+		// With a write that would succeed the answer is the same.
+		requireReplyStatus(t, "spent pair", h.send(h.link.Value, "", "four"), http.StatusTooManyRequests)
+		if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "ReplyLinkByDigest", "ReplyLinkByDigest", "ReplyLinkByDigest", "ReplyLinkByDigest"}) {
+			t.Fatalf("calls = %v, want lookups and no write", calls)
 		}
-		if _, pairs, links := h.counts(source, h.link.ID); pairs != 1 || links != 1 {
-			t.Fatalf("counts after refusals: pair=%d link=%d, want 1 1", pairs, links)
+		if _, pairs, links := h.counts(a, h.link.ID); pairs != 1 || links != 1 {
+			t.Fatalf("counts of a after refusals: pair=%d link=%d, want 1 1", pairs, links)
+		}
+		if _, pairs, _ := h.counts(b, h.link.ID); pairs != 0 {
+			t.Fatalf("counts of b after refusals: pair=%d, want 0", pairs)
 		}
 		// The form shares only the rule by source address.
 		requireReplyStatus(t, "form", h.form(""), http.StatusOK)
-		if sources, pairs, links := h.counts(source, h.link.ID); sources != 7 || pairs != 1 || links != 1 {
-			t.Fatalf("after the form: source=%d pair=%d link=%d, want 7 1 1", sources, pairs, links)
+		if sources, pairs, links := h.counts(a, h.link.ID); sources != 8 || pairs != 1 || links != 1 {
+			t.Fatalf("after the form: source=%d pair=%d link=%d, want 8 1 1", sources, pairs, links)
 		}
 		if stored := h.stored(); len(stored) != 1 {
 			t.Fatalf("stored = %d, want 1", len(stored))
