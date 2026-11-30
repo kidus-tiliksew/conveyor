@@ -101,8 +101,12 @@ var ActivityValidationTables = []ActivityValidationTable{
 	// only when the check runs, and no read serves them. The time the latest
 	// entry arrived and came_back_at stay in the signature
 	// (feature-production-feedback-fixes FX-1; component-web-task-surfaces
-	// invariant 18).
-	{Name: "feedback_reports", Scope: ActivityScopeWorkspace, Exclude: []string{"linking_last_attempt_at", "line_progress", "timing_result", "fix_check_answers", "fix_check_next_attempt_at"}},
+	// invariant 18). On SingleStore, revision is the workspace claim's
+	// witness stamp of a reply message, which no read serves and which
+	// changes with the change it witnesses; PostgreSQL has no such column
+	// (component-persistence invariant 8; feature-production-feedback-people
+	// PE-3).
+	{Name: "feedback_reports", Scope: ActivityScopeWorkspace, Exclude: []string{"linking_last_attempt_at", "line_progress", "timing_result", "fix_check_answers", "fix_check_next_attempt_at", "revision"}},
 }
 
 // ActivityTableSignature is one table's transferred row: its scoped row count

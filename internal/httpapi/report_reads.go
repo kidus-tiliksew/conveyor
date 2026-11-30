@@ -42,7 +42,9 @@ func feedbackReportQueryValue(values url.Values, name string) (string, bool, str
 }
 
 // parseFeedbackReportQuery reads the filters of the report list. state is
-// open, the default, or closed; no_crate is true or false.
+// open, the default, or closed; no_crate and no_environment are true or
+// false. no_environment true together with environment_id is refused
+// (component-feedback-reports invariant 21).
 func parseFeedbackReportQuery(values url.Values) (store.FeedbackReportQuery, string, string) {
 	query := store.FeedbackReportQuery{State: store.FeedbackReportOpen}
 	state, ok, message := feedbackReportQueryValue(values, "state")
@@ -76,6 +78,20 @@ func parseFeedbackReportQuery(values url.Values) (store.FeedbackReportQuery, str
 		query.NoCrate = true
 	default:
 		return query, "no_crate", "must be true or false"
+	}
+	noEnvironment, ok, message := feedbackReportQueryValue(values, "no_environment")
+	if !ok {
+		return query, "no_environment", message
+	}
+	switch noEnvironment {
+	case "":
+	case "true", "false":
+		query.NoEnvironment = store.FeedbackReportNoEnvironment(noEnvironment == "true")
+	default:
+		return query, "no_environment", "must be true or false"
+	}
+	if query.NoEnvironment != nil && *query.NoEnvironment && query.EnvironmentID != "" {
+		return query, "no_environment", "must not be true together with environment_id"
 	}
 	return query, "", ""
 }

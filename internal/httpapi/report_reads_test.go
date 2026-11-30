@@ -239,16 +239,11 @@ func TestFeedbackReportServedFields(t *testing.T) {
 
 	served := h.detail(report.ID)
 	seen := requireServedFieldNames(t, served)
-	// The entry point that reads details itself, for a surface such as the
-	// Inbox, serves the same report.
-	loaded, err := h.server.loadServedFeedbackReports(h.ctx, h.st, []string{report.ID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	loadedRaw, _ := json.Marshal(loaded[0])
-	var loadedFields map[string]any
-	if err := json.Unmarshal(loadedRaw, &loadedFields); err != nil || fmt.Sprint(loadedFields) != fmt.Sprint(served) {
-		t.Fatalf("loaded report=%v\nserved report=%v", loadedFields, served)
+	// The list serves the same report from the same one function.
+	listed := h.want(http.StatusOK, http.MethodGet, "/v1/feedback-reports?state=closed", "")
+	var listedReports []map[string]any
+	if err := json.Unmarshal(listed.Body.Bytes(), &listedReports); err != nil || len(listedReports) != 1 || fmt.Sprint(listedReports[0]) != fmt.Sprint(served) {
+		t.Fatalf("listed reports=%v\nserved report=%v", listedReports, served)
 	}
 	// Every object the design names is served with each of its members.
 	for kind, names := range servedFieldNames {
@@ -685,14 +680,15 @@ func TestFeedbackReportReadsAskForServedPendingReports(t *testing.T) {
 	if got := asks.take(); !slices.Equal(got, []string{p2.ID}) {
 		t.Fatalf("a repeat after the window asked for %v", got)
 	}
-	// The entry point other surfaces reuse asks for the pending reports it
-	// returns and none it does not.
-	loaded, err := h.server.loadServedFeedbackReports(h.ctx, h.st, []string{ended.ID, p1.ID, "rpt-261125-000000"})
-	if err != nil || len(loaded) != 2 {
-		t.Fatalf("loaded=%v err=%v", loaded, err)
+	// The read of one report asks for it while it is pending, and the read
+	// of one whose linking ended asks for nothing.
+	h.want(http.StatusOK, http.MethodGet, "/v1/feedback-reports/"+ended.ID, "")
+	if got := asks.take(); len(got) != 0 {
+		t.Fatalf("the read of an ended report asked for %v", got)
 	}
+	h.want(http.StatusOK, http.MethodGet, "/v1/feedback-reports/"+p1.ID, "")
 	if got := asks.take(); !slices.Equal(got, []string{p1.ID}) {
-		t.Fatalf("loadServedFeedbackReports asked for %v", got)
+		t.Fatalf("the read of a pending report asked for %v", got)
 	}
 	// The ask reaches the linking job: it claims an attempt of the report.
 	h.settle()

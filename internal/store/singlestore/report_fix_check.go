@@ -58,7 +58,7 @@ func (s *Store) ClaimFeedbackFixCheck(ctx context.Context, claim store.FeedbackF
 		if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET fix_check_next_attempt_at=? WHERE workspace_id=? AND id=?`, next, ws, claim.ReportID); err != nil {
 			return err
 		}
-		if err := lock.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
+		if err := lock.touchReport(ctx, tx, report); err != nil {
 			return err
 		}
 		report.FixCheckNextAttemptAt, claimed = &next, true
@@ -168,7 +168,7 @@ func (s *Store) SaveFeedbackFixCheck(ctx context.Context, save store.FeedbackFix
 			}
 		}
 		if write.Changed || write.Returned {
-			if err := lock.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
+			if err := lock.touchReport(ctx, tx, report); err != nil {
 				return err
 			}
 		}

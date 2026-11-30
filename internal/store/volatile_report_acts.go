@@ -163,11 +163,14 @@ func (h *feedbackReportTopRefs) offer(ref feedbackReportRef) {
 // workspace that the query selects, by reference, under the held mutex.
 func (m *volatileMemory) forEachFeedbackReportMatchLocked(workspace string, query FeedbackReportQuery, fn func(feedbackReportRef)) {
 	for scope, reports := range m.feedbackReportState.reports {
-		if scope.workspace != workspace || (query.EnvironmentID != "" && scope.id != query.EnvironmentID) {
+		// The reports with no environment are kept under the empty
+		// environment ID (feedbackReportState).
+		if scope.workspace != workspace || (query.EnvironmentID != "" && scope.id != query.EnvironmentID) ||
+			(query.NoEnvironment != nil && *query.NoEnvironment != (scope.id == "")) {
 			continue
 		}
 		for key, report := range reports {
-			if report.State != query.State || !m.feedbackReportLinkMatchesLocked(workspace, report.ID, query) {
+			if report.State != query.State || !FeedbackReportEnvironmentMatches(query, report) || !m.feedbackReportLinkMatchesLocked(workspace, report.ID, query) {
 				continue
 			}
 			fn(feedbackReportRef{lastSeen: report.LastSeen, id: report.ID, location: feedbackReportLocation{scope: scope, key: key}})
@@ -321,7 +324,14 @@ func (m *volatileMemory) feedbackReportDetailsLocked(workspace string, reports [
 	details := NewFeedbackReportDetails()
 	taskIDs, crateIDs := []string{}, []string{}
 	for _, report := range reports {
-		if _, ok := details.Environments[report.EnvironmentID]; !ok {
+		if linkID := report.ReplyLinkID(); linkID != "" {
+			if _, ok := details.Replies[linkID]; !ok {
+				if reply, ok := m.feedbackReportReplyLocked(workspace, linkID); ok {
+					details.Replies[linkID] = reply
+				}
+			}
+		}
+		if _, ok := details.Environments[report.EnvironmentID]; !ok && report.EnvironmentID != "" {
 			key := memoryScopedKey{workspace: workspace, id: report.EnvironmentID}
 			if environment, ok := m.environmentState.environments[key]; ok {
 				ref := FeedbackReportEnvironment{ID: environment.ID, Name: environment.Name}
@@ -403,8 +413,9 @@ func (m *volatileMemory) CountCrateOpenFeedbackReports(ctx context.Context, crat
 				continue
 			}
 			// Selected by reference, with the list's crate rule; nothing is
-			// copied or decoded.
-			if m.feedbackReportLinkMatchesLocked(workspace, report.ID, query) {
+			// copied or decoded. A reply message counts on no environment
+			// line (component-feedback-reports invariant 36).
+			if report.EnvironmentID != "" && m.feedbackReportLinkMatchesLocked(workspace, report.ID, query) {
 				counts[report.EnvironmentID]++
 			}
 		}
@@ -450,7 +461,14 @@ func (m *volatileMemory) RecordFeedbackReportAct(ctx context.Context, act Feedba
 	if err != nil {
 		return FeedbackReportActResult{}, err
 	}
-	if _, ok := m.environmentState.environments[memoryScopedKey{workspace: workspace, id: report.EnvironmentID}]; !ok {
+	// A reply message has no environment, and its link must still be held
+	// so the served answer can name its crate (component-feedback-reports
+	// invariants 35 and 36).
+	if report.IsReplyMessage() {
+		if _, ok := m.feedbackReportReplyLocked(workspace, report.ReplyLinkID()); !ok {
+			return FeedbackReportActResult{}, fmt.Errorf("%w: report %s", ErrReplyLinkMissing, report.ID)
+		}
+	} else if _, ok := m.environmentState.environments[memoryScopedKey{workspace: workspace, id: report.EnvironmentID}]; !ok {
 		return FeedbackReportActResult{}, fmt.Errorf("%w: report %s", ErrFeedbackReportEnvironmentMissing, report.ID)
 	}
 	// Memory has no rollback, so the details are decoded once before the
@@ -523,7 +541,7 @@ func (m *volatileMemory) ReadFixTaskFeedbackReports(ctx context.Context, taskID 
 	taskIDs, crateIDs := []string{}, []string{}
 	for _, report := range result.Reports {
 		key := memoryScopedKey{workspace: workspace, id: report.EnvironmentID}
-		if environment, ok := m.environmentState.environments[key]; ok {
+		if environment, ok := m.environmentState.environments[key]; ok && report.EnvironmentID != "" {
 			result.EnvironmentNames[report.EnvironmentID] = environment.Name
 		}
 		links, err := m.feedbackReportLinksLocked(workspace, report.ID)
@@ -546,4 +564,20 @@ func (m *volatileMemory) ReadFixTaskFeedbackReports(ctx context.Context, taskID 
 		return FixTaskFeedbackReports{}, err
 	}
 	return result, nil
+}
+
+// feedbackReportReplyLocked reads the reply link of a reply message under
+// the held mutex: its ID, whether it is revoked, and its crate with the
+// crate's name. A revoked link is read as an active one is, and a link the
+// workspace does not hold answers false.
+func (m *volatileMemory) feedbackReportReplyLocked(workspace, linkID string) (FeedbackReportReply, bool) {
+	record, ok := m.replyLinks[memoryScopedKey{workspace: workspace, id: linkID}]
+	if !ok {
+		return FeedbackReportReply{}, false
+	}
+	crate, ok := m.crates[memoryScopedKey{workspace: workspace, id: record.CrateID}]
+	if !ok {
+		return FeedbackReportReply{}, false
+	}
+	return FeedbackReportReply{LinkID: record.ID, Revoked: !record.Active(), CrateID: record.CrateID, CrateName: crate.Name}, true
 }

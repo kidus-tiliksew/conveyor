@@ -81,7 +81,7 @@ func mcpReadDefinitions() []mcpReadDefinition {
 		{"list_crates", listCratesDescription, map[string]any{"state": enum("open", "closed", "all")}, nil},
 		{"get_crate", getCrateDescription, map[string]any{"crate_id": str()}, []string{"crate_id"}},
 		{"list_environments", listEnvironmentsDescription, nil, nil},
-		{"list_feedback_reports", listFeedbackReportsDescription, map[string]any{"state": enum("open", "closed"), "environment_id": str(), "task_id": str(), "crate_id": str()}, nil},
+		{"list_feedback_reports", listFeedbackReportsDescription, map[string]any{"state": enum("open", "closed"), "environment_id": str(), "no_environment": boolean, "task_id": str(), "crate_id": str()}, nil},
 		{"get_lineage", "Walk the lineage graph from one root under the operator read budget. Items are the reached nodes in walk order, each with label, depth, the edge_path that admitted it, and status (task or work-order state, version status, verdict outcome and seat). traversal reports the budget, truncation, omissions per axis, and the reached link count. root_type is a lineage node type such as requirement, task, or system_design_version. direction is out, in, or both; edge_kind and node_type take comma-separated edge kinds and node types. The graph is read-only: no tool accepts a link.", map[string]any{"root_type": str(), "root_id": str(), "direction": enum("out", "in", "both"), "edge_kind": str(), "node_type": str(), "max_depth": map[string]any{"type": "integer", "minimum": 1, "maximum": config.MaxLineageOperatorReadDepth}, "max_nodes": map[string]any{"type": "integer", "minimum": 1, "maximum": config.MaxLineageOperatorReadNodes}, "max_links": map[string]any{"type": "integer", "minimum": 1, "maximum": config.MaxLineageOperatorReadNodes * config.DefaultLineageContextLinksPerNode}}, []string{"root_type", "root_id"}},
 	}
 }
@@ -209,6 +209,13 @@ func validateMCPRead(name string, args map[string]any) (int, int, string, error)
 				}
 			}
 		}
+	}
+	// no_environment true selects the reports with no environment, so it
+	// cannot name one too (component-feedback-reports invariant 21). The
+	// read answers this tool's ordinary validation error before any store
+	// read.
+	if noEnvironment, _ := args["no_environment"].(bool); name == "list_feedback_reports" && noEnvironment && args["environment_id"] != nil {
+		return 0, 0, "", fmt.Errorf("invalid no_environment: must not be true together with environment_id")
 	}
 	limit, offset := 25, 0
 	if name == "get_board" {

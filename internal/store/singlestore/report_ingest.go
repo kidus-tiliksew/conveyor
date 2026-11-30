@@ -13,16 +13,35 @@ import (
 
 var _ store.ReportStore = (*Store)(nil)
 
-const feedbackReportColumns = `id,environment_id,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,line,
+// feedbackWatcherReportColumns are the columns a watcher's report write
+// reads: every column of a report but message_type, which only a reply
+// message holds. A watcher's write reads the reports of one environment, and
+// a reply message has none, so the write never needs the type and keeps
+// working before the step-4 Go step adds the column
+// (feature-production-feedback-people PE-2 and PE-3).
+const feedbackWatcherReportColumns = `id,environment_id,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,line,
 first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,state,in_inbox,source,source_label,actor_id,created_at,
 closed_at,closed_by,close_reason,reopened_at,reopen_source,reopen_source_label,reopen_actor_id,linking_ended_at,fix_task_id,linking_last_attempt_at,line_progress,timing_result,fix_task_set_by,fix_task_set_at,
 latest_arrived_at,fix_check_answers,fix_check_next_attempt_at,came_back_at`
 
+// feedbackReportColumns are every column a read of a report decodes.
+const feedbackReportColumns = feedbackWatcherReportColumns + `,message_type`
+
 func collectFeedbackReports(rows environmentRows) ([]store.FeedbackReport, error) {
+	return collectFeedbackReportRows(rows, true)
+}
+
+// collectWatcherFeedbackReports reads reports in the order of
+// feedbackWatcherReportColumns.
+func collectWatcherFeedbackReports(rows environmentRows) ([]store.FeedbackReport, error) {
+	return collectFeedbackReportRows(rows, false)
+}
+
+func collectFeedbackReportRows(rows environmentRows, withType bool) ([]store.FeedbackReport, error) {
 	defer rows.Close()
 	reports := []store.FeedbackReport{}
 	for rows.Next() {
-		report, err := decodeFeedbackReportRow(rows)
+		report, err := decodeFeedbackReport(rows, withType)
 		if err != nil {
 			return nil, err
 		}
@@ -35,20 +54,36 @@ func collectFeedbackReports(rows environmentRows) ([]store.FeedbackReport, error
 // feedbackReportColumns. Each extra destination scans one more column that
 // follows them.
 func decodeFeedbackReportRow(rows environmentRows, extra ...any) (store.FeedbackReport, error) {
+	return decodeFeedbackReport(rows, true, extra...)
+}
+
+// decodeFeedbackReport decodes the current row in the order of
+// feedbackReportColumns, or of feedbackWatcherReportColumns when withType
+// is false, and then the extra destinations.
+func decodeFeedbackReport(rows environmentRows, withType bool, extra ...any) (store.FeedbackReport, error) {
 	var report store.FeedbackReport
 	{
 		var redactions string
 		var line sql.NullInt64
 		var closedAt, reopenedAt, linkingEndedAt, linkingAttemptAt, fixTaskSetAt, latestArrivedAt, fixCheckNextAt, cameBackAt sql.NullTime
 		var closedBy, closeReason, reopenSource, reopenLabel, reopenActor, fixTask, lineProgress, timingResult, fixTaskSetBy, fixCheck sql.NullString
-		if err := rows.Scan(append([]any{&report.ID, &report.EnvironmentID, &report.Key, &report.Kind, &report.Summary, &redactions, &report.Service, &report.Count,
+		// A reply message holds the empty string as its environment, which
+		// decodes as no environment, and a type (component-feedback-reports
+		// invariant 35; feature-production-feedback-people PE-2).
+		var messageType sql.NullString
+		destinations := []any{&report.ID, &report.EnvironmentID, &report.Key, &report.Kind, &report.Summary, &redactions, &report.Service, &report.Count,
 			&report.FirstSeen, &report.LastSeen, &report.FirstEntrySeen, &report.File, &line,
 			&report.First.Repository, &report.First.Commit, &report.First.Version, &report.Latest.Repository, &report.Latest.Commit, &report.Latest.Version,
 			&report.State, &report.InInbox, &report.Origin.Source, &report.Origin.Label, &report.Origin.Actor, &report.CreatedAt,
 			&closedAt, &closedBy, &closeReason, &reopenedAt, &reopenSource, &reopenLabel, &reopenActor, &linkingEndedAt, &fixTask, &linkingAttemptAt, &lineProgress, &timingResult, &fixTaskSetBy, &fixTaskSetAt,
-			&latestArrivedAt, &fixCheck, &fixCheckNextAt, &cameBackAt}, extra...)...); err != nil {
+			&latestArrivedAt, &fixCheck, &fixCheckNextAt, &cameBackAt}
+		if withType {
+			destinations = append(destinations, &messageType)
+		}
+		if err := rows.Scan(append(destinations, extra...)...); err != nil {
 			return store.FeedbackReport{}, err
 		}
+		report.MessageType = messageType.String
 		if err := store.ApplyFeedbackReportRedactions(&report, []byte(redactions)); err != nil {
 			return store.FeedbackReport{}, err
 		}
@@ -183,12 +218,12 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 			digests[i] = store.FeedbackReportKeyDigest(key)
 		}
 		list, args := feedbackList(digests)
-		rows, err := tx.QueryContext(ctx, `SELECT `+feedbackReportColumns+` FROM feedback_reports WHERE workspace_id=? AND environment_id=? AND key_digest IN (`+list+`)`,
+		rows, err := tx.QueryContext(ctx, `SELECT `+feedbackWatcherReportColumns+` FROM feedback_reports WHERE workspace_id=? AND environment_id=? AND key_digest IN (`+list+`)`,
 			append([]any{ws, prepared.EnvironmentID}, args...)...)
 		if err != nil {
 			return err
 		}
-		matched, err := collectFeedbackReports(rows)
+		matched, err := collectWatcherFeedbackReports(rows)
 		if err != nil {
 			return err
 		}

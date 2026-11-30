@@ -64,6 +64,11 @@ type feedbackFixCheckRequest struct {
 // report route and an accepted watcher signal call it only after their
 // answer is written and flushed.
 func (s *Server) enqueueFeedbackFixChecks(workspace, environmentID string, keys []string) {
+	// A report with no environment is a reply message, and no fix check
+	// runs for one (component-feedback-reports invariant 37).
+	if environmentID == "" {
+		return
+	}
 	request := &feedbackFixChecksRequest{environmentID: environmentID}
 	key := "fix-checks:" + workspace + ":" + environmentID
 	if keys != nil {
@@ -117,7 +122,7 @@ func logFeedbackFixCheck(workspace, environmentID, reportID, outcome, step strin
 // again.
 func runFeedbackFixChecks(ctx context.Context, job feedbackJob) {
 	backend, ok := job.env.store.(store.ReportStore)
-	if !ok || job.env.worker == nil {
+	if !ok || job.env.worker == nil || job.fixChecks.environmentID == "" {
 		return
 	}
 	// A report request selects only the reports of its own keys in the
@@ -576,7 +581,9 @@ func (s *Server) loadFeedbackFixView(ctx context.Context, reportList []store.Fee
 	environmentIDs, live := []string{}, []store.FeedbackMergedTask{}
 	for _, report := range reportList {
 		task, ok := byTask[report.FixTaskID]
-		if !ok || !store.FeedbackCommitID(task.MergeCommit) {
+		// A reply message has no environment, so no live status is loaded
+		// for it (component-feedback-reports invariant 37).
+		if !ok || !store.FeedbackCommitID(task.MergeCommit) || report.IsReplyMessage() {
 			continue
 		}
 		if !slices.Contains(environmentIDs, report.EnvironmentID) {
@@ -596,7 +603,9 @@ func (s *Server) loadFeedbackFixView(ctx context.Context, reportList []store.Fee
 		}
 		task, isMerged := byTask[report.FixTaskID]
 		in := reports.FixStatusInput{Report: report, Merged: isMerged}
-		if isMerged && store.FeedbackCommitID(task.MergeCommit) {
+		// A reply message takes only the merge fact: no live status, no
+		// kept answer, and no fix check (invariant 37).
+		if isMerged && store.FeedbackCommitID(task.MergeCommit) && !report.IsReplyMessage() {
 			if haveInputs {
 				statuses, pending, missing := feedback.TaskStatuses(feedbackFixEnvironmentInputs(inputs, report.EnvironmentID), task)
 				if len(statuses) > 0 {

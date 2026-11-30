@@ -55,6 +55,16 @@ type inboxReportView struct {
 	// InInboxReason is why the report is in the Inbox: new, reopened, or
 	// came_back (component-feedback-reports invariant 19).
 	InInboxReason string `json:"in_inbox_reason"`
+	// Reply is set only for a message from a reply link, whose environment
+	// is null (component-feedback-reports invariants 35 and 38).
+	Reply *inboxReportReplyView `json:"reply"`
+}
+
+// inboxReportReplyView is the served reply member of a reply message. The
+// line prints none of its members: it only marks the report as a message
+// from a reply link.
+type inboxReportReplyView struct {
+	LinkID string `json:"link_id"`
 }
 
 // inboxReportReasons are the fixed phrases the terminal line prints after a
@@ -212,7 +222,9 @@ func writeInbox(w io.Writer, page inboxPage, total string, listActs bool) error 
 // why it is in the Inbox when it was reopened or seen on a build with the
 // fix, environment, and summary, labelled as untrusted data
 // (feature-production-feedback-listening FR-5;
-// feature-production-feedback-fixes FX-2). The environment name and the
+// feature-production-feedback-fixes FX-2). A message from a reply link has no
+// environment, and its line says "message from a reply link" in its place
+// (component-feedback-reports invariant 38). The environment name and the
 // summary are quoted with escapes, so a line break, a tab, a terminal escape
 // sequence, another control character, or a direction mark in them prints
 // as an escape and never starts a line or changes the terminal. The kind and
@@ -221,13 +233,17 @@ func inboxReportLine(kind string, report inboxReportView) string {
 	if kind == "" {
 		kind = "feedback_report"
 	}
-	environment := report.Environment.Name
-	if environment == "" {
-		environment = report.Environment.ID
-	}
 	reason := ""
 	if phrase, ok := inboxReportReasons[report.InInboxReason]; ok {
 		reason = " " + phrase + ","
+	}
+	if report.Reply != nil {
+		return fmt.Sprintf("  %s %s%s message from a reply link: untrusted summary %s",
+			terminalToken(kind), terminalToken(report.ID), reason, strconv.QuoteToASCII(report.Summary))
+	}
+	environment := report.Environment.Name
+	if environment == "" {
+		environment = report.Environment.ID
 	}
 	return fmt.Sprintf("  %s %s%s environment %s: untrusted summary %s",
 		terminalToken(kind), terminalToken(report.ID), reason, strconv.QuoteToASCII(environment), strconv.QuoteToASCII(report.Summary))

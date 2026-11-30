@@ -14,6 +14,11 @@ const (
 	FixQuietSinceLive = "quiet_since_live"
 	FixCameBack       = "came_back"
 	FixUnknown        = "unknown"
+	// FixNoEnvironment is the state of a reply message, which has no
+	// environment, so Conveyor follows it no further than the merge
+	// (component-feedback-reports invariant 37; req-production-feedback
+	// AC-8.5).
+	FixNoEnvironment = "no_environment"
 )
 
 // FixStatus is the served fix status of a report that has a fix task.
@@ -43,8 +48,11 @@ type FixStatusInput struct {
 }
 
 // DeriveFixStatus is the one function of component-feedback-reports
-// invariant 30. It does no I/O. A report with no fix task has no status.
-// Otherwise the state is the first of these that holds:
+// invariant 30. It does no I/O. A report with no fix task has no status. A
+// reply message with a fix task has the state no_environment, the merge
+// fact as fix_merged, and pending false, and reads no live status and no
+// check (invariant 37). For any other report the state is the first of these
+// that holds:
 //
 //  1. not_live_yet with fix_merged false: the fix task is not merged. A fix
 //     task closed without merging stays here.
@@ -64,6 +72,9 @@ type FixStatusInput struct {
 func DeriveFixStatus(in FixStatusInput) *FixStatus {
 	if in.Report.FixTaskID == "" {
 		return nil
+	}
+	if in.Report.IsReplyMessage() {
+		return &FixStatus{State: FixNoEnvironment, FixMerged: in.Merged}
 	}
 	if !in.Merged {
 		return &FixStatus{State: FixNotLiveYet}

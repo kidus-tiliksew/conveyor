@@ -612,7 +612,7 @@ test-artifacts:
 # validation remains make test and CI.
 .PHONY: test-feedback-live-status
 test-feedback-live-status:
-	CONVEYOR_TEST_DATABASE_URL= CONVEYOR_TEST_SINGLESTORE_URL= $(VALIDATION_CHILD_ENV) go test ./internal/feedback -count=1
+	CONVEYOR_TEST_DATABASE_URL= CONVEYOR_TEST_SINGLESTORE_URL= $(VALIDATION_CHILD_ENV) go test ./internal/feedback ./internal/reports -count=1
 	CONVEYOR_TEST_DATABASE_URL= CONVEYOR_TEST_SINGLESTORE_URL= $(VALIDATION_CHILD_ENV) go test ./internal/httpapi -run 'TestFeedback|TestMCPCrate|TestMCPFeedbackReport|TestMCPToolsListRequiresAuthAndPublishesLifecycle' -count=1
 	CONVEYOR_TEST_DATABASE_URL= CONVEYOR_TEST_SINGLESTORE_URL= $(VALIDATION_CHILD_ENV) go test ./internal/store -run 'TestMemoryConformance/FeedbackReport' -count=1
 	CONVEYOR_TEST_DATABASE_URL= CONVEYOR_TEST_SINGLESTORE_URL= $(VALIDATION_CHILD_ENV) go test ./cmd/conveyor -run 'TestInbox' -count=1

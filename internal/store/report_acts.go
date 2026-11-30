@@ -102,6 +102,11 @@ type FeedbackReportQuery struct {
 	TaskID        string
 	CrateID       string
 	NoCrate       bool
+	// NoEnvironment is nil when the query does not state it. True selects
+	// the reports with no environment, the reply messages, and false selects
+	// the others. True together with EnvironmentID is refused
+	// (component-feedback-reports invariant 21).
+	NoEnvironment *bool
 	Limit         int
 	Offset        int
 	// RefuseAbove, when positive, bounds the selection: when the filters
@@ -171,7 +176,12 @@ type FeedbackReportDetails struct {
 	Tasks        map[string]FeedbackReportTaskRef
 	Crates       map[string]FeedbackReportCrateRef
 	Environments map[string]FeedbackReportEnvironment
-	ReadAt       time.Time
+	// Replies holds, by reply link ID, the link of each reply message with
+	// its revocation and its crate, read with the reports. A link the
+	// workspace does not hold has no entry (component-feedback-reports
+	// invariants 35 and 36).
+	Replies map[string]FeedbackReportReply
+	ReadAt  time.Time
 }
 
 type feedbackReadClockKey struct{}
@@ -195,7 +205,8 @@ func FeedbackReadClock(ctx context.Context) time.Time {
 // NewFeedbackReportDetails answers details with every map empty.
 func NewFeedbackReportDetails() FeedbackReportDetails {
 	return FeedbackReportDetails{Links: map[string][]FeedbackReportLink{}, Notes: map[string][]FeedbackReportNote{},
-		Tasks: map[string]FeedbackReportTaskRef{}, Crates: map[string]FeedbackReportCrateRef{}, Environments: map[string]FeedbackReportEnvironment{}}
+		Tasks: map[string]FeedbackReportTaskRef{}, Crates: map[string]FeedbackReportCrateRef{}, Environments: map[string]FeedbackReportEnvironment{},
+		Replies: map[string]FeedbackReportReply{}}
 }
 
 // ReportReadStore keeps the reads and the acts of reports for people
@@ -274,6 +285,9 @@ type ReportReadStore interface {
 func NormalizeFeedbackReportQuery(query FeedbackReportQuery) (FeedbackReportQuery, error) {
 	if query.State != FeedbackReportOpen && query.State != FeedbackReportClosed {
 		return FeedbackReportQuery{}, fmt.Errorf("a report query needs the state open or closed")
+	}
+	if query.NoEnvironment != nil && *query.NoEnvironment && query.EnvironmentID != "" {
+		return FeedbackReportQuery{}, ErrFeedbackReportFilterConflict
 	}
 	if query.RefuseAbove < 0 {
 		return FeedbackReportQuery{}, fmt.Errorf("a report query needs a RefuseAbove of 0 or more")
@@ -551,7 +565,9 @@ func PlanFeedbackReportAct(report FeedbackReport, stored []FeedbackReportLink, a
 	}
 	at := EnvironmentTime(act.At)
 	write := FeedbackReportActWrite{Report: report}
-	payload := map[string]any{"report_id": report.ID, "environment_id": report.EnvironmentID}
+	// The payload names the environment only when the report has one
+	// (component-feedback-reports invariant 20).
+	payload := feedbackReportPayload(report)
 	kind := ""
 	held := map[string]bool{}
 	for _, link := range stored {

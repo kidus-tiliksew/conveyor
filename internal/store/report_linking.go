@@ -450,7 +450,7 @@ func PlanFeedbackReportLinking(report FeedbackReport, stored []FeedbackReportLin
 		write.Notes = append(write.Notes, FeedbackReportNoteRow{ID: FeedbackReportNoteID(report.ID, i+1), Note: note})
 	}
 	write.Event = core.Event{Kind: FeedbackReportLinkedEvent, ActorID: system.ID, ActorRole: system.Role, At: at,
-		Payload: core.JSONPayload(map[string]any{"report_id": report.ID, "environment_id": report.EnvironmentID, "task_ids": named})}
+		Payload: feedbackReportPayloadJSON(report, map[string]any{"task_ids": named})}
 	return write
 }
 

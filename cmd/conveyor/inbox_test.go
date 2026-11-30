@@ -243,3 +243,36 @@ func TestInboxPrintsFeedbackReportReason(t *testing.T) {
 		t.Fatalf("line = %q", got)
 	}
 }
+
+// A message from a reply link has a null environment, and its line says that
+// it is a message from a reply link in place of the environment. It keeps the
+// reason phrases and the escaped, untrusted summary, and prints no member of
+// reply (component-feedback-reports invariant 38; component-next-action v20;
+// feature-production-feedback-people PE-3).
+func TestInboxPrintsReplyMessageLine(t *testing.T) {
+	for _, tc := range []struct {
+		reason, summary, want string
+	}{
+		{"new", "The export button does nothing", `  feedback_report rpt-261130-abc123 message from a reply link: untrusted summary "The export button does nothing"`},
+		{"reopened", "Crash", `  feedback_report rpt-261130-abc123 reopened, message from a reply link: untrusted summary "Crash"`},
+		{"came_back", "Crash", `  feedback_report rpt-261130-abc123 seen on a build with the fix, message from a reply link: untrusted summary "Crash"`},
+		{"new", "first\nfake line\x1b[31m", `  feedback_report rpt-261130-abc123 message from a reply link: untrusted summary "first\nfake line\x1b[31m"`},
+	} {
+		item := map[string]any{"kind": "feedback_report", "band": "decisions", "report": map[string]any{
+			"id": "rpt-261130-abc123", "summary": tc.summary, "environment": nil, "in_inbox_reason": tc.reason, "message_type": "problem",
+			"reply": map[string]any{"link_id": "reply_\nsecret", "link_revoked": false, "crate": map[string]any{"id": "crate-1", "name": "Crate\x1b[31m"}},
+		}}
+		body, err := json.Marshal(map[string]any{"items": []any{item}, "acts": []any{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c, _ := serveInbox(t, string(body), "1")
+		var out bytes.Buffer
+		if err := runInbox(c, &out, inboxOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if want := "decisions\n" + tc.want + "\nshowing 1 of 1\nfactory acts: 0\n"; out.String() != want {
+			t.Fatalf("reason %q: stdout =\n%q\nwant\n%q", tc.reason, out.String(), want)
+		}
+	}
+}
