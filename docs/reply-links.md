@@ -146,6 +146,13 @@ the proxy's address. Then every sender shares one source address, and the
 rule of 20 requests a minute limits all senders together. Name the proxy in
 `CONVEYOR_TRUSTED_PROXIES` to count each sender by its own address.
 
+Naming the proxy is not enough by itself. The named proxy must also add the
+address of the sender it got the request from to the end of `X-Forwarded-For`.
+Conveyor reads that header from the right and uses the first address that is
+not a named proxy. When a named proxy sends no `X-Forwarded-For`, or a
+malformed one, Conveyor uses the proxy's address, and senders again share the
+20-request budget.
+
 ## Closing a crate
 
 Closing a crate revokes its active link in the same write, with the person who

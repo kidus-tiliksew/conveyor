@@ -719,7 +719,8 @@ func TestFeedbackReplyLinkRateRules(t *testing.T) {
 	}
 	refusals := map[string]refusal{}
 	var mu sync.Mutex
-	keep := func(name string, response *httptest.ResponseRecorder) {
+	keep := func(t *testing.T, name string, response *httptest.ResponseRecorder) {
+		t.Helper()
 		requireReplyStatus(t, name, response, http.StatusTooManyRequests)
 		mu.Lock()
 		defer mu.Unlock()
@@ -737,7 +738,7 @@ func TestFeedbackReplyLinkRateRules(t *testing.T) {
 			}
 		}
 		h.clock.advance(replyLinkSourceWindow - time.Nanosecond)
-		keep("source", h.form(""))
+		keep(t, "source", h.form(""))
 		requireReplyStatus(t, "message past the source budget", h.send(h.link.Value, "", "late"), http.StatusTooManyRequests)
 		if sources, _, _ := h.counts(replyLinkSourceKey("192.0.2.1"), h.link.ID); sources != replyLinkSourceBudget {
 			t.Fatalf("a refused request counted: %d", sources)
@@ -755,7 +756,7 @@ func TestFeedbackReplyLinkRateRules(t *testing.T) {
 			requireReplyStatus(t, "message", h.send(h.link.Value, "", fmt.Sprintf("m%d", i)), http.StatusAccepted)
 		}
 		h.clock.advance(replyLinkPairWindow - time.Nanosecond)
-		keep("pair", h.send(h.link.Value, "", "refused"))
+		keep(t, "pair", h.send(h.link.Value, "", "refused"))
 		requireReplyStatus(t, "another source", h.send(h.link.Value, "192.0.2.2:1", "other"), http.StatusAccepted)
 		_, otherLink := h.newLink("Other")
 		requireReplyStatus(t, "another link", h.send(otherLink.Value, "", "elsewhere"), http.StatusAccepted)
@@ -775,7 +776,7 @@ func TestFeedbackReplyLinkRateRules(t *testing.T) {
 			requireReplyStatus(t, "message", h.send(h.link.Value, source, fmt.Sprintf("m%d", i)), http.StatusAccepted)
 		}
 		h.clock.advance(replyLinkLinkWindow - time.Nanosecond)
-		keep("link", h.send(h.link.Value, "192.0.2.99:1", "refused"))
+		keep(t, "link", h.send(h.link.Value, "192.0.2.99:1", "refused"))
 		if _, pairs, links := h.counts(replyLinkSourceKey("192.0.2.99"), h.link.ID); pairs != 0 || links != replyLinkLinkBudget {
 			t.Fatalf("pair=%d link=%d after the refusal", pairs, links)
 		}
@@ -793,7 +794,7 @@ func TestFeedbackReplyLinkRateRules(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		keep("limit", h.send(h.link.Value, "", "one too many"))
+		keep(t, "limit", h.send(h.link.Value, "", "one too many"))
 		if stored := h.stored(); len(stored) != store.MaxReplyMessagesInInbox {
 			t.Fatalf("stored %d", len(stored))
 		}
@@ -1105,6 +1106,8 @@ func TestFeedbackReplyLinkLogs(t *testing.T) {
 			func() *httptest.ResponseRecorder { return h.send(h.link.Value, "", text) }, http.StatusNotFound},
 	}
 	for _, c := range cases {
+		// Each case checks only the lines its own request wrote.
+		before := len(logs.String())
 		c.set()
 		response := c.send()
 		h.double.digestErr, h.double.crateErr, h.double.recordErr = nil, nil, nil
@@ -1112,8 +1115,8 @@ func TestFeedbackReplyLinkLogs(t *testing.T) {
 		if c.status == http.StatusInternalServerError && response.Body.String() != "internal server error\n" {
 			t.Fatalf("%s: body = %q, want the generic 500", c.name, response.Body)
 		}
-		if !strings.Contains(logs.String(), c.want) {
-			t.Fatalf("%s: no line holding %s:\n%s", c.name, c.want, logs.String())
+		if written := logs.String()[before:]; !strings.Contains(written, c.want) {
+			t.Fatalf("%s: no line holding %s in this request's output:\n%s", c.name, c.want, written)
 		}
 	}
 	for _, line := range strings.Split(logs.String(), "\n") {
@@ -1165,7 +1168,10 @@ func TestFeedbackReplyLinkArrivalTime(t *testing.T) {
 	}
 	stored := h.stored()
 	want := store.EnvironmentTime(arrived).Format(time.RFC3339Nano)
-	if len(stored) != 1 || stored[0]["first_seen"] != want || stored[0]["last_seen"] != want {
+	if len(stored) != 1 {
+		t.Fatalf("stored %d reports, want 1", len(stored))
+	}
+	if stored[0]["first_seen"] != want || stored[0]["last_seen"] != want {
 		t.Fatalf("stored first_seen=%v last_seen=%v, want %s", stored[0]["first_seen"], stored[0]["last_seen"], want)
 	}
 }
