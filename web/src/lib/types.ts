@@ -2774,6 +2774,19 @@ export interface FeedbackReportEnvironment {
   last_signal_at: string | null
 }
 
+// The type a person chose for a reply message.
+export type FeedbackReportMessageType = 'problem' | 'request'
+
+// The reply link a reply message came through: its ID, whether it is revoked
+// now, and the crate it belongs to (component-feedback-reports v9 invariant
+// 36). It still names that crate after a person removes the report's link to
+// the crate.
+export interface FeedbackReportReply {
+  link_id: string
+  link_revoked: boolean
+  crate: FeedbackReportCrateRef
+}
+
 export interface FeedbackReportVersion {
   repository: string | null
   commit: string | null
@@ -2855,7 +2868,14 @@ export interface FeedbackReport {
   kind: FeedbackReportKind | string
   key: string
   summary: string
-  environment: FeedbackReportEnvironment
+  // Null for a reply message: a message that a person sent through a crate's
+  // reply link has no environment (component-feedback-reports v9 invariant
+  // 35). A report is a reply message by this null alone, never by its kind.
+  environment: FeedbackReportEnvironment | null
+  // Served for a reply message alone, and left out for every other report
+  // (component-feedback-reports v9, Public surfaces).
+  message_type?: FeedbackReportMessageType | string
+  reply?: FeedbackReportReply
   service: string | null
   count: number
   first_seen: string
@@ -2888,12 +2908,14 @@ export interface FeedbackReport {
 // Why an open report is in the Inbox (component-feedback-reports invariant 19).
 export type FeedbackReportInboxReason = 'new' | 'reopened' | 'came_back'
 
-export type FeedbackFixState = 'not_live_yet' | 'quiet_since_live' | 'came_back' | 'unknown'
+export type FeedbackFixState = 'not_live_yet' | 'quiet_since_live' | 'came_back' | 'unknown' | 'no_environment'
 
 // The fix status of a report that has a fix task (component-feedback-reports
 // invariant 30). `live_since` is served only for `quiet_since_live`, and
 // `reason` only for `unknown`. `pending` is true exactly while the reason is
-// `pending`.
+// `pending`. A reply message has the state `no_environment` with the merge
+// fact in `fix_merged`, `pending` false, and no other member (v9 invariant
+// 37).
 export interface FeedbackFixStatus {
   state: FeedbackFixState | string
   fix_merged: boolean
@@ -2909,6 +2931,10 @@ export interface FeedbackReportFilter {
   task_id?: string
   crate_id?: string
   no_crate?: boolean
+  // True selects the reports with no environment, the reply messages, and
+  // false selects the others. Left out, the list holds both (v9 invariant
+  // 21). The server refuses true together with `environment_id`.
+  no_environment?: boolean
 }
 
 export interface FeedbackReportPage {

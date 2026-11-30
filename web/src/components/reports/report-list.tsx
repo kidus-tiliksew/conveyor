@@ -21,6 +21,16 @@ export function reportPending(report: FeedbackReport) {
 }
 
 /**
+ * True for an open report that has an environment: only such a report asks
+ * for the 60-second read of invariant 27, because a later entry can change
+ * its count and times with no event. A reply message stands alone and takes
+ * no later entry (component-feedback-reports v9 invariants 27 and 36).
+ */
+export function reportNeedsTimedRead(report: FeedbackReport) {
+  return report.state === 'open' && report.environment !== null
+}
+
+/**
  * One page of a report list and its refresh (component-feedback-reports
  * invariants 26 and 27). The page is one read of 50 reports at the shown
  * offset, so every report it shows comes from one answer, and the served
@@ -31,7 +41,9 @@ export function reportPending(report: FeedbackReport) {
  *
  * - A frame of the workspace stream refreshes it through the
  *   `['feedback-reports', workspace]` prefix. While it shows at least one
- *   open report and the tab is visible it reads again every 60 seconds.
+ *   open report that has an environment and the tab is visible it reads
+ *   again every 60 seconds. A list of reply messages alone sets no such
+ *   timer.
  *   While a served report carries `links_pending`, or a `fix_status` whose
  *   `pending` is true, it reads again after 10 seconds, at most six times in
  *   a row. The two share those six reads, so no second timer runs. A read
@@ -72,7 +84,7 @@ export function useReportList(filter: FeedbackReportFilter) {
   const servedOffset = page?.offset ?? offset
   useLiveStatusRefresh({
     queryKey,
-    shown: items.filter((report) => report.state === 'open').length,
+    shown: items.filter(reportNeedsTimedRead).length,
     pending: items.some(reportPending),
     hasAnswer: page !== undefined,
     dataUpdatedAt: reports.dataUpdatedAt,
@@ -208,22 +220,49 @@ export function TaskReports({ taskId }: { taskId: string }) {
 }
 
 /**
- * The crate's open reports, each with the member task it belongs to the crate
- * through, or the crate link itself (component-feedback-reports invariants 21
- * and 26; req-production-feedback AC-6.2). A task the cards name opens in the
- * crate page's task sheet, as the crate's own task links do
+ * The crate's open reports that have an environment, each with the member
+ * task it belongs to the crate through, or the crate link itself
+ * (component-feedback-reports v9 invariants 21, 26, and 38;
+ * req-production-feedback AC-6.2). The read states `no_environment` false, so
+ * a reply message shows only in `CrateReplyMessages`. A task the cards name
+ * opens in the crate page's task sheet, as the crate's own task links do
  * (component-crates invariant 37).
  */
 export function CrateReports({ crateId }: { crateId: string }) {
   return (
     <ReportTaskLinkContext.Provider value={CrateTaskLink}>
       <ReportList
-        filter={{ crate_id: crateId }}
+        filter={{ crate_id: crateId, no_environment: false }}
         label="Open reports of this crate"
         quiet
         heading={
           <h2 data-crate-reports className="text-sm font-semibold">
             Open reports
+          </h2>
+        }
+        extra={(report) => <CrateMembership report={report} crateId={crateId} />}
+      />
+    </ReportTaskLinkContext.Provider>
+  )
+}
+
+/**
+ * The crate's open reply messages in a list of their own, under the crate's
+ * other reports (component-feedback-reports v9 invariant 38;
+ * req-production-feedback AC-6.2). Membership comes from the served links, as
+ * for every report of the crate. An empty list shows nothing, and a list of
+ * reply messages alone sets no 60-second read (invariant 27).
+ */
+export function CrateReplyMessages({ crateId }: { crateId: string }) {
+  return (
+    <ReportTaskLinkContext.Provider value={CrateTaskLink}>
+      <ReportList
+        filter={{ crate_id: crateId, no_environment: true }}
+        label="Open messages from reply links"
+        quiet
+        heading={
+          <h2 data-crate-reply-messages className="text-sm font-semibold">
+            Messages from reply links
           </h2>
         }
         extra={(report) => <CrateMembership report={report} crateId={crateId} />}

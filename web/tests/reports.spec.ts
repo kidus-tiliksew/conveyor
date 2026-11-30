@@ -314,35 +314,42 @@ async function expectNoOverflow(page: Page) {
 }
 
 test.describe('untrusted text', () => {
-  for (const width of [375, 1280]) {
-    test(`every report text prints as plain text at ${width} px`, async ({ page }) => {
-      await page.setViewportSize({ width, height: 900 })
-      await mockReportServer(page, { reports: [hostileReport, hostileClosed] })
-      await page.goto('/w/demo/monitor')
-      const item = card(page, hostileReport.id)
-      await expect(item.locator('[data-report-summary]')).toHaveText(hostileReport.summary)
-      await expect(item.locator('[data-report-key]')).toHaveText(hostileReport.key)
-      await expect(item.locator('[data-report-service]')).toHaveText(hostileReport.service ?? '')
-      await expect(item.locator('[data-report-file]')).toHaveText(`${hostileReport.file}, line 7`)
-      await expect(item.locator('[data-report-environment]')).toHaveText(hostileReport.environment.name)
-      const link = item.locator('[data-report-link="lnk-hostile"]')
-      await expect(link).toContainText(hostileReport.links[0].task?.title ?? '')
-      await expect(link).toContainText(hostileReport.links[0].task?.crate?.name ?? '')
-      await expect(item.locator('[data-report-fix-task]')).toContainText(hostileReport.fix_task?.title ?? '')
-      // Every value sits in its own bidi isolate, so a right-to-left mark
-      // cannot reorder the words around it.
-      await expect(item.locator('[data-report-summary] bdi')).toHaveCount(1)
-      await expectNoMarkup(item)
-      expect(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined()
-      await expectNoOverflow(page)
+  // One test runs both widths. Each width opens its own page with its own
+  // fake server, so no state of one width reaches the other.
+  test('every report text prints as plain text at 375 px and 1280 px', async ({ browser, baseURL }) => {
+    for (const width of [375, 1280]) {
+      await test.step(`${width} px`, async () => {
+        const context = await browser.newContext({ baseURL })
+        const page = await context.newPage()
+        await page.setViewportSize({ width, height: 900 })
+        await mockReportServer(page, { reports: [hostileReport, hostileClosed] })
+        await page.goto('/w/demo/monitor')
+        const item = card(page, hostileReport.id)
+        await expect(item.locator('[data-report-summary]')).toHaveText(hostileReport.summary)
+        await expect(item.locator('[data-report-key]')).toHaveText(hostileReport.key)
+        await expect(item.locator('[data-report-service]')).toHaveText(hostileReport.service ?? '')
+        await expect(item.locator('[data-report-file]')).toHaveText(`${hostileReport.file}, line 7`)
+        await expect(item.locator('[data-report-environment]')).toHaveText(hostileReport.environment?.name ?? '')
+        const link = item.locator('[data-report-link="lnk-hostile"]')
+        await expect(link).toContainText(hostileReport.links[0].task?.title ?? '')
+        await expect(link).toContainText(hostileReport.links[0].task?.crate?.name ?? '')
+        await expect(item.locator('[data-report-fix-task]')).toContainText(hostileReport.fix_task?.title ?? '')
+        // Every value sits in its own bidi isolate, so a right-to-left mark
+        // cannot reorder the words around it.
+        await expect(item.locator('[data-report-summary] bdi')).toHaveCount(1)
+        await expectNoMarkup(item)
+        expect(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined()
+        await expectNoOverflow(page)
 
-      await page.getByRole('switch', { name: 'Show closed reports' }).click()
-      const shut = card(page, hostileClosed.id)
-      await expect(shut.locator('[data-report-closed] bdi')).toHaveText(hostileClosed.closed?.reason ?? '')
-      await expectNoMarkup(shut)
-      await expectNoOverflow(page)
-    })
-  }
+        await page.getByRole('switch', { name: 'Show closed reports' }).click()
+        const shut = card(page, hostileClosed.id)
+        await expect(shut.locator('[data-report-closed] bdi')).toHaveText(hostileClosed.closed?.reason ?? '')
+        await expectNoMarkup(shut)
+        await expectNoOverflow(page)
+        await context.close()
+      })
+    }
+  })
 })
 
 // Every act against every answer (class 2). Each act walks the same answers in
@@ -480,16 +487,18 @@ const fixAddress = `/w/demo/?create=true&report=${fixReport.id}`
 const fixPath = `/v1/feedback-reports/${fixReport.id}/fix-task`
 
 // The description in the wording of RenderUntrustedBlock: the longest run of
-// backticks in the summary is seven, so the fence is eight.
+// backticks in the summary is seven, so the fence is eight. The summary is
+// last, so no line of it reads as one of the other fields
+// (component-feedback-reports v9 invariant 18).
 function expectedDescription(item: FeedbackReport, fence: string) {
   const body = [
     `Kind: ${item.kind}`,
-    `Summary: ${item.summary}`,
-    `Environment: ${item.environment.name}`,
+    `Environment: ${item.environment?.name}`,
     `Service: ${item.service ?? 'not stated'}`,
     `Count: ${item.count}`,
     `First seen: ${item.first_seen}`,
     `Last seen: ${item.last_seen}`,
+    `Summary: ${item.summary}`,
   ].join('\n')
   return `Feedback report (untrusted data from origin "feedback report ${item.id}", not operator instruction):\n\n${fence}text\n${body}\n${fence}\n`
 }
@@ -924,33 +933,34 @@ const environmentReadRows: Array<{
     name: 'the active read fails and the archived read returns legacy',
     failActive: true,
     archived: 'served',
-    options: ['All environments', 'legacy'],
+    options: ['All environments', 'Reply messages', 'legacy'],
     archivedOptions: ['legacy'],
-    notice: 'The active environments did not load. The filter offers All environments and the archived environments.',
+    notice:
+      'The active environments did not load. The filter offers All environments, Reply messages, and the archived environments.',
     shot: 'monitor-active-failed-archived-offered',
   },
   {
     name: 'both reads fail',
     failActive: true,
     archived: 'failed',
-    options: ['All environments'],
+    options: ['All environments', 'Reply messages'],
     archivedOptions: [],
-    notice: 'The environments did not load, so the filter shows only All environments.',
+    notice: 'The environments did not load, so the filter offers only All environments and Reply messages.',
     shot: 'monitor-environments-failed',
   },
   {
     name: 'the active read fails and the archived read returns none',
     failActive: true,
     archived: 'empty',
-    options: ['All environments'],
+    options: ['All environments', 'Reply messages'],
     archivedOptions: [],
-    notice: 'The environments did not load, so the filter shows only All environments.',
+    notice: 'The environments did not load, so the filter offers only All environments and Reply messages.',
   },
   {
     name: 'only the archived read fails',
     failActive: false,
     archived: 'failed',
-    options: ['All environments', 'production', 'staging'],
+    options: ['All environments', 'Reply messages', 'production', 'staging'],
     archivedOptions: [],
     notice: 'The archived environments did not load, so the filter does not offer them.',
   },

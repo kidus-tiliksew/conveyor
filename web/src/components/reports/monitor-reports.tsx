@@ -14,8 +14,15 @@ import { ReportList } from './report-list'
  * The workspace's reports on the Monitor page, newest `last_seen` first, with
  * a filter by environment, a filter for reports that belong to no crate, and
  * a switch to closed reports (component-feedback-reports invariant 26;
- * req-production-feedback AC-6.3). The filters live in the address.
+ * req-production-feedback AC-6.3). The filters live in the address. The
+ * environment filter has one more choice, Reply messages, that selects the
+ * reports with no environment (v9 invariant 38).
  */
+
+// The value of the Reply messages choice. An environment ID never holds a
+// colon, so no environment can take this value.
+const REPLY_MESSAGES_CHOICE = ':reply-messages'
+
 export function MonitorReports() {
   const { workspace } = useWorkspaceSelection()
   const navigate = useNavigate()
@@ -85,11 +92,18 @@ export function MonitorReports() {
             </label>
             <Select
               id={`${id}-environment`}
-              value={search.environment ?? ''}
-              onChange={(event) => setSearch({ environment: event.target.value || undefined })}
+              value={search.no_environment ? REPLY_MESSAGES_CHOICE : (search.environment ?? '')}
+              onChange={(event) =>
+                setSearch(
+                  event.target.value === REPLY_MESSAGES_CHOICE
+                    ? { environment: undefined, no_environment: true }
+                    : { environment: event.target.value || undefined, no_environment: undefined },
+                )
+              }
               className="max-w-64 text-xs"
             >
               <option value="">All environments</option>
+              <option value={REPLY_MESSAGES_CHOICE}>Reply messages</option>
               {rows.map((row) => (
                 <option key={row.id} value={row.id}>
                   {row.name}
@@ -143,8 +157,8 @@ export function MonitorReports() {
         {environments.error != null && (
           <p role="status" className="text-xs text-failure">
             {archivedRows.length > 0
-              ? 'The active environments did not load. The filter offers All environments and the archived environments.'
-              : 'The environments did not load, so the filter shows only All environments.'}
+              ? 'The active environments did not load. The filter offers All environments, Reply messages, and the archived environments.'
+              : 'The environments did not load, so the filter offers only All environments and Reply messages.'}
           </p>
         )}
         {environments.error == null && archivedEnvironments.error != null && (
@@ -157,12 +171,15 @@ export function MonitorReports() {
             state: closed ? 'closed' : 'open',
             environment_id: search.environment,
             no_crate: search.no_crate === true,
+            // Only the Reply messages choice states the filter. Otherwise the
+            // list holds the reports with and without an environment.
+            no_environment: search.no_environment,
           }}
           label={closed ? 'Closed reports' : 'Open reports'}
           emptyText={
             closed
               ? 'No closed report matches these filters.'
-              : search.environment || search.no_crate
+              : search.environment || search.no_environment || search.no_crate
                 ? 'No open report matches these filters.'
                 : 'No open report. Reports appear here when a watcher sends one.'
           }

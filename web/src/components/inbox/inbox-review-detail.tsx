@@ -9,7 +9,8 @@ import { useLiveStatusRefresh } from '../feedback/use-live-status-refresh'
 import { feedbackReportQueryKey } from '../reports/query-keys'
 import { ReportCard, Untrusted } from '../reports/report-card'
 import { reportInboxReasonText } from '../reports/report-inbox-reason'
-import { reportPending } from '../reports/report-list'
+import { reportNeedsTimedRead, reportPending } from '../reports/report-list'
+import { isReplyMessage, REPLY_SOURCE_TEXT } from '../reports/report-text'
 import { reportActBlocked, useReportAct } from '../reports/use-report-act'
 import { withQuerySignal } from '../task/use-task-detail'
 import { DecisionDetail } from './decision-card'
@@ -95,7 +96,8 @@ const reportDetailKinds: Record<string, string> = {
  * they refresh every other copy, and the 60-second and pending reads of
  * invariant 27 time it: a pending link search and a pending fix status share
  * the six 10-second reads. The Inbox answer seeds it, and a newer Inbox
- * answer replaces an older read.
+ * answer replaces an older read. A reply message sets no 60-second read
+ * (v9 invariant 27).
  *
  * The header states why a reopened or returned report is in the Inbox, from
  * the served `in_inbox_reason` alone (invariant 33). A returned report says
@@ -130,7 +132,7 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
   const shown = query.data ?? report
   useLiveStatusRefresh({
     queryKey,
-    shown: shown.state === 'open' ? 1 : 0,
+    shown: reportNeedsTimedRead(shown) ? 1 : 0,
     pending: reportPending(shown),
     hasAnswer: query.data !== undefined,
     dataUpdatedAt: query.dataUpdatedAt,
@@ -151,6 +153,14 @@ function ReportDetail({ item, report, workspace }: { item: InboxItem; report: Fe
       <div className="min-h-0 min-w-0 flex-1 space-y-3 overflow-y-auto px-5 pb-5 pt-5">
         <div className="flex flex-wrap items-center gap-2">
           <KindPill kind="feedback_report" label={reportDetailKinds[shown.kind] ?? 'Production report'} />
+          {/* A reply message says where it came from in place of an
+              environment. A watcher's report keeps its header as it is
+              (component-feedback-reports v9 invariant 38). */}
+          {isReplyMessage(shown) && (
+            <span data-report-detail-reply-source className="text-xs text-muted">
+              {REPLY_SOURCE_TEXT}
+            </span>
+          )}
           {item.last_event_at && (
             <time
               data-report-entered

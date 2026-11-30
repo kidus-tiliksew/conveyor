@@ -8,6 +8,11 @@
  *   An ID that names no environment of the workspace is kept: the server
  *   answers it with an empty list, and the page says that the environment is
  *   not in the list.
+ * - `no_environment`: `true` selects the reply messages, the reports with no
+ *   environment (component-feedback-reports v9 invariant 38). Any other value
+ *   is dropped. An address that holds it together with `environment` keeps
+ *   only `no_environment`, because the server refuses the two together
+ *   (invariant 21).
  * - `no_crate`: `true` keeps the filter for reports that belong to no crate.
  *   Any other value is dropped.
  * - `show`: `closed` lists closed reports. Open is the default and is never
@@ -18,15 +23,20 @@
  */
 export interface MonitorSearch {
   environment?: string
+  no_environment?: true
   no_crate?: true
   show?: 'closed'
 }
 
 export function validateMonitorSearch(search: Record<string, unknown>): MonitorSearch {
+  const noEnvironment = search.no_environment === true || search.no_environment === 'true' ? true : undefined
   const environment =
-    typeof search.environment === 'string' && search.environment.trim() !== '' ? search.environment : undefined
+    !noEnvironment && typeof search.environment === 'string' && search.environment.trim() !== ''
+      ? search.environment
+      : undefined
   return {
     environment,
+    no_environment: noEnvironment,
     no_crate: search.no_crate === true || search.no_crate === 'true' ? true : undefined,
     show: search.show === 'closed' ? 'closed' : undefined,
   }

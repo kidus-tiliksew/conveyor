@@ -5,6 +5,7 @@ import { cn, fullTime } from '../../lib/utils'
 import { useWorkspaceSelection } from '../app-shell'
 import { Untrusted } from '../reports/report-card'
 import { reportInboxReasonText } from '../reports/report-inbox-reason'
+import { isReplyMessage, REPLY_SOURCE_TEXT } from '../reports/report-text'
 import { InlineMarkdown } from '../ui/markdown-prose'
 import { pullRequestLabel } from './decision-card'
 import { Kbd } from './inbox-keyboard'
@@ -137,6 +138,11 @@ function InboxRow({
               Markdown (component-feedback-reports invariant 5). */}
           {row.plain ? <Untrusted>{row.title}</Untrusted> : <InlineMarkdown>{row.title}</InlineMarkdown>}
         </span>
+        {row.source && (
+          <span data-row-reply-source className="mt-0.5 block text-xs text-muted">
+            {row.source}
+          </span>
+        )}
         {row.reason && (
           <span data-row-reason={row.reasonKey} className="mt-0.5 block text-xs text-muted">
             {row.reason}
@@ -203,6 +209,10 @@ function describeRow(item: InboxItem, now: number) {
     return {
       kind: reportRowKinds[report.kind] ?? 'Production report',
       title: reportRowTitle(report.summary),
+      // A reply message says where it came from in place of an environment;
+      // a watcher's report row stays as it is (component-feedback-reports v9
+      // invariant 38).
+      source: isReplyMessage(report) ? REPLY_SOURCE_TEXT : '',
       // Why a reopened or returned report is back, from the served reason
       // alone (component-feedback-reports invariant 33).
       reason: reportInboxReasonText(report.in_inbox_reason),
@@ -225,6 +235,7 @@ function describeRow(item: InboxItem, now: number) {
     return {
       kind,
       title: proposal.title,
+      source: '',
       reason: '',
       reasonKey: undefined,
       plain: false,
@@ -238,6 +249,7 @@ function describeRow(item: InboxItem, now: number) {
   return {
     kind: item.next_action?.label ?? 'Decision',
     title: item.task?.title ?? '',
+    source: '',
     reason: '',
     reasonKey: undefined,
     plain: false,

@@ -23,8 +23,11 @@ import {
   closeReasonLength,
   closeReasonProblem,
   deployText,
+  isReplyMessage,
+  messageTypeLabel,
   noteNamesDeploy,
   noteSentence,
+  REPLY_SOURCE_TEXT,
   reportKindLabel,
 } from './report-text'
 import { type ReportActState, useReportAct } from './use-report-act'
@@ -89,6 +92,16 @@ function countText(count: number) {
  * tasks. It prints what the served report holds and builds no check of its
  * own (invariant 21). `extra` is a line a page adds above the links, such as
  * the crate member a report belongs to through.
+ *
+ * A reply message, a report with no environment, prints "Message from a reply
+ * link" in place of the environment, its `message_type` in words, and the
+ * crate of its `reply`, which stays the crate it came through after a person
+ * removes its link to that crate. When that link is revoked now, the card says
+ * that the message came through a link that was replaced or revoked. It prints
+ * no key, no listening state, and no sentence about evidence or about a task
+ * that explains the report. Its links and acts print as for any report
+ * (component-feedback-reports v9 invariants 36 and 38;
+ * req-production-feedback AC-6.2).
  */
 export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: ReactNode }) {
   const { workspace } = useWorkspaceSelection()
@@ -98,11 +111,14 @@ export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: 
   const open = report.state === 'open'
   const deploysWithNoTask = report.notes.filter((note) => note.kind === 'no_task_deploy')
   const otherNotes = report.notes.filter((note) => note.kind !== 'no_task_deploy')
+  const environment = report.environment
+  const reply = isReplyMessage(report)
   return (
     <article
       aria-labelledby={summaryId}
       data-report-card={report.id}
       data-report-state={report.state}
+      data-report-reply={reply || undefined}
       className="min-w-0 space-y-3 rounded-lg border border-border bg-card px-3.5 py-3 text-sm"
     >
       <header className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
@@ -118,10 +134,33 @@ export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: 
         <Untrusted>{report.summary}</Untrusted>
       </p>
       <dl className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-xs">
-        <dt className="text-faint">Environment</dt>
-        <dd data-report-environment className="min-w-0">
-          <Untrusted>{report.environment.name}</Untrusted>
-        </dd>
+        {environment ? (
+          <>
+            <dt className="text-faint">Environment</dt>
+            <dd data-report-environment className="min-w-0">
+              <Untrusted>{environment.name}</Untrusted>
+            </dd>
+          </>
+        ) : (
+          <>
+            <dt className="text-faint">Source</dt>
+            <dd data-report-reply-source className="min-w-0">
+              {REPLY_SOURCE_TEXT}
+            </dd>
+            <dt className="text-faint">Type</dt>
+            <dd data-report-message-type className="min-w-0">
+              <Untrusted>{messageTypeLabel(report.message_type)}</Untrusted>
+            </dd>
+            {report.reply && (
+              <>
+                <dt className="text-faint">Crate</dt>
+                <dd data-report-reply-crate className="min-w-0">
+                  <Untrusted>{report.reply.crate.name}</Untrusted>
+                </dd>
+              </>
+            )}
+          </>
+        )}
         <dt className="text-faint">Service</dt>
         <dd data-report-service className="min-w-0">
           {report.service === null ? (
@@ -138,10 +177,16 @@ export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: 
         <dd data-report-last-seen>
           <ServedTime value={report.last_seen} />
         </dd>
-        <dt className="text-faint">Key</dt>
-        <dd data-report-key className="min-w-0 font-mono">
-          <Untrusted>{report.key}</Untrusted>
-        </dd>
+        {/* A reply message's key is its own ID, so the card prints none
+            (component-feedback-reports v9 invariant 38). */}
+        {!reply && (
+          <>
+            <dt className="text-faint">Key</dt>
+            <dd data-report-key className="min-w-0 font-mono">
+              <Untrusted>{report.key}</Untrusted>
+            </dd>
+          </>
+        )}
         {report.file !== null && (
           <>
             <dt className="text-faint">File</dt>
@@ -155,8 +200,13 @@ export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: 
       {/* Only the served false says that no watcher is listening, with the
           served last signal time (component-feedback-reports invariant 22;
           req-production-feedback AC-2.2). */}
-      {report.environment.listening === false && (
-        <WatcherState listening={false} lastSignalAt={report.environment.last_signal_at} className="text-xs" />
+      {environment?.listening === false && (
+        <WatcherState listening={false} lastSignalAt={environment.last_signal_at} className="text-xs" />
+      )}
+      {report.reply?.link_revoked === true && (
+        <p data-report-reply-revoked className="text-xs text-muted">
+          This message came through a reply link that was replaced or revoked.
+        </p>
       )}
       {!open && report.closed && (
         <p data-report-closed className="text-xs text-muted">
@@ -172,50 +222,62 @@ export function ReportCard({ report, extra }: { report: FeedbackReport; extra?: 
         </p>
       )}
       {extra}
-      <section aria-label="Links" className="min-w-0 space-y-2">
-        {report.links_pending && (
-          <p data-report-links-pending className="text-xs text-muted">
-            Conveyor still looks for tasks to link to this report.
-          </p>
-        )}
-        {report.links.length === 0 ? (
-          <div data-report-no-link className="space-y-1 text-xs">
-            <p>No task explains this report.</p>
-            {deploysWithNoTask.length > 0 && (
-              <ul className="space-y-0.5 text-muted">
-                {deploysWithNoTask.map((note, index) => (
-                  <NoteLine key={`no-task-${index}`} note={note} />
+      {/* A reply message whose crate link was removed has nothing to list
+          here, so the card leaves the part out. */}
+      {(!reply || report.links.length > 0 || report.links_pending || otherNotes.length > 0) && (
+        <section aria-label="Links" className="min-w-0 space-y-2">
+          {report.links_pending && (
+            <p data-report-links-pending className="text-xs text-muted">
+              Conveyor still looks for tasks to link to this report.
+            </p>
+          )}
+          {reply ? (
+            report.links.length > 0 && (
+              <ul className="space-y-2">
+                {report.links.map((link) => (
+                  <LinkRow key={link.id} report={report} link={link} canAct={canAct && open} act={act} />
                 ))}
               </ul>
-            )}
-          </div>
-        ) : (
-          <>
-            <p className="text-xs text-muted">
-              A possible link is evidence only. It does not say that the task caused the problem.
-            </p>
-            <ul className="space-y-2">
-              {report.links.map((link) => (
-                <LinkRow key={link.id} report={report} link={link} canAct={canAct && open} act={act} />
+            )
+          ) : report.links.length === 0 ? (
+            <div data-report-no-link className="space-y-1 text-xs">
+              <p>No task explains this report.</p>
+              {deploysWithNoTask.length > 0 && (
+                <ul className="space-y-0.5 text-muted">
+                  {deploysWithNoTask.map((note, index) => (
+                    <NoteLine key={`no-task-${index}`} note={note} />
+                  ))}
+                </ul>
+              )}
+            </div>
+          ) : (
+            <>
+              <p className="text-xs text-muted">
+                A possible link is evidence only. It does not say that the task caused the problem.
+              </p>
+              <ul className="space-y-2">
+                {report.links.map((link) => (
+                  <LinkRow key={link.id} report={report} link={link} canAct={canAct && open} act={act} />
+                ))}
+              </ul>
+              {deploysWithNoTask.length > 0 && (
+                <ul className="space-y-0.5 text-xs text-muted">
+                  {deploysWithNoTask.map((note, index) => (
+                    <NoteLine key={`no-task-${index}`} note={note} />
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+          {otherNotes.length > 0 && (
+            <ul data-report-notes className="space-y-0.5 text-xs text-muted">
+              {otherNotes.map((note, index) => (
+                <NoteLine key={`${note.kind}-${index}`} note={note} />
               ))}
             </ul>
-            {deploysWithNoTask.length > 0 && (
-              <ul className="space-y-0.5 text-xs text-muted">
-                {deploysWithNoTask.map((note, index) => (
-                  <NoteLine key={`no-task-${index}`} note={note} />
-                ))}
-              </ul>
-            )}
-          </>
-        )}
-        {otherNotes.length > 0 && (
-          <ul data-report-notes className="space-y-0.5 text-xs text-muted">
-            {otherNotes.map((note, index) => (
-              <NoteLine key={`${note.kind}-${index}`} note={note} />
-            ))}
-          </ul>
-        )}
-      </section>
+          )}
+        </section>
+      )}
       {report.fix_task && (
         <p data-report-fix-task className="min-w-0 text-xs">
           <span className="text-faint">Fix task: </span>
@@ -265,7 +327,8 @@ function fixReasonSentence(reason: string | undefined) {
  * `fix_status` and derives nothing: while `pending` is true it says that
  * Conveyor is still checking, and otherwise it states the served state. A
  * report with no fix task, or with no served status, prints no line, and so
- * does a state this page does not know. No line says that the fix worked or
+ * does a state this page does not know. A reply message's `no_environment`
+ * state says only whether the fix is merged. No line says that the fix worked or
  * that it failed.
  */
 function FixStatusLine({ report }: { report: FeedbackReport }) {
@@ -276,6 +339,12 @@ function FixStatusLine({ report }: { report: FeedbackReport }) {
   if (status.pending === true) {
     kind = 'pending'
     text = 'Conveyor is still checking.'
+  } else if (status.state === 'no_environment') {
+    // A reply message: the served merge fact, and no live status or check
+    // (component-feedback-reports v9 invariant 37; req-production-feedback
+    // AC-8.5).
+    kind = 'no_environment'
+    text = `${status.fix_merged === true ? 'The fix is merged.' : 'The fix is not merged.'} Conveyor does not follow this reply message any further.`
   } else if (status.state === 'not_live_yet' && status.fix_merged !== true) {
     kind = 'not_merged'
     text = 'The fix is not merged.'

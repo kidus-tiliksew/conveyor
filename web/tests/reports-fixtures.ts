@@ -1,10 +1,11 @@
-// A fake server for feedback reports (component-feedback-reports v4, Public
+// A fake server for feedback reports (component-feedback-reports v9, Public
 // surfaces; docs/feedback-reports.md). It answers in the shapes
 // internal/httpapi writes: the served report on `GET /v1/feedback-reports`
 // with the list headers, on `GET /v1/feedback-reports/{id}`, and on each of the
 // five act routes. It also serves the task, crate, environment, and monitor
-// reads that the three pages and the create sheet need. Every value is
-// synthetic. A spec can replace the answer of any act or read.
+// reads that the three pages and the create sheet need, and the Inbox read
+// with one decision for each report in the Inbox. Every value is synthetic. A
+// spec can replace the answer of any act or read.
 import type { Page, Request, Route } from '@playwright/test'
 import type {
   CrateDetail,
@@ -103,6 +104,49 @@ export function report(id: string, overrides: Partial<FeedbackReport> = {}): Fee
 }
 
 export const fixTask = { id: '261127-fix', title: 'Fix the checkout timeout' }
+
+// The crate link of a reply message, confirmed by the system with no evidence
+// (component-feedback-reports v9 invariant 35).
+export function replyCrateLink(crateRef = { id: 'crate-billing', name: 'Billing v2' }): FeedbackReportLink {
+  return {
+    id: `lnk-reply-${crateRef.id}`,
+    state: 'confirmed',
+    crate: crateRef,
+    evidence: [],
+    confirmed_by: 'system',
+    confirmed_at: '2026-11-27T11:50:00Z',
+  }
+}
+
+// A reply message in the shape the merged server writes
+// (component-feedback-reports v9 invariants 35 to 37): kind `message`, a null
+// environment, its own ID as its key, a count of 1, the arrival as both
+// times, `message_type`, `reply`, one confirmed link to the crate, and no
+// pending links.
+export function replyMessage(id: string, overrides: Partial<FeedbackReport> = {}): FeedbackReport {
+  const reply = overrides.reply ?? {
+    link_id: 'rl-261127-billing',
+    link_revoked: false,
+    crate: { id: 'crate-billing', name: 'Billing v2' },
+  }
+  return report(id, {
+    kind: 'message',
+    key: id,
+    summary: `The invoice email never arrived (${id})`,
+    environment: null,
+    message_type: 'problem',
+    reply,
+    service: null,
+    count: 1,
+    first_seen: '2026-11-27T11:50:00Z',
+    last_seen: '2026-11-27T11:50:00Z',
+    first: { repository: null, commit: null, version: null },
+    latest: { repository: null, commit: null, version: null },
+    links: [replyCrateLink(reply.crate)],
+    created_at: '2026-11-27T11:50:00Z',
+    ...overrides,
+  })
+}
 
 /** A served fix status (component-feedback-reports invariant 30). */
 export function fixStatus(state: string, overrides: Partial<FeedbackFixStatus> = {}): FeedbackFixStatus {
@@ -538,7 +582,21 @@ export async function mockReportServer(page: Page, options: ServerOptions = {}):
       // The second workspace holds no report.
       let items = params.get('workspace_id') === 'other' ? [] : state.reports.filter((item) => item.state === wanted)
       const environmentId = params.get('environment_id')
-      if (environmentId) items = items.filter((item) => item.environment.id === environmentId)
+      const noEnvironment = params.get('no_environment')
+      // The server refuses true together with an environment
+      // (component-feedback-reports v9 invariant 21).
+      if (noEnvironment === 'true' && environmentId)
+        return route.fulfill({
+          status: 400,
+          json: {
+            error: 'invalid_report_query',
+            field: 'no_environment',
+            message: 'must not be true together with environment_id',
+          },
+        })
+      if (environmentId) items = items.filter((item) => item.environment?.id === environmentId)
+      if (noEnvironment === 'true') items = items.filter((item) => item.environment === null)
+      if (noEnvironment === 'false') items = items.filter((item) => item.environment !== null)
       const taskId = params.get('task_id')
       if (taskId) items = items.filter((item) => item.links.some((link) => link.task?.id === taskId))
       const crateId = params.get('crate_id')
@@ -657,6 +715,24 @@ export async function mockReportServer(page: Page, options: ServerOptions = {}):
       return route.fulfill({
         json: { enabled: true, drift_count: 0, drift: [], observations: [], last_successful_observation: createdAt },
       })
+    // The Inbox: one decision for each open report in the Inbox, newest entry
+    // last, as component-next-action lists them.
+    if (path === '/v1/next-actions') {
+      const items = state.reports
+        .filter((item) => item.state === 'open' && item.in_inbox)
+        .map((item) => ({
+          kind: 'feedback_report',
+          band: 'decisions',
+          report: item,
+          last_event_at: item.in_inbox_since ?? item.created_at,
+        }))
+      const offset = Number(url.searchParams.get('offset') ?? 0)
+      const limit = Number(url.searchParams.get('limit') ?? items.length)
+      return route.fulfill({
+        json: { items: items.slice(offset, offset + limit), acts: [] },
+        headers: { 'X-Conveyor-Total': String(items.length) },
+      })
+    }
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } } })
     return route.fulfill({ json: [] })
