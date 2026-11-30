@@ -327,7 +327,30 @@ export interface CrateDetail extends Crate {
   // True when a merged member's status is left out because an answer is not
   // stored yet (component-production-feedback invariant 20).
   environments_pending?: boolean
+  // The crate's unrevoked reply link, or null. The read never holds the
+  // link's value (component-reply-links, Public surfaces; invariant 3).
+  reply_link: CrateReplyLink | null
 }
+
+// The metadata of a crate's unrevoked reply link on the crate read
+// (component-reply-links, Public surfaces). `created_by` is the creator's
+// user ID.
+export interface CrateReplyLink {
+  id: string
+  created_by: string
+  created_at: string
+}
+
+// The 201 answer of `POST /v1/crates/{id}/reply-link`. It is the only answer
+// that carries the value, once (component-reply-links invariant 3). The panel
+// keeps it in its own state and never in a cache entry or browser storage.
+export interface IssuedReplyLink extends CrateReplyLink {
+  value: string
+}
+
+// The two kinds of message a reply link takes (component-reply-links
+// invariant 8).
+export type ReplyMessageType = 'problem' | 'request'
 
 export type CrateActivityKind =
   | 'task.created'

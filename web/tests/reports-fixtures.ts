@@ -257,6 +257,7 @@ export function crate(lines: CrateEnvironmentLine[] = [crateLine()]): CrateDetai
       },
     ],
     environments: lines,
+    reply_link: null,
   } as unknown as CrateDetail
 }
 

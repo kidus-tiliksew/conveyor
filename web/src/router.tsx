@@ -19,6 +19,7 @@ import { MonitorPage } from './pages/monitor'
 import { OAuthAuthorizePage } from './pages/oauth-authorize'
 import { OnboardingPage } from './pages/onboarding'
 import { PlanningPage } from './pages/planning'
+import { ReplyPage } from './pages/reply'
 import { RequirementsPage } from './pages/requirements'
 import { SettingsPage } from './pages/settings'
 import { SignInPage } from './pages/sign-in'
@@ -176,6 +177,15 @@ const oauthAuthorizeRoute = createRoute({
   path: '/oauth/authorize',
   component: OAuthAuthorizePage,
 })
+// The reply page of a crate's reply link (component-reply-links invariant
+// 14; req-workspace-addresses AC-1.1). It is for people with no account, so
+// its address holds no workspace and it mounts outside the shell. The link's
+// value is in the fragment, which the router neither reads nor rewrites.
+const replyRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/reply',
+  component: ReplyPage,
+})
 const requirementsRoute = createRoute({
   getParentRoute: () => workspaceLayoutRoute,
   path: '/requirements',
@@ -320,6 +330,7 @@ const routeTree = rootRoute.addChildren([
   signInRoute,
   onboardingRoute,
   oauthAuthorizeRoute,
+  replyRoute,
 ])
 // The Board keeps its trailing slash, so its address reads `/w/<id>/`.
 export const router = createRouter({ routeTree, trailingSlash: 'preserve' })

@@ -2449,6 +2449,125 @@ export function removeTaskFromCrate(workspace: string, taskId: string) {
   return sendCrateJSON<Task>(workspace, 'DELETE', `/v1/tasks/${encodeURIComponent(taskId)}/crate`)
 }
 
+// Reply links (component-reply-links, Public surfaces). The two acts for
+// people are workspace routes that need create_tasks; the server checks it
+// again.
+
+function replyLinkPath(crateId: string) {
+  return `/v1/crates/${encodeURIComponent(crateId)}/reply-link`
+}
+
+/**
+ * Creates the crate's reply link and revokes the earlier one (AC-9.1). The
+ * answer is the only one that carries the link's value. The caller keeps it
+ * in component state only: never in a Query or Mutation result, a cache
+ * entry, browser storage, or a log line (component-reply-links invariant 3).
+ * A refusal, such as 409 `crate_closed`, arrives as an Error whose message
+ * the server wrote; no refusal repeats a value.
+ */
+export async function createReplyLink(workspace: string, crateId: string) {
+  const response = await fetch(workspaceURL(replyLinkPath(crateId), workspace), {
+    method: 'POST',
+    headers: mutationHeaders(),
+    cache: 'no-store',
+  })
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  return (await response.json()) as import('./types').IssuedReplyLink
+}
+
+/** Revokes the crate's reply link (AC-9.6). The server answers 204 with no body, also when the crate has none. */
+export async function revokeReplyLink(workspace: string, crateId: string) {
+  const response = await fetch(workspaceURL(replyLinkPath(crateId), workspace), {
+    method: 'DELETE',
+    headers: mutationHeaders(),
+  })
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+}
+
+// The two public routes of a reply link (component-reply-links invariants
+// 1, 6, 9, 10, and 14). They read no credential, so the reply page sends
+// none: no cookie, no Authorization header, no workspace, and no CSRF
+// header. The link's value travels only in the JSON body. Each request is
+// sent once; the page alone decides to send again after a person acts.
+const replyRequestInit: RequestInit = {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  credentials: 'omit',
+  cache: 'no-store',
+  referrerPolicy: 'no-referrer',
+  redirect: 'error',
+}
+
+/** The answer of the form read. `unavailable` covers 413, 503, every other status, and no answer. */
+export type ReplyFormResult =
+  | { kind: 'form'; crateName: string }
+  | { kind: 'not_found' }
+  | { kind: 'too_many' }
+  | { kind: 'unavailable' }
+
+/** The answer of a message. `unavailable` covers 413, 503, every other status, and no answer. */
+export type ReplySendResult =
+  | { kind: 'sent' }
+  | { kind: 'refused'; field: string; message: string }
+  | { kind: 'too_many' }
+  | { kind: 'not_found' }
+  | { kind: 'unavailable' }
+
+async function postReply(path: string, body: Record<string, string>, signal?: AbortSignal) {
+  try {
+    return await fetch(path, { ...replyRequestInit, body: JSON.stringify(body), signal })
+  } catch {
+    return undefined
+  }
+}
+
+/** Reads the form of one reply link: the crate's name and nothing else (invariant 7). */
+export async function fetchReplyForm(link: string, signal?: AbortSignal): Promise<ReplyFormResult> {
+  const response = await postReply('/v1/reply/form', { link }, signal)
+  if (!response) return { kind: 'unavailable' }
+  if (response.status === 404) return { kind: 'not_found' }
+  if (response.status === 429) return { kind: 'too_many' }
+  if (response.status !== 200) return { kind: 'unavailable' }
+  const parsed = (await response.json().catch(() => null)) as { crate_name?: unknown } | null
+  return typeof parsed?.crate_name === 'string'
+    ? { kind: 'form', crateName: parsed.crate_name }
+    : { kind: 'unavailable' }
+}
+
+/**
+ * Sends one message through a reply link (AC-9.3). A 400 `invalid_message`
+ * gives only its `field` and `message`, which repeat no submitted value. A
+ * 404 means that the link is not active (AC-9.4). Any other refusal, or no
+ * answer, is `unavailable`: the message can have arrived, so the page does
+ * not say that it was lost.
+ */
+export async function sendReplyMessage(
+  link: string,
+  type: import('./types').ReplyMessageType,
+  text: string,
+  signal?: AbortSignal,
+): Promise<ReplySendResult> {
+  const response = await postReply('/v1/reply/messages', { link, type, text }, signal)
+  if (!response) return { kind: 'unavailable' }
+  if (response.status === 202) return { kind: 'sent' }
+  if (response.status === 404) return { kind: 'not_found' }
+  if (response.status === 429) return { kind: 'too_many' }
+  if (response.status === 400) {
+    const parsed = (await response.json().catch(() => null)) as {
+      error?: unknown
+      field?: unknown
+      message?: unknown
+    } | null
+    if (parsed?.error === 'invalid_message' && typeof parsed.field === 'string')
+      return {
+        kind: 'refused',
+        field: parsed.field,
+        message: typeof parsed.message === 'string' ? (plainErrorText(parsed.message.trim()) ?? '') : '',
+      }
+  }
+  return { kind: 'unavailable' }
+}
+
 // Environments (component-environments, Public surfaces). Reads need
 // view_workspace and every act needs manage_workspace; the server checks both.
 
