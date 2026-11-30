@@ -256,8 +256,8 @@ func runReplyLinkRevoke(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	before := time.Now().Add(-time.Second)
 	revoked, err := links.RevokeReplyLink(replyLinkUser(x, "bob"), crate.ID)
-	if err != nil || !revoked {
-		t.Fatalf("revoke = %v err=%v, want revoked", revoked, err)
+	if err != nil || revoked != issued.ID {
+		t.Fatalf("revoke = %q err=%v, want %s", revoked, err, issued.ID)
 	}
 	record := requireReplyLinkRecord(t, x, issued, crate.ID)
 	if record.Active() || record.RevokedBy != "user:usr-bob" || record.RevokedAt == nil || record.RevokedAt.Before(before) {
@@ -289,17 +289,17 @@ func runReplyLinkRevokeNone(t *testing.T, x Fixture) {
 	notices := x.Backend.Changes().Subscribe(x.Workspace, changes.Workspace)
 	defer notices.Close()
 	settle(notices)
-	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || revoked {
-		t.Fatalf("revoke with no link = %v err=%v, want nothing", revoked, err)
+	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || revoked != "" {
+		t.Fatalf("revoke with no link = %q err=%v, want nothing", revoked, err)
 	}
 	issued, err := links.CreateReplyLink(x.Context, crate.ID)
 	requireOK(t, err)
-	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || !revoked {
-		t.Fatalf("revoke = %v err=%v", revoked, err)
+	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || revoked != issued.ID {
+		t.Fatalf("revoke = %q err=%v", revoked, err)
 	}
 	settle(notices)
-	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || revoked {
-		t.Fatalf("a second revoke = %v err=%v, want nothing", revoked, err)
+	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || revoked != "" {
+		t.Fatalf("a second revoke = %q err=%v, want nothing", revoked, err)
 	}
 	select {
 	case n := <-notices.C():
@@ -325,8 +325,8 @@ func runReplyLinkRefusals(t *testing.T, x Fixture) {
 	if !errors.As(err, &closedErr) || closedErr.ID != crate.ID {
 		t.Fatalf("create on a closed crate = %v, want CrateClosedError", err)
 	}
-	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || revoked {
-		t.Fatalf("revoke on a closed crate with no link = %v err=%v", revoked, err)
+	if revoked, err := links.RevokeReplyLink(x.Context, crate.ID); err != nil || revoked != "" {
+		t.Fatalf("revoke on a closed crate with no link = %q err=%v", revoked, err)
 	}
 	if active, err := links.ActiveReplyLink(x.Context, crate.ID); err != nil || active != nil {
 		t.Fatalf("closed crate's link = %+v err=%v", active, err)

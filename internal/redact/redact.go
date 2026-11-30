@@ -186,8 +186,11 @@ var credentialPatternSources = []string{
 	// found. The 16-character floor keeps bare prefixes in prose untouched
 	// (component-identity-membership invariant 46; req-security-boundaries
 	// REQ-2, REQ-3). The non-Conveyor shapes keep their leading boundary,
-	// because ordinary text such as a task-<id> name would match sk-.
-	`cv_(?:pat|agent|session|signin|oac|oat|ort|env)_[A-Za-z0-9_-]{16,}`,
+	// because ordinary text such as a task-<id> name would match sk-. A
+	// crate's reply link value, cv_reply_<link id>_<secret>, belongs to no
+	// person and is covered the same way (component-reply-links invariant 3;
+	// req-security-boundaries AC-2.8).
+	`cv_(?:pat|agent|session|signin|oac|oat|ort|env|reply)_[A-Za-z0-9_-]{16,}`,
 	// A bearer credential of any other shape. A 64-hex value stays allowed
 	// alone, because artifact IDs and content digests have that shape.
 	`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{20,}`,

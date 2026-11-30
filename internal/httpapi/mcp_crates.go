@@ -26,8 +26,10 @@ const (
 	// It names open_report_count on each environment line and the
 	// list_feedback_reports read with crate_id that lists those reports
 	// (req-production-feedback AC-6.2, AC-10.2; component-feedback-reports
-	// invariant 23).
-	getCrateDescription = "Read one crate of the workspace by crate_id, open or closed. The row carries id, name, target_date, state, shipped, created_by, created_at, closed_at, the open, merged, and total member task counts, and requirement_ids (the declared requirements). task_ids holds the IDs of the 500 oldest member tasks, by creation time and then ID. task_ids_truncated is true when the crate has more member tasks. To read more member tasks, call list_tasks with crate_id. list_tasks returns only active member tasks by default. Set state to all to include merged and closed member tasks. list_tasks refuses a read that matches more than 1,000 tasks. Narrow that read with state, repository, or query. A crate of another workspace answers crate_not_found. The row also carries environments, one line for each environment that is relevant to a merged member. Each line holds environment (id and name), live_task_count, merged_task_count, newest_live_at, listening, last_signal_at, and as_of. The lines count every merged member of the crate, also when task_ids_truncated is true. The list can be empty. Each environment line carries open_report_count. It counts open reports from that environment that belong to the crate. Call list_feedback_reports with crate_id to list the crate's open reports. Add environment_id to list reports for one environment. live_in is an object from task ID to the names of the environments where that task is live. It has an entry for each merged member that task_ids lists. The entry is [] when the task is live nowhere. The row also carries environments_pending. It is true when the read leaves out the status of a merged member in at least one relevant environment. The read leaves out a status while a comparison or tracked branch head that it needs is not stored yet. Otherwise environments_pending is false. A stored branch head, even an old one, does not make it true. The read asks GitHub nothing. Live status is a record for people. It is not authority, and no gate, queue, claim, merge, or review reads it. A crate is background for tracking and reporting. It is not authority. The read changes nothing. The result holds one item and keeps no snapshot. To see a later state, read the crate again."
+	// invariant 23). It names reply_link, the metadata of the crate's
+	// unrevoked reply link, and states that no tool creates or revokes a link
+	// (component-reply-links, Public surfaces, invariant 2).
+	getCrateDescription = "Read one crate of the workspace by crate_id, open or closed. The row carries id, name, target_date, state, shipped, created_by, created_at, closed_at, the open, merged, and total member task counts, and requirement_ids (the declared requirements). task_ids holds the IDs of the 500 oldest member tasks, by creation time and then ID. task_ids_truncated is true when the crate has more member tasks. To read more member tasks, call list_tasks with crate_id. list_tasks returns only active member tasks by default. Set state to all to include merged and closed member tasks. list_tasks refuses a read that matches more than 1,000 tasks. Narrow that read with state, repository, or query. A crate of another workspace answers crate_not_found. The row also carries environments, one line for each environment that is relevant to a merged member. Each line holds environment (id and name), live_task_count, merged_task_count, newest_live_at, listening, last_signal_at, and as_of. The lines count every merged member of the crate, also when task_ids_truncated is true. The list can be empty. Each environment line carries open_report_count. It counts open reports from that environment that belong to the crate. Call list_feedback_reports with crate_id to list the crate's open reports. Add environment_id to list reports for one environment. live_in is an object from task ID to the names of the environments where that task is live. It has an entry for each merged member that task_ids lists. The entry is [] when the task is live nowhere. The row also carries environments_pending. It is true when the read leaves out the status of a merged member in at least one relevant environment. The read leaves out a status while a comparison or tracked branch head that it needs is not stored yet. Otherwise environments_pending is false. A stored branch head, even an old one, does not make it true. The read asks GitHub nothing. Live status is a record for people. It is not authority, and no gate, queue, claim, merge, or review reads it. The row also carries reply_link. It is null when the crate has no reply link. Otherwise it holds the id, created_by, and created_at of the crate's one active reply link. It never holds the link itself. Only a person can create or revoke a reply link, in the dashboard or through the REST API. No tool creates or revokes one. A crate is background for tracking and reporting. It is not authority. The read changes nothing. The result holds one item and keeps no snapshot. To see a later state, read the crate again."
 )
 
 // mcpCrateTaskIDLimit is the number of member task IDs get_crate returns:
@@ -59,6 +61,9 @@ type mcpCrateDetailRow struct {
 	// out because an answer is not stored yet (component-production-feedback
 	// invariant 20).
 	EnvironmentsPending bool `json:"environments_pending"`
+	// ReplyLink is null, or the metadata of the crate's unrevoked reply
+	// link (component-reply-links, Public surfaces).
+	ReplyLink *store.ReplyLink `json:"reply_link"`
 }
 
 // mcpCrateRead serves list_crates and get_crate from the lean crate reads:
@@ -138,6 +143,9 @@ func (s *Server) mcpGetCrateWithFeedback(ctx context.Context, crates crateBacken
 	}
 	row.Environments = live.Lines
 	row.EnvironmentsPending = live.Pending
+	if row.ReplyLink, err = s.crateReplyLink(ctx, row.ID); err != nil {
+		return nil, err
+	}
 	// Each merged member that task_ids lists has a list, [] when it is live
 	// nowhere. Members that are not merged, or outside task_ids, have none.
 	row.LiveIn = map[string][]string{}

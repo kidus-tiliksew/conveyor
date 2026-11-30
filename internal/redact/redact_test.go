@@ -144,6 +144,8 @@ func TestRedactsTokenShapesAndKeepsDigests(t *testing.T) {
 		{"sign-in token", "cv_signin_fixtureid_" + tail},
 		{"environment key", "cv_env_envkey_Ab3dE6g-9jK2mN_p_" + tail},
 		{"environment key ending in a dash", "cv_env_envkey_Ab3dE6g-9jK2mN_p_" + tail + "-"},
+		{"reply link", "cv_reply_reply_Ab3dE6g-9jK2mN_p_" + tail},
+		{"reply link ending in a dash", "cv_reply_reply_Ab3dE6g-9jK2mN_p_" + tail + "-"},
 		{"fine-grained GitHub token", "github_pat_11AAAAAAA0fixture_" + tail},
 	}
 	for _, token := range tokens {
@@ -195,6 +197,8 @@ func TestRedactsTokenShapesAndKeepsDigests(t *testing.T) {
 		{"short identifier", "cv_pat_short"},
 		{"environment key prefix", "the cv_env_ prefix, xcv_env_, and cv_env_short"},
 		{"environment key ID", "envkey_Ab3dE6g-9jK2mN_p"},
+		{"reply link prefix", "the cv_reply_ prefix, xcv_reply_, and cv_reply_short"},
+		{"reply link ID", "reply_Ab3dE6g-9jK2mN_p"},
 		{"bearer in prose", "the bearer token and Bearer authentication"},
 		{"github_pat prefix alone", "a github_pat_ value"},
 	} {

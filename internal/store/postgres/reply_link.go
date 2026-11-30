@@ -78,25 +78,24 @@ func (s *Store) CreateReplyLink(ctx context.Context, crateID string) (store.Issu
 
 // RevokeReplyLink implements store.ReplyLinkStore. A crate with no unrevoked
 // link writes nothing (component-reply-links invariant 4).
-func (s *Store) RevokeReplyLink(ctx context.Context, crateID string) (bool, error) {
+func (s *Store) RevokeReplyLink(ctx context.Context, crateID string) (string, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RevokeReplyLink")
 	actor, err := store.RequireActor(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	workspaceID := workspace(ctx)
 	crateID = strings.TrimSpace(crateID)
-	revoked := false
+	revoked := ""
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		if _, err := lockReplyLinkCrateTx(ctx, tx, workspaceID, crateID); err != nil {
 			return err
 		}
-		id, err := revokeReplyLinkTx(ctx, tx, q, workspaceID, crateID, actor, store.CrateTime(time.Now()), true)
-		revoked = id != ""
+		revoked, err = revokeReplyLinkTx(ctx, tx, q, workspaceID, crateID, actor, store.CrateTime(time.Now()), true)
 		return err
 	})
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	return revoked, nil
 }

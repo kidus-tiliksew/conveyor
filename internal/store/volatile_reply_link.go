@@ -46,19 +46,19 @@ func (m *memory) CreateReplyLink(ctx context.Context, crateID string) (IssuedRep
 }
 
 // RevokeReplyLink implements ReplyLinkStore.
-func (m *memory) RevokeReplyLink(ctx context.Context, crateID string) (bool, error) {
+func (m *memory) RevokeReplyLink(ctx context.Context, crateID string) (string, error) {
 	actor, err := RequireActor(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	workspace := workspaceOrDefault(ctx, "")
 	crateID = strings.TrimSpace(crateID)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.crates[memoryScopedKey{workspace: workspace, id: crateID}]; !ok {
-		return false, &CrateNotFoundError{ID: crateID}
+		return "", &CrateNotFoundError{ID: crateID}
 	}
-	return m.revokeReplyLinkLocked(ctx, workspace, crateID, actor.ID, CrateTime(time.Now()), true) != "", nil
+	return m.revokeReplyLinkLocked(ctx, workspace, crateID, actor.ID, CrateTime(time.Now()), true), nil
 }
 
 // revokeReplyLinkLocked stamps the crate's unrevoked link revoked by actor at

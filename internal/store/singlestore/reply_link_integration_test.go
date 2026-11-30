@@ -269,8 +269,8 @@ func TestReplyLinkWitnessTimeoutWritesNothingIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revoked, err := st.RevokeReplyLink(ctx, other.ID); err != nil || revoked {
-		t.Fatalf("revoke with no link = %v err=%v", revoked, err)
+	if revoked, err := st.RevokeReplyLink(ctx, other.ID); err != nil || revoked != "" {
+		t.Fatalf("revoke with no link = %q err=%v", revoked, err)
 	}
 	var lockRows int
 	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM conveyor_locks WHERE `key`=?", lockRowKey(replyLinkClaimKey(ws, other.ID))).Scan(&lockRows); err != nil || lockRows != 0 {

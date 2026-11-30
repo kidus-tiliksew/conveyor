@@ -52,6 +52,10 @@ type crateDetailResponse struct {
 	// EnvironmentsPending is true when a merged member's status was left
 	// out because an answer is not stored yet (invariant 20).
 	EnvironmentsPending bool `json:"environments_pending"`
+	// ReplyLink is null, or the id, created_by, and created_at of the
+	// crate's unrevoked reply link. It never holds the value
+	// (component-reply-links, Public surfaces, invariant 3).
+	ReplyLink *store.ReplyLink `json:"reply_link"`
 }
 
 // crateTaskRow is one member task on the crate read (req-crates AC-5.3).
@@ -252,7 +256,12 @@ func (s *Server) getCrate(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
-	response := crateDetailResponse{Crate: detail.Crate, Requirements: detail.Requirements, UndeclaredRequirements: detail.UndeclaredRequirements, Tasks: make([]crateTaskRow, 0, len(detail.Tasks)), Environments: live.Lines, EnvironmentsPending: live.Pending}
+	replyLink, err := s.crateReplyLink(r.Context(), detail.Crate.ID)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	response := crateDetailResponse{Crate: detail.Crate, Requirements: detail.Requirements, UndeclaredRequirements: detail.UndeclaredRequirements, Tasks: make([]crateTaskRow, 0, len(detail.Tasks)), Environments: live.Lines, EnvironmentsPending: live.Pending, ReplyLink: replyLink}
 	for _, task := range detail.Tasks {
 		row := crateTaskRow{
 			ID: task.ID, Title: task.Title, State: task.State, Branch: task.Branch,

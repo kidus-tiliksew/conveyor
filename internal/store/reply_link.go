@@ -83,9 +83,10 @@ type ReplyLinkStore interface {
 	// records nothing. The value is returned only after the commit.
 	CreateReplyLink(ctx context.Context, crateID string) (IssuedReplyLink, error)
 	// RevokeReplyLink revokes the crate's unrevoked link with the actor and
-	// the time, and appends crate.reply_link_revoked. revoked is false, and
-	// nothing is written, when the crate has no unrevoked link.
-	RevokeReplyLink(ctx context.Context, crateID string) (revoked bool, err error)
+	// the time, appends crate.reply_link_revoked, and returns the link's ID.
+	// It returns "", and writes nothing, when the crate has no unrevoked
+	// link.
+	RevokeReplyLink(ctx context.Context, crateID string) (revokedID string, err error)
 	// ActiveReplyLink returns the crate's unrevoked link, or nil when it has
 	// none.
 	ActiveReplyLink(ctx context.Context, crateID string) (*ReplyLink, error)

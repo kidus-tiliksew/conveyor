@@ -193,17 +193,18 @@ func (s *Store) CreateReplyLink(ctx context.Context, crateID string) (store.Issu
 // RevokeReplyLink implements store.ReplyLinkStore. A crate with no unrevoked
 // link rolls the transaction back, so it writes nothing, not even a lock row
 // (component-reply-links invariant 4).
-func (s *Store) RevokeReplyLink(ctx context.Context, crateID string) (bool, error) {
+func (s *Store) RevokeReplyLink(ctx context.Context, crateID string) (string, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RevokeReplyLink")
 	actor, err := store.RequireActor(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	ws, err := workspace(ctx)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	crateID = strings.TrimSpace(crateID)
+	revoked := ""
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		if _, err := lockReplyLinkCrateTx(ctx, tx, ws, crateID); err != nil {
 			return err
@@ -215,15 +216,16 @@ func (s *Store) RevokeReplyLink(ctx context.Context, crateID string) (bool, erro
 		if id == "" {
 			return errNoReplyLink
 		}
+		revoked = id
 		return nil
 	})
 	if errors.Is(err, errNoReplyLink) {
-		return false, nil
+		return "", nil
 	}
 	if err != nil {
-		return false, err
+		return "", err
 	}
-	return true, nil
+	return revoked, nil
 }
 
 // ActiveReplyLink implements store.ReplyLinkStore in one statement that
