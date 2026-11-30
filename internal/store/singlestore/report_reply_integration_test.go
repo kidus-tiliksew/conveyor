@@ -3,6 +3,7 @@ package singlestore
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -186,5 +187,154 @@ func TestReplyMessageWitnessTimeoutWritesNothingIntegration(t *testing.T) {
 	}
 	if holder := claimHolder(t, st, environmentClaimKey(ws)); holder != missing {
 		t.Fatalf("claim holder = %q, want it unchanged", holder)
+	}
+}
+
+// TestReplyMessageMixedPageAgainstReplyWritesIntegration proves that a page
+// read of a watcher's report and a reply message in one workspace stays one
+// state of the store while a reply write and a reply act are in flight
+// (component-feedback-reports invariant 21; component-persistence invariant
+// 8; feature-production-feedback-people PE-3). Each write holds the
+// workspace claim and waits on a witness that is not visible yet, and the
+// page read starts while it waits. The read waits for the write's commit and
+// answers a total, a page, and details that agree with each other and with
+// the write: the new reply message is on the page, and the closed one is not.
+// When the read cannot see the last write's witness, it answers ErrRetryable
+// and serves no page.
+func TestReplyMessageMixedPageAgainstReplyWritesIntegration(t *testing.T) {
+	st := integrationStore(t)
+	ctx, ws, link := replyMessageFixture(t, st, "reply-mixed")
+	environment, err := st.CreateEnvironment(ctx, store.EnvironmentInput{Name: "Production"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := st.IssueEnvironmentKey(ctx, environment.ID, "watcher")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: time.Now().UTC(),
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash"}}}); err != nil {
+		t.Fatal(err)
+	}
+	watchers, err := st.ListEnvironmentFeedbackReports(ctx, environment.ID)
+	if err != nil || len(watchers) != 1 {
+		t.Fatalf("watcher reports = %+v err=%v", watchers, err)
+	}
+	watcher := watchers[0]
+	first, err := st.RecordReplyMessage(ctx, replyMessage(link, "First"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := store.FeedbackReportQuery{State: store.FeedbackReportOpen, Limit: 10}
+
+	// requireCoherent checks that one page agrees with itself: the total is
+	// the page's length, every report has its links, a watcher's report
+	// has its environment, a reply message has its reply link and no
+	// environment, and the page holds exactly want.
+	requireCoherent := func(step string, page store.FeedbackReportPage, want ...string) {
+		t.Helper()
+		got := []string{}
+		for _, report := range page.Reports {
+			got = append(got, report.ID)
+			if _, ok := page.Details.Links[report.ID]; !ok {
+				t.Fatalf("%s: report %s has no links in the details", step, report.ID)
+			}
+			if report.IsReplyMessage() {
+				reply, ok := page.Details.Replies[report.ReplyLinkID()]
+				if !ok || report.EnvironmentID != "" || reply.LinkID != link.ID {
+					t.Fatalf("%s: reply message %s = %+v, reply %+v", step, report.ID, report, reply)
+				}
+				continue
+			}
+			if got, ok := page.Details.Environments[report.EnvironmentID]; !ok || got.ID != environment.ID {
+				t.Fatalf("%s: watcher report %s has environment %+v", step, report.ID, got)
+			}
+		}
+		if _, ok := page.Details.Environments[""]; ok {
+			t.Fatalf("%s: details hold an empty environment", step)
+		}
+		slices.Sort(got)
+		slices.Sort(want)
+		if page.Total != len(page.Reports) || !slices.Equal(got, want) {
+			t.Fatalf("%s: total %d, page %v, want %v", step, page.Total, got, want)
+		}
+	}
+	// overlap starts write while the claim names a witness revision that is
+	// not visible yet, waits until the write holds the claim and waits on
+	// it, starts the page read, proves the read waits too, and then makes
+	// the witness visible. It answers the read's page.
+	overlap := func(step, reportID string, revision int64, write func(context.Context) error) store.FeedbackReportPage {
+		t.Helper()
+		nameClaim(t, st, ctx, environmentClaimKey(ws), reportWitness(reportID, revision))
+		waitCtx, obs := observeClaimedRecordWait(ctx)
+		written := make(chan error, 1)
+		go func() { written <- write(waitCtx) }()
+		awaitClaimWait(t, obs)
+		type result struct {
+			page store.FeedbackReportPage
+			err  error
+		}
+		read := make(chan result, 1)
+		go func() {
+			page, err := st.ListFeedbackReports(ctx, query)
+			read <- result{page, err}
+		}()
+		select {
+		case r := <-read:
+			t.Fatalf("%s: the page read returned while the write held the claim: %+v err=%v", step, r.page, r.err)
+		case err := <-written:
+			t.Fatalf("%s: the write returned before its witness was visible: %v", step, err)
+		case <-time.After(300 * time.Millisecond):
+		}
+		if _, err := st.db.ExecContext(ctx, `UPDATE feedback_reports SET revision=? WHERE workspace_id=? AND id=?`, revision, ws, reportID); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-written; err != nil {
+			t.Fatalf("%s: write: %v", step, err)
+		}
+		r := <-read
+		if r.err != nil {
+			t.Fatalf("%s: page read: %v", step, r.err)
+		}
+		return r.page
+	}
+
+	// A reply insert in flight: the page holds the new message beside the
+	// watcher's report and the first message.
+	var second store.FeedbackReport
+	page := overlap("insert", first.ID, reportRevision(t, st, ws, first.ID)+5, func(writeCtx context.Context) error {
+		var err error
+		second, err = st.RecordReplyMessage(writeCtx, replyMessage(link, "Second"))
+		return err
+	})
+	requireCoherent("insert", page, watcher.ID, first.ID, second.ID)
+
+	// A reply act in flight: the page no longer holds the closed message.
+	page = overlap("act", second.ID, reportRevision(t, st, ws, second.ID)+5, func(writeCtx context.Context) error {
+		result, err := st.RecordFeedbackReportAct(writeCtx, store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: first.ID, Reason: "Answered", At: time.Now().UTC()})
+		if err == nil && !result.Changed {
+			err = errors.New("the close changed nothing")
+		}
+		return err
+	})
+	requireCoherent("act", page, watcher.ID, second.ID)
+	stable, err := st.ListFeedbackReports(ctx, query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireCoherent("after", stable, watcher.ID, second.ID)
+
+	// A read that cannot see the last write's witness answers the retry and
+	// serves no page, for the mixed page and for each filter.
+	shortClaimWait(t)
+	nameClaim(t, st, ctx, environmentClaimKey(ws), reportWitness(second.ID, reportRevision(t, st, ws, second.ID)+100))
+	for _, filtered := range []store.FeedbackReportQuery{query,
+		{State: store.FeedbackReportOpen, Limit: 10, NoEnvironment: store.FeedbackReportNoEnvironment(false)},
+		{State: store.FeedbackReportOpen, Limit: 10, NoEnvironment: store.FeedbackReportNoEnvironment(true)},
+	} {
+		page, err := st.ListFeedbackReports(ctx, filtered)
+		if !errors.Is(err, store.ErrRetryable) || page.Reports != nil || page.Total != 0 {
+			t.Fatalf("read with an invisible witness = total %d, %d reports, err=%v; want ErrRetryable and no page", page.Total, len(page.Reports), err)
+		}
 	}
 }
