@@ -1,38 +1,57 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link2, Trash2 } from 'lucide-react'
+import { Check, Copy, Link2, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createReplyLink, revokeReplyLink } from '../../lib/api'
 import { crateQueryKey } from '../../lib/query-keys'
-import type { CrateDetail, CrateReplyLink } from '../../lib/types'
+import type { CallerIdentity, CrateDetail, CrateReplyLink } from '../../lib/types'
 import { absoluteTime, actorName, relativeTime } from '../../lib/utils'
-import { useWorkspaceSelection, workspaceMembersQueryOptions } from '../app-shell'
+import { callerIdentityQueryOptions, useWorkspaceSelection, workspaceMembersQueryOptions } from '../app-shell'
 import { Button } from '../ui/button'
-import { CopyButton } from '../ui/copy-button'
 import { Dialog } from '../ui/dialog'
 
 // The panel's rule (component-reply-links invariant 15). The panel knows the
 // latest link state from the newest of two sources: a successful crate read,
 // counted by the read revision (the query's data update count), and the
 // answer of the panel's own act, which holds until a read that started after
-// it succeeds. "Asks first" means that Create opens the confirmation before it
-// replaces a link.
+// it succeeds. The crate's state and the caller's capability come from the
+// latest successful crate read and caller identity read. "Asks first" means
+// that Create opens the confirmation before it replaces a link.
 //
-// | Event \ state | No link known | A link known, its value shown | A link known, no value | Notice "replaced or revoked" |
-// | --- | --- | --- | --- | --- |
-// | Create answer (link L) | L known, value shown, asks first from now | L known, value of L shown, asks first | L known, value shown, asks first | notice cleared, L known, value shown, asks first |
-// | Newer read names the same link | no change | value stays, asks first | no change, asks first | notice stays |
-// | Newer read names another link M | M known, no value, asks first | M known, value dropped, notice "replaced", asks first | M known, asks first | notice stays, M known |
-// | Newer read names none | no change, asks nothing | no link, value dropped, notice "revoked", asks nothing | no link, asks nothing | notice stays, no link |
-// | Own revoke answer | no change | no link, value dropped, notice "revoked" | no link | notice stays, no link |
-// | Capability lost | no controls | value dropped for good, no controls | no controls | notice stays, no controls |
-// | Late create answer: capability lost, or the panel left its workspace or crate | not shown | not shown | not shown | not shown |
+// States: S0 no link known; S1 a link known, its value shown; S2 a link known,
+// no value; N the notice "replaced or revoked"; C the confirmation open; F an
+// act in flight. N goes with S0 or S2. C and F never hold together: the
+// confirmation opens only while no act runs, and Create closes it as the act
+// starts.
+//
+// | Event \ state | S0 | S1 | S2 | N | C | F |
+// | --- | --- | --- | --- | --- | --- | --- |
+// | Create answer (link L) | S1 with L, asks first from now | S1 with L | S1 with L | notice cleared, S1 with L | cannot happen | ends F; S1 with L, unless the capability was lost or the crate closed at any time during the act, even if it came back: then S2 with L |
+// | Newer read names the same link | no change | value stays | no change | notice stays | stays open | no change; the act's answer is newer than this read |
+// | Newer read names another link M | S2 with M, asks first | S2 with M, notice "replaced" | S2 with M | notice stays | stays open, still replaces | no change; the act's answer is newer than this read |
+// | Newer read names none | no change | S0, notice "revoked" | S0 | notice stays | closes, nothing sent | no change; the act's answer is newer than this read |
+// | Own revoke answer | cannot happen | S0, notice "revoked" | S0 | notice stays | cannot happen | ends F; S0 |
+// | The crate closes (newer read: closed) | no Create; "Reopen the crate" | Create goes; Revoke stays while a link is known; the close revokes the link, so the same or a later read drops the value with "revoked" | Create goes; Revoke stays while a link is known | notice stays | closes, nothing sent | Create's answer shows no value |
+// | The capability is lost | no controls | value dropped for good, no controls | no controls | notice stays | closes, nothing sent | the answer shows no value, also if the capability comes back before it |
+// | Create, with no link known | a fresh crate read first: a link in it opens the confirmation, none creates, a failed read creates nothing | cannot happen | cannot happen | as for S0 | cannot happen | cannot happen: Create is disabled |
+// | Late create answer: the panel left its workspace or crate | records nothing | records nothing | records nothing | records nothing | cannot happen | records nothing; the next read shows the link |
+//
+// The controls and when each is offered. Each one is hidden or disabled once
+// its condition ends, and its handler checks the condition again against the
+// latest successful reads at the moment it would act:
+//
+// | Control | Offered while | Hidden or disabled when | Checked again in the handler |
+// | --- | --- | --- | --- |
+// | Create | the caller may create tasks and the crate is open; disabled while an act runs | the capability is lost, the crate closes, or an act runs | capability, open crate, no act running; a link known now opens the confirmation instead; with no link known, a fresh crate read first, then the same checks |
+// | The confirmation's Create | Create is offered and a link is known | as for Create, or no link is known: the confirmation closes | capability, open crate, no act running |
+// | Revoke | the caller may create tasks and a link is known; disabled while an act runs | the capability is lost, no link is known, or an act runs | capability, a link known, no act running |
+// | Copy | a value is shown, which needs the capability | the capability is lost, or a newer read names another link or none | capability, and the value still shown; a failed copy says to select the link and copy it |
 //
 // A read is newer only when its revision is above the revision recorded when
 // the act answered, after every read that started before the answer was
-// cancelled. A failed read changes no revision, so it says nothing. A late
-// create answer still proves a link: when the capability is lost, the panel
-// records the link and drops the value; when the panel has left, it records
-// nothing, and the next read shows the link.
+// cancelled. A failed read changes no revision, so it says nothing. The
+// server takes no expected link with a create, so a link made by someone
+// else between the fresh read and the create is still replaced; the panel
+// cannot close that gap alone.
 
 // The link state an act proved, and the read revision at its answer.
 type Proven = { link: CrateReplyLink | null; revision: number }
@@ -83,9 +102,14 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   // Set while an act is in flight, so a second click sends nothing.
   const acting = useRef(false)
   const mounted = useRef(true)
-  // The live capability, read when an act answers.
-  const allowed = useRef(canAct)
-  allowed.current = canAct
+  // The value shown and the act's answer, for the handlers.
+  const shownRef = useRef<Shown | null>(null)
+  shownRef.current = shown
+  const provenRef = useRef<Proven | null>(null)
+  provenRef.current = proven
+  // Counts each time creating stopped being offered: the capability was lost
+  // or the crate closed. A create that sees the count change shows no value.
+  const interruptions = useRef(0)
   // The link of the newest successful read, from the same cache state as the
   // revision. The crate prop is the fallback before the first read lands.
   const cached = queryClient.getQueryData<CrateDetail>(queryKey)
@@ -94,7 +118,9 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   // read otherwise.
   const current = proven && revision <= proven.revision ? proven : null
   const link = current ? current.link : readLink
-  const open = crate.state === 'open'
+  const open = (cached ?? crate).state === 'open'
+  const mayCreate = canAct && open
+  const mayRevoke = canAct && Boolean(link)
   // Names the creator. The read runs only when there is a link to name.
   const members = useQuery({ ...workspaceMembersQueryOptions(workspace), enabled: Boolean(workspace && link) })
 
@@ -105,10 +131,33 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     }
   }, [])
 
+  // The conditions at this moment, from the latest successful reads in the
+  // cache, not from the last render: a handler can run before React renders
+  // a read that just landed.
+  const latest = () => {
+    const identity = queryClient.getQueryState<CallerIdentity>(callerIdentityQueryOptions(workspace).queryKey)
+    const capable = identity?.status === 'success' && (identity.data?.capabilities?.includes('create_tasks') ?? false)
+    const read = queryClient.getQueryData<CrateDetail>(queryKey) ?? crate
+    const pending = provenRef.current
+    const revisionNow = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0
+    const known = pending && revisionNow <= pending.revision ? pending.link : read.reply_link
+    return { capable, open: read.state === 'open', known }
+  }
+
+  useEffect(() => {
+    if (!mayCreate) interruptions.current += 1
+  }, [mayCreate])
+
   // Capability lost: the value is dropped for good.
   useEffect(() => {
     if (!canAct) setShown(null)
   }, [canAct])
+
+  // The confirmation closes when replacing is no longer offered: the
+  // capability is lost, the crate closes, or no link is known.
+  useEffect(() => {
+    if (confirming && !(mayCreate && link)) setConfirming(false)
+  }, [confirming, mayCreate, link])
 
   // A newer successful read decides the latest link state. When it names
   // another link, or none, the value this panel shows ends with a notice.
@@ -133,20 +182,51 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     return true
   }
 
+  // Create from the panel: asks first when a link is known now. With no link
+  // known, it reads the crate first, so a link that someone else made since
+  // the last read is replaced only after the confirmation.
+  const requestCreate = async () => {
+    let now = latest()
+    if (acting.current || !now.capable || !now.open) return
+    if (!now.known) {
+      acting.current = true
+      setBusy(true)
+      setError('')
+      const before = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0
+      await queryClient.refetchQueries({ queryKey, exact: true })
+      acting.current = false
+      if (!mounted.current) return
+      setBusy(false)
+      if ((queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0) <= before) {
+        setError('Conveyor could not read the crate, so it created no link. Try again.')
+        return
+      }
+      now = latest()
+      if (!now.capable || !now.open) return
+    }
+    if (now.known) setConfirming(true)
+    else void create()
+  }
+
   const create = async () => {
     setConfirming(false)
-    if (acting.current) return
+    const now = latest()
+    if (acting.current || !now.capable || !now.open) return
     acting.current = true
     setBusy(true)
     setError('')
+    const startedAt = interruptions.current
     try {
       const issued = await createReplyLink(workspace, crate.id)
       // A panel that left its workspace or crate records nothing.
       if (!mounted.current) return
       const { value, ...metadata } = issued
       if (!(await prove(metadata))) return
-      // A user who lost the capability while the act ran gets no value.
-      if (allowed.current) {
+      // A user who lost the capability, or a crate that closed, while the act
+      // ran gets no value, also when it came back before the answer: closing
+      // revokes the crate's link.
+      const after = latest()
+      if (after.capable && after.open && interruptions.current === startedAt) {
         setShown({ id: issued.id, value })
         setNotice(null)
       }
@@ -161,7 +241,8 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   }
 
   const revoke = async () => {
-    if (acting.current) return
+    const now = latest()
+    if (acting.current || !now.capable || !now.known) return
     acting.current = true
     setBusy(true)
     setError('')
@@ -184,6 +265,29 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   }
 
   const address = shown ? `${window.location.origin}/reply#${shown.value}` : ''
+  const [copied, setCopied] = useState(false)
+  const [copyFailed, setCopyFailed] = useState(false)
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 1500)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+  // Copies the value only while it is still shown to a caller who may create
+  // tasks.
+  const copy = () => {
+    const value = shownRef.current
+    if (!value || !latest().capable) return
+    void navigator.clipboard.writeText(`${window.location.origin}/reply#${value.value}`).then(
+      () => {
+        if (!mounted.current) return
+        setCopyFailed(false)
+        setCopied(true)
+      },
+      () => {
+        if (mounted.current) setCopyFailed(true)
+      },
+    )
+  }
 
   return (
     <section aria-label="Reply link" className="min-w-0 rounded-lg border border-border bg-card" data-reply-link-panel>
@@ -215,8 +319,19 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
               {address}
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
-              <CopyButton value={address} label="Copy link" showLabel />
+              <Button variant="ghost" size="sm" aria-label={copied ? 'Copied' : 'Copy link'} onClick={copy}>
+                {copied ? <Check className="text-primary" /> : <Copy />}
+                {copied ? 'Copied' : 'Copy'}
+                <span className="sr-only" aria-live="polite">
+                  {copied ? 'Copied' : ''}
+                </span>
+              </Button>
             </div>
+            {copyFailed && (
+              <p role="alert" className="mt-2 text-xs leading-5 text-failure" data-reply-link-copy-failed>
+                The browser did not copy the link. Select the link above and copy it.
+              </p>
+            )}
             <p className="mt-2 text-xs leading-5 text-muted">Copy this link now. Conveyor will not show it again.</p>
           </div>
         )}
@@ -232,15 +347,15 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
             {error}
           </p>
         )}
-        {canAct && (open || link) && (
+        {(mayCreate || mayRevoke) && (
           <div className="flex flex-wrap gap-2">
-            {open && (
-              <Button size="sm" disabled={busy} onClick={() => (link ? setConfirming(true) : void create())}>
+            {mayCreate && (
+              <Button size="sm" disabled={busy} onClick={() => void requestCreate()}>
                 <Link2 aria-hidden />
                 {link ? 'Create a new link' : 'Create a reply link'}
               </Button>
             )}
-            {link && (
+            {mayRevoke && (
               <Button size="sm" variant="destructive" disabled={busy} onClick={() => void revoke()}>
                 <Trash2 aria-hidden />
                 Revoke link
@@ -252,7 +367,7 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
           <p className="text-xs leading-5 text-muted">Reopen the crate to create a reply link.</p>
         )}
       </div>
-      {confirming && (
+      {confirming && mayCreate && link && (
         <Dialog label="Replace the reply link" onClose={() => setConfirming(false)} className="max-w-md">
           <div className="p-5">
             <h2 className="text-base font-semibold">Replace the reply link?</h2>
@@ -264,7 +379,9 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
               <Button variant="outline" onClick={() => setConfirming(false)}>
                 Cancel
               </Button>
-              <Button onClick={() => void create()}>Create a new link</Button>
+              <Button disabled={busy} onClick={() => void create()}>
+                Create a new link
+              </Button>
             </div>
           </div>
         </Dialog>

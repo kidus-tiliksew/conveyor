@@ -386,7 +386,10 @@ export const workspacesQueryDefaults = {
 // invariant 1; req-mcp-oauth REQ-3). The reply page is for people with no
 // account (component-reply-links invariant 14; req-workspace-addresses
 // AC-1.1).
-const unscopedPaths = new Set(['/sign-in', '/onboarding', '/oauth/authorize', '/reply'])
+// The router keeps a trailing slash and matches `/reply/` to the reply page,
+// so that address is unscoped too. The other unscoped paths keep their exact
+// addresses.
+const unscopedPaths = new Set(['/sign-in', '/onboarding', '/oauth/authorize', '/reply', '/reply/'])
 
 export function AppShell() {
   const pathname = useRouterState({ select: (state) => state.location.pathname })

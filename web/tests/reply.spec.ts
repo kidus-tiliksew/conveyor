@@ -127,11 +127,40 @@ test.describe('the reply page', () => {
       await expect(textField(page), name).toHaveValue(row.text)
       if (!row.notice) await page.getByRole('button', { name: 'Write another' }).click()
     }
-    // Only the two drafts the server takes were sent, each as typed.
+    // Only the two drafts the server takes were sent, each with the white
+    // space that Go trims removed, while the screen kept the draft as typed.
     expect(server.messages).toEqual([
       { link: linkValue, type: 'problem', text: bom },
-      { link: linkValue, type: 'problem', text: `${nel}${'x'.repeat(2_000)}${nel}` },
+      { link: linkValue, type: 'problem', text: 'x'.repeat(2_000) },
     ])
+    // An edit of the field or of the choice ends a refusal of the draft.
+    const edits: Array<{ refuse: () => Promise<void>; edit: () => Promise<void>; notice: string }> = [
+      {
+        refuse: async () => {
+          await page.getByRole('radio', { name: 'A problem' }).check()
+          await textField(page).fill('   ')
+        },
+        edit: () => textField(page).press('x'),
+        notice: 'Write a message.',
+      },
+      {
+        refuse: async () => {
+          await page.reload()
+          await expect(page.locator('[data-reply-crate]')).toBeVisible()
+          await textField(page).fill('A message with no choice')
+        },
+        edit: () => page.getByRole('radio', { name: 'A request' }).check(),
+        notice: 'Choose a problem or a request.',
+      },
+    ]
+    for (const row of edits) {
+      await row.refuse()
+      await page.getByRole('button', { name: 'Send' }).click()
+      await expect(page.locator('[data-reply-notice]'), row.notice).toHaveText(row.notice)
+      await row.edit()
+      await expect(page.locator('[data-reply-notice]'), row.notice).toHaveCount(0)
+    }
+    expect(server.messages).toHaveLength(2)
   })
 
   test('sends one message and keeps the text in the sent state until Write another', async ({ page }) => {
@@ -142,7 +171,7 @@ test.describe('the reply page', () => {
     await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'sent')
     // One request, with exactly the three fields of the route.
     expect(server.messages).toEqual([
-      { link: linkValue, type: 'request', text: '  Please add a PDF copy of each invoice.  ' },
+      { link: linkValue, type: 'request', text: 'Please add a PDF copy of each invoice.' },
     ])
     await expect(page.locator('[data-reply-notice]')).toHaveText(
       'Conveyor received your message. Your text stays below until you write another.',
@@ -215,6 +244,10 @@ test.describe('the reply page', () => {
       await page.waitForTimeout(300)
       expect(server.messages, name).toHaveLength(index + 1)
     }
+    // An edit keeps the notice that the message may not have arrived.
+    await textField(page).press('End')
+    await textField(page).press('Space')
+    await expect(page.locator('[data-reply-notice]')).toHaveText(rows[rows.length - 1].notice)
     // The person sends again, and it arrives.
     await page.getByRole('button', { name: 'Send again' }).click()
     await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'sent')
@@ -287,8 +320,14 @@ test.describe('the reply page', () => {
   }) => {
     const origin = new URL(baseURL ?? '').origin
     const seen: Record<string, string> = {}
-    for (const signedIn of [false, true]) {
-      const name = signedIn ? 'signed in' : 'signed out'
+    // The router keeps a trailing slash, so `/reply/` is the same page.
+    const visits = [
+      { signedIn: false, path: '/reply' },
+      { signedIn: true, path: '/reply' },
+      { signedIn: false, path: '/reply/' },
+    ]
+    for (const { signedIn, path } of visits) {
+      const name = `${signedIn ? 'signed in' : 'signed out'} at ${path}`
       const context = await browser.newContext({ baseURL })
       // A synthetic session cookie on the dashboard's origin, as a member's
       // browser holds one.
@@ -298,7 +337,8 @@ test.describe('the reply page', () => {
       // The message answers 503, so the page holds a failed send.
       const server = await servePublic(context, { send: [{ status: 503, json: { error: 'busy', message: 'Busy.' } }] })
       const page = await context.newPage()
-      await openForm(page)
+      await page.goto(`${path}#${linkValue}`)
+      await expect(page.locator('[data-reply-crate]'), name).toBeVisible()
       await writeDraft(page, 'A problem', 'A message for the request test.')
       await page.getByRole('button', { name: 'Send' }).click()
       await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'unavailable')
@@ -341,12 +381,12 @@ test.describe('the reply page', () => {
         text: 'A message for the request test.',
       })
       // The address keeps its fragment, and the page redirected nowhere.
-      expect(page.url(), name).toBe(`${origin}/reply#${linkValue}`)
+      expect(page.url(), name).toBe(`${origin}${path}#${linkValue}`)
       seen[name] = await page.locator('main').innerText()
       await context.close()
     }
-    // A person who is signed in sees the same page.
-    expect(seen['signed in']).toBe(seen['signed out'])
+    // A person who is signed in sees the same page, and so does `/reply/`.
+    expect(new Set(Object.values(seen)).size).toBe(1)
   })
 })
 
@@ -368,6 +408,8 @@ interface PanelServer {
   actGate: Promise<void> | null
   // The caller's role on the next identity read.
   role: 'operator' | 'contributor'
+  // Fails every crate read while true.
+  failReads: boolean
 }
 
 // The crate page with its reply-link acts. A create mints the next synthetic
@@ -393,6 +435,7 @@ async function servePanel(
     readGate: null,
     actGate: null,
     role: options.role ?? 'operator',
+    failReads: false,
   }
   await page.route(
     (url) => url.pathname === '/v1/me',
@@ -403,6 +446,7 @@ async function servePanel(
     async (route) => {
       if (route.request().method() !== 'GET') return route.fallback()
       if (server.readGate) await server.readGate
+      if (server.failReads) return route.fulfill({ status: 500, json: { error: 'internal error' } })
       // A read the page cancelled has no one to answer.
       return route.fulfill({ json: reports.crate }).catch(() => undefined)
     },
@@ -434,7 +478,7 @@ async function servePanel(
         return route.fulfill({ status: 204 })
       }
       minted++
-      const link = { ...servedLink(`reply_Minted${String(minted).padStart(10, '0')}`), created_at: now.toISOString() }
+      const link = { ...servedLink(`reply_Minted${String(minted).padStart(10, '0')}`), created_at: mintedAt(minted) }
       reports.crate = { ...reports.crate, reply_link: link }
       return route.fulfill({
         status: 201,
@@ -445,6 +489,10 @@ async function servePanel(
   )
   return server
 }
+
+// Each minted link has its own creation time, so a test can tell which
+// create answer the panel shows.
+const mintedAt = (minted: number) => new Date(now.getTime() + minted * 60_000).toISOString()
 
 const panel = (page: Page) => page.getByRole('region', { name: 'Reply link' })
 const mintedAddress = (page: Page, minted: number) =>
@@ -467,6 +515,52 @@ async function readIdentityAgain(page: Page) {
       (client as unknown as { invalidateQueries(filter: unknown): Promise<void> }).invalidateQueries({
         queryKey: ['caller-identity'],
       }),
+    null,
+  )
+}
+
+// Changes the latest successful read in the cache and clicks a panel control
+// in the same task, before React renders the change, so only the handler's
+// own check can stop the act.
+async function changeThenClick(page: Page, change: 'capability' | 'closed', button: string, inDialog: boolean) {
+  await withQueryClient(
+    page,
+    (client, arg) => {
+      const cache = client as unknown as {
+        getQueryData(key: readonly unknown[]): Record<string, unknown> | undefined
+        setQueryData(key: readonly unknown[], data: unknown): unknown
+      }
+      if (arg.change === 'capability') {
+        const key = ['caller-identity', 'demo']
+        const identity = cache.getQueryData(key) ?? {}
+        const capabilities = (identity.capabilities as string[] | undefined) ?? []
+        cache.setQueryData(key, { ...identity, capabilities: capabilities.filter((item) => item !== 'create_tasks') })
+      } else {
+        const key = ['crates', 'demo', 'detail', 'crate-billing']
+        cache.setQueryData(key, { ...cache.getQueryData(key), state: 'closed' })
+      }
+      const target = [...document.querySelectorAll('button')].find(
+        (item) => item.textContent?.trim() === arg.button && Boolean(item.closest('[role=dialog]')) === arg.inDialog,
+      )
+      if (!target) throw new Error(`no button ${arg.button}`)
+      target.click()
+    },
+    { change, button, inDialog },
+  )
+}
+
+// Reads the identity and the crate again from the server, which ends a
+// change that changeThenClick made only in the cache.
+async function readAllAgain(page: Page) {
+  await withQueryClient(
+    page,
+    (client) => {
+      const cache = client as unknown as { invalidateQueries(filter: unknown): Promise<void> }
+      return Promise.all([
+        cache.invalidateQueries({ queryKey: ['caller-identity'] }),
+        cache.invalidateQueries({ queryKey: ['crates'] }),
+      ])
+    },
     null,
   )
 }
@@ -545,11 +639,17 @@ test.describe('the reply-link panel', () => {
     await installQueryClientProbe(page)
     const server = await servePanel(page)
     await openCrate(page)
-    // The refresh after the create is held: the create answer alone proves
-    // that the crate has a link.
+    // With no link known, Create reads the crate first. The refresh after the
+    // create is then held: the create answer alone proves that the crate has
+    // a link.
+    const act = hold()
+    server.actGate = act.promise
+    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    await expect.poll(() => server.acts.length).toBe(1)
     const refresh = hold()
     server.readGate = refresh.promise
-    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    server.actGate = null
+    act.open()
     const fresh = panel(page).locator('[data-reply-link-fresh]')
     await expect(fresh.locator('[data-reply-link-address]')).toHaveText(mintedAddress(page, 1))
     await expect(fresh).toContainText('Copy this link now. Conveyor will not show it again.')
@@ -568,6 +668,14 @@ test.describe('the reply-link panel', () => {
     await expect(fresh.locator('[data-reply-link-address]')).toHaveText(mintedAddress(page, 1))
     await fresh.getByRole('button', { name: 'Copy link' }).click()
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(mintedAddress(page, 1))
+    // A copy that the browser refuses says how to copy the link by hand.
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+    })
+    await fresh.getByRole('button', { name: /Cop/ }).click()
+    await expect(fresh.locator('[data-reply-link-copy-failed]')).toHaveText(
+      'The browser did not copy the link. Select the link above and copy it.',
+    )
     // The value is in no cache entry and no browser storage.
     expect(await valueOutsidePanel(page)).toBe(false)
     // A reload cannot recover it.
@@ -604,6 +712,81 @@ test.describe('the reply-link panel', () => {
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     await expect(dialog).toHaveCount(0)
     expect(server.acts).toEqual([])
+    // While the confirmation is open, it follows the latest read: it stays
+    // for another link, and it closes without sending when no link is known,
+    // the crate closes, or the capability is lost.
+    const whileOpen: Array<{
+      name: string
+      change: () => Promise<void>
+      stays: boolean
+      buttons: string[]
+      restore: () => Promise<void>
+    }> = [
+      {
+        name: 'another link',
+        change: async () => {
+          server.crate = { ...server.crate, reply_link: servedLink('reply_Other00000002') }
+          await server.activity()
+          await expect(state.locator('time')).toHaveCount(1)
+        },
+        stays: true,
+        buttons: ['Create a new link', 'Revoke link'],
+        restore: async () => {},
+      },
+      {
+        name: 'no link',
+        change: async () => {
+          server.crate = { ...server.crate, reply_link: null }
+          await server.activity()
+        },
+        stays: false,
+        buttons: ['Create a reply link'],
+        restore: async () => {
+          server.crate = { ...server.crate, reply_link: servedLink('reply_Existing0001') }
+          await server.activity()
+        },
+      },
+      {
+        name: 'the crate closes',
+        change: async () => {
+          server.crate = { ...server.crate, state: 'closed' }
+          await server.activity()
+        },
+        stays: false,
+        buttons: ['Revoke link'],
+        restore: async () => {
+          server.crate = { ...server.crate, state: 'open' }
+          await server.activity()
+        },
+      },
+      {
+        name: 'the capability is lost',
+        change: async () => {
+          server.role = 'contributor'
+          await readIdentityAgain(page)
+        },
+        stays: false,
+        buttons: [],
+        restore: async () => {
+          server.role = 'operator'
+          await readIdentityAgain(page)
+        },
+      },
+    ]
+    for (const row of whileOpen) {
+      await create.click()
+      await expect(dialog, row.name).toBeVisible()
+      await row.change()
+      if (row.stays) {
+        await page.waitForTimeout(300)
+        await expect(dialog, row.name).toBeVisible()
+        await dialog.getByRole('button', { name: 'Cancel' }).click()
+      } else await expect(dialog, row.name).toHaveCount(0)
+      await expect(panel(page).getByRole('button'), row.name).toHaveText(row.buttons)
+      await row.restore()
+      await expect(create, row.name).toBeVisible()
+      expect(server.acts, row.name).toEqual([])
+    }
     // The confirmation stays inside a short, narrow window with both controls reachable.
     await page.setViewportSize({ width: 375, height: 480 })
     await create.click()
@@ -645,9 +828,14 @@ test.describe('the reply-link panel', () => {
       status: 201,
       json: { ...servedLink('reply_Gone00000001'), value: 'cv_reply_reply_Gone00000001_c3ludGhldGljLWdvbmU' },
     })
+    const act = hold()
+    server.actGate = act.promise
+    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    await expect.poll(() => server.acts.length).toBe(3)
     const refresh = hold()
     server.readGate = refresh.promise
-    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    server.actGate = null
+    act.open()
     await expect(address).toContainText('cv_reply_reply_Gone00000001_')
     await expect(notice).toHaveCount(0)
     server.readGate = null
@@ -730,13 +918,26 @@ test.describe('the reply-link panel', () => {
     await loseCapability('contributor')
     server.actGate = null
     act.open()
-    await expect(state).toContainText('Dana Ops created it')
-    await expect.poll(() => server.acts.length).toBe(4)
-    await page.waitForTimeout(300)
+    // The state shows the delayed create's own link before anything else is
+    // checked, so the answer has been handled.
+    await expect(state.locator('time')).toHaveAttribute('datetime', mintedAt(2))
     await expect(fresh).toHaveCount(0)
     await expect(page.locator('body')).not.toContainText('cv_reply_')
     await loseCapability('operator')
     await expect(fresh).toHaveCount(0)
+
+    // The capability is lost and comes back while a create runs: the answer
+    // still shows no value.
+    act = hold()
+    server.actGate = act.promise
+    await createNew()
+    await loseCapability('contributor')
+    await loseCapability('operator')
+    server.actGate = null
+    act.open()
+    await expect(state.locator('time')).toHaveAttribute('datetime', mintedAt(3))
+    await expect(fresh).toHaveCount(0)
+    await expect(page.locator('body')).not.toContainText('cv_reply_')
 
     // A create answer that arrives after the page left the crate records
     // nothing, and the crate page shows no value when it opens again.
@@ -747,15 +948,88 @@ test.describe('the reply-link panel', () => {
     await expect(panel(page)).toHaveCount(0)
     server.actGate = null
     act.open()
-    await expect.poll(() => server.acts.length).toBe(5)
+    await expect.poll(() => server.acts.length).toBe(6)
     await page.goBack()
     await expect(state).toContainText('This crate has a reply link.')
     await expect(fresh).toHaveCount(0)
+
+    // Each control checks its condition again at the moment it would act:
+    // the latest read changes in the cache and the control is clicked before
+    // React renders the change.
+    await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
+    const sameTick: Array<{
+      name: string
+      change: 'capability' | 'closed'
+      button: string
+      inDialog: boolean
+      before?: () => Promise<void>
+    }> = [
+      {
+        name: 'the confirmation after the capability is lost',
+        change: 'capability',
+        button: 'Create a new link',
+        inDialog: true,
+        before: () => panel(page).getByRole('button', { name: 'Create a new link' }).click(),
+      },
+      {
+        name: 'the confirmation after the crate closes',
+        change: 'closed',
+        button: 'Create a new link',
+        inDialog: true,
+        before: () => panel(page).getByRole('button', { name: 'Create a new link' }).click(),
+      },
+      { name: 'Create after the crate closes', change: 'closed', button: 'Create a new link', inDialog: false },
+      { name: 'Revoke after the capability is lost', change: 'capability', button: 'Revoke link', inDialog: false },
+      {
+        name: 'Copy after the capability is lost',
+        change: 'capability',
+        button: 'Copy',
+        inDialog: false,
+        before: async () => {
+          await createNew()
+          await expect(fresh).toHaveCount(1)
+          await page.evaluate(() => navigator.clipboard.writeText('sentinel'))
+        },
+      },
+    ]
+    for (const row of sameTick) {
+      await row.before?.()
+      const acts = server.acts.length
+      await changeThenClick(page, row.change, row.button, row.inDialog)
+      await page.waitForTimeout(300)
+      expect(server.acts.length, row.name).toBe(acts)
+      await expect(page.getByRole('dialog'), row.name).toHaveCount(0)
+      if (row.button === 'Copy') {
+        expect(await page.evaluate(() => navigator.clipboard.readText()), row.name).toBe('sentinel')
+        await expect(fresh, row.name).toHaveCount(0)
+      }
+      await readAllAgain(page)
+      await expect(panel(page).getByRole('button', { name: 'Revoke link' }), row.name).toBeVisible()
+    }
 
     // Revoking a link whose value is not shown says nothing more.
     await panel(page).getByRole('button', { name: 'Revoke link' }).click()
     await expect(state).toHaveText('This crate has no reply link.')
     await expect(panel(page).locator('[data-reply-link-notice]')).toHaveCount(0)
+
+    // With no link known, Create reads the crate first. A link that someone
+    // else made since the last read opens the confirmation, and a failed read
+    // creates nothing.
+    const acts = server.acts.length
+    server.crate = { ...server.crate, reply_link: servedLink('reply_Someone000001') }
+    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    await expect(page.getByRole('dialog', { name: 'Replace the reply link' })).toBeVisible()
+    await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+    server.crate = { ...server.crate, reply_link: null }
+    await server.activity()
+    await expect(state).toHaveText('This crate has no reply link.')
+    server.failReads = true
+    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    await expect(panel(page).getByRole('alert')).toHaveText(
+      'Conveyor could not read the crate, so it created no link. Try again.',
+    )
+    server.failReads = false
+    expect(server.acts.length).toBe(acts)
     await expect(page.locator('body')).not.toContainText('cv_reply_')
     expect(await valueOutsidePanel(page)).toBe(false)
   })

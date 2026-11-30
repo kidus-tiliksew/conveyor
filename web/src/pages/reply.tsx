@@ -40,8 +40,10 @@ function useFragment() {
 //
 // JavaScript's `trim` differs from `strings.TrimSpace`: it removes U+FEFF,
 // which Go keeps, and keeps U+0085, which Go removes. The page therefore
-// never uses `trim`. The page only judges the draft. It sends the text as the
-// person typed it, and the server trims it.
+// never uses `trim`. It sends the text with the same white space removed, so
+// the stored message is the same and a valid draft with long white space at
+// its ends cannot pass the 16 KiB body limit. The draft on screen stays as
+// the person typed it.
 //
 // `unicode.IsSpace` is true for U+0009 to U+000D, U+0020, U+0085, U+00A0,
 // U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, and U+3000.
@@ -157,10 +159,15 @@ function ReplyForm({ link }: { link: string }) {
     }
     sending.current = true
     setSend({ kind: 'sending' })
-    const result = await sendReplyMessage(link, type, text)
+    const result = await sendReplyMessage(link, type, serverTrim(text))
     sending.current = false
     if (mounted.current) setSend(result)
   }
+
+  // An edit ends a refusal of the draft. A notice about a send that Conveyor
+  // did not confirm, or about too many messages, stays until the next send.
+  const clearRefusal = () =>
+    setSend((state) => (state.kind === 'invalid' || state.kind === 'refused' ? { kind: 'idle' } : state))
 
   const writeAnother = () => {
     setType(undefined)
@@ -229,7 +236,10 @@ function ReplyForm({ link }: { link: string }) {
                   name="reply-type"
                   value={value}
                   checked={type === value}
-                  onChange={() => setType(value)}
+                  onChange={() => {
+                    setType(value)
+                    clearRefusal()
+                  }}
                   className="size-4 accent-primary"
                 />
                 {label}
@@ -249,7 +259,10 @@ function ReplyForm({ link }: { link: string }) {
             readOnly={locked}
             aria-describedby="reply-count"
             aria-invalid={over || undefined}
-            onChange={(event) => setText(event.target.value)}
+            onChange={(event) => {
+              setText(event.target.value)
+              clearRefusal()
+            }}
           />
           <p
             id="reply-count"
