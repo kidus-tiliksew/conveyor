@@ -1,39 +1,53 @@
 package reports
 
 import (
+	"encoding/json"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 // The bounds of the fix_reports field of an order context
-// (component-feedback-reports invariant 34).
+// (component-feedback-reports invariant 34). MaxFixReportSummary counts
+// characters as the report route does (store checkFeedbackSummary), and
+// MaxFixReportsBytes bounds the field's own JSON encoding.
 const (
 	MaxFixReports        = 10
 	MaxFixReportLinks    = 20
 	MaxFixReportEvidence = 5
+	MaxFixReportSummary  = 1000
+	MaxFixReportsBytes   = 8192
 )
 
+// FixReportSourceWatcher is the source of a report that a watcher sent. Every
+// stored report has this source until reply-link messages exist
+// (component-feedback-reports invariant 34).
+const FixReportSourceWatcher = "watcher"
+
 // FixReportEntry is one report in the fix_reports field of the order context
-// of the report's fix task. It holds the report's id, kind, summary,
-// environment name, service, count, first_seen, last_seen, and state, its
-// served links with the truncation flag, and the fix status, and no other
-// field (component-feedback-reports invariant 34; req-production-feedback
-// AC-10.5). The text is the stored text, which was redacted or checked when
-// it was received (invariants 3 and 5).
+// of the report's fix task. It holds the report's id, kind, source, summary
+// with its truncation flag, environment name, service, count, first_seen,
+// last_seen, and state, its served links with the truncation flag, and the
+// fix status, and no other field (component-feedback-reports invariant 34;
+// req-production-feedback AC-10.5). The text is the stored text, which was
+// redacted or checked when it was received (invariants 3 and 5), cut to
+// MaxFixReportSummary characters.
 type FixReportEntry struct {
-	ID             string          `json:"id"`
-	Kind           string          `json:"kind"`
-	Summary        string          `json:"summary"`
-	Environment    string          `json:"environment"`
-	Service        *string         `json:"service"`
-	Count          int64           `json:"count"`
-	FirstSeen      time.Time       `json:"first_seen"`
-	LastSeen       time.Time       `json:"last_seen"`
-	State          string          `json:"state"`
-	Links          []FixReportLink `json:"links"`
-	LinksTruncated bool            `json:"links_truncated"`
-	FixStatus      FixReportStatus `json:"fix_status"`
+	ID               string          `json:"id"`
+	Kind             string          `json:"kind"`
+	Source           string          `json:"source"`
+	Summary          string          `json:"summary"`
+	SummaryTruncated bool            `json:"summary_truncated"`
+	Environment      string          `json:"environment"`
+	Service          *string         `json:"service"`
+	Count            int64           `json:"count"`
+	FirstSeen        time.Time       `json:"first_seen"`
+	LastSeen         time.Time       `json:"last_seen"`
+	State            string          `json:"state"`
+	Links            []FixReportLink `json:"links"`
+	LinksTruncated   bool            `json:"links_truncated"`
+	FixStatus        FixReportStatus `json:"fix_status"`
 }
 
 // FixReportLink is one served link of an entry: its state, the task's ID and
@@ -95,15 +109,24 @@ type FixReportStatus struct {
 
 // FixReports builds the fix_reports entries from one read of the reports
 // whose fix task is the order's task (store.ReadFixTaskFeedbackReports). It
-// does no I/O and reads no live status. It keeps the first MaxFixReports
-// reports in ID order, and truncated is true when the read held another.
-// Each entry keeps the first MaxFixReportLinks served links in link ID order,
-// and each link the first MaxFixReportEvidence pieces of evidence in stored
-// order. A removed link, a link in another state, and a link whose task or
-// crate the workspace does not hold are not served and count toward no
-// bound (store.FeedbackReportServed). A piece of evidence that is malformed
-// proves nothing and is left out before the bound, as the served report
-// leaves it out (component-feedback-reports invariants 16, 21, and 34).
+// does no I/O and reads no live status. The first MaxFixReports reports in
+// ID order are the candidates, and truncated is true when the read held
+// another. Each entry keeps the first MaxFixReportLinks served links in link
+// ID order, and each link the first MaxFixReportEvidence pieces of evidence
+// in stored order. A removed link, a link in another state, and a link whose
+// task or crate the workspace does not hold are not served and count toward
+// no bound (store.FeedbackReportServed). A piece of evidence that is
+// malformed proves nothing and is left out before the bound, as the served
+// report leaves it out (component-feedback-reports invariants 16, 21, and
+// 34).
+//
+// The candidates are then added in ID order while the JSON encoding of the
+// entries stays within MaxFixReportsBytes. A candidate that does not fit is
+// tried again without its links, with links_truncated true. A candidate that
+// still does not fit is left out, truncated is true, and the next candidate
+// is tried. No report after the candidates takes the place of one left out
+// (component-feedback-reports invariant 34; feature-production-feedback-people
+// PE-1).
 func FixReports(read store.FixTaskFeedbackReports) (entries []FixReportEntry, truncated bool) {
 	reports := read.Reports
 	if len(reports) > MaxFixReports {
@@ -111,25 +134,83 @@ func FixReports(read store.FixTaskFeedbackReports) (entries []FixReportEntry, tr
 	}
 	entries = make([]FixReportEntry, 0, len(reports))
 	for _, report := range reports {
-		entry := FixReportEntry{
-			ID: report.ID, Kind: report.Kind, Summary: report.Summary, Environment: read.EnvironmentNames[report.EnvironmentID],
-			Service: optionalText(report.Service), Count: report.Count, FirstSeen: report.FirstSeen.UTC(), LastSeen: report.LastSeen.UTC(),
-			State: report.State, Links: []FixReportLink{}, FixStatus: FixReportStatus{State: FixNotLiveYet, FixMerged: false},
+		entry := fixReportEntry(report, read)
+		if fixReportsFit(entries, entry) {
+			entries = append(entries, entry)
+			continue
 		}
-		for _, link := range read.Links[report.ID] {
-			served, ok := fixReportLink(link, read)
-			if !ok {
-				continue
-			}
-			if len(entry.Links) == MaxFixReportLinks {
-				entry.LinksTruncated = true
-				break
-			}
-			entry.Links = append(entry.Links, served)
+		entry.Links, entry.LinksTruncated = []FixReportLink{}, true
+		if fixReportsFit(entries, entry) {
+			entries = append(entries, entry)
+			continue
 		}
-		entries = append(entries, entry)
+		truncated = true
 	}
 	return entries, truncated
+}
+
+// FixReportsBytes is the length of the JSON encoding of entries as the
+// fix_reports field holds it: the array with its brackets, commas, and the
+// escapes of the default encoder, without the field name.
+func FixReportsBytes(entries []FixReportEntry) int {
+	wire, err := json.Marshal(entries)
+	if err != nil {
+		// The entries hold only strings, numbers, booleans, and times that
+		// the projection set, so the encoder has nothing to refuse. A
+		// failure counts as a field over the bound, so nothing is added.
+		return MaxFixReportsBytes + 1
+	}
+	return len(wire)
+}
+
+// fixReportsFit reports whether entries with entry appended stay within
+// MaxFixReportsBytes. It never writes to the backing array of entries.
+func fixReportsFit(entries []FixReportEntry, entry FixReportEntry) bool {
+	candidate := make([]FixReportEntry, len(entries), len(entries)+1)
+	copy(candidate, entries)
+	return FixReportsBytes(append(candidate, entry)) <= MaxFixReportsBytes
+}
+
+// fixReportEntry is the entry form of one report with its served links,
+// before the byte bound.
+func fixReportEntry(report store.FeedbackReport, read store.FixTaskFeedbackReports) FixReportEntry {
+	summary, summaryTruncated := fixReportSummary(report.Summary)
+	entry := FixReportEntry{
+		ID: report.ID, Kind: report.Kind, Source: FixReportSourceWatcher, Summary: summary, SummaryTruncated: summaryTruncated,
+		Environment: read.EnvironmentNames[report.EnvironmentID], Service: optionalText(report.Service), Count: report.Count,
+		FirstSeen: report.FirstSeen.UTC(), LastSeen: report.LastSeen.UTC(), State: report.State, Links: []FixReportLink{},
+		FixStatus: FixReportStatus{State: FixNotLiveYet, FixMerged: false},
+	}
+	for _, link := range read.Links[report.ID] {
+		served, ok := fixReportLink(link, read)
+		if !ok {
+			continue
+		}
+		if len(entry.Links) == MaxFixReportLinks {
+			entry.LinksTruncated = true
+			break
+		}
+		entry.Links = append(entry.Links, served)
+	}
+	return entry
+}
+
+// fixReportSummary is the first MaxFixReportSummary characters of a stored
+// summary, cut at a character boundary, and true when it cut any. It counts
+// characters as the report route does (store checkFeedbackSummary) and
+// leaves the stored summary as it is.
+func fixReportSummary(summary string) (string, bool) {
+	if utf8.RuneCountInString(summary) <= MaxFixReportSummary {
+		return summary, false
+	}
+	count := 0
+	for at := range summary {
+		if count == MaxFixReportSummary {
+			return summary[:at], true
+		}
+		count++
+	}
+	return summary, false
 }
 
 // fixReportLink is the entry form of one link, and false for a link that is
