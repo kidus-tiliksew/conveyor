@@ -1039,6 +1039,16 @@ test.describe('the reply-link panel', () => {
         },
       },
       {
+        name: 'a shown value after the capability is lost and given back before React renders',
+        change: 'flicker',
+        button: '',
+        inDialog: false,
+        before: async () => {
+          await createNew()
+          await expect(fresh).toHaveCount(1)
+        },
+      },
+      {
         name: 'Copy after a newer read names another link',
         change: 'otherlink',
         button: 'Copy',
@@ -1062,6 +1072,7 @@ test.describe('the reply-link panel', () => {
         // A lost capability drops the value for good.
         if (row.change === 'capability') await expect(fresh, row.name).toHaveCount(0)
       }
+      if (row.change === 'flicker') await expect(fresh, row.name).toHaveCount(0)
       await readAllAgain(page, server)
       await expect(panel(page).getByRole('button', { name: 'Revoke link' }), row.name).toBeVisible()
     }

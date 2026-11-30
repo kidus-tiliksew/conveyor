@@ -31,7 +31,7 @@ import { Dialog } from '../ui/dialog'
 // | Newer read names none | no change | S0, notice "revoked" | S0 | notice stays | closes, nothing sent | no change; the act's answer is newer than this read |
 // | Own revoke answer | cannot happen | S0, notice "revoked" | S0 | notice stays | cannot happen | ends F; S0 |
 // | The crate closes (newer read: closed) | no Create; "Reopen the crate" | Create goes; Revoke stays while a link is known; the close revokes the link, so the same or a later read drops the value with "revoked" | Create goes; Revoke stays while a link is known | notice stays | closes, nothing sent | Create's answer shows no value |
-// | The capability is lost | no controls | value dropped for good, no controls | no controls | notice stays | closes, nothing sent | the answer shows no value, also if the capability comes back before it |
+// | The capability is lost | no controls | value dropped for good, also when the capability comes back before React renders; no controls | no controls | notice stays | closes, nothing sent | the answer shows no value, also if the capability comes back before it |
 // | Create, with no link known | a fresh crate read first: a link in it opens the confirmation, none creates, a failed read creates nothing | cannot happen | cannot happen | as for S0 | cannot happen | cannot happen: Create is disabled |
 // | Late create answer: the panel left its workspace or crate | records nothing | records nothing | records nothing | records nothing | cannot happen | records nothing; the next read shows the link |
 //
@@ -145,8 +145,9 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   }
 
   // Counts each change in the query cache after which creating is not
-  // offered. It listens to the cache itself, so a loss and a regrant that
-  // both land before React renders still count.
+  // offered, and drops a shown value when the capability is lost. It listens
+  // to the cache itself, so a loss and a regrant that both land before React
+  // renders still count and still drop the value.
   const latestRef = useRef(latest)
   latestRef.current = latest
   useEffect(
@@ -154,6 +155,10 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
       queryClient.getQueryCache().subscribe(() => {
         const now = latestRef.current()
         if (!now.capable || !now.open) interruptions.current += 1
+        if (!now.capable && shownRef.current) {
+          shownRef.current = null
+          setShown(null)
+        }
       }),
     [queryClient],
   )
