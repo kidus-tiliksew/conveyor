@@ -2649,6 +2649,9 @@ export async function fetchFeedbackReports(
   if (filter.task_id) params.set('task_id', filter.task_id)
   if (filter.crate_id) params.set('crate_id', filter.crate_id)
   if (filter.no_crate) params.set('no_crate', 'true')
+  // An explicit false is sent too: it selects the reports that have an
+  // environment (component-feedback-reports v9 invariant 21).
+  if (filter.no_environment !== undefined) params.set('no_environment', String(filter.no_environment))
   params.set('limit', String(feedbackReportPageSize))
   params.set('offset', String(Math.max(0, offset)))
   const response = await fetch(workspaceURL(`/v1/feedback-reports?${params.toString()}`, workspace), { signal })

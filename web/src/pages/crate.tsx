@@ -31,7 +31,7 @@ import { DependencyDetails } from '../components/crate/dependency-details'
 import { CrateLiveLines, LiveIn } from '../components/feedback/live-status'
 import { pendingReadOptions, useLiveStatusRefresh } from '../components/feedback/use-live-status-refresh'
 import { TaskRow } from '../components/insights/shared'
-import { CrateReports } from '../components/reports/report-list'
+import { CrateReplyMessages, CrateReports } from '../components/reports/report-list'
 import { TaskSheet } from '../components/task/task-sheet'
 import { Button } from '../components/ui/button'
 import { Dialog } from '../components/ui/dialog'
@@ -250,6 +250,9 @@ function CrateView({ crate }: { crate: CrateDetail }) {
           {/* The crate's open reports, each with its member task
               (component-feedback-reports invariant 26). */}
           <CrateReports crateId={crate.id} />
+          {/* The crate's open reply messages, in a list of their own under
+              its other reports (component-feedback-reports v9 invariant 38). */}
+          <CrateReplyMessages crateId={crate.id} />
           <CrateStage
             crate={crate}
             insight={insight.data}

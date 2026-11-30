@@ -20,6 +20,9 @@ export function feedbackReportListQueryKey(workspace: string, filter: FeedbackRe
       task_id: filter.task_id ?? '',
       crate_id: filter.crate_id ?? '',
       no_crate: filter.no_crate === true,
+      // Left out, false, and true are three lists (v9 invariant 21), so each
+      // keeps its own data and page position.
+      no_environment: filter.no_environment === undefined ? 'any' : String(filter.no_environment),
     },
   ] as const
 }

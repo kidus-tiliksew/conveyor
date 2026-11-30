@@ -33,6 +33,27 @@ export function reportKindLabel(kind: string) {
   return kindLabels[kind] ?? kind
 }
 
+/**
+ * True for a reply message: a report with no environment. A report is a reply
+ * message by its null environment alone, never by its kind, so a watcher's
+ * report of kind `message` is not one (component-feedback-reports v9
+ * invariants 35 and 38).
+ */
+export function isReplyMessage(report: Pick<FeedbackReport, 'environment'>) {
+  return report.environment === null
+}
+
+/** What a page prints in place of the environment of a reply message (v9 invariant 38). */
+export const REPLY_SOURCE_TEXT = 'Message from a reply link'
+
+const messageTypeLabels: Record<string, string> = { problem: 'Problem', request: 'Request' }
+
+/** The `message_type` of a reply message in words, or the served value when it is not known. */
+export function messageTypeLabel(messageType: string | undefined) {
+  if (messageType === undefined) return 'Not stated'
+  return Object.hasOwn(messageTypeLabels, messageType) ? messageTypeLabels[messageType] : messageType
+}
+
 /** A version as the served record states it: the version, else the commit. */
 export function versionText(version: FeedbackReportVersion | undefined) {
   if (!version) return 'an unknown version'
@@ -135,20 +156,26 @@ export function fixTaskOrigin(report: Pick<FeedbackReport, 'id'>) {
 }
 
 /**
- * The prefilled description of a fix task (component-feedback-reports
- * invariant 18): the report's kind, summary, environment, service, count, and
- * first-seen and last-seen times, inside one block labelled as untrusted data
- * with the report's ID as its origin.
+ * The prefilled description of a fix task (component-feedback-reports v9
+ * invariants 18 and 38): the report's kind, environment, service, count, and
+ * first-seen and last-seen times, and the summary last, so that no line of
+ * the summary reads as one of the other fields. It is one block labelled as
+ * untrusted data with the report's ID as its origin. For a reply message the
+ * block states the `message_type` and, in place of the environment, that the
+ * report is a message from a reply link.
  */
 export function fixTaskDescription(report: FeedbackReport) {
+  const source = report.environment
+    ? [`Environment: ${report.environment.name}`]
+    : [`Message type: ${messageTypeLabel(report.message_type)}`, `Source: ${REPLY_SOURCE_TEXT}`]
   const body = [
     `Kind: ${report.kind}`,
-    `Summary: ${report.summary}`,
-    `Environment: ${report.environment.name}`,
+    ...source,
     `Service: ${report.service ?? 'not stated'}`,
     `Count: ${report.count}`,
     `First seen: ${report.first_seen}`,
     `Last seen: ${report.last_seen}`,
+    `Summary: ${report.summary}`,
   ].join('\n')
   return renderUntrustedBlock('Feedback report', fixTaskOrigin(report), body)
 }
