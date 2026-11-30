@@ -1,6 +1,8 @@
 package reports
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -90,5 +92,46 @@ func TestDeriveFixStatus(t *testing.T) {
 				t.Fatalf("status=%+v breaks the member rules", got)
 			}
 		})
+	}
+}
+
+// TestDeriveFixStatusNoEnvironment covers the state of a reply message: with
+// a fix task it is no_environment with the merge fact in fix_merged, pending
+// false, and no other member, whatever a check or a live status says, and
+// with no fix task it has none. A watcher's report of kind message keeps the
+// states of a watcher's report (component-feedback-reports invariant 37;
+// req-production-feedback AC-8.5).
+func TestDeriveFixStatusNoEnvironment(t *testing.T) {
+	liveSince := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
+	live := &feedback.TaskStatus{Status: feedback.StatusLive, LiveSince: &liveSince}
+	reply := store.FeedbackReport{FixTaskID: "fix-1", Kind: store.FeedbackReportMessage, MessageType: store.ReplyMessageProblem,
+		Origin: store.FeedbackReportOrigin{Source: store.FeedbackSourceReplyLink, Label: "reply_link"}}
+	watcherMessage := store.FeedbackReport{FixTaskID: "fix-1", Kind: store.FeedbackReportMessage, EnvironmentID: "env-prod",
+		Origin: store.FeedbackReportOrigin{Source: store.FeedbackSourceReport}}
+	for _, c := range []struct {
+		name string
+		in   FixStatusInput
+		want *FixStatus
+	}{
+		{"no fix task", FixStatusInput{Report: store.FeedbackReport{Origin: reply.Origin}, Merged: true}, nil},
+		{"not merged", FixStatusInput{Report: reply}, &FixStatus{State: FixNoEnvironment}},
+		{"merged", FixStatusInput{Report: reply, Merged: true}, &FixStatus{State: FixNoEnvironment, FixMerged: true}},
+		{"merged with a stale check and live status", FixStatusInput{Report: reply, Merged: true, Live: live, LivePending: true, Check: &store.FeedbackFixCheckEntry{Answer: store.FeedbackFixContains}},
+			&FixStatus{State: FixNoEnvironment, FixMerged: true}},
+		{"watcher message", FixStatusInput{Report: watcherMessage}, &FixStatus{State: FixNotLiveYet}},
+	} {
+		got := DeriveFixStatus(c.in)
+		if (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) {
+			t.Fatalf("%s: %+v, want %+v", c.name, got, c.want)
+		}
+		if got != nil && got.State == FixNoEnvironment {
+			wire, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := fmt.Sprintf(`{"state":"no_environment","fix_merged":%t,"pending":false}`, c.in.Merged); string(wire) != want {
+				t.Fatalf("%s: wire %s, want %s", c.name, wire, want)
+			}
+		}
 	}
 }

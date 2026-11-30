@@ -50,6 +50,15 @@ func feedbackReportFilter(workspaceID string, query store.FeedbackReportQuery) (
 	if query.EnvironmentID != "" {
 		clauses = append(clauses, "r.environment_id="+next(query.EnvironmentID))
 	}
+	// A reply message holds SQL NULL as its environment
+	// (component-feedback-reports invariant 21).
+	if query.NoEnvironment != nil {
+		if *query.NoEnvironment {
+			clauses = append(clauses, "r.environment_id IS NULL")
+		} else {
+			clauses = append(clauses, "r.environment_id IS NOT NULL")
+		}
+	}
 	if query.TaskID != "" {
 		clauses = append(clauses, feedbackServedLink("l.task_id="+next(query.TaskID)))
 	}
@@ -231,9 +240,15 @@ func readFeedbackReportDetailsTx(ctx context.Context, tx pgx.Tx, workspaceID str
 	}
 	ids := make([]string, len(reports))
 	taskIDs, crateIDs, environmentIDs := []string{}, []string{}, []string{}
+	replyLinkIDs := []string{}
 	for i, report := range reports {
 		ids[i] = report.ID
-		environmentIDs = append(environmentIDs, report.EnvironmentID)
+		if report.EnvironmentID != "" {
+			environmentIDs = append(environmentIDs, report.EnvironmentID)
+		}
+		if linkID := report.ReplyLinkID(); linkID != "" {
+			replyLinkIDs = append(replyLinkIDs, linkID)
+		}
 		details.Links[report.ID], details.Notes[report.ID] = []store.FeedbackReportLink{}, []store.FeedbackReportNote{}
 		if report.FixTaskID != "" {
 			taskIDs = append(taskIDs, report.FixTaskID)
@@ -280,7 +295,36 @@ FROM feedback_report_links WHERE workspace_id=$1 AND report_id=ANY($2::text[]) O
 	if details.Environments, err = queryFeedbackReportEnvironments(ctx, tx, workspaceID, environmentIDs); err != nil {
 		return store.FeedbackReportDetails{}, err
 	}
+	if details.Replies, err = queryFeedbackReportReplies(ctx, tx, workspaceID, replyLinkIDs); err != nil {
+		return store.FeedbackReportDetails{}, err
+	}
 	return details, nil
+}
+
+// queryFeedbackReportReplies reads, in the caller's transaction, the reply
+// links that the given IDs name, revoked ones included, each with its crate
+// and the crate's name. It reads no digest (component-feedback-reports
+// invariants 35 and 36).
+func queryFeedbackReportReplies(ctx context.Context, tx pgx.Tx, workspaceID string, linkIDs []string) (map[string]store.FeedbackReportReply, error) {
+	replies := map[string]store.FeedbackReportReply{}
+	if len(linkIDs) == 0 {
+		return replies, nil
+	}
+	rows, err := tx.Query(ctx, `SELECT l.id, l.revoked_at IS NOT NULL, c.id, c.name FROM crate_reply_links l
+JOIN crates c ON c.workspace_id=l.workspace_id AND c.id=l.crate_id
+WHERE l.workspace_id=$1 AND l.id=ANY($2::text[])`, workspaceID, linkIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var reply store.FeedbackReportReply
+		if err := rows.Scan(&reply.LinkID, &reply.Revoked, &reply.CrateID, &reply.CrateName); err != nil {
+			return nil, err
+		}
+		replies[reply.LinkID] = reply
+	}
+	return replies, rows.Err()
 }
 
 // queryFeedbackReportEnvironments reads, in the caller's snapshot, the
@@ -381,7 +425,9 @@ func (s *Store) CountCrateOpenFeedbackReports(ctx context.Context, crateID strin
 	if crateID == "" {
 		return counts, nil
 	}
-	rows, err := s.boundary.Query(ctx, `SELECT r.environment_id, count(*) FROM feedback_reports r WHERE r.workspace_id=$1 AND r.state='open' AND `+
+	// A reply message counts on no environment line
+	// (component-feedback-reports invariant 36).
+	rows, err := s.boundary.Query(ctx, `SELECT r.environment_id, count(*) FROM feedback_reports r WHERE r.workspace_id=$1 AND r.state='open' AND r.environment_id IS NOT NULL AND `+
 		feedbackServedLink("(lc.id=$2 OR tc.id=$2)")+` GROUP BY r.environment_id`, workspace(ctx), crateID)
 	if err != nil {
 		return nil, err
@@ -418,7 +464,7 @@ func (s *Store) RecordFeedbackReportAct(ctx context.Context, act store.FeedbackR
 	result := store.FeedbackReportActResult{}
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		result = store.FeedbackReportActResult{}
-		var environmentID string
+		var environmentID *string
 		err := tx.QueryRow(ctx, `SELECT environment_id FROM feedback_reports WHERE workspace_id=$1 AND id=$2`, workspaceID, act.ReportID).Scan(&environmentID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return fmt.Errorf("%w: feedback report %s", store.ErrNotFound, act.ReportID)
@@ -427,9 +473,13 @@ func (s *Store) RecordFeedbackReportAct(ctx context.Context, act store.FeedbackR
 			return err
 		}
 		// A report keeps its environment, so the lock taken here is the one
-		// its report entries take.
-		if _, err := tx.Exec(ctx, `SELECT 1 FROM environments WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`, workspaceID, environmentID); err != nil {
-			return err
+		// its report entries take. A reply message has no environment and no
+		// report entries, so its act locks the report row alone
+		// (component-persistence; component-feedback-reports invariant 36).
+		if environmentID != nil {
+			if _, err := tx.Exec(ctx, `SELECT 1 FROM environments WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`, workspaceID, *environmentID); err != nil {
+				return err
+			}
 		}
 		report, err := lockFeedbackReport(ctx, tx, workspaceID, act.ReportID)
 		if err != nil {
@@ -572,8 +622,8 @@ func readFeedbackReportActAnswer(ctx context.Context, tx pgx.Tx, workspaceID, re
 	if err != nil {
 		return store.FeedbackReport{}, store.FeedbackReportDetails{}, err
 	}
-	if _, ok := details.Environments[reports[0].EnvironmentID]; !ok {
-		return store.FeedbackReport{}, store.FeedbackReportDetails{}, fmt.Errorf("%w: report %s", store.ErrFeedbackReportEnvironmentMissing, reportID)
+	if err := store.CheckFeedbackReportActAnswer(reports[0], details); err != nil {
+		return store.FeedbackReport{}, store.FeedbackReportDetails{}, err
 	}
 	details.ReadAt = store.FeedbackReadClock(ctx)
 	return reports[0], details, nil
@@ -597,17 +647,24 @@ func (s *Store) ReadFixTaskFeedbackReports(ctx context.Context, taskID string) (
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	result := store.NewFixTaskFeedbackReports()
-	rows, err := tx.Query(ctx, `SELECT id, environment_id, kind, summary, service, occurrence_count, first_seen, last_seen, state, fix_task_id
+	rows, err := tx.Query(ctx, `SELECT id, environment_id, kind, summary, service, occurrence_count, first_seen, last_seen, state, fix_task_id, source, message_type
 FROM feedback_reports WHERE workspace_id=$1 AND fix_task_id=$2 ORDER BY id LIMIT $3`, workspaceID, taskID, store.MaxFixTaskFeedbackReportsRead)
 	if err != nil {
 		return store.FixTaskFeedbackReports{}, err
 	}
 	for rows.Next() {
 		var report store.FeedbackReport
-		if err := rows.Scan(&report.ID, &report.EnvironmentID, &report.Kind, &report.Summary, &report.Service, &report.Count,
-			&report.FirstSeen, &report.LastSeen, &report.State, &report.FixTaskID); err != nil {
+		var environmentID, messageType *string
+		if err := rows.Scan(&report.ID, &environmentID, &report.Kind, &report.Summary, &report.Service, &report.Count,
+			&report.FirstSeen, &report.LastSeen, &report.State, &report.FixTaskID, &report.Origin.Source, &messageType); err != nil {
 			rows.Close()
 			return store.FixTaskFeedbackReports{}, err
+		}
+		if environmentID != nil {
+			report.EnvironmentID = *environmentID
+		}
+		if messageType != nil {
+			report.MessageType = *messageType
 		}
 		report.FirstSeen, report.LastSeen = store.EnvironmentTime(report.FirstSeen), store.EnvironmentTime(report.LastSeen)
 		result.Reports = append(result.Reports, report)
@@ -619,9 +676,14 @@ FROM feedback_reports WHERE workspace_id=$1 AND fix_task_id=$2 ORDER BY id LIMIT
 	if len(result.Reports) == 0 {
 		return result, nil
 	}
-	ids, environmentIDs := make([]string, len(result.Reports)), make([]string, len(result.Reports))
+	ids, environmentIDs := make([]string, len(result.Reports)), []string{}
 	for i, report := range result.Reports {
-		ids[i], environmentIDs[i] = report.ID, report.EnvironmentID
+		ids[i] = report.ID
+		// A reply message has no environment to look up
+		// (component-feedback-reports invariant 34).
+		if report.EnvironmentID != "" {
+			environmentIDs = append(environmentIDs, report.EnvironmentID)
+		}
 	}
 	links, err := scanFeedbackReportLinkRows(ctx, tx, `SELECT id, report_id, task_id, crate_id, state, evidence::text, created_at, created_by, confirmed_by, confirmed_at, removed_by, removed_at
 FROM feedback_report_links WHERE workspace_id=$1 AND report_id=ANY($2::text[]) AND state IN ('possible', 'confirmed') ORDER BY report_id, id`, workspaceID, ids)

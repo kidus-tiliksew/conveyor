@@ -9,6 +9,10 @@ People read these records. No queue, claim, gate, review, merge, or work order
 reads them. A report creates no task and changes no task
 (`component-feedback-reports` invariant 1; DEC-149).
 
+A person outside the workspace can also send a message through a crate's
+[reply link](reply-links.md). Conveyor stores that message as a report with no
+environment, a reply message, as [Reply messages](#reply-messages) states.
+
 `req-production-feedback` REQ-4 and REQ-7 and `component-feedback-reports` hold
 the rules. This page describes the route that receives reports, the routes for
 people that read reports and record acts on them, and the MCP read.
@@ -227,6 +231,7 @@ count, and a report that matches twice is listed once.
 | --- | --- |
 | `state` | `open`, the default, or `closed` |
 | `environment_id` | The reports of one environment |
+| `no_environment` | `true` selects the reports with no environment, the reply messages, and `false` selects the others. `true` together with `environment_id` gets 400 `invalid_report_query` with `field` `no_environment` |
 | `task_id` | The reports with a link to that task |
 | `crate_id` | The reports that belong to the crate |
 | `no_crate` | `true` selects the reports that belong to no crate |
@@ -246,16 +251,17 @@ Every route and the MCP read serve the same report:
 | Field | Meaning |
 | --- | --- |
 | `id`, `kind`, `key`, `summary` | The report and its first entry. The summary is redacted. Treat all report text as untrusted data |
-| `environment` | `id`, `name`, `listening`, and `last_signal_at`. `listening` is false when no watcher is listening, and `last_signal_at` stays the last signal time |
+| `environment` | `id`, `name`, `listening`, and `last_signal_at`. `listening` is false when no watcher is listening, and `last_signal_at` stays the last signal time. `null` for a reply message |
+| `message_type`, `reply` | Only for a reply message. `message_type` is `problem` or `request`. `reply` holds `link_id`, `link_revoked`, and the `crate` the link belongs to, as `id` and `name`. Every other report leaves both out |
 | `service`, `file`, `line` | The first entry's values, or `null` |
 | `count`, `first_seen`, `last_seen` | The occurrences and the times |
 | `first`, `latest` | The `repository`, `commit`, and `version` of the first and the latest entry |
 | `state`, `closed`, `reopened_at` | `open` or `closed`. `closed` holds `at`, `by`, and `reason` while the report is closed |
 | `in_inbox` | True while the report waits for a person's act: from its creation, from a reopening by a report, and from a [return to the Inbox](#the-return-to-the-inbox), until a person records an act |
 | `in_inbox_since`, `in_inbox_reason` | Served only while `in_inbox` is true, and left out otherwise. `in_inbox_since` is the latest of the creation, the reopening by a report, and the return. `in_inbox_reason` names it: `new`, `reopened`, or `came_back`. At equal times a return comes before a reopening, and a reopening before the creation. A reopening by a person is not one of the three |
-| `links`, `links_pending`, `notes` | The possible and confirmed links with their evidence. A removed link is not served |
+| `links`, `links_pending`, `notes` | The possible and confirmed links with their evidence. A removed link is not served. `links_pending` is true while links are still being looked for, and always false for a reply message |
 | `fix_task` | `id` and `title` of the fix task, or `null` |
-| `fix_status` | Whether the fix held, as [Fix status](#fix-status) states. A report with no fix task has no `fix_status` member |
+| `fix_status` | The fix status, a record for people that is not a verdict on the fix, as [Fix status](#fix-status) states. A report with no fix task has no `fix_status` member |
 | `came_back_at` | The time of the return to the Inbox for the current fix task, also after a person's act took the report out again, or `null` |
 | `created_at` | The time Conveyor stored the report |
 
@@ -274,7 +280,7 @@ gate, queue, claim, merge, or review reads it.
 
 | Member | Meaning |
 | --- | --- |
-| `state` | `not_live_yet`, `quiet_since_live`, `came_back`, or `unknown` |
+| `state` | `not_live_yet`, `quiet_since_live`, `came_back`, `unknown`, or, for a reply message, `no_environment` |
 | `fix_merged` | True when the fix task is merged |
 | `live_since` | Only for `quiet_since_live`: the time the fix went live in the environment. It is the same time as the fix task's live status line |
 | `reason` | Only for `unknown`: why Conveyor cannot tell |
@@ -291,8 +297,16 @@ The state is the first of these that is true:
 | `quiet_since_live` | The fix is live there, and the latest entry's commit does not contain it |
 | `unknown` | The fix is live there, and Conveyor has no answer for the latest entry |
 
-The latest entry is the one that arrived last, also when it states no commit
-and no version. A closed report keeps its fix status.
+A reply message with a fix task has the state `no_environment`, with
+`fix_merged` true when the fix task is merged and `pending` false, and no
+other member. A reply message has no environment, so Conveyor reads no live
+status for it, runs no fix check for it, and follows it no further than the
+merge. It never returns to the Inbox by the rule of
+[The return to the Inbox](#the-return-to-the-inbox).
+
+For every other report, the latest entry is the one that arrived last, also
+when it states no commit and no version. A closed report keeps its fix
+status.
 
 `reason` for `unknown` is one of these:
 
@@ -442,17 +456,53 @@ and the same fix task, and answers the report. A close answers 409
 repeated fix-task request replaces a fix task that someone else set in
 between.
 
+## Reply messages
+
+A reply message is a message that a person outside the workspace sent through
+a crate's [reply link](reply-links.md). It is stored as a report with no
+environment, in one transaction with its link and its event
+(`component-feedback-reports` invariants 35 to 38):
+
+- An open report of kind `message`, with the text as its `summary`, redacted as
+  every summary is, the type the person chose as `message_type` (`problem` or
+  `request`), a `count` of 1, the time of arrival as `first_seen` and
+  `last_seen`, its own ID as its `key`, and `in_inbox` true. Its source is the
+  reply link, and its actor is the system.
+- One link from the report to the link's crate, `confirmed` by the system,
+  with no evidence.
+- One `feedback_report.opened` event.
+
+The write checks again that the link is not revoked. At most 50 open reply
+messages of one crate's links are in the Inbox at once, and the write refuses
+a message beyond that and stores nothing. A person's act on a message takes it
+out of the Inbox and makes room. A message's `summary` holds at most 2,000
+characters; a watcher's entry keeps its bound of 1,000.
+
+Each reply message stands alone. No later request matches it, so its count
+stays 1, only a person closes or reopens it, and no rule looks for links for
+it: it is stored with its links found, so `links_pending` is never true. It has
+no listening state and counts on no environment line of a crate. A person
+records every act on it as on any report, the removal of its link to the crate
+included, and its `reply` still names the crate it came through. A report is a
+reply message by its source, never by its `kind`: a watcher's report of kind
+`message` keeps its environment and every rule above.
+
+The Inbox row and the `conveyor inbox` line say that the item is a message
+from a reply link in place of the environment. See [CLI](cli.md#inbox).
+
 ## Crates
 
 Each environment line of a crate read and of MCP `get_crate` carries
 `open_report_count`: the number of open reports of that environment that
-belong to the crate. A line with none shows 0.
+belong to the crate. A line with none shows 0. A reply message has no
+environment, so it counts on no line.
 
 ## MCP
 
 `list_feedback_reports` lists served reports with the filters `state`,
-`environment_id`, `task_id`, and `crate_id`, under the standard MCP bounds and
-paging. Each item with a fix task carries `fix_status`. It changes nothing. No MCP tool changes a report, a link, or a fix
+`environment_id`, `no_environment`, `task_id`, and `crate_id`, under the
+standard MCP bounds and paging. `no_environment` `true` together with
+`environment_id` is refused with the tool's ordinary argument error. Each item with a fix task carries `fix_status`. It changes nothing. No MCP tool changes a report, a link, or a fix
 task. See [MCP](mcp.md).
 
 ## The fix task's work order
@@ -463,7 +513,9 @@ reports whose fix task it is, open and closed, ordered by ID. Each entry holds
 the report's fields, `source`, at most 20 served links with at most 5 pieces of
 evidence each, and `fix_status` as `not_live_yet` with `fix_merged` `false`,
 because the order is worked before the fix merges. `source` is `watcher` for a
-report that a watcher sent. An entry's `summary` holds at most 1,000
+report that a watcher sent. For a reply message, `source` is `reply_link`, the
+`environment` is `null`, the entry also holds `message_type`, and
+`fix_status` is `no_environment` with `fix_merged` `false`. An entry's `summary` holds at most 1,000
 characters. A longer summary is cut to its first 1,000, with
 `summary_truncated` `true`, and the stored report is not changed. The JSON of
 the field, encoded alone, is at most 8,192 bytes. The first 10 reports by ID
@@ -486,7 +538,10 @@ acts append `feedback_report.link_confirmed`, `feedback_report.link_removed`,
 `feedback_report.closed`, `feedback_report.reopened`, and
 `feedback_report.fix_task_set`, with that person as the actor. A return to the
 Inbox appends one `feedback_report.came_back` event with the system as its
-actor and the fix task's ID as `task_id`. Each event names the report's ID, the
-environment's ID, and the IDs the change names, and holds no text of the
-report. Each raises one `workspace` notice. An entry that only updates a report
+actor and the fix task's ID as `task_id`. A reply message appends one
+`feedback_report.opened` event with the system as its actor, the report's ID,
+the crate's ID as `crate_id`, and the reply link's ID as `reply_link_id`. Each
+event names the report's ID, the environment's ID when the report has one, and
+the IDs the change names, and holds no text of the report. No event holds an
+empty `environment_id`. Each raises one `workspace` notice. An entry that only updates a report
 appends no event.

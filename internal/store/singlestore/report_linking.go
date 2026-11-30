@@ -77,7 +77,7 @@ func (s *Store) ClaimFeedbackReportLinking(ctx context.Context, reportID string,
 		if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET linking_last_attempt_at=? WHERE workspace_id=? AND id=?`, at, ws, reportID); err != nil {
 			return err
 		}
-		if err := claim.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
+		if err := claim.touchReport(ctx, tx, report); err != nil {
 			return err
 		}
 		report.LinkingLastAttemptAt, claimed = &at, true
@@ -150,7 +150,7 @@ func (s *Store) RecordFeedbackReportLineRead(ctx context.Context, read store.Fee
 			ws, read.ReportID, read.Repository, read.ResolvedCommit, read.File, read.Line, store.FeedbackReportLineAnswerJSON(read.Answer), read.AnsweredAt); err != nil {
 			return err
 		}
-		return claim.touchEnvironment(ctx, tx, report.EnvironmentID)
+		return claim.touchReport(ctx, tx, report)
 	})
 }
 
@@ -212,7 +212,7 @@ func (s *Store) FinishFeedbackReportLinking(ctx context.Context, linking store.F
 		if err := insertWorkspaceEvent(ctx, tx, write.Event); err != nil {
 			return err
 		}
-		if err := claim.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
+		if err := claim.touchReport(ctx, tx, report); err != nil {
 			return err
 		}
 		finished = true
@@ -346,7 +346,7 @@ func (s *Store) SaveFeedbackLineProgress(ctx context.Context, reportID string, a
 		if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET line_progress=? WHERE workspace_id=? AND id=?`, store.FeedbackLineProgressJSON(progress), ws, reportID); err != nil {
 			return err
 		}
-		if err := claim.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
+		if err := claim.touchReport(ctx, tx, report); err != nil {
 			return err
 		}
 		saved = progress
@@ -389,7 +389,7 @@ func (s *Store) SaveFeedbackTimingResult(ctx context.Context, reportID string, a
 		if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET timing_result=? WHERE workspace_id=? AND id=?`, store.FeedbackTimingResultJSON(result), ws, reportID); err != nil {
 			return err
 		}
-		if err := claim.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
+		if err := claim.touchReport(ctx, tx, report); err != nil {
 			return err
 		}
 		saved = &result

@@ -107,6 +107,27 @@ func TestMCPFeedbackReportFixTaskWorkOrder(t *testing.T) {
 		t.Fatal("the task row or the lineage context carries the report")
 	}
 
+	// A reply message's entry has a null environment, its message_type, the
+	// source reply_link, and fix_status no_environment with fix_merged false
+	// (component-feedback-reports invariant 34; feature-production-feedback-people
+	// PE-3).
+	replyFix := h.openTask()
+	reply, _ := h.storeReplyMessage(h.crate("Replies"), store.ReplyMessageProblem, "Export \"fails\"\n<now>")
+	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: reply.ID, TaskID: replyFix.ID})
+	replyFields := contract(replyFix, claim(replyFix))
+	var replyEntries []map[string]json.RawMessage
+	if err := json.Unmarshal(replyFields["fix_reports"], &replyEntries); err != nil || len(replyEntries) != 1 {
+		t.Fatalf("reply fix_reports=%s err=%v", replyFields["fix_reports"], err)
+	}
+	for member, want := range map[string]string{
+		"id": `"` + reply.ID + `"`, "source": `"reply_link"`, "environment": "null", "message_type": `"problem"`, "kind": `"message"`,
+		"fix_status": `{"state":"no_environment","fix_merged":false}`, "summary": string(replyJSON(t, reply.Summary)), "service": "null",
+	} {
+		if got := string(replyEntries[0][member]); got != want {
+			t.Fatalf("reply entry %s=%s, want %s", member, got, want)
+		}
+	}
+
 	// A task a report links to, and a task with no report, get neither key.
 	for _, other := range []core.Task{cause, plain} {
 		fields := contract(other, claim(other))

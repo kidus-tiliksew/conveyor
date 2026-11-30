@@ -11,31 +11,39 @@ import (
 
 // The served report (component-feedback-reports, Public surfaces, and
 // invariants 16, 21, and 22; req-production-feedback AC-5.5, AC-6.1, and
-// AC-10.2). The routes for people, the MCP read, and the Inbox item take a
-// served report from loadServedFeedbackReports, and every surface prints what
-// it returns. Each type below holds exactly the members the design lists:
-// no removed link, no linking progress, no source, no redaction count, and no
-// linking times are served.
+// AC-10.2). The routes for people, the act answers, and the Inbox item take
+// a served report from servedFeedbackReports, and the MCP read from
+// buildServedFeedbackReports, which servedFeedbackReports calls, and every
+// surface prints what it returns. Each type below holds exactly the members
+// the design lists: no removed link, no linking progress, no source, no
+// redaction count, and no linking times are served. A reply message holds a
+// null environment, its message_type, and reply, and every other report
+// leaves the last two out (component-feedback-reports v9 invariants 35 to
+// 38).
 
 // servedFeedbackReport is one served report.
 type servedFeedbackReport struct {
-	ID          string                    `json:"id"`
-	Kind        string                    `json:"kind"`
-	Key         string                    `json:"key"`
-	Summary     string                    `json:"summary"`
-	Environment servedFeedbackEnvironment `json:"environment"`
-	Service     *string                   `json:"service"`
-	Count       int64                     `json:"count"`
-	FirstSeen   time.Time                 `json:"first_seen"`
-	LastSeen    time.Time                 `json:"last_seen"`
-	File        *string                   `json:"file"`
-	Line        *int                      `json:"line"`
-	First       servedFeedbackVersion     `json:"first"`
-	Latest      servedFeedbackVersion     `json:"latest"`
-	State       string                    `json:"state"`
-	Closed      *servedFeedbackClosed     `json:"closed"`
-	ReopenedAt  *time.Time                `json:"reopened_at"`
-	InInbox     bool                      `json:"in_inbox"`
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	Key     string `json:"key"`
+	Summary string `json:"summary"`
+	// Environment is null for a reply message, which has none.
+	Environment *servedFeedbackEnvironment `json:"environment"`
+	// MessageType and Reply are served for a reply message alone.
+	MessageType string                `json:"message_type,omitempty"`
+	Reply       *servedFeedbackReply  `json:"reply,omitempty"`
+	Service     *string               `json:"service"`
+	Count       int64                 `json:"count"`
+	FirstSeen   time.Time             `json:"first_seen"`
+	LastSeen    time.Time             `json:"last_seen"`
+	File        *string               `json:"file"`
+	Line        *int                  `json:"line"`
+	First       servedFeedbackVersion `json:"first"`
+	Latest      servedFeedbackVersion `json:"latest"`
+	State       string                `json:"state"`
+	Closed      *servedFeedbackClosed `json:"closed"`
+	ReopenedAt  *time.Time            `json:"reopened_at"`
+	InInbox     bool                  `json:"in_inbox"`
 	// InInboxSince and InInboxReason are served only while the open report
 	// is in the Inbox, and left out otherwise (invariant 19).
 	InInboxSince  *time.Time                   `json:"in_inbox_since,omitempty"`
@@ -89,6 +97,15 @@ type servedFeedbackEnvironment struct {
 	Name         string     `json:"name"`
 	Listening    bool       `json:"listening"`
 	LastSignalAt *time.Time `json:"last_signal_at"`
+}
+
+// servedFeedbackReply names the reply link a reply message came through:
+// its ID, whether it is revoked now, and the crate it belongs to
+// (component-feedback-reports, Public surfaces, and invariant 36).
+type servedFeedbackReply struct {
+	LinkID      string              `json:"link_id"`
+	LinkRevoked bool                `json:"link_revoked"`
+	Crate       servedFeedbackCrate `json:"crate"`
 }
 
 // servedFeedbackVersion is the repository, commit, and version an entry
@@ -287,12 +304,12 @@ func servedLink(link store.FeedbackReportLink, details store.FeedbackReportDetai
 // buildServedFeedbackReport builds one served report from its stored
 // record, its details, its environment, the environment's newest signal at
 // the read clock now, and its fix status as loadFeedbackFixView derived it.
-// It reads nothing and writes nothing.
+// A reply message takes its reply link from the details in place of an
+// environment. It reads nothing and writes nothing.
 func buildServedFeedbackReport(report store.FeedbackReport, details store.FeedbackReportDetails, environment store.Environment, signal *store.FeedbackSignalState, now time.Time, fix *reports.FixStatus) servedFeedbackReport {
 	served := servedFeedbackReport{
 		ID: report.ID, Kind: report.Kind, Key: report.Key, Summary: report.Summary,
-		Environment: servedFeedbackEnvironment{ID: environment.ID, Name: environment.Name},
-		Service:     optionalServedText(report.Service), Count: report.Count,
+		Service: optionalServedText(report.Service), Count: report.Count,
 		FirstSeen: report.FirstSeen.UTC(), LastSeen: report.LastSeen.UTC(),
 		File: optionalServedText(report.File), First: servedVersion(report.First), Latest: servedVersion(report.Latest),
 		State: report.State, InInbox: report.InInbox && report.State == store.FeedbackReportOpen,
@@ -304,9 +321,19 @@ func buildServedFeedbackReport(report store.FeedbackReport, details store.Feedba
 		copied := *fix
 		served.FixStatus = &copied
 	}
-	if signal != nil && !signal.LastSignalAt.IsZero() {
-		at := signal.LastSignalAt.UTC()
-		served.Environment.Listening, served.Environment.LastSignalAt = signal.Listening(now), &at
+	if report.IsReplyMessage() {
+		// A reply message is never linked by a rule, so it never carries
+		// links_pending true, and it has no listening state
+		// (component-feedback-reports invariant 36).
+		reply := details.Replies[report.ReplyLinkID()]
+		served.MessageType, served.LinksPending = report.MessageType, false
+		served.Reply = &servedFeedbackReply{LinkID: reply.LinkID, LinkRevoked: reply.Revoked, Crate: servedFeedbackCrate{ID: reply.CrateID, Name: reply.CrateName}}
+	} else {
+		served.Environment = &servedFeedbackEnvironment{ID: environment.ID, Name: environment.Name}
+		if signal != nil && !signal.LastSignalAt.IsZero() {
+			at := signal.LastSignalAt.UTC()
+			served.Environment.Listening, served.Environment.LastSignalAt = signal.Listening(now), &at
+		}
 	}
 	if report.File != "" && report.Line > 0 {
 		line := report.Line
@@ -346,28 +373,6 @@ func buildServedFeedbackReport(report store.FeedbackReport, details store.Feedba
 	return served
 }
 
-// loadServedFeedbackReports is the entry point of a surface that serves
-// reports it found by ID, such as the Inbox: it reads the reports of the IDs
-// with their details as one answer (ReportReadStore), builds their served form, and
-// asks the linking job again for each pending report it returns. The caller
-// passes exactly the IDs it serves, so the ask covers no report it does not
-// serve (component-feedback-reports invariants 15 and 21).
-func (s *Server) loadServedFeedbackReports(ctx context.Context, backend store.ReportStore, reportIDs []string) ([]servedFeedbackReport, error) {
-	if len(reportIDs) == 0 {
-		return []servedFeedbackReport{}, nil
-	}
-	listed, details, err := backend.ReadFeedbackReports(s.feedbackReadContext(ctx), reportIDs)
-	if err != nil {
-		return nil, err
-	}
-	served, err := s.servedFeedbackReports(ctx, listed, details)
-	if err != nil {
-		return nil, err
-	}
-	s.requestPendingFeedbackLinking(ctx, listed)
-	return served, nil
-}
-
 // feedbackReadContext gives a report read the server's clock, which the
 // store reads once for its answer (store.FeedbackReadClock).
 func (s *Server) feedbackReadContext(ctx context.Context) context.Context {
@@ -379,7 +384,7 @@ func (s *Server) feedbackReadContext(ctx context.Context) context.Context {
 // it serves: the live status answers storage lacks and each due fix check,
 // once for each report (component-feedback-reports invariants 30 and 31).
 // Every surface that serves reports to a caller uses it: the HTTP list and
-// read, every act answer, the Inbox, and loadServedFeedbackReports. The read
+// read, every act answer, and the Inbox. The read
 // never waits for the asked work. A failure serves no partial list and asks
 // for nothing.
 func (s *Server) servedFeedbackReports(ctx context.Context, listed []store.FeedbackReport, details store.FeedbackReportDetails) ([]servedFeedbackReport, error) {
@@ -399,8 +404,9 @@ func (s *Server) servedFeedbackReports(ctx context.Context, listed []store.Feedb
 // fixed number of store reads and no forge call (invariant 30). The MCP read
 // builds its candidate set with it, and its admitted page asks for the fix
 // work (requestServedMCPFixWork). A report whose environment the details do
-// not hold is a store failure, and a failure, the fix status reads included,
-// serves no partial list.
+// not hold, and a reply message whose reply link they do not hold, is a store
+// failure, and a failure, the fix status reads included, serves no partial
+// list.
 func (s *Server) buildServedFeedbackReports(ctx context.Context, listed []store.FeedbackReport, details store.FeedbackReportDetails) ([]servedFeedbackReport, feedbackFixView, error) {
 	served := make([]servedFeedbackReport, 0, len(listed))
 	now := details.ReadAt
@@ -408,6 +414,12 @@ func (s *Server) buildServedFeedbackReports(ctx context.Context, listed []store.
 		now = s.feedbackNow()
 	}
 	for _, report := range listed {
+		if report.IsReplyMessage() {
+			if _, ok := details.Replies[report.ReplyLinkID()]; !ok {
+				return nil, feedbackFixView{}, fmt.Errorf("%w: report %s", store.ErrReplyLinkMissing, report.ID)
+			}
+			continue
+		}
 		if _, ok := details.Environments[report.EnvironmentID]; !ok {
 			return nil, feedbackFixView{}, fmt.Errorf("feedback report %s names environment %s that the workspace does not hold", report.ID, report.EnvironmentID)
 		}
@@ -427,15 +439,17 @@ func (s *Server) buildServedFeedbackReports(ctx context.Context, listed []store.
 // report whose links are pending, through the job's own entry point. Every
 // path that serves reports calls it with exactly the reports it served, after
 // it served them: the HTTP list with its page, the HTTP read and every act
-// answer with their one report, loadServedFeedbackReports with what it
-// returns, and the MCP read with the admitted page (requestServedMCPLinking).
+// answer with their one report, the Inbox with the reports it serves, and
+// the MCP read with the admitted page (requestServedMCPLinking). A reply
+// message is stored with its linking ended and is never asked for
+// (component-feedback-reports invariant 36).
 // The job is deduplicated by report and claims an attempt no more than once a
 // minute, so a read never works out a link itself and never waits for one
 // (component-feedback-reports invariant 15).
 func (s *Server) requestPendingFeedbackLinking(ctx context.Context, reports []store.FeedbackReport) {
 	ids := []string{}
 	for _, report := range reports {
-		if report.LinkingEndedAt == nil {
+		if report.LinkingEndedAt == nil && !report.IsReplyMessage() {
 			ids = append(ids, report.ID)
 		}
 	}

@@ -161,8 +161,11 @@ func FeedbackFixLookup(report FeedbackReport, mergeCommit string, now time.Time)
 // version, no answer or kept reason matches it, and the time of the next
 // attempt has passed. A claim and every caller that asks use this one rule
 // (component-feedback-reports invariant 31).
+//
+// No fix check runs for a reply message (component-feedback-reports
+// invariant 37).
 func FeedbackFixCheckDue(report FeedbackReport, mergeCommit string, now time.Time) bool {
-	if report.FixTaskID == "" || !FeedbackCommitID(mergeCommit) || !FeedbackFixStated(report.Latest) {
+	if report.IsReplyMessage() || report.FixTaskID == "" || !FeedbackCommitID(mergeCommit) || !FeedbackFixStated(report.Latest) {
 		return false
 	}
 	if _, kept := FeedbackFixLookup(report, mergeCommit, now); kept {

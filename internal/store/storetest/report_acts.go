@@ -2242,8 +2242,11 @@ func runFeedbackFixTaskReports(t *testing.T, x Fixture) {
 		if i == 0 {
 			state = store.FeedbackReportClosed
 		}
+		// The read also keeps the source, so an entry can tell a watcher's
+		// report from a reply message (component-feedback-reports
+		// invariant 34).
 		expected := store.FeedbackReport{ID: want.ID, EnvironmentID: want.EnvironmentID, Kind: want.Kind, Summary: want.Summary, Service: want.Service,
-			Count: want.Count, FirstSeen: want.FirstSeen, LastSeen: want.LastSeen, State: state, FixTaskID: fix.ID}
+			Count: want.Count, FirstSeen: want.FirstSeen, LastSeen: want.LastSeen, State: state, Origin: store.FeedbackReportOrigin{Source: store.FeedbackSourceReport}, FixTaskID: fix.ID}
 		if !reflect.DeepEqual(report, expected) {
 			t.Fatalf("report %d=%+v\nwant %+v", i, report, expected)
 		}

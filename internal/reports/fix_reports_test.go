@@ -508,3 +508,58 @@ func requireJSON(t *testing.T, raw json.RawMessage, into any) {
 		t.Fatalf("decode %s: %v", raw, err)
 	}
 }
+
+// TestFixReportsReplyMessageEntry: a reply message's entry has the source
+// reply_link, a null environment, its message_type, and fix_status
+// no_environment with fix_merged false, and every other entry keeps the
+// watcher shape with no message_type. A reply summary of 2,000 characters
+// that are each escaped in JSON is cut to 1,000 and still fits the byte
+// bound without its links, and the stored summary is not changed
+// (component-feedback-reports invariants 34 and 35;
+// feature-production-feedback-people PE-1 and PE-3).
+func TestFixReportsReplyMessageEntry(t *testing.T) {
+	read := fixRead(2, nil)
+	reply := &read.Reports[1]
+	reply.EnvironmentID, reply.Kind, reply.MessageType, reply.Service = "", store.FeedbackReportMessage, store.ReplyMessageRequest, ""
+	reply.Origin = store.FeedbackReportOrigin{Source: store.FeedbackSourceReplyLink, Label: "reply_link"}
+	stored := strings.Repeat("<\"\n", 667)[:2000]
+	reply.Summary = stored
+	read.Links[reply.ID] = []store.FeedbackReportLink{{ID: store.FeedbackReportLinkID(reply.ID, 1), ReportID: reply.ID, CrateID: "crate-1", State: store.FeedbackReportLinkConfirmed, Evidence: []store.FeedbackReportEvidence{}}}
+	read.Crates["crate-1"] = store.FeedbackReportCrateRef{ID: "crate-1", Name: "Spring"}
+	entries, truncated := FixReports(read)
+	if truncated || len(entries) != 2 {
+		t.Fatalf("%d entries, truncated %t", len(entries), truncated)
+	}
+	if bytes := FixReportsBytes(entries); bytes > MaxFixReportsBytes {
+		t.Fatalf("the field holds %d bytes", bytes)
+	}
+	watcher, got := entries[0], entries[1]
+	if got.Source != FixReportSourceReplyLink || got.MessageType != store.ReplyMessageRequest || got.Environment != "" ||
+		got.FixStatus != (FixReportStatus{State: FixNoEnvironment}) || !got.SummaryTruncated || utf8.RuneCountInString(got.Summary) != MaxFixReportSummary {
+		t.Fatalf("reply entry = %+v", got)
+	}
+	if reply.Summary != stored {
+		t.Fatal("the stored summary changed")
+	}
+	if watcher.Source != FixReportSourceWatcher || watcher.MessageType != "" || watcher.Environment != "Production" || watcher.FixStatus != (FixReportStatus{State: FixNotLiveYet}) {
+		t.Fatalf("watcher entry = %+v", watcher)
+	}
+	wire, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(wire, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if environment, ok := decoded[1]["environment"]; !ok || environment != nil {
+		t.Fatalf("reply environment = %v, want null", decoded[1]["environment"])
+	}
+	if decoded[1]["message_type"] != store.ReplyMessageRequest || decoded[1]["source"] != "reply_link" ||
+		fmt.Sprint(decoded[1]["fix_status"]) != fmt.Sprint(map[string]any{"state": "no_environment", "fix_merged": false}) {
+		t.Fatalf("reply wire = %v", decoded[1])
+	}
+	if _, ok := decoded[0]["message_type"]; ok || decoded[0]["environment"] != "Production" {
+		t.Fatalf("watcher wire = %v", decoded[0])
+	}
+}

@@ -139,9 +139,12 @@ type FeedbackReportOrigin struct {
 // LinkingEndedAt, LinkingLastAttemptAt, and the fix task belong to the
 // linking work and the sibling act task, and ingest never sets them.
 type FeedbackReport struct {
-	ID                string                `json:"id"`
-	EnvironmentID     string                `json:"environment_id"`
-	Kind              string                `json:"kind"`
+	ID            string `json:"id"`
+	EnvironmentID string `json:"environment_id"`
+	Kind          string `json:"kind"`
+	// MessageType is problem or request for a reply message and empty for
+	// every other report (component-feedback-reports invariant 35).
+	MessageType       string                `json:"message_type"`
 	Key               string                `json:"key"`
 	Summary           string                `json:"summary"`
 	SummaryRedactions core.RedactionStats   `json:"summary_redactions"`
@@ -223,10 +226,14 @@ type ReportStore interface {
 	// ReportFixCheckStore keeps the fix check of reports
 	// (feature-production-feedback-fixes FX-1).
 	ReportFixCheckStore
+	// ReplyMessageStore stores reply messages (component-feedback-reports
+	// invariant 35; feature-production-feedback-people PE-3).
+	ReplyMessageStore
 	// ReadFixTaskFeedbackReports answers the reports of the context's
 	// workspace whose fix task is taskID, open and closed, ordered by ID, at
 	// most MaxFixTaskFeedbackReportsRead of them, with their served links and
-	// the names of their environments, as one view of the store. PostgreSQL
+	// the names of their environments, as one view of the store. A reply
+	// message has no environment, and no backend looks one up for it. PostgreSQL
 	// and SingleStore read through the index on the workspace and the fix
 	// task, and the memory backend keeps at most that many references while
 	// it selects. No backend reads a count, note, or signal, or loads a
@@ -245,8 +252,8 @@ const MaxFixTaskFeedbackReportsRead = 11
 
 // FixTaskFeedbackReports is the answer of ReadFixTaskFeedbackReports.
 // Reports holds the records, ordered by ID, with ID, EnvironmentID, Kind,
-// Summary, Service, Count, FirstSeen, LastSeen, State, and FixTaskID set and
-// no other field. Links holds each report's served links, ordered by link ID
+// MessageType, Summary, Service, Count, FirstSeen, LastSeen, State, the
+// source of Origin, and FixTaskID set and no other field. Links holds each report's served links, ordered by link ID
 // (FeedbackReportServed): a report with none has an empty list. Tasks holds
 // the ID and title of each task those links name, and Crates the ID and name
 // of each crate they name. EnvironmentNames holds the name of each report's
@@ -274,13 +281,15 @@ func NewFixTaskFeedbackReports() FixTaskFeedbackReports {
 // FinishFixTaskFeedbackReports completes a backend's read from the stored
 // links of the reports, ordered by ID: it keeps each report's served links
 // and only the tasks and crates they name, each task with its ID and title
-// alone, and checks that the workspace holds each report's environment.
+// alone, and checks that the workspace holds the environment of each report
+// that has one. A reply message has none (component-feedback-reports
+// invariant 34).
 // Every backend applies the same rule, so every backend answers the same
 // value.
 func FinishFixTaskFeedbackReports(result *FixTaskFeedbackReports, stored map[string][]FeedbackReportLink) error {
 	tasks, crates := map[string]FeedbackReportTaskRef{}, map[string]FeedbackReportCrateRef{}
 	for _, report := range result.Reports {
-		if _, ok := result.EnvironmentNames[report.EnvironmentID]; !ok {
+		if _, ok := result.EnvironmentNames[report.EnvironmentID]; !ok && !report.IsReplyMessage() {
 			return fmt.Errorf("%w: report %s", ErrFixTaskReportEnvironmentMissing, report.ID)
 		}
 		served := []FeedbackReportLink{}
@@ -615,9 +624,11 @@ func (p FeedbackReportPlan) Events(at time.Time) []core.Event {
 	return events
 }
 
-// FeedbackReportEventPayload is the payload of an opened or reopened event.
+// FeedbackReportEventPayload is the payload of an opened or reopened event:
+// the report's ID and the environment's ID when the report has one
+// (component-feedback-reports invariant 20).
 func FeedbackReportEventPayload(report FeedbackReport) json.RawMessage {
-	return core.JSONPayload(map[string]string{"report_id": report.ID, "environment_id": report.EnvironmentID})
+	return feedbackReportPayloadJSON(report, nil)
 }
 
 // FeedbackFixMerges holds, by fix task ID, the commit of the latest merge
@@ -650,9 +661,10 @@ func FeedbackReportReturns(report FeedbackReport, mergeCommit string, now time.T
 // entry arrived after the fix task was recorded, and it holds the answer
 // contains for the latest stated values and the fix task, for some merge
 // commit. A report that fails it cannot return whatever the merge commit
-// is, so a write reads no merge facts for it.
+// is, so a write reads no merge facts for it. A reply message never returns
+// (component-feedback-reports invariant 37).
 func feedbackReportMayReturn(report FeedbackReport) bool {
-	if report.State != FeedbackReportOpen || report.CameBackAt != nil || report.FixTaskID == "" || report.FixTaskSetAt == nil || report.LatestArrivedAt == nil {
+	if report.IsReplyMessage() || report.State != FeedbackReportOpen || report.CameBackAt != nil || report.FixTaskID == "" || report.FixTaskSetAt == nil || report.LatestArrivedAt == nil {
 		return false
 	}
 	if !report.LatestArrivedAt.After(*report.FixTaskSetAt) || report.FixCheck == nil || !FeedbackFixStated(report.Latest) {
@@ -687,7 +699,7 @@ func FeedbackReportCameBackEventFor(report FeedbackReport) core.Event {
 		at = *report.CameBackAt
 	}
 	return core.Event{Kind: FeedbackReportCameBackEvent, ActorID: system.ID, ActorRole: system.Role, At: at,
-		Payload: core.JSONPayload(map[string]string{"report_id": report.ID, "environment_id": report.EnvironmentID, "task_id": report.FixTaskID})}
+		Payload: feedbackReportPayloadJSON(report, map[string]any{"task_id": report.FixTaskID})}
 }
 
 // ReturnFixTasks lists, in plan order and once each, the fix tasks of the
@@ -850,6 +862,6 @@ func FeedbackReportKeys(prepared PreparedFeedbackReports) []string {
 // fixTaskFeedbackReportFields keeps the fields of a report that
 // ReadFixTaskFeedbackReports answers and clears every other field.
 func fixTaskFeedbackReportFields(report FeedbackReport) FeedbackReport {
-	return FeedbackReport{ID: report.ID, EnvironmentID: report.EnvironmentID, Kind: report.Kind, Summary: report.Summary, Service: report.Service,
-		Count: report.Count, FirstSeen: report.FirstSeen, LastSeen: report.LastSeen, State: report.State, FixTaskID: report.FixTaskID}
+	return FeedbackReport{ID: report.ID, EnvironmentID: report.EnvironmentID, Kind: report.Kind, MessageType: report.MessageType, Summary: report.Summary, Service: report.Service,
+		Count: report.Count, FirstSeen: report.FirstSeen, LastSeen: report.LastSeen, State: report.State, Origin: FeedbackReportOrigin{Source: report.Origin.Source}, FixTaskID: report.FixTaskID}
 }

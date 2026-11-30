@@ -59,7 +59,7 @@ func TestMCPFeedbackReportToolIsTheOnlyReportTool(t *testing.T) {
 	if !ok {
 		t.Fatal("tools/list lacks list_feedback_reports")
 	}
-	if want := []string{"crate_id", "environment_id", "limit", "offset", "snapshot", "state", "task_id", "workspace_id"}; !slices.Equal(inputs, want) {
+	if want := []string{"crate_id", "environment_id", "limit", "no_environment", "offset", "snapshot", "state", "task_id", "workspace_id"}; !slices.Equal(inputs, want) {
 		t.Fatalf("list_feedback_reports inputs=%v, want %v", inputs, want)
 	}
 	for name, inputs := range tools {

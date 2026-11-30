@@ -20,34 +20,53 @@ const (
 	MaxFixReportsBytes   = 8192
 )
 
-// FixReportSourceWatcher is the source of a report that a watcher sent. Every
-// stored report has this source until reply-link messages exist
-// (component-feedback-reports invariant 34).
-const FixReportSourceWatcher = "watcher"
+// The sources of an entry: a report that a watcher sent, or a message that a
+// person sent through a crate's reply link (component-feedback-reports
+// invariant 34).
+const (
+	FixReportSourceWatcher   = "watcher"
+	FixReportSourceReplyLink = "reply_link"
+)
 
 // FixReportEntry is one report in the fix_reports field of the order context
 // of the report's fix task. It holds the report's id, kind, source, summary
 // with its truncation flag, environment name, service, count, first_seen,
 // last_seen, and state, its served links with the truncation flag, and the
-// fix status, and no other field (component-feedback-reports invariant 34;
+// fix status, and no other field. A reply message holds a null environment
+// and its message_type, and every other entry leaves message_type out (component-feedback-reports invariant 34;
 // req-production-feedback AC-10.5). The text is the stored text, which was
 // redacted or checked when it was received (invariants 3 and 5), cut to
 // MaxFixReportSummary characters.
 type FixReportEntry struct {
-	ID               string          `json:"id"`
-	Kind             string          `json:"kind"`
-	Source           string          `json:"source"`
-	Summary          string          `json:"summary"`
-	SummaryTruncated bool            `json:"summary_truncated"`
-	Environment      string          `json:"environment"`
-	Service          *string         `json:"service"`
-	Count            int64           `json:"count"`
-	FirstSeen        time.Time       `json:"first_seen"`
-	LastSeen         time.Time       `json:"last_seen"`
-	State            string          `json:"state"`
-	Links            []FixReportLink `json:"links"`
-	LinksTruncated   bool            `json:"links_truncated"`
-	FixStatus        FixReportStatus `json:"fix_status"`
+	ID               string               `json:"id"`
+	Kind             string               `json:"kind"`
+	Source           string               `json:"source"`
+	Summary          string               `json:"summary"`
+	SummaryTruncated bool                 `json:"summary_truncated"`
+	Environment      FixReportEnvironment `json:"environment"`
+	MessageType      string               `json:"message_type,omitempty"`
+	Service          *string              `json:"service"`
+	Count            int64                `json:"count"`
+	FirstSeen        time.Time            `json:"first_seen"`
+	LastSeen         time.Time            `json:"last_seen"`
+	State            string               `json:"state"`
+	Links            []FixReportLink      `json:"links"`
+	LinksTruncated   bool                 `json:"links_truncated"`
+	FixStatus        FixReportStatus      `json:"fix_status"`
+}
+
+// FixReportEnvironment is the environment name of an entry. A reply message
+// has no environment, and its empty name is encoded as null. Every
+// environment has a name of at least one character, so no watcher entry is
+// encoded as null (component-feedback-reports invariant 34).
+type FixReportEnvironment string
+
+// MarshalJSON encodes the name, or null when there is none.
+func (e FixReportEnvironment) MarshalJSON() ([]byte, error) {
+	if e == "" {
+		return []byte("null"), nil
+	}
+	return json.Marshal(string(e))
 }
 
 // FixReportLink is one served link of an entry: its state, the task's ID and
@@ -100,8 +119,9 @@ type FixReportVersion struct {
 }
 
 // FixReportStatus is the fix status of an entry. An order is worked before
-// its task merges, so the state is always not_live_yet with fix_merged false
-// (component-feedback-reports invariants 30 and 34).
+// its task merges, so the state is not_live_yet with fix_merged false, or
+// no_environment with fix_merged false for a reply message
+// (component-feedback-reports invariants 30, 34, and 37).
 type FixReportStatus struct {
 	State     string `json:"state"`
 	FixMerged bool   `json:"fix_merged"`
@@ -177,9 +197,15 @@ func fixReportEntry(report store.FeedbackReport, read store.FixTaskFeedbackRepor
 	summary, summaryTruncated := fixReportSummary(report.Summary)
 	entry := FixReportEntry{
 		ID: report.ID, Kind: report.Kind, Source: FixReportSourceWatcher, Summary: summary, SummaryTruncated: summaryTruncated,
-		Environment: read.EnvironmentNames[report.EnvironmentID], Service: optionalText(report.Service), Count: report.Count,
+		Service: optionalText(report.Service), Count: report.Count,
 		FirstSeen: report.FirstSeen.UTC(), LastSeen: report.LastSeen.UTC(), State: report.State, Links: []FixReportLink{},
 		FixStatus: FixReportStatus{State: FixNotLiveYet, FixMerged: false},
+	}
+	if report.IsReplyMessage() {
+		entry.Source, entry.MessageType = FixReportSourceReplyLink, report.MessageType
+		entry.FixStatus.State = FixNoEnvironment
+	} else {
+		entry.Environment = FixReportEnvironment(read.EnvironmentNames[report.EnvironmentID])
 	}
 	for _, link := range read.Links[report.ID] {
 		served, ok := fixReportLink(link, read)

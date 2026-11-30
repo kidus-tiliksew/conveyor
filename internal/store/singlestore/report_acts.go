@@ -45,6 +45,15 @@ func feedbackReportFilter(ws string, query store.FeedbackReportQuery) (string, [
 		clauses = append(clauses, "r.environment_id=?")
 		args = append(args, query.EnvironmentID)
 	}
+	// A reply message holds the empty string as its environment on this
+	// backend (component-feedback-reports invariant 21).
+	if query.NoEnvironment != nil {
+		if *query.NoEnvironment {
+			clauses = append(clauses, "r.environment_id=''")
+		} else {
+			clauses = append(clauses, "r.environment_id<>''")
+		}
+	}
 	if query.TaskID != "" {
 		clauses = append(clauses, feedbackServedLink("l.task_id=?"))
 		args = append(args, query.TaskID)
@@ -178,7 +187,7 @@ func (s *Store) readFeedbackReportViewOnce(ctx context.Context, ws, where string
 			return errFeedbackReportViewMoved
 		}
 		for _, report := range page.Reports {
-			if !store.FeedbackReportMatches(*validate, page.Details.Links[report.ID], page.Details.Tasks, page.Details.Crates) {
+			if !store.FeedbackReportEnvironmentMatches(*validate, report) || !store.FeedbackReportMatches(*validate, page.Details.Links[report.ID], page.Details.Tasks, page.Details.Crates) {
 				return errFeedbackReportViewMoved
 			}
 		}
@@ -338,12 +347,25 @@ FROM feedback_report_links WHERE workspace_id=? AND report_id IN (`+marks+`) ORD
 		}
 	}
 	environmentIDs := []any{ws}
+	replyLinkIDs := []any{ws}
 	seen := map[string]bool{}
 	for _, report := range reports {
-		if !seen[report.EnvironmentID] {
+		// A reply message has no environment, and the empty string that
+		// stands for none is never looked up or served.
+		if report.EnvironmentID != "" && !seen[report.EnvironmentID] {
 			seen[report.EnvironmentID] = true
 			environmentIDs = append(environmentIDs, report.EnvironmentID)
 		}
+		if linkID := report.ReplyLinkID(); linkID != "" && !seen["reply:"+linkID] {
+			seen["reply:"+linkID] = true
+			replyLinkIDs = append(replyLinkIDs, linkID)
+		}
+	}
+	if err := readFeedbackReportReplies(ctx, tx, replyLinkIDs, details.Replies); err != nil {
+		return details, err
+	}
+	if len(environmentIDs) == 1 {
+		return details, nil
 	}
 	environmentRows, err := tx.QueryContext(ctx, `SELECT e.id,e.name,s.last_signal_at,s.next_signal_seconds,s.source,s.source_label,s.actor_id
 FROM environments e LEFT JOIN feedback_signals s ON s.workspace_id=e.workspace_id AND s.environment_id=e.id
@@ -518,7 +540,9 @@ func (s *Store) CountCrateOpenFeedbackReports(ctx context.Context, crateID strin
 			if err != nil {
 				return err
 			}
-			rows, err := tx.QueryContext(ctx, `SELECT r.environment_id,COUNT(*) FROM feedback_reports r WHERE r.workspace_id=? AND r.state='open' AND `+
+			// A reply message counts on no environment line
+			// (component-feedback-reports invariant 36).
+			rows, err := tx.QueryContext(ctx, `SELECT r.environment_id,COUNT(*) FROM feedback_reports r WHERE r.workspace_id=? AND r.state='open' AND r.environment_id<>'' AND `+
 				feedbackServedLink("(lc.id=? OR tc.id=?)")+` GROUP BY r.environment_id`, ws, crateID, crateID)
 			if err != nil {
 				return err
@@ -585,6 +609,14 @@ func (s *Store) RecordFeedbackReportAct(ctx context.Context, act store.FeedbackR
 		claim, report, err := lockFeedbackReport(ctx, tx, ws, act.ReportID)
 		if err != nil {
 			return err
+		}
+		// An act on a reply message locks its report row and no
+		// environment row (component-persistence;
+		// feature-production-feedback-people PE-3).
+		if report.IsReplyMessage() {
+			if _, err := tx.ExecContext(ctx, `SELECT id FROM feedback_reports WHERE workspace_id=? AND id=? FOR UPDATE`, ws, report.ID); err != nil {
+				return err
+			}
 		}
 		rows, err := tx.QueryContext(ctx, feedbackReportLinkSQL, ws, report.ID)
 		if err != nil {
@@ -684,7 +716,7 @@ reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,fix_task_i
 			if err := insertWorkspaceEvent(ctx, tx, write.Event); err != nil {
 				return err
 			}
-			if err := claim.touchEnvironment(ctx, tx, report.EnvironmentID); err != nil {
+			if err := claim.touchReport(ctx, tx, report); err != nil {
 				return err
 			}
 			result.Changed = true
@@ -721,8 +753,8 @@ func readFeedbackReportActAnswer(ctx context.Context, tx *sql.Tx, ws, reportID s
 	if err != nil {
 		return store.FeedbackReport{}, store.FeedbackReportDetails{}, err
 	}
-	if _, ok := details.Environments[reports[0].EnvironmentID]; !ok {
-		return store.FeedbackReport{}, store.FeedbackReportDetails{}, fmt.Errorf("%w: report %s", store.ErrFeedbackReportEnvironmentMissing, reportID)
+	if err := store.CheckFeedbackReportActAnswer(reports[0], details); err != nil {
+		return store.FeedbackReport{}, store.FeedbackReportDetails{}, err
 	}
 	details.ReadAt = store.FeedbackReadClock(ctx)
 	return reports[0], details, nil
@@ -798,7 +830,7 @@ func (s *Store) readFixTaskFeedbackReportsOnce(ctx context.Context, ws, taskID s
 // environment names of ReadFixTaskFeedbackReports in the caller's
 // transaction.
 func readFixTaskFeedbackReportsTx(ctx context.Context, tx *sql.Tx, ws, taskID string, result *store.FixTaskFeedbackReports) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id,environment_id,kind,summary,service,occurrence_count,first_seen,last_seen,state,fix_task_id
+	rows, err := tx.QueryContext(ctx, `SELECT id,environment_id,kind,summary,service,occurrence_count,first_seen,last_seen,state,fix_task_id,source,message_type
 FROM feedback_reports WHERE workspace_id=? AND fix_task_id=? ORDER BY id LIMIT ?`, ws, taskID, store.MaxFixTaskFeedbackReportsRead)
 	if err != nil {
 		return err
@@ -807,10 +839,12 @@ FROM feedback_reports WHERE workspace_id=? AND fix_task_id=? ORDER BY id LIMIT ?
 		defer rows.Close()
 		for rows.Next() {
 			var report store.FeedbackReport
+			var messageType sql.NullString
 			if err := rows.Scan(&report.ID, &report.EnvironmentID, &report.Kind, &report.Summary, &report.Service, &report.Count,
-				&report.FirstSeen, &report.LastSeen, &report.State, &report.FixTaskID); err != nil {
+				&report.FirstSeen, &report.LastSeen, &report.State, &report.FixTaskID, &report.Origin.Source, &messageType); err != nil {
 				return err
 			}
+			report.MessageType = messageType.String
 			report.FirstSeen, report.LastSeen = store.EnvironmentTime(report.FirstSeen), store.EnvironmentTime(report.LastSeen)
 			result.Reports = append(result.Reports, report)
 		}
@@ -823,7 +857,9 @@ FROM feedback_reports WHERE workspace_id=? AND fix_task_id=? ORDER BY id LIMIT ?
 	seen := map[string]bool{}
 	for _, report := range result.Reports {
 		reportArgs = append(reportArgs, report.ID)
-		if !seen[report.EnvironmentID] {
+		// A reply message has no environment to look up
+		// (component-feedback-reports invariant 34).
+		if report.EnvironmentID != "" && !seen[report.EnvironmentID] {
 			seen[report.EnvironmentID] = true
 			environmentArgs = append(environmentArgs, report.EnvironmentID)
 		}
@@ -850,6 +886,9 @@ FROM feedback_report_links WHERE workspace_id=? AND report_id IN (`+inList(len(r
 	}
 	if err := readFixTaskReportRefs(ctx, tx, ws, taskIDs, crateIDs, result); err != nil {
 		return err
+	}
+	if len(environmentArgs) == 1 {
+		return store.FinishFixTaskFeedbackReports(result, stored)
 	}
 	environmentRows, err := tx.QueryContext(ctx, `SELECT id,name FROM environments WHERE workspace_id=? AND id IN (`+inList(len(environmentArgs)-1)+`)`, environmentArgs...)
 	if err != nil {
@@ -920,4 +959,29 @@ func readFixTaskReportRefs(ctx context.Context, tx *sql.Tx, ws string, taskIDs, 
 		return rows.Err()
 	}
 	return nil
+}
+
+// readFeedbackReportReplies reads, in the caller's transaction, the reply
+// links that args names after the workspace, revoked ones included, each
+// with its crate and the crate's name, into replies. It reads no digest
+// (component-feedback-reports invariants 35 and 36).
+func readFeedbackReportReplies(ctx context.Context, tx *sql.Tx, args []any, replies map[string]store.FeedbackReportReply) error {
+	if len(args) == 1 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT l.id,l.revoked_at IS NOT NULL,c.id,c.name FROM crate_reply_links l
+JOIN crates c ON c.workspace_id=l.workspace_id AND c.id=l.crate_id
+WHERE l.workspace_id=? AND l.id IN (`+inList(len(args)-1)+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var reply store.FeedbackReportReply
+		if err := rows.Scan(&reply.LinkID, &reply.Revoked, &reply.CrateID, &reply.CrateName); err != nil {
+			return err
+		}
+		replies[reply.LinkID] = reply
+	}
+	return rows.Err()
 }

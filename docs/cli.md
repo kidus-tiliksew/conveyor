@@ -342,6 +342,23 @@ ends with `showing <n> of <total>` (from `X-Conveyor-Total`) and the count of
 recent factory acts; `--band automatic` also lists each act. `--json` writes
 the server body verbatim.
 
+A feedback report prints on one line: its kind, its ID, a reason, where it came
+from, and its summary, labelled as untrusted:
+
+```text
+  feedback_report rpt-261130-abc123 reopened, environment "Production": untrusted summary "Checkout timed out"
+  feedback_report rpt-261130-def456 message from a reply link: untrusted summary "The export button does nothing"
+```
+
+The reason is `reopened,` for a report that a later entry reopened and
+`seen on a build with the fix,` for a report that came back to the Inbox. A
+new report prints no reason. A report from a watcher names its environment
+with `environment "<name>"`. A message that a person sent through a crate's
+reply link has no environment, so its line says `message from a reply link`
+in that place. The environment name and the summary are quoted, and a line
+break, a tab, or a terminal control character in them prints as an escape.
+See [Feedback reports](feedback-reports.md).
+
 ## board
 
 ```sh

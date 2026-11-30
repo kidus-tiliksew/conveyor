@@ -25,9 +25,15 @@ var _ store.EnvironmentStore = (*Store)(nil)
 func environmentClaimKey(workspaceID string) string { return "environments:" + workspaceID }
 
 // Witness tables, as a claim holder names them.
+//
+// A reply message has no environment row, so a write of one, and an act on
+// one, stamps its own report row: feedbackReportWitness, found by the
+// report's primary key (component-persistence invariant 8;
+// feature-production-feedback-people PE-3).
 const (
 	environmentWitness           = "environment"
 	environmentSuggestionWitness = "suggestion"
+	feedbackReportWitness        = "feedback_report"
 )
 
 // environmentClaim is the claim a mutation holds and the revision that the
@@ -65,6 +71,8 @@ func claimEnvironments(ctx context.Context, tx *sql.Tx, ws string) (environmentC
 		query = `SELECT COUNT(*) FROM environments WHERE workspace_id=? AND id=? AND revision>=?`
 	case environmentSuggestionWitness:
 		query = `SELECT COUNT(*) FROM environment_suggestions WHERE workspace_id=? AND name_digest=? AND revision>=?`
+	case feedbackReportWitness:
+		query = `SELECT COUNT(*) FROM feedback_reports WHERE workspace_id=? AND id=? AND revision>=?`
 	default:
 		return claim, fmt.Errorf("environment claim holder names no record")
 	}
@@ -99,6 +107,30 @@ func (c environmentClaim) touchEnvironment(ctx context.Context, tx *sql.Tx, envi
 		return err
 	}
 	return c.record(ctx, tx, environmentWitness, environmentID)
+}
+
+// touchFeedbackReport stamps a report row as the mutation's witness. A reply
+// message has no environment row, so its writes name its own row.
+func (c environmentClaim) touchFeedbackReport(ctx context.Context, tx *sql.Tx, reportID string) error {
+	result, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET revision=? WHERE workspace_id=? AND id=?`, c.next(), c.workspace, reportID)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil {
+		return err
+	} else if changed != 1 {
+		return fmt.Errorf("stamp feedback report %s: %d rows changed", reportID, changed)
+	}
+	return c.record(ctx, tx, feedbackReportWitness, reportID)
+}
+
+// touchReport stamps the witness of a write to a report: its environment
+// row, or, for a reply message, which has none, its own row.
+func (c environmentClaim) touchReport(ctx context.Context, tx *sql.Tx, report store.FeedbackReport) error {
+	if report.EnvironmentID == "" {
+		return c.touchFeedbackReport(ctx, tx, report.ID)
+	}
+	return c.touchEnvironment(ctx, tx, report.EnvironmentID)
 }
 
 func environmentNameDigest(name string) string {
