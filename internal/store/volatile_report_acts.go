@@ -475,3 +475,75 @@ func (m *volatileMemory) RecordFeedbackReportAct(ctx context.Context, act Feedba
 	result.Details.ReadAt = FeedbackReadClock(ctx)
 	return result, nil
 }
+
+// ReadFixTaskFeedbackReports implements ReportStore under one read lock: the
+// reports of the workspace whose fix task is taskID, ordered by ID, at most
+// MaxFixTaskFeedbackReportsRead, with their served links and environment
+// names. It keeps at most that many references while it selects, copies only
+// the fields the answer names, and reads no note, signal, or count
+// (component-feedback-reports invariant 34).
+func (m *volatileMemory) ReadFixTaskFeedbackReports(ctx context.Context, taskID string) (FixTaskFeedbackReports, error) {
+	if taskID == "" {
+		return FixTaskFeedbackReports{}, fmt.Errorf("a fix task report read needs a task ID")
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	result := NewFixTaskFeedbackReports()
+	// The memory backend keeps no fix-task index, so it selects by scanning
+	// the workspace's reports under the read lock, as the Inbox read does.
+	// It keeps at most MaxFixTaskFeedbackReportsRead references, the lowest
+	// IDs so far, and copies only the records it answers.
+	kept := make([]feedbackReportLocation, 0, MaxFixTaskFeedbackReportsRead+1)
+	keptIDs := make([]string, 0, MaxFixTaskFeedbackReportsRead+1)
+	for scope, stored := range m.feedbackReportState.reports {
+		if scope.workspace != workspace {
+			continue
+		}
+		for key, report := range stored {
+			if report.FixTaskID != taskID {
+				continue
+			}
+			at, _ := slices.BinarySearch(keptIDs, report.ID)
+			if at >= MaxFixTaskFeedbackReportsRead {
+				continue
+			}
+			keptIDs = slices.Insert(keptIDs, at, report.ID)
+			kept = slices.Insert(kept, at, feedbackReportLocation{scope: scope, key: key})
+			if len(keptIDs) > MaxFixTaskFeedbackReportsRead {
+				keptIDs, kept = keptIDs[:MaxFixTaskFeedbackReportsRead], kept[:MaxFixTaskFeedbackReportsRead]
+			}
+		}
+	}
+	for _, location := range kept {
+		result.Reports = append(result.Reports, fixTaskFeedbackReportFields(m.feedbackReportState.reports[location.scope][location.key]))
+	}
+	m.feedbackReportState.readCopies.Add(int64(len(result.Reports)))
+	stored := map[string][]FeedbackReportLink{}
+	taskIDs, crateIDs := []string{}, []string{}
+	for _, report := range result.Reports {
+		key := memoryScopedKey{workspace: workspace, id: report.EnvironmentID}
+		if environment, ok := m.environmentState.environments[key]; ok {
+			result.EnvironmentNames[report.EnvironmentID] = environment.Name
+		}
+		links, err := m.feedbackReportLinksLocked(workspace, report.ID)
+		if err != nil {
+			return FixTaskFeedbackReports{}, err
+		}
+		m.feedbackReportState.readCopies.Add(int64(len(links)))
+		stored[report.ID] = links
+		for _, link := range links {
+			if link.TaskID != "" {
+				taskIDs = append(taskIDs, link.TaskID)
+			}
+			if link.CrateID != "" {
+				crateIDs = append(crateIDs, link.CrateID)
+			}
+		}
+	}
+	result.Tasks, result.Crates = m.feedbackReportRefsLocked(workspace, taskIDs, crateIDs)
+	if err := FinishFixTaskFeedbackReports(&result, stored); err != nil {
+		return FixTaskFeedbackReports{}, err
+	}
+	return result, nil
+}

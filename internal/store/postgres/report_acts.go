@@ -578,3 +578,88 @@ func readFeedbackReportActAnswer(ctx context.Context, tx pgx.Tx, workspaceID, re
 	details.ReadAt = store.FeedbackReadClock(ctx)
 	return reports[0], details, nil
 }
+
+// ReadFixTaskFeedbackReports implements store.ReportStore in one REPEATABLE
+// READ, read-only snapshot: the reports whose fix task is taskID through
+// feedback_reports_fix_task_idx, ordered by ID with LIMIT, their links, the
+// tasks and crates the links name, and the names of their environments. It
+// reads no count, note, or signal (component-feedback-reports invariant 34;
+// feature-production-feedback-fixes FX-4).
+func (s *Store) ReadFixTaskFeedbackReports(ctx context.Context, taskID string) (store.FixTaskFeedbackReports, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReadFixTaskFeedbackReports")
+	if taskID == "" {
+		return store.FixTaskFeedbackReports{}, fmt.Errorf("a fix task report read needs a task ID")
+	}
+	workspaceID := workspace(ctx)
+	tx, err := s.beginWith(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	result := store.NewFixTaskFeedbackReports()
+	rows, err := tx.Query(ctx, `SELECT id, environment_id, kind, summary, service, occurrence_count, first_seen, last_seen, state, fix_task_id
+FROM feedback_reports WHERE workspace_id=$1 AND fix_task_id=$2 ORDER BY id LIMIT $3`, workspaceID, taskID, store.MaxFixTaskFeedbackReportsRead)
+	if err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	for rows.Next() {
+		var report store.FeedbackReport
+		if err := rows.Scan(&report.ID, &report.EnvironmentID, &report.Kind, &report.Summary, &report.Service, &report.Count,
+			&report.FirstSeen, &report.LastSeen, &report.State, &report.FixTaskID); err != nil {
+			rows.Close()
+			return store.FixTaskFeedbackReports{}, err
+		}
+		report.FirstSeen, report.LastSeen = store.EnvironmentTime(report.FirstSeen), store.EnvironmentTime(report.LastSeen)
+		result.Reports = append(result.Reports, report)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	if len(result.Reports) == 0 {
+		return result, nil
+	}
+	ids, environmentIDs := make([]string, len(result.Reports)), make([]string, len(result.Reports))
+	for i, report := range result.Reports {
+		ids[i], environmentIDs[i] = report.ID, report.EnvironmentID
+	}
+	links, err := scanFeedbackReportLinkRows(ctx, tx, `SELECT id, report_id, task_id, crate_id, state, evidence::text, created_at, created_by, confirmed_by, confirmed_at, removed_by, removed_at
+FROM feedback_report_links WHERE workspace_id=$1 AND report_id=ANY($2::text[]) AND state IN ('possible', 'confirmed') ORDER BY report_id, id`, workspaceID, ids)
+	if err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	stored := map[string][]store.FeedbackReportLink{}
+	taskIDs, crateIDs := []string{}, []string{}
+	for _, link := range links {
+		stored[link.ReportID] = append(stored[link.ReportID], link)
+		if link.TaskID != "" {
+			taskIDs = append(taskIDs, link.TaskID)
+		}
+		if link.CrateID != "" {
+			crateIDs = append(crateIDs, link.CrateID)
+		}
+	}
+	if result.Tasks, result.Crates, err = queryFeedbackReportRefs(ctx, tx, workspaceID, taskIDs, crateIDs); err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	environments, err := tx.Query(ctx, `SELECT id, name FROM environments WHERE workspace_id=$1 AND id=ANY($2::text[])`, workspaceID, environmentIDs)
+	if err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	for environments.Next() {
+		var id, name string
+		if err := environments.Scan(&id, &name); err != nil {
+			environments.Close()
+			return store.FixTaskFeedbackReports{}, err
+		}
+		result.EnvironmentNames[id] = name
+	}
+	environments.Close()
+	if err := environments.Err(); err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	if err := store.FinishFixTaskFeedbackReports(&result, stored); err != nil {
+		return store.FixTaskFeedbackReports{}, err
+	}
+	return result, nil
+}
