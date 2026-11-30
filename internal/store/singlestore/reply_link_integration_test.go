@@ -47,21 +47,22 @@ func countReplyLinkEvents(t *testing.T, st *Store, ws string) int {
 }
 
 // TestReplyLinkMigrationIntegration proves migration 0056
-// (feature-production-feedback-people PE-2; component-persistence invariants
-// 35 and 36). A start that stopped after the environment column changed
-// resumes: the step adds the missing columns, and a report stored before
-// them keeps its environment and starts at revision 0. A second run changes
-// nothing. A report with no environment fits the schema, two of them never
-// collide in feedback_reports_key_idx, and a watcher report still
-// deduplicates by its environment and problem key.
+// (feature-production-feedback-people PE-2, plan version 4; component-persistence
+// invariants 35 and 36). A start that stopped before the step resumes: the
+// step adds the missing columns, and a watcher report stored before them
+// keeps its environment and starts at revision 0. A second run changes
+// nothing, and environment_id keeps its definition. A reply_link report with
+// no environment, stored as the empty string, and a valid message_type fits
+// beside the watcher report, and the watcher report still deduplicates by its
+// environment and problem key.
 func TestReplyLinkMigrationIntegration(t *testing.T) {
 	st := integrationStore(t)
 	ctx := store.WithActor(store.WithWorkspace(t.Context(), "replies"), store.SystemActor())
 	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "replies"}); err != nil {
 		t.Fatal(err)
 	}
-	// An interrupted start: the column change committed, and the two added
-	// columns did not.
+	// An interrupted start: the file committed, and the step's two columns
+	// did not.
 	for _, column := range []string{"message_type", "revision"} {
 		if _, err := st.db.ExecContext(ctx, "ALTER TABLE feedback_reports DROP COLUMN "+column); err != nil {
 			t.Fatal(err)
@@ -95,7 +96,7 @@ func TestReplyLinkMigrationIntegration(t *testing.T) {
 		}
 	}
 	for _, want := range []struct{ name, columnType, nullable, defaultValue string }{
-		{"environment_id", "varchar(64)", "YES", ""},
+		{"environment_id", "varchar(64)", "NO", ""},
 		{"message_type", "varchar(16)", "YES", ""},
 		{"revision", "bigint", "NO", "0"},
 	} {
@@ -117,47 +118,47 @@ func TestReplyLinkMigrationIntegration(t *testing.T) {
 	if environmentID != environment.ID || revision != 0 || messageType.Valid {
 		t.Fatalf("stored report environment=%s revision=%d message_type=%v, want its environment, 0, and NULL", environmentID, revision, messageType)
 	}
+	// A reply_link report with no environment, stored as the empty string,
+	// fits beside the watcher report. Each message keys by its own report ID.
+	for _, messageType := range []string{"problem", "request"} {
+		if _, err := st.db.ExecContext(ctx, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,state,in_inbox,source,source_label,actor_id,created_at,message_type)
+VALUES ('replies',?,'',?,'reply','message','Hello','{}','',1,?,?,?,'','','','','','','','open',1,'reply_link','reply_x','system',?,?)`,
+			"rpt-reply-"+messageType, strings.Repeat(messageType[:1], 64), arrived, arrived, arrived, arrived, messageType); err != nil {
+			t.Fatalf("a %s report with no environment: %v", messageType, err)
+		}
+	}
 	// The watcher key still deduplicates.
 	record()
 	reports, err := st.ListEnvironmentFeedbackReports(ctx, environment.ID)
 	if err != nil || len(reports) != 1 || reports[0].Count != 2 {
 		t.Fatalf("reports after a second entry = %+v err=%v, want one with count 2", reports, err)
 	}
-	// Two reports with no environment and one key digest fit.
-	for i, messageType := range []string{"problem", "request"} {
-		if _, err := st.db.ExecContext(ctx, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,first_seen,last_seen,first_entry_seen,file,first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,state,in_inbox,source,source_label,actor_id,created_at,message_type)
-VALUES ('replies',?,NULL,?,'reply','message','Hello','{}','',1,?,?,?,'','','','','','','','open',1,'reply_link','reply_x','system',?,?)`,
-			"rpt-null-"+messageType, strings.Repeat("a", 64), arrived, arrived, arrived, arrived, messageType); err != nil {
-			t.Fatalf("report %d with no environment: %v", i, err)
-		}
-	}
-	var nullReports int
-	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM feedback_reports WHERE workspace_id='replies' AND environment_id IS NULL AND revision=0`).Scan(&nullReports); err != nil || nullReports != 2 {
-		t.Fatalf("reports with no environment = %d err=%v, want 2", nullReports, err)
+	var replies, watchers int
+	if err := st.db.QueryRowContext(ctx, `SELECT SUM(environment_id='' AND source='reply_link' AND revision=0), SUM(environment_id=? AND revision=0) FROM feedback_reports WHERE workspace_id='replies'`, environment.ID).Scan(&replies, &watchers); err != nil || replies != 2 || watchers != 1 {
+		t.Fatalf("reports with no environment = %d, watcher reports = %d err=%v, want 2 and 1", replies, watchers, err)
 	}
 }
 
 // TestReplyLinkMigrationRefusesAnUnknownDefinition proves that the step stops
-// on a column whose definition is neither its earlier nor its final form.
+// on a column whose stored definition is not its final form.
 func TestReplyLinkMigrationRefusesAnUnknownDefinition(t *testing.T) {
 	for _, c := range []struct {
 		column             replyLinkReportColumn
 		columnType, isNull string
 		defaultValue       sql.NullString
-		done, fails        bool
+		fails              bool
 	}{
-		{replyLinkReportColumns[0], "varchar(64)", "YES", sql.NullString{}, true, false},
-		{replyLinkReportColumns[0], "varchar(64)", "NO", sql.NullString{}, false, false},
-		{replyLinkReportColumns[0], "varchar(255)", "NO", sql.NullString{}, false, true},
-		{replyLinkReportColumns[1], "varchar(16)", "YES", sql.NullString{}, true, false},
-		{replyLinkReportColumns[1], "varchar(16)", "NO", sql.NullString{}, false, true},
-		{replyLinkReportColumns[2], "bigint(20)", "NO", sql.NullString{String: "0", Valid: true}, true, false},
-		{replyLinkReportColumns[2], "bigint(20)", "YES", sql.NullString{}, false, true},
-		{replyLinkReportColumns[2], "int(11)", "NO", sql.NullString{String: "0", Valid: true}, false, true},
+		{replyLinkReportColumns[0], "varchar(16)", "YES", sql.NullString{}, false},
+		{replyLinkReportColumns[0], "varchar(16)", "NO", sql.NullString{}, true},
+		{replyLinkReportColumns[0], "varchar(64)", "YES", sql.NullString{}, true},
+		{replyLinkReportColumns[1], "bigint(20)", "NO", sql.NullString{String: "0", Valid: true}, false},
+		{replyLinkReportColumns[1], "bigint", "NO", sql.NullString{String: "0", Valid: true}, false},
+		{replyLinkReportColumns[1], "bigint(20)", "YES", sql.NullString{}, true},
+		{replyLinkReportColumns[1], "bigint(20)", "NO", sql.NullString{String: "1", Valid: true}, true},
+		{replyLinkReportColumns[1], "int(11)", "NO", sql.NullString{String: "0", Valid: true}, true},
 	} {
-		done, err := c.column.applied(c.columnType, c.isNull, c.defaultValue)
-		if done != c.done || (err != nil) != c.fails {
-			t.Errorf("%s %s nullable=%s: done=%v err=%v, want done=%v fails=%v", c.column.name, c.columnType, c.isNull, done, err, c.done, c.fails)
+		if err := c.column.check(c.columnType, c.isNull, c.defaultValue); (err != nil) != c.fails {
+			t.Errorf("%s %s nullable=%s: err=%v, want fails=%v", c.column.name, c.columnType, c.isNull, err, c.fails)
 		}
 	}
 }

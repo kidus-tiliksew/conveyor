@@ -17,19 +17,21 @@
 -- in place and read FOR UPDATE, so the table is rowstore.
 --
 -- migrate.go runs the Go step of this version after this file: SingleStore
--- DDL commits implicitly and has no ADD COLUMN IF NOT EXISTS, so each change
--- of feedback_reports lives in Go behind an information_schema check of the
--- column's definition, and an interrupted startup can run it again. The step
--- makes feedback_reports.environment_id nullable, so a reply message holds
--- SQL NULL for no environment. The table, its shard key, and
--- feedback_reports_key_idx stay as they are, and two NULL environments never
--- collide in that key. It adds message_type VARCHAR(16) NULL, problem or
--- request, which the store write keeps, and revision BIGINT NOT NULL DEFAULT
--- 0, the witness of a later reply write's claim. The existing source column
--- has no check and already holds reply_link. SingleStore has no events scope
--- check, so the two crate.reply_link kinds need no change here. No backfill:
--- every stored report keeps its environment, source, and keys, and starts at
--- revision 0.
+-- DDL commits implicitly and has no ADD COLUMN IF NOT EXISTS, so each column
+-- added to feedback_reports lives in Go behind an information_schema check of
+-- its definition, and an interrupted startup can run it again. The step adds
+-- message_type VARCHAR(16) NULL, problem or request, which the store write
+-- keeps, and revision BIGINT NOT NULL DEFAULT 0, the witness of a later reply
+-- write's claim. environment_id stays as migration 0053 created it, NOT NULL
+-- in feedback_reports_key_idx, because the pinned service refuses to make it
+-- nullable (error 1749). This backend stores a report with no environment as
+-- the empty string in that column. A watcher report always names its
+-- environment, and each reply message keys by its own report ID, so the two
+-- never collide in that key. The table, its shard key, and its keys stay as
+-- they are. The existing source column has no check and already holds
+-- reply_link. SingleStore has no events scope check, so the two
+-- crate.reply_link kinds need no change here. No backfill: every stored
+-- report keeps its environment, source, and keys, and starts at revision 0.
 CREATE ROWSTORE TABLE IF NOT EXISTS crate_reply_links (
  workspace_id VARCHAR(255) NOT NULL,
  id VARCHAR(64) NOT NULL,
