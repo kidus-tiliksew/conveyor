@@ -775,6 +775,9 @@ type memory struct {
 	dependencies   map[string]map[string]struct{}
 	jobs           map[string][]core.Job
 	events         map[string][]core.Event
+	// replyLinks holds every reply link, revoked ones included, by
+	// workspace and link ID (component-reply-links).
+	replyLinks map[memoryScopedKey]ReplyLinkRecord
 	// timelineReads counts ListEvents copies of a whole task timeline, which
 	// the compact and context reads also make, so a test can prove that a
 	// narrow read never copies one (component-work-orders invariant 24).

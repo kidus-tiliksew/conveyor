@@ -506,6 +506,10 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates/{id}/briefing", s.generateCrateBriefing)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates", s.createCrate)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Patch("/crates/{id}", s.patchCrate)
+			// A crate's reply link: both acts need create_tasks
+			// (component-reply-links invariants 2 and 4).
+			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates/{id}/reply-link", s.createReplyLink)
+			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Delete("/crates/{id}/reply-link", s.revokeReplyLink)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Put("/tasks/{id}/crate", s.setTaskCrate)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Delete("/tasks/{id}/crate", s.clearTaskCrate)
 			// Feedback reports: reads need view_workspace, which this group

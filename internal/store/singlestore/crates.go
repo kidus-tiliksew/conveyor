@@ -104,10 +104,11 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 // takes the claim next reads the new state (component-crates invariant 6).
 func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePatch) (store.Crate, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "UpdateCrate")
-	if _, err := store.RequireActor(ctx); err != nil {
+	actor, err := store.RequireActor(ctx)
+	if err != nil {
 		return store.Crate{}, err
 	}
-	patch, err := store.NormalizeCratePatch(patch)
+	patch, err = store.NormalizeCratePatch(patch)
 	if err != nil {
 		return store.Crate{}, err
 	}
@@ -158,6 +159,16 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 			}
 			if err := insertWorkspaceEvent(ctx, tx, core.Event{Kind: kind, At: store.CrateTime(now), Payload: payload}); err != nil {
 				return err
+			}
+			if kind == store.CrateClosedEvent {
+				// Closing the crate revokes its reply link in this
+				// transaction, after the close event. Every lock above
+				// keeps its order, and the reply-link claim and row come
+				// last (component-reply-links invariant 4;
+				// req-production-feedback AC-9.6).
+				if _, err := revokeReplyLinkTx(ctx, tx, ws, id, actor.ID, store.CrateTime(now), true); err != nil {
+					return err
+				}
 			}
 		} else if holder == "" {
 			if err := setClaim(ctx, tx, key, string(current.State)); err != nil {
