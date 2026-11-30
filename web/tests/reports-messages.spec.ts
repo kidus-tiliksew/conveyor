@@ -110,20 +110,42 @@ async function expectWatcherCard(item: Locator, environment: string) {
   await expect(item.locator('[data-report-reply-crate]')).toHaveCount(0)
 }
 
+// The fix status line of a reply message (component-feedback-reports v9
+// invariant 37; req-production-feedback AC-8.5): with a fix task it says
+// only whether the fix is merged, and with none there is no line. `merged`
+// is null for a reply message with no fix task.
+async function expectReplyFixStatus(item: Locator, merged: boolean | null, name: string) {
+  const line = item.locator('[data-report-fix-status]')
+  if (merged === null) {
+    await expect(line, name).toHaveCount(0)
+    await expect(item.locator('[data-report-fix-task]'), name).toHaveCount(0)
+    return
+  }
+  await expect(line, name).toHaveAttribute('data-report-fix-status', 'no_environment')
+  await expect(line, name).toHaveText(
+    `Fix status: The fix is ${merged ? 'merged' : 'not merged'}. Conveyor does not follow this reply message any further.`,
+  )
+  await expect(item.locator('[data-report-fix-task]'), name).toContainText(fixTask.title)
+  // No line says that the fix worked or that it failed, or that it is live.
+  await expect(line, name).not.toContainText(/worked|failed|succeeded|live/i)
+}
+
 function readsWith(server: Server, filter: string) {
   return listReads(server).filter((read) => new URLSearchParams(read.split('?')[1]).toString().includes(filter)).length
 }
 
 test.describe('the crate page', () => {
   test('lists reply messages in a list of their own under the other reports, each once', async ({ page }) => {
-    const server = await mockReportServer(page, { reports: [watcherReport, problem, request, revoked, unlinked] })
+    const server = await mockReportServer(page, {
+      reports: [watcherReport, problem, request, merged, notMerged, revoked, unlinked],
+    })
     await page.goto('/w/demo/crates/crate-billing')
     await expect(crateList(page).locator('[data-report-card]')).toHaveCount(1)
     await expect(crateList(page).locator(`[data-report-card="${watcherReport.id}"]`)).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Messages from reply links' })).toBeVisible()
     // Membership comes from the served links: the message whose crate link a
     // person removed belongs to the crate no more.
-    await expect(replyList(page).locator('[data-report-card]')).toHaveCount(3)
+    await expect(replyList(page).locator('[data-report-card]')).toHaveCount(5)
     await expect(card(page, unlinked.id)).toHaveCount(0)
     // The second list comes after the first.
     const order = await page
@@ -138,14 +160,17 @@ test.describe('the crate page', () => {
         .map((item) => item.get('no_environment'))
         .sort(),
     ).toEqual(['false', 'true'])
-    const rows = [
-      { item: problem, type: 'Problem', revoked: false },
-      { item: request, type: 'Request', revoked: false },
-      { item: revoked, type: 'Problem', revoked: true },
+    const rows: Array<{ item: FeedbackReport; type: string; revoked: boolean; merged: boolean | null }> = [
+      { item: problem, type: 'Problem', revoked: false, merged: null },
+      { item: request, type: 'Request', revoked: false, merged: null },
+      { item: merged, type: 'Problem', revoked: false, merged: true },
+      { item: notMerged, type: 'Problem', revoked: false, merged: false },
+      { item: revoked, type: 'Problem', revoked: true, merged: null },
     ]
     for (const row of rows) {
       const item = replyList(page).locator(`[data-report-card="${row.item.id}"]`)
       await expectReplyCard(item, { type: row.type, crate: 'Billing v2', revoked: row.revoked })
+      await expectReplyFixStatus(item, row.merged, row.item.id)
       await expect(item.locator('[data-report-crate-member]')).toHaveText('The report links to this crate itself.')
       await expect(item.locator('[data-report-link]')).toHaveCount(1)
     }
@@ -184,22 +209,12 @@ test.describe('the reply message card', () => {
     await page.goto('/w/demo/monitor')
     // The Monitor page lists reply messages with the other reports.
     await expect(page.locator('[data-report-card]')).toHaveCount(6)
-    const rows: Array<{ item: FeedbackReport; revoked: boolean; fix: string | null; links: number }> = [
-      { item: problem, revoked: false, fix: null, links: 1 },
-      {
-        item: merged,
-        revoked: false,
-        fix: 'Fix status: The fix is merged. Conveyor does not follow this reply message any further.',
-        links: 1,
-      },
-      {
-        item: notMerged,
-        revoked: false,
-        fix: 'Fix status: The fix is not merged. Conveyor does not follow this reply message any further.',
-        links: 1,
-      },
-      { item: revoked, revoked: true, fix: null, links: 1 },
-      { item: unlinked, revoked: false, fix: null, links: 0 },
+    const rows: Array<{ item: FeedbackReport; revoked: boolean; merged: boolean | null; links: number }> = [
+      { item: problem, revoked: false, merged: null, links: 1 },
+      { item: merged, revoked: false, merged: true, links: 1 },
+      { item: notMerged, revoked: false, merged: false, links: 1 },
+      { item: revoked, revoked: true, merged: null, links: 1 },
+      { item: unlinked, revoked: false, merged: null, links: 0 },
     ]
     for (const row of rows) {
       const item = card(page, row.item.id)
@@ -207,17 +222,7 @@ test.describe('the reply message card', () => {
       await expect(item.locator('[data-report-link]'), row.item.id).toHaveCount(row.links)
       // A message with no link left has no part for links at all.
       await expect(item.getByRole('region', { name: 'Links' }), row.item.id).toHaveCount(row.links > 0 ? 1 : 0)
-      const line = item.locator('[data-report-fix-status]')
-      if (row.fix === null) {
-        await expect(line, row.item.id).toHaveCount(0)
-        await expect(item.locator('[data-report-fix-task]'), row.item.id).toHaveCount(0)
-      } else {
-        await expect(line, row.item.id).toHaveAttribute('data-report-fix-status', 'no_environment')
-        await expect(line, row.item.id).toHaveText(row.fix)
-        await expect(item.locator('[data-report-fix-task]'), row.item.id).toContainText(fixTask.title)
-        // No line says that the fix worked or that it failed, or that it is live.
-        await expect(line, row.item.id).not.toContainText(/worked|failed|succeeded|live/i)
-      }
+      await expectReplyFixStatus(item, row.merged, row.item.id)
     }
     // A watcher's report of kind message prints as before.
     const watcher = card(page, watcherMessage.id)
@@ -308,7 +313,7 @@ test.describe('the Inbox', () => {
   test('a reply message row and detail header say it is a message from a reply link, and a watcher’s stay as they are', async ({
     page,
   }) => {
-    const server = await mockReportServer(page, { reports: [watcherMessage, problem] })
+    const server = await mockReportServer(page, { reports: [watcherMessage, problem, merged, notMerged] })
     await page.goto('/w/demo/inbox')
     const replyRow = page.locator(`[data-inbox-row-item="${problem.id}"]`)
     const watcherRow = page.locator(`[data-inbox-row-item="${watcherMessage.id}"]`)
@@ -320,10 +325,24 @@ test.describe('the Inbox', () => {
     await expect(replyRow.locator('[data-row-kind]')).toHaveText('Production message')
     await expect(watcherRow.locator('[data-row-kind]')).toHaveText('Production message')
     const detail = page.locator('[data-inbox-detail] [data-inbox-item="feedback_report"]')
-    await page.locator(`[data-inbox-row="${problem.id}"]`).click()
-    await expect(detail.locator('[data-detail-title]')).toHaveText(problem.summary)
-    await expect(detail.locator('[data-report-detail-reply-source]')).toHaveText(sourceText)
-    await expectReplyCard(card(page, problem.id), { type: 'Problem', crate: 'Billing v2', revoked: false })
+    // Each reply message, without a fix task and with one of each merge
+    // value: the row, the detail header, the card, and its fix status line.
+    const rows: Array<{ item: FeedbackReport; merged: boolean | null }> = [
+      { item: problem, merged: null },
+      { item: merged, merged: true },
+      { item: notMerged, merged: false },
+    ]
+    for (const row of rows) {
+      await expect(
+        page.locator(`[data-inbox-row-item="${row.item.id}"] [data-row-reply-source]`),
+        row.item.id,
+      ).toHaveText(sourceText)
+      await page.locator(`[data-inbox-row="${row.item.id}"]`).click()
+      await expect(detail.locator('[data-detail-title]'), row.item.id).toHaveText(row.item.summary)
+      await expect(detail.locator('[data-report-detail-reply-source]'), row.item.id).toHaveText(sourceText)
+      await expectReplyCard(card(page, row.item.id), { type: 'Problem', crate: 'Billing v2', revoked: false })
+      await expectReplyFixStatus(card(page, row.item.id), row.merged, row.item.id)
+    }
     await page.locator(`[data-inbox-row="${watcherMessage.id}"]`).click()
     await expect(detail.locator('[data-detail-title]')).toHaveText(watcherMessage.summary)
     await expect(detail.locator('[data-report-detail-reply-source]')).toHaveCount(0)
@@ -521,6 +540,14 @@ test.describe('screenshots of reply messages', () => {
         await page.goto('/w/demo/monitor?no_environment=true')
         await expect(page.locator('[data-report-card]')).toHaveCount(3)
         await shot('reply-monitor')
+
+        // At 375 px the selected item's detail hides the list, so the list
+        // is taken first, before a reply message is selected.
+        if (width === 375) {
+          await page.goto('/w/demo/inbox')
+          await expect(page.locator(`[data-inbox-row-item="${linked.id}"] [data-row-reply-source]`)).toBeVisible()
+          await shot('reply-inbox-list')
+        }
 
         await page.goto(`/w/demo/inbox?selected=${linked.id}`)
         await expect(page.locator('[data-report-detail-reply-source]')).toBeVisible()
