@@ -492,7 +492,7 @@ async function servePanel(
 
 // Each minted link has its own creation time, so a test can tell which
 // create answer the panel shows.
-const mintedAt = (minted: number) => new Date(now.getTime() + minted * 60_000).toISOString()
+const mintedAt = (minted: number) => new Date(now.getTime() - minted * 60_000).toISOString()
 
 const panel = (page: Page) => page.getByRole('region', { name: 'Reply link' })
 const mintedAddress = (page: Page, minted: number) =>
@@ -1092,6 +1092,16 @@ test.describe('screenshots of the reply page and the panel', () => {
         await shot('panel-replace-dialog-short', false)
         await page.setViewportSize({ width, height: 900 })
         await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+        // A copy that the browser refuses.
+        await page.evaluate(() => {
+          navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+        })
+        await panel(page).getByRole('button', { name: 'Copy link' }).click()
+        await expect(panel(page).locator('[data-reply-link-copy-failed]')).toBeVisible()
+        await panel(page).screenshot({
+          path: `${screenshotDir}/panel-copy-failed-${width}.png`,
+          animations: 'disabled',
+        })
         panelServer.crate = { ...panelServer.crate, reply_link: servedLink('reply_Somebody0002') }
         await panelServer.activity()
         await expect(panel(page).locator('[data-reply-link-notice]')).toBeVisible()
