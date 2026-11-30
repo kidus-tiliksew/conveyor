@@ -6,9 +6,11 @@ at most one active link. `req-production-feedback` REQ-9 and
 `component-reply-links` hold the rules.
 
 This page lists the link format, the two routes that create and revoke a link,
-who may call them, what closing a crate does, and the events. A person who can
-create tasks in the workspace calls the two routes. The crate page's reply-link
-panel is not part of this change.
+who may call them, the two public routes that a person outside the workspace
+calls through a link, their checks and limits, what closing a crate does, and
+the events. A person who can create tasks in the workspace calls the routes
+that create and revoke a link. The crate page's reply-link panel and the reply
+page are not part of this change.
 
 ## The link
 
@@ -47,6 +49,102 @@ the answer is 503 `retryable` with `Retry-After`.
 The crate read, `GET /v1/crates/{id}`, and MCP `get_crate` carry
 `reply_link`: `null`, or the `id`, `created_by`, and `created_at` of the
 crate's active link. The crates list does not carry it.
+
+## Public routes
+
+A person outside the workspace uses these two routes through a link. They are
+outside the workspace group and read no credential: no `Authorization` header,
+no cookie, and no workspace header. The link value in the JSON body gives the
+workspace and the crate. A request that also carries a member's session or
+personal access token gains nothing from it. A stored message has the system
+as its actor, not the member.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `POST /v1/reply/form` | `link` | 200 with `crate_name`, the crate's current name, and nothing else, with `Cache-Control: no-store`. Other members of the body are not read |
+| `POST /v1/reply/messages` | `link`, `type`, and `text` | 202 with an empty object `{}`. The message is stored as a report with no environment, linked to the crate, and put in the Inbox |
+
+`type` is `problem` or `request`. `text` is 1 to 2,000 characters after the
+white space at its ends is removed, in valid UTF-8 with no NUL character.
+Conveyor stores the text without that white space.
+
+Send the link value only in the body. Conveyor does not take it in a path, a
+query, or a header. The access log prints the path and the query of every
+request, so a value that a caller puts there by its own choice appears in the
+log. No other log line holds a link value or a message text.
+
+### Order of checks
+
+The router first applies the steps it applies to every request. Among them, an
+environment key or an `/mcp` OAuth token answers 401. Then the message route
+makes these checks in this order. The first check that fails gives the answer:
+
+1. The rule by source address. It counts every request to either route before
+   the body is read.
+2. The size of the body: at most 16 KiB.
+3. The link.
+4. The other fields.
+5. The two rules by link.
+6. The write. It checks the link again and applies the Inbox limit of 50.
+
+The form route makes the first three checks and then answers. So a request
+whose link is not active learns nothing about its other fields.
+
+### Refusals
+
+| Answer | When |
+| --- | --- |
+| 429 `too_many_requests` with `Retry-After` | A rate rule's budget is spent, or the crate already has 50 messages in the Inbox. The answer is the same for each of them and does not say which one refused |
+| 503 `busy` with `Retry-After` | A rate rule's table is full and cannot hold a new key |
+| 413 | The body is larger than 16 KiB, with or without a `Content-Length` |
+| 404 | The link is not active. This is the same answer as a POST to a `/v1` path that does not exist: the same status, body, and headers. Only the date and the `Server-Timing` value can differ |
+| 400 `invalid_message` with `field` and `message` | A field other than `link` is not valid. The message never repeats a submitted value |
+| 503 `retryable` with `Retry-After` | The store asks the caller to send the request again |
+
+A link is not active when the body is not one whole JSON object, when its
+`link` member is absent, null, repeated, not a string, or not in the shape of a
+link value, when no link has that value, and when the link is revoked. A link
+revoked while its message is being stored gets the same 404. Each refusal
+stores nothing and appends no event.
+
+The message route refuses with 400 a member other than `link`, `type`, and
+`text` (`field` is `body`), and a `type` or `text` that is absent, repeated,
+null, empty, or not valid.
+
+### Rate rules and limits
+
+| Rule | Budget |
+| --- | --- |
+| One source address, over both routes together | 20 requests a minute |
+| One source address through one link | 5 messages an hour |
+| One link | 20 messages an hour |
+| One crate's links | 50 messages in the Inbox at once |
+
+- A message counts against the two rules by link once its fields are valid.
+  A read of the form counts against neither.
+- The rule for a source address through a link is judged first, and then the
+  rule for the link. A message that either rule refuses counts against
+  neither.
+- Each window starts with the first request it counts and lasts its full
+  minute or hour.
+- Each rule keeps its windows in a table in the server process, so each
+  server process counts for itself. The windows are lost when the server
+  restarts. Each table holds at most 65,536 keys. A window that has ended
+  holds no place. A full table refuses a new key with 503 until a window ends.
+- The Inbox limit of 50 is counted in the store, so it stays across restarts.
+  When a person acts on a message, the message leaves the Inbox and makes
+  room for another.
+
+The source address is the one that
+[client registration](auth.md#enabling-it) uses: the connection's peer address,
+or, when the peer is a proxy that `CONVEYOR_TRUSTED_PROXIES` names, the nearest
+`X-Forwarded-For` address that is not a named proxy. An IPv6 address counts by
+its first 64 bits, and an IPv4-mapped address counts as its IPv4 address.
+
+Behind a proxy that `CONVEYOR_TRUSTED_PROXIES` does not name, every request has
+the proxy's address. Then every sender shares one source address, and the
+rule of 20 requests a minute limits all senders together. Name the proxy in
+`CONVEYOR_TRUSTED_PROXIES` to count each sender by its own address.
 
 ## Closing a crate
 
