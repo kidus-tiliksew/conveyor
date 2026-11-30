@@ -50,7 +50,7 @@ func (s *Store) migrateReplyLinks(ctx context.Context) error {
 		err := backendRow(ctx, s.db, `SELECT LOWER(COLUMN_TYPE), IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='feedback_reports' AND column_name=?`, column.name).Scan(&columnType, &nullable, &defaultValue)
 		missing := errors.Is(err, sql.ErrNoRows)
 		if err != nil && !missing {
-			return err
+			return fmt.Errorf("read feedback_reports.%s: %w", column.name, err)
 		}
 		if !missing {
 			done, err := column.applied(columnType, nullable, defaultValue)
@@ -64,7 +64,7 @@ func (s *Store) migrateReplyLinks(ctx context.Context) error {
 			return fmt.Errorf("feedback_reports.environment_id is missing")
 		}
 		if _, err := backendExec(ctx, s.db, "ALTER TABLE feedback_reports "+column.clause); err != nil {
-			return err
+			return fmt.Errorf("feedback_reports %s: %w", column.clause, err)
 		}
 	}
 	return nil
