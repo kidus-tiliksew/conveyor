@@ -31,6 +31,7 @@ import { DependencyDetails } from '../components/crate/dependency-details'
 import { CrateLiveLines, LiveIn } from '../components/feedback/live-status'
 import { pendingReadOptions, useLiveStatusRefresh } from '../components/feedback/use-live-status-refresh'
 import { TaskRow } from '../components/insights/shared'
+import { ReplyLinkPanel } from '../components/reply/reply-link-panel'
 import { CrateReplyMessages, CrateReports } from '../components/reports/report-list'
 import { TaskSheet } from '../components/task/task-sheet'
 import { Button } from '../components/ui/button'
@@ -285,6 +286,9 @@ function CrateView({ crate }: { crate: CrateDetail }) {
               <Activity crate={crate} />
             </div>
             <div className="order-first min-w-0 space-y-5 lg:order-none" data-crate-side>
+              {/* The crate's reply link (component-reply-links invariant 15).
+                  Every viewer sees its state; acts need create_tasks. */}
+              <ReplyLinkPanel crate={crate} canAct={canAct} />
               <Requirements crate={crate} />
               <MemberTasks
                 crate={crate}

@@ -1,0 +1,660 @@
+// The reply page and the reply-link panel of the crate page
+// (component-reply-links v2 invariants 6, 13 to 15, and 18;
+// feature-production-feedback-people v2 PE-6; req-production-feedback AC-9.1
+// to AC-9.4 and AC-9.6; req-security-boundaries AC-1.6 and AC-2.8). A fake
+// server answers the two public routes and the two acts in the shapes
+// internal/httpapi/reply_link.go and reply_link_public.go write. Every link
+// value, message, and name is synthetic.
+import { type BrowserContext, expect, type Page, type Request, type Route, test } from '@playwright/test'
+import type { CrateDetail, CrateReplyLink } from '../src/lib/types'
+import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
+import { crate, mockReportServer, now } from './reports-fixtures'
+
+const linkValue = 'cv_reply_reply_AbCdEfGhIjKlMnOp_c3ludGhldGljLXNlY3JldC1mb3ItdGVzdHMtb25seS0wMQ'
+const hostileName = '<img src=x onerror="window.__replyInjected=1"> Billing & refunds'
+const notFoundSentence = 'This reply link may have stopped working. Ask the person who gave it to you for a new link.'
+
+// The answer of one public request: a status with a JSON body, or no answer.
+type PublicAnswer = { status: number; json?: unknown; body?: string } | 'abort'
+
+interface PublicServer {
+  // Every request under /v1/, with its method and path.
+  v1: Array<{ method: string; path: string }>
+  // The body of each message, in order.
+  messages: unknown[]
+  form: PublicAnswer[]
+  send: PublicAnswer[]
+}
+
+// The answer an unclaimed /v1 path gives, which a link that is not active
+// repeats (component-reply-links invariant 10).
+const notFound: PublicAnswer = { status: 404, body: '404 page not found\n' }
+
+// Serves the two public routes from queues of answers. The form route answers
+// 200 with the hostile crate name and the message route 202, unless a queue
+// names another answer. Any other /v1/ request is recorded and answered 404,
+// so a test that asserts the requests sees it.
+async function servePublic(target: Page | BrowserContext, answers: Partial<Pick<PublicServer, 'form' | 'send'>> = {}) {
+  const server: PublicServer = { v1: [], messages: [], form: answers.form ?? [], send: answers.send ?? [] }
+  await target.route('**/v1/**', async (route: Route) => {
+    const request = route.request()
+    const path = new URL(request.url()).pathname
+    server.v1.push({ method: request.method(), path })
+    let answer: PublicAnswer = notFound
+    if (path === '/v1/reply/form' && request.method() === 'POST')
+      answer = server.form.shift() ?? { status: 200, json: { crate_name: hostileName } }
+    if (path === '/v1/reply/messages' && request.method() === 'POST') {
+      server.messages.push(request.postDataJSON())
+      answer = server.send.shift() ?? { status: 202, json: {} }
+    }
+    if (answer === 'abort') return route.abort('connectionreset')
+    if (answer.json !== undefined) return route.fulfill({ status: answer.status, json: answer.json })
+    return route.fulfill({ status: answer.status, contentType: 'text/plain', body: answer.body ?? '' })
+  })
+  return server
+}
+
+const replyPage = (page: Page) => page.locator('[data-reply-state]')
+const textField = (page: Page) => page.getByRole('textbox', { name: 'Message' })
+
+async function openForm(page: Page, value = linkValue) {
+  await page.goto(`/reply#${value}`)
+  await expect(page.locator('[data-reply-crate]')).toBeVisible()
+}
+
+async function writeDraft(page: Page, type: 'A problem' | 'A request', text: string) {
+  await page.getByRole('radio', { name: type }).check()
+  await textField(page).fill(text)
+}
+
+test.describe('the reply page', () => {
+  test('shows the crate name as text, no choice made, a count, and only the form controls', async ({ page }) => {
+    const server = await servePublic(page)
+    await openForm(page)
+    // The crate's name prints as plain text (invariant 13).
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(hostileName)
+    await expect(page.locator('[data-reply-crate] img')).toHaveCount(0)
+    expect(await page.evaluate(() => (window as unknown as Record<string, unknown>).__replyInjected)).toBeUndefined()
+    // Neither choice is made (invariant 14).
+    await expect(page.getByRole('radio')).toHaveCount(2)
+    for (const name of ['A problem', 'A request']) await expect(page.getByRole('radio', { name })).not.toBeChecked()
+    // One text field, one control that sends, and nothing else: no field
+    // that asks who the sender is, no file, no navigation, and no link.
+    await expect(page.getByRole('textbox')).toHaveCount(1)
+    await expect(page.getByRole('button')).toHaveCount(1)
+    await expect(page.getByRole('button', { name: 'Send' })).toBeVisible()
+    await expect(page.locator('input:not([type=radio])')).toHaveCount(0)
+    await expect(page.getByRole('link')).toHaveCount(0)
+    await expect(page.getByRole('navigation')).toHaveCount(0)
+    // The count is in characters as the server counts them: code points
+    // after the white space at the ends is removed.
+    const count = page.locator('[data-reply-count]')
+    await expect(count).toHaveText('0 of 2,000 characters')
+    await textField(page).fill('  héllo 👋🏽  ')
+    await expect(count).toHaveText('8 of 2,000 characters')
+    // A draft the server would refuse is not sent, and the text stays.
+    const rows: Array<{ type?: 'A problem'; text: string; notice: string; count?: string }> = [
+      { text: 'A message with no choice', notice: 'Choose a problem or a request.' },
+      { type: 'A problem', text: '   ', notice: 'Write a message.' },
+      {
+        type: 'A problem',
+        text: '🙂'.repeat(2_001),
+        notice: 'The message is longer than 2,000 characters. Make it shorter.',
+        count: '2,001 of 2,000 characters',
+      },
+    ]
+    for (const row of rows) {
+      if (row.type) await page.getByRole('radio', { name: row.type }).check()
+      await textField(page).fill(row.text)
+      await page.getByRole('button', { name: 'Send' }).click()
+      await expect(page.locator('[data-reply-notice]'), row.notice).toHaveText(row.notice)
+      await expect(textField(page)).toHaveValue(row.text)
+      if (row.count) await expect(count).toHaveText(row.count)
+    }
+    expect(server.messages).toEqual([])
+  })
+
+  test('sends one message and keeps the text in the sent state until Write another', async ({ page }) => {
+    const server = await servePublic(page)
+    await openForm(page)
+    await writeDraft(page, 'A request', '  Please add a PDF copy of each invoice.  ')
+    await page.getByRole('button', { name: 'Send' }).dblclick()
+    await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'sent')
+    // One request, with exactly the three fields of the route.
+    expect(server.messages).toEqual([
+      { link: linkValue, type: 'request', text: '  Please add a PDF copy of each invoice.  ' },
+    ])
+    await expect(page.locator('[data-reply-notice]')).toHaveText(
+      'Conveyor received your message. Your text stays below until you write another.',
+    )
+    await expect(textField(page)).toHaveValue('  Please add a PDF copy of each invoice.  ')
+    await expect(textField(page)).toHaveAttribute('readonly', '')
+    await expect(page.getByRole('button', { name: 'Send' })).toHaveCount(0)
+    await page.getByRole('button', { name: 'Write another' }).click()
+    await expect(textField(page)).toHaveValue('')
+    await expect(textField(page)).toBeFocused()
+    for (const name of ['A problem', 'A request']) await expect(page.getByRole('radio', { name })).not.toBeChecked()
+    await expect(page.getByRole('button', { name: 'Send' })).toBeEnabled()
+    expect(server.messages).toHaveLength(1)
+  })
+
+  test('each refusal keeps the typed text and sends again only when the person acts', async ({ page }) => {
+    const server = await servePublic(page)
+    await openForm(page)
+    const text = 'The invoice email never arrived.'
+    await writeDraft(page, 'A problem', text)
+    const rows: Array<{ answer: PublicAnswer; state: string; notice: string; button: string }> = [
+      {
+        answer: {
+          status: 400,
+          json: { error: 'invalid_message', field: 'type', message: 'must be problem or request' },
+        },
+        state: 'refused',
+        notice: 'The choice must be problem or request.',
+        button: 'Send',
+      },
+      {
+        answer: {
+          status: 400,
+          json: { error: 'invalid_message', field: 'text', message: 'must not hold a NUL character' },
+        },
+        state: 'refused',
+        notice: 'The message must not hold a NUL character.',
+        button: 'Send',
+      },
+      {
+        answer: { status: 429, json: { error: 'too_many_requests', message: 'Too many requests.' } },
+        state: 'too_many',
+        notice: 'Too many messages were sent. Your text is still here. Try again later.',
+        button: 'Send',
+      },
+      ...[
+        { status: 503, json: { error: 'busy', message: 'Busy.' } },
+        { status: 503, json: { error: 'retryable', message: 'Send again.' } },
+        { status: 413, body: 'request body too large' },
+        { status: 500, body: 'internal server error' },
+        'abort' as const,
+      ].map((answer) => ({
+        answer,
+        state: 'unavailable',
+        notice:
+          'Conveyor did not confirm your message. It may not have arrived. Your text is still here, so you can send it again.',
+        button: 'Send again',
+      })),
+    ]
+    for (const [index, row] of rows.entries()) {
+      server.send.push(row.answer)
+      await page.getByRole('button', { name: index === 0 ? 'Send' : rows[index - 1].button }).click()
+      const name = `row ${index}: ${row.state}`
+      await expect(replyPage(page), name).toHaveAttribute('data-reply-state', row.state)
+      await expect(page.locator('[data-reply-notice]'), name).toHaveText(row.notice)
+      await expect(textField(page), name).toHaveValue(text)
+      await expect(page.getByRole('radio', { name: 'A problem' }), name).toBeChecked()
+      await expect(page.getByRole('button', { name: row.button }), name).toBeEnabled()
+      // Nothing is sent again by itself.
+      await page.waitForTimeout(300)
+      expect(server.messages, name).toHaveLength(index + 1)
+    }
+    // The person sends again, and it arrives.
+    await page.getByRole('button', { name: 'Send again' }).click()
+    await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'sent')
+    expect(server.messages).toHaveLength(rows.length + 1)
+  })
+
+  test('a link that is not active shows the not-found heading on the first read and while the person types', async ({
+    page,
+  }) => {
+    // On the first read: no form and no message request.
+    const first = await servePublic(page, { form: [notFound] })
+    await page.goto(`/reply#${linkValue}`)
+    await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'not-found')
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Page not found')
+    await expect(replyPage(page)).toContainText(notFoundSentence)
+    // The reply page has its own sentence, not the one about the workspace rail.
+    await expect(page.getByText('Choose a workspace from the left rail.')).toHaveCount(0)
+    await expect(page.getByRole('textbox')).toHaveCount(0)
+    expect(first.v1).toEqual([{ method: 'POST', path: '/v1/reply/form' }])
+
+    // An address with no fragment asks nothing at all.
+    first.v1.length = 0
+    await page.goto('/reply')
+    await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'not-found')
+    expect(first.v1).toEqual([])
+
+    // The link stops working while the person types: the send answers 404,
+    // and the page keeps the text so the person can copy it.
+    await page.unrouteAll()
+    const typing = await servePublic(page, { send: [notFound] })
+    await openForm(page)
+    await writeDraft(page, 'A problem', 'Written while the link was revoked.')
+    await page.getByRole('button', { name: 'Send' }).click()
+    await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'not-found')
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('Page not found')
+    await expect(replyPage(page)).toContainText(notFoundSentence)
+    await expect(page.getByRole('textbox', { name: 'Your text, so you can copy it' })).toHaveValue(
+      'Written while the link was revoked.',
+    )
+    await expect(page.getByRole('button')).toHaveCount(0)
+    expect(typing.messages).toHaveLength(1)
+  })
+
+  test('a failed form read offers Try again, which reads once', async ({ page }) => {
+    const server = await servePublic(page, {
+      form: [{ status: 503, json: { error: 'busy', message: 'Busy.' } }, 'abort', { status: 429, json: {} }],
+    })
+    await page.goto(`/reply#${linkValue}`)
+    const rows = [
+      { state: 'read-failed', text: 'Conveyor did not answer. Check your connection and try again.' },
+      { state: 'read-failed', text: 'Conveyor did not answer. Check your connection and try again.' },
+      { state: 'read-too-many', text: 'Too many requests came from your network. Try again later.' },
+    ]
+    for (const [index, row] of rows.entries()) {
+      if (index > 0) await page.getByRole('button', { name: 'Try again' }).click()
+      await expect(replyPage(page)).toHaveAttribute('data-reply-state', row.state)
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText('Could not open the form')
+      await expect(page.getByRole('alert')).toHaveText(row.text)
+      await page.waitForTimeout(300)
+      expect(server.v1.filter((item) => item.path === '/v1/reply/form')).toHaveLength(index + 1)
+    }
+    await page.getByRole('button', { name: 'Try again' }).click()
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText(hostileName)
+    expect(server.v1).toHaveLength(4)
+  })
+
+  test('requests only the two public routes under /v1/ and nothing from another origin, signed in or out', async ({
+    browser,
+    baseURL,
+  }) => {
+    const origin = new URL(baseURL ?? '').origin
+    const seen: Record<string, string> = {}
+    for (const signedIn of [false, true]) {
+      const name = signedIn ? 'signed in' : 'signed out'
+      const context = await browser.newContext({ baseURL })
+      // A synthetic session cookie on the dashboard's origin, as a member's
+      // browser holds one.
+      if (signedIn) await context.addCookies([{ name: 'conveyor_session', value: 'synthetic-session', url: origin }])
+      const requests: Request[] = []
+      context.on('request', (request) => requests.push(request))
+      // The message answers 503, so the page holds a failed send.
+      const server = await servePublic(context, { send: [{ status: 503, json: { error: 'busy', message: 'Busy.' } }] })
+      const page = await context.newPage()
+      await openForm(page)
+      await writeDraft(page, 'A problem', 'A message for the request test.')
+      await page.getByRole('button', { name: 'Send' }).click()
+      await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'unavailable')
+      // Focus, visibility, and reconnect start no request by themselves.
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event('focus'))
+        document.dispatchEvent(new Event('visibilitychange'))
+        window.dispatchEvent(new Event('offline'))
+        window.dispatchEvent(new Event('online'))
+      })
+      await page.waitForTimeout(1_000)
+
+      // Under /v1/: one form read and one message, and nothing else.
+      const v1 = requests.filter((request) => new URL(request.url()).pathname.startsWith('/v1/'))
+      expect(
+        v1.map((request) => `${request.method()} ${new URL(request.url()).pathname}`),
+        name,
+      ).toEqual(['POST /v1/reply/form', 'POST /v1/reply/messages'])
+      expect(server.v1, name).toHaveLength(2)
+      // Nothing from another origin.
+      expect(
+        requests.map((request) => new URL(request.url()).origin).filter((other) => other !== origin),
+        name,
+      ).toEqual([])
+      for (const request of v1) {
+        const headers = await request.allHeaders()
+        expect(headers.cookie, name).toBeUndefined()
+        expect(headers.authorization, name).toBeUndefined()
+        expect(headers['x-workspace-id'], name).toBeUndefined()
+        expect(headers['x-conveyor-csrf'], name).toBeUndefined()
+        expect(headers.referer, name).toBeUndefined()
+        // The value travels only in the body.
+        expect(request.url(), name).not.toContain(linkValue)
+        expect(Object.values(headers).join('\n'), name).not.toContain(linkValue)
+      }
+      expect(v1[0].postDataJSON(), name).toEqual({ link: linkValue })
+      expect(v1[1].postDataJSON(), name).toEqual({
+        link: linkValue,
+        type: 'problem',
+        text: 'A message for the request test.',
+      })
+      // The address keeps its fragment, and the page redirected nowhere.
+      expect(page.url(), name).toBe(`${origin}/reply#${linkValue}`)
+      seen[name] = await page.locator('main').innerText()
+      await context.close()
+    }
+    // A person who is signed in sees the same page.
+    expect(seen['signed in']).toBe(seen['signed out'])
+  })
+})
+
+// A crate read's reply link, as the server serves it.
+const servedLink = (id: string): CrateReplyLink => ({
+  id,
+  created_by: 'user:usr_operator',
+  created_at: '2026-11-27T11:30:00Z',
+})
+
+interface PanelServer {
+  acts: Array<{ method: string; workspace: string | null }>
+  // The answer of the next act, or the default rules when the queue is empty.
+  answers: Array<{ status: number; json?: unknown } | 'abort'>
+  crate: CrateDetail
+  activity(): Promise<void>
+}
+
+// The crate page with its reply-link acts. A create mints the next synthetic
+// value and stores only the link's metadata on the crate read, as the server
+// does; a revoke clears it. The members read names the creator.
+async function servePanel(
+  page: Page,
+  options: { role?: 'operator' | 'contributor'; state?: 'open' | 'closed'; link?: CrateReplyLink | null } = {},
+): Promise<PanelServer> {
+  const detail = { ...crate([]), state: options.state ?? 'open', reply_link: options.link ?? null } as CrateDetail
+  const reports = await mockReportServer(page, { role: options.role ?? 'operator', crate: detail })
+  let minted = 0
+  const server: PanelServer = {
+    acts: [],
+    answers: [],
+    get crate() {
+      return reports.crate
+    },
+    set crate(value) {
+      reports.crate = value
+    },
+    activity: () => reports.stream.activity(),
+  }
+  await page.route('**/v1/workspaces/demo/members', (route) =>
+    route.fulfill({
+      json: [
+        {
+          workspace_id: 'demo',
+          user_id: 'usr_operator',
+          display_name: 'Dana Ops',
+          role: 'operator',
+          created_at: '2026-11-01T09:00:00Z',
+        },
+      ],
+    }),
+  )
+  await page.route(
+    (url) => url.pathname === '/v1/crates/crate-billing/reply-link',
+    async (route) => {
+      const request = route.request()
+      server.acts.push({ method: request.method(), workspace: new URL(request.url()).searchParams.get('workspace_id') })
+      const answer = server.answers.shift()
+      if (answer === 'abort') return route.abort('connectionreset')
+      if (answer) return route.fulfill(answer)
+      if (request.method() === 'DELETE') {
+        reports.crate = { ...reports.crate, reply_link: null }
+        return route.fulfill({ status: 204 })
+      }
+      minted++
+      const link = { ...servedLink(`reply_Minted${String(minted).padStart(10, '0')}`), created_at: now.toISOString() }
+      reports.crate = { ...reports.crate, reply_link: link }
+      return route.fulfill({
+        status: 201,
+        headers: { 'Cache-Control': 'no-store' },
+        json: { ...link, value: `cv_reply_${link.id}_c3ludGhldGljLXZhbHVlLW51bWJlci0${minted}` },
+      })
+    },
+  )
+  return server
+}
+
+const panel = (page: Page) => page.getByRole('region', { name: 'Reply link' })
+const mintedAddress = (page: Page, minted: number) =>
+  `${new URL(page.url()).origin}/reply#cv_reply_reply_Minted${String(minted).padStart(10, '0')}_c3ludGhldGljLXZhbHVlLW51bWJlci0${minted}`
+
+async function openCrate(page: Page) {
+  await page.goto('/w/demo/crates/crate-billing')
+  await expect(panel(page)).toBeVisible()
+}
+
+// Whether the page holds a minted value anywhere but the panel: the Query
+// cache, the Mutation cache, or browser storage.
+async function valueOutsidePanel(page: Page) {
+  const caches = await withQueryClient(
+    page,
+    (client) =>
+      JSON.stringify([
+        client
+          .getQueryCache()
+          .getAll()
+          .map((query) => query.state.data),
+        client
+          .getMutationCache()
+          .getAll()
+          .map((mutation) => [mutation.state.data, mutation.state.variables]),
+      ]),
+    null,
+  )
+  const storage = await page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }]))
+  return /cv_reply_/.test(caches) || /cv_reply_/.test(storage)
+}
+
+test.describe('the reply-link panel', () => {
+  test('shows every viewer the state, and offers acts only to a user who may create tasks', async ({ browser }) => {
+    test.setTimeout(90_000)
+    const rows: Array<{
+      role: 'operator' | 'contributor'
+      state: 'open' | 'closed'
+      link: boolean
+      buttons: string[]
+      reopen: boolean
+    }> = [
+      { role: 'operator', state: 'open', link: false, buttons: ['Create a reply link'], reopen: false },
+      { role: 'operator', state: 'open', link: true, buttons: ['Create a new link', 'Revoke link'], reopen: false },
+      { role: 'operator', state: 'closed', link: false, buttons: [], reopen: true },
+      { role: 'operator', state: 'closed', link: true, buttons: ['Revoke link'], reopen: false },
+      { role: 'contributor', state: 'open', link: true, buttons: [], reopen: false },
+      { role: 'contributor', state: 'closed', link: false, buttons: [], reopen: false },
+    ]
+    for (const row of rows) {
+      const name = `${row.role}, ${row.state}, ${row.link ? 'a link' : 'no link'}`
+      const context = await browser.newContext()
+      const page = await context.newPage()
+      await page.clock.setFixedTime(now)
+      await servePanel(page, {
+        role: row.role,
+        state: row.state,
+        link: row.link ? servedLink('reply_Existing0001') : null,
+      })
+      await openCrate(page)
+      const state = panel(page).locator('[data-reply-link-state]')
+      if (row.link)
+        await expect(state, name).toHaveText('This crate has a reply link. Dana Ops created it 30 minutes ago.')
+      else await expect(state, name).toHaveText('This crate has no reply link.')
+      await expect(panel(page).getByRole('button'), name).toHaveText(row.buttons)
+      await expect(panel(page).getByText('Reopen the crate to create a reply link.'), name).toHaveCount(
+        row.reopen ? 1 : 0,
+      )
+      // The read holds no value, so the panel shows none.
+      await expect(panel(page).locator('[data-reply-link-fresh]'), name).toHaveCount(0)
+      await context.close()
+    }
+  })
+
+  test('creates a link and shows it once, with a control that copies it', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    await installQueryClientProbe(page)
+    const server = await servePanel(page)
+    await openCrate(page)
+    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    const fresh = panel(page).locator('[data-reply-link-fresh]')
+    await expect(fresh.locator('[data-reply-link-address]')).toHaveText(mintedAddress(page, 1))
+    await expect(fresh).toContainText('Copy this link now. Conveyor will not show it again.')
+    expect(server.acts).toEqual([{ method: 'POST', workspace: 'demo' }])
+    // The crate read now names the link, with no value.
+    await expect(panel(page).locator('[data-reply-link-state]')).toContainText('This crate has a reply link.')
+    await fresh.getByRole('button', { name: 'Copy link' }).click()
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(mintedAddress(page, 1))
+    // The value is in no cache entry and no browser storage.
+    expect(await valueOutsidePanel(page)).toBe(false)
+    // A reload cannot recover it.
+    await page.reload()
+    await expect(panel(page).locator('[data-reply-link-state]')).toContainText('This crate has a reply link.')
+    await expect(panel(page).locator('[data-reply-link-fresh]')).toHaveCount(0)
+    await expect(page.locator('body')).not.toContainText('cv_reply_')
+  })
+
+  test('replacing asks first, and a later read with another link or none ends the link shown', async ({ page }) => {
+    await installQueryClientProbe(page)
+    const server = await servePanel(page, { link: servedLink('reply_Existing0001') })
+    await openCrate(page)
+    const create = panel(page).getByRole('button', { name: 'Create a new link' })
+    const dialog = page.getByRole('dialog', { name: 'Replace the reply link' })
+    // Cancel sends nothing.
+    await create.click()
+    await expect(dialog).toContainText('The current link stops working when you create a new one.')
+    await dialog.getByRole('button', { name: 'Cancel' }).click()
+    await expect(dialog).toHaveCount(0)
+    expect(server.acts).toEqual([])
+    // The confirmation stays inside a short, narrow window with both controls reachable.
+    await page.setViewportSize({ width: 375, height: 480 })
+    await create.click()
+    for (const target of [
+      dialog,
+      dialog.getByRole('button', { name: 'Cancel' }),
+      dialog.getByRole('button', { name: 'Create a new link' }),
+    ]) {
+      const box = await target.boundingBox()
+      expect(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= 375 && box.y + box.height <= 480).toBe(true)
+    }
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await dialog.getByRole('button', { name: 'Create a new link' }).click()
+    const address = panel(page).locator('[data-reply-link-address]')
+    await expect(address).toHaveText(mintedAddress(page, 1))
+
+    // Another member replaced the link: the next read names another link.
+    server.crate = { ...server.crate, reply_link: servedLink('reply_Somebody0002') }
+    await server.activity()
+    const notice = panel(page).locator('[data-reply-link-notice]')
+    await expect(notice).toHaveText('The link shown before was replaced by a newer link. It no longer works.')
+    await expect(address).toHaveCount(0)
+    await expect(panel(page).getByRole('button', { name: 'Copy link' })).toHaveCount(0)
+
+    // A new link, then a read that names none: the crate closed elsewhere.
+    await panel(page).getByRole('button', { name: 'Create a new link' }).click()
+    await dialog.getByRole('button', { name: 'Create a new link' }).click()
+    await expect(address).toHaveText(mintedAddress(page, 2))
+    await expect(notice).toHaveCount(0)
+    server.crate = { ...server.crate, reply_link: null }
+    await server.activity()
+    await expect(notice).toHaveText('The link shown before was revoked. It no longer works.')
+    await expect(address).toHaveCount(0)
+
+    // Revoking from the panel.
+    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    await expect(address).toHaveText(mintedAddress(page, 3))
+    await panel(page).getByRole('button', { name: 'Revoke link' }).click()
+    await expect(notice).toHaveText('The link shown before was revoked. It no longer works.')
+    await expect(address).toHaveCount(0)
+    await expect(panel(page).locator('[data-reply-link-state]')).toHaveText('This crate has no reply link.')
+    expect(server.acts.map((act) => act.method)).toEqual(['POST', 'POST', 'POST', 'DELETE'])
+    expect(await valueOutsidePanel(page)).toBe(false)
+  })
+
+  test('a refused or failed act shows its reason and no value', async ({ page }) => {
+    const server = await servePanel(page, { link: servedLink('reply_Existing0001') })
+    await openCrate(page)
+    const rows: Array<{ button: string; answer: PanelServer['answers'][number]; alert: string }> = [
+      {
+        button: 'Create a new link',
+        answer: {
+          status: 409,
+          json: {
+            error: 'crate_closed',
+            crate_id: 'crate-billing',
+            message: 'The crate is closed, so it can have no reply link.',
+          },
+        },
+        alert: 'The crate is closed, so it can have no reply link.',
+      },
+      {
+        button: 'Revoke link',
+        answer: 'abort',
+        alert: 'Conveyor did not answer. Check your connection and try again.',
+      },
+    ]
+    for (const row of rows) {
+      server.answers.push(row.answer)
+      await panel(page).getByRole('button', { name: row.button }).click()
+      if (row.button === 'Create a new link')
+        await page.getByRole('dialog').getByRole('button', { name: 'Create a new link' }).click()
+      await expect(panel(page).getByRole('alert'), row.button).toHaveText(row.alert)
+      await expect(panel(page).locator('[data-reply-link-fresh]'), row.button).toHaveCount(0)
+    }
+    await expect(page.locator('body')).not.toContainText('cv_reply_')
+  })
+})
+
+// Screenshots for the pull request: set CONVEYOR_SCREENSHOT_DIR to a
+// directory outside the checkout, such as $CONVEYOR_TASK_CACHE/tmp. They are
+// never committed.
+const screenshotDir = process.env.CONVEYOR_SCREENSHOT_DIR
+
+test.describe('screenshots of the reply page and the panel', () => {
+  test.skip(!screenshotDir, 'CONVEYOR_SCREENSHOT_DIR is not set')
+  test('renders each changed screen at 375 px and 1280 px @reply-visual', async ({ browser, baseURL }) => {
+    test.setTimeout(120_000)
+    for (const width of [375, 1280]) {
+      await test.step(`${width} px`, async () => {
+        const context = await browser.newContext({ baseURL, viewport: { width, height: 900 } })
+        await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+        const page = await context.newPage()
+        const shot = (name: string, fullPage = true) =>
+          page.screenshot({ path: `${screenshotDir}/${name}-${width}.png`, fullPage })
+
+        const server = await servePublic(page, {
+          form: [{ status: 200, json: { crate_name: 'Billing v2: invoices and refunds for the spring launch' } }],
+        })
+        await openForm(page)
+        await shot('reply-form')
+        await writeDraft(page, 'A problem', 'The invoice email never arrived after I paid on Tuesday.')
+        await page.getByRole('button', { name: 'Send' }).click()
+        await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'sent')
+        await shot('reply-sent')
+        await page.getByRole('button', { name: 'Write another' }).click()
+        await writeDraft(page, 'A request', 'Please add a PDF copy of each invoice.')
+        server.send.push({ status: 503, json: { error: 'busy', message: 'Busy.' } })
+        await page.getByRole('button', { name: 'Send' }).click()
+        await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'unavailable')
+        await shot('reply-could-not-send')
+        server.send.push({ status: 429, json: {} })
+        await page.getByRole('button', { name: 'Send again' }).click()
+        await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'too_many')
+        await shot('reply-too-many')
+        server.send.push(notFound)
+        await page.getByRole('button', { name: 'Send' }).click()
+        await expect(replyPage(page)).toHaveAttribute('data-reply-state', 'not-found')
+        await shot('reply-not-found')
+        await page.unrouteAll()
+
+        const panelServer = await servePanel(page, { link: null })
+        await page.clock.setFixedTime(now)
+        await openCrate(page)
+        await panel(page).scrollIntoViewIfNeeded()
+        await panel(page).screenshot({ path: `${screenshotDir}/panel-none-${width}.png` })
+        await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+        await expect(panel(page).locator('[data-reply-link-address]')).toBeVisible()
+        await panel(page).screenshot({ path: `${screenshotDir}/panel-fresh-${width}.png` })
+        await panel(page).getByRole('button', { name: 'Create a new link' }).click()
+        await expect(page.getByRole('dialog')).toBeVisible()
+        await shot('panel-replace-dialog', false)
+        await page.setViewportSize({ width, height: 480 })
+        await shot('panel-replace-dialog-short', false)
+        await page.setViewportSize({ width, height: 900 })
+        await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click()
+        panelServer.crate = { ...panelServer.crate, reply_link: servedLink('reply_Somebody0002') }
+        await panelServer.activity()
+        await expect(panel(page).locator('[data-reply-link-notice]')).toBeVisible()
+        await panel(page).screenshot({ path: `${screenshotDir}/panel-replaced-${width}.png` })
+        await shot('crate-page-with-panel')
+        await context.close()
+      })
+    }
+  })
+})

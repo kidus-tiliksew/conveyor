@@ -383,8 +383,10 @@ export const workspacesQueryDefaults = {
 
 // Pages that render outside the workspace shell: they read no workspace list,
 // open no stream, and redirect to no workspace (component-web-dashboard
-// invariant 1; req-mcp-oauth REQ-3).
-const unscopedPaths = new Set(['/sign-in', '/onboarding', '/oauth/authorize'])
+// invariant 1; req-mcp-oauth REQ-3). The reply page is for people with no
+// account (component-reply-links invariant 14; req-workspace-addresses
+// AC-1.1).
+const unscopedPaths = new Set(['/sign-in', '/onboarding', '/oauth/authorize', '/reply'])
 
 export function AppShell() {
   const pathname = useRouterState({ select: (state) => state.location.pathname })

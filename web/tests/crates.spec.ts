@@ -93,6 +93,7 @@ const nextActionVerbatim = 'Waiting on review seat 2 of 3 (served text)'
 
 const billing: CrateDetail = {
   ...openCrates[1],
+  reply_link: null,
   requirements: [
     { id: 'req-billing', title: 'Customers pay by invoice', task_count: 2 },
     { id: 'req-refunds', title: 'Operators issue refunds', task_count: 0 },
@@ -166,6 +167,7 @@ const shipped: CrateDetail = {
     merged_task_count: 2,
     total_task_count: 3,
   }),
+  reply_link: null,
   requirements: [{ id: 'req-onboarding', title: 'New users finish setup in one visit', task_count: 2 }],
   undeclared_requirements: [],
   tasks: [
@@ -177,6 +179,7 @@ const shipped: CrateDetail = {
 
 const closed: CrateDetail = {
   ...closedCrates[0],
+  reply_link: null,
   requirements: [],
   undeclared_requirements: [],
   tasks: [
@@ -188,6 +191,7 @@ const closed: CrateDetail = {
 
 const undated: CrateDetail = {
   ...openCrates[2],
+  reply_link: null,
   requirements: [],
   undeclared_requirements: [],
   tasks: [
@@ -211,6 +215,7 @@ const closedUndated: CrateDetail = {
     merged_task_count: 0,
     total_task_count: 0,
   }),
+  reply_link: null,
   requirements: [],
   undeclared_requirements: [],
   tasks: [],
@@ -282,6 +287,7 @@ const lineCrate: CrateDetail = {
     merged_task_count: 1,
     total_task_count: 8,
   }),
+  reply_link: null,
   requirements: [{ id: 'req-search', title: 'Shoppers find products by name', task_count: 8 }],
   undeclared_requirements: [],
   tasks: [
@@ -319,6 +325,7 @@ const outsideTask = { id: '261115-zzz', title: 'Tidy the release notes' }
 // An open crate with no member task.
 const emptyCrate: CrateDetail = {
   ...crateRow({ id: 'crate-empty', name: 'Next quarter' }),
+  reply_link: null,
   requirements: [],
   undeclared_requirements: [],
   tasks: [],
@@ -485,6 +492,7 @@ const depsCrate: CrateDetail = {
     merged_task_count: 2,
     total_task_count: 7,
   }),
+  reply_link: null,
   requirements: [],
   undeclared_requirements: [],
   tasks: [
