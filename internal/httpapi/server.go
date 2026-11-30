@@ -344,6 +344,13 @@ func (s *Server) Handler() http.Handler {
 		r.With(s.requireFeedbackKeyFor(s.feedbackReports, writeFeedbackReportKeyFailure)).Post("/feedback/reports", s.receiveFeedbackReports)
 		r.Post("/sign-in/redeem", s.redeemSignInLink)
 		r.Post("/sign-in/password", s.signInWithPassword)
+		// The public reply-link routes read no credential: the link value
+		// in the body gives the workspace and the crate, and both routes
+		// share one set of rate tables (component-reply-links v2, Public
+		// surfaces, invariants 1, 9, and 12).
+		replyLinks := s.replyLinkPublicRoutes()
+		r.Post("/reply/form", replyLinks.form)
+		r.Post("/reply/messages", replyLinks.message)
 		r.With(s.requireSelfServiceCredential).Post("/sign-out", s.signOutDashboardSession)
 		r.With(s.requireSelfServiceCredential).Post("/password", s.setOwnPassword)
 		r.With(s.requireWorkspaceAuth).Get("/workspaces", s.listWorkspaces)
