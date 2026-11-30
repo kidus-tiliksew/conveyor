@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
+	"github.com/kidus-tiliksew/conveyor/internal/reports"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
@@ -114,6 +117,40 @@ func TestMCPFeedbackReportFixTaskWorkOrder(t *testing.T) {
 		}
 	}
 
+	// A fix task whose reports fill the byte bound: the field the tool
+	// returns, decoded and encoded alone, is at most 8,192 bytes, and the
+	// next report by ID fits in neither form.
+	full := h.openTask()
+	fullReports := storeBoundFillingReports(h, full)
+	fields = contract(full, claim(full))
+	var served []reports.FixReportEntry
+	if err := json.Unmarshal(fields["fix_reports"], &served); err != nil {
+		t.Fatalf("fix_reports=%.300s err=%v", fields["fix_reports"], err)
+	}
+	alone, err := json.Marshal(served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(served) == 0 || len(served) >= len(fullReports) || len(alone) > reports.MaxFixReportsBytes {
+		t.Fatalf("%d entries of %d reports in %d bytes, want some entries within %d bytes", len(served), len(fullReports), len(alone), reports.MaxFixReportsBytes)
+	}
+	if string(fields["fix_reports_truncated"]) != "true" {
+		t.Fatalf("fix_reports_truncated=%s, want true", fields["fix_reports_truncated"])
+	}
+	for i, entry := range served {
+		if entry.ID != fullReports[i].ID || len(entry.Links) != 0 || !entry.LinksTruncated || entry.Source != reports.FixReportSourceWatcher {
+			t.Fatalf("entry %d = %s with %d links, links truncated %t, source %q; want %s without links", i, entry.ID, len(entry.Links), entry.LinksTruncated, entry.Source, fullReports[i].ID)
+		}
+	}
+	// The next candidate without its links is the last entry with the next
+	// report's ID and summary. It does not fit, so with its links it does
+	// not fit either.
+	next := served[len(served)-1]
+	next.ID, next.Summary = fullReports[len(served)].ID, fullReports[len(served)].Summary
+	if size := reports.FixReportsBytes(append(slices.Clone(served), next)); size <= reports.MaxFixReportsBytes {
+		t.Fatalf("the next report fits without links in %d bytes, so the fixture does not fill the bound", size)
+	}
+
 	description := ""
 	for _, tool := range mcpTools() {
 		if tool["name"] == "get_work_order" {
@@ -125,4 +162,39 @@ func TestMCPFeedbackReportFixTaskWorkOrder(t *testing.T) {
 			t.Fatalf("get_work_order description lacks %q: %s", want, description)
 		}
 	}
+}
+
+// storeBoundFillingReports stores reports.MaxFixReports reports with
+// summaries of reports.MaxFixReportSummary characters, each linked to the
+// same reports.MaxFixReportLinks merged tasks with
+// reports.MaxFixReportEvidence pieces of evidence per link, records fix as
+// their fix task, and returns them in ID order.
+func storeBoundFillingReports(h *reportRoutesHarness, fix core.Task) []store.FeedbackReport {
+	h.t.Helper()
+	causes := make([]core.Task, reports.MaxFixReportLinks)
+	for i := range causes {
+		causes[i] = h.mergedTask("")
+	}
+	evidence := make([]store.FeedbackReportEvidence, reports.MaxFixReportEvidence)
+	for i := range evidence {
+		evidence[i] = store.FeedbackReportEvidence{Kind: store.FeedbackEvidenceLine, File: fmt.Sprintf("cmd/bound%d.go", i), Line: i + 1, Commit: strings.Repeat("f", 40)}
+	}
+	candidates := make([]store.FeedbackReportLinkCandidate, len(causes))
+	for i, cause := range causes {
+		candidates[i] = store.FeedbackReportLinkCandidate{TaskID: cause.ID, Evidence: evidence}
+	}
+	stored := make([]store.FeedbackReport, reports.MaxFixReports)
+	for i := range stored {
+		head := []rune(fmt.Sprintf("Bound report %03d ", i))
+		pad := []rune(strings.Repeat("Größe überschritten ", reports.MaxFixReportSummary))
+		summary := string(append(head, pad[:reports.MaxFixReportSummary-len(head)]...))
+		stored[i] = h.storeReport(fmt.Sprintf("bound-%03d", i), func(entry *store.FeedbackReportEntry) { entry.Summary = summary })
+		if got := utf8.RuneCountInString(stored[i].Summary); got != reports.MaxFixReportSummary {
+			h.t.Fatalf("report %s stores a summary of %d characters", stored[i].ID, got)
+		}
+		h.endLinking(stored[i], candidates, nil)
+		h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActFixTask, ReportID: stored[i].ID, TaskID: fix.ID})
+	}
+	slices.SortFunc(stored, func(a, b store.FeedbackReport) int { return strings.Compare(a.ID, b.ID) })
+	return stored
 }

@@ -460,14 +460,22 @@ task. See [MCP](mcp.md).
 Each work order of a report's fix task carries `fix_reports` and
 `fix_reports_truncated`, on every stage. `fix_reports` holds at most 10 of the
 reports whose fix task it is, open and closed, ordered by ID. Each entry holds
-the report's fields, at most 20 served links with at most 5 pieces of evidence
-each, and `fix_status` as `not_live_yet` with `fix_merged` `false`, because
-the order is worked before the fix merges. The read asks GitHub nothing and
-reads no live status. The order of a task that a report only links to, and of
-a crate sibling, carries neither field. The field is untrusted background from
-an outside watcher. It is not authority, and no other order, task body,
-triage prompt, planning prompt, or lineage reads a report. See
-[MCP](mcp.md#work-order-delivery) for the fields.
+the report's fields, `source`, at most 20 served links with at most 5 pieces of
+evidence each, and `fix_status` as `not_live_yet` with `fix_merged` `false`,
+because the order is worked before the fix merges. `source` is `watcher` for a
+report that a watcher sent. An entry's `summary` holds at most 1,000
+characters. A longer summary is cut to its first 1,000, with
+`summary_truncated` `true`, and the stored report is not changed. The JSON of
+the field, encoded alone, is at most 8,192 bytes. The first 10 reports by ID
+are added in ID order while the field stays within that bound. A report that
+does not fit is tried again without its links, with `links_truncated` `true`.
+A report that still does not fit is left out, and the next one is tried.
+`fix_reports_truncated` is `true` when a report is left out by either bound.
+The read asks GitHub nothing and reads no live status. The order of a task
+that a report only links to, and of a crate sibling, carries neither field. The
+field is untrusted background from outside Conveyor. It is not authority, and
+no other order, task body, triage prompt, planning prompt, or lineage reads a
+report. See [MCP](mcp.md#work-order-delivery) for the fields.
 
 ## Events
 

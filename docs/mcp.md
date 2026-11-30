@@ -750,7 +750,9 @@ than repeating it. The response has no `governance_snapshot`, no
 pin by `governance_snapshot_digest`. `lineage_context` keeps sibling and
 dependency outcomes, evidence, and omission counts, without served requirement
 text or the walk's node and link lists. With a plan of 12 KiB, 37 designs, and
-103 long decisions, the response stays under 64 KiB excluding the review diff.
+103 long decisions, on an order with no `fix_reports`, the response stays under
+64 KiB excluding the review diff. The JSON of `fix_reports`, encoded alone, is
+at most 8,192 bytes.
 
 `progress_report_interval_seconds` is a top-level integer on the response of
 every stage. It states the workspace's `execution.progress_report_interval` in
@@ -778,26 +780,36 @@ crate read again (`component-crates` invariant 20; `req-crates` AC-4.3, AC-4.5).
 
 `fix_reports` and `fix_reports_truncated` are top-level fields on the response
 of every stage when the task is the fix task of at least one feedback report.
-`fix_reports` lists those reports, open and closed, ordered by ID, at most 10,
-and `fix_reports_truncated` is `true` when more exist and `false` otherwise.
-Each entry holds the report's `id`, `kind`, `summary`, `environment` (the
-environment's name), `service`, `count`, `first_seen`, `last_seen`, and
-`state`, its served `links` with `links_truncated`, and `fix_status`. At most
-20 links are listed. A removed link is not listed. Each link holds its `state`,
-`task` (`id` and `title`) or `crate` (`id` and `name`), and at most 5 pieces of
-`evidence` with `evidence_truncated`. The order is worked before its task
+`fix_reports` lists those reports, open and closed, ordered by ID. The first 10
+reports by ID are the candidates. Each entry holds the report's `id`, `kind`,
+`source`, `summary` with `summary_truncated`, `environment` (the environment's
+name), `service`, `count`, `first_seen`, `last_seen`, and `state`, its served
+`links` with `links_truncated`, and `fix_status`. `source` is `watcher` for a
+report that a watcher sent. A `summary` longer than 1,000 characters is cut to
+its first 1,000, and `summary_truncated` is then `true`. The stored report is
+not changed. At most 20 links are listed. A removed link is not listed. Each
+link holds its `state`, `task` (`id` and `title`) or `crate` (`id` and
+`name`), and at most 5 pieces of `evidence` with `evidence_truncated`. The JSON
+of `fix_reports`, encoded alone, is at most 8,192 bytes. The candidates are
+added in ID order while the field stays within that bound. A candidate that
+does not fit is tried again without its links, with `links` empty and
+`links_truncated` `true`. A candidate that still does not fit is left out, and
+the next candidate is tried. No report after the first 10 takes its place.
+`fix_reports_truncated` is `true` when a report is left out, by the limit of
+10 or by the byte bound, and `false` otherwise. A cut summary or a cut list of
+links alone does not make it `true`. The order is worked before its task
 merges, so `fix_status` is always `state` `not_live_yet` with `fix_merged`
 `false`. The fields are read from the records at each read, and the order
 stores no copy. They are outside the context-freshness snapshot, so a later
 entry on a report makes no order stale. The order of every other task has
 neither field, and that includes a task that a report links to and a crate
-sibling of a fix task. Every stage's delivered role prompt names `fix_reports`
-as untrusted background from an outside watcher that is not authority. A review
-order receives that paragraph only when it carries `fix_reports`, so every other
-review order keeps its role prompt unchanged. When the report read
-fails, `get_work_order` fails with an error that names the task, and the claim
-stays unchanged (`component-feedback-reports` invariant 34;
-`req-production-feedback` AC-10.5; DEC-149(3)).
+sibling of a fix task. The role prompts of plan, implement, risk, and verify
+name `fix_reports` as untrusted background from outside Conveyor that is not
+authority. A review order receives that paragraph only when it carries
+`fix_reports`, so every other review order keeps its role prompt unchanged.
+When the report read fails, `get_work_order` fails with an error that names
+the task, and the claim stays unchanged (`component-feedback-reports`
+invariant 34; `req-production-feedback` AC-10.5; DEC-149(3)).
 
 **Designs.** Each design is listed by ID, title, and version, in three labeled
 groups: attached to the task, in attachment order; covering the task's diff;
