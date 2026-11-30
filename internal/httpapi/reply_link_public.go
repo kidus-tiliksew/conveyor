@@ -3,10 +3,12 @@ package httpapi
 import (
 	"bytes"
 	"container/heap"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/netip"
 	"strconv"
@@ -14,6 +16,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -369,8 +373,12 @@ func replyLinkValueWellFormed(value string) bool {
 }
 
 // replyLinkAdmission is a request that passed the first three checks: the
-// rule by source address, the size of the body, and the link.
+// rule by source address, the size of the body, and the link. arrived is the
+// time the request arrived, read before the body and before any store call,
+// so a slow body or lookup does not move it (component-feedback-reports v9
+// invariant 35).
 type replyLinkAdmission struct {
+	arrived time.Time
 	source  string
 	members []replyLinkMember
 	link    store.ReplyLinkRecord
@@ -382,6 +390,7 @@ type replyLinkAdmission struct {
 // store compares in constant time, and an unknown value and a revoked link
 // make the same one read (invariants 3 and 10).
 func (p *replyLinkPublic) admit(w http.ResponseWriter, r *http.Request) (replyLinkAdmission, bool) {
+	arrived := p.now()
 	source := replyLinkSourceKey(p.server.oauthSourceAddress(r))
 	if !writeReplyLinkJudgement(w, p.admitSource(source)) {
 		return replyLinkAdmission{}, false
@@ -413,13 +422,14 @@ func (p *replyLinkPublic) admit(w http.ResponseWriter, r *http.Request) (replyLi
 		writeReplyLinkNotActive(w, r)
 		return replyLinkAdmission{}, false
 	case err != nil:
-		writeReplyLinkStoreFailure(w, r, err)
+		// No link is known yet, so the failure line names none.
+		writeReplyLinkStoreFailure(w, r, err, store.ReplyLinkRecord{})
 		return replyLinkAdmission{}, false
 	case !record.Active():
 		writeReplyLinkNotActive(w, r)
 		return replyLinkAdmission{}, false
 	}
-	return replyLinkAdmission{source: source, members: members, link: record}, true
+	return replyLinkAdmission{arrived: arrived, source: source, members: members, link: record}, true
 }
 
 // scope binds the link's workspace and the system actor. A reply link
@@ -447,7 +457,7 @@ func (p *replyLinkPublic) form(w http.ResponseWriter, r *http.Request) {
 	r = admission.scope(r)
 	crate, err := crates.GetCrate(r.Context(), admission.link.CrateID)
 	if err != nil {
-		writeReplyLinkStoreFailure(w, r, err)
+		writeReplyLinkStoreFailure(w, r, err, admission.link)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -478,7 +488,7 @@ func (p *replyLinkPublic) message(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = admission.scope(r)
-	_, err := writer.RecordReplyMessage(r.Context(), store.ReplyMessage{LinkID: admission.link.ID, Type: messageType, Text: text, ArrivedAt: p.now()})
+	_, err := writer.RecordReplyMessage(r.Context(), store.ReplyMessage{LinkID: admission.link.ID, Type: messageType, Text: text, ArrivedAt: admission.arrived})
 	var field *store.FeedbackFieldError
 	switch {
 	case err == nil:
@@ -494,7 +504,7 @@ func (p *replyLinkPublic) message(w http.ResponseWriter, r *http.Request) {
 	case errors.As(err, &field):
 		writeReplyMessageRefusal(w, field)
 	default:
-		writeReplyLinkStoreFailure(w, r, err)
+		writeReplyLinkStoreFailure(w, r, err, admission.link)
 	}
 }
 
@@ -591,13 +601,32 @@ func writeReplyLinkNotActive(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeReplyLinkStoreFailure answers 503 retryable with Retry-After when
-// the store asks the caller to send again, and otherwise 500 through
-// writeStoreFailure (DEC-105).
-func writeReplyLinkStoreFailure(w http.ResponseWriter, r *http.Request, err error) {
+// the store asks the caller to send again, and otherwise the generic 500 of
+// DEC-105. The failure line holds the request ID, the route, the workspace,
+// the crate's ID, the link's ID when the link is known, an outcome, and a
+// fixed class of the failure. It never holds the backend's error text, which
+// can repeat the submitted message (component-reply-links v2 invariant 17;
+// component-feedback-reports v9 invariant 29).
+func writeReplyLinkStoreFailure(w http.ResponseWriter, r *http.Request, err error, link store.ReplyLinkRecord) {
 	if errors.Is(err, store.ErrRetryable) {
 		w.Header().Set("Retry-After", "1")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": storeRetryableMessage})
 		return
 	}
-	writeStoreFailure(w, r, err)
+	log.Printf("httpapi: reply link: workspace=%q crate=%q link=%q outcome=store_failure request_id=%q method=%s path=%q failure=%s",
+		link.Workspace, link.CrateID, link.ID, middleware.GetReqID(r.Context()), r.Method, r.URL.Path, replyLinkFailureClass(err))
+	http.Error(w, "internal server error", http.StatusInternalServerError)
+}
+
+// replyLinkFailureClass names a store failure by a fixed class and never by
+// its text.
+func replyLinkFailureClass(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	default:
+		return "store_error"
+	}
 }

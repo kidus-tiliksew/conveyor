@@ -42,9 +42,11 @@ type replyLinkStoreDouble struct {
 	mu           sync.Mutex
 	calls        []string
 	digestErr    error
+	afterDigest  func()
 	crateErr     error
 	recordErr    error
 	beforeRecord func()
+	received     []store.ReplyMessage
 }
 
 func (d *replyLinkStoreDouble) RequestMetrics() dbmetrics.Capability { return d.capability }
@@ -78,6 +80,9 @@ func (d *replyLinkStoreDouble) ActiveReplyLink(ctx context.Context, crateID stri
 
 func (d *replyLinkStoreDouble) ReplyLinkByDigest(ctx context.Context, digest []byte) (store.ReplyLinkRecord, error) {
 	d.record("ReplyLinkByDigest")
+	if d.afterDigest != nil {
+		d.afterDigest()
+	}
 	if d.digestErr != nil {
 		return store.ReplyLinkRecord{}, d.digestErr
 	}
@@ -94,6 +99,9 @@ func (d *replyLinkStoreDouble) GetCrate(ctx context.Context, id string) (store.C
 
 func (d *replyLinkStoreDouble) RecordReplyMessage(ctx context.Context, message store.ReplyMessage) (store.FeedbackReport, error) {
 	d.record("RecordReplyMessage")
+	d.mu.Lock()
+	d.received = append(d.received, message)
+	d.mu.Unlock()
 	if d.beforeRecord != nil {
 		d.beforeRecord()
 	}
@@ -1046,6 +1054,51 @@ func TestFeedbackReplyLinkLogs(t *testing.T) {
 	other, revoked := h.newLink("Other")
 	h.want(http.StatusNoContent, http.MethodDelete, replyLinkPath(other.ID), "")
 	requireLikeUnclaimed(t, "revoked", h.send(revoked.Value, "", text), h.unclaimed())
+
+	// Each other line the two handlers write: a store failure at the
+	// lookup, at the crate read, and at the write, where the backend's
+	// error text repeats the submitted text and the link value, and the
+	// write's two refusals, whose errors carry the same text. Each line
+	// names only the workspace, the crate, the link, and an outcome, and a
+	// failure line adds the request ID and a fixed class.
+	leak := errors.New("backend says: " + text + " via " + h.link.Value)
+	cases := []struct {
+		name, want string
+		set        func()
+		send       func() *httptest.ResponseRecorder
+		status     int
+	}{
+		{"lookup failure", `workspace="" crate="" link="" outcome=store_failure request_id="`, func() { h.double.digestErr = leak },
+			func() *httptest.ResponseRecorder { return h.send(h.link.Value, "", text) }, http.StatusInternalServerError},
+		{"crate read failure", `workspace="alpha" crate="` + h.crate.ID + `" link="` + h.link.ID + `" outcome=store_failure request_id="`, func() { h.double.crateErr = leak },
+			func() *httptest.ResponseRecorder { return h.form("") }, http.StatusInternalServerError},
+		{"write failure", `workspace="alpha" crate="` + h.crate.ID + `" link="` + h.link.ID + `" outcome=store_failure request_id="`, func() { h.double.recordErr = leak },
+			func() *httptest.ResponseRecorder { return h.send(h.link.Value, "", text) }, http.StatusInternalServerError},
+		{"inbox limit", `workspace="alpha" crate="` + h.crate.ID + `" link="` + h.link.ID + `" outcome=message_refused_inbox_limit`,
+			func() { h.double.recordErr = fmt.Errorf("%w: %s %s", store.ErrReplyMessageLimit, text, h.link.Value) },
+			func() *httptest.ResponseRecorder { return h.send(h.link.Value, "", text) }, http.StatusTooManyRequests},
+		{"revoked at the write", `workspace="alpha" crate="` + h.crate.ID + `" link="` + h.link.ID + `" outcome=message_refused_link_not_active`,
+			func() { h.double.recordErr = fmt.Errorf("%w: %s %s", store.ErrReplyLinkRevoked, text, h.link.Value) },
+			func() *httptest.ResponseRecorder { return h.send(h.link.Value, "", text) }, http.StatusNotFound},
+	}
+	for _, c := range cases {
+		c.set()
+		response := c.send()
+		h.double.digestErr, h.double.crateErr, h.double.recordErr = nil, nil, nil
+		requireReplyStatus(t, c.name, response, c.status)
+		if c.status == http.StatusInternalServerError && response.Body.String() != "internal server error\n" {
+			t.Fatalf("%s: body = %q, want the generic 500", c.name, response.Body)
+		}
+		if !strings.Contains(logs.String(), c.want) {
+			t.Fatalf("%s: no line holding %s:\n%s", c.name, c.want, logs.String())
+		}
+	}
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "outcome=store_failure") && (!strings.Contains(line, "failure=store_error") || strings.Contains(line, `request_id=""`)) {
+			t.Fatalf("a failure line has no request ID or class: %s", line)
+		}
+	}
+
 	written := logs.String()
 	for _, path := range []string{`"POST http://example.com/v1/reply/form`, `"POST http://example.com/v1/reply/messages`} {
 		if !strings.Contains(written, path) {
@@ -1055,9 +1108,56 @@ func TestFeedbackReplyLinkLogs(t *testing.T) {
 	if !strings.Contains(written, `link="`+h.link.ID+`" outcome=message_stored`) {
 		t.Fatalf("no reply-link line for the stored message:\n%s", written)
 	}
-	for _, secret := range []string{h.link.Value, revoked.Value, "LOGMARK", store.ReplyLinkPrefix} {
+	for _, secret := range []string{h.link.Value, revoked.Value, "LOGMARK", "backend says", store.ReplyLinkPrefix} {
 		if strings.Contains(written, secret) {
 			t.Fatalf("a log line holds %q:\n%s", secret, written)
 		}
 	}
+}
+
+// TestFeedbackReplyLinkArrivalTime proves that a message is stored with the
+// time it arrived: the clock moves while the body is read and while the link
+// is looked up, and the write still gets the time read before both, which
+// the served report shows as first_seen and last_seen
+// (component-feedback-reports v9 invariant 35).
+func TestFeedbackReplyLinkArrivalTime(t *testing.T) {
+	t.Parallel()
+	h := newReplyPublicHarness(t, 0, roomy)
+	arrived := h.clock.Now()
+	h.double.afterDigest = func() { h.clock.advance(3 * time.Second) }
+	slowBody := func(request *http.Request) {
+		body := replyMessageBody(h.link.Value, store.ReplyMessageProblem, "late body")
+		request.ContentLength = -1
+		request.Body = io.NopCloser(&replyLinkSlowReader{reader: strings.NewReader(body), clock: h.clock})
+	}
+	requireReplyStatus(t, "message", h.post("/v1/reply/messages", "", "", slowBody), http.StatusAccepted)
+	if moved := h.clock.Now().Sub(arrived); moved < 4*time.Second {
+		t.Fatalf("the clock moved %s between arrival and write, want at least 4s", moved)
+	}
+	h.double.mu.Lock()
+	received := slices.Clone(h.double.received)
+	h.double.mu.Unlock()
+	if len(received) != 1 || !received[0].ArrivedAt.Equal(arrived) {
+		t.Fatalf("the write got %+v, want the arrival %s", received, arrived)
+	}
+	stored := h.stored()
+	want := store.EnvironmentTime(arrived).Format(time.RFC3339Nano)
+	if len(stored) != 1 || stored[0]["first_seen"] != want || stored[0]["last_seen"] != want {
+		t.Fatalf("stored first_seen=%v last_seen=%v, want %s", stored[0]["first_seen"], stored[0]["last_seen"], want)
+	}
+}
+
+// replyLinkSlowReader moves the clock by one second on each read, as a slow
+// sender would.
+type replyLinkSlowReader struct {
+	reader io.Reader
+	clock  *replyLinkTestClock
+}
+
+func (r *replyLinkSlowReader) Read(p []byte) (int, error) {
+	r.clock.advance(time.Second)
+	if len(p) > 8 {
+		p = p[:8]
+	}
+	return r.reader.Read(p)
 }
