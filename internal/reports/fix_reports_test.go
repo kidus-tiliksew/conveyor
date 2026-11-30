@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -211,10 +212,10 @@ func TestFixReportsStatusAndFields(t *testing.T) {
 }
 
 // TestFixReportsEmitOnlyTheDesignFields reads every field name the entries
-// emit against the list of component-feedback-reports v7 invariant 34: an
-// entry holds id, kind, summary, the environment name, service, count,
-// first_seen, last_seen, state, its links with links_truncated, and
-// fix_status; a link holds its state, the task's ID and title or the
+// emit against the list of component-feedback-reports v9 invariant 34: an
+// entry holds id, kind, source, summary with summary_truncated, the
+// environment name, service, count, first_seen, last_seen, state, its links
+// with links_truncated, and fix_status; a link holds its state, the task's ID and title or the
 // crate's ID and name, and its evidence with evidence_truncated. A piece of
 // evidence holds the served members of req-production-feedback AC-6.1.
 func TestFixReportsEmitOnlyTheDesignFields(t *testing.T) {
@@ -228,7 +229,7 @@ func TestFixReportsEmitOnlyTheDesignFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	allowed := map[string][]string{
-		"entry":      {"id", "kind", "summary", "environment", "service", "count", "first_seen", "last_seen", "state", "links", "links_truncated", "fix_status"},
+		"entry":      {"id", "kind", "source", "summary", "summary_truncated", "environment", "service", "count", "first_seen", "last_seen", "state", "links", "links_truncated", "fix_status"},
 		"fix_status": {"state", "fix_merged"},
 		"link":       {"state", "task", "crate", "evidence", "evidence_truncated"},
 		"task":       {"id", "title"},
@@ -293,6 +294,212 @@ func TestFixReportsEmitOnlyTheDesignFields(t *testing.T) {
 			}
 		}
 	}
+}
+
+// fixEvidenceLinks is count served task links of a report, each with
+// MaxFixReportEvidence valid pieces of evidence.
+func fixEvidenceLinks(reportID string, count int) []store.FeedbackReportLink {
+	links := fixTaskLinks(reportID, count, store.FeedbackReportLinkConfirmed)
+	for i := range links {
+		for n := range MaxFixReportEvidence {
+			links[i].Evidence = append(links[i].Evidence, fixLineEvidence(n))
+		}
+	}
+	return links
+}
+
+func fixEntryIDs(entries []FixReportEntry) []string {
+	ids := make([]string, len(entries))
+	for i, entry := range entries {
+		ids[i] = entry.ID
+	}
+	return ids
+}
+
+// TestFixReportsSummaryCutAndSource: a summary of 1,000 characters is kept
+// whole, and one of 1,001 is cut to its first 1,000 at a character boundary
+// with summary_truncated true. Characters are counted as the report route
+// counts them, so multibyte text counts one per character. The stored
+// summary is unchanged. Every entry states source watcher, a watcher report
+// of kind message included (component-feedback-reports invariant 34;
+// feature-production-feedback-people PE-1).
+func TestFixReportsSummaryCutAndSource(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		summary     string
+		wantSummary string
+		wantCut     bool
+	}{
+		{"1,000 ASCII characters", strings.Repeat("a", 1000), strings.Repeat("a", 1000), false},
+		{"1,000 multibyte characters", strings.Repeat("é", 999) + "界", strings.Repeat("é", 999) + "界", false},
+		{"1,001 multibyte characters", strings.Repeat("界", 1000) + "é", strings.Repeat("界", 1000), true},
+		{"1,001 four-byte characters", strings.Repeat("😀", 1001), strings.Repeat("😀", 1000), true},
+	} {
+		read := fixRead(2, nil)
+		read.Reports[0].Summary = c.summary
+		read.Reports[1].Kind = store.FeedbackReportMessage
+		entries, truncated := FixReports(read)
+		if truncated || len(entries) != 2 {
+			t.Fatalf("%s: %d entries, truncated %t", c.name, len(entries), truncated)
+		}
+		if entries[0].Summary != c.wantSummary || entries[0].SummaryTruncated != c.wantCut {
+			t.Fatalf("%s: summary of %d characters, cut %t; want %d, %t", c.name, utf8.RuneCountInString(entries[0].Summary), entries[0].SummaryTruncated,
+				utf8.RuneCountInString(c.wantSummary), c.wantCut)
+		}
+		if !utf8.ValidString(entries[0].Summary) {
+			t.Fatalf("%s: the cut summary is not valid UTF-8", c.name)
+		}
+		if read.Reports[0].Summary != c.summary {
+			t.Fatalf("%s: the stored summary changed", c.name)
+		}
+		if entries[1].Summary != fixReadReport(1).Summary || entries[1].SummaryTruncated {
+			t.Fatalf("%s: a short summary = %q, cut %t", c.name, entries[1].Summary, entries[1].SummaryTruncated)
+		}
+		for _, entry := range entries {
+			if entry.Source != FixReportSourceWatcher {
+				t.Fatalf("%s: entry %s of kind %s has source %q, want watcher", c.name, entry.ID, entry.Kind, entry.Source)
+			}
+		}
+		wire, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := fmt.Sprintf(`"summary_truncated":%t`, c.wantCut); !strings.Contains(string(wire), want) || !strings.Contains(string(wire), `"source":"watcher"`) {
+			t.Fatalf("%s: the wire lacks %s or the source: %.300s", c.name, want, wire)
+		}
+	}
+}
+
+// TestFixReportsByteBound: the field's JSON is at most 8,192 bytes. A field
+// that fits keeps every entry with its links. A field of exactly 8,192 bytes
+// keeps everything. One byte more drops the last entry's links with
+// links_truncated true, and no report is left out. A first entry of 1,000
+// characters that are each escaped in JSON still fits without its links, an
+// entry that fits in no form is left out with fix_reports_truncated true, and
+// a later candidate that fits is added after it. The limit of 10 sets the
+// field-level flag alone (component-feedback-reports invariant 34;
+// feature-production-feedback-people PE-1).
+func TestFixReportsByteBound(t *testing.T) {
+	t.Run("a field that fits", func(t *testing.T) {
+		id := fixReadReport(1).ID
+		entries, truncated := FixReports(fixRead(3, map[string][]store.FeedbackReportLink{id: fixEvidenceLinks(id, 2)}))
+		if truncated || len(entries) != 3 || len(entries[1].Links) != 2 || entries[1].LinksTruncated {
+			t.Fatalf("entries %v, truncated %t, links %d", fixEntryIDs(entries), truncated, len(entries[1].Links))
+		}
+		if size := FixReportsBytes(entries); size > MaxFixReportsBytes {
+			t.Fatalf("the field is %d bytes", size)
+		}
+	})
+
+	t.Run("the exact bound and one byte over", func(t *testing.T) {
+		id := fixReadReport(1).ID
+		// Find the link count whose field, with a one-character summary on
+		// the second report, leaves room that a summary pad can fill.
+		build := func(links, pad int) store.FixTaskFeedbackReports {
+			read := fixRead(2, map[string][]store.FeedbackReportLink{id: fixEvidenceLinks(id, links)})
+			read.Reports[1].Summary = strings.Repeat("s", pad)
+			return read
+		}
+		links, room := -1, 0
+		for n := 1; n <= MaxFixReportLinks; n++ {
+			entries, truncated := FixReports(build(n, 1))
+			if truncated || entries[1].LinksTruncated {
+				break
+			}
+			if gap := MaxFixReportsBytes - FixReportsBytes(entries); gap >= 0 && gap < MaxFixReportSummary {
+				links, room = n, gap
+				break
+			}
+		}
+		if links < 0 {
+			t.Fatal("no link count leaves room that a summary pad can fill")
+		}
+		entries, truncated := FixReports(build(links, 1+room))
+		if size := FixReportsBytes(entries); size != MaxFixReportsBytes || truncated || len(entries) != 2 || len(entries[1].Links) != links || entries[1].LinksTruncated {
+			t.Fatalf("at the bound: %d bytes, entries %v, truncated %t, links %d", size, fixEntryIDs(entries), truncated, len(entries[1].Links))
+		}
+		entries, truncated = FixReports(build(links, 2+room))
+		if truncated || len(entries) != 2 || len(entries[1].Links) != 0 || !entries[1].LinksTruncated || entries[0].LinksTruncated {
+			t.Fatalf("one byte over: entries %v, truncated %t, links %d", fixEntryIDs(entries), truncated, len(entries[1].Links))
+		}
+		if size := FixReportsBytes(entries); size > MaxFixReportsBytes {
+			t.Fatalf("one byte over: the field is %d bytes", size)
+		}
+		wire, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(wire), `"links":[],"links_truncated":true`) {
+			t.Fatalf("the entry without links is not on the wire: %.300s", wire)
+		}
+	})
+
+	t.Run("an escaped first entry fits without links and a skip goes on", func(t *testing.T) {
+		first, second := fixReadReport(0).ID, fixReadReport(1).ID
+		escaped := strings.Repeat("<", MaxFixReportSummary)
+		read := fixRead(3, map[string][]store.FeedbackReportLink{first: fixEvidenceLinks(first, MaxFixReportLinks), second: fixEvidenceLinks(second, 1)})
+		read.Reports[0].Summary, read.Reports[1].Summary = escaped, escaped
+		entries, truncated := FixReports(read)
+		if got, want := fixEntryIDs(entries), []string{first, fixReadReport(2).ID}; !slices.Equal(got, want) || !truncated {
+			t.Fatalf("entries %v, truncated %t; want %v, true", got, truncated, want)
+		}
+		if entries[0].Summary != escaped || entries[0].SummaryTruncated || len(entries[0].Links) != 0 || !entries[0].LinksTruncated {
+			t.Fatalf("the escaped first entry: summary cut %t, links %d, links truncated %t", entries[0].SummaryTruncated, len(entries[0].Links), entries[0].LinksTruncated)
+		}
+		if entries[1].LinksTruncated {
+			t.Fatal("the later entry lost links it never had")
+		}
+		if size := FixReportsBytes(entries); size > MaxFixReportsBytes {
+			t.Fatalf("the field is %d bytes", size)
+		}
+		wire, err := json.Marshal(entries[:1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(wire), strings.Repeat(`\u003c`, MaxFixReportSummary)) {
+			t.Fatal("the summary is not escaped on the wire, so the case proves nothing")
+		}
+	})
+
+	t.Run("each cause of fix_reports_truncated", func(t *testing.T) {
+		for _, c := range []struct {
+			name      string
+			read      func() store.FixTaskFeedbackReports
+			wantIDs   int
+			wantFlag  bool
+			wantLinks bool
+		}{
+			{"count only", func() store.FixTaskFeedbackReports { return fixRead(MaxFixReports+1, nil) }, MaxFixReports, true, false},
+			{"bytes only", func() store.FixTaskFeedbackReports {
+				read := fixRead(3, nil)
+				for i := range read.Reports {
+					read.Reports[i].Summary = strings.Repeat("<", MaxFixReportSummary)
+				}
+				return read
+			}, 1, true, false},
+			{"links only", func() store.FixTaskFeedbackReports {
+				id := fixReadReport(0).ID
+				return fixRead(2, map[string][]store.FeedbackReportLink{id: fixEvidenceLinks(id, MaxFixReportLinks)})
+			}, 2, false, true},
+		} {
+			entries, truncated := FixReports(c.read())
+			linksCut := false
+			for _, entry := range entries {
+				linksCut = linksCut || entry.LinksTruncated
+			}
+			if len(entries) != c.wantIDs || truncated != c.wantFlag || linksCut != c.wantLinks {
+				t.Fatalf("%s: %d entries, truncated %t, links cut %t; want %d, %t, %t", c.name, len(entries), truncated, linksCut, c.wantIDs, c.wantFlag, c.wantLinks)
+			}
+			for i, entry := range entries {
+				if entry.ID != fixReadReport(i).ID {
+					t.Fatalf("%s: entry %d is %s, want ID order", c.name, i, entry.ID)
+				}
+			}
+			if size := FixReportsBytes(entries); size > MaxFixReportsBytes {
+				t.Fatalf("%s: the field is %d bytes", c.name, size)
+			}
+		}
+	})
 }
 
 func requireJSON(t *testing.T, raw json.RawMessage, into any) {

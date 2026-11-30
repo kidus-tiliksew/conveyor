@@ -121,7 +121,7 @@ type Context struct {
 	// FixReports holds the reports whose fix task is the order's task, read
 	// from the records on every assembly, at most 10, and
 	// FixReportsTruncated is true when more exist. Both are untrusted
-	// background from an outside watcher that is not authority. The order of
+	// background from outside Conveyor that is not authority. The order of
 	// a task that is no report's fix task has neither field, and both stay
 	// outside the context-freshness snapshot (component-feedback-reports
 	// invariant 34; req-production-feedback AC-10.5; DEC-149(3)).
