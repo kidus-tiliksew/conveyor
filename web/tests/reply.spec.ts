@@ -537,7 +537,12 @@ async function readIdentityAgain(page: Page) {
 // Changes the latest successful read in the cache and clicks a panel control
 // in the same task, before React renders the change, so only the handler's
 // own check can stop the act.
-async function changeThenClick(page: Page, change: 'capability' | 'closed', button: string, inDialog: boolean) {
+// The changes: the capability is lost; the crate closes; the crate has no
+// link; the crate has another link; the capability is lost and given back,
+// both before React renders. An empty `button` clicks nothing.
+type CacheChange = 'capability' | 'closed' | 'nolink' | 'otherlink' | 'flicker'
+
+async function changeThenClick(page: Page, change: CacheChange, button: string, inDialog: boolean) {
   await withQueryClient(
     page,
     (client, arg) => {
@@ -545,15 +550,26 @@ async function changeThenClick(page: Page, change: 'capability' | 'closed', butt
         getQueryData(key: readonly unknown[]): Record<string, unknown> | undefined
         setQueryData(key: readonly unknown[], data: unknown): unknown
       }
-      if (arg.change === 'capability') {
-        const key = ['caller-identity', 'demo']
-        const identity = cache.getQueryData(key) ?? {}
+      const identityKey = ['caller-identity', 'demo']
+      const crateKey = ['crates', 'demo', 'detail', 'crate-billing']
+      if (arg.change === 'capability' || arg.change === 'flicker') {
+        const identity = cache.getQueryData(identityKey) ?? {}
         const capabilities = (identity.capabilities as string[] | undefined) ?? []
-        cache.setQueryData(key, { ...identity, capabilities: capabilities.filter((item) => item !== 'create_tasks') })
+        cache.setQueryData(identityKey, {
+          ...identity,
+          capabilities: capabilities.filter((item) => item !== 'create_tasks'),
+        })
+        if (arg.change === 'flicker') cache.setQueryData(identityKey, identity)
+      } else if (arg.change === 'closed') {
+        cache.setQueryData(crateKey, { ...cache.getQueryData(crateKey), state: 'closed' })
       } else {
-        const key = ['crates', 'demo', 'detail', 'crate-billing']
-        cache.setQueryData(key, { ...cache.getQueryData(key), state: 'closed' })
+        const other = { id: 'reply_CacheOnly0001', created_by: 'user:usr_operator', created_at: '2026-11-27T11:00:00Z' }
+        cache.setQueryData(crateKey, {
+          ...cache.getQueryData(crateKey),
+          reply_link: arg.change === 'nolink' ? null : other,
+        })
       }
+      if (!arg.button) return
       const target = [...document.querySelectorAll('button')].find(
         (item) => item.textContent?.trim() === arg.button && Boolean(item.closest('[role=dialog]')) === arg.inDialog,
       )
@@ -950,6 +966,19 @@ test.describe('the reply-link panel', () => {
     await expect(fresh).toHaveCount(0)
     await expect(page.locator('body')).not.toContainText('cv_reply_')
 
+    // The loss and the regrant both land before React renders, while a
+    // create runs: the answer still shows no value.
+    act = hold()
+    server.actGate = act.promise
+    await createNew()
+    await expect.poll(() => server.acts.length).toBe(6)
+    await changeThenClick(page, 'flicker', '', false)
+    server.actGate = null
+    act.open()
+    await expect(state.locator('time')).toHaveAttribute('datetime', mintedAt(4))
+    await expect(fresh).toHaveCount(0)
+    await expect(page.locator('body')).not.toContainText('cv_reply_')
+
     // A create answer that arrives after the page left the crate records
     // nothing, and the crate page shows no value when it opens again.
     act = hold()
@@ -959,7 +988,7 @@ test.describe('the reply-link panel', () => {
     await expect(panel(page)).toHaveCount(0)
     server.actGate = null
     act.open()
-    await expect.poll(() => server.acts.length).toBe(6)
+    await expect.poll(() => server.acts.length).toBe(7)
     await page.goBack()
     await expect(state).toContainText('This crate has a reply link.')
     await expect(fresh).toHaveCount(0)
@@ -970,7 +999,7 @@ test.describe('the reply-link panel', () => {
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write'])
     const sameTick: Array<{
       name: string
-      change: 'capability' | 'closed'
+      change: CacheChange
       button: string
       inDialog: boolean
       before?: () => Promise<void>
@@ -989,11 +1018,29 @@ test.describe('the reply-link panel', () => {
         inDialog: true,
         before: () => panel(page).getByRole('button', { name: 'Create a new link' }).click(),
       },
+      {
+        name: 'the confirmation after no link is known',
+        change: 'nolink',
+        button: 'Create a new link',
+        inDialog: true,
+        before: () => panel(page).getByRole('button', { name: 'Create a new link' }).click(),
+      },
       { name: 'Create after the crate closes', change: 'closed', button: 'Create a new link', inDialog: false },
       { name: 'Revoke after the capability is lost', change: 'capability', button: 'Revoke link', inDialog: false },
       {
         name: 'Copy after the capability is lost',
         change: 'capability',
+        button: 'Copy',
+        inDialog: false,
+        before: async () => {
+          await createNew()
+          await expect(fresh).toHaveCount(1)
+          await page.evaluate(() => navigator.clipboard.writeText('sentinel'))
+        },
+      },
+      {
+        name: 'Copy after a newer read names another link',
+        change: 'otherlink',
         button: 'Copy',
         inDialog: false,
         before: async () => {
@@ -1012,16 +1059,20 @@ test.describe('the reply-link panel', () => {
       await expect(page.getByRole('dialog'), row.name).toHaveCount(0)
       if (row.button === 'Copy') {
         expect(await page.evaluate(() => navigator.clipboard.readText()), row.name).toBe('sentinel')
-        await expect(fresh, row.name).toHaveCount(0)
+        // A lost capability drops the value for good.
+        if (row.change === 'capability') await expect(fresh, row.name).toHaveCount(0)
       }
       await readAllAgain(page, server)
       await expect(panel(page).getByRole('button', { name: 'Revoke link' }), row.name).toBeVisible()
     }
 
-    // Revoking a link whose value is not shown says nothing more.
+    // Revoking a link whose value is not shown says nothing more: the notice,
+    // if an earlier row left one, stays as it was.
+    await expect(fresh).toHaveCount(0)
+    const noticeBefore = await panel(page).locator('[data-reply-link-notice]').allInnerTexts()
     await panel(page).getByRole('button', { name: 'Revoke link' }).click()
     await expect(state).toHaveText('This crate has no reply link.')
-    await expect(panel(page).locator('[data-reply-link-notice]')).toHaveCount(0)
+    expect(await panel(page).locator('[data-reply-link-notice]').allInnerTexts()).toEqual(noticeBefore)
 
     // With no link known, Create reads the crate first. A link that someone
     // else made since the last read opens the confirmation, and a failed read

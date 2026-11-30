@@ -42,9 +42,9 @@ import { Dialog } from '../ui/dialog'
 // | Control | Offered while | Hidden or disabled when | Checked again in the handler |
 // | --- | --- | --- | --- |
 // | Create | the caller may create tasks and the crate is open; disabled while an act runs | the capability is lost, the crate closes, or an act runs | capability, open crate, no act running; a link known now opens the confirmation instead; with no link known, a fresh crate read first, then the same checks |
-// | The confirmation's Create | Create is offered and a link is known | as for Create, or no link is known: the confirmation closes | capability, open crate, no act running |
+// | The confirmation's Create | Create is offered and a link is known | as for Create, or no link is known: the confirmation closes | capability, open crate, no act running, a link still known |
 // | Revoke | the caller may create tasks and a link is known; disabled while an act runs | the capability is lost, no link is known, or an act runs | capability, a link known, no act running |
-// | Copy | a value is shown, which needs the capability | the capability is lost, or a newer read names another link or none | capability, and the value still shown; a failed copy says to select the link and copy it |
+// | Copy | a value is shown, which needs the capability | the capability is lost, or a newer read names another link or none | capability, the value still shown, and its link still the latest known link; a failed copy says to select the link and copy it |
 //
 // A read is newer only when its revision is above the revision recorded when
 // the act answered, after every read that started before the answer was
@@ -144,9 +144,19 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     return { capable, open: read.state === 'open', known }
   }
 
-  useEffect(() => {
-    if (!mayCreate) interruptions.current += 1
-  }, [mayCreate])
+  // Counts each change in the query cache after which creating is not
+  // offered. It listens to the cache itself, so a loss and a regrant that
+  // both land before React renders still count.
+  const latestRef = useRef(latest)
+  latestRef.current = latest
+  useEffect(
+    () =>
+      queryClient.getQueryCache().subscribe(() => {
+        const now = latestRef.current()
+        if (!now.capable || !now.open) interruptions.current += 1
+      }),
+    [queryClient],
+  )
 
   // Capability lost: the value is dropped for good.
   useEffect(() => {
@@ -205,13 +215,15 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
       if (!now.capable || !now.open) return
     }
     if (now.known) setConfirming(true)
-    else void create()
+    else void create(false)
   }
 
-  const create = async () => {
+  // `replacing` is true for the confirmation's Create, which replaces a link:
+  // it acts only while a link is still known.
+  const create = async (replacing: boolean) => {
     setConfirming(false)
     const now = latest()
-    if (acting.current || !now.capable || !now.open) return
+    if (acting.current || !now.capable || !now.open || (replacing && !now.known)) return
     acting.current = true
     setBusy(true)
     setError('')
@@ -273,10 +285,11 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     return () => window.clearTimeout(timer)
   }, [copied])
   // Copies the value only while it is still shown to a caller who may create
-  // tasks.
+  // tasks and is still the latest known link.
   const copy = () => {
     const value = shownRef.current
-    if (!value || !latest().capable) return
+    const now = latest()
+    if (!value || !now.capable || now.known?.id !== value.id) return
     void navigator.clipboard.writeText(`${window.location.origin}/reply#${value.value}`).then(
       () => {
         if (!mounted.current) return
@@ -379,7 +392,7 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
               <Button variant="outline" onClick={() => setConfirming(false)}>
                 Cancel
               </Button>
-              <Button disabled={busy} onClick={() => void create()}>
+              <Button disabled={busy} onClick={() => void create(true)}>
                 Create a new link
               </Button>
             </div>
