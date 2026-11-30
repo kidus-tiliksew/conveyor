@@ -48,7 +48,9 @@ import { Dialog } from '../ui/dialog'
 //
 // A read is newer only when its revision is above the revision recorded when
 // the act answered, after every read that started before the answer was
-// cancelled. A failed read changes no revision, so it says nothing. The
+// cancelled. A failed read changes no revision, so it says nothing. A failed
+// read of the caller's identity counts as a lost capability, as the
+// dashboard's capability check counts it. The
 // server takes no expected link with a create, so a link made by someone
 // else between the fresh read and the create is still replaced; the panel
 // cannot close that gap alone.
@@ -99,6 +101,9 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
+  // The result of the last copy of the shown value. A new value starts fresh.
+  const [copied, setCopied] = useState(false)
+  const [copyFailed, setCopyFailed] = useState(false)
   // Set while an act is in flight, so a second click sends nothing.
   const acting = useRef(false)
   const mounted = useRef(true)
@@ -250,6 +255,8 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
         shownRef.current = next
         setShown(next)
         setNotice(null)
+        setCopied(false)
+        setCopyFailed(false)
       }
       void queryClient.invalidateQueries({ queryKey })
     } catch (failure) {
@@ -271,7 +278,10 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
       await revokeReplyLink(workspace, crate.id)
       if (!mounted.current) return
       if (!(await prove(null))) return
-      if (shown) {
+      // The value shown now, not when Revoke was clicked: a read during the
+      // act can already have ended it with its own notice.
+      if (shownRef.current) {
+        shownRef.current = null
         setShown(null)
         setNotice('revoked')
       }
@@ -286,8 +296,6 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   }
 
   const address = shown ? `${window.location.origin}/reply#${shown.value}` : ''
-  const [copied, setCopied] = useState(false)
-  const [copyFailed, setCopyFailed] = useState(false)
   useEffect(() => {
     if (!copied) return
     const timer = window.setTimeout(() => setCopied(false), 1500)

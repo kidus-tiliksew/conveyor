@@ -699,6 +699,12 @@ test.describe('the reply-link panel', () => {
     await expect(fresh.locator('[data-reply-link-copy-failed]')).toHaveText(
       'The browser did not copy the link. Select the link above and copy it.',
     )
+    // A create while a value is shown asks first, then shows the new value
+    // with no message from the earlier copy.
+    await panel(page).getByRole('button', { name: 'Create a new link' }).click()
+    await dialog.getByRole('button', { name: 'Create a new link' }).click()
+    await expect(fresh.locator('[data-reply-link-address]')).toHaveText(mintedAddress(page, 2))
+    await expect(fresh.locator('[data-reply-link-copy-failed]')).toHaveCount(0)
     // The value is in no cache entry and no browser storage.
     expect(await valueOutsidePanel(page)).toBe(false)
     // A reload cannot recover it.
@@ -720,7 +726,10 @@ test.describe('the reply-link panel', () => {
     // again only changes the state and says nothing more.
     const reads: Array<{ link: CrateReplyLink | null; state: string }> = [
       { link: servedLink('reply_Other00000001'), state: 'This crate has a reply link.' },
+      { link: servedLink('reply_Other00000001'), state: 'This crate has a reply link.' },
       { link: null, state: 'This crate has no reply link.' },
+      { link: null, state: 'This crate has no reply link.' },
+      { link: servedLink('reply_Existing0001'), state: 'This crate has a reply link.' },
       { link: servedLink('reply_Existing0001'), state: 'This crate has a reply link.' },
     ]
     for (const read of reads) {
@@ -747,6 +756,13 @@ test.describe('the reply-link panel', () => {
       buttons: string[]
       restore: () => Promise<void>
     }> = [
+      {
+        name: 'the same link',
+        change: () => server.activity(),
+        stays: true,
+        buttons: ['Create a new link', 'Revoke link'],
+        restore: async () => {},
+      },
       {
         name: 'another link',
         change: async () => {
@@ -834,6 +850,13 @@ test.describe('the reply-link panel', () => {
     await expect(notice).toHaveText('The link shown before was replaced by a newer link. It no longer works.')
     await expect(address).toHaveCount(0)
     await expect(panel(page).getByRole('button', { name: 'Copy link' })).toHaveCount(0)
+    // The notice stays through later reads, of another link or the same one.
+    for (const createdAt of ['2026-11-27T10:00:00Z', '2026-11-27T10:00:00Z']) {
+      server.crate = { ...server.crate, reply_link: { ...servedLink('reply_Somebody0003'), created_at: createdAt } }
+      await server.activity()
+      await expect(state.locator('time')).toHaveAttribute('datetime', createdAt)
+      await expect(notice).toHaveText('The link shown before was replaced by a newer link. It no longer works.')
+    }
 
     // A new link, then a read that names none: the crate closed elsewhere.
     await panel(page).getByRole('button', { name: 'Create a new link' }).click()
@@ -877,7 +900,19 @@ test.describe('the reply-link panel', () => {
     await expect(notice).toHaveText('The link shown before was revoked. It no longer works.')
     await expect(address).toHaveCount(0)
     await expect(state).toHaveText('This crate has no reply link.')
-    expect(server.acts.map((act) => act.method)).toEqual(['POST', 'POST', 'POST', 'POST', 'DELETE'])
+
+    // The crate closes elsewhere while a value is shown: the close revokes
+    // the link, so the read drops the value with "revoked", Create goes, and
+    // the panel says to reopen the crate.
+    await panel(page).getByRole('button', { name: 'Create a reply link' }).click()
+    await expect(address).toHaveText(mintedAddress(page, 4))
+    server.crate = { ...server.crate, state: 'closed', reply_link: null }
+    await server.activity()
+    await expect(notice).toHaveText('The link shown before was revoked. It no longer works.')
+    await expect(address).toHaveCount(0)
+    await expect(panel(page).getByRole('button')).toHaveCount(0)
+    await expect(panel(page).getByText('Reopen the crate to create a reply link.')).toBeVisible()
+    expect(server.acts.map((act) => act.method)).toEqual(['POST', 'POST', 'POST', 'POST', 'DELETE', 'POST'])
     expect(await valueOutsidePanel(page)).toBe(false)
   })
 
@@ -979,6 +1014,26 @@ test.describe('the reply-link panel', () => {
     await expect(fresh).toHaveCount(0)
     await expect(page.locator('body')).not.toContainText('cv_reply_')
 
+    // The crate closes and opens again while a create runs: the answer shows
+    // no value. While the act runs, Create and Revoke are disabled.
+    act = hold()
+    server.actGate = act.promise
+    await createNew()
+    await expect.poll(() => server.acts.length).toBe(7)
+    await expect(panel(page).getByRole('button', { name: 'Create a new link' })).toBeDisabled()
+    await expect(panel(page).getByRole('button', { name: 'Revoke link' })).toBeDisabled()
+    server.crate = { ...server.crate, state: 'closed' }
+    await server.activity()
+    await expect(panel(page).getByRole('button', { name: 'Create a new link' })).toHaveCount(0)
+    server.crate = { ...server.crate, state: 'open' }
+    await server.activity()
+    await expect(panel(page).getByRole('button', { name: 'Create a new link' })).toHaveCount(1)
+    server.actGate = null
+    act.open()
+    await expect(state.locator('time')).toHaveAttribute('datetime', mintedAt(5))
+    await expect(fresh).toHaveCount(0)
+    await expect(page.locator('body')).not.toContainText('cv_reply_')
+
     // A create answer that arrives after the page left the crate records
     // nothing, and the crate page shows no value when it opens again.
     act = hold()
@@ -988,7 +1043,7 @@ test.describe('the reply-link panel', () => {
     await expect(panel(page)).toHaveCount(0)
     server.actGate = null
     act.open()
-    await expect.poll(() => server.acts.length).toBe(7)
+    await expect.poll(() => server.acts.length).toBe(8)
     await page.goBack()
     await expect(state).toContainText('This crate has a reply link.')
     await expect(fresh).toHaveCount(0)
@@ -1103,6 +1158,15 @@ test.describe('the reply-link panel', () => {
     )
     server.failReads = false
     expect(server.acts.length).toBe(acts)
+    // The capability is lost with no link known: no controls, and no hint
+    // to reopen. It comes back with Create.
+    server.role = 'contributor'
+    await readIdentityAgain(page)
+    await expect(panel(page).getByRole('button')).toHaveCount(0)
+    await expect(panel(page).getByText('Reopen the crate to create a reply link.')).toHaveCount(0)
+    server.role = 'operator'
+    await readIdentityAgain(page)
+    await expect(panel(page).getByRole('button', { name: 'Create a reply link' })).toBeVisible()
     await expect(page.locator('body')).not.toContainText('cv_reply_')
     expect(await valueOutsidePanel(page)).toBe(false)
   })
