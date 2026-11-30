@@ -26,18 +26,48 @@ function useFragment() {
   return link
 }
 
+// The page judges a draft by the rules of the message route
+// (internal/httpapi/reply_link_public.go, decodeReplyMessage;
+// component-reply-links invariant 8), point by point:
+//
+// | Rule | Server (Go) | Page |
+// | --- | --- | --- |
+// | Valid text | `utf8.Valid` and no escaped lone surrogate | no lone UTF-16 surrogate, which JSON.stringify would escape |
+// | NUL | `strings.ContainsRune(text, 0)` on the whole text, before trimming | `text.includes('\0')` on the whole text |
+// | Trim | `strings.TrimSpace`, which removes `unicode.IsSpace` at both ends | `serverSpaceAtEnds`, the same set |
+// | Count | `utf8.RuneCountInString` of the trimmed text | code points of the trimmed text |
+// | Limit | 1 to 2,000 | 1 to 2,000 |
+//
+// JavaScript's `trim` differs from `strings.TrimSpace`: it removes U+FEFF,
+// which Go keeps, and keeps U+0085, which Go removes. The page therefore
+// never uses `trim`. The page only judges the draft. It sends the text as the
+// person typed it, and the server trims it.
+//
+// `unicode.IsSpace` is true for U+0009 to U+000D, U+0020, U+0085, U+00A0,
+// U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, and U+3000.
+const serverSpaceAtEnds =
+  /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g
+const loneSurrogate = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
+function serverTrim(text: string) {
+  return text.replace(serverSpaceAtEnds, '')
+}
+
 // Characters as the server counts them: Unicode code points, after the white
 // space at the ends is removed.
 function characterCount(text: string) {
-  return [...text.trim()].length
+  return [...serverTrim(text)].length
 }
 
+// The checks run in the server's order: the choice, valid text, NUL, and then
+// the count of the trimmed text.
 function draftProblem(type: ReplyMessageType | undefined, text: string) {
   if (!type) return 'Choose a problem or a request.'
+  if (loneSurrogate.test(text) || text.includes('\0'))
+    return 'The message holds a character that Conveyor cannot take. Remove it.'
   const count = characterCount(text)
   if (count === 0) return 'Write a message.'
   if (count > replyTextLimit) return 'The message is longer than 2,000 characters. Make it shorter.'
-  if (text.includes('\0')) return 'The message holds a character that Conveyor cannot take. Remove it.'
   return undefined
 }
 

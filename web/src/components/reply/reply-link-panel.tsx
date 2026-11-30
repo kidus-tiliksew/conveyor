@@ -1,20 +1,43 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link2, Trash2 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createReplyLink, revokeReplyLink } from '../../lib/api'
 import { crateQueryKey } from '../../lib/query-keys'
-import type { CrateDetail } from '../../lib/types'
+import type { CrateDetail, CrateReplyLink } from '../../lib/types'
 import { absoluteTime, actorName, relativeTime } from '../../lib/utils'
 import { useWorkspaceSelection, workspaceMembersQueryOptions } from '../app-shell'
 import { Button } from '../ui/button'
 import { CopyButton } from '../ui/copy-button'
 import { Dialog } from '../ui/dialog'
 
-// The link this panel created, held in the mounted panel only. `base` is the
-// crate read's update count once the create answered and every older read
-// was cancelled, so only a read that started after the create can say that
-// the link was replaced or revoked.
-type Fresh = { id: string; value: string; base: number }
+// The panel's rule (component-reply-links invariant 15). The panel knows the
+// latest link state from the newest of two sources: a successful crate read,
+// counted by the read revision (the query's data update count), and the
+// answer of the panel's own act, which holds until a read that started after
+// it succeeds. "Asks first" means that Create opens the confirmation before it
+// replaces a link.
+//
+// | Event \ state | No link known | A link known, its value shown | A link known, no value | Notice "replaced or revoked" |
+// | --- | --- | --- | --- | --- |
+// | Create answer (link L) | L known, value shown, asks first from now | L known, value of L shown, asks first | L known, value shown, asks first | notice cleared, L known, value shown, asks first |
+// | Newer read names the same link | no change | value stays, asks first | no change, asks first | notice stays |
+// | Newer read names another link M | M known, no value, asks first | M known, value dropped, notice "replaced", asks first | M known, asks first | notice stays, M known |
+// | Newer read names none | no change, asks nothing | no link, value dropped, notice "revoked", asks nothing | no link, asks nothing | notice stays, no link |
+// | Own revoke answer | no change | no link, value dropped, notice "revoked" | no link | notice stays, no link |
+// | Capability lost | no controls | value dropped for good, no controls | no controls | notice stays, no controls |
+// | Late create answer: capability lost, or the panel left its workspace or crate | not shown | not shown | not shown | not shown |
+//
+// A read is newer only when its revision is above the revision recorded when
+// the act answered, after every read that started before the answer was
+// cancelled. A failed read changes no revision, so it says nothing. A late
+// create answer still proves a link: when the capability is lost, the panel
+// records the link and drops the value; when the panel has left, it records
+// nothing, and the next read shows the link.
+
+// The link state an act proved, and the read revision at its answer.
+type Proven = { link: CrateReplyLink | null; revision: number }
+// The value of the link this panel created. It lives in this state only.
+type Shown = { id: string; value: string }
 type Notice = 'replaced' | 'revoked'
 
 function actError(error: unknown, fallback: string) {
@@ -22,6 +45,19 @@ function actError(error: unknown, fallback: string) {
   // the panel reads the crate again and shows what the read says.
   if (error instanceof TypeError) return 'Conveyor did not answer. Check your connection and try again.'
   return error instanceof Error && error.message ? error.message : fallback
+}
+
+// The revision of successful crate reads: TanStack Query's data update count
+// of the crate query. It changes on every successful read, also when the
+// read returns the same data and the crate object stays the same.
+function useReadRevision(queryKey: readonly unknown[]) {
+  const queryClient = useQueryClient()
+  const read = useCallback(() => queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0, [queryClient, queryKey])
+  const subscribe = useCallback(
+    (onChange: () => void) => queryClient.getQueryCache().subscribe(onChange),
+    [queryClient],
+  )
+  return useSyncExternalStore(subscribe, read, read)
 }
 
 /**
@@ -36,11 +72,10 @@ function actError(error: unknown, fallback: string) {
 export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: boolean }) {
   const { workspace } = useWorkspaceSelection()
   const queryClient = useQueryClient()
-  const link = crate.reply_link
-  const open = crate.state === 'open'
-  // Names the creator. The read runs only when there is a link to name.
-  const members = useQuery({ ...workspaceMembersQueryOptions(workspace), enabled: Boolean(workspace && link) })
-  const [fresh, setFresh] = useState<Fresh | null>(null)
+  const queryKey = useMemo(() => crateQueryKey(workspace, crate.id), [workspace, crate.id])
+  const revision = useReadRevision(queryKey)
+  const [proven, setProven] = useState<Proven | null>(null)
+  const [shown, setShown] = useState<Shown | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -48,6 +83,20 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
   // Set while an act is in flight, so a second click sends nothing.
   const acting = useRef(false)
   const mounted = useRef(true)
+  // The live capability, read when an act answers.
+  const allowed = useRef(canAct)
+  allowed.current = canAct
+  // The link of the newest successful read, from the same cache state as the
+  // revision. The crate prop is the fallback before the first read lands.
+  const cached = queryClient.getQueryData<CrateDetail>(queryKey)
+  const readLink = cached ? cached.reply_link : crate.reply_link
+  // The latest known link state: an act's answer until a newer read, and the
+  // read otherwise.
+  const current = proven && revision <= proven.revision ? proven : null
+  const link = current ? current.link : readLink
+  const open = crate.state === 'open'
+  // Names the creator. The read runs only when there is a link to name.
+  const members = useQuery({ ...workspaceMembersQueryOptions(workspace), enabled: Boolean(workspace && link) })
 
   useEffect(() => {
     mounted.current = true
@@ -56,22 +105,33 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     }
   }, [])
 
-  // A user who loses the right to create tasks loses the link it shows.
+  // Capability lost: the value is dropped for good.
   useEffect(() => {
-    if (!canAct) setFresh(null)
+    if (!canAct) setShown(null)
   }, [canAct])
 
-  // A later crate read that names another link, or none, ends the link this
-  // panel shows. A failed read changes no data, so it says nothing.
+  // A newer successful read decides the latest link state. When it names
+  // another link, or none, the value this panel shows ends with a notice.
+  // While an act's answer stands, no read overrules it.
   useEffect(() => {
-    if (!fresh) return
-    const updates = queryClient.getQueryState(crateQueryKey(workspace, crate.id))?.dataUpdateCount ?? 0
-    if (updates <= fresh.base || crate.reply_link?.id === fresh.id) return
-    setFresh(null)
-    setNotice(crate.reply_link ? 'replaced' : 'revoked')
-  }, [crate, fresh, queryClient, workspace])
+    if (proven && revision <= proven.revision) return
+    if (proven) setProven(null)
+    if (shown && readLink?.id !== shown.id) {
+      setShown(null)
+      setNotice(readLink ? 'replaced' : 'revoked')
+    }
+  }, [proven, revision, shown, readLink])
 
-  const queryKey = crateQueryKey(workspace, crate.id)
+  // Records what an act's answer proves. Reads that started before the
+  // answer are cancelled, so only a newer read can overrule it. The caller
+  // then starts that newer read.
+  const prove = async (proved: CrateReplyLink | null) => {
+    await queryClient.cancelQueries({ queryKey })
+    const at = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0
+    if (!mounted.current) return false
+    setProven({ link: proved, revision: at })
+    return true
+  }
 
   const create = async () => {
     setConfirming(false)
@@ -81,13 +141,15 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     setError('')
     try {
       const issued = await createReplyLink(workspace, crate.id)
+      // A panel that left its workspace or crate records nothing.
       if (!mounted.current) return
-      // Reads that started before the create can name the earlier link.
-      await queryClient.cancelQueries({ queryKey })
-      const base = queryClient.getQueryState(queryKey)?.dataUpdateCount ?? 0
-      if (!mounted.current) return
-      setFresh({ id: issued.id, value: issued.value, base })
-      setNotice(null)
+      const { value, ...metadata } = issued
+      if (!(await prove(metadata))) return
+      // A user who lost the capability while the act ran gets no value.
+      if (allowed.current) {
+        setShown({ id: issued.id, value })
+        setNotice(null)
+      }
       void queryClient.invalidateQueries({ queryKey })
     } catch (failure) {
       if (mounted.current) setError(actError(failure, 'Conveyor did not create the link.'))
@@ -106,8 +168,9 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     try {
       await revokeReplyLink(workspace, crate.id)
       if (!mounted.current) return
-      if (fresh) {
-        setFresh(null)
+      if (!(await prove(null))) return
+      if (shown) {
+        setShown(null)
         setNotice('revoked')
       }
       void queryClient.invalidateQueries({ queryKey })
@@ -120,7 +183,7 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     }
   }
 
-  const address = fresh ? `${window.location.origin}/reply#${fresh.value}` : ''
+  const address = shown ? `${window.location.origin}/reply#${shown.value}` : ''
 
   return (
     <section aria-label="Reply link" className="min-w-0 rounded-lg border border-border bg-card" data-reply-link-panel>
@@ -145,7 +208,7 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
         <p className="text-xs leading-5 text-muted">
           People outside the workspace can use a reply link to send a message to this crate. They need no account.
         </p>
-        {fresh && (
+        {shown && (
           <div className="rounded-md border border-primary/30 bg-primary-soft p-3" data-reply-link-fresh>
             <p className="text-xs font-medium">New reply link</p>
             <p className="mt-1 break-all font-mono text-xs" data-reply-link-address>
