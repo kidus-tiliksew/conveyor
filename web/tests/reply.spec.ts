@@ -8,7 +8,7 @@
 import { type BrowserContext, expect, type Page, type Request, type Route, test } from '@playwright/test'
 import type { CrateDetail, CrateReplyLink } from '../src/lib/types'
 import { callerIdentity } from './helpers/caller-identity'
-import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
+import { withQueryClient } from './helpers/query-client'
 import { crate, mockReportServer, now } from './reports-fixtures'
 
 const linkValue = 'cv_reply_reply_AbCdEfGhIjKlMnOp_c3ludGhldGljLXNlY3JldC1mb3ItdGVzdHMtb25seS0wMQ'
@@ -502,15 +502,30 @@ const mintedAddress = (page: Page, minted: number) =>
 // second React root. The query client probe keeps the last committed root,
 // so this keeps only commits of the application's own root, the one in
 // `#root`, where the QueryClientProvider is.
+// It is one init script, because Playwright does not order separate init
+// scripts. It installs the same hook as installQueryClientProbe, which
+// withQueryClient reads, with the filter inside it.
 async function installAppProbe(page: Page) {
-  await installQueryClientProbe(page)
   await page.addInitScript(() => {
-    const hook = (window as unknown as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ as {
-      onCommitFiberRoot(id: number, root: { containerInfo?: unknown }): void
-    }
-    const original = hook.onCommitFiberRoot.bind(hook)
-    hook.onCommitFiberRoot = (id, root) => {
-      if (root.containerInfo === document.getElementById('root')) original(id, root)
+    const target = window as unknown as Record<string, unknown>
+    if (target.__REACT_DEVTOOLS_GLOBAL_HOOK__) return
+    const renderers = new Map<number, unknown>()
+    target.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+      renderers,
+      supportsFiber: true,
+      isDisabled: false,
+      inject(renderer: unknown) {
+        const id = renderers.size + 1
+        renderers.set(id, renderer)
+        return id
+      },
+      onCommitFiberRoot(_id: number, root: { containerInfo?: unknown }) {
+        if (root.containerInfo === document.getElementById('root')) target.__conveyorFiberRoot = root
+      },
+      onCommitFiberUnmount() {},
+      onPostCommitFiberRoot() {},
+      onScheduleFiberRoot() {},
+      checkDCE() {},
     }
   })
 }
@@ -691,20 +706,56 @@ test.describe('the reply-link panel', () => {
     await expect(fresh.locator('[data-reply-link-address]')).toHaveText(mintedAddress(page, 1))
     await fresh.getByRole('button', { name: 'Copy link' }).click()
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(mintedAddress(page, 1))
-    // A copy that the browser refuses says how to copy the link by hand.
+    // A copy of the first value answers only after a create while a value is
+    // shown asks first and shows the second value: the late answer marks
+    // nothing on the second value.
     await page.evaluate(() => {
-      navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+      const target = window as unknown as Record<string, unknown>
+      navigator.clipboard.writeText = () =>
+        new Promise<void>((resolve) => {
+          target.__releaseCopy = resolve
+        })
     })
-    await fresh.getByRole('button', { name: /Cop/ }).click()
-    await expect(fresh.locator('[data-reply-link-copy-failed]')).toHaveText(
-      'The browser did not copy the link. Select the link above and copy it.',
-    )
-    // A create while a value is shown asks first, then shows the new value
-    // with no message from the earlier copy.
+    await fresh.getByRole('button', { name: 'Copy link' }).click()
     await panel(page).getByRole('button', { name: 'Create a new link' }).click()
     await dialog.getByRole('button', { name: 'Create a new link' }).click()
     await expect(fresh.locator('[data-reply-link-address]')).toHaveText(mintedAddress(page, 2))
+    await page.evaluate(() => (window as unknown as Record<string, () => void>).__releaseCopy())
+    await page.waitForTimeout(300)
+    // Checked once, not retried: "Copied" would end by itself after 1.5 s.
+    expect(await fresh.getByRole('button', { name: 'Copied' }).count()).toBe(0)
     await expect(fresh.locator('[data-reply-link-copy-failed]')).toHaveCount(0)
+    // A copy that the browser refuses, and a browser with no Clipboard API,
+    // say how to copy the link by hand.
+    const refusals: Array<{ name: string; setup: () => Promise<void> }> = [
+      {
+        name: 'refused',
+        setup: () =>
+          page.evaluate(() => {
+            navigator.clipboard.writeText = () => Promise.reject(new Error('denied'))
+          }),
+      },
+      {
+        name: 'no Clipboard API',
+        setup: async () => {
+          // A copy that works first clears the earlier message.
+          await page.evaluate(() => {
+            navigator.clipboard.writeText = () => Promise.resolve()
+          })
+          await fresh.getByRole('button', { name: 'Copy link' }).click()
+          await expect(fresh.locator('[data-reply-link-copy-failed]')).toHaveCount(0)
+          await expect(fresh.getByRole('button', { name: 'Copy link' })).toBeVisible()
+          await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: undefined }))
+        },
+      },
+    ]
+    for (const row of refusals) {
+      await row.setup()
+      await fresh.getByRole('button', { name: 'Copy link' }).click()
+      await expect(fresh.locator('[data-reply-link-copy-failed]'), row.name).toHaveText(
+        'The browser did not copy the link. Select the link above and copy it.',
+      )
+    }
     // The value is in no cache entry and no browser storage.
     expect(await valueOutsidePanel(page)).toBe(false)
     // A reload cannot recover it.
@@ -766,9 +817,14 @@ test.describe('the reply-link panel', () => {
       {
         name: 'another link',
         change: async () => {
-          server.crate = { ...server.crate, reply_link: servedLink('reply_Other00000002') }
+          const createdAt = '2026-11-27T10:30:00Z'
+          server.crate = {
+            ...server.crate,
+            reply_link: { ...servedLink('reply_Other00000002'), created_at: createdAt },
+          }
           await server.activity()
-          await expect(state.locator('time')).toHaveCount(1)
+          // The panel shows the replacement before the dialog is checked.
+          await expect(state.locator('time')).toHaveAttribute('datetime', createdAt)
         },
         stays: true,
         buttons: ['Create a new link', 'Revoke link'],
@@ -819,7 +875,6 @@ test.describe('the reply-link panel', () => {
       await expect(dialog, row.name).toBeVisible()
       await row.change()
       if (row.stays) {
-        await page.waitForTimeout(300)
         await expect(dialog, row.name).toBeVisible()
         await dialog.getByRole('button', { name: 'Cancel' }).click()
       } else await expect(dialog, row.name).toHaveCount(0)

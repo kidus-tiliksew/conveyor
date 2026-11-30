@@ -44,7 +44,7 @@ import { Dialog } from '../ui/dialog'
 // | Create | the caller may create tasks and the crate is open; disabled while an act runs | the capability is lost, the crate closes, or an act runs | capability, open crate, no act running; a link known now opens the confirmation instead; with no link known, a fresh crate read first, then the same checks |
 // | The confirmation's Create | Create is offered and a link is known | as for Create, or no link is known: the confirmation closes | capability, open crate, no act running, a link still known |
 // | Revoke | the caller may create tasks and a link is known; disabled while an act runs | the capability is lost, no link is known, or an act runs | capability, a link known, no act running |
-// | Copy | a value is shown, which needs the capability | the capability is lost, or a newer read names another link or none | capability, the value still shown, and its link still the latest known link; a failed copy says to select the link and copy it |
+// | Copy | a value is shown, which needs the capability | the capability is lost, or a newer read names another link or none | capability, the value still shown, and its link still the latest known link; a failed copy, or a browser with no Clipboard API, says to select the link and copy it; a copy's result counts only for the value it copied |
 //
 // A read is newer only when its revision is above the revision recorded when
 // the act answered, after every read that started before the answer was
@@ -302,21 +302,32 @@ export function ReplyLinkPanel({ crate, canAct }: { crate: CrateDetail; canAct: 
     return () => window.clearTimeout(timer)
   }, [copied])
   // Copies the value only while it is still shown to a caller who may create
-  // tasks and is still the latest known link.
+  // tasks and is still the latest known link. A browser with no Clipboard
+  // API, as in a page that is not a secure context, gets the same message as
+  // a refused copy. The result of a copy counts only for the value it copied.
   const copy = () => {
     const value = shownRef.current
     const now = latest()
     if (!value || !now.capable || now.known?.id !== value.id) return
-    void navigator.clipboard.writeText(`${window.location.origin}/reply#${value.value}`).then(
-      () => {
-        if (!mounted.current) return
-        setCopyFailed(false)
-        setCopied(true)
-      },
-      () => {
-        if (mounted.current) setCopyFailed(true)
-      },
-    )
+    const stillShown = () => mounted.current && shownRef.current?.id === value.id
+    const failed = () => {
+      if (!stillShown()) return
+      setCopied(false)
+      setCopyFailed(true)
+    }
+    let writing: Promise<void>
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('no Clipboard API')
+      writing = navigator.clipboard.writeText(`${window.location.origin}/reply#${value.value}`)
+    } catch {
+      failed()
+      return
+    }
+    void writing.then(() => {
+      if (!stillShown()) return
+      setCopyFailed(false)
+      setCopied(true)
+    }, failed)
   }
 
   return (
