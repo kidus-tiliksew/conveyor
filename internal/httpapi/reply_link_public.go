@@ -443,7 +443,8 @@ func (a replyLinkAdmission) scope(r *http.Request) *http.Request {
 // form serves POST /v1/reply/form. It makes the first three checks and
 // answers 200 with the crate's current name and nothing else, under
 // Cache-Control: no-store. It judges no member but link (invariants 7 and
-// 9).
+// 9). It reads the name alone through CrateNames. A crate that the read
+// does not return is CrateNotFoundError and takes the store failure path.
 func (p *replyLinkPublic) form(w http.ResponseWriter, r *http.Request) {
 	admission, ok := p.admit(w, r)
 	if !ok {
@@ -455,13 +456,19 @@ func (p *replyLinkPublic) form(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = admission.scope(r)
-	crate, err := crates.GetCrate(r.Context(), admission.link.CrateID)
+	crateID := admission.link.CrateID
+	names, err := crates.CrateNames(r.Context(), []string{crateID})
 	if err != nil {
 		writeReplyLinkStoreFailure(w, r, err, admission.link)
 		return
 	}
+	name, found := names[crateID]
+	if !found {
+		writeReplyLinkStoreFailure(w, r, &store.CrateNotFoundError{ID: crateID}, admission.link)
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]string{"crate_name": crate.Name})
+	writeJSON(w, http.StatusOK, map[string]string{"crate_name": name})
 }
 
 // message serves POST /v1/reply/messages. After the first three checks it

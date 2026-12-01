@@ -9,8 +9,19 @@ This page lists the link format, the two routes that create and revoke a link,
 who may call them, the two public routes that a person outside the workspace
 calls through a link, their checks and limits, what closing a crate does, and
 the events. A person who can create tasks in the workspace calls the routes
-that create and revoke a link. The crate page's reply-link panel and the reply
-page are not part of this change.
+that create and revoke a link.
+
+The crate page has a reply-link panel. It shows whether the crate has a link
+and, when it has, who created the link and when. For a person who can create
+tasks, it offers to create a link on an open crate and to revoke the link.
+After it creates a link, it shows the whole link, `<origin>/reply#<value>`,
+once, with a control that copies it, and says that Conveyor will not show it
+again. The link opens the reply page. The page shows the crate's name, a
+choice between a problem and a request, one text field with its limit of
+2,000 characters, and a control that sends. When a message is sent, the page
+says so and offers to write another. `/reply` and `/reply/` serve the same
+page, outside the dashboard shell: it shows no navigation and no link into the
+dashboard.
 
 ## The link
 
@@ -23,8 +34,13 @@ The create route returns the value, which has the form
   the value again.
 
 The value is returned once, in the answer that creates the link. No read,
-event, notice, or log line holds it. Redaction removes every value of the
-`cv_reply_` shape from stored text.
+event, or notice holds it. In the intended flow, the dashboard puts the value
+in the fragment of the link, and the reply page sends it only in the JSON body
+of the two public routes. In that flow, no log line holds the value. A value
+that a caller puts into the path, the query, the `Host` header, or the
+`X-Request-Id` header of a request by its own choice is outside this rule, as
+[Public routes](#public-routes) describes. Redaction removes every value of
+the `cv_reply_` shape from stored text.
 
 A link value is not a credential. Every route that reads a credential, and
 `/mcp`, refuses a link value as an unknown credential
@@ -53,11 +69,14 @@ crate's active link. The crates list does not carry it.
 ## Public routes
 
 A person outside the workspace uses these two routes through a link. They are
-outside the workspace group and read no credential: no `Authorization` header,
-no cookie, and no workspace header. The link value in the JSON body gives the
-workspace and the crate. A request that also carries a member's session or
-personal access token gains nothing from it. A stored message has the system
-as its actor, not the member.
+outside the workspace group, and the routes read no credential: no
+`Authorization` header, no cookie, and no workspace header. The link value in
+the JSON body gives the workspace and the crate. A request that also carries a
+member's session or personal access token gains nothing from it. A stored
+message has the system as its actor, not the member. The router's steps for
+every request still come before the routes, so an environment key or an
+`/mcp` OAuth token answers 401 before either route runs, as
+[Order of checks](#order-of-checks) describes.
 
 | Route | Body | Answer |
 | --- | --- | --- |
@@ -69,18 +88,28 @@ white space at its ends is removed, in valid UTF-8 with no NUL character.
 Conveyor stores the text without that white space.
 
 Send the link value only in the body. Conveyor does not take it in a path, a
-query, or a header. The access log prints the path and the query of every
-request, so a value that a caller puts there by its own choice appears in the
-log. No other log line holds a link value or a message text.
+query, or a header. When the dashboard and the reply page are used as
+intended, no log line holds a link value or a message text. That guarantee
+covers only what Conveyor and its pages send and store. Log lines also hold
+request data that the caller chooses. The access log prints the path, the
+query, the `Host` header, and the `X-Request-Id` header of every request. A
+line about a store failure on a public route holds the request's ID, which
+can come from `X-Request-Id`, and its method and path. So a value or a text
+that a caller puts into the path, the query, or one of those headers by its
+own choice can appear in a log line. A store failure line also holds a fixed
+class of the failure, and never the text of the backend's error.
 
 ### Order of checks
 
-The router first applies the steps it applies to every request. Among them, an
-environment key or an `/mcp` OAuth token answers 401. Then the message route
-makes these checks in this order. The first check that fails gives the answer:
+Before either route runs, the router applies the steps that it applies to
+every request. These steps are not checks of the routes. Among them, an
+environment key or an `/mcp` OAuth token answers 401, and that request counts
+against no rate rule. Then the message route makes these checks in this order.
+The first check that fails gives the answer:
 
-1. The rule by source address. It counts every request to either route before
-   the body is read.
+1. The rule by source address. It is judged before the body is read, and it
+   counts each request to either route that it admits. A request that it
+   refuses counts nothing.
 2. The size of the body: at most 16 KiB.
 3. The link.
 4. The other fields.
@@ -155,8 +184,9 @@ malformed one, Conveyor uses the proxy's address, and senders again share the
 
 ## Closing a crate
 
-Closing a crate revokes its active link in the same write, with the person who
-closed the crate as the actor. Reopening a crate creates no link. A person
+Closing a crate that has an active link revokes that link in the same write,
+with the person who closed the crate as the actor. Closing a crate with no
+active link revokes nothing. Reopening a crate creates no link. A person
 creates a new one when the crate needs it.
 
 ## Events
@@ -164,7 +194,11 @@ creates a new one when the crate needs it.
 | Event | Payload |
 | --- | --- |
 | `crate.reply_link_created` | `crate_id`, `link_id`, and `revoked_link_id` when the create revoked an earlier link |
-| `crate.reply_link_revoked` | `crate_id` and `link_id`. A revoke and the close of a crate append it |
+| `crate.reply_link_revoked` | `crate_id` and `link_id`. A revoke of an active link appends it, and so does the close of a crate that has an active link |
 
 Both are workspace events that name no task. Each has the person as its actor
-and raises one `workspace` change notice.
+and raises a `workspace` change notice. Closing a crate always appends
+`crate.closed`. Only when the close revokes an active link does it also append
+`crate.reply_link_revoked`, after `crate.closed` and in the same write. When a
+close appends both events, PostgreSQL and SingleStore send one shared
+`workspace` notice for them.

@@ -44,6 +44,8 @@ type replyLinkStoreDouble struct {
 	digestErr    error
 	afterDigest  func()
 	crateErr     error
+	crateMissing bool
+	crateIDs     [][]string
 	recordErr    error
 	beforeRecord func()
 	received     []store.ReplyMessage
@@ -89,12 +91,37 @@ func (d *replyLinkStoreDouble) ReplyLinkByDigest(ctx context.Context, digest []b
 	return d.links.ReplyLinkByDigest(ctx, digest)
 }
 
+// GetCrate records a full crate read, which no public route makes.
 func (d *replyLinkStoreDouble) GetCrate(ctx context.Context, id string) (store.CrateRecord, error) {
 	d.record("GetCrate")
-	if d.crateErr != nil {
-		return store.CrateRecord{}, d.crateErr
-	}
 	return d.Backend.GetCrate(ctx, id)
+}
+
+// CrateNames records the form's name read and the crate IDs it names. With
+// crateMissing set it returns no entry and no error for this route only, so
+// the crate and its link stay as they are.
+func (d *replyLinkStoreDouble) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
+	d.record("CrateNames")
+	d.mu.Lock()
+	d.crateIDs = append(d.crateIDs, slices.Clone(ids))
+	d.mu.Unlock()
+	if d.crateErr != nil {
+		return nil, d.crateErr
+	}
+	if d.crateMissing {
+		return map[string]string{}, nil
+	}
+	return d.Backend.CrateNames(ctx, ids)
+}
+
+// takeCrateIDs returns the crate IDs of each recorded name read and forgets
+// them.
+func (d *replyLinkStoreDouble) takeCrateIDs() [][]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ids := d.crateIDs
+	d.crateIDs = nil
+	return ids
 }
 
 func (d *replyLinkStoreDouble) RecordReplyMessage(ctx context.Context, message store.ReplyMessage) (store.FeedbackReport, error) {
@@ -332,8 +359,11 @@ func TestFeedbackReplyLinkForm(t *testing.T) {
 	if got := h.form("").Body.String(); got != `{"crate_name":"Spring fixes"}`+"\n" {
 		t.Fatalf("form after rename = %q", got)
 	}
-	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "GetCrate", "ReplyLinkByDigest", "GetCrate", "ReplyLinkByDigest", "GetCrate"}) {
+	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "CrateNames", "ReplyLinkByDigest", "CrateNames", "ReplyLinkByDigest", "CrateNames"}) {
 		t.Fatalf("form reads = %v", calls)
+	}
+	if ids := h.double.takeCrateIDs(); !slices.EqualFunc(ids, [][]string{{h.crate.ID}, {h.crate.ID}, {h.crate.ID}}, slices.Equal) {
+		t.Fatalf("form name reads named %v, want the link's crate alone", ids)
 	}
 	source := replyLinkSourceKey("192.0.2.1")
 	if sources, pairs, links := h.counts(source, h.link.ID); sources != 3 || pairs != 0 || links != 0 {
@@ -341,6 +371,46 @@ func TestFeedbackReplyLinkForm(t *testing.T) {
 	}
 	if stored := h.stored(); len(stored) != 0 {
 		t.Fatalf("the form stored %v", stored)
+	}
+}
+
+// TestFeedbackReplyLinkFormMissingCrate proves the form's answer when the
+// crate read returns no crate for an active link. The answer is the store
+// failure of DEC-105, not the answer of a link that is not active: the
+// generic 500 without Retry-After or no-store, and a failure line with the
+// fixed store_error class. The double hides the crate from this route only,
+// so the link stays active, and the next form answers 200
+// (component-reply-links invariants 7 and 17).
+func TestFeedbackReplyLinkFormMissingCrate(t *testing.T) {
+	h := newReplyPublicHarness(t, 0, roomy)
+	logs := captureOAuthLogs(t)
+	h.double.crateMissing = true
+	response := h.form("")
+	h.double.crateMissing = false
+	requireReplyStatus(t, "missing crate", response, http.StatusInternalServerError)
+	if got := response.Body.String(); got != "internal server error\n" {
+		t.Fatalf("missing crate body = %q, want the generic 500", got)
+	}
+	if got := response.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("missing crate Retry-After = %q", got)
+	}
+	if got := response.Header().Get("Cache-Control"); got == "no-store" {
+		t.Fatalf("missing crate Cache-Control = %q", got)
+	}
+	want := `workspace="alpha" crate="` + h.crate.ID + `" link="` + h.link.ID + `" outcome=store_failure request_id="`
+	if written := logs.String(); !strings.Contains(written, want) || !strings.Contains(written, "failure=store_error") {
+		t.Fatalf("no store_error line holding %s:\n%s", want, written)
+	}
+	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "CrateNames"}) {
+		t.Fatalf("missing crate reads = %v", calls)
+	}
+	if ids := h.double.takeCrateIDs(); !slices.EqualFunc(ids, [][]string{{h.crate.ID}}, slices.Equal) {
+		t.Fatalf("missing crate name reads named %v, want the link's crate alone", ids)
+	}
+	response = h.form("")
+	requireReplyStatus(t, "form after the missing crate", response, http.StatusOK)
+	if got := response.Body.String(); got != `{"crate_name":"Replies"}`+"\n" {
+		t.Fatalf("form after the missing crate = %q", got)
 	}
 }
 
@@ -555,7 +625,7 @@ func TestFeedbackReplyLinkCheckOrder(t *testing.T) {
 			requireReplyStatus(t, path+" oversize past the source budget", h.post(path, oversize, "", nil), http.StatusTooManyRequests)
 			requireReplyStatus(t, path+" streamed oversize past the source budget", h.post(path, "", "", streamed), http.StatusTooManyRequests)
 		}
-		if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "GetCrate"}) {
+		if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "CrateNames"}) {
 			t.Fatalf("reads = %v", calls)
 		}
 	})
@@ -1189,4 +1259,42 @@ func (r *replyLinkSlowReader) Read(p []byte) (int, error) {
 		p = p[:8]
 	}
 	return r.reader.Read(p)
+}
+
+// TestFeedbackReplyLinkPage proves the page's address: GET /reply and GET
+// /reply/ each answer 200 with the dashboard's embedded index.html under
+// Cache-Control: no-cache and with no redirect, with a valid dashboard
+// session cookie and without one. The recorder follows no redirect
+// (component-http-api invariant 37; component-reply-links invariant 14).
+func TestFeedbackReplyLinkPage(t *testing.T) {
+	t.Parallel()
+	h := newEnvironmentHarness(t)
+	index, err := dashboardAssets.ReadFile("dashboard/index.html")
+	if err != nil || len(index) == 0 {
+		t.Fatalf("embedded index.html: %d bytes, err=%v", len(index), err)
+	}
+	for _, path := range []string{"/reply", "/reply/"} {
+		for name, prepare := range map[string]func(*http.Request){
+			"without a session": func(*http.Request) {},
+			"with a session": func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: h.session})
+			},
+		} {
+			request := httptest.NewRequest(http.MethodGet, path, nil)
+			prepare(request)
+			response := httptest.NewRecorder()
+			h.handler.ServeHTTP(response, request)
+			what := "GET " + path + " " + name
+			requireReplyStatus(t, what, response, http.StatusOK)
+			if !bytes.Equal(response.Body.Bytes(), index) {
+				t.Fatalf("%s: body is not the dashboard's index.html:\n%s", what, response.Body)
+			}
+			if got := response.Header().Get("Cache-Control"); got != "no-cache" {
+				t.Fatalf("%s: Cache-Control = %q, want no-cache", what, got)
+			}
+			if got := response.Header().Get("Location"); got != "" {
+				t.Fatalf("%s: Location = %q, want no redirect", what, got)
+			}
+		}
+	}
 }

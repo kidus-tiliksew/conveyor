@@ -229,20 +229,31 @@ func TestReplyMessageMixedPageAgainstReplyWritesIntegration(t *testing.T) {
 
 	// requireCoherent checks that one page agrees with itself: the total is
 	// the page's length, every report has its links, a watcher's report
-	// has its environment, a reply message has its reply link and no
-	// environment, and the page holds exactly want.
+	// has its environment, a reply message has its reply link, no
+	// environment, and exactly the confirmed link to the link's crate of
+	// component-feedback-reports invariant 35, and the page holds exactly
+	// want.
 	requireCoherent := func(step string, page store.FeedbackReportPage, want ...string) {
 		t.Helper()
 		got := []string{}
 		for _, report := range page.Reports {
 			got = append(got, report.ID)
-			if _, ok := page.Details.Links[report.ID]; !ok {
+			links, ok := page.Details.Links[report.ID]
+			if !ok {
 				t.Fatalf("%s: report %s has no links in the details", step, report.ID)
 			}
 			if report.IsReplyMessage() {
 				reply, ok := page.Details.Replies[report.ReplyLinkID()]
 				if !ok || report.EnvironmentID != "" || reply.LinkID != link.ID {
 					t.Fatalf("%s: reply message %s = %+v, reply %+v", step, report.ID, report, reply)
+				}
+				if len(links) != 1 {
+					t.Fatalf("%s: reply message %s has links %+v, want one link to the crate", step, report.ID, links)
+				}
+				if got := links[0]; got.CrateID != link.CrateID || got.TaskID != "" || got.State != store.FeedbackReportLinkConfirmed ||
+					got.ConfirmedBy != store.SystemActor().ID || len(got.Evidence) != 0 {
+					t.Fatalf("%s: reply message %s link = %+v, want crate %s confirmed by %s with no task or evidence",
+						step, report.ID, got, link.CrateID, store.SystemActor().ID)
 				}
 				continue
 			}
