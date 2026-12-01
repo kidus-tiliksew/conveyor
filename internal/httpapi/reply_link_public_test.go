@@ -45,6 +45,7 @@ type replyLinkStoreDouble struct {
 	afterDigest  func()
 	crateErr     error
 	crateMissing bool
+	crateIDs     [][]string
 	recordErr    error
 	beforeRecord func()
 	received     []store.ReplyMessage
@@ -90,15 +91,37 @@ func (d *replyLinkStoreDouble) ReplyLinkByDigest(ctx context.Context, digest []b
 	return d.links.ReplyLinkByDigest(ctx, digest)
 }
 
+// GetCrate records a full crate read, which no public route makes.
 func (d *replyLinkStoreDouble) GetCrate(ctx context.Context, id string) (store.CrateRecord, error) {
 	d.record("GetCrate")
+	return d.Backend.GetCrate(ctx, id)
+}
+
+// CrateNames records the form's name read and the crate IDs it names. With
+// crateMissing set it returns no entry and no error for this route only, so
+// the crate and its link stay as they are.
+func (d *replyLinkStoreDouble) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
+	d.record("CrateNames")
+	d.mu.Lock()
+	d.crateIDs = append(d.crateIDs, slices.Clone(ids))
+	d.mu.Unlock()
 	if d.crateErr != nil {
-		return store.CrateRecord{}, d.crateErr
+		return nil, d.crateErr
 	}
 	if d.crateMissing {
-		return store.CrateRecord{}, &store.CrateNotFoundError{ID: id}
+		return map[string]string{}, nil
 	}
-	return d.Backend.GetCrate(ctx, id)
+	return d.Backend.CrateNames(ctx, ids)
+}
+
+// takeCrateIDs returns the crate IDs of each recorded name read and forgets
+// them.
+func (d *replyLinkStoreDouble) takeCrateIDs() [][]string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ids := d.crateIDs
+	d.crateIDs = nil
+	return ids
 }
 
 func (d *replyLinkStoreDouble) RecordReplyMessage(ctx context.Context, message store.ReplyMessage) (store.FeedbackReport, error) {
@@ -336,8 +359,11 @@ func TestFeedbackReplyLinkForm(t *testing.T) {
 	if got := h.form("").Body.String(); got != `{"crate_name":"Spring fixes"}`+"\n" {
 		t.Fatalf("form after rename = %q", got)
 	}
-	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "GetCrate", "ReplyLinkByDigest", "GetCrate", "ReplyLinkByDigest", "GetCrate"}) {
+	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "CrateNames", "ReplyLinkByDigest", "CrateNames", "ReplyLinkByDigest", "CrateNames"}) {
 		t.Fatalf("form reads = %v", calls)
+	}
+	if ids := h.double.takeCrateIDs(); !slices.EqualFunc(ids, [][]string{{h.crate.ID}, {h.crate.ID}, {h.crate.ID}}, slices.Equal) {
+		t.Fatalf("form name reads named %v, want the link's crate alone", ids)
 	}
 	source := replyLinkSourceKey("192.0.2.1")
 	if sources, pairs, links := h.counts(source, h.link.ID); sources != 3 || pairs != 0 || links != 0 {
@@ -375,8 +401,11 @@ func TestFeedbackReplyLinkFormMissingCrate(t *testing.T) {
 	if written := logs.String(); !strings.Contains(written, want) || !strings.Contains(written, "failure=store_error") {
 		t.Fatalf("no store_error line holding %s:\n%s", want, written)
 	}
-	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "GetCrate"}) {
+	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "CrateNames"}) {
 		t.Fatalf("missing crate reads = %v", calls)
+	}
+	if ids := h.double.takeCrateIDs(); !slices.EqualFunc(ids, [][]string{{h.crate.ID}}, slices.Equal) {
+		t.Fatalf("missing crate name reads named %v, want the link's crate alone", ids)
 	}
 	response = h.form("")
 	requireReplyStatus(t, "form after the missing crate", response, http.StatusOK)
@@ -596,7 +625,7 @@ func TestFeedbackReplyLinkCheckOrder(t *testing.T) {
 			requireReplyStatus(t, path+" oversize past the source budget", h.post(path, oversize, "", nil), http.StatusTooManyRequests)
 			requireReplyStatus(t, path+" streamed oversize past the source budget", h.post(path, "", "", streamed), http.StatusTooManyRequests)
 		}
-		if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "GetCrate"}) {
+		if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "CrateNames"}) {
 			t.Fatalf("reads = %v", calls)
 		}
 	})
