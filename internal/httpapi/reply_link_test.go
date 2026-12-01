@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -245,7 +247,12 @@ func TestReplyLinkRoutesRequireCreateTasks(t *testing.T) {
 // component-reply-links invariant 1: an issued link value, active or
 // revoked, is an unknown credential to every credential check, /mcp
 // included, as a bearer and as a session cookie, and VerifyCredential
-// refuses it. No MCP tool creates or revokes a link.
+// refuses it. The routes include each claim-bound /v1/work-orders/{id}
+// route of the agent-capable class, every verification operation on the
+// POST mount and every read operation on the GET mount, and a router walk
+// requires that list to name every such route that is mounted
+// (component-http-api invariants 4 to 9). No MCP tool creates or revokes a
+// link.
 func TestReplyLinkValueIsNoCredential(t *testing.T) {
 	t.Parallel()
 	h := newEnvironmentHarness(t)
@@ -259,6 +266,52 @@ func TestReplyLinkValueIsNoCredential(t *testing.T) {
 		{http.MethodGet, "/v1/feedback-reports"}, {http.MethodGet, "/v1/workspaces/alpha/changes"}, {http.MethodGet, "/v1/work-orders"},
 		{http.MethodPost, environmentSignalPath}, {http.MethodPost, "/v1/feedback/reports"},
 		{http.MethodPost, "/mcp"}, {http.MethodGet, "/mcp"},
+	}
+	// The claim-bound delivery routes that requireMCPAuth mounts under
+	// /v1/work-orders/{id}. POST admits every verification operation and
+	// GET admits the read operations alone.
+	const order = "/v1/work-orders/order-1"
+	routes = append(routes,
+		struct{ method, path string }{http.MethodGet, order + "/pull-request-template"},
+		struct{ method, path string }{http.MethodPost, order + "/submit-for-review"},
+		struct{ method, path string }{http.MethodPost, order + "/context-refresh"},
+	)
+	for _, operation := range verificationTools {
+		routes = append(routes, struct{ method, path string }{http.MethodPost, order + "/verification/" + operation})
+		if verificationRead(operation) {
+			routes = append(routes, struct{ method, path string }{http.MethodGet, order + "/verification/" + operation})
+		}
+	}
+	claimBound := []string{
+		"GET /v1/work-orders/{id}/pull-request-template", "POST /v1/work-orders/{id}/submit-for-review",
+		"POST /v1/work-orders/{id}/context-refresh", "POST /v1/work-orders/{id}/verification/{operation}",
+		"GET /v1/work-orders/{id}/verification/{operation}",
+	}
+	// The workspace-class work-order routes take no claim and are not part
+	// of the agent-capable class: the order read, the two recovery acts,
+	// and the operator's verification permissions.
+	workspaceClass := []string{
+		"GET /v1/work-orders/{id}", "POST /v1/work-orders/{id}/recover", "POST /v1/work-orders/{id}/preempt",
+		"GET /v1/work-orders/{id}/verification/permissions", "POST /v1/work-orders/{id}/verification/permissions",
+	}
+	var mounted []string
+	if err := chi.Walk(h.handler.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if strings.HasPrefix(route, "/v1/work-orders/{id}") {
+			mounted = append(mounted, method+" "+route)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range claimBound {
+		if !slices.Contains(mounted, route) {
+			t.Fatalf("claim-bound route %s is not mounted: %v", route, mounted)
+		}
+	}
+	for _, route := range mounted {
+		if !slices.Contains(claimBound, route) && !slices.Contains(workspaceClass, route) {
+			t.Fatalf("mounted work-order route %s is in neither list; add it to the credential routes", route)
+		}
 	}
 	for _, value := range []string{active.Value, revoked.Value} {
 		if _, err := h.st.VerifyCredential(h.ctx, value); err == nil {
