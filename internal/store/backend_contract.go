@@ -36,6 +36,7 @@ type Backend interface {
 	EnvironmentStore
 	FeedbackStore
 	ReportStore
+	ReplyLinkStore
 	OAuthStore
 	Close()
 	ConfigureGitHubAppKeyEncryptionKey([]byte)

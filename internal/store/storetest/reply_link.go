@@ -23,9 +23,9 @@ import (
 // link, the closed-crate refusal, the close of a crate, a close that races a
 // create, workspace isolation, and both reads (feature-production-feedback-people PE-2;
 // req-production-feedback AC-9.1, AC-9.6; req-security-boundaries AC-2.8).
-// ReplyLinkStore is optional on store.Store and is not a Backend method set,
-// so the suite reads it from the backend and fails when a backend lacks it. Each case starts from a fresh
-// workspace.
+// store.Backend embeds ReplyLinkStore, so the suite calls the fixture's
+// backend directly (component-persistence invariant 1). Each case starts
+// from a fresh workspace.
 func runReplyLinks(t *testing.T, factory Factory) {
 	for _, c := range []struct {
 		name string
@@ -46,13 +46,11 @@ func runReplyLinks(t *testing.T, factory Factory) {
 	}
 }
 
+// replyLinks returns the fixture's backend as its reply-link store for the
+// reply-message suite. store.Backend embeds store.ReplyLinkStore.
 func replyLinks(t *testing.T, x Fixture) store.ReplyLinkStore {
 	t.Helper()
-	links, ok := x.Backend.(store.ReplyLinkStore)
-	if !ok {
-		t.Fatalf("backend %T does not implement store.ReplyLinkStore", x.Backend)
-	}
-	return links
+	return x.Backend
 }
 
 func replyLinkUser(x Fixture, name string) context.Context {
@@ -106,7 +104,7 @@ func requireNoReplyLinkValue(t *testing.T, what string, raw []byte, issued store
 
 func requireReplyLinkRecord(t *testing.T, x Fixture, issued store.IssuedReplyLink, crateID string) store.ReplyLinkRecord {
 	t.Helper()
-	record, err := replyLinks(t, x).ReplyLinkByDigest(x.Context, store.ReplyLinkDigest(issued.Value))
+	record, err := x.Backend.ReplyLinkByDigest(x.Context, store.ReplyLinkDigest(issued.Value))
 	requireOK(t, err)
 	if record.ID != issued.ID || record.Workspace != x.Workspace || record.CrateID != crateID || record.CreatedBy != issued.CreatedBy || !record.CreatedAt.Equal(issued.CreatedAt) {
 		t.Fatalf("record by digest = %+v, issued %+v", record, issued)
@@ -115,7 +113,7 @@ func requireReplyLinkRecord(t *testing.T, x Fixture, issued store.IssuedReplyLin
 }
 
 func runReplyLinkCreate(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	alice := replyLinkUser(x, "alice")
 	if active, err := links.ActiveReplyLink(x.Context, crate.ID); err != nil || active != nil {
@@ -181,7 +179,7 @@ func runReplyLinkCreate(t *testing.T, x Fixture) {
 }
 
 func runReplyLinkReplace(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	first, err := links.CreateReplyLink(replyLinkUser(x, "alice"), crate.ID)
 	requireOK(t, err)
@@ -215,7 +213,7 @@ func runReplyLinkReplace(t *testing.T, x Fixture) {
 }
 
 func runReplyLinkConcurrentCreates(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	const writers = 2
 	issued := make([]store.IssuedReplyLink, writers)
@@ -256,7 +254,7 @@ func runReplyLinkConcurrentCreates(t *testing.T, x Fixture) {
 }
 
 func runReplyLinkRevoke(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	issued, err := links.CreateReplyLink(replyLinkUser(x, "alice"), crate.ID)
 	requireOK(t, err)
@@ -290,7 +288,7 @@ func runReplyLinkRevoke(t *testing.T, x Fixture) {
 }
 
 func runReplyLinkRevokeNone(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	notices := x.Backend.Changes().Subscribe(x.Workspace, changes.Workspace)
 	defer notices.Close()
@@ -321,7 +319,7 @@ func runReplyLinkRevokeNone(t *testing.T, x Fixture) {
 }
 
 func runReplyLinkRefusals(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	closed := store.CrateClosed
 	_, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{State: &closed})
@@ -358,7 +356,7 @@ func requireCrateNotFound(t *testing.T, err error, id string) {
 }
 
 func runReplyLinkClose(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	issued, err := links.CreateReplyLink(replyLinkUser(x, "alice"), crate.ID)
 	requireOK(t, err)
@@ -423,7 +421,7 @@ func runReplyLinkClose(t *testing.T, x Fixture) {
 // when its predecessor is not visible in time. It then wrote nothing, so the
 // close is sent again and the create counts as not stored.
 func runReplyLinkCloseRace(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	closing := replyLinkUser(x, "carol")
 	closed := store.CrateClosed
 	const rounds = 6
@@ -522,7 +520,7 @@ func replyLinkCrateEvents(t *testing.T, x Fixture, crateID string) ([]string, []
 }
 
 func runReplyLinkIsolation(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	other := x.Workspace + "-other"
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), other)
 	if _, err := x.Backend.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: other, Repos: []config.Repo{{Name: "elsewhere", URL: "https://example.test/elsewhere", Base: "main"}}}); err != nil {
@@ -564,7 +562,7 @@ func runReplyLinkIsolation(t *testing.T, x Fixture) {
 }
 
 func runReplyLinkActor(t *testing.T, x Fixture) {
-	links := replyLinks(t, x)
+	links := x.Backend
 	crate := replyLinkCrate(t, x)
 	bare := store.WithWorkspace(t.Context(), x.Workspace)
 	if _, err := links.CreateReplyLink(bare, crate.ID); err == nil {

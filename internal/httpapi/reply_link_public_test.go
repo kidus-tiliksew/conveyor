@@ -44,6 +44,7 @@ type replyLinkStoreDouble struct {
 	digestErr    error
 	afterDigest  func()
 	crateErr     error
+	crateMissing bool
 	recordErr    error
 	beforeRecord func()
 	received     []store.ReplyMessage
@@ -93,6 +94,9 @@ func (d *replyLinkStoreDouble) GetCrate(ctx context.Context, id string) (store.C
 	d.record("GetCrate")
 	if d.crateErr != nil {
 		return store.CrateRecord{}, d.crateErr
+	}
+	if d.crateMissing {
+		return store.CrateRecord{}, &store.CrateNotFoundError{ID: id}
 	}
 	return d.Backend.GetCrate(ctx, id)
 }
@@ -341,6 +345,43 @@ func TestFeedbackReplyLinkForm(t *testing.T) {
 	}
 	if stored := h.stored(); len(stored) != 0 {
 		t.Fatalf("the form stored %v", stored)
+	}
+}
+
+// TestFeedbackReplyLinkFormMissingCrate proves the form's answer when the
+// crate read returns no crate for an active link. The answer is the store
+// failure of DEC-105, not the answer of a link that is not active: the
+// generic 500 without Retry-After or no-store, and a failure line with the
+// fixed store_error class. The double hides the crate from this route only,
+// so the link stays active, and the next form answers 200
+// (component-reply-links invariants 7 and 17).
+func TestFeedbackReplyLinkFormMissingCrate(t *testing.T) {
+	h := newReplyPublicHarness(t, 0, roomy)
+	logs := captureOAuthLogs(t)
+	h.double.crateMissing = true
+	response := h.form("")
+	h.double.crateMissing = false
+	requireReplyStatus(t, "missing crate", response, http.StatusInternalServerError)
+	if got := response.Body.String(); got != "internal server error\n" {
+		t.Fatalf("missing crate body = %q, want the generic 500", got)
+	}
+	if got := response.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("missing crate Retry-After = %q", got)
+	}
+	if got := response.Header().Get("Cache-Control"); got == "no-store" {
+		t.Fatalf("missing crate Cache-Control = %q", got)
+	}
+	want := `workspace="alpha" crate="` + h.crate.ID + `" link="` + h.link.ID + `" outcome=store_failure request_id="`
+	if written := logs.String(); !strings.Contains(written, want) || !strings.Contains(written, "failure=store_error") {
+		t.Fatalf("no store_error line holding %s:\n%s", want, written)
+	}
+	if calls := h.double.takeCalls(); !slices.Equal(calls, []string{"ReplyLinkByDigest", "GetCrate"}) {
+		t.Fatalf("missing crate reads = %v", calls)
+	}
+	response = h.form("")
+	requireReplyStatus(t, "form after the missing crate", response, http.StatusOK)
+	if got := response.Body.String(); got != `{"crate_name":"Replies"}`+"\n" {
+		t.Fatalf("form after the missing crate = %q", got)
 	}
 }
 
