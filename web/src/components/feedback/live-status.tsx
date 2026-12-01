@@ -1,11 +1,13 @@
 import { useQuery } from '@tanstack/react-query'
 import { Rocket } from 'lucide-react'
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { fetchEnvironments, fetchTaskLiveStatus } from '../../lib/api'
 import { environmentsQueryKey, taskLiveStatusQueryKey } from '../../lib/query-keys'
 import type { CrateEnvironmentLine, EnvironmentRow, LiveStatus, TaskEnvironmentStatus } from '../../lib/types'
 import { absoluteTime, cn, relativeTime } from '../../lib/utils'
 import { useWorkspaceSelection } from '../app-shell'
 import { withQuerySignal } from '../task/use-task-detail'
+import { AnchoredPopover } from '../ui/anchored-popover'
 import { Badge } from '../ui/badge'
 import { LIVE_STATUS_REFRESH_MS, useLiveStatusRefresh } from './use-live-status-refresh'
 import { WatcherState } from './watcher-state'
@@ -152,100 +154,277 @@ function TaskLiveLine({ line, row }: { line: TaskEnvironmentStatus; row: Environ
   )
 }
 
-/**
- * The served counts of a crate line as a short pill, with the full sentence
- * for a screen reader (req-production-feedback AC-3.4). Equal positive counts
- * read "All N live", or "1 of 1 live" for one task, in the positive tone.
- * Every other pair reads "L of M live" in the neutral tone.
- */
-function CrateLiveCounts({ live, merged }: { live: number; merged: number }) {
-  const allLive = merged > 0 && live === merged
-  const shorthand = allLive && merged > 1 ? `All ${merged} live` : `${live} of ${merged} live`
-  return (
-    <span
-      data-crate-live-counts
-      className={cn(
-        'inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-xs font-medium tabular-nums',
-        allLive ? 'bg-positive-soft text-positive' : 'bg-raised text-muted',
-      )}
-    >
-      <span aria-hidden>{shorthand}</span>
-      <span className="sr-only">
-        {live} of {merged} merged {merged === 1 ? 'task' : 'tasks'} {live === 1 ? 'is' : 'are'} live.
-      </span>
-    </span>
-  )
+// The served counts of a crate line as one sentence. The noun is singular for
+// one merged task and the verb is singular for one live task.
+function liveCountSentence(live: number, merged: number) {
+  return `${live} of ${merged} merged ${merged === 1 ? 'task' : 'tasks'} ${live === 1 ? 'is' : 'are'} live.`
+}
+
+function openReportsText(count: number) {
+  return `${count} open ${count === 1 ? 'report' : 'reports'}`
+}
+
+// Only a boolean is a listening state. A line whose answer carries none shows
+// no listening state in its entry or its details (component-production-feedback
+// invariant 22).
+function listeningOf(line: CrateEnvironmentLine) {
+  return typeof line.listening === 'boolean' ? line.listening : undefined
+}
+
+// Whether an entry states a fact that needs a person: no watcher is listening,
+// or the environment has open reports (DEC-154(2)).
+function needsAttention(line: CrateEnvironmentLine) {
+  return listeningOf(line) === false || (line.open_report_count ?? 0) > 0
+}
+
+// Two served times name the same instant. The strings can differ in format,
+// so the parsed times are compared.
+function sameInstant(a: string | null, b: string | null) {
+  if (!a || !b) return false
+  const left = Date.parse(a)
+  return !Number.isNaN(left) && left === Date.parse(b)
 }
 
 /**
- * The crate's line for each relevant environment, under the page header
- * (req-production-feedback AC-3.4, AC-3.6; component-production-feedback
- * invariants 17, 18, and 22). Each row leads with the environment and its
- * count pill, then the newest live time. The watcher state, the open report
- * count, and the as-of time follow in a smaller block. It prints only served
- * values. An empty list renders nothing.
+ * The crate's live status in its page header: one entry per served line
+ * (req-production-feedback AC-2.2, AC-3.4, AC-3.6, AC-6.2;
+ * component-production-feedback invariants 17, 18, and 22; DEC-154). Entries
+ * that state no watcher or open reports come first, and the others follow,
+ * each group in served order. An entry shows the environment, its counts, and
+ * in words each fact that needs a person. Its details open on demand. It
+ * prints only served values. An empty list renders nothing.
  */
-export function CrateLiveLines({ lines }: { lines: CrateEnvironmentLine[] }) {
-  if (lines.length === 0) return null
+export function CrateLiveEntries({ lines }: { lines: CrateEnvironmentLine[] }) {
+  const [openId, setOpenId] = useState<string | null>(null)
+  const triggers = useRef(new Map<string, HTMLButtonElement>())
+  const activeTrigger = useRef<HTMLButtonElement | null>(null)
+  const panelPrefix = useId()
+  const ordered = useMemo(() => {
+    const first: CrateEnvironmentLine[] = []
+    const rest: CrateEnvironmentLine[] = []
+    for (const line of lines) (needsAttention(line) ? first : rest).push(line)
+    return [...first, ...rest]
+  }, [lines])
+  // A refresh that drops the open entry's line closes its details.
+  const open = ordered.find((line) => line.environment.id === openId)
+  useEffect(() => {
+    if (openId !== null && !open) setOpenId(null)
+  }, [openId, open])
+  if (ordered.length === 0) return null
+  activeTrigger.current = open ? (triggers.current.get(open.environment.id) ?? null) : null
+  const panelId = (id: string) => `${panelPrefix}-${id}`
   return (
-    <section aria-label="Live status" data-crate-live-status className="rounded-lg border border-border bg-card">
-      <ul className="divide-y divide-border">
-        {lines.map((line) => {
-          const listening = typeof line.listening === 'boolean' ? line.listening : undefined
+    <section aria-label="Live status" data-crate-live-status className="-mx-1 -my-1 overflow-x-auto px-1 py-1">
+      <ul className="flex w-max min-w-full items-center gap-1.5 lg:justify-end">
+        {ordered.map((line) => {
+          const id = line.environment.id
           return (
-            <li
-              key={line.environment.id}
-              data-crate-live-environment={line.environment.id}
-              className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-sm"
-            >
-              <span className="inline-flex min-w-0 items-center gap-2 font-semibold">
-                {/* Decoration only: the watcher text states the same fact in
-                    words. A line without a listening state has no dot. */}
-                {listening !== undefined && (
-                  <span
-                    aria-hidden
-                    className={cn('size-2 shrink-0 rounded-full', listening ? 'bg-positive' : 'bg-attention-dot')}
-                  />
-                )}
-                <span className="truncate">{line.environment.name}</span>
-              </span>
-              <CrateLiveCounts live={line.live_task_count} merged={line.merged_task_count} />
-              <span className="text-muted">
-                {line.newest_live_at ? (
-                  <>
-                    Newest went live <ServedTime value={line.newest_live_at} />.
-                  </>
-                ) : (
-                  'No task is live here yet.'
-                )}
-              </span>
-              <span className="flex basis-full flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs sm:ml-auto sm:basis-auto">
-                {/* The served listening state and last signal of each line,
-                    both when a watcher is listening and when none is. A line
-                    whose answer carries no listening state shows none
-                    (req-production-feedback AC-2.2, AC-3.4). */}
-                {listening !== undefined && (
-                  <WatcherState compact listening={listening} lastSignalAt={line.last_signal_at} />
-                )}
-                {/* The open reports of the environment that belong to the
-                    crate, only when there is at least one
-                    (component-feedback-reports invariant 23). */}
-                {(line.open_report_count ?? 0) > 0 && (
-                  <span data-crate-live-reports className="text-attention">
-                    {line.open_report_count} open {line.open_report_count === 1 ? 'report' : 'reports'}.
-                  </span>
-                )}
-                {line.as_of && (
-                  <span data-live-as-of className="text-faint">
-                    As of <ServedTime value={line.as_of} />.
-                  </span>
-                )}
-              </span>
+            <li key={id} className="shrink-0">
+              <CrateLiveEntry
+                line={line}
+                expanded={openId === id}
+                controls={panelId(id)}
+                buttonRef={(element) => {
+                  if (element) triggers.current.set(id, element)
+                  else triggers.current.delete(id)
+                }}
+                onToggle={() => {
+                  if (openId === id) {
+                    setOpenId(null)
+                    triggers.current.get(id)?.focus({ preventScroll: true })
+                  } else setOpenId(id)
+                }}
+              />
             </li>
           )
         })}
       </ul>
+      {open && (
+        <AnchoredPopover
+          key={open.environment.id}
+          id={panelId(open.environment.id)}
+          label={`Live status in ${open.environment.name}`}
+          trigger={activeTrigger}
+          onClose={() => setOpenId((current) => (current === open.environment.id ? null : current))}
+        >
+          <CrateLiveDetails line={open} />
+        </AnchoredPopover>
+      )}
     </section>
+  )
+}
+
+function CrateLiveEntry({
+  line,
+  expanded,
+  controls,
+  buttonRef,
+  onToggle,
+}: {
+  line: CrateEnvironmentLine
+  expanded: boolean
+  controls: string
+  buttonRef: (element: HTMLButtonElement | null) => void
+  onToggle: () => void
+}) {
+  const listening = listeningOf(line)
+  const reports = line.open_report_count ?? 0
+  const attention = needsAttention(line)
+  const label = [
+    `${line.environment.name}.`,
+    liveCountSentence(line.live_task_count, line.merged_task_count),
+    listening === true && 'A watcher is listening.',
+    listening === false && 'No watcher is listening.',
+    reports > 0 && `${openReportsText(reports)}.`,
+  ]
+    .filter(Boolean)
+    .join(' ')
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      data-crate-live-environment={line.environment.id}
+      aria-label={label}
+      aria-expanded={expanded}
+      aria-controls={controls}
+      onClick={onToggle}
+      className={cn(
+        'inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-full border px-2 text-xs transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary',
+        attention
+          ? 'border-attention/40 bg-attention-soft hover:border-attention/70'
+          : 'border-border bg-card hover:bg-raised',
+        expanded && !attention && 'bg-raised',
+      )}
+    >
+      <LiveRing live={line.live_task_count} merged={line.merged_task_count} />
+      <span className="max-w-[12rem] truncate font-semibold">{line.environment.name}</span>
+      <span data-crate-live-counts className="tabular-nums text-muted">
+        {line.live_task_count}/{line.merged_task_count} live
+      </span>
+      {listening === true && (
+        <span aria-hidden data-watcher-state="listening" className="size-1.5 shrink-0 rounded-full bg-positive" />
+      )}
+      {listening === false && (
+        <span data-watcher-state="not-listening" className="font-medium text-attention">
+          No watcher
+        </span>
+      )}
+      {reports > 0 && (
+        <span data-crate-live-reports className="font-medium text-attention">
+          {openReportsText(reports)}
+        </span>
+      )}
+    </button>
+  )
+}
+
+// A small ring that fills to the share of merged tasks that are live. It is
+// decoration: the counts beside it state the same fact. It takes the positive
+// colour only when every merged task is live, and a zero count draws an empty
+// ring.
+function LiveRing({ live, merged }: { live: number; merged: number }) {
+  const radius = 5
+  const circumference = 2 * Math.PI * radius
+  const share = merged > 0 ? Math.min(1, Math.max(0, live / merged)) : 0
+  const allLive = merged > 0 && live === merged
+  return (
+    <svg
+      aria-hidden="true"
+      data-live-ring
+      viewBox="0 0 14 14"
+      className={cn('size-3.5 shrink-0 -rotate-90', allLive ? 'text-positive' : 'text-muted')}
+    >
+      <circle cx="7" cy="7" r={radius} fill="none" stroke="currentColor" strokeOpacity={0.25} strokeWidth="2" />
+      {share > 0 && (
+        <circle
+          cx="7"
+          cy="7"
+          r={radius}
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeDasharray={`${share * circumference} ${circumference}`}
+        />
+      )}
+    </svg>
+  )
+}
+
+/**
+ * The details of one crate entry: its counts, the newest live time, the
+ * watcher and its last signal, and the open reports (req-production-feedback
+ * AC-2.2, AC-3.4, AC-6.2). The as-of time shows once: it is left out when the
+ * line carries a listening state and the last signal is the same instant,
+ * because the Last signal row shows that time. With a listening state it is
+ * the time of the newest GitHub deployment report, and without one it is
+ * labelled "As of" (AC-3.6; component-production-feedback invariant 17;
+ * DEC-154(3)).
+ */
+function CrateLiveDetails({ line }: { line: CrateEnvironmentLine }) {
+  const listening = listeningOf(line)
+  const reports = line.open_report_count ?? 0
+  const asOf = line.as_of
+  const showAsOf = Boolean(asOf) && !(listening !== undefined && sameInstant(asOf, line.last_signal_at))
+  return (
+    <>
+      <p className="truncate font-semibold">{line.environment.name}</p>
+      <dl
+        data-crate-live-details={line.environment.id}
+        className="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 text-xs leading-5"
+      >
+        <DetailRow label="Live" name="live">
+          {liveCountSentence(line.live_task_count, line.merged_task_count)}
+        </DetailRow>
+        <DetailRow label="Newest" name="newest">
+          {line.newest_live_at ? (
+            <>
+              Newest went live <ServedTime value={line.newest_live_at} />.
+            </>
+          ) : (
+            'No task is live here yet.'
+          )}
+        </DetailRow>
+        {listening !== undefined && (
+          <>
+            <DetailRow label="Watcher" name="watcher" attention={!listening}>
+              {listening ? 'A watcher is listening.' : 'No watcher is listening.'}
+            </DetailRow>
+            <DetailRow label="Last signal" name="last-signal">
+              {line.last_signal_at ? <ServedTime value={line.last_signal_at} /> : 'No signal has arrived.'}
+            </DetailRow>
+          </>
+        )}
+        <DetailRow label="Reports" name="reports" attention={reports > 0}>
+          {reports > 0 ? `${openReportsText(reports)}.` : 'No open reports.'}
+        </DetailRow>
+        {showAsOf && asOf && (
+          <DetailRow label={listening !== undefined ? 'Deployment report' : 'As of'} name="as-of" asOf>
+            <ServedTime value={asOf} />
+          </DetailRow>
+        )}
+      </dl>
+    </>
+  )
+}
+
+function DetailRow({
+  label,
+  name,
+  attention = false,
+  asOf = false,
+  children,
+}: {
+  label: string
+  name: string
+  attention?: boolean
+  asOf?: boolean
+  children: ReactNode
+}) {
+  return (
+    <div data-crate-live-detail={name} data-live-as-of={asOf ? '' : undefined} className="contents">
+      <dt className="text-faint">{label}</dt>
+      <dd className={attention ? 'text-attention' : 'text-foreground'}>{children}</dd>
+    </div>
   )
 }
 

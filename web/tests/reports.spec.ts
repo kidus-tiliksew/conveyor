@@ -639,11 +639,13 @@ test.describe('the three pages', () => {
       'The report links to this crate itself.',
     )
     await expect(card(page, outside.id)).toHaveCount(0)
-    const lines = page.locator('[data-crate-live-environment]')
-    await expect(lines.nth(0).locator('[data-crate-live-reports]')).toHaveText('2 open reports.')
-    await expect(lines.nth(1).locator('[data-crate-live-reports]')).toHaveCount(0)
-    await expect(lines.nth(1).locator('[data-watcher-state="not-listening"]')).toBeVisible()
-    await expect(lines.nth(2).locator('[data-crate-live-reports]')).toHaveCount(0)
+    // Each header entry states a positive open-report count in words, and a
+    // zero count adds nothing (component-feedback-reports invariant 26).
+    const entry = (id: string) => page.locator(`[data-crate-live-environment="${id}"]`)
+    await expect(entry('env-production').locator('[data-crate-live-reports]')).toHaveText('2 open reports')
+    await expect(entry('env-staging').locator('[data-crate-live-reports]')).toHaveCount(0)
+    await expect(entry('env-staging').locator('[data-watcher-state="not-listening"]')).toHaveText('No watcher')
+    await expect(entry('env-qa').locator('[data-crate-live-reports]')).toHaveCount(0)
   })
 })
 
