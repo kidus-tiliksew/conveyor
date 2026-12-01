@@ -1240,11 +1240,13 @@ func fullCommitID(sha string) bool {
 // ReadCommit returns the full commit ID that ref names in the repository,
 // through repos/{repository}/commits/{ref} (component-production-feedback
 // invariant 9; DEC-149(4)). ref is a commit ID, heads/<branch>, or
-// tags/<tag>, and it is escaped as one path segment. A ref the repository
-// does not hold answers ErrCommitNotFound. GitHub also answers 404 for a
-// repository the token cannot read, so a 404 proves absence only when a read
-// of the repository itself succeeds. Otherwise the answer is a permission
-// failure, which proves neither absence nor uniqueness.
+// refs/tags/<tag>, and it is escaped as one path segment. GitHub answers
+// refs/tags/<tag> with the commit that an annotated or a lightweight tag
+// points to. A ref the repository does not hold answers ErrCommitNotFound.
+// GitHub also answers 404 for a repository the token cannot read, so a 404
+// proves absence only when a read of the repository itself succeeds.
+// Otherwise the answer is a permission failure, which proves neither absence
+// nor uniqueness.
 func ReadCommit(ctx context.Context, repo, ref string) (string, error) {
 	return readCommit(ctx, repo, ref, gh)
 }

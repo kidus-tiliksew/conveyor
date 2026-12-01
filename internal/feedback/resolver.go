@@ -45,8 +45,9 @@ type ReadyForge interface {
 // git command and holds no clone.
 type Forge interface {
 	// ReadCommit returns the full commit ID that ref names: a commit ID,
-	// heads/<branch>, or tags/<tag>. A ref the repository does not hold
-	// answers an error that github.ErrCommitNotFound matches.
+	// heads/<branch>, or refs/tags/<tag> from TagCommitRef. A ref the
+	// repository does not hold answers an error that
+	// github.ErrCommitNotFound matches.
 	ReadCommit(ctx context.Context, slug, ref string) (string, error)
 	// Compare compares base with head and lists up to arrived commits that
 	// head holds and base lacks.
@@ -119,7 +120,7 @@ func Resolve(ctx context.Context, forge Forge, request ResolveRequest) Resolutio
 		if target.Commit != "" {
 			prefix, ref = target.Commit, target.Commit
 		} else {
-			ref = "tags/" + target.Tag
+			ref = TagCommitRef(target.Tag)
 		}
 	}
 	var matched []Resolution

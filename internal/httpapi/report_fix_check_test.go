@@ -284,7 +284,7 @@ func TestFeedbackFixCheckOutcomes(t *testing.T) {
 		}, edit: func(e *store.FeedbackReportEntry) { e.Commit, e.Version = "", "1.2.3" }, reason: store.FeedbackReasonRuleMismatch},
 		{name: "a version read through the tag template contains", setup: func(h *fixHarness) core.Task {
 			h.setRule(&store.EnvironmentVersionRule{Kind: store.EnvironmentTagTemplate, Text: "v{version}"})
-			h.fix.commits["acme/app|tags/v1.2.3"] = fixResolved
+			h.fix.commits["acme/app|refs/tags/v1.2.3"] = fixResolved
 			return h.fixTask("acme/app", fixResolved)
 		}, edit: func(e *store.FeedbackReportEntry) { e.Commit, e.Version = "", "1.2.3" }, answer: store.FeedbackFixContains, reads: 1},
 		{name: "no repository", setup: func(h *fixHarness) core.Task {

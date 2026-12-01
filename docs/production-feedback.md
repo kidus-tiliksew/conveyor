@@ -328,7 +328,9 @@ no forge call runs before the answer is sent.
 2. Without a commit, the environment's version rule is applied to `version`.
    A commit pattern reads a commit of 7 to 40 hexadecimal characters: each `*`
    matches any text and every other character is literal. A tag template
-   replaces `{version}` and `{service}` once and reads that tag.
+   replaces `{version}` and `{service}` once and reads that tag as
+   `refs/tags/<tag>`. The tag can be annotated or lightweight. Either kind
+   resolves to the commit that it points to.
 3. The read is `GET repos/{repository}/commits/{ref}` with the workspace
    GitHub App's installation token. conveyord runs no git command and holds no
    clone.

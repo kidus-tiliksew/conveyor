@@ -756,7 +756,11 @@ func TestFeedbackReportVersionRuleChangeDropsInterimAnswers(t *testing.T) {
 	h.setRule(tagRule("v{version}"))
 	oldTag := readsCommit("e1")
 	h.forge.set(func(f *linkingForge) {
-		f.refs = map[string]string{"acme/app|tags/v1.2": oldTag, "acme/other|tags/release-1.2": linkingResolved}
+		// The forge answers only the literal ref refs/tags/<tag>. The short
+		// form tags/v1.2 answers another commit, so an answer of oldTag
+		// shows that the version-only report path sent the new ref and used
+		// its result.
+		f.refs = map[string]string{"acme/app|refs/tags/v1.2": oldTag, "acme/app|tags/v1.2": readsCommit("e4"), "acme/other|refs/tags/release-1.2": linkingResolved}
 		f.readFailures = map[string]error{"acme/other": github.StatusError(http.StatusBadGateway, errors.New("bad gateway"))}
 	})
 	h.acceptReport(reportBody(reportEntryJSON("crash", `"file":"cmd/main.go","line":12,"version":"1.2"`)))
@@ -764,7 +768,7 @@ func TestFeedbackReportVersionRuleChangeDropsInterimAnswers(t *testing.T) {
 	report := h.reportByKey("crash")
 	before := report.LineProgress
 	if before == nil || before.Ended() || len(before.Candidates) != 1 || before.Candidates["acme/app"] != oldTag || !store.FeedbackLineInputDigest(before.Input) {
-		t.Fatalf("progress=%+v, want the old tag's answer for acme/app alone", before)
+		t.Fatalf("progress=%+v, want the answer of refs/tags/v1.2 for acme/app alone", before)
 	}
 	h.setRule(tagRule("release-{version}"))
 	h.forge.set(func(f *linkingForge) { f.readFailures = nil })
@@ -853,7 +857,7 @@ func TestFeedbackReportFinalResultsSurviveInputChanges(t *testing.T) {
 		}
 		h.setRepositories(repos)
 		h.forge.set(func(f *linkingForge) {
-			f.refs = map[string]string{"acme/other|tags/vabcdef0": readsCommit("e2"), "acme/extra|tags/vabcdef0": readsCommit("e3")}
+			f.refs = map[string]string{"acme/other|refs/tags/vabcdef0": readsCommit("e2"), "acme/extra|refs/tags/vabcdef0": readsCommit("e3")}
 		})
 	}
 	t.Run("the resolution", func(t *testing.T) {
@@ -962,7 +966,7 @@ func TestFeedbackReportOlderAttemptWritesNothing(t *testing.T) {
 	}
 	h.forge.set(func(f *linkingForge) {
 		f.readFailure = nil
-		f.refs = map[string]string{"acme/app|tags/v1.2": readsCommit("e1")}
+		f.refs = map[string]string{"acme/app|refs/tags/v1.2": readsCommit("e1")}
 	})
 	job := feedbackJob{workspace: "alpha", report: report.ID, env: h.server.feedbackJobEnv()}
 	attempt := feedbackReportAttempt{job: job, reports: reportStore, feedback: backend.(store.FeedbackStore), report: claimed, now: older}
