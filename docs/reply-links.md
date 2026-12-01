@@ -34,9 +34,11 @@ The create route returns the value, which has the form
   the value again.
 
 The value is returned once, in the answer that creates the link. No read,
-event, or notice holds it, and no log line that Conveyor writes about a link
-holds it. The access log is outside this rule for a value that a caller puts
-in a request where Conveyor does not take it, as
+event, or notice holds it. In the intended flow, the dashboard puts the value
+in the fragment of the link, and the reply page sends it only in the JSON body
+of the two public routes. In that flow, no log line holds the value. A value
+that a caller puts into the path, the query, the `Host` header, or the
+`X-Request-Id` header of a request by its own choice is outside this rule, as
 [Public routes](#public-routes) describes. Redaction removes every value of
 the `cv_reply_` shape from stored text.
 
@@ -86,13 +88,16 @@ white space at its ends is removed, in valid UTF-8 with no NUL character.
 Conveyor stores the text without that white space.
 
 Send the link value only in the body. Conveyor does not take it in a path, a
-query, or a header. The access log prints the path, the query, the `Host`
-header, and the `X-Request-Id` header of every request, so a value or a text
-that a caller puts there by its own choice appears in the log. No log line
-that Conveyor writes about a reply link holds a link value or a message text.
-A line about a store failure on a public route holds the request's ID, method,
-and path and a fixed class of the failure, and never the text of the
-backend's error.
+query, or a header. When the dashboard and the reply page are used as
+intended, no log line holds a link value or a message text. That guarantee
+covers only what Conveyor and its pages send and store. Log lines also hold
+request data that the caller chooses. The access log prints the path, the
+query, the `Host` header, and the `X-Request-Id` header of every request. A
+line about a store failure on a public route holds the request's ID, which
+can come from `X-Request-Id`, and its method and path. So a value or a text
+that a caller puts into the path, the query, or one of those headers by its
+own choice can appear in a log line. A store failure line also holds a fixed
+class of the failure, and never the text of the backend's error.
 
 ### Order of checks
 
@@ -179,8 +184,9 @@ malformed one, Conveyor uses the proxy's address, and senders again share the
 
 ## Closing a crate
 
-Closing a crate revokes its active link in the same write, with the person who
-closed the crate as the actor. Reopening a crate creates no link. A person
+Closing a crate that has an active link revokes that link in the same write,
+with the person who closed the crate as the actor. Closing a crate with no
+active link revokes nothing. Reopening a crate creates no link. A person
 creates a new one when the crate needs it.
 
 ## Events
@@ -188,9 +194,11 @@ creates a new one when the crate needs it.
 | Event | Payload |
 | --- | --- |
 | `crate.reply_link_created` | `crate_id`, `link_id`, and `revoked_link_id` when the create revoked an earlier link |
-| `crate.reply_link_revoked` | `crate_id` and `link_id`. A revoke and the close of a crate append it |
+| `crate.reply_link_revoked` | `crate_id` and `link_id`. A revoke of an active link appends it, and so does the close of a crate that has an active link |
 
 Both are workspace events that name no task. Each has the person as its actor
-and raises a `workspace` change notice. Closing a crate appends
-`crate.closed` and `crate.reply_link_revoked` in one write. On PostgreSQL and
-SingleStore, these two events share one notice.
+and raises a `workspace` change notice. Closing a crate always appends
+`crate.closed`. Only when the close revokes an active link does it also append
+`crate.reply_link_revoked`, after `crate.closed` and in the same write. When a
+close appends both events, PostgreSQL and SingleStore send one shared
+`workspace` notice for them.
