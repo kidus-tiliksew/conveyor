@@ -28,7 +28,7 @@ import { CrateFormDialog } from '../components/crate/crate-parts'
 import { CrateStage } from '../components/crate/crate-stage'
 import { DeliveryStatsSheet } from '../components/crate/delivery-stats'
 import { DependencyDetails } from '../components/crate/dependency-details'
-import { CrateLiveLines, LiveIn } from '../components/feedback/live-status'
+import { CrateLiveEntries, LiveIn } from '../components/feedback/live-status'
 import { pendingReadOptions, useLiveStatusRefresh } from '../components/feedback/use-live-status-refresh'
 import { TaskRow } from '../components/insights/shared'
 import { ReplyLinkPanel } from '../components/reply/reply-link-panel'
@@ -192,7 +192,15 @@ function CrateView({ crate }: { crate: CrateDetail }) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PageHeader title={<CratesCrumb name={crate.name} />}>
+      <PageHeader
+        title={<CratesCrumb name={crate.name} />}
+        // One entry per relevant environment, before the actions, and no
+        // live-status lines in the body (req-production-feedback AC-3.4;
+        // component-crates invariant 33; DEC-154(1)).
+        status={
+          (crate.environments ?? []).length > 0 ? <CrateLiveEntries lines={crate.environments ?? []} /> : undefined
+        }
+      >
         {/* The delivery numbers open in a sheet for every viewer
             (req-crate-insights REQ-4; component-crates invariant 33). */}
         <Button variant="outline" size="sm" onClick={() => setPanel('stats')} data-crate-stats>
@@ -245,9 +253,6 @@ function CrateView({ crate }: { crate: CrateDetail }) {
               {setState.error instanceof Error ? setState.error.message : String(setState.error)}
             </p>
           )}
-          {/* One line per relevant environment, under the page header
-              (req-production-feedback AC-3.4). */}
-          <CrateLiveLines lines={crate.environments ?? []} />
           {/* The crate's open reports, each with its member task
               (component-feedback-reports invariant 26). */}
           <CrateReports crateId={crate.id} />

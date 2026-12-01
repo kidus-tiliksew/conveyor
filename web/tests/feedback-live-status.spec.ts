@@ -465,52 +465,153 @@ test('task live status reads again every 60 seconds and stops when the sheet clo
   expect(state.gets.slice(after).filter((path) => path.startsWith('/v1/environments'))).toHaveLength(0)
 })
 
-test('the crate page shows a line per environment and where each merged task is live', async ({ page }) => {
+test('the crate page header shows an entry per environment that opens its details, and where each merged task is live', async ({
+  page,
+}) => {
+  // The clock lets the refresh below run without a 60-second wait in real time.
+  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
   const state = await mockServer(page, { crate: stripCrate() })
   await page.goto('/w/demo/crates/crate-billing')
   const section = page.getByRole('region', { name: 'Live status' })
   await expect(section).toBeVisible()
-  const line = (id: string) => section.locator(`[data-crate-live-environment="${id}"]`)
+  const entry = (id: string) => section.locator(`[data-crate-live-environment="${id}"]`)
+  // The entries sit in the page header, and the page body has no live-status
+  // lines (DEC-154(1); component-crates invariant 33).
+  await expect(page.locator('header [data-crate-live-environment]')).toHaveCount(3)
+  await expect(page.locator('[data-crate-scroll] [data-crate-live-environment]')).toHaveCount(0)
 
-  // Each count pill shows its shorthand to the eye and one full sentence to
-  // a screen reader. The shorthand is hidden from the accessibility tree, so
-  // the snapshot catches a missing or a repeated sentence. Each row of the
-  // table names the served lines it belongs to and the pill's tone.
-  const strip = ['env-production', 'env-staging', 'env-preview']
+  // One row per served line. Entries that state no watcher or open reports
+  // come first, then the others, each group in served order
+  // (component-production-feedback invariant 22). Each row states the
+  // entry's accessible name, its chip text, and its details. A null time is
+  // a row that reads the given text, and `asOf` null means no as-of row.
+  const strip = ['env-staging', 'env-production', 'env-preview']
   const single = ['env-qa', 'env-edge']
-  const counts = [
-    {
-      served: strip,
-      id: 'env-production',
-      tone: /bg-raised/,
-      shown: '1 of 2 live',
-      spoken: '1 of 2 merged tasks is live.',
-    },
+  type Detail = { text: string | RegExp; time?: string }
+  const entries: Array<{
+    served: string[]
+    id: string
+    name: string
+    counts: string
+    attention: boolean
+    allLive: boolean
+    dot: boolean
+    watcher: string | null
+    reports: string | null
+    details: { live: string; newest: Detail; watcher?: string; lastSignal?: Detail; reports: string }
+    asOf: { label: string; time: string } | null
+  }> = [
     {
       served: strip,
       id: 'env-staging',
-      tone: /bg-raised/,
-      shown: '0 of 2 live',
-      spoken: '0 of 2 merged tasks are live.',
+      name: 'staging. 0 of 2 merged tasks are live. No watcher is listening. 1 open report.',
+      counts: '0/2 live',
+      attention: true,
+      allLive: false,
+      dot: false,
+      watcher: 'No watcher',
+      reports: '1 open report',
+      details: {
+        live: '0 of 2 merged tasks are live.',
+        newest: { text: 'No task is live here yet.' },
+        watcher: 'No watcher is listening.',
+        lastSignal: { text: /.+/, time: '2026-11-25T18:00:00Z' },
+        reports: '1 open report.',
+      },
+      // The as-of time equals the last signal, so it shows once.
+      asOf: null,
+    },
+    {
+      served: strip,
+      id: 'env-production',
+      name: 'production. 1 of 2 merged tasks is live. A watcher is listening.',
+      counts: '1/2 live',
+      attention: false,
+      allLive: false,
+      dot: true,
+      watcher: null,
+      reports: null,
+      details: {
+        live: '1 of 2 merged tasks is live.',
+        newest: { text: /^Newest went live .+\.$/, time: '2026-11-25T14:00:00Z' },
+        watcher: 'A watcher is listening.',
+        lastSignal: { text: /.+/, time: '2026-11-26T09:57:00Z' },
+        reports: 'No open reports.',
+      },
+      asOf: { label: 'Deployment report', time: '2026-11-26T09:58:00Z' },
     },
     {
       served: strip,
       id: 'env-preview',
-      tone: /bg-positive-soft/,
-      shown: 'All 2 live',
-      spoken: '2 of 2 merged tasks are live.',
+      name: 'preview. 2 of 2 merged tasks are live. A watcher is listening.',
+      counts: '2/2 live',
+      attention: false,
+      allLive: true,
+      dot: true,
+      watcher: null,
+      reports: null,
+      details: {
+        live: '2 of 2 merged tasks are live.',
+        newest: { text: /^Newest went live .+\.$/, time: '2026-11-26T08:00:00Z' },
+        watcher: 'A watcher is listening.',
+        lastSignal: { text: /.+/, time: '2026-11-26T09:50:00Z' },
+        reports: 'No open reports.',
+      },
+      asOf: null,
     },
     {
       served: single,
       id: 'env-qa',
-      tone: /bg-positive-soft/,
-      shown: '1 of 1 live',
-      spoken: '1 of 1 merged task is live.',
+      name: 'qa. 1 of 1 merged task is live. No watcher is listening.',
+      counts: '1/1 live',
+      attention: true,
+      allLive: true,
+      dot: false,
+      watcher: 'No watcher',
+      reports: null,
+      details: {
+        live: '1 of 1 merged task is live.',
+        newest: { text: /^Newest went live .+\.$/, time: '2026-11-24T10:00:00Z' },
+        watcher: 'No watcher is listening.',
+        lastSignal: { text: 'No signal has arrived.' },
+        reports: 'No open reports.',
+      },
+      // No signal has arrived, so the as-of time is a deployment report.
+      asOf: { label: 'Deployment report', time: '2026-11-24T10:00:00Z' },
     },
-    { served: single, id: 'env-edge', tone: /bg-raised/, shown: '0 of 1 live', spoken: '0 of 1 merged task are live.' },
+    {
+      // A line without a listening state shows no watcher words, no dot, and
+      // no Watcher or Last signal row (req-production-feedback AC-2.2).
+      served: single,
+      id: 'env-edge',
+      name: 'edge. 0 of 1 merged task are live.',
+      counts: '0/1 live',
+      attention: false,
+      allLive: false,
+      dot: false,
+      watcher: null,
+      reports: null,
+      details: {
+        live: '0 of 1 merged task are live.',
+        newest: { text: 'No task is live here yet.' },
+        reports: 'No open reports.',
+      },
+      // With no listening state, the as-of time shows as "As of" even when it
+      // equals the last signal.
+      asOf: { label: 'As of', time: '2026-11-26T09:40:00Z' },
+    },
   ]
-  const expectCounts = async (served: string[]) => {
-    // One row per served line, in served order.
+  const panelOf = (id: string) => page.locator(`[data-crate-live-details="${id}"]`)
+  const expectRow = async (panel: ReturnType<typeof panelOf>, name: string, label: string, detail: Detail) => {
+    const item = panel.locator(`[data-crate-live-detail="${name}"]`)
+    await expect(item.locator('dt')).toHaveText(label)
+    await expect(item.locator('dd')).toHaveText(detail.text)
+    if (detail.time) {
+      await expect(item.locator('dd time')).toHaveAttribute('datetime', detail.time)
+      await expect(item.locator('dd time')).toHaveAttribute('title', /.+/)
+    } else await expect(item.locator('time')).toHaveCount(0)
+  }
+  const expectEntries = async (served: string[]) => {
     await expect
       .poll(() =>
         section
@@ -518,44 +619,127 @@ test('the crate page shows a line per environment and where each merged task is 
           .evaluateAll((items) => items.map((item) => item.getAttribute('data-crate-live-environment'))),
       )
       .toEqual(served)
-    for (const row of counts.filter((item) => item.served === served)) {
-      const pill = line(row.id).locator('[data-crate-live-counts]')
-      await expect(pill.locator('[aria-hidden="true"]')).toHaveText(row.shown)
-      await expect(pill).toMatchAriaSnapshot(`- text: ${row.spoken}`)
-      await expect(pill).toHaveClass(row.tone)
+    for (const row of entries.filter((item) => item.served === served)) {
+      const chip = entry(row.id)
+      await expect(chip).toHaveAccessibleName(row.name)
+      await expect(chip).toHaveAttribute('aria-expanded', 'false')
+      await expect(chip).toHaveAttribute('aria-controls', /.+/)
+      await expect(chip.locator('[data-crate-live-counts]')).toHaveText(row.counts)
+      await expect(chip.locator('[data-crate-live-counts]')).toHaveClass(/tabular-nums/)
+      await expect(chip).toHaveClass(row.attention ? /bg-attention-soft/ : /bg-card/)
+      await expect(chip.locator('[data-live-ring]')).toHaveClass(row.allLive ? /text-positive/ : /text-muted/)
+      await expect(chip.locator('[data-watcher-state="listening"]')).toHaveCount(row.dot ? 1 : 0)
+      if (row.watcher) await expect(chip.locator('[data-watcher-state="not-listening"]')).toHaveText(row.watcher)
+      else await expect(chip.locator('[data-watcher-state="not-listening"]')).toHaveCount(0)
+      if (row.reports) await expect(chip.locator('[data-crate-live-reports]')).toHaveText(row.reports)
+      else await expect(chip.locator('[data-crate-live-reports]')).toHaveCount(0)
+      // Times show only in the details (DEC-154(2)).
+      await expect(chip.locator('time')).toHaveCount(0)
     }
+    // Closed entries show no details.
+    await expect(page.locator('[data-crate-live-details]')).toHaveCount(0)
   }
-  await expectCounts(strip)
+  const expectDetails = async (id: string) => {
+    const row = entries.find((item) => item.id === id)
+    if (!row) throw new Error(`no row for ${id}`)
+    const chip = entry(id)
+    const panel = panelOf(id)
+    await expect(chip).toHaveAttribute('aria-expanded', 'true')
+    await expect(page.locator('[data-crate-live-details]')).toHaveCount(1)
+    const dialog = page.locator(`[id="${await chip.getAttribute('aria-controls')}"]`)
+    await expect(dialog).toHaveAttribute('role', 'dialog')
+    await expect(dialog.locator('[data-crate-live-details]')).toHaveAttribute('data-crate-live-details', id)
+    await expectRow(panel, 'live', 'Live', { text: row.details.live })
+    await expectRow(panel, 'newest', 'Newest', row.details.newest)
+    if (row.details.watcher) {
+      await expectRow(panel, 'watcher', 'Watcher', { text: row.details.watcher })
+      await expect(panel.locator('[data-crate-live-detail="watcher"] dd')).toHaveClass(
+        row.details.watcher.startsWith('No') ? /text-attention/ : /text-foreground/,
+      )
+    } else await expect(panel.locator('[data-crate-live-detail="watcher"]')).toHaveCount(0)
+    if (row.details.lastSignal) await expectRow(panel, 'last-signal', 'Last signal', row.details.lastSignal)
+    else await expect(panel.locator('[data-crate-live-detail="last-signal"]')).toHaveCount(0)
+    await expectRow(panel, 'reports', 'Reports', { text: row.details.reports })
+    await expect(panel.locator('[data-crate-live-detail="reports"] dd')).toHaveClass(
+      row.details.reports.startsWith('No') ? /text-foreground/ : /text-attention/,
+    )
+    if (row.asOf) {
+      await expect(panel.locator('[data-live-as-of]')).toHaveCount(1)
+      await expectRow(panel, 'as-of', row.asOf.label, { text: /.+/, time: row.asOf.time })
+    } else await expect(panel.locator('[data-live-as-of]')).toHaveCount(0)
+  }
 
-  const production = line('env-production')
-  await expect(production).toContainText('production')
-  await expect(production).toContainText('Newest went live')
-  await expect(production.locator('time').first()).toHaveAttribute('datetime', '2026-11-25T14:00:00Z')
-  // A listening environment shows the served positive state and its served
-  // last signal in the short phrase, with a positive dot
-  // (req-production-feedback AC-3.4).
-  await expect(production.locator('[data-watcher-state="listening"]')).toHaveText(
-    /^Watcher listening · last signal .+\.$/,
-  )
-  await expect(production.locator('[data-watcher-state] time')).toHaveAttribute('datetime', '2026-11-26T09:57:00Z')
-  await expect(production.locator('.bg-positive')).toHaveCount(1)
-  await expect(production.locator('[data-live-as-of] time')).toHaveAttribute('datetime', '2026-11-26T09:58:00Z')
-  await expect(production.locator('[data-crate-live-reports]')).toHaveCount(0)
+  await expectEntries(strip)
 
-  const staging = line('env-staging')
-  await expect(staging).toContainText('No task is live here yet.')
-  await expect(staging.locator('[data-watcher-state="not-listening"]')).toHaveText(
-    /^No watcher is listening\. Last signal .+\.$/,
-  )
-  await expect(staging.locator('[data-watcher-state] time')).toHaveAttribute('datetime', '2026-11-25T18:00:00Z')
-  await expect(staging.locator('.bg-attention-dot')).toHaveCount(1)
-  await expect(staging.locator('[data-crate-live-reports]')).toHaveText('1 open report.')
-  await expect(staging.locator('[data-live-as-of] time')).toHaveAttribute('datetime', '2026-11-25T18:00:00Z')
+  // Keyboard: Enter opens an entry and moves focus to its details, and Escape
+  // closes them and returns focus to the entry.
+  await entry('env-staging').focus()
+  await page.keyboard.press('Enter')
+  await expectDetails('env-staging')
+  await expect(page.getByRole('dialog', { name: 'Live status in staging' })).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(page.locator('[data-crate-live-details]')).toHaveCount(0)
+  await expect(entry('env-staging')).toHaveAttribute('aria-expanded', 'false')
+  await expect(entry('env-staging')).toBeFocused()
 
-  await expect(line('env-preview').locator('[data-live-as-of] time')).toHaveAttribute(
-    'datetime',
-    '2026-11-26T09:50:00Z',
-  )
+  // Space opens an entry, and activating it again closes it with focus on it.
+  await entry('env-production').focus()
+  await page.keyboard.press('Space')
+  await expectDetails('env-production')
+  await entry('env-production').click()
+  await expect(page.locator('[data-crate-live-details]')).toHaveCount(0)
+  await expect(entry('env-production')).toBeFocused()
+
+  // Pointer: a click opens an entry, a click on another entry switches to its
+  // details, and a click outside closes them and returns focus to the entry.
+  await entry('env-preview').click()
+  await expectDetails('env-preview')
+  await entry('env-staging').click()
+  await expectDetails('env-staging')
+  await expect(entry('env-preview')).toHaveAttribute('aria-expanded', 'false')
+  await expect(page.getByRole('dialog', { name: 'Live status in staging' })).toBeFocused()
+  await page.locator('[data-crate-title]').click()
+  await expect(page.locator('[data-crate-live-details]')).toHaveCount(0)
+  await expect(entry('env-staging')).toBeFocused()
+
+  // A refresh that reorders the entries keeps open details under their entry.
+  // Preview gains an open report and moves before production, whose details
+  // stay open, so the panel must follow production to its new place.
+  await entry('env-production').click()
+  await expectDetails('env-production')
+  const productionPanel = page.getByRole('dialog', { name: 'Live status in production' })
+  const anchorOffset = async () => {
+    const chip = await entry('env-production').boundingBox()
+    const panel = await productionPanel.boundingBox()
+    const viewport = await page.evaluate(() => document.documentElement.clientWidth)
+    if (!chip || !panel) return null
+    const left = Math.max(8, Math.min(chip.x, viewport - panel.width - 8))
+    return { left: Math.round(panel.x - left), top: Math.round(panel.y - (chip.y + chip.height)) }
+  }
+  await expect.poll(anchorOffset).toEqual({ left: 0, top: 6 })
+  const before = await entry('env-production').boundingBox()
+  const reads = crateReads(state)
+  state.crate = {
+    ...stripCrate(),
+    environments: stripLines.map((line) =>
+      line.environment.id === 'env-preview' ? { ...line, open_report_count: 1 } : line,
+    ),
+  }
+  await page.clock.fastForward(60_000)
+  await expect.poll(() => crateReads(state)).toBeGreaterThan(reads)
+  await expect
+    .poll(() =>
+      section
+        .locator('[data-crate-live-environment]')
+        .evaluateAll((items) => items.map((item) => item.getAttribute('data-crate-live-environment'))),
+    )
+    .toEqual(['env-staging', 'env-preview', 'env-production'])
+  await expect(productionPanel).toBeVisible()
+  const after = await entry('env-production').boundingBox()
+  expect(after?.x).not.toBe(before?.x)
+  await expect.poll(anchorOffset).toEqual({ left: 0, top: 6 })
+  await page.keyboard.press('Escape')
+  await expect(page.locator('[data-crate-live-details]')).toHaveCount(0)
 
   // Each merged row names the served environments; a running row has none.
   await expect(page.locator('[data-crate-task="261120-a01"] [data-task-live-in]')).toHaveText(
@@ -565,18 +749,16 @@ test('the crate page shows a line per environment and where each merged task is 
   await expect(page.locator('[data-crate-task="261120-c03"] [data-task-live-in]')).toHaveCount(0)
 
   // One merged task: a watcher that is not listening and has no signal, and a
-  // line without a listening state, which shows no watcher text and no dot
-  // (req-production-feedback AC-2.2).
+  // line without a listening state.
   state.crate = singleCrate()
   await page.reload()
-  await expectCounts(single)
-  await expect(line('env-qa').locator('[data-watcher-state="not-listening"]')).toHaveText(
-    'No watcher is listening. No signal has arrived.',
-  )
-  await expect(line('env-qa').locator('[data-watcher-state] time')).toHaveCount(0)
-  await expect(line('env-edge').locator('[data-watcher-state]')).toHaveCount(0)
-  await expect(line('env-edge').locator('.rounded-full[aria-hidden="true"]')).toHaveCount(0)
-  await expect(line('env-edge').locator('[data-live-as-of] time')).toHaveAttribute('datetime', '2026-11-26T09:40:00Z')
+  await expectEntries(single)
+  await entry('env-qa').click()
+  await expectDetails('env-qa')
+  await page.keyboard.press('Escape')
+  await entry('env-edge').focus()
+  await page.keyboard.press('Enter')
+  await expectDetails('env-edge')
 })
 
 test('a failed timed crate read keeps the page and its open dialog', async ({ page }) => {
@@ -997,8 +1179,49 @@ test.describe('visual check', () => {
       await capture(page, 'task-full-live-status', width)
 
       await page.goto('/w/demo/crates/crate-billing')
-      await expect(page.getByRole('region', { name: 'Live status' })).toBeVisible()
+      const strip = page.getByRole('region', { name: 'Live status' })
+      await expect(strip).toBeVisible()
+      // The entries sit in the header: on a row of their own under the title
+      // and the actions at 375 px, and before Stats in the title row at a
+      // desktop width. The page never scrolls sideways, and no entry is cut
+      // off at the top or bottom.
+      const stats = page.locator('[data-crate-stats]')
+      const stripBox = await strip.boundingBox()
+      const statsBox = await stats.boundingBox()
+      const titleBox = await page.locator('header h1').boundingBox()
+      if (!stripBox || !statsBox || !titleBox) throw new Error('the header did not render')
+      if (width < 1024) {
+        expect(stripBox.y).toBeGreaterThanOrEqual(statsBox.y + statsBox.height - 4)
+        expect(Math.abs(titleBox.y + titleBox.height / 2 - (statsBox.y + statsBox.height / 2))).toBeLessThan(8)
+      } else {
+        expect(Math.abs(stripBox.y + stripBox.height / 2 - (statsBox.y + statsBox.height / 2))).toBeLessThan(8)
+        expect(stripBox.x + stripBox.width).toBeLessThanOrEqual(statsBox.x)
+      }
+      for (const chip of await strip.locator('[data-crate-live-environment]').all()) {
+        const box = await chip.boundingBox()
+        if (!box) throw new Error('an entry did not render')
+        expect(box.y).toBeGreaterThanOrEqual(stripBox.y)
+        expect(box.y + box.height).toBeLessThanOrEqual(stripBox.y + stripBox.height)
+      }
+      const overflow = () =>
+        page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+      expect(await overflow()).toBeLessThanOrEqual(0)
       await capture(page, 'crate-live-status', width)
+      // The last entry's details, after the strip scrolls to it, stay inside
+      // the viewport.
+      const last = strip.locator('[data-crate-live-environment]').last()
+      await last.scrollIntoViewIfNeeded()
+      await last.click()
+      const panel = page.getByRole('dialog', { name: /^Live status in / })
+      await expect(panel).toBeVisible()
+      const panelBox = await panel.boundingBox()
+      if (!panelBox) throw new Error('the details did not render')
+      expect(panelBox.x).toBeGreaterThanOrEqual(0)
+      expect(panelBox.x + panelBox.width).toBeLessThanOrEqual(width)
+      expect(panelBox.y + panelBox.height).toBeLessThanOrEqual(900)
+      expect(await overflow()).toBeLessThanOrEqual(0)
+      await capture(page, 'crate-live-status-open', width)
+      await page.keyboard.press('Escape')
       // The member rows sit below the first screen, so the task list is
       // captured on its own.
       const tasks = page.locator('#crate-task-list')

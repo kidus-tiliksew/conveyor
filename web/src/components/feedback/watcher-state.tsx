@@ -13,46 +13,16 @@ function SignalTime({ value }: { value: string }) {
 // (component-production-feedback invariants 13, 21, and 22;
 // req-production-feedback AC-2.2, AC-2.3). The dashboard computes nothing:
 // it prints the served `listening` flag and the served last signal time.
-// `compact` is the crate line's short phrase without an icon. Every other
-// caller keeps the full sentences.
 export function WatcherState({
   listening,
   lastSignalAt,
-  compact = false,
   className,
 }: {
   listening: boolean
   lastSignalAt: string | null | undefined
-  compact?: boolean
   className?: string
 }) {
   const state = listening ? 'listening' : 'not-listening'
-  if (compact) {
-    return (
-      <span data-watcher-state={state} className={cn(listening ? 'text-muted' : 'text-attention', className)}>
-        {listening ? (
-          lastSignalAt ? (
-            <>
-              Watcher listening · last signal <SignalTime value={lastSignalAt} />.
-            </>
-          ) : (
-            'Watcher listening.'
-          )
-        ) : (
-          <>
-            No watcher is listening.{' '}
-            {lastSignalAt ? (
-              <>
-                Last signal <SignalTime value={lastSignalAt} />.
-              </>
-            ) : (
-              'No signal has arrived.'
-            )}
-          </>
-        )}
-      </span>
-    )
-  }
   const Icon = listening ? RadioTower : Radio
   return (
     <span
