@@ -85,7 +85,7 @@ func TestPlanResolveInput(t *testing.T) {
 	}
 	old := feedback.ResolveRequest{Version: store.FeedbackVersion{Version: "1.2"}, Rule: tagRule("v{version}"), Repositories: repos}
 	oldPlan := PlanResolve(old, nil)
-	if oldPlan.Ref != "tags/v1.2" || oldPlan.Prefix != "" || len(oldPlan.Reads) != 2 {
+	if oldPlan.Ref != "refs/tags/v1.2" || oldPlan.Prefix != "" || len(oldPlan.Reads) != 2 {
 		t.Fatalf("old rule: %+v", oldPlan)
 	}
 	// acme/a held the old tag; acme/b was not answered yet.
@@ -161,6 +161,65 @@ func TestPlanResolveInput(t *testing.T) {
 	step := oldPlan.Step(repos[1], store.FeedbackLineAbsent)
 	if step.Candidate != "acme/b" || step.Input != oldPlan.Input || !reflect.DeepEqual(step.Keep, oldPlan.Keep) {
 		t.Fatalf("step=%+v", step)
+	}
+}
+
+// TestPlanResolveOldTagRef covers a report whose unfinished progress holds
+// candidate answers read under the old tag form tags/<tag>: it reuses none
+// of them after the resolver reads refs/tags/<tag>. The version and the rule stay the same. The new ref
+// changes the input digest, so the plan reads every candidate again, prunes
+// the old answers under the new digest, and decides only on fresh answers.
+// An ended result stays final (component-production-feedback invariants 7
+// and 9; component-feedback-reports invariant 12; req-production-feedback
+// AC-1.4).
+func TestPlanResolveOldTagRef(t *testing.T) {
+	repos := []feedback.Repository{{Name: "a", Slug: "acme/a"}, {Name: "b", Slug: "acme/b"}}
+	request := feedback.ResolveRequest{
+		Version:      store.FeedbackVersion{Version: "1.2"},
+		Rule:         &store.EnvironmentVersionRule{Kind: store.EnvironmentTagTemplate, Text: "v{version}"},
+		Repositories: repos,
+	}
+	oldInput := resolveInput("tags/v1.2", "")
+	// Under the old form, acme/a answered a match and acme/b an absence.
+	// Reused, these answers would resolve the report to acme/a.
+	old := &store.FeedbackLineProgress{Input: oldInput, Candidates: map[string]string{"acme/a": shaA, "acme/b": store.FeedbackLineAbsent}}
+	plan := PlanResolve(request, old)
+	if plan.Ref != "refs/tags/v1.2" || plan.Prefix != "" || plan.Input != resolveInput("refs/tags/v1.2", "") || plan.Input == oldInput {
+		t.Fatalf("ref %q prefix %q input %q, want refs/tags/v1.2 with a new digest", plan.Ref, plan.Prefix, plan.Input)
+	}
+	if plan.Final != nil || len(plan.Reads) != 2 || plan.Reads[0].Name != "a" || plan.Reads[1].Name != "b" {
+		t.Fatalf("old-form answers: %+v, want both candidates read again", plan)
+	}
+	prune, stale := plan.Prune(old)
+	if !stale || prune.Input != plan.Input || prune.Candidate != "" || !reflect.DeepEqual(prune.Keep, []string{"acme/a", "acme/b"}) {
+		t.Fatalf("prune=%+v stale=%v, want the old answers dropped under the new digest", prune, stale)
+	}
+	// The prune step leaves no answer. Only fresh answers under the new
+	// digest decide: acme/a no longer matches and acme/b does.
+	fresh := &store.FeedbackLineProgress{Input: plan.Input, Candidates: map[string]string{"acme/a": store.FeedbackLineAbsent}}
+	if next := PlanResolve(request, fresh); next.Final != nil || len(next.Reads) != 1 || next.Reads[0].Name != "b" {
+		t.Fatalf("one fresh answer: %+v, want acme/b read", next)
+	}
+	fresh.Candidates["acme/b"] = shaB
+	if next := PlanResolve(request, fresh); next.Final == nil || !reflect.DeepEqual(*next.Final, store.FeedbackLineStep{Repository: "b", Slug: "acme/b", Commit: shaB}) {
+		t.Fatalf("both fresh answers: %+v, want acme/b", next)
+	}
+	if _, stale := PlanResolve(request, fresh).Prune(fresh); stale {
+		t.Fatal("fresh answers were pruned")
+	}
+	// An ended result recorded under the old form stays final.
+	for _, ended := range []*store.FeedbackLineProgress{
+		{Repository: "a", Slug: "acme/a", Commit: shaA},
+		{Unresolved: store.FeedbackReasonNoMatch},
+	} {
+		next := PlanResolve(request, ended)
+		want := store.FeedbackLineStep{Repository: ended.Repository, Slug: ended.Slug, Commit: ended.Commit, Unresolved: ended.Unresolved}
+		if next.Final == nil || !reflect.DeepEqual(*next.Final, want) || len(next.Reads) != 0 {
+			t.Fatalf("an ended result: %+v, want %+v", next, want)
+		}
+		if _, stale := next.Prune(ended); stale {
+			t.Fatal("an ended result was pruned")
+		}
 	}
 }
 

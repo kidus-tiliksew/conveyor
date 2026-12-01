@@ -3,6 +3,7 @@ package feedback
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -21,6 +22,13 @@ func TestResolve(t *testing.T) {
 	tagRule := &store.EnvironmentVersionRule{Kind: store.EnvironmentTagTemplate, Text: "{service}/v{version}"}
 	patternRule := &store.EnvironmentVersionRule{Kind: store.EnvironmentCommitPattern, Text: "v*-{commit}"}
 	retryAt := time.Date(2026, 11, 25, 13, 0, 0, 0, time.UTC)
+	// A tag is read as refs/tags/<tag>, which GitHub resolves for an
+	// annotated and a lightweight tag, with one commit read in each
+	// candidate. wantReads lists every read, in order, as slug|ref.
+	wantReads := map[string][]string{
+		"a tag template with the service":    {"acme/conveyor|refs/tags/api/v1.0", "acme/app|refs/tags/api/v1.0"},
+		"a tag in the named repository only": {"acme/conveyor|refs/tags/api/v1.0"},
+	}
 	for _, tc := range []struct {
 		name    string
 		setup   func(*stubForge)
@@ -33,13 +41,16 @@ func TestResolve(t *testing.T) {
 			ResolveRequest{Version: store.FeedbackVersion{Repository: "conveyor", Commit: "abc1234"}}, Resolution{Repository: "conveyor", Slug: "acme/conveyor", Commit: commit}},
 		{"a commit two repositories hold is ambiguous", func(f *stubForge) { f.chain("acme/app", "", commit); f.chain("acme/conveyor", "", commit) },
 			ResolveRequest{Version: store.FeedbackVersion{Commit: "abc1234"}}, Resolution{Reason: store.FeedbackReasonAmbiguous}},
-		{"a stated commit comes before the version", func(f *stubForge) { f.chain("acme/app", "", commit); f.refs["acme/app|tags/api/v1.0"] = otherCommit },
+		{"a stated commit comes before the version", func(f *stubForge) {
+			f.chain("acme/app", "", commit)
+			f.refs["acme/app|refs/tags/api/v1.0"] = otherCommit
+		},
 			ResolveRequest{Version: store.FeedbackVersion{Commit: "abc1234", Version: "1.0"}, Service: "api", Rule: tagRule}, Resolution{Repository: "app", Slug: "acme/app", Commit: commit}},
 		{"a commit pattern", func(f *stubForge) { f.chain("acme/conveyor", "", commit) },
 			ResolveRequest{Version: store.FeedbackVersion{Version: "v1.2-abc1234"}, Rule: patternRule}, Resolution{Repository: "conveyor", Slug: "acme/conveyor", Commit: commit}},
-		{"a tag template with the service", func(f *stubForge) { f.refs["acme/app|tags/api/v1.0"] = otherCommit },
+		{"a tag template with the service", func(f *stubForge) { f.refs["acme/app|refs/tags/api/v1.0"] = otherCommit },
 			ResolveRequest{Version: store.FeedbackVersion{Version: "1.0"}, Service: "api", Rule: tagRule}, Resolution{Repository: "app", Slug: "acme/app", Commit: otherCommit}},
-		{"a tag in the named repository only", func(f *stubForge) { f.refs["acme/app|tags/api/v1.0"] = otherCommit },
+		{"a tag in the named repository only", func(f *stubForge) { f.refs["acme/app|refs/tags/api/v1.0"] = otherCommit },
 			ResolveRequest{Version: store.FeedbackVersion{Repository: "conveyor", Version: "1.0"}, Service: "api", Rule: tagRule}, Resolution{Reason: store.FeedbackReasonNoMatch}},
 		{"no rule", nil, ResolveRequest{Version: store.FeedbackVersion{Version: "1.0"}}, Resolution{Reason: store.FeedbackReasonNoVersionRule}},
 		{"a version the rule does not fit", nil, ResolveRequest{Version: store.FeedbackVersion{Version: "release"}, Rule: patternRule}, Resolution{Reason: store.FeedbackReasonRuleMismatch}},
@@ -61,7 +72,14 @@ func TestResolve(t *testing.T) {
 			if got := Resolve(t.Context(), forge, tc.request); got != tc.want {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
 			}
+			if want, ok := wantReads[tc.name]; ok && !slices.Equal(forge.reads, want) {
+				t.Fatalf("reads %q, want %q", forge.reads, want)
+			}
 		})
+		delete(wantReads, tc.name)
+	}
+	if len(wantReads) != 0 {
+		t.Fatalf("no case for the reads of %v", wantReads)
 	}
 	// A commit read answers an ambiguous 422 the way github.ReadCommit does:
 	// a categorized failure, not github.ErrCommitNotFound.

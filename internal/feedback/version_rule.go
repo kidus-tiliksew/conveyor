@@ -60,6 +60,18 @@ func ApplyVersionRule(rule store.EnvironmentVersionRule, version, service string
 	return RuleTarget{}, false, fmt.Errorf("unknown version rule kind %q", normalized.Kind)
 }
 
+// TagCommitRef is the ref that the version resolver and the report resolver
+// read for a tag that a tag template names: refs/tags/<tag>. GitHub's commits
+// endpoint answers this form with the commit that the tag points to, for an
+// annotated tag and for a lightweight tag. It answers the short form
+// tags/<tag> for a lightweight tag only (component-production-feedback
+// invariants 7 and 9; req-production-feedback AC-1.4; req-environments
+// AC-1.2). The ref is not escaped: the GitHub client escapes the whole ref
+// once.
+func TagCommitRef(tag string) string {
+	return "refs/tags/" + tag
+}
+
 // compileCommitPattern turns a commit pattern into an anchored expression.
 func compileCommitPattern(text string) (*regexp.Regexp, error) {
 	prefix, suffix, found := strings.Cut(text, "{commit}")

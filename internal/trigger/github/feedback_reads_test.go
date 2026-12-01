@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -33,12 +34,19 @@ func TestReadCommit(t *testing.T) {
 		retry   time.Duration
 	}{
 		{name: "commit", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", body: `{"sha":"` + strings.ToUpper(feedbackSHA) + `"}`, want: feedbackSHA},
-		{name: "tag with a slash", ref: "tags/api/v1.2", path: "/repos/acme/app/commits/tags%2Fapi%2Fv1.2", body: `{"sha":"` + feedbackSHA + `"}`, want: feedbackSHA},
+		// The resolvers read a tag as refs/tags/<tag>. GitHub answers this
+		// form with the commit that an annotated or a lightweight tag points
+		// to, and the client escapes the whole ref once, slashes included.
+		{name: "annotated tag", ref: "refs/tags/v0.83.0", path: "/repos/acme/app/commits/refs%2Ftags%2Fv0.83.0", body: `{"sha":"` + feedbackSHA + `","commit":{"message":"release"}}`, want: feedbackSHA},
+		{name: "lightweight tag", ref: "refs/tags/v2.40.0", path: "/repos/acme/app/commits/refs%2Ftags%2Fv2.40.0", body: `{"sha":"` + feedbackSHA + `","commit":{"message":"release"}}`, want: feedbackSHA},
+		{name: "annotated tag with a slash", ref: "refs/tags/api/v1.2", path: "/repos/acme/app/commits/refs%2Ftags%2Fapi%2Fv1.2", body: `{"sha":"` + feedbackSHA + `"}`, want: feedbackSHA},
 		{name: "not found in a readable repository", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 404, body: `{"message":"Not Found"}`, notFound: true},
 		{name: "not found in a repository the token cannot read", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 404, body: `{"message":"Not Found"}`, repoStatus: 404, category: ForgePermission},
 		{name: "not found and the repository read fails", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 404, body: `{"message":"Not Found"}`, repoStatus: 502, category: ForgeStatus},
 		{name: "no commit for the SHA", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 422, body: `{"message":"No commit found for SHA: abc1234"}`, notFound: true},
-		{name: "no commit for the ref", ref: "tags/v9", path: "/repos/acme/app/commits/tags%2Fv9", status: 422, body: `{"message":"No commit found for the ref tags/v9"}`, notFound: true},
+		{name: "no commit for the ref", ref: "refs/tags/v9", path: "/repos/acme/app/commits/refs%2Ftags%2Fv9", status: 422, body: `{"message":"No commit found for the ref refs/tags/v9"}`, notFound: true},
+		{name: "a missing tag", ref: "refs/tags/v9.9.9", path: "/repos/acme/app/commits/refs%2Ftags%2Fv9.9.9", status: 422, body: `{"message":"No commit found for SHA: refs/tags/v9.9.9"}`, notFound: true},
+		{name: "a validation 422 for a tag proves nothing", ref: "refs/tags/v1.2", path: "/repos/acme/app/commits/refs%2Ftags%2Fv1.2", status: 422, body: `{"message":"Validation Failed","errors":[{"code":"invalid"}]}`, category: ForgeStatus},
 		{name: "a validation 422 proves nothing", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 422, body: `{"message":"Validation Failed","errors":[{"code":"invalid"}]}`, category: ForgeStatus},
 		{name: "a 422 with no body proves nothing", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 422, body: ``, category: ForgeStatus},
 		{name: "an abuse-protection 422 keeps its retry time", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 422, body: `{"message":"No commit found for SHA: abc1234"}`, headers: map[string]string{"Retry-After": "120"}, category: ForgeRateLimited, retry: 120 * time.Second},
@@ -49,6 +57,9 @@ func TestReadCommit(t *testing.T) {
 		{name: "rate limited", ref: "abc1234", path: "/repos/acme/app/commits/abc1234", status: 429, body: `{"message":"rate limit"}`, category: ForgeRateLimited},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// commitReads counts the commit read requests: a version costs
+			// one commit read in each candidate.
+			var commitReads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.EscapedPath() == "/repos/acme/app" && tc.status == 404 {
 					if tc.repoStatus != 0 {
@@ -57,6 +68,7 @@ func TestReadCommit(t *testing.T) {
 					fmt.Fprint(w, `{"full_name":"acme/app"}`)
 					return
 				}
+				commitReads.Add(1)
 				if r.Header.Get("Authorization") != "Bearer workspace-token" || r.URL.EscapedPath() != tc.path {
 					t.Errorf("request %s", r.URL.EscapedPath())
 				}
@@ -71,6 +83,9 @@ func TestReadCommit(t *testing.T) {
 			defer server.Close()
 			before := time.Now()
 			got, err := readCommit(t.Context(), "acme/app", tc.ref, newRESTRunner(server.Client(), server.URL, "workspace-token", "workspace demo GitHub App"))
+			if n := commitReads.Load(); n != 1 {
+				t.Fatalf("commit reads=%d, want 1", n)
+			}
 			switch {
 			case tc.want != "":
 				if err != nil || got != tc.want {

@@ -123,7 +123,7 @@ func PlanResolve(request feedback.ResolveRequest, progress *store.FeedbackLinePr
 		if target.Commit != "" {
 			plan.Prefix, plan.Ref = target.Commit, target.Commit
 		} else {
-			plan.Ref = "tags/" + target.Tag
+			plan.Ref = feedback.TagCommitRef(target.Tag)
 		}
 	}
 	plan.Input = resolveInput(plan.Ref, plan.Prefix)
