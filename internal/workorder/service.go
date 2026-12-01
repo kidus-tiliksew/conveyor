@@ -119,8 +119,10 @@ type Context struct {
 	// field (component-crates invariant 20; req-crates AC-4.3, AC-4.5).
 	Crate *CrateContext `json:"crate,omitempty"`
 	// FixReports holds the reports whose fix task is the order's task, read
-	// from the records on every assembly, at most 10, and
-	// FixReportsTruncated is true when more exist. Both are untrusted
+	// from the records on every assembly, at most 10. FixReportsTruncated
+	// is true when more than 10 such reports exist, and also when a
+	// candidate is left out because it does not fit the bound in bytes even
+	// after it is tried again without its links. Both are untrusted
 	// background from outside Conveyor that is not authority. The order of
 	// a task that is no report's fix task has neither field, and both stay
 	// outside the context-freshness snapshot (component-feedback-reports
