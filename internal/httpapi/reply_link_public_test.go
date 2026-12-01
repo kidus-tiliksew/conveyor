@@ -1260,3 +1260,41 @@ func (r *replyLinkSlowReader) Read(p []byte) (int, error) {
 	}
 	return r.reader.Read(p)
 }
+
+// TestFeedbackReplyLinkPage proves the page's address: GET /reply and GET
+// /reply/ each answer 200 with the dashboard's embedded index.html under
+// Cache-Control: no-cache and with no redirect, with a valid dashboard
+// session cookie and without one. The recorder follows no redirect
+// (component-http-api invariant 37; component-reply-links invariant 14).
+func TestFeedbackReplyLinkPage(t *testing.T) {
+	t.Parallel()
+	h := newEnvironmentHarness(t)
+	index, err := dashboardAssets.ReadFile("dashboard/index.html")
+	if err != nil || len(index) == 0 {
+		t.Fatalf("embedded index.html: %d bytes, err=%v", len(index), err)
+	}
+	for _, path := range []string{"/reply", "/reply/"} {
+		for name, prepare := range map[string]func(*http.Request){
+			"without a session": func(*http.Request) {},
+			"with a session": func(r *http.Request) {
+				r.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: h.session})
+			},
+		} {
+			request := httptest.NewRequest(http.MethodGet, path, nil)
+			prepare(request)
+			response := httptest.NewRecorder()
+			h.handler.ServeHTTP(response, request)
+			what := "GET " + path + " " + name
+			requireReplyStatus(t, what, response, http.StatusOK)
+			if !bytes.Equal(response.Body.Bytes(), index) {
+				t.Fatalf("%s: body is not the dashboard's index.html:\n%s", what, response.Body)
+			}
+			if got := response.Header().Get("Cache-Control"); got != "no-cache" {
+				t.Fatalf("%s: Cache-Control = %q, want no-cache", what, got)
+			}
+			if got := response.Header().Get("Location"); got != "" {
+				t.Fatalf("%s: Location = %q, want no redirect", what, got)
+			}
+		}
+	}
+}
