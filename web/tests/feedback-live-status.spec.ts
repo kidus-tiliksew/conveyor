@@ -468,6 +468,8 @@ test('task live status reads again every 60 seconds and stops when the sheet clo
 test('the crate page header shows an entry per environment that opens its details, and where each merged task is live', async ({
   page,
 }) => {
+  // The clock lets the refresh below run without a 60-second wait in real time.
+  await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
   const state = await mockServer(page, { crate: stripCrate() })
   await page.goto('/w/demo/crates/crate-billing')
   const section = page.getByRole('region', { name: 'Live status' })
@@ -699,6 +701,45 @@ test('the crate page header shows an entry per environment that opens its detail
   await page.locator('[data-crate-title]').click()
   await expect(page.locator('[data-crate-live-details]')).toHaveCount(0)
   await expect(entry('env-staging')).toBeFocused()
+
+  // A refresh that reorders the entries keeps open details under their entry.
+  // Preview gains an open report and moves before production, whose details
+  // stay open, so the panel must follow production to its new place.
+  await entry('env-production').click()
+  await expectDetails('env-production')
+  const productionPanel = page.getByRole('dialog', { name: 'Live status in production' })
+  const anchorOffset = async () => {
+    const chip = await entry('env-production').boundingBox()
+    const panel = await productionPanel.boundingBox()
+    const viewport = await page.evaluate(() => document.documentElement.clientWidth)
+    if (!chip || !panel) return null
+    const left = Math.max(8, Math.min(chip.x, viewport - panel.width - 8))
+    return { left: Math.round(panel.x - left), top: Math.round(panel.y - (chip.y + chip.height)) }
+  }
+  await expect.poll(anchorOffset).toEqual({ left: 0, top: 6 })
+  const before = await entry('env-production').boundingBox()
+  const reads = crateReads(state)
+  state.crate = {
+    ...stripCrate(),
+    environments: stripLines.map((line) =>
+      line.environment.id === 'env-preview' ? { ...line, open_report_count: 1 } : line,
+    ),
+  }
+  await page.clock.fastForward(60_000)
+  await expect.poll(() => crateReads(state)).toBeGreaterThan(reads)
+  await expect
+    .poll(() =>
+      section
+        .locator('[data-crate-live-environment]')
+        .evaluateAll((items) => items.map((item) => item.getAttribute('data-crate-live-environment'))),
+    )
+    .toEqual(['env-staging', 'env-preview', 'env-production'])
+  await expect(productionPanel).toBeVisible()
+  const after = await entry('env-production').boundingBox()
+  expect(after?.x).not.toBe(before?.x)
+  await expect.poll(anchorOffset).toEqual({ left: 0, top: 6 })
+  await page.keyboard.press('Escape')
+  await expect(page.locator('[data-crate-live-details]')).toHaveCount(0)
 
   // Each merged row names the served environments; a running row has none.
   await expect(page.locator('[data-crate-task="261120-a01"] [data-task-live-in]')).toHaveText(

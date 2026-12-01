@@ -61,6 +61,7 @@ export function AnchoredPopover({
   const onCloseRef = useRef(onClose)
   onCloseRef.current = onClose
   const [position, setPosition] = useState<{ top: number; left: number; maxHeight: number } | null>(null)
+  const placeRef = useRef<() => void>(() => {})
 
   // Measure the trigger and the panel, prefer the space under the trigger, and
   // keep the panel inside the viewport margins.
@@ -82,6 +83,7 @@ export function AnchoredPopover({
           : { top, left, maxHeight },
       )
     }
+    placeRef.current = place
     place()
     window.addEventListener('resize', place)
     // Capture catches the scroll of any ancestor, such as the strip that
@@ -96,6 +98,15 @@ export function AnchoredPopover({
       observer.disconnect()
     }
   }, [trigger])
+
+  // Measure again after every render while the panel is open. A refresh can
+  // reorder the caller's triggers and move this one without changing its
+  // size, which neither ResizeObserver nor a scroll or resize event reports.
+  // The caller renders the panel in the same commit, so this runs after the
+  // move. An unchanged position keeps the state and renders nothing.
+  useLayoutEffect(() => {
+    placeRef.current()
+  })
 
   useEffect(() => {
     panel.current?.focus({ preventScroll: true })
