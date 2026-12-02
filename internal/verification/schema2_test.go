@@ -242,3 +242,106 @@ func TestAssertionYAMLRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+const (
+	networkPermission = "permissions: [{kind: network, target_binding: api}]"
+	boundPair         = "{kind: container_use, target_binding: db}, {kind: database, target_binding: db}"
+	createOperation   = "            reconciliation: {argv: [\"./reconcile.sh\"], timeout_seconds: 60}\n"
+	seedReconciled    = createOperation + "          - id: seed\n            target_binding: db\n            reconciliation: {argv: [\"./reconcile.sh\"], timeout_seconds: 60}\n"
+	seedUnreconciled  = createOperation + "          - id: seed\n            target_binding: db\n"
+)
+
+// boundManifest replaces the fixture's permission list and applies extra
+// replacements, failing when any replacement does not apply.
+func boundManifest(t *testing.T, base, permissions string, pairs ...string) string {
+	t.Helper()
+	out := strings.Replace(base, networkPermission, "permissions: ["+permissions+"]", 1)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		next := strings.Replace(out, pairs[i], pairs[i+1], 1)
+		if next == out {
+			t.Fatalf("fixture replacement %q did not apply", pairs[i])
+		}
+		out = next
+	}
+	if out == base {
+		t.Fatal("fixture replacement did not apply")
+	}
+	return out
+}
+
+// component-verification-kit-contract invariant 26: one named refusal per
+// rule and per-entry check for the existing-target permission kinds.
+func TestSchema2BoundContainerRefusals(t *testing.T) {
+	const ex = "manifest.kits[0].exercises[0]."
+	net := "{kind: network, target_binding: api}, "
+	tests := []struct {
+		name, base, permissions, want string
+		pairs                         []string
+	}{
+		{name: "BC-M1 container_use under schema 1", base: validManifest, permissions: net + boundPair, want: ex + "permissions[1].kind: container_use requires schema_version 2"},
+		{name: "BC-M2 database under schema 1", base: validManifest, permissions: net + boundPair, want: ex + "permissions[2].kind: database requires schema_version 2"},
+		{name: "BC-M3 container under schema 2", base: validManifestV2, permissions: net + "{kind: container, target_binding: box}", want: ex + "permissions[1].kind: container permission refused"},
+		{name: "BC-M4 container under schema 1", base: validManifest, permissions: net + "{kind: container, target_binding: box}", want: ex + "permissions[1].kind: container permission refused"},
+		{name: "BC-M5 database without container_use", base: validManifestV2, permissions: net + "{kind: database, target_binding: db}", want: ex + "permissions[1].target_binding: database permission requires a container_use permission on the same binding"},
+		{name: "BC-M5 database with container_use on another binding", base: validManifestV2, permissions: net + "{kind: container_use, target_binding: cache}, {kind: database, target_binding: db}", want: ex + "permissions[2].target_binding: database permission requires a container_use permission on the same binding"},
+		{name: "BC-M6 network on a bound binding", base: validManifestV2, permissions: net + boundPair + ", {kind: network, target_binding: db}", want: ex + "permissions[3].kind: network permission forbidden on a bound container binding"},
+		{name: "BC-M7 two container_use on one binding", base: validManifestV2, permissions: net + boundPair + ", {kind: container_use, target_binding: db}", want: ex + "permissions[3].kind: duplicate container_use permission on a bound container binding"},
+		{name: "BC-M8 two database on one binding", base: validManifestV2, permissions: net + boundPair + ", {kind: database, target_binding: db}", want: ex + "permissions[3].kind: duplicate database permission on a bound container binding"},
+		{name: "BC-M9 unreconciled operation on a bound binding", base: validManifestV2, permissions: net + boundPair, want: ex + "operations[1].reconciliation: required entrypoint for an operation on a bound container", pairs: []string{"retry_policy: reconciliation_required", "retry_policy: operator_action_required", createOperation, seedUnreconciled}},
+		{name: "BC-M10 safe_to_replay with a bound container", base: validManifestV2, permissions: net + boundPair, want: ex + "retry_policy: safe_to_replay forbidden on an exercise that declares a bound container", pairs: []string{"retry_policy: reconciliation_required", "retry_policy: safe_to_replay\n        safety_basis: Reads only."}},
+		{name: "BC-M11 path on container_use", base: validManifestV2, permissions: net + "{kind: container_use, target_binding: db, path: data}, {kind: database, target_binding: db}", want: ex + "permissions[1].path: path forbidden"},
+		{name: "BC-M12 database without binding", base: validManifestV2, permissions: net + boundPair + ", {kind: database}", want: ex + "permissions[3].target_binding: required binding"},
+		{name: "BC-M15 path on database", base: validManifestV2, permissions: net + "{kind: container_use, target_binding: db}, {kind: database, target_binding: db, path: data}", want: ex + "permissions[2].path: path forbidden"},
+		{name: "BC-M16 container_use without binding", base: validManifestV2, permissions: net + "{kind: container_use}", want: ex + "permissions[1].target_binding: required binding"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := boundManifest(t, tt.base, tt.permissions, tt.pairs...)
+			m, err := Parse(strings.NewReader(input), nil)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got %v, want %s", err, tt.want)
+			}
+			if len(m.Kits) != 1 || len(m.Kits[0].Diagnostics) == 0 {
+				t.Fatalf("entry not invalid: %+v", m.Kits)
+			}
+		})
+	}
+}
+
+// BC-M13, BC-M14: a valid pair needs no operation, and an operation on the
+// bound container is accepted with a reconciliation entrypoint.
+func TestSchema2BoundContainerAccepted(t *testing.T) {
+	for name, input := range map[string]string{
+		"BC-M13 pair with no operation":         boundManifest(t, validManifestV2, "{kind: network, target_binding: api}, "+boundPair),
+		"BC-M14 pair with reconciled operation": boundManifest(t, validManifestV2, "{kind: network, target_binding: api}, "+boundPair, "retry_policy: reconciliation_required", "retry_policy: operator_action_required", createOperation, seedReconciled),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := parseV2(t, input).Kits[0].Exercises[0]
+			if !e.BoundContainer("db") || e.BoundContainer("api") {
+				t.Fatalf("bound containers wrong: %+v", e.Permissions)
+			}
+		})
+	}
+}
+
+// BC-D1, BC-D2 (component-verification-kit-contract invariant 27): the two
+// kinds encode in the existing kind and target_binding fields; the existing
+// golden digests stay pinned by their own unedited tests.
+func TestDigestGoldenSchema2BoundContainer(t *testing.T) {
+	k := parseV2(t, boundManifest(t, validManifestV2, "{kind: network, target_binding: api}, "+boundPair)).Kits[0]
+	b, err := NormalizeKit(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"permissions":[{"kind":"network","target_binding":"api"},{"kind":"container_use","target_binding":"db"},{"kind":"database","target_binding":"db"}]`) {
+		t.Fatalf("bound-container permissions not in digest input: %s", b)
+	}
+	digest, err := ContentDigest(k, fixtureTree())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "5390c15087d68521c0e00068938faff9b68e9503a447a0e57fb96a5f1620db6d"
+	if digest != want {
+		t.Fatalf("digest = %s, want %s", digest, want)
+	}
+}
