@@ -4,7 +4,8 @@
 It logs every call (argv and environment) to calls.jsonl beside the socket
 named by DOCKER_HOST, and to docker-calls.jsonl in CONVEYOR_KIT_ATTEMPT_DIR
 when a child calls it. scenario.json beside the socket scripts the answers.
-Only info, container inspect <id> and container exec <id> psql are answered.
+Only info, container inspect <id> and container exec <id> psql are answered;
+exec is refused unless <id> is a container the scenario's records name.
 """
 import json
 import os
@@ -53,6 +54,10 @@ if len(args) == 3 and args[:2] == ["container", "inspect"]:
     sys.exit(0)
 
 if len(args) >= 4 and args[:2] == ["container", "exec"] and args[3] == "psql":
+    record = scenario.get("records", {}).get(args[2])
+    if record is None or record.get("Id") != args[2]:
+        print("Error: No such container: " + args[2], file=sys.stderr)
+        sys.exit(1)
     psql = os.path.join(os.path.dirname(os.path.realpath(__file__)), "psql")
     code = subprocess.call([sys.executable, psql] + args[4:], env=dict(os.environ, STANDIN_STATE_DIR=state))
     open(os.path.join(state, "exec-done"), "w").close()

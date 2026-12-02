@@ -144,6 +144,18 @@ func boundRecord(id string, running bool, hostIP, hostPort string) map[string]an
 	return map[string]any{"Id": id, "Name": "/SENTINEL-NAME-7f3a", "Config": map[string]any{"Env": []string{"POSTGRES_PASSWORD=SENTINEL-ENV-7f3a"}}, "State": map[string]any{"Running": running, "StartedAt": "2026-12-02T09:00:00Z"}, "NetworkSettings": map[string]any{"Ports": ports}}
 }
 
+// boundRecordPorts is boundRecord with an explicit Docker port map, keyed
+// "<container port>/<protocol>" as Docker reports it.
+func boundRecordPorts(id string, ports map[string]any) map[string]any {
+	record := boundRecord(id, true, "", "")
+	record["NetworkSettings"] = map[string]any{"Ports": ports}
+	return record
+}
+
+func boundPublish(hostIP, hostPort string) []map[string]string {
+	return []map[string]string{{"HostIp": hostIP, "HostPort": hostPort}}
+}
+
 func (h *boundHarness) scenario(t *testing.T, s map[string]any) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(h.state, "scenario.json"), core.JSONPayload(s), 0o600); err != nil {
@@ -463,6 +475,32 @@ func TestKitBoundContainerLifecycleRefused(t *testing.T) {
 	}
 }
 
+// Negative control for the stand-in (CodeRabbit r4768379888): a child that
+// runs its transaction against an ID other than the granted container is
+// refused by the stand-in docker, so the seed never completes and the
+// exercise fails. FullRun is the positive control on the granted ID.
+// case: BC-39
+func TestKitBoundContainerWrongExecTarget(t *testing.T) {
+	h := newBoundHarness(t, func(h *boundHarness) verification.Exercise {
+		return boundExercise(append(h.child(), "--exec-target", boundIDB), boundPermissions(), []verification.Operation{{ID: "seed", TargetBinding: "pg"}})
+	}, boundActions(), nil, true)
+	if err := h.verify(t); err == nil || h.f.outcome == "succeeded" {
+		t.Fatalf("exec against another container succeeded: outcome=%q err=%v", h.f.outcome, err)
+	}
+	h.f.mu.Lock()
+	for _, s := range h.f.signals {
+		if s.Action == "completed" {
+			t.Error("exec against another container signalled completion")
+		}
+	}
+	h.f.mu.Unlock()
+	calls := h.calls(t, true)
+	i := slices.IndexFunc(calls, func(c boundCall) bool { return len(c.Argv) >= 3 && c.Argv[1] == "exec" })
+	if i < 0 || calls[i].Argv[2] != boundIDB {
+		t.Fatalf("child exec calls: %+v", calls)
+	}
+}
+
 // case: BC-12 (two bound containers: one inspect each, by full ID, and no
 // other runner call)
 func TestKitBoundContainerTwoContainers(t *testing.T) {
@@ -541,6 +579,10 @@ func TestKitBoundContainerInspectCheck(t *testing.T) {
 		{"other port", map[string]any{"records": map[string]any{boundIDA: boundRecord(boundIDA, true, "127.0.0.1", "54323")}}, false, "does not publish the granted port"},
 		{"non-loopback", map[string]any{"records": map[string]any{boundIDA: boundRecord(boundIDA, true, "192.168.1.5", "54322")}}, false, "does not publish the granted port"},
 		{"wrong family", map[string]any{"records": map[string]any{boundIDA: boundRecord(boundIDA, true, "::", "54322")}}, false, "does not publish the granted port"},
+		{"udp only", map[string]any{"records": map[string]any{boundIDA: boundRecordPorts(boundIDA, map[string]any{"5432/udp": boundPublish("127.0.0.1", "54322")})}}, false, "does not publish the granted port"},
+		{"tcp and udp", map[string]any{"records": map[string]any{boundIDA: boundRecordPorts(boundIDA, map[string]any{"5432/udp": boundPublish("127.0.0.1", "54322"), "5432/tcp": boundPublish("127.0.0.1", "54322")})}}, false, ""},
+		{"udp match, tcp other port", map[string]any{"records": map[string]any{boundIDA: boundRecordPorts(boundIDA, map[string]any{"5432/udp": boundPublish("127.0.0.1", "54322"), "5432/tcp": boundPublish("127.0.0.1", "54323")})}}, false, "does not publish the granted port"},
+		{"udp match, tcp other family", map[string]any{"records": map[string]any{boundIDA: boundRecordPorts(boundIDA, map[string]any{"5432/udp": boundPublish("127.0.0.1", "54322"), "5432/tcp": boundPublish("::", "54322")})}}, false, "does not publish the granted port"},
 		{"docker missing", nil, true, "docker is missing"},
 		{"command failed", map[string]any{"inspect": "fail"}, false, "the command failed"},
 		{"timeout", map[string]any{"inspect": "sleep"}, false, "10 second limit"},

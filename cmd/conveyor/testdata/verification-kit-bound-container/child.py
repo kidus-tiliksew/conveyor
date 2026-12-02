@@ -5,7 +5,8 @@ completion with the container ID unless the container restarted meanwhile.
 A container that is not running on the first reading gets no dispatch.
 Every other declared operation is signalled without a provider call.
 With the argument --remove it first asks docker to remove the container,
-which the stand-in refuses."""
+which the stand-in refuses. With --exec-target <id> it runs the transaction
+against that ID instead (a negative control for a wrong exec target)."""
 import datetime
 import json
 import os
@@ -18,6 +19,7 @@ state = os.path.dirname(os.environ["DOCKER_HOST"][len("unix://"):])
 with open(os.path.join(state, "child-env.json"), "w") as f:
     json.dump(dict(os.environ), f)
 container = os.environ["CONVEYOR_KIT_BOUND_CONTAINER_PG"]
+exec_target = sys.argv[sys.argv.index("--exec-target") + 1] if "--exec-target" in sys.argv else container
 
 
 def signal(kind, step, reference=None):
@@ -48,7 +50,7 @@ for step in sorted(channel["operations"]):
         continue
     if not signal("operation.dispatching", step).get("DispatchAuthorized"):
         sys.exit("dispatch was not durably authorized")
-    if subprocess.run(["docker", "container", "exec", container, "psql", "--marker", os.environ["CONVEYOR_KIT_ATTEMPT_DIR"]]).returncode != 0:
+    if subprocess.run(["docker", "container", "exec", exec_target, "psql", "--marker", os.environ["CONVEYOR_KIT_ATTEMPT_DIR"]]).returncode != 0:
         sys.exit("transaction outcome unknown")
     if reading() != before:
         sys.exit("container restarted during the operation")

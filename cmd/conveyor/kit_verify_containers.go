@@ -121,9 +121,11 @@ func kitInspectBoundContainer(ctx context.Context, toolchain kitToolchain, docke
 	return "", ""
 }
 
-// kitPublishesGrantedPort reports whether some container port is bound to
-// the granted host port on the granted loopback IP, or on the unspecified
+// kitPublishesGrantedPort reports whether some container TCP port is bound
+// to the granted host port on the granted loopback IP, or on the unspecified
 // address of the same family (component-verification-runner invariant 40).
+// Both database wire protocols run over TCP, so a UDP publication of the
+// same host port does not count.
 func kitPublishesGrantedPort(record kitBoundContainerRecord, target string) bool {
 	u, err := url.Parse(target)
 	if err != nil {
@@ -137,7 +139,10 @@ func kitPublishesGrantedPort(record kitBoundContainerRecord, target string) bool
 	if ip.To4() != nil {
 		unspecified = net.IPv4zero
 	}
-	for _, bindings := range record.NetworkSettings.Ports {
+	for port, bindings := range record.NetworkSettings.Ports {
+		if !strings.HasSuffix(port, "/tcp") {
+			continue
+		}
 		for _, b := range bindings {
 			host := net.ParseIP(b.HostIP)
 			if b.HostPort == u.Port() && host != nil && (host.Equal(ip) || (host.Equal(unspecified) && (host.To4() != nil) == (ip.To4() != nil))) {
