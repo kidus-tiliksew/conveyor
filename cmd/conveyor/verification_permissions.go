@@ -11,6 +11,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 	"github.com/spf13/cobra"
 )
 
@@ -67,6 +68,12 @@ func verificationGrantCmd() *cobra.Command {
 			}
 			actions = append(actions, action)
 		}
+		// Refuse a malformed target locally; the request still carries the
+		// original parsed actions, so its bytes and replay are unchanged and
+		// the server stays the authority.
+		if _, err := verification.NormalizeVerificationPermissions(actions); err != nil {
+			return fmt.Errorf("--action: %w", err)
+		}
 		c := newClient()
 		view, err := c.verificationPermissionView(args[0], contextID)
 		if err != nil {
@@ -85,7 +92,7 @@ func verificationGrantCmd() *cobra.Command {
 		out := cmd.OutOrStdout()
 		for _, slot := range row.Actions {
 			if slot.Required && !verificationActionsCover(actions, slot.Kind, slot.Binding) {
-				fmt.Fprintf(cmd.ErrOrStderr(), "warning: no action supplied for required %s binding %s; the runner will report it missing\n", slot.Kind, verificationBindingLabel(slot.Binding))
+				fmt.Fprintf(cmd.ErrOrStderr(), "warning: no %s action supplied for required binding %s; the runner will report it missing\n", slot.Kind, verificationBindingLabel(slot.Binding))
 			}
 		}
 		// The subject and its digests are copied from the frozen projection; the
@@ -174,6 +181,9 @@ func parseVerificationAction(raw string) (core.VerificationPermission, error) {
 		return core.VerificationPermission{}, fmt.Errorf("--action %q: want kind:binding=target", raw)
 	}
 	binding, target, hasTarget := strings.Cut(rest, "=")
+	if kind == "container" {
+		return core.VerificationPermission{}, fmt.Errorf("--action %q: kind container is not accepted; use container_use:<binding>=docker-id:<full id>", raw)
+	}
 	if kind == "operator_interaction" {
 		if hasTarget {
 			return core.VerificationPermission{}, fmt.Errorf("--action %q: operator_interaction takes no target", raw)
@@ -225,6 +235,19 @@ func verificationBindingLabel(binding string) string {
 	return binding
 }
 
+// verificationScopeLine states what a container_use or database grant
+// admits, or "" for any other action. It discloses the whole-server scope; a
+// grant is not a sandbox (component-verification-runner "Whole-server scope").
+func verificationScopeLine(a core.VerificationPermission) string {
+	switch a.Kind {
+	case "container_use":
+		return fmt.Sprintf("Scope: container_use on %s lets the admitted kit run any command inside container %s, including a database superuser session when the container holds a database server.", a.Binding, verificationValue(strings.TrimPrefix(a.Target, "docker-id:")))
+	case "database":
+		return fmt.Sprintf("Scope: database on %s admits every database and login on the server at %s, as far as the kit's credentials allow. Conveyor cannot narrow this to one database, schema, or table.", a.Binding, verificationValue(a.Target))
+	}
+	return ""
+}
+
 // confirmVerificationRequest shows the exact request before the deliberate
 // operator act and requires --yes or an interactive "yes". It writes to stderr
 // so stdout carries only the receipt.
@@ -232,6 +255,11 @@ func confirmVerificationRequest(cmd *cobra.Command, title string, request store.
 	out := cmd.ErrOrStderr()
 	encoded, _ := json.MarshalIndent(request, "  ", "  ")
 	fmt.Fprintf(out, "%s:\n  %s\n", title, encoded)
+	for _, a := range request.Actions {
+		if line := verificationScopeLine(a); line != "" {
+			fmt.Fprintln(out, line)
+		}
+	}
 	if yes {
 		return nil
 	}
@@ -294,6 +322,9 @@ func renderVerificationPermissionView(w io.Writer, v store.VerificationPermissio
 				required = "required"
 			}
 			fmt.Fprintf(w, "    action       %s binding %s (%s; %s)\n", a.Kind, verificationBindingLabel(a.Binding), required, target)
+			if line := verificationScopeLine(core.VerificationPermission{Kind: a.Kind, Binding: verificationBindingLabel(a.Binding), Target: "<granted target>"}); line != "" {
+				fmt.Fprintf(w, "    scope        %s\n", line)
+			}
 		}
 		for _, p := range row.Prerequisites {
 			fmt.Fprintf(w, "    prerequisite %s %s binding %s\n", p.ID, p.Kind, verificationValue(p.EnvironmentBinding))
@@ -318,6 +349,9 @@ func renderVerificationGrant(w io.Writer, g store.VerificationPermissionGrantVie
 	}
 	for _, a := range g.Actions {
 		fmt.Fprintf(w, "    action       %s binding %s target %s\n", a.Kind, a.Binding, verificationValue(a.Target))
+		if line := verificationScopeLine(a); line != "" {
+			fmt.Fprintf(w, "    scope        %s\n", line)
+		}
 	}
 	for _, r := range g.Revisions {
 		fmt.Fprintf(w, "    revision     %s @ %s\n", r.Repository, r.SHA)

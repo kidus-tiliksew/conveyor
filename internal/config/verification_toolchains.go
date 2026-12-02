@@ -27,12 +27,14 @@ const (
 	toolchainCacheDirectory
 	toolchainPathList
 	toolchainFileOrOff
+	toolchainDockerHost
 )
 
 // verificationToolchainSettings is the closed tool-setting schema. It has no
 // generic passthrough, so factory, forge, session, provider credential,
 // shell-startup and loader-injection variables cannot be configured.
 var verificationToolchainSettings = map[string]toolchainSettingKind{
+	"DOCKER_HOST":      toolchainDockerHost,
 	"GOPATH":           toolchainPathList,
 	"GOROOT":           toolchainDirectory,
 	"GOENV":            toolchainFileOrOff,
@@ -99,6 +101,15 @@ func (t VerificationToolchain) Validate() error {
 		switch kind {
 		case toolchainPathList:
 			err = validateToolchainPathList(value)
+		case toolchainDockerHost:
+			// Only a local unix socket endpoint; tcp://, ssh:// and bare paths
+			// refuse (component-verification-runner invariant 42).
+			path, ok := strings.CutPrefix(value, "unix://")
+			if !ok {
+				err = fmt.Errorf("unix:// followed by an absolute socket path required")
+			} else {
+				err = validateToolchainPath(path)
+			}
 		case toolchainFileOrOff:
 			if value != "off" {
 				err = validateToolchainPath(value)

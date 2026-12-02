@@ -30,3 +30,34 @@ func TestKitPermissionLocalScope(t *testing.T) {
 		t.Fatal("cross-binding grant accepted")
 	}
 }
+
+// case: BC-26, BC-27 (a kit_permissions record accepts container_use and
+// database on one binding, and refuses a malformed target or the container kind)
+func TestKitPermissionBoundContainerTargets(t *testing.T) {
+	id := strings.Repeat("a1", 32)
+	grant := func(actions ...verification.VerificationPermission) KitPermissionGrant {
+		return KitPermissionGrant{Server: "https://factory.test", Workspace: "demo", Repository: "repo", Binding: "pg", Actions: actions}
+	}
+	ok := grant(verification.VerificationPermission{Kind: "container_use", Binding: "pg", Target: "docker-id:" + id}, verification.VerificationPermission{Kind: "database", Binding: "pg", Target: "postgres://127.0.0.1:54322"})
+	if err := ok.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []verification.VerificationPermission{
+		{Kind: "container_use", Binding: "pg", Target: "docker-id:" + id[:12]},
+		{Kind: "container_use", Binding: "pg", Target: "docker-id:" + strings.ToUpper(id)},
+		{Kind: "container_use", Binding: "pg", Target: "docker-id:pg-main"},
+		{Kind: "container_use", Binding: "pg", Target: id},
+		{Kind: "database", Binding: "pg", Target: "postgres://localhost:5432"},
+		{Kind: "database", Binding: "pg", Target: "postgres://127.0.0.1"},
+		{Kind: "database", Binding: "pg", Target: "postgres://u:p@127.0.0.1:5432"},
+		{Kind: "database", Binding: "pg", Target: "postgres://127.0.0.1:5432/db"},
+		{Kind: "database", Binding: "pg", Target: "postgres://10.0.0.5:5432"},
+		{Kind: "database", Binding: "pg", Target: "redis://127.0.0.1:6379"},
+		{Kind: "database", Binding: "pg", Target: "postgres://127.0.0.1:5432?x=1"},
+		{Kind: "container", Binding: "pg", Target: "docker-id:" + id},
+	} {
+		if err := grant(bad).Validate(); err == nil {
+			t.Errorf("malformed %s target %q accepted", bad.Kind, bad.Target)
+		}
+	}
+}

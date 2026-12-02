@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -702,6 +703,13 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	if err != nil {
 		return err
 	}
+	// The Docker keys are reserved for every exercise, so no input may take
+	// one of their names (component-verification-runner invariant 42).
+	for _, input := range e.Inputs {
+		if slices.Contains(kitDockerKeys, input.Name) {
+			return fmt.Errorf("input %s is reserved for the runner's Docker endpoint; no attempt was started", input.Name)
+		}
+	}
 	environment := core.VerificationEnvironment{Target: v.task.Repo, OS: runtime.GOOS, Architecture: runtime.GOARCH, Runtime: runtime.Version(), Deployment: "unknown", Attributes: map[string]string{"external_state": "unknown"}}
 	startKey := "runner-" + fmt.Sprintf("%x", sha256.Sum256(core.JSONPayload(subject.Subject)))
 	if v.retryKey != "" {
@@ -737,6 +745,20 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	}
 	for key, value := range toolchain.attributes(tools) {
 		environment.Attributes[key] = value
+	}
+	if bound := kitBoundContainers(actions); len(bound) > 0 {
+		// The read-only bound-container check runs after toolchain preflight
+		// and before start_verification_attempt and operation registration
+		// (component-verification-runner invariants 41 and 42).
+		endpoint := toolchain.dockerEndpoint()
+		name := core.VerificationOperationSubject(subject.Subject)
+		if err = kitDockerEndpointCheck(name, endpoint); err != nil {
+			return kitAdmissionActions(&kitAdmissionError{err}, e)
+		}
+		if err = kitInspectBoundContainers(ctx, name, toolchain, tools.docker, endpoint, attemptRoot, bound); err != nil {
+			return kitAdmissionActions(&kitAdmissionError{err}, e)
+		}
+		environment.Attributes["docker_endpoint"] = endpoint
 	}
 	v.toolchain, v.tools = &toolchain, &tools
 	var receipt store.VerificationReceipt

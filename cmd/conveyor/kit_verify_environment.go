@@ -26,6 +26,17 @@ var kitDefaultSearchPaths = []string{"/usr/local/bin", "/usr/bin", "/bin"}
 // input or credential fields may supply them.
 var kitRunnerEnvironmentKeys = []string{"CONVEYOR_KIT_OPERATIONS", "CONVEYOR_KIT_ATTEMPT_DIR", "CONVEYOR_KIT_UI_HOST", "CONVEYOR_KIT_UI_PORT"}
 
+// kitDockerKeys select a Docker endpoint, context, configuration or TLS
+// material. They are reserved for every exercise: no binding, credential
+// handle, input or other supplied child key may carry one. Only the runner
+// sets DOCKER_HOST, and only for an exercise with a bound container
+// (component-verification-runner invariant 42).
+var kitDockerKeys = []string{"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH"}
+
+// kitDefaultDockerEndpoint is the endpoint used when the toolchain record
+// configures no DOCKER_HOST setting.
+const kitDefaultDockerEndpoint = "unix:///var/run/docker.sock"
+
 // kitOperatorConfigSources are the local configuration sources an operator
 // selects explicitly or by user default. Only these may supply
 // verification_toolchains or kit_permissions records (req-verification-kits
@@ -111,6 +122,9 @@ type kitToolResolution struct {
 	entrypoint    *kitResolvedTool
 	prerequisites []kitResolvedTool
 	ui            *kitResolvedTool
+	// docker is resolved only for an exercise with a bound container; nil
+	// there means docker is missing from the search path.
+	docker        *kitResolvedTool
 	configuration []kitConfiguredLocation
 }
 
@@ -196,6 +210,11 @@ func (t kitToolchain) environment(attemptDir string) []string {
 	env := []string{"PATH=" + t.searchPath(), "LANG=C.UTF-8", "HOME=" + home, "TMPDIR=" + attemptDir}
 	keys := make([]string, 0, len(t.settings))
 	for key := range t.settings {
+		// The Docker endpoint reaches a process only through the runner's
+		// own bound-container delivery, never as a profile setting.
+		if key == "DOCKER_HOST" {
+			continue
+		}
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
@@ -205,11 +224,23 @@ func (t kitToolchain) environment(attemptDir string) []string {
 	return env
 }
 
+// dockerEndpoint is the Docker endpoint for a bound-container exercise: the
+// configured DOCKER_HOST setting or the default local socket.
+func (t kitToolchain) dockerEndpoint() string {
+	if endpoint := t.settings["DOCKER_HOST"]; endpoint != "" {
+		return endpoint
+	}
+	return kitDefaultDockerEndpoint
+}
+
 // checkEnvironmentKeys refuses approved input, credential or binding fields
 // that would collide with a toolchain or runner-owned key.
 func (t kitToolchain) checkEnvironmentKeys(env []string) error {
 	reserved := map[string]bool{}
 	for _, key := range kitRunnerEnvironmentKeys {
+		reserved[key] = true
+	}
+	for _, key := range kitDockerKeys {
 		reserved[key] = true
 	}
 	for _, entry := range t.environment(string(filepath.Separator)) {
@@ -363,9 +394,14 @@ func (t kitToolchain) preflight(subject string, e verification.Exercise, cwd str
 		}
 		return &kitResolvedTool{role: role, label: label, name: name, path: path, digest: digest}, nil
 	}
+	// A bare docker the bound-container check needs is refused by that check,
+	// which names the binding, the container and the remedy, even when the
+	// entrypoint or a prerequisite names it first (component-verification-runner
+	// invariant 41). The check runs before start_verification_attempt.
+	boundDocker := func(name string) bool { return name == "docker" && kitExerciseHasBoundContainer(e) }
 	if len(e.Argv) > 0 {
 		tool, err := resolve("entrypoint", "entrypoint", e.Argv[0], cwd)
-		if err != nil {
+		if err != nil && !boundDocker(e.Argv[0]) {
 			return out, err
 		}
 		out.entrypoint = tool
@@ -376,6 +412,9 @@ func (t kitToolchain) preflight(subject string, e verification.Exercise, cwd str
 		}
 		tool, err := resolve("prerequisite_"+p.ID, "executable prerequisite "+p.ID, p.EnvironmentBinding, cwd)
 		if err != nil {
+			if boundDocker(p.EnvironmentBinding) {
+				continue
+			}
 			return out, err
 		}
 		out.prerequisites = append(out.prerequisites, *tool)
@@ -386,6 +425,18 @@ func (t kitToolchain) preflight(subject string, e verification.Exercise, cwd str
 			return out, err
 		}
 		out.ui = tool
+	}
+	if kitExerciseHasBoundContainer(e) {
+		// A missing docker is refused by the bound-container check, which
+		// names the binding and container (component-verification-runner
+		// invariant 41).
+		if path, err := t.lookPath("docker", cwd); err == nil {
+			digest, err := kitToolDigest(path)
+			if err != nil {
+				return out, t.refuse(subject, "docker executable cannot be read for its digest")
+			}
+			out.docker = &kitResolvedTool{role: "docker", label: "docker executable", name: "docker", path: path, digest: digest}
+		}
 	}
 	return out, nil
 }
@@ -406,6 +457,10 @@ func kitAccessibleDirectory(path string, writable bool) bool {
 
 func kitCheckSetting(key, value string) error {
 	switch {
+	case key == "DOCKER_HOST":
+		// The socket check depends on the exercise; run checks it only for a
+		// bound container.
+		return nil
 	case key == "GOENV":
 		if value == "off" {
 			return nil
@@ -439,6 +494,9 @@ func (r kitToolResolution) tools() []kitResolvedTool {
 	all = append(all, r.prerequisites...)
 	if r.ui != nil {
 		all = append(all, *r.ui)
+	}
+	if r.docker != nil {
+		all = append(all, *r.docker)
 	}
 	return all
 }
