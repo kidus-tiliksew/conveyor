@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,6 +69,51 @@ func runVerificationPermissions(t *testing.T, x Fixture) {
 		}
 		if run.GrantSnapshot == nil || len(run.LocalActions) != 1 || !reflect.DeepEqual(run.EffectiveActions, actions) {
 			t.Fatal("intersection snapshot absent")
+		}
+	})
+	// BC-P1 to BC-P3 (component-verification-runner invariant 4): a bound
+	// container's container_use and database actions are granted and admitted
+	// together, and a start missing one kind or naming another target is
+	// refused. Nothing here starts a container or opens a database connection.
+	t.Run("BoundContainerPairGrantAndStart", func(t *testing.T) {
+		v := newVerificationFixture(t, x, true)
+		obligation := store.VerificationObligation{ID: "bound-" + v.access.TaskID, Description: "use an existing container", Sources: []store.VerificationCitation{{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}}, Contract: verification.Exercise{ID: "bound", Kind: "script", Argv: []string{"fixture"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "reconciliation_required", Permissions: []verification.Permission{{Kind: "container_use", TargetBinding: "db"}, {Kind: "database", TargetBinding: "db"}}, Operations: []verification.Operation{{ID: "seed", TargetBinding: "db", Reconciliation: &verification.Entrypoint{Argv: []string{"reconcile"}, TimeoutSeconds: 30}}}}}
+		registered := v.apply(t, store.VerificationCommand{Kind: store.VerificationRegisterObligation, Obligation: &obligation})
+		subject := core.VerificationSubject{Kind: "ordinary", ObligationID: obligation.ID, ContractDigest: registered.Digest}
+		use := core.VerificationPermission{Kind: "container_use", Binding: "db", Target: "docker-id:" + strings.Repeat("b", 64)}
+		database := core.VerificationPermission{Kind: "database", Binding: "db", Target: "mysql://[::1]:3306"}
+		actions := []core.VerificationPermission{use, database}
+		grant := GrantVerificationFixture(t, x.Backend, x.Context, v.access.TaskID, v.access.WorkOrderID, v.contextID, "bound-grant", subject, actions)
+		start := func(key string, effective []core.VerificationPermission) store.VerificationCommand {
+			return store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: key, Attempt: &store.VerificationAttempt{Subject: subject, GrantID: grant, EffectiveActions: effective, LocalActions: effective, SafeInputs: map[string]json.RawMessage{}}}
+		}
+		otherTarget := use
+		otherTarget.Target = "docker-id:" + strings.Repeat("c", 64)
+		for name, effective := range map[string][]core.VerificationPermission{
+			"BC-P2 missing database":      {use},
+			"BC-P2 missing container_use": {database},
+			"BC-P3 unequal target":        {otherTarget, database},
+		} {
+			before := verificationPublicState(t, &v)
+			if _, err := x.Backend.ApplyVerification(v.ctx, v.command(start("refused", effective))); !errors.Is(err, store.ErrVerificationAccess) {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if !reflect.DeepEqual(before, verificationPublicState(t, &v)) {
+				t.Fatalf("%s: refusal mutated aggregate", name)
+			}
+		}
+		admitted := v.apply(t, start("bound-start", actions))
+		if !admitted.LaunchAuthorized {
+			t.Fatal("bound pair start not admitted")
+		}
+		var run store.VerificationAttempt
+		for _, a := range v.snapshot(t).Attempts {
+			if a.ID == admitted.ID {
+				run = a
+			}
+		}
+		if !reflect.DeepEqual(run.EffectiveActions, actions) {
+			t.Fatalf("effective actions = %+v", run.EffectiveActions)
 		}
 	})
 	t.Run("ExpiredClaimCannotGrantOrReconcile", func(t *testing.T) {

@@ -162,6 +162,19 @@ func (e Exercise) AssertionIDs() []string {
 	return ids
 }
 
+// BoundContainer reports whether the exercise declares a container_use
+// permission on binding: the single definition of a bound container
+// (component-verification-kit-contract invariant 26; component-verification-service
+// invariant 23).
+func (e Exercise) BoundContainer(binding string) bool {
+	for _, p := range e.Permissions {
+		if p.Kind == "container_use" && p.TargetBinding == binding {
+			return true
+		}
+	}
+	return false
+}
+
 type Prerequisite struct {
 	ID                 string `yaml:"id" json:"id"`
 	Kind               string `yaml:"kind" json:"kind"`
@@ -694,6 +707,19 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 				if v.TargetBinding == "" {
 					add(f+".target_binding", "required binding")
 				}
+			case "container_use", "database":
+				// Existing-target permissions (component-verification-kit-contract invariant 26).
+				if !schema2 {
+					add(f+".kind", v.Kind+" requires schema_version 2")
+				}
+				if v.TargetBinding == "" {
+					add(f+".target_binding", "required binding")
+				}
+				if v.Path != "" {
+					add(f+".path", "path forbidden")
+				}
+			case "container":
+				add(f+".kind", "container permission refused: no kind admits a container the exercise creates or removes")
 			case "operator_interaction":
 			default:
 				add(f+".kind", "unknown permission kind")
@@ -701,6 +727,31 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 			if v.TargetBinding != "" {
 				bindings[v.TargetBinding] = true
 			}
+		}
+		bound := false
+		boundKinds := map[[2]string]bool{}
+		for j, v := range e.Permissions {
+			f := fmt.Sprintf("%s.permissions[%d]", ep, j)
+			if v.TargetBinding == "" || !e.BoundContainer(v.TargetBinding) {
+				if v.Kind == "database" && v.TargetBinding != "" {
+					add(f+".target_binding", "database permission requires a container_use permission on the same binding")
+				}
+				continue
+			}
+			bound = true
+			switch v.Kind {
+			case "network":
+				add(f+".kind", "network permission forbidden on a bound container binding")
+			case "container_use", "database":
+				key := [2]string{v.Kind, v.TargetBinding}
+				if boundKinds[key] {
+					add(f+".kind", "duplicate "+v.Kind+" permission on a bound container binding")
+				}
+				boundKinds[key] = true
+			}
+		}
+		if bound && e.RetryPolicy == "safe_to_replay" {
+			add(ep+".retry_policy", "safe_to_replay forbidden on an exercise that declares a bound container")
 		}
 		seen = map[string]bool{}
 		for j, v := range e.Prerequisites {
@@ -744,7 +795,9 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 			if !bindings[o.TargetBinding] {
 				add(f+".target_binding", "must name a permission binding")
 			}
-			if e.RetryPolicy == "reconciliation_required" && o.Reconciliation == nil {
+			if o.Reconciliation == nil && e.BoundContainer(o.TargetBinding) {
+				add(f+".reconciliation", "required entrypoint for an operation on a bound container")
+			} else if e.RetryPolicy == "reconciliation_required" && o.Reconciliation == nil {
 				add(f+".reconciliation", "required entrypoint")
 			}
 			if o.Reconciliation != nil {

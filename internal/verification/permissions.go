@@ -64,6 +64,18 @@ func NormalizeVerificationPermissions(input []VerificationPermission) ([]Verific
 			if p.Target != "" {
 				return nil, fmt.Errorf("permission operator_interaction: target forbidden")
 			}
+		case "container_use":
+			if !dockerContainerID(p.Target) {
+				return nil, fmt.Errorf("permission container_use: docker-id:<64 lowercase hexadecimal> required")
+			}
+		case "database":
+			target, ok := loopbackDatabaseTarget(p.Target)
+			if !ok {
+				return nil, fmt.Errorf("permission database: postgres:// or mysql:// loopback IP literal with explicit port required")
+			}
+			p.Target = target
+		case "container":
+			return nil, fmt.Errorf("permission container: no kind admits a container the exercise creates or removes")
 		default:
 			return nil, fmt.Errorf("permission %d: unknown action", i)
 		}
@@ -83,6 +95,56 @@ func NormalizeVerificationPermissions(input []VerificationPermission) ([]Verific
 		return a.Target < b.Target
 	})
 	return out, nil
+}
+
+// dockerContainerID accepts only docker-id: followed by a full 64-character
+// lowercase hexadecimal container ID (component-verification-runner
+// invariant 3). Short IDs, names, and other spellings are refused, never
+// canonicalized.
+func dockerContainerID(target string) bool {
+	id, ok := strings.CutPrefix(target, "docker-id:")
+	if !ok || len(id) != 64 {
+		return false
+	}
+	for _, c := range id {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// loopbackDatabaseTarget returns the canonical postgres:// or mysql:// target
+// for a loopback IP literal with an explicit port, refusing user info, a path,
+// a query, a fragment, a host name, and a zoned or non-loopback address
+// (component-verification-runner invariant 3).
+func loopbackDatabaseTarget(target string) (string, bool) {
+	if strings.ContainsAny(target, "?#") {
+		return "", false
+	}
+	u, err := url.Parse(target)
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "mysql") || u.Opaque != "" || u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	ip := net.ParseIP(u.Hostname())
+	if ip == nil || !ip.IsLoopback() {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" || port[0] == '0' || len(port) > 5 {
+		return "", false
+	}
+	n := 0
+	for _, c := range port {
+		if c < '0' || c > '9' {
+			return "", false
+		}
+		n = n*10 + int(c-'0')
+	}
+	if n < 1 || n > 65535 {
+		return "", false
+	}
+	return u.Scheme + "://" + net.JoinHostPort(ip.String(), port), true
 }
 
 func VerificationBindingName(s string) bool {

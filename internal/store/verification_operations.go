@@ -64,6 +64,10 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 			return err
 		}
 		v.RetryPolicy = contract.RetryPolicy
+		// An operation on a bound container belongs to one attempt, decided by
+		// the frozen contract only, never by request fields
+		// (component-verification-service invariant 23).
+		attemptScoped := contract.BoundContainer(v.Target)
 		if (v.IdempotencyScope == "") != v.IdempotencyValidUntil.IsZero() {
 			return ErrVerificationInvalid
 		}
@@ -98,6 +102,12 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 				if old.ContextID == c.ContextID && old.RunID == c.RunID {
 					return nil
 				}
+				// A later attempt resending an earlier attempt's key is a changed
+				// request: it neither reuses nor extends the earlier record
+				// (component-verification-service invariants 6 and 23).
+				if attemptScoped {
+					return ErrVerificationConflict
+				}
 				if old.Original.ContextID == "" || !sameVerificationAuthority(old.Original, binding) {
 					return ErrVerificationConflict
 				}
@@ -119,7 +129,14 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 				out.Rows = append(out.Rows, row)
 				return nil
 			}
-			if old.SubjectKey == v.SubjectKey && old.StepID == v.StepID && old.Target == v.Target && (!verificationOperationResolved(row.State) || (row.TaskID == c.Access.TaskID && sameVerificationAuthority(old.Original, binding) && old.InputDigest == v.InputDigest)) {
+		}
+		// The key decides first, so the result never depends on row order.
+		for _, row := range rows {
+			if row.Table != "verification_operations" {
+				continue
+			}
+			old := verificationDecode[VerificationOperation](row)
+			if old.SubjectKey == v.SubjectKey && old.StepID == v.StepID && old.Target == v.Target && (!verificationOperationResolved(row.State) || (!attemptScoped && row.TaskID == c.Access.TaskID && sameVerificationAuthority(old.Original, binding) && old.InputDigest == v.InputDigest)) {
 				if old.InputDigest != v.InputDigest {
 					return ErrVerificationConflict
 				}
