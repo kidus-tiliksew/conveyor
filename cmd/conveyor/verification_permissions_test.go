@@ -5,8 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +32,7 @@ type verificationCLIFixture struct {
 	orderID, contextID      string
 	operatorPAT, viewerPAT  string
 	subject, networkSubject core.VerificationSubject
+	boundSubject            core.VerificationSubject
 }
 
 // newVerificationCLIFixture serves the real HTTP handler over local HTTP with
@@ -69,6 +77,7 @@ func newVerificationCLIFixture(t *testing.T) verificationCLIFixture {
 	}
 	f.subject = register("ordinary", nil)
 	f.networkSubject = register("network", []verification.Permission{{Kind: "network", TargetBinding: "api"}})
+	f.boundSubject = register("bound", []verification.Permission{{Kind: "container_use", TargetBinding: "pg"}, {Kind: "database", TargetBinding: "pg"}})
 	if _, err := b.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Test", Email: "owner@example.test", DisplayName: "Owner"}, "cli-operator-token"); err != nil {
 		t.Fatal(err)
 	}
@@ -243,6 +252,199 @@ func TestParseVerificationAction(t *testing.T) {
 	for _, raw := range []string{"network", "network:api", "operator_interaction:repo=x", ":a=b"} {
 		if _, err := parseVerificationAction(raw); err == nil {
 			t.Fatalf("%s accepted", raw)
+		}
+	}
+}
+
+// case: BC-25, BC-29, BC-30, BC-31, BC-32 (bound-container grants through the
+// real handler: exact targets, the kind-naming warning, and the whole-server
+// scope lines on every human surface and none in JSON)
+func TestVerificationPermissionsCLIBoundContainerGrant(t *testing.T) {
+	f := newVerificationCLIFixture(t)
+	id := strings.Repeat("a1", 32)
+	container := "container_use:pg=docker-id:" + id
+	database := "database:pg=postgres://127.0.0.1:54322"
+	containerScope := "Scope: container_use on pg lets the admitted kit run any command inside container"
+	databaseScope := "Scope: database on pg admits every database and login on the server"
+	prompt := "Send this request? Type yes to continue"
+	for _, tc := range []struct {
+		name     string
+		actions  []string
+		scopes   []string
+		absent   []string
+		warnings []string
+	}{
+		{"container only", []string{container}, []string{containerScope}, []string{databaseScope}, []string{"no database action supplied for required binding pg"}},
+		{"database only", []string{database}, []string{databaseScope}, []string{containerScope}, []string{"no container_use action supplied for required binding pg"}},
+		{"both", []string{container, database}, []string{containerScope, databaseScope}, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"grant", f.orderID, "--subject", "ordinary:bound", "--request-key", "bound-" + tc.name}
+			for _, a := range tc.actions {
+				args = append(args, "--action", a)
+			}
+			out, err := runVerificationCLI(t, f.operatorPAT, "no\n", args...)
+			if err == nil {
+				t.Fatalf("declined grant sent:\n%s", out)
+			}
+			for _, scope := range tc.scopes {
+				if strings.Count(out, scope) != 1 || strings.Index(out, scope) > strings.Index(out, prompt) {
+					t.Fatalf("scope line %q not printed once before the prompt:\n%s", scope, out)
+				}
+			}
+			for _, scope := range tc.absent {
+				if strings.Contains(out, scope) {
+					t.Fatalf("scope line for an absent kind:\n%s", out)
+				}
+			}
+			for _, w := range tc.warnings {
+				if !strings.Contains(out, w) {
+					t.Fatalf("warning lacks %q:\n%s", w, out)
+				}
+			}
+			for _, word := range []string{"sandbox", "confine", "isolat", "restrict", "limit"} {
+				if strings.Contains(strings.ToLower(out), word) {
+					t.Fatalf("scope text calls the grant a %s:\n%s", word, out)
+				}
+			}
+		})
+	}
+	if view, _ := newClient().verificationPermissionView(f.orderID, ""); len(view.Grants) != 0 {
+		t.Fatal("declined confirmation created a grant")
+	}
+	// BC-25: the request carries the actions as typed, in the order typed;
+	// local validation does not canonicalize or sort them. The preview shows
+	// them, and the body that reaches the server carries the same bytes.
+	mysql := "database:pg=mysql://[0:0:0:0:0:0:0:1]:3307"
+	out, _ := runVerificationCLI(t, f.operatorPAT, "no\n", "grant", f.orderID, "--subject", "ordinary:bound", "--action", mysql, "--action", container, "--request-key", "bound-bytes")
+	typed, first := strings.Index(out, `"target": "mysql://[0:0:0:0:0:0:0:1]:3307"`), strings.Index(out, `"target": "docker-id:`+id+`"`)
+	if typed < 0 || first < 0 || typed > first || strings.Contains(out, "mysql://[::1]:3307") {
+		t.Fatalf("request does not carry the typed actions in order:\n%s", out)
+	}
+	out, err := runVerificationCLI(t, f.operatorPAT, "", "inspect", f.orderID)
+	if err != nil || !strings.Contains(out, "scope        "+containerScope) || !strings.Contains(out, "scope        "+databaseScope) {
+		t.Fatalf("inspect slots lack scope lines: %v\n%s", err, out)
+	}
+	// BC-32: --json output decodes strictly into the unchanged public types
+	// and re-encodes to the same bytes, so no scope field, prose or wrapper
+	// was added.
+	if out, err = runVerificationCLI(t, f.operatorPAT, "", "inspect", f.orderID, "--json"); err != nil || strings.Contains(out, "Scope:") {
+		t.Fatalf("JSON inspect gained scope text: %v\n%s", err, out)
+	}
+	assertPublicJSON(t, out, &store.VerificationPermissionView{})
+	// With --yes the disclosure still prints; the human receipt repeats it.
+	out, err = runVerificationCLI(t, f.operatorPAT, "", "grant", f.orderID, "--subject", "ordinary:bound", "--action", container, "--action", database, "--request-key", "bound-yes", "--yes")
+	if err != nil || strings.Count(out, containerScope) != 2 || strings.Count(out, databaseScope) != 2 {
+		t.Fatalf("--yes grant scope lines: %v\n%s", err, out)
+	}
+	view, err := newClient().verificationPermissionView(f.orderID, "")
+	if err != nil || len(view.Grants) != 1 {
+		t.Fatalf("grant not read back: %v", err)
+	}
+	targets := map[string]string{}
+	for _, a := range view.Grants[0].Actions {
+		targets[a.Kind] = a.Target
+	}
+	if targets["container_use"] != "docker-id:"+id || targets["database"] != "postgres://127.0.0.1:54322" {
+		t.Fatalf("targets changed: %v", targets)
+	}
+	out, err = runVerificationCLI(t, f.operatorPAT, "", "grant", f.orderID, "--subject", "ordinary:bound", "--action", container, "--action", database, "--request-key", "bound-json", "--yes", "--json")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	receipt := out[:strings.Index(out, "\n")]
+	if strings.Contains(receipt, "Scope:") {
+		t.Fatalf("JSON receipt: %s", receipt)
+	}
+	assertPublicJSON(t, receipt, &store.VerificationPermissionGrantView{})
+	out, err = runVerificationCLI(t, f.operatorPAT, "", "revoke", f.orderID, "--grant-id", view.Grants[0].ID, "--reason", "fixture", "--request-key", "bound-revoke", "--yes")
+	if err != nil || !strings.Contains(out, containerScope) || !strings.Contains(out, databaseScope) {
+		t.Fatalf("revoke receipt lacks scope lines: %v\n%s", err, out)
+	}
+	sent := captureVerificationPosts(t)
+	_, _ = runVerificationCLI(t, f.operatorPAT, "", "grant", f.orderID, "--subject", "ordinary:bound", "--action", mysql, "--action", container, "--request-key", "bound-sent", "--yes")
+	wantSent := []core.VerificationPermission{{Kind: "database", Binding: "pg", Target: "mysql://[0:0:0:0:0:0:0:1]:3307"}, {Kind: "container_use", Binding: "pg", Target: "docker-id:" + id}}
+	var grants []store.VerificationPermissionRequest
+	for _, body := range *sent {
+		var request store.VerificationPermissionRequest
+		if json.Unmarshal(body, &request) == nil && request.RequestKey == "bound-sent" {
+			grants = append(grants, request)
+		}
+	}
+	if len(grants) != 1 || !slices.Equal(grants[0].Actions, wantSent) {
+		t.Fatalf("outgoing grant request actions: %+v", grants)
+	}
+}
+
+// captureVerificationPosts routes the CLI through a recording proxy to the
+// fixture server and returns the bodies of the requests it forwarded.
+func captureVerificationPosts(t *testing.T) *[][]byte {
+	t.Helper()
+	target, err := url.Parse(os.Getenv("CONVEYOR_ADDR"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	bodies := &[][]byte{}
+	forward := httputil.NewSingleHostReverseProxy(target)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		*bodies = append(*bodies, body)
+		mu.Unlock()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	t.Setenv("CONVEYOR_ADDR", proxy.URL)
+	return bodies
+}
+
+// assertPublicJSON requires raw to decode into v with no unknown field and to
+// equal the encoding of v byte for byte after compaction.
+func assertPublicJSON(t *testing.T, raw string, v any) {
+	t.Helper()
+	decoder := json.NewDecoder(strings.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		t.Fatalf("JSON output does not match its public type: %v\n%s", err, raw)
+	}
+	want, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bytes.Buffer
+	if err := json.Compact(&got, []byte(strings.TrimSpace(raw))); err != nil || !bytes.Equal(got.Bytes(), want) {
+		t.Fatalf("JSON output differs from its public encoding: %v\ngot  %s\nwant %s", err, got.Bytes(), want)
+	}
+}
+
+// case: BC-26, BC-27 (malformed targets and the container kind refuse before
+// any request; the container refusal names the kind to use instead)
+func TestVerificationPermissionsCLIBoundContainerRefusals(t *testing.T) {
+	t.Setenv("CONVEYOR_ADDR", "http://127.0.0.1:1")
+	id := strings.Repeat("a1", 32)
+	out, err := runVerificationCLI(t, "token", "", "grant", "order", "--subject", "ordinary:bound", "--action", "container:pg=docker-id:"+id, "--request-key", "bad", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "kind container is not accepted; use container_use:<binding>=docker-id:<full id>") {
+		t.Fatalf("container kind refusal lacks its remedy: %v\n%s", err, out)
+	}
+	for _, action := range []string{
+		"container:pg=docker-id:" + id,
+		"container_use:pg=docker-id:" + id[:12],
+		"container_use:pg=docker-id:" + strings.ToUpper(id),
+		"container_use:pg=docker-id:pg-main",
+		"container_use:pg=" + id,
+		"database:pg=postgres://localhost:5432",
+		"database:pg=postgres://127.0.0.1",
+		"database:pg=postgres://u:p@127.0.0.1:5432",
+		"database:pg=postgres://127.0.0.1:5432/db",
+		"database:pg=postgres://10.0.0.5:5432",
+		"database:pg=redis://127.0.0.1:6379",
+		"database:pg=postgres://127.0.0.1:5432?x=1",
+	} {
+		out, err := runVerificationCLI(t, "token", "", "grant", "order", "--subject", "ordinary:bound", "--action", action, "--request-key", "bad", "--yes")
+		if err == nil || !strings.Contains(err.Error(), "--action") || strings.Contains(out+err.Error(), "127.0.0.1:1") {
+			t.Fatalf("%s: refused late or not at all: %v\n%s", action, err, out)
 		}
 	}
 }

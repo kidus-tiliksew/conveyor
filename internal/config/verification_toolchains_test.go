@@ -45,6 +45,12 @@ func TestVerificationToolchainValidation(t *testing.T) {
 	if err := validToolchain().Validate(); err != nil {
 		t.Fatal(err)
 	}
+	// case: BC-17 (a unix:// socket with a literal absolute path is accepted)
+	docker := validToolchain()
+	docker.Settings["DOCKER_HOST"] = "unix:///run/user/1000/docker.sock"
+	if err := docker.Validate(); err != nil {
+		t.Fatal(err)
+	}
 	long := "/" + strings.Repeat("a", MaxVerificationToolchainPathBytes)
 	many := make([]string, MaxVerificationToolchainSearchPaths+1)
 	for i := range many {
@@ -74,6 +80,19 @@ func TestVerificationToolchainValidation(t *testing.T) {
 		"relative GOPATH":      func(t *VerificationToolchain) { t.Settings["GOPATH"] = "go" },
 		"GOENV word":           func(t *VerificationToolchain) { t.Settings["GOENV"] = "on" },
 		"empty setting":        func(t *VerificationToolchain) { t.Settings["GOROOT"] = "" },
+		// case: BC-18 (only unix:// plus a literal absolute path)
+		"tcp DOCKER_HOST":        func(t *VerificationToolchain) { t.Settings["DOCKER_HOST"] = "tcp://127.0.0.1:2375" },
+		"ssh DOCKER_HOST":        func(t *VerificationToolchain) { t.Settings["DOCKER_HOST"] = "ssh://h" },
+		"relative DOCKER_HOST":   func(t *VerificationToolchain) { t.Settings["DOCKER_HOST"] = "unix://relative/sock" },
+		"variable DOCKER_HOST":   func(t *VerificationToolchain) { t.Settings["DOCKER_HOST"] = "unix://$HOME/s" },
+		"tilde DOCKER_HOST":      func(t *VerificationToolchain) { t.Settings["DOCKER_HOST"] = "unix://~/s" },
+		"bare path DOCKER_HOST":  func(t *VerificationToolchain) { t.Settings["DOCKER_HOST"] = "/var/run/docker.sock" },
+		"empty DOCKER_HOST":      func(t *VerificationToolchain) { t.Settings["DOCKER_HOST"] = "" },
+		"DOCKER_CONTEXT setting": func(t *VerificationToolchain) { t.Settings["DOCKER_CONTEXT"] = "/x" },
+		"DOCKER_CONFIG setting":  func(t *VerificationToolchain) { t.Settings["DOCKER_CONFIG"] = "/x" },
+		"DOCKER_TLS setting":     func(t *VerificationToolchain) { t.Settings["DOCKER_TLS"] = "/x" },
+		"DOCKER_TLS_VERIFY":      func(t *VerificationToolchain) { t.Settings["DOCKER_TLS_VERIFY"] = "/x" },
+		"DOCKER_CERT_PATH":       func(t *VerificationToolchain) { t.Settings["DOCKER_CERT_PATH"] = "/x" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			record := validToolchain()

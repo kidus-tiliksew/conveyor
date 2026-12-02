@@ -47,19 +47,30 @@ func kitExerciseActions(e verification.Exercise, root, repository string, local 
 				return nil, nil, nil, err
 			}
 			a.Target = target
-		case "network":
+		case "network", "container_use", "database":
+			// Each resolves exactly one local action of the same kind and
+			// binding (component-verification-runner invariants 17 and 31).
+			noun := "targets"
+			if p.Kind == "network" {
+				noun = "destinations"
+			}
 			for _, g := range local {
 				if g.Kind == p.Kind && g.Binding == p.TargetBinding {
 					if a.Target != "" && a.Target != g.Target {
-						return nil, nil, nil, kitAdmission("network binding %s has ambiguous local destinations", p.TargetBinding)
+						return nil, nil, nil, kitAdmission("%s binding %s has ambiguous local %s", p.Kind, p.TargetBinding, noun)
 					}
 					a.Target = g.Target
 				}
 			}
 			if a.Target == "" {
-				return nil, nil, nil, kitAdmission("missing local grant for network binding %s", p.TargetBinding)
+				return nil, nil, nil, kitAdmission("missing local grant for %s binding %s", p.Kind, p.TargetBinding)
 			}
-			env = append(env, "CONVEYOR_KIT_BINDING_"+strings.ToUpper(strings.ReplaceAll(p.TargetBinding, "-", "_"))+"="+a.Target)
+			switch p.Kind {
+			case "container_use":
+				env = append(env, kitBindingKey("CONVEYOR_KIT_BOUND_CONTAINER_", p.TargetBinding)+"="+kitContainerID(a.Target))
+			default:
+				env = append(env, kitBindingKey("CONVEYOR_KIT_BINDING_", p.TargetBinding)+"="+a.Target)
+			}
 		case "operator_interaction":
 		default:
 			return nil, nil, nil, fmt.Errorf("unknown requested permission %s", p.Kind)
@@ -104,7 +115,7 @@ func kitExerciseActions(e verification.Exercise, root, repository string, local 
 		case "service":
 			found := false
 			for _, a := range actions {
-				if a.Kind == "network" && a.Binding == p.EnvironmentBinding {
+				if (a.Kind == "network" || a.Kind == "database") && a.Binding == p.EnvironmentBinding {
 					found = true
 				}
 			}
@@ -121,6 +132,54 @@ func kitExerciseActions(e verification.Exercise, root, repository string, local 
 		actions = append(actions, verification.VerificationPermission{Kind: "operator_interaction", Binding: repository})
 	}
 	return actions, env, secrets, nil
+}
+
+// kitBindingKey maps a binding to its child environment key: the prefix and
+// the binding in upper case with "-" as "_".
+func kitBindingKey(prefix, binding string) string {
+	return prefix + strings.ToUpper(strings.ReplaceAll(binding, "-", "_"))
+}
+
+// kitContainerID is the granted full container ID without its docker-id:
+// prefix: the one place the prefix is removed.
+func kitContainerID(target string) string {
+	return strings.TrimPrefix(target, "docker-id:")
+}
+
+// kitExerciseHasBoundContainer reports whether the exercise declares any
+// container_use permission.
+func kitExerciseHasBoundContainer(e verification.Exercise) bool {
+	for _, p := range e.Permissions {
+		if p.Kind == "container_use" {
+			return true
+		}
+	}
+	return false
+}
+
+// kitBoundContainer is one existing container an exercise is bound to, with
+// the loopback database target granted on the same binding, if any.
+type kitBoundContainer struct {
+	binding, id, database string
+}
+
+// kitBoundContainers returns each bound container from the resolved local
+// actions, in declaration order.
+func kitBoundContainers(actions []verification.VerificationPermission) []kitBoundContainer {
+	var out []kitBoundContainer
+	for _, a := range actions {
+		if a.Kind != "container_use" {
+			continue
+		}
+		c := kitBoundContainer{binding: a.Binding, id: kitContainerID(a.Target)}
+		for _, d := range actions {
+			if d.Kind == "database" && d.Binding == a.Binding {
+				c.database = d.Target
+			}
+		}
+		out = append(out, c)
+	}
+	return out
 }
 
 type kitBoundedOutput struct {
@@ -307,7 +366,14 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		if err := v.liveFresh(launchCtx, grantID); err != nil {
 			return err
 		}
-		key := fmt.Sprintf("%x", sha256.Sum256(core.JSONPayload([]any{v.task.ID, core.VerificationOperationSubject(subject), op.ID, op.TargetBinding, vc.Revisions})))
+		parts := []any{v.task.ID, core.VerificationOperationSubject(subject), op.ID, op.TargetBinding, vc.Revisions}
+		// An operation on a bound container belongs to one attempt, so its
+		// key covers the run ID; every other key stays byte-identical
+		// (component-verification-runner invariant 19).
+		if e.BoundContainer(op.TargetBinding) {
+			parts = append(parts, runID)
+		}
+		key := fmt.Sprintf("%x", sha256.Sum256(core.JSONPayload(parts)))
 		var receipt store.VerificationReceipt
 		if err := v.rpc.call(launchCtx, "prepare_verification_operation", workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: runID, Action: "prepare", Key: key, StepID: op.ID, Target: op.TargetBinding, InputDigest: store.VerificationSafeInputDigest(v.safeInputValues())}, &receipt); err != nil {
 			return err
@@ -320,7 +386,14 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	connection, _ := json.Marshal(map[string]any{"url": channel.URL + "/operations", "nonce": channel.Nonce, "operations": operations})
 	// Attempt-private HOME/TMPDIR materialization never re-reads configuration
 	// or overwrites an explicit home or setting (component-verification-runner).
-	env, err = kitMergeEnvironment(toolchain.environment(dir), env, []string{"CONVEYOR_KIT_OPERATIONS=" + string(connection), "CONVEYOR_KIT_ATTEMPT_DIR=" + dir})
+	runnerKeys := []string{"CONVEYOR_KIT_OPERATIONS=" + string(connection), "CONVEYOR_KIT_ATTEMPT_DIR=" + dir}
+	if kitExerciseHasBoundContainer(e) {
+		// Only a bound-container exercise gets a Docker endpoint, and only the
+		// one the runner checked; a parent DOCKER_HOST or DOCKER_CONTEXT never
+		// reaches the child (component-verification-runner invariant 42).
+		runnerKeys = append(runnerKeys, "DOCKER_HOST="+toolchain.dockerEndpoint())
+	}
+	env, err = kitMergeEnvironment(toolchain.environment(dir), env, runnerKeys)
 	if err != nil {
 		return v.prelaunchBlocked(launchCtx, dir, runID, grantID, "child environment keys collide")
 	}

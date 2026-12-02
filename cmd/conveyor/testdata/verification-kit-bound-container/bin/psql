@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""Stand-in database client, run only through the stand-in docker's
+container exec. rows.json in STANDIN_STATE_DIR holds the committed markers.
+
+--marker M  runs one transaction that inserts M. scenario.json "psql" picks
+            commit (exit 0), rollback (nothing kept, exit 1), or lost (the
+            commit is kept but the client exits as if the connection dropped).
+--query M   prints 1 when M was committed, else 0.
+"""
+import json
+import os
+import sys
+
+state = os.environ["STANDIN_STATE_DIR"]
+rows_path = os.path.join(state, "rows.json")
+rows = []
+if os.path.exists(rows_path):
+    with open(rows_path) as f:
+        rows = json.load(f)
+mode = "commit"
+if os.path.exists(os.path.join(state, "scenario.json")):
+    with open(os.path.join(state, "scenario.json")) as f:
+        mode = json.load(f).get("psql", "commit")
+
+if len(sys.argv) == 3 and sys.argv[1] == "--query":
+    print("1" if sys.argv[2] in rows else "0")
+    sys.exit(0)
+if len(sys.argv) != 3 or sys.argv[1] != "--marker":
+    sys.exit(64)
+if mode == "rollback":
+    print("ROLLBACK", file=sys.stderr)
+    sys.exit(1)
+rows.append(sys.argv[2])
+tmp = rows_path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(rows, f)
+os.replace(tmp, rows_path)
+if mode == "lost":
+    print("server closed the connection unexpectedly", file=sys.stderr)
+    sys.exit(2)
+print("COMMIT")

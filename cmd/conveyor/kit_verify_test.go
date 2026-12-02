@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,6 +75,20 @@ type kitExecutionFixture struct {
 	// so a test can prove the fixed-point checks (kit_verify_fixed_point_test.go).
 	rpcs             []string
 	refuseRenewAfter int
+	// keys lists each operation registration key in arrival order. Under
+	// uniqueRuns each start gets its own run ID and each new registration key
+	// its own operation ID; unset, run and operation IDs stay fixed
+	// (kit_verify_containers_test.go).
+	keys       []string
+	uniqueRuns bool
+	opIDs      map[string]string
+	signals    []workorder.VerificationOperationRequest
+	prepared   []store.VerificationOperation
+	// unknown lists operations dispatched without completion when the
+	// attempt ended, which the store marks outcome_unknown; reconciled
+	// records each reconcile_verification_operation outcome by operation.
+	unknown    []string
+	reconciled map[string]string
 }
 
 func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecutionFixture {
@@ -167,8 +182,12 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			_ = json.Unmarshal(request.Params.Arguments, &args)
 			f.starts++
 			f.started = append(f.started, args)
-			f.snapshot.Attempts = append(f.snapshot.Attempts, store.VerificationAttempt{ID: "run", ContextID: "context", StartKey: args.StartKey, Subject: args.Subject, GrantID: args.GrantID, State: "running"})
-			result = store.VerificationReceipt{ID: "run", State: "running", LaunchAuthorized: true}
+			runID := "run"
+			if f.uniqueRuns {
+				runID = fmt.Sprintf("run-%d", f.starts)
+			}
+			f.snapshot.Attempts = append(f.snapshot.Attempts, store.VerificationAttempt{ID: runID, ContextID: "context", StartKey: args.StartKey, Subject: args.Subject, GrantID: args.GrantID, State: "running"})
+			result = store.VerificationReceipt{ID: runID, State: "running", LaunchAuthorized: true}
 		case "report_progress":
 			result = f.order
 		case "get_verification_context":
@@ -207,10 +226,54 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			_ = json.Unmarshal(request.Params.Arguments, &args)
 			f.operations = append(f.operations, args.Action)
 			failed = args.Action == "dispatching" && f.refuseDispatch
-			result = store.VerificationReceipt{ID: "operation", State: args.Action, DispatchAuthorized: args.Action == "dispatching" && !failed}
-			if args.Action == "completed" {
+			operationID := "operation"
+			if args.Action == "prepare" {
+				f.keys = append(f.keys, args.Key)
+				if f.uniqueRuns {
+					if f.opIDs == nil {
+						f.opIDs = map[string]string{}
+					}
+					if f.opIDs[args.Key] == "" {
+						f.opIDs[args.Key] = fmt.Sprintf("operation-%d", len(f.opIDs)+1)
+						f.prepared = append(f.prepared, store.VerificationOperation{ID: f.opIDs[args.Key], ContextID: "context", RunID: args.RunID, StepID: args.StepID, Target: args.Target})
+					}
+					operationID = f.opIDs[args.Key]
+					// A replayed key answers with the existing operation and
+					// its state, as the store does.
+					for i := range f.snapshot.Operations {
+						if op := &f.snapshot.Operations[i]; op.ID == operationID {
+							op.Successors = append(op.Successors, core.VerificationBinding{RunID: args.RunID})
+							result = store.VerificationReceipt{ID: operationID, State: "completed"}
+						}
+					}
+				}
+			} else if args.OperationID != "" {
+				operationID = args.OperationID
+			}
+			if result == nil {
+				result = store.VerificationReceipt{ID: operationID, State: args.Action, DispatchAuthorized: args.Action == "dispatching" && !failed}
+			}
+			if args.Action != "prepare" {
+				f.signals = append(f.signals, args)
+			}
+			if args.Action == "completed" && f.uniqueRuns {
+				for _, op := range f.prepared {
+					if op.ID == operationID {
+						op.History = []store.VerificationOperationObservation{{State: "completed"}}
+						f.snapshot.Operations = append(f.snapshot.Operations, op)
+					}
+				}
+			} else if args.Action == "completed" {
 				f.snapshot.Operations = append(f.snapshot.Operations, store.VerificationOperation{ID: "operation", ContextID: "context", RunID: "run", StepID: "create", Target: "fixture", History: []store.VerificationOperationObservation{{State: "completed"}}})
 			}
+		case "reconcile_verification_operation":
+			var args workorder.VerificationReconcileRequest
+			_ = json.Unmarshal(request.Params.Arguments, &args)
+			if f.reconciled == nil {
+				f.reconciled = map[string]string{}
+			}
+			f.reconciled[args.OperationID] = args.Outcome
+			result = store.VerificationReceipt{ID: args.OperationID, State: args.Outcome}
 		case "report_verification_outcome":
 			var args workorder.VerificationOutcomeRequest
 			_ = json.Unmarshal(request.Params.Arguments, &args)
@@ -220,6 +283,15 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 				break
 			}
 			f.outcome = args.State
+			completed := map[string]bool{}
+			for _, s := range f.signals {
+				completed[s.OperationID] = completed[s.OperationID] || s.Action == "completed"
+			}
+			for _, s := range f.signals {
+				if s.Action == "dispatching" && !completed[s.OperationID] && !slices.Contains(f.unknown, s.OperationID) {
+					f.unknown = append(f.unknown, s.OperationID)
+				}
+			}
 			result = store.VerificationReceipt{ID: "run", State: args.State}
 		default:
 			t.Errorf("unexpected runner RPC %s", request.Params.Name)
