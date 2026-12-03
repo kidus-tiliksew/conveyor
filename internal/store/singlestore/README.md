@@ -12,6 +12,8 @@ Most mutable state uses rowstore tables.
 On a new database, eligible tables are created columnstore: history tables and some mutable tables with at most one unique key and no `FOR UPDATE` reader.
 `task_context_proposals` is columnstore although `FOR UPDATE` reads it, because each such read first locks its owning `tasks` or `planning_sessions` row (DEC-139(2)).
 Startup never converts or rekeys an existing table, so an older database keeps its rowstore tables (DEC-139(3)).
+The operator [hybrid columnstore migration](../../../docs/sql/columnstore-migration/README.md) converts an existing database: small hot OLTP tables stay rowstore, and the 12 large blob, verification, and version tables, `artifacts` included, become columnstore.
+`insertArtifactTx` writes with `INSERT IGNORE` rather than `ON DUPLICATE KEY UPDATE id=VALUES(id)`, because columnstore refuses an update of a primary or shard key column.
 `task_event_positions` is a rowstore support table: every transaction that commits a task event advances its workspace row, and the peer check reads it.
 Current audit reads and writes use the operator-created `events_columnstore`, sharded by task ID or a fallback for taskless events.
 Legacy `events` is retained history, not a fallback read/write target.

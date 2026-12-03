@@ -10,6 +10,9 @@ Most application state uses rowstore tables.
 On a new database, startup creates eligible tables as columnstore: history tables and some mutable tables that have at most one unique key and no reader that locks their rows with `FOR UPDATE`.
 `task_context_proposals` is the one exception: it is columnstore although `FOR UPDATE` reads it, because each such read first locks the owning `tasks` or `planning_sessions` row in the same transaction (DEC-139(2)).
 Startup never converts or rekeys an existing table, so a database created before this layout keeps its rowstore tables until an operator converts them (DEC-139(3)).
+An operator converts an existing database to the hybrid layout with the [hybrid columnstore migration](sql/columnstore-migration/README.md).
+That layout keeps small, hot OLTP tables in rowstore and moves the 12 large blob, verification, and version tables to columnstore: the verification context, evidence, publication delivery, publication, attempt, selection, evidence link, and permission grant tables, plus `task_specs`, `system_design_versions`, `requirement_versions`, and `artifacts`.
+Artifact writes use `INSERT IGNORE`, because columnstore refuses an update of a primary or shard key column, so a repeated write of the same artifact keeps the stored row.
 `task_event_positions` is a rowstore support table that holds one task-event counter row per workspace.
 Every transaction that commits a task event advances the counter of each workspace it wrote a task event in once, just before it commits, and the peer check reads the counters.
 A workspace's first task-event commit inserts its counter at position 1; when two first commits race on that insert, the one that loses runs the counter update again in the same transaction and takes the next position, so neither caller sees an error.

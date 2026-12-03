@@ -114,7 +114,7 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 			return notFound(err, "artifact attachment %s", p.id)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO artifacts(id,workspace_id,name,content_type,size_bytes,content,created_at) VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=VALUES(id)`, a.ID, a.Workspace, a.Name, a.ContentType, a.SizeBytes, content, a.CreatedAt); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO artifacts(id,workspace_id,name,content_type,size_bytes,content,created_at) VALUES(?,?,?,?,?,?,?)`, a.ID, a.Workspace, a.Name, a.ContentType, a.SizeBytes, content, a.CreatedAt); err != nil {
 		return err
 	}
 	if a.TaskID == "" && a.RequirementID == "" && a.PlanningSessionID == "" {
