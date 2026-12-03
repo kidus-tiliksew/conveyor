@@ -444,6 +444,23 @@ _test-singlestore-shard:
 	$(call go_test_compile,$(SINGLESTORE_INTEGRATION_PACKAGES_$(SINGLESTORE_INTEGRATION_SHARD)))
 	$(GO_TEST_REQUIRE_TESTS) -v -p=1 $(call singlestore_integration_args,$(SINGLESTORE_INTEGRATION_SHARD)) -count=1 $(GO_INTEGRATION_FLAGS)
 
+# component-testing-strategy invariant 34: the real-engine reference kit runs only
+# in GitHub Actions, against the job's own service container, which this
+# target reads but never creates, starts, stops, restarts, or removes. The only
+# Docker command it runs is container inspect, before and after the test.
+.PHONY: test-kit-engines-ci
+test-kit-engines-ci:
+	@test "$${GITHUB_ACTIONS:-}" = true || { echo "test-kit-engines-ci runs only on GitHub Actions; it uses the job's own service container" >&2; exit 1; }
+	@case "$${CONVEYOR_KIT_ENGINE:-}" in postgres|singlestore) ;; *) echo "CONVEYOR_KIT_ENGINE must be postgres or singlestore" >&2; exit 1;; esac
+	@id="$${CONVEYOR_KIT_ENGINES_CONTAINER:-}"; case "$$id" in *[!0-9a-f]*) id=;; esac; test "$${#id}" = 64 || { echo "CONVEYOR_KIT_ENGINES_CONTAINER must be a 64-character hexadecimal container ID" >&2; exit 1; }
+	@set -e; id="$$CONVEYOR_KIT_ENGINES_CONTAINER"; \
+		observe() { docker container inspect --format '{{.Id}} {{.State.StartedAt}} {{.State.Running}}' "$$id"; }; \
+		before=$$(observe); echo "service container before: $$before"; \
+		status=0; go test ./cmd/conveyor -run '^TestKitEngines$$' -count=1 -v || status=$$?; \
+		after=$$(observe); echo "service container after: $$after"; \
+		if test "$$before" != "$$after"; then echo "service container changed during the run" >&2; exit 1; fi; \
+		exit $$status
+
 # Prints the CI shard matrices as JSON for the workflow's plan job, so every
 # shard Make defines runs in its own CI job.
 .PHONY: ci-shard-matrix
