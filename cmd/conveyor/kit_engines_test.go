@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -238,15 +239,22 @@ func TestKitEnginesManifestValidates(t *testing.T) {
 
 // --- stand-in docker (PostgreSQL protocol only) ---
 
-const kitEnginesFakeDocker = `#!/usr/bin/env python3
-"""Stand-in docker for kit-engines tests. It never contacts a daemon.
+const kitEnginesFakeDockerPy = `"""Stand-in docker for kit-engines tests. It never contacts a daemon.
 
 State lives beside the unix socket named by DOCKER_HOST: config.json names
-the one container, rows.json holds the table, calls.jsonl logs each call.
-Only info, container inspect <id> and container exec -i <id> psql are
-answered. psql input is interpreted by pattern, enough for the kit's
-statements; a script naming missing_column fails and changes nothing, as a
-rolled back transaction would.
+the one container and how the stand-in misbehaves, rows.json holds the
+table, calls.jsonl logs each call. Only info, container inspect <id> and
+container exec -i <id> psql are answered. psql input is interpreted by
+pattern, enough for the kit's statements.
+
+A script naming missing_column is the injected seed failure. It prints the
+row its first insert returned and fails with the SQLSTATE that seed_mode
+selects, and it changes nothing, as a rolled back transaction would.
+
+config.json may arm one restart: arm = {after_exec, skip, change}. When the
+psql script of a kit child contains after_exec, the stand-in logs an armed
+event. If change is true, the first inspect after skip further inspects
+reports the start time in restarted, as a restarted container would.
 """
 import json
 import os
@@ -259,9 +267,17 @@ args = sys.argv[1:]
 if not state:
     print("stand-in docker has no DOCKER_HOST socket", file=sys.stderr)
     sys.exit(125)
-with open(os.path.join(state, "calls.jsonl"), "a") as log:
-    log.write(json.dumps({"argv": args, "child": "CONVEYOR_KIT_ATTEMPT_DIR" in os.environ}) + "\n")
+child = "CONVEYOR_KIT_ATTEMPT_DIR" in os.environ
+
+
+def log(entry):
+    with open(os.path.join(state, "calls.jsonl"), "a") as out:
+        out.write(json.dumps(entry) + "\n")
+
+
+log({"argv": args, "child": child})
 cfg = json.load(open(os.path.join(state, "config.json")))
+armed_path = os.path.join(state, "armed.json")
 rows_path = os.path.join(state, "rows.json")
 data = json.load(open(rows_path)) if os.path.exists(rows_path) else {"table": False, "rows": []}
 
@@ -274,7 +290,17 @@ if len(args) == 3 and args[:2] == ["container", "inspect"]:
         print("[]")
         print("Error: No such container: " + args[2], file=sys.stderr)
         sys.exit(1)
-    print(json.dumps([{"Id": cfg["id"], "State": {"Running": cfg["running"], "StartedAt": cfg["started"]}, "NetworkSettings": {"Ports": cfg["ports"]}}]))
+    started = cfg["started"]
+    if os.path.exists(armed_path):
+        armed = json.load(open(armed_path))
+        if armed["change"]:
+            if armed["left"] > 0:
+                armed["left"] -= 1
+                with open(armed_path, "w") as out:
+                    json.dump(armed, out)
+            else:
+                started = cfg["restarted"]
+    print(json.dumps([{"Id": cfg["id"], "State": {"Running": cfg["running"], "StartedAt": started}, "NetworkSettings": {"Ports": cfg["ports"]}}]))
     sys.exit(0)
 
 if len(args) >= 5 and args[:3] == ["container", "exec", "-i"] and args[4] == "psql":
@@ -287,8 +313,23 @@ if len(args) >= 5 and args[:3] == ["container", "exec", "-i"] and args[4] == "ps
         if a == "-v" and i + 1 < len(rest) and rest[i + 1].startswith("run="):
             run = rest[i + 1][4:]
     script = sys.stdin.read()
+    arm = cfg.get("arm")
+    if arm and child and arm["after_exec"] in script and not os.path.exists(armed_path):
+        with open(armed_path, "w") as out:
+            json.dump({"left": arm["skip"], "change": arm["change"]}, out)
+        log({"event": "armed", "after_exec": arm["after_exec"]})
     if "missing_column" in script:
-        print('ERROR:  column "missing_column" of relation "kit_engines_rows" does not exist', file=sys.stderr)
+        mode = cfg.get("seed_mode", "")
+        if mode == "begin_fails":
+            print("ERROR:  57P03", file=sys.stderr)
+        elif mode == "first_fails":
+            print("ERROR:  42703", file=sys.stderr)
+        elif mode == "second_other":
+            print("first")
+            print("ERROR:  40001 while handling missing_column", file=sys.stderr)
+        else:
+            print("first")
+            print("ERROR:  42703", file=sys.stderr)
         sys.exit(3)
     mine = sorted(n for r, n in data["rows"] if r == run)
     if "CREATE TABLE" in script:
@@ -316,6 +357,26 @@ if len(args) >= 5 and args[:3] == ["container", "exec", "-i"] and args[4] == "ps
 print("stand-in docker refuses: " + " ".join(args), file=sys.stderr)
 sys.exit(125)
 `
+
+func kitEnginesShellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// writeKitEnginesFakeDocker installs the stand-in docker in dir and returns
+// its path. The executable is a shell wrapper that names the interpreter by
+// its resolved path, so the stand-in never depends on the search path of
+// whoever runs it: the kit child runs it with a replaced PATH.
+func writeKitEnginesFakeDocker(t *testing.T, dir, python string) string {
+	t.Helper()
+	script := filepath.Join(dir, "docker.py")
+	if err := os.WriteFile(script, []byte(kitEnginesFakeDockerPy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(dir, "docker")
+	body := "#!/bin/sh\nexec " + kitEnginesShellQuote(python) + " " + kitEnginesShellQuote(script) + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return wrapper
+}
 
 // --- engine clients used by the test itself, for unrelated rows and reads ---
 
@@ -431,6 +492,7 @@ type kitEnginesHost struct {
 	endpoint                    string // DOCKER_HOST setting; empty means the default socket
 	client                      kitEngineClient
 	stateDir                    string // stand-in state; empty for a real engine
+	baseConfig                  map[string]any
 }
 
 func (h kitEnginesHost) searchPaths() []string {
@@ -486,6 +548,7 @@ type kitEnginesRun struct {
 	subject store.VerificationSubjectContract
 	err     error
 	runID   string
+	root    string // the attempt storage root the runner was given
 }
 
 // run is one verification attempt of the engine's exercise through the real
@@ -499,8 +562,9 @@ func (h kitEnginesHost) run(t *testing.T, container, port string, failure bool) 
 	if failure {
 		f.v.inputs = map[string]map[string]json.RawMessage{core.VerificationOperationSubject(subject.Subject): {"failure": json.RawMessage(`"second_statement"`)}}
 	}
-	err := f.v.run(t.Context(), subject, t.TempDir())
-	return kitEnginesRun{f: f, subject: subject, err: err, runID: "run-1"}
+	root := t.TempDir()
+	err := f.v.run(t.Context(), subject, root)
+	return kitEnginesRun{f: f, subject: subject, err: err, runID: "run-1", root: root}
 }
 
 type kitEnginesEvent struct{ action, step, reference string }
@@ -626,20 +690,197 @@ func (r kitEnginesRun) requireNoDockerWork(t *testing.T, h kitEnginesHost) {
 	}
 }
 
+// kitEnginesLaunchMarker is the file the kit child writes into its attempt
+// directory as its first act.
+const kitEnginesLaunchMarker = "child-started"
+
+func (r kitEnginesRun) markerPath() string {
+	return filepath.Join(r.root, r.runID, kitEnginesLaunchMarker)
+}
+
+// requireLaunched is the positive witness that the runner started the actual
+// child, so an absent marker elsewhere means something.
+func (r kitEnginesRun) requireLaunched(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat(r.markerPath()); err != nil {
+		t.Fatalf("the child left no first-act marker: %v", err)
+	}
+}
+
+// requireNotLaunched requires that no attempt storage and no child marker
+// exist: a child the runner started would have created both.
+func (r kitEnginesRun) requireNotLaunched(t *testing.T) {
+	t.Helper()
+	entries, err := os.ReadDir(r.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("a refused request created attempt storage: %v", entries)
+	}
+	if _, err := os.Stat(r.markerPath()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a refused request left a child marker: %v", err)
+	}
+}
+
+func (r kitEnginesRun) hasEvidence(key string) bool {
+	id := r.runID + "-" + key
+	return slices.ContainsFunc(r.f.snapshot.Evidence, func(record store.VerificationEvidenceRecord) bool { return record.Envelope.ID == id })
+}
+
+func (r kitEnginesRun) requireSeedNotCompleted(t *testing.T) {
+	t.Helper()
+	for _, e := range r.events(t) {
+		if e.step == "seed" && e.action == "completed" {
+			t.Fatal("the failed seed signalled completion")
+		}
+	}
+}
+
+// requireSeedFailureEvidence requires the child's record that the first seed
+// statement succeeded and the second one failed.
+func requireSeedFailureEvidence(t *testing.T, r kitEnginesRun) {
+	t.Helper()
+	var failure struct {
+		Value struct {
+			First  string `json:"first_statement"`
+			Failed string `json:"failed_statement"`
+		} `json:"value"`
+	}
+	r.evidencePayload(t, "seed-failure", &failure)
+	if failure.Value.First != "succeeded" || failure.Value.Failed != "second" {
+		t.Fatalf("seed failure evidence %+v", failure.Value)
+	}
+}
+
+// requireIntendedRollback is the whole rollback proof: the first insert
+// succeeded, the second failed on the missing column, the seed never
+// completed, and the guarded read found the first row absent.
+func requireIntendedRollback(t *testing.T, r kitEnginesRun) {
+	t.Helper()
+	if r.err == nil || r.f.outcome != "blocked" {
+		t.Fatalf("intended rollback: err=%v outcome=%q\n%s", r.err, r.f.outcome, r.f.output.String())
+	}
+	r.requireSeedNotCompleted(t)
+	requireSeedFailureEvidence(t, r)
+	var assertion struct {
+		Outcome string `json:"outcome"`
+	}
+	r.evidencePayload(t, "assertion-first-row-absent", &assertion)
+	var read struct {
+		Value struct {
+			Rows []string `json:"rows"`
+		} `json:"value"`
+	}
+	r.evidencePayload(t, "first-row-read", &read)
+	if assertion.Outcome != "pass" || len(read.Value.Rows) != 0 {
+		t.Fatalf("first-row-absent = %q, rows read %v", assertion.Outcome, read.Value.Rows)
+	}
+}
+
+// requireNoRollbackProof requires that a seed that failed some other way
+// produced none of the rollback proof, whatever the table now holds.
+func requireNoRollbackProof(t *testing.T, r kitEnginesRun) {
+	t.Helper()
+	if r.err == nil || r.f.outcome == "succeeded" {
+		t.Fatalf("a wrong seed failure left the attempt successful: err=%v outcome=%q", r.err, r.f.outcome)
+	}
+	r.requireSeedNotCompleted(t)
+	for _, key := range []string{"seed-failure", "first-row-read", "assertion-first-row-absent"} {
+		if r.hasEvidence(key) {
+			t.Fatalf("a wrong seed failure produced rollback evidence %q", key)
+		}
+	}
+}
+
 func assertNoStandInChildCalls(t *testing.T, h kitEnginesHost) {
 	t.Helper()
-	if h.stateDir == "" {
-		return
+	for _, call := range h.standInCalls(t) {
+		if child, _ := call["child"].(bool); child {
+			t.Fatalf("a refused request ran the kit: %v", call)
+		}
+		if kitEnginesIsExec(call) {
+			t.Fatalf("a refused request reached the engine: %v", call)
+		}
 	}
-	data, _ := os.ReadFile(filepath.Join(h.stateDir, "calls.jsonl"))
+}
+
+// configure clears the stand-in's call log, rows and armed restart, then
+// writes its configuration: the base configuration with edit applied.
+func (h kitEnginesHost) configure(t *testing.T, edit func(cfg map[string]any)) {
+	t.Helper()
+	for _, name := range []string{"calls.jsonl", "armed.json", "rows.json"} {
+		if err := os.Remove(filepath.Join(h.stateDir, name)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+	cfg := map[string]any{}
+	for k, v := range h.baseConfig {
+		cfg[k] = v
+	}
+	if edit != nil {
+		edit(cfg)
+	}
+	if err := os.WriteFile(filepath.Join(h.stateDir, "config.json"), core.JSONPayload(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h kitEnginesHost) standInCalls(t *testing.T) []map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(h.stateDir, "calls.jsonl"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []map[string]any
 	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
-		if strings.Contains(line, `"child": true`) {
-			t.Fatalf("a refused request ran the kit: %s", line)
+		if line == "" {
+			continue
 		}
-		if strings.Contains(line, `"exec"`) {
-			t.Fatalf("a refused request reached the engine: %s", line)
+		var call map[string]any
+		if err := json.Unmarshal([]byte(line), &call); err != nil {
+			t.Fatalf("stand-in call log line %q: %v", line, err)
+		}
+		calls = append(calls, call)
+	}
+	return calls
+}
+
+func kitEnginesIsExec(call map[string]any) bool {
+	argv, _ := call["argv"].([]any)
+	return len(argv) > 1 && argv[1] == "exec"
+}
+
+// execCount counts the database commands sent through the stand-in, by the
+// kit child only when childOnly is set.
+func (h kitEnginesHost) execCount(t *testing.T, childOnly bool) int {
+	t.Helper()
+	n := 0
+	for _, call := range h.standInCalls(t) {
+		if child, _ := call["child"].(bool); kitEnginesIsExec(call) && (child || !childOnly) {
+			n++
 		}
 	}
+	return n
+}
+
+// execsAfterArming reports whether the armed restart point was reached and
+// how many database commands were sent after it.
+func (h kitEnginesHost) execsAfterArming(t *testing.T) (armed bool, after int) {
+	t.Helper()
+	for _, call := range h.standInCalls(t) {
+		if call["event"] == "armed" {
+			armed = true
+			continue
+		}
+		if armed && kitEnginesIsExec(call) {
+			after++
+		}
+	}
+	return armed, after
 }
 
 // kitEnginesScenarios runs every approved scenario that needs an engine,
@@ -656,6 +897,7 @@ func kitEnginesScenarios(t *testing.T, h kitEnginesHost) {
 		if r.err != nil || r.f.starts != 1 || r.f.outcome != "succeeded" {
 			t.Fatalf("full run: err=%v starts=%d outcome=%q\n%s", r.err, r.f.starts, r.f.outcome, r.f.output.String())
 		}
+		r.requireLaunched(t)
 		return r
 	}
 
@@ -744,6 +986,8 @@ func kitEnginesScenarios(t *testing.T, h kitEnginesHost) {
 		if assertion.Outcome != "pass" {
 			t.Fatalf("first-row-absent assertion = %q, want pass", assertion.Outcome)
 		}
+		r.requireLaunched(t)
+		requireSeedFailureEvidence(t, r)
 		var read struct {
 			Value struct {
 				Rows []string `json:"rows"`
@@ -785,7 +1029,17 @@ func kitEnginesScenarios(t *testing.T, h kitEnginesHost) {
 		assertNoCredentials(t, secrets, r.f.started, r.f.snapshot.Evidence, r.f.output.String())
 	})
 
-	// case: EKI-005
+	kitEnginesRefusals(t, h)
+}
+
+// kitEnginesRefusals requests a verification with an unknown container ID
+// and with a port the container does not publish. Each refusal must happen
+// before anything starts: no attempt, no operation, and no child, which the
+// first-act marker and the attempt storage show directly.
+//
+// case: EKI-005
+// case: EKI-012
+func kitEnginesRefusals(t *testing.T, h kitEnginesHost) {
 	refused := map[string]struct{ container, port, want string }{
 		"unknown container ID": {strings.Repeat("0", 63) + "1", h.spec.port, "no container has that ID"},
 		"unpublished port":     {h.container, fmt.Sprint(mustAtoi(t, h.spec.port) + 1), "the port map does not publish the granted port"},
@@ -793,14 +1047,17 @@ func kitEnginesScenarios(t *testing.T, h kitEnginesHost) {
 	for name, tc := range refused {
 		t.Run(name, func(t *testing.T) {
 			if h.stateDir != "" {
-				_ = os.Remove(filepath.Join(h.stateDir, "calls.jsonl"))
+				h.configure(t, nil)
 			}
 			r := h.run(t, tc.container, tc.port, false)
 			if r.err == nil || !strings.Contains(r.err.Error(), "bound container check refused") || !strings.Contains(r.err.Error(), tc.want) || !strings.Contains(r.err.Error(), "no attempt was started") {
 				t.Fatalf("refusal: %v", r.err)
 			}
 			r.requireNoDockerWork(t, h)
-			assertNoStandInChildCalls(t, h)
+			r.requireNotLaunched(t)
+			if h.stateDir != "" {
+				assertNoStandInChildCalls(t, h)
+			}
 		})
 	}
 }
@@ -843,9 +1100,16 @@ func assertEngineProofIsPerOperation(t *testing.T, r kitEnginesRun) {
 
 // --- stand-in engine host ---
 
-func newKitEnginesStandIn(t *testing.T) kitEnginesHost {
+const kitEnginesStandInSecret = "stand-in-secret"
+
+// newKitEnginesStandIn is a host whose docker is the stand-in. published is
+// the loopback port the stand-in container publishes. The PostgreSQL host
+// answers psql through the stand-in; the SingleStore host has no engine
+// behind it unless the test starts one on that port.
+func newKitEnginesStandIn(t *testing.T, engine, published string) kitEnginesHost {
 	t.Helper()
-	if _, err := exec.LookPath("python3"); err != nil {
+	python, err := exec.LookPath("python3")
+	if err != nil {
 		t.Skip("python3 is required by the stand-in docker")
 	}
 	state, err := os.MkdirTemp("", "keng")
@@ -858,17 +1122,21 @@ func newKitEnginesStandIn(t *testing.T) kitEnginesHost {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
+	spec := kitEngineSpecs[engine]
 	container := strings.Repeat("c3", 32)
-	cfg := map[string]any{"id": container, "running": true, "started": "2026-12-03T09:00:00Z", "ports": map[string]any{"5432/tcp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": "5432"}, {"HostIp": "::", "HostPort": "5432"}}}}
-	if err := os.WriteFile(filepath.Join(state, "config.json"), core.JSONPayload(cfg), 0o600); err != nil {
-		t.Fatal(err)
+	base := map[string]any{
+		"id": container, "running": true, "started": "2026-12-03T09:00:00Z", "restarted": "2026-12-03T09:30:00Z",
+		"ports": map[string]any{spec.port + "/tcp": []map[string]string{{"HostIp": "0.0.0.0", "HostPort": published}, {"HostIp": "::", "HostPort": published}}},
 	}
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(kitEnginesFakeDocker), 0o700); err != nil {
-		t.Fatal(err)
+	docker := writeKitEnginesFakeDocker(t, bin, python)
+	h := kitEnginesHost{engine: engine, container: container, spec: spec, childDir: buildKitEnginesChild(t), dockerDir: bin, endpoint: "unix://" + filepath.Join(state, "d.sock"), stateDir: state, baseConfig: base}
+	h.configure(t, nil)
+	if engine == "postgres" {
+		h.client = pgClient{docker: docker, container: container, endpoint: h.endpoint, path: strings.Join(h.searchPaths(), ":")}
+	} else {
+		h.password = kitEnginesStandInSecret
 	}
-	h := kitEnginesHost{engine: "postgres", container: container, spec: kitEngineSpecs["postgres"], childDir: buildKitEnginesChild(t), dockerDir: bin, endpoint: "unix://" + filepath.Join(state, "d.sock"), stateDir: state}
-	h.client = pgClient{docker: filepath.Join(bin, "docker"), container: container, endpoint: h.endpoint, path: strings.Join(h.searchPaths(), ":")}
 	return h
 }
 
@@ -876,7 +1144,396 @@ func newKitEnginesStandIn(t *testing.T) kitEnginesHost {
 // answers the PostgreSQL protocol, so every run exercises the kit, the
 // runner and the reconciliation entrypoint without a daemon.
 func TestKitEnginesStandIn(t *testing.T) {
-	kitEnginesScenarios(t, newKitEnginesStandIn(t))
+	kitEnginesScenarios(t, newKitEnginesStandIn(t, "postgres", "5432"))
+}
+
+// The SingleStore refusals need no engine: the runner refuses before it
+// starts the child. Its engine behavior runs only in CI.
+//
+// case: EKI-012
+func TestKitEnginesStandInSingleStoreRefusals(t *testing.T) {
+	t.Setenv(kitEnginesPassword, kitEnginesStandInSecret)
+	kitEnginesRefusals(t, newKitEnginesStandIn(t, "singlestore", "3306"))
+}
+
+// The container observation changes after the preceding observation, and
+// the operation's own final check stays valid, so only a fresh check before
+// the readback can stop it. A control run arms the same point without the
+// change and must reach the readback. Only the stand-in can change a
+// container's start time; no real container is restarted.
+//
+// case: EKI-011
+func TestKitEnginesStandInChecksTheContainerBeforeEveryReadback(t *testing.T) {
+	h := newKitEnginesStandIn(t, "postgres", "5432")
+	for _, route := range []struct {
+		name, after         string
+		skip                int
+		failure             bool
+		readback, assertion string
+	}{
+		{"after seed", "marker:seed", 1, false, "seed-rows", "assertion-seed-rows-read"},
+		{"after cleanup", "DELETE FROM", 1, false, "cleanup-rows", "assertion-cleanup-removed-run-rows"},
+		{"after failed seed", "missing_column", 0, true, "first-row-read", "assertion-first-row-absent"},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			run := func(change bool) kitEnginesRun {
+				h.configure(t, func(cfg map[string]any) {
+					cfg["arm"] = map[string]any{"after_exec": route.after, "skip": route.skip, "change": change}
+				})
+				return h.run(t, h.container, h.spec.port, route.failure)
+			}
+			control := run(false)
+			if armed, after := h.execsAfterArming(t); !armed || after == 0 {
+				t.Fatalf("control: armed=%v and %d commands after the arming point; the readback was not reached", armed, after)
+			}
+			if !control.hasEvidence(route.readback) || !control.hasEvidence(route.assertion) || route.failure != (control.err != nil) {
+				t.Fatalf("control: err=%v readback=%v assertion=%v\n%s", control.err, control.hasEvidence(route.readback), control.hasEvidence(route.assertion), control.f.output.String())
+			}
+			changed := run(true)
+			armed, after := h.execsAfterArming(t)
+			if !armed {
+				t.Fatal("the restart point was not reached")
+			}
+			if after != 0 {
+				t.Fatalf("the child sent %d commands after the container observation changed", after)
+			}
+			if changed.err == nil || changed.f.outcome == "succeeded" || changed.hasEvidence(route.readback) || changed.hasEvidence(route.assertion) {
+				t.Fatalf("a changed container still produced the readback: err=%v outcome=%q readback=%v assertion=%v", changed.err, changed.f.outcome, changed.hasEvidence(route.readback), changed.hasEvidence(route.assertion))
+			}
+		})
+	}
+	// The reconciliation entrypoint reads once, after its own check of the
+	// container. A container that stopped or stopped publishing the port
+	// must stop that read.
+	t.Run("reconciliation", func(t *testing.T) {
+		h.configure(t, nil)
+		r := h.run(t, h.container, h.spec.port, false)
+		if r.err != nil || r.f.outcome != "succeeded" {
+			t.Fatalf("full run: err=%v outcome=%q", r.err, r.f.outcome)
+		}
+		want := map[string]string{"schema-table": "applied", "seed": "not_applied", "cleanup": "applied"}
+		for step, observation := range want {
+			if got, ok := h.reconcile(t, step, []string{r.runID}, ""); !ok || got != observation {
+				t.Fatalf("control: reconcile %s = %q %v, want %s", step, got, ok, observation)
+			}
+		}
+		for name, edit := range map[string]func(cfg map[string]any){
+			"container stopped":        func(cfg map[string]any) { cfg["running"] = false },
+			"port no longer published": func(cfg map[string]any) { cfg["ports"] = map[string]any{} },
+		} {
+			h.configure(t, edit)
+			for step := range want {
+				if got, ok := h.reconcile(t, step, []string{r.runID}, ""); ok {
+					t.Fatalf("%s: reconcile %s printed %q", name, step, got)
+				}
+			}
+			if n := h.execCount(t, false); n != 0 {
+				t.Fatalf("%s: reconciliation sent %d database commands", name, n)
+			}
+		}
+	})
+}
+
+// A rollback is proven only by a first insert that succeeded and a second
+// insert that failed on the missing column. A failed BEGIN, a failed first
+// insert and a second failure with another cause each leave the first row
+// absent and the attempt failed, and none of them is that proof. The
+// PostgreSQL stand-in reports the way psql does: the rows a statement
+// returned and the SQLSTATE of the error, and the test counts the commands
+// that reached it.
+//
+// case: EKI-013
+func TestKitEnginesStandInRollbackProofNeedsTheIntendedFailure(t *testing.T) {
+	h := newKitEnginesStandIn(t, "postgres", "5432")
+	for _, tc := range []struct {
+		name, mode string
+		commands   int
+	}{
+		{"BEGIN fails", "begin_fails", 2},
+		{"first insert fails with the intended code", "first_fails", 2},
+		{"second statement fails for another reason", "second_other", 2},
+		{"intended second statement failure", "", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.configure(t, func(cfg map[string]any) { cfg["seed_mode"] = tc.mode })
+			r := h.run(t, h.container, h.spec.port, true)
+			if n := h.execCount(t, true); n != tc.commands {
+				t.Fatalf("the child sent %d database commands, want %d", n, tc.commands)
+			}
+			if tc.mode == "" {
+				requireIntendedRollback(t, r)
+				return
+			}
+			requireNoRollbackProof(t, r)
+			// The wrong failure reconciles truthfully as not applied. That
+			// is no rollback proof.
+			if got, ok := h.reconcile(t, "seed", []string{r.runID}, ""); !ok || got != "not_applied" {
+				t.Fatalf("seed reconciliation = %q %v", got, ok)
+			}
+		})
+	}
+}
+
+// The same three histories on the MySQL protocol, against a stand-in server
+// that speaks it, so the child's real driver reports real statement results.
+// The server records which statements ran and how they ended. The kit's
+// classification of the failure by error number runs against a real
+// SingleStore only in CI; this server emulates the number it expects.
+//
+// case: EKI-013
+func TestKitEnginesStandInSingleStoreRollbackProofNeedsTheIntendedFailure(t *testing.T) {
+	t.Setenv(kitEnginesPassword, kitEnginesStandInSecret)
+	server := newKitEnginesFakeMySQL(t)
+	h := newKitEnginesStandIn(t, "singlestore", server.port)
+	for _, tc := range []struct {
+		name, mode string
+		history    []string
+	}{
+		{"BEGIN fails", "begin_fails", []string{"begin"}},
+		{"first insert fails with the intended code", "first_fails", []string{"begin", "insert-error-1054", "rollback"}},
+		{"second statement fails for another reason", "second_other", []string{"begin", "insert-ok", "insert-error-1213", "rollback"}},
+		{"intended second statement failure", "", []string{"begin", "insert-ok", "insert-error-1054", "rollback", "read"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server.reset(tc.mode)
+			r := h.run(t, h.container, server.port, true)
+			if got := server.history(); !slices.Equal(got, tc.history) {
+				t.Fatalf("statements the server saw:\n got  %v\n want %v\n%s", got, tc.history, r.f.output.String())
+			}
+			if tc.mode == "" {
+				requireIntendedRollback(t, r)
+				return
+			}
+			requireNoRollbackProof(t, r)
+		})
+	}
+}
+
+// The stand-in docker runs through the interpreter the test discovered, not
+// through whatever python3 the child's replaced search path finds. The shim
+// below is that interpreter: it lives outside every directory on the
+// child's search path, and records each use, so an installed system Python
+// cannot make the flow pass without it.
+//
+// case: EKI-014
+func TestKitEnginesStandInKeepsTheDiscoveredPython(t *testing.T) {
+	system, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is required by the stand-in docker")
+	}
+	private := t.TempDir()
+	witness := filepath.Join(private, "witness")
+	shim := "#!/bin/sh\necho used >> " + kitEnginesShellQuote(witness) + "\nexec " + kitEnginesShellQuote(system) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(private, "python3"), []byte(shim), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", private+string(os.PathListSeparator)+os.Getenv("PATH"))
+	h := newKitEnginesStandIn(t, "postgres", "5432")
+	if slices.Contains(h.searchPaths(), private) {
+		t.Fatal("the child's search path carries the private interpreter")
+	}
+	r := h.run(t, h.container, h.spec.port, false)
+	if r.err != nil || r.f.outcome != "succeeded" {
+		t.Fatalf("full run: err=%v outcome=%q\n%s", r.err, r.f.outcome, r.f.output.String())
+	}
+	var seeded struct {
+		Value struct {
+			Rows []string `json:"rows"`
+		} `json:"value"`
+	}
+	r.evidencePayload(t, "seed-rows", &seeded)
+	if !slices.Equal(seeded.Value.Rows, []string{"a", "b", "marker:seed"}) {
+		t.Fatalf("seed rows %v", seeded.Value.Rows)
+	}
+	used, err := os.ReadFile(witness)
+	if err != nil {
+		t.Fatalf("the private interpreter was never used: %v", err)
+	}
+	if got, want := strings.Count(string(used), "used"), len(h.standInCalls(t)); got == 0 || got != want {
+		t.Fatalf("the private interpreter ran %d times for %d docker calls", got, want)
+	}
+}
+
+// kitEnginesFakeMySQL speaks enough of the MySQL protocol for the kit's
+// SingleStore child: the handshake, plain statements, prepared statements
+// and an empty result set. It decides each statement's fate the way a
+// server whose table has no missing_column would, and records the fate.
+type kitEnginesFakeMySQL struct {
+	port     string
+	mu       sync.Mutex
+	mode     string
+	commands []string
+}
+
+func newKitEnginesFakeMySQL(t *testing.T) *kitEnginesFakeMySQL {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	s := &kitEnginesFakeMySQL{port: port}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go s.serve(conn)
+		}
+	}()
+	return s
+}
+
+// reset clears the record and selects the failing history: "begin_fails",
+// "first_fails", "second_other", or "" for the intended second failure.
+func (s *kitEnginesFakeMySQL) reset(mode string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mode, s.commands = mode, nil
+}
+
+func (s *kitEnginesFakeMySQL) history() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.commands)
+}
+
+func (s *kitEnginesFakeMySQL) record(command string) (mode string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commands = append(s.commands, command)
+	return s.mode
+}
+
+func kitEnginesFakeError(code int, state, message string) []byte {
+	return append([]byte{0xff, byte(code), byte(code >> 8), '#'}, state+message...)
+}
+
+func kitEnginesFakeColumn(name string) []byte {
+	var out []byte
+	for _, field := range []string{"def", "", "", "", name, ""} {
+		out = append(out, byte(len(field)))
+		out = append(out, field...)
+	}
+	return append(out, 0x0c, 0x2d, 0x00, 0xff, 0, 0, 0, 0xfd, 0, 0, 0, 0, 0)
+}
+
+func (s *kitEnginesFakeMySQL) serve(conn net.Conn) {
+	defer conn.Close()
+	packet := func(seq byte, payload ...byte) {
+		n := len(payload)
+		_, _ = conn.Write(append([]byte{byte(n), byte(n >> 8), byte(n >> 16), seq}, payload...))
+	}
+	read := func() ([]byte, bool) {
+		var header [4]byte
+		if _, err := io.ReadFull(conn, header[:]); err != nil {
+			return nil, false
+		}
+		body := make([]byte, int(header[0])|int(header[1])<<8|int(header[2])<<16)
+		if _, err := io.ReadFull(conn, body); err != nil {
+			return nil, false
+		}
+		return body, true
+	}
+	accepted := []byte{0x00, 0, 0, 0x02, 0, 0, 0}
+	endOfData := []byte{0xfe, 0, 0, 0x02, 0}
+	greeting := []byte{10}
+	greeting = append(greeting, "5.7.0-stand-in\x00"...)
+	greeting = append(greeting, 1, 0, 0, 0)
+	greeting = append(greeting, "abcdefgh\x00"...)
+	greeting = append(greeting, 0x01, 0xa2, 0x2d, 0x02, 0x00, 0x08, 0x00, 21)
+	greeting = append(greeting, make([]byte, 10)...)
+	greeting = append(greeting, "ijklmnopqrst\x00"...)
+	greeting = append(greeting, "mysql_native_password\x00"...)
+	packet(0, greeting...)
+	if _, ok := read(); !ok {
+		return
+	}
+	packet(2, accepted...)
+	statements := map[uint32]string{}
+	var next uint32
+	inserts := 0
+	for {
+		body, ok := read()
+		if !ok || len(body) == 0 || body[0] == 0x01 {
+			return
+		}
+		switch body[0] {
+		case 0x03: // plain statement
+			switch strings.TrimSpace(string(body[1:])) {
+			case "START TRANSACTION":
+				inserts = 0
+				if s.record("begin") == "begin_fails" {
+					packet(1, kitEnginesFakeError(1205, "HY000", "Lock wait timeout exceeded")...)
+					continue
+				}
+			case "COMMIT":
+				s.record("commit")
+			case "ROLLBACK":
+				s.record("rollback")
+			}
+			packet(1, accepted...)
+		case 0x16: // prepare
+			next++
+			text := string(body[1:])
+			statements[next] = text
+			params, columns := strings.Count(text, "?"), 0
+			if strings.HasPrefix(text, "SELECT") {
+				columns = 1
+			}
+			seq := byte(1)
+			packet(seq, 0x00, byte(next), byte(next>>8), byte(next>>16), byte(next>>24), byte(columns), 0, byte(params), 0, 0, 0, 0)
+			seq++
+			for range params {
+				packet(seq, kitEnginesFakeColumn("?")...)
+				seq++
+			}
+			if params > 0 {
+				packet(seq, endOfData...)
+				seq++
+			}
+			if columns > 0 {
+				packet(seq, kitEnginesFakeColumn("name")...)
+				packet(seq+1, endOfData...)
+			}
+		case 0x17: // execute
+			if len(body) < 5 {
+				return
+			}
+			text := statements[uint32(body[1])|uint32(body[2])<<8|uint32(body[3])<<16|uint32(body[4])<<24]
+			if strings.HasPrefix(text, "SELECT") {
+				s.record("read")
+				packet(1, 0x01)
+				packet(2, kitEnginesFakeColumn("name")...)
+				packet(3, endOfData...)
+				packet(4, endOfData...)
+				continue
+			}
+			inserts++
+			s.mu.Lock()
+			mode := s.mode
+			s.mu.Unlock()
+			switch {
+			case mode == "first_fails" && inserts == 1:
+				s.record("insert-error-1054")
+				packet(1, kitEnginesFakeError(1054, "42S22", "Unknown column 'missing_column' in 'field list'")...)
+			case mode == "second_other" && strings.Contains(text, "missing_column"):
+				s.record("insert-error-1213")
+				packet(1, kitEnginesFakeError(1213, "40001", "Deadlock found while handling missing_column")...)
+			case strings.Contains(text, "missing_column"):
+				s.record("insert-error-1054")
+				packet(1, kitEnginesFakeError(1054, "42S22", "Unknown column 'missing_column' in 'field list'")...)
+			default:
+				s.record("insert-ok")
+				packet(1, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00)
+			}
+		case 0x19: // close statement: no answer
+		default:
+			packet(1, accepted...)
+		}
+	}
 }
 
 // TestKitEngines runs the reference kit against the real service container

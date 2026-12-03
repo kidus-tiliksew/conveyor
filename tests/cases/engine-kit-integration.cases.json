@@ -658,6 +658,316 @@
           }
         ]
       }
+    },
+    {
+      "id": "EKI-011",
+      "title": "Every readback checks the container again before accessing the database",
+      "tier": "medium",
+      "given": "Earlier container observations match the running baseline. Independently exercise each readback route: post-seed rows, post-cleanup absence, failed-seed rollback absence, and explicitly invoked reconciliation checks.",
+      "when": "The container observation changes after the preceding successful observation but before the selected readback. Repeat with an unchanged observation as a positive control.",
+      "then": "A fresh check occurs before the selected database read. A changed observation prevents that read and any success assertion or reconciliation outcome based on it. With matching observations, the readback proceeds and establishes its expected result.",
+      "why": "An earlier valid observation cannot authorize a later read against a changed container, including after seed failure.",
+      "source": "Approved plan v3: Child items 3–7, Rollback variant, Reconciliation, and done criteria 180/182/184; native review finding on e47285d0; component-testing-strategy v9 invariant 34 and component-verification-runner v19 invariant 40.",
+      "status": "approved",
+      "approved_at": "2026-12-03",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "kit",
+            "label": "Kit execution or independent reconciliation entrypoint"
+          },
+          {
+            "id": "container",
+            "label": "Container observation boundary"
+          },
+          {
+            "id": "database",
+            "label": "Database read boundary"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "container",
+            "text": "Earlier observations match the baseline; the next readback observation differs."
+          }
+        ],
+        "steps": [
+          {
+            "from": "kit",
+            "to": "container",
+            "text": "Obtain a fresh observation before the selected readback.",
+            "kind": "call"
+          },
+          {
+            "from": "container",
+            "to": "kit",
+            "text": "Report that the observation differs from the baseline.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Each readback route independently obtains a fresh matching observation before database access.",
+            "polarity": "must"
+          },
+          {
+            "text": "A mismatching observation prevents the selected database read.",
+            "polarity": "must"
+          },
+          {
+            "text": "A blocked readback produces no success assertion or reconciliation outcome based on that read.",
+            "polarity": "must"
+          },
+          {
+            "text": "The unchanged-observation control reaches the actual readback and establishes its expected result.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "EKI-012",
+      "title": "Both protocols refuse invalid bindings without launching the child",
+      "tier": "medium",
+      "given": "For PostgreSQL and SingleStore independently, the actual child writes an observable marker as its first act. A valid-binding control demonstrates that this marker is produced and discoverable.",
+      "when": "Verification is requested with either an unknown well-formed container ID or an unpublished port.",
+      "then": "All four protocol-and-refusal combinations produce a meaningful binding/check refusal, no attempt start, no operation registration or dispatch, and no child marker. The valid-binding controls produce their first-act markers.",
+      "why": "Absent RPC activity alone cannot prove that an unauthorized child never started.",
+      "source": "Approved plan v3: Test case table, first-act marker requirement, and done criterion 185; native review finding on e47285d0; existing EKI-005.",
+      "status": "approved",
+      "approved_at": "2026-12-03",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "caller",
+            "label": "Verification caller"
+          },
+          {
+            "id": "runner",
+            "label": "Binding-checking runner"
+          },
+          {
+            "id": "child",
+            "label": "Actual child process"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "child",
+            "text": "A first-act marker records actual child launch before subsequent child work."
+          }
+        ],
+        "steps": [
+          {
+            "from": "caller",
+            "to": "runner",
+            "text": "Run the valid-binding control for each protocol.",
+            "kind": "call"
+          },
+          {
+            "from": "runner",
+            "to": "child",
+            "text": "Launch the admitted child; observe its first-act marker.",
+            "kind": "call"
+          },
+          {
+            "from": "caller",
+            "to": "runner",
+            "text": "Request each invalid binding independently for both protocols.",
+            "kind": "call"
+          },
+          {
+            "from": "runner",
+            "to": "caller",
+            "text": "Refuse before attempt creation, operation registration, and child launch.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Each protocol's admitted control produces an actual first-act marker.",
+            "polarity": "must"
+          },
+          {
+            "text": "Unknown-ID and unpublished-port refusals independently cover both protocols.",
+            "polarity": "must"
+          },
+          {
+            "text": "Each refusal has no attempt start, operation registration, dispatch, or first-act marker.",
+            "polarity": "must"
+          },
+          {
+            "text": "Refusal identifies the binding/check problem without depending on exact wording.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "EKI-013",
+      "title": "Rollback proof requires the first insert to succeed and the intended second insert to fail",
+      "tier": "medium",
+      "given": "For each protocol, independently exercise three transaction histories: successful BEGIN and first insert followed by the intended missing-column failure in the second insert; failure at BEGIN; and failure at the first insert.",
+      "when": "The rollback scenario executes and its evidence is evaluated.",
+      "then": "Only the intended history satisfies rollback proof: the first insert was acknowledged, the second insert failed for its intended missing-column condition, no commit occurred, and a guarded readback finds the first row absent. BEGIN failure or first-insert failure cannot satisfy that proof merely because the row is absent and the attempt failed.",
+      "why": "An absent row proves rollback only when the transaction first wrote that row successfully.",
+      "source": "Approved plan v3: Rollback variant steps 1–4 and done criterion 184; native review finding on e47285d0; existing EKI-002.",
+      "status": "approved",
+      "approved_at": "2026-12-03",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "child",
+            "label": "Transaction-executing child"
+          },
+          {
+            "id": "engine",
+            "label": "Database statement boundary"
+          },
+          {
+            "id": "proof",
+            "label": "Rollback evidence evaluator"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "engine",
+            "text": "Each history controls the actual statement boundary at which execution fails."
+          }
+        ],
+        "steps": [
+          {
+            "from": "child",
+            "to": "engine",
+            "text": "Begin the transaction and execute the first insert.",
+            "kind": "call"
+          },
+          {
+            "from": "engine",
+            "to": "child",
+            "text": "In the intended history, acknowledge BEGIN and the first insert.",
+            "kind": "return"
+          },
+          {
+            "from": "child",
+            "to": "engine",
+            "text": "Execute the second insert referencing the nonexistent column.",
+            "kind": "call"
+          },
+          {
+            "from": "engine",
+            "to": "child",
+            "text": "Report the intended second-statement failure.",
+            "kind": "return"
+          },
+          {
+            "from": "child",
+            "to": "proof",
+            "text": "Supply statement-result evidence and the guarded post-rollback absence result.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Accepted rollback proof includes acknowledgement that the first insert succeeded before the intended second-statement failure.",
+            "polarity": "must"
+          },
+          {
+            "text": "The second failure is attributable to its nonexistent-column operation rather than an unrelated transaction or connection failure.",
+            "polarity": "must"
+          },
+          {
+            "text": "The intended history has no commit or seed completion, leaves the attempt failed, and finds the first row absent after rollback.",
+            "polarity": "must"
+          },
+          {
+            "text": "BEGIN failure and first-insert failure cannot pass the intended rollback scenario.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "EKI-014",
+      "title": "The stand-in flow retains a Python interpreter discovered outside system directories",
+      "tier": "medium",
+      "given": "A private PATH directory outside /usr/bin and /bin supplies the discoverable Python interpreter. A controlled subprocess environment and interpreter-identity witness prevent an installed system Python from masking loss of that discovery.",
+      "when": "The local stand-in verification flow constructs its replacement child toolchain PATH and launches its Python-backed helper.",
+      "then": "The helper actually runs through the discovered interpreter and the stand-in flow reaches its expected substantive verification result. Replacing the child PATH does not lose the interpreter.",
+      "why": "A portable stand-in test must not fail or silently depend on system Python after successfully discovering another interpreter.",
+      "source": "Native review Python/PATH finding on e47285d0 and approved-plan stand-in/local verification obligations; existing EKI-007.",
+      "status": "approved",
+      "approved_at": "2026-12-03",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "harness",
+            "label": "Local stand-in harness"
+          },
+          {
+            "id": "child",
+            "label": "Replacement-PATH child process"
+          },
+          {
+            "id": "python",
+            "label": "Privately discovered Python interpreter"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "harness",
+            "text": "Python discovery resolves outside /usr/bin and /bin; an identity witness detects system-interpreter fallback."
+          }
+        ],
+        "steps": [
+          {
+            "from": "harness",
+            "to": "child",
+            "text": "Launch the actual stand-in flow with its replacement toolchain PATH.",
+            "kind": "call"
+          },
+          {
+            "from": "child",
+            "to": "python",
+            "text": "Execute the Python-backed stand-in helper.",
+            "kind": "call"
+          },
+          {
+            "from": "python",
+            "to": "child",
+            "text": "Execute the helper and return its substantive protocol result.",
+            "kind": "return"
+          },
+          {
+            "from": "child",
+            "to": "harness",
+            "text": "Return the expected verification result.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "The helper actually executes through the privately discovered interpreter.",
+            "polarity": "must"
+          },
+          {
+            "text": "The stand-in flow reaches its expected verification result rather than merely succeeding at interpreter discovery.",
+            "polarity": "must"
+          },
+          {
+            "text": "System-interpreter fallback cannot conceal loss of the discovered interpreter.",
+            "polarity": "must"
+          }
+        ]
+      }
     }
   ]
 }
