@@ -123,3 +123,20 @@ func TestCrateMigrationIntegration(t *testing.T) {
 		t.Fatalf("crate after migration = %+v", record)
 	}
 }
+
+// TestCrateBranchMigrationIntegration replays the version-57 Go step that
+// adds crates.branch. SingleStore DDL commits implicitly and has no ADD
+// COLUMN IF NOT EXISTS, so the step checks information_schema and a rerun
+// after an interrupted startup adds nothing (req-crates AC-7.1; DEC-155(7);
+// component-crates invariants 40 and 41).
+func TestCrateBranchMigrationIntegration(t *testing.T) {
+	st := integrationStore(t)
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	if err := st.addNullableColumns(ctx, crateBranchColumn); err != nil {
+		t.Fatalf("a second run of the step: %v", err)
+	}
+	var columns int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='crates' AND column_name='branch'`).Scan(&columns); err != nil || columns != 1 {
+		t.Fatalf("crates.branch count=%d err=%v, want 1", columns, err)
+	}
+}

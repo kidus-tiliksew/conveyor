@@ -15,7 +15,7 @@ import (
 var _ store.CrateStore = (*Store)(nil)
 
 // crateColumns reads one crate row. The date reads back as YYYY-MM-DD text.
-const crateColumns = `id,name,DATE_FORMAT(target_date,'%Y-%m-%d'),state,created_by,created_at,closed_at`
+const crateColumns = `id,name,DATE_FORMAT(target_date,'%Y-%m-%d'),branch,state,created_by,created_at,closed_at`
 
 // crateStateKey names the claim row whose holder records a crate's state. A
 // commit spanning partitions can release a lock row before the rows it wrote
@@ -30,10 +30,11 @@ func crateStateKey(workspaceID, crateID string) string {
 func scanCrate(row interface{ Scan(...any) error }, workspaceID string) (store.Crate, error) {
 	var crate store.Crate
 	var targetDate sql.NullString
+	var branch sql.NullString
 	var state string
 	var createdAt time.Time
 	var closedAt sql.NullTime
-	if err := row.Scan(&crate.ID, &crate.Name, &targetDate, &state, &crate.CreatedBy, &createdAt, &closedAt); err != nil {
+	if err := row.Scan(&crate.ID, &crate.Name, &targetDate, &branch, &state, &crate.CreatedBy, &createdAt, &closedAt); err != nil {
 		return store.Crate{}, err
 	}
 	crate.Workspace = workspaceID
@@ -42,6 +43,10 @@ func scanCrate(row interface{ Scan(...any) error }, workspaceID string) (store.C
 	if targetDate.Valid {
 		date := targetDate.String
 		crate.TargetDate = &date
+	}
+	if branch.Valid {
+		value := branch.String
+		crate.Branch = &value
 	}
 	if closedAt.Valid {
 		at := store.CrateTime(closedAt.Time)
@@ -69,7 +74,7 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		return store.Crate{}, err
 	}
 	crate := store.Crate{
-		ID: store.NewCrateID(), Workspace: ws, Name: input.Name, TargetDate: input.TargetDate, State: store.CrateOpen,
+		ID: store.NewCrateID(), Workspace: ws, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: store.CrateOpen,
 		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
 	}
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
@@ -80,8 +85,8 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		if _, err := claimKey(ctx, tx, key); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO crates (workspace_id,id,name,target_date,state,created_by,created_at) VALUES (?,?,?,?,?,?,?)`,
-			ws, crate.ID, crate.Name, nullableDate(crate.TargetDate), string(crate.State), crate.CreatedBy, crate.CreatedAt); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO crates (workspace_id,id,name,target_date,state,created_by,created_at,branch) VALUES (?,?,?,?,?,?,?,?)`,
+			ws, crate.ID, crate.Name, nullableDate(crate.TargetDate), string(crate.State), crate.CreatedBy, crate.CreatedAt, nullableDate(crate.Branch)); err != nil {
 			return err
 		}
 		if err := replaceCrateRequirementsTx(ctx, tx, ws, crate.ID, crate.RequirementIDs); err != nil {
@@ -145,8 +150,8 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 		now := time.Now()
 		next, kind, payload := store.ApplyCratePatch(current, patch, now)
 		if kind != "" {
-			if _, err := tx.ExecContext(ctx, `UPDATE crates SET name=?, target_date=?, state=?, closed_at=? WHERE workspace_id=? AND id=?`,
-				next.Name, nullableDate(next.TargetDate), string(next.State), nullableTime(next.ClosedAt), ws, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE crates SET name=?, target_date=?, state=?, closed_at=?, branch=? WHERE workspace_id=? AND id=?`,
+				next.Name, nullableDate(next.TargetDate), string(next.State), nullableTime(next.ClosedAt), nullableDate(next.Branch), ws, id); err != nil {
 				return err
 			}
 			if patch.RequirementIDs != nil {
@@ -187,6 +192,22 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 		return store.Crate{}, err
 	}
 	return result, nil
+}
+
+// IsCrateBranch implements store.CrateStore (component-crates invariant 41;
+// DEC-155(7)).
+func (s *Store) IsCrateBranch(ctx context.Context, branch string) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "IsCrateBranch")
+	if branch == "" {
+		return false, nil
+	}
+	ws, err := workspace(ctx)
+	if err != nil {
+		return false, err
+	}
+	var exists bool
+	err = documentRow(ctx, s.db, `SELECT EXISTS (SELECT 1 FROM crates WHERE workspace_id=? AND branch=?)`, ws, branch).Scan(&exists)
+	return exists, err
 }
 
 // GetCrate implements store.CrateStore.

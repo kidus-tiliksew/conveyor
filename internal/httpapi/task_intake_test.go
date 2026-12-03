@@ -2,10 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -99,5 +101,153 @@ func TestTaskIntakeRetriesPropagateContextReadErrors(t *testing.T) {
 	server.Store = &intakeRaceContextReadErrorStore{Store: st}
 	if _, err := server.createTaskRecord(ctx, req, "context-error", "mcp"); err == nil || !strings.Contains(err.Error(), "context read unavailable") {
 		t.Fatalf("concurrent retry context error=%v", err)
+	}
+}
+
+func crateText(value string) *string { return &value }
+
+func TestTaskIntakeDefaultsBaseBranchFromCrate(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	crates := st.(store.CrateStore)
+	crate, err := crates.CreateCrate(ctx, store.CrateInput{Name: "Wave", Branch: crateText("feature/wave")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"api"}
+	server.ConfigProvider = func(context.Context) (*config.Config, error) {
+		return &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "api", Base: "develop"}}}, nil
+	}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Crate branch task", nil }
+	req := createTaskReq{Body: "crate branch default", Repo: "api", CrateID: crate.ID}
+	result, err := server.createTaskRecord(ctx, req, "", "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Task.BaseBranch != "feature/wave" {
+		t.Fatalf("base branch = %q, want crate branch", result.Task.BaseBranch)
+	}
+}
+
+func TestTaskIntakeKeepsExplicitBaseBranchWithCrate(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	crates := st.(store.CrateStore)
+	crate, err := crates.CreateCrate(ctx, store.CrateInput{Name: "Wave", Branch: crateText("feature/wave")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"api"}
+	server.ConfigProvider = func(context.Context) (*config.Config, error) {
+		return &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "api", Base: "develop"}}}, nil
+	}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Explicit base", nil }
+	req := createTaskReq{Body: "explicit base", Repo: "api", CrateID: crate.ID, BaseBranch: "explicit"}
+	result, err := server.createTaskRecord(ctx, req, "", "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Task.BaseBranch != "explicit" {
+		t.Fatalf("base branch = %q, want explicit", result.Task.BaseBranch)
+	}
+}
+
+func TestTaskIntakeUsesRepoBaseWhenCrateHasNoBranch(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	crates := st.(store.CrateStore)
+	crate, err := crates.CreateCrate(ctx, store.CrateInput{Name: "Wave"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"api"}
+	server.ConfigProvider = func(context.Context) (*config.Config, error) {
+		return &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "api", Base: "develop"}}}, nil
+	}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Repo base", nil }
+	req := createTaskReq{Body: "no crate branch", Repo: "api", CrateID: crate.ID}
+	result, err := server.createTaskRecord(ctx, req, "", "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Task.BaseBranch != "develop" {
+		t.Fatalf("base branch = %q, want repo base", result.Task.BaseBranch)
+	}
+}
+
+func TestTaskIntakeKeepsBaseAfterLaterCrateBranchEdit(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	crates := st.(store.CrateStore)
+	crate, err := crates.CreateCrate(ctx, store.CrateInput{Name: "Wave", Branch: crateText("feature/wave")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"api"}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Frozen base", nil }
+	req := createTaskReq{Body: "frozen crate base", Repo: "api", CrateID: crate.ID}
+	result, err := server.createTaskRecord(ctx, req, "", "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := crates.UpdateCrate(ctx, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("feature/other")}); err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.GetTask(ctx, result.Task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.BaseBranch != "feature/wave" {
+		t.Fatalf("base branch after crate edit = %q", task.BaseBranch)
+	}
+}
+
+func TestTaskIntakeRetryKeepsOriginalBaseAfterCrateBranchChange(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	crates := st.(store.CrateStore)
+	crate, err := crates.CreateCrate(ctx, store.CrateInput{Name: "Wave", Branch: crateText("feature/wave")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"api"}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Idempotent crate base", nil }
+	req := createTaskReq{Body: "idempotent crate base", Repo: "api", CrateID: crate.ID}
+	first, err := server.createTaskRecord(ctx, req, "crate-base-key", "mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := crates.UpdateCrate(ctx, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("feature/other")}); err != nil {
+		t.Fatal(err)
+	}
+	retry, err := server.createTaskRecord(ctx, req, "crate-base-key", "mcp")
+	if err != nil || retry.Created || retry.Task.ID != first.Task.ID {
+		t.Fatalf("retry=%+v err=%v", retry, err)
+	}
+	if retry.Task.BaseBranch != "feature/wave" {
+		t.Fatalf("retry base branch = %q", retry.Task.BaseBranch)
+	}
+}
+
+func TestTaskIntakeMissingCrateRefusesBeforeTitle(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	titles := 0
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"api"}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) {
+		titles++
+		return "Should not run", nil
+	}
+	req := createTaskReq{Body: "missing crate", Repo: "api", CrateID: "crate-000000-000000"}
+	_, err := server.createTaskRecord(ctx, req, "", "mcp")
+	var refused *taskCreateError
+	if !errors.As(err, &refused) || refused.Code != "crate_not_found" || titles != 0 {
+		t.Fatalf("err=%v titles=%d", err, titles)
 	}
 }

@@ -26,6 +26,7 @@ func runCrates(t *testing.T, factory Factory) {
 	t.Run("CrateCreateRecordsOneEvent", func(t *testing.T) { runCrateCreate(t, factory.fresh(t, nil)) })
 	t.Run("CrateRefusalsRecordNothing", func(t *testing.T) { runCrateRefusals(t, factory.fresh(t, nil)) })
 	t.Run("CrateEditsRecordOldAndNew", func(t *testing.T) { runCrateEdits(t, factory.fresh(t, nil)) })
+	t.Run("CrateBranch", func(t *testing.T) { runCrateBranch(t, factory.fresh(t, nil)) })
 	t.Run("CrateMembership", func(t *testing.T) { runCrateMembership(t, factory.fresh(t, nil)) })
 	t.Run("CrateClosedRefusesJoinAndIntake", func(t *testing.T) { runCrateClosed(t, factory.fresh(t, nil)) })
 	t.Run("CrateCloseRacesJoins", func(t *testing.T) { runCrateCloseRace(t, factory.fresh(t, nil)) })
@@ -108,7 +109,7 @@ func runCrateCreate(t *testing.T, x Fixture) {
 	if !strings.HasPrefix(crate.ID, "crate-") || len(crate.ID) != len("crate-261118-a1b2c3") {
 		t.Fatalf("crate ID %q is not crate-<yymmdd>-<6 hex>", crate.ID)
 	}
-	if crate.Name != "Spring release" || crate.State != store.CrateOpen || crate.TargetDate == nil || *crate.TargetDate != "2027-03-31" || crate.CreatedBy == "" || crate.CreatedAt.IsZero() || crate.ClosedAt != nil {
+	if crate.Name != "Spring release" || crate.State != store.CrateOpen || crate.TargetDate == nil || *crate.TargetDate != "2027-03-31" || crate.Branch != nil || crate.CreatedBy == "" || crate.CreatedAt.IsZero() || crate.ClosedAt != nil {
 		t.Fatalf("created crate = %+v", crate)
 	}
 	if !slices.Equal(crate.RequirementIDs, []string{requirement}) {
@@ -124,7 +125,7 @@ func runCrateCreate(t *testing.T, x Fixture) {
 		t.Fatalf("crate events = %+v, want one crate.created with an actor", events)
 	}
 	payload := decodeCratePayload(t, events[0])
-	if payload.CrateID != crate.ID || payload.Changes["name"].New != "Spring release" || payload.Changes["state"].New != "open" {
+	if payload.CrateID != crate.ID || payload.Changes["name"].New != "Spring release" || payload.Changes["state"].New != "open" || payload.Changes["branch"].New != nil {
 		t.Fatalf("crate.created payload = %+v", payload)
 	}
 	names, err := x.Backend.CrateNames(x.Context, []string{crate.ID, "crate-000000-000000"})
@@ -150,6 +151,8 @@ func runCrateRefusals(t *testing.T, x Fixture) {
 		{"long name", store.CrateInput{Name: strings.Repeat("n", 121)}, fieldRefusal("name")},
 		{"bad date", store.CrateInput{Name: "Dated", TargetDate: crateText("2027-02-30")}, fieldRefusal("target_date")},
 		{"date form", store.CrateInput{Name: "Dated", TargetDate: crateText("2027-3-1")}, fieldRefusal("target_date")},
+		{"empty branch", store.CrateInput{Name: "Branch", Branch: crateText("   ")}, fieldRefusal("branch")},
+		{"illegal branch", store.CrateInput{Name: "Branch", Branch: crateText("HEAD")}, fieldRefusal("branch")},
 		{"date before year 1000", store.CrateInput{Name: "Dated", TargetDate: crateText("0999-12-31")}, fieldRefusal("target_date")},
 		{"missing requirement", store.CrateInput{Name: "Needs", RequirementIDs: []string{"req-crate-missing"}}, referenceRefusal("req-crate-missing")},
 		{"unconfirmed requirement", store.CrateInput{Name: "Needs", RequirementIDs: []string{unconfirmed}}, referenceRefusal(unconfirmed)},
@@ -178,6 +181,8 @@ func runCrateRefusals(t *testing.T, x Fixture) {
 		{"empty name", existing.ID, store.CratePatch{Name: crateText("")}, fieldRefusal("name")},
 		{"bad state", existing.ID, store.CratePatch{State: func() *store.CrateState { s := store.CrateState("done"); return &s }()}, fieldRefusal("state")},
 		{"bad date", existing.ID, store.CratePatch{TargetDateSet: true, TargetDate: crateText("tomorrow")}, fieldRefusal("target_date")},
+		{"empty branch", existing.ID, store.CratePatch{BranchSet: true, Branch: crateText("")}, fieldRefusal("branch")},
+		{"illegal branch", existing.ID, store.CratePatch{BranchSet: true, Branch: crateText("foo..bar")}, fieldRefusal("branch")},
 		{"archived requirement", existing.ID, store.CratePatch{RequirementIDs: &[]string{archived}}, referenceRefusal(archived)},
 	}
 	for _, tc := range patches {
@@ -299,6 +304,123 @@ func runCrateEdits(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	if len(active.Requirements) != 1 || active.Requirements[0].ID != first {
 		t.Fatalf("member context = %+v, want only %s", active.Requirements, first)
+	}
+}
+
+func runCrateBranch(t *testing.T, x Fixture) {
+	crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "With branch", Branch: crateText("  feature/wave  ")})
+	requireOK(t, err)
+	if crate.Branch == nil || *crate.Branch != "feature/wave" {
+		t.Fatalf("created crate branch = %v", crate.Branch)
+	}
+	events := crateEvents(t, x)
+	if len(events) != 1 || events[0].Kind != store.CrateCreatedEvent {
+		t.Fatalf("crate events after create = %+v", events)
+	}
+	created := decodeCratePayload(t, events[0])
+	if created.Changes["branch"].Old != nil || created.Changes["branch"].New != "feature/wave" {
+		t.Fatalf("crate.created branch = %+v", created.Changes["branch"])
+	}
+
+	set, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("feature/wave-2")})
+	requireOK(t, err)
+	if set.Branch == nil || *set.Branch != "feature/wave-2" {
+		t.Fatalf("set crate branch = %v", set.Branch)
+	}
+	changed, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("feature/wave-3")})
+	requireOK(t, err)
+	if changed.Branch == nil || *changed.Branch != "feature/wave-3" {
+		t.Fatalf("changed crate branch = %v", changed.Branch)
+	}
+	cleared, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: nil})
+	requireOK(t, err)
+	if cleared.Branch != nil {
+		t.Fatalf("cleared crate branch = %v", cleared.Branch)
+	}
+	kept, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{Name: crateText("With branch kept")})
+	requireOK(t, err)
+	if kept.Branch != nil || kept.Name != "With branch kept" {
+		t.Fatalf("omitted branch edit = %+v", kept)
+	}
+	events = crateEvents(t, x)
+	if len(events) != 5 {
+		t.Fatalf("crate events after patches = %d, want 5", len(events))
+	}
+	setPayload := decodeCratePayload(t, events[1])
+	if setPayload.Changes["branch"].Old != "feature/wave" || setPayload.Changes["branch"].New != "feature/wave-2" {
+		t.Fatalf("set branch payload = %+v", setPayload.Changes["branch"])
+	}
+	changePayload := decodeCratePayload(t, events[2])
+	if changePayload.Changes["branch"].Old != "feature/wave-2" || changePayload.Changes["branch"].New != "feature/wave-3" {
+		t.Fatalf("change branch payload = %+v", changePayload.Changes["branch"])
+	}
+	clearPayload := decodeCratePayload(t, events[3])
+	if clearPayload.Changes["branch"].Old != "feature/wave-3" || clearPayload.Changes["branch"].New != nil {
+		t.Fatalf("clear branch payload = %+v", clearPayload.Changes["branch"])
+	}
+	if _, ok := decodeCratePayload(t, events[4]).Changes["branch"]; ok {
+		t.Fatalf("omitted branch recorded a branch change: %+v", events[4])
+	}
+
+	before := len(crateEvents(t, x))
+	if _, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Bad", Branch: crateText("")}); !fieldRefusal("branch")(err) {
+		t.Fatalf("empty create err = %v", err)
+	}
+	if _, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Bad", Branch: crateText("HEAD")}); !fieldRefusal("branch")(err) {
+		t.Fatalf("illegal create err = %v", err)
+	}
+	if _, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("   ")}); !fieldRefusal("branch")(err) {
+		t.Fatalf("empty patch err = %v", err)
+	}
+	read, err := x.Backend.GetCrate(x.Context, crate.ID)
+	requireOK(t, err)
+	if read.Branch != nil || read.Name != "With branch kept" {
+		t.Fatalf("refused branch edits changed the crate: %+v", read)
+	}
+	if after := len(crateEvents(t, x)); after != before {
+		t.Fatalf("crate events after refusals = %d, want %d", after, before)
+	}
+
+	found, err := x.Backend.IsCrateBranch(x.Context, "feature/wave-3")
+	requireOK(t, err)
+	if found {
+		t.Fatal("cleared branch still matches")
+	}
+	restored, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("feature/wave")})
+	requireOK(t, err)
+	if restored.Branch == nil || *restored.Branch != "feature/wave" {
+		t.Fatalf("restored crate branch = %v", restored.Branch)
+	}
+	found, err = x.Backend.IsCrateBranch(x.Context, "feature/wave")
+	requireOK(t, err)
+	if !found {
+		t.Fatal("open crate branch is missing")
+	}
+	closedState := store.CrateClosed
+	closed, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{State: &closedState})
+	requireOK(t, err)
+	if closed.State != store.CrateClosed {
+		t.Fatalf("closed crate = %+v", closed)
+	}
+	found, err = x.Backend.IsCrateBranch(x.Context, "feature/wave")
+	requireOK(t, err)
+	if !found {
+		t.Fatal("closed crate branch is missing")
+	}
+	found, err = x.Backend.IsCrateBranch(x.Context, "")
+	requireOK(t, err)
+	if found {
+		t.Fatal("empty branch matched")
+	}
+	found, err = x.Backend.IsCrateBranch(x.Context, "feature/missing")
+	requireOK(t, err)
+	if found {
+		t.Fatal("unknown branch matched")
+	}
+	found, err = x.Backend.IsCrateBranch(store.WithWorkspace(x.Context, "ws-crate-branch-other"), "feature/wave")
+	requireOK(t, err)
+	if found {
+		t.Fatal("other workspace matched")
 	}
 }
 

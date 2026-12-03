@@ -19,15 +19,16 @@ import (
 var _ store.CrateStore = (*Store)(nil)
 
 // crateColumns reads one crate row. The date reads back as YYYY-MM-DD text.
-const crateColumns = `id, name, to_char(target_date, 'YYYY-MM-DD'), state, created_by, created_at, closed_at`
+const crateColumns = `id, name, to_char(target_date, 'YYYY-MM-DD'), branch, state, created_by, created_at, closed_at`
 
 func scanCrate(row pgx.Row, workspaceID string) (store.Crate, error) {
 	var crate store.Crate
 	var targetDate pgtype.Text
+	var branch pgtype.Text
 	var state string
 	var createdAt time.Time
 	var closedAt pgtype.Timestamptz
-	if err := row.Scan(&crate.ID, &crate.Name, &targetDate, &state, &crate.CreatedBy, &createdAt, &closedAt); err != nil {
+	if err := row.Scan(&crate.ID, &crate.Name, &targetDate, &branch, &state, &crate.CreatedBy, &createdAt, &closedAt); err != nil {
 		return store.Crate{}, err
 	}
 	crate.Workspace = workspaceID
@@ -36,6 +37,10 @@ func scanCrate(row pgx.Row, workspaceID string) (store.Crate, error) {
 	if targetDate.Valid {
 		date := targetDate.String
 		crate.TargetDate = &date
+	}
+	if branch.Valid {
+		value := branch.String
+		crate.Branch = &value
 	}
 	if closedAt.Valid {
 		at := closedAt.Time.UTC()
@@ -60,15 +65,15 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 	}
 	workspaceID := workspace(ctx)
 	crate := store.Crate{
-		ID: store.NewCrateID(), Workspace: workspaceID, Name: input.Name, TargetDate: input.TargetDate, State: store.CrateOpen,
+		ID: store.NewCrateID(), Workspace: workspaceID, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: store.CrateOpen,
 		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
 	}
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		if _, err := validateTaskContextTx(ctx, tx, workspaceID, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO crates (workspace_id, id, name, target_date, state, created_by, created_at)
-VALUES ($1, $2, $3, $4::text::date, 'open', $5, $6)`, workspaceID, crate.ID, crate.Name, crate.TargetDate, crate.CreatedBy, crate.CreatedAt); err != nil {
+		if _, err := tx.Exec(ctx, `INSERT INTO crates (workspace_id, id, name, target_date, state, created_by, created_at, branch)
+VALUES ($1, $2, $3, $4::text::date, 'open', $5, $6, $7)`, workspaceID, crate.ID, crate.Name, crate.TargetDate, crate.CreatedBy, crate.CreatedAt, crate.Branch); err != nil {
 			return err
 		}
 		if err := replaceCrateRequirementsTx(ctx, tx, workspaceID, crate.ID, crate.RequirementIDs); err != nil {
@@ -121,8 +126,8 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 		now := time.Now()
 		next, kind, payload := store.ApplyCratePatch(current, patch, now)
 		if kind != "" {
-			if _, err := tx.Exec(ctx, `UPDATE crates SET name=$3, target_date=$4::text::date, state=$5, closed_at=$6
-WHERE workspace_id=$1 AND id=$2`, workspaceID, id, next.Name, next.TargetDate, string(next.State), next.ClosedAt); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE crates SET name=$3, target_date=$4::text::date, state=$5, closed_at=$6, branch=$7
+WHERE workspace_id=$1 AND id=$2`, workspaceID, id, next.Name, next.TargetDate, string(next.State), next.ClosedAt, next.Branch); err != nil {
 				return err
 			}
 			if patch.RequirementIDs != nil {
@@ -159,6 +164,18 @@ WHERE workspace_id=$1 AND id=$2`, workspaceID, id, next.Name, next.TargetDate, s
 		return store.Crate{}, err
 	}
 	return result, nil
+}
+
+// IsCrateBranch implements store.CrateStore (component-crates invariant 41;
+// DEC-155(7)).
+func (s *Store) IsCrateBranch(ctx context.Context, branch string) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "IsCrateBranch")
+	if branch == "" {
+		return false, nil
+	}
+	var exists bool
+	err := s.boundary.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM crates WHERE workspace_id=$1 AND branch=$2)`, workspace(ctx), branch).Scan(&exists)
+	return exists, err
 }
 
 // GetCrate implements store.CrateStore.

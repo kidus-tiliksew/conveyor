@@ -165,10 +165,27 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Message: "unknown repo " + req.Repo}
 	}
 	if req.BaseBranch == "" {
-		req.BaseBranch = "main"
-		if current != nil {
-			if repo, ok := current.Repo(req.Repo); ok {
-				req.BaseBranch = repo.Base
+		if req.CrateID != "" {
+			if crates, ok := s.Store.(store.CrateStore); ok {
+				crate, crateErr := crates.GetCrate(ctx, req.CrateID)
+				if crateErr != nil {
+					var crateMissing *store.CrateNotFoundError
+					if errors.As(crateErr, &crateMissing) {
+						return taskCreateResult{}, &taskCreateError{Status: http.StatusNotFound, Code: "crate_not_found", Message: crateMissing.Error()}
+					}
+					return taskCreateResult{}, crateErr
+				}
+				if crate.State == store.CrateOpen && crate.Branch != nil {
+					req.BaseBranch = *crate.Branch
+				}
+			}
+		}
+		if req.BaseBranch == "" {
+			req.BaseBranch = "main"
+			if current != nil {
+				if repo, ok := current.Repo(req.Repo); ok {
+					req.BaseBranch = repo.Base
+				}
 			}
 		}
 	}

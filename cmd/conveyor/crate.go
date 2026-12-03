@@ -23,6 +23,7 @@ type crateRow struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
 	TargetDate      *string  `json:"target_date"`
+	Branch          *string  `json:"branch"`
 	State           string   `json:"state"`
 	Shipped         bool     `json:"shipped"`
 	OpenTaskCount   int      `json:"open_task_count"`
@@ -99,12 +100,12 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 		},
 	}
 
-	var name, targetDate string
+	var name, targetDate, branch string
 	var requirements []string
 	create := &cobra.Command{Use: "create", Short: "Create an open crate", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			fields := map[string]any{"name": name}
-			crateEditFields(cmd, fields, targetDate, requirements)
+			crateEditFields(cmd, fields, targetDate, requirements, branch, false)
 			body, err := crateRequest(connect(), http.MethodPost, "/v1/crates", fields)
 			if err != nil {
 				return err
@@ -114,18 +115,20 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 	}
 	create.Flags().StringVar(&name, "name", "", "crate name, 1 to 120 characters")
 	create.Flags().StringVar(&targetDate, "target-date", "", "target date, written YYYY-MM-DD")
+	create.Flags().StringVar(&branch, "branch", "", "crate branch")
 	create.Flags().StringArrayVar(&requirements, "requirement", nil, "confirmed requirement ID that the crate declares (repeat for each ID)")
 
-	var editName, editTargetDate string
+	var editName, editTargetDate, editBranch string
 	var editRequirements []string
-	edit := &cobra.Command{Use: "edit <crate-id>", Short: "Change the name, target date, or declared requirements of a crate", Args: cobra.ExactArgs(1),
-		Long: "Change only the fields you name. An empty --target-date removes the target date. An empty --requirement removes every declared requirement. A list of --requirement values replaces the declared list.",
+	var clearBranch bool
+	edit := &cobra.Command{Use: "edit <crate-id>", Short: "Change the name, target date, branch, or declared requirements of a crate", Args: cobra.ExactArgs(1),
+		Long: "Change only the fields you name. An empty --target-date removes the target date. An empty --requirement removes every declared requirement. A list of --requirement values replaces the declared list. --branch sets the crate branch. --clear-branch removes the crate branch. Do not set both flags.",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			fields := map[string]any{}
 			if cmd.Flags().Changed("name") {
 				fields["name"] = editName
 			}
-			crateEditFields(cmd, fields, editTargetDate, editRequirements)
+			crateEditFields(cmd, fields, editTargetDate, editRequirements, editBranch, clearBranch)
 			body, err := crateRequest(connect(), http.MethodPatch, "/v1/crates/"+url.PathEscape(args[0]), fields)
 			if err != nil {
 				return err
@@ -135,7 +138,10 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 	}
 	edit.Flags().StringVar(&editName, "name", "", "new crate name")
 	edit.Flags().StringVar(&editTargetDate, "target-date", "", "new target date, written YYYY-MM-DD, or empty to remove it")
+	edit.Flags().StringVar(&editBranch, "branch", "", "crate branch")
+	edit.Flags().BoolVar(&clearBranch, "clear-branch", false, "remove the crate branch")
 	edit.Flags().StringArrayVar(&editRequirements, "requirement", nil, "confirmed requirement ID of the new declared list (repeat for each ID), or empty to remove every ID")
+	edit.MarkFlagsMutuallyExclusive("branch", "clear-branch")
 
 	stateCommand := func(use, short, value, verb string) *cobra.Command {
 		return &cobra.Command{Use: use + " <crate-id>", Short: short, Args: cobra.ExactArgs(1),
@@ -176,16 +182,22 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 	return command
 }
 
-// crateEditFields adds the target date and the declared requirements when
-// their flags are present. An empty target date sends null, and empty
-// requirement values send an empty list, so the route clears the field.
-func crateEditFields(cmd *cobra.Command, fields map[string]any, targetDate string, requirements []string) {
+// crateEditFields adds the target date, branch, and declared requirements
+// when their flags are present. An empty target date sends null, --clear-branch
+// sends a null branch, and empty requirement values send an empty list.
+func crateEditFields(cmd *cobra.Command, fields map[string]any, targetDate string, requirements []string, branch string, clearBranch bool) {
 	if cmd.Flags().Changed("target-date") {
 		if strings.TrimSpace(targetDate) == "" {
 			fields["target_date"] = nil
 		} else {
 			fields["target_date"] = targetDate
 		}
+	}
+	if cmd.Flags().Changed("branch") {
+		fields["branch"] = branch
+	}
+	if clearBranch {
+		fields["branch"] = nil
 	}
 	if cmd.Flags().Changed("requirement") {
 		ids := []string{}
@@ -228,8 +240,15 @@ func crateDate(date *string) string {
 	return *date
 }
 
+func crateBranch(branch *string) string {
+	if branch == nil {
+		return "no branch"
+	}
+	return *branch
+}
+
 func crateLine(row crateRow) string {
-	return fmt.Sprintf("%s  %s  %s  %d open, %d merged, %d total  %s", row.ID, row.State, crateDate(row.TargetDate), row.OpenTaskCount, row.MergedTaskCount, row.TotalTaskCount, row.Name)
+	return fmt.Sprintf("%s  %s  %s  %s  %d open, %d merged, %d total  %s", row.ID, row.State, crateDate(row.TargetDate), crateBranch(row.Branch), row.OpenTaskCount, row.MergedTaskCount, row.TotalTaskCount, row.Name)
 }
 
 func printCrateList(w io.Writer, body []byte, asJSON bool) error {
