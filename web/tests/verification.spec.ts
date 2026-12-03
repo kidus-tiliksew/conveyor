@@ -94,10 +94,11 @@ const verifyOrder = (id: string, created_at: string, state: 'completed' | 'claim
 
 async function fixture(
   page: Page,
-  options: { viewer?: boolean; active?: boolean; review?: boolean; drift?: boolean } = {},
+  options: { viewer?: boolean; active?: boolean; review?: boolean; drift?: boolean; permissions?: boolean } = {},
 ) {
   const counts = new Map<string, number>()
   const observations: Record<string, unknown>[] = []
+  const permissionWrites: string[] = []
   let release = () => {}
   const stream = new Promise<void>((resolve) => {
     release = resolve
@@ -187,6 +188,15 @@ async function fixture(
     if (path === '/v1/activity')
       return route.fulfill({ json: [{ task, latest_stage: 'verify', last_event_at: at, needs_attention: false }] })
     if (path.endsWith('/activity')) return route.fulfill({ json: item })
+    if (options.permissions && path === '/v1/work-orders/verify-1/verification/permissions') {
+      // Records every write and fulfills none: opening and reviewing a grant
+      // must never send one.
+      if (route.request().method() !== 'GET') {
+        permissionWrites.push(route.request().method())
+        return route.abort()
+      }
+      return route.fulfill({ json: permissionView })
+    }
     if (path.endsWith('/events/stream')) {
       await stream
       return route.fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
@@ -423,7 +433,7 @@ async function fixture(
     if (path.endsWith('/contexts')) return route.fulfill({ json: { items: [current] } })
     return route.fulfill({ json: { items: [] } })
   })
-  return { counts, observations, release }
+  return { counts, observations, release, permissionWrites }
 }
 
 const entries = (page: Page) => page.getByRole('article', { name: 'Verification', exact: true })
@@ -572,4 +582,146 @@ test('merge gate shows one verdict line and loads cited evidence independently',
   await expect(page.getByText(/Review deciding actor: user:reviewer \(owned by usr_reviewer_owner\)/)).toBeVisible()
   await expect(page.getByRole('button', { name: 'Open evidence e1', exact: true })).toBeVisible()
   expect(counts.get('/v1/tasks/verification-fixture/verification/contexts/current/evidence/e1')).toBeUndefined()
+})
+
+const containerID = 'f'.repeat(64)
+const permissionSubject = {
+  kind: 'kit',
+  kit_id: 'supabase-kit',
+  kit_version: '1.0.0',
+  content_digest: 'e'.repeat(64),
+  exercise_id: 'seed-and-read',
+}
+// The two kinds of binding db arrive separated and reversed, in both the
+// requirements and the granted actions.
+const permissionView = {
+  task_id: 'verification-fixture',
+  work_order_id: 'verify-1',
+  order_state: 'claimed',
+  work_order_attempt_id: 'attempt-1',
+  observed_at: at,
+  submitted_head: sha,
+  context: {
+    id: 'current',
+    work_order_attempt_id: 'attempt-1',
+    revisions: [{ repository: 'conveyor', remote_identity: 'github.com/acme/conveyor', sha }],
+    governing_pins: [],
+    sealed: false,
+    created_at: at,
+  },
+  eligibility: { state: 'eligible' },
+  subjects: [
+    {
+      subject: permissionSubject,
+      description: 'Seeds one row and reads it back.',
+      exercise_kind: 'script',
+      permissions: [],
+      action_requirements: [
+        { kind: 'database', binding: 'db', required: true },
+        { kind: 'network', binding: 'api', required: true },
+        { kind: 'container_use', binding: 'db', required: true },
+      ],
+      prerequisites: [],
+      inputs: [],
+      retry_policy: 'reconciliation_required',
+      grant_ids: ['grant-1'],
+    },
+  ],
+  grants: [
+    {
+      id: 'grant-1',
+      request_key: 'key-1',
+      context_id: 'current',
+      work_order_id: 'verify-1',
+      work_order_attempt_id: 'attempt-1',
+      subject: permissionSubject,
+      actions: [
+        { kind: 'database', binding: 'db', target: 'postgres://127.0.0.1:54322' },
+        { kind: 'network', binding: 'api', target: 'https://127.0.0.1:54321' },
+        { kind: 'container_use', binding: 'db', target: `docker-id:${containerID}` },
+      ],
+      contract_digest: 'c'.repeat(64),
+      revisions: [{ repository: 'conveyor', remote_identity: 'github.com/acme/conveyor', sha }],
+      actor: 'user:operator',
+      created_at: at,
+    },
+  ],
+}
+
+// Approved plan v1 §1 copy; cases PD-01 to PD-11 (independent intent cases).
+const containerScope =
+  'The exercise runs any command inside this existing container. It does not create, stop, or remove it.'
+const databaseScope =
+  'The exercise can reach every database and login on this server. Conveyor does not limit it to one database.'
+const admission = "This grant admits the kit's code and does not confine it."
+
+test('permissions disclosure shows bound container and database scope', async ({ page }) => {
+  const { permissionWrites } = await fixture(page, { active: true, permissions: true })
+  await page.goto('/w/demo/tasks/verification-fixture/full')
+  const entry = entries(page).filter({ hasText: 'Running' })
+  await entry.getByRole('button', { name: 'Permissions', exact: true }).click()
+  const subjects = entry.getByRole('region', { name: 'Subjects' })
+  await subjects.getByRole('button', { name: 'Select', exact: true }).click()
+  const request = entry.getByRole('region', { name: 'Grant request' })
+  const grants = entry.getByRole('region', { name: 'Grants' })
+
+  // PD-02, PD-04: requirements carry the scope and group binding db.
+  const requirements = subjects.getByRole('listitem')
+  await expect(requirements).toHaveCount(3)
+  await expect(requirements.nth(0)).toContainText('network · binding api')
+  await expect(requirements.nth(1)).toContainText('container_use · binding db')
+  await expect(requirements.nth(1)).toContainText(`${containerScope} ${admission}`)
+  await expect(requirements.nth(2)).toContainText('database · binding db')
+  await expect(requirements.nth(2)).toContainText(`${databaseScope} ${admission}`)
+
+  // PD-01, PD-05: editors follow the grouping and show the kind placeholders.
+  const editors = request.getByRole('group')
+  await expect(editors).toHaveCount(3)
+  await expect(editors.nth(0)).toContainText('network')
+  const container = editors.nth(1)
+  const database = editors.nth(2)
+  await expect(container.getByLabel('Target')).toHaveAttribute('placeholder', 'docker-id:<full container ID>')
+  await expect(container.getByLabel('Target')).toHaveValue('')
+  await expect(container).toContainText(containerScope)
+  await expect(database.getByLabel('Target')).toHaveAttribute(
+    'placeholder',
+    'postgres://127.0.0.1:<port> or mysql://127.0.0.1:<port>',
+  )
+  await expect(database.getByLabel('Target')).toHaveValue('')
+  await expect(database).toContainText(databaseScope)
+
+  // PD-07, PD-08, PD-09: the command names this factory, one action per
+  // requirement in grouped order, and placeholders only.
+  const origin = new URL(page.url()).origin
+  await expect(request.locator('code').filter({ hasText: /^conveyor / })).toHaveText(
+    `conveyor --server '${origin}' --workspace 'demo' verification permissions grant 'verify-1'` +
+      ` --subject 'kit:supabase-kit/seed-and-read'` +
+      ` --action 'network:api=<https origin>'` +
+      ` --action 'container_use:db=docker-id:<full container ID>'` +
+      ` --action 'database:db=<postgres or mysql>://127.0.0.1:<port>'` +
+      ` --request-key '<stable-key>'`,
+  )
+
+  // PD-03, PD-06: granted actions show exact targets, grouped, with scope.
+  const granted = grants.getByRole('list', { name: 'Granted actions' }).getByRole('listitem')
+  await expect(granted).toHaveCount(3)
+  await expect(granted.nth(0)).toHaveText('network api → https://127.0.0.1:54321')
+  await expect(granted.nth(1)).toHaveText(`container_use db → docker-id:${containerID}${containerScope} ${admission}`)
+  await expect(granted.nth(2)).toHaveText(`database db → postgres://127.0.0.1:54322${databaseScope} ${admission}`)
+
+  // PD-10: filling the grouped editors keeps each target on its own slot.
+  const newID = '0123456789abcdef'.repeat(4)
+  await container.getByLabel('Target').fill(`docker-id:${newID}`)
+  await database.getByLabel('Target').fill('postgres://127.0.0.1:54399')
+  await editors.nth(0).getByLabel('Target').fill('https://127.0.0.1:54398')
+  await request.getByRole('button', { name: 'Review request', exact: true }).click()
+  const preview = JSON.parse((await request.locator('pre').textContent()) ?? '{}')
+  expect(preview.actions).toEqual([
+    { kind: 'database', binding: 'db', target: 'postgres://127.0.0.1:54399' },
+    { kind: 'network', binding: 'api', target: 'https://127.0.0.1:54398' },
+    { kind: 'container_use', binding: 'db', target: `docker-id:${newID}` },
+  ])
+
+  // PD-11: reviewing previews only; no grant was sent.
+  expect(permissionWrites).toEqual([])
 })

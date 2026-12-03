@@ -40,6 +40,105 @@ function permissionsKey(workspace: string, orderId: string) {
   return ['verification-permissions', workspace, orderId] as const
 }
 
+// Existing-target kinds (component-verification-runner "Existing local
+// targets"; DEC-153). A grant of either kind names a whole container or a whole
+// server: the text states that scope and never presents the grant as
+// confinement.
+const boundKinds: Record<string, { placeholder: string; command: string; scope: string }> = {
+  container_use: {
+    placeholder: 'docker-id:<full container ID>',
+    command: 'docker-id:<full container ID>',
+    scope: 'The exercise runs any command inside this existing container. It does not create, stop, or remove it.',
+  },
+  database: {
+    placeholder: 'postgres://127.0.0.1:<port> or mysql://127.0.0.1:<port>',
+    command: '<postgres or mysql>://127.0.0.1:<port>',
+    scope:
+      'The exercise can reach every database and login on this server. Conveyor does not limit it to one database.',
+  },
+}
+const admission = "This grant admits the kit's code and does not confine it."
+
+function BoundScope({ kind }: { kind: string }) {
+  const bound = boundKinds[kind]
+  if (!bound) return null
+  return (
+    <p className="break-normal text-[11px] text-muted">
+      {bound.scope} {admission}
+    </p>
+  )
+}
+
+// groupedOrder returns display indices in which every container_use entry is
+// followed directly by the database entries of the same binding; other entries
+// keep their order. Callers index the original list, so drafts and requests
+// keep their original order and pairing.
+function groupedOrder(entries: Array<{ kind: string; binding: string }>): number[] {
+  const placed = new Set<number>()
+  const order: number[] = []
+  entries.forEach((entry, index) => {
+    if (placed.has(index)) return
+    if (
+      entry.kind === 'database' &&
+      entries.some((other) => other.kind === 'container_use' && other.binding === entry.binding)
+    )
+      return
+    order.push(index)
+    placed.add(index)
+    if (entry.kind !== 'container_use') return
+    entries.forEach((other, at) => {
+      if (!placed.has(at) && other.kind === 'database' && other.binding === entry.binding) {
+        order.push(at)
+        placed.add(at)
+      }
+    })
+  })
+  return order
+}
+
+// shellQuote writes one POSIX single-quoted argument.
+function shellQuote(value: string) {
+  return `'${value.replaceAll("'", `'\\''`)}'`
+}
+
+const commandTargets: Record<string, string> = {
+  filesystem_read: '<absolute root>',
+  filesystem_write: '<absolute root>',
+  network: '<https origin>',
+  credential: '<credential handle>',
+}
+
+// grantCommand builds the copyable CLI equivalent from the projection only:
+// every target and the request key are placeholders the operator replaces.
+function grantCommand(server: string, workspace: string, orderId: string, row: VerificationPermissionSubject) {
+  const parts = [
+    'conveyor',
+    '--server',
+    shellQuote(server),
+    '--workspace',
+    shellQuote(workspace),
+    'verification permissions grant',
+    shellQuote(orderId),
+    '--subject',
+    shellQuote(subjectRef(row.subject)),
+  ]
+  const slots = row.action_requirements
+  if (slots.length === 0) parts.push('--no-actions')
+  for (const index of groupedOrder(slots)) {
+    const slot = slots[index]
+    const binding = slot.binding || '<binding>'
+    const target = boundKinds[slot.kind]?.command ?? commandTargets[slot.kind] ?? '<target>'
+    parts.push(
+      '--action',
+      shellQuote(
+        slot.kind === 'operator_interaction' ? `${slot.kind}:${binding}` : `${slot.kind}:${binding}=${target}`,
+      ),
+    )
+  }
+  parts.push('--request-key', shellQuote('<stable-key>'))
+  return parts.join(' ')
+}
+
 export function VerificationPermissions({ order }: { order: WorkOrder }) {
   const allowed = useWorkspaceCapability('operate_gates')
   const { workspace } = useWorkspaceSelection()
@@ -238,15 +337,19 @@ function PermissionsPanel({ workspace, orderId }: { workspace: string; orderId: 
               This subject declares no actions. The grant carries an explicit empty list.
             </p>
           )}
-          {row.action_requirements.map((slot, index) => (
-            <ActionEditor
-              key={`${slot.kind}:${slot.binding}:${slot.path ?? ''}`}
-              slot={slot}
-              draft={drafts[index]}
-              disabled={reviewing || pending}
-              onChange={(next) => setDrafts(drafts.map((draft, at) => (at === index ? next : draft)))}
-            />
-          ))}
+          {groupedOrder(row.action_requirements).map((index) => {
+            const slot = row.action_requirements[index]
+            return (
+              <ActionEditor
+                key={`${slot.kind}:${slot.binding}:${slot.path ?? ''}`}
+                slot={slot}
+                draft={drafts[index]}
+                disabled={reviewing || pending}
+                onChange={(next) => setDrafts(drafts.map((draft, at) => (at === index ? next : draft)))}
+              />
+            )
+          })}
+          <GrantCommand command={grantCommand(window.location.origin, workspace, orderId, row)} />
           <RequestKeyField value={requestKey} disabled={reviewing || pending} onChange={setRequestKey} />
           {!reviewing ? (
             <Button
@@ -379,12 +482,16 @@ function SubjectRow({
         {digest && <CopyButton value={digest} label="Copy digest" />}
       </div>
       <ul className="mt-1 space-y-0.5 text-xs">
-        {row.action_requirements.map((slot) => (
-          <li key={`${slot.kind}:${slot.binding}:${slot.path ?? ''}`}>
-            {slot.kind} · binding {slot.binding || 'any name'}
-            {slot.path ? ` · kit path ${slot.path}` : ''} · {slot.required ? 'required' : 'optional'}
-          </li>
-        ))}
+        {groupedOrder(row.action_requirements).map((index) => {
+          const slot = row.action_requirements[index]
+          return (
+            <li key={`${slot.kind}:${slot.binding}:${slot.path ?? ''}`}>
+              {slot.kind} · binding {slot.binding || 'any name'}
+              {slot.path ? ` · kit path ${slot.path}` : ''} · {slot.required ? 'required' : 'optional'}
+              <BoundScope kind={slot.kind} />
+            </li>
+          )
+        })}
         {row.inputs.map((input) => (
           <li key={input.name} className="text-muted">
             input {input.name} ({input.type}
@@ -412,11 +519,12 @@ function ActionEditor({
   if (!draft) return null
   const interaction = slot.kind === 'operator_interaction'
   const placeholder =
-    slot.kind === 'network'
+    boundKinds[slot.kind]?.placeholder ??
+    (slot.kind === 'network'
       ? 'https://host:port'
       : slot.kind === 'credential'
         ? 'Credential handle name, e.g. CONVEYOR_KIT_SECRET_API'
-        : 'Absolute root on the executing machine'
+        : 'Absolute root on the executing machine')
   return (
     <fieldset className="grid gap-1.5 rounded border border-border/70 p-2 sm:grid-cols-[10rem_1fr]">
       <legend className="px-1 text-xs font-medium">
@@ -457,10 +565,25 @@ function ActionEditor({
               onChange={(event) => onChange({ ...draft, target: event.target.value })}
             />
             {!draft.target.trim() && <Badge variant="default">Unresolved</Badge>}
+            <BoundScope kind={slot.kind} />
           </div>
         </>
       )}
     </fieldset>
+  )
+}
+
+function GrantCommand({ command }: { command: string }) {
+  return (
+    <div className="space-y-1">
+      <p className="text-xs text-muted">
+        Or grant from a shell: replace each &lt;…&gt; placeholder with the exact target and a stable request key.
+      </p>
+      <div className="flex items-start gap-1">
+        <code className="break-all rounded bg-surface p-2 font-mono text-[11px]">{command}</code>
+        <CopyButton value={command} label="Copy grant command" />
+      </div>
+    </div>
   )
 }
 
@@ -520,9 +643,22 @@ function GrantFacts({ grant }: { grant: VerificationPermissionGrant }) {
       <dd className="break-all font-mono">{grant.work_order_attempt_id}</dd>
       <dt className="text-muted">Actions</dt>
       <dd className="break-all">
-        {grant.actions.length === 0
-          ? 'none'
-          : grant.actions.map((a) => `${a.kind} ${a.binding}${a.target ? ` → ${a.target}` : ''}`).join('; ')}
+        {grant.actions.length === 0 ? (
+          'none'
+        ) : (
+          <ul aria-label="Granted actions" className="space-y-0.5">
+            {groupedOrder(grant.actions).map((index) => {
+              const action = grant.actions[index]
+              return (
+                <li key={index}>
+                  {action.kind} {action.binding}
+                  {action.target ? ` → ${action.target}` : ''}
+                  <BoundScope kind={action.kind} />
+                </li>
+              )
+            })}
+          </ul>
+        )}
       </dd>
       {grant.revisions.map((revision) => (
         <div key={`${revision.repository}:${revision.sha}`} className="contents">
