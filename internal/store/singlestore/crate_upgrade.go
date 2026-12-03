@@ -22,7 +22,7 @@ var crateTaskColumn = nullableColumn{"tasks", "crate_id", "VARCHAR(64) NULL"}
 // crateBranchMigrationVersion is the migration that adds crates.branch.
 // Its Go step adds the nullable column after the file runs (req-crates
 // AC-7.1; DEC-155(7); component-crates invariants 40 and 41).
-const crateBranchMigrationVersion = 57
+const crateBranchMigrationVersion = 58
 
 // crateBranchColumn is the nullable crate branch column. SingleStore DDL
 // commits implicitly and has no ADD COLUMN IF NOT EXISTS, so migrate adds

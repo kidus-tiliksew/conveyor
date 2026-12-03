@@ -52,6 +52,9 @@ func TestCrateMigrationIntegration(t *testing.T) {
 		}
 	})
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateMigrationVersion)
+	// Migration 0058 adds crates.branch. The replay recreates crates without
+	// it, so drop its ledger row too and the replay adds the column again.
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateBranchMigrationVersion)
 	// Migration 0047's key covers crate_id. Drop the key and its ledger row
 	// first, so the replay adds the column and then the key again.
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateMemberKeyMigrationVersion)
@@ -124,7 +127,7 @@ func TestCrateMigrationIntegration(t *testing.T) {
 	}
 }
 
-// TestCrateBranchMigrationIntegration replays the version-57 Go step that
+// TestCrateBranchMigrationIntegration replays the version-58 Go step that
 // adds crates.branch. SingleStore DDL commits implicitly and has no ADD
 // COLUMN IF NOT EXISTS, so the step checks information_schema and a rerun
 // after an interrupted startup adds nothing (req-crates AC-7.1; DEC-155(7);
@@ -132,8 +135,17 @@ func TestCrateMigrationIntegration(t *testing.T) {
 func TestCrateBranchMigrationIntegration(t *testing.T) {
 	st := integrationStore(t)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
-	if err := st.addNullableColumns(ctx, crateBranchColumn); err != nil {
+	// An interrupted startup leaves the column without its ledger row, so
+	// the next startup runs the migration file and its Go step again.
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateBranchMigrationVersion); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.migrate(ctx); err != nil {
 		t.Fatalf("a second run of the step: %v", err)
+	}
+	var ledger int
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conveyor_singlestore_migrations WHERE version=?`, crateBranchMigrationVersion).Scan(&ledger); err != nil || ledger != 1 {
+		t.Fatalf("ledger rows for %d = %d err=%v, want 1", crateBranchMigrationVersion, ledger, err)
 	}
 	var columns int
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='crates' AND column_name='branch'`).Scan(&columns); err != nil || columns != 1 {
