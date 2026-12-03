@@ -65,12 +65,8 @@ func noteTaskTxCommit(ctx context.Context) {
 // arbitrary caller keys a fixed width with no collation-dependent equivalence.
 func lockKey(ctx context.Context, tx *sql.Tx, key string) error {
 	defer noteLockReturn(ctx)
-	key = lockRowKey(key)
-	if err := upsertLockRow(ctx, tx, key); err != nil {
-		return err
-	}
 	var held string
-	return tx.QueryRowContext(ctx, "SELECT `key` FROM conveyor_locks WHERE `key`=? FOR UPDATE", key).Scan(&held)
+	return lockRow(ctx, tx, "SELECT `key` FROM conveyor_locks WHERE `key`=? FOR UPDATE", lockRowKey(key), &held)
 }
 
 // claimKey locks key like lockKey and returns the holder recorded on its lock
@@ -81,13 +77,27 @@ func lockKey(ctx context.Context, tx *sql.Tx, key string) error {
 // over other partitions.
 func claimKey(ctx context.Context, tx *sql.Tx, key string) (string, error) {
 	defer noteLockReturn(ctx)
-	key = lockRowKey(key)
-	if err := upsertLockRow(ctx, tx, key); err != nil {
-		return "", err
-	}
 	var holder string
-	err := tx.QueryRowContext(ctx, "SELECT holder FROM conveyor_locks WHERE `key`=? FOR UPDATE", key).Scan(&holder)
+	err := lockRow(ctx, tx, "SELECT holder FROM conveyor_locks WHERE `key`=? FOR UPDATE", lockRowKey(key), &holder)
 	return holder, err
+}
+
+// lockRow takes the lock on the conveyor_locks row of the hashed key with
+// query, a SELECT ... FOR UPDATE of one column scanned into dest. A key whose
+// row exists, including a key another transaction holds, waits on the row
+// lock alone and writes nothing. Only a missing row is created, with INSERT
+// IGNORE, and the locking read then runs again: when a concurrent transaction
+// created the row first, the insert leaves that row in place and the second
+// read waits for its holder (component-persistence).
+func lockRow(ctx context.Context, tx *sql.Tx, query, key string, dest *string) error {
+	err := tx.QueryRowContext(ctx, query, key).Scan(dest)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "INSERT IGNORE INTO conveyor_locks (`key`) VALUES (?)", key); err != nil {
+		return err
+	}
+	return tx.QueryRowContext(ctx, query, key).Scan(dest)
 }
 
 // setClaim records holder on a lock row the transaction claimed; "" releases it.
@@ -267,11 +277,6 @@ func lockRowKey(key string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func upsertLockRow(ctx context.Context, tx *sql.Tx, key string) error {
-	_, err := tx.ExecContext(ctx, "INSERT INTO conveyor_locks (`key`) VALUES (?) ON DUPLICATE KEY UPDATE `key`=`key`", key)
-	return err
-}
-
 // sessionLock reserves a connection until release. database/sql rolls the
 // transaction back on context cancellation; the callback must obey its context.
 func (s *Store) sessionLock(ctx context.Context, key string) (func() error, error) {
@@ -390,9 +395,9 @@ var keyLockWait = 250 * time.Millisecond
 // withKeyTx runs fn in a transaction on its own connection that holds key's
 // lock, or reports held false with no error when another transaction keeps
 // the lock past keyLockWait (component-verification-publication invariant
-// 12). Mutual exclusion is the same lock row lockKey takes. When the row
-// exists, only the row lock is tried: the insert that creates a missing row
-// runs only for a key no transaction has locked yet.
+// 12). Mutual exclusion is the lock row lockKey takes. When the row exists,
+// only the row lock is tried: the insert that creates a missing row runs only
+// for a key no transaction has locked yet.
 func (s *Store) withKeyTx(ctx context.Context, key string, fn func(*sql.Tx) error) (held bool, err error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
@@ -412,7 +417,7 @@ func (s *Store) withKeyTx(ctx context.Context, key string, fn func(*sql.Tx) erro
 		finishNotices(tx, committed)
 	}()
 	acquireCtx, cancel := context.WithTimeout(ctx, keyLockWait)
-	err = tryLockKey(acquireCtx, tx, key)
+	err = lockKey(acquireCtx, tx, key)
 	timedOut := errors.Is(acquireCtx.Err(), context.DeadlineExceeded)
 	cancel()
 	if err != nil {
@@ -433,21 +438,4 @@ func (s *Store) withKeyTx(ctx context.Context, key string, fn func(*sql.Tx) erro
 	}
 	committed = true
 	return true, nil
-}
-
-// tryLockKey takes key's lock row like lockKey. It reads the row first
-// without a lock and creates it only when it is missing, so a held row is met
-// by the row lock alone.
-func tryLockKey(ctx context.Context, tx *sql.Tx, key string) error {
-	defer noteLockReturn(ctx)
-	key = lockRowKey(key)
-	var held string
-	err := tx.QueryRowContext(ctx, "SELECT `key` FROM conveyor_locks WHERE `key`=?", key).Scan(&held)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = upsertLockRow(ctx, tx, key)
-	}
-	if err != nil {
-		return err
-	}
-	return tx.QueryRowContext(ctx, "SELECT `key` FROM conveyor_locks WHERE `key`=? FOR UPDATE", key).Scan(&held)
 }

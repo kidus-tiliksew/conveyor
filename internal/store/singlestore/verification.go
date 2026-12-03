@@ -113,7 +113,26 @@ func (s verificationOperationScope) UnresolvedVerificationOperations(ctx context
 	return out, rows.Err()
 }
 
+// verificationScopeTx takes the task command lock and the task row, then
+// checks the claim. A command reads and writes only its own task's
+// verification rows, which the task lock serializes, so it takes no
+// workspace lock.
 func (s *Store) verificationScopeTx(ctx context.Context, tx *sql.Tx, a store.VerificationAccess, write bool, reconcile ...bool) (core.WorkOrder, error) {
+	return s.verificationCommandScopeTx(ctx, tx, a, write, false, len(reconcile) == 1 && reconcile[0])
+}
+
+// verificationCommandScopeTx is verificationScopeTx for a command that may
+// register an operation. A registration reads other tasks' operations through
+// verificationOperationScope, so registers also takes the workspace
+// verification lock. It takes that lock after the task command lock and before
+// the task row, in the order chunk expiry uses. Registrations then serialize
+// across the workspace, and every other command waits only on its own task.
+// Only a registration adds an operation row or a logical key. A command of
+// another task changes only the state of that task's operations, and a
+// registration reads each foreign row once, so it sees the state from before
+// or after that change, as either serial order would give
+// (component-verification-service; component-persistence).
+func (s *Store) verificationCommandScopeTx(ctx context.Context, tx *sql.Tx, a store.VerificationAccess, write, registers, reconcile bool) (core.WorkOrder, error) {
 	ws, err := workspace(ctx)
 	if err != nil {
 		return core.WorkOrder{}, store.ErrVerificationAccess
@@ -121,8 +140,10 @@ func (s *Store) verificationScopeTx(ctx context.Context, tx *sql.Tx, a store.Ver
 	if err = s.lockTaskOperation(ctx, tx, ws, a.TaskID); err != nil {
 		return core.WorkOrder{}, err
 	}
-	if err = lockKey(ctx, tx, "verification:"+ws); err != nil {
-		return core.WorkOrder{}, err
+	if registers {
+		if err = lockKey(ctx, tx, "verification:"+ws); err != nil {
+			return core.WorkOrder{}, err
+		}
 	}
 	var found string
 	if err = tx.QueryRowContext(ctx, "SELECT id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE", ws, a.TaskID).Scan(&found); err != nil {
@@ -138,7 +159,7 @@ func (s *Store) verificationScopeTx(ctx context.Context, tx *sql.Tx, a store.Ver
 	if a.UserID != "" {
 		return order, nil
 	}
-	if len(reconcile) == 1 && reconcile[0] {
+	if reconcile {
 		err = store.VerifyVerificationClaimLoss(ctx, a, core.Task{ID: found, Workspace: ws}, order, time.Now().UTC())
 	} else {
 		task, e := getTaskRow(ctx, tx, found)
@@ -179,7 +200,7 @@ func (s *Store) applyVerification(ctx context.Context, lease taskops.TaskLease, 
 	}
 	var result store.VerificationReceipt
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		order, err := s.verificationScopeTx(ctx, tx, c.Access, c.Kind != store.VerificationSeal, c.Kind == store.VerificationReconcileClaimLoss)
+		order, err := s.verificationCommandScopeTx(ctx, tx, c.Access, c.Kind != store.VerificationSeal, c.Kind == store.VerificationPrepareOperation, c.Kind == store.VerificationReconcileClaimLoss)
 		if err != nil && c.Kind == store.VerificationSeal && order.ID != "" {
 			// component-verification-service: only the exact retained checkpoint claim may replay.
 			task, e := getTaskRow(ctx, tx, c.Access.TaskID)

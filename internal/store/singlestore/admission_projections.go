@@ -269,70 +269,68 @@ func (s *Store) ReconcileQueuedTasks(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	n := 0
-	// Repairs are reported after the transaction commits (component-persistence,
-	// Drift repair reports).
-	var enqueued []string
+	// A pass without the workspace reconcile lock first finds the candidates
+	// whose dispatch stream has no unfinished job. Usually none have drifted,
+	// and the pass ends without taking the lock. Only the drifted candidates
+	// are checked again under the lock: their state, hold, and job stream are
+	// read in the original order before the enqueue (component-durable-queue
+	// "Reconciliation between tasks and jobs"). A task that a pass skips
+	// without the lock is skipped as if the pass had held the lock then.
+	var drifted []string
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		enqueued = enqueued[:0]
-		if err := lockKey(ctx, tx, "queue-reconcile:"+ws); err != nil {
-			return err
-		}
-		rows, err := documentRows(ctx, tx, `SELECT t.id,t.next_stage FROM tasks t WHERE t.workspace_id=? AND t.state='queued' AND NOT(t.parent_task_id IS NULL AND t.next_stage='implement' AND EXISTS(SELECT 1 FROM tasks c WHERE c.workspace_id=t.workspace_id AND c.parent_task_id=t.id)) AND NOT (`+blockingOrderSQL("t")+`) ORDER BY t.created_at,t.id`, ws)
+		drifted = drifted[:0]
+		candidates, err := reconcileQueuedCandidatesTx(ctx, tx, ws, nil)
 		if err != nil {
 			return err
 		}
-		type candidate struct {
-			id        string
-			nextStage core.Stage
-		}
-		candidates := []candidate{}
-		for rows.Next() {
-			var c candidate
-			if err = rows.Scan(&c.id, &c.nextStage); err != nil {
-				rows.Close()
-				return err
-			}
-			candidates = append(candidates, c)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, c := range candidates {
-			id := c.id
-			// The risk hold is read before the job stream. Completing or
-			// cancelling the risk order enqueues the task in the same
-			// transaction, so a hold read after that commit is gone and the
-			// job read finds the wake active (component-work-orders invariant 66).
-			if c.nextStage == core.StageReview {
-				held, err := reconcileRiskHeldTx(ctx, tx, id)
-				if err != nil {
-					return err
-				}
-				if held {
-					continue
-				}
-			}
+		for _, id := range candidates {
 			unfinished, err := logqueue.StreamUnfinished(logTx(ctx, tx), s.log, ws, logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), id))
 			if err != nil {
 				return err
 			}
-			if unfinished {
-				continue
-			}
-			inserted, err := s.enqueueTaskTx(ctx, tx, id, ws)
-			if err != nil {
-				return err
-			}
-			if inserted {
-				enqueued = append(enqueued, id)
+			if !unfinished {
+				drifted = append(drifted, id)
 			}
 		}
 		return nil
 	})
 	if err != nil {
 		return n, err
+	}
+	// Repairs are reported after the transaction commits (component-persistence,
+	// Drift repair reports).
+	var enqueued []string
+	if len(drifted) > 0 {
+		err = s.withTx(ctx, func(tx *sql.Tx) error {
+			enqueued = enqueued[:0]
+			if err := lockKey(ctx, tx, "queue-reconcile:"+ws); err != nil {
+				return err
+			}
+			candidates, err := reconcileQueuedCandidatesTx(ctx, tx, ws, drifted)
+			if err != nil {
+				return err
+			}
+			for _, id := range candidates {
+				unfinished, err := logqueue.StreamUnfinished(logTx(ctx, tx), s.log, ws, logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), id))
+				if err != nil {
+					return err
+				}
+				if unfinished {
+					continue
+				}
+				inserted, err := s.enqueueTaskTx(ctx, tx, id, ws)
+				if err != nil {
+					return err
+				}
+				if inserted {
+					enqueued = append(enqueued, id)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return n, err
+		}
 	}
 	for _, id := range enqueued {
 		n++
@@ -369,6 +367,59 @@ func (s *Store) ReconcileQueuedTasks(ctx context.Context) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// reconcileQueuedCandidatesTx lists the queued tasks reconcile may enqueue, in
+// creation order: no blocking order holds them, and a queued review task does
+// not wait for its head's risk order. A non-nil ids limits the list to those
+// tasks. The caller reads each candidate's job stream after this hold read.
+// Completing or cancelling the risk order enqueues the task in the same
+// transaction, so a hold read after that commit is gone and the later job
+// read finds the wake active (component-work-orders invariant 66).
+func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids []string) ([]string, error) {
+	query, args := `SELECT t.id,t.next_stage FROM tasks t WHERE t.workspace_id=? AND t.state='queued' AND NOT(t.parent_task_id IS NULL AND t.next_stage='implement' AND EXISTS(SELECT 1 FROM tasks c WHERE c.workspace_id=t.workspace_id AND c.parent_task_id=t.id)) AND NOT (`+blockingOrderSQL("t")+`)`, []any{ws}
+	if ids != nil {
+		query += ` AND t.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
+		for _, id := range ids {
+			args = append(args, id)
+		}
+	}
+	rows, err := documentRows(ctx, tx, query+` ORDER BY t.created_at,t.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	type candidate struct {
+		id        string
+		nextStage core.Stage
+	}
+	candidates := []candidate{}
+	for rows.Next() {
+		var c candidate
+		if err = rows.Scan(&c.id, &c.nextStage); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, c)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if c.nextStage == core.StageReview {
+			held, err := reconcileRiskHeldTx(ctx, tx, c.id)
+			if err != nil {
+				return nil, err
+			}
+			if held {
+				continue
+			}
+		}
+		out = append(out, c.id)
+	}
+	return out, nil
 }
 
 // reconcileRiskHeldTx reports whether a queued review task waits for its
