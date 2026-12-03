@@ -13,8 +13,9 @@ import (
 // (feature-production-feedback-fixes FX-1): its Go step runs again after an
 // interrupted start with no change, the four columns and the index by fix
 // task exist, a stored row decodes once at the boundary with a malformed
-// check proving nothing, and the activity signature leaves out the columns
-// only the check writes and keeps the arrival time and came_back_at.
+// check proving nothing, and a write through the covered-write path
+// (activityExec) leaves the activity signature unchanged for the columns only
+// the check writes and changes it for the arrival time and came_back_at.
 func TestFeedbackReportFixCheckMigrationIntegration(t *testing.T) {
 	st := integrationStore(t)
 	ctx := store.WithActor(store.WithWorkspace(t.Context(), "fixes"), store.SystemActor())
@@ -67,7 +68,7 @@ AND column_name IN ('latest_arrived_at','fix_check_answers','fix_check_next_atte
 	}
 	set := func(sql string, args ...any) {
 		t.Helper()
-		if _, err := st.db.ExecContext(ctx, `UPDATE feedback_reports SET `+sql+` WHERE workspace_id='fixes' AND id=?`, append(args, report.ID)...); err != nil {
+		if _, err := activityExec(ctx, st.db, "fixes", `UPDATE feedback_reports SET `+sql+` WHERE workspace_id='fixes' AND id=?`, append(args, report.ID)...); err != nil {
 			t.Fatal(err)
 		}
 	}

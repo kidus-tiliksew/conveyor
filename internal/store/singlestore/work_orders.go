@@ -716,7 +716,7 @@ func (s *Store) retireOrderSiblingsTx(ctx context.Context, tx *sql.Tx, authorita
 		if err = orderWrite(ctx, tx, o); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='failed',ended_at=COALESCE(ended_at,?),updated_at=? WHERE workspace_id=? AND id=?`, now, now, documentWorkspace(ctx), o.JobID); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='failed',ended_at=COALESCE(ended_at,?),updated_at=? WHERE workspace_id=? AND id=?`, now, now, documentWorkspace(ctx), o.JobID); err != nil {
 			return err
 		}
 		if err = taskEvent(ctx, tx, core.Event{TaskID: o.TaskID, JobID: o.JobID, Kind: "work_order.retired", At: now, Payload: core.JSONPayload(map[string]any{"work_order_id": o.ID, "authoritative_work_order_id": authoritative.ID, "stage": o.Stage, "prior_state": prior, "new_state": core.WorkOrderCancelled, "reason": reason})}); err != nil {
@@ -737,7 +737,7 @@ func clearOrderClaim(o *core.WorkOrder) {
 	o.ModelEnforcement = ""
 }
 func resetOrderJob(ctx context.Context, tx *sql.Tx, o core.WorkOrder, now time.Time) error {
-	_, err := tx.ExecContext(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=? WHERE workspace_id=? AND id=?`, now, documentWorkspace(ctx), o.JobID)
+	_, err := activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=? WHERE workspace_id=? AND id=?`, now, documentWorkspace(ctx), o.JobID)
 	return err
 }
 func (s *Store) expireWorkOrderClaimTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder, now time.Time) (core.WorkOrder, error) {
@@ -784,7 +784,7 @@ func (s *Store) normalizeLegacyStaleTx(ctx context.Context, tx *sql.Tx, o core.W
 	}
 	normalized := store.NormalizeLegacyStaleWorkOrder(o, now)
 	normalized.UpdatedAt = now
-	result, err := tx.ExecContext(ctx, `UPDATE work_orders SET state='queued',retry_suppressed=?,retry_suppression_reason=?,next_automatic_recovery_at=?,updated_at=? WHERE workspace_id=? AND id=? AND state='stale'`,
+	result, err := activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE work_orders SET state='queued',retry_suppressed=?,retry_suppression_reason=?,next_automatic_recovery_at=?,updated_at=? WHERE workspace_id=? AND id=? AND state='stale'`,
 		normalized.RetrySuppressed, normalized.RetrySuppressionReason, nullableTimeValue(normalized.NextAutomaticRecoveryAt), now, documentWorkspace(ctx), o.ID)
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -824,7 +824,7 @@ func (s *Store) transitionWorkOrderTx(ctx context.Context, tx *sql.Tx, o core.Wo
 		if !o.ExecutionDeadline.IsZero() && !o.ExecutionDeadline.After(now) {
 			ended = o.ExecutionDeadline
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='failed',ended_at=COALESCE(ended_at,?),updated_at=? WHERE workspace_id=? AND id=?`, ended, now, documentWorkspace(ctx), o.JobID); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='failed',ended_at=COALESCE(ended_at,?),updated_at=? WHERE workspace_id=? AND id=?`, ended, now, documentWorkspace(ctx), o.JobID); err != nil {
 			return core.WorkOrder{}, err
 		}
 	}
@@ -1031,7 +1031,7 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 			ended = time.Now().UTC()
 		}
 		job.State, job.EndedAt = core.JobDone, ended
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='done',ended_at=?,updated_at=? WHERE workspace_id=? AND id=?`, ended, time.Now().UTC(), documentWorkspace(ctx), job.ID); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='done',ended_at=?,updated_at=? WHERE workspace_id=? AND id=?`, ended, time.Now().UTC(), documentWorkspace(ctx), job.ID); err != nil {
 			return err
 		}
 		if request.DocumentationChecked {
@@ -1445,7 +1445,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='running',model_tier=?,started_at=COALESCE(started_at,?),updated_at=? WHERE workspace_id=? AND id=?`, claim.Model, o.ExecutionStartedAt, o.ExecutionStartedAt, documentWorkspace(ctx), o.JobID); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='running',model_tier=?,started_at=COALESCE(started_at,?),updated_at=? WHERE workspace_id=? AND id=?`, claim.Model, o.ExecutionStartedAt, o.ExecutionStartedAt, documentWorkspace(ctx), o.JobID); err != nil {
 			return err
 		}
 		if err = recordClaimIdentityTx(ctx, tx, o, hash, now); err != nil {

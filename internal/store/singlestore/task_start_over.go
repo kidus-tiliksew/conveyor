@@ -151,7 +151,7 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET superseded_by=? WHERE workspace_id=? AND id=?`, next.ID, ws, old.ID); err != nil {
+		if _, err := activityExec(ctx, tx, ws, `UPDATE tasks SET superseded_by=? WHERE workspace_id=? AND id=?`, next.ID, ws, old.ID); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO task_start_overs(workspace_id,task_id,request_id,successor_id,reason,note,created_at) VALUES(?,?,?,?,?,?,?)`, ws, old.ID, r.RequestID, next.ID, r.Reason, r.Note, next.CreatedAt); err != nil {

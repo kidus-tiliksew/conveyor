@@ -273,7 +273,7 @@ func (s *Store) SetOwnPassword(ctx context.Context, userID, sessionID, currentPa
 		if current.Valid && !byLink && !verifyPassword(current.String, currentPassword) {
 			return store.ErrInvalidCurrentPassword
 		}
-		if _, err = tx.ExecContext(ctx, "UPDATE users SET password_hash=? WHERE id=?", encoded, userID); err != nil {
+		if _, err = activityExec(ctx, tx, "", "UPDATE users SET password_hash=? WHERE id=?", encoded, userID); err != nil {
 			return translateBackendConflict(err)
 		}
 		kind := "identity.password_set"
@@ -294,7 +294,7 @@ func (s *Store) SetOwnDisplayName(ctx context.Context, userID, sessionID, name s
 		if err != nil {
 			return translateBackendConflict(err)
 		}
-		if _, err = tx.ExecContext(ctx, "UPDATE users SET display_name=? WHERE id=?", name, userID); err != nil {
+		if _, err = activityExec(ctx, tx, "", "UPDATE users SET display_name=? WHERE id=?", name, userID); err != nil {
 			return translateBackendConflict(err)
 		}
 		r.DisplayName = name

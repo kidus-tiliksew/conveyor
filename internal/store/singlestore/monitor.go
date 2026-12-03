@@ -137,7 +137,7 @@ func (s *Store) Observe(ctx context.Context, o monitor.Observation) (monitor.Obs
 			if o.CausalEventID == 0 {
 				o.CausalEventID = r.CausalEventID
 			}
-			_, e = tx.ExecContext(ctx, "UPDATE monitor_observations SET deduplicated_count=deduplicated_count+1,changed_paths=?,causal_event_id=?,state='deduplicated',updated_at=? WHERE workspace_id=? AND identity=?", jsonStrings(o.ChangedPaths), nullableNumber(o.CausalEventID), o.ObservedAt, ws, o.Identity())
+			_, e = activityExec(ctx, tx, ws, "UPDATE monitor_observations SET deduplicated_count=deduplicated_count+1,changed_paths=?,causal_event_id=?,state='deduplicated',updated_at=? WHERE workspace_id=? AND identity=?", jsonStrings(o.ChangedPaths), nullableNumber(o.CausalEventID), o.ObservedAt, ws, o.Identity())
 		}
 		if e != nil {
 			return translateBackendConflict(e)
@@ -238,7 +238,7 @@ func (s *Store) LinkTask(ctx context.Context, identity, taskID, outcome string) 
 		r.TaskOutcome = outcome
 		r.State = "task_linked"
 		r.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
-		_, err = tx.ExecContext(ctx, "UPDATE monitor_observations SET task_id=?,task_outcome=?,state='task_linked',updated_at=? WHERE workspace_id=? AND identity=?", taskID, outcome, r.UpdatedAt, ws, identity)
+		_, err = activityExec(ctx, tx, ws, "UPDATE monitor_observations SET task_id=?,task_outcome=?,state='task_linked',updated_at=? WHERE workspace_id=? AND identity=?", taskID, outcome, r.UpdatedAt, ws, identity)
 		return translateBackendConflict(err)
 	})
 	return r, translateBackendConflict(err)
@@ -274,7 +274,7 @@ func (s *Store) LinkRecoveryTask(ctx context.Context, identity, taskID string, t
 		r.TaskOutcome = monitor.OutcomeRecoveryObserved
 		r.State = "task_linked"
 		r.UpdatedAt = time.Now().UTC().Truncate(time.Microsecond)
-		result, err := tx.ExecContext(ctx, "UPDATE monitor_observations SET task_id=?,task_outcome=?,state='task_linked',updated_at=? WHERE workspace_id=? AND identity=? AND task_id IS NULL", taskID, monitor.OutcomeRecoveryObserved, r.UpdatedAt, ws, identity)
+		result, err := activityExec(ctx, tx, ws, "UPDATE monitor_observations SET task_id=?,task_outcome=?,state='task_linked',updated_at=? WHERE workspace_id=? AND identity=? AND task_id IS NULL", taskID, monitor.OutcomeRecoveryObserved, r.UpdatedAt, ws, identity)
 		if err != nil {
 			return translateBackendConflict(err)
 		}
@@ -815,7 +815,7 @@ func proposeDriftRequirement(ctx context.Context, tx *sql.Tx, ws string, d monit
 	if _, err = writeRow(ctx, tx, rowWrite{table: "requirement_versions", operation: "INSERT", values: map[string]any{"workspace_id": ws, "requirement_id": d.RequirementID, "version": proposal.Version, "content": proposal.Content, "statements_json": data, "origin": string(proposal.Origin), "origin_drift_id": d.ID, "confirmed": false, "created_at": now}}); err != nil {
 		return translateBackendConflict(err)
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE requirements SET updated_at=? WHERE workspace_id=? AND id=?", now, ws, d.RequirementID); err != nil {
+	if _, err = activityExec(ctx, tx, ws, "UPDATE requirements SET updated_at=? WHERE workspace_id=? AND id=?", now, ws, d.RequirementID); err != nil {
 		return translateBackendConflict(err)
 	}
 	_, err = appendWorkspaceEvent(ctx, tx, ws, "requirement.version_proposed", map[string]any{"workspace_id": ws, "requirement_id": d.RequirementID, "version": proposal.Version, "origin": proposal.Origin, "origin_drift_id": d.ID, "statement_count": len(proposal.Statements)})

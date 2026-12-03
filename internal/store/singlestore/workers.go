@@ -56,7 +56,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 			if !o.ExecutionDeadline.IsZero() && expires.After(o.ExecutionDeadline) {
 				expires = o.ExecutionDeadline
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE work_orders SET lease_expires_at=?, updated_at=? WHERE workspace_id=? AND id=?`, expires, now, documentWorkspace(ctx), id); err != nil {
+			if _, err := activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE work_orders SET lease_expires_at=?, updated_at=? WHERE workspace_id=? AND id=?`, expires, now, documentWorkspace(ctx), id); err != nil {
 				return err
 			}
 			o.LeaseExpiresAt = expires

@@ -340,6 +340,27 @@ func writeRow(ctx context.Context, tx *sql.Tx, w rowWrite) (result sql.Result, e
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
 	result, err = tx.ExecContext(ctx, query, args...)
+	if err == nil {
+		// A covered write advances its workspace's activity revision in this
+		// transaction (component-web-task-surfaces invariant 18).
+		ws, _ := w.values["workspace_id"].(string)
+		if ws == "" {
+			ws, _ = w.where["workspace_id"].(string)
+		}
+		if ws == "" {
+			ws = documentWorkspace(ctx)
+		}
+		var columns []string
+		if w.operation == "UPDATE" {
+			columns = make([]string, 0, len(w.values))
+			for column := range w.values {
+				columns = append(columns, column)
+			}
+		}
+		if err = touchActivityTable(ctx, tx, w.table, ws, columns, result); err != nil {
+			return nil, err
+		}
+	}
 	if err == nil && taskEventInsert {
 		witness := eventWitness{}
 		witness.workspace, _ = w.values["workspace_id"].(string)

@@ -701,7 +701,7 @@ func (s *Store) RecordFeedbackReportAct(ctx context.Context, act store.FeedbackR
 			if r.FixTaskSetAt != nil {
 				fixTaskID, fixTaskSetBy = sql.NullString{String: r.FixTaskID, Valid: true}, sql.NullString{String: r.FixTaskSetBy, Valid: true}
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET state=?,in_inbox=?,closed_at=?,closed_by=?,close_reason=?,
+			if _, err := activityExec(ctx, tx, ws, `UPDATE feedback_reports SET state=?,in_inbox=?,closed_at=?,closed_by=?,close_reason=?,
 reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,fix_task_id=?,fix_task_set_by=?,fix_task_set_at=? WHERE workspace_id=? AND id=?`,
 				r.State, r.InInbox, r.ClosedAt, closedBy, closeReason, r.ReopenedAt, reopenSource, reopenLabel, reopenActor, fixTaskID, fixTaskSetBy, r.FixTaskSetAt, ws, r.ID); err != nil {
 				return err
@@ -709,7 +709,7 @@ reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,fix_task_i
 			// Another fix task discards the fix check's answers and the
 			// return (component-feedback-reports invariants 31 and 32).
 			if write.ResetFixCheck {
-				if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET fix_check_answers=NULL,came_back_at=NULL WHERE workspace_id=? AND id=?`, ws, r.ID); err != nil {
+				if _, err := activityExec(ctx, tx, ws, `UPDATE feedback_reports SET fix_check_answers=NULL,came_back_at=NULL WHERE workspace_id=? AND id=?`, ws, r.ID); err != nil {
 					return err
 				}
 			}
