@@ -138,7 +138,7 @@ func (s *Store) CompleteRiskOrderCommand(ctx context.Context, lease taskops.Task
 		if affected != 1 {
 			return lostRiskCompletionTx(ctx, tx, order)
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='done',ended_at=?,updated_at=? WHERE workspace_id=? AND id=?`, now, now, documentWorkspace(ctx), order.JobID); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='done',ended_at=?,updated_at=? WHERE workspace_id=? AND id=?`, now, now, documentWorkspace(ctx), order.JobID); err != nil {
 			return err
 		}
 		order.State, order.Claimable, order.UpdatedAt = core.WorkOrderCompleted, false, now
@@ -371,7 +371,7 @@ func cancelRiskOrdersTx(ctx context.Context, tx *sql.Tx, taskID, onlyID, reason 
 		if affected, affectedErr := result.RowsAffected(); affectedErr != nil || affected != 1 {
 			return nil, fmt.Errorf("risk order %s changed during cancellation", o.id)
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='failed',ended_at=?,updated_at=? WHERE workspace_id=? AND task_id=? AND id=? AND state<>'done'`, at, at, documentWorkspace(ctx), taskID, o.job); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='failed',ended_at=?,updated_at=? WHERE workspace_id=? AND task_id=? AND id=? AND state<>'done'`, at, at, documentWorkspace(ctx), taskID, o.job); err != nil {
 			return nil, err
 		}
 		if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: o.job, Kind: "work_order.cancelled", ActorID: actor.ID, ActorRole: actor.Role,

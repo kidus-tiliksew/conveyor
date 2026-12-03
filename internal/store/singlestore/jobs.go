@@ -231,7 +231,7 @@ func approveSpecTx(ctx context.Context, tx *sql.Tx, id string, version int) erro
 	if version <= 0 || version != latest {
 		return fmt.Errorf("spec version %d for task %s not found or superseded", version, id)
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE task_specs SET approved=TRUE,approved_at=? WHERE workspace_id=? AND task_id=? AND version=?`, time.Now().UTC(), documentWorkspace(ctx), id, version)
+	_, err := activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE task_specs SET approved=TRUE,approved_at=? WHERE workspace_id=? AND task_id=? AND version=?`, time.Now().UTC(), documentWorkspace(ctx), id, version)
 	return err
 }
 func (s *Store) ApproveSpecVersion(ctx context.Context, id string, version int) error {

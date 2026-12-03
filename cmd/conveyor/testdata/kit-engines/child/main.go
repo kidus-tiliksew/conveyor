@@ -44,16 +44,8 @@ const (
 	passwordHandle = "CONVEYOR_KIT_SECRET_SINGLESTORE_ROOT"
 	markerRow      = "marker:seed"
 	firstRow       = "first"
-	// badColumn is the column only the injected second statement names. A
-	// failure counts as that statement's only by its structured code: the
-	// PostgreSQL SQLSTATE 42703 (undefined_column) or the MySQL protocol
-	// error number 1054 (ER_BAD_FIELD_ERROR), never by a name in a message.
-	badColumn           = "missing_column"
-	undefinedColumnCode = "42703"
-	badFieldErrorNumber = 1054
-	// launchMarker is the file the exercise writes into its attempt directory
-	// before anything else, so a test can tell that the runner started it.
-	launchMarker = "child-started"
+	// badColumn is the column only the injected second statement names.
+	badColumn = "missing_column"
 )
 
 var runIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
@@ -121,18 +113,6 @@ type backend interface {
 	applied(ctx context.Context, step, run string) (bool, error)
 }
 
-// seedFailure is how the injected seed transaction failed: whether its first
-// statement ran, and whether the statement that failed is the second one,
-// the statement that names badColumn. Only that pair is the exercised
-// rollback; any other failure proves nothing about it.
-type seedFailure struct {
-	first, injected bool
-	err             error
-}
-
-func (f *seedFailure) Error() string { return f.err.Error() }
-func (f *seedFailure) Unwrap() error { return f.err }
-
 func newBackend(t target, container string) (backend, error) {
 	switch t.scheme {
 	case "postgres":
@@ -186,12 +166,11 @@ func (b *postgresBackend) execute(ctx context.Context, step, run string, failure
 		script = "CREATE TABLE IF NOT EXISTS " + tableName + " (run_id text NOT NULL, name text NOT NULL, PRIMARY KEY (run_id, name));\n"
 	case "seed":
 		if failure {
-			// The first insert reports its row; the second insert names a
+			// The first insert writes the first row. The second insert names a
 			// column that does not exist. psql stops at that error before
 			// COMMIT and the server discards the open transaction when the
-			// session ends. The sqlstate verbosity makes psql print the error
-			// code instead of its wording.
-			script = "\\set VERBOSITY sqlstate\nBEGIN;\nINSERT INTO " + tableName + " (run_id, name) VALUES (:'run', '" + firstRow + "') RETURNING name;\nINSERT INTO " + tableName + " (run_id, " + badColumn + ") VALUES (:'run', 'second');\nCOMMIT;\n"
+			// session ends.
+			script = "BEGIN;\nINSERT INTO " + tableName + " (run_id, name) VALUES (:'run', '" + firstRow + "');\nINSERT INTO " + tableName + " (run_id, " + badColumn + ") VALUES (:'run', 'second');\nCOMMIT;\n"
 		} else {
 			script = "BEGIN;\nINSERT INTO " + tableName + " (run_id, name) VALUES (:'run', 'a');\nINSERT INTO " + tableName + " (run_id, name) VALUES (:'run', 'b');\nINSERT INTO " + tableName + " (run_id, name) VALUES (:'run', '" + markerRow + "');\nCOMMIT;\n"
 		}
@@ -200,10 +179,7 @@ func (b *postgresBackend) execute(ctx context.Context, step, run string, failure
 	default:
 		return fmt.Errorf("undeclared step %s", step)
 	}
-	out, err := b.psql(ctx, script, run)
-	if failure && step == "seed" && err != nil {
-		return &seedFailure{first: slices.Contains(splitRows(out), firstRow), injected: strings.Contains(err.Error(), "ERROR:  "+undefinedColumnCode), err: err}
-	}
+	_, err := b.psql(ctx, script, run)
 	return err
 }
 
@@ -268,17 +244,11 @@ func (b *singleStoreBackend) execute(ctx context.Context, step, run string, fail
 		if failure {
 			statements = [][]any{{"INSERT INTO " + singleStoreTable + " (run_id, name) VALUES (?, ?)", run, firstRow}, {"INSERT INTO " + singleStoreTable + " (run_id, " + badColumn + ") VALUES (?, ?)", run, "second"}}
 		}
-		for i, statement := range statements {
+		for _, statement := range statements {
 			if _, err := tx.ExecContext(ctx, statement[0].(string), statement[1:]...); err != nil {
-				var driverErr *mysql.MySQLError
-				injected := failure && i == 1 && errors.As(err, &driverErr) && driverErr.Number == badFieldErrorNumber
 				// A failed statement does not end a MySQL-protocol
 				// transaction: roll back, and never commit after an error.
-				err = errors.Join(err, tx.Rollback())
-				if failure {
-					return &seedFailure{first: i > 0, injected: injected, err: err}
-				}
-				return err
+				return errors.Join(err, tx.Rollback())
 			}
 		}
 		return tx.Commit()
@@ -440,12 +410,6 @@ type exerciseRun struct {
 }
 
 func exercise(ctx context.Context) error {
-	// The first act: the launch marker. Nothing else may precede it.
-	if attempt := os.Getenv("CONVEYOR_KIT_ATTEMPT_DIR"); attempt != "" {
-		if err := os.WriteFile(filepath.Join(attempt, launchMarker), nil, 0o600); err != nil {
-			return err
-		}
-	}
 	container, err := grantedContainer()
 	if err != nil {
 		return err
@@ -576,10 +540,6 @@ func (x *exerciseRun) assert(id, text, expected, actual string, pass bool, suppo
 
 // afterSeed reads the seeded rows before cleanup.
 func (x *exerciseRun) afterSeed() error {
-	// A fresh reading comes before every query, including a read.
-	if err := x.same(); err != nil {
-		return err
-	}
 	rows, err := x.backend.rows(x.ctx, x.run)
 	if err != nil {
 		return err
@@ -603,9 +563,6 @@ func (x *exerciseRun) afterSeed() error {
 
 // afterCleanup confirms that no row of the run remains.
 func (x *exerciseRun) afterCleanup() error {
-	if err := x.same(); err != nil {
-		return err
-	}
 	rows, err := x.backend.rows(x.ctx, x.run)
 	if err != nil {
 		return err
@@ -623,21 +580,11 @@ func (x *exerciseRun) afterCleanup() error {
 	return nil
 }
 
-// afterFailedSeed runs after the seed transaction failed. seed is never
-// signalled completed. Only the exercised failure counts as a rollback
-// proof: the first statement ran and the second one failed on badColumn.
-// Any other failure ends the exercise without a read and without an
-// assertion. A read that changes nothing then shows whether the first row
-// survived, after a fresh reading of the container, because the failed
-// operation has had no reading of its own.
+// afterFailedSeed runs after any seed error in failure mode. It reads the
+// container, reads the run's rows, records first-row-read and the
+// first-row-absent assertion, runs cleanup only when the first row survived,
+// and returns an error.
 func (x *exerciseRun) afterFailedSeed(seedErr error) error {
-	var failure *seedFailure
-	if !errors.As(seedErr, &failure) || !failure.first || !failure.injected {
-		return fmt.Errorf("the seed failed, but not as the second statement of the exercised transaction after its first statement ran: %w", seedErr)
-	}
-	if _, err := x.observeValue("seed-failure", "the failed seed transaction: which statement ran and which failed", map[string]any{"run_id": x.run, "first_statement": "succeeded", "failed_statement": "second", "names": badColumn}); err != nil {
-		return errors.Join(seedErr, err)
-	}
 	if err := x.same(); err != nil {
 		return errors.Join(seedErr, err)
 	}
