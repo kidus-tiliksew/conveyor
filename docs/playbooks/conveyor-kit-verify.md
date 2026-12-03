@@ -276,6 +276,8 @@ conveyor --server '<server>' --workspace '<workspace>' \
   verification permissions grant '<work-order-id>' \
   --subject 'kit:<kit-id>/<exercise-id>' \
   --action 'network:<binding>=https://<host>:<port>' \
+  --action 'container_use:<binding>=docker-id:<full container ID>' \
+  --action 'database:<binding>=postgres://127.0.0.1:<port>' \
   --request-key '<stable-key>'
 conveyor --server '<server>' --workspace '<workspace>' \
   verification permissions revoke '<work-order-id>' \
@@ -292,6 +294,15 @@ declared actions takes `--no-actions`, an explicit empty list. The operator
 reviews the exact request before sending it and reads the receipt back by
 grant ID. Reusing the request key after an uncertain response returns the same
 grant; a changed request under that key is refused.
+
+A `container_use` or `database` action names an existing container or
+database server that the operator starts and reserves before the run, such as
+a local Supabase stack. Starting the stack, and any check that it is reserved
+for this run, is the operator's act outside Conveyor. Conveyor never creates,
+starts, stops or removes a container. For a local Supabase stack, grant the
+database container by its full ID, so the kit runs `psql` through
+`docker exec`, add a `database` action for its loopback port on the same
+binding, and grant the HTTP API as a `network` binding.
 
 An authorized operator's refusal names a stable reason with recovery text:
 `not_claimed`, `claim_expired`, `head_changed`, `context_missing`,
@@ -310,7 +321,9 @@ checkpoint seal releases the order.
 Local `kit_permissions` entries identify `server`, `workspace`, `repository`,
 `binding` and an explicit `actions` list. Actions contain `kind`, `binding`
 and, where applicable, `target`: absolute filesystem roots, exact HTTP origins,
-or credential handle names. `operator_interaction` has no target. The binding
+credential handle names, `docker-id:<full container ID>` for `container_use`,
+or `postgres://<loopback IP>:<port>` or `mysql://<loopback IP>:<port>` for
+`database`. `operator_interaction` has no target. The binding
 of each action must match its local grant. The work-order grant separately
 binds the subject contract and submitted revision. The runner requires both
 grants to cover every requested action and checks revocation while running.
@@ -323,6 +336,30 @@ inside the checkout, or behind a symlink into it are refused with
 `kit_permissions_untrusted_source` before any attempt starts. Treat that as an
 admission refusal: the remedy moves the records to operator configuration
 outside the checkout. Never copy records into the checkout yourself.
+
+A bound container needs a local `container_use` record and, for its database
+server, a `database` record on the same binding:
+
+```yaml
+kit_permissions:
+  - server: https://conveyor.example
+    workspace: demo
+    repository: example-service
+    binding: supabase-db
+    actions:
+      - {kind: container_use, binding: supabase-db, target: "docker-id:<full container ID>"}
+      - {kind: database, binding: supabase-db, target: "postgres://127.0.0.1:<port>"}
+```
+
+The child receives the container ID, without its `docker-id:` prefix, as
+`CONVEYOR_KIT_BOUND_CONTAINER_<UPPERCASE_BINDING>`, the database target as
+`CONVEYOR_KIT_BINDING_<UPPERCASE_BINDING>`, and the Docker endpoint as
+`DOCKER_HOST`. These grants cover the whole container and the whole server: a
+`container_use` grant admits any command inside the container, including a
+database superuser session, and a `database` grant admits every database and
+login on that server that the kit's credentials allow. Conveyor cannot narrow
+either one to a database, schema or table. Admission does not confine the
+kit's code (`component-verification-runner` invariant 35).
 
 The manifest cannot grant access. Missing grants, prerequisites or interaction
 require a truthful blocked/waiting report identifying the needed operator act.
@@ -362,13 +399,32 @@ verification_toolchains:
       GOCACHE: /Users/operator/Library/Caches/go-build
 ```
 
+For an exercise with a bound container, preflight also reads each bound
+container's Docker record with `docker container inspect` and the granted ID,
+before any attempt starts (`component-verification-runner` invariant 41). It
+refuses with `bound container check refused`, naming the binding, the ID and
+the failed check, when Docker has no container with that ID, the record
+carries another ID, the container is not running, a granted database port is
+not published on the granted loopback address, or the read itself fails. The
+remedy is to start the stack, or to grant the ID of the container that
+replaced it. This check catches a stale grant or a stopped stack; it is not a
+sandbox and adds nothing to a grant.
+
+The Docker endpoint is the default socket `unix:///var/run/docker.sock`. For
+another local socket, set `DOCKER_HOST` in the `settings` of the
+`verification_toolchains` record. Only a Unix socket on the verifying machine
+is accepted; a remote daemon or a Docker context is not supported. The runner
+delivers the endpoint to the child as `DOCKER_HOST` (invariant 42).
+
 A record replaces `PATH` with `search_paths` in order. The closed setting keys
-are `GOPATH`, `GOROOT`, `GOENV`, `GOCACHE`, `GOMODCACHE`, `XDG_CONFIG_HOME`,
-`XDG_CACHE_HOME` and `npm_config_cache`. The section holds at most 32 records;
-a record holds at most 32 search paths; each path is at most 4096 bytes.
-Values are literal absolute paths: `$` variables, a leading `~`, relative
-paths, empty `GOPATH` list elements, control characters and a `:` inside one
-search directory are refused at load. `GOENV` also accepts `off`. Two records
+are `DOCKER_HOST`, `GOPATH`, `GOROOT`, `GOENV`, `GOCACHE`, `GOMODCACHE`,
+`XDG_CONFIG_HOME`, `XDG_CACHE_HOME` and `npm_config_cache`. The section holds
+at most 32 records; a record holds at most 32 search paths; each path is at
+most 4096 bytes. Values are literal absolute paths: `$` variables, a leading
+`~`, relative paths, empty `GOPATH` list elements, control characters and a
+`:` inside one search directory are refused at load. `GOENV` also accepts
+`off`, and `DOCKER_HOST` takes `unix://` followed by an absolute socket path.
+Two records
 for one scope are refused. Values equal to a parent factory, forge or session
 credential, or to an approved `CONVEYOR_KIT_SECRET_*` value, are refused
 without echoing the value. The runner never discovers package-manager
@@ -534,6 +590,12 @@ the verifier, calls `prepare_verification_operation`: it prepares each
 operation before launch and relays each child signal. A verifier never calls
 that tool itself. A lost response or an unresolved operation requires
 inspection, not another provider call.
+
+When a start is refused because an earlier operation is unresolved, do not
+rerun the exercise. For a bound container, run the declared reconciliation
+entrypoint, which only observes the container or database and can run while
+the container is gone, then record its outcome as below. The runner makes no
+container check before a reconciliation entrypoint.
 
 Read operation history with `get_verification_context`. For
 `reconciliation_required`, execute the declared bounded observation-only

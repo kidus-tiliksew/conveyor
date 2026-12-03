@@ -66,10 +66,10 @@ readable `version` alone does not identify the bytes or replace the source SHA.
 | `argv`, `cwd` | Direct argument vector and kit-relative working directory; no implicit shell expansion or package installation. |
 | `timeout_seconds` | Positive timeout, bounded again by the work-order deadline. |
 | `prerequisites` | Unique `{id, kind, environment_binding}` entries; kinds are `executable`, `service`, `credential`, `operator_interaction`. |
-| `permissions` | `filesystem_read`/`filesystem_write` with kit-relative `path`, `network` with `target_binding`, or `operator_interaction`. |
+| `permissions` | `filesystem_read`/`filesystem_write` with kit-relative `path`, `network` with `target_binding`, `operator_interaction`, or, in schema 2, `container_use` or `database` with a `target_binding`. A `database` permission needs a `container_use` permission on the same binding in the same exercise. |
 | `inputs` | Unique `{name, type, required, sensitive}` entries; types are `string`, `boolean`, `integer`, `number`. |
 | `required_assertions` | Explicit list with unique IDs, including `[]` when none are required. Schema 2 entries are `{id, description}` with a description of 1 to 500 characters; schema 1 entries are bare ID strings. |
-| `retry_policy` | `safe_to_replay`, `reconciliation_required`, or `operator_action_required`. |
+| `retry_policy` | `safe_to_replay`, `reconciliation_required`, or `operator_action_required`. An exercise that declares a bound container cannot use `safe_to_replay`. |
 | `safety_basis` | Required nonempty explanation for `safe_to_replay`. |
 | `operations` | Explicit list of every external mutation, or `[]` for none. |
 | `evidence_outputs` | `{type, schema_version: 1, minimum_items}` entries; manifest minima are nonnegative. |
@@ -164,6 +164,52 @@ underscores. Sensitive inputs use approved `CONVEYOR_KIT_SECRET_*` credential
 handles, not the inputs JSON file. Factory, forge and parent-session
 credentials must not enter the child, argv, browser assets or evidence.
 
+### Existing containers and databases
+
+A `container_use` permission binds the exercise to one container that already
+runs on the verifying machine, such as the database container of a local
+Supabase stack. A `database` permission on the same binding adds connections
+to the database server that container publishes on a loopback port. The
+operator grants the container's full ID and the loopback address; the
+manifest names only the binding. The child receives the granted ID as
+`CONVEYOR_KIT_BOUND_CONTAINER_<UPPERCASE_BINDING>` and the database target as
+`CONVEYOR_KIT_BINDING_<UPPERCASE_BINDING>`.
+
+Such a grant covers the whole container and the whole server: any command
+inside the container, and every database and login on the server that the
+exercise's credentials allow. Conveyor cannot narrow it to one database,
+schema or table. The grant admits the kit's code and does not confine it, so
+the kit itself must follow these steps (`component-verification-runner`
+invariants 38, 40, 42 and 43):
+
+1. Address the container by the granted full ID. Run commands only inside a
+   container whose ID was granted.
+2. Make only these calls without an operation: `docker info`, a read of a
+   container record by its full ID, and the status command of the tool that
+   started the stack, such as `supabase status`, each with the delivered
+   environment. They identify targets; they never prove which container or
+   server answered.
+3. Declare every change as an operation, with a reconciliation entrypoint
+   that only observes. Change, remove or restore only the data the
+   exercise's own operations wrote. Never drop, truncate or reset other data.
+4. Run one operation for each dispatch: one atomic database transaction, or
+   one statement that must stand alone, such as a schema statement on a
+   MySQL-protocol server or `CREATE DATABASE` on PostgreSQL. Send it through
+   one `docker container exec` of one database client that names the granted
+   ID, or through one connection to the granted loopback target.
+5. Signal completion only after the server acknowledges the commit, with the
+   container ID as the provider reference. After a rollback, an error before
+   the commit, or a lost acknowledgement, signal nothing.
+6. Read the container record by the granted ID before the first command or
+   statement, and immediately before and after each operation. Each reading
+   must show the same ID, start time and port map, with the container
+   running. On a mismatch before dispatch, ask for no dispatch and fail; on a
+   mismatch after the call, signal nothing and fail.
+7. Use the delivered `DOCKER_HOST`. Pass no `--host`, `--context` or
+   `--config` option, and change no `DOCKER_*` variable.
+8. Never create, start, stop, restart or remove a container, pull an image,
+   or run a stack's stop or reset command.
+
 ## Toolchain environment and executable prerequisites
 
 The default toolchain is `PATH=/usr/local/bin:/usr/bin:/bin`,
@@ -209,6 +255,37 @@ a permission binding. `reconciliation_required` also requires a bounded
 `reconciliation: {argv, timeout_seconds}` entrypoint for each operation. That
 entrypoint observes status without repeating the mutation. Compensation is a
 new declared and authorized mutation, not an implicit reconciliation action.
+
+An exercise that declares a bound container cannot use `safe_to_replay`,
+because an unfinished change must be observed before any replay. It uses
+`reconciliation_required` with a reconciliation entrypoint on every operation,
+or `operator_action_required` (`component-verification-kit-contract`
+invariant 26). Runner invariant 43 says what one atomic operation is.
+
+```yaml
+      - id: seed-and-read
+        description: Seeds one report row in the local database and reads it back through the API.
+        stages: [verify]
+        kind: script
+        argv: ["./seed-and-read.sh"]
+        cwd: "."
+        timeout_seconds: 300
+        prerequisites:
+          - {id: docker, kind: executable, environment_binding: docker}
+        permissions:
+          - {kind: container_use, target_binding: supabase-db}
+          - {kind: database, target_binding: supabase-db}
+          - {kind: network, target_binding: supabase-api}
+        inputs: []
+        required_assertions: []
+        retry_policy: reconciliation_required
+        operations:
+          - id: seed-report
+            target_binding: supabase-db
+            reconciliation:
+              argv: ["./observe-seed.sh"]
+              timeout_seconds: 60
+```
 
 Before launch, the runner durably registers every declared operation. The
 child reads `CONVEYOR_KIT_OPERATIONS`, a JSON object with `url`, `nonce`, and

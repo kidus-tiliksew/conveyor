@@ -596,7 +596,23 @@ credential and an explicit `--workspace`.
 
 Grants can be issued only while the verifier holds and renews its claim, after
 it prepares the context and registers ordinary obligations. A filesystem root,
-network origin or credential handle comes only from your `--action` argument.
+network origin, credential handle, container ID or database server comes only
+from your `--action` argument.
+
+Two action kinds name an existing local target that the operator started:
+
+- `container_use:<binding>=docker-id:<id>`, where `<id>` is the container's
+  full ID of 64 lowercase hexadecimal characters.
+- `database:<binding>=postgres://<address>:<port>` or
+  `database:<binding>=mysql://<address>:<port>`, where `<address>` is a
+  loopback IP literal such as `127.0.0.1`. The scheme names the wire protocol,
+  so `mysql` also serves SingleStore. The target names a whole server and no
+  database.
+
+A `container:` action is refused. The confirmation prints one scope line for
+each of these actions: either grant covers the whole container or server, and
+Conveyor cannot narrow it.
+
 A grant is one input to the runner's intersection with the executing machine's
 local `kit_permissions`, so it never authorizes execution by itself. Reuse the
 request key to retry an uncertain response: an unchanged retry returns the
