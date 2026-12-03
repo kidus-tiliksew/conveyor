@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 
@@ -43,11 +44,44 @@ func activityRevisionKey(table, workspace string, columns []string) (string, err
 	return "", nil
 }
 
-// bumpActivityRevision advances key's revision on ex, inside the caller's
-// transaction when ex is one (component-web-task-surfaces invariant 18).
+const activityRevisionBumpSQL = `INSERT INTO workspace_activity_revisions (workspace_id, revision) VALUES (?, 1) ON DUPLICATE KEY UPDATE revision = revision + 1`
+
+// bumpActivityRevision advances key's revision with the caller's write
+// (component-web-task-surfaces invariant 18). In a store transaction the
+// advance is recorded and runs at commit preparation
+// (prepareActivityRevisions), so the revision row lock is not held while the
+// transaction does other work: holding it would serialize every write of a
+// workspace and stall concurrent first commits on the task-event counter.
+// Outside a store transaction the advance runs at once.
 func bumpActivityRevision(ctx context.Context, ex s2log.Executor, key string) error {
-	_, err := backendExec(ctx, ex, `INSERT INTO workspace_activity_revisions (workspace_id, revision) VALUES (?, 1) ON DUPLICATE KEY UPDATE revision = revision + 1`, key)
+	if tx, ok := ex.(*sql.Tx); ok {
+		if value, ok := txBatches.Load(tx); ok {
+			state := value.(*txNoticeState)
+			if state.activityKeys == nil {
+				state.activityKeys = make(map[string]struct{})
+			}
+			state.activityKeys[key] = struct{}{}
+			return nil
+		}
+	}
+	_, err := backendExec(ctx, ex, activityRevisionBumpSQL, key)
 	return err
+}
+
+// prepareActivityRevisions advances each revision tx recorded, once, in
+// sorted order so concurrent transactions take the row locks in one order.
+func prepareActivityRevisions(ctx context.Context, tx *sql.Tx) error {
+	value, ok := txBatches.Load(tx)
+	if !ok {
+		return nil
+	}
+	keys := slices.Sorted(maps.Keys(value.(*txNoticeState).activityKeys))
+	for _, key := range keys {
+		if _, err := tx.ExecContext(ctx, activityRevisionBumpSQL, key); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // touchActivity advances the revision a statement that already ran wrote,

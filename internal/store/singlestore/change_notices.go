@@ -22,6 +22,10 @@ type txNoticeState struct {
 	// preparation advances each workspace's position once and records these
 	// events as the position's witnesses (change_notices_positions.go).
 	taskEvents map[string][]eventWitness
+	// activityKeys holds the workspace_activity_revisions rows tx's covered
+	// writes advance. Commit preparation advances each once, after the
+	// task-event positions, so the row lock is held only until COMMIT.
+	activityKeys map[string]struct{}
 }
 
 // txBatches maps each open store transaction to its notice state.

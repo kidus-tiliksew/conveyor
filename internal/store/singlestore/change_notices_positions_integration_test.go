@@ -240,8 +240,9 @@ func TestSingleStoreTaskEventPositionResultIntegration(t *testing.T) {
 	}
 }
 
-// preparationStatements returns the statements a transaction sent after its
-// last event write and before its COMMIT: its commit preparation.
+// preparationStatements returns the task-event statements a transaction sent
+// after its last event write and before its COMMIT: its commit preparation.
+// The activity revision advances that follow them are not part of it.
 func preparationStatements(t *testing.T, sent []proxyCommand) []string {
 	t.Helper()
 	commit := -1
@@ -252,6 +253,9 @@ func preparationStatements(t *testing.T, sent []proxyCommand) []string {
 	}
 	if commit < 0 {
 		t.Fatalf("no COMMIT among:\n%s", describeCommands(time.Now(), sent))
+	}
+	for commit > 0 && strings.Contains(sent[commit-1].text, "workspace_activity_revisions") {
+		commit--
 	}
 	start := commit
 	for start > 0 && isMaintenanceStatement(sent[start-1].text) {
