@@ -70,7 +70,7 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 		if _, err := core.TransitionTask(old.State, core.TaskStartOver); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT kind,payload_json FROM events_columnstore WHERE workspace_id=? AND task_id=? ORDER BY at,id`, ws, r.TaskID)
+		rows, err := tx.QueryContext(ctx, `SELECT kind,payload_json FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key ORDER BY at,id`, ws, r.TaskID)
 		if err != nil {
 			return err
 		}
@@ -177,7 +177,7 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 }
 
 func startOverDroppedContextTx(ctx context.Context, tx *sql.Tx, workspaceID, taskID string) ([]core.TaskStartOverDroppedContext, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT kind,payload_json FROM events_columnstore WHERE workspace_id=? AND task_id=? ORDER BY at,id`, workspaceID, taskID)
+	rows, err := tx.QueryContext(ctx, `SELECT kind,payload_json FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key ORDER BY at,id`, workspaceID, taskID)
 	if err != nil {
 		return nil, err
 	}

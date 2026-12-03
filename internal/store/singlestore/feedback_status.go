@@ -474,7 +474,7 @@ func (s *Store) ListFeedbackMergedTasks(ctx context.Context, query store.Feedbac
 	latest := map[string]mergeEvent{}
 	err = eachFeedbackChunk(ids, func(part []string) error {
 		list, values := feedbackList(part)
-		rows, err := documentRows(ctx, s.db, `SELECT task_id,COALESCE(JSON_EXTRACT_JSON(payload_json,'merge_commit_sha'),''),at,id,COALESCE(JSON_EXTRACT_JSON(payload_json,'pull_request'),''),COALESCE(JSON_EXTRACT_JSON(payload_json,'repository'),'') FROM events_columnstore WHERE workspace_id=? AND kind IN ('merge.confirmed','merge.reconciled') AND task_id IN (`+list+`)`, append([]any{ws}, values...)...)
+		rows, err := documentRows(ctx, s.db, `SELECT task_id,COALESCE(JSON_EXTRACT_JSON(payload_json,'merge_commit_sha'),''),at,id,COALESCE(JSON_EXTRACT_JSON(payload_json,'pull_request'),''),COALESCE(JSON_EXTRACT_JSON(payload_json,'repository'),'') FROM events_columnstore WHERE workspace_id=? AND event_shard_key IN (`+list+`) AND task_id=event_shard_key AND kind IN ('merge.confirmed','merge.reconciled')`, append([]any{ws}, values...)...)
 		if err != nil {
 			return err
 		}
