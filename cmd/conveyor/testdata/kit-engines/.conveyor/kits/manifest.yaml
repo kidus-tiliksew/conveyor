@@ -1,0 +1,119 @@
+schema_version: 2
+kits:
+  - id: kit-engines
+    name: Engines reference kit
+    description: >-
+      Reference kit for real-engine verification. It runs one lifecycle against an existing
+      PostgreSQL or SingleStore service container that an operator granted by full ID and
+      loopback port. The rules below are obligations of this kit's own child, which keeps them
+      itself: it creates, starts, stops, restarts and removes no container, drops no table or
+      database, and writes and deletes only rows keyed by its own run ID.
+    version: "1"
+    path: child
+    governing_pins:
+      requirements: []
+      system_designs:
+        - {document_id: component-testing-strategy, version: 9}
+        - {document_id: component-verification-runner, version: 19}
+    exercises:
+      - id: postgres
+        description: >-
+          Runs the lifecycle against the PostgreSQL service container. Each operation is one
+          docker container exec of psql inside the granted container: one table statement, one
+          seed transaction of row changes, and one cleanup transaction of this run's rows. With
+          input failure set to second_statement the seed transaction fails at its second
+          statement, never commits, and is never reported complete.
+        stages: [verify]
+        kind: script
+        argv: [kit-engines-child, run]
+        cwd: .
+        timeout_seconds: 120
+        prerequisites: []
+        permissions:
+          - {kind: container_use, target_binding: engine}
+          - {kind: database, target_binding: engine}
+        inputs:
+          - {name: failure, type: string, required: false, sensitive: false}
+        required_assertions:
+          - id: seed-rows-read
+            description: The seed rows of this run are read back, with changes to nothing, before cleanup removes them.
+          - id: first-row-absent
+            description: No partial seed row of this run exists after the seed, including after a seed transaction that failed and rolled back.
+          - id: cleanup-removed-run-rows
+            description: After cleanup no row of this run remains, and rows of other runs are not read or changed.
+        retry_policy: reconciliation_required
+        operations:
+          - id: schema-table
+            target_binding: engine
+            reconciliation:
+              argv: [kit-engines-child, reconcile, schema-table]
+              timeout_seconds: 60
+          - id: seed
+            target_binding: engine
+            reconciliation:
+              argv: [kit-engines-child, reconcile, seed]
+              timeout_seconds: 60
+          - id: cleanup
+            target_binding: engine
+            reconciliation:
+              argv: [kit-engines-child, reconcile, cleanup]
+              timeout_seconds: 60
+        evidence_outputs:
+          - {type: state_observation, schema_version: 1, minimum_items: 1}
+          - {type: assertion_result, schema_version: 1, minimum_items: 1}
+          - {type: execution_report, schema_version: 1, minimum_items: 1}
+        supports: []
+      - id: singlestore
+        description: >-
+          Runs the lifecycle against the SingleStore service container. Each operation is one
+          connection to the granted loopback MySQL-protocol target as root, with the password
+          from the singlestore-root credential: one database statement, one table statement, one
+          seed transaction of row changes, and one cleanup transaction of this run's rows. With
+          input failure set to second_statement the seed transaction fails at its second
+          statement, is rolled back, and is never reported complete.
+        stages: [verify]
+        kind: script
+        argv: [kit-engines-child, run]
+        cwd: .
+        timeout_seconds: 120
+        prerequisites:
+          - {id: singlestore-root, kind: credential, environment_binding: singlestore-root}
+        permissions:
+          - {kind: container_use, target_binding: engine}
+          - {kind: database, target_binding: engine}
+        inputs:
+          - {name: failure, type: string, required: false, sensitive: false}
+        required_assertions:
+          - id: seed-rows-read
+            description: The seed rows of this run are read back, with changes to nothing, before cleanup removes them.
+          - id: first-row-absent
+            description: No partial seed row of this run exists after the seed, including after a seed transaction that failed and rolled back.
+          - id: cleanup-removed-run-rows
+            description: After cleanup no row of this run remains, and rows of other runs are not read or changed.
+        retry_policy: reconciliation_required
+        operations:
+          - id: schema-database
+            target_binding: engine
+            reconciliation:
+              argv: [kit-engines-child, reconcile, schema-database]
+              timeout_seconds: 60
+          - id: schema-table
+            target_binding: engine
+            reconciliation:
+              argv: [kit-engines-child, reconcile, schema-table]
+              timeout_seconds: 60
+          - id: seed
+            target_binding: engine
+            reconciliation:
+              argv: [kit-engines-child, reconcile, seed]
+              timeout_seconds: 60
+          - id: cleanup
+            target_binding: engine
+            reconciliation:
+              argv: [kit-engines-child, reconcile, cleanup]
+              timeout_seconds: 60
+        evidence_outputs:
+          - {type: state_observation, schema_version: 1, minimum_items: 1}
+          - {type: assertion_result, schema_version: 1, minimum_items: 1}
+          - {type: execution_report, schema_version: 1, minimum_items: 1}
+        supports: []
