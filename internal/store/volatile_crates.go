@@ -33,7 +33,7 @@ func (m *memory) CreateCrate(ctx context.Context, input CrateInput) (Crate, erro
 		return Crate{}, err
 	}
 	crate := Crate{
-		ID: NewCrateID(), Workspace: workspace, Name: input.Name, TargetDate: input.TargetDate, State: CrateOpen,
+		ID: NewCrateID(), Workspace: workspace, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: CrateOpen,
 		CreatedBy: actor.ID, CreatedAt: CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
 	}
 	if m.crates == nil {
@@ -86,6 +86,23 @@ func (m *memory) UpdateCrate(ctx context.Context, id string, patch CratePatch) (
 		}
 	}
 	return m.crateWithCountsLocked(next), nil
+}
+
+// IsCrateBranch implements CrateStore (component-crates invariant 41;
+// DEC-155(7)).
+func (m *memory) IsCrateBranch(ctx context.Context, branch string) (bool, error) {
+	if branch == "" {
+		return false, nil
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, crate := range m.crates {
+		if crate.Workspace == workspace && crate.Branch != nil && *crate.Branch == branch {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // GetCrate implements CrateStore.
@@ -398,6 +415,10 @@ func cloneCrate(crate Crate) Crate {
 	if crate.TargetDate != nil {
 		date := *crate.TargetDate
 		crate.TargetDate = &date
+	}
+	if crate.Branch != nil {
+		value := *crate.Branch
+		crate.Branch = &value
 	}
 	if crate.ClosedAt != nil {
 		closedAt := *crate.ClosedAt

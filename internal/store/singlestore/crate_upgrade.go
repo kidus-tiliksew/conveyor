@@ -19,6 +19,18 @@ const crateMigrationVersion = 45
 // There is no backfill: every existing task belongs to no crate.
 var crateTaskColumn = nullableColumn{"tasks", "crate_id", "VARCHAR(64) NULL"}
 
+// crateBranchMigrationVersion is the migration that adds crates.branch.
+// Its Go step adds the nullable column after the file runs (req-crates
+// AC-7.1; DEC-155(7); component-crates invariants 40 and 41).
+const crateBranchMigrationVersion = 58
+
+// crateBranchColumn is the nullable crate branch column. SingleStore DDL
+// commits implicitly and has no ADD COLUMN IF NOT EXISTS, so migrate adds
+// it through addNullableColumns, which checks information_schema under the
+// startup migration lock, and a rerun after an interrupted startup adds
+// nothing. There is no backfill: every existing crate has no branch.
+var crateBranchColumn = nullableColumn{"crates", "branch", "TEXT NULL"}
+
 // crateMemberKeyMigrationVersion is the migration whose Go step adds
 // crateMemberKey for the bounded work-order crate member read
 // (component-crates invariant 20; component-persistence invariant 36).

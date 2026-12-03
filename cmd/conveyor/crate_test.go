@@ -96,14 +96,17 @@ func TestCrateCommandsCallTheirRoutes(t *testing.T) {
 		body   string
 		text   []string
 	}{
-		{"list", []string{"list"}, "[" + crateRowBody + "]", http.MethodGet, "/v1/crates", "", "", []string{"crate-261118-abcdef", "open", "2026-12-01", "2 open, 1 merged, 3 total", "Spring release", "1 crates"}},
+		{"list", []string{"list"}, "[" + crateRowBody + "]", http.MethodGet, "/v1/crates", "", "", []string{"crate-261118-abcdef", "open", "2026-12-01", "no branch", "2 open, 1 merged, 3 total", "Spring release", "1 crates"}},
 		{"list closed", []string{"list", "--state", "closed"}, "[]", http.MethodGet, "/v1/crates", "state=closed", "", []string{"0 crates"}},
 		{"list all", []string{"list", "--state", "all"}, "[]", http.MethodGet, "/v1/crates", "state=all", "", []string{"0 crates"}},
-		{"show", []string{"show", "crate-261118-abcdef"}, `{"id":"crate-261118-abcdef","name":"Spring release","target_date":null,"state":"open","shipped":true,"open_task_count":0,"merged_task_count":1,"total_task_count":1,"requirements":[{"id":"req-a","title":"Req A","task_count":0}],"undeclared_requirements":[{"id":"req-b","title":"Req B","task_count":1}],"tasks":[{"id":"261118-aaaaaa","title":"A task","state":"merged","branch":"b","pull_request":null,"next_action":{"label":"Merged"}}]}`, http.MethodGet, "/v1/crates/crate-261118-abcdef", "", "", []string{"no target date", "Shipped", "req-a  0 tasks  Req A", "does not declare", "req-b  1 tasks  Req B", "261118-aaaaaa  merged  A task  Merged"}},
+		{"show", []string{"show", "crate-261118-abcdef"}, `{"id":"crate-261118-abcdef","name":"Spring release","target_date":null,"state":"open","shipped":true,"open_task_count":0,"merged_task_count":1,"total_task_count":1,"requirements":[{"id":"req-a","title":"Req A","task_count":0}],"undeclared_requirements":[{"id":"req-b","title":"Req B","task_count":1}],"tasks":[{"id":"261118-aaaaaa","title":"A task","state":"merged","branch":"b","pull_request":null,"next_action":{"label":"Merged"}}]}`, http.MethodGet, "/v1/crates/crate-261118-abcdef", "", "", []string{"no target date", "no branch", "Shipped", "req-a  0 tasks  Req A", "does not declare", "req-b  1 tasks  Req B", "261118-aaaaaa  merged  A task  Merged"}},
 		{"create", []string{"create", "--name", "Spring release", "--target-date", "2026-12-01", "--requirement", "req-a", "--requirement", "req-b"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Spring release","requirement_ids":["req-a","req-b"],"target_date":"2026-12-01"}`, []string{"Created crate crate-261118-abcdef."}},
 		{"create with name only", []string{"create", "--name", "Plain"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Plain"}`, []string{"Created crate"}},
+		{"create with branch", []string{"create", "--name", "Spring release", "--branch", "feature/wave"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Spring release","branch":"feature/wave"}`, []string{"Created crate"}},
 		{"edit name", []string{"edit", "crate-261118-abcdef", "--name", "Summer"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"name":"Summer"}`, []string{"Changed crate crate-261118-abcdef."}},
 		{"edit date and list", []string{"edit", "crate-261118-abcdef", "--target-date", "2027-01-15", "--requirement", "req-c"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"requirement_ids":["req-c"],"target_date":"2027-01-15"}`, []string{"Changed crate"}},
+		{"edit branch", []string{"edit", "crate-261118-abcdef", "--branch", "feature/wave"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"branch":"feature/wave"}`, []string{"Changed crate"}},
+		{"edit clear branch", []string{"edit", "crate-261118-abcdef", "--clear-branch"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"branch":null}`, []string{"Changed crate"}},
 		{"edit clears", []string{"edit", "crate-261118-abcdef", "--target-date", "", "--requirement", ""}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"requirement_ids":[],"target_date":null}`, []string{"Changed crate"}},
 		{"edit nothing", []string{"edit", "crate-261118-abcdef"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{}`, []string{"Changed crate"}},
 		{"close", []string{"close", "crate-261118-abcdef"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"state":"closed"}`, []string{"Closed crate crate-261118-abcdef."}},
@@ -156,6 +159,13 @@ func TestCrateCommandsCallTheirRoutes(t *testing.T) {
 				t.Fatalf("--json output = %q, want %q", jsonOut, tc.reply+"\n")
 			}
 		})
+	}
+}
+
+func TestCrateEditRejectsBranchAndClearTogether(t *testing.T) {
+	server := newCrateTestServer(t)
+	if _, err := server.run(t, "edit", "crate-261118-abcdef", "--branch", "feature/wave", "--clear-branch"); err == nil {
+		t.Fatal("wanted exclusive flags error")
 	}
 }
 

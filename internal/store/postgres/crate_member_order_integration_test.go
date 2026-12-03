@@ -95,8 +95,10 @@ func TestCrateMemberOrderMigrationIntegration(t *testing.T) {
 	}
 	ctx := store.WithWorkspace(base, workspace)
 	st := newStore(pool)
-	crate, err := st.CreateCrate(ctx, store.CrateInput{Name: "Before the index"})
-	if err != nil {
+	// The crate row is written with the version-173 columns, because the
+	// current store also writes columns that later migrations add.
+	crateID := store.NewCrateID()
+	if _, err = pool.Exec(base, `INSERT INTO crates (workspace_id, id, name, state, created_by, created_at) VALUES ($1, $2, 'Before the index', 'open', 'system', $3)`, workspace, crateID, store.CrateTime(time.Now())); err != nil {
 		t.Fatal(err)
 	}
 	start := store.CrateTime(time.Now().Add(-time.Hour))
@@ -111,9 +113,9 @@ func TestCrateMemberOrderMigrationIntegration(t *testing.T) {
 		}
 		return id
 	}
-	third := insert(&crate.ID, start.Add(2*time.Second))
-	second := insert(&crate.ID, start.Add(time.Second))
-	first := insert(&crate.ID, start)
+	third := insert(&crateID, start.Add(2*time.Second))
+	second := insert(&crateID, start.Add(time.Second))
+	first := insert(&crateID, start)
 	loose := insert(nil, start)
 	snapshot := func() string {
 		t.Helper()
@@ -144,14 +146,14 @@ func TestCrateMemberOrderMigrationIntegration(t *testing.T) {
 		if after := snapshot(); after != before {
 			t.Fatalf("%s: task rows changed:\nbefore %s\nafter  %s", label, before, after)
 		}
-		members, more, err := st.ListCrateMembersLimited(ctx, crate.ID, second, 1)
+		members, more, err := st.ListCrateMembersLimited(ctx, crateID, second, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if len(members) != 1 || members[0].ID != first || !more {
 			t.Fatalf("%s: bounded member read = %+v more=%t, want %s and more", label, members, more, first)
 		}
-		members, more, err = st.ListCrateMembersLimited(ctx, crate.ID, "", 3)
+		members, more, err = st.ListCrateMembersLimited(ctx, crateID, "", 3)
 		if err != nil {
 			t.Fatal(err)
 		}

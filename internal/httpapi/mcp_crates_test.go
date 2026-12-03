@@ -21,6 +21,7 @@ type crateMCPRow struct {
 	ID               string   `json:"id"`
 	Name             string   `json:"name"`
 	TargetDate       *string  `json:"target_date"`
+	Branch           *string  `json:"branch"`
 	State            string   `json:"state"`
 	Shipped          bool     `json:"shipped"`
 	CreatedBy        string   `json:"created_by"`
@@ -34,7 +35,7 @@ type crateMCPRow struct {
 
 // crateRowKeys are the fields of every MCP crate row (component-crates
 // Public surfaces, crate row, plus requirement_ids).
-var crateRowKeys = []string{"id", "name", "target_date", "state", "shipped", "created_by", "created_at", "closed_at", "open_task_count", "merged_task_count", "total_task_count", "requirement_ids"}
+var crateRowKeys = []string{"id", "name", "target_date", "branch", "state", "shipped", "created_by", "created_at", "closed_at", "open_task_count", "merged_task_count", "total_task_count", "requirement_ids"}
 
 // crateMCPRows decodes list_crates rows. It checks the keys of each raw row,
 // so a list row that carries task_ids or task_ids_truncated fails even when

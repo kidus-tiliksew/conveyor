@@ -1,7 +1,10 @@
 // Package gitx provides API-backed planning snapshots and repository identities.
 package gitx
 
-import "strings"
+import (
+	"fmt"
+	"strings"
+)
 
 const defaultAssignmentPrefix = "conveyor/task-"
 
@@ -50,4 +53,13 @@ func LegalBranchName(name string) bool {
 		}
 	}
 	return true
+}
+
+// ValidateBranchName returns nil when LegalBranchName holds, and an error
+// otherwise. It reuses LegalBranchName and adds no new rule.
+func ValidateBranchName(name string) error {
+	if LegalBranchName(name) {
+		return nil
+	}
+	return fmt.Errorf("illegal branch name %q", name)
 }

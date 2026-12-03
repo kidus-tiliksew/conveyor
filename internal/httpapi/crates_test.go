@@ -187,7 +187,7 @@ func TestCrateRoutesCreateReadEditAndList(t *testing.T) {
 	if err := json.Unmarshal(raw, &detail); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"id", "name", "target_date", "state", "shipped", "created_by", "created_at", "closed_at", "open_task_count", "merged_task_count", "total_task_count", "requirements", "undeclared_requirements", "tasks"} {
+	for _, field := range []string{"id", "name", "target_date", "branch", "state", "shipped", "created_by", "created_at", "closed_at", "open_task_count", "merged_task_count", "total_task_count", "requirements", "undeclared_requirements", "tasks"} {
 		if _, ok := detail[field]; !ok {
 			t.Fatalf("crate read lacks %s: %s", field, raw)
 		}
@@ -246,6 +246,46 @@ func TestCrateRoutesCreateReadEditAndList(t *testing.T) {
 	}
 }
 
+func TestCrateBranchField(t *testing.T) {
+	f := newCrateFixture(t)
+	status, raw := f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "Wave", "branch": "  feature/wave  "})
+	if status != http.StatusCreated {
+		t.Fatalf("create status=%d body=%s", status, raw)
+	}
+	var crate store.Crate
+	if err := json.Unmarshal(raw, &crate); err != nil {
+		t.Fatal(err)
+	}
+	if crate.Branch == nil || *crate.Branch != "feature/wave" {
+		t.Fatalf("created crate = %+v", crate)
+	}
+	status, raw = f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+crate.ID, `{"branch":"feature/wave-2"}`)
+	if status != http.StatusOK || !strings.Contains(string(raw), `"branch":"feature/wave-2"`) {
+		t.Fatalf("set branch status=%d body=%s", status, raw)
+	}
+	status, raw = f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+crate.ID, `{"name":"Wave kept"}`)
+	if status != http.StatusOK || !strings.Contains(string(raw), `"branch":"feature/wave-2"`) {
+		t.Fatalf("omitted branch status=%d body=%s", status, raw)
+	}
+	status, raw = f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+crate.ID, `{"branch":null}`)
+	if status != http.StatusOK || !strings.Contains(string(raw), `"branch":null`) {
+		t.Fatalf("clear branch status=%d body=%s", status, raw)
+	}
+	status, raw = f.do(t, f.viewer, http.MethodGet, "/v1/crates/"+crate.ID, nil)
+	if status != http.StatusOK || !strings.Contains(string(raw), `"branch":null`) {
+		t.Fatalf("read status=%d body=%s", status, raw)
+	}
+	f.setConfigError(errors.New("boom"))
+	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "Blocked", "branch": "feature/wave"})
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), "workspace configuration is unavailable") {
+		t.Fatalf("config error status=%d body=%s", status, raw)
+	}
+	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "No branch"})
+	if status != http.StatusCreated {
+		t.Fatalf("create without branch during config error status=%d body=%s", status, raw)
+	}
+}
+
 func TestCrateRouteRefusalsRecordNothing(t *testing.T) {
 	f := newCrateFixture(t)
 	unconfirmed := f.requirement(t, f.ctx, false)
@@ -274,6 +314,12 @@ func TestCrateRouteRefusalsRecordNothing(t *testing.T) {
 		{"name type", http.MethodPost, "/v1/crates", `{"name":7}`, 400, "invalid_crate", "field", "name"},
 		{"bad date", http.MethodPost, "/v1/crates", `{"name":"Dated","target_date":"2027-13-01"}`, 400, "invalid_crate", "field", "target_date"},
 		{"date type", http.MethodPost, "/v1/crates", `{"name":"Dated","target_date":20270101}`, 400, "invalid_crate", "field", "target_date"},
+		{"empty branch", http.MethodPost, "/v1/crates", `{"name":"Branch","branch":""}`, 400, "invalid_crate", "field", "branch"},
+		{"illegal branch", http.MethodPost, "/v1/crates", `{"name":"Branch","branch":"HEAD"}`, 400, "invalid_crate", "field", "branch"},
+		{"base branch", http.MethodPost, "/v1/crates", `{"name":"Branch","branch":"main"}`, 400, "invalid_crate", "field", "branch"},
+		{"edit empty branch", http.MethodPatch, "/v1/crates/" + crate.ID, `{"branch":"  "}`, 400, "invalid_crate", "field", "branch"},
+		{"edit illegal branch", http.MethodPatch, "/v1/crates/" + crate.ID, `{"branch":"foo..bar"}`, 400, "invalid_crate", "field", "branch"},
+		{"edit base branch", http.MethodPatch, "/v1/crates/" + crate.ID, `{"branch":"trunk"}`, 400, "invalid_crate", "field", "branch"},
 		{"requirement list type", http.MethodPost, "/v1/crates", `{"name":"Needs","requirement_ids":"req-x"}`, 400, "invalid_crate", "field", "requirement_ids"},
 		{"missing requirement", http.MethodPost, "/v1/crates", map[string]any{"name": "Needs", "requirement_ids": []string{"req-missing"}}, 400, "invalid_context_reference", "requirement", "req-missing"},
 		{"unconfirmed requirement", http.MethodPost, "/v1/crates", map[string]any{"name": "Needs", "requirement_ids": []string{unconfirmed}}, 400, "invalid_context_reference", "requirement", unconfirmed},

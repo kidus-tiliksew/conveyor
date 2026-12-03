@@ -152,6 +152,17 @@ func (s *Server) createCrate(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, err)
 		return
 	}
+	if input.Branch, _, err = crateStringField(fields, "branch", true); err != nil {
+		writeCrateError(w, r, err)
+		return
+	}
+	if input.Branch, err = store.NormalizeCrateBranch(input.Branch); err != nil {
+		writeCrateError(w, r, err)
+		return
+	}
+	if s.refuseCrateBaseBranch(w, r, input.Branch) {
+		return
+	}
 	if ids, present, err := crateStringListField(fields, "requirement_ids"); err != nil {
 		writeCrateError(w, r, err)
 		return
@@ -187,6 +198,19 @@ func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 	if patch.TargetDate, patch.TargetDateSet, err = crateStringField(fields, "target_date", true); err != nil {
 		writeCrateError(w, r, err)
 		return
+	}
+	if patch.Branch, patch.BranchSet, err = crateStringField(fields, "branch", true); err != nil {
+		writeCrateError(w, r, err)
+		return
+	}
+	if patch.BranchSet {
+		if patch.Branch, err = store.NormalizeCrateBranch(patch.Branch); err != nil {
+			writeCrateError(w, r, err)
+			return
+		}
+		if s.refuseCrateBaseBranch(w, r, patch.Branch) {
+			return
+		}
 	}
 	if ids, present, err := crateStringListField(fields, "requirement_ids"); err != nil {
 		writeCrateError(w, r, err)
@@ -521,6 +545,37 @@ func crateStringListField(fields map[string]json.RawMessage, name string) ([]str
 		return nil, true, &store.CrateFieldError{Field: name, Message: name + " must be a list of strings"}
 	}
 	return values, true, nil
+}
+
+func (s *Server) crateBaseBranches(ctx context.Context) ([]string, error) {
+	if s.ConfigProvider == nil {
+		return []string{"main"}, nil
+	}
+	cfg, err := s.ConfigProvider(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bases := make([]string, 0, len(cfg.Repos))
+	for _, repo := range cfg.Repos {
+		bases = append(bases, repo.Base)
+	}
+	return bases, nil
+}
+
+func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, branch *string) bool {
+	if branch == nil {
+		return false
+	}
+	bases, err := s.crateBaseBranches(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+		return true
+	}
+	if err := store.CheckCrateBranchNotBase(branch, bases); err != nil {
+		writeCrateError(w, r, err)
+		return true
+	}
+	return false
 }
 
 // writeCrateError maps the crate refusals to the codes component-crates

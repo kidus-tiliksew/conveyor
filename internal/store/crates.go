@@ -18,6 +18,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/crateinsight"
+	"github.com/kidus-tiliksew/conveyor/internal/gitx"
 )
 
 // CrateState is a crate's one state axis: open or closed
@@ -60,6 +61,7 @@ type Crate struct {
 	Workspace       string     `json:"-"`
 	Name            string     `json:"name"`
 	TargetDate      *string    `json:"target_date"`
+	Branch          *string    `json:"branch"`
 	State           CrateState `json:"state"`
 	Shipped         bool       `json:"shipped"`
 	CreatedBy       string     `json:"created_by"`
@@ -82,16 +84,19 @@ type CrateRecord struct {
 type CrateInput struct {
 	Name           string
 	TargetDate     *string
+	Branch         *string
 	RequirementIDs []string
 }
 
 // CratePatch is an edit request. A nil member leaves that field unchanged.
-// TargetDateSet distinguishes an explicit null target date from an omitted
-// one.
+// TargetDateSet and BranchSet distinguish an explicit null from an omitted
+// field.
 type CratePatch struct {
 	Name           *string
 	TargetDateSet  bool
 	TargetDate     *string
+	BranchSet      bool
+	Branch         *string
 	RequirementIDs *[]string
 	State          *CrateState
 }
@@ -207,6 +212,10 @@ type CrateStore interface {
 	// appends no event (component-crates invariant 29, through
 	// component-requirement-insights invariants 14 to 16).
 	RecordCrateBriefing(ctx context.Context, briefing CrateBriefing) (CrateBriefing, error)
+	// IsCrateBranch reports whether any open or closed crate of the bound
+	// workspace has that branch. An empty branch reports false
+	// (component-crates invariant 41; DEC-155(7)).
+	IsCrateBranch(ctx context.Context, branch string) (bool, error)
 }
 
 // CrateBriefingSummary is the part of a stored briefing the crates list
@@ -326,6 +335,35 @@ func NormalizeCrateTargetDate(value *string) (*string, error) {
 	return &normalized, nil
 }
 
+// NormalizeCrateBranch accepts nil, trims spaces, and refuses an empty or
+// illegal git branch name (req-crates AC-7.1; DEC-155(7); component-crates
+// invariant 40).
+func NormalizeCrateBranch(value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	name := strings.TrimSpace(*value)
+	if err := gitx.ValidateBranchName(name); err != nil {
+		return nil, &CrateFieldError{Field: "branch", Message: err.Error()}
+	}
+	return &name, nil
+}
+
+// CheckCrateBranchNotBase refuses a non-nil branch that equals any listed
+// repository base branch (req-crates AC-7.1; DEC-155(7); component-crates
+// invariant 40).
+func CheckCrateBranchNotBase(branch *string, baseBranches []string) error {
+	if branch == nil {
+		return nil
+	}
+	for _, base := range baseBranches {
+		if *branch == base {
+			return &CrateFieldError{Field: "branch", Message: "branch must not be a repository base branch"}
+		}
+	}
+	return nil
+}
+
 // NormalizeCrateRequirementIDs trims, deduplicates, and sorts the declared
 // list. An empty ID is refused.
 func NormalizeCrateRequirementIDs(ids []string) ([]string, error) {
@@ -345,6 +383,9 @@ func NormalizeCrateInput(input CrateInput) (CrateInput, error) {
 		return CrateInput{}, err
 	}
 	if input.TargetDate, err = NormalizeCrateTargetDate(input.TargetDate); err != nil {
+		return CrateInput{}, err
+	}
+	if input.Branch, err = NormalizeCrateBranch(input.Branch); err != nil {
 		return CrateInput{}, err
 	}
 	if input.RequirementIDs, err = NormalizeCrateRequirementIDs(input.RequirementIDs); err != nil {
@@ -370,6 +411,15 @@ func NormalizeCratePatch(patch CratePatch) (CratePatch, error) {
 		patch.TargetDate = date
 	} else {
 		patch.TargetDate = nil
+	}
+	if patch.BranchSet {
+		branch, err := NormalizeCrateBranch(patch.Branch)
+		if err != nil {
+			return CratePatch{}, err
+		}
+		patch.Branch = branch
+	} else {
+		patch.Branch = nil
 	}
 	if patch.RequirementIDs != nil {
 		ids, err := NormalizeCrateRequirementIDs(*patch.RequirementIDs)
@@ -405,6 +455,7 @@ func CrateCreatedPayload(crate Crate) json.RawMessage {
 	return core.JSONPayload(CrateEventPayload{WorkspaceID: crate.Workspace, CrateID: crate.ID, Changes: map[string]CrateChange{
 		"name":            {Old: nil, New: crate.Name},
 		"target_date":     {Old: nil, New: crate.TargetDate},
+		"branch":          {Old: nil, New: crate.Branch},
 		"requirement_ids": {Old: nil, New: nonNilStrings(crate.RequirementIDs)},
 		"state":           {Old: nil, New: crate.State},
 	}})
@@ -421,9 +472,13 @@ func ApplyCratePatch(current Crate, patch CratePatch, now time.Time) (Crate, str
 		changes["name"] = CrateChange{Old: current.Name, New: *patch.Name}
 		next.Name = *patch.Name
 	}
-	if patch.TargetDateSet && !sameCrateDate(current.TargetDate, patch.TargetDate) {
+	if patch.TargetDateSet && !sameOptionalString(current.TargetDate, patch.TargetDate) {
 		changes["target_date"] = CrateChange{Old: current.TargetDate, New: patch.TargetDate}
 		next.TargetDate = patch.TargetDate
+	}
+	if patch.BranchSet && !sameOptionalString(current.Branch, patch.Branch) {
+		changes["branch"] = CrateChange{Old: current.Branch, New: patch.Branch}
+		next.Branch = patch.Branch
 	}
 	if patch.RequirementIDs != nil && !slices.Equal(nonNilStrings(current.RequirementIDs), nonNilStrings(*patch.RequirementIDs)) {
 		changes["requirement_ids"] = CrateChange{Old: nonNilStrings(current.RequirementIDs), New: nonNilStrings(*patch.RequirementIDs)}
@@ -448,7 +503,7 @@ func ApplyCratePatch(current Crate, patch CratePatch, now time.Time) (Crate, str
 	return next, kind, core.JSONPayload(CrateEventPayload{WorkspaceID: current.Workspace, CrateID: current.ID, Changes: changes})
 }
 
-func sameCrateDate(a, b *string) bool {
+func sameOptionalString(a, b *string) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}

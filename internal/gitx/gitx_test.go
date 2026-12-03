@@ -565,6 +565,45 @@ func TestLegalBranchNameRefuseList(t *testing.T) {
 	}
 }
 
+func TestValidateBranchName(t *testing.T) {
+	cases := []struct {
+		name  string
+		legal bool
+	}{
+		{"main", true},
+		{"feature/demo", true},
+		{"conveyor/task-abc", true},
+		{"heads/foo", true},
+		{"fix-1.2", true},
+		{"", false},
+		{"HEAD", false},
+		{"head", false},
+		{"@", false},
+		{"foo..bar", false},
+		{"-foo", false},
+		{"foo.lock", false},
+		{"refs/heads/foo", false},
+		{"foo.", false},
+		{"/foo", false},
+		{"foo/", false},
+		{"foo//bar", false},
+		{".foo", false},
+		{"foo/.bar", false},
+		{"foo@{bar", false},
+		{"foo\nbar", false},
+		{"a b", false},
+	}
+	for _, tc := range cases {
+		err := ValidateBranchName(tc.name)
+		if tc.legal && err != nil {
+			t.Fatalf("%q: %v", tc.name, err)
+		}
+		if !tc.legal && err == nil {
+			t.Fatalf("legal %q", tc.name)
+		}
+	}
+}
+
 func TestDefaultAssignmentTaskID(t *testing.T) {
 	id, ok := DefaultAssignmentTaskID("conveyor/task-abc")
 	if !ok || id != "abc" {
