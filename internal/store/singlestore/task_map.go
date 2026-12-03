@@ -228,7 +228,7 @@ func (s *Store) ListClaimEventsForTasks(ctx context.Context, taskIDs []string) (
 		return nil, err
 	}
 	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,`+compactEventPayloadColumn+`,at FROM events_columnstore
-WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind='work_order.claimed'
+WHERE workspace_id=? AND event_shard_key IN (`+taskMapMarks(len(taskIDs))+`) AND task_id=event_shard_key AND kind='work_order.claimed'
 ORDER BY task_id,at,id`, append([]any{ws}, taskMapArgs(taskIDs)...)...)
 	if err != nil {
 		return nil, err
@@ -258,7 +258,7 @@ func (s *Store) ListNextActionEvents(ctx context.Context, taskIDs []string) (map
 	args := append([]any{ws}, taskMapArgs(taskIDs)...)
 	args = append(args, taskMapArgs(store.NextActionEventKinds)...)
 	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore
-WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind IN (`+taskMapMarks(len(store.NextActionEventKinds))+`)
+WHERE workspace_id=? AND event_shard_key IN (`+taskMapMarks(len(taskIDs))+`) AND task_id=event_shard_key AND kind IN (`+taskMapMarks(len(store.NextActionEventKinds))+`)
 ORDER BY task_id,at,id`, args...)
 	if err != nil {
 		return nil, err
@@ -400,7 +400,7 @@ var mergeConflictSummarySQL = `WITH m AS (
 		COALESCE(JSON_EXTRACT_STRING(payload_json,'approved_head'),'') AS approved_head,
 		COALESCE(JSON_EXTRACT_STRING(payload_json,'new_head'),'') AS new_head
 	FROM events_columnstore
-	WHERE workspace_id = ? AND task_id IN (%s) AND kind IN (%s)
+	WHERE workspace_id = ? AND event_shard_key IN (%s) AND task_id = event_shard_key AND kind IN (%s)
 ), r AS (
 	SELECT task_id, kind, p, rn, decodes, approved_head, new_head,
 		MAX(CASE WHEN kind IN ('merge.blocked','merge.conflict_cleared') THEN rn END)
@@ -483,7 +483,8 @@ func (s *Store) ListNextActionHistory(ctx context.Context, taskIDs []string) (ma
 		END AS value,
 		ROW_NUMBER() OVER (PARTITION BY task_id,kind ORDER BY at DESC,id DESC) AS position
 	FROM events_columnstore
-	WHERE workspace_id=? AND task_id IN (`+marks+`) AND (
+	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key
+		AND kind IN ('task.state_changed','pull_request.opened','pipeline.bounce_limit') AND (
 		(kind='task.state_changed' AND LEFT(JSON_EXTRACT_JSON(payload_json,'command'),1)='"' AND JSON_EXTRACT_STRING(payload_json,'command')<>'')
 		OR (kind='pull_request.opened' AND `+positiveInt64SQL(`JSON_EXTRACT_JSON(payload_json,'number')`)+`)
 		OR kind='pipeline.bounce_limit')
@@ -498,7 +499,7 @@ SELECT task_id, kind, value FROM (
 		END AS value,
 		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
 	FROM events_columnstore
-	WHERE workspace_id=? AND task_id IN (`+marks+`) AND kind IN (`+taskMapMarks(len(store.GateSourceEventKinds))+`)
+	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind IN (`+taskMapMarks(len(store.GateSourceEventKinds))+`)
 ) gate
 WHERE position=1`, append(append(append(append([]any{ws}, taskMapArgs(taskIDs)...), store.GateSourceHistoryKind, ws), taskMapArgs(taskIDs)...), taskMapArgs(store.GateSourceEventKinds)...)...)
 	if err != nil {
@@ -614,7 +615,7 @@ func (s *Store) ListTaskContextDesignPins(ctx context.Context, taskIDs, document
 		CASE WHEN `+version+` IS NULL OR `+version+` = 'null' THEN 0 ELSE CAST(`+version+` AS SIGNED) END AS version,
 		ROW_NUMBER() OVER (PARTITION BY task_id, COALESCE(JSON_EXTRACT_STRING(payload_json,'id'),'') ORDER BY at DESC, id DESC) AS position
 	FROM events_columnstore
-	WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind IN (?,?)
+	WHERE workspace_id=? AND event_shard_key IN (`+taskMapMarks(len(taskIDs))+`) AND task_id=event_shard_key AND kind IN (?,?)
 		AND COALESCE(JSON_EXTRACT_STRING(payload_json,'id'),'') IN (`+taskMapMarks(len(documentIDs))+`)
 		AND (LEFT(payload_json :> TEXT, 1) = '{' OR (payload_json :> TEXT) = 'null')
 		AND `+jsonStringOrNullSQL(`JSON_EXTRACT_JSON(payload_json,'id')`)+`
