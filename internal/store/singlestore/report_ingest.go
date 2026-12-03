@@ -299,7 +299,7 @@ func writeFeedbackReportReturn(ctx context.Context, tx *sql.Tx, ws string, r sto
 	if r.CameBackAt == nil {
 		return fmt.Errorf("return of feedback report %s: no came_back_at", r.ID)
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET in_inbox=1,came_back_at=? WHERE workspace_id=? AND id=?`, *r.CameBackAt, ws, r.ID)
+	_, err := activityExec(ctx, tx, ws, `UPDATE feedback_reports SET in_inbox=1,came_back_at=? WHERE workspace_id=? AND id=?`, *r.CameBackAt, ws, r.ID)
 	return err
 }
 
@@ -310,7 +310,7 @@ func writeFeedbackReportEntry(ctx context.Context, tx *sql.Tx, ws string, change
 		if r.Line > 0 {
 			line = r.Line
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,
+		_, err := activityExec(ctx, tx, ws, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,
 first_seen,last_seen,first_entry_seen,file,line,first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,
 state,in_inbox,source,source_label,actor_id,created_at,latest_arrived_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			ws, r.ID, r.EnvironmentID, store.FeedbackReportKeyDigest(r.Key), r.Key, r.Kind, r.Summary, store.FeedbackReportRedactionsJSON(r.SummaryRedactions), r.Service, r.Count,
@@ -319,13 +319,13 @@ state,in_inbox,source,source_label,actor_id,created_at,latest_arrived_at) VALUES
 		return err
 	}
 	if change.Reopened {
-		_, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET occurrence_count=?,first_seen=?,last_seen=?,latest_repository=?,latest_commit=?,latest_version=?,
+		_, err := activityExec(ctx, tx, ws, `UPDATE feedback_reports SET occurrence_count=?,first_seen=?,last_seen=?,latest_repository=?,latest_commit=?,latest_version=?,
 state='open',in_inbox=1,closed_at=NULL,closed_by=NULL,close_reason=NULL,reopened_at=?,reopen_source=?,reopen_source_label=?,reopen_actor_id=?,latest_arrived_at=? WHERE workspace_id=? AND id=?`,
 			r.Count, r.FirstSeen, r.LastSeen, r.Latest.Repository, r.Latest.Commit, r.Latest.Version,
 			*r.ReopenedAt, r.ReopenOrigin.Source, r.ReopenOrigin.Label, r.ReopenOrigin.Actor, r.LatestArrivedAt, ws, r.ID)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET occurrence_count=?,first_seen=?,last_seen=?,latest_repository=?,latest_commit=?,latest_version=?,latest_arrived_at=? WHERE workspace_id=? AND id=?`,
+	_, err := activityExec(ctx, tx, ws, `UPDATE feedback_reports SET occurrence_count=?,first_seen=?,last_seen=?,latest_repository=?,latest_commit=?,latest_version=?,latest_arrived_at=? WHERE workspace_id=? AND id=?`,
 		r.Count, r.FirstSeen, r.LastSeen, r.Latest.Repository, r.Latest.Commit, r.Latest.Version, r.LatestArrivedAt, ws, r.ID)
 	return err
 }

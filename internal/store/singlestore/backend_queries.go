@@ -28,9 +28,14 @@ func backendRows(ctx context.Context, db s2log.Executor, query string, args ...a
 	return &documentResultSet{rows}, nil
 }
 
+// backendExec also advances the context workspace's activity revision after
+// a covered write (activityExec), on the same executor.
 func backendExec(ctx context.Context, db s2log.Executor, query string, args ...any) (sql.Result, error) {
 	result, err := db.ExecContext(ctx, query, args...)
 	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	if err = touchActivity(ctx, db, documentWorkspace(ctx), query, result); err != nil {
 		return nil, translateBackendConflict(err)
 	}
 	return translatedResult{result}, nil

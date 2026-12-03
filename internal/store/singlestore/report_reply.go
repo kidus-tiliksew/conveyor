@@ -95,7 +95,7 @@ WHERE r.workspace_id=? AND r.source='reply_link' AND r.state='open' AND r.in_inb
 		// This backend stores no environment as the empty string, which no
 		// read returns, serves, or writes to an event
 		// (feature-production-feedback-people PE-2).
-		if _, err := tx.ExecContext(ctx, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,
+		if _, err := activityExec(ctx, tx, ws, `INSERT INTO feedback_reports (workspace_id,id,environment_id,key_digest,problem_key,kind,summary,summary_redactions,service,occurrence_count,
 first_seen,last_seen,first_entry_seen,file,line,first_repository,first_commit,first_version,latest_repository,latest_commit,latest_version,
 state,in_inbox,source,source_label,actor_id,created_at,linking_ended_at,message_type,revision) VALUES (?,?,'',?,?,?,?,?,'',?,?,?,?,'',NULL,'','','','','','',?,?,?,?,?,?,?,?,?)`,
 			ws, r.ID, store.FeedbackReportKeyDigest(r.Key), r.Key, r.Kind, r.Summary, store.FeedbackReportRedactionsJSON(r.SummaryRedactions), r.Count,

@@ -96,7 +96,7 @@ func (s *Store) BootstrapWorkspaceConfig(ctx context.Context, cfg *config.Config
 				return ownerErr
 			}
 			if found {
-				if _, err = tx.ExecContext(ctx, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,'operator')`, cfg.Workspace, owner); err != nil {
+				if _, err = activityExec(ctx, tx, cfg.Workspace, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,'operator')`, cfg.Workspace, owner); err != nil {
 					return err
 				}
 			}
@@ -138,7 +138,7 @@ func (s *Store) CreateWorkspace(ctx context.Context, id, name string, cfg *confi
 			return err
 		}
 		if credential, ok := store.CredentialFromContext(ctx); ok {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,'operator')`, id, credential.OwnerUserID); err != nil {
+			if _, err := activityExec(ctx, tx, id, `INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,'operator')`, id, credential.OwnerUserID); err != nil {
 				return err
 			}
 		}

@@ -211,7 +211,7 @@ func cancelPlanActOrdersTx(ctx context.Context, tx *sql.Tx, taskID string, ids [
 		if affected, affectedErr := written.RowsAffected(); affectedErr != nil || affected != 1 {
 			return nil, fmt.Errorf("work order %s changed during the plan act", o.id)
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='failed',ended_at=?,updated_at=? WHERE workspace_id=? AND task_id=? AND id=? AND state<>'done'`, at, at, documentWorkspace(ctx), taskID, o.job); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='failed',ended_at=?,updated_at=? WHERE workspace_id=? AND task_id=? AND id=? AND state<>'done'`, at, at, documentWorkspace(ctx), taskID, o.job); err != nil {
 			return nil, err
 		}
 		if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, JobID: o.job, Kind: "work_order.cancelled", ActorID: actor.ID, ActorRole: actor.Role,

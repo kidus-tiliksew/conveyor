@@ -230,7 +230,7 @@ func (s *Store) GrantWorkspaceRole(ctx context.Context, email, workspaceID strin
 					return translateBackendConflict(err)
 				}
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", workspaceID, uid, role); err != nil {
+			if _, err := activityExec(ctx, tx, workspaceID, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", workspaceID, uid, role); err != nil {
 				return translateBackendConflict(err)
 			}
 			if core.RoleAllows(previous, core.CapabilityClaimWork) && !core.RoleAllows(role, core.CapabilityClaimWork) {
@@ -302,7 +302,7 @@ func (s *Store) RevokeWorkspaceRole(ctx context.Context, userID, workspaceID str
 				return translateBackendConflict(err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?", workspaceID, userID); err != nil {
+		if _, err := activityExec(ctx, tx, workspaceID, "DELETE FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?", workspaceID, userID); err != nil {
 			return translateBackendConflict(err)
 		}
 		if err := clearMemberAssignments(ctx, tx, workspaceID, userID); err != nil {
@@ -334,7 +334,7 @@ func clearMemberAssignments(ctx context.Context, tx *sql.Tx, ws, uid string) err
 		return translateBackendConflict(err)
 	}
 	for _, id := range ids {
-		if _, err = tx.ExecContext(ctx, "UPDATE tasks SET assignee_user_id=NULL WHERE workspace_id=? AND id=?", ws, id); err != nil {
+		if _, err = activityExec(ctx, tx, ws, "UPDATE tasks SET assignee_user_id=NULL WHERE workspace_id=? AND id=?", ws, id); err != nil {
 			return translateBackendConflict(err)
 		}
 		actor := store.ActorFromContext(ctx)

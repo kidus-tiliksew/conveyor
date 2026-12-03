@@ -202,7 +202,7 @@ func (s *Store) createTaskTx(ctx context.Context, tx *sql.Tx, t core.Task, ids [
 	}
 	for _, id := range ids {
 		id = strings.TrimSpace(id)
-		if _, err = tx.ExecContext(ctx, `INSERT INTO task_dependencies(workspace_id,task_id,depends_on_task_id) VALUES (?,?,?)`, ws, t.ID, id); err != nil {
+		if _, err = activityExec(ctx, tx, ws, `INSERT INTO task_dependencies(workspace_id,task_id,depends_on_task_id) VALUES (?,?,?)`, ws, t.ID, id); err != nil {
 			return err
 		}
 		if err = taskEvent(ctx, tx, core.Event{TaskID: t.ID, Kind: "task.dependency_added", At: t.CreatedAt, Payload: core.JSONPayload(map[string]string{"task_id": t.ID, "depends_on_task_id": id})}); err != nil {
@@ -1269,7 +1269,7 @@ func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID str
 			child := childrenBySub[item.ID]
 			for _, dependencySubID := range item.DependsOn {
 				dependency := childrenBySub[dependencySubID]
-				if _, err = tx.ExecContext(ctx, `INSERT INTO task_dependencies
+				if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `INSERT INTO task_dependencies
 					(workspace_id,task_id,depends_on_task_id) VALUES (?,?,?)
 					ON DUPLICATE KEY UPDATE task_id=VALUES(task_id)`, documentWorkspace(ctx), child.ID, dependency.ID); err != nil {
 					return fmt.Errorf("materialize dependency %s -> %s: %w", item.ID, dependencySubID, err)
@@ -1533,7 +1533,7 @@ func (s *Store) closeBlueprintParentTx(ctx context.Context, tx *sql.Tx, parentID
 }
 
 func deleteProposedTaskContextTx(ctx context.Context, tx *sql.Tx, id string) error {
-	_, err := tx.ExecContext(ctx, `DELETE FROM task_context_proposals WHERE workspace_id=? AND task_id=? AND state='proposed'`, documentWorkspace(ctx), id)
+	_, err := activityExec(ctx, tx, documentWorkspace(ctx), `DELETE FROM task_context_proposals WHERE workspace_id=? AND task_id=? AND state='proposed'`, documentWorkspace(ctx), id)
 	return err
 }
 
@@ -1766,7 +1766,7 @@ func cancelWorkOrdersTx(ctx context.Context, tx *sql.Tx, taskID string, reviewRo
 		if affected, affectedErr := result.RowsAffected(); affectedErr != nil || affected != 1 {
 			return nil, nil, fmt.Errorf("work order %s changed during retirement", o.id)
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE jobs SET state='failed',ended_at=?,updated_at=? WHERE workspace_id=? AND task_id=? AND id=? AND state<>'done'`, at, at, documentWorkspace(ctx), taskID, o.job); err != nil {
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='failed',ended_at=?,updated_at=? WHERE workspace_id=? AND task_id=? AND id=? AND state<>'done'`, at, at, documentWorkspace(ctx), taskID, o.job); err != nil {
 			return nil, nil, err
 		}
 		cancelled, seats = append(cancelled, o.id), append(seats, o.seat)

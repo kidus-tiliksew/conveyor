@@ -137,7 +137,7 @@ func provisionIdentity(ctx context.Context, tx *sql.Tx, email, name string, byLi
 		if err = identityWorkspace(ctx, tx, i.ws); err != nil {
 			return u, translateBackendConflict(err)
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", i.ws, u.ID, i.role); err != nil {
+		if _, err = activityExec(ctx, tx, i.ws, "INSERT INTO workspace_role_bindings(workspace_id,user_id,role) VALUES(?,?,?) ON DUPLICATE KEY UPDATE role=VALUES(role),updated_at=CURRENT_TIMESTAMP(6)", i.ws, u.ID, i.role); err != nil {
 			return u, translateBackendConflict(err)
 		}
 		if _, err = tx.ExecContext(ctx, "DELETE FROM workspace_membership_invitations WHERE workspace_id=? AND email=?", i.ws, email); err != nil {

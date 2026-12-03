@@ -206,7 +206,7 @@ func (s *Store) FinishFeedbackReportLinking(ctx context.Context, linking store.F
 				return err
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE feedback_reports SET linking_ended_at=? WHERE workspace_id=? AND id=?`, write.Event.At, ws, report.ID); err != nil {
+		if _, err := activityExec(ctx, tx, ws, `UPDATE feedback_reports SET linking_ended_at=? WHERE workspace_id=? AND id=?`, write.Event.At, ws, report.ID); err != nil {
 			return err
 		}
 		if err := insertWorkspaceEvent(ctx, tx, write.Event); err != nil {

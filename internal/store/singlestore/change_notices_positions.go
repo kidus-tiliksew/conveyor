@@ -131,6 +131,9 @@ func commitTx(ctx context.Context, tx *sql.Tx) error {
 	if err := prepareTaskEventPositions(ctx, tx); err != nil {
 		return translateBackendConflict(err)
 	}
+	if err := prepareActivityRevisions(ctx, tx); err != nil {
+		return translateBackendConflict(err)
+	}
 	return translateBackendConflict(tx.Commit())
 }
 

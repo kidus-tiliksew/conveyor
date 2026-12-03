@@ -194,14 +194,14 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 			if cycle {
 				return fmt.Errorf("%w: %s already reaches %s", store.ErrTaskDependencyCycle, request.DependsOnTaskID, request.TaskID)
 			}
-			if _, err = tx.ExecContext(ctx, `INSERT INTO task_dependencies (workspace_id,task_id,depends_on_task_id)
+			if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `INSERT INTO task_dependencies (workspace_id,task_id,depends_on_task_id)
 				VALUES (?,?,?)`, documentWorkspace(ctx), request.TaskID, request.DependsOnTaskID); err != nil {
 				return err
 			}
 			added = true
 		}
 		now := time.Now().UTC()
-		if _, err = tx.ExecContext(ctx, `INSERT INTO task_dependency_additions
+		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `INSERT INTO task_dependency_additions
 			(workspace_id,request_id,task_id,depends_on_task_id,reason,actor_id,actor_role,added,created_at)
 			VALUES (?,?,?,?,?,?,?,?,?)`,
 			documentWorkspace(ctx), request.RequestID, request.TaskID, request.DependsOnTaskID,
@@ -220,7 +220,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 		}); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE work_orders SET queue_blocked_at=?,updated_at=?
+		_, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE work_orders SET queue_blocked_at=?,updated_at=?
 			WHERE workspace_id=? AND task_id=? AND stage IN ('implement','verify')
 				AND state='queued' AND queue_blocked_at IS NULL`, now, now, documentWorkspace(ctx), request.TaskID)
 		return err
@@ -265,7 +265,7 @@ func (s *Store) RemoveTaskDependency(ctx context.Context, request store.Dependen
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		command, err := tx.ExecContext(ctx, `DELETE FROM task_dependencies
+		command, err := activityExec(ctx, tx, documentWorkspace(ctx), `DELETE FROM task_dependencies
 			WHERE workspace_id=? AND task_id=? AND depends_on_task_id=?`,
 			documentWorkspace(ctx), request.TaskID, request.DependsOnTaskID)
 		if err != nil {
