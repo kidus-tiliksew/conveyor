@@ -44,7 +44,7 @@ func activityRevisionKey(table, workspace string, columns []string) (string, err
 	return "", nil
 }
 
-const activityRevisionBumpSQL = `INSERT INTO workspace_activity_revisions (workspace_id, revision) VALUES (?, 1) ON DUPLICATE KEY UPDATE revision = revision + 1`
+const activityRevisionBumpSQL = `INSERT INTO workspace_activity_revisions (workspace_id, revision, event_count, event_max_id) VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE revision = revision + VALUES(revision), event_count = event_count + VALUES(event_count), event_max_id = GREATEST(event_max_id, VALUES(event_max_id))`
 
 // bumpActivityRevision advances key's revision with the caller's write
 // (component-web-task-surfaces invariant 18). In a store transaction the
@@ -64,20 +64,58 @@ func bumpActivityRevision(ctx context.Context, ex s2log.Executor, key string) er
 			return nil
 		}
 	}
-	_, err := backendExec(ctx, ex, activityRevisionBumpSQL, key)
+	_, err := backendExec(ctx, ex, activityRevisionBumpSQL, key, 1, 0, 0)
 	return err
 }
 
-// prepareActivityRevisions advances each revision tx recorded, once, in
-// sorted order so concurrent transactions take the row locks in one order.
+// bumpActivityEventCounter records an events_columnstore insert for workspace
+// without clobbering LAST_INSERT_ID() mid-transaction.
+func bumpActivityEventCounter(ctx context.Context, ex s2log.Executor, workspace string, count, maxID int64) error {
+	if workspace == "" {
+		return nil
+	}
+	if tx, ok := ex.(*sql.Tx); ok {
+		if value, ok := txBatches.Load(tx); ok {
+			state := value.(*txNoticeState)
+			if state.eventCounters == nil {
+				state.eventCounters = make(map[string]activityEventDelta)
+			}
+			cur := state.eventCounters[workspace]
+			cur.count += count
+			if maxID > cur.maxID {
+				cur.maxID = maxID
+			}
+			state.eventCounters[workspace] = cur
+			return nil
+		}
+	}
+	_, err := backendExec(ctx, ex, activityRevisionBumpSQL, workspace, 0, count, maxID)
+	return err
+}
+
+// prepareActivityRevisions advances each revision and event counter tx recorded,
+// once per workspace, in sorted order so concurrent transactions take the row
+// locks in one order.
 func prepareActivityRevisions(ctx context.Context, tx *sql.Tx) error {
 	value, ok := txBatches.Load(tx)
 	if !ok {
 		return nil
 	}
-	keys := slices.Sorted(maps.Keys(value.(*txNoticeState).activityKeys))
-	for _, key := range keys {
-		if _, err := tx.ExecContext(ctx, activityRevisionBumpSQL, key); err != nil {
+	state := value.(*txNoticeState)
+	seen := make(map[string]struct{}, len(state.activityKeys)+len(state.eventCounters))
+	for key := range state.activityKeys {
+		seen[key] = struct{}{}
+	}
+	for key := range state.eventCounters {
+		seen[key] = struct{}{}
+	}
+	for _, key := range slices.Sorted(maps.Keys(seen)) {
+		var rev int64
+		if _, ok := state.activityKeys[key]; ok {
+			rev = 1
+		}
+		ev := state.eventCounters[key]
+		if _, err := tx.ExecContext(ctx, activityRevisionBumpSQL, key, rev, ev.count, ev.maxID); err != nil {
 			return err
 		}
 	}

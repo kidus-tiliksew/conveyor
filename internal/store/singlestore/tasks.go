@@ -478,11 +478,12 @@ var hydrationChunk = 10000
 func eachIDChunk(ids []string, fn func(marks string, args []any) error) error {
 	for start := 0; start < len(ids); start += hydrationChunk {
 		chunk := ids[start:min(start+hydrationChunk, len(ids))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
+		padded := padStrings(chunk)
+		args := make([]any, len(padded))
+		for i, id := range padded {
 			args[i] = id
 		}
-		if err := fn(strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ","), args); err != nil {
+		if err := fn(paddedPlaceholders(len(chunk)), args); err != nil {
 			return err
 		}
 	}
@@ -661,7 +662,7 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 				return err
 			}
 			var claimed, prOpened bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_orders WHERE workspace_id=? AND task_id=? AND state='claimed'), EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=? AND task_id=? AND kind='pull_request.opened')`, ws, taskID, ws, taskID).Scan(&claimed, &prOpened); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_orders WHERE workspace_id=? AND task_id=? AND state='claimed'), EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind='pull_request.opened')`, ws, taskID, ws, taskID).Scan(&claimed, &prOpened); err != nil {
 				return err
 			}
 			// Lock the old and new branch rows in one order so concurrent swaps
@@ -808,17 +809,18 @@ func (s *Store) taskStatePredicate(column string, states []string, exclude bool)
 	if exclude {
 		operator = " NOT IN "
 	}
-	raw := column + operator + "(" + strings.TrimSuffix(strings.Repeat("?,", len(states)), ",") + ")"
-	args := make([]any, 0, 2*len(states))
+	padded := padStrings(states)
+	raw := column + operator + "(" + paddedPlaceholders(len(states)) + ")"
+	args := make([]any, 0, 2*len(padded))
 	if s.hotReadIndexReady("tasks_workspace_state_created_idx") {
 		prefix := strings.TrimSuffix(column, "state")
-		hash := prefix + "task_state_key" + operator + "(" + strings.TrimSuffix(strings.Repeat("SHA2(?,256),", len(states)), ",") + ")"
+		hash := prefix + "task_state_key" + operator + "(" + strings.TrimSuffix(strings.Repeat("SHA2(?,256),", len(padded)), ",") + ")"
 		raw = hash + " AND " + raw
-		for _, state := range states {
+		for _, state := range padded {
 			args = append(args, state)
 		}
 	}
-	for _, state := range states {
+	for _, state := range padded {
 		args = append(args, state)
 	}
 	return raw, args
@@ -832,8 +834,8 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 		if len(values) == 0 {
 			return
 		}
-		q += " AND " + column + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
-		for _, v := range values {
+		q += " AND " + column + " IN (" + paddedPlaceholders(len(values)) + ")"
+		for _, v := range padStrings(values) {
 			args = append(args, v)
 		}
 	}
@@ -892,7 +894,7 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 	// Updated is the task's last activity: the newest event time in its own
 	// workspace (the maximum (at, id) tuple has the maximum at), or created_at
 	// before any event — the instant activity markers report as LastEventAt.
-	const lastActivity = "COALESCE((SELECT MAX(e.at) FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.task_id=tasks.id),created_at)"
+	const lastActivity = "COALESCE((SELECT MAX(e.at) FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.event_shard_key=tasks.id AND e.task_id=tasks.id),created_at)"
 	if !f.UpdatedFrom.IsZero() {
 		q += " AND " + lastActivity + ">=?"
 		args = append(args, f.UpdatedFrom)
@@ -916,9 +918,9 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 		if len(pair.ids) == 0 {
 			continue
 		}
-		q += ` AND EXISTS (SELECT 1 FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.task_id=tasks.id AND e.kind=? AND JSON_EXTRACT_STRING(e.payload_json,'id') IN (` + strings.TrimSuffix(strings.Repeat("?,", len(pair.ids)), ",") + `) AND NOT EXISTS (SELECT 1 FROM events_columnstore later WHERE later.workspace_id=e.workspace_id AND later.task_id=e.task_id AND (later.at>e.at OR later.at=e.at AND later.id>e.id) AND later.kind IN (?,?) AND JSON_EXTRACT_STRING(later.payload_json,'id')=JSON_EXTRACT_STRING(e.payload_json,'id')))`
+		q += ` AND EXISTS (SELECT 1 FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.event_shard_key=tasks.id AND e.task_id=tasks.id AND e.kind=? AND JSON_EXTRACT_STRING(e.payload_json,'id') IN (` + paddedPlaceholders(len(pair.ids)) + `) AND NOT EXISTS (SELECT 1 FROM events_columnstore later WHERE later.workspace_id=e.workspace_id AND later.event_shard_key=e.event_shard_key AND later.task_id=e.task_id AND (later.at>e.at OR later.at=e.at AND later.id>e.id) AND later.kind IN (?,?) AND JSON_EXTRACT_STRING(later.payload_json,'id')=JSON_EXTRACT_STRING(e.payload_json,'id')))`
 		args = append(args, pair.added)
-		for _, id := range pair.ids {
+		for _, id := range padStrings(pair.ids) {
 			args = append(args, id)
 		}
 		args = append(args, pair.added, pair.removed)
@@ -1037,10 +1039,11 @@ func (s *Store) taskOperationsDetails(ctx context.Context, q store.TaskOperation
 	for _, t := range page.Tasks {
 		ids = append(ids, t.ID)
 	}
-	in := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	pageArgs := make([]any, 0, len(ids)+1)
+	in := paddedPlaceholders(len(ids))
+	paddedIDs := padStrings(ids)
+	pageArgs := make([]any, 0, len(paddedIDs)+1)
 	pageArgs = append(pageArgs, documentWorkspace(ctx))
-	for _, id := range ids {
+	for _, id := range paddedIDs {
 		pageArgs = append(pageArgs, id)
 	}
 	eventArgs := make([]any, 0, len(pageArgs)+len(taskOperationsEventKinds))
@@ -1832,7 +1835,7 @@ func (s *Store) RequestChangesCommand(ctx context.Context, lease taskops.TaskLea
 
 		var latestPayload []byte
 		events := []core.Event{}
-		if err = tx.QueryRowContext(ctx, `SELECT payload_json FROM events_columnstore WHERE workspace_id=? AND task_id=? AND kind='task.state_changed' ORDER BY at DESC,id DESC LIMIT 1`, documentWorkspace(ctx), request.TaskID).Scan(&latestPayload); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT payload_json FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind='task.state_changed' ORDER BY at DESC,id DESC LIMIT 1`, documentWorkspace(ctx), request.TaskID).Scan(&latestPayload); err != nil {
 			return err
 		}
 		events = append(events, core.Event{Kind: "task.state_changed", Payload: latestPayload})
@@ -2106,7 +2109,7 @@ func (s *Store) ListCheckStatusEvents(ctx context.Context, taskIDs []string) (ma
 	args := append([]any{ws}, taskMapArgs(taskIDs)...)
 	args = append(args, taskMapArgs(store.CheckStatusEventKinds)...)
 	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore
-WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind IN (`+taskMapMarks(len(store.CheckStatusEventKinds))+`)
+WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind IN (`+taskMapMarks(len(store.CheckStatusEventKinds))+`)
 ORDER BY task_id,at,id`, args...)
 	if err != nil {
 		return nil, err

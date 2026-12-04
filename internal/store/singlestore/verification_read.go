@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -226,9 +225,10 @@ func deliveryMetadataBatchTx(ctx context.Context, tx *sql.Tx, task string, sourc
 	out := map[string]core.VerificationDelivery{}
 	for start := 0; start < len(sources); start += verificationMetadataChunk {
 		chunk := sources[start:min(start+verificationMetadataChunk, len(sources))]
-		args := make([]any, 0, 2+len(chunk))
+		padded := padStrings(chunk)
+		args := make([]any, 0, 2+len(padded))
 		args = append(args, documentWorkspace(ctx), task)
-		args = append(args, verificationMetadataArgs(chunk)...)
+		args = append(args, verificationMetadataArgs(padded)...)
 		// One statement over the chunk; the newest generation per publication is
 		// chosen here, so no pre-query narrows anything.
 		rows, err := tx.QueryContext(ctx, `SELECT source_publication_id, `+deliveryMetadataColumns+` FROM verification_publication_deliveries WHERE workspace_id=? AND task_id=? AND source_publication_id IN (`+verificationMarks(len(chunk))+`)`, args...)
@@ -266,7 +266,7 @@ func deliveryMetadataBatchTx(ctx context.Context, tx *sql.Tx, task string, sourc
 const verificationMetadataChunk = 500
 
 func verificationMarks(n int) string {
-	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+	return paddedPlaceholders(n)
 }
 
 func verificationMetadataArgs(sources []string) []any {

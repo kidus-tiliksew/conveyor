@@ -296,6 +296,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == 59 {
+			if err := s.migrateActivityEventCounters(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == replyLinkMigrationVersion {
 			if err := s.migrateReplyLinks(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
@@ -650,6 +655,57 @@ func (s *Store) insertDetachedFeatureLinks(ctx context.Context) error {
 			continue
 		}
 		if _, err = s.db.ExecContext(ctx, `INSERT INTO artifact_links(workspace_id,artifact_id,role) VALUES(?,?,?)`, link.workspace, link.artifact, link.role); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateActivityEventCounters adds event_count and event_max_id to
+// workspace_activity_revisions and backfills each workspace individually so
+// ReadActivityValidation never scans events_columnstore. Assumes single-writer
+// deployment during migration (an older binary still writing events would not
+// increment event_count).
+func (s *Store) migrateActivityEventCounters(ctx context.Context) error {
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{name: "event_count", ddl: "ALTER TABLE workspace_activity_revisions ADD COLUMN event_count BIGINT NOT NULL DEFAULT 0"},
+		{name: "event_max_id", ddl: "ALTER TABLE workspace_activity_revisions ADD COLUMN event_max_id BIGINT NOT NULL DEFAULT 0"},
+	} {
+		exists, err := s.columnExists(ctx, "workspace_activity_revisions", col.name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := s.db.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM workspaces`)
+	if err != nil {
+		return err
+	}
+	var workspaces []string
+	for rows.Next() {
+		var ws string
+		if err := rows.Scan(&ws); err != nil {
+			rows.Close()
+			return err
+		}
+		workspaces = append(workspaces, ws)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, ws := range workspaces {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO workspace_activity_revisions (workspace_id, revision, event_count, event_max_id)
+SELECT ?, 0, COUNT(*), COALESCE(MAX(id), 0) FROM events_columnstore WHERE workspace_id = ?
+ON DUPLICATE KEY UPDATE event_count = VALUES(event_count), event_max_id = VALUES(event_max_id)`, ws, ws); err != nil {
 			return err
 		}
 	}

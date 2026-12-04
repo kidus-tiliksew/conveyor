@@ -600,7 +600,7 @@ func markerFoldQuery(in store.MarkerFoldInput) (string, []any) {
 	candidates := append(append([]string{"pipeline.bounced"}, review...), forge...)
 	return b.finish(`SELECT ` + markerFoldColumns + `
 			FROM events_columnstore e
-			WHERE e.workspace_id=` + b.bind(in.Workspace) + ` AND e.task_id IS NOT NULL AND ` + b.fixedIn("e.task_id", in.Page) + `
+			WHERE e.workspace_id=` + b.bind(in.Workspace) + ` AND e.task_id IS NOT NULL AND e.event_shard_key=e.task_id AND ` + b.fixedIn("e.task_id", in.Page) + `
 			AND e.kind IN (` + markerQuotedSQL(candidates) + `)
 			AND (e.kind='pipeline.bounced'
 			OR e.kind IN (` + markerQuotedSQL(forge) + `)
@@ -615,7 +615,7 @@ func markerSubmissionQuery(ws string, tasks []string) (string, []any) {
 	b := &markerBinder{}
 	return b.finish(`SELECT ` + markerFoldColumns + `
 			FROM events_columnstore e
-			WHERE e.workspace_id=` + b.bind(ws) + ` AND e.task_id IS NOT NULL AND ` + b.fixedIn("e.task_id", tasks) + `
+			WHERE e.workspace_id=` + b.bind(ws) + ` AND e.task_id IS NOT NULL AND e.event_shard_key=e.task_id AND ` + b.fixedIn("e.task_id", tasks) + `
 			AND e.kind='work_order.updated'`)
 }
 
@@ -641,7 +641,7 @@ func markerRequestClaimQuery(ws string, needs []markerClaimNeed) (string, []any)
 	}
 	return b.finish(`SELECT ` + markerFoldColumns + `
 			FROM events_columnstore e
-			WHERE e.workspace_id=` + b.bind(ws) + ` AND e.task_id IS NOT NULL AND ` + b.fixedIn("e.task_id", tasks) + `
+			WHERE e.workspace_id=` + b.bind(ws) + ` AND e.task_id IS NOT NULL AND e.event_shard_key=e.task_id AND ` + b.fixedIn("e.task_id", tasks) + `
 			AND e.kind='work_order.claimed' AND e.at>=` + b.bind(since.UTC()))
 }
 
@@ -686,7 +686,7 @@ func markerLifecycleQuery(in store.MarkerFoldInput, jobs []string) (string, []an
 	const carry = "id,task_id,job_id,kind,event_payload,event_at"
 	rows := `SELECT e.id,e.task_id,COALESCE(e.job_id,'') AS job_id,e.kind,` + markerCompact + ` AS event_payload,e.at AS event_at
 				FROM events_columnstore e
-				WHERE e.workspace_id=` + b.bind(in.Workspace) + ` AND e.task_id IS NOT NULL AND ` + b.fixedIn("e.task_id", in.LiveReviewTasks) + `
+				WHERE e.workspace_id=` + b.bind(in.Workspace) + ` AND e.task_id IS NOT NULL AND e.event_shard_key=e.task_id AND ` + b.fixedIn("e.task_id", in.LiveReviewTasks) + `
 				AND e.kind IN ('work_order.claimed','work_order.lease_renewed')
 				AND ` + b.flag(jobs) + `=1 AND ` + b.fixedIn("e.job_id", jobs)
 	// Only the simple renewal payload the store writes is eligible for the

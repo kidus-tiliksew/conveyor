@@ -1,0 +1,8 @@
+-- component-web-task-surfaces invariant 18 and component-persistence.
+--
+-- Adds event_count and event_max_id to workspace_activity_revisions so
+-- ReadActivityValidation reads the workspace's event count and newest event ID
+-- from the rowstore counter row without scanning events_columnstore.
+--
+-- The Go migration hook for version 59 adds both columns idempotently with
+-- columnExists and backfills existing workspaces one workspace at a time.

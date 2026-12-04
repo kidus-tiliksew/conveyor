@@ -326,8 +326,8 @@ func (s *Store) listOrderColumns(ctx context.Context, db s2log.Executor, columns
 		if len(ids) == 0 {
 			return []core.WorkOrder{}, nil
 		}
-		query += ` AND task_id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
-		for _, id := range ids {
+		query += ` AND task_id IN (` + paddedPlaceholders(len(ids)) + `)`
+		for _, id := range padStrings(ids) {
 			args = append(args, id)
 		}
 	}
@@ -835,7 +835,7 @@ func (s *Store) transitionWorkOrderTx(ctx context.Context, tx *sql.Tx, o core.Wo
 }
 func reviewSeatAcceptedTx(ctx context.Context, tx *sql.Tx, ws, task, id string) (bool, error) {
 	var accepted bool
-	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=? AND task_id=? AND kind='review.accepted' AND JSON_EXTRACT_STRING(payload_json,'review_work_order_id')=?)`, ws, task, id).Scan(&accepted)
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind='review.accepted' AND JSON_EXTRACT_STRING(payload_json,'review_work_order_id')=?)`, ws, task, id).Scan(&accepted)
 	return accepted, err
 }
 func (s *Store) ListElapsedWorkOrderTaskIDs(ctx context.Context, now time.Time) ([]string, error) {
@@ -1655,7 +1655,7 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		prior := o
 		transient := 0
 		if prior.LastFailureCategory == core.WorkOrderFailureTransientConnectivity {
-			err = tx.QueryRowContext(ctx, `SELECT COALESCE(JSON_EXTRACT_BIGINT(payload_json,'consecutive_transient_failures'),0) FROM events_columnstore WHERE workspace_id=? AND task_id=? AND job_id=? AND kind IN ('work_order.child_failed','work_order.stalled') ORDER BY at DESC,id DESC LIMIT 1`, documentWorkspace(ctx), o.TaskID, o.JobID).Scan(&transient)
+			err = tx.QueryRowContext(ctx, `SELECT COALESCE(JSON_EXTRACT_BIGINT(payload_json,'consecutive_transient_failures'),0) FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND job_id=? AND kind IN ('work_order.child_failed','work_order.stalled') ORDER BY at DESC,id DESC LIMIT 1`, documentWorkspace(ctx), o.TaskID, o.JobID).Scan(&transient)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
@@ -2156,11 +2156,11 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 		return out, nil
 	}
 	args := []any{documentWorkspace(ctx)}
-	for _, id := range workOrderIDs {
+	for _, id := range padStrings(workOrderIDs) {
 		args = append(args, id)
 	}
 	rows, err := documentRows(ctx, s.db, `SELECT work_order_id,consecutive_failures,first_failed_at,last_failed_at,error_class FROM work_order_claim_failures
-		WHERE workspace_id=? AND work_order_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(workOrderIDs)), ",")+`) ORDER BY work_order_id`, args...)
+		WHERE workspace_id=? AND work_order_id IN (`+paddedPlaceholders(len(workOrderIDs))+`) ORDER BY work_order_id`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -353,9 +353,9 @@ func (s *Store) ListRecoveryActPage(ctx context.Context, query store.RecoveryAct
 		return store.RecoveryActPage{}, err
 	}
 	kinds := store.RecoveryActEventKinds()
-	selected := ` FROM events_columnstore WHERE workspace_id=? AND at>=? AND actor_role=? AND task_id IS NOT NULL AND kind IN (?` + strings.Repeat(`,?`, len(kinds)-1) + `)`
+	selected := ` FROM events_columnstore WHERE workspace_id=? AND at>=? AND actor_role=? AND task_id IS NOT NULL AND kind IN (` + paddedPlaceholders(len(kinds)) + `)`
 	args := []any{documentWorkspace(ctx), query.Since, string(core.ActorSystem)}
-	for _, kind := range kinds {
+	for _, kind := range padStrings(kinds) {
 		args = append(args, kind)
 	}
 	var total int
@@ -584,14 +584,15 @@ ORDER BY e.task_id,e.at,e.id`
 // subquery first, then for the outer query, in SQL order.
 func requirementDeliveryEventsStatement(ws string, ids []string) (string, []any) {
 	ids = store.UniqueTaskIDs(ids)
-	marks := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	args := make([]any, 0, 2*len(ids)+2)
+	padded := padStrings(ids)
+	marks := paddedPlaceholders(len(ids))
+	args := make([]any, 0, 2*len(padded)+2)
 	args = append(args, ws)
-	for _, id := range ids {
+	for _, id := range padded {
 		args = append(args, id)
 	}
 	args = append(args, ws)
-	for _, id := range ids {
+	for _, id := range padded {
 		args = append(args, id)
 	}
 	return fmt.Sprintf(requirementDeliveryEventsQuery, marks, marks), args
@@ -624,7 +625,7 @@ func (s *Store) ListMonitorPullRequestEventsForTasks(ctx context.Context, ids []
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND task_id IN (%s) AND kind='pull_request.opened' ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
+	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened' ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
 	if err != nil {
 		return nil, err
 	}
@@ -644,7 +645,7 @@ func (s *Store) ListLatestPullRequestEventsForTasks(ctx context.Context, ids []s
 	if len(ids) == 0 {
 		return out, nil
 	}
-	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,job_id,kind,actor_id,actor_role,payload_json,at FROM (SELECT id,task_id,COALESCE(job_id,'') AS job_id,kind,actor_id,actor_role,payload_json,at,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS rn FROM events_columnstore WHERE workspace_id=? AND task_id IN (%s) AND kind='pull_request.opened') ranked WHERE rn=1`, documentWorkspace(ctx), ids)
+	rows, err := documentBatchRows(ctx, s.db, `SELECT id,task_id,job_id,kind,actor_id,actor_role,payload_json,at FROM (SELECT id,task_id,COALESCE(job_id,'') AS job_id,kind,actor_id,actor_role,payload_json,at,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS rn FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind='pull_request.opened') ranked WHERE rn=1`, documentWorkspace(ctx), ids)
 	if err != nil {
 		return nil, err
 	}

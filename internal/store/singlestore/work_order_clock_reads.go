@@ -24,9 +24,13 @@ func (s *Store) listTaskOrdersInStatesTx(ctx context.Context, db s2log.Executor,
 	query := `SELECT ` + clockWorkOrderColumns + ` FROM work_orders WHERE workspace_id=? AND task_id=?`
 	args := []any{documentWorkspace(ctx), taskID}
 	if len(states) > 0 {
-		query += ` AND state IN (` + strings.TrimSuffix(strings.Repeat("?,", len(states)), ",") + `)`
-		for _, state := range states {
-			args = append(args, string(state))
+		rawStates := make([]string, len(states))
+		for i, state := range states {
+			rawStates[i] = string(state)
+		}
+		query += ` AND state IN (` + paddedPlaceholders(len(rawStates)) + `)`
+		for _, state := range padStrings(rawStates) {
+			args = append(args, state)
 		}
 	}
 	rows, err := documentRows(ctx, db, query+` ORDER BY created_at,id`, args...)

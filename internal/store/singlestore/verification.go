@@ -840,8 +840,8 @@ func verificationDeliveryDueTx(ctx context.Context, tx *sql.Tx, ws string, now t
 	excluded := ""
 	args := []any{ws}
 	if len(active) > 0 {
-		excluded = ` AND d.pr_key NOT IN (?` + strings.Repeat(`,?`, len(active)-1) + `)`
-		for _, key := range active {
+		excluded = ` AND d.pr_key NOT IN (` + paddedPlaceholders(len(active)) + `)`
+		for _, key := range padStrings(active) {
 			args = append(args, key)
 		}
 	}

@@ -28,12 +28,13 @@ var taskMapColumns = strings.Replace(taskColumns, ",body,", ",'' AS body,", 1)
 var taskListColumns = strings.Replace(taskColumns, ",body,", ",'' AS body,", 1)
 
 func taskMapMarks(n int) string {
-	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+	return paddedPlaceholders(n)
 }
 
 func taskMapArgs(values []string) []any {
-	out := make([]any, len(values))
-	for i, value := range values {
+	padded := padStrings(values)
+	out := make([]any, len(padded))
+	for i, value := range padded {
 		out[i] = value
 	}
 	return out
