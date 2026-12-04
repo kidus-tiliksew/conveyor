@@ -663,7 +663,9 @@ func (s *Store) insertDetachedFeatureLinks(ctx context.Context) error {
 
 // migrateActivityEventCounters adds event_count and event_max_id to
 // workspace_activity_revisions and backfills each workspace individually so
-// ReadActivityValidation never scans events_columnstore.
+// ReadActivityValidation never scans events_columnstore. Assumes single-writer
+// deployment during migration (an older binary still writing events would not
+// increment event_count).
 func (s *Store) migrateActivityEventCounters(ctx context.Context) error {
 	for _, col := range []struct {
 		name string

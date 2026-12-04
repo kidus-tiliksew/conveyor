@@ -3,7 +3,6 @@ package singlestore
 import (
 	"context"
 	"database/sql"
-	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -72,10 +71,14 @@ func (s *Store) ExpireVerificationChunks(ctx context.Context, limit int) (int, e
 			if err := tx.QueryRowContext(ctx, "SELECT id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE", ws, taskID).Scan(&found); err != nil {
 				return store.ErrVerificationAccess
 			}
-			marks := strings.TrimSuffix(strings.Repeat("?,", len(group)), ",")
+			ids := make([]string, len(group))
+			for i, c := range group {
+				ids[i] = c.ID
+			}
+			marks := paddedPlaceholders(len(ids))
 			args := []any{ws, taskID}
-			for _, c := range group {
-				args = append(args, c.ID)
+			for _, id := range padStrings(ids) {
+				args = append(args, id)
 			}
 			rows, err := tx.QueryContext(ctx, `SELECT id,task_id,logical_key,state,expires_at FROM verification_upload_chunks WHERE workspace_id=? AND task_id=? AND id IN (`+marks+`) FOR UPDATE`, args...)
 			if err != nil {
@@ -100,11 +103,15 @@ func (s *Store) ExpireVerificationChunks(ctx context.Context, limit int) (int, e
 			if len(expired) == 0 {
 				return nil
 			}
-			args = []any{ws, taskID}
-			for _, c := range expired {
-				args = append(args, c.ID)
+			expiredIDs := make([]string, len(expired))
+			for i, c := range expired {
+				expiredIDs[i] = c.ID
 			}
-			result, err := tx.ExecContext(ctx, `DELETE FROM verification_upload_chunks WHERE workspace_id=? AND task_id=? AND id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(expired)), ",")+`)`, args...)
+			args = []any{ws, taskID}
+			for _, id := range padStrings(expiredIDs) {
+				args = append(args, id)
+			}
+			result, err := tx.ExecContext(ctx, `DELETE FROM verification_upload_chunks WHERE workspace_id=? AND task_id=? AND id IN (`+paddedPlaceholders(len(expiredIDs))+`)`, args...)
 			if err != nil {
 				return err
 			}

@@ -49,8 +49,8 @@ func TestDocumentEventRequirementDeliveryQuery(t *testing.T) {
 
 	t.Run("duplicate IDs bind one deduplicated list per scan", func(t *testing.T) {
 		query, args := requirementDeliveryEventsStatement("ws-a", []string{"task-b", "task-a", "task-b", "task-c", "task-a"})
-		checkShape(t, query, "?,?,?")
-		want := []any{"ws-a", "task-b", "task-a", "task-c", "ws-a", "task-b", "task-a", "task-c"}
+		checkShape(t, query, "?,?,?,?")
+		want := []any{"ws-a", "task-b", "task-a", "task-c", "task-b", "ws-a", "task-b", "task-a", "task-c", "task-b"}
 		if !reflect.DeepEqual(args, want) {
 			t.Fatalf("args = %#v, want %#v", args, want)
 		}

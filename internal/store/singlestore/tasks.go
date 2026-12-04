@@ -662,7 +662,7 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 				return err
 			}
 			var claimed, prOpened bool
-			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_orders WHERE workspace_id=? AND task_id=? AND state='claimed'), EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=? AND task_id=? AND kind='pull_request.opened')`, ws, taskID, ws, taskID).Scan(&claimed, &prOpened); err != nil {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM work_orders WHERE workspace_id=? AND task_id=? AND state='claimed'), EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind='pull_request.opened')`, ws, taskID, ws, taskID).Scan(&claimed, &prOpened); err != nil {
 				return err
 			}
 			// Lock the old and new branch rows in one order so concurrent swaps
@@ -809,17 +809,18 @@ func (s *Store) taskStatePredicate(column string, states []string, exclude bool)
 	if exclude {
 		operator = " NOT IN "
 	}
-	raw := column + operator + "(" + strings.TrimSuffix(strings.Repeat("?,", len(states)), ",") + ")"
-	args := make([]any, 0, 2*len(states))
+	padded := padStrings(states)
+	raw := column + operator + "(" + paddedPlaceholders(len(states)) + ")"
+	args := make([]any, 0, 2*len(padded))
 	if s.hotReadIndexReady("tasks_workspace_state_created_idx") {
 		prefix := strings.TrimSuffix(column, "state")
-		hash := prefix + "task_state_key" + operator + "(" + strings.TrimSuffix(strings.Repeat("SHA2(?,256),", len(states)), ",") + ")"
+		hash := prefix + "task_state_key" + operator + "(" + strings.TrimSuffix(strings.Repeat("SHA2(?,256),", len(padded)), ",") + ")"
 		raw = hash + " AND " + raw
-		for _, state := range states {
+		for _, state := range padded {
 			args = append(args, state)
 		}
 	}
-	for _, state := range states {
+	for _, state := range padded {
 		args = append(args, state)
 	}
 	return raw, args
@@ -833,8 +834,8 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 		if len(values) == 0 {
 			return
 		}
-		q += " AND " + column + " IN (" + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
-		for _, v := range values {
+		q += " AND " + column + " IN (" + paddedPlaceholders(len(values)) + ")"
+		for _, v := range padStrings(values) {
 			args = append(args, v)
 		}
 	}
@@ -1834,7 +1835,7 @@ func (s *Store) RequestChangesCommand(ctx context.Context, lease taskops.TaskLea
 
 		var latestPayload []byte
 		events := []core.Event{}
-		if err = tx.QueryRowContext(ctx, `SELECT payload_json FROM events_columnstore WHERE workspace_id=? AND task_id=? AND kind='task.state_changed' ORDER BY at DESC,id DESC LIMIT 1`, documentWorkspace(ctx), request.TaskID).Scan(&latestPayload); err != nil {
+		if err = tx.QueryRowContext(ctx, `SELECT payload_json FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind='task.state_changed' ORDER BY at DESC,id DESC LIMIT 1`, documentWorkspace(ctx), request.TaskID).Scan(&latestPayload); err != nil {
 			return err
 		}
 		events = append(events, core.Event{Kind: "task.state_changed", Payload: latestPayload})

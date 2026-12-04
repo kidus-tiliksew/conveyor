@@ -94,7 +94,7 @@ func (s *Store) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, 
 		var contextKind string
 		var attachedVersion int
 		contextErr := documentRow(ctx, tx, `SELECT kind,COALESCE(CAST(JSON_EXTRACT_STRING(payload_json,'version') AS SIGNED),0)
-			FROM events_columnstore WHERE workspace_id=? AND task_id=? AND (at<? OR at=? AND id<?)
+			FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND (at<? OR at=? AND id<?)
 				AND kind IN ('task.context_design_added','task.context_design_removed')
 				AND JSON_EXTRACT_STRING(payload_json,'id')=? ORDER BY at DESC,id DESC LIMIT 1`, documentWorkspace(ctx), causalTaskID, causalAt, causalAt, causalEventID, documentID).Scan(&contextKind, &attachedVersion)
 		if contextErr != nil && !errors.Is(contextErr, sql.ErrNoRows) {
@@ -106,6 +106,7 @@ func (s *Store) ResolveCausalSystemDesignMerge(ctx context.Context, documentID, 
 		if !recordConsulted || result.AttachedVersion == 0 {
 			return nil
 		}
+		// system_design.consulted is a task-less workspace event whose event_shard_key is random (actor_events.go).
 		var exists bool
 		if err := documentRow(ctx, tx, `SELECT EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=?
 			AND kind='system_design.consulted' AND JSON_EXTRACT_STRING(payload_json,'document_id')=?

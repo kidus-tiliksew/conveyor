@@ -55,4 +55,27 @@ func TestMarkerQueriesIncludeEventShardKey(t *testing.T) {
 	if !strings.Contains(q, "e.event_shard_key=e.task_id") {
 		t.Fatalf("markerSubmissionQuery missing event_shard_key: %s", q)
 	}
+	q, _ = markerRequestClaimQuery("ws", []markerClaimNeed{{taskID: "t1", since: time.Now()}})
+	if !strings.Contains(q, "e.event_shard_key=e.task_id") {
+		t.Fatalf("markerRequestClaimQuery missing event_shard_key: %s", q)
+	}
+	q, _ = markerLifecycleQuery(store.MarkerFoldInput{Workspace: "ws", LiveReviewTasks: []string{"t1"}}, []string{"j1"})
+	if !strings.Contains(q, "e.event_shard_key=e.task_id") {
+		t.Fatalf("markerLifecycleQuery missing event_shard_key: %s", q)
+	}
+}
+
+func TestRemainingDynamicINCallersArePadded(t *testing.T) {
+	if got := verificationMarks(3); got != "?,?,?,?" {
+		t.Fatalf("verificationMarks(3) = %q, want 4 placeholders", got)
+	}
+	q, args := requirementDeliveryEventsStatement("ws", []string{"t1", "t2"})
+	if strings.Count(q, "?") != 10 || len(args) != 10 {
+		t.Fatalf("requirementDeliveryEventsStatement(2) = (%d ?, %d args), want (10, 10)", strings.Count(q, "?"), len(args))
+	}
+	s := &Store{}
+	pred, predArgs := s.taskStatePredicate("state", []string{"queued", "running"}, false)
+	if strings.Count(pred, "?") != 4 || len(predArgs) != 4 {
+		t.Fatalf("taskStatePredicate(2) = (%q, %d args), want 4 placeholders", pred, len(predArgs))
+	}
 }
