@@ -601,8 +601,199 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 			t.Fatal(err)
 		}
 		status, err = st.(monitor.Store).MonitorStatus(ctx, true, time.Now().UTC())
-		if err != nil || status.DriftCount != 2 {
+		if err != nil || status.DriftCount != 1 {
 			t.Fatalf("ineligible drift count=%d err=%v drift=%+v", status.DriftCount, err, status.Drift)
+		}
+	})
+
+	t.Run("confirmation leaves external_pr_merge and revert unresolved", func(t *testing.T) {
+		st, ctx, workspace := factory(t)
+		task := createDriftTask(t, st, ctx, workspace, "non-lineaged-kinds")
+		document := createConfirmedDesign(t, st, ctx, "DESIGN-kinds", "internal/store/**")
+		content := "# Replacement\n\n```conveyor:governs\n- repo: conveyor\n  paths:\n    - internal/store/**\n```"
+		replacement, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: document.ID, Content: content, Origin: core.SystemDesignOriginOperator})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, drift := range []monitor.Drift{
+			{ID: "external-pr", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.ExternalPRMerge, SourceURL: "https://example.test/pull/ext", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: replacement.CreatedAt.Add(-time.Second)},
+			{ID: "revert", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.Revert, SourceURL: "https://example.test/commit/revert", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: replacement.CreatedAt.Add(-time.Second)},
+		} {
+			if _, _, err = st.(monitor.Store).RecordDrift(ctx, drift); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, _, err = st.ConfirmSystemDesignVersion(ctx, document.ID, replacement.Version); err != nil {
+			t.Fatal(err)
+		}
+		status, err := st.(monitor.Store).MonitorStatus(ctx, true, time.Now().UTC())
+		if err != nil || status.DriftCount != 2 {
+			t.Fatalf("non-lineaged kinds count=%d err=%v drift=%+v", status.DriftCount, err, status.Drift)
+		}
+	})
+
+	t.Run("archiving a system design closes its open drift", func(t *testing.T) {
+		st, ctx, workspace := factory(t)
+		monitorStore := st.(monitor.Store)
+		task := createDriftTask(t, st, ctx, workspace, "archive-closes")
+		otherTask := createDriftTask(t, st, ctx, workspace, "archive-other")
+		document := createConfirmedDesign(t, st, ctx, "DESIGN-archive-closes", "internal/store/**")
+		other := createConfirmedDesign(t, st, ctx, "DESIGN-archive-other", "cmd/**")
+		seeds := []monitor.Drift{
+			{ID: "on-document-lineaged", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.LineagedMerge, SourceURL: "https://example.test/pull/1", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: time.Now().UTC()},
+			{ID: "on-document-direct", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.DirectPush, SourceURL: "https://example.test/commit/1", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: time.Now().UTC()},
+			{ID: "on-other-document", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.LineagedMerge, SourceURL: "https://example.test/pull/2", SystemDesignID: other.ID, SystemDesignVersion: 1, TaskID: otherTask.ID, DetectedAt: time.Now().UTC()},
+			{ID: "no-document", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.DirectPush, SourceURL: "https://example.test/commit/2", TaskID: otherTask.ID, DetectedAt: time.Now().UTC()},
+		}
+		for _, drift := range seeds {
+			if _, _, err := monitorStore.RecordDrift(ctx, drift); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := st.ArchiveSystemDesign(ctx, document.ID, "operator", nil); err != nil {
+			t.Fatal(err)
+		}
+		status, err := monitorStore.MonitorStatus(ctx, true, time.Now().UTC())
+		if err != nil || status.DriftCount != 2 {
+			t.Fatalf("after archive count=%d err=%v drift=%+v", status.DriftCount, err, status.Drift)
+		}
+		counts, err := st.ListActiveSystemDesignDriftCounts(ctx)
+		if err != nil || counts[document.ID] != 0 || counts[other.ID] != 1 {
+			t.Fatalf("counts=%v err=%v", counts, err)
+		}
+		for _, id := range []string{"on-document-lineaged", "on-document-direct"} {
+			closed := replayDrift(t, monitorStore, ctx, seedFor(seeds, id))
+			if closed.Outcome != "document_archived" || closed.ResolvedAt.IsZero() {
+				t.Fatalf("closed %s=%+v", id, closed)
+			}
+		}
+		for _, id := range []string{"on-other-document", "no-document"} {
+			open := replayDrift(t, monitorStore, ctx, seedFor(seeds, id))
+			if open.Outcome != "" || !open.ResolvedAt.IsZero() {
+				t.Fatalf("open %s=%+v", id, open)
+			}
+		}
+		if n := countEventKind(t, st, ctx, task.ID, "monitor.drift_reconciled"); n != 2 {
+			t.Fatalf("task reconciliation events=%d", n)
+		}
+		if n := countDocumentEventKind(t, st, ctx, document.ID, "system_design.drift_resolved"); n != 2 {
+			t.Fatalf("document resolved events=%d", n)
+		}
+		for _, activity := range status.Activity {
+			if strings.Contains(activity.Kind, "drift") {
+				t.Fatalf("unexpected drift activity %+v", activity)
+			}
+		}
+		if err = st.RestoreSystemDesign(ctx, document.ID, "operator"); err != nil {
+			t.Fatal(err)
+		}
+		restored := replayDrift(t, monitorStore, ctx, seedFor(seeds, "on-document-lineaged"))
+		if restored.Outcome != "document_archived" {
+			t.Fatalf("restore reopened drift=%+v", restored)
+		}
+
+		leftover := monitor.Drift{ID: "leftover-on-archived", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.LineagedMerge, SourceURL: "https://example.test/pull/leftover", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: time.Now().UTC()}
+		if err = st.ArchiveSystemDesign(ctx, document.ID, "operator", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = monitorStore.RecordDrift(ctx, leftover); err != nil {
+			t.Fatal(err)
+		}
+		if err = st.CloseArchivedSystemDesignDrift(ctx); err != nil {
+			t.Fatal(err)
+		}
+		closedLeftover := replayDrift(t, monitorStore, ctx, leftover)
+		if closedLeftover.Outcome != "document_archived" {
+			t.Fatalf("repair leftover=%+v", closedLeftover)
+		}
+		eventsAfterRepair := countEventKind(t, st, ctx, task.ID, "monitor.drift_reconciled")
+		if err = st.CloseArchivedSystemDesignDrift(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if n := countEventKind(t, st, ctx, task.ID, "monitor.drift_reconciled"); n != eventsAfterRepair {
+			t.Fatalf("repeat repair events=%d want %d", n, eventsAfterRepair)
+		}
+
+		repeat := monitor.Drift{ID: "repeat-archive-leftover", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.DirectPush, SourceURL: "https://example.test/commit/repeat", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: time.Now().UTC()}
+		if _, _, err = monitorStore.RecordDrift(ctx, repeat); err != nil {
+			t.Fatal(err)
+		}
+		if err = st.ArchiveSystemDesign(ctx, document.ID, "operator", nil); err != nil {
+			t.Fatal(err)
+		}
+		closedRepeat := replayDrift(t, monitorStore, ctx, repeat)
+		if closedRepeat.Outcome != "document_archived" {
+			t.Fatalf("repeat archive leftover=%+v", closedRepeat)
+		}
+	})
+
+	t.Run("archive closes pending amendment and later confirm or dismiss leaves document_archived", func(t *testing.T) {
+		for _, action := range []string{"dismiss", "confirm"} {
+			t.Run(action, func(t *testing.T) {
+				st, ctx, workspace := factory(t)
+				monitorStore := st.(monitor.Store)
+				task := createDriftTask(t, st, ctx, workspace, "archive-amendment-"+action)
+				document := createConfirmedDesign(t, st, ctx, "DESIGN-archive-amendment-"+action, "internal/store/**")
+				requirement, first, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-" + core.NewTaskID(), Title: "Archive amendment"}, core.RequirementVersion{
+					Content: "# Archive amendment", Origin: core.RequirementOriginOperator,
+					Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Keep intent."}},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, first.Version); err != nil {
+					t.Fatal(err)
+				}
+				seed := monitor.Drift{ID: "pending-amendment-" + action, WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.LineagedMerge, SourceURL: "https://example.test/pull/amend", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: time.Now().UTC()}
+				if _, _, err = monitorStore.RecordDrift(ctx, seed); err != nil {
+					t.Fatal(err)
+				}
+				proposed, err := monitorStore.ResolveDrift(ctx, seed.ID, "requirements_amended", requirement.ID)
+				if err != nil || proposed.Outcome != "" || !proposed.ResolvedAt.IsZero() {
+					t.Fatalf("proposal=%+v err=%v", proposed, err)
+				}
+				versions, err := st.ListRequirementVersions(ctx, requirement.ID)
+				if err != nil || len(versions) != 2 {
+					t.Fatalf("versions=%+v err=%v", versions, err)
+				}
+				if err = st.ArchiveSystemDesign(ctx, document.ID, "operator", nil); err != nil {
+					t.Fatal(err)
+				}
+				closed := replayDrift(t, monitorStore, ctx, seed)
+				if closed.Outcome != "document_archived" {
+					t.Fatalf("archived amendment=%+v", closed)
+				}
+				if action == "dismiss" {
+					if _, _, err = st.DismissRequirementVersion(ctx, requirement.ID, versions[1].Version); err != nil {
+						t.Fatal(err)
+					}
+				} else if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, versions[1].Version); err != nil {
+					t.Fatal(err)
+				}
+				after := replayDrift(t, monitorStore, ctx, seed)
+				if after.Outcome != "document_archived" {
+					t.Fatalf("after %s outcome=%+v", action, after)
+				}
+			})
+		}
+	})
+
+	t.Run("operator resolve refuses document_archived", func(t *testing.T) {
+		st, ctx, workspace := factory(t)
+		monitorStore := st.(monitor.Store)
+		task := createDriftTask(t, st, ctx, workspace, "refuse-archived-outcome")
+		document := createConfirmedDesign(t, st, ctx, "DESIGN-refuse-archived", "internal/store/**")
+		seed := monitor.Drift{ID: "refuse-archived", WorkspaceID: workspace, Repository: "conveyor", Kind: monitor.LineagedMerge, SourceURL: "https://example.test/pull/refuse", SystemDesignID: document.ID, SystemDesignVersion: 1, TaskID: task.ID, DetectedAt: time.Now().UTC()}
+		if _, _, err := monitorStore.RecordDrift(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+		_, err := monitorStore.ResolveDrift(ctx, seed.ID, "document_archived", "")
+		if err == nil || !strings.Contains(err.Error(), "unsupported") {
+			t.Fatalf("resolve error=%v", err)
+		}
+		open := replayDrift(t, monitorStore, ctx, seed)
+		if open.Outcome != "" || !open.ResolvedAt.IsZero() {
+			t.Fatalf("refused resolve mutated drift=%+v", open)
 		}
 	})
 
@@ -1133,6 +1324,54 @@ func createDriftTask(t *testing.T, st store.Store, ctx context.Context, workspac
 func createConfirmedDesign(t *testing.T, st store.Store, ctx context.Context, id, path string) core.SystemDesign {
 	t.Helper()
 	return createConfirmedFencedDesign(t, st, ctx, id, "- repo: conveyor\n  paths:\n    - "+path)
+}
+
+func seedFor(seeds []monitor.Drift, id string) monitor.Drift {
+	for _, seed := range seeds {
+		if seed.ID == id {
+			return seed
+		}
+	}
+	panic("missing drift seed " + id)
+}
+
+func replayDrift(t *testing.T, st monitor.Store, ctx context.Context, seed monitor.Drift) monitor.Drift {
+	t.Helper()
+	recorded, _, err := st.RecordDrift(ctx, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return recorded
+}
+
+func countEventKind(t *testing.T, st store.Store, ctx context.Context, taskID, kind string) int {
+	t.Helper()
+	events, err := st.ListEvents(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, event := range events {
+		if event.Kind == kind {
+			count++
+		}
+	}
+	return count
+}
+
+func countDocumentEventKind(t *testing.T, st store.Store, ctx context.Context, documentID, kind string) int {
+	t.Helper()
+	events, err := st.ListSystemDesignEvents(ctx, documentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, event := range events {
+		if event.Kind == kind {
+			count++
+		}
+	}
+	return count
 }
 
 func fencedDesignContent(fence string) string {

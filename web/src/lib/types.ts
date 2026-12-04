@@ -1650,6 +1650,8 @@ export type MonitorDriftOutcome =
   | 'design_document_updated'
   | 'conflict_resolved'
   | 'change_reverted'
+  | 'document_archived'
+
 export interface MonitorObservation {
   workspace_id: string
   repository: string

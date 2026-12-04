@@ -462,6 +462,8 @@ type DocumentStore interface {
 	ListSystemDesigns(ctx context.Context, includeArchived bool) ([]core.SystemDesign, error)
 	ArchiveSystemDesign(ctx context.Context, id, actor string, supersededBy []string) error
 	RestoreSystemDesign(ctx context.Context, id, actor string) error
+	CloseArchivedSystemDesignDrift(ctx context.Context) error
+
 	ProposeSystemDesignVersion(ctx context.Context, version core.SystemDesignVersion) (core.SystemDesignVersion, error)
 	ConfirmSystemDesignVersion(ctx context.Context, documentID string, version int, expectedCurrentVersion ...int) (core.SystemDesign, core.SystemDesignVersion, error)
 	DismissSystemDesignVersion(ctx context.Context, documentID string, version int) (core.SystemDesign, core.SystemDesignVersion, error)

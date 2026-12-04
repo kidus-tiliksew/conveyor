@@ -121,6 +121,9 @@ func (s *Store) setSystemDesignArchived(ctx context.Context, id, actor string, a
 			return &store.DocumentRestoreConflict{DocumentID: id}
 		}
 		if (archivedAt != nil) == archived {
+			if archived {
+				return closeOpenSystemDesignDriftTx(ctx, tx, q, id, time.Now().UTC())
+			}
 			return nil
 		}
 		accepted := append([]string{}, storedSupersedingIDs...)
@@ -148,7 +151,14 @@ func (s *Store) setSystemDesignArchived(ctx context.Context, id, actor string, a
 			kind = "system_design.archived"
 		}
 		payload := map[string]any{"workspace_id": workspace(ctx), "document_id": id, "version": version, "actor": actor, "at": now, "superseded_by": accepted}
-		return insertWorkspaceEvent(ctx, q, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
+		if err := insertWorkspaceEvent(ctx, q, core.Event{Kind: kind, Payload: core.JSONPayload(payload)}); err != nil {
+			return err
+		}
+		if archived {
+			return closeOpenSystemDesignDriftTx(ctx, tx, q, id, now)
+		}
+		return nil
+
 	})
 }
 
@@ -311,7 +321,8 @@ func (s *Store) ConfirmSystemDesignVersion(ctx context.Context, documentID strin
 		if err = recomputeDecisionSweepsForDocumentTx(ctx, tx, q, core.DecisionSweepTierSystemDesign, documentID, confirmed.Content); err != nil {
 			return err
 		}
-		if err = reconcileConfirmedSystemDesignDriftTx(ctx, tx, q, documentID, version, confirmed.CreatedAt, now); err != nil {
+		if err = reconcileConfirmedSystemDesignDriftTx(ctx, tx, q, documentID, version, now); err != nil {
+
 			return err
 		}
 		return activatePendingTaskContextTx(ctx, tx, q, workspace(ctx), documentID, version, true)
@@ -389,12 +400,12 @@ func dismissSystemDesignVersionTx(ctx context.Context, tx pgx.Tx, q *db.Queries,
 	return document, dismissed, err
 }
 
-func reconcileConfirmedSystemDesignDriftTx(ctx context.Context, tx pgx.Tx, q *db.Queries, documentID string, version int, proposedAt, resolvedAt time.Time) error {
+func reconcileConfirmedSystemDesignDriftTx(ctx context.Context, tx pgx.Tx, q *db.Queries, documentID string, version int, resolvedAt time.Time) error {
 	rows, err := tx.Query(ctx, `UPDATE repository_drift
-		SET resolved_at=$5,outcome='design_document_updated'
+		SET resolved_at=$4,outcome='design_document_updated'
 		WHERE workspace_id=$1 AND system_design_id=$2 AND kind='lineaged_merge'
-		  AND system_design_version<$3 AND detected_at<$4 AND resolved_at IS NULL
-		RETURNING id,task_id`, workspace(ctx), documentID, version, proposedAt, resolvedAt)
+		  AND system_design_version<$3 AND resolved_at IS NULL
+		RETURNING id,task_id`, workspace(ctx), documentID, version, resolvedAt)
 	if err != nil {
 		return err
 	}
@@ -429,6 +440,78 @@ func reconcileConfirmedSystemDesignDriftTx(ctx context.Context, tx pgx.Tx, q *db
 		}
 	}
 	return nil
+}
+
+func closeOpenSystemDesignDriftTx(ctx context.Context, tx pgx.Tx, q *db.Queries, documentID string, resolvedAt time.Time) error {
+	rows, err := tx.Query(ctx, `UPDATE repository_drift
+		SET resolved_at=$3,outcome='document_archived'
+		WHERE workspace_id=$1 AND system_design_id=$2 AND resolved_at IS NULL
+		RETURNING id,task_id`, workspace(ctx), documentID, resolvedAt)
+	if err != nil {
+		return err
+	}
+	type closedDrift struct{ id, taskID string }
+	var closed []closedDrift
+	for rows.Next() {
+		var drift closedDrift
+		if err = rows.Scan(&drift.id, &drift.taskID); err != nil {
+			rows.Close()
+			return err
+		}
+		closed = append(closed, drift)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, drift := range closed {
+		payload := core.JSONPayload(map[string]any{
+			"drift_id": drift.id, "outcome": "document_archived", "resolved_at": resolvedAt,
+			"document_id": documentID,
+		})
+		if err = insertEvent(ctx, q, core.Event{TaskID: drift.taskID, Kind: "monitor.drift_reconciled", At: resolvedAt, Payload: payload}); err != nil {
+			return err
+		}
+		if err = insertWorkspaceEvent(ctx, q, core.Event{Kind: "system_design.drift_resolved", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+			"workspace_id": workspace(ctx), "document_id": documentID, "drift_id": drift.id,
+			"outcome": "document_archived", "resolved_at": resolvedAt,
+		})}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) CloseArchivedSystemDesignDrift(ctx context.Context) error {
+	ctx = dbmetrics.WithReadLabel(ctx, "CloseArchivedSystemDesignDrift")
+	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		rows, err := tx.Query(ctx, `SELECT id FROM system_designs WHERE workspace_id=$1 AND archived_at IS NOT NULL`, workspace(ctx))
+		if err != nil {
+			return err
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		now := time.Now().UTC()
+		for _, id := range ids {
+			if err = closeOpenSystemDesignDriftTx(ctx, tx, q, id, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 const systemDesignSelect = `SELECT workspace_id,id,slug,title,category,current_version,archived_at,archived_by,archive_reason,archive_note,superseded_by,created_at,updated_at FROM system_designs`
