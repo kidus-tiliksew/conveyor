@@ -103,27 +103,38 @@ func TestPublishedMigrationChecksums(t *testing.T) {
 	for _, file := range files {
 		embedded[file.version] = file
 	}
-	for version, checksum := range publishedChecksums {
+	for version, checksums := range publishedChecksums {
 		file := embedded[version]
-		data, err := os.ReadFile(filepath.Join("testdata", "published_migrations", file.name))
-		if err != nil {
-			t.Fatal(err)
+		for i, checksum := range checksums {
+			// The first published text keeps the migration's file name; a
+			// later one adds .vN before the extension.
+			name := file.name
+			if i > 0 {
+				name = strings.TrimSuffix(file.name, ".sql") + fmt.Sprintf(".v%d.sql", i+1)
+			}
+			data, err := os.ReadFile(filepath.Join("testdata", "published_migrations", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != checksum {
+				t.Errorf("%s: published checksum = %s, want %s", name, got, checksum)
+			}
+			if checksum == file.checksum {
+				t.Errorf("%s: published checksum equals the current file", name)
+			}
 		}
-		if got := fmt.Sprintf("%x", sha256.Sum256(data)); got != checksum {
-			t.Errorf("%s: published checksum = %s, want %s", file.name, got, checksum)
-		}
-		for _, accepted := range []string{checksum, file.checksum} {
+		for _, accepted := range append([]string{file.checksum}, checksums...) {
 			record := file
 			record.checksum = accepted
 			if err := checkLedger(record, embedded, files[len(files)-1].version); err != nil {
 				t.Errorf("version %d checksum %s: %v", version, accepted, err)
 			}
 		}
-		for otherVersion, otherChecksum := range publishedChecksums {
+		for otherVersion, otherChecksums := range publishedChecksums {
 			if otherVersion == version {
 				continue
 			}
-			for _, foreign := range []string{otherChecksum, embedded[otherVersion].checksum} {
+			for _, foreign := range append([]string{embedded[otherVersion].checksum}, otherChecksums...) {
 				record := file
 				record.checksum = foreign
 				if checkLedger(record, embedded, files[len(files)-1].version) == nil {
@@ -133,7 +144,7 @@ func TestPublishedMigrationChecksums(t *testing.T) {
 		}
 		record := file
 		record.name = "wrong"
-		record.checksum = checksum
+		record.checksum = checksums[0]
 		if checkLedger(record, embedded, files[len(files)-1].version) == nil {
 			t.Errorf("version %d accepted wrong name", version)
 		}

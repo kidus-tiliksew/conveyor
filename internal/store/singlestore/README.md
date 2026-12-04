@@ -12,8 +12,10 @@ Most mutable state uses rowstore tables.
 On a new database, eligible tables are created columnstore: history tables and some mutable tables with at most one unique key and no `FOR UPDATE` reader.
 `task_context_proposals` is columnstore although `FOR UPDATE` reads it, because each such read first locks its owning `tasks` or `planning_sessions` row (DEC-139(2)).
 Startup never converts or rekeys an existing table, so an older database keeps its rowstore tables (DEC-139(3)).
-The operator [hybrid columnstore migration](../../../docs/sql/columnstore-migration/README.md) converts an existing database: small hot OLTP tables stay rowstore, and the 12 large blob, verification, and version tables, `artifacts` included, become columnstore.
-`insertArtifactTx` writes with `INSERT IGNORE` rather than `ON DUPLICATE KEY UPDATE id=VALUES(id)`, because columnstore refuses an update of a primary or shard key column.
+The operator [hybrid columnstore migration](../../../docs/sql/columnstore-migration/README.md) converts an existing database: small hot OLTP tables and `task_specs`, `system_design_versions`, and `requirement_versions` stay rowstore, and 9 large blob and verification tables, `artifacts` included, become columnstore with no primary or unique key.
+A new database creates those 9 tables the same way.
+`insertArtifactTx` inserts an artifact only when a check under its artifact key lock finds no row, and marks the lock row so a later holder skips the insert even before the row is visible on its partition.
+`verificationPutTx` and `putDelivery` update an existing verification context, attempt, or publication delivery row and insert a new one, under the held task or pull-request delivery lock.
 `task_event_positions` is a rowstore support table: every transaction that commits a task event advances its workspace row, and the peer check reads it.
 Current audit reads and writes use the operator-created `events_columnstore`, sharded by task ID or a fallback for taskless events.
 Legacy `events` is retained history, not a fallback read/write target.
@@ -21,7 +23,7 @@ Follow the [events preparation guide](../../../docs/singlestore-events-cutover.m
 Normal `Open` applies numbered migrations and checks the current event-table prerequisite.
 It performs no automatic event copy, rename, drop, or allocator synchronization.
 Published migration SQL and ledger checksums are immutable, and a correction is a new numbered file.
-The one exception is the edit of migrations 0001, 0009, 0023, 0024, 0029, 0037, and 0040 that made eligible history tables columnstore on new databases; `publishedChecksums` accepts each file's last published checksum beside its current one (DEC-139(1)).
+The one exception is the edit of migrations 0001, 0009, 0011 to 0015, 0023, 0024, 0029, 0037, and 0040 that made eligible tables columnstore on new databases; `publishedChecksums` accepts each file's earlier published checksums beside its current one (DEC-139(1)).
 Pending migration 0027 records its original identity without running the retired conversion.
 
 ## Compression

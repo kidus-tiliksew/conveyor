@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -98,11 +99,23 @@ func prepareArtifact(ctx context.Context, a core.Artifact, content []byte) (core
 	}
 	return a, nil
 }
+
+// artifactStoredHolder marks an artifact key lock whose holder committed the
+// artifact row. A commit spanning partitions can release the lock row before
+// the artifact row is visible, so the next holder trusts the mark as well as
+// its own read (component-persistence).
+const artifactStoredHolder = "stored"
+
+// insertArtifactTx stores an artifact once. Artifacts can be columnstore with
+// no unique key (DEC-139(2)), so the write is a check-then-insert under the
+// artifact key lock: a repeated write of the same artifact keeps the stored row.
 func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content []byte) error {
 	if err := workspaceRowExists(ctx, tx, a.Workspace); err != nil {
 		return err
 	}
-	if err := lockKey(ctx, tx, "artifact:"+a.Workspace+":"+a.ID); err != nil {
+	key := "artifact:" + a.Workspace + ":" + a.ID
+	holder, err := claimKey(ctx, tx, key)
+	if err != nil {
 		return err
 	}
 	for _, p := range []struct{ table, id string }{{"tasks", a.TaskID}, {"requirements", a.RequirementID}, {"planning_sessions", a.PlanningSessionID}} {
@@ -114,8 +127,18 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 			return notFound(err, "artifact attachment %s", p.id)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT IGNORE INTO artifacts(id,workspace_id,name,content_type,size_bytes,content,created_at) VALUES(?,?,?,?,?,?,?)`, a.ID, a.Workspace, a.Name, a.ContentType, a.SizeBytes, content, a.CreatedAt); err != nil {
-		return err
+	if holder != artifactStoredHolder {
+		var stored int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM artifacts WHERE workspace_id=? AND id=? LIMIT 1`, a.Workspace, a.ID).Scan(&stored)
+		if errors.Is(err, sql.ErrNoRows) {
+			_, err = tx.ExecContext(ctx, `INSERT INTO artifacts(id,workspace_id,name,content_type,size_bytes,content,created_at) VALUES(?,?,?,?,?,?,?)`, a.ID, a.Workspace, a.Name, a.ContentType, a.SizeBytes, content, a.CreatedAt)
+		}
+		if err != nil {
+			return err
+		}
+		if err = setClaim(ctx, tx, key, artifactStoredHolder); err != nil {
+			return err
+		}
 	}
 	if a.TaskID == "" && a.RequirementID == "" && a.PlanningSessionID == "" {
 		return nil
@@ -127,7 +150,7 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 	if exists {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO artifact_links(workspace_id,artifact_id,task_id,requirement_id,planning_session_id,role) VALUES(?,?,?,?,?,?)`, a.Workspace, a.ID, nullString(a.TaskID), nullString(a.RequirementID), nullString(a.PlanningSessionID), a.Role)
+	_, err = tx.ExecContext(ctx, `INSERT INTO artifact_links(workspace_id,artifact_id,task_id,requirement_id,planning_session_id,role) VALUES(?,?,?,?,?,?)`, a.Workspace, a.ID, nullString(a.TaskID), nullString(a.RequirementID), nullString(a.PlanningSessionID), a.Role)
 	return err
 }
 func (s *Store) CreateArtifact(ctx context.Context, a core.Artifact, content []byte) (core.Artifact, error) {

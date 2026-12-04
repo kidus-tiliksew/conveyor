@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io/fs"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,14 +21,23 @@ import (
 //go:embed migrations/*.sql
 var migrationFiles embed.FS
 
-var publishedChecksums = map[int]string{
-	1:  "1a9c85919365f9352515e0a069a587ebd953f87587cb31f3cf2fc2e9c0f1ee35",
-	9:  "2235143c675191ee33b9f85936be2aabc4b07143b52dba6d59ee17be604095c7",
-	23: "017d008eaa42648d1dad93876ef7512aa8612122bb351c7e0699b7e81b2902ac",
-	24: "ee062c65e202b7d6cb3bd0193c792b3286dda80ddec095832cf39d17f1916b81",
-	29: "4cabbd3ca03f66a0ce798afaaac677a7824ebf52f684b4c837272b29e80c8536",
-	37: "ba16c2cb61b72c697e683faa7568744d8bc52b46382b2df705a5e3fa50bd048e",
-	40: "c15d529ff645ccac79ae4e9a504adb042d3f7dda8cabb4c3352b4247a9577043",
+// publishedChecksums lists, oldest first, every checksum a published file had
+// before its sanctioned edit (DEC-139(1)). The 0011 to 0015 and second 0001
+// entries predate the edit that creates the large verification tables and
+// artifacts as columnstore with no unique key on a new database (DEC-139(2)).
+var publishedChecksums = map[int][]string{
+	1:  {"1a9c85919365f9352515e0a069a587ebd953f87587cb31f3cf2fc2e9c0f1ee35", "5379206129045b931fe6ac43b6c5d8ac9f7bc60263f9f17bc704b0a00e6629ff"},
+	9:  {"2235143c675191ee33b9f85936be2aabc4b07143b52dba6d59ee17be604095c7"},
+	11: {"84b44a7d596372041445c967f847ed245a0f014efc959bd2d8ec4e67a67af978"},
+	12: {"c4d4ace68cd3851adfb0b350e54d338b27057d4c5a5e06147606fe91153bab2b"},
+	13: {"58fb61353f2df04d39c8ff84c692d756d413d0e95cf7d117fb66a2a3d7f76c1d"},
+	14: {"d9d4715e683f74b5bfd9e2379b725377c649342105f5958059f5fc3f068d042b"},
+	15: {"29260a61a47487304518fe92cb7ed1b30c0c4e9ea29b46d7e96215130d162d01"},
+	23: {"017d008eaa42648d1dad93876ef7512aa8612122bb351c7e0699b7e81b2902ac"},
+	24: {"ee062c65e202b7d6cb3bd0193c792b3286dda80ddec095832cf39d17f1916b81"},
+	29: {"4cabbd3ca03f66a0ce798afaaac677a7824ebf52f684b4c837272b29e80c8536"},
+	37: {"ba16c2cb61b72c697e683faa7568744d8bc52b46382b2df705a5e3fa50bd048e"},
+	40: {"c15d529ff645ccac79ae4e9a504adb042d3f7dda8cabb4c3352b4247a9577043"},
 }
 
 type migration struct {
@@ -74,7 +84,7 @@ func checkLedger(record migration, embedded map[int]migration, latest int) error
 	if record.name != expected.name {
 		return fmt.Errorf("SingleStore migration %d name mismatch", record.version)
 	}
-	if prior, ok := publishedChecksums[record.version]; record.checksum != expected.checksum && (!ok || record.checksum != prior) {
+	if record.checksum != expected.checksum && !slices.Contains(publishedChecksums[record.version], record.checksum) {
 		return fmt.Errorf("SingleStore migration %d checksum mismatch", record.version)
 	}
 	return nil

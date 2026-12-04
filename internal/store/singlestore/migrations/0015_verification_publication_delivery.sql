@@ -1,5 +1,8 @@
 -- feature-verification-kit-execution VK-9, DEC-43. Shared locked guards enforce invariants.
-CREATE ROWSTORE TABLE IF NOT EXISTS verification_publication_deliveries (
+-- Columnstore with no unique key on a new database: every writer holds the
+-- pull-request delivery lock and updates an existing id or inserts a new one
+-- (DEC-139(2)).
+CREATE TABLE IF NOT EXISTS verification_publication_deliveries (
  workspace_id VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
  id VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
  task_id VARCHAR(255) COLLATE utf8mb4_bin NOT NULL,
@@ -10,10 +13,6 @@ CREATE ROWSTORE TABLE IF NOT EXISTS verification_publication_deliveries (
  state VARCHAR(32) COLLATE utf8mb4_bin NOT NULL,
  body JSON NOT NULL,
  next_attempt_at DATETIME(6),
- PRIMARY KEY (workspace_id,id),
- UNIQUE KEY verification_delivery_generation (workspace_id,pr_key,generation),
- UNIQUE KEY verification_delivery_source_pr (workspace_id,source_publication_id,pr_key),
- KEY verification_delivery_source (workspace_id,task_id,context_id,source_publication_id),
- KEY verification_delivery_pending (workspace_id,state,next_attempt_at,pr_key,generation),
+ SORT KEY (workspace_id,pr_key,generation),
  SHARD KEY (workspace_id)
 );

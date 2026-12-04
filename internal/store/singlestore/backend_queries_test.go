@@ -476,7 +476,7 @@ func TestVerificationDeliveryTranslatesDriverErrors(t *testing.T) {
 			return save("check", *view)
 		},
 		"attempt write": func(connector *scriptedConnector, view *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {
-			failOn(connector, "INSERT INTO verification_publication_deliveries")
+			failOn(connector, "UPDATE verification_publication_deliveries")
 			return save("attempt", *view)
 		},
 		"attempt commit": func(connector *scriptedConnector, view *core.VerificationDelivery, save func(string, core.VerificationDelivery) error) error {

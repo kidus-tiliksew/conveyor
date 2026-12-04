@@ -137,6 +137,12 @@ func (s *Store) migrateHotReadTable(ctx context.Context, table string, indexes [
 	if err != nil {
 		return err
 	}
+	if columnstore {
+		// A columnstore table holds only hash secondary keys. A fresh
+		// columnstore artifacts table already orders (workspace_id,
+		// created_at, id) by its sort key, so it gets no plain key.
+		indexes = slices.DeleteFunc(slices.Clone(indexes), func(index hotReadIndex) bool { return !index.hash && index.column == "" })
+	}
 	columns, err := s.hotReadColumnSet(ctx, table)
 	if err != nil {
 		return err

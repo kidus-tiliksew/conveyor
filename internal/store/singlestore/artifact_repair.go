@@ -87,7 +87,9 @@ func (s *Store) RepairArtifactMetadata(ctx context.Context, r store.ArtifactRepa
 		}
 		var a core.Artifact
 		var content []byte
-		err = tx.QueryRowContext(ctx, `SELECT id,content_type,size_bytes,content FROM artifacts WHERE workspace_id=? AND id=? FOR UPDATE`, ws, r.ArtifactID).Scan(&a.ID, &a.ContentType, &a.SizeBytes, &content)
+		// The artifact key lock above serializes this read; columnstore
+		// artifacts take no row lock (DEC-139(2)).
+		err = tx.QueryRowContext(ctx, `SELECT id,content_type,size_bytes,content FROM artifacts WHERE workspace_id=? AND id=?`, ws, r.ArtifactID).Scan(&a.ID, &a.ContentType, &a.SizeBytes, &content)
 		if err != nil {
 			return notFound(err, "artifact %s", r.ArtifactID)
 		}
