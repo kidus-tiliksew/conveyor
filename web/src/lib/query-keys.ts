@@ -64,6 +64,13 @@ export function crateActivityQueryKey(workspace: string, crateId: string) {
 }
 
 /**
+ * Uncrated tasks on the Crates Independent view (req-crates AC-9.2).
+ */
+export function independentTasksQueryKey(workspace: string) {
+  return ['independent-tasks', workspace] as const
+}
+
+/**
  * Placeholder data that never crosses workspaces. A query keeps its previous
  * result on screen only when the previous query's key names the same
  * workspace, so after a switch it shows its first-load state instead of the

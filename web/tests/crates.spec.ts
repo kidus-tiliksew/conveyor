@@ -37,6 +37,7 @@ function dateFromToday(days: number) {
 function crateRow(overrides: Partial<Crate> & Pick<Crate, 'id' | 'name'>): Crate {
   return {
     target_date: null,
+    branch: null,
     state: 'open',
     shipped: false,
     created_by: 'usr_operator',
@@ -65,6 +66,7 @@ const openCrates: Crate[] = [
     id: 'crate-billing',
     name: 'Billing v2',
     target_date: dateFromToday(12),
+    branch: 'release',
     open_task_count: 2,
     merged_task_count: 3,
     total_task_count: 5,
@@ -83,6 +85,21 @@ const closedCrates: Crate[] = [
     merged_task_count: 2,
     total_task_count: 3,
   }),
+]
+
+const uncratedTasks = [
+  {
+    id: '261201-indie1',
+    title: 'Fix the login timeout',
+    state: 'queued',
+    branch: 'conveyor/task-261201-indie1',
+  },
+  {
+    id: '261201-indie2',
+    title: 'Tidy the settings copy',
+    state: 'running',
+    branch: 'conveyor/task-261201-indie2',
+  },
 ]
 
 // No count or percentage reads as row text at rest: the row's rendered text
@@ -659,6 +676,9 @@ async function serveCrates(
     briefings?: Record<string, CrateBriefing | null>
     briefingPost?: (crateId: string, count: number) => Promise<BriefingReply | undefined> | BriefingReply | undefined
     activity?: Record<string, CrateActivityEvent[]>
+    independentTasks?: typeof uncratedTasks
+    independentTotal?: number
+    independentError?: boolean
   } = {},
 ) {
   const role = options.role ?? 'operator'
@@ -680,7 +700,9 @@ async function serveCrates(
   // The workspace-wide activity read the Board's task order comes from.
   const boardActivityReads: string[] = []
   const created: Record<string, unknown>[] = []
+  const crateCreates: Record<string, unknown>[] = []
   const patched: Record<string, unknown>[] = []
+  const independentReads: string[] = []
   await page.addInitScript(() => {
     localStorage.setItem('conveyor-workspace', 'demo')
   })
@@ -717,6 +739,23 @@ async function serveCrates(
           }),
         ),
       })
+    }
+    if (path === '/v1/crates' && method === 'POST') {
+      const body = (request.postDataJSON() ?? {}) as Record<string, unknown>
+      crateCreates.push(body)
+      const createdCrate = crateRow({
+        id: 'crate-created',
+        name: typeof body.name === 'string' ? body.name : 'Created',
+        branch: typeof body.branch === 'string' ? body.branch : null,
+      })
+      details[createdCrate.id] = {
+        ...createdCrate,
+        reply_link: null,
+        requirements: [],
+        undeclared_requirements: [],
+        tasks: [],
+      }
+      return route.fulfill({ status: 201, json: createdCrate })
     }
     const activity = path.match(/^\/v1\/crates\/([^/]+)\/activity$/)
     if (activity) {
@@ -795,6 +834,17 @@ async function serveCrates(
           artifacts: [],
         })),
       })
+    if (path === '/v1/tasks' && method === 'GET') {
+      if (url.searchParams.get('no_crate') === 'true') {
+        independentReads.push(url.search)
+        if (options.independentError) return route.fulfill({ status: 500, json: { error: 'internal error' } })
+        const items = options.independentTasks ?? uncratedTasks
+        return route.fulfill({
+          json: items,
+          headers: { 'X-Conveyor-Total': String(options.independentTotal ?? items.length) },
+        })
+      }
+    }
     if (path === '/v1/tasks' && method === 'POST') {
       // The intake form posts multipart data with the task as a JSON part.
       const task = (request.postData() ?? '').match(/name="task"\r\n\r\n(.*)\r\n/)
@@ -853,7 +903,17 @@ async function serveCrates(
     }
     return route.fulfill({ json: [] })
   })
-  return { listRequests, created, patched, insightRequests, briefingGets, briefingPosts, boardActivityReads }
+  return {
+    listRequests,
+    created,
+    crateCreates,
+    patched,
+    independentReads,
+    insightRequests,
+    briefingGets,
+    briefingPosts,
+    boardActivityReads,
+  }
 }
 
 // No horizontal page scroll: neither the document nor any scroll container
@@ -897,7 +957,7 @@ test('primary navigation opens the crates list directly after Tasks', async ({ p
 // AC-5.1: the order the server returns, each open crate's name, target date,
 // and completion pie with no count text; closed crates only on request.
 test('crates list keeps the served order and shows closed crates only on request', async ({ page }) => {
-  const { listRequests } = await serveCrates(page)
+  const { listRequests, independentReads, crateCreates } = await serveCrates(page, { independentTotal: 150 })
   await page.goto('/w/demo/crates')
 
   const open = page.getByRole('list', { name: 'Open crates' })
@@ -912,6 +972,25 @@ test('crates list keeps the served order and shows closed crates only on request
   await expect(page.getByText('Spring migration')).toHaveCount(0)
   expect(listRequests).toEqual(['open'])
 
+  await page.getByRole('group', { name: 'Crate state' }).getByRole('button', { name: 'Independent' }).click()
+  await expect(page).toHaveURL(/show=independent/)
+  expect(independentReads.some((search) => search.includes('no_crate=true'))).toBe(true)
+  const independent = page.getByRole('list', { name: 'Independent tasks' })
+  await expect(independent.getByRole('link', { name: /Fix the login timeout/ })).toHaveAttribute(
+    'href',
+    '/w/demo/tasks/261201-indie1',
+  )
+  await expect(independent.getByRole('link', { name: /Tidy the settings copy/ })).toHaveAttribute(
+    'href',
+    '/w/demo/tasks/261201-indie2',
+  )
+  await expect(independent).toContainText('Queued')
+  await expect(independent).toContainText('Running')
+  await expect(independent).toContainText('conveyor/task-261201-indie1')
+  await expect(page.getByText('Soonest target date first')).toHaveCount(0)
+  await expect(page.getByText('Only the newest 100 show.')).toBeVisible()
+  expect(listRequests).toEqual(['open'])
+
   await page.getByRole('group', { name: 'Crate state' }).getByRole('button', { name: 'Closed' }).click()
   await expect(page).toHaveURL(/show=closed/)
   const closedList = page.getByRole('list', { name: 'Closed crates' })
@@ -920,17 +999,61 @@ test('crates list keeps the served order and shows closed crates only on request
 
   await closedList.getByRole('link').first().click()
   await expect(page).toHaveURL(/\/w\/demo\/crates\/crate-closed$/)
+
+  await page.goto('/w/demo/crates')
+  await page.getByRole('button', { name: 'New crate' }).click()
+  const create = page.getByRole('dialog', { name: 'New crate' })
+  await create.getByRole('textbox', { name: 'Crate name' }).fill('Wave')
+  await create.getByRole('textbox', { name: 'Branch' }).fill('release')
+  await create.getByRole('button', { name: 'Create crate' }).click()
+  await expect.poll(() => crateCreates.length).toBe(1)
+  expect(crateCreates[0].branch).toBe('release')
+})
+
+test('Independent tab shows a failed read with retry and an empty list', async ({ page }) => {
+  const options = { independentError: true, independentTasks: [] as typeof uncratedTasks }
+  await serveCrates(page, options)
+  await page.goto('/w/demo/crates?show=independent')
+  await expect(page.getByRole('heading', { name: 'Independent tasks did not load' })).toBeVisible()
+  options.independentError = false
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.getByRole('heading', { name: 'No independent tasks' })).toBeVisible()
+})
+
+// Screenshots for the pull request: set CONVEYOR_SCREENSHOT_DIR to a
+// directory outside the checkout. The Independent view, the crate header
+// with a branch, and the crate form with the Branch field, at 375 px and at
+// a desktop width (req-crates AC-7.4, AC-9.2).
+test('crates branch and Independent screenshots', async ({ page }, testInfo) => {
+  test.skip(!process.env.CONVEYOR_SCREENSHOT_DIR, 'CONVEYOR_SCREENSHOT_DIR is not set')
+  await serveCrates(page, { independentTotal: 150 })
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/w/demo/crates?show=independent')
+    await expect(page.getByRole('list', { name: 'Independent tasks' })).toBeVisible()
+    await shootSweep(page, testInfo, `crates-independent-${width}.png`)
+    await page.goto('/w/demo/crates/crate-billing')
+    await expect(page.locator('[data-crate-branch]')).toHaveText('release')
+    await shootSweep(page, testInfo, `crate-header-branch-${width}.png`)
+    await page.getByRole('button', { name: 'Crate actions' }).click()
+    await page.getByRole('menuitem', { name: 'Edit crate' }).click()
+    await expect(
+      page.getByRole('dialog', { name: 'Edit crate' }).getByRole('textbox', { name: 'Branch' }),
+    ).toBeVisible()
+    await shootSweep(page, testInfo, `crate-form-branch-${width}.png`)
+  }
 })
 
 // AC-5.2 to AC-5.5 on one open crate with tasks.
 test('crate page shows the header, requirements with the uncovered mark, verbatim next actions, and activity', async ({
   page,
 }) => {
-  await serveCrates(page)
+  const { patched } = await serveCrates(page)
   await page.goto('/w/demo/crates/crate-billing')
 
   const hero = page.getByRole('region', { name: 'Crate summary' })
   await expect(hero.getByRole('heading', { level: 1 })).toHaveText('Billing v2')
+  await expect(page.locator('[data-crate-branch]')).toHaveText('release')
   await expect(hero.locator('[data-stat="merged"]')).toHaveText('3')
   await expect(hero.locator('[data-stat="total"]')).toHaveText('5')
   await expect(hero.locator('[data-stat="open"]')).toHaveText('2')
@@ -988,6 +1111,20 @@ test('crate page shows the header, requirements with the uncovered mark, verbati
   await expect(page).toHaveURL(/\/w\/demo\/crates\/crate-billing\?task=261101-aaaaaa$/)
   await expect(page.getByRole('dialog', { name: 'Task detail' })).toBeVisible()
   await expect(hero).toBeVisible()
+
+  await page.getByRole('button', { name: 'Close panel' }).click()
+  await page.getByRole('button', { name: 'Crate actions' }).click()
+  await page.getByRole('menuitem', { name: 'Edit crate' }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit crate' })
+  await expect(edit.getByRole('textbox', { name: 'Branch' })).toHaveValue('release')
+  await edit.getByRole('textbox', { name: 'Branch' }).fill('')
+  await edit.getByRole('button', { name: 'Save changes' }).click()
+  await expect.poll(() => patched.length).toBe(1)
+  expect(patched[0].branch).toBeNull()
+
+  await page.goto('/w/demo/crates/crate-alpha')
+  await expect(page.locator('[data-crate-title]')).toHaveText('Alpha cleanup')
+  await expect(page.locator('[data-crate-branch]')).toHaveCount(0)
 })
 
 // AC-3.1 and AC-3.2: the form names the crate, lists its declared

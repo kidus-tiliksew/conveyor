@@ -368,7 +368,7 @@ func taskFilterParams(ctx context.Context, filter store.TaskFilter) db.CountTask
 		CreatedTo: nullableTimestamp(filter.CreatedTo), ServesRequirements: emptyIfNil(filter.ServesRequirementIDs),
 		GoverningDesigns: emptyIfNil(filter.GoverningDesignIDs), Assignee: filter.Assignee,
 		UpdatedFrom: nullableTimestamp(filter.UpdatedFrom), UpdatedTo: nullableTimestamp(filter.UpdatedTo),
-		OpenOnly: filter.Open, ExcludeAnchors: filter.ExcludeBlueprintAnchors, Crate: filter.Crate,
+		OpenOnly: filter.Open, ExcludeAnchors: filter.ExcludeBlueprintAnchors, Crate: filter.Crate, NoCrate: filter.NoCrate,
 	}
 }
 
@@ -381,7 +381,7 @@ func taskOperationsListParams(ctx context.Context, filter store.TaskFilter, limi
 		Assignee:    bound.Assignee,
 		UpdatedFrom: bound.UpdatedFrom, UpdatedTo: bound.UpdatedTo,
 		PageLimit: int32(limit), PageOffset: int32(offset), OpenOnly: bound.OpenOnly,
-		ExcludeAnchors: bound.ExcludeAnchors, PlanStates: bound.PlanStates, Crate: bound.Crate,
+		ExcludeAnchors: bound.ExcludeAnchors, PlanStates: bound.PlanStates, Crate: bound.Crate, NoCrate: bound.NoCrate,
 	}
 }
 

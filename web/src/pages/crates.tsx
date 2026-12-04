@@ -1,6 +1,6 @@
 import { type QueryClient, type UseQueryResult, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
-import { ChevronRight, Package, Plus } from 'lucide-react'
+import { ChevronRight, GitBranch, Package, Plus } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { callerIdentityQueryOptions, useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
 import { briefingOlderThanLimit } from '../components/crate/crate-briefing'
@@ -11,18 +11,20 @@ import { ErrorState } from '../components/ui/error-state'
 import { PageHeader } from '../components/ui/page-header'
 import { SegmentedControl } from '../components/ui/segmented-control'
 import { Skeleton } from '../components/ui/skeleton'
-import { CrateBriefingError, fetchCrates, generateCrateBriefing } from '../lib/api'
-import { cratesQueryKey } from '../lib/query-keys'
-import type { Crate, CrateListRow as CrateListItem } from '../lib/types'
+import { CrateBriefingError, fetchCrates, fetchIndependentTasks, generateCrateBriefing } from '../lib/api'
+import { taskStateLabels } from '../lib/contracts'
+import { cratesQueryKey, independentTasksQueryKey } from '../lib/query-keys'
+import type { Crate, CrateListRow as CrateListItem, Task } from '../lib/types'
 import { cn } from '../lib/utils'
 
 export interface CratesSearch {
-  // Closed crates show only on request (req-crates AC-5.1).
-  show?: 'closed'
+  // Closed crates show only on request (req-crates AC-5.1). Independent
+  // lists tasks that belong to no crate (req-crates AC-9.2).
+  show?: 'closed' | 'independent'
 }
 
 export function validateCratesSearch(search: Record<string, unknown>): CratesSearch {
-  return { show: search.show === 'closed' ? 'closed' : undefined }
+  return { show: search.show === 'closed' || search.show === 'independent' ? search.show : undefined }
 }
 
 // The crates list (component-crates invariant 17; req-crates AC-5.1): each
@@ -34,26 +36,37 @@ export function CratesPage() {
   const navigate = useNavigate()
   const search = useSearch({ strict: false }) as CratesSearch
   const state = search.show ?? 'open'
+  const independent = state === 'independent'
+  const crateListState: 'open' | 'closed' = state === 'closed' ? 'closed' : 'open'
   const canCreate = useWorkspaceCapability('create_tasks')
   const [creating, setCreating] = useState(false)
   const crates = useQuery({
-    queryKey: cratesQueryKey(workspace, state),
-    queryFn: () => fetchCrates(workspace, state),
+    queryKey: cratesQueryKey(workspace, crateListState),
+    queryFn: () => fetchCrates(workspace, crateListState),
     // No placeholder: the open list must never stand in for the closed one
     // while the closed list loads, or the reverse.
-    enabled: Boolean(workspace),
+    enabled: Boolean(workspace) && !independent,
     // Each opening reads the list again even when a fresh copy is cached,
     // because the briefing request decision waits for an answer that arrives
     // in this opening (component-crates invariant 35).
     refetchOnMount: 'always',
   })
-  useListBriefingRequests(workspace, state, crates)
+  const independentTasks = useQuery({
+    queryKey: independentTasksQueryKey(workspace),
+    queryFn: () => fetchIndependentTasks(workspace),
+    enabled: Boolean(workspace) && independent,
+  })
+  useListBriefingRequests(workspace, crateListState, crates, !independent)
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
         title="Crates"
-        badge={crates.data && <Badge variant="mono">{crates.data.length}</Badge>}
+        badge={
+          independent
+            ? independentTasks.data && <Badge variant="mono">{independentTasks.data.total}</Badge>
+            : crates.data && <Badge variant="mono">{crates.data.length}</Badge>
+        }
         description="Groups of tasks that ship together."
       >
         {canCreate && (
@@ -73,51 +86,63 @@ export function CratesPage() {
                 void navigate({
                   to: '/w/$workspaceId/crates',
                   params: { workspaceId: workspace },
-                  search: next === 'closed' ? { show: 'closed' } : {},
+                  search: next === 'open' ? {} : { show: next },
                 })
               }
               options={[
                 { value: 'open', label: 'Open' },
                 { value: 'closed', label: 'Closed' },
+                { value: 'independent', label: 'Independent' },
               ]}
             />
-            <p className="text-xs text-faint">Soonest target date first. Crates with no date come last.</p>
+            {!independent && (
+              <p className="text-xs text-faint">Soonest target date first. Crates with no date come last.</p>
+            )}
           </div>
 
-          {crates.isPending && <CrateListSkeleton />}
-          {crates.error != null && (
-            <ErrorState
-              title="Crates did not load"
-              error={crates.error}
-              onRetry={() => void crates.refetch()}
-              retrying={crates.isFetching}
-            />
-          )}
-          {crates.data && crates.data.length === 0 && (
-            <EmptyCrates closed={state === 'closed'} canCreate={canCreate} onCreate={() => setCreating(true)} />
-          )}
-          {crates.data && crates.data.length > 0 && (
-            <div className="overflow-hidden rounded-lg border border-border bg-card">
-              <div
-                aria-hidden
-                data-crate-list-header
-                className={cn(
-                  'hidden gap-x-6 border-b border-border px-4 py-2 text-xs font-medium text-faint md:grid',
-                  rowColumns,
-                )}
-              >
-                <span>Crate</span>
-                <span>Target date</span>
-                <span>Done</span>
-              </div>
-              <ul aria-label={state === 'closed' ? 'Closed crates' : 'Open crates'} className="divide-y divide-border">
-                {crates.data.map((crate) => (
-                  <li key={crate.id}>
-                    <CrateListRow crate={crate} />
-                  </li>
-                ))}
-              </ul>
-            </div>
+          {independent ? (
+            <IndependentTasksPanel tasks={independentTasks} />
+          ) : (
+            <>
+              {crates.isPending && <CrateListSkeleton />}
+              {crates.error != null && (
+                <ErrorState
+                  title="Crates did not load"
+                  error={crates.error}
+                  onRetry={() => void crates.refetch()}
+                  retrying={crates.isFetching}
+                />
+              )}
+              {crates.data && crates.data.length === 0 && (
+                <EmptyCrates closed={state === 'closed'} canCreate={canCreate} onCreate={() => setCreating(true)} />
+              )}
+              {crates.data && crates.data.length > 0 && (
+                <div className="overflow-hidden rounded-lg border border-border bg-card">
+                  <div
+                    aria-hidden
+                    data-crate-list-header
+                    className={cn(
+                      'hidden gap-x-6 border-b border-border px-4 py-2 text-xs font-medium text-faint md:grid',
+                      rowColumns,
+                    )}
+                  >
+                    <span>Crate</span>
+                    <span>Target date</span>
+                    <span>Done</span>
+                  </div>
+                  <ul
+                    aria-label={state === 'closed' ? 'Closed crates' : 'Open crates'}
+                    className="divide-y divide-border"
+                  >
+                    {crates.data.map((crate) => (
+                      <li key={crate.id}>
+                        <CrateListRow crate={crate} />
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -161,7 +186,12 @@ export function listBriefingWanted(crate: CrateListItem, readAt: number) {
 // time are fixed before the first request. A filter change, a refetch, and
 // a workspace change stream update never decide again. A new visit or
 // another workspace decides afresh.
-function useListBriefingRequests(workspace: string, state: 'open' | 'closed', crates: UseQueryResult<CrateListItem[]>) {
+function useListBriefingRequests(
+  workspace: string,
+  state: 'open' | 'closed',
+  crates: UseQueryResult<CrateListItem[]>,
+  enabled = true,
+) {
   const queryClient = useQueryClient()
   const mayCreate = useWorkspaceCapability('create_tasks')
   const identity = useQuery({ ...callerIdentityQueryOptions(workspace), enabled: Boolean(workspace) })
@@ -175,6 +205,7 @@ function useListBriefingRequests(workspace: string, state: 'open' | 'closed', cr
   const queue = useRef<{ cancelled: boolean } | null>(null)
   const answered = crates.isFetchedAfterMount && crates.status === 'success'
   useEffect(() => {
+    if (!enabled) return
     if (!workspace || decided.current === workspace) return
     if (answered && crates.data && firstRead.current?.workspace !== workspace)
       firstRead.current = { workspace, state, rows: crates.data, readAt: crates.dataUpdatedAt }
@@ -187,7 +218,7 @@ function useListBriefingRequests(workspace: string, state: 'open' | 'closed', cr
     const run = { cancelled: false }
     queue.current = run
     void requestListBriefings(queryClient, first.workspace, first.state, ids, run)
-  }, [workspace, state, answered, crates.data, crates.dataUpdatedAt, identity.status, mayCreate, queryClient])
+  }, [enabled, workspace, state, answered, crates.data, crates.dataUpdatedAt, identity.status, mayCreate, queryClient])
   // Queued requests end with their view: leaving the page or switching the
   // workspace discards every request not yet sent and every refetch not yet
   // asked for.
@@ -336,6 +367,64 @@ function wedgePath(share: number) {
   const y = 10 - 10 * Math.cos(angle)
   const large = share > 0.5 ? 1 : 0
   return `M10 10 L10 0 A10 10 0 ${large} 1 ${x.toFixed(3)} ${y.toFixed(3)} Z`
+}
+
+function IndependentTasksPanel({ tasks }: { tasks: UseQueryResult<{ items: Task[]; total: number }> }) {
+  const { workspace } = useWorkspaceSelection()
+  return (
+    <>
+      {tasks.isPending && <CrateListSkeleton />}
+      {tasks.error != null && (
+        <ErrorState
+          title="Independent tasks did not load"
+          error={tasks.error}
+          onRetry={() => void tasks.refetch()}
+          retrying={tasks.isFetching}
+        />
+      )}
+      {tasks.data && tasks.data.items.length === 0 && (
+        <div className="flex min-h-64 flex-col items-center justify-center rounded-lg border border-dashed border-border px-6 py-12 text-center">
+          <span className="grid size-10 place-items-center rounded-lg bg-primary-soft text-primary">
+            <Package aria-hidden className="size-5" />
+          </span>
+          <h2 className="mt-4 text-base font-semibold tracking-tight">No independent tasks</h2>
+        </div>
+      )}
+      {tasks.data && tasks.data.items.length > 0 && (
+        <div className="overflow-hidden rounded-lg border border-border bg-card">
+          <ul aria-label="Independent tasks" className="divide-y divide-border">
+            {tasks.data.items.map((task) => (
+              <li key={task.id}>
+                <Link
+                  to="/w/$workspaceId/tasks/$taskId"
+                  params={{ workspaceId: workspace, taskId: task.id }}
+                  className="group flex items-center gap-4 px-4 py-3.5 transition-colors hover:bg-surface focus-visible:bg-surface focus-visible:outline-none"
+                >
+                  <span className="flex min-w-0 flex-1 flex-col gap-1 md:flex-row md:items-center md:gap-4">
+                    <span className="min-w-0 truncate text-sm font-medium text-foreground md:flex-1">{task.title}</span>
+                    <span className="flex min-w-0 items-center gap-3 text-xs md:shrink-0 md:gap-4">
+                      <span className="shrink-0 text-muted">{taskStateLabels[task.state] ?? task.state}</span>
+                      <span className="flex min-w-0 items-center gap-1 font-mono text-faint">
+                        <GitBranch aria-hidden className="size-3 shrink-0" />
+                        <span className="truncate">{task.branch}</span>
+                      </span>
+                    </span>
+                  </span>
+                  <ChevronRight
+                    aria-hidden
+                    className="size-4 shrink-0 text-faint transition-colors group-hover:text-muted"
+                  />
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {tasks.data && tasks.data.total > tasks.data.items.length && (
+        <p className="mt-3 text-xs text-faint">Only the newest 100 show.</p>
+      )}
+    </>
+  )
 }
 
 function EmptyCrates({ closed, canCreate, onCreate }: { closed: boolean; canCreate: boolean; onCreate: () => void }) {

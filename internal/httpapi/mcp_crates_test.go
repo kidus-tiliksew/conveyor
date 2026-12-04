@@ -586,6 +586,54 @@ func TestMCPListTasksCrateFilterCandidateBound(t *testing.T) {
 	}
 }
 
+func TestMCPListTasksNoCrate(t *testing.T) {
+	f := newCrateFixture(t)
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Filtered"})
+	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	add := func(id, crateID string, state core.TaskState, offset int) {
+		t.Helper()
+		task := core.Task{ID: id, Workspace: "alpha", Repo: "api", Title: "Title " + id, Body: "Body.", State: state, NextStage: core.StageImplement, CreatedAt: base.Add(time.Duration(offset) * time.Minute), PlanState: core.PlanNotRequired, Branch: "conveyor/task-" + id}
+		if crateID != "" {
+			task.Crate = &core.TaskCrate{ID: crateID}
+		}
+		if err := f.store.CreateTask(f.ctx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("member-queued", crate.ID, core.TaskQueued, 1)
+	add("loose-queued", "", core.TaskQueued, 2)
+	add("loose-merged", "", core.TaskMerged, 3)
+	spy := newCrateReadSpy(f)
+
+	page := readAs(t, f.handler, f.viewer, "list_tasks", map[string]any{"workspace_id": "alpha", "no_crate": true, "state": "all"})
+	ids := make([]string, 0, len(page.Items))
+	for _, item := range page.Items {
+		var row struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(item, &row); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, row.ID)
+	}
+	slices.Sort(ids)
+	if !slices.Equal(ids, []string{"loose-merged", "loose-queued"}) {
+		t.Fatalf("list_tasks no_crate = %v, want uncrated tasks", ids)
+	}
+	if len(spy.pages) == 0 || !spy.pages[0].NoCrate || spy.pages[0].Crate != "" {
+		t.Fatalf("list_tasks filters %+v, want NoCrate and no crate_id", spy.pages)
+	}
+
+	spy.reset()
+	refusal := refusalAs(t, f.handler, f.viewer, "list_tasks", map[string]any{"workspace_id": "alpha", "no_crate": true, "crate_id": crate.ID})
+	if !strings.HasPrefix(refusal, "invalid_input:") || !strings.Contains(refusal, "no_crate") || !strings.Contains(refusal, "crate_id") {
+		t.Fatalf("no_crate with crate_id = %q, want invalid_input naming both", refusal)
+	}
+	if spy.called("ListTaskPage") != 0 {
+		t.Fatalf("refused list_tasks reads = %v, want no store read", spy.calls)
+	}
+}
+
 // flatten turns a map of arguments into withArgs pairs.
 func flatten(args map[string]any) []any {
 	out := make([]any, 0, 2*len(args))

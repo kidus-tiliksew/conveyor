@@ -240,6 +240,7 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
        ))
   AND (cardinality(sqlc.arg(plan_states)::text[]) = 0 OR t.plan_state = ANY(sqlc.arg(plan_states)::text[]))
   AND (sqlc.arg(crate)::text = '' OR t.crate_id = sqlc.arg(crate)::text)
+  AND (NOT sqlc.arg(no_crate)::boolean OR t.crate_id IS NULL)
 ORDER BY t.created_at DESC, t.id
 LIMIT NULLIF(sqlc.arg(page_limit)::int, 0)
 OFFSET sqlc.arg(page_offset)::int;
@@ -308,6 +309,7 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
        ))
   AND (cardinality(sqlc.arg(plan_states)::text[]) = 0 OR t.plan_state = ANY(sqlc.arg(plan_states)::text[]))
   AND (sqlc.arg(crate)::text = '' OR t.crate_id = sqlc.arg(crate)::text)
+  AND (NOT sqlc.arg(no_crate)::boolean OR t.crate_id IS NULL)
 ORDER BY t.created_at DESC, t.id
 LIMIT NULLIF(sqlc.arg(page_limit)::int, 0)
 OFFSET sqlc.arg(page_offset)::int;
@@ -367,7 +369,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
            WHERE child.workspace_id = t.workspace_id AND child.parent_task_id = t.id
        ))
   AND (cardinality(sqlc.arg(plan_states)::text[]) = 0 OR t.plan_state = ANY(sqlc.arg(plan_states)::text[]))
-  AND (sqlc.arg(crate)::text = '' OR t.crate_id = sqlc.arg(crate)::text);
+  AND (sqlc.arg(crate)::text = '' OR t.crate_id = sqlc.arg(crate)::text)
+  AND (NOT sqlc.arg(no_crate)::boolean OR t.crate_id IS NULL);
 
 -- name: ListTaskOperationsEvents :many
 SELECT e.id, e.task_id, e.job_id, e.kind, e.actor_id, e.actor_role, e.payload_json, e.at, e.workspace_id

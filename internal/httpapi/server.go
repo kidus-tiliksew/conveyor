@@ -1625,7 +1625,7 @@ const defaultTaskListLimit = 100
 func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	query, _, err := parseTaskOperationsQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeTaskFilterParseError(w, err)
 		return
 	}
 	if query.Limit == 0 {
@@ -1638,6 +1638,18 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeTasks(w, r, page, query.Limit, query.Offset)
+}
+
+// writeTaskFilterParseError answers a shared-filter parse failure. GET /v1/tasks
+// writes JSON invalid_input only for no_crate together with crate; other
+// parse errors stay plain-text 400 (req-crates AC-9.1; component-crates
+// Public surfaces).
+func writeTaskFilterParseError(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNoCrateWithCrate) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_input", "message": err.Error()})
+		return
+	}
+	http.Error(w, err.Error(), http.StatusBadRequest)
 }
 
 func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
@@ -2622,6 +2634,20 @@ func parseTaskFilter(values url.Values) (store.TaskFilter, error) {
 	}
 	if filter.CreatedTo, err = parseTaskFilterInstant("created_to", values.Get("created_to")); err != nil {
 		return filter, err
+	}
+	// no_crate is true or false; missing or empty leaves the filter off.
+	// A repeated parameter or any other value is 400, as the feedback-report
+	// no_crate parse (req-crates AC-9.1; component-crates invariant 42).
+	if list, present := values["no_crate"]; present {
+		switch {
+		case len(list) != 1:
+			return filter, fmt.Errorf("no_crate must be supplied once")
+		case list[0] == "", list[0] == "false":
+		case list[0] == "true":
+			filter.NoCrate = true
+		default:
+			return filter, fmt.Errorf("no_crate must be true or false")
+		}
 	}
 	return filter, filter.Validate()
 }
