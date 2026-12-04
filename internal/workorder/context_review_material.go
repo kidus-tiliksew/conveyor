@@ -22,11 +22,6 @@ const (
 	// reviewMaterialDefaultMaxBytes is the encoded-result budget when the
 	// caller names none.
 	reviewMaterialDefaultMaxBytes = 64 << 10
-	// reviewMaterialBodyOverhead covers the JSON-RPC envelope and the tool
-	// result wrapper around one page. The budget is the tools/call body, not
-	// the page alone, because handleMCP embeds the page JSON as text and then
-	// escapes it again (component-mcp-protocol invariant 19).
-	reviewMaterialBodyOverhead = 128
 )
 
 // ReviewMaterialRequest asks for one page of a review order's change text or
@@ -39,6 +34,11 @@ type ReviewMaterialRequest struct {
 	ByteOffset        int
 	DescriptionSHA256 string
 	MaxBytes          int
+	// ClientID is the JSON-RPC id of the tools/call that carries this page.
+	// The page budget is measured on the same envelope handleMCP writes, so a
+	// long id shrinks the page instead of pushing the body over the bound
+	// (component-mcp-protocol invariant 19).
+	ClientID json.RawMessage
 }
 
 // ReviewMaterialPage is one page of review material under the caller's live
@@ -218,12 +218,12 @@ func reviewMaterialPage(req ReviewMaterialRequest, comparison dispatch.ReviewCom
 	}
 	if offset == len(text) {
 		page.Text = ""
-		if reviewMaterialBodyBytes(page) > budget {
+		if reviewMaterialBodyBytes(page, req.ClientID) > budget {
 			return ReviewMaterialPage{}, fmt.Errorf("review material page exceeds the %d-byte output budget", budget)
 		}
 		return page, nil
 	}
-	end := reviewMaterialPageEnd(page, text, offset, budget)
+	end := reviewMaterialPageEnd(page, req.ClientID, text, offset, budget)
 	if end == offset {
 		return ReviewMaterialPage{}, fmt.Errorf("review material page exceeds the %d-byte output budget", budget)
 	}
@@ -240,7 +240,7 @@ func reviewMaterialPage(req ReviewMaterialRequest, comparison dispatch.ReviewCom
 		next := end
 		page.NextByteOffset = &next
 	}
-	if reviewMaterialBodyBytes(page) > budget {
+	if reviewMaterialBodyBytes(page, req.ClientID) > budget {
 		return ReviewMaterialPage{}, fmt.Errorf("review material page exceeds the %d-byte output budget", budget)
 	}
 	return page, nil
@@ -250,13 +250,13 @@ func reviewMaterialPage(req ReviewMaterialRequest, comparison dispatch.ReviewCom
 // the budget. Escaping only grows a longer prefix, so a binary search over
 // the real encoder holds for quotes, backslashes, control characters, and
 // multi-byte runes.
-func reviewMaterialPageEnd(page ReviewMaterialPage, text string, offset, budget int) int {
+func reviewMaterialPageEnd(page ReviewMaterialPage, id json.RawMessage, text string, offset, budget int) int {
 	fits := func(end int) bool {
 		candidate := page
 		candidate.Text = text[offset:end]
 		next := len(text)
 		candidate.NextByteOffset = &next
-		return reviewMaterialBodyBytes(candidate) <= budget
+		return reviewMaterialBodyBytes(candidate, id) <= budget
 	}
 	low, high := offset, len(text)
 	for low < high {
@@ -283,15 +283,31 @@ func reviewMaterialPageEnd(page ReviewMaterialPage, text string, offset, budget 
 
 // reviewMaterialBodyBytes measures the tools/call body that carries one page.
 // handleMCP marshals the page, embeds that JSON as content[0].text, and then
-// encodes the envelope, so the text is escaped twice.
-func reviewMaterialBodyBytes(page ReviewMaterialPage) int {
+// encodes the envelope, so the text is escaped twice. The envelope includes the
+// caller's actual JSON-RPC id, so a long id shrinks the page instead of
+// overflowing the bound (component-mcp-protocol invariant 19).
+func reviewMaterialBodyBytes(page ReviewMaterialPage, id json.RawMessage) int {
 	data, err := json.Marshal(page)
 	if err != nil {
 		return 1 << 30
 	}
-	text, err := json.Marshal(string(data))
+	envelope := struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id,omitempty"`
+		Result  struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}{JSONRPC: "2.0", ID: id}
+	envelope.Result.Content = []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}{{Type: "text", Text: string(data)}}
+	body, err := json.Marshal(envelope)
 	if err != nil {
 		return 1 << 30
 	}
-	return len(text) + reviewMaterialBodyOverhead
+	return len(body) + 1 // writeRPC's encoder adds a trailing newline.
 }

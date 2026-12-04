@@ -68,10 +68,11 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 	st := store.NewMemory()
 	ctx := store.WithWorkspace(withCredentialActor(t.Context(), core.AuthenticatedCredential{ID: "pat-delivery", OwnerUserID: "usr-delivery", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}), "demo")
 	// The body is filler outside the documented bound's inputs (a 12 KiB plan,
-	// 37 designs, and 103 long decisions). Nine sentences leave room for the
-	// contract's progress_report_interval_seconds field (component-work-orders
-	// invariant 67).
-	body := strings.Repeat("Deliver this task against the confirmed requirements and record the evidence the reviewer reads. ", 9)
+	// 37 designs, and 103 long decisions). Five sentences leave room for the
+	// contract's progress_report_interval_seconds field and the 40-file change
+	// summary while keeping the whole tools/call body under 64 KiB
+	// (component-work-orders invariant 67; component-mcp-protocol invariant 19).
+	body := strings.Repeat("Deliver this task against the confirmed requirements and record the evidence the reviewer reads. ", 5)
 	task := core.Task{ID: id, Workspace: "demo", Repo: "conveyor", Title: "Work orders name governing documents", Body: body, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
 	for _, apply := range configure {
 		apply(&task)
@@ -101,9 +102,16 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 		f.designs = append(f.designs, designID)
 	}
 	// The last long statement replaces a retired decision, so the fixture holds
-	// deliveryDecisionCount confirmed statements over the summary bound.
+	// deliveryDecisionCount confirmed statements. Most stay under the summary
+	// bound so the 40-file change summary fits the tools/call bound; one
+	// ASCII statement and every tenth multi-byte statement stay over it so the
+	// truncation path keeps coverage (component-mcp-protocol invariant 19).
 	longStatement := func(index int) string {
-		statement := fmt.Sprintf("Decision %03d\n\nkeeps every delivered list bounded across lines, ", index) + strings.Repeat("and the operator reads the whole record elsewhere ", 8)
+		repeats := 2
+		if index == 1 {
+			repeats = 8
+		}
+		statement := fmt.Sprintf("Decision %03d\n\nkeeps every delivered list bounded across lines, ", index) + strings.Repeat("and the operator reads the whole record elsewhere ", repeats)
 		if index%10 == 0 {
 			statement = fmt.Sprintf("Decision %03d は", index) + strings.Repeat("決定の本文をここに長く記す。", 40)
 		}
@@ -187,14 +195,21 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 	if len(f.designs) != deliveryDesignCount || corpusBytes <= 1<<20 {
 		t.Fatalf("fixture has %d designs totalling %d bytes", len(f.designs), corpusBytes)
 	}
+	overSummaryBound := 0
 	for _, id := range f.decision {
 		decision, err := st.GetDecision(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if decision.Status != core.DecisionConfirmed || utf8.RuneCountInString(decision.Statement) <= core.DecisionSummaryMaxRunes {
-			t.Fatalf("decision %s is %s with a %d-rune statement", id, decision.Status, utf8.RuneCountInString(decision.Statement))
+		if decision.Status != core.DecisionConfirmed {
+			t.Fatalf("decision %s is %s", id, decision.Status)
 		}
+		if utf8.RuneCountInString(decision.Statement) > core.DecisionSummaryMaxRunes {
+			overSummaryBound++
+		}
+	}
+	if overSummaryBound == 0 {
+		t.Fatal("fixture has no decision statement over the summary bound")
 	}
 	if len(f.decision) < deliveryDecisionCount || len(f.plan) < deliveryPlanMinBytes {
 		t.Fatalf("fixture has %d decisions and a %d-byte plan", len(f.decision), len(f.plan))
@@ -288,6 +303,33 @@ func (f *deliveryFixture) rawCall(t *testing.T, tool string, arguments map[strin
 		text = envelope.Result.Content[0].Text
 	}
 	return response.Body.Bytes(), envelope.Result.IsError, text
+}
+
+// callWithID posts one tools/call with an explicit JSON-RPC id so a page's
+// envelope budget is measured against the real id.
+func (f *deliveryFixture) callWithID(t *testing.T, id any, tool string, arguments map[string]any) ([]byte, string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": arguments}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	f.server.handleMCP(response, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload)).WithContext(f.ctx))
+	var envelope struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("%s response: %v", tool, err)
+	}
+	if envelope.Result.IsError || len(envelope.Result.Content) != 1 {
+		t.Fatalf("%s result=%s", tool, response.Body.Bytes())
+	}
+	return response.Body.Bytes(), envelope.Result.Content[0].Text
 }
 
 func deliveryArgs(order, session string, extra map[string]any) map[string]any {
@@ -581,16 +623,32 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	if !strings.Contains(contract.RolePrompt, "read every section, including every page of a large one, of each design listed as attached to the task or covering the diff") {
 		t.Fatal("review role does not require reading governing designs in full")
 	}
-	// The strict corpus is already close to the response bound. Adding the
-	// 40-file summary pushes the tools/call body past 65,536 bytes, so the
-	// handler refuses the contract with no partial result rather than deliver
-	// an oversized response (component-mcp-protocol invariant 19). A smaller
-	// corpus delivers the same summary inline in
-	// TestWorkOrderDeliveryReviewMaterialBounds.
-	_, isError, errorText := f.rawCall(t, "get_work_order", deliveryArgs(order, session, nil))
-	if !isError || !strings.Contains(errorText, "response limit") || strings.Contains(errorText, "change_summary") {
-		t.Fatalf("oversized review contract isError=%v text=%q", isError, errorText)
+	// The documented corpus plus the 40-file summary stays inside the tools/call
+	// bound even though the diff is paged out (component-mcp-protocol invariant
+	// 19; component-work-orders invariant 27). A smaller corpus delivers the
+	// same summary inline in TestWorkOrderDeliveryReviewMaterialBounds.
+	body, isError, contractText := f.rawCall(t, "get_work_order", deliveryArgs(order, session, nil))
+	if isError {
+		t.Fatalf("review contract refused: %q", contractText)
 	}
+	if len(body) > deliveryResponseBound {
+		t.Fatalf("review contract tools/call body is %d bytes, bound %d", len(body), deliveryResponseBound)
+	}
+	var delivered struct {
+		Diff          string `json:"diff"`
+		ChangeSummary struct {
+			Files      []struct{ Path string } `json:"files"`
+			FileCount  int                     `json:"file_count"`
+			DiffInline bool                    `json:"diff_inline"`
+		} `json:"change_summary"`
+	}
+	if err := json.Unmarshal([]byte(contractText), &delivered); err != nil {
+		t.Fatal(err)
+	}
+	if delivered.Diff != "" || delivered.ChangeSummary.DiffInline || delivered.ChangeSummary.FileCount != 40 || len(delivered.ChangeSummary.Files) != 40 {
+		t.Fatalf("paged review change: diff=%d summary=%+v", len(delivered.Diff), delivered.ChangeSummary)
+	}
+	t.Logf("review get_work_order: %d-byte tools/call body", len(body))
 
 	// Compact responses name the same pins, and freshness still sees the move.
 	_, renewText := f.call(t, "renew_work_order", deliveryArgs(order, session, map[string]any{"lease_seconds": 3600}))
@@ -926,6 +984,23 @@ func TestWorkOrderDeliveryReadReviewMaterial(t *testing.T) {
 	if text, _ := pages("pull_request_description", "", digestOf(description)); text != description {
 		t.Fatalf("description reassembled %d bytes", len(text))
 	}
+	// A long JSON-RPC id shrinks the page: the budget covers the envelope
+	// handleMCP writes, so the body never exceeds the bound
+	// (component-mcp-protocol invariant 19).
+	longIDBody, longIDText := f.callWithID(t, strings.Repeat("9", 4096), "read_review_material", deliveryArgs(order, session, map[string]any{"part": "diff", "byte_offset": 0}))
+	if len(longIDBody) > deliveryResponseBound {
+		t.Fatalf("long-id page body is %d bytes", len(longIDBody))
+	}
+	var longIDPage struct {
+		Text           string `json:"text"`
+		NextByteOffset *int   `json:"next_byte_offset"`
+	}
+	if err := json.Unmarshal([]byte(longIDText), &longIDPage); err != nil {
+		t.Fatal(err)
+	}
+	if longIDPage.Text == "" || longIDPage.NextByteOffset == nil {
+		t.Fatalf("long-id page text=%d next=%v", len(longIDPage.Text), longIDPage.NextByteOffset)
+	}
 
 	// A single line longer than one page advances and reassembles.
 	diffText = strings.Repeat("é", 100000)
@@ -1034,5 +1109,71 @@ func TestWorkOrderDeliveryReadReviewMaterialRefusals(t *testing.T) {
 	requireOKHTTP(t, storetest.For(expiredFixture.store).UpdateWorkOrder(expiredFixture.ctx, claimed))
 	if _, isError, errorText := expiredFixture.rawCall(t, "read_review_material", deliveryArgs(expired, expiredSession, map[string]any{"part": "diff"})); !isError || !strings.Contains(errorText, store.ErrWorkOrderClaimLost.Error()) {
 		t.Fatalf("expired lease isError=%v text=%q", isError, errorText)
+	}
+}
+
+// TestWorkOrderDeliveryReadReviewMaterialRefusesClaimChangeDuringRead changes
+// the claim while the forge read is in flight: a release, a replacement claim,
+// and a submitted verdict must each leave the reader with an error and no page
+// text (component-work-orders invariant 68; req-review-gates-evidence AC-13.5).
+func TestWorkOrderDeliveryReadReviewMaterialRefusesClaimChangeDuringRead(t *testing.T) {
+	t.Parallel()
+	const diff = "diff --git a/internal/reviewed/a.go b/internal/reviewed/a.go\n--- a/internal/reviewed/a.go\n+++ b/internal/reviewed/a.go\n@@ -1 +1 @@\n-old\n+CLAIM-CHANGE-SENTINEL\n"
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, f *deliveryFixture, order, session string)
+	}{
+		{
+			name: "release",
+			mutate: func(t *testing.T, f *deliveryFixture, order, session string) {
+				f.call(t, "release_work_order", deliveryArgs(order, session, map[string]any{"reason": "released during read"}))
+			},
+		},
+		{
+			name: "replacement claim",
+			mutate: func(t *testing.T, f *deliveryFixture, order, session string) {
+				claimed, err := f.store.GetWorkOrder(f.ctx, order)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claimed.AttemptID = "replacement-attempt"
+				requireOKHTTP(t, storetest.For(f.store).UpdateWorkOrder(f.ctx, claimed))
+			},
+		},
+		{
+			name: "submit",
+			mutate: func(t *testing.T, f *deliveryFixture, order, session string) {
+				claimed, err := f.store.GetWorkOrder(f.ctx, order)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claimed.State = core.WorkOrderCompleted
+				requireOKHTTP(t, storetest.For(f.store).UpdateWorkOrder(f.ctx, claimed))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newBoundedReviewFixture(t, "claim-change-"+strings.ReplaceAll(tc.name, " ", "-"))
+			order := f.order(t, core.StageReview)
+			const session = "claim-change-session"
+			f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "claim-change-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+			mutated := false
+			f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+				if !mutated {
+					mutated = true
+					tc.mutate(t, f, order, session)
+				}
+				return diff, nil
+			}
+			f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return "", nil }
+			page, err := f.server.WorkOrders.ReadReviewMaterial(f.ctx, order, session, workorder.ReviewMaterialRequest{Part: "diff"})
+			if err == nil {
+				t.Fatal("reader served a page after its claim changed")
+			}
+			if page.Text != "" || page.Part != "" || page.BaselineSHA != "" || page.HeadSHA != "" {
+				t.Fatalf("refusal carried page text: %+v", page)
+			}
+		})
 	}
 }

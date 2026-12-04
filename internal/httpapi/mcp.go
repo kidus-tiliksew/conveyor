@@ -42,6 +42,20 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+// rpcIDContextKey carries the request's JSON-RPC id to a tool that measures its
+// own result against the encoded envelope, so a long id cannot push the body
+// past the 65,536-byte bound (component-mcp-protocol invariant 19).
+type rpcIDContextKey struct{}
+
+func withRPCID(ctx context.Context, id json.RawMessage) context.Context {
+	return context.WithValue(ctx, rpcIDContextKey{}, id)
+}
+
+func rpcIDFromContext(ctx context.Context) json.RawMessage {
+	id, _ := ctx.Value(rpcIDContextKey{}).(json.RawMessage)
+	return id
+}
+
 // mcpToolCallEnvelope is the protocol-level tools/call envelope. Metadata is
 // admitted here because MCP clients use it for request-scoped concerns such as
 // progress tokens, but it is deliberately not forwarded to tool arguments.
@@ -106,7 +120,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		result, err := s.callMCPTool(r, call.Name, call.Arguments)
+		result, err := s.callMCPTool(r.WithContext(withRPCID(r.Context(), request.ID)), call.Name, call.Arguments)
 		if err == nil {
 			result, err = boundMCPResult(request.ID, call.Name, result)
 		}
@@ -429,6 +443,7 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 			ByteOffset:        int(offset),
 			DescriptionSHA256: stringArg("pull_request_description_sha256"),
 			MaxBytes:          mcpReadMaxBytes,
+			ClientID:          rpcIDFromContext(r.Context()),
 		})
 	case "report_progress":
 		return outboundWorkOrderResult(s.WorkOrders.Progress(ctx, stringArg("work_order_id"), session, stringArg("message")))
