@@ -298,6 +298,7 @@ func (d *Dispatcher) completeGateMergeLocked(ctx context.Context, current core.T
 		return core.Task{}, err
 	}
 	d.observeConfirmedMerge(ctx, out, githubRepo, pr, "merge.confirmed")
+	d.deleteMergedTaskBranch(ctx, out, githubRepo, pr)
 	return out, nil
 }
 

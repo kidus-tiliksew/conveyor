@@ -991,6 +991,11 @@ type WorkspaceDocument struct {
 	Monitor          MonitorConfig    `yaml:"monitor" json:"monitor"`
 	IssuePublication IssuePublication `yaml:"issue_publication,omitempty" json:"issue_publication"`
 	PlanningModels   []string         `yaml:"planning_models,omitempty" json:"planning_models"`
+	// DeleteMergedTaskBranch opts the workspace into deleting a task's
+	// branch on GitHub after Conveyor confirms its merge. Repository base
+	// branches and crate branches are never deleted; an absent key means
+	// false (req-crates AC-8.1, AC-8.2; DEC-155(8)).
+	DeleteMergedTaskBranch bool `yaml:"delete_merged_task_branch,omitempty" json:"delete_merged_task_branch"`
 	// StageTimeouts is pipeline policy. Execution details are client-local;
 	// legacy fields above remain decode-only upgrade inputs and are stripped
 	// from the workspace API and canonical persisted document.
@@ -1026,8 +1031,9 @@ func (d WorkspaceDocument) MarshalJSON() ([]byte, error) {
 		Repos                     []Repo               `json:"repos"`
 		Monitor                   MonitorConfig        `json:"monitor"`
 		IssuePublication          IssuePublication     `json:"issue_publication"`
+		DeleteMergedTaskBranch    bool                 `json:"delete_merged_task_branch"`
 		RiskPolicy                *riskpolicy.Settings `json:"risk_policy,omitempty"`
-	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.RiskPolicy})
+	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.RiskPolicy})
 }
 
 var ErrVersionConflict = errors.New("workspace config version conflict")
@@ -1077,6 +1083,9 @@ type Config struct {
 	Monitor          MonitorConfig    `yaml:"monitor"`
 	IssuePublication IssuePublication `yaml:"issue_publication,omitempty"`
 	PlanningModels   []string         `yaml:"planning_models,omitempty"`
+	// DeleteMergedTaskBranch is the workspace opt-in for post-merge task
+	// branch deletion (req-crates AC-8.1; DEC-155(8)).
+	DeleteMergedTaskBranch bool `yaml:"delete_merged_task_branch,omitempty"`
 	// RiskPolicy is the validated workspace risk policy, stated with its full
 	// table, or nil when the workspace has none (req-risk-based-review REQ-1).
 	RiskPolicy *riskpolicy.Settings `yaml:"risk_policy,omitempty"`
@@ -1121,6 +1130,7 @@ func ParseWorkspaceDocument(data []byte, deployment *Config, source string) (*Co
 	next.Repos = document.Repos
 	next.Monitor = document.Monitor
 	next.IssuePublication = document.IssuePublication
+	next.DeleteMergedTaskBranch = document.DeleteMergedTaskBranch
 	riskPolicy, err := normalizeRiskPolicy(document.RiskPolicy)
 	if err != nil {
 		return nil, err
@@ -1842,6 +1852,7 @@ func (c *Config) WorkspaceDocument() WorkspaceDocument {
 		Repos:                     append(make([]Repo, 0, len(c.Repos)), c.Repos...),
 		Monitor:                   c.Monitor,
 		IssuePublication:          c.IssuePublication,
+		DeleteMergedTaskBranch:    c.DeleteMergedTaskBranch,
 		PlanningModels:            append([]string(nil), c.PlanningModels...),
 		RiskPolicy:                c.RiskPolicy.Clone(),
 	}

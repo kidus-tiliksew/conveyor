@@ -221,6 +221,48 @@ func runReconcileReads(t *testing.T, x Fixture) {
 			t.Fatalf("turn-off stored %+v, want off with last turn-on time %s", off, turnedOn.EnabledAt)
 		}
 	})
+
+	t.Run("DeleteMergedTaskBranchSettingRoundTrips", func(t *testing.T) {
+		// Every backend stores the opt-in, reads it back into the runtime
+		// config, and names its section in the update receipt
+		// (req-crates AC-8.1; DEC-155(8)).
+		update := func(enabled bool) config.UpdateReceipt {
+			t.Helper()
+			current, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			next, err := st.RuntimeConfig(ctx, x.Config)
+			requireOK(t, err)
+			next.DeleteMergedTaskBranch = enabled
+			receipt, err := st.UpdateWorkspaceConfig(ctx, current.Version, next)
+			requireOK(t, err)
+			return receipt
+		}
+		stored := func() bool {
+			t.Helper()
+			saved, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			composed, err := st.RuntimeConfig(ctx, x.Config)
+			requireOK(t, err)
+			if saved.Document.DeleteMergedTaskBranch != composed.DeleteMergedTaskBranch {
+				t.Fatalf("stored %v differs from runtime %v", saved.Document.DeleteMergedTaskBranch, composed.DeleteMergedTaskBranch)
+			}
+			return saved.Document.DeleteMergedTaskBranch
+		}
+		if stored() {
+			t.Fatal("fresh workspace delete_merged_task_branch=true, want false")
+		}
+		on := update(true)
+		if !stored() || !slices.Contains(on.Sections, "delete_merged_task_branch") || !on.Document.DeleteMergedTaskBranch {
+			t.Fatalf("turn-on receipt sections=%v document=%v", on.Sections, on.Document.DeleteMergedTaskBranch)
+		}
+		if kept := update(true); slices.Contains(kept.Sections, "delete_merged_task_branch") {
+			t.Fatalf("unchanged save named sections %v", kept.Sections)
+		}
+		off := update(false)
+		if stored() || !slices.Contains(off.Sections, "delete_merged_task_branch") {
+			t.Fatalf("turn-off receipt sections=%v", off.Sections)
+		}
+	})
 }
 
 // runReleasedVerificationClaimDue releases a verify order whose attempt is

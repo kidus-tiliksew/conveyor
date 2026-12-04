@@ -184,8 +184,10 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		field := "document"
-		if strings.Contains(err.Error(), "risk_policy") {
-			field = "risk_policy"
+		for _, named := range []string{"risk_policy", "delete_merged_task_branch"} {
+			if strings.Contains(err.Error(), named) {
+				field = named
+			}
 		}
 		writeValidationError(w, field, err)
 		return
@@ -314,7 +316,7 @@ func validationField(err error) string {
 	message := err.Error()
 	// execution.progress_report_interval comes before "repo", which its own
 	// name contains (req-delegated-execution AC-6.2).
-	for _, field := range []string{"later_round_review", "refresh_review", "risk_policy", "execution.default_plan_state", "execution.progress_report_interval", "recovery.automatic_recoveries", "recovery.window", "recovery", "execution_settings.control_plane.triage.effort", "execution_settings.spec.effort", "execution_settings.implementation.effort", "default_setup", "setups", "max_bounces", "work_order_queue_timeout", "execution_settings", "routing", "harnesses", "review", "repo", "workspace"} {
+	for _, field := range []string{"delete_merged_task_branch", "later_round_review", "refresh_review", "risk_policy", "execution.default_plan_state", "execution.progress_report_interval", "recovery.automatic_recoveries", "recovery.window", "recovery", "execution_settings.control_plane.triage.effort", "execution_settings.spec.effort", "execution_settings.implementation.effort", "default_setup", "setups", "max_bounces", "work_order_queue_timeout", "execution_settings", "routing", "harnesses", "review", "repo", "workspace"} {
 		if strings.Contains(message, field) {
 			if field == "repo" {
 				return "repos"

@@ -73,6 +73,42 @@ lineage, and approved head match. That observation completes the task without
 filing an external-merge occurrence. Unapproved, mismatched, or changed-head
 merges remain outside the approved pipeline.
 
+### Merged branch deletion
+
+The workspace setting `delete_merged_task_branch` turns on branch deletion
+after a merge. It is off when the workspace never set it. When it is on and
+Conveyor records `merge.confirmed`, whether from an automatic merge or an
+operator's merge at the merge gate, Conveyor deletes the task branch on GitHub
+with the workspace GitHub App. A branch that GitHub already deleted counts as
+deleted.
+
+Conveyor never deletes these branches:
+
+- a branch equal to the base branch of any configured repository of the
+  workspace;
+- a branch equal to the `branch` of any crate of the workspace, open or
+  closed.
+
+Conveyor records one event for each merge it confirms while the setting is on:
+
+- `merge.branch_deleted` when GitHub deleted the branch;
+- `merge.branch_delete_skipped` with `reason` `base_branch` or `crate_branch`
+  when the branch is exempt, or `crate_lookup_failed` when Conveyor could not
+  read the crate branches; a failed lookup deletes nothing;
+- `merge.branch_delete_failed` with `forge_error_category` when GitHub refused
+  the deletion or could not be reached.
+
+Each event names the repository, pull request, branch, and merge commit SHA. A
+failed or skipped deletion never rolls back or blocks the merge, and Conveyor
+does not retry it. A merge that Conveyor only observes on GitHub
+(`merge.reconciled`) deletes no branch.
+
+GitHub's own repository setting "Automatically delete head branches"
+(`delete_branch_on_merge`) deletes the head branch of every merged pull
+request, whatever Conveyor decides. A repository that uses crate branches must
+turn that GitHub setting off. Otherwise GitHub deletes a crate branch when a
+pull request from the crate branch into the base branch merges.
+
 ## Review trail and resolutions
 
 Each reviewed commit receives one idempotent aggregate `Conveyor / Code review`

@@ -1635,6 +1635,9 @@ export interface WorkspaceConfigDocument {
     enabled: boolean
     enabled_at?: string
   }
+  // Off unless set; Conveyor deletes a task branch on GitHub after its merge
+  // when true (req-crates AC-8.1; DEC-155(8)).
+  delete_merged_task_branch?: boolean
   // Absent when the workspace has no risk policy; absent reads as off.
   risk_policy?: RiskPolicySettings
 }

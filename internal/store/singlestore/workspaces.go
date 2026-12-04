@@ -284,6 +284,9 @@ func configDiff(before, after config.WorkspaceDocument) []string {
 	if before.IssuePublication.Enabled != after.IssuePublication.Enabled || !before.IssuePublication.EnabledAt.Equal(after.IssuePublication.EnabledAt) {
 		sections = append(sections, "issue_publication")
 	}
+	if before.DeleteMergedTaskBranch != after.DeleteMergedTaskBranch {
+		sections = append(sections, "delete_merged_task_branch")
+	}
 	if !reflect.DeepEqual(before.Review, after.Review) {
 		sections = append(sections, "review")
 	}
