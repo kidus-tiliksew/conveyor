@@ -75,6 +75,15 @@ and historical phase status lives in the "Roadmap" reference document.
   [docs/playbooks/conveyor-plain-english.md](docs/playbooks/conveyor-plain-english.md)
   (DEC-126). A profile finding is advice. No gate, CI job, or validator fails
   on a profile finding alone.
+- Code changes reach `main` only through a Conveyor task. Documentation-only
+  changes may reach `main` without a Conveyor task. Documentation-only means
+  `README` files, files under `docs/`, and `*.md` files outside `internal/`.
+  The monitor still records drift when such a change touches a governed scope.
+  An operator closes that drift as `conflict_resolved` only when the change
+  alters no confirmed intent and no documented mechanism. Otherwise the
+  operator uses another audited outcome. The monitor never closes this drift
+  by itself. (`req-260811-228be6` AC-4.3; `component-monitor-drift`
+  invariants 4, 10, 31, and 32)
 
 ## Worktrees and branches
 
