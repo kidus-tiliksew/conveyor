@@ -1219,7 +1219,7 @@ func (d *Dispatcher) completeOutput(ctx context.Context, cfg *config.Config, tas
 		_ = json.Unmarshal(core.JSONPayload(result), &payload)
 		payload["tool_calls_executed"] = toolCallsExecuted
 		_ = d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, JobID: job.ID, Kind: "triage.completed", Payload: core.JSONPayload(payload)})
-		d.recordTriageContextProposals(ctx, task, result)
+		d.attachTriageContext(ctx, task, result)
 		if result.Route == "parked" {
 			return d.transition(ctx, task.ID, core.TaskTriagePark, "", core.StageTriage)
 		}

@@ -116,15 +116,10 @@ func TestCatalogueCoversEveryKind(t *testing.T) {
 			t.Fatalf("kind %s missing catalogue", kind)
 		}
 	}
-	for _, kind := range []string{KindParked, KindPlanApproval, KindPlanRevision, KindMergeApproval, KindReviewBounceLimit, KindMergeExecution, KindContextProposal, KindAgentQuestion, KindVerificationDisposition, KindDependencyUnsatisfiable} {
+	for _, kind := range []string{KindParked, KindPlanApproval, KindPlanRevision, KindMergeApproval, KindReviewBounceLimit, KindMergeExecution, KindAgentQuestion, KindVerificationDisposition, KindDependencyUnsatisfiable} {
 		entry, _ := Lookup(kind, "", "", "")
 		if entry.Question == nil || entry.Question(Vars{}) == "" || entry.IfIgnored == nil {
 			t.Fatalf("judgment kind %s missing question or if_ignored", kind)
-		}
-	}
-	for _, kind := range MonitorOriginKinds() {
-		if summary := MonitorOriginSummary(kind); summary == "Filed by the monitor" || summary == "" {
-			t.Fatalf("monitor origin %s missing its sentence", kind)
 		}
 	}
 	for _, reason := range StallReasons() {

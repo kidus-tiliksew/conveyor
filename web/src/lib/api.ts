@@ -1590,23 +1590,6 @@ export async function updateTaskContext(
   if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
   return response.json() as Promise<import('./types').TaskContext>
 }
-export async function resolveTaskContextProposal(
-  workspace: string,
-  taskId: string,
-  targetKind: 'requirement' | 'system_design',
-  targetId: string,
-  action: 'confirm' | 'dismiss',
-) {
-  const response = await fetch(
-    workspaceURL(
-      `/v1/tasks/${encodeURIComponent(taskId)}/context/proposals/${encodeURIComponent(targetKind)}/${encodeURIComponent(targetId)}/${action}`,
-      workspace,
-    ),
-    { method: 'POST', headers: mutationHeaders() },
-  )
-  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
-  return response.json() as Promise<import('./types').TaskContextProposal>
-}
 // The Board map's one read (req-board-map AC-3.1, AC-3.4): every open task
 // with its relations, stated next action, and served requirements, plus the
 // workspace's requirement progress. The repository filter and the finished

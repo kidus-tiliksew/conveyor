@@ -937,6 +937,12 @@ func (s *Store) FinalizePlanningSession(ctx context.Context, request store.Plann
 		if session.RequirementContextID == "" || session.ProducedTaskID == "" {
 			return nil
 		}
+		if _, err = attachSourcedTaskContextTx(ctx, tx, q, session.ProducedTaskID, []store.SourcedTaskContextAttachment{{
+			Kind: store.TaskContextKindRequirement, ID: session.RequirementContextID,
+			Source: store.TaskContextSourcePlanning, Justification: store.PlanningContextJustification,
+		}}); err != nil {
+			return err
+		}
 		if _, linkErr := getTaskContextProposalTx(ctx, tx, session.ProducedTaskID, core.TaskContextProposalRequirement, session.RequirementContextID, true); linkErr == nil {
 			return nil
 		} else if !errors.Is(linkErr, pgx.ErrNoRows) {

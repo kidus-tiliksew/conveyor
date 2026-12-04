@@ -16,19 +16,19 @@ const (
 )
 
 const (
-	KindTerminal                = "terminal"
-	KindParked                  = "parked"
-	KindDispatchExhausted       = "dispatch_exhausted"
-	KindPlanApproval            = "plan_approval"
-	KindPlanRevision            = "plan_revision"
-	KindMergeApproval           = "merge_approval"
-	KindReviewBounceLimit       = "review_bounce_limit"
-	KindJobFailure              = "job_failure"
-	KindMergeConflict           = "merge_conflict"
-	KindMergeExecution          = "merge_execution"
-	KindCheckHold               = "check_hold"
-	KindMerging                 = "merging"
-	KindContextProposal         = "context_proposal"
+	KindTerminal          = "terminal"
+	KindParked            = "parked"
+	KindDispatchExhausted = "dispatch_exhausted"
+	KindPlanApproval      = "plan_approval"
+	KindPlanRevision      = "plan_revision"
+	KindMergeApproval     = "merge_approval"
+	KindReviewBounceLimit = "review_bounce_limit"
+	KindJobFailure        = "job_failure"
+	KindMergeConflict     = "merge_conflict"
+	KindMergeExecution    = "merge_execution"
+	KindCheckHold         = "check_hold"
+	KindMerging           = "merging"
+
 	KindAgentQuestion           = "agent_question"
 	KindVerificationDisposition = "verification_disposition"
 	KindForgeFailure            = "forge_failure"
@@ -84,14 +84,8 @@ type Input struct {
 	// or unconfirmed document is absent (feature-operator-next-action NA-3,
 	// Agent-question presentation).
 	CitedDocuments map[string]CitedDocument
-	// ContextProposals is the task's pending task-context proposals. It
-	// selects only the context_proposal row and never enters PendingProposals
-	// (req-intake-and-triage AC-7.3).
-	ContextProposals []ContextProposalRef
-	// MonitorObservation is the originating observation of a monitor-filed
-	// task with a pending context proposal, or nil when none is linked.
-	MonitorObservation *MonitorObservationRef
-	Blockers           []BlockerRef
+
+	Blockers []BlockerRef
 	// Blocks is the task's open dependents: the tasks whose latest queued
 	// order names this task in blocking_task_ids, ordered by task ID. The
 	// assembler reads them from the same dependency read that fills
@@ -288,52 +282,6 @@ type ProposalRef struct {
 	Version int    `json:"version"`
 }
 
-// ContextProposalRef is one pending task-context proposal: its identity, the
-// target kind and target ID, plus the stored record's presentation metadata.
-// Deduplication and ordering read the identity alone
-// (feature-operator-next-action NA-3, Context-proposal attention).
-type ContextProposalRef struct {
-	Kind          string    `json:"kind"`
-	TargetID      string    `json:"target_id"`
-	TargetTitle   string    `json:"target_title,omitempty"`
-	Source        string    `json:"source,omitempty"`
-	Justification string    `json:"justification,omitempty"`
-	ProposedBy    string    `json:"proposed_by,omitempty"`
-	CreatedAt     time.Time `json:"created_at,omitzero"`
-}
-
-// ContextProposalDetail states one pending task-context proposal on a
-// context_proposal next action, in choice order (feature-operator-next-action
-// NA-3, Context-proposal presentation).
-type ContextProposalDetail struct {
-	Kind          string    `json:"kind"`
-	TargetID      string    `json:"target_id"`
-	TargetTitle   string    `json:"target_title"`
-	TierLabel     string    `json:"tier_label"`
-	Justification string    `json:"justification"`
-	Source        string    `json:"source"`
-	ProposedBy    string    `json:"proposed_by"`
-	CreatedAt     time.Time `json:"created_at"`
-}
-
-// MonitorObservationRef is the originating monitor observation the assembler
-// read for a monitor-filed task (component-monitor-drift).
-type MonitorObservationRef struct {
-	Kind       string
-	SourceURL  string
-	ObservedAt time.Time
-}
-
-// MonitorOrigin states where a monitor-filed task came from. SourceURL and
-// ObservedAt are absent when no linked observation of the task's kind exists
-// (feature-operator-next-action NA-3, Monitor origin).
-type MonitorOrigin struct {
-	Kind       string     `json:"kind"`
-	Summary    string     `json:"summary"`
-	SourceURL  string     `json:"source_url,omitempty"`
-	ObservedAt *time.Time `json:"observed_at,omitempty"`
-}
-
 type BlockerRef struct {
 	TaskID string `json:"task_id"`
 	Title  string `json:"title"`
@@ -441,9 +389,7 @@ type Details struct {
 	// Dispositions is present only on verification_disposition, and only on a
 	// full read: a compact read skips it (component-next-action invariant 15).
 	Dispositions []Disposition `json:"dispositions,omitempty"`
-	// ContextProposals and MonitorOrigin are present only on context_proposal.
-	ContextProposals []ContextProposalDetail `json:"context_proposals,omitempty"`
-	MonitorOrigin    *MonitorOrigin          `json:"monitor_origin,omitempty"`
+
 	// ClaimFailure is present only on the claim_failing stall. It carries
 	// the record's count, times, and class, never driver text.
 	ClaimFailure *core.WorkOrderClaimFailure `json:"claim_failure,omitempty"`

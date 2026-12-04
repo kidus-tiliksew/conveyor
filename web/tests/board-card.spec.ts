@@ -39,11 +39,11 @@ function card(
 }
 
 const proposal = {
-  label: 'Context proposal',
+  label: 'Agent question',
   actor: 'operator',
-  kind: 'context_proposal',
+  kind: 'agent_question',
   judgment: true,
-  summary: 'Server summary: a context proposal is waiting for a decision.',
+  summary: 'Server summary: an agent question is waiting for a decision.',
   deadline: null,
 }
 const working = {
@@ -311,7 +311,7 @@ test('a card leads with the server label behind a status mark, and keeps the sum
   await mockBoard(page)
   await page.goto('/')
   const operator = cardFor(page, 'Confirm the dashboard proposal')
-  await expect(operator.locator('[data-next-action-label]')).toHaveText('Context proposal')
+  await expect(operator.locator('[data-next-action-label]')).toHaveText('Agent question')
   await expect(operator.locator('[data-status-mark]')).toHaveAttribute('data-status-mark', 'operator')
   // The card face prints no summary sentence, task ID, repository hue, or actor word.
   const summary = operator.locator('[data-next-action-summary]')
@@ -333,7 +333,7 @@ test('status marks follow the server actor and kind, with a recorded failure fir
   await mockBoard(page)
   await page.goto('/')
   const tones: [string, string, string][] = [
-    ['Confirm the dashboard proposal', 'operator', 'Context proposal'],
+    ['Confirm the dashboard proposal', 'operator', 'Agent question'],
     ['Build the opt-in stripe', 'working', 'Working'],
     ['Ship touch tooltips', 'merging', 'Merging'],
     ['Paginate lineage reads', 'waiting', 'Queued'],
@@ -457,7 +457,7 @@ test('with stage progress on, visible cards draw every served status and policy-
     'data-status',
     'needs_operator',
   )
-  // A context proposal holds the Plan stage without being the gate's decision.
+  // An operator question holds the Plan stage without being the gate's decision.
   await expect(gated.getByRole('img', { name: 'Server spec gate — Server upcoming gate label' })).toHaveAttribute(
     'data-gate-state',
     'upcoming',

@@ -170,16 +170,18 @@ export function TaskContextCard({
   )
 }
 
-// Triage's (or an operator's) suggestions, informational only: the
-// next-action card's server choices are the one place each suggestion is
-// attached or dismissed (component-web-task-surfaces, Next-action card).
+// Historical pending proposals stay readable here. New triage and planning
+// attachments do not create them. An operator decides a remaining row with
+// the CLI, not from this card (component-task-lifecycle invariant 49).
 function SuggestedContextCard({ proposals }: { proposals: TaskContextProposal[] }) {
   const { workspace } = useWorkspaceSelection()
   return (
-    <section aria-label="Suggested context" className="rounded-lg border border-border bg-card">
-      <div className="border-b border-border px-4 py-3">
-        <SectionHeading count={proposals.length}>Suggested context</SectionHeading>
-        <p className="mt-0.5 text-xs text-muted">Attach or dismiss each suggestion from the next-action card.</p>
+    <section aria-label="Earlier suggestions" className="min-w-0 rounded-lg border border-border bg-card">
+      <div className="min-w-0 border-b border-border px-4 py-3">
+        <SectionHeading count={proposals.length}>Earlier suggestions</SectionHeading>
+        <p className="mt-0.5 min-w-0 whitespace-normal text-xs text-muted [overflow-wrap:anywhere]">
+          Decide each earlier suggestion with conveyor task context confirm or dismiss.
+        </p>
       </div>
       <ul className="divide-y divide-border">
         {proposals.map((proposal) => {

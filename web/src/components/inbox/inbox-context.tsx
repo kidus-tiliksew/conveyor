@@ -1,5 +1,5 @@
 import { Link } from '@tanstack/react-router'
-import { ChevronRight } from 'lucide-react'
+
 import { buildTimeline, type TimelineEntry } from '../../lib/activity'
 import type { ActivityItem, SpecVersion } from '../../lib/types'
 import { absoluteTime, relativeTime } from '../../lib/utils'
@@ -62,7 +62,7 @@ function ContextSection({ item, kind }: { item: ActivityItem; kind: string }) {
     )
   if (kind === 'agent_question') return <CheckpointContext item={item} />
   if (kind === 'check_hold') return <CheckHoldContext item={item} />
-  if (kind === 'context_proposal') return <ProposedContext item={item} />
+
   if (kind === 'parked') return <ParkReason item={item} />
   if (kind === 'dispatch_exhausted') return <DispatchFailure item={item} />
   if (kind === 'merge_approval' || kind === 'merge_execution') return <MergeGateReviewCard item={item} />
@@ -338,49 +338,6 @@ function CheckpointContext({ item }: { item: ActivityItem }) {
       )}
     </div>
   )
-}
-
-// The task body, folded behind a one-line disclosure that expands to the full
-// body and a link to the full task. The section renders no proposed
-// document's content and issues no document read: a checklist row's title
-// opens the document page. The section is read-only (component-next-action;
-// AC-2.3).
-function ProposedContext({ item }: { item: ActivityItem }) {
-  const { workspace } = useWorkspaceSelection()
-  const body = item.task.body?.trim() ?? ''
-  if (!body) return <p className="text-sm text-muted">The task has no description.</p>
-  return (
-    <details data-task-body className="group min-w-0 rounded-lg border border-border px-3 py-2.5">
-      <summary className="flex min-w-0 cursor-pointer list-none items-baseline gap-1.5 text-xs text-muted [&::-webkit-details-marker]:hidden">
-        <ChevronRight
-          aria-hidden="true"
-          className="size-3.5 shrink-0 self-center text-faint transition-transform group-open:rotate-90"
-        />
-        <span className="shrink-0 font-medium text-foreground">The task</span>
-        <span aria-hidden="true">·</span>
-        <span className="min-w-0 truncate">{firstLine(body)}</span>
-      </summary>
-      <MarkdownProse className="mt-2 text-sm">{body}</MarkdownProse>
-      <Link
-        to="/w/$workspaceId/tasks/$taskId/full"
-        params={{ workspaceId: workspace, taskId: item.task.id }}
-        className="mt-2 inline-block text-xs font-medium text-primary hover:underline"
-      >
-        Full task →
-      </Link>
-    </details>
-  )
-}
-
-// The body's first line of prose, skipping Markdown headings, without list
-// or quote markers. A body of headings alone reads its first heading.
-function firstLine(body: string) {
-  const lines = body.split('\n').filter((text) => text.trim() !== '')
-  const line = lines.find((text) => !/^\s{0,3}#{1,6}\s/.test(text)) ?? lines[0] ?? ''
-  return line
-    .replace(/^\s{0,3}(#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s*)/, '')
-    .replace(/[*_`]/g, '')
-    .trim()
 }
 
 // A plan split at its five required headings, under a header naming the

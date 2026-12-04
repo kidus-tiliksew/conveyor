@@ -1,17 +1,9 @@
-import { Link } from '@tanstack/react-router'
 import { ArrowDown } from 'lucide-react'
 import { deriveCurrentExecutionState } from '../../lib/activity'
 import type { TaskRouteVariant } from '../../lib/task-route'
 import type { ActivityItem, NextAction } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
-import {
-  ContextProposalChecklist,
-  ContextProposalFooter,
-  MonitorOriginLine,
-  useContextProposalSelection,
-  useContextProposalSends,
-} from '../inbox/context-proposal-rows'
 import { useNextAction } from '../inbox/use-next-actions'
 import { Badge } from '../ui/badge'
 import { Card, CardContent } from '../ui/card'
@@ -129,12 +121,7 @@ export function NextActionCard({
           {action.kind === 'verification_disposition' && <DispositionCheckpointRequest action={action} />}
           <CheckStatusList action={action} />
           {execution && <ExecutionFactRows state={execution} routeVariant={routeVariant} />}
-          {!gateOpen &&
-            (action.kind === 'context_proposal' && action.details?.context_proposals?.length ? (
-              <ContextProposalDecision key={`${workspace}:${item.task.id}`} taskId={item.task.id} action={action} />
-            ) : (
-              <GateChoices taskId={item.task.id} action={action} routeVariant={routeVariant} />
-            ))}
+          {!gateOpen && <GateChoices taskId={item.task.id} action={action} routeVariant={routeVariant} />}
           {!passiveKinds.has(action.kind) && <NextActionDeadline deadline={action.deadline} />}
           {preemptOrder && (
             <div className="border-t border-border/60 pt-2.5">
@@ -163,33 +150,5 @@ function DispositionCheckpointRequest({ action }: { action: NextAction }) {
       <h3 className="text-xs font-medium text-muted">The verify agent asks</h3>
       <p className="mt-1 whitespace-pre-wrap break-words text-sm">{request}</p>
     </section>
-  )
-}
-
-// Task detail's form of the context_proposal checklist: compact rows, the
-// same Apply and Dismiss all as the Inbox detail, and a link to the decision
-// in the Inbox (component-next-action invariant 31; component-web-task-surfaces
-// Next-action card).
-function ContextProposalDecision({ taskId, action }: { taskId: string; action: NextAction }) {
-  const { workspace } = useWorkspaceSelection()
-  const sends = useContextProposalSends(taskId)
-  const selection = useContextProposalSelection(taskId)
-  return (
-    <div data-context-decision className="min-w-0 space-y-2.5">
-      <MonitorOriginLine action={action} />
-      <ContextProposalChecklist action={action} selection={selection} sends={sends} compact />
-      <div className="flex min-w-0 flex-wrap items-start justify-between gap-2">
-        <ContextProposalFooter action={action} selection={selection} sends={sends} />
-        <Link
-          to="/w/$workspaceId/inbox"
-          params={{ workspaceId: workspace }}
-          search={{ selected: taskId }}
-          data-review-in-inbox
-          className="text-xs font-medium text-primary hover:underline"
-        >
-          Review in Inbox →
-        </Link>
-      </div>
-    </div>
   )
 }

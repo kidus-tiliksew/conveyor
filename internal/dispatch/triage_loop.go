@@ -12,6 +12,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/corpus"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 // runTriageLoop retains the ordinary single-call Agent boundary while giving
@@ -161,26 +162,27 @@ func boundedTriageToolOutput(output any) any {
 	return map[string]any{"error": "corpus result exceeds the byte budget; body not supplied or read; do not cite this result as authority", "original_bytes": len(encoded)}
 }
 
-// recordTriageContextProposals uses the unified advisory lifecycle. Validation
-// and deduplication live in Store.ProposeTaskContext; bad model references are
-// logged and skipped because a context suggestion cannot fail intake
-// (req-intake-and-triage REQ-7; DEC-25).
-func (d *Dispatcher) recordTriageContextProposals(ctx context.Context, task core.Task, result pipeline.Triage) {
-	record := func(kind core.TaskContextProposalTargetKind, proposal pipeline.ContextProposal) {
+// attachTriageContext appends ordinary context events for each justified
+// document. A refused reference is logged and does not fail intake
+// (req-intake-and-triage AC-6.3, AC-7.2; DEC-158).
+func (d *Dispatcher) attachTriageContext(ctx context.Context, task core.Task, result pipeline.Triage) {
+	attach := func(kind string, proposal pipeline.ContextProposal) {
 		id, justification := strings.TrimSpace(proposal.ID), strings.TrimSpace(proposal.Justification)
 		if id == "" || justification == "" {
-			log.Printf("[task %s] drop triage %s context proposal %q: id and justification are required", task.ID, kind, id)
+			log.Printf("[task %s] drop triage %s context %q: id and justification are required", task.ID, kind, id)
 			return
 		}
-		_, _, err := d.Store.ProposeTaskContext(ctx, core.TaskContextProposalInput{TaskID: task.ID, TargetKind: kind, TargetID: id, Source: core.TaskContextProposalTriage, Justification: justification})
+		_, err := d.Store.AttachSourcedTaskContext(ctx, task.ID, []store.SourcedTaskContextAttachment{{
+			Kind: kind, ID: id, Source: store.TaskContextSourceTriage, Justification: justification,
+		}})
 		if err != nil {
-			log.Printf("[task %s] drop triage %s context proposal %q: %v", task.ID, kind, id, err)
+			log.Printf("[task %s] drop triage %s context %q: %v", task.ID, kind, id, err)
 		}
 	}
 	for _, proposal := range result.RequirementProposals {
-		record(core.TaskContextProposalRequirement, proposal)
+		attach(store.TaskContextKindRequirement, proposal)
 	}
 	for _, proposal := range result.SystemDesignProposals {
-		record(core.TaskContextProposalSystemDesign, proposal)
+		attach(store.TaskContextKindSystemDesign, proposal)
 	}
 }

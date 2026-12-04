@@ -934,6 +934,12 @@ func (m *memory) FinalizePlanningSession(ctx context.Context, request PlanningFi
 		"transcript_artifact_id":    session.TranscriptArtifactID,
 	})})
 	if session.RequirementContextID != "" && session.ProducedTaskID != "" {
+		if _, err := m.attachSourcedTaskContextLocked(ctx, workspace, session.ProducedTaskID, []SourcedTaskContextAttachment{{
+			Kind: TaskContextKindRequirement, ID: session.RequirementContextID,
+			Source: TaskContextSourcePlanning, Justification: PlanningContextJustification,
+		}}); err != nil {
+			return core.PlanningSession{}, err
+		}
 		servesKey := proposalKey(session.ProducedTaskID, core.TaskContextProposalRequirement, session.RequirementContextID)
 		if _, exists := m.taskContextProposals[servesKey]; !exists {
 			requirement := m.requirements[memoryScopedKey{workspace: workspace, id: session.RequirementContextID}]

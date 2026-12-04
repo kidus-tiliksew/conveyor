@@ -1842,34 +1842,12 @@ export interface NextActionDetails {
   // Row 11's disposition set: one entry for each attempt that needs an
   // answer, in the server's order (component-next-action invariant 15).
   dispositions?: NextActionDisposition[]
-  // Row 16's pending task-context proposals in choice order, and the origin of
-  // a monitor-filed task (component-next-action invariants 12, 16).
-  context_proposals?: NextActionContextProposal[]
-  monitor_origin?: NextActionMonitorOrigin
 }
 
 export interface NextActionCheck {
   name: string
   state: string
   url?: string
-}
-
-export interface NextActionContextProposal {
-  kind: string
-  target_id: string
-  target_title: string
-  tier_label: string
-  justification: string
-  source: string
-  proposed_by: string
-  created_at: string
-}
-
-export interface NextActionMonitorOrigin {
-  kind: string
-  summary: string
-  source_url?: string
-  observed_at?: string
 }
 
 // One attempt of a verify order's disposition set. The client copies the

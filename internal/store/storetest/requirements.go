@@ -66,6 +66,7 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 	t.Helper()
 	runDocumentEventPages(t, factory)
 	runContextEligibility(t, factory)
+	runSourcedTaskContextAttachment(t, factory)
 	RunDocumentTitleConformance(t, factory)
 
 	t.Run("requirement and system design archive lifecycle", func(t *testing.T) {

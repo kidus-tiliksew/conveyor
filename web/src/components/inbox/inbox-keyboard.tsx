@@ -23,11 +23,6 @@ export function useShortcutChoice() {
   return useContext(ShortcutChoice)
 }
 
-// What c binds to for a context_proposal: the checklist's Apply, which marks
-// itself while it renders enabled (req-operator-next-action AC-2.11;
-// component-next-action invariant 38).
-export const CONTEXT_APPLY_SHORTCUT = 'context-proposal:apply'
-
 // The first choice whose button renders enabled, matching the rules each
 // choice row applies: the gate's one-act merge needs only the capability (its
 // button opens the merge confirmation), and every other choice also needs a
@@ -43,7 +38,7 @@ export function shortcutChoiceId(action: NextAction) {
   // a failed or stuck check is taken only from its own button
   // (req-operator-next-action AC-2.11; DEC-119(1)).
   if (action.kind === 'check_hold') return null
-  if (action.kind === 'context_proposal' && action.details?.context_proposals?.length) return CONTEXT_APPLY_SHORTCUT
+
   // At merge_approval an allowed merge is the primary wherever the server
   // lists it, and c opens its merge confirmation as a click does
   // (req-operator-next-action AC-2.11; component-next-action invariant 38).

@@ -215,6 +215,79 @@ func (s *Store) UpdateTaskContext(ctx context.Context, taskID string, change sto
 	return store.TaskContextForTask(ctx, s, taskID)
 }
 
+func (s *Store) AttachSourcedTaskContext(ctx context.Context, taskID string, attachments []store.SourcedTaskContextAttachment) ([]store.SourcedTaskContextAttachment, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AttachSourcedTaskContext")
+	normalized, err := store.NormalizeSourcedAttachments(attachments)
+	if err != nil {
+		return nil, err
+	}
+	var appended []store.SourcedTaskContextAttachment
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		var state string
+		if err := tx.QueryRow(ctx, `SELECT state FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), taskID).Scan(&state); err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		if core.TaskTerminal(core.TaskState(state)) {
+			return store.ErrTaskTerminal
+		}
+		appended, err = attachSourcedTaskContextTx(ctx, tx, q, taskID, normalized)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("attach sourced task context: %w", err)
+	}
+	return appended, nil
+}
+
+// attachSourcedTaskContextTx appends sourced attachments on an open transaction.
+// The caller holds the task lock when the public method is the caller.
+func attachSourcedTaskContextTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID string, attachments []store.SourcedTaskContextAttachment) ([]store.SourcedTaskContextAttachment, error) {
+	requirements := make([]string, 0)
+	designs := make([]string, 0)
+	for _, item := range attachments {
+		if item.Kind == store.TaskContextKindRequirement {
+			requirements = append(requirements, item.ID)
+		} else {
+			designs = append(designs, item.ID)
+		}
+	}
+	versions, err := validateTaskContextTx(ctx, tx, workspace(ctx), store.TaskContextInput{RequirementIDs: requirements, DesignIDs: designs})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.ListEvents(ctx, db.ListEventsParams{TaskID: pgtype.Text{String: taskID, Valid: true}, WorkspaceID: workspace(ctx)})
+	if err != nil {
+		return nil, err
+	}
+	events := make([]core.Event, len(rows))
+	for i := range rows {
+		events[i] = eventFromDB(rows[i])
+	}
+	activeRequirements, activeDesigns := store.ActiveTaskContextReferences(events)
+	appended := make([]store.SourcedTaskContextAttachment, 0)
+	now := time.Now().UTC()
+	for _, item := range attachments {
+		if store.SourcedAttachmentActive(activeRequirements, activeDesigns, item) {
+			continue
+		}
+		version := versions.Requirements[item.ID]
+		kind := store.TaskContextRequirementAdded
+		if item.Kind == store.TaskContextKindSystemDesign {
+			version = versions.Designs[item.ID]
+			kind = store.TaskContextDesignAdded
+			activeDesigns[item.ID] = version
+		} else {
+			activeRequirements[item.ID] = true
+		}
+		event := core.Event{TaskID: taskID, Kind: kind, At: now, Payload: core.JSONPayload(store.SourcedAttachmentPayload(item.Kind, item.ID, version, item.Source, item.Justification))}
+		if err := insertEvent(ctx, q, event); err != nil {
+			return nil, err
+		}
+		appended = append(appended, item)
+	}
+	return appended, nil
+}
+
 func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution store.SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AttachSubmissionGovernance")
 	attached := make([]core.TaskDesignContext, 0)

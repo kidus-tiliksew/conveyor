@@ -892,7 +892,15 @@ func (s *Store) FinalizePlanningSession(ctx context.Context, request store.Plann
 		return core.PlanningSession{}, err
 	}
 	var session core.PlanningSession
-	err := s.documentTx(ctx, func(tx *sql.Tx) error {
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		if request.TaskID != "" {
+			if err := s.lockTaskOperation(ctx, tx, documentWorkspace(ctx), request.TaskID); err != nil {
+				return err
+			}
+		}
+		if err := lockDocumentCorpusTx(ctx, tx, documentWorkspace(ctx)); err != nil {
+			return err
+		}
 		if err := documentParent(ctx, tx, "requirements", request.RequirementID); err != nil {
 			return err
 		}
@@ -970,6 +978,12 @@ func (s *Store) FinalizePlanningSession(ctx context.Context, request store.Plann
 		}
 		if session.RequirementContextID == "" || session.ProducedTaskID == "" {
 			return nil
+		}
+		if _, err = attachSourcedTaskContextTx(ctx, tx, session.ProducedTaskID, []store.SourcedTaskContextAttachment{{
+			Kind: store.TaskContextKindRequirement, ID: session.RequirementContextID,
+			Source: store.TaskContextSourcePlanning, Justification: store.PlanningContextJustification,
+		}}); err != nil {
+			return err
 		}
 		if _, linkErr := getTaskContextProposalTx(ctx, tx, session.ProducedTaskID, core.TaskContextProposalRequirement, session.RequirementContextID, true); linkErr == nil {
 			return nil

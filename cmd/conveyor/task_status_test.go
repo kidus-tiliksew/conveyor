@@ -340,8 +340,8 @@ func TestTaskStatusPrintsRealServerCitedProposal(t *testing.T) {
 		t.Fatalf("task status names /v1/documents/:\n%s", text)
 	}
 
-	// A context-only task prints the context row and its task-context routes
-	// (req-intake-and-triage AC-7.3).
+	// A historical pending proposal selects no context_proposal row
+	// (component-next-action invariant 12).
 	const contextTask = "261015-ctxonl"
 	if err = st.CreateTask(ctx, core.Task{ID: contextTask, Workspace: "demo", Repo: "conveyor", State: core.TaskRunning}); err != nil {
 		t.Fatal(err)
@@ -354,22 +354,11 @@ func TestTaskStatusPrintsRealServerCitedProposal(t *testing.T) {
 		t.Fatal(err)
 	}
 	contextText := contextOut.String()
-	at = 0
-	for _, line := range []string{
-		"Context proposal\nA context proposal is waiting for a decision.\n",
-		"question:      Confirm or dismiss the proposed context?",
-		"  - Confirm Claim wait (System Design): Attaches the proposed context to this task.",
-		"      cli: conveyor task context confirm " + contextTask + " system_design component-claim-wait",
-		"  - Dismiss Claim wait (System Design): Dismisses the proposed context.",
-		"      cli: conveyor task context dismiss " + contextTask + " system_design component-claim-wait",
-		"if ignored:    The proposal stays pending.",
-		"kind:          context_proposal",
-	} {
-		index := strings.Index(contextText[at:], line)
-		if index < 0 {
-			t.Fatalf("missing or out of order %q after offset %d in:\n%s", line, at, contextText)
-		}
-		at += index + len(line)
+	if strings.Contains(contextText, "context_proposal") || strings.Contains(contextText, "conveyor task context confirm") || strings.Contains(contextText, "conveyor task context dismiss") {
+		t.Fatalf("historical proposal still drives next action:\n%s", contextText)
+	}
+	if !strings.Contains(contextText, "kind:") {
+		t.Fatalf("task status printed no kind:\n%s", contextText)
 	}
 }
 
