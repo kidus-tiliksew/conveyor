@@ -256,6 +256,13 @@ func main() {
 		// (component-runtime, Start-up checks and background loops).
 		startupWorkspaceIDs = workspaceIDs
 		startupChecks.RunDrift(ctx, startupWorkspaceIDs)
+		for _, workspaceID := range workspaceIDs {
+			repairCtx := store.WithWorkspace(store.WithActor(ctx, store.SystemActor("startup-check")), workspaceID)
+			if repairErr := st.CloseArchivedSystemDesignDrift(repairCtx); repairErr != nil {
+				log.Printf("close archived system design drift workspace=%s: %v", workspaceID, repairErr)
+			}
+		}
+
 		// The peer check's first statement runs before the runtime's first
 		// catch-up and before the server serves, so every first read follows
 		// the marks it holds; a failure is logged and the next check retries.

@@ -122,6 +122,9 @@ func (m *memory) setSystemDesignArchived(ctx context.Context, id, actor string, 
 		return &DocumentRestoreConflict{DocumentID: id}
 	}
 	if document.Archived == archived {
+		if archived {
+			m.closeOpenSystemDesignDriftLocked(ctx, id, time.Now().UTC())
+		}
 		return nil
 	}
 	accepted := []string{}
@@ -154,7 +157,11 @@ func (m *memory) setSystemDesignArchived(ctx context.Context, id, actor string, 
 		"actor": actor, "at": now, "superseded_by": accepted,
 	}
 	m.appendEventLocked(ctx, core.Event{Kind: kind, Payload: core.JSONPayload(payload)})
+	if archived {
+		m.closeOpenSystemDesignDriftLocked(ctx, id, now)
+	}
 	return nil
+
 }
 
 func (m *memory) ProposeSystemDesignVersion(ctx context.Context, version core.SystemDesignVersion) (core.SystemDesignVersion, error) {
@@ -278,7 +285,8 @@ func (m *memory) ConfirmSystemDesignVersion(ctx context.Context, documentID stri
 		m.appendEventLocked(ctx, core.Event{Kind: SystemDesignTitleChangedEvent, Payload: core.JSONPayload(SystemDesignTitleChangedPayload(workspace, documentID, previousTitle, title, version, actor.ID))})
 	}
 	m.recomputeDecisionSweepsForDocumentLocked(ctx, core.DecisionSweepTierSystemDesign, documentID, confirmed.Content)
-	m.reconcileConfirmedSystemDesignDriftLocked(ctx, documentID, version, confirmed.CreatedAt, now)
+	m.reconcileConfirmedSystemDesignDriftLocked(ctx, documentID, version, now)
+
 	m.activatePendingDesignContextLocked(ctx, workspace, documentID, version)
 	return document, confirmed, nil
 }

@@ -40,6 +40,9 @@ type firstParentForge struct {
 	// unlisted answers GET commits/<sha> for a commit below the window with
 	// its parents. An unscripted one is an error.
 	unlisted map[string][]string
+	// head is the GET commits/<base> body. Empty means the windowObservations
+	// helper still answers the synthetic window-head.
+	head     string
 	requests []string
 }
 
@@ -71,6 +74,10 @@ func (f *firstParentForge) run(_ context.Context, args ...string) ([]byte, error
 			return []byte(detail), nil
 		}
 	}
+	if f.head != "" && len(args) > 3 && strings.HasSuffix(args[3], "/commits/main") {
+		return []byte(f.head), nil
+	}
+
 	for sha, parents := range f.unlisted {
 		if strings.HasSuffix(args[3], "/commits/"+sha) {
 			return []byte(listedCommit(sha, "older than the window", parents...)), nil
@@ -227,16 +234,18 @@ func TestGitHubSourceLaggingLookupOnSecondParentIsNotADirectPush(t *testing.T) {
 		if forge.ancestryReads() != 0 {
 			t.Fatalf("a branch cut at the chain's stop needs no ancestry read: %v", forge.requests)
 		}
-		// Reconciliation still looks each one up.
-		for _, sha := range []string{"merge", "branch-head", "branch-first"} {
-			if forge.requested("/commits/"+sha+"/pulls") != 1 {
-				t.Fatalf("no pull lookup for %s: %v", sha, forge.requests)
-			}
+		// Reconciliation looks each listed commit up; the merge also looks up
+		// its second parent when the first-parent listing is empty.
+		if forge.requested("/commits/merge/pulls") != 1 || forge.requested("/commits/branch-first/pulls") != 1 {
+			t.Fatalf("listed pull lookups: %v", forge.requests)
+		}
+		if n := forge.requested("/commits/branch-head/pulls"); n != 2 {
+			t.Fatalf("branch-head pulls=%d want 2, requests=%v", n, forge.requests)
 		}
 	})
-	// An unrecorded merge is the one change: its first-parent comparison
-	// holds the whole branch, so skipping the branch commits loses nothing.
-	t.Run("unrecorded merge stays visible with the branch's diff", func(t *testing.T) {
+	taskPull := `{"number":9,"html_url":"https://example/pr/9","merged_at":"2026-11-05T11:00:00Z","merged_by":{"login":"operator"},"merge_commit_sha":"merge","head":{"ref":"conveyor/task-known","sha":"branch-head"}}`
+	green := `{"check_runs":[{"id":1,"name":"ci","html_url":"https://example/check/1","conclusion":"success","run_attempt":1}]}`
+	t.Run("unrecorded merge with no second-parent pulls stays a direct push", func(t *testing.T) {
 		forge := &firstParentForge{commits: commits}
 		var audits []suppressedAudit
 		observations, err := windowObservations(t.Context(), firstParentSource(forge, &audits), time.Now().Add(-time.Hour))
@@ -250,6 +259,73 @@ func TestGitHubSourceLaggingLookupOnSecondParentIsNotADirectPush(t *testing.T) {
 			t.Fatalf("merge lost its comparison: requests=%v observation=%+v", forge.requests, observations[0])
 		}
 	})
+	t.Run("second-parent task PR at the approved head is lineaged", func(t *testing.T) {
+		forge := &firstParentForge{
+			commits: commits,
+			pulls:   map[string]string{"branch-head": "[" + taskPull + "]"},
+			details: map[int]string{9: taskPull},
+			checks:  map[string]string{"merge": green},
+		}
+		var audits []suppressedAudit
+		source := firstParentSource(forge, &audits)
+		source.ReconcileMerged = func(_ context.Context, id string, pr githubtrigger.PullRequest) (bool, error) {
+			return id == "known" && pr.HeadSHA == "branch-head" && pr.MergeCommitSHA == "merge", nil
+		}
+		observations, err := windowObservations(t.Context(), source, time.Now().Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, observation := range observations {
+			switch observation.Kind {
+			case DirectPush, ExternalPRMerge, Revert:
+				t.Fatalf("lineaged merge observed as %s:%s", observation.Kind, observation.OccurrenceID)
+			}
+		}
+
+		if !slices.Contains(audits, suppressedAudit{"outside_first_parent", "branch-head"}) || !slices.Contains(audits, suppressedAudit{"outside_first_parent", "branch-first"}) {
+			t.Fatalf("audits=%+v", audits)
+		}
+	})
+	t.Run("stale approved head is an external pull-request merge", func(t *testing.T) {
+		forge := &firstParentForge{
+			commits: commits,
+			pulls:   map[string]string{"branch-head": "[" + taskPull + "]"},
+			details: map[int]string{9: taskPull},
+		}
+		var audits []suppressedAudit
+		source := firstParentSource(forge, &audits)
+		source.ReconcileMerged = func(_ context.Context, id string, pr githubtrigger.PullRequest) (bool, error) {
+			return id == "known" && pr.HeadSHA == "approved-later" && pr.MergeCommitSHA == "merge", nil
+		}
+		observations, err := windowObservations(t.Context(), source, time.Now().Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := observedOccurrences(observations); !reflect.DeepEqual(got, []string{"external_pr_merge:pr:9"}) {
+			t.Fatalf("observations=%v", got)
+		}
+	})
+	t.Run("wrong merge commit sha is not lineaged", func(t *testing.T) {
+		wrong := `{"number":9,"html_url":"https://example/pr/9","merged_at":"2026-11-05T11:00:00Z","merged_by":{"login":"operator"},"merge_commit_sha":"other-merge","head":{"ref":"conveyor/task-known","sha":"branch-head"}}`
+		forge := &firstParentForge{
+			commits: commits,
+			pulls:   map[string]string{"branch-head": "[" + wrong + "]"},
+			details: map[int]string{9: wrong},
+		}
+		var audits []suppressedAudit
+		source := firstParentSource(forge, &audits)
+		source.ReconcileMerged = func(_ context.Context, id string, pr githubtrigger.PullRequest) (bool, error) {
+			return id == "known" && pr.HeadSHA == "branch-head" && pr.MergeCommitSHA == "merge", nil
+		}
+		observations, err := windowObservations(t.Context(), source, time.Now().Add(-time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := observedOccurrences(observations); !reflect.DeepEqual(got, []string{"external_pr_merge:pr:9"}) {
+			t.Fatalf("observations=%v", got)
+		}
+	})
+
 }
 
 // A fast-forward onto a recorded head leaves that head on first-parent
@@ -696,13 +772,15 @@ func TestFirstParentHistory(t *testing.T) {
 		return listed
 	}
 	for _, test := range []struct {
-		name      string
-		commits   []githubCommit
-		ancestors map[string]bool
-		unlisted  map[string]string
-		want      []string
-		reads     int
+		name       string
+		commits    []githubCommit
+		windowHead githubCommit
+		ancestors  map[string]bool
+		unlisted   map[string]string
+		want       []string
+		reads      int
 	}{
+
 		{name: "empty"},
 		{name: "root commit", commits: []githubCommit{commit("root")}, want: []string{"root"}},
 		{name: "linear", commits: []githubCommit{commit("c", "b"), commit("b", "a"), commit("a", "unlisted")}, want: []string{"a", "b", "c"}},
@@ -778,6 +856,18 @@ func TestFirstParentHistory(t *testing.T) {
 			commits: []githubCommit{commit("a", "b"), commit("b", "a", "c"), commit("c", "c")},
 			want:    []string{"a", "b", "c"},
 		},
+		{
+			name:       "window head starts the walk when a newer second parent is listed first",
+			commits:    []githubCommit{commit("s", "task", "main-before"), commit("m", "main-before", "s")},
+			windowHead: commit("m", "main-before", "s"),
+			want:       []string{"m"},
+		},
+		{
+			name:       "unlisted window head with parents excludes the second-parent commit",
+			commits:    []githubCommit{commit("s", "task", "main-before")},
+			windowHead: commit("m", "main-before", "s"),
+			want:       []string{"m"},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			reads := 0
@@ -797,7 +887,8 @@ func TestFirstParentHistory(t *testing.T) {
 						t.Errorf("unscripted commit read: %s", sha)
 					}
 					return parent, parent != "", nil
-				})
+				}, test.windowHead)
+
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -830,7 +921,8 @@ func TestFirstParentHistoryStopsAtTheReadBound(t *testing.T) {
 		func(_ context.Context, sha string) (string, bool, error) {
 			reads++
 			return sha + "'", true, nil
-		})
+		}, githubCommit{})
+
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -840,4 +932,67 @@ func TestFirstParentHistoryStopsAtTheReadBound(t *testing.T) {
 	if _, visible := history["hidden"]; !visible {
 		t.Fatalf("the open commit was dropped at the bound: %v", history)
 	}
+}
+
+func datedListedCommit(sha, message, date string, parents ...string) string {
+	quoted := make([]string, 0, len(parents))
+	for _, parent := range parents {
+		quoted = append(quoted, fmt.Sprintf(`{"sha":%q}`, parent))
+	}
+	return fmt.Sprintf(`{"sha":%q,"html_url":"https://example/%s","parents":[%s],"commit":{"message":%q,"committer":{"date":%q}}}`,
+		sha, sha, strings.Join(quoted, ","), message, date)
+}
+
+func assertSecondParentUnobserved(t *testing.T, audits []suppressedAudit, observations []Observation, nextTip, syncSHA, mergeSHA string) {
+	t.Helper()
+	if !slices.Contains(audits, suppressedAudit{"outside_first_parent", syncSHA}) {
+		t.Fatalf("missing outside_first_parent audit for %s: %+v", syncSHA, audits)
+	}
+	for _, observation := range observations {
+		if observation.CommitSHA == syncSHA {
+			t.Fatalf("second-parent commit observed: %+v", observation)
+		}
+	}
+	if nextTip != mergeSHA {
+		t.Fatalf("NextTip=%s want %s", nextTip, mergeSHA)
+	}
+}
+
+func TestGitHubSourceNewerDatedSecondParentIsOutsideFirstParent(t *testing.T) {
+	syncSHA, mergeSHA := "sync", "merge"
+	merge := datedListedCommit(mergeSHA, "Merge pull request #9", "2026-11-05T11:00:00Z", "main-before", syncSHA)
+	syncCommit := datedListedCommit(syncSHA, "Merge remote-tracking branch 'origin/main' into conveyor/task-x", "2026-11-05T12:00:00Z", "task-head", "main-before")
+	t.Run("listed merge head", func(t *testing.T) {
+		forge := &firstParentForge{
+			commits: []string{syncCommit, merge},
+			head:    merge,
+		}
+		var audits []suppressedAudit
+		source := firstParentSource(forge, &audits)
+		source.MergeCommitState = func(_ context.Context, _, sha string, _ time.Time) (MergeState, string, error) {
+			if sha == mergeSHA {
+				return MergeRecorded, "t1", nil
+			}
+			return MergeNone, "", nil
+		}
+		read, err := source.Observations(t.Context(), ReadFrom{Since: time.Now().Add(-time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSecondParentUnobserved(t, audits, read.Observations, read.NextTip, syncSHA, mergeSHA)
+	})
+	t.Run("unlisted merge head", func(t *testing.T) {
+		forge := &firstParentForge{
+			commits:  []string{syncCommit},
+			head:     merge,
+			unlisted: map[string][]string{mergeSHA: {"main-before", syncSHA}},
+		}
+		var audits []suppressedAudit
+		source := firstParentSource(forge, &audits)
+		read, err := source.Observations(t.Context(), ReadFrom{Since: time.Now().Add(-time.Hour)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertSecondParentUnobserved(t, audits, read.Observations, read.NextTip, syncSHA, mergeSHA)
+	})
 }

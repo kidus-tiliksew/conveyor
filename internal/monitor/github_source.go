@@ -339,7 +339,8 @@ func (s GitHubSource) Observations(ctx context.Context, from ReadFrom) (Read, er
 		seen[key] = struct{}{}
 		observations = append(observations, observation)
 	}
-	firstParent, ancestryErr := firstParentHistory(ctx, commits, s.isAncestor, s.firstParentOf)
+	firstParent, ancestryErr := firstParentHistory(ctx, commits, s.isAncestor, s.firstParentOf, listing.head)
+
 	if ancestryErr != nil {
 		return Read{}, ancestryErr
 	}
@@ -406,6 +407,55 @@ func (s GitHubSource) Observations(ctx context.Context, from ReadFrom) (Read, er
 			}
 			continue
 		}
+		if !lineaged && len(commit.Parents) == 2 && len(pulls) == 0 {
+			extra, extraErr := s.pulls(ctx, commit.Parents[1].SHA)
+			if extraErr != nil {
+				return Read{}, extraErr
+			}
+			pulls = extra
+			for _, pull := range extra {
+				if pull.MergedAt == nil {
+					continue
+				}
+				var taskID string
+				ok := false
+				if resolveTask != nil {
+					resolvedID, resolved, resolveErr := resolveTask(ctx, pull.Head.Ref, pull.Number)
+					if resolveErr != nil {
+						return Read{}, resolveErr
+					}
+					taskID, ok = resolvedID, resolved
+				}
+				if !ok {
+					continue
+				}
+				if s.ReconcileMerged == nil {
+					continue
+				}
+				detail, err := s.mergedPull(ctx, pull.Number)
+				if err != nil {
+					return Read{}, err
+				}
+				if detail.MergedAt == nil || detail.Number != pull.Number || detail.Head.SHA != pull.Head.SHA || detail.Head.Ref != pull.Head.Ref {
+					continue
+				}
+				if strings.TrimSpace(detail.MergeCommitSHA) != commit.SHA || strings.TrimSpace(detail.Head.SHA) != commit.Parents[1].SHA {
+					continue
+				}
+				lineaged, err = s.ReconcileMerged(ctx, taskID, githubtrigger.PullRequest{
+					Number: detail.Number, URL: detail.HTMLURL, State: "closed", Merged: true,
+					HeadSHA: detail.Head.SHA, HeadRef: detail.Head.Ref,
+					MergedBy: strings.TrimSpace(detail.MergedBy.Login), MergeCommitSHA: strings.TrimSpace(detail.MergeCommitSHA),
+				})
+				if err != nil {
+					return Read{}, err
+				}
+				if lineaged {
+					break
+				}
+			}
+		}
+
 		hints, hintsSkipped, hintsErr := s.commitHints(ctx, commit.SHA)
 		if hintsErr != nil {
 			return Read{}, hintsErr
@@ -565,6 +615,7 @@ type commitListing struct {
 	fromTip bool
 	// windowHead is the branch head read before a window listing.
 	windowHead string
+	head       githubCommit
 }
 
 // nextTip returns the commit the tip may move to: the branch head, or the first
@@ -580,13 +631,18 @@ func (l commitListing) nextTip(firstParent, deferred map[string]struct{}) string
 	if len(l.commits) == 0 {
 		return l.windowHead
 	}
+	start := l.windowHead
+	if start == "" {
+		start = l.commits[0].SHA
+	}
 	listed := make(map[string]githubCommit, len(l.commits))
 	for _, commit := range l.commits {
 		listed[commit.SHA] = commit
 	}
 	chained := make(map[string]struct{}, len(l.commits))
 	var chain []githubCommit
-	for sha := l.commits[0].SHA; ; {
+	for sha := start; ; {
+
 		commit, isListed := listed[sha]
 		if _, visited := chained[sha]; !isListed || visited {
 			break
@@ -613,6 +669,9 @@ func (l commitListing) nextTip(firstParent, deferred map[string]struct{}) string
 		}
 	}
 	if oldest < 0 {
+		if l.windowHead != "" {
+			return l.windowHead
+		}
 		return l.commits[0].SHA
 	}
 	if oldest+1 < len(chain) {
@@ -697,7 +756,8 @@ func (s GitHubSource) listWindow(ctx context.Context, since time.Time) (commitLi
 		}
 		commits = append(commits, batch...)
 		if len(batch) < 100 {
-			return commitListing{commits: commits, windowHead: head.SHA}, nil
+			return commitListing{commits: commits, windowHead: head.SHA, head: head}, nil
+
 		}
 	}
 }
@@ -836,6 +896,7 @@ const unlistedFirstParentReads = 16
 func firstParentHistory(ctx context.Context, commits []githubCommit,
 	isAncestor func(ctx context.Context, candidate, descendant string) (bool, error),
 	firstParentOf func(ctx context.Context, sha string) (string, bool, error),
+	windowHead githubCommit,
 ) (map[string]struct{}, error) {
 	listed := make(map[string]githubCommit, len(commits))
 	unique := make([]githubCommit, 0, len(commits))
@@ -843,6 +904,11 @@ func firstParentHistory(ctx context.Context, commits []githubCommit,
 		if _, duplicate := listed[commit.SHA]; !duplicate {
 			listed[commit.SHA] = commit
 			unique = append(unique, commit)
+		}
+	}
+	if windowHead.SHA != "" {
+		if _, ok := listed[windowHead.SHA]; !ok && len(windowHead.Parents) > 0 {
+			listed[windowHead.SHA] = windowHead
 		}
 	}
 	history := make(map[string]struct{}, len(unique))
@@ -857,6 +923,12 @@ func firstParentHistory(ctx context.Context, commits []githubCommit,
 	}
 	reads := len(unique) + unlistedFirstParentReads
 	next := unique[0].SHA
+	if windowHead.SHA != "" {
+		if _, ok := listed[windowHead.SHA]; ok {
+			next = windowHead.SHA
+		}
+	}
+
 	for {
 		stop := ""
 		for sha := next; ; {

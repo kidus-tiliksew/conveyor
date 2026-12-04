@@ -140,6 +140,9 @@ func TestExternalMergeAndRevertRaiseGovernedDocumentDrift(t *testing.T) {
 						return []byte(fmt.Sprintf(`[{"sha":"observed-sha","html_url":"https://github.com/kidus-tiliksew/conveyor/commit/observed-sha","parents":[{"sha":"first-parent"},{"sha":"feature-head"}],"commit":{"message":%q,"committer":{"date":"2026-09-15T14:08:33Z"}}}]`, test.message)), nil
 					case strings.Contains(request, "/commits/observed-sha/pulls"):
 						return []byte(test.pulls), nil
+					case strings.Contains(request, "/commits/feature-head/pulls"):
+						return []byte(`[]`), nil
+
 					case strings.Contains(request, "/compare/first-parent...observed-sha"):
 						compares++
 						return []byte(`{"files":[{"filename":"internal/monitor/types.go"},{"filename":"web/src/app.tsx"}]}`), nil
@@ -1121,7 +1124,8 @@ func TestLaggingSecondParentLookupFilesNoTaskOrDrift(t *testing.T) {
 			request := strings.Join(args, " ")
 			switch {
 			case strings.HasSuffix(args[3], "/commits/main"):
-				return []byte(`{"sha":"branch-head"}`), nil
+				return []byte(`{"sha":"window-head"}`), nil
+
 			case strings.HasSuffix(args[3], "...main"):
 				return []byte(`{"status":"diverged"}`), nil
 			case strings.Contains(request, "/commits -f"):

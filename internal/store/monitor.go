@@ -388,12 +388,12 @@ func (m *memory) RecordDrift(ctx context.Context, drift monitor.Drift) (monitor.
 	return drift, true, nil
 }
 
-func (m *memory) reconcileConfirmedSystemDesignDriftLocked(ctx context.Context, documentID string, version int, proposedAt, resolvedAt time.Time) {
+func (m *memory) reconcileConfirmedSystemDesignDriftLocked(ctx context.Context, documentID string, version int, resolvedAt time.Time) {
 	workspace := workspaceOrDefault(ctx, "")
 	prefix := workspace + "\x00"
 	for key, drift := range m.monitorDrift {
 		if !strings.HasPrefix(key, prefix) || drift.Kind != monitor.LineagedMerge || drift.SystemDesignID != documentID ||
-			drift.SystemDesignVersion >= version || !drift.ResolvedAt.IsZero() || !drift.DetectedAt.Before(proposedAt) {
+			drift.SystemDesignVersion >= version || !drift.ResolvedAt.IsZero() {
 			continue
 		}
 		drift.Outcome, drift.ResolvedAt = "design_document_updated", resolvedAt
@@ -407,6 +407,43 @@ func (m *memory) reconcileConfirmedSystemDesignDriftLocked(ctx context.Context, 
 			"outcome": drift.Outcome, "resolved_at": drift.ResolvedAt, "confirmed_version": version,
 		})})
 	}
+}
+
+func (m *memory) closeOpenSystemDesignDriftLocked(ctx context.Context, documentID string, resolvedAt time.Time) {
+	workspace := workspaceOrDefault(ctx, "")
+	prefix := workspace + "\x00"
+	for key, drift := range m.monitorDrift {
+		if !strings.HasPrefix(key, prefix) || drift.SystemDesignID != documentID || !drift.ResolvedAt.IsZero() {
+			continue
+		}
+		drift.Outcome, drift.ResolvedAt = "document_archived", resolvedAt
+		m.monitorDrift[key] = drift
+		m.appendEventLocked(ctx, core.Event{TaskID: drift.TaskID, Kind: "monitor.drift_reconciled", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+			"drift_id": drift.ID, "outcome": drift.Outcome, "resolved_at": drift.ResolvedAt,
+			"document_id": documentID,
+		})})
+		m.appendEventLocked(ctx, core.Event{Kind: "system_design.drift_resolved", At: resolvedAt, Payload: core.JSONPayload(map[string]any{
+			"workspace_id": workspace, "document_id": documentID, "drift_id": drift.ID,
+			"outcome": drift.Outcome, "resolved_at": drift.ResolvedAt,
+		})})
+	}
+}
+
+func (m *memory) CloseArchivedSystemDesignDrift(ctx context.Context) error {
+	if _, err := RequireActor(ctx); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	workspace := workspaceOrDefault(ctx, "")
+	now := time.Now().UTC()
+	for key, document := range m.systemDesigns {
+		if key.workspace != workspace || !document.Archived {
+			continue
+		}
+		m.closeOpenSystemDesignDriftLocked(ctx, document.ID, now)
+	}
+	return nil
 }
 
 func (m *memory) ResolveDrift(ctx context.Context, id, outcome, requirementID string) (monitor.Drift, error) {
