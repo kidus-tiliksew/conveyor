@@ -2,6 +2,8 @@ package httpapi
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -676,5 +678,77 @@ func requireServedRiskAnswer(t *testing.T, text string) {
 	requireOKHTTP(t, json.Unmarshal([]byte(text), &answer))
 	if rules := requireServedRiskRating(t, answer.Rating); rules != 1 || answer.Rating["covered_path_count"] != float64(2) {
 		t.Fatalf("submit_risk_rating answer = %s", text)
+	}
+}
+
+// TestReadReviewMaterialPagesTheHeadRiskSubject pages the stored head risk
+// comparison and description, never the task's later reviewed head, and
+// refuses a plan-subject risk order (component-work-orders invariant 68).
+func TestReadReviewMaterialPagesTheHeadRiskSubject(t *testing.T) {
+	f := newRiskOrderFixture(t)
+	diff := "diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml\n" + strings.Repeat("+RISK-DIFF-SENTINEL line\n", 5000)
+	f.service.ReviewDiffBetween = func(_ context.Context, repo, baseline, head string) (string, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		f.diffArgs = append(f.diffArgs, [3]string{repo, baseline, head})
+		return diff, nil
+	}
+	f.claim(t, f.headOrder, "head-rater", "rater-model")
+
+	var assembled strings.Builder
+	offset := 0
+	for {
+		text, isError := mcpToolCall(t, f.handler, "operator-token", "read_review_material", map[string]any{"workspace_id": "alpha", "work_order_id": f.headOrder, "session_id": "head-rater", "part": "diff", "byte_offset": float64(offset)})
+		if isError {
+			t.Fatal(text)
+		}
+		var page struct {
+			BaselineSHA    string `json:"baseline_sha"`
+			HeadSHA        string `json:"head_sha"`
+			Scope          string `json:"scope"`
+			Text           string `json:"text"`
+			TotalBytes     int    `json:"total_bytes"`
+			NextByteOffset *int   `json:"next_byte_offset"`
+		}
+		requireOKHTTP(t, json.Unmarshal([]byte(text), &page))
+		if page.BaselineSHA != riskBase || page.HeadSHA != riskHead || page.Scope != config.RefreshReviewFull {
+			t.Fatalf("page comparison=%s...%s scope=%s", page.BaselineSHA, page.HeadSHA, page.Scope)
+		}
+		assembled.WriteString(page.Text)
+		if page.NextByteOffset == nil {
+			if assembled.Len() != page.TotalBytes {
+				t.Fatalf("reassembled %d bytes, want %d", assembled.Len(), page.TotalBytes)
+			}
+			break
+		}
+		offset = *page.NextByteOffset
+	}
+	if assembled.String() != diff {
+		t.Fatalf("reassembled %d bytes, want %d", assembled.Len(), len(diff))
+	}
+	f.mu.Lock()
+	calls := append([][3]string(nil), f.diffArgs...)
+	f.mu.Unlock()
+	if len(calls) == 0 || calls[0] != [3]string{"org/conveyor", riskBase, riskHead} {
+		t.Fatalf("diff reads = %v", calls)
+	}
+
+	sum := sha256.Sum256([]byte(riskPRBodySentinel))
+	text, isError := mcpToolCall(t, f.handler, "operator-token", "read_review_material", map[string]any{"workspace_id": "alpha", "work_order_id": f.headOrder, "session_id": "head-rater", "part": "pull_request_description", "pull_request_description_sha256": hex.EncodeToString(sum[:])})
+	if isError {
+		t.Fatal(text)
+	}
+	var description struct {
+		Text              string `json:"text"`
+		DescriptionSHA256 string `json:"pull_request_description_sha256"`
+	}
+	requireOKHTTP(t, json.Unmarshal([]byte(text), &description))
+	if description.Text != riskPRBodySentinel || description.DescriptionSHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("description page = %+v", description)
+	}
+
+	f.claim(t, f.planOrder, "plan-rater", "rater-model")
+	if text, isError := mcpToolCall(t, f.handler, "operator-token", "read_review_material", map[string]any{"workspace_id": "alpha", "work_order_id": f.planOrder, "session_id": "plan-rater", "part": "diff"}); !isError {
+		t.Fatalf("plan risk order served a page: %s", text)
 	}
 }

@@ -19,9 +19,11 @@ import (
 // subject it rates, the plan version for a plan subject, the changed paths
 // and matched path rules stored for a head subject, and the task's frozen
 // risk mode and tier table (req-risk-based-review AC-12.5;
-// component-work-orders invariant 64). A head subject's comparison and diff
-// arrive in the context's review_comparison and diff, read by the review
-// order's reader.
+// component-work-orders invariant 64). A head subject's change_summary, and
+// its diff only when change_summary.diff_inline is true, arrive in the
+// context; otherwise the seat pages both text parts with
+// read_review_material. The comparison and text are read by the review
+// order's reader, never from a later head.
 type RiskContract struct {
 	Subject      core.RiskOrderSubject  `json:"subject"`
 	Plan         *core.SpecVersion      `json:"plan,omitempty"`
@@ -36,19 +38,19 @@ type RiskContract struct {
 // comparison. The contract never falls back to another subject.
 var ErrRiskOrderSubjectUnavailable = errors.New("risk order subject unavailable")
 
-// riskMaterialForOrder reads the exact subject that the risk order stored. A
-// plan subject reads that immutable plan version, never the latest approved
-// plan. A head subject reads the stored base and head through the review
-// order's comparison and diff reader, never a comparison derived from the
-// task's current events.
-func (s *Service) riskMaterialForOrder(ctx context.Context, order core.WorkOrder, task core.Task) (*RiskContract, reviewMaterial, error) {
+// riskSubject reads the exact subject that the risk order stored. A plan
+// subject reads that immutable plan version, never the latest approved plan.
+// A head subject returns the stored comparison, which the review order's
+// reader and read_review_material page; neither derives it from the task's
+// current state (component-work-orders invariant 68).
+func (s *Service) riskSubject(ctx context.Context, task core.Task, order core.WorkOrder) (*RiskContract, dispatch.ReviewComparison, error) {
 	policy := task.SetupContract.Risk
 	if !policy.Enabled() {
-		return nil, reviewMaterial{}, fmt.Errorf("%w: task %s has no frozen risk policy", ErrRiskOrderSubjectUnavailable, task.ID)
+		return nil, dispatch.ReviewComparison{}, fmt.Errorf("%w: task %s has no frozen risk policy", ErrRiskOrderSubjectUnavailable, task.ID)
 	}
 	orders, err := s.Store.ListTaskRiskOrders(ctx, task.ID)
 	if err != nil {
-		return nil, reviewMaterial{}, err
+		return nil, dispatch.ReviewComparison{}, err
 	}
 	var risk *core.RiskOrder
 	for i := range orders {
@@ -58,7 +60,7 @@ func (s *Service) riskMaterialForOrder(ctx context.Context, order core.WorkOrder
 		}
 	}
 	if risk == nil {
-		return nil, reviewMaterial{}, fmt.Errorf("%w: risk order %s has no stored subject", ErrRiskOrderSubjectUnavailable, order.ID)
+		return nil, dispatch.ReviewComparison{}, fmt.Errorf("%w: risk order %s has no stored subject", ErrRiskOrderSubjectUnavailable, order.ID)
 	}
 	contract := &RiskContract{Subject: risk.Subject, ChangedPaths: risk.ChangedPaths, MatchedRules: risk.MatchedRules, Mode: policy.Mode, Tiers: policy.Tiers}
 	if contract.ChangedPaths == nil {
@@ -71,30 +73,45 @@ func (s *Service) riskMaterialForOrder(ctx context.Context, order core.WorkOrder
 	case riskpolicy.RiskSubjectPlan:
 		plan, ok, getErr := s.Store.GetSpecVersion(ctx, task.ID, risk.Subject.PlanVersion)
 		if getErr != nil {
-			return nil, reviewMaterial{}, getErr
+			return nil, dispatch.ReviewComparison{}, getErr
 		}
 		if !ok {
-			return nil, reviewMaterial{}, fmt.Errorf("%w: plan version %d of task %s is not recorded", ErrRiskOrderSubjectUnavailable, risk.Subject.PlanVersion, task.ID)
+			return nil, dispatch.ReviewComparison{}, fmt.Errorf("%w: plan version %d of task %s is not recorded", ErrRiskOrderSubjectUnavailable, risk.Subject.PlanVersion, task.ID)
 		}
 		contract.Plan = &plan
-		return contract, reviewMaterial{}, nil
+		return contract, dispatch.ReviewComparison{}, nil
 	case riskpolicy.RiskSubjectHead:
-		cfg, cfgErr := s.config(ctx)
-		if cfgErr != nil {
-			return nil, reviewMaterial{}, cfgErr
-		}
-		repo, ok := cfg.Repo(task.Repo)
-		if !ok || repo.GitHub == "" {
-			return nil, reviewMaterial{}, fmt.Errorf("%w: repository %s has no GitHub repository to compare head %s with base %s", ErrRiskOrderSubjectUnavailable, task.Repo, risk.Subject.HeadSHA, risk.Subject.BaseSHA)
-		}
-		comparison := dispatch.ReviewComparison{Source: dispatch.ReviewComparisonSourceGitHub, BaselineSHA: risk.Subject.BaseSHA, HeadSHA: risk.Subject.HeadSHA, Scope: config.RefreshReviewFull}
-		material, materialErr := s.reviewMaterialFor(ctx, repo.GitHub, task.Branch, comparison)
-		if materialErr != nil {
-			return nil, reviewMaterial{}, materialErr
-		}
-		return contract, material, nil
+		return contract, dispatch.ReviewComparison{Source: dispatch.ReviewComparisonSourceGitHub, BaselineSHA: risk.Subject.BaseSHA, HeadSHA: risk.Subject.HeadSHA, Scope: config.RefreshReviewFull}, nil
 	}
-	return nil, reviewMaterial{}, fmt.Errorf("%w: risk order %s names no valid subject", ErrRiskOrderSubjectUnavailable, order.ID)
+	return nil, dispatch.ReviewComparison{}, fmt.Errorf("%w: risk order %s names no valid subject", ErrRiskOrderSubjectUnavailable, order.ID)
+}
+
+// riskMaterialForOrder reads the exact subject that the risk order stored. A
+// plan subject reads that immutable plan version, never the latest approved
+// plan. A head subject reads the stored base and head through the review
+// order's comparison and diff reader, never a comparison derived from the
+// task's current events.
+func (s *Service) riskMaterialForOrder(ctx context.Context, order core.WorkOrder, task core.Task) (*RiskContract, reviewMaterial, error) {
+	contract, comparison, err := s.riskSubject(ctx, task, order)
+	if err != nil {
+		return nil, reviewMaterial{}, err
+	}
+	if contract.Subject.Kind() != riskpolicy.RiskSubjectHead {
+		return contract, reviewMaterial{}, nil
+	}
+	cfg, cfgErr := s.config(ctx)
+	if cfgErr != nil {
+		return nil, reviewMaterial{}, cfgErr
+	}
+	repo, ok := cfg.Repo(task.Repo)
+	if !ok || repo.GitHub == "" {
+		return nil, reviewMaterial{}, fmt.Errorf("%w: repository %s has no GitHub repository to compare head %s with base %s", ErrRiskOrderSubjectUnavailable, task.Repo, contract.Subject.HeadSHA, contract.Subject.BaseSHA)
+	}
+	material, materialErr := s.reviewMaterialFor(ctx, repo.GitHub, task.Branch, comparison)
+	if materialErr != nil {
+		return nil, reviewMaterial{}, materialErr
+	}
+	return contract, material, nil
 }
 
 // SubmitRiskRating completes a risk order with a tier and a one-line reason

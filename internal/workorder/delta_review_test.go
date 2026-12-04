@@ -594,3 +594,52 @@ func TestDeltaReviewSeatMaterialFromOrder(t *testing.T) {
 		t.Fatalf("oversized delta diff err=%v", err)
 	}
 }
+
+// A delta seat pages the judged-head comparison its order stored, and the
+// pages reassemble to that text (component-work-orders invariant 68;
+// req-review-gates-evidence AC-13.3).
+func TestDeltaReviewSeatMaterialPagesJudgedHeadComparison(t *testing.T) {
+	f := newDeltaFixture(t, config.LaterRoundReviewDelta)
+	f.judgedThenNextHead(t)
+	f.mustSubmit(t)
+	seats := f.round(t, 2)
+	requireDeltaSeats(t, seats, store.ReviewScopeDelta, deltaJudged, deltaHead)
+	session := "delta-page-review-" + seats[0].ID
+	if _, err := f.service.Claim(f.ctx, seats[0].ID, core.WorkOrderClaim{SessionID: session, ClientToken: "token", ClaimantID: "reviewer", OwnerUserID: "usr-reviewer", Agent: "codex", Model: "reviewer", Lease: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	var compared []string
+	want := "diff " + deltaJudged + "..." + deltaHead + "\n" + strings.Repeat("+a changed line\n", 200)
+	f.service.ReviewDiffBetween = func(_ context.Context, _, baseline, head string) (string, error) {
+		compared = append(compared, baseline+"..."+head)
+		return want, nil
+	}
+	var assembled strings.Builder
+	offset := 0
+	for {
+		page, err := f.service.ReadReviewMaterial(f.ctx, seats[0].ID, session, ReviewMaterialRequest{Part: "diff", ByteOffset: offset, MaxBytes: 600})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.BaselineSHA != deltaJudged || page.HeadSHA != deltaHead || page.Scope != store.ReviewScopeDelta || page.TotalBytes != len(want) {
+			t.Fatalf("page=%+v", page)
+		}
+		if page.ByteOffset != offset {
+			t.Fatalf("page offset=%d, want %d", page.ByteOffset, offset)
+		}
+		assembled.WriteString(page.Text)
+		if page.NextByteOffset == nil {
+			break
+		}
+		offset = *page.NextByteOffset
+		if offset <= page.ByteOffset {
+			t.Fatalf("page did not advance: %d", offset)
+		}
+	}
+	if assembled.String() != want {
+		t.Fatalf("reassembled %d bytes, want %d", assembled.Len(), len(want))
+	}
+	if len(compared) == 0 || compared[0] != deltaJudged+"..."+deltaHead {
+		t.Fatalf("compared=%v", compared)
+	}
+}

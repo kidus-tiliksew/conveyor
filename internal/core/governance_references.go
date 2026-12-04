@@ -288,6 +288,14 @@ func DiffChangedPaths(diff string) []string {
 // decodeDiffPath unquotes one header name and removes its side prefix. It
 // refuses /dev/null, a name without the prefix, and a malformed quoted name.
 func decodeDiffPath(raw, prefix string) (string, bool) {
+	return DecodeDiffPath(raw, prefix)
+}
+
+// DecodeDiffPath unquotes one diff header name and removes its side prefix.
+// It refuses /dev/null, a name without the prefix, and a malformed quoted
+// name. The review change summary uses it, so the summary and
+// DiffChangedPaths decode a path the same way.
+func DecodeDiffPath(raw, prefix string) (string, bool) {
 	path := raw
 	if strings.HasPrefix(raw, `"`) {
 		decoded, err := strconv.Unquote(raw)

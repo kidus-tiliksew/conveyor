@@ -37,6 +37,16 @@ in the same conversation, for its own task, with the operator's own credential
 `model`, or the harness's reported value such as `auto` verbatim when the
 harness does not expose one; never guess a model ID.
 
+For a review order or a head-risk order, take the change from
+`get_work_order`'s `change_summary` first. When `change_summary.diff_inline`
+is true, `diff` is the whole comparison. When it is false, `diff` is empty and
+the change is not: page it with `read_review_material`, passing `part` `diff`,
+an optional `path`, and `byte_offset` 0, then follow `next_byte_offset` until
+it equals `total_bytes`. The pull request description may be cut at 16 KiB;
+page `part` `pull_request_description` with
+`pull_request_description_sha256` from the order. A digest mismatch means the
+description changed, so restart the read.
+
 Every session claims its own order: a person started it in their own
 harness, and Conveyor launches no agent session, so no launcher renews the
 lease or owns a later stage (DEC-131(1)). Every verifier, risk agent, and

@@ -21,7 +21,7 @@ func RiskOrderContract(subject core.RiskOrderSubject, mode riskpolicy.Mode, tier
 	case riskpolicy.RiskSubjectPlan:
 		fmt.Fprintf(&out, "This order rates plan version %d of the task. `risk_order.plan` holds that version. Rate that version, not an earlier or a later one.\n", subject.PlanVersion)
 	case riskpolicy.RiskSubjectHead:
-		fmt.Fprintf(&out, "This order rates head `%s` against base `%s`. `diff` and `review_comparison` compare that head with that base. Rate that change, not a later head.\n", subject.HeadSHA, subject.BaseSHA)
+		fmt.Fprintf(&out, "This order rates head `%s` against base `%s`. `review_comparison` names that comparison, and `change_summary` lists its changed paths. When `change_summary.diff_inline` is true, `diff` holds the comparison. Otherwise `diff` is empty and `read_review_material` pages both text parts. Rate that change, not a later head.\n", subject.HeadSHA, subject.BaseSHA)
 		switch matchedRules {
 		case 0:
 			out.WriteString("\nThe head matched no path rule.\n")

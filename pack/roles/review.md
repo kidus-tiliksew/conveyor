@@ -21,6 +21,16 @@ Method:
   must appear in the authoritative changed-path evidence. If the comparison
   context is unavailable, report the affected finding as unverified; do not
   treat missing context as a successful empty comparison.
+- Read `change_summary` first. It names each changed path, its previous path
+  when renamed or copied, its kind, its added and removed line counts, and its
+  patch size. When `change_summary.diff_inline` is true, `diff` is the whole
+  comparison. When it is false, `diff` is empty and the change is not: page it
+  with `read_review_material` part `diff`, following `next_byte_offset` until
+  it equals `total_bytes`.
+- When your checkout holds both `baseline_sha` and `head_sha`, a local
+  `git diff <baseline_sha>...<head_sha>` may supply the text. Reconcile it
+  against the recorded SHA pair. Otherwise page the change with
+  `read_review_material`.
 <!-- conveyor:delta-round -->
 - When the comparison scope is `delta` and the order's `review_kind` is not
   `refresh`, a complete review panel already judged the baseline commit.

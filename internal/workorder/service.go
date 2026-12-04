@@ -107,6 +107,16 @@ type Context struct {
 	ReviewComparison       *dispatch.ReviewComparison `json:"review_comparison,omitempty"`
 	Diff                   string                     `json:"diff,omitempty"`
 	PullRequestDescription string                     `json:"pull_request_description"`
+	// ChangeSummary lists one entry per changed path of the comparison and
+	// is never cut; DiffInline records whether Diff carries the change text
+	// (component-work-orders invariant 27; DEC-157(1), DEC-157(2)).
+	ChangeSummary *ChangeSummary `json:"change_summary,omitempty"`
+	// PullRequestDescriptionTruncated is true when the delivered description
+	// is a cut prefix, and PullRequestDescriptionSHA256 names the whole
+	// description a page read binds to (component-work-orders invariant 27;
+	// DEC-157(4)).
+	PullRequestDescriptionTruncated bool   `json:"pull_request_description_truncated"`
+	PullRequestDescriptionSHA256    string `json:"pull_request_description_sha256"`
 	// RiskOrder is a risk order's subject, plan version or head paths and
 	// rules, and frozen tier table (req-risk-based-review AC-12.5;
 	// component-work-orders invariant 64).
@@ -1116,6 +1126,7 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 		}
 	}
 	result.Diff, result.ReviewComparison, result.PullRequestDescription = review.diff, review.comparison, review.description
+	result.ChangeSummary = review.summary
 	return result, nil
 }
 
@@ -1124,6 +1135,7 @@ type reviewMaterial struct {
 	diff        string
 	comparison  *dispatch.ReviewComparison
 	description string
+	summary     *ChangeSummary
 }
 
 func (s *Service) reviewMaterialForOrder(ctx context.Context, order core.WorkOrder, task core.Task, events []core.Event) (reviewMaterial, error) {
@@ -1135,14 +1147,26 @@ func (s *Service) reviewMaterialForOrder(ctx context.Context, order core.WorkOrd
 	if !ok || repo.GitHub == "" {
 		return reviewMaterial{}, nil
 	}
+	comparison, err := comparisonForOrder(order, task, events)
+	if err != nil {
+		return reviewMaterial{}, err
+	}
+	return s.reviewMaterialFor(ctx, repo.GitHub, task.Branch, comparison)
+}
+
+// comparisonForOrder chooses the comparison an order reads. A refresh delta
+// compares the stored baseline and head. An ordinary order takes its scope
+// from the order: delta compares the judged head with the head, and an empty
+// or full scope compares the base commit with it (feature-delta-review-rounds
+// DR-4; req-review-gates-evidence AC-12.4). Without its own pair, the order
+// falls back to the recorded review comparison. Review assembly and
+// read_review_material share this choice, and neither derives it from the
+// task's current state.
+func comparisonForOrder(order core.WorkOrder, task core.Task, events []core.Event) (dispatch.ReviewComparison, error) {
 	var comparison dispatch.ReviewComparison
 	if order.ReviewKind == "refresh" && order.ReviewScope == config.RefreshReviewDelta && order.BaselineSHA != "" && order.HeadSHA != "" {
 		comparison = dispatch.ReviewComparison{Source: dispatch.ReviewComparisonSourceGitHub, BaselineSHA: order.BaselineSHA, HeadSHA: order.HeadSHA, Scope: config.RefreshReviewDelta}
 	} else if order.ReviewKind != "refresh" && order.BaselineSHA != "" && order.HeadSHA != "" {
-		// An ordinary order takes its scope from the order: delta compares
-		// the judged head with the head, and an empty or full scope compares
-		// the base commit with it (feature-delta-review-rounds DR-4;
-		// req-review-gates-evidence AC-12.4).
 		scope := config.RefreshReviewFull
 		if order.ReviewScope == store.ReviewScopeDelta {
 			scope = store.ReviewScopeDelta
@@ -1152,10 +1176,10 @@ func (s *Service) reviewMaterialForOrder(ctx context.Context, order core.WorkOrd
 		var compareErr error
 		comparison, compareErr = dispatch.RecordedReviewComparisonContext(task, events)
 		if compareErr != nil {
-			return reviewMaterial{}, compareErr
+			return dispatch.ReviewComparison{}, compareErr
 		}
 	}
-	return s.reviewMaterialFor(ctx, repo.GitHub, task.Branch, comparison)
+	return comparison, nil
 }
 
 // reviewMaterialFor reads one comparison's diff and the branch's pull request
@@ -1170,7 +1194,7 @@ func (s *Service) reviewMaterialFor(ctx context.Context, repo, branch string, co
 		return reviewMaterial{}, fmt.Errorf("review diff exceeds the 25 MiB input limit")
 	}
 	description, _ := s.reviewPRDescription(ctx, repo, branch)
-	return reviewMaterial{diff: diff, comparison: &comparison, description: description}, nil
+	return reviewMaterial{diff: diff, comparison: &comparison, description: description, summary: ParseChangeSummary(diff)}, nil
 }
 
 func (s *Service) reviewDiffBetween(ctx context.Context, repo, baseline, head string) (string, error) {
