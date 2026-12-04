@@ -102,13 +102,16 @@ func prepareArtifact(ctx context.Context, a core.Artifact, content []byte) (core
 
 // artifactStoredHolder marks an artifact key lock whose holder committed the
 // artifact row. A commit spanning partitions can release the lock row before
-// the artifact row is visible, so the next holder trusts the mark as well as
-// its own read (component-persistence).
+// the artifact row is visible, so the next holder trusts the mark and does not
+// insert a second row, then waits until the row is visible before its caller
+// reads the metadata (component-persistence invariant 8).
 const artifactStoredHolder = "stored"
 
 // insertArtifactTx stores an artifact once. Artifacts can be columnstore with
 // no unique key (DEC-139(2)), so the write is a check-then-insert under the
 // artifact key lock: a repeated write of the same artifact keeps the stored row.
+// When the lock carries the stored mark and the row stays invisible past
+// claimedRecordWaitLimit, it returns store.ErrRetryable with nothing written.
 func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content []byte) error {
 	if err := workspaceRowExists(ctx, tx, a.Workspace); err != nil {
 		return err
@@ -127,14 +130,31 @@ func insertArtifactTx(ctx context.Context, tx *sql.Tx, a core.Artifact, content 
 			return notFound(err, "artifact attachment %s", p.id)
 		}
 	}
-	if holder != artifactStoredHolder {
+	visible := func() (bool, error) {
 		var stored int
 		err := tx.QueryRowContext(ctx, `SELECT 1 FROM artifacts WHERE workspace_id=? AND id=? LIMIT 1`, a.Workspace, a.ID).Scan(&stored)
 		if errors.Is(err, sql.ErrNoRows) {
-			_, err = tx.ExecContext(ctx, `INSERT INTO artifacts(id,workspace_id,name,content_type,size_bytes,content,created_at) VALUES(?,?,?,?,?,?,?)`, a.ID, a.Workspace, a.Name, a.ContentType, a.SizeBytes, content, a.CreatedAt)
+			return false, nil
 		}
+		return err == nil, err
+	}
+	if holder == artifactStoredHolder {
+		stored, err := awaitClaimedVisibility(ctx, visible)
 		if err != nil {
 			return err
+		}
+		if !stored {
+			return fmt.Errorf("%w: stored artifact %s is not visible", store.ErrRetryable, a.ID)
+		}
+	} else {
+		stored, err := visible()
+		if err != nil {
+			return err
+		}
+		if !stored {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO artifacts(id,workspace_id,name,content_type,size_bytes,content,created_at) VALUES(?,?,?,?,?,?,?)`, a.ID, a.Workspace, a.Name, a.ContentType, a.SizeBytes, content, a.CreatedAt); err != nil {
+				return err
+			}
 		}
 		if err = setClaim(ctx, tx, key, artifactStoredHolder); err != nil {
 			return err

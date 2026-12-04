@@ -170,6 +170,16 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == 12 {
+			if err := s.migrateHistoricalVerificationSealing(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
+		if file.version == 13 {
+			if err := s.migrateHistoricalVerificationReads(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == 16 {
 			if err := s.migrateDocumentDismissalArchival(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)

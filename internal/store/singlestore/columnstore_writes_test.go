@@ -16,11 +16,22 @@ import (
 
 // rowWriteConnector answers like a server holding the rows named in present
 // and records every write, so a test can see whether a columnstore table with
-// no unique key was updated in place or received one new row.
+// no unique key was updated in place or received one new row. The first
+// hiddenReads artifact reads miss a present artifact, as when the lock row's
+// commit becomes visible before the artifact row's.
 type rowWriteConnector struct {
-	present map[string]bool // table -> a row with the requested id exists
-	holder  string          // holder on the claimed lock row
-	writes  []string
+	present     map[string]bool // table -> a row with the requested id exists
+	holder      string          // holder on the claimed lock row
+	hiddenReads int
+	writes      []string
+}
+
+func (c *rowWriteConnector) sees(table string) bool {
+	if table == "artifacts" && c.hiddenReads > 0 {
+		c.hiddenReads--
+		return false
+	}
+	return c.present[table]
 }
 
 func (c *rowWriteConnector) Connect(context.Context) (driver.Conn, error) {
@@ -41,9 +52,15 @@ func (w *rowWriteConn) QueryContext(_ context.Context, query string, _ []driver.
 	}
 	if strings.HasPrefix(query, "SELECT 1 FROM ") && strings.Contains(query, "AND id=? LIMIT 1") {
 		table := strings.Fields(query)[3]
-		if !w.c.present[table] {
+		if !w.c.sees(table) {
 			return &rowWriteRows{}, nil
 		}
+	}
+	if strings.HasPrefix(query, "SELECT name,content_type,size_bytes,created_at FROM artifacts ") {
+		if !w.c.sees("artifacts") {
+			return &rowWriteRows{}, nil
+		}
+		return &rowWriteRows{columns: []string{"name", "content_type", "size_bytes", "created_at"}, values: []driver.Value{"stored.txt", "text/plain", int64(5), time.Unix(0, 0).UTC()}}, nil
 	}
 	return &rowWriteRows{values: []driver.Value{int64(1)}}, nil
 }
@@ -59,12 +76,18 @@ func (rowWriteTx) Commit() error   { return nil }
 func (rowWriteTx) Rollback() error { return nil }
 
 type rowWriteRows struct {
-	values []driver.Value
-	done   bool
+	columns []string
+	values  []driver.Value
+	done    bool
 }
 
-func (*rowWriteRows) Columns() []string { return []string{"value"} }
-func (*rowWriteRows) Close() error      { return nil }
+func (r *rowWriteRows) Columns() []string {
+	if r.columns != nil {
+		return r.columns
+	}
+	return []string{"value"}
+}
+func (*rowWriteRows) Close() error { return nil }
 func (r *rowWriteRows) Next(dest []driver.Value) error {
 	if r.done || r.values == nil {
 		return io.EOF
@@ -146,7 +169,7 @@ func TestInsertArtifactStoresOnce(t *testing.T) {
 	}{
 		{"new artifact is inserted and marked", false, "", 1, 1},
 		{"stored artifact without mark is marked only", true, "", 0, 1},
-		{"marked artifact is left alone", false, artifactStoredHolder, 0, 0},
+		{"marked artifact is left alone", true, artifactStoredHolder, 0, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &rowWriteConnector{present: map[string]bool{"artifacts": tc.present}, holder: tc.holder}
@@ -167,6 +190,49 @@ func TestInsertArtifactStoresOnce(t *testing.T) {
 			}
 			if inserts != tc.inserts || marks != tc.marks {
 				t.Fatalf("inserts=%d marks=%d, want %d and %d; writes %q", inserts, marks, tc.inserts, tc.marks, writes)
+			}
+		})
+	}
+}
+
+// A duplicate upload whose lock carries the stored mark waits until the
+// artifact row is visible and returns the stored metadata, writing nothing.
+// When the row stays invisible past the wait limit, the upload returns
+// store.ErrRetryable and still writes no second artifact row.
+func TestCreateArtifactWaitsForMarkedArtifact(t *testing.T) {
+	previous := claimedRecordWaitLimit
+	claimedRecordWaitLimit = 20 * time.Millisecond
+	t.Cleanup(func() { claimedRecordWaitLimit = previous })
+	upload := core.Artifact{Name: "again.txt", ContentType: "text/plain", TaskID: "t1"}
+	for _, tc := range []struct {
+		name        string
+		hiddenReads int
+		wantErr     error
+	}{
+		{"row becomes visible after two misses", 2, nil},
+		{"row stays invisible", 1 << 30, store.ErrRetryable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &rowWriteConnector{present: map[string]bool{"artifacts": true}, holder: artifactStoredHolder, hiddenReads: tc.hiddenReads}
+			db := sql.OpenDB(c)
+			t.Cleanup(func() { db.Close() })
+			ctx := store.WithWorkspace(context.Background(), "ws")
+			got, err := (&Store{db: db}).CreateArtifact(ctx, upload, []byte("hello"))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr == nil {
+				if c.hiddenReads != 0 {
+					t.Fatalf("returned with %d misses left, want a read after the row became visible", c.hiddenReads)
+				}
+				if got.Name != "stored.txt" || got.SizeBytes != 5 {
+					t.Fatalf("artifact = %+v, want the stored metadata", got)
+				}
+			}
+			for _, w := range c.writes {
+				if strings.HasPrefix(w, "INSERT INTO artifacts(") || strings.HasPrefix(w, "UPDATE conveyor_locks SET holder") {
+					t.Fatalf("duplicate upload wrote %q", w)
+				}
 			}
 		})
 	}
