@@ -949,6 +949,64 @@ func (m *memory) UpdateTaskContext(ctx context.Context, taskID string, change Ta
 	return TaskContextForTask(ctx, m, taskID)
 }
 
+func (m *memory) AttachSourcedTaskContext(ctx context.Context, taskID string, attachments []SourcedTaskContextAttachment) ([]SourcedTaskContextAttachment, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return nil, err
+	}
+	normalized, err := NormalizeSourcedAttachments(attachments)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task, ok := m.tasks[taskID]
+	if !ok || task.Workspace != workspaceOrDefault(ctx, "") {
+		return nil, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+	}
+	if core.TaskTerminal(task.State) {
+		return nil, ErrTaskTerminal
+	}
+	return m.attachSourcedTaskContextLocked(ctx, task.Workspace, taskID, normalized)
+}
+
+// attachSourcedTaskContextLocked appends sourced attachments. The caller holds m.mu
+// and has already refused a terminal task when that check applies.
+func (m *memory) attachSourcedTaskContextLocked(ctx context.Context, workspace, taskID string, attachments []SourcedTaskContextAttachment) ([]SourcedTaskContextAttachment, error) {
+	requirements := make([]string, 0)
+	designs := make([]string, 0)
+	for _, item := range attachments {
+		if item.Kind == TaskContextKindRequirement {
+			requirements = append(requirements, item.ID)
+		} else {
+			designs = append(designs, item.ID)
+		}
+	}
+	versions, err := m.validateTaskContextLocked(workspace, TaskContextInput{RequirementIDs: requirements, DesignIDs: designs})
+	if err != nil {
+		return nil, err
+	}
+	activeRequirements, activeDesigns := ActiveTaskContextReferences(m.events[taskID])
+	appended := make([]SourcedTaskContextAttachment, 0)
+	now := time.Now().UTC()
+	for _, item := range attachments {
+		if SourcedAttachmentActive(activeRequirements, activeDesigns, item) {
+			continue
+		}
+		version := versions.Requirements[item.ID]
+		kind := TaskContextRequirementAdded
+		if item.Kind == TaskContextKindSystemDesign {
+			version = versions.Designs[item.ID]
+			kind = TaskContextDesignAdded
+			activeDesigns[item.ID] = version
+		} else {
+			activeRequirements[item.ID] = true
+		}
+		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: kind, At: now, Payload: core.JSONPayload(SourcedAttachmentPayload(item.Kind, item.ID, version, item.Source, item.Justification))})
+		appended = append(appended, item)
+	}
+	return appended, nil
+}
+
 func (m *memory) hydrateTaskLocked(task core.Task) core.Task {
 	if task.Crate != nil {
 		crate := *task.Crate

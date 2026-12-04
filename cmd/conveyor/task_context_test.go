@@ -131,69 +131,6 @@ func TestTaskContextCommandsRegistered(t *testing.T) {
 	}
 }
 
-func TestTaskStatusPrintsTaskContextCommands(t *testing.T) {
-	const task = taskStatusTestTask
-	base := "/v1/tasks/" + task + "/context/proposals/"
-	cases := []struct{ id, path, want string }{
-		{"confirm:task_context:requirement:req-review-gates-evidence", base + "requirement/req-review-gates-evidence/confirm",
-			"cli: conveyor task context confirm " + task + " requirement req-review-gates-evidence"},
-		{"dismiss:task_context:system_design:component-web-dashboard", base + "system_design/component-web-dashboard/dismiss",
-			"cli: conveyor task context dismiss " + task + " system_design component-web-dashboard"},
-		// A target that needs path escaping is read back from the route and
-		// shell-quoted, so the printed command reproduces it.
-		{"confirm:task_context:system_design:a b/c'd", base + "system_design/a%20b%2Fc%27d/confirm",
-			"cli: conveyor task context confirm " + task + ` system_design 'a b/c'\''d'`},
-		// A target with a colon keeps it; the id is compared whole.
-		{"dismiss:task_context:requirement:req:x y", base + "requirement/req:x%20y/dismiss",
-			"cli: conveyor task context dismiss " + task + " requirement 'req:x y'"},
-		// A route whose action disagrees with the id prints no command.
-		{"confirm:task_context:requirement:req-x", base + "requirement/req-x/dismiss",
-			"no CLI command; use the dashboard: POST " + base + "requirement/req-x/dismiss"},
-		// A route on another task never prints a command for this one.
-		{"confirm:task_context:requirement:req-x", "/v1/tasks/261099-other/context/proposals/requirement/req-x/confirm",
-			"no CLI command; use the dashboard: POST /v1/tasks/261099-other/context/proposals/requirement/req-x/confirm"},
-		// A route whose target or kind disagrees with the id prints no command.
-		{"confirm:task_context:requirement:req-x", base + "requirement/req-y/confirm",
-			"no CLI command; use the dashboard: POST " + base + "requirement/req-y/confirm"},
-		{"confirm:task_context:requirement:req-x", base + "system_design/req-x/confirm",
-			"no CLI command; use the dashboard: POST " + base + "system_design/req-x/confirm"},
-		// An unsupported kind prints no command even when id and route agree.
-		{"confirm:task_context:decision:DEC-1", base + "decision/DEC-1/confirm",
-			"no CLI command; use the dashboard: POST " + base + "decision/DEC-1/confirm"},
-		// A document-proposal choice keeps its version route.
-		{"confirm:system_design:design-x:3", "/v1/system-designs/design-x/versions/3/confirm",
-			"no CLI command; use the dashboard: POST /v1/system-designs/design-x/versions/3/confirm"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.id, func(t *testing.T) {
-			action := nextActionView{
-				Label: "Context proposal", Actor: "operator", Kind: "context_proposal", Summary: "S",
-				Choices: []nextActionChoice{{ID: tc.id, Label: "Choice", Effect: "Effect.", Method: "POST", Path: tc.path, Allowed: true}},
-			}
-			var out bytes.Buffer
-			if err := writeTaskStatus(&out, task, action); err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(out.String(), "      "+tc.want+"\n") {
-				t.Fatalf("want line %q in:\n%s", tc.want, out.String())
-			}
-		})
-	}
-}
-
-func TestTaskContextChoiceCommandRequiresPost(t *testing.T) {
-	const task = taskStatusTestTask
-	path := "/v1/tasks/" + task + "/context/proposals/requirement/req-x/confirm"
-	choice := nextActionChoice{ID: "confirm:task_context:requirement:req-x", Method: http.MethodDelete, Path: path}
-	if command, ok := taskContextChoiceCommand(task, choice); ok {
-		t.Fatalf("a DELETE route printed %q", command)
-	}
-	choice.Method = http.MethodPost
-	if _, ok := taskContextChoiceCommand(task, choice); !ok {
-		t.Fatal("the POST route printed no command")
-	}
-}
-
 func TestShellWord(t *testing.T) {
 	for in, want := range map[string]string{
 		"req-review-gates-evidence": "req-review-gates-evidence",

@@ -8,13 +8,6 @@ import { Disclosure } from '../ui/disclosure'
 import { ErrorState } from '../ui/error-state'
 import { InlineMarkdown, MarkdownProse } from '../ui/markdown-prose'
 import { Skeleton } from '../ui/skeleton'
-import {
-  ContextProposalChecklist,
-  ContextProposalFooter,
-  MonitorOriginLine,
-  useContextProposalSelection,
-  useContextProposalSends,
-} from './context-proposal-rows'
 import { DecisionFooter } from './decision-footer'
 import { DecisionContext } from './inbox-context'
 import { ShortcutChoiceProvider, shortcutChoiceId } from './inbox-keyboard'
@@ -28,7 +21,7 @@ const contextHeadings: Record<string, string> = {
   agent_question: 'Checkpoint',
   review_bounce_limit: 'Latest review',
   verification_disposition: 'Operation log',
-  context_proposal: 'Proposed context',
+
   parked: 'Why it is parked',
   dispatch_exhausted: 'Why dispatch stopped',
   check_hold: 'Checks',
@@ -66,12 +59,6 @@ export function DecisionDetail({ item, task, onActed }: { item: InboxItem; task:
   const pullRequest = item.pull_request
   const issue = task.github?.issue_number != null ? task.github : undefined
   const titles = new Map((task.context?.requirements ?? []).map((requirement) => [requirement.id, requirement.title]))
-  const sends = useContextProposalSends(task.id, onActed)
-  const selection = useContextProposalSelection(task.id)
-  // A context decision lists its proposed documents as a checklist in place
-  // of the flat choice row, with Apply and Dismiss all in the footer
-  // (component-next-action).
-  const contextRows = kind === 'context_proposal' && action?.details?.context_proposals ? action : undefined
   const shortcut = action ? shortcutChoiceId(action) : null
   const deadline = action ? action.deadline : (item.deadline ?? compact?.deadline)
   const validDeadline = deadline && Number.isFinite(new Date(deadline).getTime()) ? deadline : undefined
@@ -149,12 +136,6 @@ export function DecisionDetail({ item, task, onActed }: { item: InboxItem; task:
               retrying={isFetching}
             />
           )}
-          {contextRows && (
-            <div className="space-y-2">
-              <MonitorOriginLine action={contextRows} />
-              <ContextProposalChecklist action={contextRows} selection={selection} sends={sends} />
-            </div>
-          )}
           {item.recommendation && (
             <div
               data-recommendation
@@ -183,15 +164,10 @@ export function DecisionDetail({ item, task, onActed }: { item: InboxItem; task:
         </div>
         {!failed && (
           <DecisionFooter shortcutMerge={shortcut === 'merge'}>
-            {contextRows ? (
-              <ContextProposalFooter action={contextRows} selection={selection} sends={sends} />
-            ) : (
-              action && (
-                // Buttons inherit their font (styles.css), so the wrapper sets their size.
-                <div className="text-sm">
-                  <GateChoices taskId={task.id} action={action} onActed={onActed} onRestarted={onActed} footer />
-                </div>
-              )
+            {action && (
+              <div className="text-sm">
+                <GateChoices taskId={task.id} action={action} onActed={onActed} onRestarted={onActed} footer />
+              </div>
             )}
           </DecisionFooter>
         )}

@@ -23,6 +23,19 @@ const (
 	// TaskContextSourceSubmissionDiff marks a design attachment a submission
 	// made because its diff reached the design (req-task-centric-delivery AC-6.3).
 	TaskContextSourceSubmissionDiff = "submission_diff"
+	// TaskContextSourceTriage marks an attachment triage selected
+	// (req-intake-and-triage REQ-7, AC-7.1; DEC-158).
+	TaskContextSourceTriage = "triage"
+	// TaskContextSourcePlanning marks an attachment planning finalization
+	// selected (req-intake-and-triage AC-7.4; DEC-158).
+	TaskContextSourcePlanning = "planning"
+	// TaskContextKindRequirement and TaskContextKindSystemDesign are the
+	// kinds AttachSourcedTaskContext accepts.
+	TaskContextKindRequirement  = "requirement"
+	TaskContextKindSystemDesign = "system_design"
+	// PlanningContextJustification is the justification planning finalization
+	// records on the requirement it opened from.
+	PlanningContextJustification = "The planning session was opened from this requirement."
 )
 
 type TaskContextInput struct {
@@ -49,6 +62,63 @@ type TaskContextChange struct {
 type SubmissionGovernanceAttribution struct {
 	WorkOrderID string
 	SessionID   string
+}
+
+// SourcedTaskContextAttachment is one document a system actor selected.
+// Kind is requirement or system_design (req-intake-and-triage REQ-7; DEC-158).
+type SourcedTaskContextAttachment struct {
+	Kind          string
+	ID            string
+	Source        string
+	Justification string
+}
+
+// NormalizeSourcedAttachments trims fields, refuses an empty id or
+// justification, and keeps the first copy of a duplicate in one call.
+func NormalizeSourcedAttachments(in []SourcedTaskContextAttachment) ([]SourcedTaskContextAttachment, error) {
+	out := make([]SourcedTaskContextAttachment, 0, len(in))
+	seen := map[string]bool{}
+	for _, item := range in {
+		item.ID = strings.TrimSpace(item.ID)
+		item.Justification = strings.TrimSpace(item.Justification)
+		item.Source = strings.TrimSpace(item.Source)
+		item.Kind = strings.TrimSpace(item.Kind)
+		if item.Kind != TaskContextKindRequirement && item.Kind != TaskContextKindSystemDesign {
+			return nil, &TaskContextReferenceError{Kind: item.Kind, ID: item.ID, Reason: "is invalid"}
+		}
+		if item.ID == "" || item.Justification == "" {
+			return nil, &TaskContextReferenceError{Kind: item.Kind, ID: item.ID, Reason: "is invalid"}
+		}
+		key := item.Kind + "\x00" + item.ID
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// SourcedAttachmentPayload is the ordinary attachment payload plus source and
+// justification. Lineage reads only id and version (AC-7.1).
+func SourcedAttachmentPayload(kind, id string, version int, source, justification string) map[string]any {
+	var payload map[string]any
+	if kind == TaskContextKindRequirement {
+		payload = RequirementAttachmentPayload(id, version)
+	} else {
+		payload = map[string]any{"id": id, "version": version}
+	}
+	payload["source"] = source
+	payload["justification"] = justification
+	return payload
+}
+
+// SourcedAttachmentActive reports whether the folded context already has the target.
+func SourcedAttachmentActive(requirements map[string]bool, designs map[string]int, item SourcedTaskContextAttachment) bool {
+	if item.Kind == TaskContextKindRequirement {
+		return requirements[item.ID]
+	}
+	return designs[item.ID] != 0
 }
 
 // CheckpointContextCandidate is the minimum read model needed to offer a

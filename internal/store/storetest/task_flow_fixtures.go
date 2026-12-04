@@ -136,9 +136,8 @@ func SeedTaskFlowScenarios(t *testing.T, st store.Backend, ctx context.Context, 
 		}
 	})
 
-	// A context proposal at Plan stops the task at the stage, not at the plan
-	// gate: the Plan row needs the operator and the gate stays upcoming
-	// (req-operator-next-action AC-7.5).
+	// A historical context proposal does not stop Plan
+	// (component-next-action invariant 12).
 	design, designInitial, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: "flow-context-" + core.NewTaskID(), Title: "Flow context", Category: "Component design"}, core.SystemDesignVersion{Content: designContent("flow"), Origin: core.SystemDesignOriginOperator})
 	requireOK(t, err)
 	_, _, err = st.ConfirmSystemDesignVersion(ctx, design.ID, designInitial.Version)
@@ -147,13 +146,12 @@ func SeedTaskFlowScenarios(t *testing.T, st store.Backend, ctx context.Context, 
 	_, _, err = st.ProposeTaskContext(ctx, core.TaskContextProposalInput{TaskID: contextID, TargetKind: core.TaskContextProposalSystemDesign, TargetID: design.ID, Source: core.TaskContextProposalTriage, Justification: "Triage suggests this design."})
 	requireOK(t, err)
 	add("context proposal at plan", contextID, func(t *testing.T, flow store.TaskFlow) {
-		if flow.NextAction.Actor != nextaction.ActorOperator || flow.NextAction.Kind != nextaction.KindContextProposal {
-			t.Fatalf("next action = %s/%s, want operator context_proposal", flow.NextAction.Actor, flow.NextAction.Kind)
+		if flow.NextAction.Kind == "context_proposal" {
+			t.Fatalf("next action = %s, historical proposal must not select a row", flow.NextAction.Kind)
 		}
-		if got := taskFlowStage(t, flow, core.StageSpec).Status; got != store.FlowNeedsOperator {
-			t.Fatalf("spec status = %s, want needs_operator for the stop at Plan", got)
+		if got := taskFlowStage(t, flow, core.StageSpec).Status; got == store.FlowNeedsOperator {
+			t.Fatalf("spec status = %s, historical proposal must not stop Plan", got)
 		}
-		requireFlowGates(t, flow, store.FlowUpcoming, store.FlowUpcoming)
 	})
 
 	// Claimed implement order: in progress with its attempt folded from the ledger.

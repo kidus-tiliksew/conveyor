@@ -310,14 +310,12 @@ func TestMCPGetTaskStatusNoProposalWaitParity(t *testing.T) {
 	f.order("context-only", core.StageImplement)
 	suggest("gov-task-context-only", suggested.ID)
 	contextOnly := read("gov-task-context-only")
-	contextRoute := "/v1/tasks/gov-task-context-only/context/proposals/system_design/" + suggested.ID
-	if contextOnly.Kind != nextaction.KindContextProposal || contextOnly.Actor != nextaction.ActorOperator || len(contextOnly.Details.PendingProposals) != 0 ||
-		len(contextOnly.Choices) != 2 || contextOnly.Choices[0].Path != contextRoute+"/confirm" || contextOnly.Choices[1].Path != contextRoute+"/dismiss" || !contextOnly.Choices[0].Allowed {
-		t.Fatalf("context-only = %s choices %+v details %+v", contextOnly.Kind, contextOnly.Choices, contextOnly.Details)
+	if contextOnly.Kind == "context_proposal" {
+		t.Fatalf("context-only kind = %s, historical proposal must not select a row", contextOnly.Kind)
 	}
 	inbox, isErr := f.call(userToken, "list_operator_inbox", map[string]any{"workspace_id": governanceWorkspace, "band": "decisions"})
-	if isErr || !strings.Contains(inbox, `"gov-task-context-only"`) || !strings.Contains(inbox, `"context_proposal"`) {
-		t.Fatalf("inbox decisions omit the context-only task: err=%t %s", isErr, inbox)
+	if isErr || strings.Contains(inbox, `"context_proposal"`) {
+		t.Fatalf("inbox still carries context_proposal: err=%t %s", isErr, inbox)
 	}
 	// The pending version is one inbox decision that says only it stays pending
 	// (feature-operator-next-action NA-4).

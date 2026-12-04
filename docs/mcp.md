@@ -699,11 +699,12 @@ fixture viewer PAT. Its sequence is:
 1. `list_tasks({workspace_id:"demo", state:"terminal", query:"investigation"})`
    finds `terminal-investigation`.
 2. `get_task_context({workspace_id:"demo", task_id:"terminal-investigation"})`
-   returns a confirmed triage proposal and `component-integrations-sync`, pinned
+   returns a confirmed historical triage proposal and `component-integrations-sync`, pinned
    at version 1 with current version 2 and `archived:true`.
 3. `list_task_events({workspace_id:"demo", task_id:"terminal-investigation"})`
-   shows `task.context_proposed`, `task.context_proposal_confirmed`, and
-   `task.context_design_added`, preserving the agent and user actors.
+   shows historical `task.context_proposed` and `task.context_proposal_confirmed`
+   events, and triage or planning attachments as `task.context_requirement_added`
+   or `task.context_design_added` with `source` and `justification`. It preserves the agent and user actors.
 4. `get_document({workspace_id:"demo", kind:"system_design",
    document_id:"component-integrations-sync", version:1, include_archived:true})`
    returns the original confirmed content as historical archived evidence with

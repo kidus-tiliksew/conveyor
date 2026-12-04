@@ -7,11 +7,11 @@ import (
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
+
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
-	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 )
@@ -141,14 +141,7 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 	if err != nil {
 		return nil, err
 	}
-	contexts, err := readContextProposals(ctx, st, tasks)
-	if err != nil {
-		return nil, err
-	}
-	origins, err := readMonitorOrigins(ctx, st, tasks, contexts)
-	if err != nil {
-		return nil, err
-	}
+
 	claimFailures, err := readClaimFailures(ctx, st, orders)
 	if err != nil {
 		return nil, err
@@ -167,7 +160,7 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 		input := assembleInput(ctx, task, ordersByTask[task.ID], markerByTask[task.ID], proposals, histories[task.ID], specs, opts)
 		input.Blockers = dependencies.forward[task.ID]
 		input.Blocks = dependencies.blocks[task.ID]
-		input.ContextProposals = contexts[task.ID]
+
 		input.CheckStatus = checkStatuses[task.ID]
 		if approvals, ok := riskApprovals[task.ID]; ok {
 			input.RiskHumanApprovals = approvals.Required
@@ -185,9 +178,7 @@ func ReadNextActions(ctx context.Context, st Store, tasks []core.Task, opts Next
 			input.PlanRiskOrder = &ref
 		}
 		input.ClaimFailures = claimFailuresFor(ordersByTask[task.ID], claimFailures)
-		if origin, ok := origins[task.ID]; ok {
-			input.MonitorObservation = &nextaction.MonitorObservationRef{Kind: string(origin.Kind), SourceURL: origin.SourceURL, ObservedAt: origin.ObservedAt}
-		}
+
 		if len(nextaction.CitedDocumentIDs(assemblerCitations(input))) > 0 {
 			checkpointed = append(checkpointed, i)
 		}
@@ -818,64 +809,15 @@ func parkCommand(events []core.Event) string {
 	return ""
 }
 
-// readContextProposals reads the batch's pending task-context proposals with
-// their stored metadata in one ListTaskContextProposals call: scoped to the one
-// task for a single read, otherwise to the bound workspace. A terminal task's
-// records are skipped (feature-operator-next-action NA-3, Context-proposal
-// attention; req-intake-and-triage AC-7.3).
-func readContextProposals(ctx context.Context, st Store, tasks []core.Task) (map[string][]nextaction.ContextProposalRef, error) {
-	open := map[string]bool{}
-	for _, task := range tasks {
-		if !core.TaskTerminal(task.State) {
-			open[task.ID] = true
-		}
-	}
-	out := map[string][]nextaction.ContextProposalRef{}
-	if len(open) == 0 {
-		return out, nil
-	}
-	scope := ""
-	if len(tasks) == 1 {
-		scope = tasks[0].ID
-	}
-	records, err := st.ListTaskContextProposals(ctx, scope, core.TaskContextProposalProposed)
-	if err != nil {
-		return nil, err
-	}
-	for _, record := range records {
-		if !open[record.TaskID] || record.State != core.TaskContextProposalProposed {
-			continue
-		}
-		out[record.TaskID] = append(out[record.TaskID], nextaction.ContextProposalRef{
-			Kind: string(record.TargetKind), TargetID: record.TargetID, TargetTitle: record.TargetTitle,
-			Source: string(record.Source), Justification: record.Justification, ProposedBy: record.ProposedBy, CreatedAt: record.CreatedAt,
-		})
-	}
-	return out, nil
-}
-
-// readMonitorOrigins reads, in one call, the originating observations of the
-// batch's monitor-filed tasks that carry a pending context proposal; no other
-// task needs one (feature-operator-next-action NA-3, Monitor origin).
-func readMonitorOrigins(ctx context.Context, st Store, tasks []core.Task, contexts map[string][]nextaction.ContextProposalRef) (map[string]monitor.ObservationRecord, error) {
-	var ids []string
-	for _, task := range tasks {
-		if strings.HasPrefix(task.Source, "monitor:") && len(contexts[task.ID]) > 0 {
-			ids = append(ids, task.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return map[string]monitor.ObservationRecord{}, nil
-	}
-	return st.MonitorOriginsForTasks(ctx, ids)
-}
-
 // pendingProposalRefs is the workspace's pending set for agent-question
 // presentation; the projection keeps only cited requirement and System Design
 // versions.
 func pendingProposalRefs(proposals []core.PendingProposal) []nextaction.ProposalRef {
 	out := make([]nextaction.ProposalRef, 0, len(proposals))
 	for _, item := range proposals {
+		if item.Tier == "task_context" {
+			continue
+		}
 		out = append(out, nextaction.ProposalRef{Tier: item.Tier, ID: item.ID, Version: item.Version})
 	}
 	return out

@@ -1572,12 +1572,11 @@ func TestTaskContextProposalSignalsAttention(t *testing.T) {
 	pending := request("/v1/pending-proposals")
 	var projection pendingProposalsResponse
 	if pending.Code != http.StatusOK || json.Unmarshal(pending.Body.Bytes(), &projection) != nil || len(projection.Items) != 0 ||
-		projection.Attention.TaskCount != 1 || projection.Attention.PendingProposalCount != 0 || projection.Attention.Total != 1 {
+		projection.Attention.TaskCount != 0 || projection.Attention.PendingProposalCount != 0 || projection.Attention.Total != 0 {
 		t.Fatalf("pending status=%d projection=%+v body=%s", pending.Code, projection, pending.Body.String())
 	}
 	detail := request("/v1/tasks/" + task.ID + "/activity")
-	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), `"needs_attention":true`) ||
-		!strings.Contains(detail.Body.String(), `"target_id":"`+requirement.ID+`"`) {
+	if detail.Code != http.StatusOK || strings.Contains(detail.Body.String(), `"needs_attention":true`) {
 		t.Fatalf("detail status=%d body=%s", detail.Code, detail.Body.String())
 	}
 	// The attention comes from the context_proposal row, and nothing is withheld
@@ -1586,19 +1585,15 @@ func TestTaskContextProposalSignalsAttention(t *testing.T) {
 		t.Fatalf("context proposal reported a claim wait: %s", detail.Body.String())
 	}
 	action := readNextActionKind(t, server, task.ID)
-	route := "/v1/tasks/" + task.ID + "/context/proposals/requirement/" + requirement.ID
-	if action.Kind != nextaction.KindContextProposal || action.Actor != nextaction.ActorOperator || !action.Judgment || len(action.Details.PendingProposals) != 0 ||
-		len(action.Choices) != 2 || action.Choices[0].Path != route+"/confirm" || action.Choices[1].Path != route+"/dismiss" || action.Choices[0].Capability != string(core.CapabilityOperateGates) {
-		t.Fatalf("next action = %s/%s choices %+v details %+v", action.Actor, action.Kind, action.Choices, action.Details)
+	if action.Kind == "context_proposal" {
+		t.Fatalf("next action kind = %s, historical proposal must not select a row", action.Kind)
 	}
 	activity := request("/v1/activity")
-	if activity.Code != http.StatusOK || !strings.Contains(activity.Body.String(), `"id":"`+task.ID+`"`) ||
-		!strings.Contains(activity.Body.String(), `"needs_attention":true`) {
+	if activity.Code != http.StatusOK || strings.Contains(activity.Body.String(), `"needs_attention":true`) {
 		t.Fatalf("activity status=%d body=%s", activity.Code, activity.Body.String())
 	}
 	operations := request("/v1/task-operations")
-	if operations.Code != http.StatusOK || !strings.Contains(operations.Body.String(), `"id":"`+task.ID+`"`) ||
-		!strings.Contains(operations.Body.String(), `"needs_attention":true`) {
+	if operations.Code != http.StatusOK || strings.Contains(operations.Body.String(), `"needs_attention":true`) {
 		t.Fatalf("operations status=%d body=%s", operations.Code, operations.Body.String())
 	}
 	reviews := request("/v1/reviews")
@@ -1622,7 +1617,7 @@ func TestTaskContextProposalSignalsAttention(t *testing.T) {
 		t.Fatal(err)
 	}
 	detail = request("/v1/tasks/" + task.ID + "/activity")
-	if detail.Code != http.StatusOK || !strings.Contains(detail.Body.String(), `"needs_attention":true`) {
+	if detail.Code != http.StatusOK || strings.Contains(detail.Body.String(), `"needs_attention":true`) {
 		t.Fatalf("submitted detail status=%d body=%s", detail.Code, detail.Body.String())
 	}
 
@@ -1633,7 +1628,7 @@ func TestTaskContextProposalSignalsAttention(t *testing.T) {
 	if json.Unmarshal(pending.Body.Bytes(), &projection) != nil || projection.Attention.TaskCount != 0 || projection.Attention.Total != 0 {
 		t.Fatalf("resolved projection=%+v body=%s", projection, pending.Body.String())
 	}
-	if action := readNextActionKind(t, server, task.ID); action.Kind == nextaction.KindContextProposal || action.Actor == nextaction.ActorOperator {
+	if action := readNextActionKind(t, server, task.ID); action.Kind == "context_proposal" || action.Actor == nextaction.ActorOperator {
 		t.Fatalf("dismissed context proposal still needs the operator: %s/%s", action.Actor, action.Kind)
 	}
 }

@@ -1,7 +1,6 @@
 package nextaction
 
 import (
-	"net/url"
 	"strings"
 	"time"
 
@@ -99,9 +98,6 @@ func rules() []rule {
 		{match: stalled, build: func(in Input) built {
 			hit := stallIn(in)
 			return built{actor: ActorOperator, kind: KindStalled, stall: hit.Reason, reason: hit.Reason, order: &hit.Order}
-		}},
-		{match: contextProposal, build: func(Input) built {
-			return built{actor: ActorOperator, kind: KindContextProposal, judgment: true}
 		}},
 		{match: blocked, build: func(in Input) built {
 			order := latestBlocking(in.Orders)
@@ -338,11 +334,6 @@ func stalled(in Input) bool {
 	return hit != nil && hit.Reason != ""
 }
 
-// contextProposal keeps a task with a pending task-context proposal in
-// operator attention below every other operator row; it holds no claim
-// (req-intake-and-triage AC-7.3; feature-operator-next-action NA-3).
-func contextProposal(in Input) bool { return len(in.ContextProposals) > 0 }
-
 func blocked(in Input) bool { return latestBlocking(in.Orders) != nil }
 
 func recoveryScheduled(in Input) bool { return scheduledOrder(in) != nil }
@@ -364,8 +355,6 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 	}
 	specs := entry.Choices
 	switch {
-	case row.kind == KindContextProposal:
-		specs = contextProposalChoices(in.Task.ID, in.ContextProposals)
 	case row.kind == KindAgentQuestion && row.class == core.WorkOrderCheckpointClassAuthorityConflict:
 		specs = append(citedProposalChoices(row.proposals), authorityAnswerChoices(entry.Choices, row, in.CitedDocuments)...)
 	}
@@ -392,10 +381,7 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 	}
 	na.Blocks = append([]BlockerRef{}, in.Blocks...)
 	na.Details.Dispositions = dispositionsFor(in, row)
-	if row.kind == KindContextProposal {
-		na.Details.ContextProposals = contextProposalDetails(in.ContextProposals)
-		na.Details.MonitorOrigin = monitorOrigin(in)
-	}
+
 	if row.stall == StallClaimFailing && row.order != nil {
 		if failure, ok := in.ClaimFailures[row.order.ID]; ok {
 			na.Details.ClaimFailure = &failure
@@ -732,33 +718,4 @@ func blockersFor(in Input, order core.WorkOrder) []BlockerRef {
 		out = append(out, BlockerRef{TaskID: id, State: "closed"})
 	}
 	return out
-}
-
-// monitorOrigin states where a monitor-filed task came from: its source's
-// signal kind and catalogue sentence, plus the originating observation's
-// source URL and time when one of that kind is linked. A source URL that is
-// not absolute HTTP(S), or that carries credentials, is omitted. A task whose
-// source is not monitor:<kind> has no origin (feature-operator-next-action
-// NA-3, Monitor origin).
-func monitorOrigin(in Input) *MonitorOrigin {
-	kind, ok := strings.CutPrefix(in.Task.Source, "monitor:")
-	if !ok || kind == "" {
-		return nil
-	}
-	origin := &MonitorOrigin{Kind: kind, Summary: MonitorOriginSummary(kind)}
-	if observation := in.MonitorObservation; observation != nil && observation.Kind == kind {
-		if safeSourceURL(observation.SourceURL) {
-			origin.SourceURL = observation.SourceURL
-		}
-		if !observation.ObservedAt.IsZero() {
-			at := observation.ObservedAt.UTC()
-			origin.ObservedAt = &at
-		}
-	}
-	return origin
-}
-
-func safeSourceURL(raw string) bool {
-	parsed, err := url.Parse(raw)
-	return err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != "" && parsed.User == nil
 }

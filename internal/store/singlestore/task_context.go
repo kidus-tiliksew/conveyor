@@ -89,6 +89,74 @@ func (s *Store) UpdateTaskContext(ctx context.Context, taskID string, change sto
 	return store.TaskContextForTask(ctx, s, taskID)
 }
 
+func (s *Store) AttachSourcedTaskContext(ctx context.Context, taskID string, attachments []store.SourcedTaskContextAttachment) ([]store.SourcedTaskContextAttachment, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AttachSourcedTaskContext")
+	normalized, err := store.NormalizeSourcedAttachments(attachments)
+	if err != nil {
+		return nil, err
+	}
+	var appended []store.SourcedTaskContextAttachment
+	err = s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		var state string
+		if err := documentRow(ctx, tx, `SELECT state FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), taskID).Scan(&state); err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		if core.TaskTerminal(core.TaskState(state)) {
+			return store.ErrTaskTerminal
+		}
+		appended, err = attachSourcedTaskContextTx(ctx, tx, taskID, normalized)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("attach sourced task context: %w", err)
+	}
+	return appended, nil
+}
+
+// attachSourcedTaskContextTx appends sourced attachments. It takes no task lock.
+func attachSourcedTaskContextTx(ctx context.Context, tx *sql.Tx, taskID string, attachments []store.SourcedTaskContextAttachment) ([]store.SourcedTaskContextAttachment, error) {
+	requirements := make([]string, 0)
+	designs := make([]string, 0)
+	for _, item := range attachments {
+		if item.Kind == store.TaskContextKindRequirement {
+			requirements = append(requirements, item.ID)
+		} else {
+			designs = append(designs, item.ID)
+		}
+	}
+	versions, err := validateTaskContextTx(ctx, tx, documentWorkspace(ctx), store.TaskContextInput{RequirementIDs: requirements, DesignIDs: designs})
+	if err != nil {
+		return nil, err
+	}
+	events, err := documentTaskEvents(ctx, tx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	activeRequirements, activeDesigns := store.ActiveTaskContextReferences(events)
+	appended := make([]store.SourcedTaskContextAttachment, 0)
+	now := time.Now().UTC()
+	for _, item := range attachments {
+		if store.SourcedAttachmentActive(activeRequirements, activeDesigns, item) {
+			continue
+		}
+		version := versions.Requirements[item.ID]
+		kind := store.TaskContextRequirementAdded
+		if item.Kind == store.TaskContextKindSystemDesign {
+			version = versions.Designs[item.ID]
+			kind = store.TaskContextDesignAdded
+			activeDesigns[item.ID] = version
+		} else {
+			activeRequirements[item.ID] = true
+		}
+		event := core.Event{TaskID: taskID, Kind: kind, At: now, Payload: core.JSONPayload(store.SourcedAttachmentPayload(item.Kind, item.ID, version, item.Source, item.Justification))}
+		if err := taskEvent(ctx, tx, event); err != nil {
+			return nil, err
+		}
+		appended = append(appended, item)
+	}
+	return appended, nil
+}
+
 func repinTaskDesignContextTx(ctx context.Context, tx *sql.Tx, ws, id string, at time.Time) error {
 	events, err := documentTaskEvents(ctx, tx, id)
 	if err != nil {

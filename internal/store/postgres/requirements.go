@@ -937,28 +937,10 @@ func (s *Store) FinalizePlanningSession(ctx context.Context, request store.Plann
 		if session.RequirementContextID == "" || session.ProducedTaskID == "" {
 			return nil
 		}
-		if _, linkErr := getTaskContextProposalTx(ctx, tx, session.ProducedTaskID, core.TaskContextProposalRequirement, session.RequirementContextID, true); linkErr == nil {
-			return nil
-		} else if !errors.Is(linkErr, pgx.ErrNoRows) {
-			return linkErr
-		}
-		var slug, title string
-		if err = tx.QueryRow(ctx, `SELECT slug,title FROM requirements WHERE workspace_id=$1 AND id=$2`, workspace(ctx), session.RequirementContextID).Scan(&slug, &title); err != nil {
-			return err
-		}
-		eventID, err := insertEventWithID(ctx, q, core.Event{TaskID: session.ProducedTaskID, Kind: "task.requirement_suggested", Payload: core.JSONPayload(map[string]any{
-			"requirement_id": session.RequirementContextID, "requirement_slug": slug,
-			"requirement_title": title, "source": core.RequirementServesPlanning,
-		})})
-		if err != nil {
-			return err
-		}
-		actor := store.ActorFromContext(ctx)
-		_, err = tx.Exec(ctx, `INSERT INTO task_context_proposals
-			(workspace_id,task_id,target_kind,target_id,target_title,state,source,justification,created_by_event_id,proposed_by,created_at,updated_at)
-			VALUES ($1,$2,'requirement',$3,$4,'proposed','planning',$5,$6,$7,$8,$8)`,
-			workspace(ctx), session.ProducedTaskID, session.RequirementContextID, title,
-			"This planning requirement is relevant task context.", eventID, actor.ID, now)
+		_, err = attachSourcedTaskContextTx(ctx, tx, q, session.ProducedTaskID, []store.SourcedTaskContextAttachment{{
+			Kind: store.TaskContextKindRequirement, ID: session.RequirementContextID,
+			Source: store.TaskContextSourcePlanning, Justification: store.PlanningContextJustification,
+		}})
 		return err
 	})
 	if err != nil {

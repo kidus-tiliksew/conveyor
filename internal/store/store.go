@@ -150,6 +150,10 @@ type TaskStore interface {
 	CreateTaskWithDependencies(ctx context.Context, t core.Task, dependencyIDs []string) error
 	CreateTaskWithDependenciesAndContext(ctx context.Context, t core.Task, dependencyIDs []string, attached TaskContextInput) error
 	UpdateTaskContext(ctx context.Context, taskID string, change TaskContextChange) (core.TaskContext, error)
+	// AttachSourcedTaskContext appends ordinary attachment events for documents a
+	// system actor selected, skipping documents already attached
+	// (req-intake-and-triage REQ-7, AC-7.1, AC-7.2; DEC-158).
+	AttachSourcedTaskContext(ctx context.Context, taskID string, attachments []SourcedTaskContextAttachment) ([]SourcedTaskContextAttachment, error)
 	ProposeTaskContext(ctx context.Context, input core.TaskContextProposalInput) (core.TaskContextProposal, bool, error)
 	ConfirmTaskContextProposal(ctx context.Context, taskID string, kind core.TaskContextProposalTargetKind, targetID string) (core.TaskContextProposal, error)
 	DismissTaskContextProposal(ctx context.Context, taskID string, kind core.TaskContextProposalTargetKind, targetID string) (core.TaskContextProposal, error)
