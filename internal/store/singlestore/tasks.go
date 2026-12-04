@@ -861,6 +861,9 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 		q += " AND crate_id=?"
 		args = append(args, f.Crate)
 	}
+	if f.NoCrate {
+		q += " AND crate_id IS NULL"
+	}
 	// Open selects the inbox's candidates: no merged or closed task and no
 	// blueprint anchor (component-http-api, Activity and attention reads).
 	if f.Open {

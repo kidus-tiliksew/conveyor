@@ -70,7 +70,7 @@ func (w *memoResponse) send(dst http.ResponseWriter) {
 func (s *Server) memoizedListTasks(w http.ResponseWriter, r *http.Request) {
 	query, _, err := parseTaskOperationsQuery(r)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		writeTaskFilterParseError(w, err)
 		return
 	}
 	if query.Limit == 0 {

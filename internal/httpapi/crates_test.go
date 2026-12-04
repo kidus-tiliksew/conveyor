@@ -598,6 +598,67 @@ func TestCrateTaskFilter(t *testing.T) {
 	}
 }
 
+func TestCrateTaskFilterNoCrate(t *testing.T) {
+	f := newCrateFixture(t)
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Filtered"})
+	other := f.createCrate(t, f.editor, map[string]any{"name": "Other"})
+	member := f.task(t, crate.ID)
+	otherMember := f.task(t, other.ID)
+	independent := f.task(t, "")
+	all := []string{member.ID, otherMember.ID, independent.ID}
+	slices.Sort(all)
+	get := func(path string) *httptest.ResponseRecorder {
+		t.Helper()
+		separator := "?"
+		if strings.Contains(path, "?") {
+			separator = "&"
+		}
+		request := httptest.NewRequest(http.MethodGet, path+separator+"workspace_id=alpha", nil)
+		request.Header.Set("Authorization", "Bearer "+f.viewer)
+		response := httptest.NewRecorder()
+		f.handler.ServeHTTP(response, request)
+		return response
+	}
+	for _, tc := range []struct {
+		name, path   string
+		status       int
+		ids          []string
+		total        string
+		invalidInput bool
+	}{
+		{name: "no_crate true", path: "/v1/tasks?no_crate=true", status: http.StatusOK, ids: []string{independent.ID}, total: "1"},
+		{name: "no_crate false", path: "/v1/tasks?no_crate=false", status: http.StatusOK, ids: all, total: "3"},
+		{name: "no_crate yes", path: "/v1/tasks?no_crate=yes", status: http.StatusBadRequest},
+		{name: "no_crate repeated", path: "/v1/tasks?no_crate=true&no_crate=true", status: http.StatusBadRequest},
+		{name: "no_crate with crate", path: "/v1/tasks?no_crate=true&crate=" + crate.ID, status: http.StatusBadRequest, invalidInput: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := get(tc.path)
+			if response.Code != tc.status {
+				t.Fatalf("status=%d body=%s, want %d", response.Code, response.Body.String(), tc.status)
+			}
+			if tc.status == http.StatusOK {
+				got := slices.Sorted(maps.Keys(crateRows(t, response.Body.Bytes())))
+				if !slices.Equal(got, tc.ids) || response.Header().Get("X-Conveyor-Total") != tc.total {
+					t.Fatalf("ids=%v total=%q, want %v %q", got, response.Header().Get("X-Conveyor-Total"), tc.ids, tc.total)
+				}
+				return
+			}
+			var body map[string]string
+			jsonErr := json.Unmarshal(response.Body.Bytes(), &body)
+			if tc.invalidInput {
+				if jsonErr != nil || body["error"] != "invalid_input" || body["message"] == "" {
+					t.Fatalf("body=%s, want JSON invalid_input", response.Body.String())
+				}
+				return
+			}
+			if jsonErr == nil && body["error"] == "invalid_input" {
+				t.Fatalf("body=%s, want plain-text 400", response.Body.String())
+			}
+		})
+	}
+}
+
 func TestCrateActivityRoute(t *testing.T) {
 	f := newCrateFixture(t)
 	crate := f.createCrate(t, f.editor, map[string]any{"name": "Busy"})

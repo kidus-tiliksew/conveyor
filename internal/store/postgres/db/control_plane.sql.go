@@ -1450,6 +1450,7 @@ WHERE t.workspace_id = $1
        ))
   AND (cardinality($14::text[]) = 0 OR t.plan_state = ANY($14::text[]))
   AND ($15::text = '' OR t.crate_id = $15::text)
+  AND (NOT $16::boolean OR t.crate_id IS NULL)
 `
 
 type CountTaskOperationsTasksParams struct {
@@ -1468,6 +1469,7 @@ type CountTaskOperationsTasksParams struct {
 	ExcludeAnchors     bool               `json:"exclude_anchors"`
 	PlanStates         []string           `json:"plan_states"`
 	Crate              string             `json:"crate"`
+	NoCrate            bool               `json:"no_crate"`
 }
 
 func (q *Queries) CountTaskOperationsTasks(ctx context.Context, arg CountTaskOperationsTasksParams) (int64, error) {
@@ -1487,6 +1489,7 @@ func (q *Queries) CountTaskOperationsTasks(ctx context.Context, arg CountTaskOpe
 		arg.ExcludeAnchors,
 		arg.PlanStates,
 		arg.Crate,
+		arg.NoCrate,
 	)
 	var column_1 int64
 	err := row.Scan(&column_1)
@@ -1655,6 +1658,7 @@ WHERE t.workspace_id = $1
        ))
   AND (cardinality($16::text[]) = 0 OR t.plan_state = ANY($16::text[]))
   AND ($17::text = '' OR t.crate_id = $17::text)
+  AND (NOT $18::boolean OR t.crate_id IS NULL)
 ORDER BY t.created_at DESC, t.id
 LIMIT NULLIF($13::int, 0)
 OFFSET $12::int
@@ -1678,6 +1682,7 @@ type ListTaskOperationsTasksParams struct {
 	ExcludeAnchors     bool               `json:"exclude_anchors"`
 	PlanStates         []string           `json:"plan_states"`
 	Crate              string             `json:"crate"`
+	NoCrate            bool               `json:"no_crate"`
 }
 
 type ListTaskOperationsTasksRow struct {
@@ -1718,6 +1723,7 @@ func (q *Queries) listTaskOperationsTasksRows(ctx context.Context, query string,
 		arg.ExcludeAnchors,
 		arg.PlanStates,
 		arg.Crate,
+		arg.NoCrate,
 	)
 	if err != nil {
 		return nil, err

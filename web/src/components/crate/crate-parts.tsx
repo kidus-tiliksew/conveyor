@@ -2,9 +2,9 @@
 // invariant 17): the target date, the state badge, and the form that creates
 // or edits a crate.
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { CalendarDays, X } from 'lucide-react'
+import { CalendarDays, GitBranch, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { createCrate, fetchRequirements, updateCrate } from '../../lib/api'
+import { type CrateInput, createCrate, fetchRequirements, updateCrate } from '../../lib/api'
 import type { Crate, CrateRequirement } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceSelection } from '../app-shell'
@@ -66,9 +66,9 @@ export function CrateStateBadge({ crate }: { crate: Crate }) {
   return null
 }
 
-// Creates a crate, or edits the name, target date, and declared requirements
-// of one. Declared requirements are confirmed requirements only; the server
-// checks each one again (AC-1.3).
+// Creates a crate, or edits the name, target date, branch, and declared
+// requirements of one. Declared requirements are confirmed requirements
+// only; the server checks each one again (AC-1.3, req-crates AC-7.4).
 export function CrateFormDialog({
   crate,
   declared,
@@ -95,6 +95,7 @@ export function CrateFormDialog({
     return () => cancelAnimationFrame(frame)
   }, [focus])
   const [targetDate, setTargetDate] = useState(crate?.target_date ?? '')
+  const [branch, setBranch] = useState(crate?.branch ?? '')
   const [requirementIds, setRequirementIds] = useState<string[]>(declared?.map((item) => item.id) ?? [])
   const requirements = useQuery({
     queryKey: ['requirements', workspace],
@@ -104,7 +105,14 @@ export function CrateFormDialog({
   })
   const save = useMutation({
     mutationFn: () => {
-      const input = { name: name.trim(), target_date: targetDate || null, requirement_ids: requirementIds }
+      const input: CrateInput = { name: name.trim(), target_date: targetDate || null, requirement_ids: requirementIds }
+      const nextBranch = branch.trim()
+      const previousBranch = crate?.branch ?? ''
+      if (crate) {
+        if (nextBranch !== previousBranch) input.branch = nextBranch || null
+      } else if (nextBranch) {
+        input.branch = nextBranch
+      }
       return crate ? updateCrate(workspace, crate.id, input) : createCrate(workspace, input)
     },
     onSuccess: (saved) => {
@@ -173,6 +181,25 @@ export function CrateFormDialog({
               )}
             </div>
             <span className="mt-1 block text-xs text-faint">Optional. The day you expect this work to ship.</span>
+          </div>
+          <div>
+            <span className="mb-1 block text-xs font-medium text-muted">Branch</span>
+            <div className="relative min-w-0 sm:max-w-56">
+              <GitBranch
+                aria-hidden
+                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint"
+              />
+              <Input
+                aria-label="Branch"
+                value={branch}
+                placeholder="release"
+                onChange={(event) => setBranch(event.target.value)}
+                className="pl-8 font-mono"
+              />
+            </div>
+            <span className="mt-1 block text-xs text-faint">
+              Optional. Member task pull requests target this branch instead of the repository base branch.
+            </span>
           </div>
           <TaskContextPicker
             label="Requirements"

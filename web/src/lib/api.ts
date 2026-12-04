@@ -2342,6 +2342,16 @@ export function fetchCrates(workspace: string, state: CrateListState = 'open') {
   return getJSON<import('./types').CrateListRow[]>(workspaceURL(`/v1/crates?state=${state}`, workspace))
 }
 
+// Uncrated tasks for the Independent crates view (req-crates AC-9.2). The
+// view shows at most 100 rows and uses X-Conveyor-Total when more exist.
+export async function fetchIndependentTasks(workspace: string, signal?: AbortSignal) {
+  const response = await fetch(workspaceURL('/v1/tasks?no_crate=true&limit=100', workspace), { signal })
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  const items = ((await response.json()) as Task[] | null) ?? []
+  const total = Number(response.headers.get('X-Conveyor-Total') ?? items.length)
+  return { items, total: Number.isFinite(total) ? total : items.length }
+}
+
 export function fetchCrate(workspace: string, crateId: string) {
   return getJSON<import('./types').CrateDetail>(workspaceURL(`/v1/crates/${encodeURIComponent(crateId)}`, workspace))
 }
@@ -2419,6 +2429,7 @@ export async function generateCrateBriefing(workspace: string, crateId: string) 
 export interface CrateInput {
   name?: string
   target_date?: string | null
+  branch?: string | null
   requirement_ids?: string[]
   state?: 'open' | 'closed'
 }

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -66,6 +67,9 @@ type TaskFilter struct {
 	// nothing and no delivery read sets it (component-crates invariant 1;
 	// component-http-api).
 	Crate string
+	// NoCrate selects tasks that belong to no crate. It cannot be combined
+	// with Crate (req-crates AC-9.1; component-crates invariant 42).
+	NoCrate bool
 	// Open is a store-side member no route parses: it selects tasks in a state
 	// other than merged and closed that no other task names as its parent, the
 	// inbox's candidate set (component-http-api; feature-operator-next-action
@@ -85,11 +89,13 @@ type TaskFilter struct {
 func (f TaskFilter) Active() bool {
 	return len(f.States) > 0 || len(f.PlanStates) > 0 || len(f.Repositories) > 0 || f.Assignee != "" || f.Query != "" || !f.UpdatedFrom.IsZero() ||
 		!f.UpdatedTo.IsZero() || !f.CreatedFrom.IsZero() || !f.CreatedTo.IsZero() || len(f.ServesRequirementIDs) > 0 ||
-		len(f.GoverningDesignIDs) > 0 || f.Open || f.ExcludeBlueprintAnchors || f.Crate != ""
+		len(f.GoverningDesignIDs) > 0 || f.Open || f.ExcludeBlueprintAnchors || f.Crate != "" || f.NoCrate
 }
 
 // Validate rejects a range no task can satisfy, so an inverted range fails at
-// the edge instead of silently rendering an empty workspace.
+// the edge instead of silently rendering an empty workspace. It also refuses
+// NoCrate together with Crate (req-crates AC-9.1; component-crates
+// invariant 42).
 func (f TaskFilter) Validate() error {
 	if !f.UpdatedFrom.IsZero() && !f.UpdatedTo.IsZero() && !f.UpdatedFrom.Before(f.UpdatedTo) {
 		return fmt.Errorf("task operations updated_from must precede updated_to")
@@ -97,8 +103,15 @@ func (f TaskFilter) Validate() error {
 	if !f.CreatedFrom.IsZero() && !f.CreatedTo.IsZero() && !f.CreatedFrom.Before(f.CreatedTo) {
 		return fmt.Errorf("task operations created_from must precede created_to")
 	}
+	if f.NoCrate && f.Crate != "" {
+		return ErrNoCrateWithCrate
+	}
 	return nil
 }
+
+// ErrNoCrateWithCrate is the TaskFilter.Validate refusal when NoCrate is true
+// and Crate is set (req-crates AC-9.1; component-crates invariant 42).
+var ErrNoCrateWithCrate = errors.New("no_crate cannot be combined with crate")
 
 // TaskOperationsQuery is the bounded input for the daily Tasks projection.
 // A zero Limit preserves the historical unpaginated array response; callers
@@ -1119,6 +1132,9 @@ func (m *memory) taskMatchesFilterLocked(task core.Task, filter TaskFilter) bool
 		return false
 	}
 	if filter.Crate != "" && task.TaskCrateID() != filter.Crate {
+		return false
+	}
+	if filter.NoCrate && task.TaskCrateID() != "" {
 		return false
 	}
 	if len(filter.Repositories) > 0 && !slices.Contains(filter.Repositories, task.Repo) {

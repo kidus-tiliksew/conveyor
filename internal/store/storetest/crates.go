@@ -875,7 +875,8 @@ func runCrateTaskFilter(t *testing.T, x Fixture) {
 	queued := crateTask(t, x, core.TaskQueued, crate.ID)
 	merged := crateTask(t, x, core.TaskMerged, crate.ID)
 	crateTask(t, x, core.TaskQueued, other.ID)
-	crateTask(t, x, core.TaskQueued, "")
+	independentQueued := crateTask(t, x, core.TaskQueued, "")
+	independentMerged := crateTask(t, x, core.TaskMerged, "")
 	ids := func(tasks []core.Task) []string {
 		out := make([]string, len(tasks))
 		for i, task := range tasks {
@@ -913,6 +914,34 @@ func runCrateTaskFilter(t *testing.T, x Fixture) {
 	}
 	if !(store.TaskFilter{Crate: crate.ID}).Active() {
 		t.Fatal("a crate filter must be active")
+	}
+	wantUncrated := []string{independentQueued.ID, independentMerged.ID}
+	slices.Sort(wantUncrated)
+	uncrated, err := x.Backend.ListTasksFiltered(x.Context, store.TaskFilter{NoCrate: true})
+	requireOK(t, err)
+	if got := ids(uncrated); !slices.Equal(got, wantUncrated) {
+		t.Fatalf("no crate filter = %v, want %v", got, wantUncrated)
+	}
+	for _, task := range uncrated {
+		if task.TaskCrateID() != "" {
+			t.Fatalf("no crate filter returned %s crate %v", task.ID, task.Crate)
+		}
+	}
+	composedNoCrate, err := x.Backend.ListTasksFiltered(x.Context, store.TaskFilter{NoCrate: true, States: []core.TaskState{core.TaskQueued}})
+	requireOK(t, err)
+	if got := ids(composedNoCrate); !slices.Equal(got, []string{independentQueued.ID}) {
+		t.Fatalf("no crate and state filter = %v, want %s", got, independentQueued.ID)
+	}
+	uncratedPage, err := x.Backend.ListTaskPage(x.Context, store.TaskOperationsQuery{TaskFilter: store.TaskFilter{NoCrate: true}, Limit: 1})
+	requireOK(t, err)
+	if uncratedPage.Total != 2 || len(uncratedPage.Tasks) != 1 || uncratedPage.Tasks[0].TaskCrateID() != "" || !slices.Contains(wantUncrated, uncratedPage.Tasks[0].ID) {
+		t.Fatalf("no crate filter page total=%d rows=%+v, want 2 and one uncrated of %v", uncratedPage.Total, uncratedPage.Tasks, wantUncrated)
+	}
+	if !(store.TaskFilter{NoCrate: true}).Active() {
+		t.Fatal("a no crate filter must be active")
+	}
+	if err := (store.TaskFilter{NoCrate: true, Crate: crate.ID}).Validate(); !errors.Is(err, store.ErrNoCrateWithCrate) {
+		t.Fatalf("NoCrate with Crate Validate = %v, want ErrNoCrateWithCrate", err)
 	}
 }
 

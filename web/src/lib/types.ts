@@ -264,6 +264,8 @@ export interface Crate {
   id: string
   name: string
   target_date: string | null
+  // Member task pull requests target this branch (req-crates AC-7.4).
+  branch: string | null
   state: 'open' | 'closed'
   shipped: boolean
   created_by: string

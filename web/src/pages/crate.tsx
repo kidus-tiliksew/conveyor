@@ -193,7 +193,19 @@ function CrateView({ crate }: { crate: CrateDetail }) {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
-        title={<CratesCrumb name={crate.name} />}
+        title={
+          <span className="flex min-w-0 items-center gap-2">
+            <CratesCrumb name={crate.name} />
+            {crate.branch ? (
+              <span className="inline-flex min-w-0 items-center gap-1 font-mono text-xs font-normal text-muted">
+                <GitBranch aria-hidden className="size-3 shrink-0 text-faint" />
+                <span className="min-w-0 truncate" data-crate-branch>
+                  {crate.branch}
+                </span>
+              </span>
+            ) : null}
+          </span>
+        }
         // One entry per relevant environment, before the actions, and no
         // live-status lines in the body (req-production-feedback AC-3.4;
         // component-crates invariant 33; DEC-154(1)).
