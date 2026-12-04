@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -315,5 +316,118 @@ func TestPullForNumberMapsMissingPullRequest(t *testing.T) {
 	_, err := client.pullForNumber(t.Context(), "acme/api", 99)
 	if !errors.Is(err, ErrPullRequestNotFound) {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+// TestEnsureBranchCreatesOnlyAnAbsentBranch drives the crate-branch App act
+// against scripted GitHub answers (req-crates AC-7.3; DEC-155(7)).
+func TestEnsureBranchCreatesOnlyAnAbsentBranch(t *testing.T) {
+	const baseSHA = "0123456789abcdef0123456789abcdef01234567"
+	type answer struct {
+		status int
+		body   string
+		header map[string]string
+	}
+	ref := func(sha string) answer {
+		return answer{status: http.StatusOK, body: `{"ref":"x","object":{"type":"commit","sha":"` + sha + `"}}`}
+	}
+	missing := answer{status: http.StatusNotFound, body: `{"message":"Not Found"}`}
+	const branchPath = "GET /repos/acme/app/git/ref/heads/crate/spring"
+	const basePath = "GET /repos/acme/app/git/ref/heads/main"
+	const create = "POST /repos/acme/app/git/refs"
+	cases := []struct {
+		name     string
+		branch   string
+		answers  map[string][]answer
+		created  bool
+		category ForgeErrorCategory
+		requests []string
+	}{
+		{name: "present branch makes no write", branch: "crate/spring",
+			answers:  map[string][]answer{branchPath: {ref(baseSHA)}},
+			requests: []string{branchPath}},
+		{name: "absent branch is created from the base", branch: "crate/spring",
+			answers:  map[string][]answer{branchPath: {missing}, basePath: {ref(baseSHA)}, create: {{status: http.StatusCreated, body: `{}`}}},
+			created:  true,
+			requests: []string{branchPath, basePath, create}},
+		{name: "422 then present is a concurrent creation", branch: "crate/spring",
+			answers:  map[string][]answer{branchPath: {missing, ref(baseSHA)}, basePath: {ref(baseSHA)}, create: {{status: http.StatusUnprocessableEntity, body: `{"message":"Reference already exists"}`}}},
+			requests: []string{branchPath, basePath, create, branchPath}},
+		{name: "422 then absent fails", branch: "crate/spring",
+			answers:  map[string][]answer{branchPath: {missing, missing}, basePath: {ref(baseSHA)}, create: {{status: http.StatusUnprocessableEntity, body: `{"message":"Object does not exist"}`}}},
+			category: ForgeStatus,
+			requests: []string{branchPath, basePath, create, branchPath}},
+		{name: "absent base branch fails", branch: "crate/spring",
+			answers:  map[string][]answer{branchPath: {missing}, basePath: {missing}},
+			category: ForgeStatus,
+			requests: []string{branchPath, basePath}},
+		{name: "403 is a permission failure", branch: "crate/spring",
+			answers:  map[string][]answer{branchPath: {{status: http.StatusForbidden, body: `{"message":"Resource not accessible by integration"}`}}},
+			category: ForgePermission,
+			requests: []string{branchPath}},
+		{name: "rate-limited 422 is never success", branch: "crate/spring",
+			answers:  map[string][]answer{branchPath: {missing}, basePath: {ref(baseSHA)}, create: {{status: http.StatusUnprocessableEntity, body: `{"message":"slow down"}`, header: map[string]string{"Retry-After": "30"}}}},
+			category: ForgeRateLimited,
+			requests: []string{branchPath, basePath, create}},
+		{name: "branch segments are escaped one by one", branch: "crates/été",
+			answers:  map[string][]answer{"GET /repos/acme/app/git/ref/heads/crates/%C3%A9t%C3%A9": {ref(baseSHA)}},
+			requests: []string{"GET /repos/acme/app/git/ref/heads/crates/%C3%A9t%C3%A9"}},
+		{name: "dot segment is refused unsent", branch: "crates/../main",
+			category: ForgeRequest},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			var posted map[string]string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("Authorization"); got != "Bearer app-token" {
+					t.Errorf("Authorization = %q", got)
+				}
+				key := r.Method + " " + r.URL.EscapedPath()
+				requests = append(requests, key)
+				if r.Method == http.MethodPost {
+					if err := json.NewDecoder(r.Body).Decode(&posted); err != nil {
+						t.Errorf("decode POST body: %v", err)
+					}
+				}
+				queue := tc.answers[key]
+				if len(queue) == 0 {
+					t.Errorf("unexpected request %s", key)
+					http.Error(w, "unexpected", http.StatusTeapot)
+					return
+				}
+				next := queue[0]
+				tc.answers[key] = queue[1:]
+				for name, value := range next.header {
+					w.Header().Set(name, value)
+				}
+				w.WriteHeader(next.status)
+				_, _ = io.WriteString(w, next.body)
+			}))
+			defer server.Close()
+			previousClient, previousURL := defaultRESTHTTPClient, defaultRESTBaseURL
+			defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+			t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = previousClient, previousURL })
+
+			created, err := EnsureBranch(WithCredential(t.Context(), "app-token", "workspace demo GitHub App"), "acme/app", tc.branch, "main")
+			if created != tc.created || ErrorCategory(err) != tc.category || (tc.category == "") != (err == nil) {
+				t.Fatalf("EnsureBranch = %v, %v (category %q); want created=%v category %q", created, err, ErrorCategory(err), tc.created, tc.category)
+			}
+			if !reflect.DeepEqual(requests, tc.requests) {
+				t.Fatalf("requests = %q, want %q", requests, tc.requests)
+			}
+			if slices.Contains(tc.requests, create) {
+				want := map[string]string{"ref": "refs/heads/" + tc.branch, "sha": baseSHA}
+				if !reflect.DeepEqual(posted, want) {
+					t.Fatalf("POST body = %v, want %v", posted, want)
+				}
+			}
+		})
+	}
+}
+
+func TestEnsureBranchNeedsABoundCredential(t *testing.T) {
+	if _, err := EnsureBranch(t.Context(), "acme/app", "crate/spring", "main"); ErrorCategory(err) != ForgePermission {
+		t.Fatalf("EnsureBranch without credential = %v", err)
 	}
 }

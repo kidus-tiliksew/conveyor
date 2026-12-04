@@ -39,11 +39,15 @@ type Service struct {
 	ConfigProvider func(context.Context) (*config.Config, error)
 	SubmissionPR   func(context.Context, string, string) (github.SubmissionPullRequest, error)
 	// SubmissionPRWait replaces the bounded PR-head re-read delay in tests.
-	SubmissionPRWait       func(context.Context, time.Duration) error
-	ReconcileSubmissionPR  func(context.Context, string, github.SubmissionPullRequest, string) error
-	ReviewTarget           func(context.Context, string, string) (github.ReviewTarget, error)
-	ReviewDiffBetween      func(context.Context, string, string, string) (string, error)
-	ReviewPRDescription    func(context.Context, string, string) (string, error)
+	SubmissionPRWait      func(context.Context, time.Duration) error
+	ReconcileSubmissionPR func(context.Context, string, github.SubmissionPullRequest, string) error
+	ReviewTarget          func(context.Context, string, string) (github.ReviewTarget, error)
+	ReviewDiffBetween     func(context.Context, string, string, string) (string, error)
+	ReviewPRDescription   func(context.Context, string, string) (string, error)
+	// EnsureBranch makes a crate's branch exist on GitHub before an
+	// implement claim commits; nil uses the workspace GitHub App
+	// (req-crates AC-7.3; DEC-155(7)).
+	EnsureBranch           func(ctx context.Context, repo, branch, fromBase string) (bool, error)
 	SubmissionChangedPaths func(context.Context, *config.Config, core.Task) ([]string, error)
 	// SubmissionAncestry reads GitHub's comparison of a judged head with a
 	// submitted head; nil uses the workspace GitHub App
@@ -413,6 +417,9 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 	}
 	claim.ExecutionTimeout = timeout
 	if err = s.enforce(ctx, order); err != nil {
+		return core.WorkOrder{}, err
+	}
+	if err = s.ensureCrateBranchForClaim(ctx, cfg, task, order); err != nil {
 		return core.WorkOrder{}, err
 	}
 	// A verify claim always carries live authority; the store re-pins with it
@@ -1186,6 +1193,55 @@ func (s *Service) reviewPRDescription(ctx context.Context, repo, branch string) 
 		return "", err
 	}
 	return github.PullRequestDescriptionForBranch(forgeCtx, repo, branch)
+}
+
+// ensureCrateBranchForClaim makes the crate branch of an implement order's
+// task exist on GitHub before the claim transaction starts (req-crates
+// AC-7.3; DEC-155(7)). It acts only when the task is in a crate whose branch
+// equals the task's base branch byte for byte; every other order makes no
+// forge call. The branch is created from the repository base through the
+// workspace GitHub App (DEC-59) with REST calls only, no local Git (DEC-95).
+// Every implement claim of such a task checks, so a present branch costs one
+// read and no write. A failure refuses the claim before side effects, so the
+// order stays queued, and it is not a backend failure, so no claim failure
+// is recorded (component-work-orders invariant 12). A failed crate read
+// keeps its error chain.
+func (s *Service) ensureCrateBranchForClaim(ctx context.Context, cfg *config.Config, task core.Task, order core.WorkOrder) error {
+	crateID := task.TaskCrateID()
+	if order.Stage != core.StageImplement || crateID == "" {
+		return nil
+	}
+	crates, ok := s.Store.(store.CrateStore)
+	if !ok {
+		return store.Refusef("claim refused before side effects: read crate %s of task %s: the store keeps no crates", crateID, task.ID)
+	}
+	crate, err := crates.GetCrate(ctx, crateID)
+	if err != nil {
+		return fmt.Errorf("claim refused before side effects: read crate %s of task %s: %w", crateID, task.ID, err)
+	}
+	if crate.Branch == nil || *crate.Branch != task.BaseBranch {
+		return nil
+	}
+	branch := *crate.Branch
+	repo, ok := cfg.Repo(task.Repo)
+	if !ok || strings.TrimSpace(repo.GitHub) == "" {
+		return store.Refuse(github.PermissionError(fmt.Errorf("claim refused before side effects: crate branch %s cannot be ensured because repository %s has no GitHub repository configured", branch, task.Repo)))
+	}
+	if _, err = s.ensureCrateBranch(ctx, repo.GitHub, branch, repo.Base); err != nil {
+		return store.Refuse(fmt.Errorf("claim refused before side effects: crate branch %s could not be ensured on %s from %s: %w", branch, repo.GitHub, repo.Base, err))
+	}
+	return nil
+}
+
+func (s *Service) ensureCrateBranch(ctx context.Context, repo, branch, fromBase string) (bool, error) {
+	if s.EnsureBranch != nil {
+		return s.EnsureBranch(ctx, repo, branch, fromBase)
+	}
+	forgeCtx, err := s.workspaceForgeContext(ctx, repo)
+	if err != nil {
+		return false, err
+	}
+	return github.EnsureBranch(forgeCtx, repo, branch, fromBase)
 }
 
 func (s *Service) workspaceForgeContext(ctx context.Context, repositories ...string) (context.Context, error) {
