@@ -26,7 +26,7 @@ Method:
   patch size. When `change_summary.diff_inline` is true, `diff` is the whole
   comparison. When it is false, `diff` is empty and the change is not: page it
   with `read_review_material` part `diff`, following `next_byte_offset` until
-  it equals `total_bytes`.
+  a page has none.
 - When your checkout holds both `baseline_sha` and `head_sha`, a local
   `git diff <baseline_sha>...<head_sha>` may supply the text. Reconcile it
   against the recorded SHA pair. Otherwise page the change with

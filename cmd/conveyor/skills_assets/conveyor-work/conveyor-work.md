@@ -85,7 +85,7 @@ thread prompt follows that prompt, which ends it after its own submission.
 - When `change_summary.diff_inline` is true, `diff` is the whole comparison.
 - When it is false, `diff` is empty. That is not an empty change. Page it with
   `read_review_material`: `part` `diff`, optional `path`, `byte_offset` 0, then
-  follow `next_byte_offset` until it equals `total_bytes`.
+  follow `next_byte_offset` until a page has none.
 - `pull_request_description` may be cut at 16 KiB. The digest of the whole
   text is `pull_request_description_sha256`. Page `part`
   `pull_request_description` and pass that digest. A mismatch means the

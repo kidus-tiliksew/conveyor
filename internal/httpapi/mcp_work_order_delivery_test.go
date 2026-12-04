@@ -68,11 +68,10 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 	st := store.NewMemory()
 	ctx := store.WithWorkspace(withCredentialActor(t.Context(), core.AuthenticatedCredential{ID: "pat-delivery", OwnerUserID: "usr-delivery", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}), "demo")
 	// The body is filler outside the documented bound's inputs (a 12 KiB plan,
-	// 37 designs, and 103 long decisions). Five sentences leave room for the
-	// contract's progress_report_interval_seconds field and the 40-file change
-	// summary while keeping the whole tools/call body under 64 KiB
-	// (component-work-orders invariant 67; component-mcp-protocol invariant 19).
-	body := strings.Repeat("Deliver this task against the confirmed requirements and record the evidence the reviewer reads. ", 5)
+	// 37 designs, and 103 long decisions). Nine sentences leave room for the
+	// contract's progress_report_interval_seconds field (component-work-orders
+	// invariant 67).
+	body := strings.Repeat("Deliver this task against the confirmed requirements and record the evidence the reviewer reads. ", 9)
 	task := core.Task{ID: id, Workspace: "demo", Repo: "conveyor", Title: "Work orders name governing documents", Body: body, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
 	for _, apply := range configure {
 		apply(&task)
@@ -102,16 +101,9 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 		f.designs = append(f.designs, designID)
 	}
 	// The last long statement replaces a retired decision, so the fixture holds
-	// deliveryDecisionCount confirmed statements. Most stay under the summary
-	// bound so the 40-file change summary fits the tools/call bound; one
-	// ASCII statement and every tenth multi-byte statement stay over it so the
-	// truncation path keeps coverage (component-mcp-protocol invariant 19).
+	// deliveryDecisionCount confirmed statements over the summary bound.
 	longStatement := func(index int) string {
-		repeats := 2
-		if index == 1 {
-			repeats = 8
-		}
-		statement := fmt.Sprintf("Decision %03d\n\nkeeps every delivered list bounded across lines, ", index) + strings.Repeat("and the operator reads the whole record elsewhere ", repeats)
+		statement := fmt.Sprintf("Decision %03d\n\nkeeps every delivered list bounded across lines, ", index) + strings.Repeat("and the operator reads the whole record elsewhere ", 8)
 		if index%10 == 0 {
 			statement = fmt.Sprintf("Decision %03d は", index) + strings.Repeat("決定の本文をここに長く記す。", 40)
 		}
@@ -195,21 +187,14 @@ func newDeliveryFixture(t *testing.T, id string, configure ...func(*core.Task)) 
 	if len(f.designs) != deliveryDesignCount || corpusBytes <= 1<<20 {
 		t.Fatalf("fixture has %d designs totalling %d bytes", len(f.designs), corpusBytes)
 	}
-	overSummaryBound := 0
 	for _, id := range f.decision {
 		decision, err := st.GetDecision(ctx, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if decision.Status != core.DecisionConfirmed {
-			t.Fatalf("decision %s is %s", id, decision.Status)
+		if decision.Status != core.DecisionConfirmed || utf8.RuneCountInString(decision.Statement) <= core.DecisionSummaryMaxRunes {
+			t.Fatalf("decision %s is %s with a %d-rune statement", id, decision.Status, utf8.RuneCountInString(decision.Statement))
 		}
-		if utf8.RuneCountInString(decision.Statement) > core.DecisionSummaryMaxRunes {
-			overSummaryBound++
-		}
-	}
-	if overSummaryBound == 0 {
-		t.Fatal("fixture has no decision statement over the summary bound")
 	}
 	if len(f.decision) < deliveryDecisionCount || len(f.plan) < deliveryPlanMinBytes {
 		t.Fatalf("fixture has %d decisions and a %d-byte plan", len(f.decision), len(f.plan))
@@ -623,16 +608,14 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	if !strings.Contains(contract.RolePrompt, "read every section, including every page of a large one, of each design listed as attached to the task or covering the diff") {
 		t.Fatal("review role does not require reading governing designs in full")
 	}
-	// The documented corpus plus the 40-file summary stays inside the tools/call
-	// bound even though the diff is paged out (component-mcp-protocol invariant
-	// 19; component-work-orders invariant 27). A smaller corpus delivers the
-	// same summary inline in TestWorkOrderDeliveryReviewMaterialBounds.
+	// The plan, role prompt, and 103 long decisions stay inline and are not
+	// refused for size. The 40-file comparison is paged out.
 	body, isError, contractText := f.rawCall(t, "get_work_order", deliveryArgs(order, session, nil))
 	if isError {
 		t.Fatalf("review contract refused: %q", contractText)
 	}
-	if len(body) > deliveryResponseBound {
-		t.Fatalf("review contract tools/call body is %d bytes, bound %d", len(body), deliveryResponseBound)
+	if !strings.Contains(contractText, "change_summary") || strings.Contains(contractText, "CLAIM-CHANGE-SENTINEL") {
+		t.Fatalf("review contract missing summary or still inlining the diff: %d bytes", len(body))
 	}
 	var delivered struct {
 		Diff          string `json:"diff"`

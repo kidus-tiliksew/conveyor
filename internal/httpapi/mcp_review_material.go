@@ -14,31 +14,25 @@ import (
 // (component-mcp-protocol invariant 19).
 const mcpResponseBound = 65536
 
-// boundMCPResult keeps a get_work_order tools/call body within the response
-// bound. The handler marshals the context, embeds that JSON as the result
-// text, and encodes the envelope, so a diff under 32 KiB can still overflow
-// the body. Clearing diff and recording diff_inline false is the first
-// remedy; a summary that still does not fit fails with no contract, because
-// the summary is never cut (component-work-orders invariant 27;
-// component-mcp-protocol invariant 19; DEC-157(1)).
+// boundMCPResult drops an inline diff when keeping it would push the
+// tools/call body over 65,536 bytes. It does not refuse the call. The plan,
+// role prompt, and decision list stay inline and uncut, and their size is
+// separate work. Refusing here would withhold the contract from every stage
+// once that corpus exceeds the bound (component-work-orders invariant 27;
+// DEC-157(2)).
 func boundMCPResult(id json.RawMessage, name string, result any) (any, error) {
 	contract, ok := result.(workorder.Context)
 	if name != "get_work_order" || !ok {
 		return result, nil
 	}
-	if mcpToolCallBodyBytes(id, contract) <= mcpResponseBound {
+	if contract.Diff == "" || mcpToolCallBodyBytes(id, contract) <= mcpResponseBound {
 		return contract, nil
 	}
-	if contract.Diff != "" {
-		contract.Diff = ""
-		if contract.ChangeSummary != nil {
-			summary := *contract.ChangeSummary
-			summary.DiffInline = false
-			contract.ChangeSummary = &summary
-		}
-	}
-	if mcpToolCallBodyBytes(id, contract) > mcpResponseBound {
-		return nil, fmt.Errorf("get_work_order response exceeds the %d-byte response limit", mcpResponseBound)
+	contract.Diff = ""
+	if contract.ChangeSummary != nil {
+		summary := *contract.ChangeSummary
+		summary.DiffInline = false
+		contract.ChangeSummary = &summary
 	}
 	return contract, nil
 }

@@ -320,7 +320,7 @@ its kind, and its line counts. When change_summary.diff_inline is true,
 diff is the whole comparison. When it is false, diff is empty and you must
 page the change with the read_review_material tool: part diff, an
 optional path, and byte_offset starting at 0, following
-next_byte_offset until it equals total_bytes. A local
+next_byte_offset until a page has none. A local
 git diff baseline_sha...head_sha may supply the text when the checkout
 holds both recorded SHAs; reconcile it against that pair.
 

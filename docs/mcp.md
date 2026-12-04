@@ -723,7 +723,7 @@ for how to turn the evidence into a separately authorized follow-up.
 | `get_work_order` | The stage context: role prompt with the served requirement statements and the design and decision lists, task, approved plan, triage brief, bounce history, lineage context, artifact references, and, for review, `change_summary`, `diff` only when `change_summary.diff_inline` is true, and the pull request description cut at 16 KiB with its truncation flag and SHA-256 digest. A risk order instead carries `risk_order`: its `subject` (one plan version, or one head with its base), the plan version itself in `plan` for a plan subject, the head's stored `changed_paths` and `matched_rules`, and the task's frozen risk `mode` and `tiers`; a head subject also gets the review order's `review_comparison`, `change_summary`, and `diff` for exactly that base and head when inline. A subject that cannot be read fails the call rather than delivering another one. It carries no document body; see [Work order delivery](#work-order-delivery). `authority_source` says whether authority is `pinned` (claim-time snapshot) or `live`. |
 | `get_task_status` | The task's next action exactly as `GET /v1/tasks/{id}/next-action` returns it: label, who acts next, kind, judgment, summary, question, choices with their effects, what happens if nobody acts, deadline, blockers, and the current order and attempt. For an agent question, `details` carries the checkpoint's decision request, `checkpoint_class`, `citations`, and the cited documents' `pending_proposals`; an `authority_conflict` checkpoint lists confirm and dismiss for each cited pending version before the answer choice. Any workspace member reads any task in the workspace. Read only: it never renews the lease or records an observation. |
 | `read_artifact` | Fetch one artifact's content, base64-encoded. Scoped to the claim and to the bounded lineage selection that served the reference; an artifact ID alone is not enough. |
-| `read_review_material` | Page a review order's or head-risk order's change and pull request description, scoped to the live claim. `part` is `diff` or `pull_request_description`; `path` optionally selects one changed diff entry; `byte_offset` resumes a page at 0 or the previous `next_byte_offset`. Each page is at most 65,536 encoded bytes and never splits a UTF-8 character; follow `next_byte_offset` until it equals `total_bytes`. A change over 32 KiB is paged rather than inline. Refuses another session, a released or expired claim, a verify order, a plan-subject risk order, and an unknown path or part, with no text. Read only: it records no observation. |
+| `read_review_material` | Page a review order's or head-risk order's change and pull request description, scoped to the live claim. `part` is `diff` or `pull_request_description`; `path` optionally selects one changed diff entry; `byte_offset` resumes a page at 0 or the previous `next_byte_offset`. Each page is at most 65,536 encoded bytes and never splits a UTF-8 character; follow `next_byte_offset` until a page has none. A change over 32 KiB is paged rather than inline. Refuses another session, a released or expired claim, a verify order, a plan-subject risk order, and an unknown path or part, with no text. Read only: it records no observation. |
 | `renew_work_order` | Renew the claim lease. Never extends the fixed execution deadline. The response adds `governance_references`, as a claim's does. Requires `claim_work`. |
 | `report_progress` | Report progress text for the operator's timeline. Requires `claim_work`. |
 | `release_work_order` | Release the claim with an outcome, reason, and cause. Also the vehicle for operator checkpoints: release with reason `operator checkpoint reached` and a structured `checkpoint` carrying the decision request (at most 1024 Unicode characters), `class: authority_conflict`, and document citations of the confirmed versions in conflict. No proposal needs to exist. A System Design clause may name a code-formatted heading. Requires `claim_work`. |
@@ -750,12 +750,14 @@ than repeating it. The response has no `governance_snapshot`, no
 `served_requirements`, and no snapshot on `work_order`, which still names its
 pin by `governance_snapshot_digest`. `lineage_context` keeps sibling and
 dependency outcomes, evidence, and omission counts, without served requirement
-text or the walk's node and link lists. With a plan of 12 KiB, 37 designs, and
-103 long decisions, on an order with no `fix_reports`, the response stays under
-64 KiB including `change_summary` and any inline `diff`. A comparison over
-32 KiB is never inline: `diff` is empty and `change_summary.diff_inline` is
-false, so the seat pages it with `read_review_material`. A pull request
-description longer than 16 KiB is cut at a rune boundary, with
+text or the walk's node and link lists. A comparison over 32 KiB is not
+inlined, and an inline diff that would push the tools/call body over 64 KiB
+is dropped. The plan, role prompt, and decision list stay inline and are not
+cut or refused for size. A plan of 12 KiB, 37 designs, and 103 long decisions
+can exceed 64 KiB on its own; that growth is separate work. When the diff is
+not inline, `diff` is empty and `change_summary.diff_inline` is false, so the
+seat pages it with `read_review_material`.
+A pull request description longer than 16 KiB is cut at a rune boundary, with
 `pull_request_description_truncated` true and
 `pull_request_description_sha256` the digest of the whole text. The JSON of
 `fix_reports`, encoded alone, is at most 8,192 bytes.
