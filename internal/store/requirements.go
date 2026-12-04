@@ -940,6 +940,20 @@ func (m *memory) FinalizePlanningSession(ctx context.Context, request PlanningFi
 		}}); err != nil {
 			return core.PlanningSession{}, err
 		}
+		servesKey := proposalKey(session.ProducedTaskID, core.TaskContextProposalRequirement, session.RequirementContextID)
+		if _, exists := m.taskContextProposals[servesKey]; !exists {
+			requirement := m.requirements[memoryScopedKey{workspace: workspace, id: session.RequirementContextID}]
+			m.appendEventLocked(ctx, core.Event{TaskID: session.ProducedTaskID, Kind: "task.requirement_suggested", At: now, Payload: core.JSONPayload(map[string]any{
+				"requirement_id": requirement.ID, "requirement_slug": requirement.Slug,
+				"requirement_title": requirement.Title, "source": core.RequirementServesPlanning,
+			})})
+			m.taskContextProposals[servesKey] = core.TaskContextProposal{
+				TaskID: session.ProducedTaskID, TargetKind: core.TaskContextProposalRequirement, TargetID: requirement.ID, TargetTitle: requirement.Title,
+				State: core.TaskContextProposalProposed, Source: core.TaskContextProposalPlanning, Justification: "This planning requirement is relevant task context.",
+				CreatedByEventID: m.nextEventID, ProposedBy: ActorFromContext(ctx).ID,
+				Workspace: workspace, CreatedAt: now, UpdatedAt: now,
+			}
+		}
 	}
 	return clonePlanningSession(session), nil
 }

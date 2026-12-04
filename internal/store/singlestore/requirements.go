@@ -979,10 +979,32 @@ func (s *Store) FinalizePlanningSession(ctx context.Context, request store.Plann
 		if session.RequirementContextID == "" || session.ProducedTaskID == "" {
 			return nil
 		}
-		_, err = attachSourcedTaskContextTx(ctx, tx, session.ProducedTaskID, []store.SourcedTaskContextAttachment{{
+		if _, err = attachSourcedTaskContextTx(ctx, tx, session.ProducedTaskID, []store.SourcedTaskContextAttachment{{
 			Kind: store.TaskContextKindRequirement, ID: session.RequirementContextID,
 			Source: store.TaskContextSourcePlanning, Justification: store.PlanningContextJustification,
-		}})
+		}}); err != nil {
+			return err
+		}
+		if _, linkErr := getTaskContextProposalTx(ctx, tx, session.ProducedTaskID, core.TaskContextProposalRequirement, session.RequirementContextID, true); linkErr == nil {
+			return nil
+		} else if !errors.Is(linkErr, sql.ErrNoRows) {
+			return linkErr
+		}
+		var slug, title string
+		if err = documentRow(ctx, tx, `SELECT slug,title FROM requirements WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), session.RequirementContextID).Scan(&slug, &title); err != nil {
+			return err
+		}
+		eventID, err := insertEventWithID(ctx, tx, core.Event{TaskID: session.ProducedTaskID, Kind: "task.requirement_suggested", Payload: core.JSONPayload(map[string]any{
+			"requirement_id": session.RequirementContextID, "requirement_slug": slug,
+			"requirement_title": title, "source": core.RequirementServesPlanning,
+		})})
+		if err != nil {
+			return err
+		}
+		actor := store.ActorFromContext(ctx)
+		_, err = documentExec(ctx, tx, `INSERT INTO task_context_proposals
+			(workspace_id,task_id,target_kind,target_id,target_title,state,source,justification,created_by_event_id,proposed_by,created_at,updated_at)
+			VALUES (?,?,'requirement',?,?,'proposed','planning',?,?,?,?,?)`, documentWorkspace(ctx), session.ProducedTaskID, session.RequirementContextID, title, "This planning requirement is relevant task context.", eventID, actor.ID, now, now)
 		return err
 	})
 	if err != nil {
