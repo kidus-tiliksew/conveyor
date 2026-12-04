@@ -64,9 +64,12 @@ type Dispatcher struct {
 	DiscoverRiskDeclaration    func(context.Context, string, string) riskpolicy.DeclarationInput
 	RequestMerge               func(context.Context, string, int) error
 	RequestMergeWithCredential func(context.Context, string, int, string) error
-	ListPullRequestFiles       func(context.Context, string, int) ([]string, error)
-	WorkspaceGitHubApps        store.WorkspaceGitHubAppStore
-	GitHubApps                 *github.AppClient
+	// DeleteBranch deletes a merged task branch on GitHub when the workspace
+	// opts in (req-crates AC-8.1; DEC-155(8)). Injectable for tests.
+	DeleteBranch         func(ctx context.Context, repo, branch string) error
+	ListPullRequestFiles func(context.Context, string, int) ([]string, error)
+	WorkspaceGitHubApps  store.WorkspaceGitHubAppStore
+	GitHubApps           *github.AppClient
 	// RedactionSecrets resolves stored credentials for the redaction of a
 	// GitHub issue title before intake stores it (req-security-boundaries
 	// REQ-3). New sets it from a store that holds them.
@@ -188,6 +191,13 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 			return fmt.Errorf("credential-aware merge boundary is unavailable")
 		}
 		return d.RequestMergeWithCredential(ctx, repo, number, token)
+	}
+	d.DeleteBranch = func(ctx context.Context, repo, branch string) error {
+		token, err := d.workspaceCredential(ctx, repo)
+		if err != nil {
+			return err
+		}
+		return github.DeleteBranchWithCredential(ctx, repo, branch, token)
 	}
 	d.ListPullRequestFiles = func(ctx context.Context, repo string, number int) ([]string, error) {
 		forgeCtx, err := d.workspaceForgeContext(ctx, repo)

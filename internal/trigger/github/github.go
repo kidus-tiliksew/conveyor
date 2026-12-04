@@ -2066,6 +2066,46 @@ func closePullRequest(ctx context.Context, repo string, number int, comment stri
 	return forgeResponseError("GitHub did not confirm pull request closure")
 }
 
+// DeleteBranchWithCredential deletes one branch ref with the caller's
+// workspace App token. A branch that is already gone counts as deleted:
+// GitHub answers DELETE of a missing ref with 404 or with 422 "Reference
+// does not exist" (req-crates AC-8.1; DEC-155(8)). The caller decides which
+// branches may be deleted; this call never checks base or crate branches.
+func DeleteBranchWithCredential(ctx context.Context, repo, branch, token string) error {
+	return deleteBranch(ctx, repo, branch, ghWithTokenAndIdentity(token, "workspace GitHub App"))
+}
+
+func deleteBranch(ctx context.Context, repo, branch string, run ghRunner) error {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
+		return &Error{Category: ForgeRequest, Err: errors.New("delete branch needs a repository and a branch")}
+	}
+	segments := strings.Split(branch, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	endpoint := fmt.Sprintf("repos/%s/git/refs/heads/%s", repo, strings.Join(segments, "/"))
+	_, err := run(ctx, "api", "--method", http.MethodDelete, endpoint)
+	if err == nil || branchAlreadyGone(err) {
+		return nil
+	}
+	return forgeCallError(err)
+}
+
+// branchAlreadyGone reports a refusal that means the ref does not exist.
+func branchAlreadyGone(err error) bool {
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Category != ForgeStatus {
+		return false
+	}
+	switch failure.status {
+	case http.StatusNotFound:
+		return true
+	case http.StatusUnprocessableEntity:
+		return strings.Contains(strings.ToLower(failure.Error()), "reference does not exist")
+	}
+	return false
+}
+
 // closeMutationUncertain is narrow PATCH-phase evidence, not a forge category.
 // Pre-PATCH errors and validated-open results return their ordinary errors.
 // AC-3.5 (component-git-delivery): only this evidence permits reconciliation.

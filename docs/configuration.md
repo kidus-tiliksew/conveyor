@@ -472,6 +472,15 @@ plans approved afterward; turning it off creates no further issues and leaves
 published ones unchanged. The server records `issue_publication.enabled_at`,
 the time the setting was last turned on, and ignores a value you send.
 
+`delete_merged_task_branch` decides whether Conveyor deletes a task's branch on
+GitHub after Conveyor merges the task. It is `false` when the document never
+set it, and every read states it as `false` or `true`. A save with a string or
+a number is refused with 422 `validation_failed`, and the refusal names
+`delete_merged_task_branch`. Conveyor never deletes a configured repository's
+base branch or any open or closed crate's branch.
+[GitHub lifecycle coordination](github-lifecycle.md#merge-from-conveyor-or-github)
+describes the deletion and its events.
+
 `execution.progress_report_interval` sets how often an agent session that
 holds a claim reports progress. The value is duration text. It is `10m` when
 the document never set it, including a document with no `execution` block.

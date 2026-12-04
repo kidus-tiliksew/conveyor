@@ -1136,7 +1136,11 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		return err
 	}
 	d.observeConfirmedMerge(ctx, current, repo.GitHub, confirmed, "merge.confirmed")
-	return d.confirmTaskMergedWithApproval(ctx, current.ID, final)
+	if err := d.confirmTaskMergedWithApproval(ctx, current.ID, final); err != nil {
+		return err
+	}
+	d.deleteMergedTaskBranch(ctx, current, repo.GitHub, confirmed)
+	return nil
 }
 
 // readUncertainMerge reads the pull request once after a merge request failed
