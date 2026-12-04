@@ -876,6 +876,7 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 			"### Read the change",
 			"When `change_summary.diff_inline` is true, `diff` is the whole comparison",
 			"When it is false, `diff` is empty. That is not an empty change. Page it with `read_review_material`",
+			"Call `get_work_order` again, discard the pages already read, and restart at `byte_offset` 0 with the new digest",
 		}, claimIdentity...),
 		"conveyor-work/SKILL.md": {
 			"Every claim names the harness in `agent` and the runtime's concrete model ID in `model`, or the harness's reported value such as `auto` verbatim when the harness does not expose one; never guess a model ID",
@@ -886,6 +887,7 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 			"When `change_summary.diff_inline` is true, `diff` is the whole comparison",
 			"page it with `read_review_material`, passing `part` `diff`",
 			"until a page has none",
+			"Call `get_work_order` again, discard the pages already read, and restart at `byte_offset` 0 with the new digest",
 		},
 		"conveyor-kit-verify/conveyor-kit-verify.md": append([]string{
 			"## Claim identity and usage",

@@ -72,6 +72,10 @@ diff --git a/image.png b/image.png
 new file mode 100644
 index 0000000..1111111
 Binary files /dev/null and b/image.png differ
+diff --git a/blob.bin b/blob.bin
+old mode 100644
+new mode 100755
+Binary files a/blob.bin and b/blob.bin differ
 diff --git "a/dir/tab\tname.txt" "b/dir/tab\tname.txt"
 index 1111111..2222222 100644
 --- "a/dir/tab\tname.txt"
@@ -90,7 +94,7 @@ index 1111111..2222222 100644
 \ No newline at end of file
 `
 	summary := ParseChangeSummary(diff)
-	if summary.FileCount != len(summary.Files) || summary.FileCount != 11 {
+	if summary.FileCount != len(summary.Files) || summary.FileCount != 12 {
 		t.Fatalf("file count = %d, files = %d", summary.FileCount, len(summary.Files))
 	}
 	if summary.TotalBytes != len(diff) {
@@ -106,6 +110,7 @@ index 1111111..2222222 100644
 		{Path: "mode.sh", Kind: "mode_changed", Added: 0, Removed: 0},
 		{Path: "hunks-mode.sh", Kind: "modified", Added: 1, Removed: 1},
 		{Path: "image.png", Kind: "added", Binary: true, Added: 0, Removed: 0},
+		{Path: "blob.bin", Kind: "modified", Binary: true, Added: 0, Removed: 0},
 		{Path: "dir/tab\tname.txt", Kind: "modified", Added: 1, Removed: 1},
 		{Path: "plus.go", Kind: "modified", Added: 2, Removed: 1},
 	}

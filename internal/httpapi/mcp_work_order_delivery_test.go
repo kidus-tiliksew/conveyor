@@ -905,7 +905,11 @@ func TestWorkOrderDeliveryReadReviewMaterial(t *testing.T) {
 	}
 	diffText := multiPage
 	description := "Pull request description. " + strings.Repeat("body ", 2000)
-	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) { return diffText, nil }
+	var diffFetches int
+	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+		diffFetches++
+		return diffText, nil
+	}
 	f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return description, nil }
 	order := f.order(t, core.StageReview)
 	const session = "paged-session"
@@ -964,6 +968,9 @@ func TestWorkOrderDeliveryReadReviewMaterial(t *testing.T) {
 	if text != diffText || count < 2 {
 		t.Fatalf("diff reassembled %d bytes in %d pages, want %d", len(text), count, len(diffText))
 	}
+	if diffFetches != 1 {
+		t.Fatalf("multi-page diff read fetched %d times, want 1", diffFetches)
+	}
 	if text, _ := pages("pull_request_description", "", digestOf(description)); text != description {
 		t.Fatalf("description reassembled %d bytes", len(text))
 	}
@@ -986,17 +993,20 @@ func TestWorkOrderDeliveryReadReviewMaterial(t *testing.T) {
 	}
 
 	// A single line longer than one page advances and reassembles.
+	f.server.WorkOrders.ForgetCachedReviewDiff()
 	diffText = strings.Repeat("é", 100000)
 	if text, count := pages("diff", "", ""); text != diffText || count < 2 {
 		t.Fatalf("long line reassembled %d bytes in %d pages", len(text), count)
 	}
 	// JSON-escaped characters keep every page within the bound.
+	f.server.WorkOrders.ForgetCachedReviewDiff()
 	diffText = strings.Repeat(`"\\`+"\t\n"+`é`, 30000)
 	if text, _ := pages("diff", "", ""); text != diffText {
 		t.Fatalf("escaped text reassembled %d bytes, want %d", len(text), len(diffText))
 	}
 
 	// Path selection by new path, unique previous path, and refusals.
+	f.server.WorkOrders.ForgetCachedReviewDiff()
 	diffText = "diff --git a/old/a.go b/new/a.go\nsimilarity index 80%\nrename from old/a.go\nrename to new/a.go\n--- a/old/a.go\n+++ b/new/a.go\n@@ -1 +1 @@\n-old\n+new\n" +
 		"diff --git a/shared.txt b/one.txt\nsimilarity index 100%\ncopy from shared.txt\ncopy to one.txt\n" +
 		"diff --git a/shared.txt b/two.txt\nsimilarity index 100%\ncopy from shared.txt\ncopy to two.txt\n"

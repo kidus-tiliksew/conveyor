@@ -45,7 +45,8 @@ an optional `path`, and `byte_offset` 0, then follow `next_byte_offset` until
 a page has none. The pull request description may be cut at 16 KiB;
 page `part` `pull_request_description` with
 `pull_request_description_sha256` from the order. A digest mismatch means the
-description changed, so restart the read.
+description changed. Call `get_work_order` again, discard the pages already
+read, and restart at `byte_offset` 0 with the new digest.
 
 Every session claims its own order: a person started it in their own
 harness, and Conveyor launches no agent session, so no launcher renews the

@@ -89,7 +89,8 @@ thread prompt follows that prompt, which ends it after its own submission.
 - `pull_request_description` may be cut at 16 KiB. The digest of the whole
   text is `pull_request_description_sha256`. Page `part`
   `pull_request_description` and pass that digest. A mismatch means the
-  description changed; restart the read.
+  description changed. Call `get_work_order` again, discard the pages already
+  read, and restart at `byte_offset` 0 with the new digest.
 - A local `git diff <baseline_sha>...<head_sha>` is allowed only when the
   checkout holds both recorded SHAs. Reconcile it against that pair.
   Otherwise use `read_review_material`.

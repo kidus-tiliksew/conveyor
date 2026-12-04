@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
@@ -74,6 +75,11 @@ type Service struct {
 	// only on its task notices. Nil selects the hub of a store that exposes
 	// Changes() (component-work-orders, await_review; DEC-99(1)).
 	Changes *changes.Hub
+	// reviewDiffCache keeps a few forge diffs so paging one comparison does
+	// not download it again. It is process-local, not a stored copy. The
+	// pull request description is not cached: that read must see a change.
+	reviewDiffMu    sync.Mutex
+	reviewDiffCache []cachedReviewDiff
 }
 
 type Context struct {

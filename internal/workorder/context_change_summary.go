@@ -159,7 +159,7 @@ func summarizeDiffEntry(text string) DiffChangeSummary {
 		summary.Kind = "copied"
 		summary.PreviousPath = firstNonEmpty(copyFrom, fallbackOld)
 		summary.Path = firstNonEmpty(copyTo, fallbackNew)
-	case modeLine && !hasHunk:
+	case modeLine && !hasHunk && !binary:
 		summary.Kind = "mode_changed"
 		summary.Path = summaryPath(newPath, hasNewPath, oldPath, hasOldPath, fallbackNew, fallbackOld, hasFallback)
 	default:

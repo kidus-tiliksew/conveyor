@@ -116,7 +116,7 @@ func (s *Service) ReadReviewMaterial(ctx context.Context, id, session string, re
 	var text, selectedPath, digest string
 	switch req.Part {
 	case reviewMaterialDiffPart:
-		diff, readErr := s.reviewDiffBetween(ctx, repo.GitHub, comparison.BaselineSHA, comparison.HeadSHA)
+		diff, readErr := s.cachedReviewDiff(ctx, repo.GitHub, comparison.BaselineSHA, comparison.HeadSHA)
 		if readErr != nil {
 			return ReviewMaterialPage{}, readErr
 		}
@@ -157,6 +157,63 @@ func (s *Service) ReadReviewMaterial(ctx context.Context, id, session string, re
 		return ReviewMaterialPage{}, store.ErrWorkOrderClaimUnauthorized
 	}
 	return reviewMaterialPage(req, comparison, selectedPath, text, digest)
+}
+
+// reviewDiffCacheLimit bounds the process-local comparison cache. Four covers
+// a seat paging one head while another seat pages a different pair.
+const reviewDiffCacheLimit = 4
+
+type cachedReviewDiff struct {
+	repo, baseline, head, diff string
+}
+
+// cachedReviewDiff returns one comparison, fetching it at most once per
+// repository and SHA pair. An error or a diff over the 25 MiB limit is not
+// stored.
+func (s *Service) cachedReviewDiff(ctx context.Context, repo, baseline, head string) (string, error) {
+	if diff, ok := s.lookupCachedReviewDiff(repo, baseline, head); ok {
+		return diff, nil
+	}
+	diff, err := s.reviewDiffBetween(ctx, repo, baseline, head)
+	if err != nil || len(diff) > 25<<20 {
+		return diff, err
+	}
+	s.storeCachedReviewDiff(repo, baseline, head, diff)
+	return diff, nil
+}
+
+func (s *Service) lookupCachedReviewDiff(repo, baseline, head string) (string, bool) {
+	s.reviewDiffMu.Lock()
+	defer s.reviewDiffMu.Unlock()
+	for _, entry := range s.reviewDiffCache {
+		if entry.repo == repo && entry.baseline == baseline && entry.head == head {
+			return entry.diff, true
+		}
+	}
+	return "", false
+}
+
+func (s *Service) storeCachedReviewDiff(repo, baseline, head, diff string) {
+	s.reviewDiffMu.Lock()
+	defer s.reviewDiffMu.Unlock()
+	for _, entry := range s.reviewDiffCache {
+		if entry.repo == repo && entry.baseline == baseline && entry.head == head {
+			return
+		}
+	}
+	s.reviewDiffCache = append(s.reviewDiffCache, cachedReviewDiff{repo: repo, baseline: baseline, head: head, diff: diff})
+	if len(s.reviewDiffCache) > reviewDiffCacheLimit {
+		s.reviewDiffCache = s.reviewDiffCache[len(s.reviewDiffCache)-reviewDiffCacheLimit:]
+	}
+}
+
+// ForgetCachedReviewDiff drops the process-local comparison cache. A test that
+// swaps the forge stub under the same recorded SHAs calls it so the next read
+// fetches the new text.
+func (s *Service) ForgetCachedReviewDiff() {
+	s.reviewDiffMu.Lock()
+	s.reviewDiffCache = nil
+	s.reviewDiffMu.Unlock()
 }
 
 // selectDiffEntry picks the change_summary entry a path names. It matches the
