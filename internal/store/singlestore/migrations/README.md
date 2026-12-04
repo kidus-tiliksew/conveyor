@@ -1,8 +1,10 @@
 # SingleStore migration rules
 
 These numbers belong to this backend; version one is a fresh schema, not a replay of PostgreSQL migrations.
-Published SQL and recorded checksums are immutable, with one exception: migrations 0001, 0009, 0023, 0024, 0029, 0037 and 0040 were edited to create selected history tables as columnstore on new databases. `publishedChecksums` accepts their original checksums without rewriting ledger rows or existing tables. Any later correction to a published file is a new numbered migration (DEC-139(1)).
-A new table is columnstore only when it has at most one unique key and no reader locks its rows with `FOR UPDATE`. `task_context_proposals` is the one exception, because each of its `FOR UPDATE` reads first locks the owning `tasks` or `planning_sessions` row (DEC-139(2)).
+Published SQL and recorded checksums are immutable, with one exception: migrations 0001, 0009, 0011 to 0015, 0023, 0024, 0029, 0037 and 0040 were edited to create selected tables as columnstore on new databases. `publishedChecksums` accepts their earlier checksums without rewriting ledger rows or existing tables. Any later correction to a published file is a new numbered migration (DEC-139(1)).
+A database that applied the published 0011 keeps those verification tables as rowstore. Before files 0012 and 0013 run, startup adds the `read_at` columns and the sealing and read-page keys that the published 0012 and 0013 created there, each only when it is missing, so the upgrade reaches the schema the published files built.
+A new table is columnstore only when it has at most one unique key and no reader locks its rows with `FOR UPDATE`. `task_context_proposals` is one exception, because each of its `FOR UPDATE` reads first locks the owning `tasks` or `planning_sessions` row (DEC-139(2)).
+`artifacts` and the verification context, evidence, publication delivery, publication, attempt, selection, evidence link, and permission grant tables are columnstore with no unique key: their Go writers check for an existing row under a held lock and then update or insert (DEC-139(2)).
 `task_event_positions` (migration 0043) is a rowstore support table: each workspace row is the task-event position the peer check reads.
 DDL commits implicitly, so new migrations must tolerate an interrupted startup.
 Normal startup applies pending numbered migrations under the backend migration lock.

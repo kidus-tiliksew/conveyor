@@ -14,7 +14,7 @@ CREATE TABLE IF NOT EXISTS `artifact_links` (
  SHARD KEY (`workspace_id`)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 
-CREATE ROWSTORE TABLE IF NOT EXISTS `artifacts` (
+CREATE TABLE IF NOT EXISTS `artifacts` (
  `id` VARCHAR(255) NOT NULL,
  `workspace_id` VARCHAR(255) NOT NULL,
  `name` LONGTEXT NOT NULL,
@@ -22,7 +22,7 @@ CREATE ROWSTORE TABLE IF NOT EXISTS `artifacts` (
  `size_bytes` BIGINT NOT NULL,
  `content` LONGBLOB NOT NULL,
  `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
- PRIMARY KEY (`workspace_id`, `id`),
+ SORT KEY (`workspace_id`, `created_at`, `id`),
  SHARD KEY (`workspace_id`)
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;
 

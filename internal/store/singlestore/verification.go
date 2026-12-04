@@ -57,11 +57,28 @@ func verificationPutTx(ctx context.Context, tx *sql.Tx, ws string, v store.Verif
 	if !allowed {
 		return store.ErrVerificationInvalid
 	}
-	suffix := ""
 	switch v.Table {
-	case "verification_contexts", "verification_attempts", "verification_operations":
-		suffix = " ON DUPLICATE KEY UPDATE state=VALUES(state),body=VALUES(body)"
+	case "verification_contexts", "verification_attempts":
+		// These tables can be columnstore with no unique key (DEC-139(2)).
+		// Every caller holds the task operation lock and the task row, which
+		// shares the rows' workspace shard, so the check sees the last write.
+		var exists []byte
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM "+v.Table+" WHERE workspace_id=? AND id=? LIMIT 1", ws, v.ID).Scan(&exists)
+		if err == nil {
+			_, err = tx.ExecContext(ctx, "UPDATE "+v.Table+" SET state=?,body=? WHERE workspace_id=? AND id=?", v.State, []byte(v.Body), ws, v.ID)
+			return err
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		return verificationInsertTx(ctx, tx, ws, v, "")
+	case "verification_operations":
+		return verificationInsertTx(ctx, tx, ws, v, " ON DUPLICATE KEY UPDATE state=VALUES(state),body=VALUES(body)")
 	}
+	return verificationInsertTx(ctx, tx, ws, v, "")
+}
+
+func verificationInsertTx(ctx context.Context, tx *sql.Tx, ws string, v store.VerificationRow, suffix string) error {
 	_, err := tx.ExecContext(ctx, "INSERT INTO "+v.Table+" (workspace_id,id,task_id,context_id,run_id,logical_key,key_hash,state,body,expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)"+suffix, ws, v.ID, v.TaskID, v.ContextID, v.RunID, v.LogicalKey, store.VerificationStorageKeyHash(v), v.State, []byte(v.Body), v.ExpiresAt)
 	return err
 }
@@ -469,6 +486,11 @@ func deliveryRowsTx(ctx context.Context, tx *sql.Tx, ws, key string) ([]core.Ver
 	}
 	return ds, rows.Err()
 }
+
+// putDelivery updates the delivery row with d's ID or inserts it. The table
+// can be columnstore with no unique key (DEC-139(2)), so every caller holds the
+// "verification-publication:" lock of d's pull-request key: deliveryIntentTx,
+// RunVerificationDelivery, and ReconcileVerificationDeliveries.
 func putDelivery(ctx context.Context, tx *sql.Tx, d core.VerificationDelivery) error {
 	body, err := json.Marshal(d)
 	if err != nil {
@@ -477,7 +499,16 @@ func putDelivery(ctx context.Context, tx *sql.Tx, d core.VerificationDelivery) e
 	if len(body) > 32768 {
 		return store.ErrVerificationInvalid
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO verification_publication_deliveries(workspace_id,id,task_id,context_id,source_publication_id,pr_key,generation,state,body,next_attempt_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE state=VALUES(state),body=VALUES(body),next_attempt_at=VALUES(next_attempt_at)`, d.WorkspaceID, d.ID, d.TaskID, d.ContextID, d.SourcePublicationID, store.VerificationDeliveryKey(d.Repository, d.PullRequestNumber), d.Generation, d.State, body, d.NextAttemptAt)
+	var exists []byte
+	err = tx.QueryRowContext(ctx, `SELECT 1 FROM verification_publication_deliveries WHERE workspace_id=? AND id=? LIMIT 1`, d.WorkspaceID, d.ID).Scan(&exists)
+	if err == nil {
+		_, err = tx.ExecContext(ctx, `UPDATE verification_publication_deliveries SET state=?,body=?,next_attempt_at=? WHERE workspace_id=? AND id=?`, d.State, body, d.NextAttemptAt, d.WorkspaceID, d.ID)
+		return err
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO verification_publication_deliveries(workspace_id,id,task_id,context_id,source_publication_id,pr_key,generation,state,body,next_attempt_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, d.WorkspaceID, d.ID, d.TaskID, d.ContextID, d.SourcePublicationID, store.VerificationDeliveryKey(d.Repository, d.PullRequestNumber), d.Generation, d.State, body, d.NextAttemptAt)
 	return err
 }
 func (s *Store) deliveryIntentTx(ctx context.Context, tx *sql.Tx, task string, rows []store.VerificationRow, sourceID string) error {

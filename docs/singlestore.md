@@ -10,6 +10,12 @@ Most application state uses rowstore tables.
 On a new database, startup creates eligible tables as columnstore: history tables and some mutable tables that have at most one unique key and no reader that locks their rows with `FOR UPDATE`.
 `task_context_proposals` is the one exception: it is columnstore although `FOR UPDATE` reads it, because each such read first locks the owning `tasks` or `planning_sessions` row in the same transaction (DEC-139(2)).
 Startup never converts or rekeys an existing table, so a database created before this layout keeps its rowstore tables until an operator converts them (DEC-139(3)).
+An operator converts an existing database to the hybrid layout with the [hybrid columnstore migration](sql/columnstore-migration/README.md).
+That layout keeps small, hot OLTP tables in rowstore, keeps `task_specs`, `system_design_versions`, and `requirement_versions` in rowstore, and moves 9 large blob and verification tables to columnstore with no primary or unique key: the verification context, evidence, publication delivery, publication, attempt, selection, evidence link, and permission grant tables, plus `artifacts`.
+A new database creates those 9 tables the same way, with only a sort key and `SHARD KEY (workspace_id)`.
+Run the migration only after the release that writes these tables without a unique key is deployed.
+That release inserts an artifact only when a check under its artifact key lock finds no row, so a repeated write of the same artifact keeps the stored row.
+It updates a verification context, attempt, or publication delivery when its row exists and inserts it when it does not, under the held task or pull-request delivery lock (DEC-139(2)).
 `task_event_positions` is a rowstore support table that holds one task-event counter row per workspace.
 Every transaction that commits a task event advances the counter of each workspace it wrote a task event in once, just before it commits, and the peer check reads the counters.
 A workspace's first task-event commit inserts its counter at position 1; when two first commits race on that insert, the one that loses runs the counter update again in the same transaction and takes the next position, so neither caller sees an error.
@@ -25,7 +31,7 @@ For existing databases and fresh installations, see the [events preparation guid
 Startup applies pending numbered migrations and refuses a missing or incompatible event table.
 It does not copy, rename, or drop event tables or synchronize allocators.
 Published migration files are append-only: a correction is a new numbered file.
-The one exception is the edit of migrations 0001, 0009, 0023, 0024, 0029, 0037, and 0040 that made eligible history tables columnstore on new databases; startup accepts each of those files' last published checksum beside its current one, so an existing database keeps its ledger rows and tables (DEC-139(1)).
+The one exception is the edit of migrations 0001, 0009, 0011 to 0015, 0023, 0024, 0029, 0037, and 0040 that made eligible tables columnstore on new databases; startup accepts each of those files' earlier published checksums beside its current one, so an existing database keeps its ledger rows and tables (DEC-139(1)).
 
 A connection requests protocol compression by default.
 For `conveyord`, `database.singlestore_compress` in the deployment file wins, then `CONVEYOR_SINGLESTORE_COMPRESS`, then the connection string's `compress` parameter, then `true`.
