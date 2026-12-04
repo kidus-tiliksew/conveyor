@@ -33,15 +33,6 @@ jobs:
           test "$(verify/conveyor_${GITHUB_REF_NAME}_linux_amd64/conveyor --version)" = "conveyor version ${GITHUB_REF_NAME}"
           test "$(verify/conveyor_${GITHUB_REF_NAME}_linux_amd64/conveyord version)" = "conveyord ${GITHUB_REF_NAME}"
           (cd dist && sha256sum --check checksums.txt)
-      - name: Publish artifacts from this tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          case "$GITHUB_REF_NAME" in
-            *-*) gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt --verify-tag --generate-notes --prerelease ;;
-            *) gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt --verify-tag --generate-notes ;;
-          esac
       - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9
@@ -64,3 +55,14 @@ jobs:
           push: true
           tags: ${{ steps.image-metadata.outputs.tags }}
           labels: ${{ steps.image-metadata.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Publish artifacts from this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          case "$GITHUB_REF_NAME" in
+            *-*) gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt --verify-tag --generate-notes --prerelease ;;
+            *) gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/checksums.txt --verify-tag --generate-notes ;;
+          esac
