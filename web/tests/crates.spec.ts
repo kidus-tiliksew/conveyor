@@ -679,6 +679,9 @@ async function serveCrates(
     independentTasks?: typeof uncratedTasks
     independentTotal?: number
     independentError?: boolean
+    // The workspace change stream answers with one activity frame once this
+    // settles; without it the stream read gets the catch-all answer.
+    changes?: Promise<void>
   } = {},
 ) {
   const role = options.role ?? 'operator'
@@ -711,6 +714,10 @@ async function serveCrates(
     const url = new URL(request.url())
     const path = url.pathname
     const method = request.method()
+    if (path === '/v1/workspaces/demo/changes' && options.changes) {
+      await options.changes
+      return route.fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
+    }
     if (path === '/v1/workspaces')
       return route.fulfill({ json: [{ id: 'demo', name: 'Demo', config_version: 1, created_at: createdAt }] })
     if (path === '/v1/activity') boardActivityReads.push(url.search)
@@ -1010,14 +1017,26 @@ test('crates list keeps the served order and shows closed crates only on request
   expect(crateCreates[0].branch).toBe('release')
 })
 
-test('Independent tab shows a failed read with retry and an empty list', async ({ page }) => {
-  const options = { independentError: true, independentTasks: [] as typeof uncratedTasks }
+test('Independent tab shows a failed read with retry and an empty list, and refreshes on a workspace change', async ({
+  page,
+}) => {
+  const change = Promise.withResolvers<void>()
+  const options = {
+    independentError: true,
+    independentTasks: [] as typeof uncratedTasks,
+    changes: change.promise,
+  }
   await serveCrates(page, options)
   await page.goto('/w/demo/crates?show=independent')
   await expect(page.getByRole('heading', { name: 'Independent tasks did not load' })).toBeVisible()
   options.independentError = false
   await page.getByRole('button', { name: 'Try again' }).click()
   await expect(page.getByRole('heading', { name: 'No independent tasks' })).toBeVisible()
+  // A task leaves its crate: the next workspace change refreshes the view.
+  options.independentTasks = uncratedTasks
+  change.resolve()
+  const independent = page.getByRole('list', { name: 'Independent tasks' })
+  await expect(independent.getByRole('link', { name: /Fix the login timeout/ })).toBeVisible()
 })
 
 // Screenshots for the pull request: set CONVEYOR_SCREENSHOT_DIR to a

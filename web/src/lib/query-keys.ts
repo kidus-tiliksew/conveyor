@@ -64,10 +64,12 @@ export function crateActivityQueryKey(workspace: string, crateId: string) {
 }
 
 /**
- * Uncrated tasks on the Crates Independent view (req-crates AC-9.2).
+ * Uncrated tasks on the Crates Independent view (req-crates AC-9.2). The key
+ * sits under the crates prefix so a workspace change on the Crates routes and
+ * every crate mutation refresh it with the crate lists.
  */
 export function independentTasksQueryKey(workspace: string) {
-  return ['independent-tasks', workspace] as const
+  return ['crates', workspace, 'independent'] as const
 }
 
 /**
