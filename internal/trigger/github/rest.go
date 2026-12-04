@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -907,4 +908,100 @@ func jsonIntField(raw []byte, key string) (int, error) {
 		return 0, forgeResponseError("parse GitHub REST response field %s", key)
 	}
 	return result, nil
+}
+
+// EnsureBranch makes branch exist on repo, creating it at the commit fromBase
+// names when it is absent. It is the control-plane App act that ensures a
+// crate's configured branch when an implement order of a member task is
+// claimed (req-crates AC-7.3; DEC-155(7); DEC-59). It runs only GitHub REST
+// calls and no local Git (DEC-95). The credential is the one WithCredential
+// bound, so the caller mints and repository-checks it as every other App
+// act does (component-git-delivery invariant 23).
+//
+// created is true only when this call created the ref. A 422 that is not a
+// rate limit is success only when a second read finds the branch, which
+// means another claim created it concurrently; otherwise the 422 is
+// returned. The act never retries: its caller decides.
+func EnsureBranch(ctx context.Context, repo, branch, fromBase string) (created bool, err error) {
+	credential, ok := credentialFromContext(ctx)
+	if !ok {
+		return false, PermissionError(errors.New("workspace forge token is required; add or replace it in workspace settings"))
+	}
+	client := &restClient{http: defaultRESTHTTPClient, baseURL: strings.TrimRight(defaultRESTBaseURL, "/"), token: credential.Token, identity: credential.Identity}
+	return client.ensureBranch(ctx, repo, branch, fromBase)
+}
+
+func (c *restClient) ensureBranch(ctx context.Context, repo, branch, fromBase string) (bool, error) {
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(repo, "?#%\\ ") {
+		return false, &Error{Category: ForgeRequest, Err: fmt.Errorf("ensure branch: invalid repository %q", repo)}
+	}
+	branchPath, err := branchRefPath(branch)
+	if err != nil {
+		return false, err
+	}
+	basePath, err := branchRefPath(fromBase)
+	if err != nil {
+		return false, err
+	}
+	if _, found, err := c.readBranchRef(ctx, repo, branchPath); err != nil || found {
+		return false, err
+	}
+	baseSHA, found, err := c.readBranchRef(ctx, repo, basePath)
+	if err != nil {
+		return false, err
+	}
+	if !found {
+		return false, StatusError(http.StatusNotFound, fmt.Errorf("ensure branch %s on %s: base branch %s does not exist", branch, repo, fromBase))
+	}
+	_, _, _, err = c.request(ctx, http.MethodPost, "/repos/"+repo+"/git/refs", "application/vnd.github+json", map[string]string{"ref": "refs/heads/" + branch, "sha": baseSHA})
+	if err == nil {
+		return true, nil
+	}
+	if HTTPStatus(err) == http.StatusUnprocessableEntity && ErrorCategory(err) == ForgeStatus {
+		if _, present, readErr := c.readBranchRef(ctx, repo, branchPath); readErr == nil && present {
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("ensure branch %s on %s: %w", branch, repo, err)
+}
+
+// branchRefPath escapes each segment of a branch name for a git/ref path. A
+// segment that is empty, a dot segment, or holds a character GitHub's path
+// would misread is a request failure, as in resolveBranchHead.
+func branchRefPath(branch string) (string, error) {
+	segments := strings.Split(branch, "/")
+	for i, segment := range segments {
+		if segment == "" || segment == "." || segment == ".." || strings.ContainsAny(segment, "?#%\\ ") {
+			return "", &Error{Category: ForgeRequest, Err: fmt.Errorf("ensure branch: invalid branch name %q", branch)}
+		}
+		segments[i] = url.PathEscape(segment)
+	}
+	return strings.Join(segments, "/"), nil
+}
+
+// readBranchRef reads the commit a branch names. A 404 is found false with
+// no error; any other failure keeps its category.
+func (c *restClient) readBranchRef(ctx context.Context, repo, escapedBranch string) (string, bool, error) {
+	raw, _, status, err := c.request(ctx, http.MethodGet, "/repos/"+repo+"/git/ref/heads/"+escapedBranch, "application/vnd.github+json", nil)
+	if err != nil {
+		if status == http.StatusNotFound && ErrorCategory(err) == ForgeStatus {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	var ref struct {
+		Object struct {
+			SHA  string `json:"sha"`
+			Type string `json:"type"`
+		} `json:"object"`
+	}
+	if json.Unmarshal(raw, &ref) != nil || ref.Object.Type != "commit" {
+		return "", false, forgeResponseError("branch ref of %s is not a commit", repo)
+	}
+	sha, decodeErr := hex.DecodeString(ref.Object.SHA)
+	if decodeErr != nil || (len(sha) != 20 && len(sha) != 32) || strings.ToLower(ref.Object.SHA) != ref.Object.SHA {
+		return "", false, forgeResponseError("branch ref of %s names no valid commit SHA", repo)
+	}
+	return ref.Object.SHA, true, nil
 }
