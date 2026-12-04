@@ -885,6 +885,7 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 			// cached an older tool list.
 			"When `change_summary.diff_inline` is true, `diff` is the whole comparison",
 			"page it with `read_review_material`, passing `part` `diff`",
+			"until a page has none",
 		},
 		"conveyor-kit-verify/conveyor-kit-verify.md": append([]string{
 			"## Claim identity and usage",
