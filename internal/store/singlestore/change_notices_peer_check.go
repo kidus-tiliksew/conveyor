@@ -57,6 +57,12 @@ func peerMarksStatement(accepted map[string]int64) (string, []any) {
 		workspaces = append(workspaces, ws)
 	}
 	sort.Strings(workspaces)
+	if target := paddedBucketSize(len(workspaces)); target > len(workspaces) {
+		last := workspaces[len(workspaces)-1]
+		for len(workspaces) < target {
+			workspaces = append(workspaces, last)
+		}
+	}
 	ranges := make([]string, 0, 2*len(workspaces)+1)
 	bound := make([]any, 0, 4*len(workspaces))
 	ranges = append(ranges, "w.workspace_id < ?")

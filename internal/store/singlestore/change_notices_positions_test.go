@@ -194,8 +194,9 @@ func TestPeerMarksStatementBoundsWitnesses(t *testing.T) {
 		t.Fatalf("fresh statement=%q args=%v", query, args)
 	}
 	query, args = peerMarksStatement(map[string]int64{"b": 4, "a": 9})
-	filter := "WHERE (w.workspace_id < ? OR (w.workspace_id = ? AND w.position > ?) OR (w.workspace_id > ? AND w.workspace_id < ?) OR (w.workspace_id = ? AND w.position > ?) OR w.workspace_id > ?)"
-	if strings.Count(query, filter) != 2 || fmt.Sprint(args) != "[a a 9 a b b 4 b a a 9 a b b 4 b]" {
+	// 2 workspaces pad to bucket size 4 by repeating "b".
+	filter := "WHERE (w.workspace_id < ? OR (w.workspace_id = ? AND w.position > ?) OR (w.workspace_id > ? AND w.workspace_id < ?) OR (w.workspace_id = ? AND w.position > ?) OR (w.workspace_id > ? AND w.workspace_id < ?) OR (w.workspace_id = ? AND w.position > ?) OR (w.workspace_id > ? AND w.workspace_id < ?) OR (w.workspace_id = ? AND w.position > ?) OR w.workspace_id > ?)"
+	if strings.Count(query, filter) != 2 || fmt.Sprint(args) != "[a a 9 a b b 4 b b b 4 b b b 4 b a a 9 a b b 4 b b b 4 b b b 4 b]" {
 		t.Fatalf("accepted statement=%q args=%v", query, args)
 	}
 	if strings.Contains(query, ";") || strings.Contains(strings.ToUpper(query), "LEFT JOIN") || strings.Count(query, "events_columnstore e FORCE INDEX (events_task_event_idx)") != 1 {

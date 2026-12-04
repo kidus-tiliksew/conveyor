@@ -212,3 +212,27 @@ func TestActivityWriteExemptionsExist(t *testing.T) {
 		}
 	}
 }
+
+// TestEventsColumnstoreInsertsUseWriteRow ensures no non-test file in
+// internal/store/singlestore inserts directly into events_columnstore outside
+// writeRow / migrate.go, so workspace_activity_revisions event counters stay
+// accurate.
+func TestEventsColumnstoreInsertsUseWriteRow(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || name == "migrate.go" {
+			continue
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(strings.ToUpper(string(data)), "INSERT INTO EVENTS_COLUMNSTORE") {
+			t.Errorf("%s contains raw INSERT INTO events_columnstore; route through writeRow", name)
+		}
+	}
+}

@@ -478,11 +478,12 @@ var hydrationChunk = 10000
 func eachIDChunk(ids []string, fn func(marks string, args []any) error) error {
 	for start := 0; start < len(ids); start += hydrationChunk {
 		chunk := ids[start:min(start+hydrationChunk, len(ids))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
+		padded := padStrings(chunk)
+		args := make([]any, len(padded))
+		for i, id := range padded {
 			args[i] = id
 		}
-		if err := fn(strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ","), args); err != nil {
+		if err := fn(paddedPlaceholders(len(chunk)), args); err != nil {
 			return err
 		}
 	}
@@ -892,7 +893,7 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 	// Updated is the task's last activity: the newest event time in its own
 	// workspace (the maximum (at, id) tuple has the maximum at), or created_at
 	// before any event — the instant activity markers report as LastEventAt.
-	const lastActivity = "COALESCE((SELECT MAX(e.at) FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.task_id=tasks.id),created_at)"
+	const lastActivity = "COALESCE((SELECT MAX(e.at) FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.event_shard_key=tasks.id AND e.task_id=tasks.id),created_at)"
 	if !f.UpdatedFrom.IsZero() {
 		q += " AND " + lastActivity + ">=?"
 		args = append(args, f.UpdatedFrom)
@@ -916,9 +917,9 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 		if len(pair.ids) == 0 {
 			continue
 		}
-		q += ` AND EXISTS (SELECT 1 FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.task_id=tasks.id AND e.kind=? AND JSON_EXTRACT_STRING(e.payload_json,'id') IN (` + strings.TrimSuffix(strings.Repeat("?,", len(pair.ids)), ",") + `) AND NOT EXISTS (SELECT 1 FROM events_columnstore later WHERE later.workspace_id=e.workspace_id AND later.task_id=e.task_id AND (later.at>e.at OR later.at=e.at AND later.id>e.id) AND later.kind IN (?,?) AND JSON_EXTRACT_STRING(later.payload_json,'id')=JSON_EXTRACT_STRING(e.payload_json,'id')))`
+		q += ` AND EXISTS (SELECT 1 FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.event_shard_key=tasks.id AND e.task_id=tasks.id AND e.kind=? AND JSON_EXTRACT_STRING(e.payload_json,'id') IN (` + paddedPlaceholders(len(pair.ids)) + `) AND NOT EXISTS (SELECT 1 FROM events_columnstore later WHERE later.workspace_id=e.workspace_id AND later.event_shard_key=e.event_shard_key AND later.task_id=e.task_id AND (later.at>e.at OR later.at=e.at AND later.id>e.id) AND later.kind IN (?,?) AND JSON_EXTRACT_STRING(later.payload_json,'id')=JSON_EXTRACT_STRING(e.payload_json,'id')))`
 		args = append(args, pair.added)
-		for _, id := range pair.ids {
+		for _, id := range padStrings(pair.ids) {
 			args = append(args, id)
 		}
 		args = append(args, pair.added, pair.removed)
@@ -1037,10 +1038,11 @@ func (s *Store) taskOperationsDetails(ctx context.Context, q store.TaskOperation
 	for _, t := range page.Tasks {
 		ids = append(ids, t.ID)
 	}
-	in := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
-	pageArgs := make([]any, 0, len(ids)+1)
+	in := paddedPlaceholders(len(ids))
+	paddedIDs := padStrings(ids)
+	pageArgs := make([]any, 0, len(paddedIDs)+1)
 	pageArgs = append(pageArgs, documentWorkspace(ctx))
-	for _, id := range ids {
+	for _, id := range paddedIDs {
 		pageArgs = append(pageArgs, id)
 	}
 	eventArgs := make([]any, 0, len(pageArgs)+len(taskOperationsEventKinds))
@@ -2106,7 +2108,7 @@ func (s *Store) ListCheckStatusEvents(ctx context.Context, taskIDs []string) (ma
 	args := append([]any{ws}, taskMapArgs(taskIDs)...)
 	args = append(args, taskMapArgs(store.CheckStatusEventKinds)...)
 	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,payload_json,at FROM events_columnstore
-WHERE workspace_id=? AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind IN (`+taskMapMarks(len(store.CheckStatusEventKinds))+`)
+WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (`+taskMapMarks(len(taskIDs))+`) AND kind IN (`+taskMapMarks(len(store.CheckStatusEventKinds))+`)
 ORDER BY task_id,at,id`, args...)
 	if err != nil {
 		return nil, err

@@ -79,20 +79,18 @@ func (s *Store) ReadActivityValidation(ctx context.Context, now time.Time) (stor
 
 func activityValidationSQL(schema *activityValidationSchema, workspace string, now time.Time) (string, []any) {
 	parts := []string{
-		"SELECT -2, 'events', COUNT(*), CAST(COALESCE(MAX(id), 0) AS CHAR) FROM events_columnstore WHERE workspace_id=?",
+		"SELECT -2, 'events', event_count, CAST(event_max_id AS CHAR) FROM workspace_activity_revisions WHERE workspace_id=?",
 	}
 	args := []any{workspace}
 	passed := make([]string, 0, len(schema.deadlines))
-	var deadlineArgs []any
 	for _, column := range schema.deadlines {
-		passed = append(passed, "(CASE WHEN "+column+" <= ? THEN 1 ELSE 0 END)")
-		deadlineArgs = append(deadlineArgs, now)
+		passed = append(passed, "(CASE WHEN "+column+" <= t.now_ts THEN 1 ELSE 0 END)")
 	}
 	if len(passed) == 0 {
 		passed = append(passed, "0")
 	}
-	parts = append(parts, "SELECT -1, 'deadlines', CAST(COALESCE(SUM("+strings.Join(passed, "+")+"), 0) AS SIGNED), '' FROM work_orders WHERE workspace_id=?")
-	args = append(append(args, deadlineArgs...), workspace)
+	parts = append(parts, "SELECT -1, 'deadlines', CAST(COALESCE(SUM("+strings.Join(passed, "+")+"), 0) AS SIGNED), '' FROM work_orders CROSS JOIN (SELECT ? AS now_ts) t WHERE workspace_id=?")
+	args = append(args, now, workspace)
 	parts = append(parts, "SELECT 0, workspace_id, revision, '' FROM workspace_activity_revisions WHERE workspace_id IN (?, ?)")
 	args = append(args, workspace, activityGlobalUsers)
 	return strings.Join(parts, "\nUNION ALL "), args

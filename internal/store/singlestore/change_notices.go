@@ -26,6 +26,15 @@ type txNoticeState struct {
 	// writes advance. Commit preparation advances each once, after the
 	// task-event positions, so the row lock is held only until COMMIT.
 	activityKeys map[string]struct{}
+	// eventCounters holds per-workspace (event_count delta, max event id)
+	// recorded by events_columnstore inserts in tx, flushed at commit
+	// preparation so LAST_INSERT_ID() is never clobbered mid-transaction.
+	eventCounters map[string]activityEventDelta
+}
+
+type activityEventDelta struct {
+	count int64
+	maxID int64
 }
 
 // txBatches maps each open store transaction to its notice state.

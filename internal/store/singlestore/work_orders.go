@@ -326,8 +326,8 @@ func (s *Store) listOrderColumns(ctx context.Context, db s2log.Executor, columns
 		if len(ids) == 0 {
 			return []core.WorkOrder{}, nil
 		}
-		query += ` AND task_id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
-		for _, id := range ids {
+		query += ` AND task_id IN (` + paddedPlaceholders(len(ids)) + `)`
+		for _, id := range padStrings(ids) {
 			args = append(args, id)
 		}
 	}
@@ -2156,11 +2156,11 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 		return out, nil
 	}
 	args := []any{documentWorkspace(ctx)}
-	for _, id := range workOrderIDs {
+	for _, id := range padStrings(workOrderIDs) {
 		args = append(args, id)
 	}
 	rows, err := documentRows(ctx, s.db, `SELECT work_order_id,consecutive_failures,first_failed_at,last_failed_at,error_class FROM work_order_claim_failures
-		WHERE workspace_id=? AND work_order_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(workOrderIDs)), ",")+`) ORDER BY work_order_id`, args...)
+		WHERE workspace_id=? AND work_order_id IN (`+paddedPlaceholders(len(workOrderIDs))+`) ORDER BY work_order_id`, args...)
 	if err != nil {
 		return nil, err
 	}

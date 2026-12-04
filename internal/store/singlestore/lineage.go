@@ -778,16 +778,16 @@ func lineageLinkKey(l core.LineageLink) string {
 	return strings.Join([]string{l.Workspace, string(l.SrcType), l.SrcID, string(l.DstType), l.DstID, l.Kind}, "\x00")
 }
 func documentBatchRows(ctx context.Context, db s2log.Executor, query, ws string, ids []string) (*documentResultSet, error) {
-	marks := make([]string, len(ids))
-	args := []any{ws}
-	for i, id := range ids {
-		marks[i] = "?"
-		args = append(args, id)
-	}
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("batch query requires ids")
 	}
-	return documentRows(ctx, db, strings.Replace(query, "%s", strings.Join(marks, ","), 1), args...)
+	padded := padStrings(ids)
+	args := make([]any, 1, 1+len(padded))
+	args[0] = ws
+	for _, id := range padded {
+		args = append(args, id)
+	}
+	return documentRows(ctx, db, strings.Replace(query, "%s", paddedPlaceholders(len(ids)), 1), args...)
 }
 func documentLineageLinks(ctx context.Context, db s2log.Executor) ([]core.LineageLink, error) {
 	rows, err := documentRows(ctx, db, `SELECT workspace_id,src_type,src_id,dst_type,dst_id,kind,COALESCE(legacy_created_by_event,''),created_at,COALESCE(created_by_event_id,0) FROM links WHERE workspace_id=? ORDER BY created_by_event_id,src_type,src_id,dst_type,dst_id,kind`, documentWorkspace(ctx))
@@ -883,7 +883,7 @@ func (s *Store) ListLineageContextRecords(ctx context.Context, nodes []core.Line
 		for id := range taskIDs {
 			ids = append(ids, id)
 		}
-		rows, err := documentBatchRows(ctx, s.db, `SELECT task_id,payload_json FROM events_columnstore WHERE workspace_id=? AND task_id IN (%s) AND kind IN ('review.completed','review.round_completed') ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
+		rows, err := documentBatchRows(ctx, s.db, `SELECT task_id,payload_json FROM events_columnstore WHERE workspace_id=? AND event_shard_key=task_id AND task_id IN (%s) AND kind IN ('review.completed','review.round_completed') ORDER BY task_id,at,id`, documentWorkspace(ctx), ids)
 		if err != nil {
 			return result, err
 		}

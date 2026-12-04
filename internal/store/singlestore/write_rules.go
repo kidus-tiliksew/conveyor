@@ -361,15 +361,27 @@ func writeRow(ctx context.Context, tx *sql.Tx, w rowWrite) (result sql.Result, e
 			return nil, err
 		}
 	}
-	if err == nil && taskEventInsert {
-		witness := eventWitness{}
-		witness.workspace, _ = w.values["workspace_id"].(string)
-		witness.shard, _ = w.values["event_shard_key"].(string)
-		if witness.id, err = result.LastInsertId(); err != nil {
+	if err == nil && w.table == "events_columnstore" && w.operation == "INSERT" {
+		id, idErr := result.LastInsertId()
+		if idErr != nil {
+			return nil, idErr
+		}
+		ws, _ := w.values["workspace_id"].(string)
+		if ws == "" {
+			ws = documentWorkspace(ctx)
+		}
+		if err = bumpActivityEventCounter(ctx, tx, ws, 1, id); err != nil {
 			return nil, err
 		}
-		if err = markTaskEvent(tx, witness); err != nil {
-			return nil, err
+		if taskEventInsert {
+			witness := eventWitness{
+				workspace: ws,
+				id:        id,
+			}
+			witness.shard, _ = w.values["event_shard_key"].(string)
+			if err = markTaskEvent(tx, witness); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return result, err

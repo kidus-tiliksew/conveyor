@@ -490,7 +490,7 @@ func (s *Store) ListCrateActivity(ctx context.Context, id string, query store.Cr
 	}
 	args = append(args, limit+1)
 	rows, err := documentRows(ctx, s.db, `SELECT e.id,COALESCE(e.task_id,''),COALESCE(e.job_id,''),e.kind,e.actor_id,e.actor_role,e.payload_json,e.at,t.title
-FROM tasks t JOIN events_columnstore e ON e.workspace_id=t.workspace_id AND e.task_id=t.id
+FROM tasks t JOIN events_columnstore e ON e.workspace_id=t.workspace_id AND e.event_shard_key=t.id AND e.task_id=t.id
 WHERE t.workspace_id=? AND t.crate_id=? AND e.kind IN (`+taskMapMarks(len(store.CrateActivityKinds))+`)`+position+`
 ORDER BY e.at DESC, e.id DESC
 LIMIT ?`, args...)
@@ -737,7 +737,7 @@ func (s *Store) ReadCrateInsightInputs(ctx context.Context, id string) (store.Cr
 	CASE WHEN e.kind='work_order.claimed' THEN COALESCE(NULLIF(JSON_EXTRACT_STRING(e.payload_json,'stage'),''),w.stage,'') ELSE '' END
 FROM events_columnstore e
 LEFT JOIN work_orders w ON e.kind='work_order.claimed' AND w.workspace_id=e.workspace_id AND w.id=JSON_EXTRACT_STRING(e.payload_json,'id')
-WHERE e.workspace_id=? AND e.task_id IN (`+taskMapMarks(len(ids))+`) AND e.kind IN (`+taskMapMarks(len(store.CrateInsightEventKinds))+`)
+WHERE e.workspace_id=? AND e.event_shard_key=e.task_id AND e.task_id IN (`+taskMapMarks(len(ids))+`) AND e.kind IN (`+taskMapMarks(len(store.CrateInsightEventKinds))+`)
 ORDER BY e.task_id,e.at,e.id`, args...)
 	if err != nil {
 		return store.CrateInsightInputs{}, err
