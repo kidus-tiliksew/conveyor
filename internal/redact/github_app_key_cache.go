@@ -2,6 +2,7 @@ package redact
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"reflect"
@@ -67,11 +68,15 @@ type RedactionSnapshot struct {
 	Generation uint64
 	Registry   uint64
 	Source     string
+	// Process identifies this process lifetime. Two daemons can share stored
+	// keys, generation, and registry counters while holding different live
+	// secrets, so a tag must not match across process lifetimes.
+	Process string
 }
 
 // SnapshotOf captures the redaction material r will apply.
 func SnapshotOf(r *Redactor) RedactionSnapshot {
-	snap := RedactionSnapshot{Generation: GitHubAppKeyGeneration(), Registry: RegistryRevision()}
+	snap := RedactionSnapshot{Generation: GitHubAppKeyGeneration(), Registry: RegistryRevision(), Process: ProcessIdentity()}
 	if r == nil {
 		return snap
 	}
@@ -84,13 +89,37 @@ func SnapshotOf(r *Redactor) RedactionSnapshot {
 // after this snapshot was captured. A conditional read must not admit a tag
 // built from a later counter onto a body redacted with this snapshot.
 func (s RedactionSnapshot) Moved() bool {
-	return s.Generation != GitHubAppKeyGeneration() || s.Registry != RegistryRevision()
+	return s.Generation != GitHubAppKeyGeneration() || s.Registry != RegistryRevision() || s.Process != ProcessIdentity()
 }
 
 // SetClockForTest replaces the key-cache clock until the test ends.
 func SetClockForTest(t testingT, now func() time.Time) {
 	clock = now
 	t.Cleanup(func() { clock = time.Now })
+}
+
+// processIdentity is chosen once per process. It is not a secret. It only
+// keeps one daemon's event tag from validating another daemon's body.
+var processIdentity = newProcessIdentity()
+
+func newProcessIdentity() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+// ProcessIdentity is the nonce GET /events puts in its ETag.
+func ProcessIdentity() string {
+	return processIdentity
+}
+
+// SetProcessIdentityForTest replaces the process nonce until the test ends.
+func SetProcessIdentityForTest(t testingT, identity string) {
+	previous := processIdentity
+	processIdentity = identity
+	t.Cleanup(func() { processIdentity = previous })
 }
 
 // testingT is the cleanup half of *testing.T, so this file stays free of the

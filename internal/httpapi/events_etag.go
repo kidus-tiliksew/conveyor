@@ -30,7 +30,7 @@ func (s *Server) eventsPageETag(ctx context.Context, taskID string, page listPag
 }
 
 func eventsPageTag(page listPage, snap redact.RedactionSnapshot, revision store.EventPageRevision) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d:%d:%s:%d:%d",
-		page.Limit, page.Offset, snap.Generation, snap.Registry, snap.Source, revision.Count, revision.MaxID)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d:%d:%s:%s:%d:%d",
+		page.Limit, page.Offset, snap.Generation, snap.Registry, snap.Source, snap.Process, revision.Count, revision.MaxID)))
 	return fmt.Sprintf("\"%x\"", sum)
 }

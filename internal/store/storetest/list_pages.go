@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -133,6 +134,18 @@ func runListPages(t *testing.T, x Fixture) {
 			if event.Kind == "work_order.claimed" && !strings.Contains(string(event.Payload), "governance_snapshot") {
 				t.Fatalf("default read stripped snapshots: %s", event.Payload)
 			}
+		}
+		marker := strings.Repeat("S", 20000)
+		requireOK(t, st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "work_order.compact_budget", ActorID: "dispatcher", ActorRole: core.ActorSystem,
+			At: now.Add(2 * time.Minute), Payload: json.RawMessage(`{"kept":"index-field","governance_snapshot":"` + marker + `"}`),
+		}))
+		_, err = st.ReadTaskEventWindow(ctx, store.TaskEventWindowQuery{
+			TaskID: task.ID, Kind: "work_order.compact_budget", Limit: 1, MaxBytes: 4000, Compact: true,
+		})
+		var tooLarge *store.TaskEventTooLargeError
+		if !errors.As(err, &tooLarge) {
+			t.Fatalf("compact window charged compact length, err=%v", err)
 		}
 	})
 

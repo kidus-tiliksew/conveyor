@@ -340,3 +340,73 @@ func TestWorkspaceRoleMemoOneBindingReadPerRequest(t *testing.T) {
 		t.Fatalf("next request loads=%d, want 2", got)
 	}
 }
+
+func TestEventsPageETagRejectsAnotherProcessRegistry(t *testing.T) {
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-process-task")
+	h := newHistoryHarness(t, base)
+	first := h.get(historyTokenA, "/v1/tasks/etag-process-task/events")
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag == "" {
+		t.Fatalf("first GET status=%d tag=%q", first.Code, tag)
+	}
+	redact.SetProcessIdentityForTest(t, "other-daemon-registry")
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-process-task/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", tag)
+	second := httptest.NewRecorder()
+	h.handler.ServeHTTP(second, request)
+	if second.Code != http.StatusOK || second.Header().Get("ETag") == tag || second.Body.Len() == 0 {
+		t.Fatalf("other process status=%d tag=%q body=%d", second.Code, second.Header().Get("ETag"), second.Body.Len())
+	}
+}
+
+type compactWindowProbe struct {
+	store.Store
+	queries []store.TaskEventWindowQuery
+}
+
+func (p *compactWindowProbe) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindowQuery) (store.TaskEventWindow, error) {
+	p.queries = append(p.queries, q)
+	return p.Store.ReadTaskEventWindow(ctx, q)
+}
+
+func TestHistoryIndexRereadKeepsCompactProjection(t *testing.T) {
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "compact-reread-task")
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
+	marker := strings.Repeat("S", 20000)
+	if err := base.AppendEvent(ctx, core.Event{
+		TaskID: "compact-reread-task", Kind: "work_order.claimed", ActorRole: core.ActorSystem,
+		At: time.Now().UTC(), Payload: json.RawMessage(`{"kept":true,"governance_snapshot":"` + marker + `"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	probe := &compactWindowProbe{Store: base}
+	h := newHistoryHarness(t, probe)
+	page, response := h.history(historyTokenA, "compact-reread-task", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("history status=%d body=%s", response.Code, response.Body.String())
+	}
+	if len(probe.queries) < 2 {
+		t.Fatalf("history queries=%d, want a page read and an index reread", len(probe.queries))
+	}
+	for i, query := range probe.queries {
+		if !query.Compact {
+			t.Fatalf("query %d Compact=false", i)
+		}
+	}
+	var found bool
+	for _, event := range page.Events {
+		if event.Kind != "work_order.claimed" || !event.PayloadOmitted {
+			continue
+		}
+		found = true
+		if event.PayloadIndex["kept"] == nil || event.PayloadIndex["governance_snapshot"] != nil || !event.AuditAvailable {
+			t.Fatalf("index=%v audit=%t", event.PayloadIndex, event.AuditAvailable)
+		}
+	}
+	if !found {
+		t.Fatalf("large snapshot was not omitted: %s", response.Body.String())
+	}
+}

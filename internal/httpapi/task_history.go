@@ -311,6 +311,7 @@ func (s *Server) omittedTaskEventPayloads(ctx context.Context, read store.TaskEv
 			// IDs are integers, so (at, id-1) is immediately before the event.
 			After: &store.TaskEventPosition{At: event.At, ID: event.ID - 1},
 			Limit: min(len(events)-i, store.TaskEventWindowMaxEvents), MaxBytes: store.TaskEventWindowMaxBytes,
+			Compact: read.Compact,
 		})
 		var tooLarge *store.TaskEventTooLargeError
 		if errors.As(err, &tooLarge) {

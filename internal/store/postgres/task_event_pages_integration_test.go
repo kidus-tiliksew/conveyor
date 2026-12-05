@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"strings"
@@ -282,5 +283,64 @@ func TestTaskEventWindowFetchBoundsIntegration(t *testing.T) {
 	window, got, err = read(fingerprint)
 	if err != nil || window.Boundary != (store.TaskEventBoundary{}) || len(window.Events) != 0 || window.More || window.OmittedPayloadBytes != nil || len(got) != 0 {
 		t.Fatalf("empty ledger fingerprint=%+v fetched=%v err=%v", window, got, err)
+	}
+}
+
+func TestCompactTaskEventWindowFetchOmitsSnapshotsIntegration(t *testing.T) {
+	st, err := Open(store.WithActor(t.Context(), store.SystemActor()), integrationDatabaseURL(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	workspace := "event-compact-" + core.NewTaskID()
+	ctx := store.WithWorkspace(store.WithActor(context.Background(), store.SystemActor()), workspace)
+	if _, err = st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{
+		"implement": {TimeoutText: "1h", Timeout: time.Hour, Execution: config.ExecutionMCP},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	task := core.Task{ID: core.NewTaskID(), Workspace: workspace, Repo: "repo", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	task.Branch = "conveyor/task-" + task.ID
+	if err = st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	marker := strings.Repeat("S", 20000)
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	var mixedID, onlyID int64
+	mixed := json.RawMessage(`{"kept":"index-field","governance_snapshot":"` + marker + `"}`)
+	only := json.RawMessage(`{"governance_snapshot":"` + marker + `","served_requirement_snapshot":[{"id":"req-1"}]}`)
+	insert := `INSERT INTO events (workspace_id, task_id, kind, actor_id, actor_role, payload_json, at) VALUES ($1, $2, $3, 'dispatcher', 'system', $4, $5) RETURNING id`
+	if err = st.pool.QueryRow(ctx, insert, workspace, task.ID, "work_order.claimed", mixed, at).Scan(&mixedID); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.pool.QueryRow(ctx, insert, workspace, task.ID, "work_order.released", only, at.Add(time.Second)).Scan(&onlyID); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	fetched := map[int64]int{}
+	observe := func(eventID int64, variableBytes int) {
+		mu.Lock()
+		defer mu.Unlock()
+		fetched[eventID] += variableBytes
+	}
+	observeTaskEventWindowFetch.Store(&observe)
+	defer observeTaskEventWindowFetch.Store(nil)
+	window, err := st.ReadTaskEventWindow(ctx, store.TaskEventWindowQuery{TaskID: task.ID, Limit: 10, MaxBytes: store.TaskEventWindowMaxBytes, Compact: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	got := maps.Clone(fetched)
+	mu.Unlock()
+	if !window.AuditKeysOmitted[mixedID] || !window.AuditKeysOmitted[onlyID] {
+		t.Fatalf("audit omitted=%v", window.AuditKeysOmitted)
+	}
+	for _, event := range window.Events {
+		if strings.Contains(string(event.Payload), marker) || strings.Contains(string(event.Payload), "governance_snapshot") {
+			t.Fatalf("compact payload crossed the connection: %s", event.Payload)
+		}
+	}
+	if got[mixedID] == 0 || got[mixedID] >= len(marker) || got[onlyID] >= len(marker) {
+		t.Fatalf("fetched variable bytes=%v marker=%d", got, len(marker))
 	}
 }

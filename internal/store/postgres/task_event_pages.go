@@ -50,7 +50,8 @@ SELECT b.id, b.at, b.source_bytes, b.fits, b.omitted, b.payload_bytes,
 	CASE WHEN b.fits AND b.within_limit THEN e.kind ELSE '' END,
 	CASE WHEN b.fits AND b.within_limit THEN e.actor_id ELSE '' END,
 	CASE WHEN b.fits AND b.within_limit THEN e.actor_role ELSE '' END,
-	CASE WHEN b.fits AND b.within_limit AND NOT b.omitted THEN e.payload_json END
+	CASE WHEN b.fits AND b.within_limit AND NOT b.omitted THEN %[4]s END,
+	CASE WHEN b.fits AND b.within_limit AND NOT b.omitted THEN %[5]s ELSE 0 END
 FROM budgeted b JOIN events e ON e.id = b.id
 ORDER BY b.at%[3]s, b.id%[3]s`
 
@@ -118,7 +119,12 @@ func (s *Store) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindow
 	if q.Descending {
 		direction = " DESC"
 	}
-	rows, err := tx.Query(ctx, fmt.Sprintf(taskEventWindowSelect, filter, seek, direction), args...)
+	payloadExpr, auditExpr := "e.payload_json", "0"
+	if q.Compact {
+		payloadExpr = `CASE WHEN left(e.kind, 11) = 'work_order.' AND jsonb_typeof(e.payload_json) = 'object' THEN e.payload_json - 'governance_snapshot' - 'served_requirement_snapshot' ELSE e.payload_json END`
+		auditExpr = `CASE WHEN left(e.kind, 11) = 'work_order.' AND jsonb_typeof(e.payload_json) = 'object' AND (e.payload_json ? 'governance_snapshot' OR e.payload_json ? 'served_requirement_snapshot') THEN 1 ELSE 0 END`
+	}
+	rows, err := tx.Query(ctx, fmt.Sprintf(taskEventWindowSelect, filter, seek, direction, payloadExpr, auditExpr), args...)
 	if err != nil {
 		return store.TaskEventWindow{}, err
 	}
@@ -134,8 +140,9 @@ func (s *Store) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindow
 			omitted      bool
 			payloadBytes int
 			payload      []byte
+			auditOmitted int
 		)
-		if err := rows.Scan(&event.ID, &at, &size, &fits, &omitted, &payloadBytes, &event.TaskID, &event.JobID, &event.Kind, &event.ActorID, &role, &payload); err != nil {
+		if err := rows.Scan(&event.ID, &at, &size, &fits, &omitted, &payloadBytes, &event.TaskID, &event.JobID, &event.Kind, &event.ActorID, &role, &payload, &auditOmitted); err != nil {
 			return store.TaskEventWindow{}, err
 		}
 		if observe := observeTaskEventWindowFetch.Load(); observe != nil {
@@ -158,6 +165,12 @@ func (s *Store) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindow
 			}
 			window.OmittedPayloadBytes[event.ID] = payloadBytes
 			payload = nil
+		}
+		if auditOmitted > 0 {
+			if window.AuditKeysOmitted == nil {
+				window.AuditKeysOmitted = map[int64]bool{}
+			}
+			window.AuditKeysOmitted[event.ID] = true
 		}
 		event.ActorRole, event.At, event.Payload = core.ActorRole(role), at, json.RawMessage(payload)
 		window.Events = append(window.Events, event)
