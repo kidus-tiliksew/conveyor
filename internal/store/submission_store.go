@@ -500,7 +500,10 @@ func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, reposit
 		designs = append(designs, core.GovernanceDesignContext{ID: document.ID, Title: document.Title, Category: document.Category, Version: version.Version, Content: version.Content, Governs: append([]core.GovernedScope(nil), version.Governs...)})
 	}
 	_, active := ActiveTaskContextReferences(m.events[taskID])
-	result, events := PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
+	result, events, err := PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
+	if err != nil {
+		return core.SubmissionGovernanceResult{}, err
+	}
 	now := time.Now().UTC()
 	for _, event := range events {
 		event.TaskID = taskID

@@ -214,7 +214,10 @@ func TestSubmitGovernanceFlagsRefuseBeforeEffects(t *testing.T) {
 	}{
 		{[]string{"one", "--governance-preview", "--skip-design", "DESIGN-1=no"}, "--governance-preview cannot be combined"},
 		{[]string{"one", "--governance-preview", "--attach-design", "DESIGN-1"}, "--governance-preview cannot be combined"},
-		{[]string{"one", "--skip-design", "DESIGN-1"}, "--skip-design requires id=reason"},
+		{[]string{"one", "--skip-design", "DESIGN-1="}, "skip reason is required"},
+		{[]string{"one", "--skip-design", "DESIGN-1=   "}, "skip reason is required"},
+		{[]string{"one", "--skip-design", "DESIGN-1=because", "--skip-design", "DESIGN-1=again"}, "repeated design_id"},
+		{[]string{"one", "--skip-design", "DESIGN-1=" + strings.Repeat("x", 1001)}, "reason exceeds"},
 		{[]string{"one", "--attach-design", ""}, "--attach-design requires a design id"},
 	} {
 		t.Setenv("CONVEYOR_WORK_ORDER_ID", "order")
@@ -226,6 +229,10 @@ func TestSubmitGovernanceFlagsRefuseBeforeEffects(t *testing.T) {
 		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), test.want) {
 			t.Fatalf("%v err=%v, want %q", test.args, err, test.want)
 		}
+	}
+	got, err := parseSubmitGovernanceFlags(false, []string{"DESIGN-1=left=right"}, nil)
+	if err != nil || len(got) != 1 || got[0].Reason != "left=right" {
+		t.Fatalf("equals reason=%+v err=%v", got, err)
 	}
 }
 

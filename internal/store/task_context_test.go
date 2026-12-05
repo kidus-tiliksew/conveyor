@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,6 +81,56 @@ func TestAttachSubmissionGovernanceIsAdditivePinnedAndAudited(t *testing.T) {
 	}
 	if derivedEvents != 1 {
 		t.Fatalf("derived events=%d", derivedEvents)
+	}
+}
+
+func TestAttachSubmissionGovernanceRefusesStaleSkip(t *testing.T) {
+	ctx := WithWorkspace(WithActor(t.Context(), SystemActor()), "demo")
+	st := NewMemory()
+	createConfirmed := func(id, path string) {
+		t.Helper()
+		_, version, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: id, Category: "Architecture"}, core.SystemDesignVersion{
+			Content: "# " + id + "\n\n```conveyor:governs\n- repo: app\n  paths:\n    - " + path + "\n```", Origin: core.SystemDesignOriginOperator,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = st.ConfirmSystemDesignVersion(ctx, id, version.Version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createConfirmed("design-archived", "internal/**")
+	createConfirmed("design-moved", "internal/**")
+	task := core.Task{ID: "stale-skip", Workspace: "demo", Repo: "app", State: core.TaskRunning, CreatedAt: time.Now().UTC()}
+	if err := st.CreateTaskWithDependenciesAndContext(ctx, task, nil, TaskContextInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ArchiveSystemDesign(ctx, "design-archived", "operator", nil); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: "design-moved", Content: "# moved\n\n```conveyor:governs\n- repo: app\n  paths:\n    - cmd/**\n```", Origin: core.SystemDesignOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, "design-moved", moved.Version, 1); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"internal/workorder/service.go"}
+	for _, id := range []string{"design-archived", "design-moved"} {
+		before, err := st.ListEvents(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, paths, SubmissionGovernanceAttribution{
+			WorkOrderID: "implement-4", SessionID: "worker", Skips: map[string]string{id: "no longer applies"},
+		})
+		if !errors.Is(err, ErrRefusal) || !strings.Contains(err.Error(), id) {
+			t.Fatalf("skip %s err=%v", id, err)
+		}
+		after, err := st.ListEvents(ctx, task.ID)
+		if err != nil || len(after) != len(before) {
+			t.Fatalf("skip %s wrote events before=%d after=%d err=%v", id, len(before), len(after), err)
+		}
 	}
 }
 

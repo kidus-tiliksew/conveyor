@@ -357,7 +357,7 @@ describes.
   when the pull request is already open: supply its pushed `head_sha`, work
   order, session, and workspace. The server validates head and base, records
   the PR, and dispatches verification or review under the frozen policy.
-  Preview candidates with `conveyor submit --governance-preview` or
+  Preview candidates with `conveyor submit <task-id> --governance-preview` or
   `submit_for_review` with `governance_preview`. Attach by default. Skip only
   with a reason that names why the design's invariants do not apply to the
   matching paths.

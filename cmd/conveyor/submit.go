@@ -93,6 +93,9 @@ func parseSubmitGovernanceFlags(preview bool, skips, attaches []string) ([]core.
 		}
 		out = append(out, core.SubmissionGovernanceDisposition{DesignID: id, Disposition: core.SubmissionGovernanceSkip, Reason: reason})
 	}
+	if err := core.ValidateSubmissionGovernanceDispositions(out); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

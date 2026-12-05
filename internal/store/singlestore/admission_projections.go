@@ -109,7 +109,10 @@ func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, reposito
 		if err != nil {
 			return err
 		}
-		planned, plannedEvents := store.PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
+		planned, plannedEvents, err := store.PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
+		if err != nil {
+			return err
+		}
 		now := time.Now().UTC()
 		for _, event := range plannedEvents {
 			event.TaskID = taskID

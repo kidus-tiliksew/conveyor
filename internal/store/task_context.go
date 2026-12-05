@@ -69,12 +69,13 @@ type SubmissionGovernanceAttribution struct {
 // PlanSubmissionGovernance decides attach versus skip for each unattached
 // match. A skip never attaches, detaches, re-pins, or reorders
 // (req-task-centric-delivery AC-6.2, AC-6.3).
-func PlanSubmissionGovernance(matches []core.GovernedDesignMatch, active map[string]int, attribution SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, []core.Event) {
+func PlanSubmissionGovernance(matches []core.GovernedDesignMatch, active map[string]int, attribution SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, []core.Event, error) {
 	result := core.SubmissionGovernanceResult{
 		Attached: make([]core.SubmissionGovernanceCandidate, 0),
 		Skipped:  make([]core.SubmissionGovernanceCandidate, 0),
 	}
 	events := make([]core.Event, 0)
+	candidates := map[string]bool{}
 	skips := attribution.Skips
 	if skips == nil {
 		skips = map[string]string{}
@@ -83,6 +84,7 @@ func PlanSubmissionGovernance(matches []core.GovernedDesignMatch, active map[str
 		if active[match.Design.ID] > 0 {
 			continue
 		}
+		candidates[match.Design.ID] = true
 		paths := append([]string(nil), match.MatchingPaths...)
 		candidate := core.SubmissionGovernanceCandidate{
 			ID:            match.Design.ID,
@@ -105,7 +107,13 @@ func PlanSubmissionGovernance(matches []core.GovernedDesignMatch, active map[str
 		events = append(events, core.Event{Kind: TaskContextDesignAdded, Payload: core.JSONPayload(payload)})
 		result.Attached = append(result.Attached, candidate)
 	}
-	return result, events
+	for id := range skips {
+		if candidates[id] {
+			continue
+		}
+		return core.SubmissionGovernanceResult{}, nil, Refusef("governance disposition design_id %q is not a current candidate", id)
+	}
+	return result, events, nil
 }
 
 // SourcedTaskContextAttachment is one document a system actor selected.
