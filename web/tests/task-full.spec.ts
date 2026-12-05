@@ -2421,7 +2421,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       '2003': 'Posted after submission: the review bot is quiet.',
       '2004': 'A second post after submission.',
     },
-    plan: { '3002': 'Plan report two.', '3003': 'Plan report three.' },
+    plan: { '3001': 'Plan report one.', '3002': 'Plan report two.', '3003': 'Plan report three.' },
   } as const
   const minuteOf = (id: string) => Number(id.slice(-1)) * 2 + (id.startsWith('1') ? 0 : id.startsWith('2') ? 20 : 40)
   let version = 1
@@ -2461,17 +2461,25 @@ test('the timeline builder keeps each live report in its own card, once', async 
     }
     return base
   }
-  // One controlled response table: the first read of card A fails, and every
-  // page lists the order's reports older than `before`, newest first.
+  // One controlled response table: every page lists the order's reports older
+  // than `before`, newest first, ten to a page and one to a page for card B, so
+  // B walks one page at a time. The listed reads fail once, and a held read
+  // waits for its release.
   const reportReads: string[] = []
-  let failNext = true
-  const pageOf = (reports: Record<string, string>, before: string) => {
+  const failOnce = new Set([`${runningId}:1004`, `${finishedId}:2003`])
+  let hold: { read: string; released: Promise<boolean> } | undefined
+  const abortedReads: string[] = []
+  page.on('requestfailed', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/progress-reports')) abortedReads.push(url.searchParams.get('before') ?? '')
+  })
+  const pageOf = (reports: Record<string, string>, before: string, size: number) => {
     const older = Object.keys(reports)
       .filter((id) => Number(id) < Number(before))
       .sort((a, b) => Number(b) - Number(a))
     return {
-      reports: older.slice(0, 10).map((id) => ({ event_id: id, at: stepAt(minuteOf(id)), text: reports[id] })),
-      has_older: older.length > 10,
+      reports: older.slice(0, size).map((id) => ({ event_id: id, at: stepAt(minuteOf(id)), text: reports[id] })),
+      has_older: older.length > size,
     }
   }
   let releaseRefresh: () => void = () => undefined
@@ -2496,13 +2504,22 @@ test('the timeline builder keeps each live report in its own card, once', async 
     if (url.pathname.endsWith('/progress-reports')) {
       const order = url.searchParams.get('work_order_id') ?? ''
       const before = url.searchParams.get('before') ?? ''
-      reportReads.push(`${order}:${before}`)
-      if (order === runningId && failNext) {
-        failNext = false
-        return route.fulfill({ status: 503, body: 'The report store is busy.' })
+      const read = `${order}:${before}`
+      reportReads.push(read)
+      let fail = failOnce.delete(read)
+      if (hold?.read === read) {
+        const held = hold
+        hold = undefined
+        fail = await held.released
       }
       const reports = order === runningId ? stepped.running : order === finishedId ? stepped.finished : stepped.plan
-      return route.fulfill({ json: pageOf(reports, before) })
+      return route
+        .fulfill(
+          fail
+            ? { status: 503, body: 'The report store is busy.' }
+            : { json: pageOf(reports, before, order === finishedId ? 1 : 10) },
+        )
+        .catch(() => undefined)
     }
     return route.fallback()
   })
@@ -2566,12 +2583,26 @@ test('the timeline builder keeps each live report in its own card, once', async 
   await expect(next(cardB)).toBeDisabled()
   expect(reportReads).toHaveLength(2)
 
+  // While a read runs, every control of the entry is disabled.
+  let releasePlanRead: (fail: boolean) => void = () => undefined
+  hold = { read: `${planId}:3002`, released: new Promise((resolve) => (releasePlanRead = resolve)) }
+  await previous(cardC).click()
+  await expect(cardC.getByRole('status')).toHaveText('Loading the report…')
+  await expect(previous(cardC)).toBeDisabled()
+  await expect(next(cardC)).toBeDisabled()
+
   // A refresh brings each order a new report and discards no page. C, on its
-  // newest report with no closing report, moves to the new one. A stays on
-  // its earlier report, and B stays on its report although it was the newest.
+  // newest report with no closing report, moves to the new one, so its read
+  // in flight neither moves it nor shows its failure. A stays on its earlier
+  // report, and B stays on its report although it was the newest.
   releaseRefresh()
   await expect(cardC.getByText(stepped.plan['3003'])).toBeVisible()
   await expect(position(cardC)).toHaveText('Report 3 of 3')
+  releasePlanRead(true)
+  await expect(cardC.getByRole('status')).toHaveCount(0)
+  await expect(cardC.getByRole('alert')).toHaveCount(0)
+  await expect(cardC.getByText(stepped.plan['3003'])).toBeVisible()
+  await expect(previous(cardC)).toBeEnabled()
   await expect(position(cardA)).toHaveText('Report 3 of 5')
   await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
   await expect(position(cardB)).toHaveText('Report 3 of 4')
@@ -2580,14 +2611,26 @@ test('the timeline builder keeps each live report in its own card, once', async 
   await previous(cardA).click()
   await expect(position(cardA)).toHaveText('Report 2 of 5')
   // B holds no link from its shown report to the new newest one, so its first
-  // press reads from the newest report until it holds the neighbour.
+  // press reads from the newest report one page at a time until it holds the
+  // neighbour. The second page fails, and Retry reads only that page again.
   await previous(cardB).click()
+  await expect(cardB.getByRole('alert')).toContainText('The report store is busy.')
+  await expect(cardB.getByText(stepped.finished['2003'])).toBeVisible()
+  await cardB.getByRole('button', { name: 'Retry' }).click()
   await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
   await expect(position(cardB)).toHaveText('Report 2 of 4')
   await previous(cardB).click()
   await expect(position(cardB)).toHaveText('Report 1 of 4')
   await expect(previous(cardB)).toBeDisabled()
-  expect(reportReads).toEqual([`${runningId}:1004`, `${runningId}:1004`, `${finishedId}:2004`])
+  expect(reportReads).toEqual([
+    `${runningId}:1004`,
+    `${runningId}:1004`,
+    `${planId}:3002`,
+    `${finishedId}:2004`,
+    `${finishedId}:2003`,
+    `${finishedId}:2003`,
+    `${finishedId}:2002`,
+  ])
 
   // At 375 px the cards need no horizontal scroll. With
   // CONVEYOR_SCREENSHOT_DIR set, the three card states are captured at 375 px
@@ -2600,8 +2643,8 @@ test('the timeline builder keeps each live report in its own card, once', async 
     await expect(position(cardB)).toHaveText('Report 2 of 3')
     await page.evaluate(() => document.fonts.ready)
     expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
-    if (!shots) continue
     const capture = async (card: Locator, name: string) => {
+      if (!shots) return
       await card.scrollIntoViewIfNeeded()
       const file = `progress-reports-${name}-${width}.png`
       await testInfo.attach(file, {
@@ -2612,10 +2655,29 @@ test('the timeline builder keeps each live report in its own card, once', async 
     await previous(cardA).focus()
     await capture(cardA, 'running-implementation')
     await capture(cardB, 'finished-on-closing')
+    // From the closing report, a page that ends on it with older reports
+    // left is followed by one more page.
+    const readsBefore = reportReads.length
     await previous(cardB).click()
     await expect(position(cardB)).toHaveText('Report 1 of 3')
+    expect(reportReads.slice(readsBefore)).toEqual([`${finishedId}:2003`, `${finishedId}:2002`])
     await capture(cardB, 'finished-on-earlier')
   }
+
+  // Leaving the timeline unmounts the entry, which aborts its read, and the
+  // late response renders nothing. The remounted entry opens on its newest
+  // report again.
+  let releaseAbortedRead: (fail: boolean) => void = () => undefined
+  hold = { read: `${runningId}:1004`, released: new Promise((resolve) => (releaseAbortedRead = resolve)) }
+  await previous(cardA).click()
+  await expect(cardA.getByRole('status')).toHaveText('Loading the report…')
+  await page.locator('[data-activity-tab="flow"]').click()
+  await expect.poll(() => abortedReads).toEqual(['1004'])
+  releaseAbortedRead(false)
+  await page.locator('[data-activity-tab="timeline"]').click()
+  await expect(position(cardA)).toHaveText('Report 4 of 4')
+  await expect(cardA.getByText(stepped.running['1004'])).toBeVisible()
+  await expect(cardA.getByRole('status')).toHaveCount(0)
 })
 
 // The forge-failure fixture with one merge.failed per reason the timeline
