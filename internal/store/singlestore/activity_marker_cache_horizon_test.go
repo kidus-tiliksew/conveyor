@@ -53,26 +53,53 @@ func TestActivityMarkerCacheHorizonIncludesImplementLeaseAndExecutionDeadline(t 
 	}
 }
 
-func TestActivityMarkerCacheWaitsForVisibleTaskEvent(t *testing.T) {
+func TestActivityMarkerCacheRebuildsWhenEventAppearsBeforeAdmission(t *testing.T) {
 	st := &Store{}
 	hidden := true
 	hook := func(string) (bool, error) { return !hidden, nil }
 	markerVisibilityHook.Store(&hook)
 	t.Cleanup(func() { markerVisibilityHook.Store(nil) })
 	stale := []store.ActivityMarker{{TaskID: "task-1", LastEventID: 10}}
-	if err := st.cacheActivityMarkers(t.Context(), "ws", 3, time.Time{}, stale); err != nil {
+	failure := &store.ForgeFailure{Category: "publication", Detail: "forge publication failed"}
+	visible := []store.ActivityMarker{{TaskID: "task-1", LastEventID: 11, ForgeFailure: failure}}
+	folds := 0
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	got, err := st.admitActivityMarkers(t.Context(), "ws", 3, now, func() ([]store.ActivityMarker, time.Time, error) {
+		folds++
+		if hidden {
+			hidden = false
+			return stale, time.Time{}, nil
+		}
+		return visible, time.Time{}, nil
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := st.cachedActivityMarkers("ws", 3, time.Now()); ok {
-		t.Fatal("cached a fold before the task event was visible")
+	if folds != 2 || len(got) != 1 || got[0].ForgeFailure == nil {
+		t.Fatalf("admission folds=%d markers=%+v, want a rebuilt failure", folds, got)
 	}
-	hidden = false
-	visible := []store.ActivityMarker{{TaskID: "task-1", LastEventID: 11}}
-	if err := st.cacheActivityMarkers(t.Context(), "ws", 3, time.Time{}, visible); err != nil {
-		t.Fatal(err)
+	cached, ok := st.cachedActivityMarkers("ws", 3, now)
+	if !ok || len(cached) != 1 || cached[0].ForgeFailure == nil || cached[0].ForgeFailure.Detail != failure.Detail {
+		t.Fatalf("cached fold = %+v ok=%t, want the publication failure", cached, ok)
 	}
-	got, ok := st.cachedActivityMarkers("ws", 3, time.Now())
-	if !ok || len(got) != 1 || got[0].LastEventID != 11 {
-		t.Fatalf("visible fold = %+v ok=%t, want event 11", got, ok)
+	if _, ok := st.cachedActivityMarkers("ws", 4, now); ok {
+		t.Fatal("a later revision reused the admitted fold")
+	}
+}
+
+func TestActivityMarkerCacheSkipsHiddenFold(t *testing.T) {
+	st := &Store{}
+	hook := func(string) (bool, error) { return false, nil }
+	markerVisibilityHook.Store(&hook)
+	t.Cleanup(func() { markerVisibilityHook.Store(nil) })
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	got, err := st.admitActivityMarkers(t.Context(), "ws", 3, now, func() ([]store.ActivityMarker, time.Time, error) {
+		return []store.ActivityMarker{{TaskID: "task-1"}}, time.Time{}, nil
+	})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("hidden fold = %+v err=%v", got, err)
+	}
+	if _, ok := st.cachedActivityMarkers("ws", 3, now); ok {
+		t.Fatal("cached a fold while the task event was hidden")
 	}
 }

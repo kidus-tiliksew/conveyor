@@ -170,31 +170,42 @@ func (s *Store) ListActivityMarkers(ctx context.Context) ([]store.ActivityMarker
 	if markers, ok := s.cachedActivityMarkers(ws, rev, now); ok {
 		return markers, nil
 	}
-	markers, _, horizon, err := s.listActivityMarkers(ctx, nil, now)
-	if err != nil {
-		return nil, err
-	}
-	if err = s.cacheActivityMarkers(ctx, ws, rev, horizon, markers); err != nil {
-		return nil, err
-	}
-	return markers, nil
+	return s.admitActivityMarkers(ctx, ws, rev, now, func() ([]store.ActivityMarker, time.Time, error) {
+		markers, _, horizon, err := s.listActivityMarkers(ctx, nil, now)
+		return markers, horizon, err
+	})
 }
 
 // markerVisibilityHook, when set, replaces the witness join. A fixture uses it
 // to show a revision that is visible before its task event.
 var markerVisibilityHook atomic.Pointer[func(string) (bool, error)]
 
-// cacheActivityMarkers keeps a fold only when every witnessed task event is
-// visible. The revision row and the event row live on different shards, so a
-// cache fill can otherwise pin an old fold under the new revision
-// (component-persistence invariants 8 and 42).
-func (s *Store) cacheActivityMarkers(ctx context.Context, ws string, revision int64, horizon time.Time, markers []store.ActivityMarker) error {
+// admitActivityMarkers caches a fold only when event visibility was established
+// before that fold. SingleStore can publish the workspace revision and its
+// witnesses before the task event, so a witness join that becomes true after
+// the fold does not prove the fold saw the event (component-persistence
+// invariants 8 and 42).
+func (s *Store) admitActivityMarkers(ctx context.Context, ws string, revision int64, now time.Time, fold func() ([]store.ActivityMarker, time.Time, error)) ([]store.ActivityMarker, error) {
 	visible, err := markerEventsVisible(ctx, s.db, ws)
-	if err != nil || !visible {
-		return err
+	if err != nil {
+		return nil, err
+	}
+	markers, horizon, err := fold()
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		visible, err = markerEventsVisible(ctx, s.db, ws)
+		if err != nil || !visible {
+			return markers, err
+		}
+		markers, horizon, err = fold()
+		if err != nil {
+			return nil, err
+		}
 	}
 	s.storeActivityMarkers(ws, revision, horizon, markers)
-	return nil
+	return markers, nil
 }
 
 func markerEventsVisible(ctx context.Context, db s2log.Executor, ws string) (bool, error) {
