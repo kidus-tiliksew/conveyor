@@ -1781,19 +1781,13 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if eventsPageRenderedProbe != nil {
+		eventsPageRenderedProbe()
+	}
 	if snap.Moved() {
-		// Redaction followed the live registry, so the captured tag does not
-		// name these bytes. Publish a tag for the snapshot that produced them
-		// only when that snapshot is still current.
-		bound := redact.SnapshotOf(redactor)
-		etag, conditional, err = s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed, bound)
-		if err != nil {
-			writeStoreFailure(w, r, err)
-			return
-		}
-		if !conditional || bound.Moved() {
-			etag = ""
-		}
+		// A registry or event change after these bytes were rendered must not
+		// label them. A later conditional GET would keep the old text.
+		etag = ""
 	}
 	if etag != "" {
 		w.Header().Set("ETag", etag)

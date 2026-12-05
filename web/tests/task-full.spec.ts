@@ -2174,6 +2174,25 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
 test('task timeline adds no agent activity note and the checkpoint card keeps the report', async ({ page }) => {
   const history: string[] = []
   const audit: string[] = []
+  await page.addInitScript(() => {
+    const wakes = { focus: 0, online: 0 }
+    Object.defineProperty(window, 'conveyorWakes', { value: wakes })
+    const original = window.addEventListener.bind(window)
+    window.addEventListener = (type, listener, options) => {
+      if (type !== 'visibilitychange' && type !== 'online') {
+        return original(type, listener, options)
+      }
+      return original(
+        type,
+        (event) => {
+          if (type === 'visibilitychange') wakes.focus += 1
+          if (type === 'online') wakes.online += 1
+          if (typeof listener === 'function') listener.call(window, event)
+        },
+        options,
+      )
+    }
+  })
   page.on('request', (request) => {
     const url = request.url()
     if (url.includes('/history')) history.push(url)
@@ -2194,11 +2213,20 @@ test('task timeline adds no agent activity note and the checkpoint card keeps th
   await expect(timeline.locator('li').first()).toBeVisible()
   await page.waitForLoadState('networkidle')
   const loaded = history.length
+  const before = await page.evaluate('window.conveyorWakes')
   await page.evaluate(() => {
-    window.dispatchEvent(new Event('focus'))
-    document.dispatchEvent(new Event('visibilitychange'))
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' })
+    window.dispatchEvent(new Event('visibilitychange'))
+    window.dispatchEvent(new Event('offline'))
     window.dispatchEvent(new Event('online'))
   })
+  await expect.poll(() => page.evaluate('window.conveyorWakes')).toEqual(expect.objectContaining({
+    focus: expect.any(Number),
+    online: expect.any(Number),
+  }))
+  const after = await page.evaluate('window.conveyorWakes')
+  expect(after.focus, 'window visibilitychange reached a listener').toBeGreaterThan(before.focus)
+  expect(after.online, 'offline-to-online reached a listener').toBeGreaterThan(before.online)
   await page.waitForLoadState('networkidle')
   expect(history, 'focus, reconnect, and visibility do not refetch history').toHaveLength(loaded)
   expect(audit, 'a closed audit disclosure still issues no audit request').toEqual([])

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -152,7 +153,7 @@ func TestEventsPageETagMovesOnEventKeyAndRegistry(t *testing.T) {
 		t.Fatal("key-cache generation did not change the tag")
 	}
 	tag = afterKey.Header().Get("ETag")
-	redact.RegisterSecret("webhook-secret-for-etag", time.Time{})
+	redact.RegisterSecret(fmt.Sprintf("webhook-secret-for-etag-%d", time.Now().UnixNano()), time.Time{})
 	afterRegistry := h.get(historyTokenA, "/v1/tasks/etag-move-task/events")
 	if afterRegistry.Header().Get("ETag") == tag {
 		t.Fatal("registry revision did not change the tag")
@@ -228,7 +229,7 @@ func TestEventsPageETagKeepsCapturedSnapshot(t *testing.T) {
 	request.Header.Set("If-None-Match", tag)
 	raced := httptest.NewRecorder()
 	h.handler.ServeHTTP(raced, request)
-	if raced.Code != http.StatusOK || raced.Header().Get("ETag") == "" || raced.Header().Get("ETag") == tag {
+	if raced.Code != http.StatusOK || raced.Header().Get("ETag") != "" {
 		t.Fatalf("raced status=%d tag=%q captured=%q", raced.Code, raced.Header().Get("ETag"), tag)
 	}
 	eventsETagProbe = nil
@@ -265,7 +266,7 @@ func TestEventsPageETagFollowsRegistryMoveDuringRead(t *testing.T) {
 	base := store.NewMemory()
 	seedSnapshotTask(t, base, "etag-live-registry")
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
-	const marker = "events-etag-live-marker"
+	marker := fmt.Sprintf("events-etag-live-marker-%d", time.Now().UnixNano())
 	if err := base.AppendEvent(ctx, core.Event{TaskID: "etag-live-registry", Kind: "work_order.updated", ActorID: "system:dispatcher", ActorRole: core.ActorSystem, At: historyEpoch.Add(time.Second), Payload: json.RawMessage(`{"note":"` + marker + `"}`)}); err != nil {
 		t.Fatal(err)
 	}
@@ -281,8 +282,43 @@ func TestEventsPageETagFollowsRegistryMoveDuringRead(t *testing.T) {
 	request.Header.Set("If-None-Match", tag)
 	raced := httptest.NewRecorder()
 	h.handler.ServeHTTP(raced, request)
-	if raced.Code != http.StatusOK || raced.Header().Get("ETag") == "" || raced.Header().Get("ETag") == tag || strings.Contains(raced.Body.String(), marker) || !strings.Contains(raced.Body.String(), "[REDACTED:exact]") {
-		t.Fatalf("raced status=%d tag=%q captured=%q body=%s", raced.Code, raced.Header().Get("ETag"), tag, raced.Body.String())
+	if raced.Code != http.StatusOK || raced.Header().Get("ETag") != "" || strings.Contains(raced.Body.String(), marker) || !strings.Contains(raced.Body.String(), "[REDACTED:exact]") {
+		t.Fatalf("raced status=%d tag=%q body=%s", raced.Code, raced.Header().Get("ETag"), raced.Body.String())
+	}
+}
+
+func TestEventsPageOmitsETagWhenSecretRegistersAfterRender(t *testing.T) {
+	redact.BumpGitHubAppKeyGeneration()
+	t.Cleanup(func() {
+		eventsPageRenderedProbe = nil
+		redact.BumpGitHubAppKeyGeneration()
+	})
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-after-render")
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
+	marker := fmt.Sprintf("events-etag-after-render-%d", time.Now().UnixNano())
+	if err := base.AppendEvent(ctx, core.Event{TaskID: "etag-after-render", Kind: "work_order.updated", ActorID: "system:dispatcher", ActorRole: core.ActorSystem, At: historyEpoch.Add(time.Second), Payload: json.RawMessage(`{"note":"` + marker + `"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHistoryHarness(t, base)
+	eventsPageRenderedProbe = func() { redact.RegisterSecret(marker, time.Time{}) }
+	raced := h.get(historyTokenA, "/v1/tasks/etag-after-render/events")
+	if raced.Code != http.StatusOK || raced.Header().Get("ETag") != "" || !strings.Contains(raced.Body.String(), marker) {
+		t.Fatalf("after render status=%d tag=%q body=%s", raced.Code, raced.Header().Get("ETag"), raced.Body.String())
+	}
+	eventsPageRenderedProbe = nil
+	fresh := h.get(historyTokenA, "/v1/tasks/etag-after-render/events")
+	freshTag := fresh.Header().Get("ETag")
+	if fresh.Code != http.StatusOK || freshTag == "" || strings.Contains(fresh.Body.String(), marker) || !strings.Contains(fresh.Body.String(), "[REDACTED:exact]") {
+		t.Fatalf("fresh status=%d tag=%q body=%s", fresh.Code, freshTag, fresh.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-after-render/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", freshTag)
+	cached := httptest.NewRecorder()
+	h.handler.ServeHTTP(cached, request)
+	if cached.Code != http.StatusNotModified || strings.Contains(cached.Body.String(), marker) {
+		t.Fatalf("conditional status=%d body=%s", cached.Code, cached.Body.String())
 	}
 }
 

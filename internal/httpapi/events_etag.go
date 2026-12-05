@@ -17,6 +17,10 @@ var eventsETagProbe func()
 // on the 200 path. Tests append between those steps.
 var eventsPageBoundProbe func()
 
+// eventsPageRenderedProbe runs after the page is redacted and before a tag is
+// published. Tests register a secret between those steps.
+var eventsPageRenderedProbe func()
+
 // eventPageBindAttempts is how many times a 200 re-reads a page whose
 // revision moved during the read. A page that never settles is served
 // without a strong tag.
