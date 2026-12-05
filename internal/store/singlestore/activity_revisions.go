@@ -102,6 +102,18 @@ func prepareActivityRevisions(ctx context.Context, tx *sql.Tx) error {
 		return nil
 	}
 	state := value.(*txNoticeState)
+	for key, mark := range state.taskActivity {
+		ws, taskID, ok := strings.Cut(key, "\x00")
+		if !ok || taskID == "" {
+			continue
+		}
+		if _, err := activityExec(ctx, tx, ws, `UPDATE tasks SET last_event_at=?, last_event_id=? WHERE workspace_id=? AND id=? AND (last_event_id=0 OR ?>last_event_at OR (?=last_event_at AND ?>last_event_id))`, mark.at, mark.id, ws, taskID, mark.at, mark.at, mark.id); err != nil {
+			if activityColumnsMissing(err) {
+				return nil
+			}
+			return err
+		}
+	}
 	seen := make(map[string]struct{}, len(state.activityKeys)+len(state.eventCounters))
 	for key := range state.activityKeys {
 		seen[key] = struct{}{}
@@ -116,18 +128,6 @@ func prepareActivityRevisions(ctx context.Context, tx *sql.Tx) error {
 		}
 		ev := state.eventCounters[key]
 		if _, err := tx.ExecContext(ctx, activityRevisionBumpSQL, key, rev, ev.count, ev.maxID); err != nil {
-			return err
-		}
-	}
-	for key, mark := range state.taskActivity {
-		ws, taskID, ok := strings.Cut(key, "\x00")
-		if !ok || taskID == "" {
-			continue
-		}
-		if _, err := activityExec(ctx, tx, ws, `UPDATE tasks SET last_event_at=?, last_event_id=? WHERE workspace_id=? AND id=? AND (last_event_id=0 OR ?>last_event_at OR (?=last_event_at AND ?>last_event_id))`, mark.at, mark.id, ws, taskID, mark.at, mark.at, mark.id); err != nil {
-			if activityColumnsMissing(err) {
-				return nil
-			}
 			return err
 		}
 	}
