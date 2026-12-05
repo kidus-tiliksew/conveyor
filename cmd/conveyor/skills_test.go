@@ -611,14 +611,25 @@ func TestConveyorWorkSkillShipsStageCheckoutAndSessionModeDiscipline(t *testing.
 		"Call `report_progress` at least once in each interval while the claim is live.",
 		"When the contract has no such field, use an interval of 10 minutes.",
 		"When the field is 0, no interval applies.",
-		"The four milestones above stay as written. A milestone report counts toward the interval.",
-		"In each report, state what the session did since its previous report and what it does next. Write it as [Readable timeline text](#readable-timeline-text) describes.",
+		"The five milestones above apply to implementation orders. A milestone report counts toward the interval.",
+		"In every report except the closing summary, state what you did since your previous report and what you do next. Write it as [Readable timeline text](#readable-timeline-text) describes.",
 		"When no step finished, name what the session waits for and how far that has got. For example, state how many CI jobs have passed.",
 		"Before a step that can run longer than the interval, report first. Examples are a long test run and a wait for CI, a review bot, or another agent.",
 		"Run that step so that control returns within the interval. Run it in the background, or wait on it with a timeout that you repeat.",
 		"Report at each return.",
 		"The rule ends with the claim. A submitted or released order needs no report, as [Keep the lease alive](#keep-the-lease-alive) says for renewal.",
 		"Report timing gates nothing.",
+		// AC-2.5: the closing summary is the fifth implementation milestone,
+		// after the validation-command report, and the last progress report
+		// before every submission tool (component-cli-onboarding invariant 34).
+		"- Before `submit_for_review`, list the validation commands run. - Send the closing summary as the rule below describes.",
+		"Send one closing summary with `report_progress` immediately before you run `conveyor submit` or call the MCP submission tool.",
+		"Use this rule for `submit_plan`, `submit_for_review`, `submit_verification`, `submit_review_verdict`, and `submit_risk_rating`.",
+		"Use at most three sentences. State what the order finished and what result it produced. Name only the next step that follows submission. Follow [Readable timeline text](#readable-timeline-text).",
+		"`report_usage` is not a progress report. For the same submission, a `report_usage` call can come before or after the closing summary. The closing summary is the order's last `report_progress` before submission.",
+		"Do not send a closing summary before `release_work_order`.",
+		"Use this implementation example for a task that goes straight to review: > I added the reviewer seat check and all checks passed, so the change will go > to review after submission.",
+		"It does not claim that submission succeeded. It does not name submission as the next step. For another outcome, name only the handoff that follows that outcome.",
 		// CLI environment for conveyor submit.
 		"`conveyor submit` refuses to run unless `CONVEYOR_WORK_ORDER_ID` and `CONVEYOR_SESSION_ID` are set",
 		"`conveyor submit` reads no client token",
@@ -813,6 +824,15 @@ func TestConveyorWorkSkillShipsStageCheckoutAndSessionModeDiscipline(t *testing.
 				t.Errorf("%s installed conveyor-work playbook still contains %q", destination.tool.name, fragment)
 			}
 		}
+		// The closing summary rule sits in "Report progress on an interval",
+		// after the interval bullets and before the next section (AC-2.5).
+		interval := strings.Index(normalized, "### Report progress on an interval")
+		timing := strings.Index(normalized, "Report timing gates nothing.")
+		closing := strings.Index(normalized, "Send one closing summary with `report_progress`")
+		claimIdentity := strings.Index(normalized, "### Claim identity")
+		if interval < 0 || timing < interval || closing < timing || claimIdentity < closing {
+			t.Errorf("%s installed conveyor-work playbook places the closing summary rule outside the interval section after its bullets", destination.tool.name)
+		}
 		wrapper, err := os.ReadFile(filepath.Join(destination.root, "conveyor-work", "SKILL.md"))
 		if err != nil {
 			t.Fatal(err)
@@ -902,7 +922,11 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 			"Also call `report_progress` at least once in each progress report interval while the claim is live. This is the report rule `conveyor-work` states",
 			"Read the interval from `progress_report_interval_seconds` in `get_work_order`. Use 10 minutes when the field is absent. When the field is 0, no interval applies.",
 			"The milestone reports count toward the interval.",
-			"Each report states what the session did since its previous report and what it does next. When no step finished, it names what the session waits for and how far that has got.",
+			"In every report except the closing summary, state what you did since your previous report and what you do next. When no step finished, name what the session waits for and how far that has got.",
+			// AC-2.5: the verifier sends the conveyor-work closing summary
+			// before it seals the stage.
+			"Follow the closing summary rule in `conveyor-work` immediately before `submit_verification`.",
+			"Send the closing summary as step 2 of [Establish the exact context](#establish-the-exact-context) describes. Report available usage",
 			"During the grant wait, report at least once in each interval. Name the subjects that still have no grant and how many subjects have one.",
 			"Before a kit run that can run longer than the interval, report first. Run `conveyor kit verify` in the background, or wait on it with a timeout that you repeat. Report at each return with the exercises that finished.",
 			"The rule ends with the claim. A submitted or released order needs no report.",
@@ -915,6 +939,13 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 	forbidden := map[string][]string{
 		"conveyor-work/conveyor-work.md": {
 			"Usage reporting is observational and best-effort; it does not replace lifecycle completion",
+			// The closing summary replaced the four-milestone count and
+			// the report rule that had no exception (AC-2.4, AC-2.5).
+			"The four milestones above stay as written.",
+			"In each report, state what the session did since its previous report",
+		},
+		"conveyor-kit-verify/conveyor-kit-verify.md": {
+			"Each report states what the session did since its previous report",
 		},
 	}
 	for _, destination := range destinations {

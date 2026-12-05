@@ -133,6 +133,9 @@ Timeline text:
   `conveyor-plain-english` skill holds the full profile when installed. Use
   plain words and active voice in plan prose too.
 
+Before `submit_plan`, send the `conveyor-work` closing summary with
+`report_progress`.
+
 Submit the schema-conforming plan through `submit_plan`; prose alone is not
 completion. After the tool succeeds, follow the session rule above: a
 self-claimed session continues to the plan approval gate, and a delegated

@@ -72,12 +72,14 @@ Working discipline:
   completion checklist beside any served-requirement ACs. If scope proves
   oversized, report it through `report_progress`; implementation never creates
   child tasks or a decomposition.
-- Report implementation progress through `report_progress` at four milestones:
+- Report implementation progress through `report_progress` at five milestones:
   immediately after `get_work_order`, summarize the work and next action before
   checkout or inspection; after checkout, name the worktree path and base
   commit; after each numbered contract item or approved-plan step, identify
   the completed item or step and files changed; before `submit_for_review`,
-  list the validation commands run. Keep each message under a few sentences
+  list the validation commands run. Send the closing summary with
+  `report_progress` immediately before `submit_for_review`. Follow the closing
+  summary rule in `conveyor-work`. Keep each message under a few sentences
   and continue automatically without waiting for confirmation.
 - A task implements confirmed authority and never changes it: author no
   requirement, System Design, or decision version (DEC-102).
