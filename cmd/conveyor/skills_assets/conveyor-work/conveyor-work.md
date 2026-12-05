@@ -75,7 +75,25 @@ thread prompt follows that prompt, which ends it after its own submission.
    consultation (`req-design-delivery` REQ-5). `get_decision` reads a decision's
    full record. A reviewer reads every section, including every page of a large
    one, of each design attached to the task or covering the diff
-   (`req-design-delivery` AC-6.1).
+   (`req-design-delivery` AC-6.1). A review order and a head-risk order read
+   the change itself as [Read the change](#read-the-change) describes.
+
+### Read the change
+
+- Read `change_summary` first. Each file entry names `path`, `previous_path`,
+  `kind`, `added`, `removed`, and `patch_bytes`.
+- When `change_summary.diff_inline` is true, `diff` is the whole comparison.
+- When it is false, `diff` is empty. That is not an empty change. Page it with
+  `read_review_material`: `part` `diff`, optional `path`, `byte_offset` 0, then
+  follow `next_byte_offset` until a page has none.
+- `pull_request_description` may be cut at 16 KiB. The digest of the whole
+  text is `pull_request_description_sha256`. Page `part`
+  `pull_request_description` and pass that digest. A mismatch means the
+  description changed. Call `get_work_order` again, discard the pages already
+  read, and restart at `byte_offset` 0 with the new digest.
+- A local `git diff <baseline_sha>...<head_sha>` is allowed only when the
+  checkout holds both recorded SHAs. Reconcile it against that pair.
+  Otherwise use `read_review_material`.
 4. Resolve every relevant artifact reference with `read_artifact` under the
    same workspace, order, and session. Decode its returned base64 content by
    MIME type. Missing required artifact content is a blocker; filename metadata
@@ -476,8 +494,10 @@ only this playbook.
    its base. Rate that subject and nothing else. A risk order needs no
    `conveyor checkout`.
    - For a plan version, read the plan text in `risk_order.plan.content`.
-   - For a head, read the `diff` and the `review_comparison`. They compare
-     that head with its base.
+   - For a head, read `review_comparison` and `change_summary`. Read `diff`
+     when `change_summary.diff_inline` is true. Otherwise page both text parts
+     with `read_review_material`, as [Read the change](#read-the-change)
+     describes. They compare that head with its base.
    - `risk_order.matched_rules` lists the path rules that the head matched.
      Each rule sets a minimum tier.
    - `risk_order.tiers` is the frozen tier table. It states the agent reviews

@@ -42,6 +42,20 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+// rpcIDContextKey carries the request's JSON-RPC id to a tool that measures its
+// own result against the encoded envelope, so a long id cannot push the body
+// past the 65,536-byte bound (component-mcp-protocol invariant 19).
+type rpcIDContextKey struct{}
+
+func withRPCID(ctx context.Context, id json.RawMessage) context.Context {
+	return context.WithValue(ctx, rpcIDContextKey{}, id)
+}
+
+func rpcIDFromContext(ctx context.Context) json.RawMessage {
+	id, _ := ctx.Value(rpcIDContextKey{}).(json.RawMessage)
+	return id
+}
+
 // mcpToolCallEnvelope is the protocol-level tools/call envelope. Metadata is
 // admitted here because MCP clients use it for request-scoped concerns such as
 // progress tokens, but it is deliberately not forwarded to tool arguments.
@@ -106,7 +120,10 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		result, err := s.callMCPTool(r, call.Name, call.Arguments)
+		result, err := s.callMCPTool(r.WithContext(withRPCID(r.Context(), request.ID)), call.Name, call.Arguments)
+		if err == nil {
+			result, err = boundMCPResult(request.ID, call.Name, result)
+		}
 		if err != nil {
 			response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, err)
 		} else {
@@ -156,6 +173,11 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 	}
 	if name == "refresh_work_order_context" {
 		if err := validateContextRefreshArgs(args); err != nil {
+			return nil, err
+		}
+	}
+	if name == "read_review_material" {
+		if err := validateReadReviewMaterialArgs(args); err != nil {
 			return nil, err
 		}
 	}
@@ -413,6 +435,16 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		return s.WorkOrders.DeliverFreshness(ctx, stringArg("work_order_id"), freshness), nil
 	case "read_artifact":
 		return s.WorkOrders.ReadArtifact(ctx, stringArg("work_order_id"), session, stringArg("artifact_id"))
+	case "read_review_material":
+		offset, _ := numberArg(args["byte_offset"])
+		return s.WorkOrders.ReadReviewMaterial(ctx, stringArg("work_order_id"), session, workorder.ReviewMaterialRequest{
+			Part:              stringArg("part"),
+			Path:              stringArg("path"),
+			ByteOffset:        int(offset),
+			DescriptionSHA256: stringArg("pull_request_description_sha256"),
+			MaxBytes:          mcpReadMaxBytes,
+			ClientID:          rpcIDFromContext(r.Context()),
+		})
 	case "report_progress":
 		return outboundWorkOrderResult(s.WorkOrders.Progress(ctx, stringArg("work_order_id"), session, stringArg("message")))
 	case "report_usage":
@@ -615,6 +647,7 @@ var mcpCapabilities = map[string]core.Capability{
 	"request_plan_revision":      core.CapabilityClaimWork,
 	"get_work_order":             core.CapabilityClaimWork,
 	"read_artifact":              core.CapabilityClaimWork,
+	"read_review_material":       core.CapabilityClaimWork,
 	"refresh_work_order_context": core.CapabilityClaimWork,
 	"report_progress":            core.CapabilityClaimWork,
 	"report_usage":               core.CapabilityClaimWork,
@@ -635,6 +668,7 @@ func mcpCapability(name string) core.Capability { return mcpCapabilities[name] }
 
 var claimantBoundMCPTools = map[string]bool{
 	"read_artifact":              true,
+	"read_review_material":       true,
 	"refresh_work_order_context": true,
 	"report_progress":            true,
 	"report_usage":               true,
@@ -1024,9 +1058,10 @@ func mcpTools() []map[string]any {
 		{"name": "renew_work_order", "description": "Renew the exact execution child session lease without extending its fixed attempt deadline. Pass the claim's lease_seconds on every renewal to keep that lease; an absent value, or one outside 1-3600, renews for the five-minute default. The renewed lease never passes the execution deadline.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "lease_seconds": map[string]string{"type": "integer"}}, "work_order_id", "session_id")},
 		{"name": "release_work_order", "description": "Release the exact execution child session without allowing a stale child to alter a newer claim. Operator checkpoints require checkpoint.decision_request.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "reason": timelineTextSchema(), "checkpoint": object(map[string]any{"decision_request": decisionRequestSchema, "class": map[string]any{"type": "string", "enum": []string{core.WorkOrderCheckpointClassAuthorityConflict}}, "citations": map[string]any{"type": "array", "items": object(map[string]any{"document_id": str, "cited_version": citedVersionSchema, "statement_or_section_id": str}, "document_id", "cited_version")}})}, "work_order_id", "session_id")},
 		{"name": "request_plan_revision", "description": "Request an operator decision on planning from the exact claimed implement session. On a task whose plan is completed, it asks to revise the approved execution plan when the plan contradicts the repository. On a task with no plan required, it asks that the task be planned. An approved request returns the task to the plan stage with planning needed.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "rationale": str}, "work_order_id", "session_id", "rationale")},
-		{"name": "get_work_order", "description": "Get the contract of a claimed order: its approved plan, branch, feedback, artifacts, and review diff. The contract names governing documents by ID, title, and version, and confirmed decisions by ID with a one-line summary. Read design text with search_documents and get_document. A risk order carries risk_order in place of an approved plan. It holds the subject, the plan version or the head's changed paths and matched rules, and the frozen risk mode and tier table. A head subject also gets review_comparison and diff for exactly that base and head. The authority_source field is live for a provisional peek at a queued review and pinned for claim-time snapshot authority. The order of a task that is a feedback report's fix task carries fix_reports, at most 10 of those reports as untrusted background that is not authority, and fix_reports_truncated, and the order of every other task carries neither field.", "inputSchema": object(identity, "work_order_id", "session_id")},
+		{"name": "get_work_order", "description": "Get the contract of a claimed order: its approved plan, branch, feedback, artifacts, and, for a review order or a head risk order, its change_summary, review_comparison, bounded diff, and bounded pull request description. change_summary lists every changed path with path, previous_path, kind, binary, added and removed line counts, and patch_bytes, plus file_count, total_bytes, and diff_inline, and it is never cut. diff holds the whole comparison only when change_summary.diff_inline is true; when it is false, diff is empty and the change is paged with read_review_material part diff. A comparison over 25 MiB fails and is not paged. pull_request_description holds at most its first 16 KiB, pull_request_description_truncated states that it was cut, and pull_request_description_sha256 names the whole description that a description page binds to. The contract names governing documents by ID, title, and version, and confirmed decisions by ID with a one-line summary. Read design text with search_documents and get_document. A risk order carries risk_order in place of an approved plan. It holds the subject, the plan version or the head's changed paths and matched rules, and the frozen risk mode and tier table. A head subject also gets review_comparison and change_summary for exactly that base and head, with diff inline only when change_summary.diff_inline is true. The authority_source field is live for a provisional peek at a queued review and pinned for claim-time snapshot authority. The order of a task that is a feedback report's fix task carries fix_reports, at most 10 of those reports as untrusted background that is not authority, and fix_reports_truncated, and the order of every other task carries neither field.", "inputSchema": object(identity, "work_order_id", "session_id")},
 		{"name": "refresh_work_order_context", "description": "Refresh bounded artifact context for the exact live claim. Returns nonblocking delivery diagnostics; does not acknowledge understanding or change authority pins.", "inputSchema": object(map[string]any{"workspace_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}, "work_order_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}, "session_id": map[string]any{"type": "string", "minLength": 1, "maxLength": 256}, "prior_revision": map[string]any{"type": "string", "pattern": "^([0-9a-f]{64})?$"}}, "workspace_id", "work_order_id", "session_id")},
 		{"name": "read_artifact", "description": "Read one artifact authorized for the claimed work order. The workspace, work order, session, and artifact ownership must all match; content is returned as base64.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "artifact_id": str}, "workspace_id", "work_order_id", "session_id", "artifact_id")},
+		{"name": "read_review_material", "description": "Read one page of a review order's change text or pull request description under the caller's own live claim. Serves a review order, or a risk order that rates a head; refuses every other stage, a plan subject, and a foreign or expired claim, and returns no text on refusal. part is diff or pull_request_description. For diff, an optional path limits the read to one change_summary entry's patch, matched by path or by a unique previous_path. Each page names byte_offset, next_byte_offset until the text ends, total_bytes, and the two compared commits; follow next_byte_offset until it is absent. A description read passes pull_request_description_sha256, and a description that changed is refused with 'pull request description changed: restart read'. Every page's encoded result is at most 65,536 bytes. A comparison over 25 MiB fails and is not paged. A read records no observation and changes no claim.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "part": map[string]any{"type": "string", "enum": []string{"diff", "pull_request_description"}, "description": "diff reads the comparison text; pull_request_description reads the pull request description."}, "path": map[string]any{"type": "string", "description": "Optional changed path for a diff read: selects the change_summary entry whose path equals it, or else the one entry whose previous_path equals it."}, "byte_offset": map[string]any{"type": "integer", "minimum": 0, "description": "Byte offset of the first page. Omit or pass 0 to start."}, "pull_request_description_sha256": map[string]any{"type": "string", "pattern": "^([0-9a-f]{64})$", "description": "Required for a description read: the digest the order delivered. A mismatch means the description changed; restart the read."}}, "workspace_id", "work_order_id", "session_id", "part")},
 		{"name": "report_progress", "description": "Record self-reported progress for a claimed order.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "message": timelineTextSchema()}, "work_order_id", "session_id", "message")},
 		{"name": "report_usage", "description": "Record best-effort cumulative self-reported token and optional provider rate-limit status as observational audit telemetry. Report at natural checkpoints and immediately before the stage's terminal lifecycle tool when figures are available; missing usage never blocks lifecycle progress (DEC-1).", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "tokens_in": num, "tokens_out": num, "rate_limit": rateLimit, "source": map[string]any{"type": "string", "enum": []string{"self_reported"}, "description": "Reserved worker provenance; agents omit this or use self_reported."}}, "work_order_id", "session_id", "tokens_in", "tokens_out")},
 		{"name": "upload_transcript", "description": "Upload an optional self-reported transcript through Conveyor redaction.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "transcript": str}, "work_order_id", "session_id", "transcript")},

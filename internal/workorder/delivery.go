@@ -2,6 +2,8 @@ package workorder
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 
@@ -22,6 +24,26 @@ func (c Context) Outbound() Context {
 	c.Task.Context.Designs = nil
 	c.ContextFreshness = core.OutboundContextFreshness(c.ContextFreshness)
 	c.LineageContext = lineagecontext.Outbound(c.LineageContext)
+	// The change text is delivered inline only while it fits the 32 KiB rule
+	// the summary records, so a context built without a summary cannot inline
+	// a larger diff either. The summary is never cut; Diff carries omitempty,
+	// so the key is absent and a decoder reads an empty string
+	// (component-work-orders invariant 27; DEC-157(2)).
+	if len(c.Diff) > reviewDiffInlineLimit {
+		c.Diff = ""
+	}
+	if c.ReviewComparison != nil {
+		// The digest names the whole description and is computed from the
+		// bytes before the cut, on every call, so the inline prefix and the
+		// digest always agree (component-work-orders invariant 27;
+		// DEC-157(4)).
+		digest := sha256.Sum256([]byte(c.PullRequestDescription))
+		c.PullRequestDescriptionSHA256 = hex.EncodeToString(digest[:])
+		if len(c.PullRequestDescription) > reviewPRDescriptionInlineLimit {
+			c.PullRequestDescription = core.TruncateUTF8Bytes(c.PullRequestDescription, reviewPRDescriptionInlineLimit)
+			c.PullRequestDescriptionTruncated = true
+		}
+	}
 	return c
 }
 

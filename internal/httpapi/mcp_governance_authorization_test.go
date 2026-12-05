@@ -438,6 +438,10 @@ func TestMCPToolCapabilityDecidesEveryRole(t *testing.T) {
 				// This tool refuses an unknown field before anything else.
 				callArgs = map[string]any{"workspace_id": governanceWorkspace, "work_order_id": orderID, "session_id": "capability-session"}
 			}
+			if name == "read_review_material" {
+				// This tool refuses an unknown field before anything else.
+				callArgs = map[string]any{"workspace_id": governanceWorkspace, "work_order_id": orderID, "session_id": "capability-session", "part": "diff"}
+			}
 			text, isErr := f.call(token, name, callArgs)
 			if !isErr || !slices.ContainsFunc(refusals, func(refusal string) bool { return strings.Contains(text, refusal) }) {
 				t.Fatalf("%s without %s (%s): isError=%v text=%q, want a refusal", role, capability, name, isErr, text)

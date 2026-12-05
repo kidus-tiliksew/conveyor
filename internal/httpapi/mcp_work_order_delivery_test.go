@@ -3,6 +3,8 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -260,6 +262,61 @@ func (f *deliveryFixture) call(t *testing.T, tool string, arguments map[string]a
 	return response.Body.Bytes(), envelope.Result.Content[0].Text
 }
 
+// rawCall posts one tools/call and returns the body, whether the result is an
+// error, and its text, so a refusal can be asserted.
+func (f *deliveryFixture) rawCall(t *testing.T, tool string, arguments map[string]any) ([]byte, bool, string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": arguments}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	f.server.handleMCP(response, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload)).WithContext(f.ctx))
+	var envelope struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("%s response: %v", tool, err)
+	}
+	text := ""
+	if len(envelope.Result.Content) == 1 {
+		text = envelope.Result.Content[0].Text
+	}
+	return response.Body.Bytes(), envelope.Result.IsError, text
+}
+
+// callWithID posts one tools/call with an explicit JSON-RPC id so a page's
+// envelope budget is measured against the real id.
+func (f *deliveryFixture) callWithID(t *testing.T, id any, tool string, arguments map[string]any) ([]byte, string) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": tool, "arguments": arguments}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	f.server.handleMCP(response, httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(payload)).WithContext(f.ctx))
+	var envelope struct {
+		Result struct {
+			IsError bool `json:"isError"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err = json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("%s response: %v", tool, err)
+	}
+	if envelope.Result.IsError || len(envelope.Result.Content) != 1 {
+		t.Fatalf("%s result=%s", tool, response.Body.Bytes())
+	}
+	return response.Body.Bytes(), envelope.Result.Content[0].Text
+}
+
 func deliveryArgs(order, session string, extra map[string]any) map[string]any {
 	arguments := map[string]any{"workspace_id": "demo", "work_order_id": order, "session_id": session}
 	for key, value := range extra {
@@ -279,24 +336,22 @@ func requireNoGovernanceBodies(t *testing.T, tool, text string) {
 	}
 }
 
-// wireBytesWithoutDiff is the JSON-RPC body size with only the review diff
-// removed from the tool result.
-func wireBytesWithoutDiff(t *testing.T, text string) int {
-	t.Helper()
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(text), &fields); err != nil {
-		t.Fatal(err)
+// deliveryReviewDiffText builds a 40-file comparison whose text exceeds the
+// 32 KiB inline limit. One path stays under internal/reviewed/ so the
+// diff-covering design group still matches.
+func deliveryReviewDiffText() string {
+	var text strings.Builder
+	for index := range 40 {
+		path := fmt.Sprintf("internal/elsewhere/f%02d.go", index)
+		if index == 0 {
+			path = "internal/reviewed/f00.go"
+		}
+		fmt.Fprintf(&text, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n@@ -1 +1,40 @@\n-old\n", path, path, path, path)
+		for line := range 40 {
+			fmt.Fprintf(&text, "+new change line %02d that grows the comparison past the inline limit\n", line)
+		}
 	}
-	delete(fields, "diff")
-	rebuilt, err := json.Marshal(fields)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := json.Marshal(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("1"), Result: map[string]any{"content": []map[string]string{{"type": "text", "text": string(rebuilt)}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return len(body) + 1 // the encoder's trailing newline
+	return text.String()
 }
 
 var deliveryDecisionLine = regexp.MustCompile(`(?m)^- (DEC-\d+): (.*)$`)
@@ -485,7 +540,7 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	if _, err := f.store.AttachSubmissionGovernance(f.ctx, f.task.ID, "conveyor", []string{"internal/submitted/a.go"}, store.SubmissionGovernanceAttribution{WorkOrderID: "delivery-implement", SessionID: "implement-session"}); err != nil {
 		t.Fatal(err)
 	}
-	diff := "diff --git a/internal/reviewed/b.go b/internal/reviewed/b.go\n--- a/internal/reviewed/b.go\n+++ b/internal/reviewed/b.go\n@@ -1 +1 @@\n-old\n+" + strings.Repeat("new change line\n+", 8000) + "\n"
+	diff := deliveryReviewDiffText()
 	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) { return diff, nil }
 	f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return "Pull request description.", nil }
 	order := f.order(t, core.StageReview)
@@ -510,13 +565,11 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	}
 	digest := before.GovernanceSnapshotDigest
 
-	_, baselineText := f.call(t, "get_work_order", deliveryArgs(order, session, nil))
-	var baseline struct {
-		ContextFreshness core.ContextFreshness `json:"context_freshness"`
-	}
-	if err = json.Unmarshal([]byte(baselineText), &baseline); err != nil {
+	baselineContext, err := f.server.WorkOrders.Get(f.ctx, order, session)
+	if err != nil {
 		t.Fatal(err)
 	}
+	baseline := struct{ ContextFreshness core.ContextFreshness }{ContextFreshness: baselineContext.ContextFreshness}
 
 	// Move the live corpus past the pin.
 	for _, id := range []string{deliveryAttachedFirst, deliveryDesignID(0)} {
@@ -536,25 +589,16 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, contractText := f.call(t, "get_work_order", deliveryArgs(order, session, nil))
-	requireNoGovernanceBodies(t, "get_work_order", strings.ReplaceAll(contractText, diff, ""))
-	if size := wireBytesWithoutDiff(t, contractText); size >= deliveryResponseBound {
-		t.Fatalf("review get_work_order is %d bytes excluding the diff, bound %d", size, deliveryResponseBound)
-	} else {
-		t.Logf("review get_work_order: %d-byte JSON-RPC body excluding the diff", size)
-	}
-	var contract struct {
-		RolePrompt string `json:"role_prompt"`
-		Diff       string `json:"diff"`
-		Order      struct {
-			Digest string `json:"governance_snapshot_digest"`
-		} `json:"work_order"`
-	}
-	if err = json.Unmarshal([]byte(contractText), &contract); err != nil {
+	contractContext, err := f.server.WorkOrders.Get(f.ctx, order, session)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if contract.Diff != diff || contract.Order.Digest != digest {
-		t.Fatalf("diff bytes=%d digest=%q, want the pinned digest %q", len(contract.Diff), contract.Order.Digest, digest)
+	contract := contractContext.Outbound()
+	if contract.Diff != "" || contract.ChangeSummary == nil || contract.ChangeSummary.DiffInline || contract.ChangeSummary.FileCount != 40 || contract.ChangeSummary.TotalBytes != len(diff) {
+		t.Fatalf("bounded review change: diff=%d bytes summary=%+v", len(contract.Diff), contract.ChangeSummary)
+	}
+	if contract.Order.GovernanceSnapshotDigest != digest {
+		t.Fatalf("digest=%q, want the pinned digest %q", contract.Order.GovernanceSnapshotDigest, digest)
 	}
 	requireOrderedRoleGroups(t, contract.RolePrompt, []string{deliverySubmissionDiff, deliveryReviewDiff})
 	requireDecisionLines(t, contract.RolePrompt, f.decision)
@@ -564,6 +608,30 @@ func TestWorkOrderDeliveryReviewListsPinsAndOrdersTheDiff(t *testing.T) {
 	if !strings.Contains(contract.RolePrompt, "read every section, including every page of a large one, of each design listed as attached to the task or covering the diff") {
 		t.Fatal("review role does not require reading governing designs in full")
 	}
+	// The plan, role prompt, and 103 long decisions stay inline and are not
+	// refused for size. The 40-file comparison is paged out.
+	body, isError, contractText := f.rawCall(t, "get_work_order", deliveryArgs(order, session, nil))
+	if isError {
+		t.Fatalf("review contract refused: %q", contractText)
+	}
+	if !strings.Contains(contractText, "change_summary") || strings.Contains(contractText, "CLAIM-CHANGE-SENTINEL") {
+		t.Fatalf("review contract missing summary or still inlining the diff: %d bytes", len(body))
+	}
+	var delivered struct {
+		Diff          string `json:"diff"`
+		ChangeSummary struct {
+			Files      []struct{ Path string } `json:"files"`
+			FileCount  int                     `json:"file_count"`
+			DiffInline bool                    `json:"diff_inline"`
+		} `json:"change_summary"`
+	}
+	if err := json.Unmarshal([]byte(contractText), &delivered); err != nil {
+		t.Fatal(err)
+	}
+	if delivered.Diff != "" || delivered.ChangeSummary.DiffInline || delivered.ChangeSummary.FileCount != 40 || len(delivered.ChangeSummary.Files) != 40 {
+		t.Fatalf("paged review change: diff=%d summary=%+v", len(delivered.Diff), delivered.ChangeSummary)
+	}
+	t.Logf("review get_work_order: %d-byte tools/call body", len(body))
 
 	// Compact responses name the same pins, and freshness still sees the move.
 	_, renewText := f.call(t, "renew_work_order", deliveryArgs(order, session, map[string]any{"lease_seconds": 3600}))
@@ -735,5 +803,370 @@ func TestWorkOrderDeliveryStatesProgressReportInterval(t *testing.T) {
 		if got := string(contract["progress_report_interval_seconds"]); got != tc.want {
 			t.Fatalf("interval %q: progress_report_interval_seconds = %q, want %s", tc.text, got, tc.want)
 		}
+	}
+}
+
+// newBoundedReviewFixture serves a review order on a small corpus, so a
+// review contract carrying change_summary stays well under the response
+// bound. It reuses the delivery fixture shape.
+func newBoundedReviewFixture(t *testing.T, id string, configure ...func(*core.Task)) *deliveryFixture {
+	t.Helper()
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(withCredentialActor(t.Context(), core.AuthenticatedCredential{ID: "pat-bounded", OwnerUserID: "usr-bounded", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}), "demo")
+	task := core.Task{ID: id, Workspace: "demo", Repo: "conveyor", Title: "Bounded review material", Body: "Read the change.", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageReview, CreatedAt: time.Now().UTC()}
+	for _, apply := range configure {
+		apply(&task)
+	}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	f := &deliveryFixture{store: st, ctx: ctx, task: task}
+	bundle, err := pack.Load("../../pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{Workspace: "demo", MaxBounces: 2, Repos: []config.Repo{{Name: "conveyor", URL: "https://github.com/org/conveyor", GitHub: "org/conveyor", Base: "main"}},
+		Routing: config.Routing{Stages: map[string]config.StageRoute{
+			"review": {Execution: config.ExecutionMCP, Timeout: time.Hour, TimeoutText: "1h"},
+			"verify": {Execution: config.ExecutionMCP, Timeout: time.Hour, TimeoutText: "1h"},
+		}}}
+	dispatcher := dispatch.New(st, cfg, nil)
+	dispatcher.DisableMemoryQueueForTest()
+	f.server = NewServer(st)
+	f.server.Workspace = "demo"
+	f.server.WorkOrders = &workorder.Service{Store: st, Pack: bundle, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+	return f
+}
+
+// TestWorkOrderDeliveryReviewMaterialBounds delivers an inline comparison and
+// a cut description on a corpus that fits, and proves the digest and summary
+// name the same bytes the order carries (component-work-orders invariant 27;
+// req-review-gates-evidence AC-13.1, AC-13.2, AC-13.4).
+func TestWorkOrderDeliveryReviewMaterialBounds(t *testing.T) {
+	t.Parallel()
+	f := newBoundedReviewFixture(t, "bounded-review")
+	diff := "diff --git a/internal/reviewed/a.go b/internal/reviewed/a.go\n--- a/internal/reviewed/a.go\n+++ b/internal/reviewed/a.go\n@@ -1 +1,3 @@\n-old\n+one\n+two\n"
+	description := "a" + strings.Repeat("é", 9000)
+	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) { return diff, nil }
+	f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return description, nil }
+	order := f.order(t, core.StageReview)
+	const session = "bounded-session"
+	f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "bounded-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+	body, text := f.call(t, "get_work_order", deliveryArgs(order, session, nil))
+	if len(body) >= deliveryResponseBound {
+		t.Fatalf("bounded review body is %d bytes", len(body))
+	}
+	var contract struct {
+		Diff                   string `json:"diff"`
+		PullRequestDescription string `json:"pull_request_description"`
+		Truncated              bool   `json:"pull_request_description_truncated"`
+		Digest                 string `json:"pull_request_description_sha256"`
+		ChangeSummary          struct {
+			Files      []struct{ Path string } `json:"files"`
+			FileCount  int                     `json:"file_count"`
+			DiffInline bool                    `json:"diff_inline"`
+		} `json:"change_summary"`
+	}
+	if err := json.Unmarshal([]byte(text), &contract); err != nil {
+		t.Fatal(err)
+	}
+	if contract.Diff != diff || !contract.ChangeSummary.DiffInline {
+		t.Fatalf("inline diff=%d bytes diff_inline=%v", len(contract.Diff), contract.ChangeSummary.DiffInline)
+	}
+	paths := core.DiffChangedPaths(diff)
+	if contract.ChangeSummary.FileCount != len(paths) || len(contract.ChangeSummary.Files) != len(paths) {
+		t.Fatalf("summary files=%+v want %v", contract.ChangeSummary.Files, paths)
+	}
+	for index, path := range paths {
+		if contract.ChangeSummary.Files[index].Path != path {
+			t.Fatalf("summary path[%d]=%q, want %q", index, contract.ChangeSummary.Files[index].Path, path)
+		}
+	}
+	if !contract.Truncated || contract.PullRequestDescription != core.TruncateUTF8Bytes(description, 16<<10) || !utf8.ValidString(contract.PullRequestDescription) || !strings.HasPrefix(description, contract.PullRequestDescription) {
+		t.Fatalf("description prefix=%d truncated=%v", len(contract.PullRequestDescription), contract.Truncated)
+	}
+	sum := sha256.Sum256([]byte(description))
+	if contract.Digest != hex.EncodeToString(sum[:]) {
+		t.Fatalf("digest=%q", contract.Digest)
+	}
+}
+
+// TestWorkOrderDeliveryReadReviewMaterial pages the change and description
+// through the MCP handler and proves every page advances, reassembles byte for
+// byte, stays within the response bound, and refuses with no text
+// (component-work-orders invariant 68; req-review-gates-evidence AC-13.3 to
+// AC-13.5).
+func TestWorkOrderDeliveryReadReviewMaterial(t *testing.T) {
+	t.Parallel()
+	f := newBoundedReviewFixture(t, "paged-review")
+	multiPage := "diff --git a/internal/reviewed/a.go b/internal/reviewed/a.go\n--- a/internal/reviewed/a.go\n+++ b/internal/reviewed/a.go\n@@ -1,4000 +1,4000 @@\n"
+	for index := range 4000 {
+		multiPage += fmt.Sprintf("-old line %04d\n+new line %04d\n", index, index)
+	}
+	diffText := multiPage
+	description := "Pull request description. " + strings.Repeat("body ", 2000)
+	var diffFetches int
+	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+		diffFetches++
+		return diffText, nil
+	}
+	f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return description, nil }
+	order := f.order(t, core.StageReview)
+	const session = "paged-session"
+	f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "paged-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+
+	pages := func(part, path, digest string) (string, int) {
+		t.Helper()
+		var assembled strings.Builder
+		offset := 0
+		count := 0
+		for {
+			arguments := deliveryArgs(order, session, map[string]any{"part": part, "byte_offset": offset})
+			if path != "" {
+				arguments["path"] = path
+			}
+			if digest != "" {
+				arguments["pull_request_description_sha256"] = digest
+			}
+			body, text := f.call(t, "read_review_material", arguments)
+			if len(body) > deliveryResponseBound {
+				t.Fatalf("%s page body is %d bytes", part, len(body))
+			}
+			var page struct {
+				BaselineSHA    string `json:"baseline_sha"`
+				HeadSHA        string `json:"head_sha"`
+				Text           string `json:"text"`
+				TotalBytes     int    `json:"total_bytes"`
+				NextByteOffset *int   `json:"next_byte_offset"`
+			}
+			if err := json.Unmarshal([]byte(text), &page); err != nil {
+				t.Fatal(err)
+			}
+			if page.BaselineSHA != strings.Repeat("a", 40) || page.HeadSHA != strings.Repeat("b", 40) {
+				t.Fatalf("%s page comparison=%s...%s", part, page.BaselineSHA, page.HeadSHA)
+			}
+			if !utf8.ValidString(page.Text) {
+				t.Fatalf("%s page splits a UTF-8 character", part)
+			}
+			assembled.WriteString(page.Text)
+			count++
+			if page.NextByteOffset == nil {
+				if assembled.Len() != page.TotalBytes {
+					t.Fatalf("%s reassembled %d bytes, want %d", part, assembled.Len(), page.TotalBytes)
+				}
+				break
+			}
+			if *page.NextByteOffset <= offset {
+				t.Fatalf("%s page did not advance from %d", part, offset)
+			}
+			offset = *page.NextByteOffset
+		}
+		return assembled.String(), count
+	}
+
+	text, count := pages("diff", "", "")
+	if text != diffText || count < 2 {
+		t.Fatalf("diff reassembled %d bytes in %d pages, want %d", len(text), count, len(diffText))
+	}
+	if diffFetches != 1 {
+		t.Fatalf("multi-page diff read fetched %d times, want 1", diffFetches)
+	}
+	if text, _ := pages("pull_request_description", "", digestOf(description)); text != description {
+		t.Fatalf("description reassembled %d bytes", len(text))
+	}
+	// A long JSON-RPC id shrinks the page: the budget covers the envelope
+	// handleMCP writes, so the body never exceeds the bound
+	// (component-mcp-protocol invariant 19).
+	longIDBody, longIDText := f.callWithID(t, strings.Repeat("9", 4096), "read_review_material", deliveryArgs(order, session, map[string]any{"part": "diff", "byte_offset": 0}))
+	if len(longIDBody) > deliveryResponseBound {
+		t.Fatalf("long-id page body is %d bytes", len(longIDBody))
+	}
+	var longIDPage struct {
+		Text           string `json:"text"`
+		NextByteOffset *int   `json:"next_byte_offset"`
+	}
+	if err := json.Unmarshal([]byte(longIDText), &longIDPage); err != nil {
+		t.Fatal(err)
+	}
+	if longIDPage.Text == "" || longIDPage.NextByteOffset == nil {
+		t.Fatalf("long-id page text=%d next=%v", len(longIDPage.Text), longIDPage.NextByteOffset)
+	}
+
+	// A single line longer than one page advances and reassembles.
+	f.server.WorkOrders.ForgetCachedReviewDiff()
+	diffText = strings.Repeat("é", 100000)
+	if text, count := pages("diff", "", ""); text != diffText || count < 2 {
+		t.Fatalf("long line reassembled %d bytes in %d pages", len(text), count)
+	}
+	// JSON-escaped characters keep every page within the bound.
+	f.server.WorkOrders.ForgetCachedReviewDiff()
+	diffText = strings.Repeat(`"\\`+"\t\n"+`é`, 30000)
+	if text, _ := pages("diff", "", ""); text != diffText {
+		t.Fatalf("escaped text reassembled %d bytes, want %d", len(text), len(diffText))
+	}
+
+	// Path selection by new path, unique previous path, and refusals.
+	f.server.WorkOrders.ForgetCachedReviewDiff()
+	diffText = "diff --git a/old/a.go b/new/a.go\nsimilarity index 80%\nrename from old/a.go\nrename to new/a.go\n--- a/old/a.go\n+++ b/new/a.go\n@@ -1 +1 @@\n-old\n+new\n" +
+		"diff --git a/shared.txt b/one.txt\nsimilarity index 100%\ncopy from shared.txt\ncopy to one.txt\n" +
+		"diff --git a/shared.txt b/two.txt\nsimilarity index 100%\ncopy from shared.txt\ncopy to two.txt\n"
+	page, _ := pages("diff", "new/a.go", "")
+	if !strings.Contains(page, "+new") || strings.Contains(page, "one.txt") {
+		t.Fatalf("new path page=%q", page)
+	}
+	page, _ = pages("diff", "old/a.go", "")
+	if !strings.Contains(page, "+new") {
+		t.Fatalf("previous path page=%q", page)
+	}
+	if _, isError, errorText := f.rawCall(t, "read_review_material", deliveryArgs(order, session, map[string]any{"part": "diff", "path": "shared.txt"})); !isError || !strings.Contains(errorText, "one.txt") || !strings.Contains(errorText, "two.txt") {
+		t.Fatalf("shared previous path isError=%v text=%q", isError, errorText)
+	}
+	if _, isError, errorText := f.rawCall(t, "read_review_material", deliveryArgs(order, session, map[string]any{"part": "diff", "path": "absent.go"})); !isError || !strings.Contains(errorText, "change_summary") {
+		t.Fatalf("absent path isError=%v text=%q", isError, errorText)
+	}
+
+	// A description that changed between pages refuses the next page.
+	first := digestOf(description)
+	if _, isError, _ := f.rawCall(t, "read_review_material", deliveryArgs(order, session, map[string]any{"part": "pull_request_description", "pull_request_description_sha256": first, "byte_offset": 0})); isError {
+		t.Fatal("description first page refused")
+	}
+	description = "Changed description."
+	if _, isError, errorText := f.rawCall(t, "read_review_material", deliveryArgs(order, session, map[string]any{"part": "pull_request_description", "pull_request_description_sha256": first})); !isError || !strings.Contains(errorText, "pull request description changed: restart read") {
+		t.Fatalf("changed description isError=%v text=%q", isError, errorText)
+	}
+}
+
+func digestOf(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+// TestWorkOrderDeliveryReadReviewMaterialRefusals refuses a reader with no
+// live claim of the served order and changes nothing durable on success
+// (component-work-orders invariant 68; req-review-gates-evidence AC-13.5).
+func TestWorkOrderDeliveryReadReviewMaterialRefusals(t *testing.T) {
+	t.Parallel()
+	f := newBoundedReviewFixture(t, "refuse-review", func(task *core.Task) { task.SetupContract.VerifyStage = true })
+	f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+		return "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-a\n+b\n", nil
+	}
+	f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return "", nil }
+	order := f.order(t, core.StageReview)
+	const session = "refuse-session"
+	f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "refuse-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+
+	before, err := f.store.ListEvents(f.ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.call(t, "read_review_material", deliveryArgs(order, session, map[string]any{"part": "diff"}))
+	after, err := f.store.ListEvents(f.ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Fatalf("a page recorded %d events", len(after)-len(before))
+	}
+
+	if _, isError, errorText := f.rawCall(t, "read_review_material", deliveryArgs(order, "another-session", map[string]any{"part": "diff"})); !isError || errorText == "" {
+		t.Fatalf("another session isError=%v text=%q", isError, errorText)
+	}
+	verifyFixture := newBoundedReviewFixture(t, "refuse-verify", func(task *core.Task) {
+		task.SetupContract.VerifyStage = true
+		task.NextStage = core.StageVerify
+		task.ReviewedHeadSHA = strings.Repeat("b", 40)
+	})
+	verify := verifyFixture.order(t, core.StageVerify)
+	const verifySession = "refuse-verify-session"
+	verifyFixture.call(t, "claim_work_order", deliveryArgs(verify, verifySession, map[string]any{"client_token": "refuse-verify-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+	if _, isError, errorText := verifyFixture.rawCall(t, "read_review_material", deliveryArgs(verify, verifySession, map[string]any{"part": "diff"})); !isError || !strings.Contains(errorText, "review or head-risk") {
+		t.Fatalf("verify order isError=%v text=%q", isError, errorText)
+	}
+	if _, isError, _ := f.rawCall(t, "read_review_material", deliveryArgs(order, session, map[string]any{"part": "other"})); !isError {
+		t.Fatal("unknown part accepted")
+	}
+	f.call(t, "release_work_order", deliveryArgs(order, session, map[string]any{"reason": "done reading"}))
+	if _, isError, _ := f.rawCall(t, "read_review_material", deliveryArgs(order, session, map[string]any{"part": "diff"})); !isError {
+		t.Fatal("released claim served a page")
+	}
+
+	expiredFixture := newBoundedReviewFixture(t, "expired-review")
+	expired := expiredFixture.order(t, core.StageReview)
+	const expiredSession = "expired-session"
+	expiredFixture.call(t, "claim_work_order", deliveryArgs(expired, expiredSession, map[string]any{"client_token": "expired-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+	claimed, err := expiredFixture.store.GetWorkOrder(expiredFixture.ctx, expired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed.LeaseExpiresAt = time.Now().Add(-time.Minute)
+	requireOKHTTP(t, storetest.For(expiredFixture.store).UpdateWorkOrder(expiredFixture.ctx, claimed))
+	if _, isError, errorText := expiredFixture.rawCall(t, "read_review_material", deliveryArgs(expired, expiredSession, map[string]any{"part": "diff"})); !isError || !strings.Contains(errorText, store.ErrWorkOrderClaimLost.Error()) {
+		t.Fatalf("expired lease isError=%v text=%q", isError, errorText)
+	}
+}
+
+// TestWorkOrderDeliveryReadReviewMaterialRefusesClaimChangeDuringRead changes
+// the claim while the forge read is in flight: a release, a replacement claim,
+// and a submitted verdict must each leave the reader with an error and no page
+// text (component-work-orders invariant 68; req-review-gates-evidence AC-13.5).
+func TestWorkOrderDeliveryReadReviewMaterialRefusesClaimChangeDuringRead(t *testing.T) {
+	t.Parallel()
+	const diff = "diff --git a/internal/reviewed/a.go b/internal/reviewed/a.go\n--- a/internal/reviewed/a.go\n+++ b/internal/reviewed/a.go\n@@ -1 +1 @@\n-old\n+CLAIM-CHANGE-SENTINEL\n"
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, f *deliveryFixture, order, session string)
+	}{
+		{
+			name: "release",
+			mutate: func(t *testing.T, f *deliveryFixture, order, session string) {
+				f.call(t, "release_work_order", deliveryArgs(order, session, map[string]any{"reason": "released during read"}))
+			},
+		},
+		{
+			name: "replacement claim",
+			mutate: func(t *testing.T, f *deliveryFixture, order, session string) {
+				claimed, err := f.store.GetWorkOrder(f.ctx, order)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claimed.AttemptID = "replacement-attempt"
+				requireOKHTTP(t, storetest.For(f.store).UpdateWorkOrder(f.ctx, claimed))
+			},
+		},
+		{
+			name: "submit",
+			mutate: func(t *testing.T, f *deliveryFixture, order, session string) {
+				claimed, err := f.store.GetWorkOrder(f.ctx, order)
+				if err != nil {
+					t.Fatal(err)
+				}
+				claimed.State = core.WorkOrderCompleted
+				requireOKHTTP(t, storetest.For(f.store).UpdateWorkOrder(f.ctx, claimed))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newBoundedReviewFixture(t, "claim-change-"+strings.ReplaceAll(tc.name, " ", "-"))
+			order := f.order(t, core.StageReview)
+			const session = "claim-change-session"
+			f.call(t, "claim_work_order", deliveryArgs(order, session, map[string]any{"client_token": "claim-change-token", "agent": "codex", "model": "gpt-6.1-sol", "lease_seconds": 3600}))
+			mutated := false
+			f.server.WorkOrders.ReviewDiffBetween = func(context.Context, string, string, string) (string, error) {
+				if !mutated {
+					mutated = true
+					tc.mutate(t, f, order, session)
+				}
+				return diff, nil
+			}
+			f.server.WorkOrders.ReviewPRDescription = func(context.Context, string, string) (string, error) { return "", nil }
+			page, err := f.server.WorkOrders.ReadReviewMaterial(f.ctx, order, session, workorder.ReviewMaterialRequest{Part: "diff"})
+			if err == nil {
+				t.Fatal("reader served a page after its claim changed")
+			}
+			if page.Text != "" || page.Part != "" || page.BaselineSHA != "" || page.HeadSHA != "" {
+				t.Fatalf("refusal carried page text: %+v", page)
+			}
+		})
 	}
 }

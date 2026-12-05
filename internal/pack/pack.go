@@ -315,6 +315,15 @@ You are running in a read-only checkout on the task branch. Review the
 branch diff against its base; you may read any file for context, but judge
 only what the diff changes.
 
+get_work_order carries change_summary, which names each changed path,
+its kind, and its line counts. When change_summary.diff_inline is true,
+diff is the whole comparison. When it is false, diff is empty and you must
+page the change with the read_review_material tool: part diff, an
+optional path, and byte_offset starting at 0, following
+next_byte_offset until a page has none. A local
+git diff baseline_sha...head_sha may supply the text when the checkout
+holds both recorded SHAs; reconcile it against that pair.
+
 Before ending, call Conveyor's ` + "`submit_review_verdict`" + ` MCP tool with
 your verdict, reason code, summary, feedback, requirement-citation assessment,
 done-criteria coverage assessment, and System Design/DEC governance assessment, then wait for and observe a

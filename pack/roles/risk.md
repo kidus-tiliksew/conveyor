@@ -14,8 +14,9 @@ What you rate:
   names what you rate in `subject`: one plan version, or one head with its
   base.
 - For a plan version, read the plan text in `risk_order.plan.content`.
-- For a head, read the `diff` and the `review_comparison`. They compare the
-  head with its base.
+- For a head, read `review_comparison`, then `change_summary`. Read `diff`
+  when `change_summary.diff_inline` is true. Otherwise page both text parts
+  with `read_review_material`. They compare the head with its base.
 - `risk_order.matched_rules` lists the path rules that the head matched. Each
   rule sets a minimum tier. Your rating can only raise the task's tier.
 - `risk_order.tiers` is the task's frozen tier table. It states the agent
