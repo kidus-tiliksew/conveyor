@@ -69,7 +69,7 @@ func TestMixedStageCompletionAndJobUpdateRefreshMarkersIntegration(t *testing.T)
 		t.Fatal(err)
 	}
 	taskID := core.NewTaskID()
-	task := core.Task{ID: taskID, Workspace: ws, Repo: "conveyor", Title: taskID, BaseBranch: "main", Branch: "conveyor/task-" + taskID, State: core.TaskRunning, NextStage: core.StageReview, CreatedAt: time.Now().UTC()}
+	task := core.Task{ID: taskID, Workspace: ws, Repo: "conveyor", Title: taskID, BaseBranch: "main", Branch: "conveyor/task-" + taskID, State: core.TaskQueued, NextStage: core.StageImplement, RecoveryStage: core.StageImplement, CreatedAt: time.Now().UTC()}
 	task.SetupContract = config.PolicyContract{MaxBounces: 3, Risk: &record, StageTimeouts: config.PolicyStageTimeouts{Spec: "30m", Implement: "4h", Verify: "1h", Review: "45m"}}
 	if err := st.CreateTask(ctx, task); err != nil {
 		t.Fatal(err)
