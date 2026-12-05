@@ -262,6 +262,11 @@ type taskDetailSummaries struct {
 	ReviewRounds                 taskReviewRounds          `json:"review_rounds"`
 	ReviewBounces                map[string]jsNumber       `json:"review_bounces"`
 	ReviewRoundSummaries         taskRoundSummaries        `json:"review_round_summaries"`
+	// ProgressReports counts each order's progress reports and names its
+	// newest and, for a concluded order, its closing report
+	// (component-web-task-surfaces invariant 74; req-operator-next-action
+	// AC-7.8). The bounded view renders the closing text before it responds.
+	ProgressReports map[string]*taskProgressReportSummary `json:"progress_reports,omitempty"`
 	// PlanCycles is set by derivePlanCycles for the bounded view
 	// (component-web-task-surfaces invariant 67; DEC-130(2)).
 	PlanCycles []taskPlanCycle `json:"plan_cycles,omitempty"`
@@ -669,6 +674,7 @@ func deriveTaskDetailSummaries(events []core.Event, jobs []core.Job, orders []co
 	// The latest validation error of each output_invalid kind, which the
 	// bounce limit that kind reached names.
 	invalidOutputErrors := map[string]string{}
+	summaries.ProgressReports = foldProgressReports(ordered, orders)
 	for i := range ordered {
 		event := ordered[i]
 		if !summaryKinds[event.Kind] {
