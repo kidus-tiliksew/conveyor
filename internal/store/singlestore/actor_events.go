@@ -53,10 +53,7 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 	return id, nil
 }
 
-const refreshTaskActivityColumnsSQL = `UPDATE tasks t SET
-	latest_job_stage=COALESCE((SELECT j.stage FROM jobs j WHERE j.workspace_id=t.workspace_id AND j.task_id=t.id ORDER BY j.started_at DESC,j.id DESC LIMIT 1), ''),
-	latest_claim_stage=COALESCE((SELECT w.stage FROM work_orders w WHERE w.workspace_id=t.workspace_id AND w.task_id=t.id AND w.state='claimed' ORDER BY w.execution_started_at DESC,w.created_at DESC,w.id DESC LIMIT 1), '')
-WHERE t.workspace_id=? AND t.id=?`
+const refreshTaskActivityColumnsSQL = `UPDATE tasks SET latest_job_stage=?, latest_claim_stage=? WHERE workspace_id=? AND id=?`
 
 // noteTaskEventActivity records one event tuple on the task row. It does not
 // read events_columnstore: that join is a distributed read, and SingleStore
@@ -83,11 +80,31 @@ func activityColumnsMissing(err error) bool {
 	return strings.Contains(text, "Unknown column") || strings.Contains(text, "1054")
 }
 
+// refreshTaskActivityColumns reloads the two stage columns from rowstore
+// point reads. A correlated UPDATE compiled for longer than the write budget
+// on SingleStore.
 func refreshTaskActivityColumns(ctx context.Context, tx *sql.Tx, taskID string) error {
 	if strings.TrimSpace(taskID) == "" {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, refreshTaskActivityColumnsSQL, documentWorkspace(ctx), taskID)
+	ws := documentWorkspace(ctx)
+	var jobStage string
+	err := tx.QueryRowContext(ctx, `SELECT stage FROM jobs WHERE workspace_id=? AND task_id=? ORDER BY started_at DESC, id DESC LIMIT 1`, ws, taskID).Scan(&jobStage)
+	if errors.Is(err, sql.ErrNoRows) {
+		jobStage, err = "", nil
+	}
+	if err != nil {
+		return err
+	}
+	var claimStage string
+	err = tx.QueryRowContext(ctx, `SELECT stage FROM work_orders WHERE workspace_id=? AND task_id=? AND state='claimed' ORDER BY execution_started_at DESC, created_at DESC, id DESC LIMIT 1`, ws, taskID).Scan(&claimStage)
+	if errors.Is(err, sql.ErrNoRows) {
+		claimStage, err = "", nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, refreshTaskActivityColumnsSQL, jobStage, claimStage, ws, taskID)
 	if activityColumnsMissing(err) {
 		return nil
 	}

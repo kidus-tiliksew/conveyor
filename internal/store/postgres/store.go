@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
@@ -1129,11 +1128,14 @@ func refreshTaskActivityColumns(ctx context.Context, exec db.DBTX, taskID string
 	if strings.TrimSpace(taskID) == "" {
 		return nil
 	}
-	_, err := exec.Exec(ctx, refreshTaskActivityColumnsSQL, workspace(ctx), taskID)
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "42703" {
+	var present bool
+	if err := exec.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='tasks' AND column_name='last_event_at')`).Scan(&present); err != nil {
+		return err
+	}
+	if !present {
 		return nil
 	}
+	_, err := exec.Exec(ctx, refreshTaskActivityColumnsSQL, workspace(ctx), taskID)
 	return err
 }
 
