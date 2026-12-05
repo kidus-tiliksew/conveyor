@@ -277,10 +277,62 @@ func TestReplaySubmissionGovernancePropagatesEventReadFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	receipt, err := f.service.replaySubmissionGovernance(f.ctx, order)
-	if err == nil || !strings.Contains(err.Error(), "event read failed") || len(receipt.Attached) != 0 || len(receipt.Skipped) != 0 {
-		t.Fatalf("receipt=%+v err=%v", receipt, err)
+	_, _, err = f.service.replaySubmissionGovernance(f.ctx, order)
+	if err == nil || !strings.Contains(err.Error(), "event read failed") {
+		t.Fatalf("err=%v", err)
 	}
+}
+
+func TestSubmitForReviewReplayOmitsGovernanceOnBaselinePayload(t *testing.T) {
+	f := newGovernanceSubmission(t)
+	head := submissionTestHead(f.service)
+	first, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := first["governance"]; !ok {
+		t.Fatal("new submission omitted governance")
+	}
+	f.service.Store = baselineSubmissionEventStore{Store: f.st}
+	replay, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head)
+	if err != nil || replay["replayed"] != true {
+		t.Fatalf("replay=%+v err=%v", replay, err)
+	}
+	if _, ok := replay["governance"]; ok {
+		t.Fatalf("baseline replay included governance=%#v", replay["governance"])
+	}
+}
+
+// baselineSubmissionEventStore serves the submitted work_order.updated event
+// as the pre-upgrade payload, which has no governance field.
+type baselineSubmissionEventStore struct {
+	store.Store
+}
+
+func (s baselineSubmissionEventStore) ListCompactEvents(ctx context.Context, taskID string) ([]core.Event, error) {
+	events, err := s.Store.ListCompactEvents(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	for i, event := range events {
+		if event.Kind != "work_order.updated" {
+			continue
+		}
+		var payload map[string]json.RawMessage
+		if json.Unmarshal(event.Payload, &payload) != nil {
+			continue
+		}
+		if _, ok := payload["governance"]; !ok {
+			continue
+		}
+		delete(payload, "governance")
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		events[i].Payload = encoded
+	}
+	return events, nil
 }
 
 type compactEventErrorStore struct {

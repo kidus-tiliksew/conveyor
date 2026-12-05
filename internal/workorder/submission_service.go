@@ -463,37 +463,46 @@ func (s *Service) PreviewSubmissionGovernance(ctx context.Context, id, session, 
 	return map[string]any{"governance_candidates": candidates}, nil
 }
 
-func (s *Service) replaySubmissionGovernance(ctx context.Context, order core.WorkOrder) (core.SubmissionGovernanceResult, error) {
+// replaySubmissionGovernance returns the receipt recorded on the order's
+// submitted work_order.updated event. recorded is false when that event is
+// the pre-upgrade baseline payload, which has no governance field: a proven
+// handoff still replays, and the response omits governance. A present receipt
+// is returned unchanged, including empty lists. An event-read failure is
+// returned, never turned into an empty receipt.
+func (s *Service) replaySubmissionGovernance(ctx context.Context, order core.WorkOrder) (core.SubmissionGovernanceResult, bool, error) {
 	events, err := s.Store.ListCompactEvents(ctx, order.TaskID)
 	if err != nil {
-		return core.SubmissionGovernanceResult{}, err
+		return core.SubmissionGovernanceResult{}, false, err
 	}
 	for _, event := range events {
 		if event.Kind != "work_order.updated" || event.JobID != order.JobID {
 			continue
 		}
 		var recorded struct {
-			ID         string                           `json:"id"`
-			State      core.WorkOrderState              `json:"state"`
-			HeadSHA    string                           `json:"head_sha"`
-			Governance *core.SubmissionGovernanceResult `json:"governance"`
+			ID         string              `json:"id"`
+			State      core.WorkOrderState `json:"state"`
+			HeadSHA    string              `json:"head_sha"`
+			Governance json.RawMessage     `json:"governance"`
 		}
 		if json.Unmarshal(event.Payload, &recorded) != nil || recorded.ID != order.ID || recorded.State != core.WorkOrderSubmitted || recorded.HeadSHA != order.HeadSHA {
 			continue
 		}
-		if recorded.Governance == nil {
-			return core.SubmissionGovernanceResult{}, fmt.Errorf("submission governance receipt was not recorded")
+		if len(recorded.Governance) == 0 || string(recorded.Governance) == "null" {
+			return core.SubmissionGovernanceResult{}, false, nil
 		}
-		receipt := *recorded.Governance
+		var receipt core.SubmissionGovernanceResult
+		if json.Unmarshal(recorded.Governance, &receipt) != nil {
+			return core.SubmissionGovernanceResult{}, false, fmt.Errorf("submission governance receipt was not recorded")
+		}
 		if receipt.Attached == nil {
 			receipt.Attached = []core.SubmissionGovernanceCandidate{}
 		}
 		if receipt.Skipped == nil {
 			receipt.Skipped = []core.SubmissionGovernanceCandidate{}
 		}
-		return receipt, nil
+		return receipt, true, nil
 	}
-	return core.SubmissionGovernanceResult{}, fmt.Errorf("submission governance receipt was not recorded")
+	return core.SubmissionGovernanceResult{}, false, fmt.Errorf("submission governance receipt was not recorded")
 }
 
 // submissionMarksApprovalStale reports a conflict fix dispatched from the
@@ -918,10 +927,11 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 	}); err != nil {
 		return nil, err
 	}
-	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, core.SubmissionGovernanceResult{}); err != nil {
+	governance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
+	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance); err != nil {
 		return nil, err
 	}
-	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true}
+	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true, "governance": governance}
 	if refresh.Stage == core.StageVerify {
 		result["next_stage"] = refresh.Stage
 	} else {
@@ -1000,11 +1010,13 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 			result["risk_work_order_id"] = risk.Order.ID
 		}
 	}
-	governance, governanceErr := s.replaySubmissionGovernance(ctx, order)
+	governance, recorded, governanceErr := s.replaySubmissionGovernance(ctx, order)
 	if governanceErr != nil {
 		return nil, governanceErr
 	}
-	result["governance"] = governance
+	if recorded {
+		result["governance"] = governance
+	}
 	// The replay reports the recorded declaration and never rewrites it
 	// (feature-review-seat-minimum RS-4).
 	if order.DeclaredReviewSeats != nil {

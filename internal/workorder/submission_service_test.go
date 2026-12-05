@@ -1156,6 +1156,10 @@ func TestConflictFixSubmissionCompletesOnceWhenRefreshAlreadyDispatched(t *testi
 			if err != nil || replay["replayed"] != true || f.eventCount(t) != events {
 				t.Fatalf("replay=%v err=%v events before=%d after=%d", replay, err, events, f.eventCount(t))
 			}
+			wantGovernance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
+			if !reflect.DeepEqual(result["governance"], wantGovernance) || !reflect.DeepEqual(replay["governance"], result["governance"]) {
+				t.Fatalf("governance first=%#v replay=%#v", result["governance"], replay["governance"])
+			}
 			// Without a declaration neither result gains review seat keys
 			// (feature-review-seat-minimum RS-4).
 			for _, shaped := range []map[string]any{result, replay} {
