@@ -74,15 +74,15 @@ func TestMixedStageCompletionAndJobUpdateRefreshMarkersIntegration(t *testing.T)
 	if err := st.CreateTask(ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	verifyID := taskID + "-verify"
-	if err := st.CreateJob(ctx, core.Job{ID: verifyID, TaskID: taskID, Stage: core.StageVerify, State: core.JobPending}); err != nil {
+	implementID := taskID + "-implement"
+	if err := st.CreateJob(ctx, core.Job{ID: implementID, TaskID: taskID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	if err := storetest.CreateWorkOrder(ctx, st, core.WorkOrder{ID: verifyID, TaskID: taskID, JobID: verifyID, Stage: core.StageVerify, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}); err != nil {
+	if err := storetest.CreateWorkOrder(ctx, st, core.WorkOrder{ID: implementID, TaskID: taskID, JobID: implementID, Stage: core.StageImplement, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := storetest.ClaimWorkOrder(ctx, st, verifyID, core.WorkOrderClaim{ClaimantID: "run:verifier", SessionID: "verify-session", ClientToken: "verify-token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+	if _, err := storetest.ClaimWorkOrder(ctx, st, implementID, core.WorkOrderClaim{ClaimantID: "run:implementer", SessionID: "implement-session", ClientToken: "implement-token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	risk, err := taskops.ExecuteWorkOrder(ctx, st, taskID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (core.WorkOrder, error) {
@@ -107,19 +107,19 @@ func TestMixedStageCompletionAndJobUpdateRefreshMarkersIntegration(t *testing.T)
 	if err = st.db.QueryRowContext(ctx, `SELECT latest_claim_stage FROM tasks WHERE workspace_id=? AND id=?`, ws, taskID).Scan(&claimStage); err != nil {
 		t.Fatal(err)
 	}
-	if claimStage != string(core.StageVerify) {
-		t.Fatalf("latest_claim_stage=%q, want verify", claimStage)
+	if claimStage != string(core.StageImplement) {
+		t.Fatalf("latest_claim_stage=%q, want implement", claimStage)
 	}
 	later := time.Now().UTC().Add(time.Minute)
-	if err = st.UpdateJob(ctx, core.Job{ID: verifyID, TaskID: taskID, Stage: core.StageVerify, State: core.JobRunning, StartedAt: later}); err != nil {
+	if err = st.UpdateJob(ctx, core.Job{ID: implementID, TaskID: taskID, Stage: core.StageImplement, State: core.JobRunning, StartedAt: later}); err != nil {
 		t.Fatal(err)
 	}
 	var jobStage string
 	if err = st.db.QueryRowContext(ctx, `SELECT latest_job_stage FROM tasks WHERE workspace_id=? AND id=?`, ws, taskID).Scan(&jobStage); err != nil {
 		t.Fatal(err)
 	}
-	if jobStage != string(core.StageVerify) {
-		t.Fatalf("latest_job_stage=%q, want verify", jobStage)
+	if jobStage != string(core.StageImplement) {
+		t.Fatalf("latest_job_stage=%q, want implement", jobStage)
 	}
 }
 
