@@ -75,10 +75,23 @@ func noteTaskEventActivity(ctx context.Context, tx *sql.Tx, taskID string, at ti
 	}
 	key := documentWorkspace(ctx) + "\x00" + taskID
 	cur, seen := state.taskActivity[key]
-	if !seen || at.After(cur.at) || (at.Equal(cur.at) && id > cur.id) {
+	at = storedEventInstant(at)
+	if keepsNewerTaskActivity(cur, seen, at, id) {
 		state.taskActivity[key] = taskActivityMark{at: at, id: id}
 	}
 	return nil
+}
+
+// storedEventInstant is the precision events_columnstore keeps. mysql.TimeTruncate
+// stores microseconds, so a nanosecond comparison can keep an older event id.
+func storedEventInstant(at time.Time) time.Time {
+	return at.UTC().Truncate(time.Microsecond)
+}
+
+func keepsNewerTaskActivity(cur taskActivityMark, seen bool, at time.Time, id int64) bool {
+	at = storedEventInstant(at)
+	curAt := storedEventInstant(cur.at)
+	return !seen || at.After(curAt) || (at.Equal(curAt) && id > cur.id)
 }
 
 func activityColumnsMissing(err error) bool {

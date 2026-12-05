@@ -1135,6 +1135,13 @@ func refreshTaskActivityColumns(ctx context.Context, exec db.DBTX, taskID string
 	if !present {
 		return nil
 	}
+	// Lock the task row before the aggregate snapshot. The UPDATE otherwise
+	// reads events, then waits for this row, and a newer committed append is
+	// invisible to that snapshot (component-persistence invariants 5 and 20).
+	var locked string
+	if err := exec.QueryRow(ctx, `SELECT id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), taskID).Scan(&locked); err != nil {
+		return err
+	}
 	_, err := exec.Exec(ctx, refreshTaskActivityColumnsSQL, workspace(ctx), taskID)
 	return err
 }
