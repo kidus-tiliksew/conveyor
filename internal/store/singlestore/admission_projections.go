@@ -67,9 +67,9 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 	return s.GetTask(ctx, id)
 }
 
-func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution store.SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error) {
+func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution store.SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AttachSubmissionGovernance")
-	attached := []core.TaskDesignContext{}
+	var result core.SubmissionGovernanceResult
 	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
 		if err := lockDocumentCorpusTx(ctx, tx, documentWorkspace(ctx)); err != nil {
 			return err
@@ -109,22 +109,22 @@ func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, reposito
 		if err != nil {
 			return err
 		}
-		for _, match := range core.ResolveGovernedDesigns(designs, repository, changedPaths) {
-			if active[match.Design.ID] > 0 {
-				continue
-			}
-			if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: store.TaskContextDesignAdded, At: time.Now().UTC(), Payload: core.JSONPayload(map[string]any{"id": match.Design.ID, "version": match.Design.Version, "source": store.TaskContextSourceSubmissionDiff, "work_order_id": attribution.WorkOrderID, "session_id": attribution.SessionID, "matching_paths": match.MatchingPaths})}); err != nil {
+		planned, plannedEvents := store.PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
+		now := time.Now().UTC()
+		for _, event := range plannedEvents {
+			event.TaskID = taskID
+			event.At = now
+			if err = taskEvent(ctx, tx, event); err != nil {
 				return err
 			}
-			active[match.Design.ID] = match.Design.Version
-			attached = append(attached, core.TaskDesignContext{ID: match.Design.ID, Title: match.Design.Title, Version: match.Design.Version})
 		}
+		result = planned
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("attach submission governance: %w", err)
+		return core.SubmissionGovernanceResult{}, fmt.Errorf("attach submission governance: %w", err)
 	}
-	return attached, nil
+	return result, nil
 }
 
 func (s *Store) ListCallerAttentionTaskPage(ctx context.Context, q store.CallerAttentionQuery) (store.TaskPage, error) {

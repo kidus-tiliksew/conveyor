@@ -37,6 +37,8 @@ type GovernanceDesignReference struct {
 	PinnedAtAttachment bool                  `json:"pinned_at_attachment,omitempty"`
 	Archived           bool                  `json:"archived,omitempty"`
 	SupersededBy       []string              `json:"superseded_by,omitempty"`
+	Source             string                `json:"source,omitempty"`
+	MatchingPaths      []string              `json:"matching_paths,omitempty"`
 }
 
 // GovernanceDecisionReference names one decision without its record. Only a
@@ -53,16 +55,31 @@ type GovernanceDecisionReference struct {
 // GovernanceSnapshot, which stays complete on the server for verdict
 // validation and freshness comparison (req-design-delivery REQ-1; DEC-103).
 type GovernanceReferences struct {
-	Designs   []GovernanceDesignReference   `json:"designs"`
-	Decisions []GovernanceDecisionReference `json:"decisions"`
+	Designs        []GovernanceDesignReference   `json:"designs"`
+	Decisions      []GovernanceDecisionReference `json:"decisions"`
+	SkippedDesigns []GovernanceSkippedDesign     `json:"skipped_designs,omitempty"`
+}
+
+// GovernanceSkippedDesign is one design a submitting session skipped, without
+// its body (req-task-centric-delivery AC-6.2, AC-6.3).
+type GovernanceSkippedDesign struct {
+	ID            string   `json:"id"`
+	Version       int      `json:"version"`
+	MatchingPaths []string `json:"matching_paths,omitempty"`
+	Reason        string   `json:"reason,omitempty"`
+	WorkOrderID   string   `json:"work_order_id,omitempty"`
 }
 
 // GovernanceDesignProvenance is what a task's attachment history says about
-// its designs: operator or intake attachments in attachment order, and the
-// designs a submission attached because its diff reached them.
+// its designs: operator or intake attachments in attachment order, the
+// designs a submission attached because its diff reached them, matching paths
+// for those diff-derived attachments, and the latest skip per design ID
+// (req-task-centric-delivery AC-6.3; req-design-delivery AC-1.2).
 type GovernanceDesignProvenance struct {
-	Attached   []string
-	DiffScoped []string
+	Attached      []string
+	DiffScoped    []string
+	MatchingPaths map[string][]string
+	Skipped       []GovernanceSkippedDesign
 }
 
 // DecisionSummary derives the deterministic one-line summary of a decision
@@ -91,15 +108,27 @@ func DecisionSummary(statement string) string {
 // never writes to it. Versions come from the snapshot, so a pinned order names
 // its pins. Attached designs keep attachment order and win an overlap; the
 // other groups sort by ID. A design in diffScoped or covered by changedPaths
-// is diff-scoped; with neither, that group is absent
-// (req-design-delivery AC-1.2, AC-1.4).
+// is diff-scoped; with neither, that group is absent. A skipped design stays
+// in the repository group and is listed in skipped_designs
+// (req-design-delivery AC-1.2, AC-1.4; req-task-centric-delivery AC-6.2).
 func ProjectGovernanceReferences(snapshot GovernanceSnapshot, repository string, provenance GovernanceDesignProvenance, changedPaths []string) GovernanceReferences {
+	skippedIDs := make(map[string]bool, len(provenance.Skipped))
+	for _, item := range provenance.Skipped {
+		skippedIDs[item.ID] = true
+	}
 	inDiff := make(map[string]bool, len(provenance.DiffScoped))
 	for _, id := range provenance.DiffScoped {
 		inDiff[id] = true
 	}
 	for _, match := range ResolveGovernedDesigns(snapshot.Designs, repository, changedPaths) {
+		if skippedIDs[match.Design.ID] {
+			continue
+		}
 		inDiff[match.Design.ID] = true
+	}
+	diffScoped := make(map[string]bool, len(provenance.DiffScoped))
+	for _, id := range provenance.DiffScoped {
+		diffScoped[id] = true
 	}
 	attachedRank := make(map[string]int, len(provenance.Attached))
 	for _, id := range provenance.Attached {
@@ -120,8 +149,13 @@ func ProjectGovernanceReferences(snapshot GovernanceSnapshot, repository string,
 		} else if inDiff[design.ID] {
 			group = GovernanceDesignDiffScoped
 		}
-		designs = append(designs, GovernanceDesignReference{ID: design.ID, Title: design.Title, Version: design.Version, Group: group,
-			PinnedAtAttachment: design.PinnedAtAttachment, Archived: design.Archived, SupersededBy: append([]string(nil), design.SupersededBy...)})
+		reference := GovernanceDesignReference{ID: design.ID, Title: design.Title, Version: design.Version, Group: group,
+			PinnedAtAttachment: design.PinnedAtAttachment, Archived: design.Archived, SupersededBy: append([]string(nil), design.SupersededBy...)}
+		if diffScoped[design.ID] {
+			reference.Source = SubmissionGovernanceSource
+			reference.MatchingPaths = append([]string(nil), provenance.MatchingPaths[design.ID]...)
+		}
+		designs = append(designs, reference)
 	}
 	groupRank := map[GovernanceDesignGroup]int{GovernanceDesignAttached: 0, GovernanceDesignDiffScoped: 1, GovernanceDesignRepository: 2}
 	sort.SliceStable(designs, func(i, j int) bool {
@@ -142,7 +176,29 @@ func ProjectGovernanceReferences(snapshot GovernanceSnapshot, repository string,
 		}
 		decisions = append(decisions, reference)
 	}
-	return GovernanceReferences{Designs: designs, Decisions: decisions}
+	skipped := make([]GovernanceSkippedDesign, 0, len(provenance.Skipped))
+	covered := map[string]bool{}
+	if changedPaths != nil {
+		for _, match := range ResolveGovernedDesigns(snapshot.Designs, repository, changedPaths) {
+			covered[match.Design.ID] = true
+		}
+	}
+	for _, item := range provenance.Skipped {
+		if changedPaths != nil && !covered[item.ID] {
+			continue
+		}
+		skipped = append(skipped, GovernanceSkippedDesign{
+			ID:            item.ID,
+			Version:       item.Version,
+			MatchingPaths: append([]string(nil), item.MatchingPaths...),
+			Reason:        item.Reason,
+			WorkOrderID:   item.WorkOrderID,
+		})
+	}
+	if len(skipped) == 0 {
+		skipped = nil
+	}
+	return GovernanceReferences{Designs: designs, Decisions: decisions, SkippedDesigns: skipped}
 }
 
 // GovernanceReferencePin is the part of a pinned GovernanceSnapshot that

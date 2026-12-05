@@ -117,7 +117,8 @@ Method:
   that contradicts the documents or the statement of done. Never ask the task for a
   document revision or accept one as the remedy (DEC-102). When a pinned
   confirmed document itself appears wrong, record the conflict in the governance
-  assessment's `conflicts` so the operator sees it.
+  assessment's `conflicts` so the operator sees it. When the contract lists
+  designs skipped by the submitting agent, check each skip as that list instructs.
 - Check every acceptance criterion against the implementation agent's actual
   authority. Record a blocking authority-boundary finding when a plan directs
   the implementer to propose or revise a document. Accept a stop at an

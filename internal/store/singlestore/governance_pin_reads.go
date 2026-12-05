@@ -123,7 +123,7 @@ func (s *Store) GetTaskRepository(ctx context.Context, id string) (string, error
 // claim or renewal response never transfers the task's whole timeline.
 func (s *Store) ListTaskDesignContextEvents(ctx context.Context, id string) ([]core.Event, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskDesignContextEvents")
-	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,`+compactEventPayloadColumn+`,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind IN (?,?) ORDER BY at,id`, documentWorkspace(ctx), id, store.TaskContextDesignAdded, store.TaskContextDesignRemoved)
+	rows, err := documentRows(ctx, s.db, `SELECT id,COALESCE(task_id,''),COALESCE(job_id,''),kind,actor_id,actor_role,`+compactEventPayloadColumn+`,at FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND kind IN (?,?,?) ORDER BY at,id`, documentWorkspace(ctx), id, store.TaskContextDesignAdded, store.TaskContextDesignRemoved, store.TaskContextDesignSkipped)
 	if err != nil {
 		return nil, err
 	}

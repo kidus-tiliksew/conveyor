@@ -498,7 +498,7 @@ const (
 var TaskContextEventKinds = []string{TaskContextRequirementAdded, TaskContextRequirementRemoved, TaskContextDesignAdded, TaskContextDesignRemoved}
 
 // TaskDesignContextEventKinds are the kinds TaskDesignProvenance folds.
-var TaskDesignContextEventKinds = []string{TaskContextDesignAdded, TaskContextDesignRemoved}
+var TaskDesignContextEventKinds = []string{TaskContextDesignAdded, TaskContextDesignRemoved, TaskContextDesignSkipped}
 
 // TaskContextDesignPins folds rows in (at, id) order into each task's pins
 // of the requested documents. A task without one is absent.

@@ -138,7 +138,7 @@ func TestWorkspaceGitHubAppResolverUsesInstallationIdentity(t *testing.T) {
 		t.Fatalf("compare paths=%v err=%v", paths, err)
 	}
 	attached, err := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, paths, store.SubmissionGovernanceAttribution{})
-	if err != nil || len(attached) != 1 || attached[0].ID != design.ID {
+	if err != nil || len(attached.Attached) != 1 || attached.Attached[0].ID != design.ID {
 		t.Fatalf("compare governance=%+v err=%v", attached, err)
 	}
 	if err = st.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]string{"base_sha": "base-sha", "head_sha": "named-head"})}); err != nil {

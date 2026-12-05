@@ -155,7 +155,7 @@ func TestRoundWaitsForTheHeadRiskOrder(t *testing.T) {
 				return riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}
 			}
 			declared := 2
-			result, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.job.ID, "implementer", head, &declared)
+			result, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.job.ID, "implementer", head, &declared, nil)
 			if err != nil {
 				t.Fatalf("submission refused: %v", err)
 			}

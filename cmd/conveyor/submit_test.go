@@ -207,6 +207,28 @@ func TestSubmitReviewSeatsFlag(t *testing.T) {
 	}
 }
 
+func TestSubmitGovernanceFlagsRefuseBeforeEffects(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"one", "--governance-preview", "--skip-design", "DESIGN-1=no"}, "--governance-preview cannot be combined"},
+		{[]string{"one", "--governance-preview", "--attach-design", "DESIGN-1"}, "--governance-preview cannot be combined"},
+		{[]string{"one", "--skip-design", "DESIGN-1"}, "--skip-design requires id=reason"},
+		{[]string{"one", "--attach-design", ""}, "--attach-design requires a design id"},
+	} {
+		t.Setenv("CONVEYOR_WORK_ORDER_ID", "order")
+		t.Setenv("CONVEYOR_SESSION_ID", "session")
+		cmd := submitCmd()
+		cmd.SetArgs(test.args)
+		cmd.SetOut(new(strings.Builder))
+		cmd.SetErr(new(strings.Builder))
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("%v err=%v, want %q", test.args, err, test.want)
+		}
+	}
+}
+
 // TestSubmitTaskReviewSeatsRequest proves conveyor submit sends review_seats
 // as a JSON integer only when declared, beside the exact pushed head, keeps
 // the retry path, and refuses an invalid count before any request

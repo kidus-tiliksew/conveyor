@@ -45,10 +45,10 @@ func TestAttachSubmissionGovernanceIsAdditivePinnedAndAudited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(attached) != 1 || attached[0].ID != derived.ID || attached[0].Version != derivedVersion.Version {
+	if len(attached.Attached) != 1 || attached.Attached[0].ID != derived.ID || attached.Attached[0].Version != derivedVersion.Version {
 		t.Fatalf("attached=%+v", attached)
 	}
-	if again, repeatErr := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, []string{"internal/workorder/service.go"}, attribution); repeatErr != nil || len(again) != 0 {
+	if again, repeatErr := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, []string{"internal/workorder/service.go"}, attribution); repeatErr != nil || len(again.Attached) != 0 {
 		t.Fatalf("repeat=%+v err=%v", again, repeatErr)
 	}
 	context, err := TaskContextForTask(ctx, st, task.ID)
@@ -205,11 +205,21 @@ func TestTaskDesignProvenanceFoldsAttachmentHistory(t *testing.T) {
 		event(TaskContextDesignAdded, "diff-then-operator", ""),
 		{Kind: TaskContextRequirementAdded, Payload: core.JSONPayload(map[string]any{"id": "req-ignored"})},
 		{Kind: TaskContextDesignAdded, Payload: []byte("not json")},
+		{Kind: TaskContextDesignSkipped, Payload: core.JSONPayload(map[string]any{"id": "skipped-keep", "version": 3, "source": TaskContextSourceSubmissionDiff, "reason": "no", "work_order_id": "wo-1", "matching_paths": []string{"a.go"}})},
+		{Kind: TaskContextDesignSkipped, Payload: core.JSONPayload(map[string]any{"id": "skipped-cleared", "version": 1, "reason": "old", "work_order_id": "wo-2"})},
+		event(TaskContextDesignAdded, "skipped-cleared", ""),
+		{Kind: TaskContextDesignAdded, Payload: core.JSONPayload(map[string]any{"id": "diff-kept", "version": 1, "source": TaskContextSourceSubmissionDiff, "matching_paths": []string{"kept.go"}})},
 	})
-	if want := []string{"z-first", "a-second", "diff-then-operator"}; !slices.Equal(got.Attached, want) {
+	if want := []string{"z-first", "a-second", "diff-then-operator", "skipped-cleared"}; !slices.Equal(got.Attached, want) {
 		t.Fatalf("attached=%v want %v", got.Attached, want)
 	}
 	if want := []string{"diff-kept"}; !slices.Equal(got.DiffScoped, want) {
 		t.Fatalf("diff=%v want %v", got.DiffScoped, want)
+	}
+	if paths := got.MatchingPaths["diff-kept"]; !slices.Equal(paths, []string{"kept.go"}) {
+		t.Fatalf("matching=%v", got.MatchingPaths)
+	}
+	if len(got.Skipped) != 1 || got.Skipped[0].ID != "skipped-keep" || got.Skipped[0].Reason != "no" || got.Skipped[0].WorkOrderID != "wo-1" {
+		t.Fatalf("skipped=%+v", got.Skipped)
 	}
 }

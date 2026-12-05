@@ -18,10 +18,12 @@ import (
 // the REST route enforces the same claimant, workspace, and session scope.
 func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		SessionID   string          `json:"session_id"`
-		HeadSHA     string          `json:"head_sha"`
-		WorkspaceID string          `json:"workspace_id"`
-		ReviewSeats json.RawMessage `json:"review_seats"`
+		SessionID              string          `json:"session_id"`
+		HeadSHA                string          `json:"head_sha"`
+		WorkspaceID            string          `json:"workspace_id"`
+		ReviewSeats            json.RawMessage `json:"review_seats"`
+		GovernancePreview      *bool           `json:"governance_preview"`
+		GovernanceDispositions json.RawMessage `json:"governance_dispositions"`
 	}
 	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
 		writeBodyDecodeError(w, err)
@@ -41,6 +43,17 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		args["review_seats"] = value
+	}
+	if request.GovernancePreview != nil {
+		args["governance_preview"] = *request.GovernancePreview
+	}
+	if request.GovernanceDispositions != nil {
+		value, err := submitReviewSeatsValue(request.GovernanceDispositions)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		args["governance_dispositions"] = value
 	}
 	result, err := s.callMCPTool(r, "submit_for_review", args)
 	if err != nil {
