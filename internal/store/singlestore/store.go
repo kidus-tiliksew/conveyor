@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -37,8 +38,16 @@ type Store struct {
 	compression *compressionObserver
 	// peerAccepted holds the task-event position each workspace's last
 	// successful PeerMarks read accepted; peerMu serializes those reads.
-	peerMu       sync.Mutex
-	peerAccepted map[string]int64
+	peerMu          sync.Mutex
+	peerAccepted    map[string]int64
+	markerMu        sync.Mutex
+	markerCache     map[string]activityMarkerCacheEntry
+	markerListReads atomic.Int64
+}
+
+type activityMarkerCacheEntry struct {
+	revision int64
+	markers  []store.ActivityMarker
 }
 
 var _ store.Backend = (*Store)(nil)

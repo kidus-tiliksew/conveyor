@@ -552,7 +552,12 @@ func (s *Store) ListCallerAttentionTaskPage(ctx context.Context, query store.Cal
 		return store.TaskPage{}, err
 	}
 	rows, err := s.boundary.Query(ctx, `
-SELECT t.*
+SELECT t.supersedes, t.superseded_by, t.intake_operator_direction, t.id, t.workspace_id,
+	t.source, t.title, t.body, t.class, t.escalation_level, t.repo_name, t.base_branch, t.branch,
+	t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key,
+	t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold,
+	t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha,
+	t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, t.assignee_user_id, t.gate_kind, t.check_status_deadline, t.check_status_deadline_head, t.plan_state, t.crate_id
 FROM tasks t
 WHERE t.workspace_id=$1 AND t.assignee_user_id=$2
   AND t.state NOT IN ('merged','closed')
@@ -970,7 +975,7 @@ func (s *Store) CreateJob(ctx context.Context, job core.Job) error {
 		if _, err := q.GetTask(ctx, db.GetTaskParams{ID: job.TaskID, WorkspaceID: workspace(ctx)}); err != nil {
 			return notFound(err, "task %s", job.TaskID)
 		}
-		if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		if err := insertJob(ctx, q, job); err != nil {
 			return err
 		}
 		return insertEvent(ctx, q, core.Event{
@@ -1922,6 +1927,13 @@ func jobInsertParams(job core.Job) db.InsertJobParams {
 		TokensOut: job.TokensOut, State: string(job.State),
 		StartedAt: nullableTimestamp(job.StartedAt), EndedAt: nullableTimestamp(job.EndedAt),
 	}
+}
+
+func insertJob(ctx context.Context, q *db.Queries, job core.Job) error {
+	if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		return err
+	}
+	return refreshTaskActivityColumns(ctx, q.DB(), job.TaskID)
 }
 
 func jobUpdateParams(job core.Job, workspace string) db.UpdateJobParams {

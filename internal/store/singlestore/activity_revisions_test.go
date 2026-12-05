@@ -77,8 +77,9 @@ var activityWritePaths = []string{"activityExec", "backendExec", "documentExec"}
 // nothing after their migration has run once, and the first read after 0057
 // changes every signature anyway.
 var activityWriteExempt = map[string]bool{
-	"migrate.go:migrateGovernanceSnapshots":    true,
-	"plan_state_upgrade.go:fillTaskPlanStates": true,
+	"migrate.go:migrateGovernanceSnapshots":       true,
+	"plan_state_upgrade.go:fillTaskPlanStates":    true,
+	"migrate.go:migrateTaskActivityMarkerColumns": true,
 }
 
 // TestActivityWritesAdvanceRevision keeps every write statement to a covered

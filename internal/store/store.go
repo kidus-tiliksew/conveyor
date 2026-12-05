@@ -728,6 +728,7 @@ func NewMemoryWithConfig(cfg *config.Config) Store {
 		monitorRepositories:         map[string]monitor.RepositoryStatus{},
 		monitorTips:                 map[string]string{},
 		requirementInsightHeadlines: map[memoryScopedKey]RequirementInsightHeadline{},
+		taskActivity:                map[string]memoryTaskActivity{},
 	}
 }
 
@@ -832,6 +833,7 @@ type memory struct {
 	nextMonitorActivityID       int64
 	nextEventID                 int64
 	nextReviewID                int64
+	taskActivity                map[string]memoryTaskActivity
 	taskLocks                   sync.Map
 }
 
@@ -967,18 +969,15 @@ func (m *memory) activityMarkersAt(ctx context.Context, now time.Time) ([]Activi
 	defer m.mu.RUnlock()
 	markers := make([]ActivityMarker, 0, len(m.tasks))
 	for id, task := range m.tasks {
-		marker := ActivityMarker{TaskID: id, LastEventAt: task.CreatedAt}
-		for _, order := range ordersByTask[id] {
-			if order.State == core.WorkOrderClaimed {
-				marker.LatestStage = order.Stage
-			}
+		summary := m.taskActivity[id]
+		marker := ActivityMarker{TaskID: id, LastEventAt: summary.lastEventAt, LastEventID: summary.lastEventID}
+		if summary.lastEventAt.IsZero() {
+			marker.LastEventAt = task.CreatedAt
 		}
-		if jobs := append([]core.Job(nil), m.jobs[id]...); marker.LatestStage == "" && len(jobs) != 0 {
-			sortJobs(jobs)
-			marker.LatestStage = jobs[len(jobs)-1].Stage
-		}
-		if latest, ok := LatestTaskEvent(m.events[id], ""); ok {
-			marker.LastEventAt, marker.LastEventID = latest.At, latest.ID
+		if summary.latestClaimStage != "" {
+			marker.LatestStage = core.Stage(summary.latestClaimStage)
+		} else if summary.latestJobStage != "" {
+			marker.LatestStage = core.Stage(summary.latestJobStage)
 		}
 		marker.ForgeFailure = LatestForgeFailure(m.events[id])
 		marker.ReviewDiagnostics = ReviewVerdictDiagnostics(ordersByTask[id], m.events[id], now)
@@ -1106,4 +1105,80 @@ func (m *memory) appendEventLocked(ctx context.Context, event core.Event) {
 			m.lineage.put(link)
 		}
 	}
+	m.refreshMemoryTaskActivityLocked(event.TaskID)
+}
+
+type memoryTaskActivity struct {
+	lastEventAt      time.Time
+	lastEventID      int64
+	latestJobStage   string
+	latestClaimStage string
+}
+
+func (m *memory) refreshMemoryTaskActivityLocked(taskID string) {
+	if strings.TrimSpace(taskID) == "" {
+		return
+	}
+	if m.taskActivity == nil {
+		m.taskActivity = map[string]memoryTaskActivity{}
+	}
+	task, ok := m.tasks[taskID]
+	if !ok {
+		delete(m.taskActivity, taskID)
+		return
+	}
+	summary := memoryTaskActivity{lastEventAt: task.CreatedAt}
+	if latest, ok := LatestTaskEvent(m.events[taskID], ""); ok {
+		summary.lastEventAt, summary.lastEventID = latest.At, latest.ID
+	}
+	var newestJob *core.Job
+	for i := range m.jobs[taskID] {
+		job := m.jobs[taskID][i]
+		if newestJob == nil || jobActivityNewer(job, *newestJob) {
+			job := job
+			newestJob = &job
+		}
+	}
+	if newestJob != nil {
+		summary.latestJobStage = string(newestJob.Stage)
+	}
+	var newestClaim *core.WorkOrder
+	for _, order := range m.workOrders {
+		if order.TaskID != taskID || order.State != core.WorkOrderClaimed {
+			continue
+		}
+		if newestClaim == nil || claimActivityNewer(order, *newestClaim) {
+			order := order
+			newestClaim = &order
+		}
+	}
+	if newestClaim != nil {
+		summary.latestClaimStage = string(newestClaim.Stage)
+	}
+	m.taskActivity[taskID] = summary
+}
+
+func jobActivityNewer(a, b core.Job) bool {
+	aZero, bZero := a.StartedAt.IsZero(), b.StartedAt.IsZero()
+	if aZero != bZero {
+		return aZero
+	}
+	if !aZero && !a.StartedAt.Equal(b.StartedAt) {
+		return a.StartedAt.After(b.StartedAt)
+	}
+	return a.ID > b.ID
+}
+
+func claimActivityNewer(a, b core.WorkOrder) bool {
+	aZero, bZero := a.ExecutionStartedAt.IsZero(), b.ExecutionStartedAt.IsZero()
+	if aZero != bZero {
+		return !aZero
+	}
+	if !aZero && !a.ExecutionStartedAt.Equal(b.ExecutionStartedAt) {
+		return a.ExecutionStartedAt.After(b.ExecutionStartedAt)
+	}
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.After(b.CreatedAt)
+	}
+	return a.ID > b.ID
 }

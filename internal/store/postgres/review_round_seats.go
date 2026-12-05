@@ -294,7 +294,7 @@ func applyReviewSeatAdditionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, wo
 		return err
 	}
 	for i, job := range plan.Jobs {
-		if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		if err := insertJob(ctx, q, job); err != nil {
 			return err
 		}
 		if err := insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: job.ID, Kind: "job.created", Payload: core.JSONPayload(job), At: now}); err != nil {

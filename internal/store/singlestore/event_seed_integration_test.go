@@ -36,6 +36,12 @@ func singlestoreSeedEvents(t *testing.T, st *Store, ctx context.Context, base in
 		if _, err := st.db.ExecContext(ctx, `INSERT INTO events_columnstore (id,task_id,job_id,kind,actor_id,actor_role,payload_json,at,workspace_id,event_shard_key) VALUES (?,NULLIF(?,''),NULLIF(?,''),?,?,?,?,?,?,?)`, e.ID, e.TaskID, e.JobID, e.Kind, e.ActorID, string(e.ActorRole), string(e.Payload), e.At, ws, eventShardKey(e.TaskID)); err != nil {
 			t.Fatal(err)
 		}
+		if e.TaskID != "" {
+			if _, err := st.db.ExecContext(ctx, `UPDATE tasks SET last_event_at=?, last_event_id=? WHERE workspace_id=? AND id=? AND (last_event_id=0 OR ?>last_event_at OR (?=last_event_at AND ?>last_event_id))`, e.At, e.ID, ws, e.TaskID, e.At, e.At, e.ID); err != nil {
+				t.Fatal(err)
+			}
+
+		}
 		out = append(out, e)
 	}
 	return out

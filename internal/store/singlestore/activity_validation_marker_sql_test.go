@@ -528,10 +528,8 @@ func TestMarkerProjectPayload(t *testing.T) {
 }
 
 // TestMarkerLatestSummariesQueryShape proves the latest-summary read of every
-// chunk size is one statement text with one fixed-width list per task
-// column, so SingleStore compiles one plan for it, and that it groups each
-// table once and joins the groups to the task rows instead of carrying one
-// arm per task.
+// chunk size is one statement text against tasks only, with one fixed-width
+// IN list, so SingleStore compiles one plan for it.
 func TestMarkerLatestSummariesQueryShape(t *testing.T) {
 	var text string
 	for _, size := range []int{1, 7, markerTaskChunk} {
@@ -545,9 +543,7 @@ func TestMarkerLatestSummariesQueryShape(t *testing.T) {
 		} else if query != text {
 			t.Fatalf("chunk of %d tasks changed the statement text", size)
 		}
-		// Four event lists, one job list, one claim list, and one task list,
-		// each with its workspace.
-		if want := 7*markerTaskChunk + 5; len(args) != want || strings.Count(query, "?") != want {
+		if want := markerTaskChunk + 1; len(args) != want || strings.Count(query, "?") != want {
 			t.Fatalf("chunk of %d tasks binds %d arguments and %d placeholders, want %d", size, len(args), strings.Count(query, "?"), want)
 		}
 		for i, arg := range args {
@@ -556,7 +552,8 @@ func TestMarkerLatestSummariesQueryShape(t *testing.T) {
 			}
 		}
 	}
-	if strings.Count(text, "LEFT JOIN") != 3 || strings.Count(text, "GROUP BY") != 2 || strings.Contains(text, "UNION") || strings.Contains(text, "ON 1=1") {
-		t.Fatalf("latest-summary read is not three grouped reads joined to the task rows:\n%s", text)
+	lower := strings.ToLower(text)
+	if !strings.Contains(lower, "from tasks") || strings.Contains(lower, "join") || strings.Contains(lower, "events_columnstore") || strings.Contains(lower, "work_orders") || strings.Contains(lower, " from jobs") || strings.Contains(lower, "union") {
+		t.Fatalf("latest-summary read is not a tasks-only select:\n%s", text)
 	}
 }

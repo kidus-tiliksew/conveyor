@@ -241,6 +241,9 @@ func (s *Store) actAutomaticRecoveryTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=$1 WHERE id=$2`, now, updated.JobID); err != nil {
 		return core.WorkOrder{}, err
 	}
+	if err = refreshTaskActivityColumns(ctx, tx, updated.TaskID); err != nil {
+		return core.WorkOrder{}, err
+	}
 	eventCtx := store.WithActor(ctx, store.SystemActor("queue:"+updated.JobID))
 	payload := map[string]any{
 		"work_order_id": updated.ID, "prior_state": order.State, "new_state": updated.State, "command": command,

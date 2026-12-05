@@ -254,6 +254,9 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=$1 WHERE id=$2`, now, order.JobID); err != nil {
 		return core.WorkOrder{}, err
 	}
+	if err = refreshTaskActivityColumns(ctx, tx, order.TaskID); err != nil {
+		return core.WorkOrder{}, err
+	}
 	q := s.queries.WithTx(tx)
 	eventCtx := ctx
 	kind := "work_order.released"
@@ -366,6 +369,9 @@ func (s *Store) RequestPlanRevisionCommand(ctx context.Context, taskLease taskop
 		return store.PlanRevisionRequestResult{}, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=$1 WHERE id=$2`, now, order.JobID); err != nil {
+		return store.PlanRevisionRequestResult{}, err
+	}
+	if err = refreshTaskActivityColumns(ctx, tx, order.TaskID); err != nil {
 		return store.PlanRevisionRequestResult{}, err
 	}
 	updatedTask, err := q.UpdateTaskState(ctx, db.UpdateTaskStateParams{ID: current.TaskID, WorkspaceID: workspace(ctx), ExpectedState: taskRow.State, State: string(nextTask), GateKind: string(core.GateKindFor(nextTask, core.TaskGatePlanRevision))})

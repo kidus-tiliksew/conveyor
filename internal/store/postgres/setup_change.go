@@ -229,7 +229,7 @@ func (s *Store) ChangeTaskPolicyCommand(ctx context.Context, lease taskops.TaskL
 		if job.TaskID != task.ID || order.TaskID != task.ID || order.JobID != job.ID || order.Stage != job.Stage {
 			return store.SetupChangeResult{}, fmt.Errorf("invalid policy-change handoff member %d", i)
 		}
-		if _, err = q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		if err = insertJob(ctx, q, job); err != nil {
 			return store.SetupChangeResult{}, err
 		}
 		if err = insertEvent(ctx, q, core.Event{TaskID: task.ID, JobID: job.ID, Kind: "job.created", Payload: core.JSONPayload(job), At: now}); err != nil {

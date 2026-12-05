@@ -301,6 +301,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == 60 {
+			if err := s.migrateTaskActivityMarkerColumns(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == replyLinkMigrationVersion {
 			if err := s.migrateReplyLinks(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
@@ -706,6 +711,79 @@ func (s *Store) migrateActivityEventCounters(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, `INSERT INTO workspace_activity_revisions (workspace_id, revision, event_count, event_max_id)
 SELECT ?, 0, COUNT(*), COALESCE(MAX(id), 0) FROM events_columnstore WHERE workspace_id = ?
 ON DUPLICATE KEY UPDATE event_count = VALUES(event_count), event_max_id = VALUES(event_max_id)`, ws, ws); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateTaskActivityMarkerColumns adds the four activity-marker summary
+// columns on tasks and backfills each workspace individually. SingleStore
+// commits DDL immediately and has no ADD COLUMN IF NOT EXISTS, so each
+// column is checked first. The backfill writes only tasks.
+func (s *Store) migrateTaskActivityMarkerColumns(ctx context.Context) error {
+	for _, col := range []struct {
+		name string
+		ddl  string
+	}{
+		{name: "last_event_at", ddl: "ALTER TABLE tasks ADD COLUMN last_event_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)"},
+		{name: "last_event_id", ddl: "ALTER TABLE tasks ADD COLUMN last_event_id BIGINT NOT NULL DEFAULT 0"},
+		{name: "latest_job_stage", ddl: "ALTER TABLE tasks ADD COLUMN latest_job_stage LONGTEXT NOT NULL DEFAULT ''"},
+		{name: "latest_claim_stage", ddl: "ALTER TABLE tasks ADD COLUMN latest_claim_stage LONGTEXT NOT NULL DEFAULT ''"},
+	} {
+		exists, err := s.columnExists(ctx, "tasks", col.name)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := s.db.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM workspaces`)
+	if err != nil {
+		return err
+	}
+	var workspaces []string
+	for rows.Next() {
+		var ws string
+		if err := rows.Scan(&ws); err != nil {
+			rows.Close()
+			return err
+		}
+		workspaces = append(workspaces, ws)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, ws := range workspaces {
+		if _, err := s.db.ExecContext(ctx, `UPDATE tasks t
+LEFT JOIN (
+	SELECT e.task_id, e.at, MAX(e.id) AS id FROM events_columnstore e JOIN (
+		SELECT task_id, MAX(at) AS at FROM events_columnstore WHERE workspace_id=? GROUP BY task_id
+	) newest_at ON newest_at.task_id=e.task_id AND newest_at.at=e.at
+	WHERE e.workspace_id=? GROUP BY e.task_id, e.at
+) newest_event ON newest_event.task_id=t.id
+LEFT JOIN (
+	SELECT task_id, stage FROM (
+		SELECT task_id, stage, ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC, id DESC) AS position
+		FROM jobs WHERE workspace_id=?
+	) ranked_jobs WHERE position=1
+) newest_job ON newest_job.task_id=t.id
+LEFT JOIN (
+	SELECT task_id, stage FROM (
+		SELECT task_id, stage, ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY execution_started_at DESC, created_at DESC, id DESC) AS position
+		FROM work_orders WHERE workspace_id=? AND state='claimed'
+	) ranked_claims WHERE position=1
+) newest_claim ON newest_claim.task_id=t.id
+SET t.last_event_at=COALESCE(newest_event.at, t.created_at),
+	t.last_event_id=COALESCE(newest_event.id, 0),
+	t.latest_job_stage=COALESCE(newest_job.stage, ''),
+	t.latest_claim_stage=COALESCE(newest_claim.stage, '')
+WHERE t.workspace_id=?`, ws, ws, ws, ws, ws); err != nil {
 			return err
 		}
 	}
