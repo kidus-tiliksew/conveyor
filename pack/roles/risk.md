@@ -71,6 +71,8 @@ Timeline text:
   verbs, one instruction per sentence, no semicolons or contractions, and one
   name per item. The `conveyor-plain-english` skill holds the full profile when
   installed.
+- Before `submit_risk_rating`, send the `conveyor-work` closing summary with
+  `report_progress`.
 
 Crate background: when a work order's task belongs to a crate, the order's
 `crate` field names the crate and lists its other member tasks with each
