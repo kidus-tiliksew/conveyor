@@ -288,9 +288,9 @@ func attachSourcedTaskContextTx(ctx context.Context, tx pgx.Tx, q *db.Queries, t
 	return appended, nil
 }
 
-func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution store.SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error) {
+func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution store.SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AttachSubmissionGovernance")
-	attached := make([]core.TaskDesignContext, 0)
+	var result core.SubmissionGovernanceResult
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		var state string
 		if err := tx.QueryRow(ctx, `SELECT state FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), taskID).Scan(&state); err != nil {
@@ -337,24 +337,23 @@ func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, reposito
 			return err
 		}
 		designRows.Close()
+		planned, plannedEvents, err := store.PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
+		if err != nil {
+			return err
+		}
 		now := time.Now().UTC()
-		for _, match := range core.ResolveGovernedDesigns(designs, repository, changedPaths) {
-			if active[match.Design.ID] > 0 {
-				continue
-			}
-			if err = insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: store.TaskContextDesignAdded, At: now, Payload: core.JSONPayload(map[string]any{
-				"id": match.Design.ID, "version": match.Design.Version, "source": store.TaskContextSourceSubmissionDiff,
-				"work_order_id": attribution.WorkOrderID, "session_id": attribution.SessionID, "matching_paths": match.MatchingPaths,
-			})}); err != nil {
+		for _, event := range plannedEvents {
+			event.TaskID = taskID
+			event.At = now
+			if err = insertEvent(ctx, q, event); err != nil {
 				return err
 			}
-			active[match.Design.ID] = match.Design.Version
-			attached = append(attached, core.TaskDesignContext{ID: match.Design.ID, Title: match.Design.Title, Version: match.Design.Version})
 		}
+		result = planned
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("attach submission governance: %w", err)
+		return core.SubmissionGovernanceResult{}, fmt.Errorf("attach submission governance: %w", err)
 	}
-	return attached, nil
+	return result, nil
 }

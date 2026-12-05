@@ -18,6 +18,7 @@ const (
 	TaskContextDesignAdded        = "task.context_design_added"
 	TaskContextDesignActive       = "task.context_design_activated"
 	TaskContextDesignRemoved      = "task.context_design_removed"
+	TaskContextDesignSkipped      = "task.context_design_skipped"
 	ContextReasonUnconfirmed      = "has no confirmed version"
 	ContextReasonNotFound         = "was not found in this workspace"
 	// TaskContextSourceSubmissionDiff marks a design attachment a submission
@@ -62,6 +63,57 @@ type TaskContextChange struct {
 type SubmissionGovernanceAttribution struct {
 	WorkOrderID string
 	SessionID   string
+	Skips       map[string]string
+}
+
+// PlanSubmissionGovernance decides attach versus skip for each unattached
+// match. A skip never attaches, detaches, re-pins, or reorders
+// (req-task-centric-delivery AC-6.2, AC-6.3).
+func PlanSubmissionGovernance(matches []core.GovernedDesignMatch, active map[string]int, attribution SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, []core.Event, error) {
+	result := core.SubmissionGovernanceResult{
+		Attached: make([]core.SubmissionGovernanceCandidate, 0),
+		Skipped:  make([]core.SubmissionGovernanceCandidate, 0),
+	}
+	events := make([]core.Event, 0)
+	candidates := map[string]bool{}
+	skips := attribution.Skips
+	if skips == nil {
+		skips = map[string]string{}
+	}
+	for _, match := range matches {
+		if active[match.Design.ID] > 0 {
+			continue
+		}
+		candidates[match.Design.ID] = true
+		paths := append([]string(nil), match.MatchingPaths...)
+		candidate := core.SubmissionGovernanceCandidate{
+			ID:            match.Design.ID,
+			Title:         match.Design.Title,
+			Version:       match.Design.Version,
+			MatchingPaths: paths,
+		}
+		payload := map[string]any{
+			"id": match.Design.ID, "version": match.Design.Version, "source": TaskContextSourceSubmissionDiff,
+			"work_order_id": attribution.WorkOrderID, "session_id": attribution.SessionID, "matching_paths": paths,
+			"title": match.Design.Title,
+		}
+		if reason, skip := skips[match.Design.ID]; skip {
+			candidate.Reason = reason
+			payload["reason"] = reason
+			events = append(events, core.Event{Kind: TaskContextDesignSkipped, Payload: core.JSONPayload(payload)})
+			result.Skipped = append(result.Skipped, candidate)
+			continue
+		}
+		events = append(events, core.Event{Kind: TaskContextDesignAdded, Payload: core.JSONPayload(payload)})
+		result.Attached = append(result.Attached, candidate)
+	}
+	for id := range skips {
+		if candidates[id] {
+			continue
+		}
+		return core.SubmissionGovernanceResult{}, nil, Refusef("governance disposition design_id %q is not a current candidate", id)
+	}
+	return result, events, nil
 }
 
 // SourcedTaskContextAttachment is one document a system actor selected.
@@ -260,34 +312,74 @@ func ActiveTaskContextReferences(events []core.Event) (map[string]bool, map[stri
 // attachment order, and diff-derived attachments, which the existing
 // governed-scope resolver chose at submission (req-task-centric-delivery
 // AC-6.3; req-design-delivery AC-1.2). A later operator attachment of a
-// diff-derived design makes it attached.
+// diff-derived design makes it attached. A later add or remove clears that
+// design's skip and matching paths. A non-diff attachment clears matching paths.
 func TaskDesignProvenance(events []core.Event) core.GovernanceDesignProvenance {
 	var attached, diff []string
+	matching := map[string][]string{}
+	skippedByID := map[string]core.GovernanceSkippedDesign{}
+	var skippedOrder []string
 	without := func(ids []string, id string) []string {
 		return slices.DeleteFunc(ids, func(candidate string) bool { return candidate == id })
 	}
+	clear := func(id string) {
+		attached, diff = without(attached, id), without(diff, id)
+		delete(matching, id)
+		if _, ok := skippedByID[id]; ok {
+			delete(skippedByID, id)
+			skippedOrder = without(skippedOrder, id)
+		}
+	}
 	for _, event := range events {
-		if event.Kind != TaskContextDesignAdded && event.Kind != TaskContextDesignRemoved {
+		if event.Kind != TaskContextDesignAdded && event.Kind != TaskContextDesignRemoved && event.Kind != TaskContextDesignSkipped {
 			continue
 		}
 		var payload struct {
-			ID     string `json:"id"`
-			Source string `json:"source"`
+			ID            string   `json:"id"`
+			Source        string   `json:"source"`
+			Reason        string   `json:"reason"`
+			WorkOrderID   string   `json:"work_order_id"`
+			Version       int      `json:"version"`
+			MatchingPaths []string `json:"matching_paths"`
 		}
 		if json.Unmarshal(event.Payload, &payload) != nil {
 			continue
 		}
-		attached, diff = without(attached, payload.ID), without(diff, payload.ID)
-		if event.Kind == TaskContextDesignRemoved {
+		clear(payload.ID)
+		switch event.Kind {
+		case TaskContextDesignRemoved:
 			continue
-		}
-		if payload.Source == TaskContextSourceSubmissionDiff {
-			diff = append(diff, payload.ID)
-		} else {
-			attached = append(attached, payload.ID)
+		case TaskContextDesignSkipped:
+			skippedByID[payload.ID] = core.GovernanceSkippedDesign{
+				ID:            payload.ID,
+				Version:       payload.Version,
+				MatchingPaths: append([]string(nil), payload.MatchingPaths...),
+				Reason:        payload.Reason,
+				WorkOrderID:   payload.WorkOrderID,
+			}
+			skippedOrder = append(skippedOrder, payload.ID)
+		case TaskContextDesignAdded:
+			if payload.Source == TaskContextSourceSubmissionDiff {
+				diff = append(diff, payload.ID)
+				if len(payload.MatchingPaths) > 0 {
+					matching[payload.ID] = append([]string(nil), payload.MatchingPaths...)
+				}
+			} else {
+				attached = append(attached, payload.ID)
+			}
 		}
 	}
-	return core.GovernanceDesignProvenance{Attached: attached, DiffScoped: diff}
+	skipped := make([]core.GovernanceSkippedDesign, 0, len(skippedOrder))
+	for _, id := range skippedOrder {
+		skipped = append(skipped, skippedByID[id])
+	}
+	if len(matching) == 0 {
+		matching = nil
+	}
+	if len(skipped) == 0 {
+		skipped = nil
+	}
+	return core.GovernanceDesignProvenance{Attached: attached, DiffScoped: diff, MatchingPaths: matching, Skipped: skipped}
 }
 
 // ActiveTaskContextRequirementVersions folds the confirmed versions each

@@ -128,10 +128,14 @@ Working discipline:
   `submit_for_review`: push the head and open its pull request so they run,
   address or answer each finding, and note each outcome in the pull request
   body. `conveyor submit` then reuses the open pull request.
-- After committing, run `conveyor submit <task-id>` from the task worktree.
+  After committing, run `conveyor submit <task-id>` from the task worktree.
   It pushes the exact commit, opens or reuses the PR with the executing machine's
   credential, and submits `head_sha` for validation. If the PR is already open,
   direct `submit_for_review` requires the pushed `head_sha`.
+  Preview with `submit_for_review` `governance_preview` or
+  `conveyor submit <task-id> --governance-preview`. Attach by default.
+  Skip only with a reason that names why the design's invariants do not apply
+  to the matching paths.
   The frozen `verify_stage` policy routes this submission to verification when
   enabled, or directly to review when disabled (DEC-43;
   component-verification-service). Implementation validation

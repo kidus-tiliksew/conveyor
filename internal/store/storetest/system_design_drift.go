@@ -49,7 +49,7 @@ func RunSystemDesignDriftConformance(t *testing.T, factory SystemDesignDriftFact
 			attach := func() {
 				if test.submissionAttach {
 					attached, attachErr := st.AttachSubmissionGovernance(ctx, delivery.ID, "conveyor", []string{"internal/dispatch/dispatch.go"}, store.SubmissionGovernanceAttribution{WorkOrderID: delivery.ID + "-implement", SessionID: "worker-session"})
-					if attachErr != nil || len(attached) != 1 || attached[0].ID != document.ID {
+					if attachErr != nil || len(attached.Attached) != 1 || attached.Attached[0].ID != document.ID {
 						t.Fatalf("submission attachment=%+v err=%v", attached, attachErr)
 					}
 					return
@@ -898,7 +898,7 @@ func runSubmissionGovernanceArchiveEligibility(t *testing.T, factory SystemDesig
 		}
 		attribution := store.SubmissionGovernanceAttribution{WorkOrderID: delivery.ID + "-implement", SessionID: "worker-session"}
 		attached, err := st.AttachSubmissionGovernance(ctx, delivery.ID, "conveyor", paths, attribution)
-		if err != nil || len(attached) != 1 || attached[0].ID != live.ID || attached[0].Version != 1 {
+		if err != nil || len(attached.Attached) != 1 || attached.Attached[0].ID != live.ID || attached.Attached[0].Version != 1 {
 			t.Fatalf("submission attachment=%+v err=%v", attached, err)
 		}
 		if events := designAdded(t, st, ctx, delivery.ID, archived.ID); len(events) != 0 {
@@ -925,7 +925,7 @@ func runSubmissionGovernanceArchiveEligibility(t *testing.T, factory SystemDesig
 		// A repeated submission neither duplicates the live pin nor admits the
 		// archived design.
 		again, err := st.AttachSubmissionGovernance(ctx, delivery.ID, "conveyor", paths, attribution)
-		if err != nil || len(again) != 0 {
+		if err != nil || len(again.Attached) != 0 {
 			t.Fatalf("repeat submission attachment=%+v err=%v", again, err)
 		}
 		if live, archivedEvents := designAdded(t, st, ctx, delivery.ID, live.ID), designAdded(t, st, ctx, delivery.ID, archived.ID); len(live) != 1 || len(archivedEvents) != 0 {
@@ -939,7 +939,7 @@ func runSubmissionGovernanceArchiveEligibility(t *testing.T, factory SystemDesig
 		document := createConfirmedDesign(t, st, ctx, "DESIGN-submission-historical", "internal/dispatch/**")
 		attribution := store.SubmissionGovernanceAttribution{WorkOrderID: delivery.ID + "-implement", SessionID: "worker-session"}
 		attached, err := st.AttachSubmissionGovernance(ctx, delivery.ID, "conveyor", paths, attribution)
-		if err != nil || len(attached) != 1 || attached[0].ID != document.ID {
+		if err != nil || len(attached.Attached) != 1 || attached.Attached[0].ID != document.ID {
 			t.Fatalf("submission attachment=%+v err=%v", attached, err)
 		}
 		before := designAdded(t, st, ctx, delivery.ID, document.ID)
@@ -950,7 +950,7 @@ func runSubmissionGovernanceArchiveEligibility(t *testing.T, factory SystemDesig
 			t.Fatal(err)
 		}
 		again, err := st.AttachSubmissionGovernance(ctx, delivery.ID, "conveyor", paths, attribution)
-		if err != nil || len(again) != 0 {
+		if err != nil || len(again.Attached) != 0 {
 			t.Fatalf("post-archive submission attachment=%+v err=%v", again, err)
 		}
 		after := designAdded(t, st, ctx, delivery.ID, document.ID)
@@ -963,6 +963,53 @@ func runSubmissionGovernanceArchiveEligibility(t *testing.T, factory SystemDesig
 		}
 		if len(taskContext.Designs) != 1 || taskContext.Designs[0].ID != document.ID || taskContext.Designs[0].Version != 1 || !taskContext.Designs[0].Archived {
 			t.Fatalf("historical pin context=%+v", taskContext.Designs)
+		}
+	})
+
+	t.Run("submission skip records an event and never attaches", func(t *testing.T) {
+		st, ctx, workspace := factory(t)
+		delivery := createDriftTask(t, st, ctx, workspace, "submission-skip")
+		document := createConfirmedDesign(t, st, ctx, "DESIGN-submission-skip", "internal/dispatch/**")
+		attribution := store.SubmissionGovernanceAttribution{WorkOrderID: delivery.ID + "-implement", SessionID: "worker-session", Skips: map[string]string{document.ID: "invariants do not apply"}}
+		result, err := st.AttachSubmissionGovernance(ctx, delivery.ID, "conveyor", paths, attribution)
+		if err != nil || len(result.Attached) != 0 || len(result.Skipped) != 1 || result.Skipped[0].ID != document.ID || result.Skipped[0].Reason != "invariants do not apply" {
+			t.Fatalf("skip result=%+v err=%v", result, err)
+		}
+		if events := designAdded(t, st, ctx, delivery.ID, document.ID); len(events) != 0 {
+			t.Fatalf("skip attached: %+v", events)
+		}
+		events, err := st.ListTaskDesignContextEvents(ctx, delivery.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		skipped := 0
+		for _, event := range events {
+			if event.Kind != store.TaskContextDesignSkipped {
+				continue
+			}
+			var payload struct {
+				ID            string   `json:"id"`
+				Version       int      `json:"version"`
+				Source        string   `json:"source"`
+				WorkOrderID   string   `json:"work_order_id"`
+				SessionID     string   `json:"session_id"`
+				MatchingPaths []string `json:"matching_paths"`
+				Reason        string   `json:"reason"`
+			}
+			if json.Unmarshal(event.Payload, &payload) != nil {
+				t.Fatalf("payload=%s", event.Payload)
+			}
+			if payload.ID != document.ID || payload.Version != 1 || payload.Source != store.TaskContextSourceSubmissionDiff || payload.WorkOrderID != attribution.WorkOrderID || payload.SessionID != attribution.SessionID || payload.Reason != "invariants do not apply" || !slices.Equal(payload.MatchingPaths, paths) {
+				t.Fatalf("skip payload=%+v", payload)
+			}
+			skipped++
+		}
+		if skipped != 1 {
+			t.Fatalf("skipped events=%d", skipped)
+		}
+		taskContext, err := store.TaskContextForTask(ctx, st, delivery.ID)
+		if err != nil || len(taskContext.Designs) != 0 {
+			t.Fatalf("skip attached in context=%+v err=%v", taskContext, err)
 		}
 	})
 }
@@ -1111,7 +1158,7 @@ func runNoPathSystemDesignConformance(t *testing.T, factory SystemDesignDriftFac
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(attached) != 2 || attached[0].ID != control || attached[1].ID != emptyElsewhere {
+		if len(attached.Attached) != 2 || attached.Attached[0].ID != control || attached.Attached[1].ID != emptyElsewhere {
 			t.Fatalf("conveyor submission attachment=%+v", attached)
 		}
 		for _, id := range []string{noPath, emptyHere} {
@@ -1128,7 +1175,7 @@ func runNoPathSystemDesignConformance(t *testing.T, factory SystemDesignDriftFac
 		}
 		other := createDriftTask(t, st, ctx, workspace, "no-path-submission-other-repository")
 		attached, err = st.AttachSubmissionGovernance(ctx, other.ID, "other", []string{dispatchPath}, store.SubmissionGovernanceAttribution{WorkOrderID: other.ID + "-implement", SessionID: "worker-session"})
-		if err != nil || len(attached) != 1 || attached[0].ID != emptyHere {
+		if err != nil || len(attached.Attached) != 1 || attached.Attached[0].ID != emptyHere {
 			t.Fatalf("other submission attachment=%+v err=%v", attached, err)
 		}
 	})

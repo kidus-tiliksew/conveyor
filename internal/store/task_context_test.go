@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -45,10 +46,10 @@ func TestAttachSubmissionGovernanceIsAdditivePinnedAndAudited(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(attached) != 1 || attached[0].ID != derived.ID || attached[0].Version != derivedVersion.Version {
+	if len(attached.Attached) != 1 || attached.Attached[0].ID != derived.ID || attached.Attached[0].Version != derivedVersion.Version {
 		t.Fatalf("attached=%+v", attached)
 	}
-	if again, repeatErr := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, []string{"internal/workorder/service.go"}, attribution); repeatErr != nil || len(again) != 0 {
+	if again, repeatErr := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, []string{"internal/workorder/service.go"}, attribution); repeatErr != nil || len(again.Attached) != 0 {
 		t.Fatalf("repeat=%+v err=%v", again, repeatErr)
 	}
 	context, err := TaskContextForTask(ctx, st, task.ID)
@@ -80,6 +81,56 @@ func TestAttachSubmissionGovernanceIsAdditivePinnedAndAudited(t *testing.T) {
 	}
 	if derivedEvents != 1 {
 		t.Fatalf("derived events=%d", derivedEvents)
+	}
+}
+
+func TestAttachSubmissionGovernanceRefusesStaleSkip(t *testing.T) {
+	ctx := WithWorkspace(WithActor(t.Context(), SystemActor()), "demo")
+	st := NewMemory()
+	createConfirmed := func(id, path string) {
+		t.Helper()
+		_, version, err := st.CreateSystemDesign(ctx, core.SystemDesign{ID: id, Title: id, Category: "Architecture"}, core.SystemDesignVersion{
+			Content: "# " + id + "\n\n```conveyor:governs\n- repo: app\n  paths:\n    - " + path + "\n```", Origin: core.SystemDesignOriginOperator,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = st.ConfirmSystemDesignVersion(ctx, id, version.Version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	createConfirmed("design-archived", "internal/**")
+	createConfirmed("design-moved", "internal/**")
+	task := core.Task{ID: "stale-skip", Workspace: "demo", Repo: "app", State: core.TaskRunning, CreatedAt: time.Now().UTC()}
+	if err := st.CreateTaskWithDependenciesAndContext(ctx, task, nil, TaskContextInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ArchiveSystemDesign(ctx, "design-archived", "operator", nil); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := st.ProposeSystemDesignVersion(ctx, core.SystemDesignVersion{DocumentID: "design-moved", Content: "# moved\n\n```conveyor:governs\n- repo: app\n  paths:\n    - cmd/**\n```", Origin: core.SystemDesignOriginOperator})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = st.ConfirmSystemDesignVersion(ctx, "design-moved", moved.Version, 1); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"internal/workorder/service.go"}
+	for _, id := range []string{"design-archived", "design-moved"} {
+		before, err := st.ListEvents(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, paths, SubmissionGovernanceAttribution{
+			WorkOrderID: "implement-4", SessionID: "worker", Skips: map[string]string{id: "no longer applies"},
+		})
+		if !errors.Is(err, ErrRefusal) || !strings.Contains(err.Error(), id) {
+			t.Fatalf("skip %s err=%v", id, err)
+		}
+		after, err := st.ListEvents(ctx, task.ID)
+		if err != nil || len(after) != len(before) {
+			t.Fatalf("skip %s wrote events before=%d after=%d err=%v", id, len(before), len(after), err)
+		}
 	}
 }
 
@@ -205,11 +256,21 @@ func TestTaskDesignProvenanceFoldsAttachmentHistory(t *testing.T) {
 		event(TaskContextDesignAdded, "diff-then-operator", ""),
 		{Kind: TaskContextRequirementAdded, Payload: core.JSONPayload(map[string]any{"id": "req-ignored"})},
 		{Kind: TaskContextDesignAdded, Payload: []byte("not json")},
+		{Kind: TaskContextDesignSkipped, Payload: core.JSONPayload(map[string]any{"id": "skipped-keep", "version": 3, "source": TaskContextSourceSubmissionDiff, "reason": "no", "work_order_id": "wo-1", "matching_paths": []string{"a.go"}})},
+		{Kind: TaskContextDesignSkipped, Payload: core.JSONPayload(map[string]any{"id": "skipped-cleared", "version": 1, "reason": "old", "work_order_id": "wo-2"})},
+		event(TaskContextDesignAdded, "skipped-cleared", ""),
+		{Kind: TaskContextDesignAdded, Payload: core.JSONPayload(map[string]any{"id": "diff-kept", "version": 1, "source": TaskContextSourceSubmissionDiff, "matching_paths": []string{"kept.go"}})},
 	})
-	if want := []string{"z-first", "a-second", "diff-then-operator"}; !slices.Equal(got.Attached, want) {
+	if want := []string{"z-first", "a-second", "diff-then-operator", "skipped-cleared"}; !slices.Equal(got.Attached, want) {
 		t.Fatalf("attached=%v want %v", got.Attached, want)
 	}
 	if want := []string{"diff-kept"}; !slices.Equal(got.DiffScoped, want) {
 		t.Fatalf("diff=%v want %v", got.DiffScoped, want)
+	}
+	if paths := got.MatchingPaths["diff-kept"]; !slices.Equal(paths, []string{"kept.go"}) {
+		t.Fatalf("matching=%v", got.MatchingPaths)
+	}
+	if len(got.Skipped) != 1 || got.Skipped[0].ID != "skipped-keep" || got.Skipped[0].Reason != "no" || got.Skipped[0].WorkOrderID != "wo-1" {
+		t.Fatalf("skipped=%+v", got.Skipped)
 	}
 }

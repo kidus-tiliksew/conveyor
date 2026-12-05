@@ -152,6 +152,11 @@ type ImplementationSubmission struct {
 	DocumentationChecked  bool
 	DocumentationEvidence *core.DocumentationGateEvidence
 	ReviewSeats           SubmissionReviewSeats
+	// Governance is the receipt this successful submission returned. It is
+	// written into the submission's work_order.updated payload so a later
+	// replay returns that receipt, not events from a failed attempt. Nil
+	// omits the field; a non-nil empty receipt is recorded as empty.
+	Governance *core.SubmissionGovernanceResult
 	// HeadRisk asks for the submitted head's risk order. When it is set, the
 	// command cancels open risk orders of earlier heads and creates the
 	// head's risk order when it needs one, in the same transaction as the
@@ -186,13 +191,31 @@ func (s SubmissionReviewSeats) normalize() (SubmissionReviewSeats, error) {
 // SubmissionWorkOrderEventPayload is the submission's authority-free
 // work_order.updated payload, with "review_seats" and "review_seats_applied":
 // false appended when the submission records an unused count
-// (feature-review-seat-minimum RS-4).
-func SubmissionWorkOrderEventPayload(order core.WorkOrder, seats SubmissionReviewSeats) json.RawMessage {
+// (feature-review-seat-minimum RS-4). A non-nil governance receipt is
+// appended as "governance", including when both lists are empty.
+func SubmissionWorkOrderEventPayload(order core.WorkOrder, seats SubmissionReviewSeats, governance *core.SubmissionGovernanceResult) json.RawMessage {
 	payload := WorkOrderEventPayload(order)
+	if governance != nil {
+		encoded, err := json.Marshal(normalizeSubmissionGovernanceReceipt(*governance))
+		if err != nil {
+			return payload
+		}
+		payload = core.AppendJSONObjectField(payload, `"governance":`+string(encoded))
+	}
 	if seats.Unused == nil {
 		return payload
 	}
 	return core.AppendJSONObjectField(payload, fmt.Sprintf(`"review_seats":%d,"review_seats_applied":false`, *seats.Unused))
+}
+
+func normalizeSubmissionGovernanceReceipt(result core.SubmissionGovernanceResult) core.SubmissionGovernanceResult {
+	if result.Attached == nil {
+		result.Attached = []core.SubmissionGovernanceCandidate{}
+	}
+	if result.Skipped == nil {
+		result.Skipped = []core.SubmissionGovernanceCandidate{}
+	}
+	return result
 }
 
 // NormalizeImplementationSubmission validates the exact head and documentation
@@ -416,7 +439,7 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 			return core.Job{}, err
 		}
 	}
-	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, core.WorkOrderCmdSubmitForReview); err != nil {
+	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview); err != nil {
 		return core.Job{}, err
 	}
 	if request.DocumentationChecked {
@@ -449,9 +472,9 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 	return job, nil
 }
 
-func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error) {
+func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error) {
 	if _, err := RequireActor(ctx); err != nil {
-		return nil, err
+		return core.SubmissionGovernanceResult{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -459,10 +482,10 @@ func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, reposit
 	workspace := workspaceOrDefault(ctx, "")
 	contextWorkspace, workspaceScoped := WorkspaceFromContext(ctx)
 	if !ok || (workspaceScoped && task.Workspace != contextWorkspace) {
-		return nil, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+		return core.SubmissionGovernanceResult{}, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
 	}
 	if core.TaskTerminal(task.State) {
-		return nil, ErrTaskTerminal
+		return core.SubmissionGovernanceResult{}, ErrTaskTerminal
 	}
 	designs := make([]core.GovernanceDesignContext, 0)
 	for key, document := range m.systemDesigns {
@@ -471,26 +494,23 @@ func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, reposit
 		}
 		versions := m.systemDesignVersions[key]
 		if document.CurrentVersion > len(versions) {
-			return nil, fmt.Errorf("system design %s current version %d is unavailable", document.ID, document.CurrentVersion)
+			return core.SubmissionGovernanceResult{}, fmt.Errorf("system design %s current version %d is unavailable", document.ID, document.CurrentVersion)
 		}
 		version := versions[document.CurrentVersion-1]
 		designs = append(designs, core.GovernanceDesignContext{ID: document.ID, Title: document.Title, Category: document.Category, Version: version.Version, Content: version.Content, Governs: append([]core.GovernedScope(nil), version.Governs...)})
 	}
 	_, active := ActiveTaskContextReferences(m.events[taskID])
-	attached := make([]core.TaskDesignContext, 0)
-	now := time.Now().UTC()
-	for _, match := range core.ResolveGovernedDesigns(designs, repository, changedPaths) {
-		if active[match.Design.ID] > 0 {
-			continue
-		}
-		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: TaskContextDesignAdded, At: now, Payload: core.JSONPayload(map[string]any{
-			"id": match.Design.ID, "version": match.Design.Version, "source": TaskContextSourceSubmissionDiff,
-			"work_order_id": attribution.WorkOrderID, "session_id": attribution.SessionID, "matching_paths": match.MatchingPaths,
-		})})
-		active[match.Design.ID] = match.Design.Version
-		attached = append(attached, core.TaskDesignContext{ID: match.Design.ID, Title: match.Design.Title, Version: match.Design.Version})
+	result, events, err := PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
+	if err != nil {
+		return core.SubmissionGovernanceResult{}, err
 	}
-	return attached, nil
+	now := time.Now().UTC()
+	for _, event := range events {
+		event.TaskID = taskID
+		event.At = now
+		m.appendEventLocked(ctx, event)
+	}
+	return result, nil
 }
 
 func (m *memory) BindTaskApproval(ctx context.Context, id, headSHA string) error {

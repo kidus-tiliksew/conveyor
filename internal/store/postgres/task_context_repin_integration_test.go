@@ -37,10 +37,10 @@ func TestPostgresSubmissionGovernanceAttachmentIntegration(t *testing.T) {
 	}
 	attribution := store.SubmissionGovernanceAttribution{WorkOrderID: "implement-1", SessionID: "worker-1"}
 	attached, err := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, []string{"internal/workorder/service.go"}, attribution)
-	if err != nil || len(attached) != 1 || attached[0].ID != design.ID || attached[0].Version != version.Version {
+	if err != nil || len(attached.Attached) != 1 || attached.Attached[0].ID != design.ID || attached.Attached[0].Version != version.Version {
 		t.Fatalf("attached=%+v err=%v", attached, err)
 	}
-	if repeated, repeatErr := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, []string{"internal/workorder/service.go"}, attribution); repeatErr != nil || len(repeated) != 0 {
+	if repeated, repeatErr := st.AttachSubmissionGovernance(ctx, task.ID, task.Repo, []string{"internal/workorder/service.go"}, attribution); repeatErr != nil || len(repeated.Attached) != 0 {
 		t.Fatalf("repeated=%+v err=%v", repeated, repeatErr)
 	}
 	context, err := store.TaskContextForTask(ctx, st, task.ID)

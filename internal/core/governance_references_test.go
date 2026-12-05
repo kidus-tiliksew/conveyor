@@ -119,6 +119,53 @@ func TestProjectGovernanceReferencesOrdersAndCarriesNoBody(t *testing.T) {
 	}
 }
 
+func TestProjectGovernanceReferencesSkipsStayOutOfDiffAndDropUncovered(t *testing.T) {
+	t.Parallel()
+	snapshot := deliveryFixtureSnapshot()
+	provenance := GovernanceDesignProvenance{
+		DiffScoped:    []string{"e-submitted"},
+		MatchingPaths: map[string][]string{"e-submitted": {"other/x.go"}},
+		Skipped: []GovernanceSkippedDesign{{
+			ID: "b-diff", Version: 5, MatchingPaths: []string{"internal/x.go"}, Reason: "invariants do not apply", WorkOrderID: "implement-1",
+		}},
+	}
+	references := ProjectGovernanceReferences(snapshot, "app", provenance, []string{"internal/x.go"})
+	got := []string{}
+	for _, design := range references.Designs {
+		got = append(got, design.ID+":"+string(design.Group))
+		if design.ID == "b-diff" && design.Group != GovernanceDesignRepository {
+			t.Fatalf("skipped design promoted: %+v", design)
+		}
+		if design.ID == "e-submitted" && (design.Source != SubmissionGovernanceSource || strings.Join(design.MatchingPaths, ",") != "other/x.go") {
+			t.Fatalf("diff-derived reference=%+v", design)
+		}
+		if design.ID == "b-diff" && (design.Source != "" || len(design.MatchingPaths) != 0) {
+			t.Fatalf("skipped design carries diff fields: %+v", design)
+		}
+	}
+	want := []string{"c-attached:diff_scoped", "e-submitted:diff_scoped", "a-repo:repository", "b-diff:repository", "d-attached:repository"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("order=%v want %v", got, want)
+	}
+	if len(references.SkippedDesigns) != 1 || references.SkippedDesigns[0].ID != "b-diff" || references.SkippedDesigns[0].WorkOrderID != "implement-1" || references.SkippedDesigns[0].Reason != "invariants do not apply" {
+		t.Fatalf("skipped=%+v", references.SkippedDesigns)
+	}
+	encoded := jsonForCompare(t, references)
+	for _, forbidden := range []string{"BODY", "CTX", "ALT", "RETIRED"} {
+		if strings.Contains(encoded, forbidden) {
+			t.Fatalf("references carry %q: %s", forbidden, encoded)
+		}
+	}
+	dropped := ProjectGovernanceReferences(snapshot, "app", provenance, []string{"unrelated/x.go"})
+	if len(dropped.SkippedDesigns) != 0 {
+		t.Fatalf("uncovered skip kept: %+v", dropped.SkippedDesigns)
+	}
+	kept := ProjectGovernanceReferences(snapshot, "app", provenance, nil)
+	if len(kept.SkippedDesigns) != 1 || kept.SkippedDesigns[0].ID != "b-diff" {
+		t.Fatalf("nil changedPaths dropped skip: %+v", kept.SkippedDesigns)
+	}
+}
+
 func TestGovernanceEventReferencesHoldIdentityOnly(t *testing.T) {
 	t.Parallel()
 	encoded := jsonForCompare(t, GovernanceEventReferences(deliveryFixtureSnapshot()))

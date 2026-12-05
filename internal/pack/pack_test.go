@@ -242,6 +242,35 @@ func TestGovernanceContractListsDocumentsWithoutBodies(t *testing.T) {
 	}
 }
 
+func TestGovernanceContractRendersMatchingPathsAndSkippedDesigns(t *testing.T) {
+	t.Parallel()
+	references := core.GovernanceReferences{
+		Designs: []core.GovernanceDesignReference{{
+			ID: "design-b", Title: "Title of design-b", Version: 3, Group: core.GovernanceDesignDiffScoped, MatchingPaths: []string{"internal/pack/pack.go"},
+		}},
+		SkippedDesigns: []core.GovernanceSkippedDesign{{
+			ID: "design-skip", Version: 2, MatchingPaths: []string{"internal/skip.go"}, Reason: "invariants\ndo not apply", WorkOrderID: "wo-1",
+		}},
+	}
+	review := RenderGovernanceContract(core.StageReview, references, GovernanceDeliveryMCP)
+	for _, want := range []string{"## Covering the task's diff", "matching paths: internal/pack/pack.go", "## Skipped by the submitting agent", "Check each skip against the matching paths", `- design-skip v2 covering internal/skip.go`, `reason: "invariants do not apply"`} {
+		if !strings.Contains(review, want) {
+			t.Fatalf("review contract missing %q: %s", want, review)
+		}
+	}
+	if strings.Contains(review, "invariants\ndo not apply") {
+		t.Fatalf("skip reason kept a newline: %s", review)
+	}
+	empty := RenderGovernanceContract(core.StageReview, core.GovernanceReferences{SkippedDesigns: references.SkippedDesigns}, GovernanceDeliveryMCP)
+	if !strings.Contains(empty, "## Skipped by the submitting agent") || !strings.Contains(empty, "No confirmed System Design governed this repository") {
+		t.Fatalf("empty-design review lost skip list: %s", empty)
+	}
+	implement := RenderGovernanceContract(core.StageImplement, references, GovernanceDeliveryMCP)
+	if strings.Contains(implement, "Skipped by the submitting agent") {
+		t.Fatalf("implement contract rendered skips: %s", implement)
+	}
+}
+
 func TestGovernanceContractDirectsReadsThroughTheLiveClaim(t *testing.T) {
 	t.Parallel()
 	references := core.ProjectGovernanceReferences(governanceContractFixture(), "conveyor", core.GovernanceDesignProvenance{}, nil)

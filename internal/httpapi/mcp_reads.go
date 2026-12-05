@@ -699,7 +699,7 @@ func mcpReadEvents(events []core.Event, kind string) []any {
 		payload := map[string]json.RawMessage{}
 		// Arbitrary event payloads can carry credentials, setup or transcript data.
 		// Preserve only the context/document identifiers and states needed for investigation.
-		for _, k := range []string{"id", "version", "document_id", "requirement_id", "target_kind", "target_id", "source", "justification", "state", "from", "to", "superseded_by", "cleared_superseded_by", "created_by_event_id", "decision_event_id", "plan_state", "cause"} {
+		for _, k := range []string{"id", "version", "document_id", "requirement_id", "target_kind", "target_id", "source", "justification", "state", "from", "to", "superseded_by", "cleared_superseded_by", "created_by_event_id", "decision_event_id", "plan_state", "cause", "reason", "matching_paths"} {
 			if value, ok := source[k]; ok {
 				var scalar any
 				if json.Unmarshal(value, &scalar) == nil {
@@ -707,7 +707,7 @@ func mcpReadEvents(events []core.Event, kind string) []any {
 					case string, float64, bool, nil:
 						payload[k] = value
 					case []any:
-						if k == "superseded_by" || k == "cleared_superseded_by" {
+						if k == "superseded_by" || k == "cleared_superseded_by" || k == "matching_paths" {
 							var ids []string
 							if json.Unmarshal(value, &ids) == nil {
 								payload[k] = value

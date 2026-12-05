@@ -24,6 +24,8 @@ const submitCredentialRemedy = "set CONVEYOR_GIT_TOKEN, or configure git credent
 
 func submitCmd() *cobra.Command {
 	var reviewSeatsFlag int
+	var governancePreview bool
+	var skipDesigns, attachDesigns []string
 	cmd := &cobra.Command{Use: "submit <task-id>", Short: "Push the task branch, open its pull request locally, and submit for review", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		// --review-seats declares the next round's review seat count only when
 		// set; an invalid count is refused before any credential, template,
@@ -36,6 +38,10 @@ func submitCmd() *cobra.Command {
 			declared := reviewSeatsFlag
 			reviewSeats = &declared
 		}
+		dispositions, err := parseSubmitGovernanceFlags(governancePreview, skipDesigns, attachDesigns)
+		if err != nil {
+			return err
+		}
 		c, err := newClient().withLocalGitCredential()
 		if err != nil {
 			return err
@@ -44,7 +50,7 @@ func submitCmd() *cobra.Command {
 		if err != nil {
 			return err
 		}
-		result, err := c.submitTask(cmd.Context(), args[0], os.Getenv("CONVEYOR_WORK_ORDER_ID"), os.Getenv("CONVEYOR_SESSION_ID"), directory, reviewSeats)
+		result, err := c.submitTaskWith(cmd.Context(), args[0], os.Getenv("CONVEYOR_WORK_ORDER_ID"), os.Getenv("CONVEYOR_SESSION_ID"), directory, reviewSeats, governancePreview, dispositions)
 		if err != nil {
 			return err
 		}
@@ -61,12 +67,45 @@ func submitCmd() *cobra.Command {
 		return json.NewEncoder(cmd.OutOrStdout()).Encode(result)
 	}}
 	cmd.Flags().IntVar(&reviewSeatsFlag, "review-seats", 0, "declare the next review round's seat count (at least the task's seat floor); omitted unless set")
+	cmd.Flags().BoolVar(&governancePreview, "governance-preview", false, "list unattached governs-matched designs without submitting")
+	cmd.Flags().StringArrayVar(&skipDesigns, "skip-design", nil, "skip a candidate as id=reason; repeatable")
+	cmd.Flags().StringArrayVar(&attachDesigns, "attach-design", nil, "attach a candidate by id; repeatable")
 	return cmd
+}
+
+func parseSubmitGovernanceFlags(preview bool, skips, attaches []string) ([]core.SubmissionGovernanceDisposition, error) {
+	if preview && (len(skips) > 0 || len(attaches) > 0) {
+		return nil, fmt.Errorf("--governance-preview cannot be combined with --skip-design or --attach-design")
+	}
+	var out []core.SubmissionGovernanceDisposition
+	for _, raw := range attaches {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, fmt.Errorf("--attach-design requires a design id")
+		}
+		out = append(out, core.SubmissionGovernanceDisposition{DesignID: id, Disposition: core.SubmissionGovernanceAttach})
+	}
+	for _, raw := range skips {
+		id, reason, ok := strings.Cut(raw, "=")
+		id = strings.TrimSpace(id)
+		if !ok || id == "" {
+			return nil, fmt.Errorf("--skip-design requires id=reason")
+		}
+		out = append(out, core.SubmissionGovernanceDisposition{DesignID: id, Disposition: core.SubmissionGovernanceSkip, Reason: reason})
+	}
+	if err := core.ValidateSubmissionGovernanceDispositions(out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // submitTask keeps all forge credentials local. Every potentially credential-
 // bearing diagnostic is scrubbed before returning it to the caller.
 func (c *client) submitTask(ctx context.Context, taskID, orderID, session, directory string, reviewSeats *int) (result map[string]any, retErr error) {
+	return c.submitTaskWith(ctx, taskID, orderID, session, directory, reviewSeats, false, nil)
+}
+
+func (c *client) submitTaskWith(ctx context.Context, taskID, orderID, session, directory string, reviewSeats *int, preview bool, dispositions []core.SubmissionGovernanceDisposition) (result map[string]any, retErr error) {
 	if orderID == "" || session == "" {
 		return nil, fmt.Errorf("CONVEYOR_WORK_ORDER_ID and CONVEYOR_SESSION_ID are required; run from the claimed task session")
 	}
@@ -201,6 +240,12 @@ func (c *client) submitTask(ctx context.Context, taskID, orderID, session, direc
 	request := map[string]any{"session_id": session, "head_sha": head, "workspace_id": c.workspace}
 	if reviewSeats != nil {
 		request["review_seats"] = *reviewSeats
+	}
+	if preview {
+		request["governance_preview"] = true
+	}
+	if len(dispositions) > 0 {
+		request["governance_dispositions"] = dispositions
 	}
 	body, _ := json.Marshal(request)
 	err = c.workerDoContext(ctx, http.MethodPost, endpoint+"/submit-for-review", body, &result, c.token)
