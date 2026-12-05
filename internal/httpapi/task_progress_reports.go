@@ -291,13 +291,15 @@ func (s *Server) getTaskProgressReports(w http.ResponseWriter, r *http.Request) 
 		writeStoreFailure(w, r, err)
 		return
 	}
-	// The order's reports, oldest first by (at, id).
-	var reports []core.Event
-	for _, event := range sortedTaskEvents(events) {
+	// Only the order's nonblank reports are sorted, oldest first by (at, id),
+	// before any paging.
+	var eligible []core.Event
+	for _, event := range events {
 		if reportOrder, ok := progressReportOrder(event); ok && reportOrder == orderID {
-			reports = append(reports, event)
+			eligible = append(eligible, event)
 		}
 	}
+	reports := sortedTaskEvents(eligible)
 	end := len(reports)
 	if beforePresent {
 		anchor := -1

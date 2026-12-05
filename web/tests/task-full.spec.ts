@@ -2466,7 +2466,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
   // B walks one page at a time. The listed reads fail once, and a held read
   // waits for its release.
   const reportReads: string[] = []
-  const failOnce = new Set([`${runningId}:1004`, `${finishedId}:2003`, `${finishedId}:2002`])
+  const failOnce = new Set([`${runningId}:1004`, `${finishedId}:2002`, `${planId}:3003`])
   let hold: { read: string; released: Promise<boolean> } | undefined
   const abortedReads: string[] = []
   page.on('requestfailed', (request) => {
@@ -2576,17 +2576,23 @@ test('the timeline builder keeps each live report in its own card, once', async 
   await previous(cardA).click()
   await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
 
-  // From the closing report, next shows the newest report with no read.
+  // From the closing report, next shows the newest report with no read. The
+  // closing report sits one position before the newest report, so previous
+  // goes back to it with no read either.
   await next(cardB).click()
   await expect(cardB.getByText(stepped.finished['2003'])).toBeVisible()
   await expect(position(cardB)).toHaveText('Report 3 of 3')
   await expect(next(cardB)).toBeDisabled()
+  await previous(cardB).click()
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 2 of 3')
   expect(reportReads).toHaveLength(2)
-  // B's next read fails before the refresh below, so Retry after the refresh
-  // must start from the page that failed.
+  // B holds no report older than its closing report. Its walk reads the page
+  // before the newest report, and the next page fails before the refresh
+  // below, so Retry after the refresh must start from the page that failed.
   await previous(cardB).click()
   await expect(cardB.getByRole('alert')).toContainText('The report store is busy.')
-  await expect(cardB.getByText(stepped.finished['2003'])).toBeVisible()
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
 
   // While a read runs, every control of the entry is disabled.
   let releasePlanRead: (fail: boolean) => void = () => undefined
@@ -2599,7 +2605,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
   // A refresh brings each order a new report and discards no page. C, on its
   // newest report with no closing report, moves to the new one, so its read
   // in flight neither moves it nor shows its failure. A stays on its earlier
-  // report, and B stays on its report although it was the newest.
+  // report, and B stays on its closing report with its failed step.
   releaseRefresh()
   await expect(cardC.getByText(stepped.plan['3003'])).toBeVisible()
   await expect(position(cardC)).toHaveText('Report 3 of 3')
@@ -2610,8 +2616,8 @@ test('the timeline builder keeps each live report in its own card, once', async 
   await expect(previous(cardC)).toBeEnabled()
   await expect(position(cardA)).toHaveText('Report 3 of 5')
   await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
-  await expect(position(cardB)).toHaveText('Report 3 of 4')
-  await expect(cardB.getByText(stepped.finished['2003'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 2 of 4')
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
   await expect(next(cardB)).toBeEnabled()
   await expect(cardB.getByRole('alert')).toContainText('The report store is busy.')
   await previous(cardA).click()
@@ -2620,33 +2626,38 @@ test('the timeline builder keeps each live report in its own card, once', async 
   // from the page that failed, not from the new newest report.
   const readsBeforeRetry = reportReads.length
   await cardB.getByRole('button', { name: 'Retry' }).click()
-  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
-  await expect(position(cardB)).toHaveText('Report 2 of 4')
-  expect(reportReads[readsBeforeRetry]).toBe(`${finishedId}:2003`)
-  // B holds no link from the new newest report, so its next press reads from
-  // the newest report one page at a time until it holds the neighbour. The
-  // second page fails. Next in place of Retry drops the failed step and its
-  // message and steps to a held report with no read.
-  await previous(cardB).click()
-  await expect(cardB.getByRole('alert')).toContainText('The report store is busy.')
-  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
-  await next(cardB).click()
-  await expect(cardB.getByRole('alert')).toHaveCount(0)
-  await expect(position(cardB)).toHaveText('Report 3 of 4')
-  await previous(cardB).click()
-  await expect(position(cardB)).toHaveText('Report 2 of 4')
-  await previous(cardB).click()
+  await expect(cardB.getByText(stepped.finished['2001'])).toBeVisible()
   await expect(position(cardB)).toHaveText('Report 1 of 4')
   await expect(previous(cardB)).toBeDisabled()
+  expect(reportReads[readsBeforeRetry]).toBe(`${finishedId}:2002`)
+  // C keeps its earlier newest report, one position before the new one, so
+  // previous shows it with no read. The next press reads from the newest
+  // report and fails. Next in place of Retry drops the failed step and its
+  // message and steps to the newest report with no read.
+  await previous(cardC).click()
+  await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 2 of 3')
+  await previous(cardC).click()
+  await expect(cardC.getByRole('alert')).toContainText('The report store is busy.')
+  await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
+  await next(cardC).click()
+  await expect(cardC.getByRole('alert')).toHaveCount(0)
+  await expect(position(cardC)).toHaveText('Report 3 of 3')
+  await previous(cardC).click()
+  await expect(position(cardC)).toHaveText('Report 2 of 3')
+  await previous(cardC).click()
+  await expect(cardC.getByText(stepped.plan['3001'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 1 of 3')
+  await expect(previous(cardC)).toBeDisabled()
   expect(reportReads).toEqual([
     `${runningId}:1004`,
     `${runningId}:1004`,
     `${finishedId}:2003`,
+    `${finishedId}:2002`,
     `${planId}:3002`,
-    `${finishedId}:2003`,
-    `${finishedId}:2004`,
     `${finishedId}:2002`,
-    `${finishedId}:2002`,
+    `${planId}:3003`,
+    `${planId}:3003`,
   ])
 
   // At 375 px the cards need no horizontal scroll. With
@@ -2728,6 +2739,9 @@ test('the timeline builder keeps each live report in its own card, once', async 
     stepped: number
     // Every `before` the entry read, in order.
     reads: number[]
+    // After the act, the opposite control goes back to the report shown
+    // after the refresh, with no read.
+    back?: true
   }
   const refreshPairs: RefreshPair[] = [
     // On the newest report. Without a closing report the entry moves to the
@@ -2774,7 +2788,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       after: 4,
       act: 'previous',
       stepped: 3,
-      reads: [4],
+      reads: [],
     },
     {
       pair: 'newest, closing names another',
@@ -2785,7 +2799,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       after: 4,
       act: 'previous',
       stepped: 3,
-      reads: [4],
+      reads: [],
     },
     // On the closing report.
     {
@@ -2906,14 +2920,14 @@ test('the timeline builder keeps each live report in its own card, once', async 
     },
     {
       pair: 'read in flight, latest moves',
-      v1: { total: 4, closing: 3 },
-      v2: { total: 5, closing: 3 },
-      press: ['next', 'previous'],
+      v1: { total: 4, closing: 2 },
+      v2: { total: 5, closing: 2 },
+      press: ['previous'],
       hold: 4,
-      before: 4,
-      after: 4,
+      before: 2,
+      after: 2,
       act: 'release',
-      stepped: 3,
+      stepped: 1,
       reads: [4],
     },
     {
@@ -2978,7 +2992,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       after: 5,
       act: 'previous',
       stepped: 4,
-      reads: [4, 5],
+      reads: [4],
     },
     {
       pair: 'failed read, closing appears',
@@ -3015,6 +3029,71 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'retry',
       stepped: 3,
       reads: [4, 4],
+    },
+    // Each way the entry knows a neighbour without a read: two rows of one
+    // page, a page's first row and its `before` report, the closing report
+    // one position before the newest report, and a newest or closing report
+    // kept after a refresh. Previous and Next both cross the pair with no
+    // read (component-web-task-surfaces invariant 75).
+    {
+      pair: 'held neighbour, two rows of one page',
+      v1: { total: 4 },
+      v2: { total: 4 },
+      press: ['previous', 'previous'],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [4],
+      back: true,
+    },
+    {
+      pair: 'held neighbour, first row and its before report',
+      v1: { total: 4 },
+      v2: { total: 4 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [4],
+      back: true,
+    },
+    {
+      pair: 'held neighbour, closing beside the newest',
+      v1: { total: 3, closing: 2 },
+      v2: { total: 3, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [],
+      back: true,
+    },
+    {
+      pair: 'held neighbour, newest kept after a refresh',
+      v1: { total: 4 },
+      v2: { total: 5 },
+      press: [],
+      before: 4,
+      after: 5,
+      act: 'previous',
+      stepped: 4,
+      reads: [],
+      back: true,
+    },
+    {
+      pair: 'held neighbour, closing kept after a refresh',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 4 },
+      press: [],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [],
+      back: true,
     },
   ]
   const refreshTask = 'report-refresh'
@@ -3144,13 +3223,17 @@ test('the timeline builder keeps each live report in its own card, once', async 
   // The refresh sent no read.
   expect(pairReads).toEqual(readsBeforeRefresh)
   releasePairReads()
-  for (const [row, { pair, v2, act, stepped: report, reads }] of refreshPairs.entries()) {
+  for (const [row, { pair, v2, after, act, stepped: report, reads, back }] of refreshPairs.entries()) {
     const card = pairCard(row)
     if (act === 'retry') await card.getByRole('button', { name: 'Retry' }).click()
     else if (act !== 'release') await (act === 'previous' ? previous : next)(card).click()
     await expectShown(row, report, v2.total)
     await expect(card.getByRole('status'), pair).toHaveCount(0)
     await expect(card.getByRole('alert'), pair).toHaveCount(0)
+    if (back) {
+      await (act === 'previous' ? next : previous)(card).click()
+      await expectShown(row, after, v2.total)
+    }
     expect(pairReads[row], pair).toEqual(reads)
   }
 })

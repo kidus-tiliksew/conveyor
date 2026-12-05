@@ -96,6 +96,7 @@ export function JobProgress({ orderId, progress }: { orderId?: string; progress:
   return (
     <section aria-label="Latest progress report" className="px-4 pb-3" data-job-progress>
       <ProgressReportStepper
+        slot="progress"
         orderId={orderId}
         text={progress}
         print={liveProgressReport}
@@ -124,6 +125,7 @@ const asReported = (text: string) => text
 export function ReportBody({ orderId, text }: { orderId?: string; text: string }) {
   return (
     <ProgressReportStepper
+      slot="body"
       orderId={orderId}
       text={text}
       print={asReported}

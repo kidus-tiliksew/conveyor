@@ -877,6 +877,7 @@ function TimelineRow({
           </div>
           {entry.detail && (
             <ProgressReportStepper
+              slot="detail"
               orderId={entry.detailReport ? entry.order.id : undefined}
               text={entry.detail}
               print={liveProgressReport}
@@ -1336,7 +1337,7 @@ function SeatRow({
       </span>
       {progress && (
         <div className="col-span-full min-w-0">
-          <ProgressReportStepper orderId={seat.order.id} text={progress} print={liveProgressReport}>
+          <ProgressReportStepper slot="seat" orderId={seat.order.id} text={progress} print={liveProgressReport}>
             {(text) => <SeatProgress progress={text} />}
           </ProgressReportStepper>
         </div>
@@ -1706,6 +1707,7 @@ function RiskOrderEntry({
         ) : progress ? (
           <div data-risk-order-body="progress">
             <ProgressReportStepper
+              slot="risk"
               orderId={entry.detailReport ? entry.order.id : undefined}
               text={progress}
               print={liveProgressReport}

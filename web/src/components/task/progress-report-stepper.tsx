@@ -52,6 +52,7 @@ type ReadStatus =
 const emptyHeld = (): HeldReports => ({ reports: new Map(), older: new Map() })
 
 export function ProgressReportStepper({
+  slot,
   orderId,
   text,
   print,
@@ -60,6 +61,9 @@ export function ProgressReportStepper({
   emptyClassName,
   children,
 }: {
+  // The place in the card that prints the report: the body, the progress
+  // slot, an order's detail, a risk card, or a seat.
+  slot: 'body' | 'progress' | 'detail' | 'risk' | 'seat'
   // The order whose reports the entry prints. Without a summary entry for it,
   // or with one report, the entry renders as it does without a stepper.
   orderId?: string
@@ -84,11 +88,12 @@ export function ProgressReportStepper({
         {children(text)}
       </>
     )
-  // A task or workspace change remounts the stepper, which aborts its read
-  // and discards its pages.
+  // The key holds the workspace, the task, the order, and the slot, never the
+  // newest report or the total. A task or workspace change remounts the
+  // stepper, which aborts its read and discards its pages.
   return (
     <SteppedReports
-      key={`${scope.workspace}:${scope.taskId}:${orderId}`}
+      key={`${scope.workspace}:${scope.taskId}:${orderId}:${slot}`}
       workspace={scope.workspace}
       taskId={scope.taskId}
       orderId={orderId}
@@ -197,13 +202,21 @@ function SteppedReports({
   )
 
   // The neighbour of a report in one direction, when the entry holds it.
-  // undefined means unknown; null means there is none.
+  // undefined means unknown; null means there is none. A page links each row
+  // to the next older one, from its `before` report on. A report one position
+  // before the newest report, whether the closing report, a report kept after
+  // a refresh, or a page row, is the newest report's neighbour in both
+  // directions.
   const neighbour = (state: HeldReports, current: TaskProgressReportSummary, from: string, direction: Direction) => {
     const position = known(state, from, current)?.position
     if (direction === 'previous') {
       if (position === 1) return null
       const older = state.older.get(from)
-      return older === undefined ? undefined : older
+      if (older !== undefined) return older
+      if (from !== current.latest_event_id) return undefined
+      if (current.closing?.position === current.total - 1) return current.closing.event_id
+      for (const [id, report] of state.reports) if (report.position === current.total - 1) return id
+      return undefined
     }
     if (from === current.latest_event_id) return null
     for (const [id, older] of state.older) if (older === from) return id
