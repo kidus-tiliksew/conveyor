@@ -24,12 +24,13 @@ const eventPageBindAttempts = 4
 
 // eventsPageETag is the strong tag for GET /v1/tasks/{id}/events. It includes
 // the page, the captured redaction snapshot, and the store's
-// EventPageRevision. It does not hash the body. conditional is false when the
-// store cannot report a revision, so a missing revision never admits a 304.
+// EventPageRevision. It does not hash the body. A store that cannot report a
+// revision gets no tag: a zero revision would not change when the page does.
+// conditional is false in that case, so a missing revision never admits a 304.
 func (s *Server) eventsPageETag(ctx context.Context, taskID string, page listPage, snap redact.RedactionSnapshot) (tag string, conditional bool, err error) {
 	reviser, ok := s.Store.(store.EventPageReviser)
 	if !ok {
-		return eventsPageTag(page, snap, store.EventPageRevision{}), false, nil
+		return "", false, nil
 	}
 	revision, err := reviser.EventPageRevision(ctx, taskID)
 	if err != nil {

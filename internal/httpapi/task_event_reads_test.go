@@ -179,6 +179,10 @@ func (s *staticKeySource) ListGitHubAppKeysForRedaction(context.Context) ([]stri
 
 type storeWithoutRevision struct{ store.Store }
 
+// EventPageRevision shadows the embedded method so this store does not
+// implement EventPageReviser.
+func (storeWithoutRevision) EventPageRevision() {}
+
 func TestEventsPageETagFollowsReloadedKeys(t *testing.T) {
 	redact.BumpGitHubAppKeyGeneration()
 	t.Cleanup(redact.BumpGitHubAppKeyGeneration)
@@ -224,7 +228,7 @@ func TestEventsPageETagKeepsCapturedSnapshot(t *testing.T) {
 	request.Header.Set("If-None-Match", tag)
 	raced := httptest.NewRecorder()
 	h.handler.ServeHTTP(raced, request)
-	if raced.Code != http.StatusOK || raced.Header().Get("ETag") != tag {
+	if raced.Code != http.StatusOK || raced.Header().Get("ETag") == "" || raced.Header().Get("ETag") == tag {
 		t.Fatalf("raced status=%d tag=%q captured=%q", raced.Code, raced.Header().Get("ETag"), tag)
 	}
 	eventsETagProbe = nil
@@ -239,17 +243,46 @@ func TestEventsPageSkipsConditionalWithoutRevision(t *testing.T) {
 	seedSnapshotTask(t, base, "etag-norev-task")
 	h := newHistoryHarness(t, &storeWithoutRevision{Store: base})
 	first := h.get(historyTokenA, "/v1/tasks/etag-norev-task/events")
-	tag := first.Header().Get("ETag")
-	if first.Code != http.StatusOK || tag == "" {
-		t.Fatalf("first GET status=%d tag=%q", first.Code, tag)
+	if first.Code != http.StatusOK || first.Header().Get("ETag") != "" || first.Body.Len() == 0 {
+		t.Fatalf("first GET status=%d tag=%q body=%d", first.Code, first.Header().Get("ETag"), first.Body.Len())
 	}
-	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-norev-task/events?workspace_id="+historyWorkspace, nil)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
+	if err := base.AppendEvent(ctx, core.Event{TaskID: "etag-norev-task", Kind: "work_order.updated", ActorID: "system:dispatcher", ActorRole: core.ActorSystem, At: historyEpoch.Add(time.Second), Payload: json.RawMessage(`{"id":"wo-appended"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	second := h.get(historyTokenA, "/v1/tasks/etag-norev-task/events")
+	if second.Code != http.StatusOK || second.Header().Get("ETag") != "" || second.Body.String() == first.Body.String() || !strings.Contains(second.Body.String(), "wo-appended") {
+		t.Fatalf("appended status=%d tag=%q same=%t body=%s", second.Code, second.Header().Get("ETag"), second.Body.String() == first.Body.String(), second.Body.String())
+	}
+}
+
+func TestEventsPageETagFollowsRegistryMoveDuringRead(t *testing.T) {
+	redact.BumpGitHubAppKeyGeneration()
+	t.Cleanup(func() {
+		eventsETagProbe = nil
+		redact.BumpGitHubAppKeyGeneration()
+	})
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-live-registry")
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
+	const marker = "events-etag-live-marker"
+	if err := base.AppendEvent(ctx, core.Event{TaskID: "etag-live-registry", Kind: "work_order.updated", ActorID: "system:dispatcher", ActorRole: core.ActorSystem, At: historyEpoch.Add(time.Second), Payload: json.RawMessage(`{"note":"` + marker + `"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	h := newHistoryHarness(t, base)
+	first := h.get(historyTokenA, "/v1/tasks/etag-live-registry/events")
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag == "" || !strings.Contains(first.Body.String(), marker) {
+		t.Fatalf("first GET status=%d tag=%q body=%s", first.Code, tag, first.Body.String())
+	}
+	eventsETagProbe = func() { redact.RegisterSecret(marker, time.Time{}) }
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-live-registry/events?workspace_id="+historyWorkspace, nil)
 	request.Header.Set("Authorization", "Bearer "+historyTokenA)
 	request.Header.Set("If-None-Match", tag)
-	second := httptest.NewRecorder()
-	h.handler.ServeHTTP(second, request)
-	if second.Code != http.StatusOK || second.Body.Len() == 0 {
-		t.Fatalf("missing revision status=%d body=%s", second.Code, second.Body.String())
+	raced := httptest.NewRecorder()
+	h.handler.ServeHTTP(raced, request)
+	if raced.Code != http.StatusOK || raced.Header().Get("ETag") == "" || raced.Header().Get("ETag") == tag || strings.Contains(raced.Body.String(), marker) || !strings.Contains(raced.Body.String(), "[REDACTED:exact]") {
+		t.Fatalf("raced status=%d tag=%q captured=%q body=%s", raced.Code, raced.Header().Get("ETag"), tag, raced.Body.String())
 	}
 }
 
