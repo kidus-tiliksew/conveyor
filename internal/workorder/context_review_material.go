@@ -14,6 +14,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 const (
@@ -168,18 +169,41 @@ type cachedReviewDiff struct {
 }
 
 // cachedReviewDiff returns one comparison, fetching it at most once per
-// repository and SHA pair. An error or a diff over the 25 MiB limit is not
-// stored.
+// repository and SHA pair. Access is checked before a hit and before a miss,
+// so a later denial, a disconnected App, or a replaced installation returns
+// no text. The checked forge context is reused for the fetch. An error or a
+// diff over the 25 MiB limit is not stored.
 func (s *Service) cachedReviewDiff(ctx context.Context, repo, baseline, head string) (string, error) {
+	checked, err := s.reviewDiffAccess(ctx, repo)
+	if err != nil {
+		return "", err
+	}
 	if diff, ok := s.lookupCachedReviewDiff(repo, baseline, head); ok {
 		return diff, nil
 	}
-	diff, err := s.reviewDiffBetween(ctx, repo, baseline, head)
+	diff, err := s.fetchReviewDiff(checked, repo, baseline, head)
 	if err != nil || len(diff) > 25<<20 {
 		return diff, err
 	}
 	s.storeCachedReviewDiff(repo, baseline, head, diff)
 	return diff, nil
+}
+
+// reviewDiffAccess resolves the workspace GitHub App before comparison text
+// leaves this process. A test that injects ReviewDiffBetween and installs no
+// App has no forge identity to check.
+func (s *Service) reviewDiffAccess(ctx context.Context, repo string) (context.Context, error) {
+	if s.ReviewDiffBetween != nil && s.GitHubApps == nil && s.WorkspaceGitHubApps == nil {
+		return ctx, nil
+	}
+	return s.workspaceForgeContext(ctx, repo)
+}
+
+func (s *Service) fetchReviewDiff(ctx context.Context, repo, baseline, head string) (string, error) {
+	if s.ReviewDiffBetween != nil {
+		return s.ReviewDiffBetween(ctx, repo, baseline, head)
+	}
+	return github.DiffBetween(ctx, repo, baseline, head)
 }
 
 func (s *Service) lookupCachedReviewDiff(repo, baseline, head string) (string, bool) {
@@ -202,9 +226,16 @@ func (s *Service) storeCachedReviewDiff(repo, baseline, head, diff string) {
 		}
 	}
 	s.reviewDiffCache = append(s.reviewDiffCache, cachedReviewDiff{repo: repo, baseline: baseline, head: head, diff: diff})
-	if len(s.reviewDiffCache) > reviewDiffCacheLimit {
-		s.reviewDiffCache = s.reviewDiffCache[len(s.reviewDiffCache)-reviewDiffCacheLimit:]
+	if len(s.reviewDiffCache) <= reviewDiffCacheLimit {
+		return
 	}
+	excess := len(s.reviewDiffCache) - reviewDiffCacheLimit
+	for i := range s.reviewDiffCache[:excess] {
+		s.reviewDiffCache[i] = cachedReviewDiff{}
+	}
+	kept := make([]cachedReviewDiff, reviewDiffCacheLimit)
+	copy(kept, s.reviewDiffCache[excess:])
+	s.reviewDiffCache = kept
 }
 
 // ForgetCachedReviewDiff drops the process-local comparison cache. A test that
