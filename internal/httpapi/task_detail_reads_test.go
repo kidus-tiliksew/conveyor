@@ -144,7 +144,7 @@ func (c *taskDetailCountingStore) ArchiveSystemDesign(a0 context.Context, a1 str
 	return c.Store.ArchiveSystemDesign(a0, a1, a2, a3)
 }
 
-func (c *taskDetailCountingStore) AttachSubmissionGovernance(a0 context.Context, a1 string, a2 string, a3 []string, a4 store.SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error) {
+func (c *taskDetailCountingStore) AttachSubmissionGovernance(a0 context.Context, a1 string, a2 string, a3 []string, a4 store.SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error) {
 	c.count("AttachSubmissionGovernance")
 	return c.Store.AttachSubmissionGovernance(a0, a1, a2, a3, a4)
 }

@@ -109,7 +109,7 @@ func (m *memory) ListTaskDesignContextEvents(ctx context.Context, taskID string)
 	}
 	design := []core.Event{}
 	for _, event := range m.events[taskID] {
-		if event.Kind == TaskContextDesignAdded || event.Kind == TaskContextDesignRemoved {
+		if event.Kind == TaskContextDesignAdded || event.Kind == TaskContextDesignRemoved || event.Kind == TaskContextDesignSkipped {
 			design = append(design, event)
 		}
 	}

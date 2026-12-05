@@ -449,9 +449,9 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 	return job, nil
 }
 
-func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error) {
+func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error) {
 	if _, err := RequireActor(ctx); err != nil {
-		return nil, err
+		return core.SubmissionGovernanceResult{}, err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -459,10 +459,10 @@ func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, reposit
 	workspace := workspaceOrDefault(ctx, "")
 	contextWorkspace, workspaceScoped := WorkspaceFromContext(ctx)
 	if !ok || (workspaceScoped && task.Workspace != contextWorkspace) {
-		return nil, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+		return core.SubmissionGovernanceResult{}, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
 	}
 	if core.TaskTerminal(task.State) {
-		return nil, ErrTaskTerminal
+		return core.SubmissionGovernanceResult{}, ErrTaskTerminal
 	}
 	designs := make([]core.GovernanceDesignContext, 0)
 	for key, document := range m.systemDesigns {
@@ -471,26 +471,20 @@ func (m *memory) AttachSubmissionGovernance(ctx context.Context, taskID, reposit
 		}
 		versions := m.systemDesignVersions[key]
 		if document.CurrentVersion > len(versions) {
-			return nil, fmt.Errorf("system design %s current version %d is unavailable", document.ID, document.CurrentVersion)
+			return core.SubmissionGovernanceResult{}, fmt.Errorf("system design %s current version %d is unavailable", document.ID, document.CurrentVersion)
 		}
 		version := versions[document.CurrentVersion-1]
 		designs = append(designs, core.GovernanceDesignContext{ID: document.ID, Title: document.Title, Category: document.Category, Version: version.Version, Content: version.Content, Governs: append([]core.GovernedScope(nil), version.Governs...)})
 	}
 	_, active := ActiveTaskContextReferences(m.events[taskID])
-	attached := make([]core.TaskDesignContext, 0)
+	result, events := PlanSubmissionGovernance(core.ResolveGovernedDesigns(designs, repository, changedPaths), active, attribution)
 	now := time.Now().UTC()
-	for _, match := range core.ResolveGovernedDesigns(designs, repository, changedPaths) {
-		if active[match.Design.ID] > 0 {
-			continue
-		}
-		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: TaskContextDesignAdded, At: now, Payload: core.JSONPayload(map[string]any{
-			"id": match.Design.ID, "version": match.Design.Version, "source": TaskContextSourceSubmissionDiff,
-			"work_order_id": attribution.WorkOrderID, "session_id": attribution.SessionID, "matching_paths": match.MatchingPaths,
-		})})
-		active[match.Design.ID] = match.Design.Version
-		attached = append(attached, core.TaskDesignContext{ID: match.Design.ID, Title: match.Design.Title, Version: match.Design.Version})
+	for _, event := range events {
+		event.TaskID = taskID
+		event.At = now
+		m.appendEventLocked(ctx, event)
 	}
-	return attached, nil
+	return result, nil
 }
 
 func (m *memory) BindTaskApproval(ctx context.Context, id, headSHA string) error {

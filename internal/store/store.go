@@ -160,7 +160,7 @@ type TaskStore interface {
 	ListTaskContextProposals(ctx context.Context, taskID string, state core.TaskContextProposalState) ([]core.TaskContextProposal, error)
 	// AttachSubmissionGovernance atomically resolves current confirmed scopes
 	// and appends only missing design pins before review dispatch (AC-5.1–AC-5.4).
-	AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error)
+	AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error)
 	ListCheckpointContextCandidates(ctx context.Context, requirementID string) ([]CheckpointContextCandidate, error)
 	GetTask(ctx context.Context, id string) (core.Task, error)
 	// GetTaskRepository returns one task's repository name in the selected
@@ -604,10 +604,11 @@ type ActivityStore interface {
 	// projection, so a single-task context read never transfers the task's
 	// unrelated history (component-task-lifecycle invariant 53).
 	ListTaskContextEvents(ctx context.Context, taskID string) ([]core.Event, error)
-	// ListTaskDesignContextEvents returns only the design attachment and
-	// removal kinds, TaskDesignContextEventKinds, in ListEvents order with
-	// the compact payload, so a delivery that folds TaskDesignProvenance never
-	// transfers the task's whole timeline (component-work-orders invariant 24).
+	// ListTaskDesignContextEvents returns only the design attachment,
+	// removal, and skip kinds, TaskDesignContextEventKinds, in ListEvents
+	// order with the compact payload, so a delivery that folds
+	// TaskDesignProvenance never transfers the task's whole timeline
+	// (component-work-orders invariant 24).
 	ListTaskDesignContextEvents(ctx context.Context, taskID string) ([]core.Event, error)
 	// ListFactoryActs returns the workspace factory log, newest first, after the
 	// Go filter. The query may only narrow candidates.

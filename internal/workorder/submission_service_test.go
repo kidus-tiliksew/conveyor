@@ -108,8 +108,8 @@ type failingSubmissionGovernanceStore struct {
 	err error
 }
 
-func (s failingSubmissionGovernanceStore) AttachSubmissionGovernance(context.Context, string, string, []string, store.SubmissionGovernanceAttribution) ([]core.TaskDesignContext, error) {
-	return nil, s.err
+func (s failingSubmissionGovernanceStore) AttachSubmissionGovernance(context.Context, string, string, []string, store.SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error) {
+	return core.SubmissionGovernanceResult{}, s.err
 }
 
 func TestSubmitForReviewGovernanceFailuresPrecedeReviewSideEffects(t *testing.T) {
@@ -1531,7 +1531,7 @@ func TestConflictFixSubmissionReplayAfterCompleteHandoffWritesNothing(t *testing
 func TestConflictFixSubmissionReviewSeatsReplayWritesNothing(t *testing.T) {
 	f := newConflictSubmission(t, config.PolicyContract{})
 	declared := 2
-	first, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", &declared)
+	first, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", &declared, nil)
 	if err != nil || first["review_seats"] != 2 || first["review_seats_applied"] != true {
 		t.Fatalf("first=%v err=%v", first, err)
 	}
@@ -1542,7 +1542,7 @@ func TestConflictFixSubmissionReviewSeatsReplayWritesNothing(t *testing.T) {
 	}
 	events, reads := f.eventCount(t), f.reads
 	other := 5
-	replay, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", &other)
+	replay, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", &other, nil)
 	if err != nil || replay["replayed"] != true || replay["review_seats"] != 2 || replay["review_seats_applied"] != true {
 		t.Fatalf("replay=%v err=%v", replay, err)
 	}

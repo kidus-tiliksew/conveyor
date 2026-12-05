@@ -114,6 +114,7 @@ func TestDocumentationAbsentSubmissionAndReviewUnchanged(t *testing.T) {
 		"review_execution":  config.ExecutionMCP,
 		"await_review":      true,
 		"context_freshness": core.ContextFreshness{SelectionSchema: 1, ComparisonStatus: "unavailable", Diagnostic: "refresh_unavailable"},
+		"governance":        core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}},
 	}
 	if err != nil || !reflect.DeepEqual(result, want) {
 		t.Fatalf("legacy receipt=%+v want=%+v err=%v", result, want, err)

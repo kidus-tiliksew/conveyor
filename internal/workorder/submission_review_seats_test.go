@@ -106,7 +106,7 @@ func (f *reviewSeatsFixture) plan(t *testing.T, count *int, approve bool) {
 }
 
 func (f *reviewSeatsFixture) submit(seats *int) (map[string]any, error) {
-	return f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, reviewSeatsSession, reviewSeatsHead, seats)
+	return f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, reviewSeatsSession, reviewSeatsHead, seats, nil)
 }
 
 // reviewSeatsState is every durable surface a refused submission must leave
@@ -484,11 +484,11 @@ func TestSubmitForReviewReviewSeatsRefreshUnused(t *testing.T) {
 	}
 	events := f.eventCount(t)
 	var refusal *ReviewSeatsBelowFloorError
-	if _, err = f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", intPtr(2)); !errors.As(err, &refusal) || refusal.SeatFloor != 3 || refusal.PlannedSeatCount != 3 {
+	if _, err = f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", intPtr(2), nil); !errors.As(err, &refusal) || refusal.SeatFloor != 3 || refusal.PlannedSeatCount != 3 {
 		t.Fatalf("below-floor refresh completion err=%v", err)
 	}
 	f.assertUntouched(t, events, core.TaskQueued)
-	result, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", intPtr(4))
+	result, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", intPtr(4), nil)
 	if err != nil || result["refresh_already_dispatched"] != true || result["review_seats"] != 4 || result["review_seats_applied"] != false {
 		t.Fatalf("refresh completion=%+v err=%v", result, err)
 	}
@@ -530,7 +530,7 @@ func TestSubmitForReviewReviewSeatsRefreshUnused(t *testing.T) {
 	// The replay reports the recorded unused count, ignores a new count,
 	// and writes nothing.
 	events = f.eventCount(t)
-	replayed, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", intPtr(9))
+	replayed, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.order.ID, "fixer", "fix-head", intPtr(9), nil)
 	if err != nil || replayed["replayed"] != true || replayed["review_seats"] != 4 || replayed["review_seats_applied"] != false || f.eventCount(t) != events {
 		t.Fatalf("refresh replay=%+v err=%v", replayed, err)
 	}
@@ -555,10 +555,10 @@ func TestSubmitForReviewReviewSeatsReplay(t *testing.T) {
 	if after := f.state(t); !reflect.DeepEqual(before, after) {
 		t.Fatalf("replay changed state:\nbefore=%+v\nafter=%+v", before, after)
 	}
-	if _, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, reviewSeatsSession, "other-head", intPtr(5)); err == nil || !strings.Contains(err.Error(), "only that head replays") {
+	if _, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, reviewSeatsSession, "other-head", intPtr(5), nil); err == nil || !strings.Contains(err.Error(), "only that head replays") {
 		t.Fatalf("changed-head replay err=%v", err)
 	}
-	if _, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, "foreign-session", reviewSeatsHead, intPtr(5)); err == nil || !strings.Contains(err.Error(), "another session") {
+	if _, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, "foreign-session", reviewSeatsHead, intPtr(5), nil); err == nil || !strings.Contains(err.Error(), "another session") {
 		t.Fatalf("foreign-session replay err=%v", err)
 	}
 	if after := f.state(t); !reflect.DeepEqual(before, after) {

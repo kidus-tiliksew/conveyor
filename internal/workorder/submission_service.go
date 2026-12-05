@@ -28,12 +28,13 @@ var submissionPRHeadBackoff = []time.Duration{100 * time.Millisecond, 200 * time
 // review seat count; SubmitForReviewWithReviewSeats takes one
 // (feature-review-seat-minimum RS-4).
 func (s *Service) SubmitForReview(ctx context.Context, id, session, headSHA string) (map[string]any, error) {
-	return s.SubmitForReviewWithReviewSeats(ctx, id, session, headSHA, nil)
+	return s.SubmitForReviewWithReviewSeats(ctx, id, session, headSHA, nil, nil)
 }
 
 // SubmitForReviewWithReviewSeats is SubmitForReview with an optional declared
-// review seat count; nil declares none (feature-review-seat-minimum RS-4).
-func (s *Service) SubmitForReviewWithReviewSeats(ctx context.Context, id, session, headSHA string, reviewSeats *int) (map[string]any, error) {
+// review seat count and optional governance dispositions; nil declares none
+// (feature-review-seat-minimum RS-4; req-task-centric-delivery AC-6.2).
+func (s *Service) SubmitForReviewWithReviewSeats(ctx context.Context, id, session, headSHA string, reviewSeats *int, dispositions []core.SubmissionGovernanceDisposition) (map[string]any, error) {
 	if reviewSeats != nil {
 		declared := *reviewSeats
 		reviewSeats = &declared
@@ -45,7 +46,7 @@ func (s *Service) SubmitForReviewWithReviewSeats(ctx context.Context, id, sessio
 	var result map[string]any
 	err = s.Store.WithTaskSideEffectLock(ctx, order.TaskID, func(ctx context.Context) error {
 		var submitErr error
-		result, submitErr = s.submitForReviewLocked(ctx, id, session, headSHA, reviewSeats)
+		result, submitErr = s.submitForReviewLocked(ctx, id, session, headSHA, reviewSeats, dispositions)
 		return submitErr
 	})
 	if err == nil && s.Dispatcher != nil {
@@ -79,7 +80,7 @@ func (s *Service) admitSubmission(ctx context.Context, id, session, headSHA stri
 	return order, false, err
 }
 
-func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSHA string, reviewSeats *int) (map[string]any, error) {
+func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSHA string, reviewSeats *int, dispositions []core.SubmissionGovernanceDisposition) (map[string]any, error) {
 	order, replay, err := s.admitSubmission(ctx, id, session, headSHA)
 	if err != nil {
 		return nil, err
@@ -114,12 +115,18 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if err = s.admitReviewSeats(ctx, cfg, task, reviewSeats); err != nil {
 		return nil, err
 	}
+	if err = core.ValidateSubmissionGovernanceDispositions(dispositions); err != nil {
+		return nil, store.Refuse(err)
+	}
 	// A refresh already dispatched for this exact conflict-fix head owns the
 	// review; the order and its own job complete once without repeating any
 	// PR, context, stale-approval, stage, or dispatch effect.
 	if refresh, ok, refreshErr := s.dispatchedConflictRefresh(ctx, task, order, headSHA); refreshErr != nil {
 		return nil, refreshErr
 	} else if ok {
+		if len(dispositions) > 0 {
+			return nil, store.Refusef("governance dispositions are refused on a completing conflict-fix refresh")
+		}
 		documentation, checked, gateErr := s.dispatchedRefreshDocumentationAdmission(ctx, cfg, task, headSHA)
 		if gateErr != nil {
 			return nil, gateErr
@@ -189,32 +196,16 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			return nil, err
 		}
 	}
-	comparisonTask := task
-	comparisonTask.ReviewedHeadSHA = headSHA
-	if target.Base.SHA != "" {
-		comparisonTask.BaseBranch = target.Base.SHA
-	}
-	// Diff-derived authority must be complete before the first PR, task-stage,
-	// or review-dispatch side effect (req-task-centric-delivery REQ-6/AC-6.1–AC-6.4).
-	governance, err := s.Store.ListGovernanceDesigns(ctx, task.Repo)
+	read, err := s.readSubmissionGovernancePaths(ctx, forgeCtx, cfg, task, repo, headSHA, target.Base.SHA)
 	if err != nil {
-		return nil, fmt.Errorf("resolve submission governance: %w", err)
+		return nil, err
 	}
-	changedPaths := s.SubmissionChangedPaths
-	if changedPaths == nil && s.Dispatcher != nil {
-		changedPaths = s.Dispatcher.ReviewChangedPaths
-	}
-	if changedPaths == nil {
-		changedPaths = dispatch.ReviewBranchChangedPaths
-	}
-	var paths []string
-	pathsRead := false
-	if len(governance) > 0 || repo.GitHub != "" {
-		var pathErr error
-		paths, pathErr = changedPaths(forgeCtx, cfg, comparisonTask)
-		if pathErr != nil {
-			return nil, store.Refuse(fmt.Errorf("resolve submission diff changed paths: %w", pathErr))
-		}
+	comparisonTask := read.comparisonTask
+	governance := read.designs
+	changedPaths := read.changedPaths
+	paths := read.paths
+	pathsRead := read.read
+	if pathsRead {
 		if repo.GitHub != "" {
 			diff, diffErr := s.reviewDiffBetween(ctx, repo.GitHub, comparisonTask.BaseBranch, headSHA)
 			if diffErr != nil {
@@ -231,8 +222,21 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 				return nil, err
 			}
 		}
-		pathsRead = true
 	}
+	candidates := []core.SubmissionGovernanceCandidate{}
+	if pathsRead {
+		events, eventErr := s.Store.ListTaskDesignContextEvents(ctx, task.ID)
+		if eventErr != nil {
+			return nil, eventErr
+		}
+		_, active := store.ActiveTaskContextReferences(events)
+		candidates = core.SubmissionGovernanceCandidates(core.ResolveGovernedDesigns(governance, task.Repo, paths), active)
+	}
+	if err = core.ValidateSubmissionGovernanceCandidateMembership(dispositions, candidates); err != nil {
+		return nil, store.Refuse(err)
+	}
+	// Membership is checked before every submission side effect
+	// (req-task-centric-delivery AC-6.2).
 	// The head's path minimums are recorded before the first handoff write.
 	// A risk read that fails gives high and never refuses the submission
 	// (req-risk-based-review AC-5.1, AC-5.4; component-submission-merge
@@ -266,8 +270,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			return nil, err
 		}
 	}
+	governanceResult := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
 	if pathsRead {
-		if _, err = s.Store.AttachSubmissionGovernance(ctx, task.ID, task.Repo, paths, store.SubmissionGovernanceAttribution{WorkOrderID: order.ID, SessionID: session}); err != nil {
+		if governanceResult, err = s.Store.AttachSubmissionGovernance(ctx, task.ID, task.Repo, paths, store.SubmissionGovernanceAttribution{WorkOrderID: order.ID, SessionID: session, Skips: core.SubmissionGovernanceSkipReasons(dispositions)}); err != nil {
 			return nil, fmt.Errorf("attach submission governance: %w", err)
 		}
 	}
@@ -339,7 +344,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	// for a verdict here (DEC-132(2)).
 	reviewExecution := cfg.Routing.Stages["review"].Execution
 	s.Dispatcher.Enqueue(ctx, task.ID)
-	result := map[string]any{"pr_url": prURL, "review_execution": reviewExecution, "await_review": true, "context_freshness": freshness}
+	result := map[string]any{"pr_url": prURL, "review_execution": reviewExecution, "await_review": true, "context_freshness": freshness, "governance": governanceResult}
 	if nextStage == core.StageVerify {
 		result["next_stage"] = nextStage
 	}
@@ -349,6 +354,155 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		result["risk_work_order_id"] = riskWorkOrderID
 	}
 	return withReviewSeatsResult(result, reviewSeats, true), nil
+}
+
+type submissionGovernanceRead struct {
+	comparisonTask core.Task
+	designs        []core.GovernanceDesignContext
+	changedPaths   func(context.Context, *config.Config, core.Task) ([]string, error)
+	paths          []string
+	read           bool
+}
+
+func (s *Service) submissionChangedPathResolver() func(context.Context, *config.Config, core.Task) ([]string, error) {
+	changedPaths := s.SubmissionChangedPaths
+	if changedPaths == nil && s.Dispatcher != nil {
+		changedPaths = s.Dispatcher.ReviewChangedPaths
+	}
+	if changedPaths == nil {
+		changedPaths = dispatch.ReviewBranchChangedPaths
+	}
+	return changedPaths
+}
+
+func (s *Service) readSubmissionGovernancePaths(ctx, forgeCtx context.Context, cfg *config.Config, task core.Task, repo config.Repo, headSHA, baseSHA string) (submissionGovernanceRead, error) {
+	comparisonTask := task
+	comparisonTask.ReviewedHeadSHA = headSHA
+	if baseSHA != "" {
+		comparisonTask.BaseBranch = baseSHA
+	}
+	designs, err := s.Store.ListGovernanceDesigns(ctx, task.Repo)
+	if err != nil {
+		return submissionGovernanceRead{}, fmt.Errorf("resolve submission governance: %w", err)
+	}
+	changedPaths := s.submissionChangedPathResolver()
+	out := submissionGovernanceRead{comparisonTask: comparisonTask, designs: designs, changedPaths: changedPaths}
+	if len(designs) == 0 && repo.GitHub == "" {
+		return out, nil
+	}
+	paths, pathErr := changedPaths(forgeCtx, cfg, comparisonTask)
+	if pathErr != nil {
+		return submissionGovernanceRead{}, store.Refuse(fmt.Errorf("resolve submission diff changed paths: %w", pathErr))
+	}
+	out.paths = paths
+	out.read = true
+	return out, nil
+}
+
+// PreviewSubmissionGovernance lists unattached governs-matched designs for the
+// claimed implement head without writing (req-task-centric-delivery AC-6.1).
+func (s *Service) PreviewSubmissionGovernance(ctx context.Context, id, session, headSHA string) (map[string]any, error) {
+	order, err := s.authorized(ctx, id, session)
+	if err != nil {
+		return nil, err
+	}
+	if order.Stage != core.StageImplement {
+		return nil, store.Refusef("work order %s is not implement", id)
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	if headSHA == "" {
+		return nil, store.Refusef("head_sha is required")
+	}
+	if err = s.enforce(ctx, order); err != nil {
+		return nil, err
+	}
+	task, err := s.Store.GetTask(ctx, order.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := s.config(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if task.SetupContract.HasFrozenPolicy() {
+		cfg = cfg.WithPolicy(task.SetupContract)
+	}
+	repo, ok := cfg.Repo(task.Repo)
+	if !ok {
+		return nil, store.Refusef("repo %s not found", task.Repo)
+	}
+	var target github.SubmissionPullRequest
+	forgeCtx := ctx
+	if repo.GitHub != "" {
+		lookup := s.SubmissionPR
+		if lookup == nil {
+			forgeCtx, err = s.workspaceForgeContext(ctx, repo.GitHub)
+			if err != nil {
+				return nil, store.Refuse(err)
+			}
+			lookup = github.SubmissionPRForBranch
+		}
+		target, err = s.observeSubmissionPR(ctx, forgeCtx, lookup, repo.GitHub, task.Branch, task.BaseBranch, headSHA)
+		if err != nil {
+			return nil, err
+		}
+	}
+	read, err := s.readSubmissionGovernancePaths(ctx, forgeCtx, cfg, task, repo, headSHA, target.Base.SHA)
+	if err != nil {
+		return nil, err
+	}
+	candidates := []core.SubmissionGovernanceCandidate{}
+	if read.read {
+		events, eventErr := s.Store.ListTaskDesignContextEvents(ctx, task.ID)
+		if eventErr != nil {
+			return nil, eventErr
+		}
+		_, active := store.ActiveTaskContextReferences(events)
+		candidates = core.SubmissionGovernanceCandidates(core.ResolveGovernedDesigns(read.designs, task.Repo, read.paths), active)
+	}
+	return map[string]any{"governance_candidates": candidates}, nil
+}
+
+func (s *Service) replaySubmissionGovernance(ctx context.Context, order core.WorkOrder, repo string) core.SubmissionGovernanceResult {
+	out := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
+	events, err := s.Store.ListTaskDesignContextEvents(ctx, order.TaskID)
+	if err != nil {
+		return out
+	}
+	titles := map[string]string{}
+	if designs, designErr := s.Store.ListGovernanceDesigns(ctx, repo); designErr == nil {
+		for _, design := range designs {
+			titles[design.ID] = design.Title
+		}
+	}
+	for _, event := range events {
+		if event.Kind != store.TaskContextDesignAdded && event.Kind != store.TaskContextDesignSkipped {
+			continue
+		}
+		var payload struct {
+			ID            string   `json:"id"`
+			Version       int      `json:"version"`
+			Source        string   `json:"source"`
+			WorkOrderID   string   `json:"work_order_id"`
+			MatchingPaths []string `json:"matching_paths"`
+			Reason        string   `json:"reason"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil || payload.ID == "" || payload.WorkOrderID != order.ID {
+			continue
+		}
+		candidate := core.SubmissionGovernanceCandidate{ID: payload.ID, Title: titles[payload.ID], Version: payload.Version, MatchingPaths: append([]string(nil), payload.MatchingPaths...), Reason: payload.Reason}
+		if event.Kind == store.TaskContextDesignSkipped {
+			out.Skipped = append(out.Skipped, candidate)
+			continue
+		}
+		if payload.Source != store.TaskContextSourceSubmissionDiff {
+			continue
+		}
+		out.Attached = append(out.Attached, candidate)
+	}
+	sort.Slice(out.Attached, func(i, j int) bool { return out.Attached[i].ID < out.Attached[j].ID })
+	sort.Slice(out.Skipped, func(i, j int) bool { return out.Skipped[i].ID < out.Skipped[j].ID })
+	return out
 }
 
 // submissionMarksApprovalStale reports a conflict fix dispatched from the
@@ -849,6 +1003,7 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 			result["risk_work_order_id"] = risk.Order.ID
 		}
 	}
+	result["governance"] = s.replaySubmissionGovernance(ctx, order, task.Repo)
 	// The replay reports the recorded declaration and never rewrites it
 	// (feature-review-seat-minimum RS-4).
 	if order.DeclaredReviewSeats != nil {
