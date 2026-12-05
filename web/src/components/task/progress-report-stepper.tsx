@@ -37,8 +37,13 @@ interface KnownReport {
 // The reports an entry read from pages or kept after a refresh, each at its
 // fixed position. New reports arrive after the newest one, so a held position
 // never changes, and two held reports one position apart are neighbours.
+// `older` maps a report to the report directly older than it, or to null for
+// the order's first report, only where a page proved it: from the page's
+// `before` report through its rows. It sets where a read starts and never
+// whether a press needs one.
 interface HeldReports {
   reports: Map<string, KnownReport>
+  older: Map<string, string | null>
 }
 
 type Direction = 'previous' | 'next'
@@ -48,7 +53,7 @@ type ReadStatus =
   | { kind: 'loading' }
   | { kind: 'failed'; source: string; direction: Direction; before: string; message: string }
 
-const emptyHeld = (): HeldReports => ({ reports: new Map() })
+const emptyHeld = (): HeldReports => ({ reports: new Map(), older: new Map() })
 
 export function ProgressReportStepper({
   slot,
@@ -220,14 +225,22 @@ function SteppedReports({
     return heldAt(state, current, wanted)
   }
 
-  // The lowest report of the held run that reaches down from `from`, where the
-  // next page starts. A press starts from the newest report; a walk goes on
-  // from its own last page. undefined means the run reaches the first report.
+  // Where the next page starts, when the neighbour is not held: the oldest
+  // report that pages proved linked to `from`. A press starts from the newest
+  // report, so a first press, or a press after new reports left a gap, reads
+  // from `latest_event_id`. A walk goes on from its own last page, and Retry
+  // passes the page that failed. A report held only by its position never
+  // starts a read. undefined means the proved chain reaches the first report.
   const chainTail = (state: HeldReports, current: TaskProgressReportSummary, from = current.latest_event_id) => {
-    let position = known(state, from, current)?.position
-    if (position === undefined) return from
-    while (position > 1 && heldAt(state, current, position - 1) !== undefined) position--
-    return position > 1 ? heldAt(state, current, position) : undefined
+    let id = from
+    for (let step = 0; step <= current.total; step++) {
+      if (known(state, id, current)?.position === 1) return undefined
+      const older = state.older.get(id)
+      if (older === undefined) return id
+      if (older === null) return undefined
+      id = older
+    }
+    return undefined
   }
 
   const merge = (
@@ -237,18 +250,24 @@ function SteppedReports({
     page: TaskProgressReportPage,
   ) => {
     const reports = new Map(state.reports)
+    const older = new Map(state.older)
     // A page lists the reports directly older than its `before` report, so
-    // each row's position counts down from that report's position.
+    // each row's position counts down from that report's position, and the
+    // page proves the links from `before` through its rows.
     const base = known(state, before, current)?.position ?? 0
+    let previous = before
     page.reports.forEach((report, index) => {
+      older.set(previous, report.event_id)
       if (!reports.has(report.event_id) && report.event_id !== current.latest_event_id)
         reports.set(report.event_id, {
           at: report.at,
           position: known(state, report.event_id, current)?.position ?? base - 1 - index,
           text: print(report.text) ?? '',
         })
+      previous = report.event_id
     })
-    return { reports }
+    if (!page.has_older) older.set(previous, null)
+    return { reports, older }
   }
 
   // One press is one step from the report shown at the press. It reads pages
