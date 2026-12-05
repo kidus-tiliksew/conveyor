@@ -158,7 +158,7 @@ export function VerificationEntry({
         {context && <ContextBody taskId={item.task.id} context={context} outcome={outcome} order={order} />}
         {progress && (
           <div className="pt-3">
-            <JobProgress progress={progress} />
+            <JobProgress orderId={order?.id} progress={progress} />
           </div>
         )}
         {order && <VerificationPermissions order={order} />}

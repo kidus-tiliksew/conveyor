@@ -1,4 +1,4 @@
-import { expect, type Page, type Route } from '@playwright/test'
+import { expect, type Locator, type Page, type Route } from '@playwright/test'
 import { buildTimeline, type TimelineEntry } from '../src/lib/activity'
 import type { ActivityItem, TaskReviewSeatMetadata, TaskSummaries, WorkOrder } from '../src/lib/types'
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
@@ -2308,7 +2308,7 @@ test('no order adds a separate agent activity note in any stage or state', () =>
   ])
 })
 
-test('the timeline builder keeps each live report in its own card, once', () => {
+test('the timeline builder keeps each live report in its own card, once', async ({ page }, testInfo) => {
   const id = `${liveTask}-implement-1`
   const narration = { job_results: { [id]: { summary: { text: 'The harness narrated the attempt.' } } } }
   const jobEntry = (entries: TimelineEntry[]) => entries.find((entry) => entry.type === 'job')
@@ -2393,6 +2393,228 @@ test('the timeline builder keeps each live report in its own card, once', () => 
       entries.map((entry) => entry.type),
       `${state} ${jobState}`,
     ).toEqual(['panel'])
+  }
+
+  // A card whose order sent more than one report steps through them
+  // (req-operator-next-action AC-7.8; component-web-task-surfaces invariants
+  // 74 and 75). Card A is a running Implementation on its newest report. Card
+  // B is a finished Implementation whose body is its order's report and opens
+  // on the closing report, with a later post behind next. Card C is a claimed
+  // plan order without a job. A held stream releases one refresh that brings
+  // each order a new report.
+  const stepTask = 'report-steps'
+  const runningId = `${stepTask}-implement-2`
+  const finishedId = `${stepTask}-implement-1`
+  const planId = `${stepTask}-spec-1`
+  const stepAt = (minute: number) => `2026-07-15T13:${String(minute).padStart(2, '0')}:00Z`
+  const stepped = {
+    running: {
+      '1001': 'First report: I claimed the task.',
+      '1002': 'conveyor run mode: self-claimed',
+      '1003': 'Third report: the Go tables pass.',
+      '1004': 'Fourth report: exact-head CI is running.',
+      '1005': 'Fifth report: CI passed.',
+    },
+    finished: {
+      '2001': 'First report: I read the plan.',
+      '2002': 'Closing report: the pull request is ready for review.',
+      '2003': 'Posted after submission: the review bot is quiet.',
+      '2004': 'A second post after submission.',
+    },
+    plan: { '3002': 'Plan report two.', '3003': 'Plan report three.' },
+  } as const
+  const minuteOf = (id: string) => Number(id.slice(-1)) * 2 + (id.startsWith('1') ? 0 : id.startsWith('2') ? 20 : 40)
+  let version = 1
+  const stepItem = () => {
+    const newer = version > 1
+    const running = newer ? '1005' : '1004'
+    const finished = newer ? '2004' : '2003'
+    const plan = newer ? '3003' : '3002'
+    const base = boundedView({
+      ...(activity(stepTask, false) as unknown as CompleteActivity),
+      jobs: [
+        { ...liveJob(finishedId, 'implement', 'done', 1), task_id: stepTask },
+        { ...liveJob(runningId, 'implement', 'running', 30), task_id: stepTask },
+      ] as unknown as ActivityItem['jobs'],
+      work_orders: [
+        liveOrder(finishedId, 'implement', 'submitted', { task_id: stepTask, progress: stepped.finished[finished] }),
+        liveOrder(runningId, 'implement', 'claimed', { task_id: stepTask, progress: stepped.running[running] }),
+        liveOrder(planId, 'spec', 'claimed', { task_id: stepTask, job_id: planId, progress: stepped.plan[plan] }),
+      ],
+      events: [],
+      interventions: [],
+      risk: undefined,
+    })
+    base.summaries = {
+      ...base.summaries,
+      job_results: { [runningId]: { summary: { text: 'The harness narrated the attempt.', event_id: '9' } } },
+      progress_reports: {
+        [runningId]: { total: newer ? 5 : 4, latest_event_id: running, latest_at: stepAt(minuteOf(running)) },
+        [finishedId]: {
+          total: newer ? 4 : 3,
+          latest_event_id: finished,
+          latest_at: stepAt(minuteOf(finished)),
+          closing: { event_id: '2002', at: stepAt(minuteOf('2002')), position: 2, text: stepped.finished['2002'] },
+        },
+        [planId]: { total: newer ? 3 : 2, latest_event_id: plan, latest_at: stepAt(minuteOf(plan)) },
+      },
+    }
+    return base
+  }
+  // One controlled response table: the first read of card A fails, and every
+  // page lists the order's reports older than `before`, newest first.
+  const reportReads: string[] = []
+  let failNext = true
+  const pageOf = (reports: Record<string, string>, before: string) => {
+    const older = Object.keys(reports)
+      .filter((id) => Number(id) < Number(before))
+      .sort((a, b) => Number(b) - Number(a))
+    return {
+      reports: older.slice(0, 10).map((id) => ({ event_id: id, at: stepAt(minuteOf(id)), text: reports[id] })),
+      has_older: older.length > 10,
+    }
+  }
+  let releaseRefresh: () => void = () => undefined
+  const refreshReleased = new Promise<void>((resolve) => {
+    releaseRefresh = resolve
+  })
+  // Every stream connection waits for the release, since a development
+  // remount aborts the first one.
+  let refreshed = false
+  await page.route(`**/v1/tasks/${stepTask}/**`, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/activity')) return route.fulfill({ json: stepItem() })
+    if (url.pathname.endsWith('/events/stream')) {
+      if (refreshed) return route.fulfill({ status: 204 })
+      await refreshReleased
+      refreshed = true
+      version = 2
+      return route
+        .fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
+        .catch(() => undefined)
+    }
+    if (url.pathname.endsWith('/progress-reports')) {
+      const order = url.searchParams.get('work_order_id') ?? ''
+      const before = url.searchParams.get('before') ?? ''
+      reportReads.push(`${order}:${before}`)
+      if (order === runningId && failNext) {
+        failNext = false
+        return route.fulfill({ status: 503, body: 'The report store is busy.' })
+      }
+      const reports = order === runningId ? stepped.running : order === finishedId ? stepped.finished : stepped.plan
+      return route.fulfill({ json: pageOf(reports, before) })
+    }
+    return route.fallback()
+  })
+  await page.goto(`/w/demo/tasks/${stepTask}/full`)
+  const cardA = page.getByRole('article', { name: 'Implementation attempt 2' })
+  const cardB = page.getByRole('article', { name: 'Implementation attempt 1' })
+  const cardC = page.locator(`[data-order-id="${planId}"]`)
+  const position = (card: Locator) => card.locator('[data-progress-report-position]')
+  const previous = (card: Locator) => card.getByRole('button', { name: 'Previous report' })
+  const next = (card: Locator) => card.getByRole('button', { name: 'Next report' })
+  const shownTime = (card: Locator) => card.locator('[data-progress-report-time]')
+
+  // Opening sends no report read. A opens on its newest report, B on its
+  // closing report, and C on its newest report.
+  await expect(cardA.getByText(stepped.running['1004'])).toBeVisible()
+  await expect(position(cardA)).toHaveText('Report 4 of 4')
+  await expect(shownTime(cardA)).toHaveAttribute('datetime', stepAt(minuteOf('1004')))
+  await expect(cardA.getByText('Latest progress report')).toHaveCount(0)
+  await expect(next(cardA)).toBeDisabled()
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 2 of 3')
+  await expect(shownTime(cardB)).toHaveAttribute('datetime', stepAt(minuteOf('2002')))
+  await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 2 of 2')
+  expect((await previous(cardA).boundingBox())?.width).toBeGreaterThanOrEqual(36)
+  expect(reportReads).toEqual([])
+
+  // A failed read keeps the shown report and offers Retry, which continues
+  // the same step.
+  await previous(cardA).click()
+  await expect(cardA.getByRole('alert')).toContainText('The report could not be loaded: The report store is busy.')
+  await expect(cardA.getByText(stepped.running['1004'])).toBeVisible()
+  await cardA.getByRole('button', { name: 'Retry' }).click()
+  await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
+  await expect(position(cardA)).toHaveText('Report 3 of 4')
+  await expect(shownTime(cardA)).toHaveAttribute('datetime', stepAt(minuteOf('1003')))
+  await expect(cardA.getByRole('alert')).toHaveCount(0)
+  expect(reportReads).toEqual([`${runningId}:1004`, `${runningId}:1004`])
+
+  // Held reports step with no read. A report with no text left after the
+  // print rule keeps its position and time.
+  await previous(cardA).click()
+  await expect(position(cardA)).toHaveText('Report 2 of 4')
+  await expect(cardA.getByText('This report has no text.')).toBeVisible()
+  await expect(shownTime(cardA)).toHaveAttribute('datetime', stepAt(minuteOf('1002')))
+  await previous(cardA).click()
+  await expect(cardA.getByText(stepped.running['1001'])).toBeVisible()
+  await expect(previous(cardA)).toBeDisabled()
+  for (const shown of ['1002', '1003', '1004']) {
+    await next(cardA).click()
+    await expect(position(cardA)).toHaveText(`Report ${shown.slice(-1)} of 4`)
+  }
+  await expect(next(cardA)).toBeDisabled()
+  await previous(cardA).click()
+  await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
+
+  // From the closing report, next shows the newest report with no read.
+  await next(cardB).click()
+  await expect(cardB.getByText(stepped.finished['2003'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 3 of 3')
+  await expect(next(cardB)).toBeDisabled()
+  expect(reportReads).toHaveLength(2)
+
+  // A refresh brings each order a new report and discards no page. C, on its
+  // newest report with no closing report, moves to the new one. A stays on
+  // its earlier report, and B stays on its report although it was the newest.
+  releaseRefresh()
+  await expect(cardC.getByText(stepped.plan['3003'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 3 of 3')
+  await expect(position(cardA)).toHaveText('Report 3 of 5')
+  await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 3 of 4')
+  await expect(cardB.getByText(stepped.finished['2003'])).toBeVisible()
+  await expect(next(cardB)).toBeEnabled()
+  await previous(cardA).click()
+  await expect(position(cardA)).toHaveText('Report 2 of 5')
+  // B holds no link from its shown report to the new newest one, so its first
+  // press reads from the newest report until it holds the neighbour.
+  await previous(cardB).click()
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 2 of 4')
+  await previous(cardB).click()
+  await expect(position(cardB)).toHaveText('Report 1 of 4')
+  await expect(previous(cardB)).toBeDisabled()
+  expect(reportReads).toEqual([`${runningId}:1004`, `${runningId}:1004`, `${finishedId}:2004`])
+
+  // At 375 px the cards need no horizontal scroll. With
+  // CONVEYOR_SCREENSHOT_DIR set, the three card states are captured at 375 px
+  // and at a desktop width.
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  for (const width of shots ? [375, 1280] : [375]) {
+    version = 1
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`/w/demo/tasks/${stepTask}/full`)
+    await expect(position(cardB)).toHaveText('Report 2 of 3')
+    await page.evaluate(() => document.fonts.ready)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
+    if (!shots) continue
+    const capture = async (card: Locator, name: string) => {
+      await card.scrollIntoViewIfNeeded()
+      const file = `progress-reports-${name}-${width}.png`
+      await testInfo.attach(file, {
+        body: await card.screenshot({ path: `${shots}/${file}` }),
+        contentType: 'image/png',
+      })
+    }
+    await previous(cardA).focus()
+    await capture(cardA, 'running-implementation')
+    await capture(cardB, 'finished-on-closing')
+    await previous(cardB).click()
+    await expect(position(cardB)).toHaveText('Report 1 of 3')
+    await capture(cardB, 'finished-on-earlier')
   }
 })
 

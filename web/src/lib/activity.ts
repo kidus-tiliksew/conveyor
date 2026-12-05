@@ -860,6 +860,10 @@ export type TimelineEntry =
       // progress beside a distinct summary, or a Verify job, whose card shows
       // no summary.
       progress?: string
+      // Set when the body is the order's progress report in place of a
+      // generic summary, so the body steps through the order's reports
+      // (component-web-task-surfaces invariant 75).
+      summaryReport?: boolean
       model: string
       tone: 'default' | 'warning'
       order?: WorkOrder
@@ -890,6 +894,9 @@ export type TimelineEntry =
       // Absent only for a rated risk order, whose tier chip stands alone.
       badge?: { label: string; variant: 'default' | 'accent' | 'attention' }
       detail?: string
+      // Set when the detail is the claimed order's own progress report, so
+      // the entry steps through the order's reports (invariant 75).
+      detailReport?: boolean
       tone: 'active' | 'alarm' | 'waiting' | 'done'
       order: WorkOrder
       // A risk order's subject, its own rating, and its job and footer model
@@ -1657,6 +1664,7 @@ function orderEntry(
         tone: 'active',
         badge: { label: 'In progress', variant: 'accent' },
         detail: liveProgressReport(order.progress),
+        detailReport: true,
       }
     case 'stale':
     case 'timed_out':
@@ -1791,6 +1799,7 @@ function riskOrderEntry(
         tone: 'active',
         badge: { label: 'In progress', variant: 'accent' },
         detail: liveProgressReport(order.progress),
+        detailReport: true,
       }
     case 'stale':
     case 'timed_out':
@@ -1885,7 +1894,8 @@ export function buildTimeline(item: ActivityItem, members: WorkspaceMembership[]
     const results = item.summaries?.job_results?.[job.id]
     const text = jobSummary(job, results)
     let summary = text.text
-    if (order?.progress && genericSummaries.has(summary)) summary = order.progress
+    const summaryReport = Boolean(order?.progress && genericSummaries.has(summary))
+    if (summaryReport && order?.progress) summary = order.progress
     // A running job's live report stays in its own card. It prints beside a
     // distinct summary, and on a Verify card, which shows no summary, but
     // never twice. The body and the report pass the same filter before they
@@ -1901,6 +1911,7 @@ export function buildTimeline(item: ActivityItem, members: WorkspaceMembership[]
       summary,
       summaryEventId: summary === text.text ? text.truncatedEventId : undefined,
       progress,
+      summaryReport: summaryReport || undefined,
       model,
       tone,
       order,

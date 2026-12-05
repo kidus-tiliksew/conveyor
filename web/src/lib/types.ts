@@ -793,6 +793,33 @@ export interface TaskSummaries {
   // The task's plan cycles, folded from the complete ledger
   // (component-web-task-surfaces invariant 67; DEC-130(2)).
   plan_cycles?: TaskPlanCycle[]
+  // Each order's progress report count, keyed by work-order ID. An order
+  // with no report has no entry (component-web-task-surfaces invariant 74).
+  progress_reports?: Record<string, TaskProgressReportSummary>
+}
+
+// One order's progress reports: the count, the newest report, and for an
+// order that concluded through submission, the last report it sent before
+// that when it is not the newest (component-web-task-surfaces invariant 74;
+// req-operator-next-action AC-7.8). Event IDs stay decimal strings.
+export interface TaskProgressReportSummary {
+  total: number
+  latest_event_id: string
+  latest_at: string
+  closing?: { event_id: string; at: string; position: number; text: string }
+}
+
+// One progress report from `GET /v1/tasks/{id}/progress-reports`.
+export interface TaskProgressReport {
+  event_id: string
+  at: string
+  text: string
+}
+
+// One page of an order's progress reports, newest first.
+export interface TaskProgressReportPage {
+  reports: TaskProgressReport[]
+  has_older: boolean
 }
 
 export type TaskPlanCycleOpener = 'plan' | 'revision_request' | 'planning_request'
