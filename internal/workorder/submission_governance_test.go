@@ -3,6 +3,7 @@ package workorder
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -181,4 +182,112 @@ func TestSubmitForReviewGovernanceReplayMatchesFirst(t *testing.T) {
 	if string(firstGov) != string(replayGov) {
 		t.Fatalf("replay governance %s != first %s", replayGov, firstGov)
 	}
+}
+
+func TestSubmitForReviewReplayKeepsSuccessfulReceiptAfterFailedReconcile(t *testing.T) {
+	f := newGovernanceSubmission(t)
+	cfg := &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main", GitHub: "acme/app"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP, Timeout: time.Hour}}}}
+	f.service.ConfigProvider = func(context.Context) (*config.Config, error) { return cfg, nil }
+	f.service.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
+		pr := githubtrigger.SubmissionPullRequest{Number: 1, URL: "https://github.com/acme/app/pull/1"}
+		pr.Head.SHA, pr.Head.Ref = submissionTestHead(f.service), f.task.Branch
+		pr.Base.SHA, pr.Base.Ref = "base-sha", "main"
+		return pr, nil
+	}
+	reconcileCalls := 0
+	f.service.ReconcileSubmissionPR = func(context.Context, string, githubtrigger.SubmissionPullRequest, string) error {
+		reconcileCalls++
+		if reconcileCalls == 1 {
+			return errors.New("reconcile failed")
+		}
+		return nil
+	}
+	head := submissionTestHead(f.service)
+	if _, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head); err == nil || !strings.Contains(err.Error(), "reconcile failed") {
+		t.Fatalf("first submit err=%v", err)
+	}
+	order, err := f.st.GetWorkOrder(f.ctx, f.job.ID)
+	context, contextErr := store.TaskContextForTask(f.ctx, f.st, f.task.ID)
+	if err != nil || contextErr != nil || order.State != core.WorkOrderClaimed || len(context.Designs) != 1 {
+		t.Fatalf("failed attempt order=%+v context=%+v err=%v", order, context, err)
+	}
+	success, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successGov, _ := success["governance"].(core.SubmissionGovernanceResult)
+	if len(successGov.Attached) != 0 || len(successGov.Skipped) != 0 {
+		t.Fatalf("retry receipt=%+v", successGov)
+	}
+	replay, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head)
+	if err != nil || replay["replayed"] != true {
+		t.Fatalf("replay=%+v err=%v", replay, err)
+	}
+	replayGov, _ := replay["governance"].(core.SubmissionGovernanceResult)
+	if len(replayGov.Attached) != 0 || len(replayGov.Skipped) != 0 || replayGov.Attached == nil || replayGov.Skipped == nil {
+		t.Fatalf("replay receipt=%+v", replay["governance"])
+	}
+}
+
+func TestSubmitForReviewReplayDoesNotDuplicateSkippedAttempts(t *testing.T) {
+	f := newGovernanceSubmission(t)
+	cfg := &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main", GitHub: "acme/app"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP, Timeout: time.Hour}}}}
+	f.service.ConfigProvider = func(context.Context) (*config.Config, error) { return cfg, nil }
+	f.service.SubmissionPR = func(context.Context, string, string) (githubtrigger.SubmissionPullRequest, error) {
+		pr := githubtrigger.SubmissionPullRequest{Number: 1, URL: "https://github.com/acme/app/pull/1"}
+		pr.Head.SHA, pr.Head.Ref = submissionTestHead(f.service), f.task.Branch
+		pr.Base.SHA, pr.Base.Ref = "base-sha", "main"
+		return pr, nil
+	}
+	reconcileCalls := 0
+	f.service.ReconcileSubmissionPR = func(context.Context, string, githubtrigger.SubmissionPullRequest, string) error {
+		reconcileCalls++
+		if reconcileCalls == 1 {
+			return errors.New("reconcile failed")
+		}
+		return nil
+	}
+	skip := []core.SubmissionGovernanceDisposition{{DesignID: f.design.ID, Disposition: core.SubmissionGovernanceSkip, Reason: "invariants do not apply"}}
+	head := submissionTestHead(f.service)
+	if _, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.job.ID, "implementer", head, nil, skip); err == nil {
+		t.Fatal("expected reconcile failure")
+	}
+	success, err := f.service.SubmitForReviewWithReviewSeats(f.ctx, f.job.ID, "implementer", head, nil, skip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	successGov, _ := success["governance"].(core.SubmissionGovernanceResult)
+	if len(successGov.Skipped) != 1 || successGov.Skipped[0].Title != "Gov" {
+		t.Fatalf("success=%+v", successGov)
+	}
+	replay, err := f.service.SubmitForReview(f.ctx, f.job.ID, "implementer", head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayGov, _ := replay["governance"].(core.SubmissionGovernanceResult)
+	if len(replayGov.Skipped) != 1 || replayGov.Skipped[0].Title != "Gov" || replayGov.Skipped[0].Reason != "invariants do not apply" {
+		t.Fatalf("replay=%+v", replayGov)
+	}
+}
+
+func TestReplaySubmissionGovernancePropagatesEventReadFailure(t *testing.T) {
+	f := newGovernanceSubmission(t)
+	f.service.Store = compactEventErrorStore{Store: f.st, err: errors.New("event read failed")}
+	order, err := f.st.GetWorkOrder(f.ctx, f.job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := f.service.replaySubmissionGovernance(f.ctx, order)
+	if err == nil || !strings.Contains(err.Error(), "event read failed") || len(receipt.Attached) != 0 || len(receipt.Skipped) != 0 {
+		t.Fatalf("receipt=%+v err=%v", receipt, err)
+	}
+}
+
+type compactEventErrorStore struct {
+	store.Store
+	err error
+}
+
+func (s compactEventErrorStore) ListCompactEvents(context.Context, string) ([]core.Event, error) {
+	return nil, s.err
 }

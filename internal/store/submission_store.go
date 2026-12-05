@@ -152,6 +152,11 @@ type ImplementationSubmission struct {
 	DocumentationChecked  bool
 	DocumentationEvidence *core.DocumentationGateEvidence
 	ReviewSeats           SubmissionReviewSeats
+	// Governance is the receipt this successful submission returned. It is
+	// written into the submission's work_order.updated payload so a later
+	// replay returns that receipt, not events from a failed attempt. Nil
+	// omits the field; a non-nil empty receipt is recorded as empty.
+	Governance *core.SubmissionGovernanceResult
 	// HeadRisk asks for the submitted head's risk order. When it is set, the
 	// command cancels open risk orders of earlier heads and creates the
 	// head's risk order when it needs one, in the same transaction as the
@@ -186,13 +191,31 @@ func (s SubmissionReviewSeats) normalize() (SubmissionReviewSeats, error) {
 // SubmissionWorkOrderEventPayload is the submission's authority-free
 // work_order.updated payload, with "review_seats" and "review_seats_applied":
 // false appended when the submission records an unused count
-// (feature-review-seat-minimum RS-4).
-func SubmissionWorkOrderEventPayload(order core.WorkOrder, seats SubmissionReviewSeats) json.RawMessage {
+// (feature-review-seat-minimum RS-4). A non-nil governance receipt is
+// appended as "governance", including when both lists are empty.
+func SubmissionWorkOrderEventPayload(order core.WorkOrder, seats SubmissionReviewSeats, governance *core.SubmissionGovernanceResult) json.RawMessage {
 	payload := WorkOrderEventPayload(order)
+	if governance != nil {
+		encoded, err := json.Marshal(normalizeSubmissionGovernanceReceipt(*governance))
+		if err != nil {
+			return payload
+		}
+		payload = core.AppendJSONObjectField(payload, `"governance":`+string(encoded))
+	}
 	if seats.Unused == nil {
 		return payload
 	}
 	return core.AppendJSONObjectField(payload, fmt.Sprintf(`"review_seats":%d,"review_seats_applied":false`, *seats.Unused))
+}
+
+func normalizeSubmissionGovernanceReceipt(result core.SubmissionGovernanceResult) core.SubmissionGovernanceResult {
+	if result.Attached == nil {
+		result.Attached = []core.SubmissionGovernanceCandidate{}
+	}
+	if result.Skipped == nil {
+		result.Skipped = []core.SubmissionGovernanceCandidate{}
+	}
+	return result
 }
 
 // NormalizeImplementationSubmission validates the exact head and documentation
@@ -416,7 +439,7 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 			return core.Job{}, err
 		}
 	}
-	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, core.WorkOrderCmdSubmitForReview); err != nil {
+	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview); err != nil {
 		return core.Job{}, err
 	}
 	if request.DocumentationChecked {

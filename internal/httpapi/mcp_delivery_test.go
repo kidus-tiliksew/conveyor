@@ -174,3 +174,58 @@ func TestSubmissionChannelsValidateHeadAndClaimBeforeSideEffects(t *testing.T) {
 		}
 	}
 }
+
+func TestGovernancePreviewNullIsRefusedOnRESTAndMCP(t *testing.T) {
+	for _, channel := range []string{"rest", "mcp"} {
+		t.Run(channel, func(t *testing.T) {
+			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+			st := store.NewMemory()
+			task := core.Task{ID: "preview-null", Workspace: "demo", Repo: "app", Title: "Deliver", Branch: "conveyor/task-preview", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now()}
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			job := core.Job{ID: "preview-null-implement", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+			if err := st.CreateJob(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{SessionID: "session", ClientToken: "claim-token", ClaimantID: core.TaskRunClaimantID("owner"), OwnerUserID: "owner", Lease: time.Minute}); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "app", URL: "https://github.com/acme/app.git", GitHub: "acme/app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP}}}}
+			orders := &workorder.Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
+			server := NewServer(st)
+			server.Workspace = "demo"
+			server.WorkOrders = orders
+			server.Credentials = staticCredentialVerifier{"agent-bearer": {ID: "owner-pat", OwnerUserID: "owner", Kind: core.CredentialUser}}
+			args := map[string]any{"workspace_id": "demo", "work_order_id": job.ID, "session_id": "session", "head_sha": "named-head", "governance_preview": nil}
+			endpoint := "/v1/work-orders/" + job.ID + "/submit-for-review"
+			var payload any = args
+			if channel == "mcp" {
+				endpoint = "/mcp"
+				payload = map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "submit_for_review", "arguments": args}}
+			}
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(raw))
+			request.Header.Set("Authorization", "Bearer agent-bearer")
+			response := httptest.NewRecorder()
+			server.Handler().ServeHTTP(response, request)
+			order, orderErr := st.GetWorkOrder(ctx, job.ID)
+			body := response.Body.String()
+			refused := strings.Contains(body, "governance_preview must be a boolean") && order.State == core.WorkOrderClaimed
+			if channel == "rest" {
+				refused = refused && response.Code == http.StatusBadRequest
+			} else {
+				refused = refused && strings.Contains(body, `"isError":true`)
+			}
+			if orderErr != nil || !refused {
+				t.Fatalf("status=%d body=%s state=%s err=%v", response.Code, body, order.State, orderErr)
+			}
+		})
+	}
+}

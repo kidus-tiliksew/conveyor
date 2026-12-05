@@ -311,7 +311,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 	}
 	freshness := s.refreshContext(ctx, order, "", "context.verdict_refresh_observed")
-	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk); err != nil {
+	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult); err != nil {
 		return nil, err
 	}
 	riskWorkOrderID, err := s.submittedHeadRiskOrder(ctx, task.ID, headRisk)
@@ -463,46 +463,37 @@ func (s *Service) PreviewSubmissionGovernance(ctx context.Context, id, session, 
 	return map[string]any{"governance_candidates": candidates}, nil
 }
 
-func (s *Service) replaySubmissionGovernance(ctx context.Context, order core.WorkOrder, repo string) core.SubmissionGovernanceResult {
-	out := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
-	events, err := s.Store.ListTaskDesignContextEvents(ctx, order.TaskID)
+func (s *Service) replaySubmissionGovernance(ctx context.Context, order core.WorkOrder) (core.SubmissionGovernanceResult, error) {
+	events, err := s.Store.ListCompactEvents(ctx, order.TaskID)
 	if err != nil {
-		return out
-	}
-	titles := map[string]string{}
-	if designs, designErr := s.Store.ListGovernanceDesigns(ctx, repo); designErr == nil {
-		for _, design := range designs {
-			titles[design.ID] = design.Title
-		}
+		return core.SubmissionGovernanceResult{}, err
 	}
 	for _, event := range events {
-		if event.Kind != store.TaskContextDesignAdded && event.Kind != store.TaskContextDesignSkipped {
+		if event.Kind != "work_order.updated" || event.JobID != order.JobID {
 			continue
 		}
-		var payload struct {
-			ID            string   `json:"id"`
-			Version       int      `json:"version"`
-			Source        string   `json:"source"`
-			WorkOrderID   string   `json:"work_order_id"`
-			MatchingPaths []string `json:"matching_paths"`
-			Reason        string   `json:"reason"`
+		var recorded struct {
+			ID         string                           `json:"id"`
+			State      core.WorkOrderState              `json:"state"`
+			HeadSHA    string                           `json:"head_sha"`
+			Governance *core.SubmissionGovernanceResult `json:"governance"`
 		}
-		if json.Unmarshal(event.Payload, &payload) != nil || payload.ID == "" || payload.WorkOrderID != order.ID {
+		if json.Unmarshal(event.Payload, &recorded) != nil || recorded.ID != order.ID || recorded.State != core.WorkOrderSubmitted || recorded.HeadSHA != order.HeadSHA {
 			continue
 		}
-		candidate := core.SubmissionGovernanceCandidate{ID: payload.ID, Title: titles[payload.ID], Version: payload.Version, MatchingPaths: append([]string(nil), payload.MatchingPaths...), Reason: payload.Reason}
-		if event.Kind == store.TaskContextDesignSkipped {
-			out.Skipped = append(out.Skipped, candidate)
-			continue
+		if recorded.Governance == nil {
+			return core.SubmissionGovernanceResult{}, fmt.Errorf("submission governance receipt was not recorded")
 		}
-		if payload.Source != store.TaskContextSourceSubmissionDiff {
-			continue
+		receipt := *recorded.Governance
+		if receipt.Attached == nil {
+			receipt.Attached = []core.SubmissionGovernanceCandidate{}
 		}
-		out.Attached = append(out.Attached, candidate)
+		if receipt.Skipped == nil {
+			receipt.Skipped = []core.SubmissionGovernanceCandidate{}
+		}
+		return receipt, nil
 	}
-	sort.Slice(out.Attached, func(i, j int) bool { return out.Attached[i].ID < out.Attached[j].ID })
-	sort.Slice(out.Skipped, func(i, j int) bool { return out.Skipped[i].ID < out.Skipped[j].ID })
-	return out
+	return core.SubmissionGovernanceResult{}, fmt.Errorf("submission governance receipt was not recorded")
 }
 
 // submissionMarksApprovalStale reports a conflict fix dispatched from the
@@ -804,11 +795,17 @@ func (s *Service) submissionJobReady(ctx context.Context, order core.WorkOrder) 
 // its own job atomically, with the head's risk order effects when headRisk is
 // set; a completion failure leaves none of them written
 // (component-submission-merge invariants 20 and 68).
-func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest) error {
+func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult) error {
 	order.State = core.WorkOrderSubmitted
 	order.HeadSHA = headSHA
+	if governance.Attached == nil {
+		governance.Attached = []core.SubmissionGovernanceCandidate{}
+	}
+	if governance.Skipped == nil {
+		governance.Skipped = []core.SubmissionGovernanceCandidate{}
+	}
 	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
-		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk})
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance})
 	})
 	return err
 }
@@ -921,7 +918,7 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 	}); err != nil {
 		return nil, err
 	}
-	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil); err != nil {
+	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, core.SubmissionGovernanceResult{}); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true}
@@ -1003,7 +1000,11 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 			result["risk_work_order_id"] = risk.Order.ID
 		}
 	}
-	result["governance"] = s.replaySubmissionGovernance(ctx, order, task.Repo)
+	governance, governanceErr := s.replaySubmissionGovernance(ctx, order)
+	if governanceErr != nil {
+		return nil, governanceErr
+	}
+	result["governance"] = governance
 	// The replay reports the recorded declaration and never rewrites it
 	// (feature-review-seat-minimum RS-4).
 	if order.DeclaredReviewSeats != nil {

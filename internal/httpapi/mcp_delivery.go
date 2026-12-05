@@ -22,7 +22,7 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 		HeadSHA                string          `json:"head_sha"`
 		WorkspaceID            string          `json:"workspace_id"`
 		ReviewSeats            json.RawMessage `json:"review_seats"`
-		GovernancePreview      *bool           `json:"governance_preview"`
+		GovernancePreview      json.RawMessage `json:"governance_preview"`
 		GovernanceDispositions json.RawMessage `json:"governance_dispositions"`
 	}
 	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
@@ -45,7 +45,12 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 		args["review_seats"] = value
 	}
 	if request.GovernancePreview != nil {
-		args["governance_preview"] = *request.GovernancePreview
+		value, err := submitReviewSeatsValue(request.GovernancePreview)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		args["governance_preview"] = value
 	}
 	if request.GovernanceDispositions != nil {
 		value, err := submitReviewSeatsValue(request.GovernanceDispositions)
