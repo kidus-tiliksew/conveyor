@@ -253,7 +253,9 @@ function SteppedReports({
         // the page merges against the summary the read started from.
         state = merge(live.current.held, current, before, page)
         live.current.held = state
-        setHeld(state)
+        // A refresh can add the earlier newest report in the same tick, so
+        // the page merges into the latest held state.
+        setHeld((latest) => merge(latest, current, before, page))
         target = neighbour(state, live.current.summary, source, direction)
         if (target !== undefined || page.reports.length === 0) break
       }
