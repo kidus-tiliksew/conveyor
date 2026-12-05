@@ -1,0 +1,304 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/workorder"
+)
+
+type countingEventPages struct {
+	store.Store
+	listEventPage atomic.Int32
+}
+
+func (c *countingEventPages) ListEventPage(ctx context.Context, taskID string, page store.PageQuery) (store.EventPage, error) {
+	c.listEventPage.Add(1)
+	return c.Store.ListEventPage(ctx, taskID, page)
+}
+
+func (c *countingEventPages) EventPageRevision(ctx context.Context, taskID string) (store.EventPageRevision, error) {
+	return c.Store.(store.EventPageReviser).EventPageRevision(ctx, taskID)
+}
+
+type loadCountingMemberships struct {
+	membershipFixture
+	loads atomic.Int32
+}
+
+func (m *loadCountingMemberships) load(userID, workspaceID string) (core.WorkspaceRole, bool, error) {
+	m.loads.Add(1)
+	role := m.roles[userID][workspaceID]
+	return role, role != "", nil
+}
+
+func (m *loadCountingMemberships) AuthorizeWorkspace(ctx context.Context, userID, workspaceID string, capability core.Capability) (bool, error) {
+	role, bound, err := store.MemoizeWorkspaceRole(ctx, userID, workspaceID, func() (core.WorkspaceRole, bool, error) {
+		return m.load(userID, workspaceID)
+	})
+	if err != nil {
+		return false, err
+	}
+	return bound && core.RoleAllows(role, capability), nil
+}
+
+func (m *loadCountingMemberships) AuthorizeWorkspaceCapabilities(ctx context.Context, userID, workspaceID string, capabilities []core.Capability) (map[core.Capability]bool, error) {
+	out := make(map[core.Capability]bool, len(capabilities))
+	if len(capabilities) == 0 {
+		return out, nil
+	}
+	role, bound, err := store.MemoizeWorkspaceRole(ctx, userID, workspaceID, func() (core.WorkspaceRole, bool, error) {
+		return m.load(userID, workspaceID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, capability := range capabilities {
+		out[capability] = bound && core.RoleAllows(role, capability)
+	}
+	return out, nil
+}
+
+type failingSecrets struct {
+	err error
+}
+
+func (s *failingSecrets) ListGitHubAppKeysForRedaction(context.Context) ([]string, error) {
+	return nil, s.err
+}
+func seedSnapshotTask(t *testing.T, st store.Store, taskID string) core.Event {
+	t.Helper()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
+	if err := st.CreateTask(ctx, core.Task{ID: taskID, Workspace: historyWorkspace, State: core.TaskRunning, Title: taskID}); err != nil {
+		t.Fatal(err)
+	}
+	event := core.Event{
+		TaskID:    taskID,
+		Kind:      "work_order.claimed",
+		ActorID:   "system:dispatcher",
+		ActorRole: core.ActorSystem,
+		At:        historyEpoch,
+		Payload:   json.RawMessage(`{"id":"wo-1","governance_snapshot":{"notes":["secret"]},"served_requirement_snapshot":[{"id":"req-1"}]}`),
+	}
+	if err := st.AppendEvent(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.ListEvents(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stored := range events {
+		if stored.Kind == "work_order.claimed" {
+			return stored
+		}
+	}
+	t.Fatal("work_order.claimed was not stored")
+	return core.Event{}
+}
+
+func TestEventsPageETag304SkipsEventScan(t *testing.T) {
+	// case: EVT-004
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-task")
+	counted := &countingEventPages{Store: base}
+	h := newHistoryHarness(t, counted)
+	first := h.get(historyTokenA, "/v1/tasks/etag-task/events")
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag == "" || counted.listEventPage.Load() != 1 {
+		t.Fatalf("first GET status=%d tag=%q scans=%d body=%s", first.Code, tag, counted.listEventPage.Load(), first.Body.String())
+	}
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-task/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", tag)
+	second := httptest.NewRecorder()
+	h.handler.ServeHTTP(second, request)
+	if second.Code != http.StatusNotModified || counted.listEventPage.Load() != 1 {
+		t.Fatalf("matching If-None-Match status=%d scans=%d", second.Code, counted.listEventPage.Load())
+	}
+}
+
+func TestEventsPageETagMovesOnEventKeyAndRegistry(t *testing.T) {
+	// case: EVT-005
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-move-task")
+	h := newHistoryHarness(t, base)
+	first := h.get(historyTokenA, "/v1/tasks/etag-move-task/events")
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag == "" {
+		t.Fatalf("first GET status=%d tag=%q", first.Code, tag)
+	}
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
+	if err := base.AppendEvent(ctx, core.Event{TaskID: "etag-move-task", Kind: "work_order.updated", ActorID: "system:dispatcher", ActorRole: core.ActorSystem, At: historyEpoch.Add(time.Second), Payload: json.RawMessage(`{"id":"wo-1"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	afterEvent := h.get(historyTokenA, "/v1/tasks/etag-move-task/events")
+	if afterEvent.Code != http.StatusOK || afterEvent.Header().Get("ETag") == tag {
+		t.Fatalf("new event tag=%q want changed from %q", afterEvent.Header().Get("ETag"), tag)
+	}
+	tag = afterEvent.Header().Get("ETag")
+	redact.BumpGitHubAppKeyGeneration()
+	afterKey := h.get(historyTokenA, "/v1/tasks/etag-move-task/events")
+	if afterKey.Header().Get("ETag") == tag {
+		t.Fatal("key-cache generation did not change the tag")
+	}
+	tag = afterKey.Header().Get("ETag")
+	redact.RegisterSecret("webhook-secret-for-etag", time.Time{})
+	afterRegistry := h.get(historyTokenA, "/v1/tasks/etag-move-task/events")
+	if afterRegistry.Header().Get("ETag") == tag {
+		t.Fatal("registry revision did not change the tag")
+	}
+	tag = afterRegistry.Header().Get("ETag")
+	h.srv.WorkOrders = &workorder.Service{Store: base, RedactionSecrets: &failingSecrets{err: errors.New("refresh failed")}}
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-move-task/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", tag)
+	failed := httptest.NewRecorder()
+	h.handler.ServeHTTP(failed, request)
+	if failed.Code != http.StatusInternalServerError {
+		t.Fatalf("redactor refresh status=%d, want 500 not 304", failed.Code)
+	}
+}
+
+func TestEventsRouteStaysFullWithoutCompactFlag(t *testing.T) {
+	// case: EVT-006
+	st := store.NewMemory()
+	seedSnapshotTask(t, st, "full-events-task")
+	h := newHistoryHarness(t, st)
+	response := h.get(historyTokenA, "/v1/tasks/full-events-task/events?compact=true")
+	if response.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+	body := response.Body.String()
+	if !strings.Contains(body, "governance_snapshot") || !strings.Contains(body, "served_requirement_snapshot") {
+		t.Fatalf("events route compacted: %s", body)
+	}
+}
+
+func TestCompactHistoryOmitsSnapshotsAndAuditReturnsThem(t *testing.T) {
+	// case: EVT-007
+	// case: EVT-008
+	st := store.NewMemory()
+	stored := seedSnapshotTask(t, st, "compact-history-task")
+	h := newHistoryHarness(t, st)
+	if err := st.AppendEvent(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace), core.Event{
+		TaskID: "compact-history-task", Kind: "work_order.updated", ActorID: "system:dispatcher", ActorRole: core.ActorSystem,
+		At: historyEpoch.Add(time.Second), Payload: json.RawMessage(`{"governance_snapshot":{"only":true},"served_requirement_snapshot":{"only":true}}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	full, response := h.history(historyTokenA, "compact-history-task", "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("full history: %d %s", response.Code, response.Body.String())
+	}
+	_ = full
+	compact, response := h.history(historyTokenA, "compact-history-task", "?compact=true")
+	if response.Code != http.StatusOK {
+		t.Fatalf("compact history: %d %s", response.Code, response.Body.String())
+	}
+	foundClaimed, foundEmpty := false, false
+	for _, event := range compact.Events {
+		if !strings.HasPrefix(event.Kind, "work_order.") {
+			continue
+		}
+		if strings.Contains(string(event.Payload), "governance_snapshot") || strings.Contains(string(event.Payload), "served_requirement_snapshot") {
+			t.Fatalf("compact payload=%s", event.Payload)
+		}
+		if !event.AuditAvailable {
+			t.Fatalf("audit_available missing on %s", event.ID)
+		}
+		if event.Kind == "work_order.claimed" {
+			foundClaimed = true
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(event.Payload, &fields) == nil && len(fields) == 0 {
+			foundEmpty = true
+		}
+	}
+	if !foundClaimed || !foundEmpty {
+		t.Fatalf("compact work_order views claimed=%t empty=%t body=%s", foundClaimed, foundEmpty, response.Body.String())
+	}
+	audit := h.get(historyTokenA, "/v1/tasks/compact-history-task/audit/event/"+formatTaskEventID(stored.ID))
+	if audit.Code != http.StatusOK || !strings.Contains(audit.Body.String(), "governance_snapshot") || !strings.Contains(audit.Body.String(), "served_requirement_snapshot") {
+		t.Fatalf("audit route: %d %s", audit.Code, audit.Body.String())
+	}
+}
+
+func TestWorkspaceRoleMemoOneBindingReadPerRequest(t *testing.T) {
+	// case: EVT-009
+	// case: EVT-010
+	st := store.NewMemory()
+	seedSnapshotTask(t, st, "role-memo-task")
+	h := newHistoryHarness(t, st)
+	counter := &loadCountingMemberships{membershipFixture: *h.members}
+	h.srv.Memberships = counter
+	first := h.get(historyTokenA, "/v1/tasks/role-memo-task")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first detail status=%d body=%s", first.Code, first.Body.String())
+	}
+	if got := counter.loads.Load(); got != 1 {
+		t.Fatalf("binding loads=%d, want 1", got)
+	}
+	second := h.get(historyTokenA, "/v1/tasks/role-memo-task")
+	if second.Code != http.StatusOK {
+		t.Fatalf("second detail status=%d", second.Code)
+	}
+	if got := counter.loads.Load(); got != 2 {
+		t.Fatalf("next request loads=%d, want 2", got)
+	}
+}
+
+func TestUseTaskHistoryDocumentsNonEventWakeSkip(t *testing.T) {
+	// case: EVT-011
+	src, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "use-task-history.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(src)
+	for _, want := range []string{
+		"refetchOnWindowFocus: false",
+		"refetchOnReconnect: false",
+		"refetchInterval: false",
+		"never invalidate this family",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("use-task-history missing %q", want)
+		}
+	}
+}
+
+func TestClosedDisclosureDocumentsNoRequest(t *testing.T) {
+	// case: EVT-012
+	history, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "use-task-history.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(history), "disclosure issues no request") {
+		t.Fatal("use-task-history no longer documents closed-disclosure behavior")
+	}
+	timeline, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "timeline.tsx"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(timeline), "closed, it mounts no event") {
+		t.Fatal("timeline no longer mounts history only while open")
+	}
+	detail, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "use-task-detail.ts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(detail), "enabled: Boolean(open && workspace && taskId && recordId)") {
+		t.Fatal("useTaskAudit no longer enables only while open")
+	}
+}

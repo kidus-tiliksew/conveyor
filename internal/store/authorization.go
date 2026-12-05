@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -160,6 +161,53 @@ func RunIdentityTestHook(ctx context.Context, stage string) error {
 		return nil
 	}
 	return hook(stage)
+}
+
+type workspaceRoleMemoKey struct{}
+
+type workspaceRoleID struct {
+	userID, workspaceID string
+}
+
+type workspaceRoleBinding struct {
+	role  core.WorkspaceRole
+	bound bool
+	err   error
+}
+
+type workspaceRoleMemo struct {
+	mu     sync.Mutex
+	loaded map[workspaceRoleID]workspaceRoleBinding
+}
+
+// WithWorkspaceRoleMemo attaches a request-scoped workspace role memo. Later
+// AuthorizeWorkspace and AuthorizeWorkspaceCapabilities calls for the same
+// user and workspace reuse the binding and run no query. The memo dies with
+// the request.
+func WithWorkspaceRoleMemo(ctx context.Context) context.Context {
+	if _, ok := ctx.Value(workspaceRoleMemoKey{}).(*workspaceRoleMemo); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, workspaceRoleMemoKey{}, &workspaceRoleMemo{loaded: make(map[workspaceRoleID]workspaceRoleBinding)})
+}
+
+// MemoizeWorkspaceRole returns the workspace role for userID in workspaceID.
+// With a memo on ctx, load runs at most once per pair; without one, every
+// call loads.
+func MemoizeWorkspaceRole(ctx context.Context, userID, workspaceID string, load func() (core.WorkspaceRole, bool, error)) (core.WorkspaceRole, bool, error) {
+	memo, _ := ctx.Value(workspaceRoleMemoKey{}).(*workspaceRoleMemo)
+	if memo == nil {
+		return load()
+	}
+	id := workspaceRoleID{userID: userID, workspaceID: workspaceID}
+	memo.mu.Lock()
+	defer memo.mu.Unlock()
+	if got, ok := memo.loaded[id]; ok {
+		return got.role, got.bound, got.err
+	}
+	role, bound, err := load()
+	memo.loaded[id] = workspaceRoleBinding{role: role, bound: bound, err: err}
+	return role, bound, err
 }
 
 var (

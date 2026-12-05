@@ -55,15 +55,11 @@ func (s *Store) AuthorizeInstanceAdministration(ctx context.Context, userID stri
 
 func (s *Store) AuthorizeWorkspace(ctx context.Context, userID, workspaceID string, capability core.Capability) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AuthorizeWorkspace")
-	var role core.WorkspaceRole
-	err := backendRow(ctx, s.db, `SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?`, workspaceID, userID).Scan(&role)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
+	role, bound, err := s.workspaceRole(ctx, userID, workspaceID)
 	if err != nil {
-		return false, translateBackendConflict(err)
+		return false, err
 	}
-	return core.RoleAllows(role, capability), nil
+	return bound && core.RoleAllows(role, capability), nil
 }
 
 func (s *Store) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, workspaceID string, capability core.Capability) (map[string]bool, error) {
@@ -104,19 +100,28 @@ func (s *Store) AuthorizeWorkspaceCapabilities(ctx context.Context, userID, work
 	if len(capabilities) == 0 {
 		return out, nil
 	}
-	var role core.WorkspaceRole
-	err := backendRow(ctx, s.db, `SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?`, workspaceID, userID).Scan(&role)
-	bound := true
-	if errors.Is(err, sql.ErrNoRows) {
-		bound, err = false, nil
-	}
+	role, bound, err := s.workspaceRole(ctx, userID, workspaceID)
 	if err != nil {
-		return nil, translateBackendConflict(err)
+		return nil, err
 	}
 	for _, capability := range capabilities {
 		out[capability] = bound && core.RoleAllows(role, capability)
 	}
 	return out, nil
+}
+
+func (s *Store) workspaceRole(ctx context.Context, userID, workspaceID string) (core.WorkspaceRole, bool, error) {
+	return store.MemoizeWorkspaceRole(ctx, userID, workspaceID, func() (core.WorkspaceRole, bool, error) {
+		var role core.WorkspaceRole
+		err := backendRow(ctx, s.db, `SELECT role FROM workspace_role_bindings WHERE workspace_id=? AND user_id=?`, workspaceID, userID).Scan(&role)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		if err != nil {
+			return "", false, translateBackendConflict(err)
+		}
+		return role, true, nil
+	})
 }
 
 func (s *Store) ListWorkspacesForUser(ctx context.Context, userID string) ([]core.Workspace, error) {

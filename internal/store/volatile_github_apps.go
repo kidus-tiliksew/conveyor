@@ -55,6 +55,7 @@ func (m *volatileMemory) StoreWorkspaceGitHubApp(ctx context.Context, id string,
 	if app.WebhookSecret != "" {
 		redact.RegisterSecret(app.WebhookSecret, time.Time{})
 	}
+	redact.BumpGitHubAppKeyGeneration()
 	return status, nil
 }
 func (m *volatileMemory) RecordWorkspaceGitHubAppInstallation(ctx context.Context, id string, appID, installationID int64, account string) (core.WorkspaceGitHubAppStatus, error) {
@@ -132,6 +133,7 @@ func (m *volatileMemory) DeleteWorkspaceGitHubApp(ctx context.Context, id string
 	}
 	delete(m.workspaceGitHubApps, id)
 	m.workspaceEventLocked(ctx, id, core.Event{Kind: "workspace.github_app_disconnected", Payload: core.JSONPayload(WorkspaceGitHubAppEvent(r.status))})
+	redact.BumpGitHubAppKeyGeneration()
 	return nil
 }
 

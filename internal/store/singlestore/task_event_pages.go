@@ -33,7 +33,8 @@ const taskEventWindowSelect = `SELECT b.max_id, b.matching, w.id, w.at, w.source
 	CASE WHEN w.fits AND w.within_limit THEN e.kind END,
 	CASE WHEN w.fits AND w.within_limit THEN e.actor_id END,
 	CASE WHEN w.fits AND w.within_limit THEN e.actor_role END,
-	CASE WHEN w.fits AND w.within_limit AND NOT w.omitted THEN e.payload_json END
+	CASE WHEN w.fits AND w.within_limit AND NOT w.omitted THEN %[6]s END,
+	CASE WHEN w.fits AND w.within_limit AND NOT w.omitted THEN %[7]s ELSE 0 END
 FROM (SELECT %[1]s AS max_id, COALESCE(SUM(CASE WHEN %[2]s THEN 1 ELSE 0 END), 0) AS matching
 	FROM events_columnstore WHERE workspace_id = ? AND event_shard_key = ? AND task_id = event_shard_key%[3]s) b
 LEFT JOIN (
@@ -113,8 +114,13 @@ func (s *Store) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindow
 	if q.Descending {
 		direction = " DESC"
 	}
+	payloadColumn, auditOmittedColumn := "e.payload_json", "0"
+	if q.Compact {
+		payloadColumn = compactEventPayloadSQL("e.kind", "e.payload_json")
+		auditOmittedColumn = compactEventAuditOmittedSQL("e.kind", "e.payload_json")
+	}
 	args = append(args, q.Limit+1, ws, q.TaskID)
-	rows, err := backendRows(ctx, s.db, fmt.Sprintf(taskEventWindowSelect, maxID, kindFilter, boundaryCeiling, windowFilter, direction), args...)
+	rows, err := backendRows(ctx, s.db, fmt.Sprintf(taskEventWindowSelect, maxID, kindFilter, boundaryCeiling, windowFilter, direction, payloadColumn, auditOmittedColumn), args...)
 	if err != nil {
 		return store.TaskEventWindow{}, translateBackendConflict(err)
 	}
@@ -129,8 +135,9 @@ func (s *Store) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindow
 			at                               sql.NullTime
 			fits, omitted                    sql.NullBool
 			payload                          []byte
+			auditOmitted                     sql.NullInt64
 		)
-		if err := rows.Scan(&boundary.MaxID, &boundary.Count, &id, &at, &size, &fits, &omitted, &payloadBytes, &taskID, &jobID, &kind, &actor, &role, &payload); err != nil {
+		if err := rows.Scan(&boundary.MaxID, &boundary.Count, &id, &at, &size, &fits, &omitted, &payloadBytes, &taskID, &jobID, &kind, &actor, &role, &payload, &auditOmitted); err != nil {
 			return store.TaskEventWindow{}, err
 		}
 		if observe := observeTaskEventWindowFetch.Load(); observe != nil && id.Valid {
@@ -163,6 +170,12 @@ func (s *Store) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindow
 			}
 			window.OmittedPayloadBytes[id.Int64] = int(payloadBytes.Int64)
 			payload = nil
+		}
+		if auditOmitted.Int64 > 0 {
+			if window.AuditKeysOmitted == nil {
+				window.AuditKeysOmitted = map[int64]bool{}
+			}
+			window.AuditKeysOmitted[id.Int64] = true
 		}
 		window.Events = append(window.Events, core.Event{ID: id.Int64, TaskID: taskID.String, JobID: jobID.String, Kind: kind.String, ActorID: actor.String, ActorRole: core.ActorRole(role.String), At: at.Time, Payload: json.RawMessage(payload)})
 	}
