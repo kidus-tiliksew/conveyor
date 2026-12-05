@@ -2695,6 +2695,464 @@ test('the timeline builder keeps each live report in its own card, once', async 
   await expect(position(cardA)).toHaveText('Report 4 of 4')
   await expect(cardA.getByText(stepped.running['1004'])).toBeVisible()
   await expect(cardA.getByRole('status')).toHaveCount(0)
+
+  // A refresh can change an order's summary entry in five ways while the
+  // entry is mounted: `total` rises (two reports arrive, so the old newest
+  // report is two steps from the new one), `latest_event_id` moves (one
+  // report arrives), `closing` appears, `closing` goes away, or `closing`
+  // names another report. Each row crosses one change with one state of the
+  // entry: on the newest report, on the closing report, on a report it read
+  // from a page, with a read in flight, or after a failed read. On every row,
+  // the refresh sends no read, the card shows one report with that report's
+  // own position, time, and text, and the next step goes one report from it
+  // (component-web-task-surfaces invariants 74 and 75). An entry shows a
+  // closing report only while the summary names one, so the pair "on the
+  // closing report, `closing` appears" cannot occur.
+  type Shape = { total: number; closing?: number }
+  type RefreshPair = {
+    pair: string
+    v1: Shape
+    v2: Shape
+    // Page size; card rows walk one report a page with size 1.
+    size?: number
+    press: ('previous' | 'next')[]
+    // The read from this report waits until after the refresh.
+    hold?: number
+    // The read from this report fails once.
+    fail?: number
+    // The report shown before and after the refresh.
+    before: number
+    after: number
+    // The act after the refresh, and the report it shows.
+    act: 'previous' | 'next' | 'retry' | 'release'
+    stepped: number
+    // Every `before` the entry read, in order.
+    reads: number[]
+  }
+  const refreshPairs: RefreshPair[] = [
+    // On the newest report. Without a closing report the entry moves to the
+    // new newest report; with one it stays.
+    {
+      pair: 'newest, total rises',
+      v1: { total: 4 },
+      v2: { total: 6 },
+      press: [],
+      before: 4,
+      after: 6,
+      act: 'previous',
+      stepped: 5,
+      reads: [6],
+    },
+    {
+      pair: 'newest, latest moves',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 5, closing: 3 },
+      press: ['next'],
+      before: 4,
+      after: 4,
+      act: 'next',
+      stepped: 5,
+      reads: [],
+    },
+    {
+      pair: 'newest, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 2 },
+      press: [],
+      before: 4,
+      after: 4,
+      act: 'previous',
+      stepped: 3,
+      reads: [4],
+    },
+    {
+      pair: 'newest, closing goes away',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 4 },
+      press: ['next'],
+      before: 4,
+      after: 4,
+      act: 'previous',
+      stepped: 3,
+      reads: [4],
+    },
+    {
+      pair: 'newest, closing names another',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 4, closing: 2 },
+      press: ['next'],
+      before: 4,
+      after: 4,
+      act: 'previous',
+      stepped: 3,
+      reads: [4],
+    },
+    // On the closing report.
+    {
+      pair: 'closing, total rises',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 6, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [6],
+    },
+    {
+      pair: 'closing, latest moves',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 5, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'previous',
+      stepped: 1,
+      reads: [5],
+    },
+    {
+      pair: 'closing, closing goes away',
+      v1: { total: 3, closing: 2 },
+      v2: { total: 3 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'previous',
+      stepped: 1,
+      reads: [3],
+    },
+    {
+      pair: 'closing, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [4],
+    },
+    // On a report read from a page. In the third row the new closing report
+    // is the report shown.
+    {
+      pair: 'page report, total rises',
+      v1: { total: 4 },
+      v2: { total: 6 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [4],
+    },
+    {
+      pair: 'page report, latest moves',
+      v1: { total: 4 },
+      v2: { total: 5 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [4],
+    },
+    {
+      pair: 'page report, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 3 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'previous',
+      stepped: 2,
+      reads: [4],
+    },
+    {
+      pair: 'page report, closing goes away',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4 },
+      press: ['previous'],
+      before: 1,
+      after: 1,
+      act: 'next',
+      stepped: 2,
+      reads: [4],
+    },
+    {
+      pair: 'page report, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: ['previous'],
+      before: 1,
+      after: 1,
+      act: 'next',
+      stepped: 2,
+      reads: [4],
+    },
+    // A read in flight. In the first row the refresh comes during a walk of
+    // more than one page, and the walk goes on from its own last page.
+    {
+      pair: 'read in flight, total rises',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 6, closing: 2 },
+      size: 1,
+      press: ['previous'],
+      hold: 3,
+      before: 2,
+      after: 2,
+      act: 'release',
+      stepped: 1,
+      reads: [4, 3, 2],
+    },
+    {
+      pair: 'read in flight, latest moves',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 5, closing: 3 },
+      press: ['next', 'previous'],
+      hold: 4,
+      before: 4,
+      after: 4,
+      act: 'release',
+      stepped: 3,
+      reads: [4],
+    },
+    {
+      pair: 'read in flight, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 3 },
+      press: ['previous'],
+      hold: 4,
+      before: 4,
+      after: 4,
+      act: 'release',
+      stepped: 3,
+      reads: [4],
+    },
+    {
+      pair: 'read in flight, closing goes away',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4 },
+      press: ['previous'],
+      hold: 4,
+      before: 2,
+      after: 2,
+      act: 'release',
+      stepped: 1,
+      reads: [4],
+    },
+    {
+      pair: 'read in flight, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: ['next'],
+      hold: 4,
+      before: 2,
+      after: 2,
+      act: 'release',
+      stepped: 3,
+      reads: [4],
+    },
+    // After a failed read. Retry continues from the page that failed while
+    // the entry shows the report the step started from; an entry that moved
+    // to the new newest report drops the failed step.
+    {
+      pair: 'failed read, total rises',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 6, closing: 2 },
+      size: 1,
+      press: ['previous'],
+      fail: 3,
+      before: 2,
+      after: 2,
+      act: 'retry',
+      stepped: 1,
+      reads: [4, 3, 3, 2],
+    },
+    {
+      pair: 'failed read, latest moves',
+      v1: { total: 4 },
+      v2: { total: 5 },
+      press: ['previous'],
+      fail: 4,
+      before: 4,
+      after: 5,
+      act: 'previous',
+      stepped: 4,
+      reads: [4, 5],
+    },
+    {
+      pair: 'failed read, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 2 },
+      press: ['previous'],
+      fail: 4,
+      before: 4,
+      after: 4,
+      act: 'retry',
+      stepped: 3,
+      reads: [4, 4],
+    },
+    {
+      pair: 'failed read, closing goes away',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4 },
+      press: ['previous'],
+      fail: 4,
+      before: 2,
+      after: 2,
+      act: 'retry',
+      stepped: 1,
+      reads: [4, 4],
+    },
+    {
+      pair: 'failed read, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: ['next'],
+      fail: 4,
+      before: 2,
+      after: 2,
+      act: 'retry',
+      stepped: 3,
+      reads: [4, 4],
+    },
+  ]
+  const refreshTask = 'report-refresh'
+  const pairOrder = (row: number) => `${refreshTask}-spec-${row + 1}`
+  const pairId = (row: number, report: number) => String((row + 1) * 100 + report)
+  const pairAt = (row: number, report: number) =>
+    `2026-07-16T10:${String(row + 1).padStart(2, '0')}:${String(report * 5).padStart(2, '0')}Z`
+  const pairText = (row: number, report: number) => `Row ${row + 1}, report ${report}.`
+  let pairVersion: 1 | 2 = 1
+  const pairItem = () => {
+    const shapes = refreshPairs.map((row) => (pairVersion === 1 ? row.v1 : row.v2))
+    const base = boundedView({
+      ...(activity(refreshTask, false) as unknown as CompleteActivity),
+      jobs: [],
+      work_orders: shapes.map((shape, row) =>
+        liveOrder(pairOrder(row), 'spec', 'claimed', {
+          task_id: refreshTask,
+          job_id: pairOrder(row),
+          progress: pairText(row, shape.total),
+        }),
+      ),
+      events: [],
+      interventions: [],
+      risk: undefined,
+    })
+    base.summaries = {
+      ...base.summaries,
+      progress_reports: Object.fromEntries(
+        shapes.map((shape, row) => [
+          pairOrder(row),
+          {
+            total: shape.total,
+            latest_event_id: pairId(row, shape.total),
+            latest_at: pairAt(row, shape.total),
+            ...(shape.closing && {
+              closing: {
+                event_id: pairId(row, shape.closing),
+                at: pairAt(row, shape.closing),
+                position: shape.closing,
+                text: pairText(row, shape.closing),
+              },
+            }),
+          },
+        ]),
+      ),
+    }
+    return base
+  }
+  const pairReads = refreshPairs.map((): number[] => [])
+  const pairFails = new Set(refreshPairs.flatMap((row, index) => (row.fail ? [`${index}:${row.fail}`] : [])))
+  const pairHolds = new Set(refreshPairs.flatMap((row, index) => (row.hold ? [`${index}:${row.hold}`] : [])))
+  let releasePairReads: () => void = () => undefined
+  const pairReadsReleased = new Promise<void>((resolve) => {
+    releasePairReads = resolve
+  })
+  let releasePairRefresh: () => void = () => undefined
+  const pairRefreshReleased = new Promise<void>((resolve) => {
+    releasePairRefresh = resolve
+  })
+  let pairRefreshed = false
+  await page.route(`**/v1/tasks/${refreshTask}/**`, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/activity')) return route.fulfill({ json: pairItem() })
+    if (url.pathname.endsWith('/events/stream')) {
+      if (pairRefreshed) return route.fulfill({ status: 204 })
+      await pairRefreshReleased
+      pairRefreshed = true
+      pairVersion = 2
+      return route
+        .fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
+        .catch(() => undefined)
+    }
+    if (url.pathname.endsWith('/progress-reports')) {
+      const row = Number(url.searchParams.get('work_order_id')?.split('-spec-')[1]) - 1
+      const before = Number(url.searchParams.get('before')) - (row + 1) * 100
+      pairReads[row].push(before)
+      const read = `${row}:${before}`
+      if (pairHolds.delete(read)) await pairReadsReleased
+      if (pairFails.delete(read)) return route.fulfill({ status: 503, body: 'The report store is busy.' })
+      const size = refreshPairs[row].size ?? 10
+      const older = Array.from({ length: before - 1 }, (_, index) => before - 1 - index)
+      return route
+        .fulfill({
+          json: {
+            reports: older.slice(0, size).map((report) => ({
+              event_id: pairId(row, report),
+              at: pairAt(row, report),
+              text: pairText(row, report),
+            })),
+            has_older: older.length > size,
+          },
+        })
+        .catch(() => undefined)
+    }
+    return route.fallback()
+  })
+  await page.goto(`/w/demo/tasks/${refreshTask}/full`)
+  const pairCard = (row: number) => page.locator(`[data-order-id="${pairOrder(row)}"]`)
+  const expectShown = async (row: number, report: number, total: number) => {
+    const card = pairCard(row)
+    const pair = refreshPairs[row].pair
+    await expect(position(card), pair).toHaveText(`Report ${report} of ${total}`)
+    await expect(shownTime(card), pair).toHaveAttribute('datetime', pairAt(row, report))
+    await expect(card.getByText(pairText(row, report)), pair).toBeVisible()
+  }
+  // Each entry opens on its closing report, else on its newest report, and
+  // the presses put it in its state.
+  for (const [row, { v1, press, hold, fail, before }] of refreshPairs.entries()) {
+    await expectShown(row, v1.closing ?? v1.total, v1.total)
+    const card = pairCard(row)
+    for (const button of press) await (button === 'previous' ? previous : next)(card).click()
+    if (hold) {
+      await expect(card.getByRole('status')).toHaveText('Loading the report…')
+      await expect.poll(() => pairReads[row].at(-1)).toBe(hold)
+    } else await expect(card.getByRole('status')).toHaveCount(0)
+    await expect(card.getByRole('alert')).toHaveCount(fail ? 1 : 0)
+    await expectShown(row, before, v1.total)
+  }
+  const readsBeforeRefresh = pairReads.map((reads) => [...reads])
+  releasePairRefresh()
+  for (const [row, { v2, hold, fail, before, after }] of refreshPairs.entries()) {
+    await expectShown(row, after, v2.total)
+    const card = pairCard(row)
+    await expect(card.getByRole('status'), refreshPairs[row].pair).toHaveCount(hold ? 1 : 0)
+    await expect(card.getByRole('alert'), refreshPairs[row].pair).toHaveCount(fail && after === before ? 1 : 0)
+  }
+  // The refresh sent no read.
+  expect(pairReads).toEqual(readsBeforeRefresh)
+  releasePairReads()
+  for (const [row, { pair, v2, act, stepped: report, reads }] of refreshPairs.entries()) {
+    const card = pairCard(row)
+    if (act === 'retry') await card.getByRole('button', { name: 'Retry' }).click()
+    else if (act !== 'release') await (act === 'previous' ? previous : next)(card).click()
+    await expectShown(row, report, v2.total)
+    await expect(card.getByRole('status'), pair).toHaveCount(0)
+    await expect(card.getByRole('alert'), pair).toHaveCount(0)
+    expect(pairReads[row], pair).toEqual(reads)
+  }
 })
 
 // The forge-failure fixture with one merge.failed per reason the timeline

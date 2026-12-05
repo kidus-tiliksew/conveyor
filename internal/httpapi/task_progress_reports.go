@@ -233,8 +233,10 @@ func singleQueryValue(r *http.Request, name string) (value string, present, ok b
 // A missing task and an order that is not the task's answer the same 404. A
 // missing work_order_id, a before that names no report of the order, and a
 // limit out of range answer 400. The read needs the capability the task
-// detail read needs, and the route group checks it.
+// detail read needs, and the route group checks it. Every answer the handler
+// writes, a refusal or a failure as well as a page, carries no-store.
 func (s *Server) getTaskProgressReports(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	id := chi.URLParam(r, "id")
 	task, err := s.Store.GetTask(r.Context(), id)
 	if err != nil {
@@ -335,6 +337,5 @@ func (s *Server) getTaskProgressReports(w http.ResponseWriter, r *http.Request) 
 			})
 		}
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, page)
 }

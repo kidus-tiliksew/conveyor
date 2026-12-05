@@ -216,10 +216,10 @@ func TestTaskProgressReportsRoute(t *testing.T) {
 		t.Helper()
 		response := h.get(historyTokenA, "/v1/tasks/"+task+"/progress-reports"+query)
 		var page progressReportPageJSON
+		if response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: %d Cache-Control=%q", query, response.Code, response.Header().Get("Cache-Control"))
+		}
 		if response.Code == http.StatusOK {
-			if response.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("%s Cache-Control=%q", query, response.Header().Get("Cache-Control"))
-			}
 			if err := json.Unmarshal(response.Body.Bytes(), &page); err != nil {
 				t.Fatal(err)
 			}
@@ -331,42 +331,49 @@ func TestTaskProgressReportsRoute(t *testing.T) {
 		}
 	}
 
+	// Every refusal the handler writes carries no-store. The route group's
+	// capability check answers a reader without the capability before the
+	// handler runs, so that row expects no header from the handler.
 	refusals := []struct {
-		name  string
-		token string
-		path  string
-		code  int
+		name    string
+		token   string
+		path    string
+		code    int
+		noStore bool
 	}{
-		{"missing task", historyTokenA, "/v1/tasks/missing-task/progress-reports?work_order_id=" + orderID, http.StatusNotFound},
-		{"order of another task", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + foreignID, http.StatusNotFound},
-		{"unknown order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=nope", http.StatusNotFound},
-		{"missing order", historyTokenA, "/v1/tasks/" + task + "/progress-reports", http.StatusBadRequest},
-		{"blank order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=%20", http.StatusBadRequest},
-		{"repeated order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&work_order_id=" + orderID, http.StatusBadRequest},
-		{"limit zero", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=0", http.StatusBadRequest},
-		{"limit eleven", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=11", http.StatusBadRequest},
-		{"limit text", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=ten", http.StatusBadRequest},
-		{"limit repeated", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=1&limit=2", http.StatusBadRequest},
-		{"before unknown", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=999", http.StatusBadRequest},
-		{"before empty", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=", http.StatusBadRequest},
-		{"before another order's report", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + formatTaskEventID(otherReportID), http.StatusBadRequest},
-		{"before a blank report", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + formatTaskEventID(blankID), http.StatusBadRequest},
-		{"before repeated", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + ids[5] + "&before=" + ids[4], http.StatusBadRequest},
+		{"missing task", historyTokenA, "/v1/tasks/missing-task/progress-reports?work_order_id=" + orderID, http.StatusNotFound, true},
+		{"order of another task", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + foreignID, http.StatusNotFound, true},
+		{"unknown order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=nope", http.StatusNotFound, true},
+		{"missing order", historyTokenA, "/v1/tasks/" + task + "/progress-reports", http.StatusBadRequest, true},
+		{"blank order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=%20", http.StatusBadRequest, true},
+		{"repeated order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&work_order_id=" + orderID, http.StatusBadRequest, true},
+		{"limit zero", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=0", http.StatusBadRequest, true},
+		{"limit eleven", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=11", http.StatusBadRequest, true},
+		{"limit text", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=ten", http.StatusBadRequest, true},
+		{"limit repeated", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=1&limit=2", http.StatusBadRequest, true},
+		{"before unknown", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=999", http.StatusBadRequest, true},
+		{"before empty", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=", http.StatusBadRequest, true},
+		{"before another order's report", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + formatTaskEventID(otherReportID), http.StatusBadRequest, true},
+		{"before a blank report", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + formatTaskEventID(blankID), http.StatusBadRequest, true},
+		{"before repeated", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + ids[5] + "&before=" + ids[4], http.StatusBadRequest, true},
 		// URL.Query drops a pair it cannot decode, so each of these would
 		// otherwise read as absent; a foreign order still answers 404 first.
-		{"order malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=%ZZ", http.StatusBadRequest},
-		{"order malformed escape beside a valid order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&work_order_id=%ZZ", http.StatusBadRequest},
-		{"limit malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=%ZZ", http.StatusBadRequest},
-		{"before malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=%ZZ", http.StatusBadRequest},
-		{"order of another task beside a malformed limit", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + foreignID + "&limit=%ZZ", http.StatusNotFound},
+		{"order malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=%ZZ", http.StatusBadRequest, true},
+		{"order malformed escape beside a valid order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&work_order_id=%ZZ", http.StatusBadRequest, true},
+		{"limit malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=%ZZ", http.StatusBadRequest, true},
+		{"before malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=%ZZ", http.StatusBadRequest, true},
+		{"order of another task beside a malformed limit", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + foreignID + "&limit=%ZZ", http.StatusNotFound, true},
 		// A reader without the workspace capability gets the workspace 404
 		// and no report text.
-		{"reader without the capability", readerB, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID, http.StatusNotFound},
+		{"reader without the capability", readerB, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID, http.StatusNotFound, false},
 	}
 	for _, tc := range refusals {
 		response := h.get(tc.token, tc.path)
 		if response.Code != tc.code {
 			t.Fatalf("%s: %d %s", tc.name, response.Code, response.Body.String())
+		}
+		if got := response.Header().Get("Cache-Control"); tc.noStore && got != "no-store" {
+			t.Fatalf("%s: Cache-Control=%q", tc.name, got)
 		}
 		if strings.Contains(response.Body.String(), "report 1") || strings.Contains(response.Body.String(), "foreign report") {
 			t.Fatalf("%s: refusal serves report text", tc.name)

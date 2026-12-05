@@ -127,29 +127,47 @@ function SteppedReports({
   const [shown, setShown] = useState(() => summary.closing?.event_id ?? summary.latest_event_id)
   const [held, setHeld] = useState<HeldReports>(emptyHeld)
   const [status, setStatus] = useState<ReadStatus>({ kind: 'idle' })
-  // The newest report the entry saw, kept so that a refresh that brings a new
-  // newest report leaves the earlier one readable.
-  const [newest, setNewest] = useState({
-    id: summary.latest_event_id,
-    at: summary.latest_at,
-    total: summary.total,
-    text,
+  // The newest and closing reports of the summary the entry saw last. A
+  // refresh that moves either one, or drops the closing report, keeps the
+  // report it named in the held reports with its own time and position, so
+  // the entry still shows the report it shows and steps from it.
+  const [anchors, setAnchors] = useState({
+    newest: { id: summary.latest_event_id, at: summary.latest_at, total: summary.total, text },
+    closing: summary.closing,
   })
-  if (newest.id !== summary.latest_event_id) {
+  const { newest, closing: lastClosing } = anchors
+  const newestMoved = newest.id !== summary.latest_event_id
+  const closingMoved = lastClosing !== undefined && lastClosing.event_id !== summary.closing?.event_id
+  if (newestMoved || closingMoved) {
     // A new report arrives after the newest one, so every held position stays
-    // fixed. Only an entry on the newest report of an order without a
-    // closing report moves to the new one.
-    setNewest({ id: summary.latest_event_id, at: summary.latest_at, total: summary.total, text })
+    // fixed, and the closing report keeps the position the summary gave it.
     setHeld((current) => {
-      if (current.reports.has(newest.id)) return current
-      const reports = new Map(current.reports)
-      reports.set(newest.id, { at: newest.at, position: newest.total, text: newest.text })
-      return { ...current, reports }
+      const outgoing: [string, KnownReport][] = []
+      if (newestMoved) outgoing.push([newest.id, { at: newest.at, position: newest.total, text: newest.text }])
+      if (closingMoved)
+        outgoing.push([
+          lastClosing.event_id,
+          { at: lastClosing.at, position: lastClosing.position, text: print(lastClosing.text) ?? '' },
+        ])
+      const added = outgoing.filter(([id]) => !current.reports.has(id))
+      if (added.length === 0) return current
+      return { ...current, reports: new Map([...current.reports, ...added]) }
     })
-    if (!summary.closing && shown === newest.id) setShown(summary.latest_event_id)
-  } else if (newest.text !== text || newest.total !== summary.total) {
-    setNewest({ ...newest, text, total: summary.total })
+    // Only an entry on the newest report of an order without a closing
+    // report moves to the new newest report.
+    if (newestMoved && !summary.closing && shown === newest.id) setShown(summary.latest_event_id)
   }
+  if (
+    newestMoved ||
+    lastClosing !== summary.closing ||
+    newest.text !== text ||
+    newest.total !== summary.total ||
+    newest.at !== summary.latest_at
+  )
+    setAnchors({
+      newest: { id: summary.latest_event_id, at: summary.latest_at, total: summary.total, text },
+      closing: summary.closing,
+    })
 
   const known = (state: HeldReports, id: string, current = summary, latestText = text): KnownReport | undefined => {
     if (id === current.latest_event_id) return { at: current.latest_at, position: current.total, text: latestText }
@@ -159,9 +177,15 @@ function SteppedReports({
     return state.reports.get(id)
   }
 
+  // The report the entry shows. A press steps from this same report, so the
+  // card never shows one report while a step starts from another.
+  const shownKnown = known(held, shown)
+  const shownId = shownKnown ? shown : summary.latest_event_id
+  const shownReport = shownKnown ?? known(held, summary.latest_event_id)!
+
   // The live values a read in flight compares against when it ends.
-  const live = useRef({ shown, held, summary, text })
-  live.current = { shown, held, summary, text }
+  const live = useRef({ shown: shownId, held, summary, text })
+  live.current = { shown: shownId, held, summary, text }
   const generation = useRef(0)
   const controller = useRef<AbortController | undefined>(undefined)
   useEffect(
@@ -279,8 +303,6 @@ function SteppedReports({
     }
   }
 
-  const shownReport = known(held, shown) ?? known(held, summary.latest_event_id)!
-  const shownId = known(held, shown) ? shown : summary.latest_event_id
   const loading = status.kind === 'loading'
   // A failed step shows only while the entry shows the report it started from.
   const failure = status.kind === 'failed' && status.source === shownId ? status : undefined
