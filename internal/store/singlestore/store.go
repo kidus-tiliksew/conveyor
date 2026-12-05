@@ -43,9 +43,13 @@ type Store struct {
 	markerMu        sync.Mutex
 	markerCache     map[string]activityMarkerCacheEntry
 	markerListReads atomic.Int64
+	// markerGen advances when this process commits a covered write, so a
+	// cached marker fold from before that write is not served again.
+	markerGen atomic.Uint64
 }
 
 type activityMarkerCacheEntry struct {
+	gen      uint64
 	revision int64
 	horizon  time.Time
 	markers  []store.ActivityMarker

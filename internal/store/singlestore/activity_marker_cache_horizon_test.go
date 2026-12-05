@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"encoding/json"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,28 @@ func TestActivityMarkerCacheRejectsReviewLeaseHorizon(t *testing.T) {
 	st.storeActivityMarkers("ws", 7, time.Time{}, markers)
 	if _, ok := st.cachedActivityMarkers("ws", 7, now.Add(24*time.Hour)); !ok {
 		t.Fatal("a zero horizon expired the cache")
+	}
+}
+
+func TestListActivityMarkersCacheHitIssuesNoStatement(t *testing.T) {
+	st := &Store{}
+	now := time.Now().UTC()
+	st.storeActivityMarkers("ws", 7, now.Add(time.Hour), []store.ActivityMarker{{TaskID: "task-1"}})
+	var statements atomic.Int64
+	ctx := withBackendStatementCounter(store.WithWorkspace(t.Context(), "ws"), &statements)
+	got, err := st.ListActivityMarkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statements.Load() != 0 {
+		t.Fatalf("cache hit issued %d statements", statements.Load())
+	}
+	if len(got) != 1 || got[0].TaskID != "task-1" {
+		t.Fatalf("markers=%+v", got)
+	}
+	st.invalidateActivityMarkerCache()
+	if _, ok := st.cachedActivityMarkersCurrent("ws", now); ok {
+		t.Fatal("invalidated cache still hit")
 	}
 }
 

@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -110,13 +111,15 @@ func TestListActivityMarkersRevisionCache(t *testing.T) {
 	if _, err := st.ListActivityMarkers(ctx); err != nil {
 		t.Fatal(err)
 	}
-	reads := st.markerListReads.Load()
-	if _, err := st.ListActivityMarkers(ctx); err != nil {
+	var statements atomic.Int64
+	counted := withBackendStatementCounter(ctx, &statements)
+	if _, err := st.ListActivityMarkers(counted); err != nil {
 		t.Fatal(err)
 	}
-	if st.markerListReads.Load() != reads {
-		t.Fatal("second full-workspace ListActivityMarkers issued another marker read")
+	if statements.Load() != 0 {
+		t.Fatalf("second full-workspace ListActivityMarkers issued %d statements", statements.Load())
 	}
+	reads := st.markerListReads.Load()
 	if err := st.CreateJob(ctx, core.Job{ID: "task-marker-cache-implement", TaskID: "task-marker-cache", Stage: core.StageImplement, State: core.JobPending}); err != nil {
 		t.Fatal(err)
 	}

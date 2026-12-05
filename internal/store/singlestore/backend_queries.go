@@ -3,11 +3,24 @@ package singlestore
 import (
 	"context"
 	"database/sql"
+	"sync/atomic"
 
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 )
+
+type backendStatementKey struct{}
+
+func withBackendStatementCounter(ctx context.Context, n *atomic.Int64) context.Context {
+	return context.WithValue(ctx, backendStatementKey{}, n)
+}
+
+func noteBackendStatement(ctx context.Context) {
+	if n, ok := ctx.Value(backendStatementKey{}).(*atomic.Int64); ok {
+		n.Add(1)
+	}
+}
 
 // backendRow, backendRows, and backendExec are the translating paths for a
 // statement outside withTx. Every error they hand back, including a later
@@ -17,10 +30,12 @@ import (
 // through documentRow and its siblings, which add the workspace check.
 // TestPackageQueriesUseTranslatingPaths keeps direct statements behind them.
 func backendRow(ctx context.Context, db s2log.Executor, query string, args ...any) documentScanner {
+	noteBackendStatement(ctx)
 	return documentResult{documentScanner: db.QueryRowContext(ctx, query, args...)}
 }
 
 func backendRows(ctx context.Context, db s2log.Executor, query string, args ...any) (*documentResultSet, error) {
+	noteBackendStatement(ctx)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)
@@ -31,6 +46,7 @@ func backendRows(ctx context.Context, db s2log.Executor, query string, args ...a
 // backendExec also advances the context workspace's activity revision after
 // a covered write (activityExec), on the same executor.
 func backendExec(ctx context.Context, db s2log.Executor, query string, args ...any) (sql.Result, error) {
+	noteBackendStatement(ctx)
 	result, err := db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return nil, translateBackendConflict(err)

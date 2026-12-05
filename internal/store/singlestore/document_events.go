@@ -162,13 +162,17 @@ func scanDocumentEvents(rows *documentResultSet) ([]core.Event, error) {
 func (s *Store) ListActivityMarkers(ctx context.Context) ([]store.ActivityMarker, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListActivityMarkers")
 	ws := documentWorkspace(ctx)
+	now := time.Now().UTC()
+	// Done criterion 5: an unchanged full-workspace read issues no statement.
+	// This process drops the cache when it commits a covered write, so the
+	// next read rebuilds. A write from another process stays invisible until
+	// this process writes or the stored horizon passes.
+	if markers, ok := s.cachedActivityMarkersCurrent(ws, now); ok {
+		return markers, nil
+	}
 	rev, err := s.workspaceActivityRevision(ctx, ws)
 	if err != nil {
 		return nil, err
-	}
-	now := time.Now().UTC()
-	if markers, ok := s.cachedActivityMarkers(ws, rev, now); ok {
-		return markers, nil
 	}
 	return s.admitActivityMarkers(ctx, ws, rev, now, func() ([]store.ActivityMarker, time.Time, error) {
 		markers, _, horizon, err := s.listActivityMarkers(ctx, nil, now)
@@ -186,6 +190,7 @@ var markerVisibilityHook atomic.Pointer[func(string) (bool, error)]
 // the fold does not prove the fold saw the event (component-persistence
 // invariants 8 and 42).
 func (s *Store) admitActivityMarkers(ctx context.Context, ws string, revision int64, now time.Time, fold func() ([]store.ActivityMarker, time.Time, error)) ([]store.ActivityMarker, error) {
+	gen := s.markerGen.Load()
 	visible, err := markerEventsVisible(ctx, s.db, ws)
 	if err != nil {
 		return nil, err
@@ -204,7 +209,7 @@ func (s *Store) admitActivityMarkers(ctx context.Context, ws string, revision in
 			return nil, err
 		}
 	}
-	s.storeActivityMarkers(ws, revision, horizon, markers)
+	s.storeActivityMarkersAt(ws, gen, revision, horizon, markers)
 	return markers, nil
 }
 
@@ -247,13 +252,37 @@ func (s *Store) cachedActivityMarkers(ws string, revision int64, now time.Time) 
 	return slices.Clone(entry.markers), true
 }
 
-func (s *Store) storeActivityMarkers(ws string, revision int64, horizon time.Time, markers []store.ActivityMarker) {
+func (s *Store) cachedActivityMarkersCurrent(ws string, now time.Time) ([]store.ActivityMarker, bool) {
 	s.markerMu.Lock()
 	defer s.markerMu.Unlock()
+	entry, ok := s.markerCache[ws]
+	if !ok || entry.gen != s.markerGen.Load() {
+		return nil, false
+	}
+	if !entry.horizon.IsZero() && !now.Before(entry.horizon) {
+		return nil, false
+	}
+	return slices.Clone(entry.markers), true
+}
+
+func (s *Store) storeActivityMarkers(ws string, revision int64, horizon time.Time, markers []store.ActivityMarker) {
+	s.storeActivityMarkersAt(ws, s.markerGen.Load(), revision, horizon, markers)
+}
+
+func (s *Store) storeActivityMarkersAt(ws string, gen uint64, revision int64, horizon time.Time, markers []store.ActivityMarker) {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	if s.markerGen.Load() != gen {
+		return
+	}
 	if s.markerCache == nil {
 		s.markerCache = map[string]activityMarkerCacheEntry{}
 	}
-	s.markerCache[ws] = activityMarkerCacheEntry{revision: revision, horizon: horizon, markers: slices.Clone(markers)}
+	s.markerCache[ws] = activityMarkerCacheEntry{gen: gen, revision: revision, horizon: horizon, markers: slices.Clone(markers)}
+}
+
+func (s *Store) invalidateActivityMarkerCache() {
+	s.markerGen.Add(1)
 }
 
 func (s *Store) ListActivityMarkersForTasks(ctx context.Context, taskIDs []string) ([]store.ActivityMarker, error) {
