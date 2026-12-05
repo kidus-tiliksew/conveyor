@@ -53,21 +53,32 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 
 const refreshTaskActivityColumnsSQL = `UPDATE tasks SET latest_job_stage=?, latest_claim_stage=? WHERE workspace_id=? AND id=?`
 
-// noteTaskEventActivity records one event tuple on the task row. It does not
-// read events_columnstore: that join is a distributed read, and SingleStore
-// refuses it inside the write's transaction.
+type taskActivityMark struct {
+	at time.Time
+	id int64
+}
+
+// noteTaskEventActivity remembers the newest event tuple in tx. Commit
+// preparation writes it, so a held event transaction does not lock the task
+// row for as long as it stays open.
 func noteTaskEventActivity(ctx context.Context, tx *sql.Tx, taskID string, at time.Time, id int64) error {
 	if strings.TrimSpace(taskID) == "" || id == 0 {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE tasks SET
-		last_event_at=CASE WHEN last_event_id=0 OR ?>last_event_at OR (?=last_event_at AND ?>last_event_id) THEN ? ELSE last_event_at END,
-		last_event_id=CASE WHEN last_event_id=0 OR ?>last_event_at OR (?=last_event_at AND ?>last_event_id) THEN ? ELSE last_event_id END
-		WHERE workspace_id=? AND id=?`, at, at, id, at, at, at, id, id, documentWorkspace(ctx), taskID)
-	if activityColumnsMissing(err) {
+	value, ok := txBatches.Load(tx)
+	if !ok {
 		return nil
 	}
-	return err
+	state := value.(*txNoticeState)
+	if state.taskActivity == nil {
+		state.taskActivity = map[string]taskActivityMark{}
+	}
+	key := documentWorkspace(ctx) + "\x00" + taskID
+	cur, seen := state.taskActivity[key]
+	if !seen || at.After(cur.at) || (at.Equal(cur.at) && id > cur.id) {
+		state.taskActivity[key] = taskActivityMark{at: at, id: id}
+	}
+	return nil
 }
 
 func activityColumnsMissing(err error) bool {

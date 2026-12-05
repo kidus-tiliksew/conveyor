@@ -30,6 +30,10 @@ type txNoticeState struct {
 	// recorded by events_columnstore inserts in tx, flushed at commit
 	// preparation so LAST_INSERT_ID() is never clobbered mid-transaction.
 	eventCounters map[string]activityEventDelta
+	// taskActivity holds the newest event tuple each task wrote in tx. Commit
+	// preparation writes it onto the task row, so a held event does not lock
+	// that row until it commits.
+	taskActivity map[string]taskActivityMark
 }
 
 type activityEventDelta struct {
