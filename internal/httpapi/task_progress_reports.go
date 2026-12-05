@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -256,6 +257,14 @@ func (s *Server) getTaskProgressReports(w http.ResponseWriter, r *http.Request) 
 	}
 	if !found {
 		http.Error(w, "task not found", http.StatusNotFound)
+		return
+	}
+	// URL.Query drops a pair it cannot decode, so a malformed limit or before
+	// would read as absent. An undecodable work_order_id already reads as
+	// missing and answers 400 above; any other one answers 400 here, after the
+	// task and order checks.
+	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+		http.Error(w, "the query must hold valid percent-encoded values", http.StatusBadRequest)
 		return
 	}
 	limit := progressReportPageLimit

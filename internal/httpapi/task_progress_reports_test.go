@@ -352,6 +352,13 @@ func TestTaskProgressReportsRoute(t *testing.T) {
 		{"before another order's report", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + formatTaskEventID(otherReportID), http.StatusBadRequest},
 		{"before a blank report", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + formatTaskEventID(blankID), http.StatusBadRequest},
 		{"before repeated", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=" + ids[5] + "&before=" + ids[4], http.StatusBadRequest},
+		// URL.Query drops a pair it cannot decode, so each of these would
+		// otherwise read as absent; a foreign order still answers 404 first.
+		{"order malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=%ZZ", http.StatusBadRequest},
+		{"order malformed escape beside a valid order", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&work_order_id=%ZZ", http.StatusBadRequest},
+		{"limit malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&limit=%ZZ", http.StatusBadRequest},
+		{"before malformed escape", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID + "&before=%ZZ", http.StatusBadRequest},
+		{"order of another task beside a malformed limit", historyTokenA, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + foreignID + "&limit=%ZZ", http.StatusNotFound},
 		// A reader without the workspace capability gets the workspace 404
 		// and no report text.
 		{"reader without the capability", readerB, "/v1/tasks/" + task + "/progress-reports?work_order_id=" + orderID, http.StatusNotFound},

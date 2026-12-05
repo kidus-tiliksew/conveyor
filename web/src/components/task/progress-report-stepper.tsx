@@ -47,7 +47,7 @@ type Direction = 'previous' | 'next'
 type ReadStatus =
   | { kind: 'idle' }
   | { kind: 'loading' }
-  | { kind: 'failed'; source: string; direction: Direction; message: string }
+  | { kind: 'failed'; source: string; direction: Direction; before: string; message: string }
 
 const emptyHeld = (): HeldReports => ({ reports: new Map(), older: new Map() })
 
@@ -187,9 +187,10 @@ function SteppedReports({
     return undefined
   }
 
-  // The oldest report linked to the newest one, where the next page starts.
-  const chainTail = (state: HeldReports, current: TaskProgressReportSummary) => {
-    let id = current.latest_event_id
+  // The oldest report linked to `from`, where the next page starts. A press
+  // starts from the newest report; a walk goes on from its own last page.
+  const chainTail = (state: HeldReports, current: TaskProgressReportSummary, from = current.latest_event_id) => {
+    let id = from
     for (let step = 0; step <= current.total; step++) {
       if (known(state, id, current)?.position === 1) return undefined
       const older = state.older.get(id)
@@ -225,9 +226,11 @@ function SteppedReports({
   }
 
   // One press is one step from the report shown at the press. It reads pages
-  // from the newest report's tail until the neighbour is held, and moves only
-  // if the entry still shows that report when the read ends.
-  const step = async (direction: Direction) => {
+  // from the newest report's tail, one page at a time, until the neighbour is
+  // held, and moves only if the entry still shows that report when the read
+  // ends. Retry passes the cursor of the page that failed, so it repeats no
+  // page that succeeded, even when a newer report arrived in between.
+  const step = async (direction: Direction, resumeFrom?: string) => {
     const source = live.current.shown
     const run = ++generation.current
     controller.current?.abort()
@@ -242,22 +245,26 @@ function SteppedReports({
     let target = neighbour(state, live.current.summary, source, direction)
     if (target !== undefined) return settle(target)
     setStatus({ kind: 'loading' })
+    let before = resumeFrom ?? chainTail(state, live.current.summary)
     try {
       for (let pages = 0; pages <= live.current.summary.total; pages++) {
         const current = live.current.summary
-        const before = chainTail(state, current)
         if (before === undefined) break
-        const page = await fetchTaskProgressReports(workspace, taskId, orderId, before, abort.signal)
+        const cursor: string = before
+        const page = await fetchTaskProgressReports(workspace, taskId, orderId, cursor, abort.signal)
         if (run !== generation.current) return
         // A refresh while the read ran may have moved the newest report, so
         // the page merges against the summary the read started from.
-        state = merge(live.current.held, current, before, page)
+        state = merge(live.current.held, current, cursor, page)
         live.current.held = state
         // A refresh can add the earlier newest report in the same tick, so
         // the page merges into the latest held state.
-        setHeld((latest) => merge(latest, current, before, page))
+        setHeld((latest) => merge(latest, current, cursor, page))
         target = neighbour(state, live.current.summary, source, direction)
         if (target !== undefined || page.reports.length === 0) break
+        // The walk goes on from its own last page, so a refresh while it runs
+        // does not start it again from the new newest report.
+        before = chainTail(state, current, page.reports[page.reports.length - 1].event_id)
       }
       settle(target)
     } catch (error) {
@@ -266,6 +273,7 @@ function SteppedReports({
         kind: 'failed',
         source,
         direction,
+        before: before ?? '',
         message: error instanceof Error ? error.message : 'The report could not be loaded.',
       })
     }
@@ -324,7 +332,7 @@ function SteppedReports({
             <button
               type="button"
               className="rounded font-medium text-primary underline-offset-2 hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary"
-              onClick={() => void step(failure.direction)}
+              onClick={() => void step(failure.direction, failure.before)}
             >
               Retry
             </button>
