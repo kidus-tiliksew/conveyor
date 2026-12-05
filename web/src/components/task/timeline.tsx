@@ -8,6 +8,7 @@ import {
   failedTriage,
   historyNoteEntries,
   jobCardModel,
+  liveProgressReport,
   type PanelSeat,
   type RiskOrderFacts,
   riskSubjectText,
@@ -40,10 +41,11 @@ import { useNextAction } from '../inbox/use-next-actions'
 import { Badge } from '../ui/badge'
 import { Disclosure } from '../ui/disclosure'
 import { MarkdownProse } from '../ui/markdown-prose'
-import { ImplementationEntry, JobProgress } from './implementation-entry'
+import { ImplementationEntry, JobProgress, ReportBody } from './implementation-entry'
 import { hasInterruptedReviewRecovery, InterruptedReviewRecoveryCard } from './interrupted-review-recovery-card'
 import { logoAssets } from './model-logo-assets'
 import { PlanCycleEntry, planCycleDecider, planCycleFoldable, planCycleStepLabel } from './plan-cycle-entry'
+import { ProgressReportProvider, ProgressReportStepper } from './progress-report-stepper'
 import { canRedispatch, FailedTriageCard, RedispatchCard } from './redispatch-card'
 import {
   changesComposerHint,
@@ -210,7 +212,7 @@ export function Timeline({
   ).filter((entry) => entry !== false)
 
   return (
-    <>
+    <ProgressReportProvider value={{ workspace, taskId: item.task.id, reports: item.summaries?.progress_reports }}>
       <section ref={timelineRef} aria-label="Execution event timeline">
         <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">
           {executionAnnouncement}
@@ -260,7 +262,7 @@ export function Timeline({
       </section>
       {/* Remounted closed for another task or workspace, which aborts its read. */}
       <TechnicalActivity key={`${workspace}:${item.task.id}`} item={item} workspace={workspace} />
-    </>
+    </ProgressReportProvider>
   )
 }
 
@@ -788,6 +790,7 @@ function TimelineRow({
         taskId={item.task.id}
         summary={entry.summary}
         summaryEventId={entry.summaryEventId}
+        summaryReport={entry.summaryReport}
         progress={entry.progress}
         model={entry.model}
         tone={entry.tone}
@@ -873,9 +876,19 @@ function TimelineRow({
             <time className="ml-auto text-[11px] text-faint">{absoluteTime(entry.at)}</time>
           </div>
           {entry.detail && (
-            <p className="mt-0.5 whitespace-pre-line break-words text-xs text-muted" data-order-detail>
-              {entry.detail}
-            </p>
+            <ProgressReportStepper
+              slot="detail"
+              orderId={entry.detailReport ? entry.order.id : undefined}
+              text={entry.detail}
+              print={liveProgressReport}
+              rowClassName="mt-0.5"
+            >
+              {(detail) => (
+                <p className="mt-0.5 whitespace-pre-line break-words text-xs text-muted" data-order-detail>
+                  {detail}
+                </p>
+              )}
+            </ProgressReportStepper>
           )}
         </div>
       </li>
@@ -1322,7 +1335,13 @@ function SeatRow({
       <span className="justify-self-end">
         <SeatState seat={seat} index={index} />
       </span>
-      {progress && <SeatProgress progress={progress} />}
+      {progress && (
+        <div className="col-span-full min-w-0">
+          <ProgressReportStepper slot="seat" orderId={seat.order.id} text={progress} print={liveProgressReport}>
+            {(text) => <SeatProgress progress={text} />}
+          </ProgressReportStepper>
+        </div>
+      )}
     </div>
   )
 }
@@ -1344,7 +1363,7 @@ function SeatProgress({ progress }: { progress: string }) {
     return () => observer.disconnect()
   }, [progress])
   return (
-    <div className="col-span-full min-w-0">
+    <div className="min-w-0">
       <p ref={textRef} className="line-clamp-2 text-xs leading-5 text-muted" data-seat-progress>
         {progress}
       </p>
@@ -1523,6 +1542,7 @@ function JobEntry({
   taskId,
   summary,
   summaryEventId,
+  summaryReport,
   progress,
   model,
   tone,
@@ -1534,6 +1554,7 @@ function JobEntry({
   taskId: string
   summary: string
   summaryEventId?: string
+  summaryReport?: boolean
   progress?: string
   model: string
   tone: Extract<TimelineEntry, { type: 'job' }>['tone']
@@ -1591,12 +1612,7 @@ function JobEntry({
           {job.state === 'failed' && <Badge variant="failure">Failed</Badge>}
           {running && <Badge variant="accent">Running</Badge>}
         </header>
-        <MarkdownProse
-          className="px-4 pt-1.5 pb-3 text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]"
-          components={{ p: ({ children }) => <p className="whitespace-pre-line">{children}</p> }}
-        >
-          {summary}
-        </MarkdownProse>
+        <ReportBody orderId={summaryReport ? order?.id : undefined} text={summary} />
         {summaryEventId && (
           // The server cut this text at 16,384 bytes; its event holds the rest.
           <div className="px-4 pb-3 text-xs text-muted">
@@ -1608,7 +1624,7 @@ function JobEntry({
             />
           </div>
         )}
-        {progress && <JobProgress progress={progress} />}
+        {progress && <JobProgress orderId={order?.id} progress={progress} />}
         <JobCardFooter job={job} model={model} order={order} usageAvailable={usageAvailable} />
       </article>
     </li>
@@ -1690,12 +1706,23 @@ function RiskOrderEntry({
           </div>
         ) : progress ? (
           <div data-risk-order-body="progress">
-            <MarkdownProse
-              className="px-4 pt-1.5 pb-3 text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]"
-              components={{ p: ({ children }) => <p className="whitespace-pre-line">{children}</p> }}
+            <ProgressReportStepper
+              slot="risk"
+              orderId={entry.detailReport ? entry.order.id : undefined}
+              text={progress}
+              print={liveProgressReport}
+              rowClassName="px-4 pt-1.5"
+              emptyClassName="px-4 pt-1.5 pb-3"
             >
-              {progress}
-            </MarkdownProse>
+              {(text) => (
+                <MarkdownProse
+                  className="px-4 pt-1.5 pb-3 text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]"
+                  components={{ p: ({ children }) => <p className="whitespace-pre-line">{children}</p> }}
+                >
+                  {text}
+                </MarkdownProse>
+              )}
+            </ProgressReportStepper>
           </div>
         ) : (
           detail && (

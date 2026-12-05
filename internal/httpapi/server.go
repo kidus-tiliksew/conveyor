@@ -422,6 +422,7 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/tasks/{id}/events/stream", s.streamEvents)
 			r.Get("/tasks/{id}/activity", s.getTaskActivity)
 			r.Get("/tasks/{id}/history", s.getTaskHistory)
+			r.Get("/tasks/{id}/progress-reports", s.getTaskProgressReports)
 			r.Get("/tasks/{id}/verification", s.getTaskVerification)
 			r.Get("/tasks/{id}/verification/contexts/{context_id}/{collection}", s.getTaskVerificationPage)
 			r.Get("/tasks/{id}/verification/contexts/{context_id}/evidence/{evidence_id}", s.getTaskVerificationEvidence)
@@ -3035,6 +3036,13 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	summaries := deriveTaskDetailSummaries(events, jobs, workOrders)
+	// A closing report's text passes the report route's renderer, so both
+	// reads serve the same redacted, cut text (component-web-task-surfaces
+	// invariant 74).
+	if err := s.renderProgressReportClosings(r.Context(), summaries.ProgressReports); err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
 	// Plan cycles fold the complete ledger and the interventions this read
 	// already holds, with no store call of their own
 	// (component-web-task-surfaces invariants 26 and 67).

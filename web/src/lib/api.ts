@@ -31,6 +31,7 @@ import type {
   TaskAuditResponse,
   TaskFlow,
   TaskHistoryPage,
+  TaskProgressReportPage,
   TaskHistorySelection,
   TaskRestartInput,
   TaskRestartResult,
@@ -388,6 +389,23 @@ export async function fetchTaskHistory(
     throw new TaskHistoryError(apiErrorMessage(body, response.statusText), response.status, code)
   }
   return response.json() as Promise<TaskHistoryPage>
+}
+
+// One page of an order's progress reports, newest first, older than `before`
+// when it is set (component-web-task-surfaces invariant 74). The read runs in
+// the explicit workspace the entry captured, with the entry's abort signal.
+export async function fetchTaskProgressReports(
+  workspace: string,
+  taskId: string,
+  workOrderId: string,
+  before: string,
+  signal?: AbortSignal,
+) {
+  const params = new URLSearchParams({ work_order_id: workOrderId, before })
+  return getJSON<TaskProgressReportPage>(
+    workspaceURL(`/v1/tasks/${encodeURIComponent(taskId)}/progress-reports?${params.toString()}`, workspace),
+    signal,
+  )
 }
 
 // The flow projection for the opt-in Board stage stripe (component-next-action,

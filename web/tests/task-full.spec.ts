@@ -1,4 +1,4 @@
-import { expect, type Page, type Route } from '@playwright/test'
+import { expect, type Locator, type Page, type Route } from '@playwright/test'
 import { buildTimeline, type TimelineEntry } from '../src/lib/activity'
 import type { ActivityItem, TaskReviewSeatMetadata, TaskSummaries, WorkOrder } from '../src/lib/types'
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
@@ -2308,7 +2308,7 @@ test('no order adds a separate agent activity note in any stage or state', () =>
   ])
 })
 
-test('the timeline builder keeps each live report in its own card, once', () => {
+test('the timeline builder keeps each live report in its own card, once', async ({ page }, testInfo) => {
   const id = `${liveTask}-implement-1`
   const narration = { job_results: { [id]: { summary: { text: 'The harness narrated the attempt.' } } } }
   const jobEntry = (entries: TimelineEntry[]) => entries.find((entry) => entry.type === 'job')
@@ -2393,6 +2393,927 @@ test('the timeline builder keeps each live report in its own card, once', () => 
       entries.map((entry) => entry.type),
       `${state} ${jobState}`,
     ).toEqual(['panel'])
+  }
+
+  // A card whose order sent more than one report steps through them
+  // (req-operator-next-action AC-7.8; component-web-task-surfaces invariants
+  // 74 and 75). Card A is a running Implementation on its newest report. Card
+  // B is a finished Implementation whose body is its order's report and opens
+  // on the closing report, with a later post behind next. Card C is a claimed
+  // plan order without a job. A held stream releases one refresh that brings
+  // each order a new report.
+  const stepTask = 'report-steps'
+  const runningId = `${stepTask}-implement-2`
+  const finishedId = `${stepTask}-implement-1`
+  const planId = `${stepTask}-spec-1`
+  const stepAt = (minute: number) => `2026-07-15T13:${String(minute).padStart(2, '0')}:00Z`
+  const stepped = {
+    running: {
+      '1001': 'First report: I claimed the task.',
+      '1002': 'conveyor run mode: self-claimed',
+      '1003': 'Third report: the Go tables pass.',
+      '1004': 'Fourth report: exact-head CI is running.',
+      '1005': 'Fifth report: CI passed.',
+    },
+    finished: {
+      '2001': 'First report: I read the plan.',
+      '2002': 'Closing report: the pull request is ready for review.',
+      '2003': 'Posted after submission: the review bot is quiet.',
+      '2004': 'A second post after submission.',
+    },
+    plan: { '3001': 'Plan report one.', '3002': 'Plan report two.', '3003': 'Plan report three.' },
+  } as const
+  const minuteOf = (id: string) => Number(id.slice(-1)) * 2 + (id.startsWith('1') ? 0 : id.startsWith('2') ? 20 : 40)
+  let version = 1
+  const stepItem = () => {
+    const newer = version > 1
+    const running = newer ? '1005' : '1004'
+    const finished = newer ? '2004' : '2003'
+    const plan = newer ? '3003' : '3002'
+    const base = boundedView({
+      ...(activity(stepTask, false) as unknown as CompleteActivity),
+      jobs: [
+        { ...liveJob(finishedId, 'implement', 'done', 1), task_id: stepTask },
+        { ...liveJob(runningId, 'implement', 'running', 30), task_id: stepTask },
+      ] as unknown as ActivityItem['jobs'],
+      work_orders: [
+        liveOrder(finishedId, 'implement', 'submitted', { task_id: stepTask, progress: stepped.finished[finished] }),
+        liveOrder(runningId, 'implement', 'claimed', { task_id: stepTask, progress: stepped.running[running] }),
+        liveOrder(planId, 'spec', 'claimed', { task_id: stepTask, job_id: planId, progress: stepped.plan[plan] }),
+      ],
+      events: [],
+      interventions: [],
+      risk: undefined,
+    })
+    base.summaries = {
+      ...base.summaries,
+      job_results: { [runningId]: { summary: { text: 'The harness narrated the attempt.', event_id: '9' } } },
+      progress_reports: {
+        [runningId]: { total: newer ? 5 : 4, latest_event_id: running, latest_at: stepAt(minuteOf(running)) },
+        [finishedId]: {
+          total: newer ? 4 : 3,
+          latest_event_id: finished,
+          latest_at: stepAt(minuteOf(finished)),
+          closing: { event_id: '2002', at: stepAt(minuteOf('2002')), position: 2, text: stepped.finished['2002'] },
+        },
+        [planId]: { total: newer ? 3 : 2, latest_event_id: plan, latest_at: stepAt(minuteOf(plan)) },
+      },
+    }
+    return base
+  }
+  // One controlled response table: every page lists the order's reports older
+  // than `before`, newest first, ten to a page and one to a page for card B, so
+  // B walks one page at a time. The listed reads fail once, and a held read
+  // waits for its release.
+  const reportReads: string[] = []
+  const failOnce = new Set([`${runningId}:1004`, `${finishedId}:2002`, `${planId}:3003`])
+  let hold: { read: string; released: Promise<boolean> } | undefined
+  const abortedReads: string[] = []
+  page.on('requestfailed', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith('/progress-reports')) abortedReads.push(url.searchParams.get('before') ?? '')
+  })
+  const pageOf = (reports: Record<string, string>, before: string, size: number) => {
+    const older = Object.keys(reports)
+      .filter((id) => Number(id) < Number(before))
+      .sort((a, b) => Number(b) - Number(a))
+    return {
+      reports: older.slice(0, size).map((id) => ({ event_id: id, at: stepAt(minuteOf(id)), text: reports[id] })),
+      has_older: older.length > size,
+    }
+  }
+  let releaseRefresh: () => void = () => undefined
+  const refreshReleased = new Promise<void>((resolve) => {
+    releaseRefresh = resolve
+  })
+  // Every stream connection waits for the release, since a development
+  // remount aborts the first one. Only a stream response the page finished
+  // reading ends the wait for later connections, so an aborted connection
+  // never turns its replacement into a 204.
+  let refreshed = false
+  page.on('requestfinished', (request) => {
+    if (request.url().includes(`/v1/tasks/${stepTask}/events/stream`)) refreshed = true
+  })
+  await page.route(`**/v1/tasks/${stepTask}/**`, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/activity')) return route.fulfill({ json: stepItem() })
+    if (url.pathname.endsWith('/events/stream')) {
+      if (refreshed) return route.fulfill({ status: 204 })
+      await refreshReleased
+      version = 2
+      return route
+        .fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
+        .catch(() => undefined)
+    }
+    if (url.pathname.endsWith('/progress-reports')) {
+      const order = url.searchParams.get('work_order_id') ?? ''
+      const before = url.searchParams.get('before') ?? ''
+      const read = `${order}:${before}`
+      reportReads.push(read)
+      let fail = failOnce.delete(read)
+      if (hold?.read === read) {
+        const held = hold
+        hold = undefined
+        fail = await held.released
+      }
+      const reports = order === runningId ? stepped.running : order === finishedId ? stepped.finished : stepped.plan
+      return route
+        .fulfill(
+          fail
+            ? { status: 503, body: 'The report store is busy.' }
+            : { json: pageOf(reports, before, order === finishedId ? 1 : 10) },
+        )
+        .catch(() => undefined)
+    }
+    return route.fallback()
+  })
+  await page.goto(`/w/demo/tasks/${stepTask}/full`)
+  const cardA = page.getByRole('article', { name: 'Implementation attempt 2' })
+  const cardB = page.getByRole('article', { name: 'Implementation attempt 1' })
+  const cardC = page.locator(`[data-order-id="${planId}"]`)
+  const position = (card: Locator) => card.locator('[data-progress-report-position]')
+  const previous = (card: Locator) => card.getByRole('button', { name: 'Previous report' })
+  const next = (card: Locator) => card.getByRole('button', { name: 'Next report' })
+  const shownTime = (card: Locator) => card.locator('[data-progress-report-time]')
+
+  // Opening sends no report read. A opens on its newest report, B on its
+  // closing report, and C on its newest report.
+  await expect(cardA.getByText(stepped.running['1004'])).toBeVisible()
+  await expect(position(cardA)).toHaveText('Report 4 of 4')
+  await expect(shownTime(cardA)).toHaveAttribute('datetime', stepAt(minuteOf('1004')))
+  await expect(cardA.getByText('Latest progress report')).toHaveCount(0)
+  await expect(next(cardA)).toBeDisabled()
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 2 of 3')
+  await expect(shownTime(cardB)).toHaveAttribute('datetime', stepAt(minuteOf('2002')))
+  await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 2 of 2')
+  expect((await previous(cardA).boundingBox())?.width).toBeGreaterThanOrEqual(36)
+  expect(reportReads).toEqual([])
+
+  // A failed read keeps the shown report and offers Retry, which continues
+  // the same step.
+  await previous(cardA).click()
+  await expect(cardA.getByRole('alert')).toContainText('The report could not be loaded: The report store is busy.')
+  await expect(cardA.getByText(stepped.running['1004'])).toBeVisible()
+  await cardA.getByRole('button', { name: 'Retry' }).click()
+  await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
+  await expect(position(cardA)).toHaveText('Report 3 of 4')
+  await expect(shownTime(cardA)).toHaveAttribute('datetime', stepAt(minuteOf('1003')))
+  await expect(cardA.getByRole('alert')).toHaveCount(0)
+  expect(reportReads).toEqual([`${runningId}:1004`, `${runningId}:1004`])
+
+  // Held reports step with no read. A report with no text left after the
+  // print rule keeps its position and time.
+  await previous(cardA).click()
+  await expect(position(cardA)).toHaveText('Report 2 of 4')
+  await expect(cardA.getByText('This report has no text.')).toBeVisible()
+  await expect(shownTime(cardA)).toHaveAttribute('datetime', stepAt(minuteOf('1002')))
+  await previous(cardA).click()
+  await expect(cardA.getByText(stepped.running['1001'])).toBeVisible()
+  await expect(previous(cardA)).toBeDisabled()
+  for (const shown of ['1002', '1003', '1004']) {
+    await next(cardA).click()
+    await expect(position(cardA)).toHaveText(`Report ${shown.slice(-1)} of 4`)
+  }
+  await expect(next(cardA)).toBeDisabled()
+  await previous(cardA).click()
+  await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
+
+  // From the closing report, next shows the newest report with no read. The
+  // closing report sits one position before the newest report, so previous
+  // goes back to it with no read either.
+  await next(cardB).click()
+  await expect(cardB.getByText(stepped.finished['2003'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 3 of 3')
+  await expect(next(cardB)).toBeDisabled()
+  await previous(cardB).click()
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 2 of 3')
+  expect(reportReads).toHaveLength(2)
+  // B holds no report older than its closing report. Report 1 is not held,
+  // so the first press reads from the newest report (`latest_event_id`), and
+  // the walk goes on from its own last page. That second page fails before the
+  // refresh below, so Retry after the refresh must start from the page that
+  // failed.
+  await previous(cardB).click()
+  await expect(cardB.getByRole('alert')).toContainText('The report store is busy.')
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
+  expect(reportReads.slice(2)).toEqual([`${finishedId}:2003`, `${finishedId}:2002`])
+
+  // While a read runs, every control of the entry is disabled.
+  let releasePlanRead: (fail: boolean) => void = () => undefined
+  hold = { read: `${planId}:3002`, released: new Promise((resolve) => (releasePlanRead = resolve)) }
+  await previous(cardC).click()
+  await expect(cardC.getByRole('status')).toHaveText('Loading the report…')
+  await expect(previous(cardC)).toBeDisabled()
+  await expect(next(cardC)).toBeDisabled()
+
+  // A refresh brings each order a new report and discards no page. C, on its
+  // newest report with no closing report, moves to the new one, so its read
+  // in flight neither moves it nor shows its failure. A stays on its earlier
+  // report, and B stays on its closing report with its failed step.
+  releaseRefresh()
+  await expect(cardC.getByText(stepped.plan['3003'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 3 of 3')
+  releasePlanRead(true)
+  await expect(cardC.getByRole('status')).toHaveCount(0)
+  await expect(cardC.getByRole('alert')).toHaveCount(0)
+  await expect(cardC.getByText(stepped.plan['3003'])).toBeVisible()
+  await expect(previous(cardC)).toBeEnabled()
+  await expect(position(cardA)).toHaveText('Report 3 of 5')
+  await expect(cardA.getByText(stepped.running['1003'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 2 of 4')
+  await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
+  await expect(next(cardB)).toBeEnabled()
+  await expect(cardB.getByRole('alert')).toContainText('The report store is busy.')
+  await previous(cardA).click()
+  await expect(position(cardA)).toHaveText('Report 2 of 5')
+  // B still shows the source report of its failed read, so Retry continues
+  // from the page that failed, not from the new newest report.
+  const readsBeforeRetry = reportReads.length
+  await cardB.getByRole('button', { name: 'Retry' }).click()
+  await expect(cardB.getByText(stepped.finished['2001'])).toBeVisible()
+  await expect(position(cardB)).toHaveText('Report 1 of 4')
+  await expect(previous(cardB)).toBeDisabled()
+  expect(reportReads[readsBeforeRetry]).toBe(`${finishedId}:2002`)
+  // C keeps its earlier newest report, one position before the new one, so
+  // previous shows it with no read. Report 1 is not held, and no page proves
+  // a chain below the new newest report, so the next press reads from
+  // `latest_event_id` and fails. Next in place of Retry drops the failed step
+  // and its message and steps to the newest report with no read.
+  await previous(cardC).click()
+  await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 2 of 3')
+  await previous(cardC).click()
+  await expect(cardC.getByRole('alert')).toContainText('The report store is busy.')
+  await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
+  await next(cardC).click()
+  await expect(cardC.getByRole('alert')).toHaveCount(0)
+  await expect(position(cardC)).toHaveText('Report 3 of 3')
+  await previous(cardC).click()
+  await expect(position(cardC)).toHaveText('Report 2 of 3')
+  await previous(cardC).click()
+  await expect(cardC.getByText(stepped.plan['3001'])).toBeVisible()
+  await expect(position(cardC)).toHaveText('Report 1 of 3')
+  await expect(previous(cardC)).toBeDisabled()
+  expect(reportReads).toEqual([
+    `${runningId}:1004`,
+    `${runningId}:1004`,
+    `${finishedId}:2003`,
+    `${finishedId}:2002`,
+    `${planId}:3002`,
+    `${finishedId}:2002`,
+    `${planId}:3003`,
+    `${planId}:3003`,
+  ])
+
+  // At 375 px the cards need no horizontal scroll. With
+  // CONVEYOR_SCREENSHOT_DIR set, the three card states are captured at 375 px
+  // and at a desktop width.
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  for (const width of shots ? [375, 1280] : [375]) {
+    version = 1
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto(`/w/demo/tasks/${stepTask}/full`)
+    await expect(position(cardB)).toHaveText('Report 2 of 3')
+    await page.evaluate(() => document.fonts.ready)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(0)
+    const capture = async (card: Locator, name: string) => {
+      if (!shots) return
+      await card.scrollIntoViewIfNeeded()
+      const file = `progress-reports-${name}-${width}.png`
+      await testInfo.attach(file, {
+        body: await card.screenshot({ path: `${shots}/${file}` }),
+        contentType: 'image/png',
+      })
+    }
+    await previous(cardA).focus()
+    await capture(cardA, 'running-implementation')
+    await capture(cardB, 'finished-on-closing')
+    // From the closing report, the first page starts at `latest_event_id`.
+    // It ends on the closing report with older reports left, so one more page
+    // follows.
+    const readsBefore = reportReads.length
+    await previous(cardB).click()
+    await expect(position(cardB)).toHaveText('Report 1 of 3')
+    expect(reportReads.slice(readsBefore)).toEqual([`${finishedId}:2003`, `${finishedId}:2002`])
+    await capture(cardB, 'finished-on-earlier')
+  }
+
+  // Leaving the timeline unmounts the entry, which aborts its read, and the
+  // late response renders nothing. The remounted entry opens on its newest
+  // report again.
+  let releaseAbortedRead: (fail: boolean) => void = () => undefined
+  hold = { read: `${runningId}:1004`, released: new Promise((resolve) => (releaseAbortedRead = resolve)) }
+  await previous(cardA).click()
+  await expect(cardA.getByRole('status')).toHaveText('Loading the report…')
+  await page.locator('[data-activity-tab="flow"]').click()
+  await expect.poll(() => abortedReads).toEqual(['1004'])
+  releaseAbortedRead(false)
+  await page.locator('[data-activity-tab="timeline"]').click()
+  await expect(position(cardA)).toHaveText('Report 4 of 4')
+  await expect(cardA.getByText(stepped.running['1004'])).toBeVisible()
+  await expect(cardA.getByRole('status')).toHaveCount(0)
+
+  // A refresh can change an order's summary entry in five ways while the
+  // entry is mounted: `total` rises (two reports arrive, so the old newest
+  // report is two steps from the new one), `latest_event_id` moves (one
+  // report arrives), `closing` appears, `closing` goes away, or `closing`
+  // names another report. Each row crosses one change with one state of the
+  // entry: on the newest report, on the closing report, on a report it read
+  // from a page, with a read in flight, or after a failed read. On every row,
+  // the refresh sends no read, the card shows one report with that report's
+  // own position, time, and text, and the next step goes one report from it
+  // (component-web-task-surfaces invariants 74 and 75). An entry shows a
+  // closing report only while the summary names one, so the pair "on the
+  // closing report, `closing` appears" cannot occur. After its step, every row
+  // walks its whole held run with no read. Where two reports arrived and the
+  // entry read no page above them, the newest report is held past a report it
+  // does not hold, so the run stops below that gap.
+  // The walks add many presses to this one test, so it gets a longer limit.
+  test.setTimeout(90_000)
+  type Shape = { total: number; closing?: number }
+  type RefreshPair = {
+    pair: string
+    v1: Shape
+    v2: Shape
+    // Page size; card rows walk one report a page with size 1.
+    size?: number
+    press: ('previous' | 'next')[]
+    // The read from this report waits until after the refresh.
+    hold?: number
+    // The read from this report fails once.
+    fail?: number
+    // The report shown before and after the refresh.
+    before: number
+    after: number
+    // The act after the refresh, and the report it shows.
+    act: 'previous' | 'next' | 'retry' | 'release'
+    stepped: number
+    // Every `before` the entry read, in order.
+    reads: number[]
+    // After the act, the opposite control goes back to the report shown
+    // after the refresh, with no read.
+    back?: true
+    // The lowest and highest positions of the held run around the report
+    // shown at the end. The walk crosses all of it with no read.
+    held: [number, number]
+  }
+  const refreshPairs: RefreshPair[] = [
+    // On the newest report. Without a closing report the entry moves to the
+    // new newest report; with one it stays.
+    {
+      pair: 'newest, total rises',
+      v1: { total: 4 },
+      v2: { total: 6 },
+      press: [],
+      before: 4,
+      after: 6,
+      act: 'previous',
+      stepped: 5,
+      reads: [6],
+      held: [1, 6],
+    },
+    {
+      pair: 'newest, latest moves',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 5, closing: 3 },
+      press: ['next'],
+      before: 4,
+      after: 4,
+      act: 'next',
+      stepped: 5,
+      reads: [],
+      held: [3, 5],
+    },
+    {
+      pair: 'newest, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 2 },
+      press: [],
+      before: 4,
+      after: 4,
+      act: 'previous',
+      stepped: 3,
+      reads: [4],
+      held: [1, 4],
+    },
+    {
+      pair: 'newest, closing goes away',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 4 },
+      press: ['next'],
+      before: 4,
+      after: 4,
+      act: 'previous',
+      stepped: 3,
+      reads: [],
+      held: [3, 4],
+    },
+    {
+      pair: 'newest, closing names another',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 4, closing: 2 },
+      press: ['next'],
+      before: 4,
+      after: 4,
+      act: 'previous',
+      stepped: 3,
+      reads: [],
+      held: [2, 4],
+    },
+    // On the closing report.
+    {
+      pair: 'closing, total rises',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 6, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [6],
+      held: [1, 6],
+    },
+    {
+      pair: 'closing, latest moves',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 5, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'previous',
+      stepped: 1,
+      reads: [5],
+      held: [1, 5],
+    },
+    {
+      pair: 'closing, closing goes away',
+      v1: { total: 3, closing: 2 },
+      v2: { total: 3 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'previous',
+      stepped: 1,
+      reads: [3],
+      held: [1, 3],
+    },
+    {
+      pair: 'closing, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [],
+      held: [2, 4],
+    },
+    // On a report read from a page. In the third row the new closing report
+    // is the report shown.
+    {
+      pair: 'page report, total rises',
+      v1: { total: 4 },
+      v2: { total: 6 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [4],
+      held: [1, 4],
+    },
+    {
+      pair: 'page report, latest moves',
+      v1: { total: 4 },
+      v2: { total: 5 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [4],
+      held: [1, 5],
+    },
+    {
+      pair: 'page report, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 3 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'previous',
+      stepped: 2,
+      reads: [4],
+      held: [1, 4],
+    },
+    {
+      pair: 'page report, closing goes away',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4 },
+      press: ['previous'],
+      before: 1,
+      after: 1,
+      act: 'next',
+      stepped: 2,
+      reads: [4],
+      held: [1, 4],
+    },
+    {
+      pair: 'page report, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: ['previous'],
+      before: 1,
+      after: 1,
+      act: 'next',
+      stepped: 2,
+      reads: [4],
+      held: [1, 4],
+    },
+    // A read in flight. In the first row the refresh comes during a walk of
+    // more than one page, and the walk goes on from its own last page.
+    {
+      pair: 'read in flight, total rises',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 6, closing: 2 },
+      size: 1,
+      press: ['previous'],
+      hold: 3,
+      before: 2,
+      after: 2,
+      act: 'release',
+      stepped: 1,
+      reads: [4, 3, 2],
+      held: [1, 4],
+    },
+    {
+      pair: 'read in flight, latest moves',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 5, closing: 2 },
+      press: ['previous'],
+      hold: 4,
+      before: 2,
+      after: 2,
+      act: 'release',
+      stepped: 1,
+      reads: [4],
+      held: [1, 5],
+    },
+    {
+      pair: 'read in flight, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 3 },
+      press: ['previous'],
+      hold: 4,
+      before: 4,
+      after: 4,
+      act: 'release',
+      stepped: 3,
+      reads: [4],
+      held: [1, 4],
+    },
+    {
+      pair: 'read in flight, closing goes away',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4 },
+      press: ['previous'],
+      hold: 4,
+      before: 2,
+      after: 2,
+      act: 'release',
+      stepped: 1,
+      reads: [4],
+      held: [1, 4],
+    },
+    {
+      pair: 'read in flight, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: ['next'],
+      hold: 4,
+      before: 2,
+      after: 2,
+      act: 'release',
+      stepped: 3,
+      reads: [4],
+      held: [1, 4],
+    },
+    // After a failed read. Retry continues from the page that failed while
+    // the entry shows the report the step started from; an entry that moved
+    // to the new newest report drops the failed step.
+    {
+      pair: 'failed read, total rises',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 6, closing: 2 },
+      size: 1,
+      press: ['previous'],
+      fail: 3,
+      before: 2,
+      after: 2,
+      act: 'retry',
+      stepped: 1,
+      reads: [4, 3, 3, 2],
+      held: [1, 4],
+    },
+    {
+      pair: 'failed read, latest moves',
+      v1: { total: 4 },
+      v2: { total: 5 },
+      press: ['previous'],
+      fail: 4,
+      before: 4,
+      after: 5,
+      act: 'previous',
+      stepped: 4,
+      reads: [4],
+      held: [4, 5],
+    },
+    {
+      pair: 'failed read, closing appears',
+      v1: { total: 4 },
+      v2: { total: 4, closing: 2 },
+      press: ['previous'],
+      fail: 4,
+      before: 4,
+      after: 4,
+      act: 'retry',
+      stepped: 3,
+      reads: [4, 4],
+      held: [1, 4],
+    },
+    {
+      pair: 'failed read, closing goes away',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4 },
+      press: ['previous'],
+      fail: 4,
+      before: 2,
+      after: 2,
+      act: 'retry',
+      stepped: 1,
+      reads: [4, 4],
+      held: [1, 4],
+    },
+    {
+      pair: 'failed read, closing names another',
+      v1: { total: 4, closing: 2 },
+      v2: { total: 4, closing: 3 },
+      press: ['next'],
+      fail: 4,
+      before: 2,
+      after: 2,
+      act: 'retry',
+      stepped: 3,
+      reads: [4],
+      held: [2, 4],
+    },
+    // Each way the entry knows a neighbour without a read: two rows of one
+    // page, a page's first row and its `before` report, the closing report
+    // one position before the newest report, and a newest or closing report
+    // kept after a refresh. Previous and Next both cross the pair with no
+    // read (component-web-task-surfaces invariant 75).
+    {
+      pair: 'held neighbour, two rows of one page',
+      v1: { total: 4 },
+      v2: { total: 4 },
+      press: ['previous', 'previous'],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [4],
+      back: true,
+      held: [1, 4],
+    },
+    {
+      pair: 'held neighbour, first row and its before report',
+      v1: { total: 4 },
+      v2: { total: 4 },
+      press: ['previous'],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [4],
+      back: true,
+      held: [1, 4],
+    },
+    {
+      pair: 'held neighbour, closing beside the newest',
+      v1: { total: 3, closing: 2 },
+      v2: { total: 3, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [],
+      back: true,
+      held: [2, 3],
+    },
+    {
+      pair: 'held neighbour, newest kept after a refresh',
+      v1: { total: 4 },
+      v2: { total: 5 },
+      press: [],
+      before: 4,
+      after: 5,
+      act: 'previous',
+      stepped: 4,
+      reads: [],
+      back: true,
+      held: [4, 5],
+    },
+    {
+      pair: 'held neighbour, closing kept after a refresh',
+      v1: { total: 4, closing: 3 },
+      v2: { total: 4 },
+      press: [],
+      before: 3,
+      after: 3,
+      act: 'next',
+      stepped: 4,
+      reads: [],
+      back: true,
+      held: [3, 4],
+    },
+    // Review round 4: on the closing report with the newest report beside it,
+    // a new report arrives. The kept newest report stays the closing report's
+    // neighbour.
+    {
+      pair: 'held neighbour, newest kept beside the closing report',
+      v1: { total: 3, closing: 2 },
+      v2: { total: 4, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [],
+      back: true,
+      held: [2, 4],
+    },
+  ]
+  const refreshTask = 'report-refresh'
+  const pairOrder = (row: number) => `${refreshTask}-spec-${row + 1}`
+  const pairId = (row: number, report: number) => String((row + 1) * 100 + report)
+  const pairAt = (row: number, report: number) =>
+    `2026-07-16T10:${String(row + 1).padStart(2, '0')}:${String(report * 5).padStart(2, '0')}Z`
+  const pairText = (row: number, report: number) => `Row ${row + 1}, report ${report}.`
+  let pairVersion: 1 | 2 = 1
+  const pairItem = () => {
+    const shapes = refreshPairs.map((row) => (pairVersion === 1 ? row.v1 : row.v2))
+    const base = boundedView({
+      ...(activity(refreshTask, false) as unknown as CompleteActivity),
+      jobs: [],
+      work_orders: shapes.map((shape, row) =>
+        liveOrder(pairOrder(row), 'spec', 'claimed', {
+          task_id: refreshTask,
+          job_id: pairOrder(row),
+          progress: pairText(row, shape.total),
+        }),
+      ),
+      events: [],
+      interventions: [],
+      risk: undefined,
+    })
+    base.summaries = {
+      ...base.summaries,
+      progress_reports: Object.fromEntries(
+        shapes.map((shape, row) => [
+          pairOrder(row),
+          {
+            total: shape.total,
+            latest_event_id: pairId(row, shape.total),
+            latest_at: pairAt(row, shape.total),
+            ...(shape.closing && {
+              closing: {
+                event_id: pairId(row, shape.closing),
+                at: pairAt(row, shape.closing),
+                position: shape.closing,
+                text: pairText(row, shape.closing),
+              },
+            }),
+          },
+        ]),
+      ),
+    }
+    return base
+  }
+  const pairReads = refreshPairs.map((): number[] => [])
+  const pairFails = new Set(refreshPairs.flatMap((row, index) => (row.fail ? [`${index}:${row.fail}`] : [])))
+  const pairHolds = new Set(refreshPairs.flatMap((row, index) => (row.hold ? [`${index}:${row.hold}`] : [])))
+  let releasePairReads: () => void = () => undefined
+  const pairReadsReleased = new Promise<void>((resolve) => {
+    releasePairReads = resolve
+  })
+  let releasePairRefresh: () => void = () => undefined
+  const pairRefreshReleased = new Promise<void>((resolve) => {
+    releasePairRefresh = resolve
+  })
+  // As above, only a stream response the page finished reading ends the
+  // wait for later connections.
+  let pairRefreshed = false
+  page.on('requestfinished', (request) => {
+    if (request.url().includes(`/v1/tasks/${refreshTask}/events/stream`)) pairRefreshed = true
+  })
+  await page.route(`**/v1/tasks/${refreshTask}/**`, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/activity')) return route.fulfill({ json: pairItem() })
+    if (url.pathname.endsWith('/events/stream')) {
+      if (pairRefreshed) return route.fulfill({ status: 204 })
+      await pairRefreshReleased
+      pairVersion = 2
+      return route
+        .fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
+        .catch(() => undefined)
+    }
+    if (url.pathname.endsWith('/progress-reports')) {
+      const row = Number(url.searchParams.get('work_order_id')?.split('-spec-')[1]) - 1
+      const before = Number(url.searchParams.get('before')) - (row + 1) * 100
+      pairReads[row].push(before)
+      const read = `${row}:${before}`
+      if (pairHolds.delete(read)) await pairReadsReleased
+      if (pairFails.delete(read)) return route.fulfill({ status: 503, body: 'The report store is busy.' })
+      const size = refreshPairs[row].size ?? 10
+      const older = Array.from({ length: before - 1 }, (_, index) => before - 1 - index)
+      return route
+        .fulfill({
+          json: {
+            reports: older.slice(0, size).map((report) => ({
+              event_id: pairId(row, report),
+              at: pairAt(row, report),
+              text: pairText(row, report),
+            })),
+            has_older: older.length > size,
+          },
+        })
+        .catch(() => undefined)
+    }
+    return route.fallback()
+  })
+  await page.goto(`/w/demo/tasks/${refreshTask}/full`)
+  const pairCard = (row: number) => page.locator(`[data-order-id="${pairOrder(row)}"]`)
+  const expectShown = async (row: number, report: number, total: number) => {
+    const card = pairCard(row)
+    const pair = refreshPairs[row].pair
+    await expect(position(card), pair).toHaveText(`Report ${report} of ${total}`)
+    await expect(shownTime(card), pair).toHaveAttribute('datetime', pairAt(row, report))
+    await expect(card.getByText(pairText(row, report)), pair).toBeVisible()
+  }
+  // Each entry opens on its closing report, else on its newest report, and
+  // the presses put it in its state.
+  for (const [row, { v1, press, hold, fail, before }] of refreshPairs.entries()) {
+    await expectShown(row, v1.closing ?? v1.total, v1.total)
+    const card = pairCard(row)
+    for (const button of press) await (button === 'previous' ? previous : next)(card).click()
+    if (hold) {
+      await expect(card.getByRole('status')).toHaveText('Loading the report…')
+      await expect.poll(() => pairReads[row].at(-1)).toBe(hold)
+    } else await expect(card.getByRole('status')).toHaveCount(0)
+    await expect(card.getByRole('alert')).toHaveCount(fail ? 1 : 0)
+    await expectShown(row, before, v1.total)
+  }
+  const readsBeforeRefresh = pairReads.map((reads) => [...reads])
+  releasePairRefresh()
+  for (const [row, { v2, hold, fail, before, after }] of refreshPairs.entries()) {
+    await expectShown(row, after, v2.total)
+    const card = pairCard(row)
+    await expect(card.getByRole('status'), refreshPairs[row].pair).toHaveCount(hold ? 1 : 0)
+    await expect(card.getByRole('alert'), refreshPairs[row].pair).toHaveCount(fail && after === before ? 1 : 0)
+  }
+  // The refresh sent no read.
+  expect(pairReads).toEqual(readsBeforeRefresh)
+  releasePairReads()
+  for (const [row, { pair, v2, after, act, stepped: report, reads, back, held }] of refreshPairs.entries()) {
+    const card = pairCard(row)
+    if (act === 'retry') await card.getByRole('button', { name: 'Retry' }).click()
+    else if (act !== 'release') await (act === 'previous' ? previous : next)(card).click()
+    await expectShown(row, report, v2.total)
+    await expect(card.getByRole('status'), pair).toHaveCount(0)
+    await expect(card.getByRole('alert'), pair).toHaveCount(0)
+    if (back) {
+      await (act === 'previous' ? next : previous)(card).click()
+      await expectShown(row, after, v2.total)
+    }
+    expect(pairReads[row], pair).toEqual(reads)
+    // Held positions stay fixed, and two held reports one position apart are
+    // neighbours. The walk goes down to the lowest held report and back up to
+    // the highest, and each stop shows its own position, time, and text.
+    let at = back ? after : report
+    for (; at > held[0]; at--) {
+      await previous(card).click()
+      await expectShown(row, at - 1, v2.total)
+    }
+    for (; at < held[1]; at++) {
+      await next(card).click()
+      await expectShown(row, at + 1, v2.total)
+    }
+    expect(pairReads[row], `${pair}: the walk sends no read`).toEqual(reads)
   }
 })
 

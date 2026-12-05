@@ -1,9 +1,10 @@
 import { GitPullRequest } from 'lucide-react'
 import type { ReactNode } from 'react'
-import type { ImplementationDelivery, TimelineEntry } from '../../lib/activity'
+import { type ImplementationDelivery, liveProgressReport, type TimelineEntry } from '../../lib/activity'
 import { cn } from '../../lib/utils'
 import { Badge } from '../ui/badge'
 import { MarkdownProse } from '../ui/markdown-prose'
+import { ProgressReportStepper } from './progress-report-stepper'
 
 // An implement job is the task's delivery, so like the verify and review
 // stages it gets its own timeline card instead of the generic job card: what
@@ -74,14 +75,9 @@ export function ImplementationEntry({
           <Badge variant={badge.variant}>{badge.label}</Badge>
           {delivery && <DeliveryChip delivery={delivery} />}
         </header>
-        <MarkdownProse
-          className="px-4 pt-1.5 pb-3 text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]"
-          components={{ p: ({ children }) => <p className="whitespace-pre-line">{children}</p> }}
-        >
-          {entry.summary}
-        </MarkdownProse>
+        <ReportBody orderId={entry.summaryReport ? entry.order?.id : undefined} text={entry.summary} />
         {summaryAudit && <div className="px-4 pb-3 text-xs text-muted">{summaryAudit}</div>}
-        {entry.progress && <JobProgress progress={entry.progress} />}
+        {entry.progress && <JobProgress orderId={entry.order?.id} progress={entry.progress} />}
         {footer}
       </article>
     </li>
@@ -93,17 +89,58 @@ export function ImplementationEntry({
 // only when their body does not already hold it, so the report shows once and
 // never as a separate timeline note (component-web-task-surfaces invariant 72;
 // req-operator-next-action AC-7.3).
-export function JobProgress({ progress }: { progress: string }) {
+// When the order sent more than one report, the report row with its position,
+// time, and previous and next buttons takes the place of the heading
+// (req-operator-next-action AC-7.8; component-web-task-surfaces invariant 75).
+export function JobProgress({ orderId, progress }: { orderId?: string; progress: string }) {
   return (
     <section aria-label="Latest progress report" className="px-4 pb-3" data-job-progress>
-      <h4 className="text-[11px] font-medium text-muted">Latest progress report</h4>
-      <MarkdownProse
-        className="pt-0.5 text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]"
-        components={{ p: ({ children }) => <p className="whitespace-pre-line">{children}</p> }}
+      <ProgressReportStepper
+        slot="progress"
+        orderId={orderId}
+        text={progress}
+        print={liveProgressReport}
+        header={<h4 className="text-[11px] font-medium text-muted">Latest progress report</h4>}
       >
-        {progress}
-      </MarkdownProse>
+        {(text) => (
+          <MarkdownProse
+            className="pt-0.5 text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]"
+            components={{ p: ({ children }) => <p className="whitespace-pre-line">{children}</p> }}
+          >
+            {text}
+          </MarkdownProse>
+        )}
+      </ProgressReportStepper>
     </section>
+  )
+}
+
+// The fallback body prints the order's report as it is, so its print rule
+// keeps the text unchanged.
+const asReported = (text: string) => text
+
+// A job card's body. When the body is the order's progress report in place of
+// a generic summary, it steps through the order's reports; any other body
+// prints as it is (component-web-task-surfaces invariant 75).
+export function ReportBody({ orderId, text }: { orderId?: string; text: string }) {
+  return (
+    <ProgressReportStepper
+      slot="body"
+      orderId={orderId}
+      text={text}
+      print={asReported}
+      rowClassName="px-4 pt-1.5"
+      emptyClassName="px-4 pt-1.5 pb-3"
+    >
+      {(shown) => (
+        <MarkdownProse
+          className="px-4 pt-1.5 pb-3 text-sm leading-6 text-foreground/85 [overflow-wrap:anywhere]"
+          components={{ p: ({ children }) => <p className="whitespace-pre-line">{children}</p> }}
+        >
+          {shown}
+        </MarkdownProse>
+      )}
+    </ProgressReportStepper>
   )
 }
 
