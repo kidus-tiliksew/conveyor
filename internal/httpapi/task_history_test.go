@@ -772,6 +772,15 @@ func TestTaskHistoryExactLargeIDsPayloadOmissionAndAuditRecovery(t *testing.T) {
 	if response.Code != http.StatusOK || len(older.Events) != 1 || older.HasOlder || !older.HasNewer {
 		t.Fatalf("older page: %d %s", response.Code, response.Body.String())
 	}
+	var cursorCompact bool
+	for _, query := range st.queries {
+		if query.Before != nil && query.Compact {
+			cursorCompact = true
+		}
+	}
+	if len(st.queries) == 0 || !st.queries[0].Compact || !cursorCompact {
+		t.Fatalf("history queries=%+v, want compact on the first page and its cursor", st.queries)
+	}
 	omitted := older.Events[0]
 	if omitted.ID != "9007199254740997" || !omitted.PayloadOmitted || omitted.PayloadBytes != len(big) || !omitted.AuditAvailable || string(omitted.Payload) != "null" {
 		t.Fatalf("omitted event: %+v", omitted)

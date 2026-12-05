@@ -9,19 +9,28 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
+// eventsETagProbe runs after the redactor snapshot is captured and before the
+// tag is admitted. Tests use it to invalidate the cache between those steps.
+var eventsETagProbe func()
+
 // eventsPageETag is the strong tag for GET /v1/tasks/{id}/events. It includes
-// the page, the process key-cache generation, the redactor registry revision,
-// and the store's EventPageRevision. It does not hash the body.
-func (s *Server) eventsPageETag(ctx context.Context, taskID string, page listPage) (string, error) {
-	var revision store.EventPageRevision
-	if reviser, ok := s.Store.(store.EventPageReviser); ok {
-		got, err := reviser.EventPageRevision(ctx, taskID)
-		if err != nil {
-			return "", err
-		}
-		revision = got
+// the page, the captured redaction snapshot, and the store's
+// EventPageRevision. It does not hash the body. conditional is false when the
+// store cannot report a revision, so a missing revision never admits a 304.
+func (s *Server) eventsPageETag(ctx context.Context, taskID string, page listPage, snap redact.RedactionSnapshot) (tag string, conditional bool, err error) {
+	reviser, ok := s.Store.(store.EventPageReviser)
+	if !ok {
+		return eventsPageTag(page, snap, store.EventPageRevision{}), false, nil
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d:%d:%d:%d",
-		page.Limit, page.Offset, redact.GitHubAppKeyGeneration(), redact.RegistryRevision(), revision.Count, revision.MaxID)))
-	return fmt.Sprintf("\"%x\"", sum), nil
+	revision, err := reviser.EventPageRevision(ctx, taskID)
+	if err != nil {
+		return "", false, err
+	}
+	return eventsPageTag(page, snap, revision), true, nil
+}
+
+func eventsPageTag(page listPage, snap redact.RedactionSnapshot, revision store.EventPageRevision) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%d:%d:%d:%s:%d:%d",
+		page.Limit, page.Offset, snap.Generation, snap.Registry, snap.Source, revision.Count, revision.MaxID)))
+	return fmt.Sprintf("\"%x\"", sum)
 }

@@ -149,11 +149,12 @@ func (s *Server) getTaskHistory(w http.ResponseWriter, r *http.Request) {
 	if selection == taskHistoryHuman {
 		read.Kinds = humanTimelineEventKinds
 	}
+	read.Compact = true
 	if query.Has("compact") {
 		switch query.Get("compact") {
 		case "true":
-			read.Compact = true
 		case "false":
+			read.Compact = false
 		default:
 			writeTaskHistoryError(w, http.StatusBadRequest, taskHistoryErrorRequest, "compact must be true or false")
 			return

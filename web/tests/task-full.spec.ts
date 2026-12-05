@@ -2172,6 +2172,10 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
 // note stays (component-web-task-surfaces invariant 72; req-operator-next-action
 // AC-7.3).
 test('task timeline adds no agent activity note and the checkpoint card keeps the report', async ({ page }) => {
+  const history: string[] = []
+  page.on('request', (request) => {
+    if (request.url().includes('/history')) history.push(request.url())
+  })
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
   const checkpointMessage = page.getByText('Agent checkpoint message').locator('..')
   await expect(checkpointMessage.getByText(checkpointProgress, { exact: true })).toBeVisible()
@@ -2180,6 +2184,7 @@ test('task timeline adds no agent activity note and the checkpoint card keeps th
   await expect(timeline.getByText(/Agent activity/)).toHaveCount(0)
   await expect(timeline.getByText('Show full progress report')).toHaveCount(0)
   await expect(page.getByText(checkpointProgress, { exact: true })).toHaveCount(1)
+  expect(history, 'a closed technical disclosure issues no history request').toEqual([])
 })
 
 // Each live progress report prints inside its own card, once: a claimed risk

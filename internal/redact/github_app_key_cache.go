@@ -2,8 +2,11 @@ package redact
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +56,47 @@ func BumpGitHubAppKeyGeneration() {
 // task event.
 func RegistryRevision() uint64 {
 	return registryRevision()
+}
+
+// RedactionSnapshot is the redaction material one response was built from.
+// Source is a digest of the stored keys inside that redactor, so a TTL reload
+// of a different key set changes the tag even when the process generation
+// does not. Generation and registry are the counters observed with that
+// redactor, not a later read.
+type RedactionSnapshot struct {
+	Generation uint64
+	Registry   uint64
+	Source     string
+}
+
+// SnapshotOf captures the redaction material r will apply.
+func SnapshotOf(r *Redactor) RedactionSnapshot {
+	snap := RedactionSnapshot{Generation: GitHubAppKeyGeneration(), Registry: RegistryRevision()}
+	if r == nil {
+		return snap
+	}
+	sum := sha256.Sum256([]byte(strings.Join(r.source, "\x00")))
+	snap.Source = hex.EncodeToString(sum[:])
+	return snap
+}
+
+// Moved reports that the process key generation or secret registry moved
+// after this snapshot was captured. A conditional read must not admit a tag
+// built from a later counter onto a body redacted with this snapshot.
+func (s RedactionSnapshot) Moved() bool {
+	return s.Generation != GitHubAppKeyGeneration() || s.Registry != RegistryRevision()
+}
+
+// SetClockForTest replaces the key-cache clock until the test ends.
+func SetClockForTest(t testingT, now func() time.Time) {
+	clock = now
+	t.Cleanup(func() { clock = time.Now })
+}
+
+// testingT is the cleanup half of *testing.T, so this file stays free of the
+// testing import.
+type testingT interface {
+	Cleanup(func())
 }
 
 func secretSourceCacheKey(source SecretSource) (uintptr, bool) {

@@ -39,6 +39,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/releaseinfo"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -1726,13 +1727,17 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
-	etag, err := s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed)
+	snap := redact.SnapshotOf(redactor)
+	if eventsETagProbe != nil {
+		eventsETagProbe()
+	}
+	etag, conditional, err := s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed, snap)
 	if err != nil {
 		writeStoreFailure(w, r, err)
 		return
 	}
 	w.Header().Set("ETag", etag)
-	if ifNoneMatchAdmits(r.Header.Values("If-None-Match"), etag) {
+	if conditional && !snap.Moved() && ifNoneMatchAdmits(r.Header.Values("If-None-Match"), etag) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}

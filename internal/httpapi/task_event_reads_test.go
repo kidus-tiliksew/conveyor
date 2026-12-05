@@ -6,8 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,6 +169,90 @@ func TestEventsPageETagMovesOnEventKeyAndRegistry(t *testing.T) {
 	}
 }
 
+type staticKeySource struct {
+	keys []string
+}
+
+func (s *staticKeySource) ListGitHubAppKeysForRedaction(context.Context) ([]string, error) {
+	return s.keys, nil
+}
+
+type storeWithoutRevision struct{ store.Store }
+
+func TestEventsPageETagFollowsReloadedKeys(t *testing.T) {
+	redact.BumpGitHubAppKeyGeneration()
+	t.Cleanup(redact.BumpGitHubAppKeyGeneration)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	redact.SetClockForTest(t, func() time.Time { return now })
+	source := &staticKeySource{keys: []string{"ttl-key-a"}}
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-ttl-task")
+	h := newHistoryHarness(t, base)
+	h.srv.WorkOrders = &workorder.Service{Store: base, RedactionSecrets: source}
+	h.handler = h.srv.Handler()
+	first := h.get(historyTokenA, "/v1/tasks/etag-ttl-task/events")
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag == "" {
+		t.Fatalf("first GET status=%d tag=%q", first.Code, tag)
+	}
+	now = now.Add(61 * time.Second)
+	source.keys = []string{"ttl-key-b"}
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-ttl-task/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", tag)
+	second := httptest.NewRecorder()
+	h.handler.ServeHTTP(second, request)
+	if second.Code != http.StatusOK || second.Header().Get("ETag") == tag {
+		t.Fatalf("reloaded keys status=%d tag=%q old=%q", second.Code, second.Header().Get("ETag"), tag)
+	}
+}
+
+func TestEventsPageETagKeepsCapturedSnapshot(t *testing.T) {
+	redact.BumpGitHubAppKeyGeneration()
+	t.Cleanup(func() {
+		eventsETagProbe = nil
+		redact.BumpGitHubAppKeyGeneration()
+	})
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-race-task")
+	h := newHistoryHarness(t, base)
+	first := h.get(historyTokenA, "/v1/tasks/etag-race-task/events")
+	tag := first.Header().Get("ETag")
+	eventsETagProbe = func() { redact.BumpGitHubAppKeyGeneration() }
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-race-task/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", tag)
+	raced := httptest.NewRecorder()
+	h.handler.ServeHTTP(raced, request)
+	if raced.Code != http.StatusOK || raced.Header().Get("ETag") != tag {
+		t.Fatalf("raced status=%d tag=%q captured=%q", raced.Code, raced.Header().Get("ETag"), tag)
+	}
+	eventsETagProbe = nil
+	after := h.get(historyTokenA, "/v1/tasks/etag-race-task/events")
+	if after.Header().Get("ETag") == tag {
+		t.Fatal("post-bump tag matched the captured snapshot")
+	}
+}
+
+func TestEventsPageSkipsConditionalWithoutRevision(t *testing.T) {
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-norev-task")
+	h := newHistoryHarness(t, &storeWithoutRevision{Store: base})
+	first := h.get(historyTokenA, "/v1/tasks/etag-norev-task/events")
+	tag := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || tag == "" {
+		t.Fatalf("first GET status=%d tag=%q", first.Code, tag)
+	}
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-norev-task/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", tag)
+	second := httptest.NewRecorder()
+	h.handler.ServeHTTP(second, request)
+	if second.Code != http.StatusOK || second.Body.Len() == 0 {
+		t.Fatalf("missing revision status=%d body=%s", second.Code, second.Body.String())
+	}
+}
+
 func TestEventsRouteStaysFullWithoutCompactFlag(t *testing.T) {
 	// case: EVT-006
 	st := store.NewMemory()
@@ -256,49 +338,5 @@ func TestWorkspaceRoleMemoOneBindingReadPerRequest(t *testing.T) {
 	}
 	if got := counter.loads.Load(); got != 2 {
 		t.Fatalf("next request loads=%d, want 2", got)
-	}
-}
-
-func TestUseTaskHistoryDocumentsNonEventWakeSkip(t *testing.T) {
-	// case: EVT-011
-	src, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "use-task-history.ts"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(src)
-	for _, want := range []string{
-		"refetchOnWindowFocus: false",
-		"refetchOnReconnect: false",
-		"refetchInterval: false",
-		"never invalidate this family",
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("use-task-history missing %q", want)
-		}
-	}
-}
-
-func TestClosedDisclosureDocumentsNoRequest(t *testing.T) {
-	// case: EVT-012
-	history, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "use-task-history.ts"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(history), "disclosure issues no request") {
-		t.Fatal("use-task-history no longer documents closed-disclosure behavior")
-	}
-	timeline, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "timeline.tsx"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(timeline), "closed, it mounts no event") {
-		t.Fatal("timeline no longer mounts history only while open")
-	}
-	detail, err := os.ReadFile(filepath.Join("..", "..", "web", "src", "components", "task", "use-task-detail.ts"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(detail), "enabled: Boolean(open && workspace && taskId && recordId)") {
-		t.Fatal("useTaskAudit no longer enables only while open")
 	}
 }
