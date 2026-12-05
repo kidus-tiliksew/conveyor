@@ -165,14 +165,15 @@ func (s *Store) ListActivityMarkers(ctx context.Context) ([]store.ActivityMarker
 	if err != nil {
 		return nil, err
 	}
-	if markers, ok := s.cachedActivityMarkers(ws, rev); ok {
+	now := time.Now().UTC()
+	if markers, ok := s.cachedActivityMarkers(ws, rev, now); ok {
 		return markers, nil
 	}
-	markers, _, _, err := s.listActivityMarkers(ctx, nil, time.Now().UTC())
+	markers, _, horizon, err := s.listActivityMarkers(ctx, nil, now)
 	if err != nil {
 		return nil, err
 	}
-	s.storeActivityMarkers(ws, rev, markers)
+	s.storeActivityMarkers(ws, rev, horizon, markers)
 	return markers, nil
 }
 
@@ -185,23 +186,26 @@ func (s *Store) workspaceActivityRevision(ctx context.Context, ws string) (int64
 	return rev, err
 }
 
-func (s *Store) cachedActivityMarkers(ws string, revision int64) ([]store.ActivityMarker, bool) {
+func (s *Store) cachedActivityMarkers(ws string, revision int64, now time.Time) ([]store.ActivityMarker, bool) {
 	s.markerMu.Lock()
 	defer s.markerMu.Unlock()
 	entry, ok := s.markerCache[ws]
 	if !ok || entry.revision != revision {
 		return nil, false
 	}
+	if !entry.horizon.IsZero() && !now.Before(entry.horizon) {
+		return nil, false
+	}
 	return slices.Clone(entry.markers), true
 }
 
-func (s *Store) storeActivityMarkers(ws string, revision int64, markers []store.ActivityMarker) {
+func (s *Store) storeActivityMarkers(ws string, revision int64, horizon time.Time, markers []store.ActivityMarker) {
 	s.markerMu.Lock()
 	defer s.markerMu.Unlock()
 	if s.markerCache == nil {
 		s.markerCache = map[string]activityMarkerCacheEntry{}
 	}
-	s.markerCache[ws] = activityMarkerCacheEntry{revision: revision, markers: slices.Clone(markers)}
+	s.markerCache[ws] = activityMarkerCacheEntry{revision: revision, horizon: horizon, markers: slices.Clone(markers)}
 }
 
 func (s *Store) ListActivityMarkersForTasks(ctx context.Context, taskIDs []string) ([]store.ActivityMarker, error) {

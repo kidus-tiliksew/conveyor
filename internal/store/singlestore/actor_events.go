@@ -120,6 +120,33 @@ func refreshTaskActivityColumns(ctx context.Context, tx *sql.Tx, taskID string) 
 	return err
 }
 
+// refreshStagesForRowWrite reloads stage columns after a jobs or work_orders
+// write. activityExec paths that change started_at or leave claimed refresh
+// themselves; this covers writeRow.
+func refreshStagesForRowWrite(ctx context.Context, tx *sql.Tx, w rowWrite) error {
+	taskID, _ := w.values["task_id"].(string)
+	if taskID == "" {
+		taskID, _ = w.where["task_id"].(string)
+	}
+	if taskID == "" {
+		id, _ := w.where["id"].(string)
+		if id == "" {
+			id, _ = w.values["id"].(string)
+		}
+		if id == "" {
+			return nil
+		}
+		err := tx.QueryRowContext(ctx, `SELECT task_id FROM `+w.table+` WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), id).Scan(&taskID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return refreshTaskActivityColumns(ctx, tx, taskID)
+}
+
 func insertWorkspaceEvent(ctx context.Context, tx *sql.Tx, event core.Event) error {
 	return insertWorkspaceEventInto(ctx, tx, event, "events_columnstore")
 }

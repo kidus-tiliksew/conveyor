@@ -47,6 +47,7 @@ type Store struct {
 
 type activityMarkerCacheEntry struct {
 	revision int64
+	horizon  time.Time
 	markers  []store.ActivityMarker
 }
 
