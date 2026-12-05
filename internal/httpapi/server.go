@@ -741,6 +741,7 @@ func (s *Server) requireMutationCapability(capability core.Capability) func(http
 			}
 			ctx := store.WithCredential(r.Context(), credential)
 			ctx = store.WithActor(ctx, store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser})
+			ctx = store.WithWorkspaceRoleMemo(ctx)
 			if workspaceID, scoped := store.WorkspaceFromContext(ctx); scoped && s.Workspaces != nil {
 				if s.Memberships == nil {
 					writeWorkspaceNotFound(w)
@@ -817,6 +818,7 @@ func (s *Server) withHumanCredential(w http.ResponseWriter, r *http.Request) (*h
 	}
 	ctx := store.WithCredential(r.Context(), credential)
 	ctx = store.WithActor(ctx, store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser})
+	ctx = store.WithWorkspaceRoleMemo(ctx)
 	return r.WithContext(ctx), true
 }
 
@@ -913,6 +915,7 @@ func (s *Server) requireMCPAuth(next http.Handler) http.Handler {
 			actor := store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser}
 			ctx := store.WithCredential(r.Context(), credential)
 			ctx = store.WithActor(ctx, actor)
+			ctx = store.WithWorkspaceRoleMemo(ctx)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -1718,6 +1721,21 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	redactor, err := s.mcpReadRedactor(r.Context())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	etag, err := s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	w.Header().Set("ETag", etag)
+	if ifNoneMatchAdmits(r.Header.Values("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	page, err := s.Store.ListEventPage(r.Context(), chi.URLParam(r, "id"), listed.query())
 	if err != nil {
 		writeStoreFailure(w, r, err)
@@ -1726,11 +1744,6 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 	// This read may serve a row stored raw, so its text passes the redactor
 	// without rewriting the row (req-security-boundaries REQ-5). The paging
 	// headers go out only with the rows, so a failed read states no page.
-	redactor, err := s.mcpReadRedactor(r.Context())
-	if err != nil {
-		writeStoreFailure(w, r, err)
-		return
-	}
 	if err = s.annotateEventActorOwners(r.Context(), page.Events); err != nil {
 		writeStoreFailure(w, r, err)
 		return

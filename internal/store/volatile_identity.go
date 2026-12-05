@@ -983,14 +983,12 @@ func (m *volatileMemory) AuthorizeDeployment(_ context.Context, userID string, c
 }
 
 // AuthorizeWorkspace implements MembershipStore.
-func (m *volatileMemory) AuthorizeWorkspace(_ context.Context, userID, workspaceID string, capability core.Capability) (bool, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	binding, ok := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
-	if !ok {
-		return false, nil
+func (m *volatileMemory) AuthorizeWorkspace(ctx context.Context, userID, workspaceID string, capability core.Capability) (bool, error) {
+	role, bound, err := MemoizeWorkspaceRole(ctx, userID, workspaceID, m.loadWorkspaceRole(userID, workspaceID))
+	if err != nil {
+		return false, err
 	}
-	return core.RoleAllows(binding.Role, capability), nil
+	return bound && core.RoleAllows(role, capability), nil
 }
 
 func (m *volatileMemory) AuthorizeWorkspaceUsers(_ context.Context, userIDs []string, workspaceID string, capability core.Capability) (map[string]bool, error) {
@@ -1005,18 +1003,31 @@ func (m *volatileMemory) AuthorizeWorkspaceUsers(_ context.Context, userIDs []st
 }
 
 // AuthorizeWorkspaceCapabilities implements MembershipStore.
-func (m *volatileMemory) AuthorizeWorkspaceCapabilities(_ context.Context, userID, workspaceID string, capabilities []core.Capability) (map[core.Capability]bool, error) {
+func (m *volatileMemory) AuthorizeWorkspaceCapabilities(ctx context.Context, userID, workspaceID string, capabilities []core.Capability) (map[core.Capability]bool, error) {
 	if len(capabilities) == 0 {
 		return map[core.Capability]bool{}, nil
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	binding, ok := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
+	role, bound, err := MemoizeWorkspaceRole(ctx, userID, workspaceID, m.loadWorkspaceRole(userID, workspaceID))
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[core.Capability]bool, len(capabilities))
 	for _, capability := range capabilities {
-		out[capability] = ok && core.RoleAllows(binding.Role, capability)
+		out[capability] = bound && core.RoleAllows(role, capability)
 	}
 	return out, nil
+}
+
+func (m *volatileMemory) loadWorkspaceRole(userID, workspaceID string) func() (core.WorkspaceRole, bool, error) {
+	return func() (core.WorkspaceRole, bool, error) {
+		m.mu.RLock()
+		defer m.mu.RUnlock()
+		binding, ok := m.memberships[memoryScopedKey{workspace: workspaceID, id: userID}]
+		if !ok {
+			return "", false, nil
+		}
+		return binding.Role, true, nil
+	}
 }
 
 // ListWorkspacesForUser implements MembershipStore.

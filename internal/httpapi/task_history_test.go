@@ -586,7 +586,11 @@ func (l *ledgerStore) ReadTaskEventWindow(ctx context.Context, q store.TaskEvent
 	if len(selected) > q.Limit+1 {
 		selected = selected[:q.Limit+1]
 	}
-	return store.BudgetTaskEventWindow(q, boundary, selected)
+	window, err := store.BudgetTaskEventWindow(q, boundary, selected)
+	if err != nil {
+		return window, err
+	}
+	return store.CompactTaskEventWindow(q, window), nil
 }
 
 func ledgerEvent(taskID string, id int64, offset time.Duration, kind, payload string) core.Event {
@@ -865,7 +869,7 @@ func TestTaskEventPayloadIndexBoundsAndMinimalForm(t *testing.T) {
 	fields["reviews"] = reviews
 	payload, _ := json.Marshal(fields)
 	event := core.Event{ID: 7, TaskID: "t", Kind: "review.round_completed", At: historyEpoch, Payload: payload}
-	data, err := renderTaskEventView(event, 0, nil)
+	data, err := renderTaskEventView(event, 0, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -889,7 +893,7 @@ func TestTaskEventPayloadIndexBoundsAndMinimalForm(t *testing.T) {
 
 	// Escaping can grow a payload under the stored limit past the event bound.
 	escaped := core.Event{ID: 8, TaskID: "t", Kind: "merge.failed", At: historyEpoch, Payload: json.RawMessage(`{"count":2,"error":"` + strings.Repeat("<", 8000) + `"}`)}
-	data, _ = renderTaskEventView(escaped, 0, nil)
+	data, _ = renderTaskEventView(escaped, 0, nil, false)
 	if err := json.Unmarshal(data, &view); err != nil || !view.PayloadOmitted || view.PayloadBytes != len(escaped.Payload) || string(view.PayloadIndex["count"]) != "2" || len(data) > taskEventViewMaxBytes {
 		t.Fatalf("escaped payload view=%s", data)
 	}

@@ -121,7 +121,7 @@ type minimalTaskEventView struct {
 // renderTaskEventView presents one event. omittedBytes is the stored payload
 // length a store PayloadLimit omitted (event.Payload is then nil); full is
 // the complete stored payload when known, used only for payload_index.
-func renderTaskEventView(event core.Event, omittedBytes int, full json.RawMessage) (json.RawMessage, error) {
+func renderTaskEventView(event core.Event, omittedBytes int, full json.RawMessage, auditKeysOmitted bool) (json.RawMessage, error) {
 	view := taskEventView{
 		ID: formatTaskEventID(event.ID), TaskID: event.TaskID, JobID: event.JobID, Kind: event.Kind,
 		ActorID: event.ActorID, ActorRole: event.ActorRole, ActorOwnerUserID: event.ActorOwnerUserID, At: formatTaskEventTime(event.At),
@@ -134,7 +134,7 @@ func renderTaskEventView(event core.Event, omittedBytes int, full json.RawMessag
 		if err != nil {
 			return nil, err
 		}
-		view.Payload, view.AuditAvailable = payload, stripped
+		view.Payload, view.AuditAvailable = payload, stripped || auditKeysOmitted
 		data, err := json.Marshal(view)
 		if err != nil {
 			return nil, err

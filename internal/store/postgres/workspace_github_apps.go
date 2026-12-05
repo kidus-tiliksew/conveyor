@@ -85,6 +85,7 @@ func (s *Store) StoreWorkspaceGitHubApp(ctx context.Context, id string, app core
 	if app.WebhookSecret != "" {
 		redact.RegisterSecret(app.WebhookSecret, time.Time{})
 	}
+	redact.BumpGitHubAppKeyGeneration()
 	return result, nil
 }
 func (s *Store) RecordWorkspaceGitHubAppInstallation(ctx context.Context, id string, appID, installationID int64, account string) (core.WorkspaceGitHubAppStatus, error) {
@@ -175,7 +176,7 @@ func (s *Store) DeleteWorkspaceGitHubApp(ctx context.Context, id string) error {
 	if id == "" {
 		return store.ErrNotFound
 	}
-	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+	if err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		var locked string
 		if err := tx.QueryRow(ctx, `SELECT id FROM workspaces WHERE id=$1 FOR UPDATE`, id).Scan(&locked); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -195,7 +196,11 @@ func (s *Store) DeleteWorkspaceGitHubApp(ctx context.Context, id string) error {
 		}
 		kind := "workspace.github_app_disconnected"
 		return s.appendAppEvent(ctx, q, kind, result)
-	})
+	}); err != nil {
+		return err
+	}
+	redact.BumpGitHubAppKeyGeneration()
+	return nil
 }
 
 func (s *Store) appendAppEvent(ctx context.Context, q *db.Queries, kind string, status core.WorkspaceGitHubAppStatus) error {

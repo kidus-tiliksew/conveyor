@@ -168,5 +168,5 @@ func (s *Store) ReadTaskEventWindow(ctx context.Context, q store.TaskEventWindow
 	if q.Descending {
 		store.ReverseTaskEvents(window.Events)
 	}
-	return window, nil
+	return store.CompactTaskEventWindow(q, window), nil
 }

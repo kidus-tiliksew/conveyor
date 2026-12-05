@@ -14,6 +14,14 @@ import (
 // keys are returned as stored (component-task-lifecycle invariants 51 and 52).
 const compactEventPayloadColumn = `CASE WHEN LEFT(kind,11)='work_order.' AND JSON_GET_TYPE(payload_json)='object' THEN JSON_DELETE_KEY(JSON_DELETE_KEY(payload_json,'governance_snapshot'),'served_requirement_snapshot') ELSE payload_json END`
 
+func compactEventPayloadSQL(kindCol, payloadCol string) string {
+	return `CASE WHEN LEFT(` + kindCol + `,11)='work_order.' AND JSON_GET_TYPE(` + payloadCol + `)='object' THEN JSON_DELETE_KEY(JSON_DELETE_KEY(` + payloadCol + `,'governance_snapshot'),'served_requirement_snapshot') ELSE ` + payloadCol + ` END`
+}
+
+func compactEventAuditOmittedSQL(kindCol, payloadCol string) string {
+	return `CASE WHEN LEFT(` + kindCol + `,11)='work_order.' AND JSON_GET_TYPE(` + payloadCol + `)='object' AND (JSON_EXTRACT_JSON(` + payloadCol + `,'governance_snapshot') IS NOT NULL OR JSON_EXTRACT_JSON(` + payloadCol + `,'served_requirement_snapshot') IS NOT NULL) THEN 1 ELSE 0 END`
+}
+
 // ListCompactEvents returns the ListEvents rows and order with the compact
 // payload projection; it uses the task timeline predicate of
 // documentTaskEvents.

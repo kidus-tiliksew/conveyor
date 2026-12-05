@@ -39,16 +39,19 @@ func Text(ctx context.Context, source SecretSource, value string) (string, Stats
 // WithSecrets constructs an ephemeral redactor from current stored secrets and
 // any boundary-local values such as a provider credential.
 func WithSecrets(ctx context.Context, source SecretSource, additional []string) (*Redactor, error) {
-	secrets := append([]string(nil), additional...)
-	var err error
-	if source != nil {
-		stored, sourceErr := source.ListGitHubAppKeysForRedaction(ctx)
-		err = sourceErr
-		if err != nil {
-			return nil, err
-		}
-		secrets = append(secrets, stored...)
+	if source == nil {
+		return New(additional), nil
 	}
+	stored, cached, err := cachedGitHubAppKeys(ctx, source)
+	if err != nil {
+		return nil, err
+	}
+	if len(additional) == 0 {
+		return cached, nil
+	}
+	secrets := make([]string, 0, len(additional)+len(stored))
+	secrets = append(secrets, additional...)
+	secrets = append(secrets, stored...)
 	return New(secrets), nil
 }
 

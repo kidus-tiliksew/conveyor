@@ -133,6 +133,36 @@ func (m *memory) ListEventPage(ctx context.Context, taskID string, page PageQuer
 	return EventPage{Events: events[start:end], Total: len(events)}, nil
 }
 
+// EventPageRevision is the ledger identity GET /v1/tasks/{id}/events includes
+// in its ETag without hashing the page body.
+type EventPageRevision struct {
+	Count int64
+	MaxID int64
+}
+
+// EventPageReviser reports the current events-page identity. SingleStore
+// reads workspace_activity_revisions; Postgres reads payload-free COUNT and
+// MAX(id) on that task.
+type EventPageReviser interface {
+	EventPageRevision(ctx context.Context, taskID string) (EventPageRevision, error)
+}
+
+func (m *memory) EventPageRevision(ctx context.Context, taskID string) (EventPageRevision, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if !m.taskInScopeLocked(ctx, taskID) {
+		return EventPageRevision{}, nil
+	}
+	var revision EventPageRevision
+	for _, event := range m.events[taskID] {
+		revision.Count++
+		if event.ID > revision.MaxID {
+			revision.MaxID = event.ID
+		}
+	}
+	return revision, nil
+}
+
 func (m *memory) ListRecoveryActPage(ctx context.Context, query RecoveryActQuery) (RecoveryActPage, error) {
 	if err := query.Page.Validate(); err != nil {
 		return RecoveryActPage{}, err

@@ -345,6 +345,22 @@ func (s *Store) ListEventPage(ctx context.Context, id string, page store.PageQue
 	return store.EventPage{Events: events, Total: total}, nil
 }
 
+const eventPageRevisionSQL = `SELECT COALESCE(event_count, 0), COALESCE(event_max_id, 0) FROM workspace_activity_revisions WHERE workspace_id=?`
+
+// EventPageRevision reads workspace_activity_revisions, not events_columnstore.
+func (s *Store) EventPageRevision(ctx context.Context, taskID string) (store.EventPageRevision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "EventPageRevision")
+	var revision store.EventPageRevision
+	err := documentRow(ctx, s.db, eventPageRevisionSQL, documentWorkspace(ctx)).Scan(&revision.Count, &revision.MaxID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.EventPageRevision{}, nil
+	}
+	if err != nil {
+		return store.EventPageRevision{}, translateBackendConflict(err)
+	}
+	return revision, nil
+}
+
 // ListRecoveryActPage reads one page of the workspace's system recovery acts
 // with the count the query selects (component-next-action invariant 21).
 func (s *Store) ListRecoveryActPage(ctx context.Context, query store.RecoveryActQuery) (store.RecoveryActPage, error) {
