@@ -48,9 +48,6 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 	if err = noteTaskEventActivity(ctx, tx, e.TaskID, e.At, id); err != nil {
 		return 0, err
 	}
-	if err = refreshTaskActivityColumns(ctx, tx, e.TaskID); err != nil {
-		return 0, err
-	}
 	return id, nil
 }
 
