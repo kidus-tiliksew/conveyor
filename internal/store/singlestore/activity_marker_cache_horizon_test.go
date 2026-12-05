@@ -1,6 +1,7 @@
 package singlestore
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -50,6 +51,38 @@ func TestActivityMarkerCacheHorizonIncludesImplementLeaseAndExecutionDeadline(t 
 	got = activityMarkerCacheHorizon(rows, orders, nil, now, time.Time{})
 	if !got.Equal(deadline) {
 		t.Fatalf("execution deadline horizon = %s, want %s", got, deadline)
+	}
+}
+
+func TestActivityMarkerCacheHorizonKeepsExecutionDeadlineAfterLeaseExpiry(t *testing.T) {
+	now := time.Date(2026, 12, 5, 16, 2, 0, 0, time.UTC)
+	lease := now.Add(-time.Minute)
+	deadline := now.Add(time.Hour)
+	order := core.WorkOrder{
+		ID: "review-1", TaskID: "task-1", JobID: "job-1", Stage: core.StageReview, State: core.WorkOrderClaimed,
+		ClaimantID: "user:ada", LeaseExpiresAt: lease, ExecutionDeadline: deadline,
+		ExecutionStartedAt: lease.Add(-time.Minute),
+	}
+	payload, err := json.Marshal(order)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := []markerRow{{taskID: "task-1", state: core.TaskRunning}}
+	orders := map[string][]core.WorkOrder{"task-1": {order}}
+	events := map[string][]core.Event{"task-1": {{
+		TaskID: "task-1", JobID: "job-1", Kind: "work_order.claimed", At: order.ExecutionStartedAt, Payload: payload,
+	}}}
+	got := activityMarkerCacheHorizon(rows, orders, events, now, time.Time{})
+	if !got.Equal(deadline) {
+		t.Fatalf("execution deadline horizon = %s, want %s", got, deadline)
+	}
+	st := &Store{}
+	st.storeActivityMarkers("ws", 7, got, []store.ActivityMarker{{TaskID: "task-1"}})
+	if _, ok := st.cachedActivityMarkers("ws", 7, now); !ok {
+		t.Fatal("cache miss before the stored execution deadline")
+	}
+	if _, ok := st.cachedActivityMarkers("ws", 7, deadline); ok {
+		t.Fatal("cache hit at the stored execution deadline")
 	}
 }
 

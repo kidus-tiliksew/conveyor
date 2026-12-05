@@ -298,9 +298,13 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 	if err = s.markerLatestSummaries(ctx, rows); err != nil {
 		return nil, nil, time.Time{}, err
 	}
-	orders, err := s.activityWorkOrdersAt(ctx, taskIDs, now)
+	storedOrders, err := s.activityWorkOrdersStored(ctx, taskIDs)
 	if err != nil {
 		return nil, nil, time.Time{}, err
+	}
+	orders := make([]core.WorkOrder, len(storedOrders))
+	for i := range storedOrders {
+		orders[i] = store.ProjectWorkOrderAt(storedOrders[i], now)
 	}
 	var dependencyTaskIDs []string
 	seenDependencyTask := map[string]bool{}
@@ -318,12 +322,13 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 		}
 	}
 	ordersByTask := make(map[string][]core.WorkOrder)
+	storedByTask := make(map[string][]core.WorkOrder)
 	reviewTaskIDs := make([]string, 0)
 	seenReviewTask := map[string]bool{}
 	var liveReviewTaskIDs []string
 	seenLiveReviewTask := map[string]bool{}
 	var openReviewOrders []store.MarkerReviewOrder
-	for _, order := range orders {
+	for i, order := range orders {
 		if order.Stage == core.StageImplement || order.Stage == core.StageVerify {
 			blockers := blockersByTask[order.TaskID]
 			order.BlockingTaskIDs = append([]string(nil), blockers.BlockingTaskIDs...)
@@ -333,6 +338,7 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 			}
 		}
 		ordersByTask[order.TaskID] = append(ordersByTask[order.TaskID], order)
+		storedByTask[storedOrders[i].TaskID] = append(storedByTask[storedOrders[i].TaskID], storedOrders[i])
 		if order.Stage == core.StageReview && !seenReviewTask[order.TaskID] {
 			reviewTaskIDs = append(reviewTaskIDs, order.TaskID)
 			seenReviewTask[order.TaskID] = true
@@ -383,7 +389,7 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 			reviewHorizon = lease
 		}
 	}
-	horizon := activityMarkerCacheHorizon(rows, ordersByTask, eventsByTask, now, reviewHorizon)
+	horizon := activityMarkerCacheHorizon(rows, storedByTask, eventsByTask, now, reviewHorizon)
 	result := make([]store.ActivityMarker, len(rows))
 	for i, row := range rows {
 		task := core.Task{ID: row.taskID, State: row.state}
@@ -401,8 +407,8 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 }
 
 // activityMarkerCacheHorizon is the earliest future instant at which a cached
-// marker field changes: a review lease, an implement claim lease, or an
-// execution deadline. A zero time means the fold does not depend on the clock.
+// marker field changes. ordersByTask holds stored orders, not projected copies.
+// A projected copy drops an expired claim's execution deadline.
 func activityMarkerCacheHorizon(rows []markerRow, ordersByTask map[string][]core.WorkOrder, eventsByTask map[string][]core.Event, now, reviewHorizon time.Time) time.Time {
 	horizon := reviewHorizon
 	consider := func(at time.Time) {
@@ -424,10 +430,12 @@ func activityMarkerCacheHorizon(rows []markerRow, ordersByTask map[string][]core
 
 func activityMarkerClockChanges(rows []markerRow, ordersByTask map[string][]core.WorkOrder, eventsByTask map[string][]core.Event, now, at time.Time) bool {
 	for _, row := range rows {
-		current := ordersByTask[row.taskID]
-		later := make([]core.WorkOrder, len(current))
+		stored := ordersByTask[row.taskID]
+		current := make([]core.WorkOrder, len(stored))
+		later := make([]core.WorkOrder, len(stored))
 		events := eventsByTask[row.taskID]
-		for i, order := range current {
+		for i, order := range stored {
+			current[i] = store.ProjectWorkOrderAt(order, now)
 			later[i] = store.ProjectWorkOrderAt(order, at)
 		}
 		if stalledMarkerKey(store.StalledTask(current)) != stalledMarkerKey(store.StalledTask(later)) {

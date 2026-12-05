@@ -156,3 +156,17 @@ func (s *Store) activityWorkOrdersAt(ctx context.Context, taskIDs []string, now 
 	}
 	return orders, nil
 }
+
+// activityWorkOrdersStored is the unprojected order read. Cache deadlines use
+// these timestamps. ProjectWorkOrderAt clears an expired claim's execution
+// deadline, so a horizon built from the projected copy cannot see it.
+func (s *Store) activityWorkOrdersStored(ctx context.Context, taskIDs []string) ([]core.WorkOrder, error) {
+	if len(taskIDs) == 0 {
+		orders, err := s.listOrderColumns(ctx, s.db, activityWorkOrderColumns, nil)
+		if err != nil {
+			return orders, err
+		}
+		return orders, s.hydrateWorkOrderAssignees(ctx, orders)
+	}
+	return s.listOrderColumns(ctx, s.db, activityWorkOrderColumns, taskIDs)
+}
