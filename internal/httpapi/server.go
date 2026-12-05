@@ -1731,20 +1731,42 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 	if eventsETagProbe != nil {
 		eventsETagProbe()
 	}
-	etag, conditional, err := s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed, snap)
-	if err != nil {
-		writeStoreFailure(w, r, err)
-		return
-	}
-	w.Header().Set("ETag", etag)
-	if conditional && !snap.Moved() && ifNoneMatchAdmits(r.Header.Values("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	page, err := s.Store.ListEventPage(r.Context(), chi.URLParam(r, "id"), listed.query())
-	if err != nil {
-		writeStoreFailure(w, r, err)
-		return
+	var (
+		page        store.EventPage
+		etag        string
+		conditional bool
+	)
+	for range eventPageBindAttempts {
+		etag, conditional, err = s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed, snap)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		if conditional && !snap.Moved() && ifNoneMatchAdmits(r.Header.Values("If-None-Match"), etag) {
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if eventsPageBoundProbe != nil {
+			eventsPageBoundProbe()
+		}
+		page, err = s.Store.ListEventPage(r.Context(), chi.URLParam(r, "id"), listed.query())
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		if !conditional {
+			break
+		}
+		bound, boundConditional, err := s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed, snap)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		if boundConditional && bound == etag {
+			break
+		}
+		etag = ""
 	}
 	// This read may serve a row stored raw, so its text passes the redactor
 	// without rewriting the row (req-security-boundaries REQ-5). The paging
@@ -1758,6 +1780,9 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 			writeStoreFailure(w, r, fmt.Errorf("event %d: %w", event.ID, err))
 			return
 		}
+	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 	listed.writeHeaders(w, page.Total)
 	writeJSON(w, http.StatusOK, page.Events)

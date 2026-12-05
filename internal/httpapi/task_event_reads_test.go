@@ -424,3 +424,80 @@ func TestHistoryCompactFalseStillProjects(t *testing.T) {
 		t.Fatalf("compact=false query=%+v", probe.queries)
 	}
 }
+
+func TestEventsPageETagBindsAppendBetweenRevisionAndPage(t *testing.T) {
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-bind-task")
+	h := newHistoryHarness(t, base)
+	first := h.get(historyTokenA, "/v1/tasks/etag-bind-task/events")
+	before := first.Header().Get("ETag")
+	if first.Code != http.StatusOK || before == "" {
+		t.Fatalf("first GET status=%d tag=%q", first.Code, before)
+	}
+	t.Cleanup(func() { eventsPageBoundProbe = nil })
+	var appended atomic.Bool
+	eventsPageBoundProbe = func() {
+		if !appended.CompareAndSwap(false, true) {
+			return
+		}
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), historyWorkspace)
+		if err := base.AppendEvent(ctx, core.Event{TaskID: "etag-bind-task", Kind: "work_order.updated", ActorID: "system:dispatcher", ActorRole: core.ActorSystem, At: historyEpoch.Add(time.Second), Payload: json.RawMessage(`{"id":"wo-bind"}`)}); err != nil {
+			t.Errorf("append between revision and page: %v", err)
+		}
+	}
+	raced := h.get(historyTokenA, "/v1/tasks/etag-bind-task/events")
+	tag := raced.Header().Get("ETag")
+	if raced.Code != http.StatusOK || tag == "" || tag == before || !strings.Contains(raced.Body.String(), "work_order.updated") {
+		t.Fatalf("bound GET status=%d tag=%q before=%q body=%s", raced.Code, tag, before, raced.Body.String())
+	}
+	eventsPageBoundProbe = nil
+	settled := h.get(historyTokenA, "/v1/tasks/etag-bind-task/events")
+	if settled.Header().Get("ETag") != tag {
+		t.Fatalf("served tag %q, settled tag %q", tag, settled.Header().Get("ETag"))
+	}
+	request := httptest.NewRequest(http.MethodGet, "/v1/tasks/etag-bind-task/events?workspace_id="+historyWorkspace, nil)
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("If-None-Match", tag)
+	cached := httptest.NewRecorder()
+	h.handler.ServeHTTP(cached, request)
+	if cached.Code != http.StatusNotModified {
+		t.Fatalf("matching tag status=%d, want 304", cached.Code)
+	}
+	request.Header.Set("If-None-Match", before)
+	stale := httptest.NewRecorder()
+	h.handler.ServeHTTP(stale, request)
+	if stale.Code != http.StatusOK || stale.Header().Get("ETag") == before {
+		t.Fatalf("old tag status=%d tag=%q", stale.Code, stale.Header().Get("ETag"))
+	}
+}
+
+type failOnceEventPage struct {
+	store.Store
+	failed atomic.Bool
+}
+
+func (f *failOnceEventPage) ListEventPage(ctx context.Context, taskID string, page store.PageQuery) (store.EventPage, error) {
+	if f.failed.CompareAndSwap(false, true) {
+		return store.EventPage{}, errors.New("page read failed")
+	}
+	return f.Store.ListEventPage(ctx, taskID, page)
+}
+
+func (f *failOnceEventPage) EventPageRevision(ctx context.Context, taskID string) (store.EventPageRevision, error) {
+	return f.Store.(store.EventPageReviser).EventPageRevision(ctx, taskID)
+}
+
+func TestEventsPageReadFailureSendsNoETag(t *testing.T) {
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "etag-fail-task")
+	failing := &failOnceEventPage{Store: base}
+	h := newHistoryHarness(t, failing)
+	failed := h.get(historyTokenA, "/v1/tasks/etag-fail-task/events")
+	if failed.Code != http.StatusInternalServerError || failed.Header().Get("ETag") != "" {
+		t.Fatalf("failed page read status=%d tag=%q", failed.Code, failed.Header().Get("ETag"))
+	}
+	retried := h.get(historyTokenA, "/v1/tasks/etag-fail-task/events")
+	if retried.Code != http.StatusOK || retried.Header().Get("ETag") == "" || !strings.Contains(retried.Body.String(), "work_order.claimed") {
+		t.Fatalf("retry status=%d tag=%q body=%s", retried.Code, retried.Header().Get("ETag"), retried.Body.String())
+	}
+}

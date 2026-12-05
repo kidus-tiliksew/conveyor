@@ -13,6 +13,15 @@ import (
 // tag is admitted. Tests use it to invalidate the cache between those steps.
 var eventsETagProbe func()
 
+// eventsPageBoundProbe runs after a revision lookup and before the page read
+// on the 200 path. Tests append between those steps.
+var eventsPageBoundProbe func()
+
+// eventPageBindAttempts is how many times a 200 re-reads a page whose
+// revision moved during the read. A page that never settles is served
+// without a strong tag.
+const eventPageBindAttempts = 4
+
 // eventsPageETag is the strong tag for GET /v1/tasks/{id}/events. It includes
 // the page, the captured redaction snapshot, and the store's
 // EventPageRevision. It does not hash the body. conditional is false when the
