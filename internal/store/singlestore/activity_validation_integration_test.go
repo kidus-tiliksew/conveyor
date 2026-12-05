@@ -1,6 +1,7 @@
 package singlestore
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -62,5 +63,71 @@ func TestActivityValidationEventCountersAndPlanCardinality(t *testing.T) {
 	}
 	if plans != 1 {
 		t.Fatalf("expected 1 cached plan for ReadActivityValidation, got %d", plans)
+	}
+}
+
+func TestMarkerLatestSummariesPlanHasNoResultTable(t *testing.T) {
+	st := openOwnedStore(t)
+	query, args := markerLatestSummariesQuery("ws-av-test", []string{"task-av-1"})
+	rows, err := st.db.QueryContext(t.Context(), "EXPLAIN "+query, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var line string
+		if err = rows.Scan(&line); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, line)
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(plan, "\n")
+	if len(plan) == 0 {
+		t.Fatal("missing query plan")
+	}
+	if strings.Contains(joined, "CREATE RESULT TABLE") || strings.Contains(joined, "events_columnstore") {
+		t.Fatalf("latest-summary plan scans events or builds a result table:\n%s", joined)
+	}
+}
+
+func TestListActivityMarkersRevisionCache(t *testing.T) {
+	st := openOwnedStore(t)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "ws-marker-cache")
+	if _, err := st.CreateWorkspace(ctx, "ws-marker-cache", "ws-marker-cache", &config.Config{Workspace: "ws-marker-cache"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	if err := st.CreateTask(ctx, core.Task{
+		ID: "task-marker-cache", Workspace: "ws-marker-cache", Repo: "repo", BaseBranch: "main",
+		Branch: "conveyor/task-marker-cache", Title: "cache", State: core.TaskQueued, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ListActivityMarkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reads := st.markerListReads.Load()
+	if _, err := st.ListActivityMarkers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st.markerListReads.Load() != reads {
+		t.Fatal("second full-workspace ListActivityMarkers issued another marker read")
+	}
+	if err := st.CreateJob(ctx, core.Job{ID: "task-marker-cache-implement", TaskID: "task-marker-cache", Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	markers, err := st.ListActivityMarkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.markerListReads.Load() == reads {
+		t.Fatal("changed revision reused the marker cache")
+	}
+	if len(markers) != 1 || markers[0].LatestStage != core.StageImplement {
+		t.Fatalf("after job markers=%+v", markers)
 	}
 }

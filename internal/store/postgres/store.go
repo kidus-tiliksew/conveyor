@@ -809,38 +809,20 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 	var err error
 	if len(taskIDs) == 0 {
 		selected, err = s.boundary.Query(ctx, `SELECT t.id,
-			COALESCE(
-				(SELECT w.stage FROM work_orders w WHERE w.workspace_id=t.workspace_id AND w.task_id=t.id
-					AND w.state='claimed'
-					ORDER BY w.execution_started_at DESC NULLS LAST,w.created_at DESC,w.id DESC LIMIT 1),
-				(SELECT j.stage FROM jobs j WHERE j.task_id=t.id ORDER BY j.started_at DESC,j.id DESC LIMIT 1),
-				''
-			)::text,
-			COALESCE(e.at,t.created_at)::timestamptz,
-			COALESCE(e.id,0)::bigint,
+			CASE WHEN t.latest_claim_stage<>'' THEN t.latest_claim_stage ELSE t.latest_job_stage END,
+			t.last_event_at,
+			t.last_event_id,
 			t.state::text
 			FROM tasks t
-			LEFT JOIN LATERAL (
-				SELECT e.at,e.id FROM events e WHERE e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1
-			) e ON true
 			WHERE t.workspace_id=$1
 			ORDER BY t.created_at,t.id`, workspace(ctx))
 	} else {
 		selected, err = s.boundary.Query(ctx, `SELECT t.id,
-			COALESCE(
-				(SELECT w.stage FROM work_orders w WHERE w.workspace_id=t.workspace_id AND w.task_id=t.id
-					AND w.task_id=ANY($2::text[]) AND w.state='claimed'
-					ORDER BY w.execution_started_at DESC NULLS LAST,w.created_at DESC,w.id DESC LIMIT 1),
-				(SELECT j.stage FROM jobs j WHERE j.task_id=t.id ORDER BY j.started_at DESC,j.id DESC LIMIT 1),
-				''
-			)::text,
-			COALESCE(e.at,t.created_at)::timestamptz,
-			COALESCE(e.id,0)::bigint,
+			CASE WHEN t.latest_claim_stage<>'' THEN t.latest_claim_stage ELSE t.latest_job_stage END,
+			t.last_event_at,
+			t.last_event_id,
 			t.state::text
 			FROM tasks t
-			LEFT JOIN LATERAL (
-				SELECT e.at,e.id FROM events e WHERE e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1
-			) e ON true
 			WHERE t.workspace_id=$1 AND t.id=ANY($2::text[])
 			ORDER BY t.created_at,t.id`, workspace(ctx), taskIDs)
 	}
@@ -1129,7 +1111,25 @@ func insertEventWithID(ctx context.Context, q *db.Queries, event core.Event) (in
 			return 0, err
 		}
 	}
+	if err = refreshTaskActivityColumns(ctx, q.DB(), event.TaskID); err != nil {
+		return 0, err
+	}
 	return inserted.ID, nil
+}
+
+const refreshTaskActivityColumnsSQL = `UPDATE tasks t SET
+	last_event_at=COALESCE((SELECT e.at FROM events e WHERE e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1), t.created_at),
+	last_event_id=COALESCE((SELECT e.id FROM events e WHERE e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1), 0),
+	latest_job_stage=COALESCE((SELECT j.stage FROM jobs j WHERE j.task_id=t.id ORDER BY j.started_at DESC,j.id DESC LIMIT 1), ''),
+	latest_claim_stage=COALESCE((SELECT w.stage FROM work_orders w WHERE w.workspace_id=t.workspace_id AND w.task_id=t.id AND w.state='claimed' ORDER BY w.execution_started_at DESC NULLS LAST,w.created_at DESC,w.id DESC LIMIT 1), '')
+WHERE t.workspace_id=$1 AND t.id=$2`
+
+func refreshTaskActivityColumns(ctx context.Context, exec db.DBTX, taskID string) error {
+	if strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	_, err := exec.Exec(ctx, refreshTaskActivityColumnsSQL, workspace(ctx), taskID)
+	return err
 }
 
 // insertWorkspaceEvent records one task-less event and projects its canonical

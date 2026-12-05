@@ -970,7 +970,7 @@ func (s *Store) CreateJob(ctx context.Context, job core.Job) error {
 		if _, err := q.GetTask(ctx, db.GetTaskParams{ID: job.TaskID, WorkspaceID: workspace(ctx)}); err != nil {
 			return notFound(err, "task %s", job.TaskID)
 		}
-		if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		if err := insertJob(ctx, q, job); err != nil {
 			return err
 		}
 		return insertEvent(ctx, q, core.Event{
@@ -1922,6 +1922,13 @@ func jobInsertParams(job core.Job) db.InsertJobParams {
 		TokensOut: job.TokensOut, State: string(job.State),
 		StartedAt: nullableTimestamp(job.StartedAt), EndedAt: nullableTimestamp(job.EndedAt),
 	}
+}
+
+func insertJob(ctx context.Context, q *db.Queries, job core.Job) error {
+	if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		return err
+	}
+	return refreshTaskActivityColumns(ctx, q.DB(), job.TaskID)
 }
 
 func jobUpdateParams(job core.Job, workspace string) db.UpdateJobParams {

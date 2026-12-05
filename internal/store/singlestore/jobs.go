@@ -63,8 +63,10 @@ func insertJobRow(ctx context.Context, tx *sql.Tx, j core.Job) error {
 	values["id"] = j.ID
 	values["task_id"] = j.TaskID
 	values["workspace_id"] = documentWorkspace(ctx)
-	_, err := writeRow(ctx, tx, rowWrite{table: "jobs", operation: "INSERT", values: values})
-	return err
+	if _, err := writeRow(ctx, tx, rowWrite{table: "jobs", operation: "INSERT", values: values}); err != nil {
+		return err
+	}
+	return refreshTaskActivityColumns(ctx, tx, j.TaskID)
 }
 func (s *Store) CreateJob(ctx context.Context, j core.Job) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "CreateJob")

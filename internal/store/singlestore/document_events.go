@@ -160,8 +160,48 @@ func scanDocumentEvents(rows *documentResultSet) ([]core.Event, error) {
 
 func (s *Store) ListActivityMarkers(ctx context.Context) ([]store.ActivityMarker, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListActivityMarkers")
+	ws := documentWorkspace(ctx)
+	rev, err := s.workspaceActivityRevision(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	if markers, ok := s.cachedActivityMarkers(ws, rev); ok {
+		return markers, nil
+	}
 	markers, _, _, err := s.listActivityMarkers(ctx, nil, time.Now().UTC())
-	return markers, err
+	if err != nil {
+		return nil, err
+	}
+	s.storeActivityMarkers(ws, rev, markers)
+	return markers, nil
+}
+
+func (s *Store) workspaceActivityRevision(ctx context.Context, ws string) (int64, error) {
+	var rev int64
+	err := documentRow(ctx, s.db, `SELECT revision FROM workspace_activity_revisions WHERE workspace_id=?`, ws).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return rev, err
+}
+
+func (s *Store) cachedActivityMarkers(ws string, revision int64) ([]store.ActivityMarker, bool) {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	entry, ok := s.markerCache[ws]
+	if !ok || entry.revision != revision {
+		return nil, false
+	}
+	return slices.Clone(entry.markers), true
+}
+
+func (s *Store) storeActivityMarkers(ws string, revision int64, markers []store.ActivityMarker) {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	if s.markerCache == nil {
+		s.markerCache = map[string]activityMarkerCacheEntry{}
+	}
+	s.markerCache[ws] = activityMarkerCacheEntry{revision: revision, markers: slices.Clone(markers)}
 }
 
 func (s *Store) ListActivityMarkersForTasks(ctx context.Context, taskIDs []string) ([]store.ActivityMarker, error) {
@@ -192,6 +232,7 @@ var (
 // at now and returns that selection and the review lease horizon of the
 // lifecycle events it read (component-web-task-surfaces invariant 19).
 func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now time.Time) ([]store.ActivityMarker, []core.WorkOrder, time.Time, error) {
+	s.markerListReads.Add(1)
 	rows, err := s.markerTaskRows(ctx, taskIDs)
 	if err != nil {
 		return nil, nil, time.Time{}, err

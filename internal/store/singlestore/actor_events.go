@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -37,7 +38,28 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 	}
 	var id int64
 	err := tx.QueryRowContext(ctx, `SELECT LAST_INSERT_ID()`).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	if err = refreshTaskActivityColumns(ctx, tx, e.TaskID); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+const refreshTaskActivityColumnsSQL = `UPDATE tasks t SET
+	last_event_at=COALESCE((SELECT e.at FROM events_columnstore e WHERE e.workspace_id=t.workspace_id AND e.event_shard_key=t.id AND e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1), t.created_at),
+	last_event_id=COALESCE((SELECT e.id FROM events_columnstore e WHERE e.workspace_id=t.workspace_id AND e.event_shard_key=t.id AND e.task_id=t.id ORDER BY e.at DESC,e.id DESC LIMIT 1), 0),
+	latest_job_stage=COALESCE((SELECT j.stage FROM jobs j WHERE j.workspace_id=t.workspace_id AND j.task_id=t.id ORDER BY j.started_at DESC,j.id DESC LIMIT 1), ''),
+	latest_claim_stage=COALESCE((SELECT w.stage FROM work_orders w WHERE w.workspace_id=t.workspace_id AND w.task_id=t.id AND w.state='claimed' ORDER BY w.execution_started_at DESC,w.created_at DESC,w.id DESC LIMIT 1), '')
+WHERE t.workspace_id=? AND t.id=?`
+
+func refreshTaskActivityColumns(ctx context.Context, tx *sql.Tx, taskID string) error {
+	if strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, refreshTaskActivityColumnsSQL, documentWorkspace(ctx), taskID)
+	return err
 }
 
 func insertWorkspaceEvent(ctx context.Context, tx *sql.Tx, event core.Event) error {

@@ -1,0 +1,11 @@
+-- component-web-task-surfaces Activity and list reads and component-persistence.
+--
+-- Adds last_event_at, last_event_id, latest_job_stage, and latest_claim_stage
+-- on tasks so marker summaries do not join events_columnstore, jobs, or
+-- work_orders. An empty stage string means the task has no job or no claimed
+-- order. A task with no event keeps created_at and last_event_id 0.
+--
+-- The Go migration hook for version 60 adds each column behind columnExists
+-- because SingleStore commits DDL immediately and has no ADD COLUMN IF NOT
+-- EXISTS, then backfills existing rows one workspace at a time. It inserts no
+-- event and bumps no activity revision.

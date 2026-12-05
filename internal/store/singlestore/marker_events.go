@@ -2,7 +2,6 @@ package singlestore
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"sort"
 	"strconv"
@@ -78,40 +77,13 @@ func (s *Store) markerTaskRows(ctx context.Context, taskIDs []string) ([]markerR
 	return out, rows.Err()
 }
 
-// markerLatestSummariesQuery reads, for one chunk of tasks, one row per task:
-// its newest (at,id) event tuple, the stage of its newest job by
-// (started_at,id), and the stage of its newest claimed order by
-// (execution_started_at,created_at,id). Each part is one grouped read of the
-// chunk's rows inside the database, joined to the chunk's task rows. Every
-// list binds exactly markerTaskChunk placeholders, so every chunk shares one
-// statement text and SingleStore compiles one plan for the read. One arm per
-// task with three LIMIT 1 subqueries, in place of the grouped reads, ran for
-// minutes per chunk on SingleStore, longer than the response memo lifetime
+// markerLatestSummariesQuery reads, for one chunk of tasks, the four
+// activity-marker columns stored on tasks. Every list binds exactly
+// markerTaskChunk placeholders, so every chunk shares one statement text
 // (component-web-task-surfaces, Activity and list reads; DEC-140(3)).
 func markerLatestSummariesQuery(ws string, taskIDs []string) (string, []any) {
 	b := &markerBinder{}
-	events := func(prefix string) string {
-		return prefix + `workspace_id=` + b.bind(ws) + ` AND ` + b.fixedIn(prefix+"event_shard_key", taskIDs) + ` AND ` + b.fixedIn(prefix+"task_id", taskIDs)
-	}
-	query := `SELECT t.id,newest_event.at,newest_event.id,newest_job.stage,newest_claim.stage FROM tasks t
-			LEFT JOIN (
-				SELECT e.task_id,e.at,MAX(e.id) AS id FROM events_columnstore e JOIN (
-					SELECT task_id,MAX(at) AS at FROM events_columnstore WHERE ` + events("") + ` GROUP BY task_id
-				) newest_at ON newest_at.task_id=e.task_id AND newest_at.at=e.at
-				WHERE ` + events("e.") + ` GROUP BY e.task_id,e.at
-			) newest_event ON newest_event.task_id=t.id
-			LEFT JOIN (
-				SELECT task_id,stage FROM (
-					SELECT task_id,stage,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY started_at DESC,id DESC) AS position
-					FROM jobs WHERE workspace_id=` + b.bind(ws) + ` AND ` + b.fixedIn("task_id", taskIDs) + `
-				) ranked_jobs WHERE position=1
-			) newest_job ON newest_job.task_id=t.id
-			LEFT JOIN (
-				SELECT task_id,stage FROM (
-					SELECT task_id,stage,ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY execution_started_at DESC,created_at DESC,id DESC) AS position
-					FROM work_orders WHERE workspace_id=` + b.bind(ws) + ` AND state='claimed' AND ` + b.fixedIn("task_id", taskIDs) + `
-				) ranked_claims WHERE position=1
-			) newest_claim ON newest_claim.task_id=t.id
+	query := `SELECT t.id,t.last_event_at,t.last_event_id,t.latest_job_stage,t.latest_claim_stage FROM tasks t
 			WHERE t.workspace_id=` + b.bind(ws) + ` AND ` + b.fixedIn("t.id", taskIDs)
 	return b.finish(query)
 }
@@ -143,9 +115,9 @@ func (s *Store) markerLatestTuples(ctx context.Context, byTask map[string]*marke
 	defer rows.Close()
 	for rows.Next() {
 		var taskID string
-		var at sql.NullTime
-		var id sql.NullInt64
-		var jobStage, claimStage sql.NullString
+		var at time.Time
+		var id int64
+		var jobStage, claimStage string
 		if err = rows.Scan(&taskID, &at, &id, &jobStage, &claimStage); err != nil {
 			return err
 		}
@@ -153,17 +125,11 @@ func (s *Store) markerLatestTuples(ctx context.Context, byTask map[string]*marke
 		if row == nil {
 			continue
 		}
-		if at.Valid {
-			row.lastEventAt = at.Time
-		}
-		if id.Valid {
-			row.lastEventID = id.Int64
-		}
-		if jobStage.Valid {
-			row.latestStage = jobStage.String
-		}
-		if claimStage.Valid {
-			row.latestStage = claimStage.String
+		row.lastEventAt = at
+		row.lastEventID = id
+		row.latestStage = jobStage
+		if claimStage != "" {
+			row.latestStage = claimStage
 		}
 	}
 	return rows.Err()

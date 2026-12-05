@@ -737,8 +737,10 @@ func clearOrderClaim(o *core.WorkOrder) {
 	o.ModelEnforcement = ""
 }
 func resetOrderJob(ctx context.Context, tx *sql.Tx, o core.WorkOrder, now time.Time) error {
-	_, err := activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=? WHERE workspace_id=? AND id=?`, now, documentWorkspace(ctx), o.JobID)
-	return err
+	if _, err := activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=? WHERE workspace_id=? AND id=?`, now, documentWorkspace(ctx), o.JobID); err != nil {
+		return err
+	}
+	return refreshTaskActivityColumns(ctx, tx, o.TaskID)
 }
 func (s *Store) expireWorkOrderClaimTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder, now time.Time) (core.WorkOrder, error) {
 	state, err := core.TransitionWorkOrder(o.State, core.WorkOrderCmdExpire)
@@ -1448,6 +1450,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		if _, err = activityExec(ctx, tx, documentWorkspace(ctx), `UPDATE jobs SET state='running',model_tier=?,started_at=COALESCE(started_at,?),updated_at=? WHERE workspace_id=? AND id=?`, claim.Model, o.ExecutionStartedAt, o.ExecutionStartedAt, documentWorkspace(ctx), o.JobID); err != nil {
 			return err
 		}
+		if err = refreshTaskActivityColumns(ctx, tx, o.TaskID); err != nil {
+			return err
+		}
 		if err = recordClaimIdentityTx(ctx, tx, o, hash, now); err != nil {
 			return err
 		}
@@ -1972,6 +1977,9 @@ func (s *Store) PreemptWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 			delete(values, "started_at")
 		}
 		if _, err = writeRow(ctx, tx, rowWrite{table: "jobs", operation: "UPDATE", values: values, where: map[string]any{"workspace_id": ws, "id": o.JobID}}); err != nil {
+			return err
+		}
+		if err = refreshTaskActivityColumns(ctx, tx, o.TaskID); err != nil {
 			return err
 		}
 		kind := "work_order.preempted"

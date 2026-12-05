@@ -62,6 +62,9 @@ func (s *Store) recoverAnsweredAuthorityTx(ctx context.Context, tx pgx.Tx, q *db
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=$1 WHERE id=$2`, now, updated.JobID); err != nil {
 		return false, err
 	}
+	if err = refreshTaskActivityColumns(ctx, tx, updated.TaskID); err != nil {
+		return false, err
+	}
 	eventCtx := store.WithActor(ctx, store.SystemActor("queue:"+updated.JobID))
 	payload := store.AuthorityConfirmedEventPayload(workspace(ctx), order, decision, releaseEventID)
 	if err = insertEvent(eventCtx, q, core.Event{TaskID: updated.TaskID, JobID: updated.JobID, Kind: "work_order.recovered", Payload: core.JSONPayload(payload), At: now}); err != nil {
