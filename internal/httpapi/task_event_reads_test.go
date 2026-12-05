@@ -410,3 +410,17 @@ func TestHistoryIndexRereadKeepsCompactProjection(t *testing.T) {
 		t.Fatalf("large snapshot was not omitted: %s", response.Body.String())
 	}
 }
+
+func TestHistoryCompactFalseStillProjects(t *testing.T) {
+	base := store.NewMemory()
+	seedSnapshotTask(t, base, "compact-false-task")
+	probe := &compactWindowProbe{Store: base}
+	h := newHistoryHarness(t, probe)
+	_, response := h.history(historyTokenA, "compact-false-task", "?compact=false")
+	if response.Code != http.StatusOK {
+		t.Fatalf("history status=%d body=%s", response.Code, response.Body.String())
+	}
+	if len(probe.queries) == 0 || !probe.queries[0].Compact {
+		t.Fatalf("compact=false query=%+v", probe.queries)
+	}
+}

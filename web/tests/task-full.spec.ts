@@ -2191,6 +2191,8 @@ test('task timeline adds no agent activity note and the checkpoint card keeps th
   expect(audit, 'a closed audit disclosure issues no audit request').toEqual([])
   await page.getByRole('button', { name: 'Show technical activity' }).click()
   await expect.poll(() => history.length).toBeGreaterThan(0)
+  await expect(timeline.locator('li').first()).toBeVisible()
+  await page.waitForLoadState('networkidle')
   const loaded = history.length
   await page.evaluate(() => {
     window.dispatchEvent(new Event('focus'))

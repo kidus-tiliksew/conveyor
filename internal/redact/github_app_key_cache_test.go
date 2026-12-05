@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"weak"
 )
 
 type countingKeySource struct {
@@ -128,5 +129,53 @@ func TestGitHubAppKeyCacheStillRedactsAdditionalSecrets(t *testing.T) {
 	}
 	if source.lists() != 1 {
 		t.Fatalf("lists=%d, want cached keys reused with additional secrets", source.lists())
+	}
+}
+
+func plantCollectedSource(t *testing.T, source SecretSource, keys []string) {
+	t.Helper()
+	_, key, ok := sourceCacheIdentity(source)
+	if !ok {
+		t.Fatal("pointer source not cacheable")
+	}
+	gitHubAppKeyCache.Lock()
+	gitHubAppKeyCache.entries[key] = gitHubAppKeyCacheEntry{
+		source: weak.Pointer[struct{}]{}, identity: 1, generation: gitHubAppKeyCache.generation,
+		keys: keys, redactor: New(keys), loadedAt: clock(),
+	}
+	gitHubAppKeyCache.Unlock()
+}
+
+func TestReplacedSourceLoadsItsOwnKeys(t *testing.T) {
+	isolateKeyCache(t)
+	source := &countingKeySource{keys: []string{"rotated-key"}}
+	plantCollectedSource(t, source, []string{"old-key"})
+	redactor, err := WithSecrets(context.Background(), source, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if source.lists() != 1 {
+		t.Fatalf("lists=%d, want a load for the replacement source", source.lists())
+	}
+	clean, _ := redactor.Redact("keep rotated-key hide old-key")
+	if strings.Contains(clean, "rotated-key") || !strings.Contains(clean, "old-key") {
+		t.Fatalf("redacted=%q", clean)
+	}
+}
+
+func TestReplacedSourceLoadErrorDoesNotReuseCollectedKeys(t *testing.T) {
+	isolateKeyCache(t)
+	loadErr := errors.New("key load failed")
+	source := &countingKeySource{err: loadErr}
+	plantCollectedSource(t, source, []string{"old-key"})
+	redactor, err := WithSecrets(context.Background(), source, nil)
+	if !errors.Is(err, loadErr) || redactor != nil {
+		t.Fatalf("err=%v redactor=%v", err, redactor)
+	}
+	if source.lists() != 1 {
+		t.Fatalf("lists=%d, want the replacement load attempted", source.lists())
+	}
+	if _, err = WithSecrets(context.Background(), source, nil); !errors.Is(err, loadErr) || source.lists() != 2 {
+		t.Fatalf("retry err=%v lists=%d", err, source.lists())
 	}
 }

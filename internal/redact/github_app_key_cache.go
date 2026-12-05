@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"weak"
 
 	"golang.org/x/sync/singleflight"
 )
@@ -20,6 +21,8 @@ import (
 const gitHubAppKeyCacheTTL = 60 * time.Second
 
 type gitHubAppKeyCacheEntry struct {
+	source     weak.Pointer[struct{}]
+	identity   uint64
 	generation uint64
 	keys       []string
 	redactor   *Redactor
@@ -29,6 +32,7 @@ type gitHubAppKeyCacheEntry struct {
 var gitHubAppKeyCache = struct {
 	sync.Mutex
 	generation uint64
+	nextID     uint64
 	entries    map[uintptr]gitHubAppKeyCacheEntry
 }{entries: map[uintptr]gitHubAppKeyCacheEntry{}}
 
@@ -128,19 +132,45 @@ type testingT interface {
 	Cleanup(func())
 }
 
-func secretSourceCacheKey(source SecretSource) (uintptr, bool) {
+func sourceCacheIdentity(source SecretSource) (weak.Pointer[struct{}], uintptr, bool) {
 	if source == nil {
-		return 0, false
+		return weak.Pointer[struct{}]{}, 0, false
 	}
 	value := reflect.ValueOf(source)
 	if value.Kind() != reflect.Pointer || value.IsNil() {
-		return 0, false
+		return weak.Pointer[struct{}]{}, 0, false
 	}
-	return value.Pointer(), true
+	// The weak pointer dies with this allocation. A later source at the same
+	// address is a miss, so a collected source cannot donate its key list.
+	return weak.Make((*struct{})(value.UnsafePointer())), value.Pointer(), true
+}
+
+func sameLiveSource(entry gitHubAppKeyCacheEntry, live weak.Pointer[struct{}]) bool {
+	cached := entry.source.Value()
+	current := live.Value()
+	return cached != nil && current != nil && cached == current
+}
+
+func dropDeadKeyCacheEntriesLocked() {
+	for key, entry := range gitHubAppKeyCache.entries {
+		if entry.source.Value() == nil {
+			delete(gitHubAppKeyCache.entries, key)
+		}
+	}
+}
+
+func reserveKeyCacheIdentityLocked(key uintptr, live weak.Pointer[struct{}]) uint64 {
+	if entry, ok := gitHubAppKeyCache.entries[key]; ok && sameLiveSource(entry, live) && entry.identity != 0 {
+		return entry.identity
+	}
+	gitHubAppKeyCache.nextID++
+	id := gitHubAppKeyCache.nextID
+	gitHubAppKeyCache.entries[key] = gitHubAppKeyCacheEntry{source: live, identity: id}
+	return id
 }
 
 func cachedGitHubAppKeys(ctx context.Context, source SecretSource) ([]string, *Redactor, error) {
-	key, cacheable := secretSourceCacheKey(source)
+	live, key, cacheable := sourceCacheIdentity(source)
 	if !cacheable {
 		stored, err := source.ListGitHubAppKeysForRedaction(ctx)
 		if err != nil {
@@ -150,18 +180,20 @@ func cachedGitHubAppKeys(ctx context.Context, source SecretSource) ([]string, *R
 	}
 	now := clock()
 	gitHubAppKeyCache.Lock()
+	dropDeadKeyCacheEntriesLocked()
 	generation := gitHubAppKeyCache.generation
-	if entry, ok := gitHubAppKeyCache.entries[key]; ok && entry.generation == generation && now.Sub(entry.loadedAt) < gitHubAppKeyCacheTTL {
+	if entry, ok := gitHubAppKeyCache.entries[key]; ok && sameLiveSource(entry, live) && entry.redactor != nil && entry.generation == generation && now.Sub(entry.loadedAt) < gitHubAppKeyCacheTTL {
 		keys, redactor := entry.keys, entry.redactor
 		gitHubAppKeyCache.Unlock()
 		return keys, redactor, nil
 	}
+	identity := reserveKeyCacheIdentityLocked(key, live)
 	gitHubAppKeyCache.Unlock()
 
-	loaded, err, _ := gitHubAppKeyFlight.Do(strconv.FormatUint(uint64(key), 10)+":"+strconv.FormatUint(generation, 10), func() (any, error) {
+	loaded, err, _ := gitHubAppKeyFlight.Do(strconv.FormatUint(identity, 10), func() (any, error) {
 		now := clock()
 		gitHubAppKeyCache.Lock()
-		if entry, ok := gitHubAppKeyCache.entries[key]; ok && entry.generation == gitHubAppKeyCache.generation && now.Sub(entry.loadedAt) < gitHubAppKeyCacheTTL {
+		if entry, ok := gitHubAppKeyCache.entries[key]; ok && sameLiveSource(entry, live) && entry.redactor != nil && entry.generation == gitHubAppKeyCache.generation && now.Sub(entry.loadedAt) < gitHubAppKeyCacheTTL {
 			cached := entry
 			gitHubAppKeyCache.Unlock()
 			return cached, nil
@@ -170,12 +202,17 @@ func cachedGitHubAppKeys(ctx context.Context, source SecretSource) ([]string, *R
 		gitHubAppKeyCache.Unlock()
 		stored, err := source.ListGitHubAppKeysForRedaction(ctx)
 		if err != nil {
+			gitHubAppKeyCache.Lock()
+			if entry, ok := gitHubAppKeyCache.entries[key]; ok && entry.identity == identity {
+				delete(gitHubAppKeyCache.entries, key)
+			}
+			gitHubAppKeyCache.Unlock()
 			return nil, err
 		}
-		entry := gitHubAppKeyCacheEntry{generation: loadGeneration, keys: stored, redactor: New(stored), loadedAt: clock()}
+		entry := gitHubAppKeyCacheEntry{source: live, identity: identity, generation: loadGeneration, keys: stored, redactor: New(stored), loadedAt: clock()}
 		gitHubAppKeyCache.Lock()
 		defer gitHubAppKeyCache.Unlock()
-		if gitHubAppKeyCache.generation == loadGeneration {
+		if gitHubAppKeyCache.generation == loadGeneration && sameLiveSource(entry, live) {
 			gitHubAppKeyCache.entries[key] = entry
 		}
 		return entry, nil
