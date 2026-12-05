@@ -44,14 +44,16 @@ revocations").
      `get_work_order`. Use 10 minutes when the field is absent. When the
      field is 0, no interval applies.
    - The milestone reports count toward the interval.
-   - Each report states what the session did since its previous report and
-     what it does next. When no step finished, it names what the session
-     waits for and how far that has got.
+   - In every report except the closing summary, state what you did since
+     your previous report and what you do next. When no step finished, name
+     what the session waits for and how far that has got.
    - During the grant wait, report at least once in each interval. Name the
      subjects that still have no grant and how many subjects have one.
    - Before a kit run that can run longer than the interval, report first.
      Run `conveyor kit verify` in the background, or wait on it with a timeout
      that you repeat. Report at each return with the exercises that finished.
+   - Follow the closing summary rule in `conveyor-work` immediately before
+     `submit_verification`.
    - The rule ends with the claim. A submitted or released order needs no
      report.
 3. Run `conveyor checkout <task-id>` and use the dedicated worktree it prints
@@ -642,7 +644,9 @@ identity; a visual click alone proves neither operator approval nor API success.
 ## Seal, report and exit
 
 `conveyor kit verify` records exercises; it does not seal the stage. Inspect
-the latest attempts, assertions, outputs, operations and coverage. Report
+the latest attempts, assertions, outputs, operations and coverage. Send the
+closing summary as step 2 of
+[Establish the exact context](#establish-the-exact-context) describes. Report
 available usage as [Claim identity and usage](#claim-identity-and-usage)
 describes, then call `submit_verification` with `context_id`, `outcome`, the completed `coverage`
 and truthful `feedback` where needed. Complete success requires every selected

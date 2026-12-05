@@ -1085,3 +1085,66 @@ func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 		t.Error("planning role applies the profile to the documents it drafts")
 	}
 }
+
+// Every work-order stage role sends the conveyor-work closing summary as its
+// last progress report before its submission tool, and points to the playbook
+// rule that states the three limits (req-agent-skills AC-2.5;
+// component-cli-onboarding invariant 34). The implement role adds it as the
+// fifth milestone after the validation-command report. The review, risk, and
+// verify roles add it as the last Timeline text bullet. The review role names
+// no submission tool, because the shared review role carries no
+// execution-specific terminal contract. The spec role adds it as the paragraph
+// after that list, which keeps the list under its word cap.
+func TestRolePromptsSendClosingSummaryBeforeSubmission(t *testing.T) {
+	bundle, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalize := func(text string) string { return strings.Join(strings.Fields(text), " ") }
+	role := func(stage core.Stage) string {
+		t.Helper()
+		text, err := bundle.Role(stage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return text
+	}
+
+	implement := normalize(role(core.StageImplement))
+	for _, fragment := range []string{
+		"Report implementation progress through `report_progress` at five milestones:",
+		"before `submit_for_review`, list the validation commands run. Send the closing summary with `report_progress` immediately before `submit_for_review`. Follow the closing summary rule in `conveyor-work`. Keep each message under a few sentences",
+	} {
+		if !strings.Contains(implement, fragment) {
+			t.Errorf("implement role is missing %q", fragment)
+		}
+	}
+	if strings.Contains(implement, "at four milestones") {
+		t.Error("implement role still counts four milestones")
+	}
+
+	spec := role(core.StageSpec)
+	section := timelineTextSection(spec)
+	if section == "" {
+		t.Fatal("spec role has no Timeline text section")
+	}
+	after := strings.TrimLeft(spec[strings.Index(spec, section)+len(section):], "\n")
+	if want := "Before `submit_plan`, send the `conveyor-work` closing summary with `report_progress`."; !strings.HasPrefix(normalize(after), want) {
+		t.Errorf("spec role does not follow its Timeline text list with %q", want)
+	}
+	if strings.Contains(normalize(section), "closing summary") {
+		t.Error("spec role puts the closing summary inside its Timeline text list")
+	}
+
+	for stage, submission := range map[core.Stage]string{
+		core.StageReview: "you submit your verdict",
+		core.StageRisk:   "`submit_risk_rating`",
+		core.StageVerify: "`submit_verification`",
+	} {
+		section := normalize(timelineTextSection(role(stage)))
+		want := "- Before " + submission + ", send the `conveyor-work` closing summary with `report_progress`."
+		if !strings.HasSuffix(section, want) {
+			t.Errorf("%s role Timeline text list does not end with %q", stage, want)
+		}
+	}
+}

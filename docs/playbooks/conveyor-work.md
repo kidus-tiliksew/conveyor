@@ -128,6 +128,7 @@ For implementation orders, call `report_progress` at these milestones:
 - After completing each numbered contract item or approved-plan step, name the
   completed item or step and the files changed.
 - Before `submit_for_review`, list the validation commands run.
+- Send the closing summary as the rule below describes.
 
 Keep each progress message under a few sentences. Write it as
 [Readable timeline text](#readable-timeline-text) describes.
@@ -143,10 +144,10 @@ This rule applies to every order that a session claims under this playbook
   live.
 - When the contract has no such field, use an interval of 10 minutes.
 - When the field is 0, no interval applies.
-- The four milestones above stay as written. A milestone report counts
-  toward the interval.
-- In each report, state what the session did since its previous report and
-  what it does next. Write it as
+- The five milestones above apply to implementation orders. A milestone
+  report counts toward the interval.
+- In every report except the closing summary, state what you did since your
+  previous report and what you do next. Write it as
   [Readable timeline text](#readable-timeline-text) describes.
 - When no step finished, name what the session waits for and how far that
   has got. For example, state how many CI jobs have passed.
@@ -161,6 +162,30 @@ This rule applies to every order that a session claims under this playbook
 Report timing gates nothing. Conveyor refuses no call because a report is
 late (req-delegated-execution AC-6.3). The lease cadence in
 [Keep the lease alive](#keep-the-lease-alive) does not change.
+
+Send one closing summary with `report_progress` immediately before you run
+`conveyor submit` or call the MCP submission tool. Use this rule for
+`submit_plan`, `submit_for_review`, `submit_verification`,
+`submit_review_verdict`, and `submit_risk_rating`. Use at most three
+sentences. State what the order finished and what result it produced. Name
+only the next step that follows submission. Follow
+[Readable timeline text](#readable-timeline-text).
+
+`report_usage` is not a progress report. For the same submission, a
+`report_usage` call can come before or after the closing summary. The closing
+summary is the order's last `report_progress` before submission.
+
+Do not send a closing summary before `release_work_order`.
+
+Use this implementation example for a task that goes straight to review:
+
+> I added the reviewer seat check and all checks passed, so the change will go
+> to review after submission.
+
+The example names the finished change and its result. It names review as the
+step after submission. It does not claim that submission succeeded. It does
+not name submission as the next step. For another outcome, name only the
+handoff that follows that outcome.
 
 ### Claim identity
 

@@ -88,6 +88,8 @@ Timeline text:
   verbs, one instruction per sentence, no semicolons or contractions, and one
   name per item. The `conveyor-plain-english` skill holds the full profile when
   installed.
+- Before `submit_verification`, send the `conveyor-work` closing summary with
+  `report_progress`.
 
 Keep the claim renewed during verification. You called claim_work_order
 yourself, including as a verifier that a self-claimed implementer started,
