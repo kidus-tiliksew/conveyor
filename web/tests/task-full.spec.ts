@@ -2487,15 +2487,19 @@ test('the timeline builder keeps each live report in its own card, once', async 
     releaseRefresh = resolve
   })
   // Every stream connection waits for the release, since a development
-  // remount aborts the first one.
+  // remount aborts the first one. Only a stream response the page finished
+  // reading ends the wait for later connections, so an aborted connection
+  // never turns its replacement into a 204.
   let refreshed = false
+  page.on('requestfinished', (request) => {
+    if (request.url().includes(`/v1/tasks/${stepTask}/events/stream`)) refreshed = true
+  })
   await page.route(`**/v1/tasks/${stepTask}/**`, async (route) => {
     const url = new URL(route.request().url())
     if (url.pathname.endsWith('/activity')) return route.fulfill({ json: stepItem() })
     if (url.pathname.endsWith('/events/stream')) {
       if (refreshed) return route.fulfill({ status: 204 })
       await refreshReleased
-      refreshed = true
       version = 2
       return route
         .fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
@@ -3153,14 +3157,18 @@ test('the timeline builder keeps each live report in its own card, once', async 
   const pairRefreshReleased = new Promise<void>((resolve) => {
     releasePairRefresh = resolve
   })
+  // As above, only a stream response the page finished reading ends the
+  // wait for later connections.
   let pairRefreshed = false
+  page.on('requestfinished', (request) => {
+    if (request.url().includes(`/v1/tasks/${refreshTask}/events/stream`)) pairRefreshed = true
+  })
   await page.route(`**/v1/tasks/${refreshTask}/**`, async (route) => {
     const url = new URL(route.request().url())
     if (url.pathname.endsWith('/activity')) return route.fulfill({ json: pairItem() })
     if (url.pathname.endsWith('/events/stream')) {
       if (pairRefreshed) return route.fulfill({ status: 204 })
       await pairRefreshReleased
-      pairRefreshed = true
       pairVersion = 2
       return route
         .fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
