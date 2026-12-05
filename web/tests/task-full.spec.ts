@@ -2466,7 +2466,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
   // B walks one page at a time. The listed reads fail once, and a held read
   // waits for its release.
   const reportReads: string[] = []
-  const failOnce = new Set([`${runningId}:1004`, `${finishedId}:2002`, `${planId}:3003`])
+  const failOnce = new Set([`${runningId}:1004`, `${finishedId}:2002`])
   let hold: { read: string; released: Promise<boolean> } | undefined
   const abortedReads: string[] = []
   page.on('requestfailed', (request) => {
@@ -2591,9 +2591,10 @@ test('the timeline builder keeps each live report in its own card, once', async 
   await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
   await expect(position(cardB)).toHaveText('Report 2 of 3')
   expect(reportReads).toHaveLength(2)
-  // B holds no report older than its closing report. Its walk reads the page
-  // before the newest report, and the next page fails before the refresh
-  // below, so Retry after the refresh must start from the page that failed.
+  // B holds no report older than its closing report. The closing report and
+  // the newest report are held one position apart, so the walk starts at the
+  // closing report. That page fails before the refresh below, so Retry after
+  // the refresh must start from the page that failed.
   await previous(cardB).click()
   await expect(cardB.getByRole('alert')).toContainText('The report store is busy.')
   await expect(cardB.getByText(stepped.finished['2002'])).toBeVisible()
@@ -2635,12 +2636,13 @@ test('the timeline builder keeps each live report in its own card, once', async 
   await expect(previous(cardB)).toBeDisabled()
   expect(reportReads[readsBeforeRetry]).toBe(`${finishedId}:2002`)
   // C keeps its earlier newest report, one position before the new one, so
-  // previous shows it with no read. The next press reads from the newest
-  // report and fails. Next in place of Retry drops the failed step and its
-  // message and steps to the newest report with no read.
+  // previous shows it with no read. The next press reads the page before it
+  // and fails. Next in place of Retry drops the failed step and its message
+  // and steps to the newest report with no read.
   await previous(cardC).click()
   await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
   await expect(position(cardC)).toHaveText('Report 2 of 3')
+  failOnce.add(`${planId}:3002`)
   await previous(cardC).click()
   await expect(cardC.getByRole('alert')).toContainText('The report store is busy.')
   await expect(cardC.getByText(stepped.plan['3002'])).toBeVisible()
@@ -2656,12 +2658,11 @@ test('the timeline builder keeps each live report in its own card, once', async 
   expect(reportReads).toEqual([
     `${runningId}:1004`,
     `${runningId}:1004`,
-    `${finishedId}:2003`,
     `${finishedId}:2002`,
     `${planId}:3002`,
     `${finishedId}:2002`,
-    `${planId}:3003`,
-    `${planId}:3003`,
+    `${planId}:3002`,
+    `${planId}:3002`,
   ])
 
   // At 375 px the cards need no horizontal scroll. With
@@ -2687,12 +2688,12 @@ test('the timeline builder keeps each live report in its own card, once', async 
     await previous(cardA).focus()
     await capture(cardA, 'running-implementation')
     await capture(cardB, 'finished-on-closing')
-    // From the closing report, a page that ends on it with older reports
-    // left is followed by one more page.
+    // The closing report is held beside the newest report, so previous from
+    // it reads one page, from the closing report.
     const readsBefore = reportReads.length
     await previous(cardB).click()
     await expect(position(cardB)).toHaveText('Report 1 of 3')
-    expect(reportReads.slice(readsBefore)).toEqual([`${finishedId}:2003`, `${finishedId}:2002`])
+    expect(reportReads.slice(readsBefore)).toEqual([`${finishedId}:2002`])
     await capture(cardB, 'finished-on-earlier')
   }
 
@@ -2722,7 +2723,12 @@ test('the timeline builder keeps each live report in its own card, once', async 
   // own position, time, and text, and the next step goes one report from it
   // (component-web-task-surfaces invariants 74 and 75). An entry shows a
   // closing report only while the summary names one, so the pair "on the
-  // closing report, `closing` appears" cannot occur.
+  // closing report, `closing` appears" cannot occur. After its step, every row
+  // walks its whole held run with no read. Where two reports arrived and the
+  // entry read no page above them, the newest report is held past a report it
+  // does not hold, so the run stops below that gap.
+  // The walks add many presses to this one test, so it gets a longer limit.
+  test.setTimeout(90_000)
   type Shape = { total: number; closing?: number }
   type RefreshPair = {
     pair: string
@@ -2746,6 +2752,9 @@ test('the timeline builder keeps each live report in its own card, once', async 
     // After the act, the opposite control goes back to the report shown
     // after the refresh, with no read.
     back?: true
+    // The lowest and highest positions of the held run around the report
+    // shown at the end. The walk crosses all of it with no read.
+    held: [number, number]
   }
   const refreshPairs: RefreshPair[] = [
     // On the newest report. Without a closing report the entry moves to the
@@ -2760,6 +2769,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'previous',
       stepped: 5,
       reads: [6],
+      held: [1, 6],
     },
     {
       pair: 'newest, latest moves',
@@ -2771,6 +2781,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'next',
       stepped: 5,
       reads: [],
+      held: [3, 5],
     },
     {
       pair: 'newest, closing appears',
@@ -2782,6 +2793,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'previous',
       stepped: 3,
       reads: [4],
+      held: [1, 4],
     },
     {
       pair: 'newest, closing goes away',
@@ -2793,6 +2805,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'previous',
       stepped: 3,
       reads: [],
+      held: [3, 4],
     },
     {
       pair: 'newest, closing names another',
@@ -2804,6 +2817,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'previous',
       stepped: 3,
       reads: [],
+      held: [2, 4],
     },
     // On the closing report.
     {
@@ -2816,6 +2830,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'next',
       stepped: 3,
       reads: [6],
+      held: [1, 6],
     },
     {
       pair: 'closing, latest moves',
@@ -2826,7 +2841,8 @@ test('the timeline builder keeps each live report in its own card, once', async 
       after: 2,
       act: 'previous',
       stepped: 1,
-      reads: [5],
+      reads: [4],
+      held: [1, 5],
     },
     {
       pair: 'closing, closing goes away',
@@ -2837,7 +2853,8 @@ test('the timeline builder keeps each live report in its own card, once', async 
       after: 2,
       act: 'previous',
       stepped: 1,
-      reads: [3],
+      reads: [2],
+      held: [1, 3],
     },
     {
       pair: 'closing, closing names another',
@@ -2848,7 +2865,8 @@ test('the timeline builder keeps each live report in its own card, once', async 
       after: 2,
       act: 'next',
       stepped: 3,
-      reads: [4],
+      reads: [],
+      held: [2, 4],
     },
     // On a report read from a page. In the third row the new closing report
     // is the report shown.
@@ -2862,6 +2880,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'next',
       stepped: 4,
       reads: [4],
+      held: [1, 4],
     },
     {
       pair: 'page report, latest moves',
@@ -2873,6 +2892,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'next',
       stepped: 4,
       reads: [4],
+      held: [1, 5],
     },
     {
       pair: 'page report, closing appears',
@@ -2884,6 +2904,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'previous',
       stepped: 2,
       reads: [4],
+      held: [1, 4],
     },
     {
       pair: 'page report, closing goes away',
@@ -2895,6 +2916,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'next',
       stepped: 2,
       reads: [4],
+      held: [1, 4],
     },
     {
       pair: 'page report, closing names another',
@@ -2906,6 +2928,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'next',
       stepped: 2,
       reads: [4],
+      held: [1, 4],
     },
     // A read in flight. In the first row the refresh comes during a walk of
     // more than one page, and the walk goes on from its own last page.
@@ -2915,12 +2938,13 @@ test('the timeline builder keeps each live report in its own card, once', async 
       v2: { total: 6, closing: 2 },
       size: 1,
       press: ['previous'],
-      hold: 3,
+      hold: 2,
       before: 2,
       after: 2,
       act: 'release',
       stepped: 1,
-      reads: [4, 3, 2],
+      reads: [4, 2],
+      held: [1, 4],
     },
     {
       pair: 'read in flight, latest moves',
@@ -2933,6 +2957,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'release',
       stepped: 1,
       reads: [4],
+      held: [1, 5],
     },
     {
       pair: 'read in flight, closing appears',
@@ -2945,6 +2970,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'release',
       stepped: 3,
       reads: [4],
+      held: [1, 4],
     },
     {
       pair: 'read in flight, closing goes away',
@@ -2957,6 +2983,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'release',
       stepped: 1,
       reads: [4],
+      held: [1, 4],
     },
     {
       pair: 'read in flight, closing names another',
@@ -2969,6 +2996,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'release',
       stepped: 3,
       reads: [4],
+      held: [1, 4],
     },
     // After a failed read. Retry continues from the page that failed while
     // the entry shows the report the step started from; an entry that moved
@@ -2979,12 +3007,13 @@ test('the timeline builder keeps each live report in its own card, once', async 
       v2: { total: 6, closing: 2 },
       size: 1,
       press: ['previous'],
-      fail: 3,
+      fail: 2,
       before: 2,
       after: 2,
       act: 'retry',
       stepped: 1,
-      reads: [4, 3, 3, 2],
+      reads: [4, 2, 2],
+      held: [1, 4],
     },
     {
       pair: 'failed read, latest moves',
@@ -2997,6 +3026,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'previous',
       stepped: 4,
       reads: [4],
+      held: [4, 5],
     },
     {
       pair: 'failed read, closing appears',
@@ -3009,6 +3039,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'retry',
       stepped: 3,
       reads: [4, 4],
+      held: [1, 4],
     },
     {
       pair: 'failed read, closing goes away',
@@ -3021,6 +3052,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       act: 'retry',
       stepped: 1,
       reads: [4, 4],
+      held: [1, 4],
     },
     {
       pair: 'failed read, closing names another',
@@ -3032,7 +3064,8 @@ test('the timeline builder keeps each live report in its own card, once', async 
       after: 2,
       act: 'retry',
       stepped: 3,
-      reads: [4, 4],
+      reads: [4],
+      held: [2, 4],
     },
     // Each way the entry knows a neighbour without a read: two rows of one
     // page, a page's first row and its `before` report, the closing report
@@ -3050,6 +3083,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       stepped: 3,
       reads: [4],
       back: true,
+      held: [1, 4],
     },
     {
       pair: 'held neighbour, first row and its before report',
@@ -3062,6 +3096,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       stepped: 4,
       reads: [4],
       back: true,
+      held: [1, 4],
     },
     {
       pair: 'held neighbour, closing beside the newest',
@@ -3074,6 +3109,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       stepped: 3,
       reads: [],
       back: true,
+      held: [2, 3],
     },
     {
       pair: 'held neighbour, newest kept after a refresh',
@@ -3086,6 +3122,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
       stepped: 4,
       reads: [],
       back: true,
+      held: [4, 5],
     },
     {
       pair: 'held neighbour, closing kept after a refresh',
@@ -3098,6 +3135,23 @@ test('the timeline builder keeps each live report in its own card, once', async 
       stepped: 4,
       reads: [],
       back: true,
+      held: [3, 4],
+    },
+    // Review round 4: on the closing report with the newest report beside it,
+    // a new report arrives. The kept newest report stays the closing report's
+    // neighbour.
+    {
+      pair: 'held neighbour, newest kept beside the closing report',
+      v1: { total: 3, closing: 2 },
+      v2: { total: 4, closing: 2 },
+      press: [],
+      before: 2,
+      after: 2,
+      act: 'next',
+      stepped: 3,
+      reads: [],
+      back: true,
+      held: [2, 4],
     },
   ]
   const refreshTask = 'report-refresh'
@@ -3231,7 +3285,7 @@ test('the timeline builder keeps each live report in its own card, once', async 
   // The refresh sent no read.
   expect(pairReads).toEqual(readsBeforeRefresh)
   releasePairReads()
-  for (const [row, { pair, v2, after, act, stepped: report, reads, back }] of refreshPairs.entries()) {
+  for (const [row, { pair, v2, after, act, stepped: report, reads, back, held }] of refreshPairs.entries()) {
     const card = pairCard(row)
     if (act === 'retry') await card.getByRole('button', { name: 'Retry' }).click()
     else if (act !== 'release') await (act === 'previous' ? previous : next)(card).click()
@@ -3243,6 +3297,19 @@ test('the timeline builder keeps each live report in its own card, once', async 
       await expectShown(row, after, v2.total)
     }
     expect(pairReads[row], pair).toEqual(reads)
+    // Held positions stay fixed, and two held reports one position apart are
+    // neighbours. The walk goes down to the lowest held report and back up to
+    // the highest, and each stop shows its own position, time, and text.
+    let at = back ? after : report
+    for (; at > held[0]; at--) {
+      await previous(card).click()
+      await expectShown(row, at - 1, v2.total)
+    }
+    for (; at < held[1]; at++) {
+      await next(card).click()
+      await expectShown(row, at + 1, v2.total)
+    }
+    expect(pairReads[row], `${pair}: the walk sends no read`).toEqual(reads)
   }
 })
 
