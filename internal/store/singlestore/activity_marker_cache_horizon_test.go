@@ -50,6 +50,46 @@ func TestPeerRevisionDropsZeroHorizonCache(t *testing.T) {
 		t.Fatal("a newer peer revision left the zero-horizon cache")
 	}
 }
+func TestOldFillAfterPeerRevisionDoesNotInstall(t *testing.T) {
+	st := &Store{}
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	st.applyPeerMarkerRevisions(map[string]int64{"ws": 8})
+	st.storeActivityMarkersAt("ws", st.markerGen.Load(), 7, time.Time{}, []store.ActivityMarker{{TaskID: "old"}})
+	if _, ok := st.cachedActivityMarkersCurrent("ws", now); ok {
+		t.Fatal("an older fill installed after the peer revision")
+	}
+	st.storeActivityMarkersAt("ws", st.markerGen.Load(), 8, time.Time{}, []store.ActivityMarker{{TaskID: "current"}})
+	got, ok := st.cachedActivityMarkersCurrent("ws", now.Add(24*time.Hour))
+	if !ok || len(got) != 1 || got[0].TaskID != "current" {
+		t.Fatal("matching peer revision rejected the fill")
+	}
+}
+
+func TestActivityMarkerCacheHorizonSeesDependencyStallOnStoredOrder(t *testing.T) {
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	lease := now.Add(time.Minute)
+	deadline := now.Add(time.Hour)
+	stored := core.WorkOrder{
+		ID: "impl-1", TaskID: "task-1", Stage: core.StageImplement, State: core.WorkOrderClaimed,
+		ClaimantID: core.TaskRunClaimantID("ada"), LeaseExpiresAt: lease, ExecutionDeadline: deadline,
+	}
+	projected := stored
+	projected.BlockingTaskIDs = []string{"dep-1"}
+	projected.UnsatisfiableTaskIDs = []string{"dep-1"}
+	decorated := storedHorizonOrder(stored, projected)
+	if !decorated.LeaseExpiresAt.Equal(lease) || !decorated.ExecutionDeadline.Equal(deadline) {
+		t.Fatal("dependency metadata replaced the stored deadlines")
+	}
+	rows := []markerRow{{taskID: "task-1", state: core.TaskRunning}}
+	got := activityMarkerCacheHorizon(rows, map[string][]core.WorkOrder{"task-1": {decorated}}, nil, now, time.Time{})
+	if !got.Equal(lease) {
+		t.Fatalf("dependency stall horizon = %s, want %s", got, lease)
+	}
+	bare := activityMarkerCacheHorizon(rows, map[string][]core.WorkOrder{"task-1": {stored}}, nil, now, time.Time{})
+	if !bare.IsZero() {
+		t.Fatalf("undecorated horizon = %s, want zero", bare)
+	}
+}
 
 func TestListActivityMarkersCacheHitIssuesNoStatement(t *testing.T) {
 	st := &Store{}

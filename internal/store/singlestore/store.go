@@ -46,6 +46,10 @@ type Store struct {
 	// markerGen advances when this process commits a covered write, so a
 	// cached marker fold from before that write is not served again.
 	markerGen atomic.Uint64
+	// peerMarkerRevision is the newest activity revision a successful peer
+	// check accepted for each workspace, including a check that found no
+	// cache entry. An older fold must not install after that observation.
+	peerMarkerRevision map[string]int64
 }
 
 type activityMarkerCacheEntry struct {

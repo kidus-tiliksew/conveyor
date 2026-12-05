@@ -275,6 +275,9 @@ func (s *Store) storeActivityMarkersAt(ws string, gen uint64, revision int64, ho
 	if s.markerGen.Load() != gen {
 		return
 	}
+	if floor, ok := s.peerMarkerRevision[ws]; ok && revision < floor {
+		return
+	}
 	if s.markerCache == nil {
 		s.markerCache = map[string]activityMarkerCacheEntry{}
 	}
@@ -286,15 +289,23 @@ func (s *Store) invalidateActivityMarkerCache() {
 }
 
 // applyPeerMarkerRevisions drops a cached fold whose activity revision is
-// not the revision the last successful peer check read. A matching revision
-// keeps the fold, including one with a zero horizon.
+// not the revision the last successful peer check read, and retains that
+// revision even when the cache was empty. A later fill older than the
+// retained revision is rejected. A matching revision keeps the fold,
+// including one with a zero horizon.
 func (s *Store) applyPeerMarkerRevisions(observed map[string]int64) {
 	if len(observed) == 0 {
 		return
 	}
 	s.markerMu.Lock()
 	defer s.markerMu.Unlock()
+	if s.peerMarkerRevision == nil {
+		s.peerMarkerRevision = map[string]int64{}
+	}
 	for ws, rev := range observed {
+		if prev, ok := s.peerMarkerRevision[ws]; !ok || rev > prev {
+			s.peerMarkerRevision[ws] = rev
+		}
 		entry, ok := s.markerCache[ws]
 		if ok && entry.revision != rev {
 			delete(s.markerCache, ws)
@@ -384,7 +395,7 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 			}
 		}
 		ordersByTask[order.TaskID] = append(ordersByTask[order.TaskID], order)
-		storedByTask[storedOrders[i].TaskID] = append(storedByTask[storedOrders[i].TaskID], storedOrders[i])
+		storedByTask[storedOrders[i].TaskID] = append(storedByTask[storedOrders[i].TaskID], storedHorizonOrder(storedOrders[i], order))
 		if order.Stage == core.StageReview && !seenReviewTask[order.TaskID] {
 			reviewTaskIDs = append(reviewTaskIDs, order.TaskID)
 			seenReviewTask[order.TaskID] = true
@@ -450,6 +461,17 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 		}
 	}
 	return result, orders, horizon, nil
+}
+
+// storedHorizonOrder keeps the stored lease and execution deadlines and
+// copies dependency blockers from the projected order. The horizon projects
+// those raw copies, so a dependency stall must be visible there.
+func storedHorizonOrder(stored, projected core.WorkOrder) core.WorkOrder {
+	if projected.Stage == core.StageImplement || projected.Stage == core.StageVerify {
+		stored.BlockingTaskIDs = append([]string(nil), projected.BlockingTaskIDs...)
+		stored.UnsatisfiableTaskIDs = append([]string(nil), projected.UnsatisfiableTaskIDs...)
+	}
+	return stored
 }
 
 // activityMarkerCacheHorizon is the earliest future instant at which a cached
