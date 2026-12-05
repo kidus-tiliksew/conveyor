@@ -35,6 +35,8 @@ const (
 UNION ALL
 SELECT workspace_id, 1 AS source, position AS n FROM task_event_positions
 UNION ALL
+SELECT workspace_id, 4 AS source, revision AS n FROM workspace_activity_revisions
+UNION ALL
 SELECT w.workspace_id, 2 AS source, w.position AS n FROM task_event_witnesses w WHERE %[1]s
 UNION ALL
 SELECT w.workspace_id, 3 AS source, w.position AS n FROM task_event_witnesses w
@@ -106,6 +108,7 @@ func (s *Store) PeerMarks(ctx context.Context) (map[string]changes.PeerMark, err
 	defer rows.Close()
 	marks := map[string]changes.PeerMark{}
 	counters := map[string]int64{}
+	revisions := map[string]int64{}
 	// witnessed[workspace][position] counts the position's witnesses and,
 	// separately, those whose event row this read saw.
 	type tally struct{ witnesses, visible int }
@@ -128,6 +131,8 @@ func (s *Store) PeerMarks(ctx context.Context) (map[string]changes.PeerMark, err
 			if _, ok := marks[workspace]; !ok {
 				marks[workspace] = changes.PeerMark{}
 			}
+		case 4:
+			revisions[workspace] = n
 		default:
 			witnessRows++
 			positions := witnessed[workspace]
@@ -165,6 +170,7 @@ func (s *Store) PeerMarks(ctx context.Context) (map[string]changes.PeerMark, err
 		marks[workspace] = mark
 	}
 	s.peerAccepted = accepted
+	s.applyPeerMarkerRevisions(revisions)
 	if hook := observePeerWitnessRows.Load(); hook != nil {
 		(*hook)(witnessRows)
 	}

@@ -163,10 +163,10 @@ func (s *Store) ListActivityMarkers(ctx context.Context) ([]store.ActivityMarker
 	ctx = dbmetrics.WithReadLabel(ctx, "ListActivityMarkers")
 	ws := documentWorkspace(ctx)
 	now := time.Now().UTC()
-	// Done criterion 5: an unchanged full-workspace read issues no statement.
-	// This process drops the cache when it commits a covered write, so the
-	// next read rebuilds. A write from another process stays invisible until
-	// this process writes or the stored horizon passes.
+	// An unchanged read issues no statement (done criterion 5). This process
+	// drops the cache when it commits a covered write. A successful peer
+	// check drops it when the activity revision that check read differs, so
+	// a peer write stays cached only until that check accepts it.
 	if markers, ok := s.cachedActivityMarkersCurrent(ws, now); ok {
 		return markers, nil
 	}
@@ -283,6 +283,23 @@ func (s *Store) storeActivityMarkersAt(ws string, gen uint64, revision int64, ho
 
 func (s *Store) invalidateActivityMarkerCache() {
 	s.markerGen.Add(1)
+}
+
+// applyPeerMarkerRevisions drops a cached fold whose activity revision is
+// not the revision the last successful peer check read. A matching revision
+// keeps the fold, including one with a zero horizon.
+func (s *Store) applyPeerMarkerRevisions(observed map[string]int64) {
+	if len(observed) == 0 {
+		return
+	}
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	for ws, rev := range observed {
+		entry, ok := s.markerCache[ws]
+		if ok && entry.revision != rev {
+			delete(s.markerCache, ws)
+		}
+	}
 }
 
 func (s *Store) ListActivityMarkersForTasks(ctx context.Context, taskIDs []string) ([]store.ActivityMarker, error) {

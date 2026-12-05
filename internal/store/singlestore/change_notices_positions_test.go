@@ -190,7 +190,7 @@ func TestAcceptTaskEventPosition(t *testing.T) {
 // hash key.
 func TestPeerMarksStatementBoundsWitnesses(t *testing.T) {
 	query, args := peerMarksStatement(nil)
-	if len(args) != 0 || strings.Count(query, "WHERE w.position > 0") != 2 || strings.Count(query, "SELECT") != 4 {
+	if len(args) != 0 || strings.Count(query, "WHERE w.position > 0") != 2 || strings.Count(query, "SELECT") != 5 || !strings.Contains(query, "SELECT workspace_id, 4 AS source, revision AS n FROM workspace_activity_revisions") {
 		t.Fatalf("fresh statement=%q args=%v", query, args)
 	}
 	query, args = peerMarksStatement(map[string]int64{"b": 4, "a": 9})

@@ -1,6 +1,7 @@
 package singlestore
 
 import (
+	"context"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -133,4 +134,77 @@ func TestListActivityMarkersRevisionCache(t *testing.T) {
 	if len(markers) != 1 || markers[0].LatestStage != core.StageImplement {
 		t.Fatalf("after job markers=%+v", markers)
 	}
+}
+
+func TestListActivityMarkersPeerCheckDropsStaleCache(t *testing.T) {
+	writer := openOwnedStore(t)
+	reader, err := Open(t.Context(), sharedDatabase.cfg.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reader.Close)
+	ws := "ws-peer-marker"
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), ws)
+	if _, err := writer.CreateWorkspace(ctx, ws, ws, &config.Config{Workspace: ws}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	taskID := "task-peer-marker"
+	if err := writer.CreateTask(ctx, core.Task{
+		ID: taskID, Workspace: ws, Repo: "repo", BaseBranch: "main",
+		Branch: "conveyor/task-peer-marker", Title: "peer", State: core.TaskQueued, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	warmed, err := reader.ListActivityMarkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.markerMu.Lock()
+	entry, cached := reader.markerCache[ws]
+	reader.markerMu.Unlock()
+	if !cached || !entry.horizon.IsZero() {
+		t.Fatalf("warm cache=%t horizon=%s", cached, entry.horizon)
+	}
+	var statements atomic.Int64
+	counted := withBackendStatementCounter(ctx, &statements)
+	if _, err := reader.ListActivityMarkers(counted); err != nil {
+		t.Fatal(err)
+	}
+	if statements.Load() != 0 {
+		t.Fatalf("unchanged full-workspace read issued %d statements", statements.Load())
+	}
+	if err := writer.AppendEvent(ctx, core.Event{TaskID: taskID, Kind: "peer.marker"}); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := reader.ListActivityMarkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if markerLastEventID(stale, taskID) != markerLastEventID(warmed, taskID) {
+		t.Fatal("full-workspace read refreshed before the peer check accepted the write")
+	}
+	if _, err := reader.PeerMarks(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	full, err := reader.ListActivityMarkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped, err := reader.ListActivityMarkersForTasks(ctx, []string{taskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := markerLastEventID(full, taskID), markerLastEventID(scoped, taskID); got != want || got == markerLastEventID(warmed, taskID) {
+		t.Fatalf("after peer accept full=%d scoped=%d warmed=%d", got, want, markerLastEventID(warmed, taskID))
+	}
+}
+
+func markerLastEventID(markers []store.ActivityMarker, taskID string) int64 {
+	for _, marker := range markers {
+		if marker.TaskID == taskID {
+			return marker.LastEventID
+		}
+	}
+	return -1
 }

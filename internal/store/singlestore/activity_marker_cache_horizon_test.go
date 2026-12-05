@@ -33,6 +33,24 @@ func TestActivityMarkerCacheRejectsReviewLeaseHorizon(t *testing.T) {
 	}
 }
 
+func TestPeerRevisionDropsZeroHorizonCache(t *testing.T) {
+	st := &Store{}
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	st.storeActivityMarkers("ws", 7, time.Time{}, []store.ActivityMarker{{TaskID: "task-1"}})
+	st.applyPeerMarkerRevisions(map[string]int64{"ws": 7})
+	if _, ok := st.cachedActivityMarkersCurrent("ws", now.Add(24*time.Hour)); !ok {
+		t.Fatal("matching peer revision dropped the zero-horizon cache")
+	}
+	st.applyPeerMarkerRevisions(map[string]int64{"other": 9})
+	if _, ok := st.cachedActivityMarkersCurrent("ws", now); !ok {
+		t.Fatal("another workspace's revision dropped this cache")
+	}
+	st.applyPeerMarkerRevisions(map[string]int64{"ws": 8})
+	if _, ok := st.cachedActivityMarkersCurrent("ws", now); ok {
+		t.Fatal("a newer peer revision left the zero-horizon cache")
+	}
+}
+
 func TestListActivityMarkersCacheHitIssuesNoStatement(t *testing.T) {
 	st := &Store{}
 	now := time.Now().UTC()
