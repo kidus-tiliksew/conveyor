@@ -1090,9 +1090,11 @@ func TestRolePromptsStateReadableTimelineText(t *testing.T) {
 // last progress report before its submission tool, and points to the playbook
 // rule that states the three limits (req-agent-skills AC-2.5;
 // component-cli-onboarding invariant 34). The implement role adds it as the
-// fifth milestone after the validation-command report. The risk and verify
-// roles add it as the last Timeline text bullet. The spec role adds it as the
-// paragraph after that list, which keeps the list under its word cap.
+// fifth milestone after the validation-command report. The review, risk, and
+// verify roles add it as the last Timeline text bullet. The review role names
+// no submission tool, because the shared review role carries no
+// execution-specific terminal contract. The spec role adds it as the paragraph
+// after that list, which keeps the list under its word cap.
 func TestRolePromptsSendClosingSummaryBeforeSubmission(t *testing.T) {
 	bundle, err := Load("")
 	if err != nil {
@@ -1134,12 +1136,13 @@ func TestRolePromptsSendClosingSummaryBeforeSubmission(t *testing.T) {
 		t.Error("spec role puts the closing summary inside its Timeline text list")
 	}
 
-	for stage, tool := range map[core.Stage]string{
-		core.StageRisk:   "submit_risk_rating",
-		core.StageVerify: "submit_verification",
+	for stage, submission := range map[core.Stage]string{
+		core.StageReview: "you submit your verdict",
+		core.StageRisk:   "`submit_risk_rating`",
+		core.StageVerify: "`submit_verification`",
 	} {
 		section := normalize(timelineTextSection(role(stage)))
-		want := "- Before `" + tool + "`, send the `conveyor-work` closing summary with `report_progress`."
+		want := "- Before " + submission + ", send the `conveyor-work` closing summary with `report_progress`."
 		if !strings.HasSuffix(section, want) {
 			t.Errorf("%s role Timeline text list does not end with %q", stage, want)
 		}

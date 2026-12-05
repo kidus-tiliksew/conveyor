@@ -174,6 +174,8 @@ Timeline text:
   verbs, one instruction per sentence, no semicolons or contractions, and one
   name per item. The `conveyor-plain-english` skill holds the full profile when
   installed.
+- Before you submit your verdict, send the `conveyor-work` closing summary with
+  `report_progress`.
 
 Requirement citations are a required part of every verdict. When confirmed
 served requirements are supplied, set `requirement_citations.applicable=true`
