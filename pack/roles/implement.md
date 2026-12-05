@@ -130,8 +130,8 @@ Working discipline:
   It pushes the exact commit, opens or reuses the PR with the executing machine's
   credential, and submits `head_sha` for validation. If the PR is already open,
   direct `submit_for_review` requires the pushed `head_sha`.
-  Preview candidates with `submit_for_review` `governance_preview` or
-  `conveyor submit <task-id> --governance-preview` before you submit. Attach by default.
+  Preview with `submit_for_review` `governance_preview` or
+  `conveyor submit <task-id> --governance-preview`. Attach by default.
   Skip only with a reason that names why the design's invariants do not apply
   to the matching paths.
   The frozen `verify_stage` policy routes this submission to verification when
