@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -37,8 +38,25 @@ type Store struct {
 	compression *compressionObserver
 	// peerAccepted holds the task-event position each workspace's last
 	// successful PeerMarks read accepted; peerMu serializes those reads.
-	peerMu       sync.Mutex
-	peerAccepted map[string]int64
+	peerMu          sync.Mutex
+	peerAccepted    map[string]int64
+	markerMu        sync.Mutex
+	markerCache     map[string]activityMarkerCacheEntry
+	markerListReads atomic.Int64
+	// markerGen advances when this process commits a covered write, so a
+	// cached marker fold from before that write is not served again.
+	markerGen atomic.Uint64
+	// peerMarkerRevision is the newest activity revision a successful peer
+	// check accepted for each workspace, including a check that found no
+	// cache entry. An older fold must not install after that observation.
+	peerMarkerRevision map[string]int64
+}
+
+type activityMarkerCacheEntry struct {
+	gen      uint64
+	revision int64
+	horizon  time.Time
+	markers  []store.ActivityMarker
 }
 
 var _ store.Backend = (*Store)(nil)

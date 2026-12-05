@@ -142,6 +142,9 @@ func (s *Store) PreemptWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state=$1,started_at=CASE WHEN $1='pending' THEN NULL ELSE started_at END,ended_at=$2,updated_at=$3 WHERE id=$4`, jobState, endedAt, now, current.JobID); err != nil {
 		return store.WorkOrderPreemptResult{}, err
 	}
+	if err = refreshTaskActivityColumns(ctx, tx, current.TaskID); err != nil {
+		return store.WorkOrderPreemptResult{}, err
+	}
 	actor := store.ActorFromContext(ctx)
 	q := s.queries.WithTx(tx)
 	eventKind := "work_order.preempted"

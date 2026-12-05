@@ -18,6 +18,8 @@ import (
 
 type txNoticeState struct {
 	batch *changes.Batch
+	// store drops its marker cache after a committed covered write.
+	store *Store
 	// taskEvents holds, per workspace, the task events tx wrote. Commit
 	// preparation advances each workspace's position once and records these
 	// events as the position's witnesses (change_notices_positions.go).
@@ -30,6 +32,10 @@ type txNoticeState struct {
 	// recorded by events_columnstore inserts in tx, flushed at commit
 	// preparation so LAST_INSERT_ID() is never clobbered mid-transaction.
 	eventCounters map[string]activityEventDelta
+	// taskActivity holds the newest event tuple each task wrote in tx. Commit
+	// preparation writes it onto the task row, so a held event does not lock
+	// that row until it commits.
+	taskActivity map[string]taskActivityMark
 }
 
 type activityEventDelta struct {
@@ -43,7 +49,7 @@ var txBatches sync.Map // *sql.Tx -> *txNoticeState
 // beginNotices registers tx's batch; finishNotices publishes it after a
 // commit or drops it.
 func (s *Store) beginNotices(tx *sql.Tx) {
-	txBatches.Store(tx, &txNoticeState{batch: s.changes.Begin(), taskEvents: make(map[string][]eventWitness)})
+	txBatches.Store(tx, &txNoticeState{batch: s.changes.Begin(), store: s, taskEvents: make(map[string][]eventWitness)})
 }
 
 func finishNotices(tx *sql.Tx, committed bool) {
@@ -51,7 +57,11 @@ func finishNotices(tx *sql.Tx, committed bool) {
 	if !ok {
 		return
 	}
-	batch := value.(*txNoticeState).batch
+	state := value.(*txNoticeState)
+	if committed && state.store != nil && (len(state.activityKeys) > 0 || len(state.eventCounters) > 0) {
+		state.store.invalidateActivityMarkerCache()
+	}
+	batch := state.batch
 	if committed {
 		batch.Commit()
 		return

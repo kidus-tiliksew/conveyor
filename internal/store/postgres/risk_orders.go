@@ -74,7 +74,7 @@ func createRiskOrderTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task core.
 		return core.WorkOrder{}, false, nil
 	}
 	order, now := plan.Order.Order, plan.Order.CreatedAt
-	if _, err = q.InsertJob(ctx, jobInsertParams(plan.Job)); err != nil {
+	if err = insertJob(ctx, q, plan.Job); err != nil {
 		return core.WorkOrder{}, false, err
 	}
 	if err = insertEvent(ctx, q, core.Event{TaskID: task.ID, JobID: plan.Job.ID, Kind: "job.created", Payload: core.JSONPayload(plan.Job), At: now}); err != nil {

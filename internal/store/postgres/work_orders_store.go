@@ -386,7 +386,7 @@ func (s *Store) CreateReviewRoundCommand(ctx context.Context, lease taskops.Task
 		}
 		now := time.Now().UTC()
 		for i, job := range jobs {
-			if _, err = q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+			if err = insertJob(ctx, q, job); err != nil {
 				return err
 			}
 			if err = insertEvent(ctx, q, core.Event{TaskID: taskID, JobID: job.ID, Kind: "job.created", Payload: core.JSONPayload(job)}); err != nil {
@@ -487,7 +487,7 @@ func (s *Store) CreateStageWorkOrderCommand(ctx context.Context, lease taskops.T
 		if exists {
 			return nil
 		}
-		if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		if err := insertJob(ctx, q, job); err != nil {
 			return err
 		}
 		if err := insertEvent(ctx, q, core.Event{TaskID: job.TaskID, JobID: job.ID, Kind: "job.created", Payload: core.JSONPayload(job)}); err != nil {
@@ -676,7 +676,7 @@ func (s *Store) RetryReviewRoundCommand(ctx context.Context, lease taskops.TaskL
 	now := time.Now().UTC()
 	created := make([]core.WorkOrder, 0, len(orders))
 	for i, job := range jobs {
-		if _, err = q.InsertJob(ctx, jobInsertParams(job)); err != nil {
+		if err = insertJob(ctx, q, job); err != nil {
 			return store.ReviewRoundRetryResult{}, err
 		}
 		if err = insertEvent(ctx, q, core.Event{TaskID: request.TaskID, JobID: job.ID, Kind: "job.created", Payload: core.JSONPayload(job), At: now}); err != nil {
@@ -1530,6 +1530,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		started_at=COALESCE(started_at,$2), updated_at=$2 WHERE id=$3`, claim.Model, executionStarted, order.JobID); err != nil {
 		return core.WorkOrder{}, err
 	}
+	if err = refreshTaskActivityColumns(ctx, tx, order.TaskID); err != nil {
+		return core.WorkOrder{}, err
+	}
 	if err = recordClaimIdentityTx(ctx, tx, order, hash, now); err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -1622,6 +1625,9 @@ func (s *Store) RedispatchWorkOrderCommand(ctx context.Context, lease taskops.Ta
 	}
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state='pending', started_at=NULL,
 		ended_at=NULL, updated_at=$1 WHERE id=$2`, now, order.JobID); err != nil {
+		return core.WorkOrder{}, err
+	}
+	if err = refreshTaskActivityColumns(ctx, tx, order.TaskID); err != nil {
 		return core.WorkOrder{}, err
 	}
 	q := s.queries.WithTx(tx)
@@ -1790,6 +1796,9 @@ func (s *Store) RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskL
 		}
 	}
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=$1 WHERE id=$2`, now, order.JobID); err != nil {
+		return core.WorkOrder{}, err
+	}
+	if err = refreshTaskActivityColumns(ctx, tx, order.TaskID); err != nil {
 		return core.WorkOrder{}, err
 	}
 	if err = insertEvent(ctx, q, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: eventKind, Payload: core.JSONPayload(map[string]any{"attempt_id": priorAttemptID, "workspace_id": workspace(ctx), "work_order_id": id, "request_id": requestID, "prior_state": priorState, "prior_outcome": prior, "new_state": order.State, "command": lifecycleCommand, "reason": "operator recovery", "direction": direction, "failure_category": priorFailureCategory, "consecutive_transient_failures": priorTransientFailures, "next_retry_at": priorNextRetryAt}), At: now}); err != nil {
@@ -1985,6 +1994,9 @@ func (s *Store) expireWorkOrderClaimTx(ctx context.Context, tx pgx.Tx, order cor
 		return core.WorkOrder{}, err
 	}
 	if _, err = tx.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=$1 WHERE id=$2`, now, order.JobID); err != nil {
+		return core.WorkOrder{}, err
+	}
+	if err = refreshTaskActivityColumns(ctx, tx, order.TaskID); err != nil {
 		return core.WorkOrder{}, err
 	}
 	q := s.queries.WithTx(tx)

@@ -259,3 +259,60 @@ func TestMemoryActivityMarkerPrefersClaimedOrderStage(t *testing.T) {
 		t.Fatalf("markers=%+v err=%v", markers, err)
 	}
 }
+
+func TestMemoryActivityMarkerStoredFieldsAfterWrites(t *testing.T) {
+	ctx := WithWorkspace(WithActor(t.Context(), SystemActor()), "demo")
+	st := NewMemory()
+	now := time.Now().UTC()
+	task := core.Task{ID: "marker-cols", Workspace: "demo", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: now.Add(-time.Hour)}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	markers, err := st.ListActivityMarkersForTasks(ctx, []string{task.ID})
+	if err != nil || len(markers) != 1 || markers[0].LastEventID == 0 || markers[0].LatestStage != "" {
+		t.Fatalf("after create markers=%+v err=%v", markers, err)
+	}
+	createdID := markers[0].LastEventID
+	if err := st.CreateJob(ctx, core.Job{ID: "job-implement", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	markers, err = st.ListActivityMarkersForTasks(ctx, []string{task.ID})
+	if err != nil || len(markers) != 1 || markers[0].LatestStage != core.StageImplement || markers[0].LastEventID <= createdID {
+		t.Fatalf("after job markers=%+v err=%v", markers, err)
+	}
+	if err := storetestFor(st).CreateWorkOrder(ctx, core.WorkOrder{
+		ID: "wo-implement", TaskID: task.ID, JobID: "job-implement", Stage: core.StageImplement,
+		State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storetestFor(st).ClaimWorkOrder(ctx, "wo-implement", core.WorkOrderClaim{SessionID: "activity-session", ClientToken: "activity-token", Lease: time.Minute, ExecutionTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	markers, err = st.ListActivityMarkersForTasks(ctx, []string{task.ID})
+	if err != nil || len(markers) != 1 || markers[0].LatestStage != core.StageImplement {
+		t.Fatalf("after claim markers=%+v err=%v", markers, err)
+	}
+	mem := st.(*memory)
+	mem.mu.RLock()
+	summary := mem.taskActivity[task.ID]
+	events := append([]core.Event(nil), mem.events[task.ID]...)
+	mem.mu.RUnlock()
+	latest, ok := LatestTaskEvent(events, "")
+	if !ok || latest.ID != summary.lastEventID || !latest.At.Equal(summary.lastEventAt) || summary.latestClaimStage != string(core.StageImplement) {
+		t.Fatalf("stored %+v latest %+v ok=%v", summary, latest, ok)
+	}
+	if _, err := storetestFor(st).ReleaseWorkerClaim(ctx, "wo-implement", "", core.WorkOrderRelease{SessionID: "activity-session", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+		t.Fatal(err)
+	}
+	markers, err = st.ListActivityMarkersForTasks(ctx, []string{task.ID})
+	if err != nil || len(markers) != 1 || markers[0].LatestStage != core.StageImplement {
+		t.Fatalf("after release markers=%+v err=%v", markers, err)
+	}
+	mem.mu.RLock()
+	summary = mem.taskActivity[task.ID]
+	mem.mu.RUnlock()
+	if summary.latestClaimStage != "" || summary.latestJobStage != string(core.StageImplement) {
+		t.Fatalf("after release stored %+v", summary)
+	}
+}

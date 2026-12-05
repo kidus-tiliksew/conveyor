@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -32,12 +34,130 @@ func insertEventWithID(ctx context.Context, tx *sql.Tx, e core.Event) (int64, er
 	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM tasks WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), e.TaskID).Scan(&exists); err != nil {
 		return 0, notFound(err, "task %s", e.TaskID)
 	}
+	if e.At.IsZero() {
+		e.At = time.Now().UTC()
+	}
 	if err := insertWorkspaceEvent(ctx, tx, e); err != nil {
 		return 0, err
 	}
 	var id int64
 	err := tx.QueryRowContext(ctx, `SELECT LAST_INSERT_ID()`).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	if err = noteTaskEventActivity(ctx, tx, e.TaskID, e.At, id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+const refreshTaskActivityColumnsSQL = `UPDATE tasks SET latest_job_stage=?, latest_claim_stage=? WHERE workspace_id=? AND id=?`
+
+type taskActivityMark struct {
+	at time.Time
+	id int64
+}
+
+// noteTaskEventActivity remembers the newest event tuple in tx. Commit
+// preparation writes it, so a held event transaction does not lock the task
+// row for as long as it stays open.
+func noteTaskEventActivity(ctx context.Context, tx *sql.Tx, taskID string, at time.Time, id int64) error {
+	if strings.TrimSpace(taskID) == "" || id == 0 {
+		return nil
+	}
+	value, ok := txBatches.Load(tx)
+	if !ok {
+		return nil
+	}
+	state := value.(*txNoticeState)
+	if state.taskActivity == nil {
+		state.taskActivity = map[string]taskActivityMark{}
+	}
+	key := documentWorkspace(ctx) + "\x00" + taskID
+	cur, seen := state.taskActivity[key]
+	at = storedEventInstant(at)
+	if keepsNewerTaskActivity(cur, seen, at, id) {
+		state.taskActivity[key] = taskActivityMark{at: at, id: id}
+	}
+	return nil
+}
+
+// storedEventInstant is the precision events_columnstore keeps. mysql.TimeTruncate
+// stores microseconds, so a nanosecond comparison can keep an older event id.
+func storedEventInstant(at time.Time) time.Time {
+	return at.UTC().Truncate(time.Microsecond)
+}
+
+func keepsNewerTaskActivity(cur taskActivityMark, seen bool, at time.Time, id int64) bool {
+	at = storedEventInstant(at)
+	curAt := storedEventInstant(cur.at)
+	return !seen || at.After(curAt) || (at.Equal(curAt) && id > cur.id)
+}
+
+func activityColumnsMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+	return strings.Contains(text, "Unknown column") || strings.Contains(text, "1054")
+}
+
+// refreshTaskActivityColumns reloads the two stage columns from rowstore
+// point reads. A correlated UPDATE compiled for longer than the write budget
+// on SingleStore.
+func refreshTaskActivityColumns(ctx context.Context, tx *sql.Tx, taskID string) error {
+	if strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	ws := documentWorkspace(ctx)
+	var jobStage string
+	err := tx.QueryRowContext(ctx, `SELECT stage FROM jobs WHERE workspace_id=? AND task_id=? ORDER BY started_at DESC, id DESC LIMIT 1`, ws, taskID).Scan(&jobStage)
+	if errors.Is(err, sql.ErrNoRows) {
+		jobStage, err = "", nil
+	}
+	if err != nil {
+		return err
+	}
+	var claimStage string
+	err = tx.QueryRowContext(ctx, `SELECT stage FROM work_orders WHERE workspace_id=? AND task_id=? AND state='claimed' ORDER BY execution_started_at DESC, created_at DESC, id DESC LIMIT 1`, ws, taskID).Scan(&claimStage)
+	if errors.Is(err, sql.ErrNoRows) {
+		claimStage, err = "", nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, refreshTaskActivityColumnsSQL, jobStage, claimStage, ws, taskID)
+	if activityColumnsMissing(err) {
+		return nil
+	}
+	return err
+}
+
+// refreshStagesForRowWrite reloads stage columns after a jobs or work_orders
+// write. activityExec paths that change started_at or leave claimed refresh
+// themselves; this covers writeRow.
+func refreshStagesForRowWrite(ctx context.Context, tx *sql.Tx, w rowWrite) error {
+	taskID, _ := w.values["task_id"].(string)
+	if taskID == "" {
+		taskID, _ = w.where["task_id"].(string)
+	}
+	if taskID == "" {
+		id, _ := w.where["id"].(string)
+		if id == "" {
+			id, _ = w.values["id"].(string)
+		}
+		if id == "" {
+			return nil
+		}
+		err := tx.QueryRowContext(ctx, `SELECT task_id FROM `+w.table+` WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), id).Scan(&taskID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return refreshTaskActivityColumns(ctx, tx, taskID)
 }
 
 func insertWorkspaceEvent(ctx context.Context, tx *sql.Tx, event core.Event) error {

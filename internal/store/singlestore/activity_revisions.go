@@ -93,6 +93,30 @@ func bumpActivityEventCounter(ctx context.Context, ex s2log.Executor, workspace 
 	return err
 }
 
+// flushTaskActivityMarkers writes the event tuples tx recorded onto their
+// task rows. It runs before the position statements, so those statements
+// stay the commit preparation the wire tests read.
+func flushTaskActivityMarkers(ctx context.Context, tx *sql.Tx) error {
+	value, ok := txBatches.Load(tx)
+	if !ok {
+		return nil
+	}
+	state := value.(*txNoticeState)
+	for key, mark := range state.taskActivity {
+		ws, taskID, found := strings.Cut(key, "\x00")
+		if !found || taskID == "" {
+			continue
+		}
+		if _, err := activityExec(ctx, tx, ws, `UPDATE tasks SET last_event_at=?, last_event_id=? WHERE workspace_id=? AND id=? AND (last_event_id=0 OR ?>last_event_at OR (?=last_event_at AND ?>last_event_id))`, mark.at, mark.id, ws, taskID, mark.at, mark.at, mark.id); err != nil {
+			if activityColumnsMissing(err) {
+				return nil
+			}
+			return err
+		}
+	}
+	return nil
+}
+
 // prepareActivityRevisions advances each revision and event counter tx recorded,
 // once per workspace, in sorted order so concurrent transactions take the row
 // locks in one order.

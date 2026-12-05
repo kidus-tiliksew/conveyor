@@ -360,6 +360,9 @@ func (s *Store) recordDependencyOutcomeTx(ctx context.Context, tx pgx.Tx, depend
 			return err
 		}
 		raiseTaskNotice(ctx, tx, dependentID)
+		if err = refreshTaskActivityColumns(ctx, tx, dependentID); err != nil {
+			return err
+		}
 	}
 	return nil
 }

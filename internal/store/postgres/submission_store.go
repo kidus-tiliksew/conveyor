@@ -212,7 +212,7 @@ func (s *Store) CreateConflictFixCommand(ctx context.Context, lease taskops.Task
 		if err = insertEvent(ctx, q, core.Event{TaskID: request.TaskID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{"from_stage": before.NextStage, "next_stage": core.StageImplement, "recovery_stage": "", "state": state})}); err != nil {
 			return err
 		}
-		if _, err = q.InsertJob(ctx, jobInsertParams(request.Job)); err != nil {
+		if err = insertJob(ctx, q, request.Job); err != nil {
 			return err
 		}
 		if err = insertEvent(ctx, q, core.Event{TaskID: request.TaskID, JobID: request.Job.ID, Kind: "job.created", Payload: core.JSONPayload(request.Job)}); err != nil {

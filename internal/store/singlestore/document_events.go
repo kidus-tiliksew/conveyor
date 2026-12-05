@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -160,8 +161,156 @@ func scanDocumentEvents(rows *documentResultSet) ([]core.Event, error) {
 
 func (s *Store) ListActivityMarkers(ctx context.Context) ([]store.ActivityMarker, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListActivityMarkers")
-	markers, _, _, err := s.listActivityMarkers(ctx, nil, time.Now().UTC())
-	return markers, err
+	ws := documentWorkspace(ctx)
+	now := time.Now().UTC()
+	// An unchanged read issues no statement (done criterion 5). This process
+	// drops the cache when it commits a covered write. A successful peer
+	// check drops it when the activity revision that check read differs, so
+	// a peer write stays cached only until that check accepts it.
+	if markers, ok := s.cachedActivityMarkersCurrent(ws, now); ok {
+		return markers, nil
+	}
+	rev, err := s.workspaceActivityRevision(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	return s.admitActivityMarkers(ctx, ws, rev, now, func() ([]store.ActivityMarker, time.Time, error) {
+		markers, _, horizon, err := s.listActivityMarkers(ctx, nil, now)
+		return markers, horizon, err
+	})
+}
+
+// markerVisibilityHook, when set, replaces the witness join. A fixture uses it
+// to show a revision that is visible before its task event.
+var markerVisibilityHook atomic.Pointer[func(string) (bool, error)]
+
+// admitActivityMarkers caches a fold only when event visibility was established
+// before that fold. SingleStore can publish the workspace revision and its
+// witnesses before the task event, so a witness join that becomes true after
+// the fold does not prove the fold saw the event (component-persistence
+// invariants 8 and 42).
+func (s *Store) admitActivityMarkers(ctx context.Context, ws string, revision int64, now time.Time, fold func() ([]store.ActivityMarker, time.Time, error)) ([]store.ActivityMarker, error) {
+	gen := s.markerGen.Load()
+	visible, err := markerEventsVisible(ctx, s.db, ws)
+	if err != nil {
+		return nil, err
+	}
+	markers, horizon, err := fold()
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		visible, err = markerEventsVisible(ctx, s.db, ws)
+		if err != nil || !visible {
+			return markers, err
+		}
+		markers, horizon, err = fold()
+		if err != nil {
+			return nil, err
+		}
+	}
+	s.storeActivityMarkersAt(ws, gen, revision, horizon, markers)
+	return markers, nil
+}
+
+func markerEventsVisible(ctx context.Context, db s2log.Executor, ws string) (bool, error) {
+	if hook := markerVisibilityHook.Load(); hook != nil {
+		return (*hook)(ws)
+	}
+	if db == nil {
+		return false, nil
+	}
+	var hidden int
+	err := documentRow(ctx, db, `SELECT COUNT(*) FROM task_event_witnesses w
+LEFT JOIN events_columnstore e ON e.event_shard_key=w.event_shard_key AND e.workspace_id=w.workspace_id AND e.id=w.event_id
+WHERE w.workspace_id=? AND e.id IS NULL`, ws).Scan(&hidden)
+	if err != nil {
+		return false, err
+	}
+	return hidden == 0, nil
+}
+
+func (s *Store) workspaceActivityRevision(ctx context.Context, ws string) (int64, error) {
+	var rev int64
+	err := documentRow(ctx, s.db, `SELECT revision FROM workspace_activity_revisions WHERE workspace_id=?`, ws).Scan(&rev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return rev, err
+}
+
+func (s *Store) cachedActivityMarkers(ws string, revision int64, now time.Time) ([]store.ActivityMarker, bool) {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	entry, ok := s.markerCache[ws]
+	if !ok || entry.revision != revision {
+		return nil, false
+	}
+	if !entry.horizon.IsZero() && !now.Before(entry.horizon) {
+		return nil, false
+	}
+	return slices.Clone(entry.markers), true
+}
+
+func (s *Store) cachedActivityMarkersCurrent(ws string, now time.Time) ([]store.ActivityMarker, bool) {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	entry, ok := s.markerCache[ws]
+	if !ok || entry.gen != s.markerGen.Load() {
+		return nil, false
+	}
+	if !entry.horizon.IsZero() && !now.Before(entry.horizon) {
+		return nil, false
+	}
+	return slices.Clone(entry.markers), true
+}
+
+func (s *Store) storeActivityMarkers(ws string, revision int64, horizon time.Time, markers []store.ActivityMarker) {
+	s.storeActivityMarkersAt(ws, s.markerGen.Load(), revision, horizon, markers)
+}
+
+func (s *Store) storeActivityMarkersAt(ws string, gen uint64, revision int64, horizon time.Time, markers []store.ActivityMarker) {
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	if s.markerGen.Load() != gen {
+		return
+	}
+	if floor, ok := s.peerMarkerRevision[ws]; ok && revision < floor {
+		return
+	}
+	if s.markerCache == nil {
+		s.markerCache = map[string]activityMarkerCacheEntry{}
+	}
+	s.markerCache[ws] = activityMarkerCacheEntry{gen: gen, revision: revision, horizon: horizon, markers: slices.Clone(markers)}
+}
+
+func (s *Store) invalidateActivityMarkerCache() {
+	s.markerGen.Add(1)
+}
+
+// applyPeerMarkerRevisions drops a cached fold whose activity revision is
+// not the revision the last successful peer check read, and retains that
+// revision even when the cache was empty. A later fill older than the
+// retained revision is rejected. A matching revision keeps the fold,
+// including one with a zero horizon.
+func (s *Store) applyPeerMarkerRevisions(observed map[string]int64) {
+	if len(observed) == 0 {
+		return
+	}
+	s.markerMu.Lock()
+	defer s.markerMu.Unlock()
+	if s.peerMarkerRevision == nil {
+		s.peerMarkerRevision = map[string]int64{}
+	}
+	for ws, rev := range observed {
+		if prev, ok := s.peerMarkerRevision[ws]; !ok || rev > prev {
+			s.peerMarkerRevision[ws] = rev
+		}
+		entry, ok := s.markerCache[ws]
+		if ok && entry.revision != rev {
+			delete(s.markerCache, ws)
+		}
+	}
 }
 
 func (s *Store) ListActivityMarkersForTasks(ctx context.Context, taskIDs []string) ([]store.ActivityMarker, error) {
@@ -192,6 +341,7 @@ var (
 // at now and returns that selection and the review lease horizon of the
 // lifecycle events it read (component-web-task-surfaces invariant 19).
 func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now time.Time) ([]store.ActivityMarker, []core.WorkOrder, time.Time, error) {
+	s.markerListReads.Add(1)
 	rows, err := s.markerTaskRows(ctx, taskIDs)
 	if err != nil {
 		return nil, nil, time.Time{}, err
@@ -205,9 +355,13 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 	if err = s.markerLatestSummaries(ctx, rows); err != nil {
 		return nil, nil, time.Time{}, err
 	}
-	orders, err := s.activityWorkOrdersAt(ctx, taskIDs, now)
+	storedOrders, err := s.activityWorkOrdersStored(ctx, taskIDs)
 	if err != nil {
 		return nil, nil, time.Time{}, err
+	}
+	orders := make([]core.WorkOrder, len(storedOrders))
+	for i := range storedOrders {
+		orders[i] = store.ProjectWorkOrderAt(storedOrders[i], now)
 	}
 	var dependencyTaskIDs []string
 	seenDependencyTask := map[string]bool{}
@@ -225,12 +379,13 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 		}
 	}
 	ordersByTask := make(map[string][]core.WorkOrder)
+	storedByTask := make(map[string][]core.WorkOrder)
 	reviewTaskIDs := make([]string, 0)
 	seenReviewTask := map[string]bool{}
 	var liveReviewTaskIDs []string
 	seenLiveReviewTask := map[string]bool{}
 	var openReviewOrders []store.MarkerReviewOrder
-	for _, order := range orders {
+	for i, order := range orders {
 		if order.Stage == core.StageImplement || order.Stage == core.StageVerify {
 			blockers := blockersByTask[order.TaskID]
 			order.BlockingTaskIDs = append([]string(nil), blockers.BlockingTaskIDs...)
@@ -240,6 +395,7 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 			}
 		}
 		ordersByTask[order.TaskID] = append(ordersByTask[order.TaskID], order)
+		storedByTask[storedOrders[i].TaskID] = append(storedByTask[storedOrders[i].TaskID], storedHorizonOrder(storedOrders[i], order))
 		if order.Stage == core.StageReview && !seenReviewTask[order.TaskID] {
 			reviewTaskIDs = append(reviewTaskIDs, order.TaskID)
 			seenReviewTask[order.TaskID] = true
@@ -283,13 +439,14 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 			forgeEventsByTask[event.TaskID] = append(forgeEventsByTask[event.TaskID], event)
 		}
 	}
-	var horizon time.Time
+	var reviewHorizon time.Time
 	for taskID, taskOrders := range ordersByTask {
 		lease := store.ActivityReviewLeaseHorizon(taskOrders, eventsByTask[taskID], now)
-		if !lease.IsZero() && (horizon.IsZero() || lease.Before(horizon)) {
-			horizon = lease
+		if !lease.IsZero() && (reviewHorizon.IsZero() || lease.Before(reviewHorizon)) {
+			reviewHorizon = lease
 		}
 	}
+	horizon := activityMarkerCacheHorizon(rows, storedByTask, eventsByTask, now, reviewHorizon)
 	result := make([]store.ActivityMarker, len(rows))
 	for i, row := range rows {
 		task := core.Task{ID: row.taskID, State: row.state}
@@ -304,6 +461,86 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 		}
 	}
 	return result, orders, horizon, nil
+}
+
+// storedHorizonOrder keeps the stored lease and execution deadlines and
+// copies dependency blockers from the projected order. The horizon projects
+// those raw copies, so a dependency stall must be visible there.
+func storedHorizonOrder(stored, projected core.WorkOrder) core.WorkOrder {
+	if projected.Stage == core.StageImplement || projected.Stage == core.StageVerify {
+		stored.BlockingTaskIDs = append([]string(nil), projected.BlockingTaskIDs...)
+		stored.UnsatisfiableTaskIDs = append([]string(nil), projected.UnsatisfiableTaskIDs...)
+	}
+	return stored
+}
+
+// activityMarkerCacheHorizon is the earliest future instant at which a cached
+// marker field changes. ordersByTask holds stored orders, not projected copies.
+// A projected copy drops an expired claim's execution deadline.
+func activityMarkerCacheHorizon(rows []markerRow, ordersByTask map[string][]core.WorkOrder, eventsByTask map[string][]core.Event, now, reviewHorizon time.Time) time.Time {
+	horizon := reviewHorizon
+	consider := func(at time.Time) {
+		if !at.After(now) || (!horizon.IsZero() && !at.Before(horizon)) {
+			return
+		}
+		if activityMarkerClockChanges(rows, ordersByTask, eventsByTask, now, at) {
+			horizon = at
+		}
+	}
+	for _, taskOrders := range ordersByTask {
+		for _, order := range taskOrders {
+			consider(order.LeaseExpiresAt)
+			consider(order.ExecutionDeadline)
+		}
+	}
+	return horizon
+}
+
+func activityMarkerClockChanges(rows []markerRow, ordersByTask map[string][]core.WorkOrder, eventsByTask map[string][]core.Event, now, at time.Time) bool {
+	for _, row := range rows {
+		stored := ordersByTask[row.taskID]
+		current := make([]core.WorkOrder, len(stored))
+		later := make([]core.WorkOrder, len(stored))
+		events := eventsByTask[row.taskID]
+		for i, order := range stored {
+			current[i] = store.ProjectWorkOrderAt(order, now)
+			later[i] = store.ProjectWorkOrderAt(order, at)
+		}
+		if stalledMarkerKey(store.StalledTask(current)) != stalledMarkerKey(store.StalledTask(later)) {
+			return true
+		}
+		if reviewDiagnosticKey(store.ReviewVerdictDiagnostics(current, events, now)) != reviewDiagnosticKey(store.ReviewVerdictDiagnostics(later, events, at)) {
+			return true
+		}
+		if (store.ReviewRecoveryNeeded(current, events) == nil) != (store.ReviewRecoveryNeeded(later, events) == nil) {
+			return true
+		}
+		task := core.Task{ID: row.taskID, State: row.state}
+		currentRecovery := store.InterruptedReviewRecoveryNeeded(task, store.CurrentReviewOrders(current, events), events)
+		laterRecovery := store.InterruptedReviewRecoveryNeeded(task, store.CurrentReviewOrders(later, events), events)
+		if (currentRecovery == nil) != (laterRecovery == nil) {
+			return true
+		}
+	}
+	return false
+}
+
+func stalledMarkerKey(stalled *store.StalledState) string {
+	if stalled == nil || !stalled.Needed {
+		return ""
+	}
+	return stalled.Reason + "\x00" + stalled.WorkOrder.ID
+}
+
+func reviewDiagnosticKey(diagnostics []store.ReviewVerdictDiagnostic) string {
+	var b strings.Builder
+	for _, diagnostic := range diagnostics {
+		b.WriteString(string(diagnostic.Status))
+		b.WriteByte(0)
+		b.WriteString(diagnostic.WorkOrderID)
+		b.WriteByte(0)
+	}
+	return b.String()
 }
 
 func (s *Store) AppendEvent(ctx context.Context, e core.Event) error {

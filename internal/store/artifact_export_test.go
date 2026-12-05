@@ -40,6 +40,7 @@ func SeedEventsForTest(t *testing.T, st Backend, ctx context.Context, base int64
 			e.ActorID, e.ActorRole = "system", core.ActorSystem
 		}
 		m.events[e.TaskID] = append(m.events[e.TaskID], e)
+		m.refreshMemoryTaskActivityLocked(e.TaskID)
 		out = append(out, e)
 	}
 	return out

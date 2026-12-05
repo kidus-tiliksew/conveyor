@@ -382,6 +382,21 @@ func writeRow(ctx context.Context, tx *sql.Tx, w rowWrite) (result sql.Result, e
 			if err = markTaskEvent(tx, witness); err != nil {
 				return nil, err
 			}
+			at, _ := w.values["at"].(time.Time)
+			if at.IsZero() {
+				if err = tx.QueryRowContext(ctx, `SELECT at FROM events_columnstore WHERE id=?`, id).Scan(&at); err != nil {
+					return nil, err
+				}
+			}
+			taskID, _ := w.values["task_id"].(string)
+			if err = noteTaskEventActivity(ctx, tx, taskID, at, id); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err == nil && (w.table == "jobs" || w.table == "work_orders") {
+		if err = refreshStagesForRowWrite(ctx, tx, w); err != nil {
+			return nil, err
 		}
 	}
 	return result, err

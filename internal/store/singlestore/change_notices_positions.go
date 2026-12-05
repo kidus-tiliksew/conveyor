@@ -128,6 +128,9 @@ var observeTaskEventCounterRecovery atomic.Pointer[func(ws string, err error)]
 // workspace the transaction wrote a task event in, then commits. The caller
 // publishes or drops the notices with finishNotices.
 func commitTx(ctx context.Context, tx *sql.Tx) error {
+	if err := flushTaskActivityMarkers(ctx, tx); err != nil {
+		return translateBackendConflict(err)
+	}
 	if err := prepareTaskEventPositions(ctx, tx); err != nil {
 		return translateBackendConflict(err)
 	}
