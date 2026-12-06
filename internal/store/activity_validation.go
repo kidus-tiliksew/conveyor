@@ -21,8 +21,12 @@ type ActivityValidation struct {
 	// event becomes visible, including a lower ID committed after a higher one.
 	EventCount int64
 	EventMaxID int64
-	// Signature is FoldActivityValidationTables over one row per table of
-	// ActivityValidationTables.
+	// Signature covers every table of ActivityValidationTables without its
+	// excluded columns (component-web-task-surfaces v76 invariant 18). The
+	// memory backend hashes the rows. PostgreSQL and SingleStore fold a
+	// stored revision that every write changing a covered column advances.
+	// The signature is local to one backend: two backends need not give the
+	// same bytes for the same rows.
 	Signature [32]byte
 	// PassedDeadlines counts the workspace's work-order timestamp values at or
 	// before the read's instant.
@@ -67,7 +71,8 @@ const (
 )
 
 // ActivityValidationTable is one table the Board's 200 path reads. Exclude
-// names the columns no activity read selects; every other column is hashed.
+// names the columns no activity read selects; every other column is
+// covered, so a change to it changes the signature.
 type ActivityValidationTable struct {
 	Name    string
 	Scope   ActivityValidationScope
@@ -75,13 +80,21 @@ type ActivityValidationTable struct {
 }
 
 // ActivityValidationTables is the fixed, ordered table list every durable
-// backend fingerprints (component-web-task-surfaces invariant 18).
+// backend covers (component-web-task-surfaces v76 invariant 18). PostgreSQL
+// migration 190 declares the same list for its triggers, and
+// TestActivityRevisionMigrationCoverage keeps the two equal.
 var ActivityValidationTables = []ActivityValidationTable{
 	{Name: "tasks", Scope: ActivityScopeWorkspace, Exclude: []string{"body"}},
 	{Name: "task_dependencies", Scope: ActivityScopeWorkspace},
 	{Name: "task_dependency_additions", Scope: ActivityScopeWorkspace},
 	{Name: "jobs", Scope: ActivityScopeTask},
-	{Name: "work_orders", Scope: ActivityScopeWorkspace, Exclude: []string{"served_requirement_snapshot"}},
+	// No activity read selects either authority snapshot
+	// (component-web-task-surfaces v76 invariant 19). PostgreSQL keeps the
+	// governance snapshot in governance_snapshots since migration 156 and
+	// SingleStore keeps a digest column, so on both the governance_snapshot
+	// exclusion names no stored column and keeps a snapshot column out of
+	// the signature if one returns.
+	{Name: "work_orders", Scope: ActivityScopeWorkspace, Exclude: []string{"served_requirement_snapshot", "governance_snapshot"}},
 	{Name: "task_specs", Scope: ActivityScopeTask, Exclude: []string{"content", "acceptance", "decomposition"}},
 	{Name: "requirements", Scope: ActivityScopeWorkspace},
 	{Name: "requirement_versions", Scope: ActivityScopeWorkspace, Exclude: []string{"content", "statements_json", "derived_from"}},

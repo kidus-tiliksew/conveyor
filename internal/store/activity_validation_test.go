@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -168,5 +169,35 @@ func TestPassedWorkOrderDeadlinesCountsEveryTimeField(t *testing.T) {
 	}
 	if got := passedWorkOrderDeadlines(core.WorkOrder{}, now); got != 0 {
 		t.Fatalf("zero times passed = %d", got)
+	}
+}
+
+// TestActivityValidationWorkOrderExclusions proves the shared list keeps both
+// authority snapshots out of every backend's signature, and no other table
+// loses a column to it: no activity read selects a snapshot
+// (component-web-task-surfaces v76 invariants 18 and 19).
+func TestActivityValidationWorkOrderExclusions(t *testing.T) {
+	if len(ActivityValidationTables) != 16 {
+		t.Fatalf("the shared list covers %d tables, want 16", len(ActivityValidationTables))
+	}
+	var orders *ActivityValidationTable
+	for i, table := range ActivityValidationTables {
+		if table.Name == "work_orders" {
+			orders = &ActivityValidationTables[i]
+		}
+		for _, column := range table.Exclude {
+			if table.Name != "work_orders" && (column == "governance_snapshot" || column == "served_requirement_snapshot") {
+				t.Fatalf("table %s excludes the work-order snapshot column %s", table.Name, column)
+			}
+		}
+	}
+	if orders == nil {
+		t.Fatal("work_orders is not in the shared list")
+	}
+	if want := []string{"served_requirement_snapshot", "governance_snapshot"}; !reflect.DeepEqual(orders.Exclude, want) {
+		t.Fatalf("work_orders excludes %v, want exactly %v", orders.Exclude, want)
+	}
+	if orders.Scope != ActivityScopeWorkspace {
+		t.Fatalf("work_orders scope = %d, want the workspace scope", orders.Scope)
 	}
 }
