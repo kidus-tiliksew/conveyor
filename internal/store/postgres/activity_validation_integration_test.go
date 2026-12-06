@@ -644,3 +644,101 @@ func TestActivityRevisionReadErrorIntegration(t *testing.T) {
 		t.Fatal("a counter that is not a number read without an error")
 	}
 }
+
+// TestActivityRevisionChildWriteRacesParentMoveIntegration proves a jobs or
+// task_specs write that keeps its task_id is ordered against a concurrent
+// move of its parent task to another workspace (component-web-task-surfaces
+// v76 invariant 18). The child write runs first and stays open; the move
+// starts while it is open. If the move could commit first, a read in the new
+// workspace would see the old child row, and the child's commit would
+// advance only the old workspace, so the new workspace would keep a
+// validation result over changed rows. Each read of the new workspace below
+// pairs the validation result with a direct digest of the rows that
+// workspace's Board reads, and two equal results must cover equal rows.
+func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
+	for _, tc := range []struct {
+		table string
+		// write changes a covered column of the task's child row and keeps
+		// its task_id; $1 is the task.
+		write string
+	}{
+		{"jobs", `UPDATE jobs SET harness=harness||'x' WHERE task_id=$1`},
+		{"task_specs", `UPDATE task_specs SET agent=agent||'x' WHERE task_id=$1`},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			f := newActivityRevisionFixture(t)
+			st, ctx := f.st, f.ctx
+			task := f.task(f.ws)
+			if err := st.CreateJob(ctx, core.Job{ID: task + "-implement-1", TaskID: task, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task, Content: "plan", Acceptance: json.RawMessage(`[]`), Decomposition: json.RawMessage(`[]`), Origin: core.PlanOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			type observation struct {
+				validation store.ActivityValidation
+				rows       string
+			}
+			// observe reads the new workspace's validation result and the
+			// rows it covers for this race: the tasks, jobs, and task_specs
+			// of its tasks, without the excluded columns.
+			observe := func() observation {
+				t.Helper()
+				var rows string
+				if err := st.pool.QueryRow(ctx, `SELECT coalesce(md5(string_agg(r, '|' ORDER BY r)), '') FROM (
+					SELECT 'task:' || t.id || ':' || t.workspace_id || ':' || t.title AS r FROM tasks t WHERE t.workspace_id=$1
+					UNION ALL SELECT 'job:' || j.id || ':' || j.harness FROM jobs j JOIN tasks t ON t.id=j.task_id WHERE t.workspace_id=$1
+					UNION ALL SELECT 'spec:' || s.task_id || ':' || s.version || ':' || s.agent FROM task_specs s JOIN tasks t ON t.id=s.task_id WHERE t.workspace_id=$1) covered`, f.other).Scan(&rows); err != nil {
+					t.Fatal(err)
+				}
+				return observation{validation: f.read(f.other), rows: rows}
+			}
+			seen := []observation{observe()}
+
+			child, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer child.Rollback(ctx) //nolint:errcheck -- a no-op after the commit
+			if _, err = child.Exec(ctx, tc.write, task); err != nil {
+				t.Fatal(err)
+			}
+			moved := make(chan error, 1)
+			go func() {
+				_, err := st.pool.Exec(ctx, `UPDATE tasks SET workspace_id=$2 WHERE id=$1`, task, f.other)
+				moved <- err
+			}()
+			// The move either commits now or waits for the child write.
+			select {
+			case err = <-moved:
+				if err != nil {
+					t.Fatalf("move: %v", err)
+				}
+				moved <- nil
+				t.Logf("the move committed while the child write was open")
+			case <-time.After(time.Second):
+				t.Logf("the move waits for the child write")
+			}
+			seen = append(seen, observe())
+			if err = child.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = <-moved; err != nil {
+				t.Fatalf("move: %v", err)
+			}
+			f.requireNoStaged()
+			seen = append(seen, observe())
+			for i := range seen {
+				for j := i + 1; j < len(seen); j++ {
+					if seen[i].validation == seen[j].validation && seen[i].rows != seen[j].rows {
+						t.Fatalf("reads %d and %d of the new workspace have the same validation result %+v over different rows", i, j, seen[i].validation)
+					}
+				}
+			}
+			var workspace string
+			if err = st.pool.QueryRow(ctx, `SELECT workspace_id FROM tasks WHERE id=$1`, task).Scan(&workspace); err != nil || workspace != f.other {
+				t.Fatalf("task workspace = %q, err %v; want the move to apply", workspace, err)
+			}
+		})
+	}
+}

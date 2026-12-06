@@ -114,13 +114,21 @@ CREATE OR REPLACE TRIGGER conveyor_activity_events_insert
 -- A jobs or task_specs row belongs to its task's workspace. The foreign keys
 -- to tasks do not cascade, so the task of a changed row still exists when
 -- the statement trigger runs. A task that does not resolve stops the write
--- rather than drop its scope.
+-- rather than drop its scope. The read takes FOR KEY SHARE on the task row,
+-- the lock a foreign-key check takes. A move of the task to another
+-- workspace changes its (workspace_id, id) key and so takes FOR UPDATE on
+-- the row. The lock orders the two writes. A child write that resolves
+-- first holds the move back until the child commits. A child write that
+-- comes after an open move waits for it and then reads the new workspace.
+-- So a child write that keeps its task_id never stages a workspace the
+-- task has already left. The lock is on a task row, not on a counter row,
+-- so the counter locks stay at the commit flush.
 CREATE OR REPLACE FUNCTION conveyor_activity_task_workspace(row_task_id text) RETURNS text
-LANGUAGE plpgsql STABLE SET search_path FROM CURRENT AS $resolve$
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $resolve$
 DECLARE
     resolved text;
 BEGIN
-    SELECT t.workspace_id INTO resolved FROM tasks t WHERE t.id = row_task_id;
+    SELECT t.workspace_id INTO resolved FROM tasks t WHERE t.id = row_task_id FOR KEY SHARE;
     IF resolved IS NULL THEN
         RAISE EXCEPTION 'activity revisions: task % of a covered row does not exist', row_task_id;
     END IF;
