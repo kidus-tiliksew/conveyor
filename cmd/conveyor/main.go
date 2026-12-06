@@ -579,20 +579,20 @@ func closeTaskCmd() *cobra.Command {
 		Use:   "close <id>",
 		Short: "Cancel a non-terminal task",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// The reason is optional. A blank reason lets the server record the
+			// reason code `cancelled` (req-task-lifecycle-and-queue AC-8.2;
+			// component-task-lifecycle invariant 31).
 			reason = strings.TrimSpace(reason)
-			if reason == "" {
-				return fmt.Errorf("--reason is required")
-			}
 			task, err := newClient().closeTask(args[0], reason)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("cancelled task %s (state %s)\n", task.ID, task.State)
+			fmt.Fprintf(cmd.OutOrStdout(), "cancelled task %s (state %s)\n", task.ID, task.State)
 			return nil
 		},
 	}
-	command.Flags().StringVar(&reason, "reason", "", "cancellation reason")
+	command.Flags().StringVar(&reason, "reason", "", "cancellation reason (optional, at most 255 characters)")
 	return command
 }
 

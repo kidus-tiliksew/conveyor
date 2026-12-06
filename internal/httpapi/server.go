@@ -1103,9 +1103,12 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
-	// A reason is prose of at most 255 characters, counted in runes. With no
-	// reason, a reason_code is a code of at most 64 bytes
-	// (component-task-lifecycle invariant 31).
+	// Both fields are optional and counted after trimming. A reason is prose of
+	// at most 255 characters, counted in runes. With no reason, a reason_code is
+	// a code of at most 64 bytes. When both are blank, the operator gave no
+	// reason, and the recorded reason code is `cancelled`
+	// (req-task-lifecycle-and-queue REQ-8, AC-8.2; component-task-lifecycle
+	// invariant 31).
 	reason := strings.TrimSpace(request.Reason)
 	switch {
 	case utf8.RuneCountInString(reason) > 255:
@@ -1118,8 +1121,7 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if reason == "" {
-			http.Error(w, "reason is required", http.StatusBadRequest)
-			return
+			reason = "cancelled"
 		}
 	}
 	latest, hasJob, err := s.Store.GetLatestJob(r.Context(), id)

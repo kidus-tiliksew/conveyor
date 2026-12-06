@@ -1,3 +1,5 @@
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { expect, type Page } from '@playwright/test'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
@@ -94,11 +96,22 @@ const verifyOrder = (id: string, created_at: string, state: 'completed' | 'claim
 
 async function fixture(
   page: Page,
-  options: { viewer?: boolean; active?: boolean; review?: boolean; drift?: boolean; permissions?: boolean } = {},
+  options: {
+    viewer?: boolean
+    active?: boolean
+    review?: boolean
+    drift?: boolean
+    permissions?: boolean
+    cancel?: boolean
+  } = {},
 ) {
   const counts = new Map<string, number>()
   const observations: Record<string, unknown>[] = []
   const permissionWrites: string[] = []
+  // With `cancel`, the close route records each request body, and later
+  // activity reads serve the closed task with its stored cancellation.
+  const closeBodies: unknown[] = []
+  let cancelled = false
   let release = () => {}
   const stream = new Promise<void>((resolve) => {
     release = resolve
@@ -175,6 +188,23 @@ async function fixture(
       created_at: at,
     },
   }
+  const closedTask = { ...task, state: 'closed', next_stage: '' }
+  const closedItem = {
+    ...item,
+    task: closedTask,
+    interventions: [
+      {
+        id: 9,
+        task_id: task.id,
+        actor_id: 'user:operator',
+        actor_role: 'human',
+        action: 'cancel',
+        reason_code: 'cancelled',
+        comment: '',
+        at: '2026-09-20T10:05:00Z',
+      },
+    ],
+  }
   await serveNextActionsFromActivity(page)
   await page.route('**/v1/**', async (route) => {
     const url = new URL(route.request().url()),
@@ -185,9 +215,18 @@ async function fixture(
       return route.fulfill({
         json: callerIdentity({ id: 'operator', role: options.viewer ? 'viewer' : 'operator' }, route.request()),
       })
+    if (options.cancel && path === `/v1/tasks/${task.id}/close`) {
+      closeBodies.push(route.request().postDataJSON())
+      cancelled = true
+      return route.fulfill({ json: closedTask })
+    }
     if (path === '/v1/activity')
-      return route.fulfill({ json: [{ task, latest_stage: 'verify', last_event_at: at, needs_attention: false }] })
-    if (path.endsWith('/activity')) return route.fulfill({ json: item })
+      return route.fulfill({
+        json: [
+          { task: cancelled ? closedTask : task, latest_stage: 'verify', last_event_at: at, needs_attention: false },
+        ],
+      })
+    if (path.endsWith('/activity')) return route.fulfill({ json: cancelled ? closedItem : item })
     if (options.permissions && path === '/v1/work-orders/verify-1/verification/permissions') {
       // Records every write and fulfills none: opening and reviewing a grant
       // must never send one.
@@ -433,7 +472,7 @@ async function fixture(
     if (path.endsWith('/contexts')) return route.fulfill({ json: { items: [current] } })
     return route.fulfill({ json: { items: [] } })
   })
-  return { counts, observations, release, permissionWrites }
+  return { counts, observations, release, permissionWrites, closeBodies }
 }
 
 const entries = (page: Page) => page.getByRole('article', { name: 'Verification', exact: true })
@@ -514,6 +553,45 @@ test('verification entry, folds and history at 1366px', async ({ page }) => {
 
 test('verification entry, folds and history at 390px', async ({ page }) => {
   await expectVerificationEntry(page, 390)
+})
+
+// req-task-lifecycle-and-queue REQ-8, AC-8.2; component-task-lifecycle
+// invariant 31: the cancel dialog needs no reason. A blank field sends a blank
+// reason, the server records the reason code `cancelled`, and the timeline
+// shows the cancellation with no reason badge. With CONVEYOR_VISUAL_CHECK_DIR
+// set, it saves the open dialog at each width outside the checkout (AGENTS.md,
+// UI changes).
+test('an operator cancels a task without a reason', async ({ page }) => {
+  const visualDir = process.env.CONVEYOR_VISUAL_CHECK_DIR
+  for (const width of [375, 1366]) {
+    await page.setViewportSize({ width, height: 900 })
+    // Each pass installs fresh routes, which take over from the earlier ones.
+    const { closeBodies } = await fixture(page, { cancel: true })
+    await page.goto('/w/demo/tasks/verification-fixture/full')
+    await page.getByRole('button', { name: 'Task actions' }).click()
+    await page.getByRole('menuitem', { name: 'Cancel task' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Cancel task' })
+    const field = dialog.getByLabel('Reason (optional)', { exact: true })
+    await expect(field).toHaveValue('')
+    await expect(field).toHaveAttribute('placeholder', 'Why are you cancelling this task?')
+    await expect(field).toHaveAttribute('maxlength', '255')
+    const confirm = dialog.getByRole('button', { name: 'Cancel task', exact: true })
+    await expect(confirm).toBeEnabled()
+    if (visualDir) {
+      mkdirSync(visualDir, { recursive: true })
+      await page.evaluate(() => Promise.all(document.getAnimations().map((animation) => animation.finished)))
+      await page.screenshot({ path: join(visualDir, `cancel-dialog-blank-${width}.png`) })
+    }
+    await confirm.click()
+    await expect(dialog).toHaveCount(0)
+    expect(closeBodies).toEqual([{ reason: '' }])
+    const row = page
+      .getByRole('region', { name: 'Activity' })
+      .getByRole('listitem')
+      .filter({ has: page.locator('strong').getByText('Cancelled', { exact: true }) })
+    await expect(row).toBeVisible()
+    await expect(row.getByText('cancelled', { exact: true })).toHaveCount(0)
+  }
 })
 
 // component-review invariant 23; DEC-111(1): each drifted kit pin shows next
