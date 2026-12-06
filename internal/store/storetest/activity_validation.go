@@ -303,6 +303,18 @@ func RunActivityValidationConformance(t *testing.T, x Fixture) {
 		t.Fatal(err)
 	}
 	requireSameMarkers(t, "ReadActivityInputs(nil).Markers", whole.Markers, scoped.Markers)
+	// The task-scoped input read and the blocker-order read select no
+	// snapshot body either, and otherwise return the full records with
+	// snapshots removed: every order field, and the task's member wherever
+	// the read returns one (component-web-task-surfaces v76 invariant 19).
+	// The validation excludes both snapshots
+	// (TestActivityValidationWorkOrderExclusions).
+	requireSnapshotFreeOrders(t, "ReadActivityInputs(tasks).Orders", scoped.Orders, ordersOfTasks(withoutSnapshots(full), allTasks...))
+	listed, err := st.ListWorkOrdersForTasks(ctx, allTasks)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireSnapshotFreeOrders(t, "ListWorkOrdersForTasks", listed, ordersOfTasks(withoutSnapshots(full), allTasks...))
 	if !whole.ValidUntil.Equal(scoped.ValidUntil) {
 		t.Fatalf("whole-workspace horizon %s, task-scoped horizon %s", whole.ValidUntil, scoped.ValidUntil)
 	}
@@ -317,4 +329,24 @@ func RunActivityValidationConformance(t *testing.T, x Fixture) {
 	if got, want := markerKey(wholeMarkers), markerKey(scopedMarkers); !slices.Equal(got, want) || len(got) != len(allTasks) {
 		t.Fatalf("ListActivityMarkers = %v, want the task-scoped markers %v", got, want)
 	}
+}
+
+// requireSnapshotFreeOrders proves a read decoded no snapshot byte and
+// returned want's orders. A read that carries no assignee is compared
+// without one; a read that carries one must carry the full record's.
+func requireSnapshotFreeOrders(t *testing.T, label string, got, want []core.WorkOrder) {
+	t.Helper()
+	if n := encodedSnapshotBytes(got); n != 0 {
+		t.Fatalf("%s decoded %d snapshot bytes, want 0", label, n)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%s returned %d orders, want %d", label, len(got), len(want))
+	}
+	compared := slices.Clone(want)
+	for i := range compared {
+		if got[i].Assignee == nil {
+			compared[i].Assignee = nil
+		}
+	}
+	requireSameOrders(t, label, got, compared)
 }
