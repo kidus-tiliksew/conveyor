@@ -726,6 +726,11 @@ func (s *Store) MonitorStatusPage(ctx context.Context, enabled bool, now time.Ti
 	if err := page.Validate(); err != nil {
 		return monitor.Status{}, err
 	}
+	// An unbound context names no workspace to count or page, so the read
+	// refuses it, as the memory and SingleStore page reads do.
+	if workspace(ctx) == "" {
+		return monitor.Status{}, store.ErrWorkspaceRequired
+	}
 	status, err := s.monitorStatusBase(ctx, enabled)
 	if err != nil {
 		return monitor.Status{}, err
