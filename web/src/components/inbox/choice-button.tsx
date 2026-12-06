@@ -340,7 +340,15 @@ export function NextActionChoices({
         </div>
       )}
       {mutation.error != null && (
-        <p className="text-xs text-failure">{errorMessage(mutation.error, 'Could not record this choice.')}</p>
+        <p className="text-xs text-failure">
+          {/* A recovery decision's 409 is the route's refusal text, which names
+              the work order ("work order … is not released …"). The card
+              refetches on a 409 and states the reason in plain words instead
+              (req-operator-next-action AC-1.9; component-next-action invariant 41). */}
+          {effects && mutation.error instanceof GateMutationError && mutation.error.status === 409
+            ? 'Conveyor did not record this choice because the task changed. The card now shows the current state.'
+            : errorMessage(mutation.error, 'Could not record this choice.')}
+        </p>
       )}
       {restarting && (
         <RestartChoice
@@ -391,9 +399,12 @@ function RestartChoice({
     )
   }
   if (error != null) {
+    // Start over is offered only on a recovery decision, so the failed read
+    // states the outcome in plain words and never the read's error text,
+    // which can name a route (component-next-action invariant 41).
     return (
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-failure">{errorMessage(error, 'Could not load this task.')}</span>
+        <span className="text-failure">Could not load this task.</span>
         <Button size="sm" variant="secondary" disabled={isFetching} onClick={() => void refetch()}>
           Retry
         </Button>

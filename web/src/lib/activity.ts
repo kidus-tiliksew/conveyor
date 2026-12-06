@@ -799,25 +799,29 @@ function pausedExecutionState(
       item,
     )
   }
-  // A released attempt's message is the agent's own reason, or a claim
-  // refusal said in plain words. Any other stall names no release: its blocker
-  // is the attempt's outcome in plain words, and a raw failure message never
-  // reaches the card.
-  const released = order.last_attempt_outcome === 'released'
-  const assigned = assignedClaimRefusal(order.last_failure_message, item.task.assignee)
+  // The blocker states the attempt's outcome in plain words. The order's
+  // failure message is free-form text: an agent's release reason or a
+  // transport diagnostic can name a method, a route, or an order ID, so the
+  // card never prints it (req-operator-next-action AC-1.9;
+  // component-next-action invariant 41). The one fact read from it is a claim
+  // refusal on an assigned task, which names the assignee only when the task's
+  // hydrated assignee carries a display name or email, never the raw account ID.
+  const refusal = claimRefusalPattern.exec(order.last_failure_message ?? '')
+  const assignee = item.task.assignee
+  const assigned = refusal
+    ? assignee?.user_id === refusal[1] && (assignee.display_name || assignee.email)
+      ? `Assigned to ${assignee.display_name || assignee.email} — only they can pick this up.`
+      : 'Assigned to another person — only they can pick this up.'
+    : undefined
   return withDependencyContext(
     {
-      kind: released ? 'released' : 'stalled',
+      kind: order.last_attempt_outcome === 'released' ? 'released' : 'stalled',
       status: 'paused',
       stage,
       order,
       attemptId,
       title: `${stage} paused — recovery needed`,
-      blocker:
-        assigned ||
-        (released
-          ? order.last_failure_message?.trim() || 'The latest attempt released the work before completion.'
-          : stalledOutcomeText(order)),
+      blocker: assigned || attemptOutcomeText(order),
       retry: 'No automatic retry is pending.',
       nextAction: 'Recover the work order to try again.',
       facts: stallFacts,
@@ -827,11 +831,11 @@ function pausedExecutionState(
   )
 }
 
-// The blocker of a stall that no attempt released. It states the outcome the
-// order recorded, never its failure message, which can be a transport
-// diagnostic.
-function stalledOutcomeText(order: WorkOrder): string {
+// The paused card's blocker for an attempt's recorded outcome, in plain words.
+function attemptOutcomeText(order: WorkOrder): string {
   switch (order.last_attempt_outcome) {
+    case 'released':
+      return 'The latest attempt released the work before completion.'
     case 'child_failure':
     case 'stalled':
       return 'The latest attempt failed before completion.'
@@ -841,13 +845,6 @@ function stalledOutcomeText(order: WorkOrder): string {
     default:
       return 'No agent is working on this order.'
   }
-}
-
-// A claim refusal on an assigned task, said in plain words; undefined for any
-// other text.
-function assignedClaimRefusal(text: string | undefined, assignee?: TaskAssignee): string | undefined {
-  if (!text || !claimRefusalPattern.test(text)) return undefined
-  return humanizeClaimRefusal(text, assignee)
 }
 
 // The release reason the plan-revision command records, mirrored here so the

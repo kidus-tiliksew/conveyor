@@ -28,6 +28,17 @@ const executionTitle = (page: Page) => nextActionBox(page).locator('#current-exe
 const checkpointProgress =
   'Choose whether the recovery should preserve the existing proposal or replace it with the newly confirmed lifecycle direction before implementation continues.'
 const detailRequestCounts = new Map<string, number>()
+// The free-form release reasons of the released implementation fixtures. An
+// ordinary release stores the agent's reason verbatim, so it can carry a
+// method, a route, and an order ID; a claim refusal names a raw account ID.
+const releaseReasons: Record<string, string> = {
+  'decision-blocker': 'DEC-2 is proposed but not confirmed.',
+  'operator-checkpoint': 'operator checkpoint reached',
+  'released-diagnostic': 'The request failed. POST /v1/work-orders/attempt-recovery-implement-1/recover returned 409.',
+  'claim-refused': 'task claim-refused is assigned to usr_hidden; only that assignee may claim its work orders',
+}
+const checkoutBlockedReason =
+  'checkout_blocked_dirty_primary: primary checkout has 77 pre-existing generated-dashboard changes'
 
 // The context a task carries. The proposal card is scoped by attachment as well
 // as origin, so which documents these name is what decides whether
@@ -87,7 +98,7 @@ function activity(taskId: string, overflowing: boolean, liveEventCount = 18) {
               ].join('\n\n')
             : '## Specification\n\nRegression marker at the bottom of the task content.'
   const reviewActivity =
-    taskId === 'attempt-recovery' || taskId === 'decision-blocker' || taskId === 'operator-checkpoint'
+    taskId === 'attempt-recovery' || taskId in releaseReasons
       ? {
           jobs: [],
           events: [
@@ -167,12 +178,7 @@ function activity(taskId: string, overflowing: boolean, liveEventCount = 18) {
               actor_role: 'runner' as const,
               payload: {
                 attempt_id: 'attempt-2',
-                reason:
-                  taskId === 'decision-blocker'
-                    ? 'DEC-2 is proposed but not confirmed.'
-                    : taskId === 'operator-checkpoint'
-                      ? 'operator checkpoint reached'
-                      : 'checkout_blocked_dirty_primary: primary checkout has 77 pre-existing generated-dashboard changes',
+                reason: releaseReasons[taskId] ?? checkoutBlockedReason,
                 outcome: 'released',
                 retry_suppressed: true,
               },
@@ -189,12 +195,7 @@ function activity(taskId: string, overflowing: boolean, liveEventCount = 18) {
               claimable: false,
               last_attempt_id: 'attempt-2',
               last_attempt_outcome: 'released',
-              last_failure_message:
-                taskId === 'decision-blocker'
-                  ? 'DEC-2 is proposed but not confirmed.'
-                  : taskId === 'operator-checkpoint'
-                    ? 'operator checkpoint reached'
-                    : 'checkout_blocked_dirty_primary: primary checkout has 77 pre-existing generated-dashboard changes',
+              last_failure_message: releaseReasons[taskId] ?? checkoutBlockedReason,
               last_failure_at: '2026-07-15T12:04:00Z',
               automatic_retry_count: 1,
               retry_suppressed: true,
@@ -2196,7 +2197,29 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       label: 'Needs recovery',
       stage: 'Implementation',
       order: 'attempt-recovery-implement-1',
-      blocker: 'operator checkpoint reached',
+      blocker: 'The latest attempt released the work before completion.',
+    },
+    // An ordinary release whose free-form reason names a method, a route, and
+    // the order ID: the blocker states the plain outcome instead.
+    {
+      task: 'released-diagnostic',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'attempt-recovery-implement-1',
+      blocker: 'The latest attempt released the work before completion.',
+      hidden: 'returned 409',
+    },
+    // A claim refusal whose assignee resolves to no name keeps its meaning
+    // without the raw account ID.
+    {
+      task: 'claim-refused',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'attempt-recovery-implement-1',
+      blocker: 'Assigned to another person — only they can pick this up.',
+      hidden: 'usr_hidden',
     },
     {
       task: 'recovery',
@@ -2299,6 +2322,22 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       }
     }
   }
+  // A refused Recover answers 409 with the route's refusal text, which names
+  // the order. The card states the refusal in plain words instead.
+  await page.route('**/v1/work-orders/*/recover*', (route) =>
+    route.fulfill({
+      status: 409,
+      body: 'work order attempt-recovery-implement-1 is not released, expired, or retry-suppressed',
+    }),
+  )
+  await page.goto('/w/demo/tasks/released-diagnostic/full')
+  await nextActionBox(page).locator('[data-choice="recover"]').click()
+  await expect(nextActionBox(page).locator('.text-failure')).toHaveText(
+    'Conveyor did not record this choice because the task changed. The card now shows the current state.',
+  )
+  await expectNoNextActionOmissions(nextActionBox(page), {
+    identifiers: ['attempt-recovery-implement-1', 'is not released'],
+  })
 })
 
 // A released checkpoint order's report reads in its recovery card. The
