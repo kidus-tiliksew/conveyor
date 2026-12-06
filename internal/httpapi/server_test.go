@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -5398,7 +5399,7 @@ func requireSameHeaders(t *testing.T, pair codingPair, skip ...string) {
 	for _, key := range skip {
 		ignored[http.CanonicalHeaderKey(key)] = true
 	}
-	for _, header := range []struct{ a, b http.Header }{{pair.identity.Header(), pair.gzip.Header()}, {pair.gzip.Header(), pair.identity.Header()}} {
+	for _, header := range []struct{ a, b http.Header }{{pair.identity.Result().Header, pair.gzip.Result().Header}, {pair.gzip.Result().Header, pair.identity.Result().Header}} {
 		for key, values := range header.a {
 			if !ignored[key] && !slices.Equal(values, header.b[key]) {
 				t.Fatalf("header %s: %q against %q", key, values, header.b[key])
@@ -5415,16 +5416,16 @@ func requireGzipJSON(t *testing.T, pair codingPair, status int, sameBody bool, s
 	if pair.identity.Code != status || pair.gzip.Code != status {
 		t.Fatalf("status identity=%d gzip=%d, want %d; body=%s", pair.identity.Code, pair.gzip.Code, status, pair.identity.Body)
 	}
-	if got := pair.identity.Header().Get("Content-Encoding"); got != "" {
+	if got := pair.identity.Result().Header.Get("Content-Encoding"); got != "" {
 		t.Fatalf("identity Content-Encoding = %q", got)
 	}
-	if got := pair.gzip.Header().Get("Content-Encoding"); got != "gzip" {
+	if got := pair.gzip.Result().Header.Get("Content-Encoding"); got != "gzip" {
 		t.Fatalf("gzip Content-Encoding = %q; body=%q", got, pair.gzip.Body)
 	}
-	if !varies(pair.identity.Header()) || !varies(pair.gzip.Header()) {
-		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary"))
+	if !varies(pair.identity.Result().Header) || !varies(pair.gzip.Result().Header) {
+		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Result().Header.Values("Vary"), pair.gzip.Result().Header.Values("Vary"))
 	}
-	if got := pair.gzip.Header().Get("Content-Length"); got != "" {
+	if got := pair.gzip.Result().Header.Get("Content-Length"); got != "" {
 		t.Fatalf("gzip Content-Length = %q", got)
 	}
 	requireSameHeaders(t, pair, skip...)
@@ -5446,18 +5447,18 @@ func requireIdentity(t *testing.T, pair codingPair, status int, sameBody bool, s
 	if pair.identity.Code != status || pair.gzip.Code != status {
 		t.Fatalf("status identity=%d gzip=%d, want %d; body=%s", pair.identity.Code, pair.gzip.Code, status, pair.gzip.Body)
 	}
-	if pair.identity.Header().Get("Content-Encoding") != "" || pair.gzip.Header().Get("Content-Encoding") != "" {
-		t.Fatalf("Content-Encoding identity=%q gzip=%q", pair.identity.Header().Get("Content-Encoding"), pair.gzip.Header().Get("Content-Encoding"))
+	if pair.identity.Result().Header.Get("Content-Encoding") != "" || pair.gzip.Result().Header.Get("Content-Encoding") != "" {
+		t.Fatalf("Content-Encoding identity=%q gzip=%q", pair.identity.Result().Header.Get("Content-Encoding"), pair.gzip.Result().Header.Get("Content-Encoding"))
 	}
-	if !slices.Equal(pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary")) {
-		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary"))
+	if !slices.Equal(pair.identity.Result().Header.Values("Vary"), pair.gzip.Result().Header.Values("Vary")) {
+		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Result().Header.Values("Vary"), pair.gzip.Result().Header.Values("Vary"))
 	}
 	if bytes.HasPrefix(pair.gzip.Body.Bytes(), []byte{0x1f, 0x8b}) {
 		t.Fatal("identity answer holds gzip bytes")
 	}
 	requireSameHeaders(t, pair, skip...)
-	if pair.identity.Header().Get("Content-Length") != pair.gzip.Header().Get("Content-Length") && sameBody {
-		t.Fatalf("Content-Length identity=%q gzip=%q", pair.identity.Header().Get("Content-Length"), pair.gzip.Header().Get("Content-Length"))
+	if pair.identity.Result().Header.Get("Content-Length") != pair.gzip.Result().Header.Get("Content-Length") && sameBody {
+		t.Fatalf("Content-Length identity=%q gzip=%q", pair.identity.Result().Header.Get("Content-Length"), pair.gzip.Result().Header.Get("Content-Length"))
 	}
 	if sameBody && !bytes.Equal(pair.identity.Body.Bytes(), pair.gzip.Body.Bytes()) {
 		t.Fatalf("body differs:\n%s\n%s", pair.identity.Body, pair.gzip.Body)
@@ -5469,8 +5470,8 @@ func requireIdentity(t *testing.T, pair codingPair, status int, sameBody bool, s
 func requireFreshSecretIdentity(t *testing.T, pair codingPair, status int, field string, skip ...string) {
 	t.Helper()
 	requireIdentity(t, pair, status, false, skip...)
-	if varies(pair.gzip.Header()) {
-		t.Fatalf("fresh-secret answer varies: %q", pair.gzip.Header().Values("Vary"))
+	if varies(pair.gzip.Result().Header) {
+		t.Fatalf("fresh-secret answer varies: %q", pair.gzip.Result().Header.Values("Vary"))
 	}
 	if field != "" && !strings.Contains(pair.gzip.Body.String(), `"`+field+`"`) {
 		t.Fatalf("answer lacks %s: %s", field, pair.gzip.Body)
@@ -5622,8 +5623,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			for _, tc := range acceptEncodingCases {
 				response := httptest.NewRecorder()
 				fixture.serve(response, negotiationRequest(http.MethodGet, "/", tc.fields))
-				if got := response.Header().Get("Content-Encoding") == "gzip"; got != tc.gzip || !varies(response.Header()) {
-					t.Fatalf("%s: gzip=%v Vary=%q, want gzip=%v", tc.name, got, response.Header().Values("Vary"), tc.gzip)
+				if got := response.Result().Header.Get("Content-Encoding") == "gzip"; got != tc.gzip || !varies(response.Result().Header) {
+					t.Fatalf("%s: gzip=%v Vary=%q, want gzip=%v", tc.name, got, response.Result().Header.Values("Vary"), tc.gzip)
 				}
 			}
 			// Concurrent misses coalesce into one encoding per file; a
@@ -5646,13 +5647,37 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 					bodies <- response.Body.Bytes()
 				}()
 			}
-			for encodes.Load() == 0 {
-				runtime.Gosched()
+			// Hold the first encoding until the 15 other requests wait on
+			// its in-flight entry, so a cache of finished results alone
+			// fails. The wait is bounded, and the blocked workers are
+			// released on failure too.
+			var releaseOnce sync.Once
+			releaseWorkers := func() { releaseOnce.Do(func() { close(release) }) }
+			defer releaseWorkers()
+			deadline := time.Now().Add(streamExchangeDeadline)
+			for encodes.Load() != 1 || gzippedWaiters() != 15 {
+				if time.Now().After(deadline) {
+					releaseWorkers()
+					t.Fatalf("encodes=%d waiters on the in-flight entry=%d, want 1 and 15", encodes.Load(), gzippedWaiters())
+				}
+				time.Sleep(time.Millisecond)
 			}
-			close(release)
-			first := <-bodies
-			for range 15 {
-				if !bytes.Equal(<-bodies, first) {
+			if len(bodies) != 0 {
+				t.Fatal("a request finished before the in-flight encoding")
+			}
+			releaseWorkers()
+			collected := make([][]byte, 0, 16)
+			for range 16 {
+				select {
+				case body := <-bodies:
+					collected = append(collected, body)
+				case <-time.After(streamExchangeDeadline):
+					t.Fatalf("%d of 16 concurrent answers arrived", len(collected))
+				}
+			}
+			first := collected[0]
+			for _, body := range collected[1:] {
+				if !bytes.Equal(body, first) {
 					t.Fatal("concurrent answers differ")
 				}
 			}
@@ -5665,8 +5690,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			for range 2 {
 				pair := exchangeCodings(serveWith(http.HandlerFunc(failing.serve), http.MethodGet, "/assets/chunk-two.js", "", nil))
 				requireIdentity(t, pair, http.StatusOK, true)
-				if !varies(pair.gzip.Header()) || pair.gzip.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
-					t.Fatalf("failed encoding headers = %v", pair.gzip.Header())
+				if !varies(pair.gzip.Result().Header) || pair.gzip.Result().Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+					t.Fatalf("failed encoding headers = %v", pair.gzip.Result().Header)
 				}
 			}
 			if failures != 2 {
@@ -5681,15 +5706,15 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			}
 			pair := exchangeCodings(serveWith(handler, http.MethodGet, woffFile, "", nil))
 			requireIdentity(t, pair, http.StatusOK, true)
-			if varies(pair.gzip.Header()) || pair.gzip.Header().Get("Content-Length") != strconv.Itoa(len(data)) || pair.gzip.Header().Get("Content-Type") != "font/woff2" {
-				t.Fatalf("woff2 headers = %v", pair.gzip.Header())
+			if varies(pair.gzip.Result().Header) || pair.gzip.Result().Header.Get("Content-Length") != strconv.Itoa(len(data)) || pair.gzip.Result().Header.Get("Content-Type") != "font/woff2" {
+				t.Fatalf("woff2 headers = %v", pair.gzip.Result().Header)
 			}
 			fixture := http.HandlerFunc(newDashboardServer(fixtureFiles).serve)
 			for _, name := range []string{"/assets/picture.png", "/assets/picture.jpg", "/assets/notes.txt"} {
 				pair := exchangeCodings(serveWith(fixture, http.MethodGet, name, "", nil))
 				requireIdentity(t, pair, http.StatusOK, true)
-				if varies(pair.gzip.Header()) || pair.gzip.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
-					t.Fatalf("%s headers = %v", name, pair.gzip.Header())
+				if varies(pair.gzip.Result().Header) || pair.gzip.Result().Header.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+					t.Fatalf("%s headers = %v", name, pair.gzip.Result().Header)
 				}
 			}
 		}},
@@ -5699,7 +5724,7 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			shellless := newDashboardServer(fstest.MapFS{"dashboard/assets/app.js": {Data: []byte("x")}})
 			pair := exchangeCodings(serveWith(http.HandlerFunc(shellless.serve), http.MethodGet, "/tasks", "", nil))
 			requireIdentity(t, pair, http.StatusInternalServerError, true)
-			if varies(pair.gzip.Header()) {
+			if varies(pair.gzip.Result().Header) {
 				t.Fatal("an error answer varies")
 			}
 		}},
@@ -5720,12 +5745,12 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 					}
 				}))
 				requireIdentity(t, pair, http.StatusOK, true)
-				if !bytes.Equal(pair.gzip.Body.Bytes(), data) || pair.gzip.Header().Get("Content-Length") != strconv.Itoa(len(data)) || !varies(pair.gzip.Header()) {
-					t.Fatalf("%v: length=%q Vary=%q", headers, pair.gzip.Header().Get("Content-Length"), pair.gzip.Header().Values("Vary"))
+				if !bytes.Equal(pair.gzip.Body.Bytes(), data) || pair.gzip.Result().Header.Get("Content-Length") != strconv.Itoa(len(data)) || !varies(pair.gzip.Result().Header) {
+					t.Fatalf("%v: length=%q Vary=%q", headers, pair.gzip.Result().Header.Get("Content-Length"), pair.gzip.Result().Header.Values("Vary"))
 				}
 				for _, key := range []string{"Content-Range", "Accept-Ranges"} {
-					if pair.gzip.Header().Get(key) != "" {
-						t.Fatalf("%s = %q", key, pair.gzip.Header().Get(key))
+					if pair.gzip.Result().Header.Get(key) != "" {
+						t.Fatalf("%s = %q", key, pair.gzip.Result().Header.Get(key))
 					}
 				}
 			}
@@ -5734,14 +5759,14 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			timed := timingServer(allMetrics).Handler()
 			pair := exchangeCodings(serveWith(timed, http.MethodGet, "/v1/version", "", nil))
 			requireGzipJSON(t, pair, http.StatusOK, true)
-			if pair.gzip.Header().Get("Server-Timing") == "" {
+			if pair.gzip.Result().Header.Get("Server-Timing") == "" {
 				t.Fatal("gzip answer lost the timing header")
 			}
 			for _, tc := range acceptEncodingCases {
 				response := httptest.NewRecorder()
 				timed.ServeHTTP(response, negotiationRequest(http.MethodGet, "/v1/version", tc.fields))
-				if got := response.Header().Get("Content-Encoding") == "gzip"; got != tc.gzip || !varies(response.Header()) {
-					t.Fatalf("%s: gzip=%v Vary=%q, want gzip=%v", tc.name, got, response.Header().Values("Vary"), tc.gzip)
+				if got := response.Result().Header.Get("Content-Encoding") == "gzip"; got != tc.gzip || !varies(response.Result().Header) {
+					t.Fatalf("%s: gzip=%v Vary=%q, want gzip=%v", tc.name, got, response.Result().Header.Values("Vary"), tc.gzip)
 				}
 			}
 			webhook, _, _ := newWebhookReceiverFixture(t)
@@ -5822,19 +5847,30 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 				})(acceptEncoding)
 			})
 			requireGzipJSON(t, pair, http.StatusCreated, false)
-			put := serveWith(h.handler, http.MethodPut, "/v1/me/stage-preferences", `{"preferences":[]}`, bearer(h.manager()))
-			first := put("")
-			requireGzipJSON(t, codingPair{identity: first, gzip: put("gzip")}, first.Code, false)
+			// A saved stage-preference set: each coding saves on its own
+			// fresh fixture at If-Match 0, so both answers are a 200.
+			savePreferences := func(acceptEncoding string) *httptest.ResponseRecorder {
+				header := map[string]string{"If-Match": "0"}
+				if acceptEncoding != "" {
+					header["Accept-Encoding"] = acceptEncoding
+				}
+				return newStagePreferenceHarness(t).call(stagePreferenceRequest{method: http.MethodPut, path: stagePreferencePath, token: stagePreferenceOwnerToken, header: header,
+					body: `{"stages":{"plan":{"harness":"codex","model":"gpt-6.1-sol","effort":"medium"}}}`})
+			}
+			saved := exchangeCodings(savePreferences)
+			decoded := requireGzipJSON(t, saved, http.StatusOK, false, "Server-Timing")
+			if saved.gzip.Result().Header.Get("ETag") != `"1"` || !strings.Contains(string(decoded), `"version":1`) || !strings.Contains(string(decoded), `"model":"gpt-6.1-sol"`) {
+				t.Fatalf("saved preferences = %v %s", saved.gzip.Result().Header, decoded)
+			}
 			// A claim-bound delivery route mounted outside the /v1 group.
 			delivery := serveWith(h.handler, http.MethodPost, "/v1/work-orders/missing-order/context-refresh", `{"session_id":"s","workspace_id":"nowhere"}`, func(request *http.Request) {
 				bearer(h.manager())(request)
 				request.Header.Set("X-Workspace-ID", "nowhere")
 			})
-			first = delivery("")
-			if !json.Valid(first.Body.Bytes()) {
-				t.Fatalf("delivery refusal status=%d body=%s", first.Code, first.Body)
+			refused := requireGzipJSON(t, exchangeCodings(delivery), http.StatusNotFound, true)
+			if !strings.Contains(string(refused), `"workspace_not_found"`) {
+				t.Fatalf("delivery refusal body = %s", refused)
 			}
-			requireGzipJSON(t, codingPair{identity: first, gzip: delivery("gzip")}, first.Code, true)
 		}},
 		{"writeJSON JSON refusals", func(t *testing.T) {
 			h := newEnvironmentHarness(t)
@@ -5865,8 +5901,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			}
 			pair := exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/environments/"+environment.ID+"/keys", `{"label":"deploy"}`, withWorkspace))
 			requireFreshSecretIdentity(t, pair, http.StatusCreated, "value")
-			if pair.gzip.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("Cache-Control = %q", pair.gzip.Header().Get("Cache-Control"))
+			if pair.gzip.Result().Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("Cache-Control = %q", pair.gzip.Result().Header.Get("Cache-Control"))
 			}
 			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/environments/"+environment.ID+"/keys", `{}`, withWorkspace)), http.StatusBadRequest, true)
 		}},
@@ -5906,8 +5942,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			}
 			pair := exchangeCodings(redeem)
 			requireFreshSecretIdentity(t, pair, http.StatusOK, "user", "Set-Cookie")
-			if !strings.HasPrefix(pair.gzip.Header().Get("Set-Cookie"), dashboardSessionCookie+"=") {
-				t.Fatalf("Set-Cookie = %q", pair.gzip.Header().Get("Set-Cookie"))
+			if !strings.HasPrefix(pair.gzip.Result().Header.Get("Set-Cookie"), dashboardSessionCookie+"=") {
+				t.Fatalf("Set-Cookie = %q", pair.gzip.Result().Header.Get("Set-Cookie"))
 			}
 			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/sign-in/redeem", `{"token":""}`, nil)), http.StatusUnprocessableEntity, true)
 		}},
@@ -5958,8 +5994,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			}
 			pair := exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/crates/"+crate.ID+"/reply-link", "", withWorkspace))
 			requireFreshSecretIdentity(t, pair, http.StatusCreated, "value")
-			if pair.gzip.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("Cache-Control = %q", pair.gzip.Header().Get("Cache-Control"))
+			if pair.gzip.Result().Header.Get("Cache-Control") != "no-store" {
+				t.Fatalf("Cache-Control = %q", pair.gzip.Result().Header.Get("Cache-Control"))
 			}
 			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/crates/crate-missing/reply-link", "", withWorkspace)), http.StatusNotFound, true)
 		}},
@@ -5973,8 +6009,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			}
 			pair := exchangeCodings(decision("approve"))
 			requireFreshSecretIdentity(t, pair, http.StatusOK, "redirect_to")
-			if !strings.Contains(pair.gzip.Body.String(), "code=") || pair.gzip.Header().Get("Cache-Control") != "no-store" || pair.gzip.Header().Get("Referrer-Policy") != "no-referrer" {
-				t.Fatalf("approve answer = %v %s", pair.gzip.Header(), pair.gzip.Body)
+			if !strings.Contains(pair.gzip.Body.String(), "code=") || pair.gzip.Result().Header.Get("Cache-Control") != "no-store" || pair.gzip.Result().Header.Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("approve answer = %v %s", pair.gzip.Result().Header, pair.gzip.Body)
 			}
 			denied := requireGzipJSON(t, exchangeCodings(decision("deny")), http.StatusOK, true)
 			if !strings.Contains(string(denied), "access_denied") {
@@ -6030,11 +6066,27 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			registration := `{"client_name":"Agent","redirect_uris":["` + oauthTestRedirect + `"],"token_endpoint_auth_method":"none"}`
 			requireIdentity(t, exchangeCodings(call(oauthRequest{method: http.MethodPost, path: "/oauth/register", body: registration, contentType: "application/json", remote: "192.0.2.200:1000"})), http.StatusCreated, false)
 			requireIdentity(t, exchangeCodings(call(oauthRequest{method: http.MethodPost, path: "/oauth/register", body: `{`, contentType: "application/json", remote: "192.0.2.201:1000"})), http.StatusBadRequest, true)
-			_, pair := h.grant()
-			revoked := exchangeCodings(call(oauthRequest{method: http.MethodPost, path: "/oauth/revoke", body: url.Values{"token": {pair.RefreshToken}, "client_id": {"x"}}.Encode(), contentType: "application/x-www-form-urlencoded"}))
-			requireIdentity(t, revoked, revoked.identity.Code, true)
-			if revoked.gzip.Body.Len() != 0 && revoked.identity.Code == http.StatusOK {
+			// Each coding revokes its own grant's refresh token with the
+			// client that holds it, and a later refresh proves the revoke.
+			type issued struct {
+				clientID string
+				pair     oauthTokenResponse
+			}
+			grants := map[string]issued{}
+			revoked := exchangeCodings(func(acceptEncoding string) *httptest.ResponseRecorder {
+				clientID, pair := h.grant()
+				grants[acceptEncoding] = issued{clientID, pair}
+				return call(oauthRequest{method: http.MethodPost, path: "/oauth/revoke", body: url.Values{"token": {pair.RefreshToken}, "client_id": {clientID}}.Encode(), contentType: "application/x-www-form-urlencoded"})(acceptEncoding)
+			})
+			requireIdentity(t, revoked, http.StatusOK, true)
+			if revoked.gzip.Body.Len() != 0 {
 				t.Fatalf("revocation body = %q", revoked.gzip.Body)
+			}
+			for coding, grant := range grants {
+				refreshed := h.token(refreshForm(grant.pair.RefreshToken, grant.clientID))
+				if refreshed.Code != http.StatusBadRequest || !strings.Contains(refreshed.Body.String(), "invalid_grant") {
+					t.Fatalf("refresh after the %q revocation: %d %s", coding, refreshed.Code, refreshed.Body)
+				}
 			}
 		}},
 		{"/mcp direct JSON-RPC encode: result, protocol error, tool error", func(t *testing.T) {
@@ -6062,7 +6114,7 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 				requireLegacyGzip(t, pair)
 			}
 			full := serveWith(h.handler, http.MethodGet, "/v1/activity?workspace_id=demo", "", bearer(historyTokenA))("gzip")
-			tag, cursor := full.Header().Get("ETag"), full.Header().Get("X-Conveyor-Cursor")
+			tag, cursor := full.Result().Header.Get("ETag"), full.Result().Header.Get("X-Conveyor-Cursor")
 			if tag == "" || cursor == "" {
 				t.Fatalf("full read tag=%q cursor=%q", tag, cursor)
 			}
@@ -6071,32 +6123,46 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 				request.Header.Set("If-None-Match", tag)
 			}))
 			requireIdentity(t, notModified, http.StatusNotModified, true)
-			if notModified.gzip.Body.Len() != 0 || !varies(notModified.gzip.Header()) || notModified.gzip.Header().Get("ETag") != tag {
-				t.Fatalf("304 headers = %v body=%q", notModified.gzip.Header(), notModified.gzip.Body)
+			if notModified.gzip.Body.Len() != 0 || !varies(notModified.gzip.Result().Header) || notModified.gzip.Result().Header.Get("ETag") != tag {
+				t.Fatalf("304 headers = %v body=%q", notModified.gzip.Result().Header, notModified.gzip.Body)
 			}
 			delta := exchangeCodings(serveWith(h.handler, http.MethodGet, "/v1/activity?workspace_id=demo&since="+url.QueryEscape(cursor), "", bearer(historyTokenA)))
 			requireLegacyGzip(t, delta)
 		}},
 		{"other conditional JSON writers: board, event pages, statements, memoized reads, history", func(t *testing.T) {
 			h := newPushHarness(t, "compress-conditional")
-			for _, target := range []string{
-				"/v1/board?workspace_id=demo",
-				"/v1/tasks/compress-conditional/events?workspace_id=demo",
-				"/v1/tasks/compress-conditional/events?workspace_id=demo&limit=2&offset=1",
-				"/v1/tasks/compress-conditional/next-action?workspace_id=demo",
-				"/v1/tasks/compress-conditional/observation?workspace_id=demo",
-				"/v1/tasks?workspace_id=demo",
-				"/v1/next-actions?workspace_id=demo",
-				"/v1/tasks/compress-conditional/history?workspace_id=demo",
-				"/v1/tasks/compress-conditional/events?workspace_id=demo&limit=0",
+			// Each route states its answer, so a shared refusal cannot pass
+			// as the route's read; tagged routes also replay their tag.
+			for _, tc := range []struct {
+				target string
+				status int
+				tagged bool
+			}{
+				{"/v1/board?workspace_id=demo", http.StatusOK, true},
+				{"/v1/tasks/compress-conditional/events?workspace_id=demo", http.StatusOK, false},
+				{"/v1/tasks/compress-conditional/events?workspace_id=demo&limit=2&offset=1", http.StatusOK, false},
+				{"/v1/tasks/compress-conditional/next-action?workspace_id=demo", http.StatusOK, true},
+				{"/v1/tasks/compress-conditional/observation?workspace_id=demo", http.StatusOK, true},
+				{"/v1/tasks?workspace_id=demo", http.StatusOK, true},
+				{"/v1/next-actions?workspace_id=demo", http.StatusOK, true},
+				{"/v1/tasks/compress-conditional/history?workspace_id=demo", http.StatusOK, false},
+				{"/v1/tasks/compress-conditional/events?workspace_id=demo&limit=0", http.StatusBadRequest, false},
 			} {
-				pair := exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", bearer(historyTokenA)))
-				requireIdentity(t, pair, pair.identity.Code, true)
-				if varies(pair.gzip.Header()) {
-					t.Fatalf("%s: Vary = %q", target, pair.gzip.Header().Values("Vary"))
+				pair := exchangeCodings(serveWith(h.handler, http.MethodGet, tc.target, "", bearer(historyTokenA)))
+				requireIdentity(t, pair, tc.status, true)
+				committed := pair.gzip.Result().Header
+				if varies(committed) {
+					t.Fatalf("%s: Vary = %q", tc.target, committed.Values("Vary"))
 				}
-				if tag := pair.gzip.Header().Get("ETag"); tag != "" {
-					notModified := exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", func(request *http.Request) {
+				if want := "application/json"; tc.status == http.StatusOK && committed.Get("Content-Type") != want {
+					t.Fatalf("%s: Content-Type = %q", tc.target, committed.Get("Content-Type"))
+				}
+				tag := committed.Get("ETag")
+				if (tag != "") != tc.tagged {
+					t.Fatalf("%s: ETag = %q, tagged = %v", tc.target, tag, tc.tagged)
+				}
+				if tc.tagged {
+					notModified := exchangeCodings(serveWith(h.handler, http.MethodGet, tc.target, "", func(request *http.Request) {
 						bearer(historyTokenA)(request)
 						request.Header.Set("If-None-Match", tag)
 					}))
@@ -6117,8 +6183,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			} {
 				pair := exchangeCodings(serveWith(h.handler, tc.method, tc.target, "", bearer(historyTokenA)))
 				requireIdentity(t, pair, tc.status, true)
-				if strings.Contains(pair.gzip.Header().Get("Content-Type"), "html") || varies(pair.gzip.Header()) {
-					t.Fatalf("%s %s headers = %v", tc.method, tc.target, pair.gzip.Header())
+				if strings.Contains(pair.gzip.Result().Header.Get("Content-Type"), "html") || varies(pair.gzip.Result().Header) {
+					t.Fatalf("%s %s headers = %v", tc.method, tc.target, pair.gzip.Result().Header)
 				}
 			}
 			router := chi.NewRouter()
@@ -6240,8 +6306,8 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			}
 			pair := exchangeCodings(serveWith(handler, http.MethodGet, "/v1/artifacts/"+artifact.ID, "", bearer("token")))
 			requireIdentity(t, pair, http.StatusOK, true)
-			if !bytes.Equal(pair.gzip.Body.Bytes(), content) || varies(pair.gzip.Header()) {
-				t.Fatalf("download headers = %v body=%q", pair.gzip.Header(), pair.gzip.Body)
+			if !bytes.Equal(pair.gzip.Body.Bytes(), content) || varies(pair.gzip.Result().Header) {
+				t.Fatalf("download headers = %v body=%q", pair.gzip.Result().Header, pair.gzip.Body)
 			}
 			requireIdentity(t, exchangeCodings(serveWith(handler, http.MethodGet, "/v1/artifacts/missing", "", bearer("token"))), http.StatusNotFound, true)
 
@@ -6264,7 +6330,7 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			files := exchangeCodings(download(evidence.path))
 			requireIdentity(t, files, http.StatusOK, true)
 			for _, response := range []*httptest.ResponseRecorder{files.identity, files.gzip} {
-				got := response.Header()
+				got := response.Result().Header
 				if !bytes.Equal(response.Body.Bytes(), evidence.content) || varies(got) || got.Get("Content-Type") != "application/json" ||
 					got.Get("Content-Disposition") != "attachment" || got.Get("X-Content-Type-Options") != "nosniff" ||
 					got.Get("Cache-Control") != "no-store" || got.Get("Content-Length") != strconv.Itoa(len(evidence.content)) {
@@ -6373,12 +6439,12 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 				t.Fatalf("206 answer = %q %v %q", partial.status, partial.header, partial.body)
 			}
 			encoded := exchangeCodings(serveWith(router, http.MethodGet, "/v1/pre-encoded", "", nil))
-			if encoded.gzip.Header().Get("Content-Encoding") != "br" || varies(encoded.gzip.Header()) || !bytes.Equal(encoded.gzip.Body.Bytes(), encoded.identity.Body.Bytes()) {
-				t.Fatalf("pre-encoded answer = %v %q", encoded.gzip.Header(), encoded.gzip.Body)
+			if encoded.gzip.Result().Header.Get("Content-Encoding") != "br" || varies(encoded.gzip.Result().Header) || !bytes.Equal(encoded.gzip.Body.Bytes(), encoded.identity.Body.Bytes()) {
+				t.Fatalf("pre-encoded answer = %v %q", encoded.gzip.Result().Header, encoded.gzip.Body)
 			}
 			preset := exchangeCodings(serveWith(router, http.MethodGet, "/v1/preset-length", "", nil))
-			if preset.identity.Header().Get("Content-Length") != "999" || preset.gzip.Header().Get("Content-Length") != "" || preset.gzip.Header().Get("Content-Encoding") != "gzip" {
-				t.Fatalf("preset length identity=%v gzip=%v", preset.identity.Header(), preset.gzip.Header())
+			if preset.identity.Result().Header.Get("Content-Length") != "999" || preset.gzip.Result().Header.Get("Content-Length") != "" || preset.gzip.Result().Header.Get("Content-Encoding") != "gzip" {
+				t.Fatalf("preset length identity=%v gzip=%v", preset.identity.Result().Header, preset.gzip.Result().Header)
 			}
 			// A 1xx answer carries no coding; the final JSON answer after it
 			// is still eligible. A real connection separates the two.
@@ -6427,15 +6493,15 @@ func requireAsset(t *testing.T, pair codingPair, identityBytes []byte, contentTy
 		t.Fatalf("status identity=%d gzip=%d", pair.identity.Code, pair.gzip.Code)
 	}
 	for _, response := range []*httptest.ResponseRecorder{pair.identity, pair.gzip} {
-		if response.Header().Get("Content-Type") != contentType || response.Header().Get("Cache-Control") != cache || !varies(response.Header()) {
-			t.Fatalf("headers = %v, want %s and %s", response.Header(), contentType, cache)
+		if response.Result().Header.Get("Content-Type") != contentType || response.Result().Header.Get("Cache-Control") != cache || !varies(response.Result().Header) {
+			t.Fatalf("headers = %v, want %s and %s", response.Result().Header, contentType, cache)
 		}
-		if response.Header().Get("Content-Length") != strconv.Itoa(response.Body.Len()) {
-			t.Fatalf("Content-Length = %q for %d bytes", response.Header().Get("Content-Length"), response.Body.Len())
+		if response.Result().Header.Get("Content-Length") != strconv.Itoa(response.Body.Len()) {
+			t.Fatalf("Content-Length = %q for %d bytes", response.Result().Header.Get("Content-Length"), response.Body.Len())
 		}
 	}
-	if pair.identity.Header().Get("Content-Encoding") != "" || pair.gzip.Header().Get("Content-Encoding") != "gzip" {
-		t.Fatalf("Content-Encoding identity=%q gzip=%q", pair.identity.Header().Get("Content-Encoding"), pair.gzip.Header().Get("Content-Encoding"))
+	if pair.identity.Result().Header.Get("Content-Encoding") != "" || pair.gzip.Result().Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding identity=%q gzip=%q", pair.identity.Result().Header.Get("Content-Encoding"), pair.gzip.Result().Header.Get("Content-Encoding"))
 	}
 	if !bytes.Equal(pair.identity.Body.Bytes(), identityBytes) || !bytes.Equal(gunzipOnce(t, pair.gzip.Body.Bytes()), identityBytes) {
 		t.Fatal("asset bytes differ")
@@ -6446,11 +6512,11 @@ func requireAsset(t *testing.T, pair codingPair, identityBytes []byte, contentTy
 // layer, the same tag and cursor, and its own variation header.
 func requireLegacyGzip(t *testing.T, pair codingPair) {
 	t.Helper()
-	if pair.identity.Code != http.StatusOK || pair.gzip.Code != http.StatusOK || pair.gzip.Header().Get("Content-Encoding") != "gzip" {
-		t.Fatalf("status identity=%d gzip=%d encoding=%q", pair.identity.Code, pair.gzip.Code, pair.gzip.Header().Get("Content-Encoding"))
+	if pair.identity.Code != http.StatusOK || pair.gzip.Code != http.StatusOK || pair.gzip.Result().Header.Get("Content-Encoding") != "gzip" {
+		t.Fatalf("status identity=%d gzip=%d encoding=%q", pair.identity.Code, pair.gzip.Code, pair.gzip.Result().Header.Get("Content-Encoding"))
 	}
-	if !slices.Equal(pair.gzip.Header().Values("Vary"), []string{"Accept-Encoding"}) || !slices.Equal(pair.identity.Header().Values("Vary"), []string{"Accept-Encoding"}) {
-		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary"))
+	if !slices.Equal(pair.gzip.Result().Header.Values("Vary"), []string{"Accept-Encoding"}) || !slices.Equal(pair.identity.Result().Header.Values("Vary"), []string{"Accept-Encoding"}) {
+		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Result().Header.Values("Vary"), pair.gzip.Result().Header.Values("Vary"))
 	}
 	requireSameHeaders(t, pair)
 	if !bytes.Equal(gunzipOnce(t, pair.gzip.Body.Bytes()), pair.identity.Body.Bytes()) {
@@ -6514,6 +6580,22 @@ func (h *gitHubAppCompressionHarness) sessionProof(request *http.Request) {
 	request.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: h.session})
 	request.Header.Set("X-Conveyor-CSRF", "1")
 	request.Header.Set("Origin", oauthTestIssuer)
+}
+
+// gzippedWaiters counts goroutines blocked inside the dashboard asset
+// cache's wait on an in-flight encoding: a goroutine waiting on a channel
+// whose top frame is (*dashboardServer).gzipped.
+func gzippedWaiters() int {
+	buffer := make([]byte, 1<<22)
+	dump := string(buffer[:runtime.Stack(buffer, true)])
+	count := 0
+	for _, goroutine := range strings.Split(dump, "\n\n") {
+		lines := strings.SplitN(goroutine, "\n", 3)
+		if len(lines) >= 2 && strings.Contains(lines[0], "[chan receive") && strings.Contains(lines[1], ").gzipped(") {
+			count++
+		}
+	}
+	return count
 }
 
 // streamExchangeDeadline bounds each live-connection exchange of the
