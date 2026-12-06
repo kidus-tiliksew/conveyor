@@ -906,14 +906,22 @@ func (s *Store) listActivityMarkers(ctx context.Context, taskIDs []string, now t
 			}
 		}
 	}
-	// The read selects only the rows each fold can act on: a bounce from
-	// user-request-changes, an implement order's update to submitted, an
-	// implement claim or a claim of a task with an open review order, the
-	// forge kinds store.LatestForgeFailure reads, and the review lifecycle
-	// and review-round kinds of review tasks (component-next-action;
-	// component-submission-merge; component-web-task-surfaces invariant 19).
+	// The fold page is the concrete selection above, so a whole-workspace
+	// read folds the tasks it listed and an empty selection issues no fold
+	// statement. The read selects only the rows each fold can act on, in
+	// narrow, lifecycle, and targeted wide passes over one snapshot
+	// (markerFoldRows): the forge kinds store.LatestForgeFailure reads, a
+	// user change request and the claims after it, an implement submission
+	// of a task with a merge failure, the claims and renewals of the open
+	// review orders' jobs, and the review lifecycle and review-round kinds of
+	// review tasks (component-next-action; component-submission-merge;
+	// component-web-task-surfaces invariant 19).
+	page := make([]string, len(rows))
+	for i := range rows {
+		page[i] = rows[i].taskID
+	}
 	foldEvents, err := s.markerFoldRows(ctx, store.MarkerFoldInput{
-		Workspace: workspace(ctx), Page: taskIDs, ReviewTasks: reviewTaskIDs,
+		Workspace: workspace(ctx), Page: page, ReviewTasks: reviewTaskIDs,
 		LiveReviewTasks: liveReviewTaskIDs, OpenReviewOrders: openReviewOrders, Now: now,
 	})
 	if err != nil {

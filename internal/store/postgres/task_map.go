@@ -342,6 +342,12 @@ WHERE x.kind = 'merge.conflict_fix_dispatched' AND jsonb_typeof(x.p->'work_order
 // selects the latest gate-source event per task under GateSourceHistoryKind
 // and transfers the first 64 characters of its string source, or an empty
 // value when it records none.
+//
+// The first branch names its three kinds in an outer predicate before any
+// JSON test. No other kind can satisfy that branch, so the predicate changes
+// no row, and it lets PostgreSQL seek the (task_id, kind, at, id) index of
+// migration 097 instead of reading every event of the listed tasks
+// (component-persistence). The planner still chooses the plan.
 var latestHistorySQL = `(SELECT DISTINCT ON (e.task_id, e.kind) e.task_id, e.kind,
 	CASE
 		WHEN e.kind = 'task.state_changed' THEN left(e.payload_json->>'command', 64)
@@ -351,7 +357,8 @@ var latestHistorySQL = `(SELECT DISTINCT ON (e.task_id, e.kind) e.task_id, e.kin
 	END AS value
 FROM events e
 JOIN tasks t ON t.id = e.task_id
-WHERE t.workspace_id = $1 AND e.task_id = ANY($2::text[]) AND (
+WHERE t.workspace_id = $1 AND e.task_id = ANY($2::text[])
+	AND e.kind IN ('task.state_changed', 'pull_request.opened', 'pipeline.bounce_limit') AND (
 	(e.kind = 'task.state_changed' AND jsonb_typeof(e.payload_json->'command') = 'string' AND e.payload_json->>'command' <> '')
 	OR (e.kind = 'pull_request.opened' AND ` + positiveInt64SQL(`(e.payload_json->'number')::text`) + `)
 	OR e.kind = 'pipeline.bounce_limit')

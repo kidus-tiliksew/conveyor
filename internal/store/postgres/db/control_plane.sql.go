@@ -1430,14 +1430,8 @@ WHERE t.workspace_id = $1
   AND ($9::text = '' OR
        ($9 = 'unassigned' AND t.assignee_user_id IS NULL) OR
        ($9 <> 'unassigned' AND t.assignee_user_id = $9))
-  AND ($10::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) >= $10)
-  AND ($11::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) < $11)
+  AND ($10::timestamptz IS NULL OR t.last_event_at >= $10)
+  AND ($11::timestamptz IS NULL OR t.last_event_at < $11)
   AND (NOT $12::boolean OR (
            t.state NOT IN ('merged', 'closed')
            AND NOT EXISTS (
@@ -1638,14 +1632,8 @@ WHERE t.workspace_id = $1
   AND ($9::text = '' OR
        ($9 = 'unassigned' AND t.assignee_user_id IS NULL) OR
        ($9 <> 'unassigned' AND t.assignee_user_id = $9))
-  AND ($10::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) >= $10)
-  AND ($11::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) < $11)
+  AND ($10::timestamptz IS NULL OR t.last_event_at >= $10)
+  AND ($11::timestamptz IS NULL OR t.last_event_at < $11)
   AND (NOT $14::boolean OR (
            t.state NOT IN ('merged', 'closed')
            AND NOT EXISTS (
