@@ -20,9 +20,10 @@ import (
 // CONVEYOR_TASK_POLL_DATABASE. The retired task poll read-cost test seeded
 // and kept that database; the caller now supplies it. The diagnostic reads
 // the activity inputs of the task-list page and of the inbox's open tasks
-// once through ReadActivityInputs. It then reads the order, dependency,
-// first fold, and claim backfill fold steps again, each under its own read
-// label. PostgreSQL reads the task rows and their latest summaries in one
+// once through ReadActivityInputs. It then reads the order and dependency
+// steps and each pass of the marker fold read (markerFoldPasses: narrow,
+// lifecycle, lifecycle read-back, submissions, and request claims) again,
+// each under its own read label, and reports the rows of each pass. PostgreSQL reads the task rows and their latest summaries in one
 // statement inside listActivityMarkers, so that step is the whole read less
 // the other steps. It changes no production label and skips unless the
 // database is named.
@@ -109,21 +110,20 @@ func TestActivityInputsBreakdownDiagnostic(t *testing.T) {
 		for _, marker := range inputs.Markers {
 			in.Page = append(in.Page, marker.TaskID)
 		}
-		query, args := markerFoldQuery(in)
-		folded, err := st.markerFoldScan(step("fold rows"), query, args)
-		if err != nil {
+		// Each pass of the fold read runs under its own step label, so the
+		// report shows the rows, bytes, and time of the narrow, lifecycle,
+		// lifecycle read-back, submission, and request claim passes.
+		passes := map[markerFoldPass]int{}
+		if _, err := markerFoldPasses(ctx, in, func(ctx context.Context, pass markerFoldPass, query string, args []any) ([]store.MarkerFoldRow, error) {
+			rows, err := markerFoldScan(step(string(pass)), st.boundary, query, args)
+			passes[pass] += len(rows)
+			return rows, err
+		}); err != nil {
 			t.Fatal(err)
 		}
-		backfilled := len(store.MarkerClaimBackfill(folded, in.OpenReviewOrders)) > 0
-		if backfilled {
-			in.KeepAllClaims = true
-			query, args = markerFoldQuery(in)
-			if _, err := st.markerFoldScan(step("claim backfill"), query, args); err != nil {
-				t.Fatal(err)
-			}
-		}
+		_, backfilled := passes[markerPassLifecycleReadBack]
 		steps := st.ReadStats(64)
-		report, err := json.Marshal(map[string]any{"backend": "postgres", "set": set.name, "tasks": len(set.ids), "backfilled": backfilled, "read_activity_inputs": whole, "steps": steps})
+		report, err := json.Marshal(map[string]any{"backend": "postgres", "set": set.name, "tasks": len(set.ids), "backfilled": backfilled, "pass_rows": passes, "read_activity_inputs": whole, "steps": steps})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -891,10 +891,15 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 			args = append(args, f.Query)
 		}
 	}
-	// Updated is the task's last activity: the newest event time in its own
-	// workspace (the maximum (at, id) tuple has the maximum at), or created_at
-	// before any event — the instant activity markers report as LastEventAt.
-	const lastActivity = "COALESCE((SELECT MAX(e.at) FROM events_columnstore e WHERE e.workspace_id=tasks.workspace_id AND e.event_shard_key=tasks.id AND e.task_id=tasks.id),created_at)"
+	// Updated is the stored tasks.last_event_at column, compared directly with
+	// no read of events: the store keeps it at the task's newest event time in
+	// its own workspace, or created_at before any event, and migration 0060
+	// backfilled it. It is the instant activity markers report as LastEventAt
+	// (component-web-task-surfaces invariant 6; component-persistence
+	// invariant 39). Between partition commits a reader can see the stored
+	// mark and the event at different times; they agree once both writes are
+	// visible.
+	const lastActivity = "tasks.last_event_at"
 	if !f.UpdatedFrom.IsZero() {
 		q += " AND " + lastActivity + ">=?"
 		args = append(args, f.UpdatedFrom)

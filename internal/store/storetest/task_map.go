@@ -590,6 +590,22 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 		tiedAt := next()
 		requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: nullHeads.ID, Kind: "merge.conflict_dispatch_failed", ActorRole: core.ActorSystem, At: tiedAt, Payload: json.RawMessage(`{"next_retry_at":"2026-04-01T00:00:00Z"}`)}))
 		requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: nullHeads.ID, Kind: "merge.conflict_fix_dispatched", ActorRole: core.ActorSystem, At: tiedAt, Payload: json.RawMessage(`{}`)}))
+		// Unrelated kinds that carry the folded keys, a large unrelated
+		// payload, and same-instant events: only the three folded kinds
+		// count, and the higher event ID wins a timestamp tie.
+		unrelated := newTask("history unrelated and tied", "conveyor", core.TaskParked)
+		raw(unrelated.ID, "pipeline.bounce_limit", `{"window":4}`)
+		raw(unrelated.ID, "task.note", `{"command":"unrelated.command","number":99,"window":99,"body":"`+strings.Repeat("y", 64<<10)+`"}`)
+		raw(unrelated.ID, "pull_request.closed", `{"number":98}`)
+		raw(unrelated.ID, "pipeline.bounced", `{"window":97,"command":"unrelated.bounce"}`)
+		tie := next()
+		for _, event := range []struct{ kind, payload string }{
+			{"task.state_changed", `{"command":"tie.first"}`}, {"pull_request.opened", `{"number":11}`},
+			{"task.state_changed", `{"command":"tie.second"}`}, {"pull_request.opened", `{"number":12}`},
+		} {
+			requireOK(t, st.AppendEvent(ctx, core.Event{TaskID: unrelated.ID, Kind: event.kind, ActorRole: core.ActorSystem, At: tie, Payload: json.RawMessage(event.payload)}))
+		}
+		raw(unrelated.ID, "task.note", `{"command":"later.unrelated","number":96}`)
 		quiet := newTask("quiet history", "conveyor", core.TaskParked)
 		raw(quiet.ID, "task.state_changed", `{"from":"queued","to":"parked"}`)
 		// The gate source is the latest gate-source event's string source,
@@ -638,7 +654,7 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 		raw(missingRetry.ID, "merge.conflict_dispatch_failed", `{"approved_head":"a","new_head":"b"}`)
 		retryTasks = append(retryTasks, missingRetry)
 
-		tasks := append([]core.Task{history, overflow, boundary, invalid, episode, cleared, undecodable, nullHeads, quiet, gateTriage, gateLater, gateNumber, gateArray, gateLong}, retryTasks...)
+		tasks := append([]core.Task{history, overflow, boundary, invalid, episode, cleared, undecodable, nullHeads, unrelated, quiet, gateTriage, gateLater, gateNumber, gateArray, gateLong}, retryTasks...)
 		ids := []string{"missing-" + core.NewTaskID()}
 		for _, task := range tasks {
 			ids = append(ids, task.ID)
@@ -675,6 +691,9 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 		}
 		if g := got[gateLong.ID]; g.GateSource != strings.Repeat("é", store.ParkCommandSummaryLength) {
 			t.Fatalf("long gate source=%q, want its first %d characters", g.GateSource, store.ParkCommandSummaryLength)
+		}
+		if u := got[unrelated.ID]; u.ParkCommand != "tie.second" || u.PullRequest != 12 || u.BounceCount != 4 {
+			t.Fatalf("unrelated and tied history=%+v, want the tied events' higher IDs and only the folded kinds", u)
 		}
 		if got[overflow.ID].PullRequest != 42 || got[boundary.ID].PullRequest != 9223372036854775807 {
 			t.Fatalf("pull requests overflow=%d boundary=%d, want 42 and the int64 maximum", got[overflow.ID].PullRequest, got[boundary.ID].PullRequest)

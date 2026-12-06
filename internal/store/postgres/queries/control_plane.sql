@@ -167,10 +167,12 @@ ORDER BY captured_at, attempt_id;
 -- operator typing `%` or `_` searches for that character instead of a wildcard.
 -- The created-at bounds compare the task's persisted creation instant directly;
 -- later events cannot change whether the task matches. The updated-at bounds
--- read the task's last activity: the newest event's time within the task's
--- workspace (the maximum (at, id) tuple has the maximum at), or created_at
--- before any event. That is the same instant listActivityMarkers projects as
--- last_event_at and the rows label "Updated" (component-persistence). The
+-- compare the stored tasks.last_event_at column directly, with no read of
+-- events: the store maintains it as the newest event's time within the
+-- task's workspace, or created_at before any event, and migration 189
+-- backfilled it. That is the same instant listActivityMarkers projects as
+-- last_event_at and the rows label "Updated" (component-web-task-surfaces
+-- invariant 6; component-persistence invariant 39). The
 -- requirement and design bounds take the latest add or
 -- remove per listed document, which is the SQL spelling of the
 -- store.ActiveTaskContextReferences fold, over migration 073's
@@ -220,14 +222,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
   AND (sqlc.arg(assignee)::text = '' OR
        (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL) OR
        (sqlc.arg(assignee) <> 'unassigned' AND t.assignee_user_id = sqlc.arg(assignee)))
-  AND (sqlc.narg(updated_from)::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) >= sqlc.narg(updated_from))
-  AND (sqlc.narg(updated_to)::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) < sqlc.narg(updated_to))
+  AND (sqlc.narg(updated_from)::timestamptz IS NULL OR t.last_event_at >= sqlc.narg(updated_from))
+  AND (sqlc.narg(updated_to)::timestamptz IS NULL OR t.last_event_at < sqlc.narg(updated_to))
   AND (NOT sqlc.arg(open_only)::boolean OR (
            t.state NOT IN ('merged', 'closed')
            AND NOT EXISTS (
@@ -289,14 +285,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
   AND (sqlc.arg(assignee)::text = '' OR
        (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL) OR
        (sqlc.arg(assignee) <> 'unassigned' AND t.assignee_user_id = sqlc.arg(assignee)))
-  AND (sqlc.narg(updated_from)::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) >= sqlc.narg(updated_from))
-  AND (sqlc.narg(updated_to)::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) < sqlc.narg(updated_to))
+  AND (sqlc.narg(updated_from)::timestamptz IS NULL OR t.last_event_at >= sqlc.narg(updated_from))
+  AND (sqlc.narg(updated_to)::timestamptz IS NULL OR t.last_event_at < sqlc.narg(updated_to))
   AND (NOT sqlc.arg(open_only)::boolean OR (
            t.state NOT IN ('merged', 'closed')
            AND NOT EXISTS (
@@ -350,14 +340,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
   AND (sqlc.arg(assignee)::text = '' OR
        (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL) OR
        (sqlc.arg(assignee) <> 'unassigned' AND t.assignee_user_id = sqlc.arg(assignee)))
-  AND (sqlc.narg(updated_from)::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) >= sqlc.narg(updated_from))
-  AND (sqlc.narg(updated_to)::timestamptz IS NULL OR COALESCE((
-           SELECT max(e.at) FROM events e
-           WHERE e.workspace_id = t.workspace_id AND e.task_id = t.id
-       ), t.created_at) < sqlc.narg(updated_to))
+  AND (sqlc.narg(updated_from)::timestamptz IS NULL OR t.last_event_at >= sqlc.narg(updated_from))
+  AND (sqlc.narg(updated_to)::timestamptz IS NULL OR t.last_event_at < sqlc.narg(updated_to))
   AND (NOT sqlc.arg(open_only)::boolean OR (
            t.state NOT IN ('merged', 'closed')
            AND NOT EXISTS (

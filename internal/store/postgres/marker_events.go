@@ -3,42 +3,300 @@ package postgres
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-// markerFoldRows reads the fold inputs of one page. When a kept claim does
-// not supersede the claims the reduction left out (store.MarkerClaimBackfill),
-// it reads the whole page again without claim reduction and uses only that
-// result.
+// markerFoldPass names one statement of the activity-marker fold read. The
+// read runs each pass only when its guard holds (markerFoldPasses).
+type markerFoldPass string
+
+const (
+	// markerPassNarrow reads the forge kinds and bounces of the page and the
+	// review kinds of its review tasks (markerFoldQuery).
+	markerPassNarrow markerFoldPass = "narrow"
+	// markerPassLifecycle reads the reduced claims and renewals of the open
+	// review orders' jobs (markerLifecycleQuery).
+	markerPassLifecycle markerFoldPass = "lifecycle"
+	// markerPassLifecycleReadBack reads the same claims and renewals again
+	// with every claim (store.MarkerClaimBackfill).
+	markerPassLifecycleReadBack markerFoldPass = "lifecycle read-back"
+	// markerPassSubmissions reads the updates of tasks with a merge failure
+	// (markerSubmissionQuery).
+	markerPassSubmissions markerFoldPass = "submissions"
+	// markerPassRequestClaims reads the claims of tasks with a user change
+	// request from that request's instant on (markerRequestClaimQuery).
+	markerPassRequestClaims markerFoldPass = "request claims"
+)
+
+// markerFoldScanner runs one pass of the fold read and returns all of its
+// rows, or an error and no rows.
+type markerFoldScanner func(ctx context.Context, pass markerFoldPass, query string, args []any) ([]store.MarkerFoldRow, error)
+
+// markerFoldTx is the read-only snapshot every pass of one fold read shares.
+type markerFoldTx interface {
+	scan(ctx context.Context, query string, args []any) ([]store.MarkerFoldRow, error)
+	commit(ctx context.Context) error
+	rollback(ctx context.Context)
+}
+
+// pgMarkerFoldTx is a markerFoldTx over a PostgreSQL transaction from
+// Store.beginWith, whose query, scan, iteration, and commit errors are
+// translated.
+type pgMarkerFoldTx struct{ tx pgx.Tx }
+
+func (t pgMarkerFoldTx) scan(ctx context.Context, query string, args []any) ([]store.MarkerFoldRow, error) {
+	return markerFoldScan(ctx, t.tx, query, args)
+}
+func (t pgMarkerFoldTx) commit(ctx context.Context) error { return t.tx.Commit(ctx) }
+func (t pgMarkerFoldTx) rollback(ctx context.Context)     { _ = t.tx.Rollback(ctx) }
+
+// markerFoldRows reads the fold inputs of one concrete page of tasks. Every
+// pass runs in one read-only repeatable-read transaction, so a commit between
+// two passes cannot change part of a fold: the read sees it whole, or not at
+// all until the next read (component-web-task-surfaces invariant 19).
 func (s *Store) markerFoldRows(ctx context.Context, in store.MarkerFoldInput) ([]core.Event, error) {
-	query, args := markerFoldQuery(in)
-	rows, err := s.markerFoldScan(ctx, query, args)
+	return markerFoldRead(ctx, in, func(ctx context.Context) (markerFoldTx, error) {
+		tx, err := s.beginWith(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return nil, err
+		}
+		return pgMarkerFoldTx{tx: tx}, nil
+	})
+}
+
+// markerFoldRead runs the passes in one snapshot from begin. An empty page
+// begins no transaction and issues no statement. A begin, query, scan,
+// iteration, read-back, or commit error fails the whole read, and the read
+// then returns no events.
+func markerFoldRead(ctx context.Context, in store.MarkerFoldInput, begin func(context.Context) (markerFoldTx, error)) ([]core.Event, error) {
+	if len(in.Page) == 0 {
+		return []core.Event{}, nil
+	}
+	tx, err := begin(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if partitions := store.MarkerClaimBackfill(rows, in.OpenReviewOrders); len(partitions) > 0 {
-		// Read the whole page again without claim reduction, in one statement,
-		// so every fold input comes from one snapshot.
-		full := in
-		full.KeepAllClaims = true
-		query, args = markerFoldQuery(full)
-		if rows, err = s.markerFoldScan(ctx, query, args); err != nil {
-			return nil, err
-		}
+	defer tx.rollback(ctx)
+	events, err := markerFoldPasses(ctx, in, func(ctx context.Context, _ markerFoldPass, query string, args []any) ([]store.MarkerFoldRow, error) {
+		return tx.scan(ctx, query, args)
+	})
+	if err != nil {
+		return nil, err
 	}
-	out := make([]core.Event, len(rows))
-	for i := range rows {
-		out[i] = rows[i].Event
+	if err = tx.commit(ctx); err != nil {
+		return nil, err
 	}
-	return out, nil
+	return events, nil
 }
 
-func (s *Store) markerFoldScan(ctx context.Context, query string, args []any) ([]store.MarkerFoldRow, error) {
-	rows, err := s.boundary.Query(ctx, query, args...)
+// markerFoldPasses reads the fold inputs of the page with up to four
+// passes, as the SingleStore read does:
+//
+//   - The narrow pass (markerFoldQuery) selects, by workspace, task, and kind
+//     alone, the forge kinds and bounces of the page and the review kinds of
+//     its review tasks. It tests no payload.
+//   - The lifecycle pass (markerLifecycleRows) runs only when the page has a
+//     task with an open review order and an open review order has a job. It
+//     reads only the claims and renewals recorded on the jobs of the open
+//     review orders, paired with their tasks, and reduces both. When a kept
+//     claim does not supersede the claims the reduction left out
+//     (store.MarkerClaimBackfill), it reads the same selection again with
+//     every claim and uses only that result.
+//   - The submission pass reads work_order.updated only for the tasks with a
+//     merge.failed row, and the request claim pass reads work_order.claimed
+//     only for the tasks with a user change request, each from the instant
+//     of its own last request on (markerWideNeedsOf).
+//
+// Go then leaves out each bounce and update the folds cannot act on
+// (store.MarkerEventFoldable), keeps one copy of each event, and orders the
+// events by (at, id) (markerFoldEvents). A pass error fails the whole read
+// with no events.
+func markerFoldPasses(ctx context.Context, in store.MarkerFoldInput, scan markerFoldScanner) ([]core.Event, error) {
+	query, args := markerFoldQuery(in)
+	narrow, err := scan(ctx, markerPassNarrow, query, args)
+	if err != nil {
+		return nil, err
+	}
+	rows := append([]store.MarkerFoldRow(nil), narrow...)
+	if pairs := markerReviewPairsOf(in); len(in.LiveReviewTasks) > 0 && len(pairs.tasks) > 0 {
+		lifecycle, err := markerLifecycleRows(ctx, in, pairs, scan)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, lifecycle...)
+	}
+	needs := markerWideNeedsOf(in, narrow)
+	if len(needs.submissionTasks) > 0 {
+		query, args := markerSubmissionQuery(in.Workspace, needs.submissionTasks)
+		wide, err := scan(ctx, markerPassSubmissions, query, args)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, wide...)
+	}
+	if len(needs.claims) > 0 {
+		query, args := markerRequestClaimQuery(in.Workspace, needs.claims)
+		wide, err := scan(ctx, markerPassRequestClaims, query, args)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, wide...)
+	}
+	return markerFoldEvents(rows), nil
+}
+
+// markerLifecycleRows runs the lifecycle pass. When the reduced rows do not
+// supersede the claims they left out, it reads the same selection again
+// with every claim and returns only that result, so the review folds never
+// mix reduced and read-back rows.
+func markerLifecycleRows(ctx context.Context, in store.MarkerFoldInput, pairs markerReviewPairs, scan markerFoldScanner) ([]store.MarkerFoldRow, error) {
+	query, args := markerLifecycleQuery(in, pairs)
+	rows, err := scan(ctx, markerPassLifecycle, query, args)
+	if err != nil {
+		return nil, err
+	}
+	if in.KeepAllClaims || len(store.MarkerClaimBackfill(rows, in.OpenReviewOrders)) == 0 {
+		return rows, nil
+	}
+	full := in
+	full.KeepAllClaims = true
+	query, args = markerLifecycleQuery(full, pairs)
+	return scan(ctx, markerPassLifecycleReadBack, query, args)
+}
+
+// markerReviewPairs are the distinct task and job pairs of the open review
+// orders, as two parallel lists in order. An order without a job gives no
+// pair: it matches no claim and no renewal (store.MarkerReviewJobs).
+type markerReviewPairs struct {
+	tasks []string
+	jobs  []string
+}
+
+func markerReviewPairsOf(in store.MarkerFoldInput) markerReviewPairs {
+	live := make(map[string]bool, len(in.LiveReviewTasks))
+	for _, id := range in.LiveReviewTasks {
+		live[id] = true
+	}
+	type pair struct{ task, job string }
+	seen := map[pair]bool{}
+	var out markerReviewPairs
+	for _, order := range in.OpenReviewOrders {
+		key := pair{order.TaskID, order.JobID}
+		if order.JobID == "" || !live[order.TaskID] || seen[key] {
+			continue
+		}
+		seen[key] = true
+		out.tasks = append(out.tasks, order.TaskID)
+		out.jobs = append(out.jobs, order.JobID)
+	}
+	return out
+}
+
+// markerWideNeeds says which wide rows the folds can act on, given the
+// narrow rows of the page.
+//
+// Submissions: store.LatestForgeFailure reads a work_order.updated event only
+// to learn which head a merge failure belongs to and whether a later
+// submission replaced that head. Both need a merge.failed event, so a task
+// without one reads no update. A merge.failed row counts whatever its
+// payload holds.
+//
+// Claims: store.UserRequestChangesPending is true exactly when no implement
+// claim follows the task's last user change request. A claim before that
+// request cannot change the answer, so each task reads its claims from the
+// instant of its own last user change request on, and a task without one
+// reads none. A claim at that same instant is read too; the fold orders it by
+// (at, id). The request is tested with the fold's own decoder
+// (store.MarkerEventFoldable), so a bounce that only resembles one never
+// sets or moves the instant.
+type markerWideNeeds struct {
+	submissionTasks []string
+	claims          []markerClaimNeed
+}
+
+// markerClaimNeed is one task whose claims at or after since the request
+// fold can act on.
+type markerClaimNeed struct {
+	taskID string
+	since  time.Time
+}
+
+func markerWideNeedsOf(in store.MarkerFoldInput, rows []store.MarkerFoldRow) markerWideNeeds {
+	failed := map[string]bool{}
+	requested := map[string]time.Time{}
+	for _, row := range rows {
+		switch row.Event.Kind {
+		case "merge.failed":
+			failed[row.Event.TaskID] = true
+		case "pipeline.bounced":
+			if at, ok := requested[row.Event.TaskID]; store.MarkerEventFoldable(row.Event) && (!ok || row.Event.At.After(at)) {
+				requested[row.Event.TaskID] = row.Event.At
+			}
+		}
+	}
+	var needs markerWideNeeds
+	seen := map[string]bool{}
+	// The page order keeps the bound lists stable.
+	for _, id := range in.Page {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if failed[id] {
+			needs.submissionTasks = append(needs.submissionTasks, id)
+		}
+		if at, ok := requested[id]; ok {
+			needs.claims = append(needs.claims, markerClaimNeed{taskID: id, since: at})
+		}
+	}
+	return needs
+}
+
+// markerFoldEvents turns the rows of every pass into fold inputs: it leaves
+// out each bounce and update the folds cannot act on, using the folds' own
+// decoders (store.MarkerEventFoldable), keeps the first row of each task and
+// event ID, and orders the events by (at, id), the ledger order the folds
+// require. The lifecycle pass and the request claim pass can both select one
+// claim; the folds read it once.
+func markerFoldEvents(rows []store.MarkerFoldRow) []core.Event {
+	type key struct {
+		taskID string
+		id     int64
+	}
+	seen := make(map[key]bool, len(rows))
+	out := make([]core.Event, 0, len(rows))
+	for _, row := range rows {
+		k := key{taskID: row.Event.TaskID, id: row.Event.ID}
+		if seen[k] || !store.MarkerEventFoldable(row.Event) {
+			continue
+		}
+		seen[k] = true
+		out = append(out, row.Event)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].At.Equal(out[j].At) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].At.Before(out[j].At)
+	})
+	return out
+}
+
+// markerFoldQuerier is the query method of a pool or a transaction.
+type markerFoldQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func markerFoldScan(ctx context.Context, q markerFoldQuerier, query string, args []any) ([]store.MarkerFoldRow, error) {
+	rows, err := q.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +309,10 @@ func (s *Store) markerFoldScan(ctx context.Context, query string, args []any) ([
 		}
 		out = append(out, row)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // The rest of this file is the PostgreSQL activity-marker fold read. The backend owns all of
@@ -61,22 +322,22 @@ func (s *Store) markerFoldScan(ctx context.Context, query string, args []any) ([
 
 func markerPlaceholder(n int) string { return fmt.Sprintf("$%d", n) }
 
-// markerScope is the FROM and WHERE clause of the read: the events of the
-// workspace's page tasks, or of every task when the page is empty.
-func markerScope(b *markerBinder, ws string, page []string) string {
-	workspace, tasks := b.bind(ws), b.bind(emptyIfNil(page))
+// markerScope is the FROM and WHERE clause of a pass: the events of the
+// listed tasks of the workspace. The page is concrete, so the task list
+// lets PostgreSQL seek the (task_id, kind, at, id) index of migration 097.
+func markerScope(b *markerBinder, ws string, tasks []string) string {
 	return `FROM events e JOIN tasks t ON t.id=e.task_id
-		WHERE t.workspace_id=` + workspace + `
-		AND (cardinality(` + tasks + `::text[])=0 OR t.id=ANY(` + tasks + `::text[]))`
+		WHERE t.workspace_id=` + b.bind(ws) + ` AND e.task_id=ANY(` + b.bind(emptyIfNil(tasks)) + `::text[])`
 }
+
+// markerFoldColumns are the result columns of the narrow and wide passes:
+// the compact event and no claim left out.
+const markerFoldColumns = `e.id,e.task_id,COALESCE(e.job_id,'') AS job_id,e.kind,` + markerCompact + ` AS event_payload,e.at AS event_at,0 AS dropped,0 AS dropped_implement,0 AS future_dropped`
 
 // markerCompact is the compact payload column: snapshot bodies are not
 // marker inputs and never cross the connection.
 const markerCompact = compactEventPayloadColumn
 
-func markerInList(b *markerBinder, col string, values []string) string {
-	return col + "=ANY(" + b.bind(values) + "::text[])"
-}
 func markerInt(placeholder string) string { return placeholder + "::bigint" }
 func markerText(json string) string       { return "(" + json + ")::text" }
 
@@ -122,13 +383,6 @@ const markerArgToken = "\x00"
 func (b *markerBinder) bind(value any) string {
 	b.values = append(b.values, value)
 	return markerArgToken + strconv.Itoa(len(b.values)-1) + markerArgToken
-}
-
-func (b *markerBinder) in(col string, values []string) string {
-	if len(values) == 0 {
-		return "1=0"
-	}
-	return markerInList(b, col, values)
 }
 
 func (b *markerBinder) finish(query string) (string, []any) {
@@ -197,176 +451,134 @@ func markerProjectedPayload() string {
 	return "CASE " + strings.Join(branches, " ") + " ELSE event_payload END"
 }
 
-// markerRowsSQL is the marker_rows common table expression: the compact
-// rows each fold can act on, with their top-level key lists. A bounce only
-// from user-request-changes, an update only for an implement order
-// submitted, every forge kind, the review lifecycle and review-round kinds
-// of review tasks, and these claims and renewals:
-//
-//   - A task without an open review order: every claim that may name the
-//     implement stage, for the request fold.
-//   - A task with an open review order: the claims and renewals recorded on
-//     the jobs of the open review orders (store.MarkerReviewJobs), for the
-//     review folds, and the claims that may name the implement stage from
-//     the task's request fence on, for the request fold
-//     (markerRequestFencesSQL). A claim or a renewal belongs to a review
-//     order only through its job, so no review fold reads one of another
-//     job.
-//
-// The tests read the payload text, so a row Go might decode as selected is
-// kept.
-func markerRowsSQL(b *markerBinder, in store.MarkerFoldInput) string {
-	forge := store.MarkerForgePageKinds()
-	review := append([]string{"work_order.released", "review.completed", "review.accepted", "task.setup.changed"}, store.MarkerReviewRoundKinds...)
-	candidates := append(append([]string{"pipeline.bounced", "work_order.updated", "work_order.claimed", "work_order.lease_renewed"}, review...), forge...)
-	implement := markerMayEqual("stage", string(core.StageImplement))
-	claims := `(kind='work_order.claimed' AND ` + implement + `)`
-	fences := ""
-	if len(in.LiveReviewTasks) > 0 {
-		reviewJobs := b.in("job_id", store.MarkerReviewJobs(in.OpenReviewOrders))
-		live := b.in("task_id", in.LiveReviewTasks)
-		claims = `(kind='work_order.claimed' AND NOT ` + live + ` AND ` + implement + `)
-			OR (kind='work_order.claimed' AND ` + live + ` AND ` + reviewJobs + `)
-			OR (kind='work_order.claimed' AND ` + live + ` AND ` + implement + `
-				AND EXISTS (SELECT 1 FROM request_fences f WHERE f.task_id=folded_rows.task_id AND folded_rows.event_at>=f.fence))`
-		fences = markerRequestFencesSQL(b, in) + `,
-		`
-	}
-	return fences + `scoped_rows AS (
-			SELECT e.id,e.task_id,COALESCE(e.job_id,'') AS job_id,e.kind,` + markerCompact + ` AS event_payload,e.at AS event_at
-			` + markerScope(b, in.Workspace, in.Page) + `
-			AND e.kind IN (` + markerQuotedSQL(candidates) + `)
-		),
-		keyed_rows AS (SELECT id,task_id,job_id,kind,event_payload,event_at,` + markerKeys("event_payload") + ` AS k_text FROM scoped_rows),
-		folded_rows AS (SELECT id,task_id,job_id,kind,event_payload,event_at,k_text,` + markerLower("k_text") + ` AS k_lower FROM keyed_rows),
-		marker_rows AS (
-			SELECT id,task_id,job_id,kind,event_payload,event_at,k_text,k_lower FROM folded_rows
-			WHERE (kind='pipeline.bounced' AND ` + markerMayEqual("source", store.UserRequestChangesSource) + `)
-			OR (kind='work_order.updated' AND ` + implement + ` AND ` + markerMayEqual("state", string(core.WorkOrderSubmitted)) + `)
-			OR ` + claims + `
-			OR kind IN (` + markerQuotedSQL(forge) + `)
-			OR (kind IN (` + markerQuotedSQL(review) + `) AND ` + b.in("task_id", in.ReviewTasks) + `)
-			OR (kind='work_order.lease_renewed' AND ` + b.in("task_id", in.LiveReviewTasks) + ` AND ` + b.in("job_id", store.MarkerReviewJobs(in.OpenReviewOrders)) + `)
-		)`
-}
-
-// markerRequestFencesSQL is the request_fences common table expression: one
-// row per task with an open review order and a bounce that may be a user
-// change request, with the instant from which the request fold can read its
-// claims. store.UserRequestChangesPending is true exactly when no implement
-// claim follows the task's last user change request, so a claim before that
-// request cannot change the answer.
-//
-// The fence is the latest bounce that the database proves Go reads as a user
-// change request: an unambiguous source key whose string value is the
-// source. That bounce is a genuine request, so the last genuine request is
-// at it or later, and a later bounce that is only a candidate does not move
-// the fence. A task whose candidates the database cannot prove takes its
-// earliest candidate, which is at or before any genuine request among them.
-// The bounces themselves still reach the fold (markerRowsSQL), so the fold
-// decides each one, and a claim at the fence instant is read: the fold
-// orders it by (at, id). A task without a candidate has no fence and reads
-// no request claim, because the fold reads no request.
-func markerRequestFencesSQL(b *markerBinder, in store.MarkerFoldInput) string {
-	source := "'" + store.UserRequestChangesSource + "'"
-	proven := "COALESCE(" + markerKeyUnambiguous("source") + " AND " + markerIsString(markerField("event_payload", "source")) +
-		" AND " + markerFieldText("event_payload", "source") + "=" + source + ",false)"
-	return `request_bounces AS (
-			SELECT task_id,event_at,event_payload,k_text,` + markerLower("k_text") + ` AS k_lower FROM (
-				SELECT task_id,event_at,event_payload,` + markerKeys("event_payload") + ` AS k_text FROM (
-					SELECT e.task_id,e.at AS event_at,` + markerCompact + ` AS event_payload
-					` + markerScope(b, in.Workspace, in.Page) + `
-					AND e.kind='pipeline.bounced' AND ` + markerInList(b, "e.task_id", in.LiveReviewTasks) + `
-				) scoped_bounces
-			) keyed_bounces
-		),
-		request_fences AS (
-			SELECT task_id,COALESCE(MAX(CASE WHEN ` + proven + ` THEN event_at END),MIN(event_at)) AS fence
-			FROM request_bounces WHERE ` + markerMayEqual("source", store.UserRequestChangesSource) + `
-			GROUP BY task_id
-		)`
-}
-
-// markerFoldQuery is the activity-marker fold read of one page of tasks. It
-// selects the rows each fold can act on (markerRowsSQL), keeps one claim per
-// order where the folds read only the newest, and sends each payload's fold
-// keys where the database proves Go decodes them the same
+// markerFoldQuery is the narrow pass of the activity-marker fold read:
+// every forge kind and every bounce of the page's tasks, and the review
+// lifecycle and review-round kinds of its review tasks. It selects by
+// workspace, task, and kind alone and tests no payload, so no candidate is
+// decompressed or decoded in the database. Go keeps of the bounces only a
+// user change request (store.MarkerEventFoldable). It selects no
+// work_order.updated event, no claim, and no renewal: the lifecycle pass and
+// the wide passes own those. The review kinds stay for a task whose review
+// orders are all closed: the review folds still read its releases,
+// completed and accepted reviews, setup changes, and review rounds
 // (component-web-task-surfaces invariant 19).
 //
-// Renewals: the last valid renewal for diagnostics and the earliest future
-// renewal for the horizon; only the simple renewal payload the store writes
-// is eligible, and other shapes keep their complete history.
-//
-// Claims: an older claim of the same task and job is left out when no fold
-// can read it. Without an open review order, the newest claim of the job
-// supersedes it when that claim decodes. With one, the claim must also have
-// an unambiguous lease key, and either hold no lease after now or not be the
-// job's earliest claim with a lease after now. A claim belongs to a review
-// order only through its job (store.MarkerReviewJobs), so a claim can name
-// no review order of another job. The newest claim carries dropped, the number left out,
-// and dropped_implement, how many of those may name the implement stage; the
-// earliest future claim carries future_dropped, how many claims with a
-// later future lease were left out. The caller decodes those claims and
-// reads the page again with KeepAllClaims when they do not supersede them
-// (store.MarkerClaimBackfill).
-//
-// The result columns are id, task_id, job_id, kind, event_payload, event_at,
-// dropped, dropped_implement, and future_dropped, ordered by event_at and id.
+// The result columns of every pass are id, task_id, job_id, kind,
+// event_payload, event_at, dropped, dropped_implement, and future_dropped.
+// The narrow and wide passes send the compact payload whole, so a payload
+// with unusual JSON decodes in Go exactly as the full ledger's does.
 func markerFoldQuery(in store.MarkerFoldInput) (string, []any) {
 	b := &markerBinder{}
+	forge := store.MarkerForgePageKinds()
+	review := append([]string{"work_order.released", "review.completed", "review.accepted", "task.setup.changed"}, store.MarkerReviewRoundKinds...)
+	page := append([]string{"pipeline.bounced"}, forge...)
+	kinds := `e.kind IN (` + markerQuotedSQL(page) + `)`
+	if len(in.ReviewTasks) > 0 {
+		kinds = `(` + kinds + ` OR (e.kind IN (` + markerQuotedSQL(review) + `) AND e.task_id=ANY(` + b.bind(in.ReviewTasks) + `::text[])))`
+	}
+	return b.finish(`SELECT ` + markerFoldColumns + `
+		` + markerScope(b, in.Workspace, in.Page) + `
+		AND ` + kinds)
+}
+
+// markerSubmissionQuery reads every work_order.updated event of the listed
+// tasks, which have a merge failure (markerWideNeeds). It tests no payload;
+// Go keeps only an implement order submitted with a head
+// (store.MarkerEventFoldable). tasks must not be empty.
+func markerSubmissionQuery(ws string, tasks []string) (string, []any) {
+	b := &markerBinder{}
+	return b.finish(`SELECT ` + markerFoldColumns + `
+		` + markerScope(b, ws, tasks) + `
+		AND e.kind='work_order.updated'`)
+}
+
+// markerRequestClaimQuery reads the claims of the listed tasks, each at or
+// after its own instant (markerWideNeeds). The tasks and instants bind as
+// two parallel typed lists. It tests no payload: the fold itself tells an
+// implement claim from any other. It leaves no claim of that span out, so
+// the claim read-back never applies to these rows. needs must not be empty.
+func markerRequestClaimQuery(ws string, needs []markerClaimNeed) (string, []any) {
+	b := &markerBinder{}
+	tasks := make([]string, len(needs))
+	since := make([]time.Time, len(needs))
+	for i, need := range needs {
+		tasks[i], since[i] = need.taskID, need.since.UTC()
+	}
+	return b.finish(`SELECT ` + markerFoldColumns + `
+		FROM events e JOIN tasks t ON t.id=e.task_id
+		JOIN unnest(` + b.bind(tasks) + `::text[],` + b.bind(since) + `::timestamptz[]) AS f(task_id,fence) ON f.task_id=e.task_id
+		WHERE t.workspace_id=` + b.bind(ws) + ` AND e.kind='work_order.claimed' AND e.at>=f.fence`)
+}
+
+// markerLifecycleQuery is the lifecycle pass: the claims and renewals that
+// the page's tasks recorded on the jobs of their open review orders, bound
+// as task and job pairs (markerReviewPairsOf). pairs must not be empty. It
+// keeps one claim per job where the folds read only the newest, and the
+// renewals the review folds read (component-web-task-surfaces invariant 19).
+//
+// A claim or a renewal of any other job, or of none, is not selected: each
+// belongs to an order only through its job (store.MarkerReviewJobs), so the
+// review folds over the selected rows equal the review folds over every
+// claim and renewal of the task. The request fold reads the task's claims
+// from the request claim pass (markerWideNeeds).
+//
+// scoped_rows is materialized after the column predicates (workspace, task
+// and job pair, and kind) and before any payload test, so the tests below
+// meet only those rows.
+//
+// Renewals: of each job, the last valid renewal for diagnostics and the
+// earliest future renewal for the horizon; only the simple renewal payload
+// the store writes is eligible, and other shapes keep their complete
+// history.
+//
+// Claims: an older claim of a job is left out only when its lease key is
+// unambiguous and it holds no lease after now or is not the job's earliest
+// claim with a lease after now. The newest claim carries dropped, the number
+// left out, and dropped_implement, how many of those may name the implement
+// stage; the earliest future claim carries future_dropped, how many claims
+// with a later future lease were left out. The caller decodes those claims
+// and reads the selection again with KeepAllClaims when they do not
+// supersede them (store.MarkerClaimBackfill).
+//
+// Each payload whose fold keys the database proves Go decodes the same is
+// sent as those keys (markerProjectedPayload); a claim keeps its compact
+// payload.
+func markerLifecycleQuery(in store.MarkerFoldInput, pairs markerReviewPairs) (string, []any) {
+	b := &markerBinder{}
 	const carry = "id,task_id,job_id,kind,event_payload,event_at,k_text,k_lower"
-	const counted = `counted_claims AS (
-			SELECT ` + carry + `,claim_rank,reducible,horizon_claim,
-				SUM(CASE WHEN claim_rank>1 AND reducible=1 THEN 1 ELSE 0 END) OVER (PARTITION BY task_id,job_id) AS dropped,
-				SUM(CASE WHEN claim_rank>1 AND reducible=1 AND maybe_implement=1 THEN 1 ELSE 0 END) OVER (PARTITION BY task_id,job_id) AS dropped_implement,
-				SUM(CASE WHEN claim_rank>1 AND reducible=1 AND future_lease=1 THEN 1 ELSE 0 END) OVER (PARTITION BY task_id,job_id) AS future_dropped
-			FROM ranked_claims
-		)`
-	const keptClaims = `SELECT ` + carry + `,
-				CASE WHEN claim_rank=1 THEN dropped ELSE 0 END,CASE WHEN claim_rank=1 THEN dropped_implement ELSE 0 END,
-				CASE WHEN horizon_claim=1 THEN future_dropped ELSE 0 END
-			FROM counted_claims WHERE claim_rank=1 OR reducible=0`
-	var query string
-	if len(in.LiveReviewTasks) == 0 {
-		// Without an open review order no fold reads a lease: no renewal is
-		// selected, and every selected claim may name the implement stage,
-		// so only the newest claim of each job can matter while it decodes.
-		query = `WITH ` + markerRowsSQL(b, in) + `,
-		ranked_claims AS (
-			SELECT ` + carry + `,
-				ROW_NUMBER() OVER (PARTITION BY task_id,job_id ORDER BY event_at DESC,id DESC) AS claim_rank,
-				` + markerReducibleOrNone(in, "CASE WHEN job_id<>'' THEN 1 ELSE 0 END") + ` AS reducible,
-				1 AS maybe_implement,0 AS future_lease,0 AS horizon_claim
-			FROM marker_rows WHERE kind='work_order.claimed'
+	rows := `review_jobs AS (SELECT task_id,job_id FROM unnest(` + b.bind(pairs.tasks) + `::text[],` + b.bind(pairs.jobs) + `::text[]) AS j(task_id,job_id)),
+		scoped_rows AS MATERIALIZED (
+			SELECT e.id,e.task_id,e.job_id,e.kind,` + markerCompact + ` AS event_payload,e.at AS event_at
+			FROM events e JOIN tasks t ON t.id=e.task_id
+			JOIN review_jobs j ON j.task_id=e.task_id AND j.job_id=e.job_id
+			WHERE t.workspace_id=` + b.bind(in.Workspace) + `
+			AND e.kind IN ('work_order.claimed','work_order.lease_renewed')
 		),
-		` + counted + `,
-		kept AS (
-			SELECT ` + carry + `,0 AS dropped,0 AS dropped_implement,0 AS future_dropped FROM marker_rows
-			WHERE kind<>'work_order.claimed'
-			UNION ALL
-			` + keptClaims + `
-		)
-`
-	} else {
-		// One lease decoder serves renewals and claims. Only the simple
-		// renewal payload the store writes is eligible for the renewal
-		// reduction; other renewal shapes keep their complete history. Go
-		// decodes a claim's lease only when the whole work order decodes, so
-		// an invalid lease, a missing one, or the zero time never lowers the
-		// horizon, and lease_ok=1 is exactly Go's non-zero decode.
-		const attemptField = `"attempt_id"[[:space:]]*:[[:space:]]*"[^"]*"`
-		const leaseField = `"lease_expires_at"[[:space:]]*:[[:space:]]*"[0-9T:Z+.,-]+"`
-		const comma = `[[:space:]]*,[[:space:]]*`
-		const renewalShape = `^[[:space:]]*[{][[:space:]]*(` + attemptField + comma + leaseField + `|` + leaseField + `(` + comma + attemptField + `){0,1})[[:space:]]*[}][[:space:]]*$`
-		leaseString := markerIsString(markerField("event_payload", "lease_expires_at"))
-		instants := markerLeaseInstantSQL(`SELECT `+carry+`,
+		keyed_rows AS (SELECT id,task_id,job_id,kind,event_payload,event_at,` + markerKeys("event_payload") + ` AS k_text FROM scoped_rows),
+		marker_rows AS (SELECT id,task_id,job_id,kind,event_payload,event_at,k_text,` + markerLower("k_text") + ` AS k_lower FROM keyed_rows)`
+	// One lease decoder serves renewals and claims. Only the simple renewal
+	// payload the store writes is eligible for the renewal reduction; other
+	// renewal shapes keep their complete history. Go decodes a claim's lease
+	// only when the whole work order decodes, so an invalid lease, a missing
+	// one, or the zero time never lowers the horizon, and lease_ok=1 is
+	// exactly Go's non-zero decode.
+	const attemptField = `"attempt_id"[[:space:]]*:[[:space:]]*"[^"]*"`
+	const leaseField = `"lease_expires_at"[[:space:]]*:[[:space:]]*"[0-9T:Z+.,-]+"`
+	const comma = `[[:space:]]*,[[:space:]]*`
+	const renewalShape = `^[[:space:]]*[{][[:space:]]*(` + attemptField + comma + leaseField + `|` + leaseField + `(` + comma + attemptField + `){0,1})[[:space:]]*[}][[:space:]]*$`
+	leaseString := markerIsString(markerField("event_payload", "lease_expires_at"))
+	instants := markerLeaseInstantSQL(`SELECT `+carry+`,
 			`+markerFieldText("event_payload", "lease_expires_at")+` AS lease_text,
 			CASE WHEN kind='work_order.claimed' AND `+leaseString+` THEN 1
 				WHEN kind='work_order.lease_renewed' AND `+markerText("event_payload")+` `+markerRegexOp+` '`+renewalShape+`' AND `+leaseString+` THEN 1
 				ELSE 0 END AS lease_string
-			FROM marker_rows WHERE kind IN ('work_order.lease_renewed','work_order.claimed')`, carry)
-		const future = `(lease_sec>now_sec OR (lease_sec=now_sec AND lease_nanos>now_nanos))`
-		query = `WITH ` + markerRowsSQL(b, in) + `,
+			FROM marker_rows`, carry)
+	const future = `(lease_sec>now_sec OR (lease_sec=now_sec AND lease_nanos>now_nanos))`
+	reducible := "0"
+	if !in.KeepAllClaims {
+		reducible = `CASE WHEN job_id<>'' AND lease_key=1 AND (future_lease=0 OR claim_horizon_rank>1) THEN 1 ELSE 0 END`
+	}
+	query := `WITH ` + rows + `,
 		marker_clock AS (SELECT ` + markerInt(b.bind(in.Now.Unix())) + ` AS now_sec,` + markerInt(b.bind(int64(in.Now.Nanosecond()))) + ` AS now_nanos),
 		lease_instants AS (SELECT ` + carry + `,lease_ok,lease_sec,lease_nanos,now_sec,now_nanos FROM (` + instants + `) decoded CROSS JOIN marker_clock),
 		ranked_renewals AS (
@@ -393,48 +605,28 @@ func markerFoldQuery(in store.MarkerFoldInput) (string, []any) {
 		),
 		ranked_claims AS (
 			SELECT ` + carry + `,claim_rank,future_lease,
-				` + markerLiveReducible(b, in) + ` AS reducible,
+				` + reducible + ` AS reducible,
 				CASE WHEN ` + markerMayEqual("stage", string(core.StageImplement)) + ` THEN 1 ELSE 0 END AS maybe_implement,
 				CASE WHEN claim_horizon_rank=1 AND future_lease=1 AND lease_key=1 THEN 1 ELSE 0 END AS horizon_claim
 			FROM ordered_claims
 		),
-		` + counted + `,
+		counted_claims AS (
+			SELECT ` + carry + `,claim_rank,reducible,horizon_claim,
+				SUM(CASE WHEN claim_rank>1 AND reducible=1 THEN 1 ELSE 0 END) OVER (PARTITION BY task_id,job_id) AS dropped,
+				SUM(CASE WHEN claim_rank>1 AND reducible=1 AND maybe_implement=1 THEN 1 ELSE 0 END) OVER (PARTITION BY task_id,job_id) AS dropped_implement,
+				SUM(CASE WHEN claim_rank>1 AND reducible=1 AND future_lease=1 THEN 1 ELSE 0 END) OVER (PARTITION BY task_id,job_id) AS future_dropped
+			FROM ranked_claims
+		),
 		kept AS (
-			SELECT ` + carry + `,0 AS dropped,0 AS dropped_implement,0 AS future_dropped FROM marker_rows
-			WHERE kind NOT IN ('work_order.lease_renewed','work_order.claimed')
-			UNION ALL
-			SELECT ` + carry + `,0,0,0 FROM ranked_renewals
+			SELECT ` + carry + `,0 AS dropped,0 AS dropped_implement,0 AS future_dropped FROM ranked_renewals
 			WHERE lease_ok=0 OR latest_rank=1 OR (horizon_rank=1 AND ` + future + `)
 			UNION ALL
-			` + keptClaims + `
+			SELECT ` + carry + `,
+				CASE WHEN claim_rank=1 THEN dropped ELSE 0 END,CASE WHEN claim_rank=1 THEN dropped_implement ELSE 0 END,
+				CASE WHEN horizon_claim=1 THEN future_dropped ELSE 0 END
+			FROM counted_claims WHERE claim_rank=1 OR reducible=0
 		)
-`
-	}
-	query += `		SELECT id,task_id,job_id,kind,` + markerProjectedPayload() + ` AS event_payload,event_at,dropped,dropped_implement,future_dropped
-		FROM kept ORDER BY event_at,id`
+		SELECT id,task_id,job_id,kind,` + markerProjectedPayload() + ` AS event_payload,event_at,dropped,dropped_implement,future_dropped
+		FROM kept`
 	return b.finish(query)
-}
-
-// markerReducibleOrNone is the claim reduction rule, or no reduction when the
-// read must keep every claim: a read-back after store.MarkerClaimBackfill
-// reruns the whole page in one statement, so every fold input comes from one
-// snapshot.
-func markerReducibleOrNone(in store.MarkerFoldInput, rule string) string {
-	if in.KeepAllClaims {
-		return "0"
-	}
-	return rule
-}
-
-// markerLiveReducible is the claim reduction rule of a page with an open
-// review order: an older claim of a job of a task with one is left out only
-// when its lease key is unambiguous and it holds no lease after now or is
-// not the job's earliest future claim.
-func markerLiveReducible(b *markerBinder, in store.MarkerFoldInput) string {
-	if in.KeepAllClaims {
-		return "0"
-	}
-	return `CASE WHEN job_id<>'' AND (NOT (` + b.in("task_id", in.LiveReviewTasks) + `) OR (lease_key=1
-					AND (future_lease=0 OR claim_horizon_rank>1)))
-					THEN 1 ELSE 0 END`
 }
