@@ -279,3 +279,29 @@ func TestTaskShowPrintsPlanState(t *testing.T) {
 		t.Fatalf("task show output lacks plan_state:\n%s", output)
 	}
 }
+
+// TestTaskCloseWithoutReason covers a cancellation with no --reason: the
+// command posts a blank reason, so the server records the reason code
+// `cancelled`, and it reports the cancelled task
+// (req-task-lifecycle-and-queue AC-8.2; component-task-lifecycle invariant 31).
+func TestTaskCloseWithoutReason(t *testing.T) {
+	capture := planCaptureServer(t, http.StatusOK, core.Task{ID: "task-1", State: core.TaskClosed})
+	output, err := runTaskRoot(t, "", "task", "close", "task-1")
+	if err != nil {
+		t.Fatalf("task close: %v\n%s", err, output)
+	}
+	requests := capture.all()
+	if len(requests) != 1 {
+		t.Fatalf("requests = %+v", requests)
+	}
+	request := requests[0]
+	if request.Method != http.MethodPost || request.Path != "/v1/tasks/task-1/close" {
+		t.Fatalf("request = %s %s", request.Method, request.Path)
+	}
+	if reason, ok := request.Body["reason"].(string); len(request.Body) != 1 || !ok || reason != "" {
+		t.Fatalf(`body = %v, want {"reason":""}`, request.Body)
+	}
+	if output != "cancelled task task-1 (state closed)\n" {
+		t.Fatalf("output = %q", output)
+	}
+}
