@@ -19,6 +19,50 @@ import { nextActionQueryKey, nextActionsQueryKey } from './use-next-actions'
 // The choices whose effects a recovery decision prints under its row.
 const effectChoiceIds = new Set(['recover', 'start_over'])
 
+// The refusals the routes behind a recovery decision's choices answer, by
+// their text, and the condition each states in plain words. The routes answer
+// plain text with no error code, and the text can name a work order or task
+// ID. Recover posts to the work-order recover route, Redispatch and a parked
+// task's Recover to the task redispatch route, and Close to the task close
+// route; Start over opens its own dialog and Change policy is not sent from
+// this page (req-operator-next-action AC-1.4, AC-1.9; component-next-action
+// invariant 41).
+const recoveryRefusals: [RegExp, string][] = [
+  // core.WorkOrderRecoverStateRefusal
+  [
+    /is not released, expired, or retry-suppressed/,
+    'Conveyor can recover this work order only after it is released, expires, or has its retries paused.',
+  ],
+  // workorder.Service.Recover, a pending plan revision
+  [
+    /awaits the pending plan-revision decision/,
+    'Conveyor cannot recover this work order while the task waits for a plan revision decision.',
+  ],
+  // RecoverWorkOrderCommand, a concurrent change
+  [/changed during recovery/, 'The work order changed while Conveyor recovered it.'],
+  // workorder.Service.Recover, no request ID
+  [/recovery request_id is required/, 'The recovery request was incomplete.'],
+  // core.TaskRedispatchActiveRefusal
+  [/^task is already active$/, 'This task is already running, so Conveyor cannot put it back in the queue.'],
+  // core.TaskRedispatchPlanRevisionRefusal
+  [/waiting at the plan-revision decision gate/, 'This task waits for a plan revision decision.'],
+  // core.TaskRedispatchPlanRevisionUnreadableRefusal and store.ErrPlanRevisionGateUnreadable
+  [
+    /unreadable plan-revision request|plan-revision gate is unreadable/,
+    'Conveyor cannot read the plan revision request of this task.',
+  ],
+  // core.TaskHeldByWorkOrderRefusal
+  [/stage is held by a work order/, 'A work order holds the stage of this task. Recover that work order instead.'],
+  // core.TaskRedispatchNoStageRefusal
+  [/has no decided next stage/, 'This task has no next stage to go back to.'],
+  // store.ErrTaskTerminal
+  [/task is already terminal/, 'This task is already closed or merged.'],
+  // core.ErrInvalidTransition
+  [/^invalid \S+ transition from/, 'The current state of this task does not allow this choice.'],
+  // store.ErrNotFound
+  [/resource not found/, 'Conveyor cannot find this work order or task.'],
+]
+
 // Every choice button shares one height and one class, so a disabled choice
 // never changes the row's alignment; `choiceButtonClass` is exported for the
 // merge-at-gate button, which renders in the same row.
@@ -341,12 +385,18 @@ export function NextActionChoices({
       )}
       {mutation.error != null && (
         <p className="text-xs text-failure">
-          {/* A recovery decision's 409 is the route's refusal text, which names
-              the work order ("work order … is not released …"). The card
-              refetches on a 409 and states the reason in plain words instead
-              (req-operator-next-action AC-1.9; component-next-action invariant 41). */}
-          {effects && mutation.error instanceof GateMutationError && mutation.error.status === 409
-            ? 'Conveyor did not record this choice because the task changed. The card now shows the current state.'
+          {/* On a recovery decision the route's refusal can name a work order
+              or task ID, so the card states the refused condition in plain
+              words from recoveryRefusals. An unmatched 409 states a generic
+              refusal, and any other unmatched failure keeps its message. The
+              card still refetches on a 409 and never retries the choice
+              (req-operator-next-action AC-1.4, AC-1.9; component-next-action
+              invariant 41; component-web-task-surfaces invariant 46). */}
+          {effects && mutation.error instanceof GateMutationError
+            ? (recoveryRefusals.find(([pattern]) => pattern.test((mutation.error as GateMutationError).message))?.[1] ??
+              (mutation.error.status === 409
+                ? 'Conveyor refused this choice in the current state of the task. The card now shows that state.'
+                : errorMessage(mutation.error, 'Could not record this choice.')))
             : errorMessage(mutation.error, 'Could not record this choice.')}
         </p>
       )}

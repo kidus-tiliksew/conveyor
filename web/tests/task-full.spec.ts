@@ -2322,22 +2322,110 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       }
     }
   }
-  // A refused Recover answers 409 with the route's refusal text, which names
-  // the order. The card states the refusal in plain words instead.
-  await page.route('**/v1/work-orders/*/recover*', (route) =>
-    route.fulfill({
-      status: 409,
-      body: 'work order attempt-recovery-implement-1 is not released, expired, or retry-suppressed',
-    }),
-  )
-  await page.goto('/w/demo/tasks/released-diagnostic/full')
-  await nextActionBox(page).locator('[data-choice="recover"]').click()
-  await expect(nextActionBox(page).locator('.text-failure')).toHaveText(
-    'Conveyor did not record this choice because the task changed. The card now shows the current state.',
-  )
-  await expectNoNextActionOmissions(nextActionBox(page), {
-    identifiers: ['attempt-recovery-implement-1', 'is not released'],
-  })
+  // A refused choice answers 409 with the route's refusal text, which can
+  // name the order or the task. The card states the refused condition in
+  // plain words, refetches, and sends the choice once (req-operator-next-action
+  // AC-1.4, AC-1.9; component-web-task-surfaces invariant 46). Recover on a
+  // stalled card posts to the work-order route; Recover on a parked card posts
+  // to the task redispatch route.
+  const order = 'attempt-recovery-implement-1'
+  const workOrderRoute = '**/v1/work-orders/*/recover*'
+  const redispatchRoute = '**/v1/tasks/*/redispatch*'
+  const refusals = [
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} is not released, expired, or retry-suppressed`,
+      reason: 'Conveyor can recover this work order only after it is released, expires, or has its retries paused.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered while task released-diagnostic awaits the pending plan-revision decision; use the plan-revision decision gate`,
+      reason: 'Conveyor cannot recover this work order while the task waits for a plan revision decision.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} changed during recovery`,
+      reason: 'The work order changed while Conveyor recovered it.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order}: resource not found`,
+      reason: 'Conveyor cannot find this work order or task.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task is already active',
+      reason: 'This task is already running, so Conveyor cannot put it back in the queue.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task stage is held by a work order; redispatch or recover the work order instead',
+      reason: 'A work order holds the stage of this task. Recover that work order instead.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task is waiting at the plan-revision decision gate; record the plan-revision decision instead',
+      reason: 'This task waits for a plan revision decision.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task has no decided next stage; record an explicit review redirect instead',
+      reason: 'This task has no next stage to go back to.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'invalid task transition from "parked" with command "task.recover"',
+      reason: 'The current state of this task does not allow this choice.',
+    },
+    // The dashboard's error decoder drops text that holds an angle bracket,
+    // such as a transition's allowed list, so that refusal reads generically.
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'invalid task transition from "parked" with command "task.recover" (allowed: task.cancel->closed)',
+      reason: 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task is already terminal',
+      reason: 'This task is already closed or merged.',
+    },
+    // A refusal with no mapped condition keeps a plain generic reason.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} hit an unlisted refusal`,
+      reason: 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
+    },
+  ]
+  for (const refusal of refusals) {
+    let posts = 0
+    await page.route(refusal.route, (route) => {
+      posts++
+      return route.fulfill({ status: 409, body: `${refusal.body}\n` })
+    })
+    await page.goto(`/w/demo/tasks/${refusal.task}/full`)
+    const box = nextActionBox(page)
+    const activityReads = detailRequestCounts.get(refusal.task) ?? 0
+    await box.locator('[data-choice="recover"]').click()
+    await expect(box.locator('p.text-failure'), refusal.body).toHaveText(refusal.reason)
+    await expect.poll(() => detailRequestCounts.get(refusal.task) ?? 0, refusal.body).toBeGreaterThan(activityReads)
+    expect(posts, refusal.body).toBe(1)
+    await expectNoNextActionOmissions(box, {
+      identifiers: [order, refusal.body, 'POST', '/v1/', 'released-diagnostic awaits'],
+    })
+    await page.unroute(refusal.route)
+  }
 })
 
 // A released checkpoint order's report reads in its recovery card. The
