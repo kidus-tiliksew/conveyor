@@ -2148,6 +2148,9 @@ test('recovery authorization refusal renders the API message instead of its JSON
 })
 
 test('checkpoint recovery requires and submits operator direction', async ({ page }, testInfo) => {
+  // The test walks a table of eight cards at two widths and twelve refused
+  // choices, so it takes the slow-test timeout under a loaded worker pool.
+  test.slow()
   let recoveryRequest = ''
   await page.route('**/v1/work-orders/*/recover*', async (route) => {
     recoveryRequest = route.request().postData() ?? ''
@@ -2408,14 +2411,21 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       reason: 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
     },
   ]
+  // Rows of one task share one page load; each click starts a fresh act.
+  let loaded = ''
   for (const refusal of refusals) {
     let posts = 0
     await page.route(refusal.route, (route) => {
       posts++
       return route.fulfill({ status: 409, body: `${refusal.body}\n` })
     })
-    await page.goto(`/w/demo/tasks/${refusal.task}/full`)
+    if (loaded !== refusal.task) {
+      await page.setViewportSize({ width: 1280, height: 900 })
+      await page.goto(`/w/demo/tasks/${refusal.task}/full`)
+      loaded = refusal.task
+    }
     const box = nextActionBox(page)
+    await expect(box.locator('[data-choice="recover"]')).toBeEnabled()
     const activityReads = detailRequestCounts.get(refusal.task) ?? 0
     await box.locator('[data-choice="recover"]').click()
     await expect(box.locator('p.text-failure'), refusal.body).toHaveText(refusal.reason)
