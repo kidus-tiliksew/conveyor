@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,7 @@ func runMonitor(t *testing.T, x Fixture) {
 	t.Run("tip and per-repository status", func(t *testing.T) { runMonitorTip(t, x) })
 	t.Run("task origins", func(t *testing.T) { runMonitorOrigins(t, x) })
 	t.Run("recovery link", func(t *testing.T) { runMonitorRecoveryLink(t, x) })
+	t.Run("status paging", func(t *testing.T) { runMonitorStatusPaging(t, x) })
 	t.Run("latest pull requests", func(t *testing.T) {
 		none, one, many := newAggregateTask(t, x), newAggregateTask(t, x), newAggregateTask(t, x)
 		at := time.Now().UTC().Add(-time.Minute).Truncate(time.Second)
@@ -982,5 +984,206 @@ func mergeDeferralGitHubSource(x Fixture, sha string, committed time.Time, now f
 				return nil, fmt.Errorf("unexpected args %v", args)
 			}
 		},
+	}
+}
+
+// runMonitorStatusPaging proves MonitorStatusPage, the bounded form of
+// MonitorStatus: each history pages on its own, newest first, with exact
+// workspace totals, and a walk of the pages returns every row once with the
+// payload the full read returns. Repository rows and every unresolved drift
+// stay outside the page (component-monitor-drift invariants 21 and 22;
+// DEC-105(4)).
+func runMonitorStatusPaging(t *testing.T, x Fixture) {
+	st := x.Backend
+	newWorkspace := func(suffix string) (Fixture, context.Context) {
+		t.Helper()
+		id := x.Workspace + "-" + suffix + "-" + strings.ToLower(core.NewTaskID()[:6])
+		ctx := store.WithWorkspace(x.Context, id)
+		_, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: id, Repos: x.Config.Repos})
+		requireOK(t, err)
+		fixture := x
+		fixture.Context, fixture.Workspace = ctx, id
+		return fixture, ctx
+	}
+	home, ctx := newWorkspace("paging")
+	foreign, away := newWorkspace("paging-foreign")
+	_, empty := newWorkspace("paging-empty")
+	base := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+
+	// 57 observations in pairs that share created_at. In each pair the later
+	// write has the smaller identity by bytes ("B" sorts before "a"), so only a
+	// byte tie-break, not write order or a case-insensitive collation, puts it
+	// second.
+	const observationCount, activityCount, driftCount = 57, 63, 55
+	type fixtureObservation struct {
+		identity string
+		at       time.Time
+	}
+	var written []fixtureObservation
+	for i := range observationCount {
+		at := base.Add(time.Duration(i/2) * time.Minute)
+		occurrence := fmt.Sprintf("paging-%03d-%s", i/2, []string{"a", "B"}[i%2])
+		observation := monitor.Observation{WorkspaceID: home.Workspace, Repository: "conveyor", Kind: monitor.DirectPush, OccurrenceID: occurrence, SourceURL: "https://example.test/commit/" + occurrence, CommitSHA: occurrence, ObservedAt: at, ChangedPaths: []string{"internal/example.go"}, Context: map[string]string{"index": fmt.Sprint(i)}}
+		_, _, err := st.Observe(ctx, observation)
+		requireOK(t, err)
+		written = append(written, fixtureObservation{identity: observation.Identity(), at: at})
+	}
+	// A deduplicated write changes updated_at and the count, never the order.
+	_, _, err := st.Observe(ctx, monitor.Observation{WorkspaceID: home.Workspace, Repository: "conveyor", Kind: monitor.DirectPush, OccurrenceID: "paging-000-a", SourceURL: "https://example.test/commit/paging-000-a", CommitSHA: "paging-000-a", ObservedAt: base.Add(time.Hour * 24)})
+	requireOK(t, err)
+	for i := range activityCount {
+		requireOK(t, st.AuditMonitor(ctx, "monitor.observed", map[string]any{"index": i}))
+	}
+	// Foreign rows count in no total of the paged workspace.
+	for i := range 3 {
+		occurrence := fmt.Sprintf("foreign-%d", i)
+		_, _, err := st.Observe(away, monitor.Observation{WorkspaceID: foreign.Workspace, Repository: "conveyor", Kind: monitor.DirectPush, OccurrenceID: occurrence, SourceURL: "https://example.test/commit/" + occurrence, CommitSHA: occurrence, ObservedAt: base.Add(time.Duration(i) * time.Minute)})
+		requireOK(t, err)
+		requireOK(t, st.AuditMonitor(away, "monitor.observed", map[string]any{"foreign": i}))
+	}
+	// More unresolved drift than any page, and one resolved record.
+	task := newAggregateTask(t, home)
+	var wantDrift []string
+	for i := range driftCount {
+		id := fmt.Sprintf("paging-drift-%03d", i)
+		_, _, err := st.RecordDrift(ctx, monitor.Drift{ID: id, WorkspaceID: home.Workspace, Repository: "conveyor", Kind: monitor.DirectPush, SourceURL: "https://example.test/drift", TaskID: task.ID, DetectedAt: base.Add(time.Duration(i) * time.Minute)})
+		requireOK(t, err)
+		if i != 3 {
+			wantDrift = append(wantDrift, id)
+		}
+	}
+	_, err = st.ResolveDrift(ctx, "paging-drift-003", "conflict_resolved", "")
+	requireOK(t, err)
+	requireOK(t, st.RecordMonitorFailure(ctx, "conveyor", "forge_status", "paging failure", base))
+	now := base.Add(72 * time.Hour)
+	wantOldest := now.Sub(base)
+
+	// The full read keeps every row, oldest first.
+	full, err := st.MonitorStatus(ctx, true, now)
+	requireOK(t, err)
+	if len(full.Observations) != observationCount || len(full.Activity) != activityCount || full.ObservationsTotal != nil || full.ActivityTotal != nil {
+		t.Fatalf("full read observations=%d activity=%d totals=%v/%v", len(full.Observations), len(full.Activity), full.ObservationsTotal, full.ActivityTotal)
+	}
+	if !full.Observations[0].CreatedAt.Equal(base) || full.Activity[0].ID > full.Activity[len(full.Activity)-1].ID {
+		t.Fatalf("full read lost its oldest rows: first observation %s, activity ids %d..%d", full.Observations[0].Identity(), full.Activity[0].ID, full.Activity[len(full.Activity)-1].ID)
+	}
+	// The expected newest-first orders.
+	sort.SliceStable(written, func(i, j int) bool {
+		if !written[i].at.Equal(written[j].at) {
+			return written[i].at.After(written[j].at)
+		}
+		return written[i].identity > written[j].identity
+	})
+	wantObservations := make([]string, 0, len(written))
+	for _, item := range written {
+		wantObservations = append(wantObservations, item.identity)
+	}
+	fullObservations := map[string]monitor.ObservationRecord{}
+	for _, record := range full.Observations {
+		fullObservations[record.Identity()] = record
+	}
+	wantActivity := append([]monitor.Activity(nil), full.Activity...)
+	sort.SliceStable(wantActivity, func(i, j int) bool { return monitor.NewerActivity(wantActivity[i], wantActivity[j]) })
+	if wantActivity[0].Payload == nil || fmt.Sprint(wantActivity[0].Payload["index"]) != fmt.Sprint(activityCount-1) {
+		t.Fatalf("newest activity payload=%v", wantActivity[0].Payload)
+	}
+
+	checkStatic := func(name string, status monitor.Status) {
+		t.Helper()
+		if status.WorkspaceID != home.Workspace || status.CurrentError != "paging failure" || len(status.Repositories) != 1 {
+			t.Fatalf("%s: repository status=%+v", name, status)
+		}
+		if status.DriftCount != len(wantDrift) || len(status.Drift) != len(wantDrift) || status.OldestDriftAge != wantOldest {
+			t.Fatalf("%s: drift count=%d records=%d oldest=%s, want %d records and %s", name, status.DriftCount, len(status.Drift), status.OldestDriftAge, len(wantDrift), wantOldest)
+		}
+		for i, id := range wantDrift {
+			if status.Drift[i].ID != id {
+				t.Fatalf("%s: drift %d is %s, want %s", name, i, status.Drift[i].ID, id)
+			}
+		}
+		if status.ObservationsTotal == nil || *status.ObservationsTotal != observationCount || status.ActivityTotal == nil || *status.ActivityTotal != activityCount {
+			t.Fatalf("%s: totals=%v/%v, want %d/%d", name, status.ObservationsTotal, status.ActivityTotal, observationCount, activityCount)
+		}
+		if status.Observations == nil || status.Activity == nil {
+			t.Fatalf("%s: a paged history is nil", name)
+		}
+	}
+	readPage := func(limit, offset int) monitor.Status {
+		t.Helper()
+		status, err := st.MonitorStatusPage(ctx, true, now, monitor.StatusPageQuery{Limit: limit, Offset: offset})
+		requireOK(t, err)
+		checkStatic(fmt.Sprintf("page %d/%d", limit, offset), status)
+		return status
+	}
+	sameJSON := func(name string, got, want any) {
+		t.Helper()
+		a, err := json.Marshal(got)
+		requireOK(t, err)
+		b, err := json.Marshal(want)
+		requireOK(t, err)
+		if !bytes.Equal(a, b) {
+			t.Fatalf("%s:\n got %s\nwant %s", name, a, b)
+		}
+	}
+
+	// Walks with the default page and with a page that splits a tie end
+	// before the activity history ends.
+	for _, limit := range []int{50, 8, 200} {
+		var gotObservations []string
+		var gotActivity []monitor.Activity
+		for offset := 0; offset < observationCount || offset < activityCount; offset += limit {
+			page := readPage(limit, offset)
+			if len(page.Observations) != max(0, min(limit, observationCount-offset)) || len(page.Activity) != max(0, min(limit, activityCount-offset)) {
+				t.Fatalf("page %d/%d holds %d observations and %d activity rows", limit, offset, len(page.Observations), len(page.Activity))
+			}
+			for _, record := range page.Observations {
+				sameJSON("observation "+record.Identity(), record, fullObservations[record.Identity()])
+				gotObservations = append(gotObservations, record.Identity())
+			}
+			gotActivity = append(gotActivity, page.Activity...)
+		}
+		sameJSON(fmt.Sprintf("observation walk by %d", limit), gotObservations, wantObservations)
+		sameJSON(fmt.Sprintf("activity walk by %d", limit), gotActivity, wantActivity)
+	}
+	// Past the end of both histories, including the largest offset.
+	for _, offset := range []int{activityCount, monitor.MaxStatusPageOffset} {
+		page := readPage(monitor.MaxStatusPageLimit, offset)
+		if len(page.Observations) != 0 || len(page.Activity) != 0 {
+			t.Fatalf("offset %d returned rows", offset)
+		}
+	}
+	// Past the end of observations only.
+	page := readPage(5, 58)
+	if len(page.Observations) != 0 || len(page.Activity) != 5 {
+		t.Fatalf("offset 58 returned %d observations and %d activity rows", len(page.Observations), len(page.Activity))
+	}
+
+	// The foreign and the empty workspace count only their own rows.
+	foreignPage, err := st.MonitorStatusPage(away, true, now, monitor.StatusPageQuery{Limit: 50})
+	requireOK(t, err)
+	if *foreignPage.ObservationsTotal != 3 || *foreignPage.ActivityTotal != 3 || len(foreignPage.Observations) != 3 || foreignPage.Observations[0].OccurrenceID != "foreign-2" || foreignPage.DriftCount != 0 {
+		t.Fatalf("foreign page=%+v", foreignPage)
+	}
+	emptyPage, err := st.MonitorStatusPage(empty, true, now, monitor.StatusPageQuery{Limit: 50})
+	requireOK(t, err)
+	if emptyPage.ObservationsTotal == nil || *emptyPage.ObservationsTotal != 0 || emptyPage.ActivityTotal == nil || *emptyPage.ActivityTotal != 0 {
+		t.Fatalf("empty totals=%v/%v", emptyPage.ObservationsTotal, emptyPage.ActivityTotal)
+	}
+	encoded, err := json.Marshal(emptyPage)
+	requireOK(t, err)
+	for _, field := range []string{`"observations":[]`, `"activity":[]`, `"observations_total":0`, `"activity_total":0`} {
+		if !bytes.Contains(encoded, []byte(field)) {
+			t.Fatalf("empty page %s lacks %s", encoded, field)
+		}
+	}
+	// A page outside the bounds is refused before any read, and an unbound
+	// context is refused as the full read refuses it.
+	for _, invalid := range []monitor.StatusPageQuery{{Limit: 0}, {Limit: monitor.MaxStatusPageLimit + 1}, {Limit: 1, Offset: -1}} {
+		if _, err := st.MonitorStatusPage(ctx, true, now, invalid); err == nil {
+			t.Fatalf("page %+v accepted", invalid)
+		}
+	}
+	if _, err := st.MonitorStatusPage(store.WithActor(t.Context(), store.SystemActor()), true, now, monitor.StatusPageQuery{Limit: 1}); err == nil {
+		t.Fatal("an unbound status page read succeeded")
 	}
 }
