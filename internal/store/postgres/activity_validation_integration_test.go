@@ -401,6 +401,7 @@ func TestActivityRevisionEventCountersIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer rolled.Rollback(ctx) //nolint:errcheck -- a no-op after the explicit rollback
 	if _, err = rolled.Exec(ctx, insert, ws, task); err != nil {
 		t.Fatal(err)
 	}
@@ -503,6 +504,7 @@ func TestActivityRevisionConcurrentWritersIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer probe.Rollback(ctx) //nolint:errcheck -- a no-op after the explicit rollback
 	var locked int
 	if err = probe.QueryRow(ctx, `SELECT count(*) FROM (SELECT 1 FROM workspace_activity_revisions WHERE workspace_id IN ($1, '__global_users__') FOR UPDATE NOWAIT) l`, ws).Scan(&locked); err != nil {
 		t.Fatalf("a counter row is locked before commit: %v", err)

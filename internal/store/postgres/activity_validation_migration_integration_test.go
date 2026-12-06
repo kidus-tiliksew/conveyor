@@ -117,6 +117,7 @@ func TestActivityRevisionMigrationCutoverIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer holder.Rollback(ctx) //nolint:errcheck -- a no-op after the explicit rollback
 	if _, err = holder.Exec(ctx, `UPDATE users SET display_name=display_name`); err != nil {
 		t.Fatal(err)
 	}
