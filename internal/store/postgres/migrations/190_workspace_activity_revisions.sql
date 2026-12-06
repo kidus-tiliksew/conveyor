@@ -114,44 +114,22 @@ CREATE OR REPLACE TRIGGER conveyor_activity_events_insert
 -- A jobs or task_specs row belongs to its task's workspace. The foreign keys
 -- to tasks do not cascade, so the task of a changed row still exists when
 -- the statement trigger runs. A task that does not resolve stops the write
--- rather than drop its scope.
---
--- The read locks each parent task row FOR NO KEY UPDATE, in one statement
--- and in bytewise task ID order. A move of a task to another workspace
--- changes its (workspace_id, id) key and so needs FOR UPDATE on the row,
--- which waits for this lock. A child write that resolves first holds the
--- move back until the child commits, and a child write that comes after an
--- open move waits for it and then reads the new workspace. So a child write
--- that keeps its task_id never stages a workspace the task has already
--- left. FOR NO KEY UPDATE is the lock the order claim and release paths
--- take on the same row right after their jobs write, to refresh the task's
--- activity columns. A weaker lock held from the jobs write until that
--- refresh would let another claim pass its refresh and then block its
--- FOR UPDATE on this transaction, while this transaction's refresh waits
--- for it. The lock is on task rows, not on counter rows, so the counter
--- locks stay at the commit flush.
+-- rather than drop its scope. The read takes no lock: a child write keeps
+-- the task locks its own code takes, in the order that code takes them.
+-- A move of a task to another workspace is ordered against child writes on
+-- the move's side, in the tasks capture below.
 CREATE OR REPLACE FUNCTION conveyor_activity_task_workspaces(row_task_ids text[]) RETURNS SETOF text
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $resolve$
 DECLARE
-    parent record;
-    resolved text[] := ARRAY[]::text[];
-    scopes text[] := ARRAY[]::text[];
     unresolved text;
 BEGIN
-    FOR parent IN
-        SELECT t.id, t.workspace_id FROM tasks t
-        WHERE t.id = ANY (row_task_ids)
-        ORDER BY t.id COLLATE "C"
-        FOR NO KEY UPDATE
-    LOOP
-        resolved := resolved || parent.id;
-        scopes := scopes || parent.workspace_id;
-    END LOOP;
-    SELECT x INTO unresolved FROM unnest(row_task_ids) AS x WHERE x <> ALL (resolved) LIMIT 1;
+    SELECT x INTO unresolved FROM unnest(row_task_ids) AS x
+    WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = x)
+    LIMIT 1;
     IF unresolved IS NOT NULL THEN
         RAISE EXCEPTION 'activity revisions: task % of a covered row does not exist', unresolved;
     END IF;
-    RETURN QUERY SELECT DISTINCT scope FROM unnest(scopes) AS scope;
+    RETURN QUERY SELECT DISTINCT t.workspace_id FROM tasks t WHERE t.id = ANY (row_task_ids);
 END
 $resolve$;
 
@@ -164,6 +142,20 @@ $resolve$;
 -- directions with null-safe set equality, and then both the old and the new
 -- scopes advance. A table that later gains a covered column needs a new
 -- migration that extends its projection.
+--
+-- A move of a task to another workspace waits for every open write to the
+-- task's jobs and task_specs rows. The move's UPDATE already holds the task
+-- row FOR UPDATE, because it changes the task's (workspace_id, id) key. Its
+-- statement trigger then takes FOR SHARE on those child rows, which waits
+-- for an open UPDATE or DELETE of one. A child write that started first
+-- staged the old workspace and commits before the move, and the move then
+-- advances the old and the new workspace. A child write that starts after
+-- waits for the move and then resolves the new workspace. An INSERT of a
+-- child row already waits for the move through its foreign-key check. So a
+-- child write never leaves the new workspace with an unchanged revision
+-- over a changed row. Only a tasks UPDATE that changes workspace_id takes
+-- these locks, and no store code moves a task, so no store write path takes
+-- a lock it did not take before.
 DO $generate$
 DECLARE
     spec record;
@@ -171,6 +163,7 @@ DECLARE
     changed text;
     scoped text;
     capture text;
+    move_locks text;
 BEGIN
     FOR spec IN
         SELECT * FROM (VALUES
@@ -215,6 +208,11 @@ BEGIN
         IF scoped IS NULL THEN
             RAISE EXCEPTION 'activity revisions: table % has unknown scope %', spec.table_name, spec.scope;
         END IF;
+        move_locks := '';
+        IF spec.table_name = 'tasks' THEN
+            move_locks := 'PERFORM 1 FROM jobs j WHERE j.task_id IN (SELECT n.id FROM n JOIN o ON o.id = n.id WHERE o.workspace_id IS DISTINCT FROM n.workspace_id) ORDER BY j.id COLLATE "C" FOR SHARE OF j; '
+                || 'PERFORM 1 FROM task_specs s WHERE s.task_id IN (SELECT n.id FROM n JOIN o ON o.id = n.id WHERE o.workspace_id IS DISTINCT FROM n.workspace_id) ORDER BY s.task_id COLLATE "C", s.version FOR SHARE OF s;';
+        END IF;
         capture := 'INSERT INTO workspace_activity_revision_pending AS p (txid, counter_key, revision, event_count, event_max_id) '
             || 'SELECT pg_current_xact_id(), k.counter_key, 1, 0, 0 FROM (' || scoped || ') AS k(counter_key) '
             || 'ON CONFLICT (txid, counter_key) DO UPDATE SET revision = 1';
@@ -227,6 +225,7 @@ BEGIN
     ELSIF TG_OP = 'DELETE' THEN
         %3$s;
     ELSE
+        %5$s
         %4$s;
     END IF;
     RETURN NULL;
@@ -235,7 +234,8 @@ $body$$fn$,
             'conveyor_activity_capture_' || spec.table_name,
             format(capture, 'n'),
             format(capture, 'o'),
-            format(capture, changed));
+            format(capture, changed),
+            move_locks);
         EXECUTE format('CREATE OR REPLACE TRIGGER %I AFTER INSERT ON %I REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION %I()',
             'conveyor_activity_' || spec.table_name || '_insert', spec.table_name, 'conveyor_activity_capture_' || spec.table_name);
         EXECUTE format('CREATE OR REPLACE TRIGGER %I AFTER UPDATE ON %I REFERENCING OLD TABLE AS o NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION %I()',

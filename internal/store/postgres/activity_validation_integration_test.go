@@ -3,6 +3,8 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -649,7 +651,8 @@ func TestActivityRevisionReadErrorIntegration(t *testing.T) {
 // task_specs write that keeps its task_id is ordered against a concurrent
 // move of its parent task to another workspace (component-web-task-surfaces
 // v76 invariant 18). The child write runs first and stays open; the move
-// starts while it is open. If the move could commit first, a read in the new
+// starts while it is open, and the test observes it waiting on a lock. If
+// the move could commit first, a read in the new
 // workspace would see the old child row, and the child's commit would
 // advance only the old workspace, so the new workspace would keep a
 // validation result over changed rows. Each read of the new workspace below
@@ -703,21 +706,21 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			if _, err = child.Exec(ctx, tc.write, task); err != nil {
 				t.Fatal(err)
 			}
+			// The move runs on its own connection. The test observes it
+			// waiting on a lock while the child write is open, so a move
+			// that is merely slow cannot pass without the race.
+			mover, err := st.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mover.Release()
 			moved := make(chan error, 1)
 			go func() {
-				_, err := st.pool.Exec(ctx, `UPDATE tasks SET workspace_id=$2 WHERE id=$1`, task, f.other)
+				_, err := mover.Exec(ctx, `UPDATE tasks SET workspace_id=$2 WHERE id=$1`, task, f.other)
 				moved <- err
 			}()
-			// The move either commits now or waits for the child write.
-			select {
-			case err = <-moved:
-				if err != nil {
-					t.Fatalf("move: %v", err)
-				}
-				moved <- nil
-				t.Logf("the move committed while the child write was open")
-			case <-time.After(time.Second):
-				t.Logf("the move waits for the child write")
+			if err = awaitLockWait(ctx, st, mover.Conn().PgConn().PID(), moved); err != nil {
+				t.Fatalf("the move did not wait for the open child write: %v", err)
 			}
 			seen = append(seen, observe())
 			if err = child.Commit(ctx); err != nil {
@@ -834,4 +837,111 @@ func TestActivityRevisionChildWriteLockOrderIntegration(t *testing.T) {
 		t.Fatalf("release err=%v, claim err=%v; want both to commit", releaseErr, claimErr)
 	}
 	f.requireNoStaged()
+}
+
+// errEndedWithoutLockWait reports that the watched statement finished before
+// its connection was seen waiting on a lock.
+var errEndedWithoutLockWait = errors.New("the statement ended without waiting on a lock")
+
+// awaitLockWait returns nil once the backend pid is seen waiting on a heavy
+// lock. If done delivers first, it returns that result wrapped in
+// errEndedWithoutLockWait; a nil result is put back for the caller. It gives
+// up after ten seconds.
+func awaitLockWait(ctx context.Context, st *Store, pid uint32, done chan error) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		select {
+		case err := <-done:
+			if err == nil {
+				done <- nil
+				return errEndedWithoutLockWait
+			}
+			return fmt.Errorf("%w: %v", errEndedWithoutLockWait, err)
+		default:
+		}
+		var waiting bool
+		if err := st.pool.QueryRow(ctx, `SELECT coalesce(bool_or(wait_event_type='Lock'), false) FROM pg_stat_activity WHERE pid=$1`, int32(pid)).Scan(&waiting); err != nil {
+			return err
+		}
+		if waiting {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("no lock wait within ten seconds")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestActivityRevisionTaskFirstChildWriteIntegration proves the capture
+// triggers add no lock cycle with a path that locks a task first and then
+// updates its jobs, as task cancellation does (tasks_store.go: cancelTaskTx
+// reads the task FOR UPDATE, then cancelWorkOrdersTx updates its unfinished
+// jobs). While cancellation holds the task, a second connection updates a
+// covered non-key column of that task's job with no event. That write must
+// commit without waiting for the task row, as it did before the triggers,
+// and cancellation then updates the job and commits.
+func TestActivityRevisionTaskFirstChildWriteIntegration(t *testing.T) {
+	for _, tc := range []struct {
+		table string
+		// write changes a covered non-key column of the task's child row
+		// with no event; $1 is the task.
+		write string
+		// cancel is the task-first path's own child write; $1 is the task.
+		cancel string
+	}{
+		{"jobs", `UPDATE jobs SET harness=harness||'x' WHERE task_id=$1`, `UPDATE jobs SET state='failed',ended_at=now(),updated_at=now() WHERE task_id=$1 AND state<>'done'`},
+		{"task_specs", `UPDATE task_specs SET agent=agent||'x' WHERE task_id=$1`, `UPDATE task_specs SET approved=true WHERE task_id=$1`},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			f := newActivityRevisionFixture(t)
+			st, ctx := f.st, f.ctx
+			task := f.task(f.ws)
+			if err := st.CreateJob(ctx, core.Job{ID: task + "-implement-1", TaskID: task, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task, Content: "plan", Acceptance: json.RawMessage(`[]`), Decomposition: json.RawMessage(`[]`), Origin: core.PlanOriginOperator}); err != nil {
+				t.Fatal(err)
+			}
+			cancel, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cancel.Rollback(ctx) //nolint:errcheck -- a no-op after the commit
+			if _, err = cancel.Exec(ctx, `SELECT state FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, f.ws, task); err != nil {
+				t.Fatal(err)
+			}
+			writer, err := st.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer writer.Release()
+			written := make(chan error, 1)
+			go func() {
+				_, err := writer.Exec(ctx, tc.write, task)
+				written <- err
+			}()
+			// The event-free write must finish while the task is held. A
+			// lock wait here is the cycle: the write would hold the child
+			// row and wait for the task row that cancellation holds.
+			switch err = awaitLockWait(ctx, st, writer.Conn().PgConn().PID(), written); {
+			case err == errEndedWithoutLockWait:
+				// The write committed without waiting.
+				<-written
+			case errors.Is(err, errEndedWithoutLockWait):
+				t.Fatalf("child write: %v", err)
+			default:
+				// Let cancellation reach the child row, so the cycle shows.
+				_, cancelErr := cancel.Exec(ctx, tc.cancel, task)
+				t.Fatalf("the child write waited for the task row that cancellation holds (%v); then cancellation's child write returned %v and the child write returned %v", err, cancelErr, <-written)
+			}
+			if _, err = cancel.Exec(ctx, tc.cancel, task); err != nil {
+				t.Fatalf("cancellation's child write: %v", err)
+			}
+			if err = cancel.Commit(ctx); err != nil {
+				t.Fatalf("cancellation commit: %v", err)
+			}
+			f.requireNoStaged()
+		})
+	}
 }
