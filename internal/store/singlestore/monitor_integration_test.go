@@ -2,10 +2,18 @@ package singlestore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -78,5 +86,119 @@ func TestMonitorIndependentIntegration(t *testing.T) {
 	// Task-dependent conformance stays deferred without seeding substitute tasks.
 	if _, _, err = s.RecordDrift(ctx, monitor.Drift{ID: "missing-task", WorkspaceID: "identity-fixture", Repository: "conveyor", Kind: monitor.DirectPush, TaskID: "missing", DetectedAt: now}); !errors.Is(err, store.ErrNotFound) {
 		t.Fatal("missing drift parent accepted")
+	}
+}
+
+// TestMonitorStatusPageBoundedReadsIntegration proves on a real SingleStore
+// that a status page with a nonzero offset reads one COUNT(*) and one
+// LIMIT/OFFSET page per history, one repository status read, and one drift
+// read. Every observation and activity row outside the page carries a
+// sentinel, and the recorder sees every value the driver returns, so an
+// unbounded read fails even when the response is short. Activity rows share
+// one time, so the page order is the numeric id tie-break
+// (component-monitor-drift; DEC-105(4)).
+func TestMonitorStatusPageBoundedReadsIntegration(t *testing.T) {
+	const sentinel = "SINGLESTORE-MONITOR-OFF-PAGE-SENTINEL"
+	st := integrationStore(t)
+	ws := "monitor-page-" + strings.ToLower(core.NewTaskID())
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), ws)
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: ws, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	const limit, offset, observations, activity = 5, 3, 30, 12
+	base := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	for i := range observations {
+		occurrence := fmt.Sprintf("commit-%03d", i)
+		// Newest first, the page holds indexes 26 down to 22.
+		marker := "on-page"
+		if i > observations-1-offset || i < observations-offset-limit {
+			marker = sentinel
+		}
+		if _, _, err := st.Observe(ctx, monitor.Observation{WorkspaceID: ws, Repository: "conveyor", Kind: monitor.DirectPush, OccurrenceID: occurrence, SourceURL: "https://example.test/" + occurrence, CommitSHA: occurrence, ObservedAt: base.Add(time.Duration(i) * time.Second), Context: map[string]string{"marker": marker}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range activity {
+		if err := st.AuditMonitor(ctx, "monitor.observed", map[string]any{"index": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tiedAt := base.Add(time.Hour)
+	if _, err := st.db.ExecContext(ctx, "UPDATE monitor_activity SET at=? WHERE workspace_id=?", tiedAt, ws); err != nil {
+		t.Fatal(err)
+	}
+	full, err := st.MonitorStatus(ctx, true, base)
+	if err != nil || len(full.Activity) != activity {
+		t.Fatalf("full activity=%d err=%v", len(full.Activity), err)
+	}
+	ids := make([]int64, 0, activity)
+	for _, row := range full.Activity {
+		ids = append(ids, row.ID)
+	}
+	slices.Sort(ids)
+	slices.Reverse(ids)
+	wantActivity := ids[offset : offset+limit]
+	for _, id := range ids {
+		if !slices.Contains(wantActivity, id) {
+			if _, err = st.db.ExecContext(ctx, "UPDATE monitor_activity SET payload_json=? WHERE workspace_id=? AND id=?", `{"marker":"`+sentinel+`"}`, ws, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	task := core.Task{ID: "monitor-page-" + strings.ToLower(core.NewTaskID()), Workspace: ws, Repo: "conveyor", Title: "Monitor page", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: base}
+	task.Branch = "conveyor/task-" + task.ID
+	if err = st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if _, _, err = st.RecordDrift(ctx, monitor.Drift{ID: fmt.Sprintf("page-drift-%d", i), WorkspaceID: ws, Repository: "conveyor", Kind: monitor.DirectPush, SourceURL: "https://example.test/drift", TaskID: task.ID, DetectedAt: base.Add(-time.Duration(i+1) * time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recorder := &selectedBytesRecorder{needles: [][]byte{[]byte(sentinel)}}
+	connector, err := mysql.NewConnector(sharedDatabase.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(recordingConnector{Connector: connector, recorder: recorder})
+	t.Cleanup(func() { _ = db.Close() })
+	recorded := &Store{db: db, log: s2log.New(db)}
+	recorder.start()
+	page, err := recorded.MonitorStatusPage(ctx, true, base, monitor.StatusPageQuery{Limit: limit, Offset: offset})
+	queries, hits := recorder.stop()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("the page read returned off-page rows: %v", hits)
+	}
+	reads := map[string]int{}
+	for _, query := range queries {
+		for _, table := range []string{"monitor_status", "monitor_activity", "monitor_observations", "repository_drift"} {
+			if !strings.Contains(query, "FROM "+table) {
+				continue
+			}
+			reads[table]++
+			if (table == "monitor_activity" || table == "monitor_observations") && !strings.Contains(query, "COUNT(*) FROM "+table) && !strings.Contains(query, "DESC LIMIT ? OFFSET ?") {
+				t.Fatalf("unbounded %s read: %s", table, query)
+			}
+		}
+	}
+	if reads["monitor_observations"] != 2 || reads["monitor_activity"] != 2 || reads["monitor_status"] != 1 || reads["repository_drift"] != 1 {
+		t.Fatalf("status page reads=%v", reads)
+	}
+	if *page.ObservationsTotal != observations || *page.ActivityTotal != activity || len(page.Observations) != limit || len(page.Activity) != limit || page.DriftCount != 2 || len(page.Drift) != 2 {
+		t.Fatalf("page totals=%d/%d rows=%d/%d drift=%d", *page.ObservationsTotal, *page.ActivityTotal, len(page.Observations), len(page.Activity), page.DriftCount)
+	}
+	for i, record := range page.Observations {
+		if want := fmt.Sprintf("commit-%03d", observations-1-offset-i); record.OccurrenceID != want || record.Context["marker"] != "on-page" {
+			t.Fatalf("observation %d is %s %v, want %s", i, record.OccurrenceID, record.Context, want)
+		}
+	}
+	for i, row := range page.Activity {
+		if row.ID != wantActivity[i] || !row.At.Equal(tiedAt) {
+			t.Fatalf("activity %d id=%d at=%s, want id %d", i, row.ID, row.At, wantActivity[i])
+		}
 	}
 }

@@ -697,6 +697,76 @@ func nullableMonitorEventID(id int64) any {
 
 func (s *Store) MonitorStatus(ctx context.Context, enabled bool, now time.Time) (monitor.Status, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatus")
+	status, err := s.monitorStatusBase(ctx, enabled)
+	if err != nil {
+		return monitor.Status{}, err
+	}
+	if status.Activity, err = s.monitorActivityRows(ctx, `
+SELECT id,kind,payload_json,at FROM monitor_activity
+WHERE workspace_id=$1 ORDER BY at,id`, workspace(ctx)); err != nil {
+		return monitor.Status{}, err
+	}
+	if status.Observations, err = s.monitorObservationRows(ctx, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=$1 ORDER BY created_at,identity", workspace(ctx)); err != nil {
+		return monitor.Status{}, err
+	}
+	if err = s.monitorStatusDrift(ctx, &status, now); err != nil {
+		return monitor.Status{}, err
+	}
+	return status, nil
+}
+
+// MonitorStatusPage counts each history of the workspace and selects one
+// parameterized LIMIT/OFFSET page of it, newest first, so it decodes only the
+// page's rows. Observations sort by created_at and then identity bytes, and
+// activity by at and then id. The counts come from their own statements, so a
+// concurrent write can shift them and the page boundaries
+// (component-monitor-drift; DEC-105(4)).
+func (s *Store) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatusPage")
+	if err := page.Validate(); err != nil {
+		return monitor.Status{}, err
+	}
+	// An unbound context names no workspace to count or page, so the read
+	// refuses it, as the memory and SingleStore page reads do.
+	if workspace(ctx) == "" {
+		return monitor.Status{}, store.ErrWorkspaceRequired
+	}
+	status, err := s.monitorStatusBase(ctx, enabled)
+	if err != nil {
+		return monitor.Status{}, err
+	}
+	var activityTotal, observationsTotal int
+	if err = s.boundary.QueryRow(ctx, `SELECT count(*) FROM monitor_activity WHERE workspace_id=$1`, workspace(ctx)).Scan(&activityTotal); err != nil {
+		return monitor.Status{}, err
+	}
+	if status.Activity, err = s.monitorActivityRows(ctx, `
+SELECT id,kind,payload_json,at FROM monitor_activity
+WHERE workspace_id=$1 ORDER BY at DESC,id DESC LIMIT $2 OFFSET $3`, workspace(ctx), page.Limit, page.Offset); err != nil {
+		return monitor.Status{}, err
+	}
+	if err = s.boundary.QueryRow(ctx, `SELECT count(*) FROM monitor_observations WHERE workspace_id=$1`, workspace(ctx)).Scan(&observationsTotal); err != nil {
+		return monitor.Status{}, err
+	}
+	if status.Observations, err = s.monitorObservationRows(ctx, "SELECT "+observationColumns+` FROM monitor_observations
+WHERE workspace_id=$1 ORDER BY created_at DESC,identity COLLATE "C" DESC LIMIT $2 OFFSET $3`, workspace(ctx), page.Limit, page.Offset); err != nil {
+		return monitor.Status{}, err
+	}
+	if status.Activity == nil {
+		status.Activity = []monitor.Activity{}
+	}
+	if status.Observations == nil {
+		status.Observations = []monitor.ObservationRecord{}
+	}
+	status.SetHistoryTotals(observationsTotal, activityTotal)
+	if err = s.monitorStatusDrift(ctx, &status, now); err != nil {
+		return monitor.Status{}, err
+	}
+	return status, nil
+}
+
+// monitorStatusBase reads the workspace's repository status rows into a new
+// status.
+func (s *Store) monitorStatusBase(ctx context.Context, enabled bool) (monitor.Status, error) {
 	status := monitor.Status{WorkspaceID: workspace(ctx), Enabled: enabled}
 	statusRows, err := s.boundary.Query(ctx, `
 SELECT repository,last_successful_at,current_error,forge_error_category,backoff_until
@@ -704,12 +774,12 @@ FROM monitor_status WHERE workspace_id=$1`, workspace(ctx))
 	if err != nil {
 		return monitor.Status{}, err
 	}
+	defer statusRows.Close()
 	var repositories []monitor.RepositoryStatus
 	for statusRows.Next() {
 		var row monitor.RepositoryStatus
 		var lastSuccess, backoff *time.Time
 		if err = statusRows.Scan(&row.Repository, &lastSuccess, &row.CurrentError, &row.ForgeErrorCategory, &backoff); err != nil {
-			statusRows.Close()
 			return monitor.Status{}, err
 		}
 		if lastSuccess != nil {
@@ -721,61 +791,73 @@ FROM monitor_status WHERE workspace_id=$1`, workspace(ctx))
 		repositories = append(repositories, row)
 	}
 	if err = statusRows.Err(); err != nil {
-		statusRows.Close()
 		return monitor.Status{}, err
 	}
-	statusRows.Close()
 	status.SetRepositories(repositories)
-	activityRows, err := s.boundary.Query(ctx, `
-SELECT id,kind,payload_json,at FROM monitor_activity
-WHERE workspace_id=$1 ORDER BY at,id`, workspace(ctx))
+	return status, nil
+}
+
+// monitorActivityRows reads the activity rows a query selects. It keeps the
+// existing decode rule: a payload that does not decode reads as empty.
+func (s *Store) monitorActivityRows(ctx context.Context, query string, args ...any) ([]monitor.Activity, error) {
+	rows, err := s.boundary.Query(ctx, query, args...)
 	if err != nil {
-		return monitor.Status{}, err
+		return nil, err
 	}
-	for activityRows.Next() {
+	defer rows.Close()
+	var result []monitor.Activity
+	for rows.Next() {
 		var activity monitor.Activity
 		var payload []byte
 		activity.WorkspaceID = workspace(ctx)
-		if err = activityRows.Scan(&activity.ID, &activity.Kind, &payload, &activity.At); err != nil {
-			activityRows.Close()
-			return monitor.Status{}, err
+		if err = rows.Scan(&activity.ID, &activity.Kind, &payload, &activity.At); err != nil {
+			return nil, err
 		}
 		_ = json.Unmarshal(payload, &activity.Payload)
-		status.Activity = append(status.Activity, activity)
+		result = append(result, activity)
 	}
-	if err = activityRows.Err(); err != nil {
-		activityRows.Close()
-		return monitor.Status{}, err
+	if err = rows.Err(); err != nil {
+		return nil, err
 	}
-	activityRows.Close()
-	rows, err := s.boundary.Query(ctx, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=$1 ORDER BY created_at,identity", workspace(ctx))
+	return result, nil
+}
+
+// monitorObservationRows reads the observation rows a query selects.
+func (s *Store) monitorObservationRows(ctx context.Context, query string, args ...any) ([]monitor.ObservationRecord, error) {
+	rows, err := s.boundary.Query(ctx, query, args...)
 	if err != nil {
-		return monitor.Status{}, err
+		return nil, err
 	}
+	defer rows.Close()
+	var result []monitor.ObservationRecord
 	for rows.Next() {
 		record, scanErr := scanObservation(rows, workspace(ctx))
 		if scanErr != nil {
-			rows.Close()
-			return monitor.Status{}, scanErr
+			return nil, scanErr
 		}
-		status.Observations = append(status.Observations, record)
+		result = append(result, record)
 	}
-	err = rows.Err()
-	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// monitorStatusDrift sets every unresolved drift record, its count, and the
+// oldest drift's age. No history page bounds it (component-monitor-drift
+// invariant 22).
+func (s *Store) monitorStatusDrift(ctx context.Context, status *monitor.Status, now time.Time) error {
+	drift, err := s.ListUnresolvedDrift(ctx)
 	if err != nil {
-		return monitor.Status{}, err
+		return err
 	}
-	status.Drift, err = s.ListUnresolvedDrift(ctx)
-	if err != nil {
-		return monitor.Status{}, err
-	}
-	status.DriftCount = len(status.Drift)
-	for _, drift := range status.Drift {
-		if age := now.Sub(drift.DetectedAt); age > status.OldestDriftAge {
+	status.Drift, status.DriftCount = drift, len(drift)
+	for _, item := range drift {
+		if age := now.Sub(item.DetectedAt); age > status.OldestDriftAge {
 			status.OldestDriftAge = age
 		}
 	}
-	return status, nil
+	return nil
 }
 
 func (s *Store) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {
