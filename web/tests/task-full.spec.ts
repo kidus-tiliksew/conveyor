@@ -2332,6 +2332,7 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
   // stalled card posts to the work-order route; Recover on a parked card posts
   // to the task redispatch route.
   const order = 'attempt-recovery-implement-1'
+  const successor = 'attempt-recovery-implement-2'
   const workOrderRoute = '**/v1/work-orders/*/recover*'
   const redispatchRoute = '**/v1/tasks/*/redispatch*'
   const refusals = [
@@ -2358,6 +2359,98 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       route: workOrderRoute,
       body: `work order ${order}: resource not found`,
       reason: 'Conveyor cannot find this work order or task.',
+    },
+    // The recovery guard both store backends run before the state check
+    // (store.WorkOrderRecoveryRefusal), and the rest of the recover route.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} was superseded by same-stage successor ${successor}`,
+      reason: 'A newer work order took over this stage.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because task released-diagnostic has advanced to review`,
+      reason: 'The task has moved past the stage of this work order, to review.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because task released-diagnostic has advanced to verify`,
+      reason: 'The task has moved past the stage of this work order, to verify.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because task released-diagnostic has passed the plan gate`,
+      reason: 'The task has moved past the plan stage of this work order.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify work order ${order} is superseded`,
+      reason: 'The task has moved past the verify stage of this work order.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered after its task reached the terminal task state`,
+      reason: 'The task is approved, merged, or closed, so this work order cannot be recovered.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered after its task reached the merge gate`,
+      reason: 'The task has reached the merge gate, so this work order cannot be recovered.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because stage triage is not a work-order stage`,
+      reason: 'This work order has a stage that Conveyor cannot recover.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: verify stage is off in task released-diagnostic's frozen policy`,
+      reason: 'The verify stage is off for this task.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: task released-diagnostic next_stage is review, not verify`,
+      reason: 'The task is no longer at the verify stage.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: the order has no head`,
+      reason: 'This verify order has no commit to verify.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: order head ${'a'.repeat(40)} differs from the verify head ${'b'.repeat(40)}`,
+      reason: 'This verify order is for a different commit than the one to verify.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'decode plan-revision request for released-diagnostic: plan-revision gate is unreadable',
+      reason: 'Conveyor cannot read the plan revision request of this task.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'recovery request_id is required',
+      reason: 'The recovery request was incomplete.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'invalid work_order transition from "queued" with command "recover"',
+      reason: 'The current state of this task does not allow this choice.',
     },
     {
       task: 'parked',
@@ -2432,14 +2525,23 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
     await expect.poll(() => detailRequestCounts.get(refusal.task) ?? 0, refusal.body).toBeGreaterThan(activityReads)
     expect(posts, refusal.body).toBe(1)
     await expectNoNextActionOmissions(box, {
-      identifiers: [order, refusal.body, 'POST', '/v1/', 'released-diagnostic awaits'],
+      identifiers: [order, successor, refusal.body, 'POST', '/v1/', 'released-diagnostic awaits', 'a'.repeat(40)],
     })
-    // With CONVEYOR_SCREENSHOT_DIR set, the first refusal of each route is
-    // captured at 375 px and at a desktop width.
-    if (shots && (refusal === refusals[0] || refusal === refusals[4])) {
+    // With CONVEYOR_SCREENSHOT_DIR set, the first refusal of each route and
+    // the same-stage successor refusal are captured at 375 px and at a
+    // desktop width.
+    const shot =
+      refusal === refusals[0]
+        ? refusal.task
+        : refusal === refusals.find((row) => row.task === 'parked')
+          ? refusal.task
+          : refusal.body.includes('same-stage successor')
+            ? 'successor'
+            : ''
+    if (shots && shot) {
       for (const width of [375, 1280]) {
         await page.setViewportSize({ width, height: 900 })
-        const file = `refused-choice-${refusal.task}-${width}.png`
+        const file = `refused-choice-${shot}-${width}.png`
         await testInfo.attach(file, {
           body: await box.screenshot({ path: `${shots}/${file}` }),
           contentType: 'image/png',

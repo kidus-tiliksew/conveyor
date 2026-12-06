@@ -57,6 +57,27 @@ const recoveryRefusals: [RegExp, string][] = [
   [/has no decided next stage/, 'This task has no next stage to go back to.'],
   // store.ErrTaskTerminal
   [/task is already terminal/, 'This task is already closed or merged.'],
+  // store.WorkOrderRecoveryRefusal (internal/store/lifecycle_store.go), the
+  // recovery guard both store backends run before the state check
+  [/was superseded by same-stage successor/, 'A newer work order took over this stage.'],
+  [
+    /cannot be recovered after its task reached the merge gate/,
+    'The task has reached the merge gate, so this work order cannot be recovered.',
+  ],
+  [
+    /cannot be recovered after its task reached the terminal task state/,
+    'The task is approved, merged, or closed, so this work order cannot be recovered.',
+  ],
+  [/is not a work-order stage/, 'This work order has a stage that Conveyor cannot recover.'],
+  [/has passed the plan gate/, 'The task has moved past the plan stage of this work order.'],
+  [/^verify work order \S+ is superseded$/, 'The task has moved past the verify stage of this work order.'],
+  [/has advanced to review/, 'The task has moved past the stage of this work order, to review.'],
+  [/has advanced to verify/, 'The task has moved past the stage of this work order, to verify.'],
+  // core.ValidateVerifyDispatch, through the recovery guard
+  [/verify stage is off in task/, 'The verify stage is off for this task.'],
+  [/next_stage is \S+, not verify/, 'The task is no longer at the verify stage.'],
+  [/cannot be claimed: the order has no head/, 'This verify order has no commit to verify.'],
+  [/differs from the verify head/, 'This verify order is for a different commit than the one to verify.'],
   // core.ErrInvalidTransition
   [/^invalid \S+ transition from/, 'The current state of this task does not allow this choice.'],
   // store.ErrNotFound
