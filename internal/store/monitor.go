@@ -661,9 +661,11 @@ func (m *memory) MonitorStatus(ctx context.Context, enabled bool, now time.Time)
 }
 
 // MonitorStatusPage counts the workspace's observations and activity and
-// copies only the requested page of each, newest first. It selects the page
-// with a bounded top-k pass over the keys and never sorts the backing activity
-// slice (component-monitor-drift; DEC-105(4)).
+// copies only the requested page of each, newest first. Under the one read
+// lock it counts each history first and allocates no history data when the
+// offset reaches the count. Otherwise a bounded top-k pass keeps at most the
+// requested end, capped by the count, and the backing activity slice is never
+// sorted (component-monitor-drift; DEC-105(4)).
 func (m *memory) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
 	if err := page.Validate(); err != nil {
 		return monitor.Status{}, err
@@ -674,35 +676,49 @@ func (m *memory) MonitorStatusPage(ctx context.Context, enabled bool, now time.T
 	if err != nil {
 		return monitor.Status{}, err
 	}
-	// Select on keys, then copy only the selected records.
-	type observationKey struct {
-		key, identity string
-		createdAt     time.Time
-	}
+	// Observations: count the workspace's keys, then select on keys. Every key
+	// is the workspace prefix and the identity, so the byte order of keys is
+	// the byte order of identities, and no identity string is built.
 	prefix := status.WorkspaceID + "\x00"
-	var keys []observationKey
-	for key, record := range m.monitorObservations {
+	observationTotal := 0
+	for key := range m.monitorObservations {
 		if strings.HasPrefix(key, prefix) {
-			keys = append(keys, observationKey{key: key, identity: record.Identity(), createdAt: record.CreatedAt})
+			observationTotal++
 		}
 	}
-	newerKey := func(a, b int) bool {
-		// The order of monitor.NewerObservation, on the precomputed key.
-		if !keys[a].createdAt.Equal(keys[b].createdAt) {
-			return keys[a].createdAt.After(keys[b].createdAt)
+	type observationKey struct {
+		key       string
+		createdAt time.Time
+	}
+	selected := newestPage(observationTotal, page, func(visit func(observationKey)) {
+		for key, record := range m.monitorObservations {
+			if strings.HasPrefix(key, prefix) {
+				visit(observationKey{key: key, createdAt: record.CreatedAt})
+			}
 		}
-		return keys[a].identity > keys[b].identity
+	}, func(a, b observationKey) bool {
+		// The order of monitor.NewerObservation.
+		if !a.createdAt.Equal(b.createdAt) {
+			return a.createdAt.After(b.createdAt)
+		}
+		return a.key > b.key
+	})
+	status.Observations = make([]monitor.ObservationRecord, 0, len(selected))
+	for _, item := range selected {
+		status.Observations = append(status.Observations, m.monitorObservations[item.key])
 	}
-	status.Observations = make([]monitor.ObservationRecord, 0, min(page.Limit, len(keys)))
-	for _, i := range newestPage(len(keys), newerKey, page) {
-		status.Observations = append(status.Observations, m.monitorObservations[keys[i].key])
-	}
+	// Activity: the slice length is the count, and selection keeps indexes.
 	activity := m.monitorActivity[status.WorkspaceID]
-	status.Activity = make([]monitor.Activity, 0, min(page.Limit, len(activity)))
-	for _, i := range newestPage(len(activity), func(a, b int) bool { return monitor.NewerActivity(activity[a], activity[b]) }, page) {
+	indexes := newestPage(len(activity), page, func(visit func(int)) {
+		for i := range activity {
+			visit(i)
+		}
+	}, func(a, b int) bool { return monitor.NewerActivity(activity[a], activity[b]) })
+	status.Activity = make([]monitor.Activity, 0, len(indexes))
+	for _, i := range indexes {
 		status.Activity = append(status.Activity, activity[i])
 	}
-	status.SetHistoryTotals(len(keys), len(activity))
+	status.SetHistoryTotals(observationTotal, len(activity))
 	return status, nil
 }
 
@@ -733,22 +749,23 @@ func (m *memory) monitorStatusLocked(ctx context.Context, enabled bool, now time
 	return status, nil
 }
 
-// newestPage returns the indexes of items [offset, offset+limit) of n items in
-// the order newer defines, newest first. It keeps at most offset+limit
-// indexes in a min-heap whose root is the oldest kept one, so it never sorts
-// all n. An offset at or past n returns no index, and the bounds never
-// overflow.
-func newestPage(n int, newer func(a, b int) bool, page monitor.StatusPageQuery) []int {
-	if page.Offset >= n {
+// newestPage returns items [offset, offset+limit) of total items in the order
+// newer defines, newest first. It checks the offset against total before it
+// allocates anything: an offset at or past total returns nil and never calls
+// each. Otherwise each visits every item once, and a min-heap whose root is
+// the oldest kept item keeps at most offset+limit of them, capped by total,
+// so it never holds or sorts all of them. The bounds never overflow.
+func newestPage[T any](total int, page monitor.StatusPageQuery, each func(visit func(T)), newer func(a, b T) bool) []T {
+	if page.Offset >= total {
 		return nil
 	}
-	end := n
-	if page.Limit < n-page.Offset {
+	end := total
+	if page.Limit < total-page.Offset {
 		end = page.Offset + page.Limit
 	}
-	// older(a, b) orders the heap: the root is the oldest kept index.
-	kept := make([]int, 0, end)
-	older := func(a, b int) bool { return newer(kept[b], kept[a]) }
+	kept := make([]T, 0, end)
+	// older(i, j) orders the heap by position: the root is the oldest kept item.
+	older := func(i, j int) bool { return newer(kept[j], kept[i]) }
 	down := func(i int) {
 		for {
 			least := i
@@ -765,7 +782,7 @@ func newestPage(n int, newer func(a, b int) bool, page monitor.StatusPageQuery) 
 			i = least
 		}
 	}
-	for item := range n {
+	each(func(item T) {
 		if len(kept) < end {
 			kept = append(kept, item)
 			for i := len(kept) - 1; i > 0; {
@@ -776,14 +793,14 @@ func newestPage(n int, newer func(a, b int) bool, page monitor.StatusPageQuery) 
 				kept[i], kept[parent] = kept[parent], kept[i]
 				i = parent
 			}
-			continue
+			return
 		}
 		if newer(item, kept[0]) {
 			kept[0] = item
 			down(0)
 		}
-	}
-	sort.Slice(kept, func(a, b int) bool { return newer(kept[a], kept[b]) })
+	})
+	sort.Slice(kept, func(i, j int) bool { return newer(kept[i], kept[j]) })
 	return kept[page.Offset:end]
 }
 
