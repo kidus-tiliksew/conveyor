@@ -115,6 +115,67 @@ export function useChoiceRefusal(workspace: string, taskId: string) {
   return useSyncExternalStore(subscribeChoiceRefusals, () => choiceRefusals.get(choiceRefusalKey(workspace, taskId)))
 }
 
+// The lifecycle commands a recovery decision's choices can apply, and each
+// source state from which internal/core/lifecycle.go refuses the command, in
+// plain words. Redispatch applies task.recover, or intervention.redirect,
+// refresh.review, or intake.finalize by the state its handler read
+// (core.TaskRedispatchCommand); Close applies task.cancel; Recover applies
+// order.recover. The store's refusal names the state it found, so a race such
+// as a parked task that enters the queue before task.recover lands names the
+// queue. The command, the allowed transitions, and any ID stay off the card;
+// a pair outside this table keeps the generic sentence
+// (req-operator-next-action AC-1.4, AC-1.9).
+const taskStateSentences: Record<string, string> = {
+  claiming: 'This task is still being taken in, so Conveyor cannot do this yet.',
+  queued: 'This task is already in the queue.',
+  running: 'This task is already running.',
+  awaiting_human: 'This task is waiting for a decision from a person.',
+  approved: 'This task is approved and waiting to merge.',
+  merged: 'This task is already merged.',
+  closed: 'This task is already closed.',
+  parked: 'This task is parked.',
+}
+const workOrderStateSentences: Record<string, string> = {
+  queued: 'This work order is already in the queue.',
+  claimed: 'An agent is already working on this work order.',
+  submitted: 'This work order is already submitted for review.',
+  completed: 'This work order is already finished.',
+  cancelled: 'This work order was cancelled.',
+}
+const refusedTransitions: Record<string, { sentences: Record<string, string>; states: string[] }> = {
+  'task task.recover': {
+    sentences: taskStateSentences,
+    states: ['claiming', 'queued', 'running', 'awaiting_human', 'approved', 'merged', 'closed'],
+  },
+  'task task.cancel': { sentences: taskStateSentences, states: ['merged', 'closed'] },
+  'task intervention.redirect': {
+    sentences: taskStateSentences,
+    states: ['claiming', 'queued', 'running', 'approved', 'merged', 'closed', 'parked'],
+  },
+  'task refresh.review': {
+    sentences: taskStateSentences,
+    states: ['claiming', 'queued', 'running', 'awaiting_human', 'merged', 'closed', 'parked'],
+  },
+  'task intake.finalize': {
+    sentences: taskStateSentences,
+    states: ['queued', 'running', 'awaiting_human', 'approved', 'merged', 'closed', 'parked'],
+  },
+  'work_order order.recover': {
+    sentences: workOrderStateSentences,
+    states: ['queued', 'claimed', 'submitted', 'completed', 'cancelled'],
+  },
+}
+
+// The plain sentence for a refused lifecycle transition that names a known
+// command and a source state core refuses it from; undefined for any other
+// text.
+function refusedTransitionState(text: string): string | undefined {
+  const match = /^invalid (task|work_order) transition from "([a-z_]+)" with command "([a-z_.]+)"/.exec(text)
+  if (!match) return undefined
+  const entry = refusedTransitions[`${match[1]} ${match[3]}`]
+  return entry?.states.includes(match[2]) ? entry.sentences[match[2]] : undefined
+}
+
 // The plain sentence for a recovery decision's failed choice. A 409 is
 // classified from the raw response body first, so a known refusal is named
 // even when the shared decoder drops its text (an invalid transition lists its
@@ -127,6 +188,8 @@ function recoveryFailure(error: unknown, label: string): ChoiceRefusal {
     if (error.status === 409) {
       const raw = (error.body ?? '').trim()
       const known =
+        refusedTransitionState(raw) ??
+        refusedTransitionState(error.message) ??
         recoveryRefusals.find(([pattern]) => pattern.test(raw))?.[1] ??
         recoveryRefusals.find(([pattern]) => pattern.test(error.message))?.[1]
       return {

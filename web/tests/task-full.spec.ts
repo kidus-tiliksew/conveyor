@@ -2341,6 +2341,51 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
     'invalid work_order transition from "claimed" with command "order.recover" (allowed: claim.expire->queued, claim.preempt->queued, claim.release->queued, claim.renew->claimed, order.cancel->cancelled, order.stale->stale, order.timeout->timed_out, request_plan_revision->queued, submit_for_review->submitted, submit_review_verdict->completed, submit_risk_rating->completed, submit_spec->completed, submit_verification->completed)'
   const workOrderRoute = '**/v1/work-orders/*/recover*'
   const redispatchRoute = '**/v1/tasks/*/redispatch*'
+  // Each command a card choice applies, a source state core refuses it from
+  // (internal/core/lifecycle.go), the card sentence, and whether the
+  // refusal lists allowed transitions. The queued task.recover and the
+  // claimed order.recover rows use the store's exact text above.
+  const transitionRows: [string, string, string, string, boolean][] = [
+    ['task', 'task.recover', 'claiming', 'This task is still being taken in, so Conveyor cannot do this yet.', true],
+    ['task', 'task.recover', 'running', 'This task is already running.', true],
+    ['task', 'task.recover', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
+    ['task', 'task.recover', 'approved', 'This task is approved and waiting to merge.', true],
+    ['task', 'task.recover', 'merged', 'This task is already merged.', false],
+    ['task', 'task.recover', 'closed', 'This task is already closed.', false],
+    ['task', 'task.cancel', 'merged', 'This task is already merged.', false],
+    ['task', 'task.cancel', 'closed', 'This task is already closed.', false],
+    [
+      'task',
+      'intervention.redirect',
+      'claiming',
+      'This task is still being taken in, so Conveyor cannot do this yet.',
+      true,
+    ],
+    ['task', 'intervention.redirect', 'queued', 'This task is already in the queue.', true],
+    ['task', 'intervention.redirect', 'running', 'This task is already running.', true],
+    ['task', 'intervention.redirect', 'approved', 'This task is approved and waiting to merge.', true],
+    ['task', 'intervention.redirect', 'merged', 'This task is already merged.', false],
+    ['task', 'intervention.redirect', 'closed', 'This task is already closed.', false],
+    ['task', 'intervention.redirect', 'parked', 'This task is parked.', true],
+    ['task', 'refresh.review', 'claiming', 'This task is still being taken in, so Conveyor cannot do this yet.', true],
+    ['task', 'refresh.review', 'queued', 'This task is already in the queue.', true],
+    ['task', 'refresh.review', 'running', 'This task is already running.', true],
+    ['task', 'refresh.review', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
+    ['task', 'refresh.review', 'merged', 'This task is already merged.', false],
+    ['task', 'refresh.review', 'closed', 'This task is already closed.', false],
+    ['task', 'refresh.review', 'parked', 'This task is parked.', true],
+    ['task', 'intake.finalize', 'queued', 'This task is already in the queue.', true],
+    ['task', 'intake.finalize', 'running', 'This task is already running.', true],
+    ['task', 'intake.finalize', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
+    ['task', 'intake.finalize', 'approved', 'This task is approved and waiting to merge.', true],
+    ['task', 'intake.finalize', 'merged', 'This task is already merged.', false],
+    ['task', 'intake.finalize', 'closed', 'This task is already closed.', false],
+    ['task', 'intake.finalize', 'parked', 'This task is parked.', true],
+    ['work_order', 'order.recover', 'queued', 'This work order is already in the queue.', true],
+    ['work_order', 'order.recover', 'submitted', 'This work order is already submitted for review.', true],
+    ['work_order', 'order.recover', 'completed', 'This work order is already finished.', false],
+    ['work_order', 'order.recover', 'cancelled', 'This work order was cancelled.', false],
+  ]
   const refusals = [
     {
       task: 'released-diagnostic',
@@ -2503,8 +2548,18 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       task: 'parked',
       route: redispatchRoute,
       body: queuedRecoverRefusal,
-      reason: 'The current state of this task does not allow this choice.',
+      reason: 'This task is already in the queue.',
     },
+    // Every other source state core refuses each card command from names
+    // that state (round 6).
+    ...transitionRows
+      .filter(([space]) => space === 'task')
+      .map(([space, command, state, reason, allowed]) => ({
+        task: 'parked',
+        route: redispatchRoute,
+        body: `invalid ${space} transition from "${state}" with command "${command}"${allowed ? ' (allowed: task.cancel->closed)' : ''}`,
+        reason,
+      })),
     {
       task: 'parked',
       route: redispatchRoute,
@@ -2525,8 +2580,16 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       task: 'released-diagnostic',
       route: workOrderRoute,
       body: claimedRecoverRefusal,
-      reason: 'The current state of this task does not allow this choice.',
+      reason: 'An agent is already working on this work order.',
     },
+    ...transitionRows
+      .filter(([space]) => space === 'work_order')
+      .map(([space, command, state, reason, allowed]) => ({
+        task: 'released-diagnostic',
+        route: workOrderRoute,
+        body: `invalid ${space} transition from "${state}" with command "${command}"${allowed ? ' (allowed: order.cancel->cancelled)' : ''}`,
+        reason,
+      })),
     {
       task: 'released-diagnostic',
       route: workOrderRoute,
@@ -2595,6 +2658,13 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
         'released-diagnostic awaits',
         'a'.repeat(40),
         'allowed:',
+        'transition',
+        'task.recover',
+        'order.recover',
+        'intervention.redirect',
+        'refresh.review',
+        'intake.finalize',
+        'task.cancel',
         'internal server error',
         'Failed to fetch',
       ],
