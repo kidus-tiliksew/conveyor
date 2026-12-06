@@ -404,20 +404,14 @@ func TestWorkOrderRecoveryHTTPConflictsWithPendingPlanRevisionDecision(t *testin
 	}
 }
 
-func TestTaskCloseRequiresReasonAndCancelsOutsideHumanGate(t *testing.T) {
+// TestTaskCloseAllowsOptionalReasonAndCancelsOutsideHumanGate covers the
+// close route's optional reason: a blank or absent reason cancels the task and
+// records the reason code `cancelled`, and a given reason or code is recorded
+// unchanged (req-task-lifecycle-and-queue REQ-8, AC-8.1, AC-8.2;
+// component-task-lifecycle invariants 31 and 32).
+func TestTaskCloseAllowsOptionalReasonAndCancelsOutsideHumanGate(t *testing.T) {
 	st := store.NewMemory()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-	task := core.Task{ID: "close-running", Workspace: "demo", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
-	job := core.Job{ID: "close-running-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
-	if err := st.CreateTask(ctx, task); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.CreateJob(ctx, job); err != nil {
-		t.Fatal(err)
-	}
-	if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
-		t.Fatal(err)
-	}
 	server := NewServer(st)
 	server.BearerToken, server.Workspace = "token", "demo"
 	handler := server.Handler()
@@ -430,25 +424,86 @@ func TestTaskCloseRequiresReasonAndCancelsOutsideHumanGate(t *testing.T) {
 		handler.ServeHTTP(response, request)
 		return response
 	}
-	if response := call(task.ID, `{}`); response.Code != http.StatusBadRequest {
-		t.Fatalf("missing reason status=%d body=%s", response.Code, response.Body.String())
-	}
-	if response := call(task.ID, `{"reason":"obsolete"}`); response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"state":"closed"`) {
-		t.Fatalf("close status=%d body=%s", response.Code, response.Body.String())
-	}
-	order, _ := st.GetWorkOrder(ctx, job.ID)
-	interventions, _ := st.ListInterventions(ctx, task.ID)
-	if order.State != core.WorkOrderCancelled || len(interventions) != 1 || interventions[0].ActorID != "user:local-operator" || interventions[0].Action != core.InterventionCancel {
-		t.Fatalf("order=%+v interventions=%+v", order, interventions)
-	}
-	if response := call(task.ID, `{"reason":"again"}`); response.Code != http.StatusConflict {
-		t.Fatalf("terminal close status=%d body=%s", response.Code, response.Body.String())
-	}
-	for _, kind := range []string{"intervention.cancel", "task.cancelled"} {
-		events, _ := st.CountEvents(ctx, task.ID, kind)
-		if events != 1 {
-			t.Fatalf("%s events=%d", kind, events)
+	payloadValue := func(t *testing.T, taskID, kind, key string) string {
+		t.Helper()
+		events, err := st.ListEvents(ctx, taskID)
+		if err != nil {
+			t.Fatal(err)
 		}
+		var values []string
+		for _, event := range events {
+			if event.Kind != kind {
+				continue
+			}
+			var payload map[string]any
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatalf("%s payload %s: %v", kind, event.Payload, err)
+			}
+			value, ok := payload[key].(string)
+			if !ok {
+				t.Fatalf("%s payload has no string %q: %s", kind, key, event.Payload)
+			}
+			values = append(values, value)
+		}
+		if len(values) != 1 {
+			t.Fatalf("%s events=%d values=%q", kind, len(values), values)
+		}
+		return values[0]
+	}
+
+	for _, tc := range []struct {
+		name, body, recorded string
+	}{
+		{"empty object", `{}`, "cancelled"},
+		{"no body", ``, "cancelled"},
+		{"blank fields", `{"reason":"  \t ","reason_code":" "}`, "cancelled"},
+		{"blank reason string", `{"reason":""}`, "cancelled"},
+		{"given reason", `{"reason":"Superseded by the new import plan."}`, "Superseded by the new import plan."},
+		{"fallback code", `{"reason_code":"obsolete"}`, "obsolete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task := core.Task{ID: "close-" + strings.ReplaceAll(tc.name, " ", "-"), Workspace: "demo", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+			job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			if err := st.CreateJob(ctx, job); err != nil {
+				t.Fatal(err)
+			}
+			if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+				t.Fatal(err)
+			}
+			response := call(task.ID, tc.body)
+			if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"state":"closed"`) {
+				t.Fatalf("close status=%d body=%s", response.Code, response.Body.String())
+			}
+			stored, err := st.GetTask(ctx, task.ID)
+			if err != nil || stored.State != core.TaskClosed {
+				t.Fatalf("stored task=%+v err=%v", stored, err)
+			}
+			order, err := st.GetWorkOrder(ctx, job.ID)
+			if err != nil || order.State != core.WorkOrderCancelled {
+				t.Fatalf("order=%+v err=%v", order, err)
+			}
+			interventions, err := st.ListInterventions(ctx, task.ID)
+			if err != nil || len(interventions) != 1 || interventions[0].ActorID != "user:local-operator" || interventions[0].Action != core.InterventionCancel || interventions[0].ReasonCode != tc.recorded {
+				t.Fatalf("interventions=%+v err=%v", interventions, err)
+			}
+			if got := payloadValue(t, task.ID, "intervention.cancel", "reason_code"); got != tc.recorded {
+				t.Fatalf("intervention.cancel reason_code=%q want %q", got, tc.recorded)
+			}
+			if got := payloadValue(t, task.ID, "task.cancelled", "reason"); got != tc.recorded {
+				t.Fatalf("task.cancelled reason=%q want %q", got, tc.recorded)
+			}
+			if response := call(task.ID, `{"reason":"again"}`); response.Code != http.StatusConflict {
+				t.Fatalf("terminal close status=%d body=%s", response.Code, response.Body.String())
+			}
+			for _, kind := range []string{"intervention.cancel", "task.cancelled"} {
+				if events, _ := st.CountEvents(ctx, task.ID, kind); events != 1 {
+					t.Fatalf("%s events after terminal close=%d", kind, events)
+				}
+			}
+		})
 	}
 
 	for _, state := range []core.TaskState{core.TaskQueued, core.TaskAwaiting, core.TaskParked} {
@@ -467,13 +522,20 @@ func TestTaskCloseRequiresReasonAndCancelsOutsideHumanGate(t *testing.T) {
 		if err := st.CreateTask(ctx, terminalTask); err != nil {
 			t.Fatal(err)
 		}
-		response := call(terminalTask.ID, `{"reason":"must conflict"}`)
-		if response.Code != http.StatusConflict {
-			t.Fatalf("close %s status=%d body=%s", state, response.Code, response.Body.String())
+		for _, body := range []string{`{"reason":"must conflict"}`, `{}`} {
+			response := call(terminalTask.ID, body)
+			if response.Code != http.StatusConflict {
+				t.Fatalf("close %s body %s status=%d body=%s", state, body, response.Code, response.Body.String())
+			}
 		}
 		terminalInterventions, _ := st.ListInterventions(ctx, terminalTask.ID)
 		if len(terminalInterventions) != 0 {
 			t.Fatalf("terminal %s cancellation mutated interventions=%+v", state, terminalInterventions)
+		}
+		for _, kind := range []string{"intervention.cancel", "task.cancelled"} {
+			if events, _ := st.CountEvents(ctx, terminalTask.ID, kind); events != 0 {
+				t.Fatalf("terminal %s %s events=%d", state, kind, events)
+			}
 		}
 	}
 }

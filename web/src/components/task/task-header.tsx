@@ -755,14 +755,14 @@ export function CancelControl({ item, onClose }: { item: ActivityItem; onClose?:
           </div>
           <div className="space-y-4 px-5 py-4">
             <label htmlFor="cancel-task-reason" className="block text-sm font-medium">
-              Reason
+              Reason (optional)
               <Textarea
                 id="cancel-task-reason"
                 autoFocus
                 value={reason}
-                maxLength={64}
+                maxLength={255}
                 onChange={(event) => setReason(event.target.value)}
-                placeholder="Why is this task being cancelled?"
+                placeholder="Why are you cancelling this task?"
                 className="mt-1.5"
               />
             </label>
@@ -771,11 +771,7 @@ export function CancelControl({ item, onClose }: { item: ActivityItem; onClose?:
               <Button variant="secondary" onClick={() => setOpen(false)} disabled={mutation.isPending}>
                 Keep task
               </Button>
-              <Button
-                variant="danger"
-                onClick={() => mutation.mutate()}
-                disabled={mutation.isPending || !reason.trim()}
-              >
+              <Button variant="danger" onClick={() => mutation.mutate()} disabled={mutation.isPending}>
                 {mutation.isPending ? 'Cancelling…' : 'Cancel task'}
               </Button>
             </div>
