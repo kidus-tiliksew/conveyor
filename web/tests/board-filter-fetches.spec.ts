@@ -1,4 +1,4 @@
-import { expect, type Page, type Request, test } from '@playwright/test'
+import { type Browser, expect, type Locator, type Page, type Request, test } from '@playwright/test'
 import { callerIdentity } from './helpers/caller-identity'
 import { controlWorkspaceChanges } from './helpers/workspace-changes'
 
@@ -182,19 +182,63 @@ test('the default Board defers both lists until Filters opens', async ({ page })
   const designs = await openCategory(page, 'System Design')
   await expect(designs.getByRole('option')).toHaveText(['Any system design', 'HTTP API design', 'Web dashboard design'])
 
-  // A selected option filters activity by its ID, not its title.
-  await designs.getByRole('option', { name: 'Web dashboard design' }).click()
-  await expect.poll(() => board.lastActivity('demo')?.getAll('governing_design')).toEqual(['design-web'])
-
-  // Close, the ready refresh, and a second open send no list read.
-  await page.keyboard.press('Escape')
-  await expect(filtersButton(page)).toHaveAttribute('aria-expanded', 'false')
-  await readyRefresh(board, changes, 'demo')
+  // Each selection state while open, then closed after open: a selection,
+  // the ready refresh, the close, the ready refresh again, and the next
+  // reopen send no list read. A selection filters activity by ID.
+  const states: Array<{
+    toggle: [category: 'Requirement' | 'System Design', title: string]
+    ids: [string[], string[]]
+  }> = [
+    { toggle: ['System Design', 'Web dashboard design'], ids: [[], ['design-web']] },
+    { toggle: ['Requirement', 'Alpha intake rules'], ids: [['req-alpha'], ['design-web']] },
+    { toggle: ['System Design', 'Web dashboard design'], ids: [['req-alpha'], []] },
+    { toggle: ['Requirement', 'Alpha intake rules'], ids: [[], []] },
+  ]
+  for (const state of states) {
+    const list = await openCategory(page, state.toggle[0])
+    await list.getByRole('option', { name: state.toggle[1] }).click()
+    // The badge counts the active lists. A return to the default filter
+    // can reuse its cached activity read, so the ready refresh is the read
+    // that carries the selection.
+    const active = state.ids.filter((ids) => ids.length > 0).length
+    if (active > 0) await expect(page.getByTestId('filter-count')).toHaveText(String(active))
+    else await expect(page.getByTestId('filter-count')).toHaveCount(0)
+    await readyRefresh(board, changes, 'demo')
+    expect(board.lastActivity('demo')?.getAll('serves_requirement') ?? []).toEqual(state.ids[0])
+    expect(board.lastActivity('demo')?.getAll('governing_design') ?? []).toEqual(state.ids[1])
+    await page.keyboard.press('Escape')
+    await expect(filtersButton(page)).toHaveAttribute('aria-expanded', 'false')
+    await readyRefresh(board, changes, 'demo')
+    expect(board.lists('demo')).toEqual({ R: 1, D: 1 })
+  }
   const reopened = await openCategory(page, 'Requirement')
   await expect(reopened.getByRole('option', { name: 'Alpha intake rules' })).toBeVisible()
+  await page.keyboard.press('Escape')
+
+  // A later address filter after the first open sends no list read either.
+  await page.evaluate(() => {
+    history.pushState(history.state, '', '/w/demo?serves_requirement=req-beta&governing_design=design-api')
+    dispatchEvent(new PopStateEvent('popstate', { state: history.state }))
+  })
+  await expect.poll(() => board.lastActivity('demo')?.getAll('governing_design')).toEqual(['design-api'])
   await readyRefresh(board, changes, 'demo')
   expect(board.lists('demo')).toEqual({ R: 1, D: 1 })
 })
+
+// One Board in its own browser context, so its saved filters are the only
+// ones stored and its query cache starts cold.
+async function openBoard(
+  browser: Browser,
+  baseURL: string | undefined,
+  saved: Partial<Record<Workspace, Record<string, unknown>>>,
+) {
+  const context = await browser.newContext({ baseURL })
+  const page = await context.newPage()
+  const changes = await controlWorkspaceChanges(page)
+  return { context, page, changes, board: await mockBoard(page, saved) }
+}
+
+const selectedTitles = (list: Locator) => list.locator('[role="option"][aria-selected="true"]')
 
 test('saved and arriving filters keep their IDs and titles', async ({ browser, baseURL }) => {
   // Each case: the saved filter, an optional address filter on arrival, the
@@ -248,16 +292,9 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
       titles: { Requirement: ['Alpha intake rules'], 'System Design': [] },
     },
   ]
-  // Each case runs in its own browser context, so its saved filter is the
-  // only one stored.
-  const open = async (saved: Record<string, unknown>) => {
-    const context = await browser.newContext({ baseURL })
-    const page = await context.newPage()
-    return { context, page, board: await mockBoard(page, { demo: saved }) }
-  }
   for (const item of cases) {
     await test.step(item.name, async () => {
-      const { context, page, board } = await open(item.saved)
+      const { context, page, changes, board } = await openBoard(browser, baseURL, { demo: item.saved })
       await page.goto(`/w/demo${item.address ?? ''}`)
       await cardShown(page, 'Newer demo task')
       await expect
@@ -265,13 +302,14 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
         .toEqual(item.activity.serves_requirement)
       expect(board.lastActivity('demo')?.getAll('governing_design')).toEqual(item.activity.governing_design)
       await expect.poll(() => board.lists('demo')).toEqual(item.closed)
+      await readyRefresh(board, changes, 'demo')
       expect(board.lists('demo')).toEqual(item.closed)
       await expect(page.getByTestId('filter-count')).toHaveText(item.count)
       // Opening the menu reads the list not read yet and shows each
       // selected option's title.
       for (const category of ['Requirement', 'System Design'] as const) {
         const list = await openCategory(page, category)
-        await expect(list.locator('[role="option"][aria-selected="true"]')).toHaveText(
+        await expect(selectedTitles(list)).toHaveText(
           item.titles[category].length > 0 ? item.titles[category] : [`Any ${category.toLowerCase()}`],
         )
       }
@@ -279,53 +317,93 @@ test('saved and arriving filters keep their IDs and titles', async ({ browser, b
       await context.close()
     })
   }
-  await test.step('a later address filter starts its list read', async () => {
-    const { context, page, board } = await open({ updated: '30d' })
-    await page.goto('/w/demo')
-    await cardShown(page, 'Newer demo task')
-    await expect.poll(() => board.activity('demo')).toBeGreaterThan(0)
-    expect(board.lists('demo')).toEqual({ R: 0, D: 0 })
-    await page.evaluate(() => {
-      history.pushState(history.state, '', '/w/demo?governing_design=design-web')
-      dispatchEvent(new PopStateEvent('popstate', { state: history.state }))
+  // A filter applied in the address later, before the first open, starts
+  // the read of each newly active list only.
+  const later: Array<{ saved: Record<string, unknown>; address: string; before: { R: number; D: number } }> = [
+    { saved: { updated: '30d' }, address: 'governing_design=design-web', before: { R: 0, D: 0 } },
+    {
+      saved: { updated: '30d', requirements: ['req-beta'] },
+      address: 'serves_requirement=req-beta&governing_design=design-web',
+      before: { R: 1, D: 0 },
+    },
+    {
+      saved: { updated: '30d', designs: ['design-api'] },
+      address: 'serves_requirement=req-alpha&governing_design=design-api',
+      before: { R: 0, D: 1 },
+    },
+    {
+      saved: { updated: '30d', requirements: ['req-beta'], designs: ['design-api'] },
+      address: 'serves_requirement=req-alpha&governing_design=design-web',
+      before: { R: 1, D: 1 },
+    },
+  ]
+  for (const item of later) {
+    await test.step(`later address ${item.address}`, async () => {
+      const { context, page, board } = await openBoard(browser, baseURL, { demo: item.saved })
+      await page.goto('/w/demo')
+      await cardShown(page, 'Newer demo task')
+      await expect.poll(() => board.lists('demo')).toEqual(item.before)
+      await page.evaluate((address) => {
+        history.pushState(history.state, '', `/w/demo?${address}`)
+        dispatchEvent(new PopStateEvent('popstate', { state: history.state }))
+      }, item.address)
+      const wanted = new URLSearchParams(item.address)
+      await expect
+        .poll(() => board.lastActivity('demo')?.getAll('governing_design'))
+        .toEqual(wanted.getAll('governing_design'))
+      await expect
+        .poll(() => board.lists('demo'))
+        .toEqual({ R: wanted.has('serves_requirement') ? 1 : item.before.R, D: 1 })
+      expect(board.lists('demo')).toEqual({ R: wanted.has('serves_requirement') ? 1 : item.before.R, D: 1 })
+      await context.close()
     })
-    await expect.poll(() => board.lastActivity('demo')?.getAll('governing_design')).toEqual(['design-web'])
-    await expect.poll(() => board.lists('demo')).toEqual({ R: 0, D: 1 })
-    const list = await openCategory(page, 'System Design')
-    await expect(list.locator('[role="option"][aria-selected="true"]')).toHaveText(['Web dashboard design'])
-    await context.close()
-  })
+  }
 })
 
-test('workspace switch and ready preserve activity', async ({ page }) => {
-  const changes = await controlWorkspaceChanges(page)
-  const board = await mockBoard(page, { other: { updated: '30d', designs: ['design-other'] } })
-  await page.goto('/w/demo')
-  await expect(page.locator('[data-next-action-label]')).toHaveText(['Server label newer', 'Server label older'])
-  await filtersButton(page).click()
-  await expect.poll(() => board.lists('demo')).toEqual({ R: 1, D: 1 })
-  const demoMembers = board.members('demo')
-  expect(demoMembers).toBeGreaterThan(0)
+test('workspace switch and ready preserve activity', async ({ browser, baseURL }) => {
+  // The switch remounts the Board under the destination: its own saved
+  // filter decides its reads, and the open state of the old Board does not
+  // carry over.
+  const destinations: Array<{ saved: Record<string, unknown>; lists: { R: number; D: number }; titles: string[] }> = [
+    { saved: { updated: '30d' }, lists: { R: 0, D: 0 }, titles: ['Any system design'] },
+    { saved: { updated: '30d', requirements: ['req-other'] }, lists: { R: 1, D: 0 }, titles: ['Any system design'] },
+    { saved: { updated: '30d', designs: ['design-other'] }, lists: { R: 0, D: 1 }, titles: ['Other workspace design'] },
+    {
+      saved: { updated: '30d', requirements: ['req-other'], designs: ['design-other'] },
+      lists: { R: 1, D: 1 },
+      titles: ['Other workspace design'],
+    },
+  ]
+  for (const destination of destinations) {
+    await test.step(JSON.stringify(destination.saved), async () => {
+      const { context, page, changes, board } = await openBoard(browser, baseURL, { other: destination.saved })
+      await page.goto('/w/demo')
+      await expect(page.locator('[data-next-action-label]')).toHaveText(['Server label newer', 'Server label older'])
+      await filtersButton(page).click()
+      await expect.poll(() => board.lists('demo')).toEqual({ R: 1, D: 1 })
+      const demoMembers = board.members('demo')
+      expect(demoMembers).toBeGreaterThan(0)
 
-  // The switch remounts the Board: the destination's saved design filter
-  // reads its own design list only, and the open state does not carry over.
-  await page.getByRole('button', { name: 'Switch to Other' }).click()
-  await expect(page).toHaveURL(/\/w\/other/)
-  await expect(page.locator('[data-next-action-label]')).toHaveText(['Server label other'])
-  await expect.poll(() => board.lastActivity('other')?.getAll('governing_design')).toEqual(['design-other'])
-  await readyRefresh(board, changes, 'other')
-  expect(board.lists('other')).toEqual({ R: 0, D: 1 })
-  expect(board.lists('demo')).toEqual({ R: 1, D: 1 })
-  await expect.poll(() => board.members('other')).toBeGreaterThan(0)
-  expect(board.members('demo')).toBe(demoMembers)
+      await page.getByRole('button', { name: 'Switch to Other' }).click()
+      await expect(page).toHaveURL(/\/w\/other/)
+      await expect(page.locator('[data-next-action-label]')).toHaveText(['Server label other'])
+      await expect.poll(() => board.activity('other')).toBeGreaterThan(0)
+      await readyRefresh(board, changes, 'other')
+      expect(board.lists('other')).toEqual(destination.lists)
+      expect(board.lists('demo')).toEqual({ R: 1, D: 1 })
+      await expect.poll(() => board.members('other')).toBeGreaterThan(0)
+      expect(board.members('demo')).toBe(demoMembers)
 
-  // The menu shows the destination's titles, never the old workspace's.
-  const designs = await openCategory(page, 'System Design')
-  await expect(designs.locator('[role="option"][aria-selected="true"]')).toHaveText(['Other workspace design'])
-  const requirements = await openCategory(page, 'Requirement')
-  await expect(requirements.getByRole('option')).toHaveText(['Any requirement', 'Other workspace requirement'])
-  await expect(page.getByText('Alpha intake rules')).toHaveCount(0)
-  expect(board.lists('other')).toEqual({ R: 1, D: 1 })
+      // The menu shows the destination's titles, never the old workspace's.
+      const designs = await openCategory(page, 'System Design')
+      await expect(selectedTitles(designs)).toHaveText(destination.titles)
+      const requirements = await openCategory(page, 'Requirement')
+      await expect(requirements.getByRole('option')).toHaveText(['Any requirement', 'Other workspace requirement'])
+      await expect(page.getByText('Alpha intake rules')).toHaveCount(0)
+      expect(board.lists('other')).toEqual({ R: 1, D: 1 })
+      await context.close()
+    })
+  }
 })
 
 test('filter list failure keeps the selection', async ({ page }) => {
@@ -347,7 +425,7 @@ test('filter list failure keeps the selection', async ({ page }) => {
     window.dispatchEvent(new Event('visibilitychange'))
     window.dispatchEvent(new Event('focus'))
   })
-  await expect(failed.locator('[role="option"][aria-selected="true"]')).toHaveText(['Beta review gates'])
+  await expect(selectedTitles(failed)).toHaveText(['Beta review gates'])
   expect(board.lastActivity('demo')?.getAll('serves_requirement')).toEqual(['req-beta'])
   await expect(page.getByTestId('filter-count')).toHaveText('1')
 })
@@ -373,7 +451,7 @@ test.describe('screenshots of the Board filter states', () => {
         await expect.poll(() => board.lists('demo')).toEqual({ R: 1, D: 0 })
         await shot('board-filters-closed')
         const requirements = await openCategory(page, 'Requirement')
-        await expect(requirements.locator('[role="option"][aria-selected="true"]')).toHaveText(['Beta review gates'])
+        await expect(selectedTitles(requirements)).toHaveText(['Beta review gates'])
         await shot('board-filters-requirement')
         const designs = await openCategory(page, 'System Design')
         await expect(designs.getByRole('option', { name: 'HTTP API design' })).toBeVisible()
