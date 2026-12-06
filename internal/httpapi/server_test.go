@@ -9,18 +9,27 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/textproto"
+	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 	"unicode/utf8"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/testimage"
@@ -31,6 +40,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
+	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -5273,4 +5283,1039 @@ func TestFormerWorkerCredentialIsUnauthenticated(t *testing.T) {
 			t.Fatalf("%s %s status=%d headers=%v, want 401 with a Bearer challenge", request.Method, request.URL.Path, response.Code, response.Header())
 		}
 	}
+}
+
+// Response compression matrix (task 261206-c8e22e; component-http-api v93
+// invariant 37). Each row is one row of the approved plan's response table.
+// Every exchange sends the same request twice, once without and once with
+// Accept-Encoding: gzip, and inspects raw headers and wire bytes: the
+// recorder never decompresses.
+
+type codingPair struct{ identity, gzip *httptest.ResponseRecorder }
+
+func exchangeCodings(serve func(acceptEncoding string) *httptest.ResponseRecorder) codingPair {
+	return codingPair{identity: serve(""), gzip: serve("gzip")}
+}
+
+func varies(header http.Header) bool {
+	for _, line := range header.Values("Vary") {
+		for _, token := range strings.Split(line, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "Accept-Encoding") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gunzipOnce decodes one gzip layer and fails when the decoded bytes are a
+// second gzip stream.
+func gunzipOnce(t *testing.T, body []byte) []byte {
+	t.Helper()
+	reader, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("gzip body: %v (% x)", err, body[:min(len(body), 16)])
+	}
+	decoded, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("gzip body: %v", err)
+	}
+	if bytes.HasPrefix(decoded, []byte{0x1f, 0x8b}) {
+		t.Fatal("a second gzip layer")
+	}
+	return decoded
+}
+
+// requireSameHeaders compares every header except the coding headers.
+func requireSameHeaders(t *testing.T, pair codingPair, skip ...string) {
+	t.Helper()
+	ignored := map[string]bool{"Content-Encoding": true, "Content-Length": true, "Vary": true, "Date": true}
+	for _, key := range skip {
+		ignored[http.CanonicalHeaderKey(key)] = true
+	}
+	for _, header := range []struct{ a, b http.Header }{{pair.identity.Header(), pair.gzip.Header()}, {pair.gzip.Header(), pair.identity.Header()}} {
+		for key, values := range header.a {
+			if !ignored[key] && !slices.Equal(values, header.b[key]) {
+				t.Fatalf("header %s: %q against %q", key, values, header.b[key])
+			}
+		}
+	}
+}
+
+// requireGzipJSON checks one eligible JSON answer: the same status and
+// headers, the variation header on both codings, gzip with no length on the
+// gzip answer, and the same bytes after one decode when sameBody is set.
+func requireGzipJSON(t *testing.T, pair codingPair, status int, sameBody bool, skip ...string) []byte {
+	t.Helper()
+	if pair.identity.Code != status || pair.gzip.Code != status {
+		t.Fatalf("status identity=%d gzip=%d, want %d; body=%s", pair.identity.Code, pair.gzip.Code, status, pair.identity.Body)
+	}
+	if got := pair.identity.Header().Get("Content-Encoding"); got != "" {
+		t.Fatalf("identity Content-Encoding = %q", got)
+	}
+	if got := pair.gzip.Header().Get("Content-Encoding"); got != "gzip" {
+		t.Fatalf("gzip Content-Encoding = %q; body=%q", got, pair.gzip.Body)
+	}
+	if !varies(pair.identity.Header()) || !varies(pair.gzip.Header()) {
+		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary"))
+	}
+	if got := pair.gzip.Header().Get("Content-Length"); got != "" {
+		t.Fatalf("gzip Content-Length = %q", got)
+	}
+	requireSameHeaders(t, pair, skip...)
+	decoded := gunzipOnce(t, pair.gzip.Body.Bytes())
+	if sameBody && !bytes.Equal(decoded, pair.identity.Body.Bytes()) {
+		t.Fatalf("decoded body differs:\n%s\n%s", decoded, pair.identity.Body)
+	}
+	if !json.Valid(decoded) {
+		t.Fatalf("decoded body is not JSON: %q", decoded)
+	}
+	return decoded
+}
+
+// requireIdentity checks a fixed identity answer: no coding, no added
+// variation header, and the same status, headers, and (when sameBody is
+// set) bytes as the identity request.
+func requireIdentity(t *testing.T, pair codingPair, status int, sameBody bool, skip ...string) {
+	t.Helper()
+	if pair.identity.Code != status || pair.gzip.Code != status {
+		t.Fatalf("status identity=%d gzip=%d, want %d; body=%s", pair.identity.Code, pair.gzip.Code, status, pair.gzip.Body)
+	}
+	if pair.identity.Header().Get("Content-Encoding") != "" || pair.gzip.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("Content-Encoding identity=%q gzip=%q", pair.identity.Header().Get("Content-Encoding"), pair.gzip.Header().Get("Content-Encoding"))
+	}
+	if !slices.Equal(pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary")) {
+		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary"))
+	}
+	if bytes.HasPrefix(pair.gzip.Body.Bytes(), []byte{0x1f, 0x8b}) {
+		t.Fatal("identity answer holds gzip bytes")
+	}
+	requireSameHeaders(t, pair, skip...)
+	if pair.identity.Header().Get("Content-Length") != pair.gzip.Header().Get("Content-Length") && sameBody {
+		t.Fatalf("Content-Length identity=%q gzip=%q", pair.identity.Header().Get("Content-Length"), pair.gzip.Header().Get("Content-Length"))
+	}
+	if sameBody && !bytes.Equal(pair.identity.Body.Bytes(), pair.gzip.Body.Bytes()) {
+		t.Fatalf("body differs:\n%s\n%s", pair.identity.Body, pair.gzip.Body)
+	}
+}
+
+// requireFreshSecretIdentity checks a fresh-secret answer: identity with no
+// variation header on both codings, and the secret field in clear JSON.
+func requireFreshSecretIdentity(t *testing.T, pair codingPair, status int, field string, skip ...string) {
+	t.Helper()
+	requireIdentity(t, pair, status, false, skip...)
+	if varies(pair.gzip.Header()) {
+		t.Fatalf("fresh-secret answer varies: %q", pair.gzip.Header().Values("Vary"))
+	}
+	if field != "" && !strings.Contains(pair.gzip.Body.String(), `"`+field+`"`) {
+		t.Fatalf("answer lacks %s: %s", field, pair.gzip.Body)
+	}
+}
+
+func serveWith(handler http.Handler, method, target, body string, edit func(*http.Request)) func(string) *httptest.ResponseRecorder {
+	return func(acceptEncoding string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, target, strings.NewReader(body))
+		if acceptEncoding != "" {
+			request.Header.Set("Accept-Encoding", acceptEncoding)
+		}
+		if edit != nil {
+			edit(request)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+}
+
+func bearer(token string) func(*http.Request) {
+	return func(request *http.Request) {
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Content-Type", "application/json")
+	}
+}
+
+// embeddedDashboardFile returns the first shipped file under prefix with
+// suffix, so the matrix never hard-codes a build hash.
+func embeddedDashboardFile(t *testing.T, prefix, suffix string) string {
+	t.Helper()
+	var found string
+	_ = fs.WalkDir(dashboardAssets, "dashboard", func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && found == "" && !entry.IsDir() && strings.HasPrefix(name, "dashboard/"+prefix) && strings.HasSuffix(name, suffix) {
+			found = strings.TrimPrefix(name, "dashboard")
+		}
+		return nil
+	})
+	if found == "" {
+		t.Fatalf("no embedded %s*%s", prefix, suffix)
+	}
+	return found
+}
+
+// credentialSpy counts credential reads; the dashboard reads none.
+type credentialSpy struct{ calls atomic.Int64 }
+
+func (s *credentialSpy) VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error) {
+	s.calls.Add(1)
+	return core.AuthenticatedCredential{}, core.ErrInvalidCredential
+}
+
+// acceptEncodingCases is the negotiation table. Each case lists the
+// Accept-Encoding field lines and whether gzip is chosen.
+var acceptEncodingCases = []struct {
+	name   string
+	fields []string
+	gzip   bool
+}{
+	{"absent", nil, false},
+	{"empty", []string{""}, false},
+	{"plain gzip", []string{"gzip"}, true},
+	{"case", []string{"GZip"}, true},
+	{"browser list", []string{"gzip, deflate, br, zstd"}, true},
+	{"weighted", []string{"gzip;q=0.5"}, true},
+	{"weight spaces", []string{"gzip ; q=0.001"}, true},
+	{"weight one", []string{"gzip;q=1.000"}, true},
+	{"zero weight", []string{"gzip;q=0"}, false},
+	{"zero with duplicate", []string{"gzip;q=0, gzip"}, false},
+	{"zero with wildcard", []string{"*, gzip;q=0"}, false},
+	{"invalid weight", []string{"gzip;q=abc"}, false},
+	{"weight above one", []string{"gzip;q=1.5"}, false},
+	{"four decimals", []string{"gzip;q=0.0001"}, false},
+	{"unknown parameter", []string{"gzip;level=9"}, false},
+	{"empty parameter", []string{"gzip;"}, false},
+	{"substring x-gzip", []string{"x-gzip"}, false},
+	{"substring gzipped", []string{"gzipped"}, false},
+	{"unsupported only", []string{"br, deflate"}, false},
+	{"identity only", []string{"identity"}, false},
+	{"wildcard", []string{"*"}, true},
+	{"wildcard zero", []string{"*;q=0"}, false},
+	{"wildcard with explicit gzip zero", []string{"*;q=1, gzip;q=0"}, false},
+	{"identity preferred", []string{"gzip;q=0.5, identity;q=0.8"}, false},
+	{"identity tie", []string{"gzip;q=0.5, identity;q=0.5"}, true},
+	{"identity zero", []string{"gzip, identity;q=0"}, true},
+	{"nothing acceptable", []string{"identity;q=0, *;q=0"}, false},
+	{"multi-field", []string{"br", "gzip;q=0.9"}, true},
+	{"multi-field refusal", []string{"gzip", "gzip;q=0"}, false},
+	{"duplicate positive", []string{"gzip;q=0.2, gzip;q=0.9, identity;q=0.5"}, true},
+}
+
+func negotiationRequest(method, target string, fields []string) *http.Request {
+	request := httptest.NewRequest(method, target, nil)
+	for _, field := range fields {
+		request.Header.Add("Accept-Encoding", field)
+	}
+	return request
+}
+
+func TestHTTPResponseCompressionMatrix(t *testing.T) {
+	jsFile := embeddedDashboardFile(t, "assets/", ".js")
+	cssFile := embeddedDashboardFile(t, "assets/", ".css")
+	svgFile := embeddedDashboardFile(t, "", ".svg")
+	woffFile := embeddedDashboardFile(t, "assets/", ".woff2")
+	fixtureFiles := fstest.MapFS{
+		"dashboard/index.html":          {Data: []byte("<!doctype html><title>fixture</title>" + strings.Repeat("<p>shell</p>", 64))},
+		"dashboard/manifest.json":       {Data: []byte(`{"name":"fixture","entries":[` + strings.Repeat(`"entry",`, 64) + `"end"]}`)},
+		"dashboard/assets/picture.png":  {Data: bytes.Repeat([]byte{0x89, 'P', 'N', 'G'}, 64)},
+		"dashboard/assets/picture.jpg":  {Data: bytes.Repeat([]byte{0xff, 0xd8, 0xff}, 64)},
+		"dashboard/assets/notes.txt":    {Data: []byte(strings.Repeat("plain text ", 64))},
+		"dashboard/assets/chunk-two.js": {Data: []byte(strings.Repeat("export const two = 2;\n", 64))},
+	}
+	rows := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{"embedded JS, CSS, HTML, SVG, JSON, including the SPA shell", func(t *testing.T) {
+			spy := &credentialSpy{}
+			server := NewServer(store.NewMemory())
+			server.Credentials = spy
+			handler := server.Handler()
+			withCredentials := func(request *http.Request) {
+				request.Header.Set("Authorization", "Bearer some-token")
+				request.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: "some-session"})
+			}
+			for _, item := range []struct{ path, file, contentType, cache string }{
+				{"/", "/index.html", "text/html; charset=utf-8", "no-cache"},
+				{"/tasks/261206-c8e22e?view=map", "/index.html", "text/html; charset=utf-8", "no-cache"},
+				{"/index.html", "/index.html", "text/html; charset=utf-8", "no-cache"},
+				{svgFile, svgFile, "image/svg+xml", "no-cache"},
+				{jsFile, jsFile, "text/javascript; charset=utf-8", "public, max-age=31536000, immutable"},
+				{cssFile, cssFile, "text/css; charset=utf-8", "public, max-age=31536000, immutable"},
+			} {
+				identityBytes, err := fs.ReadFile(dashboardAssets, "dashboard"+item.file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				pair := exchangeCodings(serveWith(handler, http.MethodGet, item.path, "", withCredentials))
+				requireAsset(t, pair, identityBytes, item.contentType, item.cache)
+			}
+			if spy.calls.Load() != 0 {
+				t.Fatalf("dashboard read %d credentials", spy.calls.Load())
+			}
+			fixture := newDashboardServer(fixtureFiles)
+			pair := exchangeCodings(serveWith(http.HandlerFunc(fixture.serve), http.MethodGet, "/manifest.json", "", nil))
+			requireAsset(t, pair, fixtureFiles["dashboard/manifest.json"].Data, "application/json", "no-cache")
+			// Negotiation table on the shell.
+			for _, tc := range acceptEncodingCases {
+				response := httptest.NewRecorder()
+				fixture.serve(response, negotiationRequest(http.MethodGet, "/", tc.fields))
+				if got := response.Header().Get("Content-Encoding") == "gzip"; got != tc.gzip || !varies(response.Header()) {
+					t.Fatalf("%s: gzip=%v Vary=%q, want gzip=%v", tc.name, got, response.Header().Values("Vary"), tc.gzip)
+				}
+			}
+			// Concurrent misses coalesce into one encoding per file; a
+			// failed encoding is not kept and serves identity.
+			var encodes atomic.Int64
+			release := make(chan struct{})
+			counting := newDashboardServer(fixtureFiles)
+			counting.encode = func(data []byte) ([]byte, error) {
+				encodes.Add(1)
+				<-release
+				return gzipBytes(data)
+			}
+			bodies := make(chan []byte, 16)
+			for range 16 {
+				go func() {
+					response := httptest.NewRecorder()
+					request := httptest.NewRequest(http.MethodGet, "/assets/chunk-two.js", nil)
+					request.Header.Set("Accept-Encoding", "gzip")
+					counting.serve(response, request)
+					bodies <- response.Body.Bytes()
+				}()
+			}
+			for encodes.Load() == 0 {
+				runtime.Gosched()
+			}
+			close(release)
+			first := <-bodies
+			for range 15 {
+				if !bytes.Equal(<-bodies, first) {
+					t.Fatal("concurrent answers differ")
+				}
+			}
+			if encodes.Load() != 1 || !bytes.Equal(gunzipOnce(t, first), fixtureFiles["dashboard/assets/chunk-two.js"].Data) {
+				t.Fatalf("encodes=%d", encodes.Load())
+			}
+			failing := newDashboardServer(fixtureFiles)
+			failures := 0
+			failing.encode = func([]byte) ([]byte, error) { failures++; return nil, errors.New("encode failed") }
+			for range 2 {
+				pair := exchangeCodings(serveWith(http.HandlerFunc(failing.serve), http.MethodGet, "/assets/chunk-two.js", "", nil))
+				requireIdentity(t, pair, http.StatusOK, true)
+				if !varies(pair.gzip.Header()) || pair.gzip.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+					t.Fatalf("failed encoding headers = %v", pair.gzip.Header())
+				}
+			}
+			if failures != 2 {
+				t.Fatalf("a failed encoding was kept: %d attempts", failures)
+			}
+		}},
+		{"embedded WOFF2, PNG, JPG, and other types stay identity", func(t *testing.T) {
+			handler := NewServer(store.NewMemory()).Handler()
+			data, err := fs.ReadFile(dashboardAssets, "dashboard"+woffFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pair := exchangeCodings(serveWith(handler, http.MethodGet, woffFile, "", nil))
+			requireIdentity(t, pair, http.StatusOK, true)
+			if varies(pair.gzip.Header()) || pair.gzip.Header().Get("Content-Length") != strconv.Itoa(len(data)) || pair.gzip.Header().Get("Content-Type") != "font/woff2" {
+				t.Fatalf("woff2 headers = %v", pair.gzip.Header())
+			}
+			fixture := http.HandlerFunc(newDashboardServer(fixtureFiles).serve)
+			for _, name := range []string{"/assets/picture.png", "/assets/picture.jpg", "/assets/notes.txt"} {
+				pair := exchangeCodings(serveWith(fixture, http.MethodGet, name, "", nil))
+				requireIdentity(t, pair, http.StatusOK, true)
+				if varies(pair.gzip.Header()) || pair.gzip.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+					t.Fatalf("%s headers = %v", name, pair.gzip.Header())
+				}
+			}
+		}},
+		{"missing asset or unreadable shell", func(t *testing.T) {
+			handler := NewServer(store.NewMemory()).Handler()
+			requireIdentity(t, exchangeCodings(serveWith(handler, http.MethodGet, "/assets/missing-file.js", "", nil)), http.StatusNotFound, true)
+			shellless := newDashboardServer(fstest.MapFS{"dashboard/assets/app.js": {Data: []byte("x")}})
+			pair := exchangeCodings(serveWith(http.HandlerFunc(shellless.serve), http.MethodGet, "/tasks", "", nil))
+			requireIdentity(t, pair, http.StatusInternalServerError, true)
+			if varies(pair.gzip.Header()) {
+				t.Fatal("an error answer varies")
+			}
+		}},
+		{"asset with Range or Range plus If-Range", func(t *testing.T) {
+			handler := NewServer(store.NewMemory()).Handler()
+			data, err := fs.ReadFile(dashboardAssets, "dashboard"+jsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, headers := range []map[string]string{
+				{"Range": "bytes=0-9"},
+				{"Range": "bytes=0-9", "If-Range": `"anything"`},
+				{"Range": "bytes=999999999-"},
+			} {
+				pair := exchangeCodings(serveWith(handler, http.MethodGet, jsFile, "", func(request *http.Request) {
+					for key, value := range headers {
+						request.Header.Set(key, value)
+					}
+				}))
+				requireIdentity(t, pair, http.StatusOK, true)
+				if !bytes.Equal(pair.gzip.Body.Bytes(), data) || pair.gzip.Header().Get("Content-Length") != strconv.Itoa(len(data)) || !varies(pair.gzip.Header()) {
+					t.Fatalf("%v: length=%q Vary=%q", headers, pair.gzip.Header().Get("Content-Length"), pair.gzip.Header().Values("Vary"))
+				}
+				for _, key := range []string{"Content-Range", "Accept-Ranges"} {
+					if pair.gzip.Header().Get(key) != "" {
+						t.Fatalf("%s = %q", key, pair.gzip.Header().Get(key))
+					}
+				}
+			}
+		}},
+		{"writeJSON public version, signed webhook, feedback, and reply results", func(t *testing.T) {
+			timed := timingServer(allMetrics).Handler()
+			pair := exchangeCodings(serveWith(timed, http.MethodGet, "/v1/version", "", nil))
+			requireGzipJSON(t, pair, http.StatusOK, true)
+			if pair.gzip.Header().Get("Server-Timing") == "" {
+				t.Fatal("gzip answer lost the timing header")
+			}
+			for _, tc := range acceptEncodingCases {
+				response := httptest.NewRecorder()
+				timed.ServeHTTP(response, negotiationRequest(http.MethodGet, "/v1/version", tc.fields))
+				if got := response.Header().Get("Content-Encoding") == "gzip"; got != tc.gzip || !varies(response.Header()) {
+					t.Fatalf("%s: gzip=%v Vary=%q, want gzip=%v", tc.name, got, response.Header().Values("Vary"), tc.gzip)
+				}
+			}
+			webhook, _, _ := newWebhookReceiverFixture(t)
+			body := []byte(`{"action":"completed"}`)
+			delivery := func(id string) func(string) *httptest.ResponseRecorder {
+				return serveWith(webhook.Handler(), http.MethodPost, "/v1/github/webhook/demo", string(body), func(request *http.Request) {
+					request.Header.Set("X-Hub-Signature-256", signWebhook(webhookTestSecret, body))
+					request.Header.Set("X-GitHub-Delivery", id+request.Header.Get("Accept-Encoding"))
+					request.Header.Set("X-GitHub-Event", "check_suite")
+				})
+			}
+			requireGzipJSON(t, exchangeCodings(delivery("first")), http.StatusAccepted, true)
+			requireGzipJSON(t, exchangeCodings(delivery("first")), http.StatusOK, true)
+			feedback := newFeedbackHarness(t)
+			signal := func(acceptEncoding string) *httptest.ResponseRecorder {
+				feedback.advance(feedbackSignalWindow)
+				request := httptest.NewRequest(http.MethodPost, environmentSignalPath, strings.NewReader(feedbackMinimalSignal))
+				request.Header.Set("Authorization", "Bearer "+feedback.key.Value)
+				request.Header.Set("X-Workspace-ID", "alpha")
+				if acceptEncoding != "" {
+					request.Header.Set("Accept-Encoding", acceptEncoding)
+				}
+				return feedback.serve(request)
+			}
+			requireGzipJSON(t, exchangeCodings(signal), http.StatusAccepted, false)
+			reply := newReplyPublicHarness(t, 0, roomy)
+			form := func(acceptEncoding string) *httptest.ResponseRecorder {
+				return reply.post("/v1/reply/form", replyFormBody(reply.link.Value), "", func(request *http.Request) {
+					if acceptEncoding != "" {
+						request.Header.Set("Accept-Encoding", acceptEncoding)
+					}
+				})
+			}
+			requireGzipJSON(t, exchangeCodings(form), http.StatusOK, true)
+			message := func(acceptEncoding string) *httptest.ResponseRecorder {
+				return reply.post("/v1/reply/messages", replyMessageBody(reply.link.Value, store.ReplyMessageProblem, "it broke "+acceptEncoding), "198.51.100.7:1000", func(request *http.Request) {
+					if acceptEncoding != "" {
+						request.Header.Set("Accept-Encoding", acceptEncoding)
+					}
+				})
+			}
+			requireGzipJSON(t, exchangeCodings(message), http.StatusAccepted, true)
+		}},
+		{"writeJSON workspace and global user reads", func(t *testing.T) {
+			h := newPushHarness(t, "compress-read")
+			for _, target := range []string{
+				"/v1/tasks/compress-read/activity?view=bounded&workspace_id=demo",
+				"/v1/tasks/compress-read/activity?workspace_id=demo",
+				"/v1/tasks/compress-read/jobs?workspace_id=demo",
+				"/v1/requirements?workspace_id=demo",
+				"/v1/system-designs?workspace_id=demo",
+				"/v1/workspaces",
+			} {
+				requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", bearer(historyTokenA))), http.StatusOK, true)
+			}
+			// The flow read states its read instant, so its bodies compare
+			// with as_of removed.
+			pair := exchangeCodings(serveWith(h.handler, http.MethodGet, "/v1/tasks/compress-read/flow?workspace_id=demo", "", bearer(historyTokenA)))
+			decoded := requireGzipJSON(t, pair, http.StatusOK, false)
+			withoutReadInstant := func(body []byte) map[string]any {
+				var value map[string]map[string]any
+				if err := json.Unmarshal(body, &value); err != nil || value["flow"]["as_of"] == nil {
+					t.Fatalf("flow body = %s (%v)", body, err)
+				}
+				delete(value["flow"], "as_of")
+				return map[string]any{"flow": value["flow"]}
+			}
+			if !reflect.DeepEqual(withoutReadInstant(decoded), withoutReadInstant(pair.identity.Body.Bytes())) {
+				t.Fatal("decoded flow differs")
+			}
+		}},
+		{"writeJSON normal mutations and claim-bound delivery", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			pair := exchangeCodings(func(acceptEncoding string) *httptest.ResponseRecorder {
+				return serveWith(h.handler, http.MethodPost, "/v1/environments", `{"name":"Env `+acceptEncoding+`"}`, func(request *http.Request) {
+					bearer(h.manager())(request)
+					request.Header.Set("X-Workspace-ID", "alpha")
+				})(acceptEncoding)
+			})
+			requireGzipJSON(t, pair, http.StatusCreated, false)
+			put := serveWith(h.handler, http.MethodPut, "/v1/me/stage-preferences", `{"preferences":[]}`, bearer(h.manager()))
+			first := put("")
+			requireGzipJSON(t, codingPair{identity: first, gzip: put("gzip")}, first.Code, false)
+			// A claim-bound delivery route mounted outside the /v1 group.
+			delivery := serveWith(h.handler, http.MethodPost, "/v1/work-orders/missing-order/context-refresh", `{"session_id":"s","workspace_id":"nowhere"}`, func(request *http.Request) {
+				bearer(h.manager())(request)
+				request.Header.Set("X-Workspace-ID", "nowhere")
+			})
+			first = delivery("")
+			if !json.Valid(first.Body.Bytes()) {
+				t.Fatalf("delivery refusal status=%d body=%s", first.Code, first.Body)
+			}
+			requireGzipJSON(t, codingPair{identity: first, gzip: delivery("gzip")}, first.Code, true)
+		}},
+		{"writeJSON JSON refusals", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			withWorkspace := func(request *http.Request) {
+				bearer(h.manager())(request)
+				request.Header.Set("X-Workspace-ID", "alpha")
+			}
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodGet, "/v1/workspaces/nowhere", "", bearer(h.manager()))), http.StatusNotFound, true)
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/environments", `{}`, withWorkspace)), http.StatusBadRequest, true)
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/environments/env-missing/keys", `{"label":"x"}`, withWorkspace)), http.StatusNotFound, true)
+			// Root credential guards answer plain text, not JSON.
+			pair := exchangeCodings(serveWith(h.handler, http.MethodGet, "/v1/environments", "", func(request *http.Request) {
+				request.Header.Set("X-Workspace-ID", "alpha")
+			}))
+			requireIdentity(t, pair, pair.identity.Code, true)
+		}},
+		{"POST /v1/tokens", func(t *testing.T) {
+			server := newPersonalTokenServer(&personalTokenFixture{tokens: map[string][]core.PersonalAccessToken{}})
+			requireFreshSecretIdentity(t, exchangeCodings(serveWith(server.Handler(), http.MethodPost, "/v1/tokens", `{"label":"laptop"}`, bearer("owner-token"))), http.StatusCreated, "value")
+			requireGzipJSON(t, exchangeCodings(serveWith(server.Handler(), http.MethodPost, "/v1/tokens", `{"label":""}`, bearer("owner-token"))), http.StatusUnprocessableEntity, true)
+		}},
+		{"POST /v1/environments/{id}/keys", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			environment := h.create(`{"name":"Production"}`)
+			withWorkspace := func(request *http.Request) {
+				bearer(h.manager())(request)
+				request.Header.Set("X-Workspace-ID", "alpha")
+			}
+			pair := exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/environments/"+environment.ID+"/keys", `{"label":"deploy"}`, withWorkspace))
+			requireFreshSecretIdentity(t, pair, http.StatusCreated, "value")
+			if pair.gzip.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("Cache-Control = %q", pair.gzip.Header().Get("Cache-Control"))
+			}
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/environments/"+environment.ID+"/keys", `{}`, withWorkspace)), http.StatusBadRequest, true)
+		}},
+		{"POST /v1/workspaces/{workspace_id}/github-app/webhook-secret", func(t *testing.T) {
+			h := newGitHubAppCompressionHarness(t)
+			target := "/v1/workspaces/alpha/github-app/webhook-secret"
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, target, "", bearer(h.manager()))), http.StatusNotFound, true)
+			h.connect(t)
+			requireFreshSecretIdentity(t, exchangeCodings(serveWith(h.handler, http.MethodPost, target, "", bearer(h.manager()))), http.StatusOK, "secret")
+		}},
+		{"POST /v1/workspaces/{workspace_id}/members", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			pair := exchangeCodings(func(acceptEncoding string) *httptest.ResponseRecorder {
+				return serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"invitee-`+strconv.Itoa(len(acceptEncoding))+`@example.test","role":"viewer"}`, bearer(h.manager()))(acceptEncoding)
+			})
+			requireFreshSecretIdentity(t, pair, http.StatusCreated, "sign_in_url")
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"viewer@example.test","role":"viewer"}`, bearer(h.manager()))), http.StatusCreated, true)
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/members", `{"unknown":true}`, bearer(h.manager()))), http.StatusUnprocessableEntity, true)
+		}},
+		{"POST /v1/workspaces/{workspace_id}/invitations/{email}/resend", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			invite := serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"pending@example.test","role":"viewer"}`, bearer(h.manager()))("")
+			if invite.Code != http.StatusCreated {
+				t.Fatalf("invite status=%d body=%s", invite.Code, invite.Body)
+			}
+			requireFreshSecretIdentity(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/invitations/pending%40example.test/resend", "", bearer(h.manager()))), http.StatusOK, "sign_in_url")
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/workspaces/alpha/invitations/nobody%40example.test/resend", "", bearer(h.manager()))), http.StatusNotFound, true)
+		}},
+		{"POST /v1/sign-in/redeem", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			redeem := func(acceptEncoding string) *httptest.ResponseRecorder {
+				link, err := h.st.IssueSignInLink(store.WithActor(t.Context(), store.SystemActor()), "viewer@example.test")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return serveWith(h.handler, http.MethodPost, "/v1/sign-in/redeem", `{"token":`+quoteJSON(link.Value)+`}`, nil)(acceptEncoding)
+			}
+			pair := exchangeCodings(redeem)
+			requireFreshSecretIdentity(t, pair, http.StatusOK, "user", "Set-Cookie")
+			if !strings.HasPrefix(pair.gzip.Header().Get("Set-Cookie"), dashboardSessionCookie+"=") {
+				t.Fatalf("Set-Cookie = %q", pair.gzip.Header().Get("Set-Cookie"))
+			}
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/sign-in/redeem", `{"token":""}`, nil)), http.StatusUnprocessableEntity, true)
+		}},
+		{"POST /v1/sign-in/password", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			system := store.WithActor(t.Context(), store.SystemActor())
+			link, err := h.st.IssueSignInLink(system, "viewer@example.test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			session, user, err := h.st.RedeemSignInLink(system, link.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := h.st.SetOwnPassword(system, user.ID, session.ID, "", "a long fixture password"); err != nil {
+				t.Fatal(err)
+			}
+			proof := func(request *http.Request) {
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("X-Conveyor-CSRF", "1")
+				request.Header.Set("Origin", oauthTestIssuer)
+			}
+			pair := exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/sign-in/password", `{"email":"viewer@example.test","password":"a long fixture password"}`, proof))
+			requireFreshSecretIdentity(t, pair, http.StatusOK, "user", "Set-Cookie")
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/sign-in/password", `{"email":"viewer@example.test"}`, proof)), http.StatusUnprocessableEntity, true)
+		}},
+		{"POST /v1/workspaces/{workspace_id}/github-app/manifest", func(t *testing.T) {
+			h := newGitHubAppCompressionHarness(t)
+			target := "/v1/workspaces/alpha/github-app/manifest"
+			pair := exchangeCodings(serveWith(h.handler, http.MethodPost, target, "", h.sessionProof))
+			requireFreshSecretIdentity(t, pair, http.StatusOK, "state", "Set-Cookie")
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, target, "", bearer(h.manager()))), http.StatusUnauthorized, true)
+		}},
+		{"GET /v1/workspaces/{workspace_id}/github-app", func(t *testing.T) {
+			h := newGitHubAppCompressionHarness(t)
+			h.connect(t)
+			target := "/v1/workspaces/alpha/github-app"
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", bearer(h.manager()))), http.StatusOK, true)
+			pair := exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", h.sessionProof))
+			requireFreshSecretIdentity(t, pair, http.StatusOK, "installation_url", "Set-Cookie")
+		}},
+		{"POST /v1/crates/{id}/reply-link", func(t *testing.T) {
+			h := newEnvironmentHarness(t)
+			crate := replyLinkCrateOf(t, h)
+			withWorkspace := func(request *http.Request) {
+				bearer(h.manager())(request)
+				request.Header.Set("X-Workspace-ID", "alpha")
+			}
+			pair := exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/crates/"+crate.ID+"/reply-link", "", withWorkspace))
+			requireFreshSecretIdentity(t, pair, http.StatusCreated, "value")
+			if pair.gzip.Header().Get("Cache-Control") != "no-store" {
+				t.Fatalf("Cache-Control = %q", pair.gzip.Header().Get("Cache-Control"))
+			}
+			requireGzipJSON(t, exchangeCodings(serveWith(h.handler, http.MethodPost, "/v1/crates/crate-missing/reply-link", "", withWorkspace)), http.StatusNotFound, true)
+		}},
+		{"POST /v1/oauth/authorize", func(t *testing.T) {
+			h := newOAuthHarness(t)
+			clientID := h.register(oauthTestRedirect)
+			decision := func(choice string) func(string) *httptest.ResponseRecorder {
+				return func(acceptEncoding string) *httptest.ResponseRecorder {
+					return h.do(oauthRequest{method: http.MethodPost, path: "/v1/oauth/authorize", body: oauthDecisionBody(choice, clientID, oauthTestRedirect, "s"), contentType: "application/json", session: h.memberSession, proof: true, header: map[string]string{"Accept-Encoding": acceptEncoding}})
+				}
+			}
+			pair := exchangeCodings(decision("approve"))
+			requireFreshSecretIdentity(t, pair, http.StatusOK, "redirect_to")
+			if !strings.Contains(pair.gzip.Body.String(), "code=") || pair.gzip.Header().Get("Cache-Control") != "no-store" || pair.gzip.Header().Get("Referrer-Policy") != "no-referrer" {
+				t.Fatalf("approve answer = %v %s", pair.gzip.Header(), pair.gzip.Body)
+			}
+			denied := requireGzipJSON(t, exchangeCodings(decision("deny")), http.StatusOK, true)
+			if !strings.Contains(string(denied), "access_denied") {
+				t.Fatalf("deny answer = %s", denied)
+			}
+			requireGzipJSON(t, exchangeCodings(func(acceptEncoding string) *httptest.ResponseRecorder {
+				return h.do(oauthRequest{method: http.MethodPost, path: "/v1/oauth/authorize", body: `{}`, contentType: "application/json", session: h.memberSession, proof: true, header: map[string]string{"Accept-Encoding": acceptEncoding}})
+			}), http.StatusBadRequest, true)
+		}},
+		{"GET /v1/oauth/authorize, GET /v1/oauth/grants, DELETE /v1/oauth/grants/{grant_id}", func(t *testing.T) {
+			h := newOAuthHarness(t)
+			clientID := h.register(oauthTestRedirect)
+			read := func(path string) func(string) *httptest.ResponseRecorder {
+				return func(acceptEncoding string) *httptest.ResponseRecorder {
+					return h.do(oauthRequest{method: http.MethodGet, path: path, session: h.memberSession, header: map[string]string{"Accept-Encoding": acceptEncoding}})
+				}
+			}
+			requireGzipJSON(t, exchangeCodings(read("/v1/oauth/authorize?"+oauthAuthorizeQuery(clientID, oauthTestRedirect, "s"))), http.StatusOK, true)
+			h.grant()
+			h.grant()
+			grants := requireGzipJSON(t, exchangeCodings(read("/v1/oauth/grants")), http.StatusOK, true)
+			var listed []struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(grants, &listed); err != nil || len(listed) < 2 {
+				t.Fatalf("grants = %s (%v)", grants, err)
+			}
+			revoke := func(id string) *httptest.ResponseRecorder {
+				return h.do(oauthRequest{method: http.MethodDelete, path: "/v1/oauth/grants/" + id, session: h.memberSession, proof: true, header: map[string]string{"Accept-Encoding": map[bool]string{true: "gzip"}[id == listed[1].ID]}})
+			}
+			requireGzipJSON(t, codingPair{identity: revoke(listed[0].ID), gzip: revoke(listed[1].ID)}, http.StatusOK, false)
+		}},
+		{"POST /oauth/token", func(t *testing.T) {
+			h := newOAuthHarness(t)
+			clientID := h.register(oauthTestRedirect)
+			pair := exchangeCodings(func(acceptEncoding string) *httptest.ResponseRecorder {
+				target := h.approve(h.memberSession, clientID, oauthTestRedirect, "s")
+				return h.do(oauthRequest{method: http.MethodPost, path: "/oauth/token", body: codeExchangeForm(target.Query().Get("code"), clientID, oauthTestRedirect).Encode(), contentType: "application/x-www-form-urlencoded", header: map[string]string{"Accept-Encoding": acceptEncoding}})
+			})
+			requireFreshSecretIdentity(t, pair, http.StatusOK, "access_token")
+		}},
+		{"OAuth discovery, registration, and revocation outside /v1", func(t *testing.T) {
+			h := newOAuthHarness(t)
+			call := func(c oauthRequest) func(string) *httptest.ResponseRecorder {
+				return func(acceptEncoding string) *httptest.ResponseRecorder {
+					c.header = map[string]string{"Accept-Encoding": acceptEncoding}
+					return h.do(c)
+				}
+			}
+			requireIdentity(t, exchangeCodings(call(oauthRequest{method: http.MethodGet, path: "/.well-known/oauth-authorization-server"})), http.StatusOK, true)
+			requireIdentity(t, exchangeCodings(call(oauthRequest{method: http.MethodGet, path: "/.well-known/oauth-protected-resource"})), http.StatusOK, true)
+			requireIdentity(t, exchangeCodings(call(oauthRequest{method: http.MethodGet, path: "/.well-known/not-a-document"})), http.StatusNotFound, true)
+			registration := `{"client_name":"Agent","redirect_uris":["` + oauthTestRedirect + `"],"token_endpoint_auth_method":"none"}`
+			requireIdentity(t, exchangeCodings(call(oauthRequest{method: http.MethodPost, path: "/oauth/register", body: registration, contentType: "application/json", remote: "192.0.2.200:1000"})), http.StatusCreated, false)
+			requireIdentity(t, exchangeCodings(call(oauthRequest{method: http.MethodPost, path: "/oauth/register", body: `{`, contentType: "application/json", remote: "192.0.2.201:1000"})), http.StatusBadRequest, true)
+			_, pair := h.grant()
+			revoked := exchangeCodings(call(oauthRequest{method: http.MethodPost, path: "/oauth/revoke", body: url.Values{"token": {pair.RefreshToken}, "client_id": {"x"}}.Encode(), contentType: "application/x-www-form-urlencoded"}))
+			requireIdentity(t, revoked, revoked.identity.Code, true)
+			if revoked.gzip.Body.Len() != 0 && revoked.identity.Code == http.StatusOK {
+				t.Fatalf("revocation body = %q", revoked.gzip.Body)
+			}
+		}},
+		{"/mcp direct JSON-RPC encode: result, protocol error, tool error", func(t *testing.T) {
+			server := NewServer(store.NewMemory())
+			server.BearerToken, server.Workspace = "operator-token", "demo"
+			handler := server.Handler()
+			for _, body := range []string{
+				`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+				`{"jsonrpc":"2.0","id":2,"method":"no/such-method"}`,
+				`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_task","arguments":{"task_id":"missing"}}}`,
+			} {
+				requireIdentity(t, exchangeCodings(serveWith(handler, http.MethodPost, "/mcp", body, bearer("operator-token"))), http.StatusOK, true)
+			}
+			initialized := exchangeCodings(serveWith(handler, http.MethodPost, "/mcp", `{"jsonrpc":"2.0","method":"notifications/initialized"}`, bearer("operator-token")))
+			requireIdentity(t, initialized, http.StatusAccepted, true)
+			if initialized.gzip.Body.Len() != 0 {
+				t.Fatalf("initialized body = %q", initialized.gzip.Body)
+			}
+			requireIdentity(t, exchangeCodings(serveWith(handler, http.MethodGet, "/mcp", "", bearer("operator-token"))), http.StatusMethodNotAllowed, true)
+		}},
+		{"writeJSONWithETag, writeConditionalJSON, activity conditional full and delta", func(t *testing.T) {
+			h := newPushHarness(t, "compress-activity")
+			for _, target := range []string{"/v1/activity?workspace_id=demo", "/v1/reviews?workspace_id=demo", "/v1/attention/tasks?workspace_id=demo"} {
+				pair := exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", bearer(historyTokenA)))
+				requireLegacyGzip(t, pair)
+			}
+			full := serveWith(h.handler, http.MethodGet, "/v1/activity?workspace_id=demo", "", bearer(historyTokenA))("gzip")
+			tag, cursor := full.Header().Get("ETag"), full.Header().Get("X-Conveyor-Cursor")
+			if tag == "" || cursor == "" {
+				t.Fatalf("full read tag=%q cursor=%q", tag, cursor)
+			}
+			notModified := exchangeCodings(serveWith(h.handler, http.MethodGet, "/v1/activity?workspace_id=demo", "", func(request *http.Request) {
+				bearer(historyTokenA)(request)
+				request.Header.Set("If-None-Match", tag)
+			}))
+			requireIdentity(t, notModified, http.StatusNotModified, true)
+			if notModified.gzip.Body.Len() != 0 || !varies(notModified.gzip.Header()) || notModified.gzip.Header().Get("ETag") != tag {
+				t.Fatalf("304 headers = %v body=%q", notModified.gzip.Header(), notModified.gzip.Body)
+			}
+			delta := exchangeCodings(serveWith(h.handler, http.MethodGet, "/v1/activity?workspace_id=demo&since="+url.QueryEscape(cursor), "", bearer(historyTokenA)))
+			requireLegacyGzip(t, delta)
+		}},
+		{"other conditional JSON writers: board, event pages, statements, memoized reads, history", func(t *testing.T) {
+			h := newPushHarness(t, "compress-conditional")
+			for _, target := range []string{
+				"/v1/board?workspace_id=demo",
+				"/v1/tasks/compress-conditional/events?workspace_id=demo",
+				"/v1/tasks/compress-conditional/events?workspace_id=demo&limit=2&offset=1",
+				"/v1/tasks/compress-conditional/next-action?workspace_id=demo",
+				"/v1/tasks/compress-conditional/observation?workspace_id=demo",
+				"/v1/tasks?workspace_id=demo",
+				"/v1/next-actions?workspace_id=demo",
+				"/v1/tasks/compress-conditional/history?workspace_id=demo",
+				"/v1/tasks/compress-conditional/events?workspace_id=demo&limit=0",
+			} {
+				pair := exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", bearer(historyTokenA)))
+				requireIdentity(t, pair, pair.identity.Code, true)
+				if varies(pair.gzip.Header()) {
+					t.Fatalf("%s: Vary = %q", target, pair.gzip.Header().Values("Vary"))
+				}
+				if tag := pair.gzip.Header().Get("ETag"); tag != "" {
+					notModified := exchangeCodings(serveWith(h.handler, http.MethodGet, target, "", func(request *http.Request) {
+						bearer(historyTokenA)(request)
+						request.Header.Set("If-None-Match", tag)
+					}))
+					requireIdentity(t, notModified, http.StatusNotModified, true)
+				}
+			}
+		}},
+		{"http.Error, router 404 and 405, recovery 500, and unknown /v1/ GET", func(t *testing.T) {
+			h := newPushHarness(t, "compress-plain")
+			for _, tc := range []struct {
+				method, target string
+				status         int
+			}{
+				{http.MethodGet, "/v1/tasks/compress-plain/activity?view=full&workspace_id=demo", http.StatusBadRequest},
+				{http.MethodGet, "/v1/no-such-route", http.StatusNotFound},
+				{http.MethodGet, "/v1/", http.StatusNotFound},
+				{http.MethodDelete, "/v1/version", http.StatusMethodNotAllowed},
+			} {
+				pair := exchangeCodings(serveWith(h.handler, tc.method, tc.target, "", bearer(historyTokenA)))
+				requireIdentity(t, pair, tc.status, true)
+				if strings.Contains(pair.gzip.Header().Get("Content-Type"), "html") || varies(pair.gzip.Header()) {
+					t.Fatalf("%s %s headers = %v", tc.method, tc.target, pair.gzip.Header())
+				}
+			}
+			router := chi.NewRouter()
+			router.Use(middleware.Recoverer)
+			router.Route("/v1", func(r chi.Router) {
+				r.Use(compressAPIJSON)
+				r.Get("/panic", func(http.ResponseWriter, *http.Request) { panic("fixture") })
+			})
+			requireIdentity(t, exchangeCodings(serveWith(router, http.MethodGet, "/v1/panic", "", nil)), http.StatusInternalServerError, true)
+		}},
+		{"workspace change stream", func(t *testing.T) {
+			h := newPushHarness(t, "compress-stream")
+			requireIdentityStream(t, h.handler, "/v1/workspaces/demo/changes")
+		}},
+		{"task event stream", func(t *testing.T) {
+			h := newPushHarness(t, "compress-events")
+			requireIdentityStream(t, h.handler, "/v1/tasks/compress-events/events/stream"+streamQuery(true))
+		}},
+		{"planning message and chat aliases", func(t *testing.T) {
+			st := store.NewMemory()
+			server := NewServer(st)
+			server.Workspace, server.BearerToken = "demo", "token"
+			server.Planning = &planning.Service{Store: st, Agent: planningHTTPAgent{output: `{"response_text":"Tell me the target repository.","tool_calls":[]}`}, Model: "planner", Prompt: planningHTTPPrompt}
+			handler := server.Handler()
+			for _, alias := range []string{"messages", "chat"} {
+				pair := exchangeCodings(func(acceptEncoding string) *httptest.ResponseRecorder {
+					created := serveWith(handler, http.MethodPost, "/v1/planning-sessions", `{"title":"Plan"}`, bearer("token"))("")
+					var session struct {
+						ID string `json:"id"`
+					}
+					if err := json.Unmarshal(created.Body.Bytes(), &session); err != nil || session.ID == "" {
+						t.Fatalf("session = %s", created.Body)
+					}
+					return serveWith(handler, http.MethodPost, "/v1/planning-sessions/"+session.ID+"/"+alias, `{"message":{"role":"user","parts":[{"type":"text","text":"Plan retries."}]}}`, bearer("token"))(acceptEncoding)
+				})
+				requireIdentity(t, pair, http.StatusOK, false)
+				if !strings.HasPrefix(pair.gzip.Header().Get("Content-Type"), "text/event-stream") || pair.gzip.Header().Get("X-Vercel-AI-UI-Message-Stream") != "v1" || !pair.gzip.Flushed {
+					t.Fatalf("%s headers = %v flushed=%v", alias, pair.gzip.Header(), pair.gzip.Flushed)
+				}
+			}
+		}},
+		{"artifact and verification file downloads", func(t *testing.T) {
+			server := NewServer(store.NewMemory())
+			server.Workspace, server.BearerToken = "demo", "token"
+			handler := server.Handler()
+			content := []byte(`{"report":"` + strings.Repeat("evidence ", 64) + `"}`)
+			var form bytes.Buffer
+			writer := multipart.NewWriter(&form)
+			header := make(textproto.MIMEHeader)
+			header.Set("Content-Disposition", `form-data; name="file"; filename="report.json"`)
+			header.Set("Content-Type", "application/json")
+			part, err := writer.CreatePart(header)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _ = part.Write(content)
+			_ = writer.Close()
+			upload := httptest.NewRequest(http.MethodPost, "/v1/artifacts", &form)
+			upload.Header.Set("Authorization", "Bearer token")
+			upload.Header.Set("Content-Type", writer.FormDataContentType())
+			uploaded := httptest.NewRecorder()
+			handler.ServeHTTP(uploaded, upload)
+			var artifact core.Artifact
+			if uploaded.Code != http.StatusCreated || json.Unmarshal(uploaded.Body.Bytes(), &artifact) != nil {
+				t.Fatalf("upload status=%d body=%s", uploaded.Code, uploaded.Body)
+			}
+			pair := exchangeCodings(serveWith(handler, http.MethodGet, "/v1/artifacts/"+artifact.ID, "", bearer("token")))
+			requireIdentity(t, pair, http.StatusOK, true)
+			if !bytes.Equal(pair.gzip.Body.Bytes(), content) || varies(pair.gzip.Header()) {
+				t.Fatalf("download headers = %v body=%q", pair.gzip.Header(), pair.gzip.Body)
+			}
+			requireIdentity(t, exchangeCodings(serveWith(handler, http.MethodGet, "/v1/artifacts/missing", "", bearer("token"))), http.StatusNotFound, true)
+		}},
+		{"health, status-only, 1xx, 202 without body, 204, 205, 304, HEAD, redirects, pre-encoded bodies, and 206", func(t *testing.T) {
+			handler := NewServer(store.NewMemory()).Handler()
+			for _, tc := range []struct{ method, target string }{
+				{http.MethodGet, "/healthz"}, {http.MethodHead, "/healthz"}, {http.MethodHead, "/v1/version"}, {http.MethodHead, "/"}, {http.MethodHead, jsFile},
+			} {
+				pair := exchangeCodings(serveWith(handler, tc.method, tc.target, "", nil))
+				requireIdentity(t, pair, pair.identity.Code, true)
+				if varies(pair.gzip.Header()) && tc.target == "/healthz" {
+					t.Fatalf("%s %s varies", tc.method, tc.target)
+				}
+			}
+			// A writer fixture under the /v1 adapter covers the classes no
+			// real route produces on demand.
+			router := chi.NewRouter()
+			router.Route("/v1", func(r chi.Router) {
+				r.Use(compressAPIJSON)
+				r.Get("/status/{code}", func(w http.ResponseWriter, r *http.Request) {
+					code, _ := strconv.Atoi(chi.URLParam(r, "code"))
+					writeJSON(w, code, map[string]string{"status": "fixture"})
+				})
+				r.Get("/accepted", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusAccepted) })
+				r.Get("/early-hints", func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Link", "</app.css>; rel=preload")
+					w.WriteHeader(http.StatusEarlyHints)
+					writeJSON(w, http.StatusOK, map[string]string{"status": "fixture"})
+				})
+				r.Get("/redirect", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/v1/version", http.StatusFound) })
+				r.Get("/pre-encoded", func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Encoding", "br")
+					writeJSON(w, http.StatusOK, map[string]string{"status": "fixture"})
+				})
+				r.Get("/preset-length", func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Length", "999")
+					writeJSON(w, http.StatusOK, map[string]string{"status": "fixture"})
+				})
+				r.Get("/written-first", func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusOK)
+					writeJSON(w, http.StatusOK, map[string]string{"status": "fixture"})
+				})
+			})
+			for _, code := range []int{http.StatusNoContent, http.StatusResetContent, http.StatusNotModified, http.StatusPartialContent} {
+				pair := exchangeCodings(serveWith(router, http.MethodGet, "/v1/status/"+strconv.Itoa(code), "", nil))
+				requireIdentity(t, pair, code, true)
+				if varies(pair.gzip.Header()) {
+					t.Fatalf("%d varies", code)
+				}
+			}
+			for _, target := range []string{"/v1/accepted", "/v1/redirect", "/v1/written-first"} {
+				pair := exchangeCodings(serveWith(router, http.MethodGet, target, "", nil))
+				requireIdentity(t, pair, pair.identity.Code, true)
+				if varies(pair.gzip.Header()) {
+					t.Fatalf("%s varies", target)
+				}
+			}
+			encoded := exchangeCodings(serveWith(router, http.MethodGet, "/v1/pre-encoded", "", nil))
+			if encoded.gzip.Header().Get("Content-Encoding") != "br" || varies(encoded.gzip.Header()) || !bytes.Equal(encoded.gzip.Body.Bytes(), encoded.identity.Body.Bytes()) {
+				t.Fatalf("pre-encoded answer = %v %q", encoded.gzip.Header(), encoded.gzip.Body)
+			}
+			preset := exchangeCodings(serveWith(router, http.MethodGet, "/v1/preset-length", "", nil))
+			if preset.identity.Header().Get("Content-Length") != "999" || preset.gzip.Header().Get("Content-Length") != "" || preset.gzip.Header().Get("Content-Encoding") != "gzip" {
+				t.Fatalf("preset length identity=%v gzip=%v", preset.identity.Header(), preset.gzip.Header())
+			}
+			// A 1xx answer carries no coding; the final JSON answer after it
+			// is still eligible. A real connection separates the two.
+			live := httptest.NewServer(router)
+			defer live.Close()
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, live.URL+"/v1/early-hints", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Accept-Encoding", "gzip")
+			var informational []int
+			request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{Got1xxResponse: func(code int, header textproto.MIMEHeader) error {
+				if header.Get("Content-Encoding") != "" {
+					t.Errorf("1xx Content-Encoding = %q", header.Get("Content-Encoding"))
+				}
+				informational = append(informational, code)
+				return nil
+			}}))
+			hints, err := (&http.Client{Transport: &http.Transport{DisableCompression: true}}).Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hints.Body.Close()
+			body, _ := io.ReadAll(hints.Body)
+			if !slices.Equal(informational, []int{http.StatusEarlyHints}) || hints.StatusCode != http.StatusOK || hints.Header.Get("Content-Encoding") != "gzip" || string(gunzipOnce(t, body)) != "{\"status\":\"fixture\"}\n" {
+				t.Fatalf("1xx then JSON: %v %d %v", informational, hints.StatusCode, hints.Header)
+			}
+		}},
+	}
+	if len(rows) != 31 {
+		t.Fatalf("matrix has %d rows, the plan's response table has 31", len(rows))
+	}
+	for _, row := range rows {
+		t.Run(row.name, row.run)
+	}
+}
+
+// requireAsset checks one compressible asset: gzip with its known length,
+// the original media type and cache policy, and the original bytes after
+// one decode.
+func requireAsset(t *testing.T, pair codingPair, identityBytes []byte, contentType, cache string) {
+	t.Helper()
+	if pair.identity.Code != http.StatusOK || pair.gzip.Code != http.StatusOK {
+		t.Fatalf("status identity=%d gzip=%d", pair.identity.Code, pair.gzip.Code)
+	}
+	for _, response := range []*httptest.ResponseRecorder{pair.identity, pair.gzip} {
+		if response.Header().Get("Content-Type") != contentType || response.Header().Get("Cache-Control") != cache || !varies(response.Header()) {
+			t.Fatalf("headers = %v, want %s and %s", response.Header(), contentType, cache)
+		}
+		if response.Header().Get("Content-Length") != strconv.Itoa(response.Body.Len()) {
+			t.Fatalf("Content-Length = %q for %d bytes", response.Header().Get("Content-Length"), response.Body.Len())
+		}
+	}
+	if pair.identity.Header().Get("Content-Encoding") != "" || pair.gzip.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding identity=%q gzip=%q", pair.identity.Header().Get("Content-Encoding"), pair.gzip.Header().Get("Content-Encoding"))
+	}
+	if !bytes.Equal(pair.identity.Body.Bytes(), identityBytes) || !bytes.Equal(gunzipOnce(t, pair.gzip.Body.Bytes()), identityBytes) {
+		t.Fatal("asset bytes differ")
+	}
+}
+
+// requireLegacyGzip checks the conditional helper's unchanged gzip: one
+// layer, the same tag and cursor, and its own variation header.
+func requireLegacyGzip(t *testing.T, pair codingPair) {
+	t.Helper()
+	if pair.identity.Code != http.StatusOK || pair.gzip.Code != http.StatusOK || pair.gzip.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("status identity=%d gzip=%d encoding=%q", pair.identity.Code, pair.gzip.Code, pair.gzip.Header().Get("Content-Encoding"))
+	}
+	if !slices.Equal(pair.gzip.Header().Values("Vary"), []string{"Accept-Encoding"}) || !slices.Equal(pair.identity.Header().Values("Vary"), []string{"Accept-Encoding"}) {
+		t.Fatalf("Vary identity=%q gzip=%q", pair.identity.Header().Values("Vary"), pair.gzip.Header().Values("Vary"))
+	}
+	requireSameHeaders(t, pair)
+	if !bytes.Equal(gunzipOnce(t, pair.gzip.Body.Bytes()), pair.identity.Body.Bytes()) {
+		t.Fatal("decoded body differs")
+	}
+}
+
+// requireIdentityStream opens a stream over a real connection that offers
+// gzip and checks that the ready frame arrives, uncompressed, before the
+// stream ends.
+func requireIdentityStream(t *testing.T, handler http.Handler, target string) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+historyTokenA)
+	request.Header.Set("Accept-Encoding", "gzip")
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Encoding") != "" || varies(response.Header) || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("stream status=%d headers=%v", response.StatusCode, response.Header)
+	}
+	frame := make([]byte, len("event: ready\n"))
+	if _, err := io.ReadFull(response.Body, frame); err != nil || string(frame) != "event: ready\n" {
+		t.Fatalf("first frame = %q (%v)", frame, err)
+	}
+}
+
+// gitHubAppCompressionHarness is the environment harness with a GitHub App
+// key and a dashboard session for the operator.
+type gitHubAppCompressionHarness struct{ *environmentHarness }
+
+func newGitHubAppCompressionHarness(t *testing.T) *gitHubAppCompressionHarness {
+	t.Helper()
+	h := newEnvironmentHarness(t)
+	h.st.ConfigureGitHubAppKeyEncryptionKey(bytes.Repeat([]byte{41}, 32))
+	return &gitHubAppCompressionHarness{h}
+}
+
+func (h *gitHubAppCompressionHarness) connect(t *testing.T) {
+	t.Helper()
+	app := core.WorkspaceGitHubAppCredential{WorkspaceGitHubAppStatus: core.WorkspaceGitHubAppStatus{AppID: 7, AppSlug: "conveyor-alpha", ClientID: "client"}, PrivateKey: "app-private-key", WebhookSecret: "webhook-secret-material"}
+	if _, err := h.st.StoreWorkspaceGitHubApp(store.WithActor(t.Context(), store.SystemActor()), "alpha", app); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (h *gitHubAppCompressionHarness) sessionProof(request *http.Request) {
+	request.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: h.session})
+	request.Header.Set("X-Conveyor-CSRF", "1")
+	request.Header.Set("Origin", oauthTestIssuer)
 }
