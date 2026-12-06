@@ -14,6 +14,7 @@ import type {
   FeedbackFixStatus,
   FeedbackReport,
   FeedbackReportLink,
+  MonitorStatus,
 } from '../src/lib/types'
 import { callerIdentity } from './helpers/caller-identity'
 import { controlWorkspaceChanges, type WorkspaceChangeControl } from './helpers/workspace-changes'
@@ -298,6 +299,36 @@ function crateInsight(detail: CrateDetail) {
   }
 }
 
+/**
+ * `GET /v1/monitor` as the server serves it: one page of observations and
+ * activity, newest first, with both workspace totals and every unresolved
+ * drift record (component-monitor-drift). A spec overrides any field.
+ */
+export function monitorStatus(overrides: Partial<MonitorStatus> = {}): MonitorStatus {
+  return {
+    workspace_id: 'demo',
+    enabled: true,
+    last_successful_observation: createdAt,
+    observations: [],
+    observations_total: 0,
+    drift: [],
+    drift_count: 0,
+    oldest_drift_age: 0,
+    activity: [],
+    activity_total: 0,
+    ...overrides,
+  }
+}
+
+/** The paging headers the server sets on a monitor page. */
+export function monitorHeaders(status: MonitorStatus, limit = 50, offset = 0): Record<string, string> {
+  return {
+    'X-Conveyor-Total': String(status.observations_total ?? status.observations.length),
+    'X-Conveyor-Limit': String(limit),
+    'X-Conveyor-Offset': String(offset),
+  }
+}
+
 export interface Act {
   method: string
   path: string
@@ -329,6 +360,8 @@ export interface Server {
   actGate: Promise<void> | null
   // Replaces the answer of a list read.
   listAnswer: ((url: URL) => Answer) | null
+  // Replaces the answer of the monitor status read.
+  monitorAnswer: ((url: URL) => Answer) | null
   // Replaces the answer of a single report read.
   readAnswer: ((id: string) => Answer) | null
   // Holds every report list answer until the promise resolves.
@@ -484,6 +517,7 @@ export async function mockReportServer(page: Page, options: ServerOptions = {}):
     actAnswers: [],
     actGate: null,
     listAnswer: null,
+    monitorAnswer: null,
     readAnswer: null,
     listGate: null,
     readGate: null,
@@ -712,10 +746,12 @@ export async function mockReportServer(page: Page, options: ServerOptions = {}):
     if (path === '/v1/crates/crate-billing/activity') return route.fulfill({ json: { events: [] } })
     if (path === '/v1/crates/crate-billing/briefing')
       return route.fulfill({ json: { briefing: null, fingerprint: 'none', can_generate: false } })
-    if (path === '/v1/monitor')
-      return route.fulfill({
-        json: { enabled: true, drift_count: 0, drift: [], observations: [], last_successful_observation: createdAt },
-      })
+    if (path === '/v1/monitor') {
+      const answer = state.monitorAnswer?.(url)
+      if (answer) return fulfill(route, answer)
+      const status = monitorStatus()
+      return route.fulfill({ json: status, headers: monitorHeaders(status) })
+    }
     // The Inbox: one decision for each open report in the Inbox, newest entry
     // last, as component-next-action lists them.
     if (path === '/v1/next-actions') {

@@ -1716,11 +1716,16 @@ export interface MonitorStatus {
   current_error?: string
   forge_error_category?: string
   backoff_until?: string
+  // One page of observations, newest first. observations_total counts every
+  // observation of the workspace; an older server omits it.
   observations: MonitorObservation[]
+  observations_total?: number
   drift: RepositoryDrift[]
   drift_count: number
   oldest_drift_age: number
+  // One page of activity, newest first, with the workspace total.
   activity: Array<{ id: number; workspace_id: string; kind: string; payload: Record<string, unknown>; at: string }>
+  activity_total?: number
 }
 
 export interface RateLimitStatus {

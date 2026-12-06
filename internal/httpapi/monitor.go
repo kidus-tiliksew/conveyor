@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 
@@ -68,17 +67,43 @@ func (s *Server) CreateMonitorTask(ctx context.Context, request monitor.TaskRequ
 	return monitor.IntakeResult{Task: result.Task, Created: result.Created}, nil
 }
 
+// defaultMonitorPageLimit is the default page of each monitor history
+// (component-monitor-drift; DEC-105(4)).
+const defaultMonitorPageLimit = 50
+
+// getMonitorStatus serves GET /v1/monitor. limit and offset bound the
+// observations and activity, each on its own and newest first, with a default
+// page of 50. The body carries both workspace totals, and X-Conveyor-Total
+// carries the observation total. drift lists every unresolved record, and the
+// repository rows are never paged. An invalid page answers 400 before any
+// store read, and a store failure answers a generic 500 with no partial body
+// (component-monitor-drift; component-http-api invariants 16 and 19;
+// DEC-105(1), (4)).
 func (s *Server) getMonitorStatus(w http.ResponseWriter, r *http.Request) {
 	if s.Monitor == nil {
 		http.Error(w, "monitor is not configured", http.StatusNotImplemented)
 		return
 	}
-	status, err := s.Monitor.Status(r.Context())
-	if err != nil {
-		log.Printf("handle monitor request: %v", err)
-		http.Error(w, "internal server error", http.StatusInternalServerError)
+	// URL.Query drops a pair it cannot decode, so a malformed limit or offset
+	// would read as absent and serve the default page.
+	if _, err := url.ParseQuery(r.URL.RawQuery); err != nil {
+		http.Error(w, "the query must hold valid percent-encoded values", http.StatusBadRequest)
 		return
 	}
+	page, ok := readListPage(w, r, defaultMonitorPageLimit)
+	if !ok {
+		return
+	}
+	status, err := s.Monitor.StatusPage(r.Context(), monitor.StatusPageQuery{Limit: page.Limit, Offset: page.Offset})
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	observationsTotal := 0
+	if status.ObservationsTotal != nil {
+		observationsTotal = *status.ObservationsTotal
+	}
+	page.writeHeaders(w, observationsTotal)
 	writeJSON(w, http.StatusOK, status)
 }
 

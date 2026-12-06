@@ -207,10 +207,69 @@ type Status struct {
 	BackoffUntil       time.Time           `json:"backoff_until,omitzero"`
 	Repositories       []RepositoryStatus  `json:"repositories"`
 	Observations       []ObservationRecord `json:"observations"`
-	Drift              []Drift             `json:"drift"`
-	DriftCount         int                 `json:"drift_count"`
-	OldestDriftAge     time.Duration       `json:"oldest_drift_age"`
-	Activity           []Activity          `json:"activity"`
+	// ObservationsTotal and ActivityTotal count every observation and
+	// activity row of the workspace. Only a paged read sets them, so a nil
+	// total tells a reader that the response is a full read or comes from an
+	// older server, and a set zero is a served zero (component-monitor-drift;
+	// DEC-105(4)).
+	ObservationsTotal *int          `json:"observations_total,omitempty"`
+	Drift             []Drift       `json:"drift"`
+	DriftCount        int           `json:"drift_count"`
+	OldestDriftAge    time.Duration `json:"oldest_drift_age"`
+	Activity          []Activity    `json:"activity"`
+	ActivityTotal     *int          `json:"activity_total,omitempty"`
+}
+
+// Status page bounds. They match the shared REST page parameters
+// (component-http-api invariant 19), and the HTTP route refuses a value
+// outside them before any store read.
+const (
+	MaxStatusPageLimit  = 200
+	MaxStatusPageOffset = 2147483647
+)
+
+// StatusPageQuery is one page of the observation and activity histories of a
+// status read. The same limit and offset apply to each history on its own.
+// Observations are newest first by created_at and then identity bytes, and
+// activity by at and then id, both descending. Repository rows and drift are
+// outside the page (component-monitor-drift; DEC-105(4)).
+type StatusPageQuery struct {
+	Limit  int
+	Offset int
+}
+
+// Validate refuses a page outside the status page bounds.
+func (q StatusPageQuery) Validate() error {
+	if q.Limit < 1 || q.Limit > MaxStatusPageLimit {
+		return fmt.Errorf("monitor status page limit must be between 1 and %d", MaxStatusPageLimit)
+	}
+	if q.Offset < 0 || q.Offset > MaxStatusPageOffset {
+		return fmt.Errorf("monitor status page offset must be between 0 and %d", MaxStatusPageOffset)
+	}
+	return nil
+}
+
+// NewerObservation reports whether a sorts before b in the newest-first page
+// order: later created_at first, then the greater identity by bytes.
+func NewerObservation(a, b ObservationRecord) bool {
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.After(b.CreatedAt)
+	}
+	return a.Identity() > b.Identity()
+}
+
+// NewerActivity reports whether a sorts before b in the newest-first page
+// order: later at first, then the greater numeric id.
+func NewerActivity(a, b Activity) bool {
+	if !a.At.Equal(b.At) {
+		return a.At.After(b.At)
+	}
+	return a.ID > b.ID
+}
+
+// SetHistoryTotals records the two served totals of a paged read.
+func (s *Status) SetHistoryTotals(observations, activity int) {
+	s.ObservationsTotal, s.ActivityTotal = &observations, &activity
 }
 
 // SetRepositories stores the repository rows in name order and derives the
@@ -303,7 +362,13 @@ type Store interface {
 	LinkRecoveryTask(ctx context.Context, identity, taskID string, taskPayload, activityPayload map[string]any) (ObservationRecord, error)
 	RecordDrift(context.Context, Drift) (Drift, bool, error)
 	ResolveDrift(context.Context, string, string, string) (Drift, error)
+	// MonitorStatus is the full read: every observation and activity row,
+	// oldest first, with no totals. MonitorStatusPage is its bounded form. It
+	// reads one StatusPageQuery page of each history, newest first, with both
+	// workspace totals, and the same repository rows and unresolved drift.
+	// Neither falls back to the other on an error.
 	MonitorStatus(context.Context, bool, time.Time) (Status, error)
+	MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page StatusPageQuery) (Status, error)
 	ListUnresolvedDrift(context.Context) ([]Drift, error)
 	// RecordMonitorSuccess and RecordMonitorFailure write one repository's
 	// status row and leave every other repository's untouched
@@ -360,7 +425,25 @@ type Service struct {
 	RedactionSecrets redact.SecretSource
 }
 
+// Status is the full status read: both histories in full, oldest first.
 func (s *Service) Status(ctx context.Context) (Status, error) {
+	return s.status(ctx, s.Store.MonitorStatus)
+}
+
+// StatusPage is the bounded status read that GET /v1/monitor serves: one page
+// of each history, newest first, with their totals, and all unresolved drift
+// (component-monitor-drift; DEC-105(4)).
+func (s *Service) StatusPage(ctx context.Context, page StatusPageQuery) (Status, error) {
+	if err := page.Validate(); err != nil {
+		return Status{}, err
+	}
+	return s.status(ctx, func(ctx context.Context, enabled bool, now time.Time) (Status, error) {
+		return s.Store.MonitorStatusPage(ctx, enabled, now, page)
+	})
+}
+
+// status applies the service clock and the configured scope to one store read.
+func (s *Service) status(ctx context.Context, read func(context.Context, bool, time.Time) (Status, error)) (Status, error) {
 	now := time.Now().UTC()
 	if s.Now != nil {
 		now = s.Now().UTC()
@@ -373,9 +456,13 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 		}
 		enabled, repositories = resolved, scope
 	}
-	status, err := s.Store.MonitorStatus(ctx, enabled, now)
-	if err != nil || !enabled || len(repositories) == 0 {
-		return status, err
+	status, err := read(ctx, enabled, now)
+	if err != nil {
+		// A failed read returns no part of a status.
+		return Status{}, err
+	}
+	if !enabled || len(repositories) == 0 {
+		return status, nil
 	}
 	// No pass reads a repository outside the monitor's scope, so nothing would
 	// ever clear its row's error from the summary.

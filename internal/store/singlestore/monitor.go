@@ -468,6 +468,67 @@ func (s *Store) AdvanceMonitorTip(ctx context.Context, repository, expected, nex
 }
 func (s *Store) MonitorStatus(ctx context.Context, enabled bool, now time.Time) (monitor.Status, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatus")
+	r, err := s.monitorStatusBase(ctx, enabled)
+	if err != nil {
+		return monitor.Status{}, err
+	}
+	if r.Activity, err = s.monitorActivityRows(ctx, "SELECT id,kind,payload_json,at FROM monitor_activity WHERE workspace_id=? ORDER BY at,id", r.WorkspaceID); err != nil {
+		return monitor.Status{}, err
+	}
+	if r.Observations, err = s.monitorObservationRows(ctx, r.WorkspaceID, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? ORDER BY created_at,identity", r.WorkspaceID); err != nil {
+		return monitor.Status{}, err
+	}
+	if err = s.monitorStatusDrift(ctx, &r, now); err != nil {
+		return monitor.Status{}, err
+	}
+	return r, nil
+}
+
+// MonitorStatusPage counts each history of the workspace and selects one
+// parameterized LIMIT/OFFSET page of it, newest first, so it decodes only the
+// page's rows. Observations sort by created_at and then identity bytes
+// (BINARY), and activity by at and then id. The counts come from their own
+// statements, so a concurrent write can shift them and the page boundaries
+// (component-monitor-drift; DEC-105(4)).
+func (s *Store) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatusPage")
+	if err := page.Validate(); err != nil {
+		return monitor.Status{}, err
+	}
+	r, err := s.monitorStatusBase(ctx, enabled)
+	if err != nil {
+		return monitor.Status{}, err
+	}
+	ws := r.WorkspaceID
+	var activityTotal, observationsTotal int
+	if err = backendRow(ctx, s.db, "SELECT COUNT(*) FROM monitor_activity WHERE workspace_id=?", ws).Scan(&activityTotal); err != nil {
+		return monitor.Status{}, translateBackendConflict(err)
+	}
+	if r.Activity, err = s.monitorActivityRows(ctx, "SELECT id,kind,payload_json,at FROM monitor_activity WHERE workspace_id=? ORDER BY at DESC,id DESC LIMIT ? OFFSET ?", ws, page.Limit, page.Offset); err != nil {
+		return monitor.Status{}, err
+	}
+	if err = backendRow(ctx, s.db, "SELECT COUNT(*) FROM monitor_observations WHERE workspace_id=?", ws).Scan(&observationsTotal); err != nil {
+		return monitor.Status{}, translateBackendConflict(err)
+	}
+	if r.Observations, err = s.monitorObservationRows(ctx, ws, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? ORDER BY created_at DESC,BINARY identity DESC LIMIT ? OFFSET ?", ws, page.Limit, page.Offset); err != nil {
+		return monitor.Status{}, err
+	}
+	if r.Activity == nil {
+		r.Activity = []monitor.Activity{}
+	}
+	if r.Observations == nil {
+		r.Observations = []monitor.ObservationRecord{}
+	}
+	r.SetHistoryTotals(observationsTotal, activityTotal)
+	if err = s.monitorStatusDrift(ctx, &r, now); err != nil {
+		return monitor.Status{}, err
+	}
+	return r, nil
+}
+
+// monitorStatusBase reads the workspace's repository status rows into a new
+// status.
+func (s *Store) monitorStatusBase(ctx context.Context, enabled bool) (monitor.Status, error) {
 	ws, err := workspace(ctx)
 	if err != nil {
 		return monitor.Status{}, translateBackendConflict(err)
@@ -475,75 +536,92 @@ func (s *Store) MonitorStatus(ctx context.Context, enabled bool, now time.Time) 
 	r := monitor.Status{WorkspaceID: ws, Enabled: enabled}
 	rows, err := backendRows(ctx, s.db, "SELECT repository,last_successful_at,current_error,forge_error_category,backoff_until FROM monitor_status WHERE workspace_id=?", ws)
 	if err != nil {
-		return r, translateBackendConflict(err)
+		return monitor.Status{}, translateBackendConflict(err)
 	}
+	defer rows.Close()
 	var repositories []monitor.RepositoryStatus
 	for rows.Next() {
 		var row monitor.RepositoryStatus
 		var last, backoff sql.NullTime
 		if err = rows.Scan(&row.Repository, &last, &row.CurrentError, &row.ForgeErrorCategory, &backoff); err != nil {
-			rows.Close()
-			return r, translateBackendConflict(err)
+			return monitor.Status{}, translateBackendConflict(err)
 		}
 		row.LastSuccessfulAt, row.BackoffUntil = last.Time, backoff.Time
 		repositories = append(repositories, row)
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return r, translateBackendConflict(err)
+	if err = rows.Err(); err != nil {
+		return monitor.Status{}, translateBackendConflict(err)
 	}
 	r.SetRepositories(repositories)
-	rows, err = backendRows(ctx, s.db, "SELECT id,kind,payload_json,at FROM monitor_activity WHERE workspace_id=? ORDER BY at,id", ws)
+	return r, nil
+}
+
+// monitorActivityRows reads the activity rows a query selects. It keeps the
+// existing decode rule: a payload that does not decode fails the read.
+func (s *Store) monitorActivityRows(ctx context.Context, query string, args ...any) ([]monitor.Activity, error) {
+	ws, err := workspace(ctx)
 	if err != nil {
-		return r, translateBackendConflict(err)
+		return nil, translateBackendConflict(err)
 	}
+	rows, err := backendRows(ctx, s.db, query, args...)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	defer rows.Close()
+	var result []monitor.Activity
 	for rows.Next() {
 		a := monitor.Activity{WorkspaceID: ws}
 		var data []byte
 		if err = rows.Scan(&a.ID, &a.Kind, &data, &a.At); err != nil {
-			rows.Close()
-			return r, translateBackendConflict(err)
+			return nil, translateBackendConflict(err)
 		}
 		if err = json.Unmarshal(data, &a.Payload); err != nil {
-			rows.Close()
-			return r, translateBackendConflict(err)
+			return nil, translateBackendConflict(err)
 		}
-		r.Activity = append(r.Activity, a)
+		result = append(result, a)
 	}
-	err = rows.Err()
-	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return result, nil
+}
+
+// monitorObservationRows reads the observation rows a query selects.
+func (s *Store) monitorObservationRows(ctx context.Context, ws, query string, args ...any) ([]monitor.ObservationRecord, error) {
+	rows, err := backendRows(ctx, s.db, query, args...)
 	if err != nil {
-		return r, translateBackendConflict(err)
+		return nil, translateBackendConflict(err)
 	}
-	rows, err = backendRows(ctx, s.db, "SELECT "+observationColumns+" FROM monitor_observations WHERE workspace_id=? ORDER BY created_at,identity", ws)
-	if err != nil {
-		return r, translateBackendConflict(err)
-	}
+	defer rows.Close()
+	var result []monitor.ObservationRecord
 	for rows.Next() {
 		o, e := scanObservation(rows, ws)
 		if e != nil {
-			rows.Close()
-			return r, translateBackendConflict(e)
+			return nil, translateBackendConflict(e)
 		}
-		r.Observations = append(r.Observations, o)
+		result = append(result, o)
 	}
-	err = rows.Err()
-	rows.Close()
+	if err = rows.Err(); err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	return result, nil
+}
+
+// monitorStatusDrift sets every unresolved drift record, its count, and the
+// oldest drift's age. No history page bounds it (component-monitor-drift
+// invariant 22).
+func (s *Store) monitorStatusDrift(ctx context.Context, r *monitor.Status, now time.Time) error {
+	drift, err := s.ListUnresolvedDrift(ctx)
 	if err != nil {
-		return r, translateBackendConflict(err)
+		return err
 	}
-	r.Drift, err = s.ListUnresolvedDrift(ctx)
-	if err != nil {
-		return r, err
-	}
-	r.DriftCount = len(r.Drift)
-	for _, d := range r.Drift {
+	r.Drift, r.DriftCount = drift, len(drift)
+	for _, d := range drift {
 		if age := now.Sub(d.DetectedAt); age > r.OldestDriftAge {
 			r.OldestDriftAge = age
 		}
 	}
-	return r, nil
+	return nil
 }
 
 func (s *Store) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {
