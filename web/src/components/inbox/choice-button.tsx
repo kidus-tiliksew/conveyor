@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { GateMutationError, postNextActionChoice } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
 import { type MutationWorkspace, taskDetailQueryKey } from '../../lib/query-keys'
@@ -84,6 +84,93 @@ const recoveryRefusals: [RegExp, string][] = [
   [/resource not found/, 'Conveyor cannot find this work order or task.'],
 ]
 
+// What a recovery decision's failed choice says, held for its task in the
+// dashboard session rather than in the choice row. A 409 refetch can change the
+// next action so that the row unmounts (a passive banner, a terminal task) or
+// renders without effects; the reason stays bound to the submitted choice and
+// readable wherever the task's next action shows. It clears when the operator
+// sends another choice for the task or reloads the page, never on a refetch
+// (req-operator-next-action AC-1.4, AC-1.9; component-web-task-surfaces
+// invariant 46).
+export type ChoiceRefusal = { label: string; refused: boolean; text: string }
+const choiceRefusals = new Map<string, ChoiceRefusal>()
+const choiceRefusalListeners = new Set<() => void>()
+const choiceRefusalKey = (workspace: string, taskId: string) => `${workspace}\u0000${taskId}`
+
+function setChoiceRefusal(workspace: string, taskId: string, refusal: ChoiceRefusal | undefined) {
+  const key = choiceRefusalKey(workspace, taskId)
+  if (refusal) choiceRefusals.set(key, refusal)
+  else if (!choiceRefusals.delete(key)) return
+  for (const listener of choiceRefusalListeners) listener()
+}
+
+function subscribeChoiceRefusals(listener: () => void) {
+  choiceRefusalListeners.add(listener)
+  return () => {
+    choiceRefusalListeners.delete(listener)
+  }
+}
+
+export function useChoiceRefusal(workspace: string, taskId: string) {
+  return useSyncExternalStore(subscribeChoiceRefusals, () => choiceRefusals.get(choiceRefusalKey(workspace, taskId)))
+}
+
+// The plain sentence for a recovery decision's failed choice. A 409 is
+// classified from the raw response body first, so a known refusal is named
+// even when the shared decoder drops its text (an invalid transition lists its
+// allowed transitions with "->"), and then from the decoded message; text that
+// matches no row reads as a generic refusal. Any other failure reads by its
+// status, and no answer at all reads as a network failure. No server text is
+// printed.
+function recoveryFailure(error: unknown, label: string): ChoiceRefusal {
+  if (error instanceof GateMutationError) {
+    if (error.status === 409) {
+      const raw = (error.body ?? '').trim()
+      const known =
+        recoveryRefusals.find(([pattern]) => pattern.test(raw))?.[1] ??
+        recoveryRefusals.find(([pattern]) => pattern.test(error.message))?.[1]
+      return {
+        label,
+        refused: true,
+        text: known ?? 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
+      }
+    }
+    const text =
+      error.status === 400
+        ? 'Conveyor did not accept the request that this page sent.'
+        : error.status === 401
+          ? 'Your sign-in has ended. Sign in again, then look at the task.'
+          : error.status === 403
+            ? 'You do not have permission to take this choice in this workspace.'
+            : error.status === 404
+              ? 'Conveyor cannot find this work order or task.'
+              : error.status >= 500
+                ? 'Conveyor could not record this choice because of a server error.'
+                : 'Conveyor could not record this choice.'
+    return { label, refused: false, text }
+  }
+  if (error instanceof TypeError)
+    return {
+      label,
+      refused: false,
+      text: 'Conveyor did not answer, so the choice may not have been recorded. Look at the task before you try again.',
+    }
+  return { label, refused: false, text: errorMessage(error, 'Could not record this choice.') }
+}
+
+// A recovery decision's failed choice, under its choice row or, when the row
+// is gone, wherever the task's next action shows.
+export function ChoiceRefusalNotice({ refusal }: { refusal: ChoiceRefusal }) {
+  return (
+    <div data-choice-refusal role="status" className="space-y-0.5 text-xs">
+      <p className="font-medium text-foreground">
+        {refusal.refused ? `Conveyor refused ${refusal.label}.` : `Conveyor did not record ${refusal.label}.`}
+      </p>
+      <p className="text-xs text-failure">{refusal.text}</p>
+    </div>
+  )
+}
+
 // Every choice button shares one height and one class, so a disabled choice
 // never changes the row's alignment; `choiceButtonClass` is exported for the
 // merge-at-gate button, which renders in the same row.
@@ -132,6 +219,7 @@ export function NextActionChoices({
   routeVariant = 'sheet',
   onRestarted,
   effects = false,
+  refusalShownByParent = false,
 }: {
   taskId: string
   choices: NextActionChoice[]
@@ -148,6 +236,9 @@ export function NextActionChoices({
   routeVariant?: TaskRouteVariant
   onRestarted?: () => void
   effects?: boolean
+  // The caller prints the recovery refusal itself (NextActionCard does, so
+  // the reason outlives this row).
+  refusalShownByParent?: boolean
 }) {
   const reasonPrefix = useId()
   const { workspace } = useWorkspaceSelection()
@@ -177,6 +268,7 @@ export function NextActionChoices({
   // The Inbox binds `c` to one choice of the selected decision (AC-2.11);
   // elsewhere this is null and no choice carries a key.
   const shortcut = useShortcutChoice()
+  const refusal = useChoiceRefusal(workspace, taskId)
 
   const mutation = useMutation({
     onMutate: (): MutationWorkspace => ({ workspace }),
@@ -188,6 +280,9 @@ export function NextActionChoices({
       choice: NextActionChoice
       text: string
       chosen: Record<string, DispositionAnswer>
+      // Whether the choice was sent from a recovery decision, fixed when it
+      // was sent so the refreshed card's kind never changes how it reads.
+      recovery: boolean
     }) => {
       const contract = choiceBody(choice.id)
       if (!contract) throw new Error('This choice cannot be sent from this page.')
@@ -198,6 +293,9 @@ export function NextActionChoices({
         contract.body(text, requestId, details, chosen),
         contract.idempotent ? requestId : undefined,
       )
+    },
+    onError: (error, { choice, recovery }, context) => {
+      if (recovery) setChoiceRefusal(context?.workspace ?? workspace, taskId, recoveryFailure(error, choice.label))
     },
     onSuccess: (_result, { choice }) => {
       setComposing(null)
@@ -225,7 +323,9 @@ export function NextActionChoices({
   const send = (choice: NextActionChoice, text: string) => {
     if (inFlight.current) return
     inFlight.current = true
-    mutation.mutate({ choice, text, chosen: answers })
+    // A new act on the task replaces the reason of its last refused one.
+    setChoiceRefusal(workspace, taskId, undefined)
+    mutation.mutate({ choice, text, chosen: answers, recovery: effects })
   }
 
   if (choices.length === 0 && !leading && !status) return null
@@ -404,23 +504,16 @@ export function NextActionChoices({
           </div>
         </div>
       )}
-      {mutation.error != null && (
-        <p className="text-xs text-failure">
-          {/* On a recovery decision the route's refusal can name a work order
-              or task ID, so the card states the refused condition in plain
-              words from recoveryRefusals. An unmatched 409 states a generic
-              refusal, and any other unmatched failure keeps its message. The
-              card still refetches on a 409 and never retries the choice
-              (req-operator-next-action AC-1.4, AC-1.9; component-next-action
-              invariant 41; component-web-task-surfaces invariant 46). */}
-          {effects && mutation.error instanceof GateMutationError
-            ? (recoveryRefusals.find(([pattern]) => pattern.test((mutation.error as GateMutationError).message))?.[1] ??
-              (mutation.error.status === 409
-                ? 'Conveyor refused this choice in the current state of the task. The card now shows that state.'
-                : errorMessage(mutation.error, 'Could not record this choice.')))
-            : errorMessage(mutation.error, 'Could not record this choice.')}
-        </p>
+      {/* A recovery decision's failure reads from the session-held reason,
+          classified when the answer arrived (recoveryFailure); every other
+          decision keeps the decoded message. The card still refetches on a
+          409 and never retries the choice (req-operator-next-action AC-1.4,
+          AC-1.9; component-next-action invariant 41; component-web-task-surfaces
+          invariant 46). */}
+      {mutation.error != null && !mutation.variables?.recovery && (
+        <p className="text-xs text-failure">{errorMessage(mutation.error, 'Could not record this choice.')}</p>
       )}
+      {refusal && !refusalShownByParent && <ChoiceRefusalNotice refusal={refusal} />}
       {restarting && (
         <RestartChoice
           taskId={taskId}

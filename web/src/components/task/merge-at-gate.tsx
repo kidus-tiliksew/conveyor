@@ -44,6 +44,7 @@ export function GateChoices({
   onRestarted,
   routeVariant,
   footer = false,
+  refusalShownByParent = false,
 }: {
   taskId: string
   action: NextAction
@@ -51,6 +52,8 @@ export function GateChoices({
   onRestarted?: () => void
   routeVariant?: TaskRouteVariant
   footer?: boolean
+  // NextActionCard prints a recovery refusal itself, so it outlives the row.
+  refusalShownByParent?: boolean
 }) {
   const { workspace } = useWorkspaceSelection()
   const ids = useId()
@@ -113,6 +116,7 @@ export function GateChoices({
       onRestarted={onRestarted}
       layout={footer ? 'footer' : atGate ? 'grid' : 'row'}
       effects={effectKinds.has(action.kind)}
+      refusalShownByParent={refusalShownByParent}
       leadingReason={capabilityReason}
       status={
         (atGate || approvals || approvalRefusal) && (

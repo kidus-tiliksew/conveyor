@@ -2333,6 +2333,12 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
   // to the task redispatch route.
   const order = 'attempt-recovery-implement-1'
   const successor = 'attempt-recovery-implement-2'
+  // The store's exact refusals of a transition, with their allowed lists
+  // (core.ErrInvalidTransition).
+  const queuedRecoverRefusal =
+    'invalid task transition from "queued" with command "task.recover" (allowed: blueprint.close->closed, dispatch.fail_final->parked, dispatch.fail_retry->queued, dispatch.start->running, gate.spec->awaiting_human, merge.recover->merged, order.claim->running, plan.reroute->queued, refresh.recover->queued, task.cancel->closed, task.start_over->closed)'
+  const claimedRecoverRefusal =
+    'invalid work_order transition from "claimed" with command "order.recover" (allowed: claim.expire->queued, claim.preempt->queued, claim.release->queued, claim.renew->claimed, order.cancel->cancelled, order.stale->stale, order.timeout->timed_out, request_plan_revision->queued, submit_for_review->submitted, submit_review_verdict->completed, submit_risk_rating->completed, submit_spec->completed, submit_verification->completed)'
   const workOrderRoute = '**/v1/work-orders/*/recover*'
   const redispatchRoute = '**/v1/tasks/*/redispatch*'
   const refusals = [
@@ -2482,13 +2488,22 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       body: 'invalid task transition from "parked" with command "task.recover"',
       reason: 'The current state of this task does not allow this choice.',
     },
-    // The dashboard's error decoder drops text that holds an angle bracket,
-    // such as a transition's allowed list, so that refusal reads generically.
+    // The shared decoder drops text that holds an angle bracket, such as a
+    // transition's allowed list; the card classifies the raw response first,
+    // so the condition is still named.
     {
       task: 'parked',
       route: redispatchRoute,
       body: 'invalid task transition from "parked" with command "task.recover" (allowed: task.cancel->closed)',
-      reason: 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
+      reason: 'The current state of this task does not allow this choice.',
+    },
+    // A Redispatch that races a parked-to-queued move: the store refuses
+    // task.recover from queued and lists every allowed transition.
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: queuedRecoverRefusal,
+      reason: 'The current state of this task does not allow this choice.',
     },
     {
       task: 'parked',
@@ -2503,15 +2518,56 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       body: `work order ${order} hit an unlisted refusal`,
       reason: 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
     },
+    // Refusals the shared decoder drops on the recover route: a work-order
+    // transition with its allowed list, and a verify head mismatch whose
+    // long order ID and refresh suffix pass 240 characters.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: claimedRecoverRefusal,
+      reason: 'The current state of this task does not allow this choice.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order}-verify-attempt-0000000001 cannot be claimed: order head ${'a'.repeat(40)} differs from the verify head ${'b'.repeat(40)} (the refresh head, because approval_stale is set)`,
+      reason: 'This verify order is for a different commit than the one to verify.',
+    },
+    // Failures that are not refusals read by their kind, with no refetch.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'internal server error',
+      status: 500,
+      reason: 'Conveyor could not record this choice because of a server error.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: '',
+      abort: true,
+      reason:
+        'Conveyor did not answer, so the choice may not have been recorded. Look at the task before you try again.',
+    },
   ]
   // Rows of one task share one page load; each click starts a fresh act.
   let loaded = ''
-  for (const refusal of refusals) {
+  for (const refusal of refusals as {
+    task: string
+    route: string
+    body: string
+    reason: string
+    status?: number
+    abort?: boolean
+  }[]) {
     let posts = 0
     await page.route(refusal.route, (route) => {
       posts++
-      return route.fulfill({ status: 409, body: `${refusal.body}\n` })
+      return refusal.abort
+        ? route.abort('failed')
+        : route.fulfill({ status: refusal.status ?? 409, body: `${refusal.body}\n` })
     })
+    const refused = !refusal.abort && (refusal.status ?? 409) === 409
     if (loaded !== refusal.task) {
       await page.setViewportSize({ width: 1280, height: 900 })
       await page.goto(`/w/demo/tasks/${refusal.task}/full`)
@@ -2522,10 +2578,26 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
     const activityReads = detailRequestCounts.get(refusal.task) ?? 0
     await box.locator('[data-choice="recover"]').click()
     await expect(box.locator('p.text-failure'), refusal.body).toHaveText(refusal.reason)
-    await expect.poll(() => detailRequestCounts.get(refusal.task) ?? 0, refusal.body).toBeGreaterThan(activityReads)
+    await expect(box.locator('[data-choice-refusal] p').first(), refusal.body).toHaveText(
+      refused ? 'Conveyor refused Recover.' : 'Conveyor did not record Recover.',
+    )
+    // Only a 409 refetches the task (component-web-task-surfaces invariant 46).
+    if (refused)
+      await expect.poll(() => detailRequestCounts.get(refusal.task) ?? 0, refusal.body).toBeGreaterThan(activityReads)
     expect(posts, refusal.body).toBe(1)
     await expectNoNextActionOmissions(box, {
-      identifiers: [order, successor, refusal.body, 'POST', '/v1/', 'released-diagnostic awaits', 'a'.repeat(40)],
+      identifiers: [
+        order,
+        successor,
+        refusal.body,
+        'POST',
+        '/v1/',
+        'released-diagnostic awaits',
+        'a'.repeat(40),
+        'allowed:',
+        'internal server error',
+        'Failed to fetch',
+      ],
     })
     // With CONVEYOR_SCREENSHOT_DIR set, the first refusal of each route and
     // the same-stage successor refusal are captured at 375 px and at a
@@ -2549,6 +2621,67 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       }
     }
     await page.unroute(refusal.route)
+  }
+
+  // A newer order takes over: the 409 refetch shows it at work, so the card
+  // turns into the passive banner and the choice row unmounts. The plain
+  // reason stays under the banner, bound to the choice that was sent, and the
+  // page sent one POST.
+  let takeoverPosts = 0
+  let tookOver = false
+  await page.route(workOrderRoute, (route) => {
+    takeoverPosts++
+    tookOver = true
+    return route.fulfill({
+      status: 409,
+      body: `work order ${order} was superseded by same-stage successor ${successor}\n`,
+    })
+  })
+  await page.route('**/v1/tasks/released-diagnostic/activity*', (route) => {
+    if (!tookOver) return route.fallback()
+    const fixture = activity('released-diagnostic', false)
+    const [released] = fixture.work_orders ?? []
+    return route.fulfill({
+      json: {
+        ...fixture,
+        work_orders: [
+          {
+            ...released,
+            id: successor,
+            job_id: successor,
+            state: 'claimed',
+            last_attempt_outcome: undefined,
+            last_failure_message: undefined,
+            retry_suppressed: false,
+          },
+        ],
+      },
+    })
+  })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/w/demo/tasks/released-diagnostic/full')
+  await nextActionBox(page).locator('[data-choice="recover"]').click()
+  const afterBanner = page.locator('[data-refusal-after-banner]')
+  await expect(afterBanner).toBeVisible()
+  await expect(page.locator('[data-choice="recover"]')).toHaveCount(0)
+  const notice = afterBanner.locator('[data-choice-refusal]')
+  await expect(notice.locator('p')).toHaveText([
+    'Conveyor refused Recover.',
+    'A newer work order took over this stage.',
+  ])
+  expect(takeoverPosts).toBe(1)
+  await expectNoNextActionOmissions(notice, {
+    identifiers: [order, successor, 'same-stage successor', 'superseded', 'POST', '/v1/'],
+  })
+  if (shots) {
+    for (const width of [375, 1280]) {
+      await page.setViewportSize({ width, height: 900 })
+      const file = `refused-choice-takeover-${width}.png`
+      await testInfo.attach(file, {
+        body: await afterBanner.screenshot({ path: `${shots}/${file}` }),
+        contentType: 'image/png',
+      })
+    }
   }
 })
 
