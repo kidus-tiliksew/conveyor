@@ -491,10 +491,10 @@ func (s *Store) MonitorStatus(ctx context.Context, enabled bool, now time.Time) 
 // statements, so a concurrent write can shift them and the page boundaries
 // (component-monitor-drift; DEC-105(4)).
 func (s *Store) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatusPage")
 	if err := page.Validate(); err != nil {
 		return monitor.Status{}, err
 	}
-	ctx = dbmetrics.WithReadLabel(ctx, "MonitorStatusPage")
 	r, err := s.monitorStatusBase(ctx, enabled)
 	if err != nil {
 		return monitor.Status{}, err
