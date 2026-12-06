@@ -700,6 +700,7 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			move := `UPDATE tasks SET workspace_id=$2 WHERE id=$1`
 
 			// The child write first: the move fails without waiting.
+			oldBefore, newBefore := f.revision(f.ws), f.revision(f.other)
 			child, err := st.pool.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -717,11 +718,18 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			}
 			f.requireNoStaged()
 			seen = append(seen, observe())
+			// The refused move changed nothing, so the child's commit
+			// advances only the workspace that still holds the task.
+			if f.revision(f.ws) <= oldBefore || f.revision(f.other) != newBefore {
+				t.Fatalf("the child write before the refused move: old revision %d then %d, want an advance; new %d then %d, want no change", oldBefore, f.revision(f.ws), newBefore, f.revision(f.other))
+			}
 
 			// The move first: the child write waits for it. The test
 			// observes that wait, so a write that is merely slow cannot pass
-			// without the race.
-			oldBefore, newBefore := f.revision(f.ws), f.revision(f.other)
+			// without the race. The child write runs in its own transaction,
+			// so the revisions are read once after the move's commit and
+			// again after the child's commit.
+			oldBefore, newBefore = f.revision(f.ws), f.revision(f.other)
 			mover, err := st.pool.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -734,11 +742,16 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			writerTx, err := writer.Begin(ctx)
+			if err != nil {
+				writer.Release()
+				t.Fatal(err)
+			}
 			written := make(chan error, 1)
 			writerDone := make(chan struct{})
 			go func() {
 				defer close(writerDone)
-				_, err := writer.Exec(ctx, tc.write, task)
+				_, err := writerTx.Exec(ctx, tc.write, task)
 				written <- err
 			}()
 			// The connection goes back to the pool only after the write
@@ -747,6 +760,7 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			defer func() {
 				_ = mover.Rollback(context.Background())
 				<-writerDone
+				_ = writerTx.Rollback(context.Background())
 				writer.Release()
 			}()
 			if err = awaitLockWait(ctx, st, writer.Conn().PgConn().PID(), written); err != nil {
@@ -759,10 +773,22 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			if err = <-written; err != nil {
 				t.Fatalf("child write after the move: %v", err)
 			}
+			// The move alone, with the child write still open, advances
+			// both workspaces.
+			oldMoved, newMoved := f.revision(f.ws), f.revision(f.other)
+			if oldMoved <= oldBefore || newMoved <= newBefore {
+				t.Fatalf("the move left a workspace revision unchanged: old %d then %d, new %d then %d", oldBefore, oldMoved, newBefore, newMoved)
+			}
+			seen = append(seen, observe())
+			if err = writerTx.Commit(ctx); err != nil {
+				t.Fatalf("child commit after the move: %v", err)
+			}
 			f.requireNoStaged()
 			seen = append(seen, observe())
-			if f.revision(f.ws) <= oldBefore || f.revision(f.other) <= newBefore {
-				t.Fatalf("the move left a workspace revision unchanged: old %d then %d, new %d then %d", oldBefore, f.revision(f.ws), newBefore, f.revision(f.other))
+			// The child write resolved the new workspace, so its commit
+			// advances only that one.
+			if f.revision(f.ws) != oldMoved || f.revision(f.other) <= newMoved {
+				t.Fatalf("the child write after the move: old revision %d then %d, want no change; new %d then %d, want an advance", oldMoved, f.revision(f.ws), newMoved, f.revision(f.other))
 			}
 			for i := range seen {
 				for j := i + 1; j < len(seen); j++ {
@@ -997,13 +1023,20 @@ func (f *activityRevisionFixture) revision(ws string) int64 {
 
 // requireMoveRefused runs a raw move of task to workspace on its own
 // connection and requires it to end without waiting on a lock, with
-// lock_not_available, and to leave the task where it was.
+// lock_not_available, and to leave the task where it was. The connection runs
+// with lock_timeout off, so a lock timeout, which raises the same SQLSTATE,
+// cannot stand in for the trigger's NOWAIT: a move that waits stays waiting
+// until the watch sees it.
 func requireMoveRefused(ctx context.Context, st *Store, task, workspace string) error {
 	mover, err := st.pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer mover.Release()
+	if _, err = mover.Exec(ctx, `SET lock_timeout = 0`); err != nil {
+		return err
+	}
+	defer mover.Exec(context.Background(), `RESET lock_timeout`) //nolint:errcheck -- a cancelled move closes the connection
 	var before string
 	if err = st.pool.QueryRow(ctx, `SELECT workspace_id FROM tasks WHERE id=$1`, task).Scan(&before); err != nil {
 		return err
