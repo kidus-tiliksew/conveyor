@@ -715,7 +715,7 @@ function pausedExecutionState(
   action: NextAction,
 ): CurrentExecutionState {
   // The server's summary of a retry-suppressed stall already states that
-  // Conveyor will not retry, so no Retry row repeats it. Fact visibility
+  // automatic retries are paused, so no Retry row repeats it. Fact visibility
   // follows the state and its cause, never a match on the summary's words
   // (component-next-action invariants 2, 33; DEC-61).
   const retryPauseStated = action.kind === 'stalled' && action.details.stall_reason === 'retry_suppressed'

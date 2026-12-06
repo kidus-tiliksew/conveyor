@@ -146,7 +146,7 @@ const catalogue: Record<string, { label: string; summary: string; question?: str
   // stays in details.stall_reason.
   'stalled:retry_suppressed': {
     label: 'Needs recovery',
-    summary: 'Conveyor will not retry this work order automatically.',
+    summary: 'Automatic retries for this work order are paused.',
     choices: stalledChoices,
   },
   'stalled:timed_out': { label: 'Timed out', summary: 'The execution deadline passed.', choices: stalledChoices },

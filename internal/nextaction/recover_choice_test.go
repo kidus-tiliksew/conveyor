@@ -151,7 +151,7 @@ func TestRecoverAndStartOverEffectsStateTheirDifference(t *testing.T) {
 	if stalled.Kind != KindStalled || StallRetrySuppressed != "retry_suppressed" || stalled.Details.StallReason != StallRetrySuppressed {
 		t.Fatalf("stalled = %s / %q, want stalled / retry_suppressed", stalled.Kind, stalled.Details.StallReason)
 	}
-	if stalled.Label != "Needs recovery" || stalled.Summary != "Conveyor will not retry this work order automatically." {
+	if stalled.Label != "Needs recovery" || stalled.Summary != "Automatic retries for this work order are paused." {
 		t.Fatalf("label %q summary %q, want the plain retry-pause wording", stalled.Label, stalled.Summary)
 	}
 	parked := Project(Input{Task: core.Task{ID: "t", State: core.TaskParked, RecoveryStage: core.StageImplement}, Markers: Markers{ParkCommand: "triage.park"}, Capabilities: allCaps(), Now: now})
