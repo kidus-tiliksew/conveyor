@@ -404,6 +404,7 @@ function FilterMenu({
   activeCount,
   rangeError,
   iconOnly,
+  onOpen,
 }: {
   value: TaskFilterState
   set: (patch: Partial<TaskFilterState>) => void
@@ -417,6 +418,8 @@ function FilterMenu({
   activeCount: number
   rangeError: string
   iconOnly: boolean
+  // Called once for each closed-to-open action of the trigger.
+  onOpen: () => void
 }) {
   const [open, setOpen] = useState(false)
   const [category, setCategory] = useState<FilterCategory>('state')
@@ -535,6 +538,7 @@ function FilterMenu({
         onClick={() => {
           const anchor = ref.current?.getBoundingClientRect()
           if (anchor) setAlign(anchor.left + anchor.width / 2 < window.innerWidth / 2 ? 'left' : 'right')
+          if (!open) onOpen()
           setOpen(!open)
         }}
       >
@@ -686,6 +690,7 @@ export function TaskFilters({
   fallback = emptyTaskFilter,
   className = '',
   iconOnly = false,
+  selection = value,
 }: {
   value: TaskFilterState
   onChange: (next: TaskFilterState) => void
@@ -694,21 +699,30 @@ export function TaskFilters({
   // The Board's toolbar shows the Filters trigger as an icon with a count
   // badge; every other surface keeps the labelled trigger.
   iconOnly?: boolean
+  // The selection that decides which option lists load before the menu first
+  // opens. The Board passes a filter arriving in the address here, so the
+  // lists follow the filter that replaces the saved one.
+  selection?: TaskFilterState
 }) {
   const { workspace } = useWorkspaceSelection()
   const { data: workspaceInfo } = useWorkspace()
   const states = useMemo(() => Object.keys(taskStateLabels).sort(), [])
   const repos = useMemo(() => (workspaceInfo?.repos ?? []).map((entry) => entry.name).sort(), [workspaceInfo])
+  // The requirement and System Design option lists load only once the menu
+  // has opened on this mount, or while a selection in that list is active,
+  // so the closed default Board reads neither. A list that loaded stays
+  // enabled after the menu closes.
+  const [menuOpened, setMenuOpened] = useState(false)
   const requirements = useQuery({
     queryKey: ['requirements', workspace],
     queryFn: () => fetchRequirements(workspace),
-    enabled: Boolean(workspace),
+    enabled: Boolean(workspace) && (menuOpened || selection.requirements.length > 0),
     staleTime: 60_000,
   })
   const designs = useQuery({
     queryKey: ['system-designs', workspace],
     queryFn: () => fetchSystemDesigns(workspace),
-    enabled: Boolean(workspace),
+    enabled: Boolean(workspace) && (menuOpened || selection.designs.length > 0),
     staleTime: 60_000,
   })
   // Co-members, never a user directory: this read is workspace-scoped and the
@@ -772,6 +786,7 @@ export function TaskFilters({
         activeCount={activeCount}
         rangeError={rangeError}
         iconOnly={iconOnly}
+        onOpen={() => setMenuOpened(true)}
       />
       {changed && (
         <Button variant="ghost" size="sm" aria-label="Reset filters" onClick={() => onChange(fallback)}>
