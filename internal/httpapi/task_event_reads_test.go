@@ -288,6 +288,7 @@ func TestEventsPageETagFollowsRegistryMoveDuringRead(t *testing.T) {
 }
 
 func TestEventsPageOmitsETagWhenSecretRegistersAfterRender(t *testing.T) {
+	// case: EVT-005
 	redact.BumpGitHubAppKeyGeneration()
 	t.Cleanup(func() {
 		eventsPageRenderedProbe = nil

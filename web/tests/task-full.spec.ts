@@ -2170,8 +2170,11 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
 // A released checkpoint order's report reads in its recovery card. The
 // timeline adds no separate agent activity note for it, and its lifecycle
 // note stays (component-web-task-surfaces invariant 72; req-operator-next-action
-// AC-7.3).
+// AC-7.3). The closed disclosures issue no request, and a non-event wake does
+// not refetch loaded history.
 test('task timeline adds no agent activity note and the checkpoint card keeps the report', async ({ page }) => {
+  // case: EVT-011
+  // case: EVT-012
   const history: string[] = []
   const audit: string[] = []
   await page.addInitScript(() => {
@@ -2220,10 +2223,6 @@ test('task timeline adds no agent activity note and the checkpoint card keeps th
     window.dispatchEvent(new Event('offline'))
     window.dispatchEvent(new Event('online'))
   })
-  await expect.poll(() => page.evaluate('window.conveyorWakes')).toEqual(expect.objectContaining({
-    focus: expect.any(Number),
-    online: expect.any(Number),
-  }))
   const after = await page.evaluate('window.conveyorWakes')
   expect(after.focus, 'window visibilitychange reached a listener').toBeGreaterThan(before.focus)
   expect(after.online, 'offline-to-online reached a listener').toBeGreaterThan(before.online)
