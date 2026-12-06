@@ -123,6 +123,13 @@ func TestTaskUpdatedRangeBackfillIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The computed hot-read columns take no value; SingleStore computes them.
+	computed := map[string]bool{}
+	for _, index := range hotReadIndexes {
+		if index.table == "tasks" && index.column != "" {
+			computed[index.column] = true
+		}
+	}
 	var columns, values []string
 	var args []any
 	for rows.Next() {
@@ -130,6 +137,9 @@ func TestTaskUpdatedRangeBackfillIntegration(t *testing.T) {
 		if err = rows.Scan(&column); err != nil {
 			rows.Close()
 			t.Fatal(err)
+		}
+		if computed[strings.ToLower(column)] {
+			continue
 		}
 		columns = append(columns, "`"+column+"`")
 		switch strings.ToLower(column) {
