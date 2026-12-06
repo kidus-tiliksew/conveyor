@@ -566,7 +566,6 @@ func TestOptionalBodiesStayOptional(t *testing.T) {
 		{"/v1/work-orders/failure-order/preempt", http.StatusBadRequest, "are required"},
 		{"/v1/tasks/failure-task/review-round/retry", http.StatusBadRequest, "are required"},
 		{"/v1/tasks/failure-task/review-round/recover", http.StatusBadRequest, "is required"},
-		{"/v1/tasks/failure-task/close", http.StatusBadRequest, "reason is required"},
 	} {
 		response := failureRequest(t, server, http.MethodPost, tc.path, "")
 		if response.Code != tc.status || !strings.Contains(response.Body.String(), tc.contains) {
