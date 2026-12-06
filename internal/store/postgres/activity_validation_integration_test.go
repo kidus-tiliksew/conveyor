@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
@@ -650,13 +651,12 @@ func TestActivityRevisionReadErrorIntegration(t *testing.T) {
 // TestActivityRevisionChildWriteRacesParentMoveIntegration proves a jobs or
 // task_specs write that keeps its task_id is ordered against a concurrent
 // move of its parent task to another workspace (component-web-task-surfaces
-// v76 invariant 18). The child write runs first and stays open; the move
-// starts while it is open, and the test observes it waiting on a lock. If
-// the move could commit first, a read in the new
-// workspace would see the old child row, and the child's commit would
-// advance only the old workspace, so the new workspace would keep a
-// validation result over changed rows. Each read of the new workspace below
-// pairs the validation result with a direct digest of the rows that
+// v76 invariant 18), in both orders. With the child write open first, the
+// move fails at once with lock_not_available and changes nothing, so the
+// child's commit advances the workspace that still holds the task. With the
+// move open first, the child write is seen waiting for it, and after the move
+// commits the child write resolves the new workspace. Each read of the new
+// workspace pairs the validation result with a direct digest of the rows that
 // workspace's Board reads, and two equal results must cover equal rows.
 func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 	for _, tc := range []struct {
@@ -697,7 +697,9 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 				return observation{validation: f.read(f.other), rows: rows}
 			}
 			seen := []observation{observe()}
+			move := `UPDATE tasks SET workspace_id=$2 WHERE id=$1`
 
+			// The child write first: the move fails without waiting.
 			child, err := st.pool.Begin(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -706,40 +708,62 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			if _, err = child.Exec(ctx, tc.write, task); err != nil {
 				t.Fatal(err)
 			}
-			// The move runs on its own connection. The test observes it
-			// waiting on a lock while the child write is open, so a move
-			// that is merely slow cannot pass without the race.
-			mover, err := st.pool.Acquire(ctx)
-			if err != nil {
+			if err = requireMoveRefused(ctx, st, task, f.other); err != nil {
 				t.Fatal(err)
-			}
-			moved := make(chan error, 1)
-			moverDone := make(chan struct{})
-			go func() {
-				defer close(moverDone)
-				_, err := mover.Exec(ctx, `UPDATE tasks SET workspace_id=$2 WHERE id=$1`, task, f.other)
-				moved <- err
-			}()
-			// The connection goes back to the pool only after the move
-			// returns. Ending the child write first lets a waiting move
-			// finish when the test stops early.
-			defer func() {
-				_ = child.Rollback(context.Background())
-				<-moverDone
-				mover.Release()
-			}()
-			if err = awaitLockWait(ctx, st, mover.Conn().PgConn().PID(), moved); err != nil {
-				t.Fatalf("the move did not wait for the open child write: %v", err)
 			}
 			seen = append(seen, observe())
 			if err = child.Commit(ctx); err != nil {
 				t.Fatal(err)
 			}
-			if err = <-moved; err != nil {
+			f.requireNoStaged()
+			seen = append(seen, observe())
+
+			// The move first: the child write waits for it. The test
+			// observes that wait, so a write that is merely slow cannot pass
+			// without the race.
+			oldBefore, newBefore := f.revision(f.ws), f.revision(f.other)
+			mover, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mover.Rollback(ctx) //nolint:errcheck -- a no-op after the commit
+			if _, err = mover.Exec(ctx, move, task, f.other); err != nil {
 				t.Fatalf("move: %v", err)
+			}
+			writer, err := st.pool.Acquire(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			written := make(chan error, 1)
+			writerDone := make(chan struct{})
+			go func() {
+				defer close(writerDone)
+				_, err := writer.Exec(ctx, tc.write, task)
+				written <- err
+			}()
+			// The connection goes back to the pool only after the write
+			// returns. Ending the move first lets a waiting write finish
+			// when the test stops early.
+			defer func() {
+				_ = mover.Rollback(context.Background())
+				<-writerDone
+				writer.Release()
+			}()
+			if err = awaitLockWait(ctx, st, writer.Conn().PgConn().PID(), written); err != nil {
+				t.Fatalf("the child write did not wait for the open move: %v", err)
+			}
+			seen = append(seen, observe())
+			if err = mover.Commit(ctx); err != nil {
+				t.Fatalf("move commit: %v", err)
+			}
+			if err = <-written; err != nil {
+				t.Fatalf("child write after the move: %v", err)
 			}
 			f.requireNoStaged()
 			seen = append(seen, observe())
+			if f.revision(f.ws) <= oldBefore || f.revision(f.other) <= newBefore {
+				t.Fatalf("the move left a workspace revision unchanged: old %d then %d, new %d then %d", oldBefore, f.revision(f.ws), newBefore, f.revision(f.other))
+			}
 			for i := range seen {
 				for j := i + 1; j < len(seen); j++ {
 					if seen[i].validation == seen[j].validation && seen[i].rows != seen[j].rows {
@@ -957,6 +981,124 @@ func TestActivityRevisionTaskFirstChildWriteIntegration(t *testing.T) {
 				t.Fatalf("cancellation commit: %v", err)
 			}
 			f.requireNoStaged()
+		})
+	}
+}
+
+// revision reads ws's stored activity revision, zero when it has no row.
+func (f *activityRevisionFixture) revision(ws string) int64 {
+	f.t.Helper()
+	var revision int64
+	if err := f.st.pool.QueryRow(f.ctx, `SELECT coalesce((SELECT revision FROM workspace_activity_revisions WHERE workspace_id=$1), 0)`, ws).Scan(&revision); err != nil {
+		f.t.Fatal(err)
+	}
+	return revision
+}
+
+// requireMoveRefused runs a raw move of task to workspace on its own
+// connection and requires it to end without waiting on a lock, with
+// lock_not_available, and to leave the task where it was.
+func requireMoveRefused(ctx context.Context, st *Store, task, workspace string) error {
+	mover, err := st.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer mover.Release()
+	var before string
+	if err = st.pool.QueryRow(ctx, `SELECT workspace_id FROM tasks WHERE id=$1`, task).Scan(&before); err != nil {
+		return err
+	}
+	moveCtx, cancelMove := context.WithCancel(ctx)
+	defer cancelMove()
+	moved := make(chan error, 1)
+	var moveErr error
+	moverDone := make(chan struct{})
+	go func() {
+		defer close(moverDone)
+		_, moveErr = mover.Exec(moveCtx, `UPDATE tasks SET workspace_id=$2 WHERE id=$1`, task, workspace)
+		moved <- moveErr
+	}()
+	watchErr := awaitLockWait(ctx, st, mover.Conn().PgConn().PID(), moved)
+	if !errors.Is(watchErr, errEndedWithoutLockWait) {
+		// A waiting move is the failure; cancel it so the connection can
+		// go back to the pool.
+		cancelMove()
+		<-moverDone
+		return fmt.Errorf("the contested move waited on a lock or was not watched: %v (move returned %v)", watchErr, moveErr)
+	}
+	<-moverDone
+	var pgErr *pgconn.PgError
+	if !errors.As(moveErr, &pgErr) || pgErr.Code != "55P03" {
+		return fmt.Errorf("the contested move returned %v, want lock_not_available (55P03)", moveErr)
+	}
+	var after string
+	if err = st.pool.QueryRow(ctx, `SELECT workspace_id FROM tasks WHERE id=$1`, task).Scan(&after); err != nil {
+		return err
+	}
+	if after != before {
+		return fmt.Errorf("the refused move changed the task's workspace from %s to %s", before, after)
+	}
+	return nil
+}
+
+// TestActivityRevisionMoveAgainstReleaseIntegration proves a raw workspace
+// move adds no lock cycle with a store path that writes a child row first
+// and then locks the task. A release (worker.go: ReleaseWorkerClaimCommand)
+// updates its job and then takes the task row, either FOR NO KEY UPDATE in
+// refreshTaskActivityColumns or FOR KEY SHARE in the foreign-key check of
+// its task event. A move that starts between those two steps fails at once
+// with lock_not_available and changes nothing, the release then takes the
+// task row and commits, and a move retried after the release succeeds and
+// advances both workspace revisions.
+func TestActivityRevisionMoveAgainstReleaseIntegration(t *testing.T) {
+	for _, next := range []struct {
+		name string
+		// sql is the release's next lock on the task; $1 is the
+		// workspace and $2 the task.
+		sql string
+	}{
+		{"activity refresh", `SELECT id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`},
+		{"task event", `INSERT INTO events (workspace_id, task_id, kind, actor_id, actor_role, payload_json, at) VALUES ($1,$2,'work_order.released','system','system','{}',now())`},
+	} {
+		t.Run(next.name, func(t *testing.T) {
+			f := newActivityRevisionFixture(t)
+			st, ctx := f.st, f.ctx
+			task := f.task(f.ws)
+			job := task + "-review-1"
+			if err := st.CreateJob(ctx, core.Job{ID: job, TaskID: task, Stage: core.StageReview, State: core.JobRunning}); err != nil {
+				t.Fatal(err)
+			}
+			release, err := st.pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release.Rollback(ctx) //nolint:errcheck -- a no-op after the commit
+			if _, err = release.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=now() WHERE id=$1`, job); err != nil {
+				t.Fatal(err)
+			}
+			if err = requireMoveRefused(ctx, st, task, f.other); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = release.Exec(ctx, next.sql, f.ws, task); err != nil {
+				t.Fatalf("the release's next task lock: %v", err)
+			}
+			if err = release.Commit(ctx); err != nil {
+				t.Fatalf("release commit: %v", err)
+			}
+			f.requireNoStaged()
+
+			oldBefore, newBefore := f.revision(f.ws), f.revision(f.other)
+			if _, err = st.pool.Exec(ctx, `UPDATE tasks SET workspace_id=$2 WHERE id=$1`, task, f.other); err != nil {
+				t.Fatalf("retried move: %v", err)
+			}
+			f.requireNoStaged()
+			if f.revision(f.ws) <= oldBefore || f.revision(f.other) <= newBefore {
+				t.Fatalf("the move left a workspace revision unchanged: old %d then %d, new %d then %d", oldBefore, f.revision(f.ws), newBefore, f.revision(f.other))
+			}
+			var workspace string
+			if err = st.pool.QueryRow(ctx, `SELECT workspace_id FROM tasks WHERE id=$1`, task).Scan(&workspace); err != nil || workspace != f.other {
+				t.Fatalf("task workspace = %q, err %v; want the retried move to apply", workspace, err)
+			}
 		})
 	}
 }

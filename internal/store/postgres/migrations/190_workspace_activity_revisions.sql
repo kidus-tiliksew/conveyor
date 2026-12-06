@@ -143,19 +143,25 @@ $resolve$;
 -- scopes advance. A table that later gains a covered column needs a new
 -- migration that extends its projection.
 --
--- A move of a task to another workspace waits for every open write to the
--- task's jobs and task_specs rows. The move's UPDATE already holds the task
--- row FOR UPDATE, because it changes the task's (workspace_id, id) key. Its
--- statement trigger then takes FOR SHARE on those child rows, which waits
--- for an open UPDATE or DELETE of one. A child write that started first
--- staged the old workspace and commits before the move, and the move then
--- advances the old and the new workspace. A child write that starts after
--- waits for the move and then resolves the new workspace. An INSERT of a
--- child row already waits for the move through its foreign-key check. So a
--- child write never leaves the new workspace with an unchanged revision
--- over a changed row. Only a tasks UPDATE that changes workspace_id takes
--- these locks, and no store code moves a task, so no store write path takes
--- a lock it did not take before.
+-- A move of a task to another workspace must not pass an open write to the
+-- task's jobs and task_specs rows, and it must not wait for one either. The
+-- move's UPDATE already holds the task row FOR UPDATE, because it changes the
+-- task's (workspace_id, id) key. Its statement trigger then takes FOR SHARE
+-- NOWAIT on those child rows. If one of them has an open UPDATE or DELETE,
+-- the move fails at once with lock_not_available and its whole statement
+-- rolls back, so nothing of it commits and it waits for no child row. A
+-- store transaction that wrote the child row and then asks for the task row
+-- (an activity refresh, a FOR UPDATE, or the foreign-key check of a task
+-- event) waits only until the failed move ends, which is at once for a move
+-- in its own statement and at the client's rollback inside an explicit
+-- transaction. A move that takes the child locks first commits before any
+-- later child write, which then resolves the new workspace, and the move
+-- advances the old and the new workspace. An INSERT of a child row already
+-- waits for the move through its foreign-key check, and the move does not
+-- lock an uncommitted new row. So a child write never leaves the new
+-- workspace with an unchanged revision over a changed row. Only a tasks
+-- UPDATE that changes workspace_id takes these locks, and no store code
+-- moves a task.
 DO $generate$
 DECLARE
     spec record;
@@ -210,8 +216,13 @@ BEGIN
         END IF;
         move_locks := '';
         IF spec.table_name = 'tasks' THEN
-            move_locks := 'PERFORM 1 FROM jobs j WHERE j.task_id IN (SELECT n.id FROM n JOIN o ON o.id = n.id WHERE o.workspace_id IS DISTINCT FROM n.workspace_id) ORDER BY j.id COLLATE "C" FOR SHARE OF j; '
-                || 'PERFORM 1 FROM task_specs s WHERE s.task_id IN (SELECT n.id FROM n JOIN o ON o.id = n.id WHERE o.workspace_id IS DISTINCT FROM n.workspace_id) ORDER BY s.task_id COLLATE "C", s.version FOR SHARE OF s;';
+            move_locks := 'BEGIN '
+                || 'PERFORM 1 FROM jobs j WHERE j.task_id IN (SELECT n.id FROM n JOIN o ON o.id = n.id WHERE o.workspace_id IS DISTINCT FROM n.workspace_id) ORDER BY j.id COLLATE "C" FOR SHARE OF j NOWAIT; '
+                || 'PERFORM 1 FROM task_specs s WHERE s.task_id IN (SELECT n.id FROM n JOIN o ON o.id = n.id WHERE o.workspace_id IS DISTINCT FROM n.workspace_id) ORDER BY s.task_id COLLATE "C", s.version FOR SHARE OF s NOWAIT; '
+                || 'EXCEPTION WHEN lock_not_available THEN '
+                || 'RAISE EXCEPTION ''activity revisions: a moved task has an open write to its jobs or task_specs rows'' '
+                || 'USING ERRCODE = ''lock_not_available'', HINT = ''Retry the move after that write ends.''; '
+                || 'END;';
         END IF;
         capture := 'INSERT INTO workspace_activity_revision_pending AS p (txid, counter_key, revision, event_count, event_max_id) '
             || 'SELECT pg_current_xact_id(), k.counter_key, 1, 0, 0 FROM (' || scoped || ') AS k(counter_key) '
