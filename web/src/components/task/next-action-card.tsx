@@ -113,8 +113,12 @@ export function NextActionCard({
             )}
           >
             {actionBadge}
+            {/* A paused card names its stage beside the server's badge, once,
+                and prints no second paused status (component-next-action
+                invariant 33). */}
+            {execution && paused && <ExecutionStatusLine state={execution} stageOnly />}
           </div>
-          {execution && <ExecutionStatusLine state={execution} />}
+          {execution && !paused && <ExecutionStatusLine state={execution} />}
           <h2 className="text-sm font-semibold leading-6">{action.summary}</h2>
           {execution && execution.title !== action.label && <ExecutionTitle state={execution} />}
           {action.kind === 'parked' && <NextActionParkReason item={item} />}

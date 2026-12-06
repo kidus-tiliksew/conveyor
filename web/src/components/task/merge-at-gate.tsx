@@ -112,6 +112,7 @@ export function GateChoices({
       routeVariant={routeVariant}
       onRestarted={onRestarted}
       layout={footer ? 'footer' : atGate ? 'grid' : 'row'}
+      effects={effectKinds.has(action.kind)}
       leadingReason={capabilityReason}
       status={
         (atGate || approvals || approvalRefusal) && (
@@ -168,6 +169,10 @@ export function GateChoices({
     />
   )
 }
+
+// The recovery decisions whose Recover and Start over print their effects
+// under the choice row (req-operator-next-action AC-2.1).
+const effectKinds = new Set<NextAction['kind']>(['stalled', 'dispatch_exhausted', 'parked'])
 
 // The kinds whose merge choice lands a head, so its button opens the confirm
 // rather than posting (component-web-task-surfaces invariant 45).

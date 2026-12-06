@@ -16,6 +16,9 @@ import { DispositionList } from './disposition-list'
 import { Kbd, useShortcutChoice } from './inbox-keyboard'
 import { nextActionQueryKey, nextActionsQueryKey } from './use-next-actions'
 
+// The choices whose effects a recovery decision prints under its row.
+const effectChoiceIds = new Set(['recover', 'start_over'])
+
 // Every choice button shares one height and one class, so a disabled choice
 // never changes the row's alignment; `choiceButtonClass` is exported for the
 // merge-at-gate button, which renders in the same row.
@@ -43,6 +46,13 @@ export type ChoiceReason = { id: string; label: string; text: string; choice?: s
 // other decision (component-web-task-surfaces, Next-action card).
 // The `footer` layout is the Inbox detail's one action row: buttons at their
 // natural width from md up, filling the line below it.
+// `effects` marks a recovery decision (stalled, dispatch exhausted, parked):
+// each offered Recover and Start over prints its server effect under the row,
+// so the difference between them shows before a click, and each button points
+// at its effect through aria-describedby. On such a decision no title carries
+// a method or route, and a choice without a printed effect keeps only its
+// effect as its title (req-operator-next-action REQ-1, AC-1.9, AC-2.1;
+// component-next-action invariants 17, 41).
 export function NextActionChoices({
   taskId,
   choices,
@@ -56,6 +66,7 @@ export function NextActionChoices({
   layout = 'row',
   routeVariant = 'sheet',
   onRestarted,
+  effects = false,
 }: {
   taskId: string
   choices: NextActionChoice[]
@@ -71,6 +82,7 @@ export function NextActionChoices({
   layout?: 'row' | 'grid' | 'footer'
   routeVariant?: TaskRouteVariant
   onRestarted?: () => void
+  effects?: boolean
 }) {
   const reasonPrefix = useId()
   const { workspace } = useWorkspaceSelection()
@@ -169,6 +181,11 @@ export function NextActionChoices({
   const grid = layout === 'grid'
   const footer = layout === 'footer'
   const reasonId = (index: number) => `${reasonPrefix}-reason-${index}`
+  const effectId = (index: number) => `${reasonPrefix}-effect-${index}`
+  const printsEffect = (choice: NextActionChoice) => effects && effectChoiceIds.has(choice.id) && choice.effect !== ''
+  const effectLines = choices.flatMap((choice, index) =>
+    printsEffect(choice) ? [{ id: effectId(index), choice }] : [],
+  )
   const reasonLines: ChoiceReason[] = [
     ...(leadingReason ? [leadingReason] : []),
     ...choices.flatMap((choice, index) =>
@@ -222,12 +239,22 @@ export function NextActionChoices({
                           ? 'default'
                           : 'secondary'
                 }
-                title={`${choice.effect} (${choice.method} ${choice.path})`}
+                title={
+                  effects
+                    ? printsEffect(choice)
+                      ? undefined
+                      : choice.effect || undefined
+                    : `${choice.effect} (${choice.method} ${choice.path})`
+                }
                 data-choice={choice.id}
                 data-shortcut={keyed ? 'c' : undefined}
                 data-endpoint={`${choice.method} ${choice.path}`}
                 aria-expanded={body?.input ? composing?.id === choice.id : undefined}
-                aria-describedby={reason ? reasonId(index) : undefined}
+                aria-describedby={
+                  [printsEffect(choice) ? effectId(index) : '', reason ? reasonId(index) : '']
+                    .filter(Boolean)
+                    .join(' ') || undefined
+                }
                 disabled={mutation.isPending || reason !== ''}
                 onClick={() => {
                   mutation.reset()
@@ -252,6 +279,16 @@ export function NextActionChoices({
           )
         })}
       </div>
+      {effectLines.length > 0 && (
+        // Stacked on a phone; side by side in choice order from `sm` up.
+        <div data-choice-effects className="flex flex-col gap-1.5 text-xs leading-5 sm:flex-row sm:gap-4">
+          {effectLines.map(({ id, choice }) => (
+            <p key={id} id={id} data-choice-effect={choice.id} className="min-w-0 text-muted sm:flex-1">
+              <span className="font-medium text-foreground">{choice.label}:</span> {choice.effect}
+            </p>
+          ))}
+        </div>
+      )}
       {reasonLines.length > 0 && (
         <ul data-choice-reasons className="space-y-0.5 text-xs text-muted">
           {reasonLines.map((line) => (

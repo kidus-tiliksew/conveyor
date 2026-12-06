@@ -4,7 +4,12 @@ import type { ActivityItem, TaskReviewSeatMetadata, TaskSummaries, WorkOrder } f
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
-import { serveNextActionsFromActivity } from './helpers/next-action-stub'
+import {
+  parkedRecoverEffect,
+  serveNextActionsFromActivity,
+  stalledRecoverEffect,
+  startOverEffect,
+} from './helpers/next-action-stub'
 
 // Task detail opens on its Timeline tab; pin it so a persisted Flow choice
 // can never hide the activity these cases check (component-web-task-surfaces,
@@ -2141,16 +2146,20 @@ test('recovery authorization refusal renders the API message instead of its JSON
   await expect(page.getByText(/\{"error":"workspace_not_found"/)).toHaveCount(0)
 })
 
-test('checkpoint recovery requires and submits operator direction', async ({ page }) => {
+test('checkpoint recovery requires and submits operator direction', async ({ page }, testInfo) => {
   let recoveryRequest = ''
   await page.route('**/v1/work-orders/*/recover*', async (route) => {
     recoveryRequest = route.request().postData() ?? ''
     await route.fulfill({ json: { id: 'operator-checkpoint-implement-1', state: 'queued', claimable: true } })
   })
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
-  // A checkpoint without a decision request keeps the released wording
-  // (req-260820-394cac AC-1.3).
-  await expect(executionTitle(page)).toHaveText('Implementation paused — recovery needed')
+  // A checkpoint without a decision request is a retry-suppressed stall
+  // (req-260820-394cac AC-1.3). The server's summary is the card's only
+  // headline, so the card prints no generic paused title.
+  await expect(nextActionBox(page).getByRole('heading', { level: 2 })).toHaveText(
+    'Conveyor will not retry this work order automatically.',
+  )
+  await expect(executionTitle(page)).toHaveCount(0)
   await expect(page.getByText(/A decision is required before this work can continue/)).toBeVisible()
   await expect(page.getByText(/Recovery without direction will repeat the checkpoint/)).toBeVisible()
   const checkpointMessage = page.getByText('Agent checkpoint message').locator('..')
@@ -2165,6 +2174,131 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
   await action.click()
   await expect.poll(() => recoveryRequest).not.toBe('')
   await expect.poll(() => JSON.parse(recoveryRequest).direction).toBe('Proceed with the accepted amendment.')
+
+  // Each paused or parked card shows the server's badge and the stage once,
+  // the summary as its one headline, only the facts its cause adds, and the
+  // Recover and Start over effects before a click. No card text or tooltip
+  // carries an order ID, a reason code, a method, or a route
+  // (req-operator-next-action AC-1.7 to AC-1.9, AC-2.1, AC-7.1;
+  // component-next-action invariants 17, 33, 41; component-web-task-surfaces
+  // invariants 1, 2). With CONVEYOR_SCREENSHOT_DIR set, each card is captured
+  // at 375 px and at a desktop width.
+  const stalled = {
+    summary: 'Conveyor will not retry this work order automatically.',
+    recover: stalledRecoverEffect,
+    code: 'retry_suppressed',
+    route: '/v1/work-orders/',
+  }
+  const cards = [
+    {
+      task: 'operator-checkpoint',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'attempt-recovery-implement-1',
+      blocker: 'operator checkpoint reached',
+    },
+    {
+      task: 'recovery',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Review',
+      order: 'recovery-review-1-seat-1',
+      blocker: 'The latest attempt failed before completion.',
+      hidden: 'harness exited',
+    },
+    {
+      task: 'timeout',
+      ...stalled,
+      label: 'Timed out',
+      summary: 'The execution deadline passed.',
+      code: 'timed_out',
+      stage: 'Review',
+      order: 'timeout-review',
+      blocker: 'The claim or execution window ended before completion.',
+    },
+    {
+      task: 'usage-suppressed',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'usage-suppressed-implement-1',
+      blocker: 'The provider usage or capacity limit stopped the last attempt.',
+      title: 'Provider limit reached',
+      next: 'Retry the implementation after the provider limit has cleared.',
+      hidden: 'harness exited',
+    },
+    {
+      task: 'checkout-blocked-recovery',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'checkout-blocked-implement-1',
+      blocker: 'The primary checkout has pre-existing changes, so Conveyor left them untouched.',
+      title: 'Primary checkout needs attention',
+      next: 'Resolve the primary checkout changes, then retry the implementation.',
+      hidden: 'checkout_blocked_dirty_primary',
+    },
+    {
+      task: 'parked',
+      label: 'Decide on a parked task',
+      summary: 'This task is parked.',
+      recover: parkedRecoverEffect,
+      code: 'triage.park',
+      route: '/v1/tasks/parked/',
+    },
+  ]
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  for (const card of cards) {
+    for (const width of [375, 1280]) {
+      const name = `${card.task} at ${width} px`
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto(`/w/demo/tasks/${card.task}/full`)
+      const box = nextActionBox(page)
+      await expect(box.getByRole('heading', { level: 2 }), name).toHaveText(card.summary)
+      await expect(box.getByText(card.label, { exact: true }), name).toHaveCount(1)
+      await expect(box.locator('[data-execution-stage]'), name).toHaveText(card.stage ? [card.stage] : [])
+      await expect(box.locator('[data-execution-status]'), name).toHaveCount(0)
+      expect(await box.evaluate((root, text) => root.textContent?.split(text).length, card.summary), name).toBe(2)
+      await expect(executionTitle(page), name).toHaveText(card.title ? [card.title] : [])
+      await expect(box.locator('dt', { hasText: /^Retry$/ }), name).toHaveCount(0)
+      await expect(box.locator('dt', { hasText: 'What to do next' }).locator('+ dd'), name).toHaveText(
+        card.next ? [card.next] : [],
+      )
+      if (card.blocker) {
+        const blocker = box.locator('dt', { hasText: 'Current blocker' }).locator('+ dd')
+        await expect(blocker, name).toHaveText(card.blocker)
+        const blockerBottom = (await blocker.boundingBox())?.y ?? Number.POSITIVE_INFINITY
+        const choicesTop = (await box.locator('[data-choice-row]').boundingBox())?.y ?? 0
+        expect(blockerBottom, `${name}: the blocker sits above the choices`).toBeLessThan(choicesTop)
+      }
+      const effects = box.locator('[data-choice-effect]')
+      await expect(effects, name).toHaveText([`Recover: ${card.recover}`, `Start over: ${startOverEffect}`])
+      for (const [id, effect] of [
+        ['recover', `Recover: ${card.recover}`],
+        ['start_over', `Start over: ${startOverEffect}`],
+      ]) {
+        const button = box.locator(`[data-choice="${id}"]`)
+        await expect(button, name).toHaveAccessibleDescription(effect)
+        expect(await button.getAttribute('title'), name).toBeNull()
+      }
+      const [recover, startOver] = [await effects.nth(0).boundingBox(), await effects.nth(1).boundingBox()]
+      if (width === 375) expect(startOver?.y, `${name}: the effects stack`).toBeGreaterThan(recover?.y ?? 0)
+      else expect(startOver?.y, `${name}: the effects sit side by side`).toBe(recover?.y)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), name).toBe(0)
+      await expectNoNextActionOmissions(box, {
+        identifiers: [card.order, card.code, card.route, 'POST', card.hidden],
+      })
+      if (shots) {
+        await page.evaluate(() => document.fonts.ready)
+        const file = `paused-card-${card.task}-${width}.png`
+        await testInfo.attach(file, {
+          body: await box.screenshot({ path: `${shots}/${file}` }),
+          contentType: 'image/png',
+        })
+      }
+    }
+  }
 })
 
 // A released checkpoint order's report reads in its recovery card. The
