@@ -2424,6 +2424,18 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
     await expectNoNextActionOmissions(box, {
       identifiers: [order, refusal.body, 'POST', '/v1/', 'released-diagnostic awaits'],
     })
+    // With CONVEYOR_SCREENSHOT_DIR set, the first refusal of each route is
+    // captured at 375 px and at a desktop width.
+    if (shots && (refusal === refusals[0] || refusal === refusals[4])) {
+      for (const width of [375, 1280]) {
+        await page.setViewportSize({ width, height: 900 })
+        const file = `refused-choice-${refusal.task}-${width}.png`
+        await testInfo.attach(file, {
+          body: await box.screenshot({ path: `${shots}/${file}` }),
+          contentType: 'image/png',
+        })
+      }
+    }
     await page.unroute(refusal.route)
   }
 })
