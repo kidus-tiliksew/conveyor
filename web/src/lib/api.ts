@@ -1557,8 +1557,16 @@ export function fetchLineageImpact(
     signal,
   )
 }
-export function fetchMonitorStatus(workspace: string) {
-  return getJSON<MonitorStatus>(workspaceURL('/v1/monitor', workspace))
+/**
+ * `GET /v1/monitor`. The server pages observations and activity on their own,
+ * newest first, 50 of each by default, and serves both totals. A page names
+ * the shared limit and offset; without one the request sends neither and
+ * reads the default page (component-monitor-drift).
+ */
+export function fetchMonitorStatus(workspace: string, page?: { limit: number; offset?: number }) {
+  if (!page) return getJSON<MonitorStatus>(workspaceURL('/v1/monitor', workspace))
+  const query = new URLSearchParams({ limit: String(page.limit), offset: String(page.offset ?? 0) })
+  return getJSON<MonitorStatus>(workspaceURL(`/v1/monitor?${query}`, workspace))
 }
 export async function resolveMonitorDrift(
   workspace: string,

@@ -46,6 +46,11 @@ export function MonitorPage() {
     enabled: Boolean(workspace && (status?.drift_count ?? 0) > 0),
   })
   const confirmedRequirements = requirements.filter((item) => item.current_version?.confirmed)
+  // The server serves observations newest first. The card shows the first 20
+  // and counts every observation of the workspace; an older server serves no
+  // total, so the count falls back to the served rows.
+  const observations = status?.observations ?? []
+  const observationTotal = status?.observations_total ?? observations.length
   return (
     <div className="flex h-full min-h-0 flex-col">
       <PageHeader
@@ -177,53 +182,49 @@ export function MonitorPage() {
               )}
             </CardContent>
           </Card>
-          <Card className="mt-4">
+          <Card className="mt-4" data-monitor-observations>
             <CardHeader>
               <CardTitle>Recent observations</CardTitle>
-              <Badge>{status?.observations?.length ?? 0}</Badge>
+              <Badge data-observation-total>{observationTotal}</Badge>
             </CardHeader>
             <CardContent className="py-1">
-              {status && (status.observations?.length ?? 0) === 0 && (
+              {status && observations.length === 0 && (
                 <p className="py-4 text-center text-sm text-muted">
                   No signals observed yet. They appear here after the next repository check.
                 </p>
               )}
-              {[...(status?.observations ?? [])]
-                .reverse()
-                .slice(0, 20)
-                .map((item) => (
-                  <div
-                    key={`${item.kind}:${item.occurrence_id}`}
-                    className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border py-2 last:border-0"
-                  >
-                    <span className="text-xs text-muted" title={item.kind}>
-                      {signalKindLabel(item.kind)}
-                    </span>
-                    <span className="min-w-0 flex-1 truncate text-xs">
-                      {item.repository} · {item.occurrence_id}
-                    </span>
-                    {item.task_outcome && (
-                      <Badge variant={item.task_outcome === 'created' ? 'accent' : 'default'}>
-                        {item.task_outcome}
-                      </Badge>
-                    )}
-                    {item.deduplicated_count > 0 && (
-                      <Badge>
-                        {item.deduplicated_count} duplicate{item.deduplicated_count === 1 ? '' : 's'}
-                      </Badge>
-                    )}
-                    {item.task_id && (
-                      <Link
-                        to="/w/$workspaceId/tasks/$taskId"
-                        params={{ workspaceId: workspace, taskId: item.task_id }}
-                        className="text-xs text-primary hover:underline"
-                      >
-                        Task
-                      </Link>
-                    )}
-                    {item.last_error && <p className="basis-full text-xs text-failure">{item.last_error}</p>}
-                  </div>
-                ))}
+              {observations.slice(0, 20).map((item) => (
+                <div
+                  key={`${item.kind}:${item.occurrence_id}`}
+                  data-observation-row
+                  className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border py-2 last:border-0"
+                >
+                  <span className="text-xs text-muted" title={item.kind}>
+                    {signalKindLabel(item.kind)}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-xs">
+                    {item.repository} · {item.occurrence_id}
+                  </span>
+                  {item.task_outcome && (
+                    <Badge variant={item.task_outcome === 'created' ? 'accent' : 'default'}>{item.task_outcome}</Badge>
+                  )}
+                  {item.deduplicated_count > 0 && (
+                    <Badge>
+                      {item.deduplicated_count} duplicate{item.deduplicated_count === 1 ? '' : 's'}
+                    </Badge>
+                  )}
+                  {item.task_id && (
+                    <Link
+                      to="/w/$workspaceId/tasks/$taskId"
+                      params={{ workspaceId: workspace, taskId: item.task_id }}
+                      className="text-xs text-primary hover:underline"
+                    >
+                      Task
+                    </Link>
+                  )}
+                  {item.last_error && <p className="basis-full text-xs text-failure">{item.last_error}</p>}
+                </div>
+              ))}
             </CardContent>
           </Card>
         </div>
