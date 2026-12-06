@@ -1,6 +1,7 @@
 package nextaction
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -132,6 +133,52 @@ func TestParkedRecoverNeedsNoOrder(t *testing.T) {
 		}
 		if !refusedWith(refusals, id, "no order to recover") {
 			t.Fatalf("%s: refusals = %+v, want %s refused with no order to recover", name, refusals, id)
+		}
+	}
+}
+
+// A retry-suppressed stall states its pause in plain words, and its machine
+// reason stays in details. The stalled and parked Recover and Start over
+// effects state how the two acts differ before a click: Recover keeps the
+// task, its branch, and its pull request, and Start over cancels the task and
+// creates a successor with a new branch (req-operator-next-action REQ-1,
+// AC-1.8; component-next-action invariants 5, 17, 18; DEC-126).
+func TestRecoverAndStartOverEffectsStateTheirDifference(t *testing.T) {
+	now := time.Date(2026, 12, 6, 11, 0, 0, 0, time.UTC)
+	startOver := "Cancels this task and creates a new task with a new branch. Conveyor also tries to close this task's open pull request."
+	released := core.WorkOrder{ID: "o", TaskID: "t", Stage: core.StageImplement, State: core.WorkOrderQueued, RetrySuppressed: true, LastAttemptOutcome: core.WorkOrderOutcomeReleased}
+	stalled := Project(Input{Task: core.Task{ID: "t", State: core.TaskRunning}, Orders: []core.WorkOrder{released}, Capabilities: allCaps(), Now: now})
+	if stalled.Kind != KindStalled || StallRetrySuppressed != "retry_suppressed" || stalled.Details.StallReason != StallRetrySuppressed {
+		t.Fatalf("stalled = %s / %q, want stalled / retry_suppressed", stalled.Kind, stalled.Details.StallReason)
+	}
+	if stalled.Label != "Needs recovery" || stalled.Summary != "Automatic retries for this work order are paused." {
+		t.Fatalf("label %q summary %q, want the plain retry-pause wording", stalled.Label, stalled.Summary)
+	}
+	parked := Project(Input{Task: core.Task{ID: "t", State: core.TaskParked, RecoveryStage: core.StageImplement}, Markers: Markers{ParkCommand: "triage.park"}, Capabilities: allCaps(), Now: now})
+	if parked.Kind != KindParked {
+		t.Fatalf("kind = %s, want parked", parked.Kind)
+	}
+	for _, tc := range []struct {
+		name    string
+		got     NextAction
+		recover string
+		path    string
+	}{
+		{"stalled", stalled, "Puts this work order back in the queue. Keeps this task, its branch, and any existing pull request.", "/v1/work-orders/o/recover"},
+		{"parked", parked, "Puts this task back in the queue. Keeps its branch and any existing pull request.", "/v1/tasks/t/redispatch"},
+	} {
+		recover, ok := choiceByID(tc.got, "recover")
+		if !ok || recover.Effect != tc.recover || recover.Method != "POST" || recover.Path != tc.path || !recover.Allowed {
+			t.Fatalf("%s recover = %+v (offered %t), want effect %q on POST %s", tc.name, recover, ok, tc.recover, tc.path)
+		}
+		restart, ok := choiceByID(tc.got, "start_over")
+		if !ok || restart.Effect != startOver || restart.Method != "POST" || restart.Path != "/v1/tasks/t/restart" || restart.Capability != string(core.CapabilityOperateGates) {
+			t.Fatalf("%s start_over = %+v (offered %t), want effect %q on POST /v1/tasks/t/restart", tc.name, restart, ok, startOver)
+		}
+		for _, text := range []string{tc.got.Label, tc.got.Summary, recover.Effect, restart.Effect} {
+			if strings.Contains(text, "retry_suppressed") || strings.Contains(text, "suppressed") || strings.Contains(text, "/v1/") {
+				t.Fatalf("%s: operator text %q carries a machine identifier", tc.name, text)
+			}
 		}
 	}
 }

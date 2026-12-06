@@ -258,19 +258,27 @@ func repinSentences(ids []string, documents map[string]CitedDocument) string {
 	return out
 }
 
+// The Recover and Start over effects state the real difference between the
+// two acts before a click. Recover keeps the task, its branch, and its pull
+// request. Start over cancels the task and files a successor with a new branch
+// assignment, and a separate close job then tries to close the open pull
+// request, so the text says "tries" (req-operator-next-action REQ-1, AC-1.8;
+// component-next-action invariant 17; component-task-lifecycle; DEC-126).
+const startOverEffect = "Cancels this task and creates a new task with a new branch. Conveyor also tries to close this task's open pull request."
+
 func parkedChoices() []ChoiceSpec {
 	return []ChoiceSpec{
-		{ID: "recover", Label: "Recover", Effect: "Puts the task back in the queue.", Method: "POST", Path: "/v1/tasks/{id}/redispatch", Capability: core.CapabilityRecoverWork},
+		{ID: "recover", Label: "Recover", Effect: "Puts this task back in the queue. Keeps its branch and any existing pull request.", Method: "POST", Path: "/v1/tasks/{id}/redispatch", Capability: core.CapabilityRecoverWork},
 		{ID: "close", Label: "Close", Effect: "Closes the task.", Method: "POST", Path: "/v1/tasks/{id}/close", Capability: core.CapabilityOperateGates},
-		{ID: "start_over", Label: "Start over", Effect: "Closes the task so it can be refiled.", Method: "POST", Path: "/v1/tasks/{id}/restart", Capability: core.CapabilityOperateGates},
+		{ID: "start_over", Label: "Start over", Effect: startOverEffect, Method: "POST", Path: "/v1/tasks/{id}/restart", Capability: core.CapabilityOperateGates},
 	}
 }
 
 func stalledChoices() []ChoiceSpec {
 	return []ChoiceSpec{
-		{ID: "recover", Label: "Recover", Effect: "Recovers the order.", Method: "POST", Path: "/v1/work-orders/{order_id}/recover", Capability: core.CapabilityRecoverWork},
+		{ID: "recover", Label: "Recover", Effect: "Puts this work order back in the queue. Keeps this task, its branch, and any existing pull request.", Method: "POST", Path: "/v1/work-orders/{order_id}/recover", Capability: core.CapabilityRecoverWork},
 		{ID: "redispatch", Label: "Redispatch", Effect: "Puts the task back in the queue.", Method: "POST", Path: "/v1/tasks/{id}/redispatch", Capability: core.CapabilityRecoverWork},
-		{ID: "start_over", Label: "Start over", Effect: "Closes the task so it can be refiled.", Method: "POST", Path: "/v1/tasks/{id}/restart", Capability: core.CapabilityOperateGates},
+		{ID: "start_over", Label: "Start over", Effect: startOverEffect, Method: "POST", Path: "/v1/tasks/{id}/restart", Capability: core.CapabilityOperateGates},
 		{ID: "change_policy", Label: "Change policy", Effect: "Changes the frozen policy that blocks recovery.", Method: "POST", Path: "/v1/tasks/{id}/policy", Capability: core.CapabilityOperateGates},
 	}
 }

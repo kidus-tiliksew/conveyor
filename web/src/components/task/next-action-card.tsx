@@ -4,6 +4,7 @@ import type { TaskRouteVariant } from '../../lib/task-route'
 import type { ActivityItem, NextAction } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../app-shell'
+import { ChoiceRefusalNotice, useChoiceRefusal } from '../inbox/choice-button'
 import { useNextAction } from '../inbox/use-next-actions'
 import { Badge } from '../ui/badge'
 import { Card, CardContent } from '../ui/card'
@@ -51,11 +52,24 @@ export function NextActionCard({
   const { data: action, isLoading } = useNextAction(item.task.id)
   const canRecover = useWorkspaceCapability('recover_work')
   const { workspace } = useWorkspaceSelection()
+  // A refused or failed recovery choice of this task. The card prints it in
+  // every branch below, so the reason stays readable after the refetch turns
+  // the card into a banner, a gate link, or a finished task
+  // (req-operator-next-action AC-1.4; component-web-task-surfaces invariant 46).
+  const refusal = useChoiceRefusal(workspace, item.task.id)
+  const refusalNotice = refusal && <ChoiceRefusalNotice refusal={refusal} />
   // A claimed order keeps its stop affordance whether or not an execution
   // state maps (a claimed refresh-review round does not), and it renders once.
   const preemptOrder = canRecover ? claimedWorkOrder(item) : undefined
   if (isLoading) return <Skeleton className={gateOpen && gateSurface ? 'h-11' : 'h-20'} />
   if (!action || action.kind === 'terminal') {
+    if (refusalNotice)
+      return (
+        <section aria-label="Next action" className="min-w-0 space-y-2">
+          {preemptOrder && <WorkOrderPreemptControl order={preemptOrder} />}
+          {refusalNotice}
+        </section>
+      )
     return preemptOrder ? <WorkOrderPreemptControl order={preemptOrder} /> : null
   }
   const execution = deriveCurrentExecutionState(item, action)
@@ -86,18 +100,26 @@ export function NextActionCard({
           </button>
         </div>
         {preemptOrder && <WorkOrderPreemptControl order={preemptOrder} />}
+        {refusalNotice}
       </section>
     )
   }
   if (view === 'timeline' && passiveKinds.has(action.kind) && action.choices.length === 0 && !paused) {
     // Keyed so a menu panel never carries over to another task, workspace, or order.
-    return (
+    const banner = (
       <PassiveNextActionBanner
         key={`${workspace}:${item.task.id}:${action.current_order?.id ?? ''}`}
         item={item}
         action={action}
         preemptOrder={preemptOrder}
       />
+    )
+    if (!refusalNotice) return banner
+    return (
+      <div className="min-w-0 space-y-2" data-refusal-after-banner>
+        {banner}
+        {refusalNotice}
+      </div>
     )
   }
   return (
@@ -113,15 +135,22 @@ export function NextActionCard({
             )}
           >
             {actionBadge}
+            {/* A paused card names its stage beside the server's badge, once,
+                and prints no second paused status (component-next-action
+                invariant 33). */}
+            {execution && paused && <ExecutionStatusLine state={execution} stageOnly />}
           </div>
-          {execution && <ExecutionStatusLine state={execution} />}
+          {execution && !paused && <ExecutionStatusLine state={execution} />}
           <h2 className="text-sm font-semibold leading-6">{action.summary}</h2>
           {execution && execution.title !== action.label && <ExecutionTitle state={execution} />}
           {action.kind === 'parked' && <NextActionParkReason item={item} />}
           {action.kind === 'verification_disposition' && <DispositionCheckpointRequest action={action} />}
           <CheckStatusList action={action} />
           {execution && <ExecutionFactRows state={execution} routeVariant={routeVariant} />}
-          {!gateOpen && <GateChoices taskId={item.task.id} action={action} routeVariant={routeVariant} />}
+          {!gateOpen && (
+            <GateChoices taskId={item.task.id} action={action} routeVariant={routeVariant} refusalShownByParent />
+          )}
+          {refusalNotice}
           {!passiveKinds.has(action.kind) && <NextActionDeadline deadline={action.deadline} />}
           {preemptOrder && (
             <div className="border-t border-border/60 pt-2.5">

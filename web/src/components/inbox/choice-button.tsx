@@ -1,5 +1,5 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { GateMutationError, postNextActionChoice } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
 import { type MutationWorkspace, taskDetailQueryKey } from '../../lib/query-keys'
@@ -15,6 +15,224 @@ import { choiceBody } from './choice-bodies'
 import { DispositionList } from './disposition-list'
 import { Kbd, useShortcutChoice } from './inbox-keyboard'
 import { nextActionQueryKey, nextActionsQueryKey } from './use-next-actions'
+
+// The choices whose effects a recovery decision prints under its row.
+const effectChoiceIds = new Set(['recover', 'start_over'])
+
+// The refusals the routes behind a recovery decision's choices answer, by
+// their text, and the condition each states in plain words. The routes answer
+// plain text with no error code, and the text can name a work order or task
+// ID. Recover posts to the work-order recover route, Redispatch and a parked
+// task's Recover to the task redispatch route, and Close to the task close
+// route; Start over opens its own dialog and Change policy is not sent from
+// this page (req-operator-next-action AC-1.4, AC-1.9; component-next-action
+// invariant 41).
+const recoveryRefusals: [RegExp, string][] = [
+  // core.WorkOrderRecoverStateRefusal
+  [
+    /is not released, expired, or retry-suppressed/,
+    'Conveyor can recover this work order only after it is released, expires, or has its retries paused.',
+  ],
+  // workorder.Service.Recover, a pending plan revision
+  [
+    /awaits the pending plan-revision decision/,
+    'Conveyor cannot recover this work order while the task waits for a plan revision decision.',
+  ],
+  // RecoverWorkOrderCommand, a concurrent change
+  [/changed during recovery/, 'The work order changed while Conveyor recovered it.'],
+  // workorder.Service.Recover, no request ID
+  [/recovery request_id is required/, 'The recovery request was incomplete.'],
+  // core.TaskRedispatchActiveRefusal
+  [/^task is already active$/, 'This task is already running, so Conveyor cannot put it back in the queue.'],
+  // core.TaskRedispatchPlanRevisionRefusal
+  [/waiting at the plan-revision decision gate/, 'This task waits for a plan revision decision.'],
+  // core.TaskRedispatchPlanRevisionUnreadableRefusal and store.ErrPlanRevisionGateUnreadable
+  [
+    /unreadable plan-revision request|plan-revision gate is unreadable/,
+    'Conveyor cannot read the plan revision request of this task.',
+  ],
+  // core.TaskHeldByWorkOrderRefusal
+  [/stage is held by a work order/, 'A work order holds the stage of this task. Recover that work order instead.'],
+  // core.TaskRedispatchNoStageRefusal
+  [/has no decided next stage/, 'This task has no next stage to go back to.'],
+  // store.ErrTaskTerminal
+  [/task is already terminal/, 'This task is already closed or merged.'],
+  // store.WorkOrderRecoveryRefusal (internal/store/lifecycle_store.go), the
+  // recovery guard both store backends run before the state check
+  [/was superseded by same-stage successor/, 'A newer work order took over this stage.'],
+  [
+    /cannot be recovered after its task reached the merge gate/,
+    'The task has reached the merge gate, so this work order cannot be recovered.',
+  ],
+  [
+    /cannot be recovered after its task reached the terminal task state/,
+    'The task is approved, merged, or closed, so this work order cannot be recovered.',
+  ],
+  [/is not a work-order stage/, 'This work order has a stage that Conveyor cannot recover.'],
+  [/has passed the plan gate/, 'The task has moved past the plan stage of this work order.'],
+  [/^verify work order \S+ is superseded$/, 'The task has moved past the verify stage of this work order.'],
+  [/has advanced to review/, 'The task has moved past the stage of this work order, to review.'],
+  [/has advanced to verify/, 'The task has moved past the stage of this work order, to verify.'],
+  // core.ValidateVerifyDispatch, through the recovery guard
+  [/verify stage is off in task/, 'The verify stage is off for this task.'],
+  [/next_stage is \S+, not verify/, 'The task is no longer at the verify stage.'],
+  [/cannot be claimed: the order has no head/, 'This verify order has no commit to verify.'],
+  [/differs from the verify head/, 'This verify order is for a different commit than the one to verify.'],
+  // core.ErrInvalidTransition
+  [/^invalid \S+ transition from/, 'The current state of this task does not allow this choice.'],
+  // store.ErrNotFound
+  [/resource not found/, 'Conveyor cannot find this work order or task.'],
+]
+
+// What a recovery decision's failed choice says, held for its task in the
+// dashboard session rather than in the choice row. A 409 refetch can change the
+// next action so that the row unmounts (a passive banner, a terminal task) or
+// renders without effects; the reason stays bound to the submitted choice and
+// readable wherever the task's next action shows. It clears when the operator
+// sends another choice for the task or reloads the page, never on a refetch
+// (req-operator-next-action AC-1.4, AC-1.9; component-web-task-surfaces
+// invariant 46).
+export type ChoiceRefusal = { label: string; refused: boolean; text: string }
+const choiceRefusals = new Map<string, ChoiceRefusal>()
+const choiceRefusalListeners = new Set<() => void>()
+const choiceRefusalKey = (workspace: string, taskId: string) => `${workspace}\u0000${taskId}`
+
+function setChoiceRefusal(workspace: string, taskId: string, refusal: ChoiceRefusal | undefined) {
+  const key = choiceRefusalKey(workspace, taskId)
+  if (refusal) choiceRefusals.set(key, refusal)
+  else if (!choiceRefusals.delete(key)) return
+  for (const listener of choiceRefusalListeners) listener()
+}
+
+function subscribeChoiceRefusals(listener: () => void) {
+  choiceRefusalListeners.add(listener)
+  return () => {
+    choiceRefusalListeners.delete(listener)
+  }
+}
+
+export function useChoiceRefusal(workspace: string, taskId: string) {
+  return useSyncExternalStore(subscribeChoiceRefusals, () => choiceRefusals.get(choiceRefusalKey(workspace, taskId)))
+}
+
+// The lifecycle commands a recovery decision's choices can apply, and each
+// source state from which internal/core/lifecycle.go refuses the command, in
+// plain words. Redispatch applies task.recover, or intervention.redirect,
+// refresh.review, or intake.finalize by the state its handler read
+// (core.TaskRedispatchCommand); Close applies task.cancel; Recover applies
+// order.recover. The store's refusal names the state it found, so a race such
+// as a parked task that enters the queue before task.recover lands names the
+// queue. The command, the allowed transitions, and any ID stay off the card;
+// a pair outside this table keeps the generic sentence
+// (req-operator-next-action AC-1.4, AC-1.9).
+const taskStateSentences: Record<string, string> = {
+  claiming: 'This task is still being taken in, so Conveyor cannot do this yet.',
+  queued: 'This task is already in the queue.',
+  running: 'This task is already running.',
+  awaiting_human: 'This task is waiting for a decision from a person.',
+  approved: 'This task is approved and waiting to merge.',
+  merged: 'This task is already merged.',
+  closed: 'This task is already closed.',
+  parked: 'This task is parked.',
+}
+const workOrderStateSentences: Record<string, string> = {
+  queued: 'This work order is already in the queue.',
+  claimed: 'An agent is already working on this work order.',
+  submitted: 'This work order is already submitted for review.',
+  completed: 'This work order is already finished.',
+  cancelled: 'This work order was cancelled.',
+}
+const refusedTransitions: Record<string, { sentences: Record<string, string>; states: string[] }> = {
+  'task task.recover': {
+    sentences: taskStateSentences,
+    states: ['claiming', 'queued', 'running', 'awaiting_human', 'approved', 'merged', 'closed'],
+  },
+  'task task.cancel': { sentences: taskStateSentences, states: ['merged', 'closed'] },
+  'task intervention.redirect': {
+    sentences: taskStateSentences,
+    states: ['claiming', 'queued', 'running', 'approved', 'merged', 'closed', 'parked'],
+  },
+  'task refresh.review': {
+    sentences: taskStateSentences,
+    states: ['claiming', 'queued', 'running', 'awaiting_human', 'merged', 'closed', 'parked'],
+  },
+  'task intake.finalize': {
+    sentences: taskStateSentences,
+    states: ['queued', 'running', 'awaiting_human', 'approved', 'merged', 'closed', 'parked'],
+  },
+  'work_order order.recover': {
+    sentences: workOrderStateSentences,
+    states: ['queued', 'claimed', 'submitted', 'completed', 'cancelled'],
+  },
+}
+
+// The plain sentence for a refused lifecycle transition that names a known
+// command and a source state core refuses it from; undefined for any other
+// text.
+function refusedTransitionState(text: string): string | undefined {
+  const match = /^invalid (task|work_order) transition from "([a-z_]+)" with command "([a-z_.]+)"/.exec(text)
+  if (!match) return undefined
+  const entry = refusedTransitions[`${match[1]} ${match[3]}`]
+  return entry?.states.includes(match[2]) ? entry.sentences[match[2]] : undefined
+}
+
+// The plain sentence for a recovery decision's failed choice. A 409 is
+// classified from the raw response body first, so a known refusal is named
+// even when the shared decoder drops its text (an invalid transition lists its
+// allowed transitions with "->"), and then from the decoded message; text that
+// matches no row reads as a generic refusal. Any other failure reads by its
+// status, and no answer at all reads as a network failure. No server text is
+// printed.
+function recoveryFailure(error: unknown, label: string): ChoiceRefusal {
+  if (error instanceof GateMutationError) {
+    if (error.status === 409) {
+      const raw = (error.body ?? '').trim()
+      const known =
+        refusedTransitionState(raw) ??
+        refusedTransitionState(error.message) ??
+        recoveryRefusals.find(([pattern]) => pattern.test(raw))?.[1] ??
+        recoveryRefusals.find(([pattern]) => pattern.test(error.message))?.[1]
+      return {
+        label,
+        refused: true,
+        text: known ?? 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
+      }
+    }
+    const text =
+      error.status === 400
+        ? 'Conveyor did not accept the request that this page sent.'
+        : error.status === 401
+          ? 'Your sign-in has ended. Sign in again, then look at the task.'
+          : error.status === 403
+            ? 'You do not have permission to take this choice in this workspace.'
+            : error.status === 404
+              ? 'Conveyor cannot find this work order or task.'
+              : error.status >= 500
+                ? 'Conveyor could not record this choice because of a server error.'
+                : 'Conveyor could not record this choice.'
+    return { label, refused: false, text }
+  }
+  if (error instanceof TypeError)
+    return {
+      label,
+      refused: false,
+      text: 'Conveyor did not answer, so the choice may not have been recorded. Look at the task before you try again.',
+    }
+  return { label, refused: false, text: errorMessage(error, 'Could not record this choice.') }
+}
+
+// A recovery decision's failed choice, under its choice row or, when the row
+// is gone, wherever the task's next action shows.
+export function ChoiceRefusalNotice({ refusal }: { refusal: ChoiceRefusal }) {
+  return (
+    <div data-choice-refusal role="status" className="space-y-0.5 text-xs">
+      <p className="font-medium text-foreground">
+        {refusal.refused ? `Conveyor refused ${refusal.label}.` : `Conveyor did not record ${refusal.label}.`}
+      </p>
+      <p className="text-xs text-failure">{refusal.text}</p>
+    </div>
+  )
+}
 
 // Every choice button shares one height and one class, so a disabled choice
 // never changes the row's alignment; `choiceButtonClass` is exported for the
@@ -43,6 +261,13 @@ export type ChoiceReason = { id: string; label: string; text: string; choice?: s
 // other decision (component-web-task-surfaces, Next-action card).
 // The `footer` layout is the Inbox detail's one action row: buttons at their
 // natural width from md up, filling the line below it.
+// `effects` marks a recovery decision (stalled, dispatch exhausted, parked):
+// each offered Recover and Start over prints its server effect under the row,
+// so the difference between them shows before a click, and each button points
+// at its effect through aria-describedby. On such a decision no title carries
+// a method or route, and a choice without a printed effect keeps only its
+// effect as its title (req-operator-next-action REQ-1, AC-1.9, AC-2.1;
+// component-next-action invariants 17, 41).
 export function NextActionChoices({
   taskId,
   choices,
@@ -56,6 +281,8 @@ export function NextActionChoices({
   layout = 'row',
   routeVariant = 'sheet',
   onRestarted,
+  effects = false,
+  refusalShownByParent = false,
 }: {
   taskId: string
   choices: NextActionChoice[]
@@ -71,6 +298,10 @@ export function NextActionChoices({
   layout?: 'row' | 'grid' | 'footer'
   routeVariant?: TaskRouteVariant
   onRestarted?: () => void
+  effects?: boolean
+  // The caller prints the recovery refusal itself (NextActionCard does, so
+  // the reason outlives this row).
+  refusalShownByParent?: boolean
 }) {
   const reasonPrefix = useId()
   const { workspace } = useWorkspaceSelection()
@@ -100,6 +331,7 @@ export function NextActionChoices({
   // The Inbox binds `c` to one choice of the selected decision (AC-2.11);
   // elsewhere this is null and no choice carries a key.
   const shortcut = useShortcutChoice()
+  const refusal = useChoiceRefusal(workspace, taskId)
 
   const mutation = useMutation({
     onMutate: (): MutationWorkspace => ({ workspace }),
@@ -111,6 +343,9 @@ export function NextActionChoices({
       choice: NextActionChoice
       text: string
       chosen: Record<string, DispositionAnswer>
+      // Whether the choice was sent from a recovery decision, fixed when it
+      // was sent so the refreshed card's kind never changes how it reads.
+      recovery: boolean
     }) => {
       const contract = choiceBody(choice.id)
       if (!contract) throw new Error('This choice cannot be sent from this page.')
@@ -121,6 +356,9 @@ export function NextActionChoices({
         contract.body(text, requestId, details, chosen),
         contract.idempotent ? requestId : undefined,
       )
+    },
+    onError: (error, { choice, recovery }, context) => {
+      if (recovery) setChoiceRefusal(context?.workspace ?? workspace, taskId, recoveryFailure(error, choice.label))
     },
     onSuccess: (_result, { choice }) => {
       setComposing(null)
@@ -148,7 +386,9 @@ export function NextActionChoices({
   const send = (choice: NextActionChoice, text: string) => {
     if (inFlight.current) return
     inFlight.current = true
-    mutation.mutate({ choice, text, chosen: answers })
+    // A new act on the task replaces the reason of its last refused one.
+    setChoiceRefusal(workspace, taskId, undefined)
+    mutation.mutate({ choice, text, chosen: answers, recovery: effects })
   }
 
   if (choices.length === 0 && !leading && !status) return null
@@ -169,6 +409,11 @@ export function NextActionChoices({
   const grid = layout === 'grid'
   const footer = layout === 'footer'
   const reasonId = (index: number) => `${reasonPrefix}-reason-${index}`
+  const effectId = (index: number) => `${reasonPrefix}-effect-${index}`
+  const printsEffect = (choice: NextActionChoice) => effects && effectChoiceIds.has(choice.id) && choice.effect !== ''
+  const effectLines = choices.flatMap((choice, index) =>
+    printsEffect(choice) ? [{ id: effectId(index), choice }] : [],
+  )
   const reasonLines: ChoiceReason[] = [
     ...(leadingReason ? [leadingReason] : []),
     ...choices.flatMap((choice, index) =>
@@ -222,12 +467,22 @@ export function NextActionChoices({
                           ? 'default'
                           : 'secondary'
                 }
-                title={`${choice.effect} (${choice.method} ${choice.path})`}
+                title={
+                  effects
+                    ? printsEffect(choice)
+                      ? undefined
+                      : choice.effect || undefined
+                    : `${choice.effect} (${choice.method} ${choice.path})`
+                }
                 data-choice={choice.id}
                 data-shortcut={keyed ? 'c' : undefined}
                 data-endpoint={`${choice.method} ${choice.path}`}
                 aria-expanded={body?.input ? composing?.id === choice.id : undefined}
-                aria-describedby={reason ? reasonId(index) : undefined}
+                aria-describedby={
+                  [printsEffect(choice) ? effectId(index) : '', reason ? reasonId(index) : '']
+                    .filter(Boolean)
+                    .join(' ') || undefined
+                }
                 disabled={mutation.isPending || reason !== ''}
                 onClick={() => {
                   mutation.reset()
@@ -252,6 +507,16 @@ export function NextActionChoices({
           )
         })}
       </div>
+      {effectLines.length > 0 && (
+        // Stacked on a phone; side by side in choice order from `sm` up.
+        <div data-choice-effects className="flex flex-col gap-1.5 text-xs leading-5 sm:flex-row sm:gap-4">
+          {effectLines.map(({ id, choice }) => (
+            <p key={id} id={id} data-choice-effect={choice.id} className="min-w-0 text-muted sm:flex-1">
+              <span className="font-medium text-foreground">{choice.label}:</span> {choice.effect}
+            </p>
+          ))}
+        </div>
+      )}
       {reasonLines.length > 0 && (
         <ul data-choice-reasons className="space-y-0.5 text-xs text-muted">
           {reasonLines.map((line) => (
@@ -302,9 +567,16 @@ export function NextActionChoices({
           </div>
         </div>
       )}
-      {mutation.error != null && (
+      {/* A recovery decision's failure reads from the session-held reason,
+          classified when the answer arrived (recoveryFailure); every other
+          decision keeps the decoded message. The card still refetches on a
+          409 and never retries the choice (req-operator-next-action AC-1.4,
+          AC-1.9; component-next-action invariant 41; component-web-task-surfaces
+          invariant 46). */}
+      {mutation.error != null && !mutation.variables?.recovery && (
         <p className="text-xs text-failure">{errorMessage(mutation.error, 'Could not record this choice.')}</p>
       )}
+      {refusal && !refusalShownByParent && <ChoiceRefusalNotice refusal={refusal} />}
       {restarting && (
         <RestartChoice
           taskId={taskId}
@@ -354,9 +626,12 @@ function RestartChoice({
     )
   }
   if (error != null) {
+    // Start over is offered only on a recovery decision, so the failed read
+    // states the outcome in plain words and never the read's error text,
+    // which can name a route (component-next-action invariant 41).
     return (
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <span className="text-failure">{errorMessage(error, 'Could not load this task.')}</span>
+        <span className="text-failure">Could not load this task.</span>
         <Button size="sm" variant="secondary" disabled={isFetching} onClick={() => void refetch()}>
           Retry
         </Button>
