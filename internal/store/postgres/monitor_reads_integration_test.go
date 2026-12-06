@@ -8,9 +8,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -123,37 +125,158 @@ func TestMonitorReadsBoundedAndHTTPParityIntegration(t *testing.T) {
 		}
 		return response.Body.Bytes()
 	}
-	for _, path := range []string{"/v1/requirements/" + requirement.ID, "/v1/system-designs/" + design.ID, "/v1/monitor"} {
+	// The document routes keep byte parity with the legacy read path and read
+	// no monitor history.
+	for _, path := range []string{"/v1/requirements/" + requirement.ID, "/v1/system-designs/" + design.ID} {
 		before := read(path, legacy)
 		recorder.reset()
 		after := read(path, st)
 		if !bytes.Equal(before, after) {
 			t.Fatalf("%s serialized output changed\nbefore=%s\nafter=%s", path, before, after)
 		}
-		counts := map[string]int{}
-		for _, query := range recorder.snapshot() {
-			for _, table := range []string{"monitor_status", "monitor_activity", "monitor_observations", "repository_drift"} {
-				if strings.Contains(query, "FROM "+table) {
-					counts[table]++
-				}
-			}
-		}
-		if path == "/v1/monitor" {
-			if counts["monitor_observations"] != 1 || counts["repository_drift"] != 1 || counts["monitor_status"] != 1 || counts["monitor_activity"] != 1 {
-				t.Fatalf("status query counts=%v", counts)
-			}
-			var status monitor.Status
-			if err = json.Unmarshal(after, &status); err != nil {
-				t.Fatal(err)
-			}
-			if len(status.Observations) != 500 || len(status.Drift) != 20 || status.DriftCount != 20 || status.OldestDriftAge != 20*time.Minute {
-				t.Fatalf("status fixture counts or age changed: observations=%d drift=%d count=%d age=%s", len(status.Observations), len(status.Drift), status.DriftCount, status.OldestDriftAge)
-			}
-		} else if counts["repository_drift"] != 1 || counts["monitor_observations"] != 0 || counts["monitor_activity"] != 0 || counts["monitor_status"] != 0 {
+		counts := monitorTableQueries(recorder.snapshot())
+		if counts["repository_drift"] != 1 || counts["monitor_observations"] != 0 || counts["monitor_activity"] != 0 || counts["monitor_status"] != 0 {
 			t.Fatalf("%s query counts=%v", path, counts)
 		}
 		t.Logf("500 observations, 20 unresolved drift: %s monitor queries=%v; serialized response byte-identical", path, counts)
 	}
+
+	// GET /v1/monitor reads one count and one bounded page per history, and
+	// still every unresolved drift record (component-monitor-drift; DEC-105(4)).
+	recorder.reset()
+	body := read("/v1/monitor?limit=50&offset=7", st)
+	queries := recorder.snapshot()
+	counts := monitorTableQueries(queries)
+	if counts["monitor_observations"] != 2 || counts["monitor_activity"] != 2 || counts["repository_drift"] != 1 || counts["monitor_status"] != 1 {
+		t.Fatalf("status query counts=%v", counts)
+	}
+	for _, table := range []string{"monitor_observations", "monitor_activity"} {
+		var counted, paged int
+		for _, query := range queries {
+			if !strings.Contains(query, "FROM "+table) {
+				continue
+			}
+			switch {
+			case strings.Contains(query, "count(*) FROM "+table) && !strings.Contains(query, "payload_json") && !strings.Contains(query, "context_json"):
+				counted++
+			case strings.Contains(query, "DESC LIMIT $2 OFFSET $3"):
+				paged++
+			default:
+				t.Fatalf("%s read without a count or a page: %s", table, query)
+			}
+		}
+		if counted != 1 || paged != 1 {
+			t.Fatalf("%s counts=%d pages=%d, want one of each", table, counted, paged)
+		}
+	}
+	var status monitor.Status
+	if err = json.Unmarshal(body, &status); err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Observations) != 50 || status.ObservationsTotal == nil || *status.ObservationsTotal != 500 ||
+		len(status.Activity) != 0 || status.ActivityTotal == nil || *status.ActivityTotal != 1 {
+		t.Fatalf("status page observations=%d/%v activity=%d/%v", len(status.Observations), status.ObservationsTotal, len(status.Activity), status.ActivityTotal)
+	}
+	if status.Observations[0].OccurrenceID != "commit-492" || status.Observations[49].OccurrenceID != "commit-443" {
+		t.Fatalf("status page runs %s..%s, want commit-492..commit-443", status.Observations[0].OccurrenceID, status.Observations[49].OccurrenceID)
+	}
+	if len(status.Drift) != 20 || status.DriftCount != 20 || status.OldestDriftAge != 20*time.Minute || status.CurrentError != "fixture error" {
+		t.Fatalf("status fixture drift or health changed: drift=%d count=%d age=%s error=%q", len(status.Drift), status.DriftCount, status.OldestDriftAge, status.CurrentError)
+	}
+	t.Logf("500 observations, 20 unresolved drift: /v1/monitor monitor queries=%v", counts)
+
+	// Activity rows with one time sort by numeric id across a digit boundary,
+	// newest first. The tied time is later than the audit row's real clock
+	// time, and the explicit ids are removed before the pool closes.
+	tiedAt := time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)
+	defer func() {
+		_, _ = pool.Exec(context.WithoutCancel(ctx), `DELETE FROM monitor_activity WHERE workspace_id=$1 AND id IN (8999999999,9000000000,10000000000)`, ws)
+	}()
+	for _, id := range []int64{9000000000, 10000000000, 8999999999} {
+		if _, err = pool.Exec(ctx, `INSERT INTO monitor_activity (id,workspace_id,kind,payload_json,at) VALUES ($1,$2,'monitor.retry','{"tied":true}',$3)`, id, ws, tiedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tied, err := st.MonitorStatusPage(ctx, true, now, monitor.StatusPageQuery{Limit: 2, Offset: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *tied.ActivityTotal != 4 || len(tied.Activity) != 2 || tied.Activity[0].ID != 9000000000 || tied.Activity[1].ID != 8999999999 || tied.Activity[0].Payload["tied"] != true {
+		t.Fatalf("tied activity page=%+v total=%d", tied.Activity, *tied.ActivityTotal)
+	}
+
+	// A failed statement on any history read fails the page with no status,
+	// never a partial one.
+	failing := &failingQueryTracer{}
+	failingConfig := cfg.Copy()
+	failingConfig.ConnConfig.Tracer = failing
+	failingPool, err := pgxpool.NewWithConfig(t.Context(), failingConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer failingPool.Close()
+	failingStore := newStore(failingPool)
+	for _, fragment := range []string{"count(*) FROM monitor_activity", "FROM monitor_activity\nWHERE workspace_id=$1 ORDER BY at DESC", "count(*) FROM monitor_observations", "identity COLLATE \"C\" DESC LIMIT"} {
+		failing.fail(fragment)
+		got, err := failingStore.MonitorStatusPage(ctx, true, now, monitor.StatusPageQuery{Limit: 50})
+		if err == nil || got.WorkspaceID != "" || got.Observations != nil || got.Activity != nil || got.Drift != nil {
+			t.Fatalf("failure at %q returned workspace=%q observations=%d err=%v", fragment, got.WorkspaceID, len(got.Observations), err)
+		}
+		if !failing.matched() {
+			t.Fatalf("no statement matched %q", fragment)
+		}
+	}
+	failing.fail("")
+	if _, err = failingStore.MonitorStatusPage(ctx, true, now, monitor.StatusPageQuery{Limit: 50}); err != nil {
+		t.Fatalf("read after the failures: %v", err)
+	}
+}
+
+// failingQueryTracer cancels the context of each query whose SQL holds the
+// fragment, so that statement fails as a lost connection would.
+type failingQueryTracer struct {
+	mu       sync.Mutex
+	fragment string
+	hits     int
+}
+
+func (f *failingQueryTracer) fail(fragment string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fragment, f.hits = fragment, 0
+}
+
+func (f *failingQueryTracer) matched() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hits > 0
+}
+
+func (f *failingQueryTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fragment == "" || !strings.Contains(data.SQL, f.fragment) {
+		return ctx
+	}
+	f.hits++
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	return canceled
+}
+
+func (*failingQueryTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// monitorTableQueries counts the recorded queries that read each monitor table.
+func monitorTableQueries(queries []string) map[string]int {
+	counts := map[string]int{}
+	for _, query := range queries {
+		for _, table := range []string{"monitor_status", "monitor_activity", "monitor_observations", "repository_drift"} {
+			if strings.Contains(query, "FROM "+table) {
+				counts[table]++
+			}
+		}
+	}
+	return counts
 }
 
 func (s *legacyMonitorReads) MonitorStatus(ctx context.Context, enabled bool, now time.Time) (monitor.Status, error) {

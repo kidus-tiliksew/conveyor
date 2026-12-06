@@ -16,7 +16,23 @@ const executionStatusWords: Record<CurrentExecutionState['status'], string> = {
   paused: 'Paused — needs attention',
 }
 
-export function ExecutionStatusLine({ state }: { state: CurrentExecutionState }) {
+// `stageOnly` prints just the stage, for the header of a paused card: the
+// server's badge beside it already says the work is paused, so a second paused
+// status would repeat it (component-web-task-surfaces invariants 1, 2).
+export function ExecutionStatusLine({
+  state,
+  stageOnly = false,
+}: {
+  state: CurrentExecutionState
+  stageOnly?: boolean
+}) {
+  if (stageOnly) {
+    return (
+      <span data-execution-stage className="text-xs font-medium text-muted">
+        {state.stage}
+      </span>
+    )
+  }
   return (
     <p className="flex items-center gap-1.5 text-xs font-medium text-muted">
       {state.status === 'paused' ? (

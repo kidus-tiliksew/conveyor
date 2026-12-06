@@ -457,6 +457,7 @@ export type CurrentExecutionKind =
   | 'checkout_blocked'
   | 'released'
   | 'expired'
+  | 'stalled'
   | 'verification_checkpoint'
   | 'checkpoint_decision'
 
@@ -475,6 +476,13 @@ export interface CurrentExecutionFacts {
 }
 
 const allFacts: CurrentExecutionFacts = { title: true, blocker: true, retry: true, nextAction: true }
+
+// A stall whose cause adds nothing to the server's summary keeps only its
+// blocker: the summary states the stall, and the choices with their effects
+// state what can happen next, so no generic title, Retry row, or recovery
+// instruction repeats them (req-operator-next-action AC-1.7;
+// component-next-action invariant 33).
+const stallFacts: CurrentExecutionFacts = { title: false, blocker: true, retry: false, nextAction: false }
 
 export interface CurrentExecutionState {
   kind: CurrentExecutionKind
@@ -706,6 +714,11 @@ function pausedExecutionState(
   stage: CurrentExecutionStage,
   action: NextAction,
 ): CurrentExecutionState {
+  // The server's summary of a retry-suppressed stall already states that
+  // automatic retries are paused, so no Retry row repeats it. Fact visibility
+  // follows the state and its cause, never a match on the summary's words
+  // (component-next-action invariants 2, 33; DEC-61).
+  const retryPauseStated = action.kind === 'stalled' && action.details.stall_reason === 'retry_suppressed'
   const verificationCheckpoint = order.stage === 'verify' ? order.checkpoint?.verification : undefined
   if (verificationCheckpoint && order.state === 'queued') {
     return {
@@ -730,11 +743,11 @@ function pausedExecutionState(
         stage,
         order,
         attemptId,
-        title: `${stage} paused — checkout needs attention`,
+        title: 'Primary checkout needs attention',
         blocker: 'The primary checkout has pre-existing changes, so Conveyor left them untouched.',
         retry: 'Conveyor will not retry automatically while this safety gate is unresolved.',
         nextAction: 'Resolve the primary checkout changes, then retry the implementation.',
-        facts: allFacts,
+        facts: { ...allFacts, retry: !retryPauseStated },
         action: 'resolve_checkout',
       },
       item,
@@ -748,11 +761,11 @@ function pausedExecutionState(
         stage,
         order,
         attemptId,
-        title: `${stage} paused — provider limit reached`,
+        title: 'Provider limit reached',
         blocker: 'The provider usage or capacity limit stopped the last attempt.',
         retry: 'No automatic retry is pending.',
         nextAction: 'Retry the implementation after the provider limit has cleared.',
-        facts: allFacts,
+        facts: { ...allFacts, retry: false },
         action: 'retry_implementation',
       },
       item,
@@ -780,30 +793,58 @@ function pausedExecutionState(
             : 'The claim or execution window ended before completion.',
         retry: 'No automatic retry is pending.',
         nextAction: 'Recover the work order to try again.',
-        facts: allFacts,
+        facts: stallFacts,
         action: 'recover',
       },
       item,
     )
   }
+  // The blocker states the attempt's outcome in plain words. The order's
+  // failure message is free-form text: an agent's release reason or a
+  // transport diagnostic can name a method, a route, or an order ID, so the
+  // card never prints it (req-operator-next-action AC-1.9;
+  // component-next-action invariant 41). The one fact read from it is a claim
+  // refusal on an assigned task, which names the assignee only when the task's
+  // hydrated assignee carries a display name or email, never the raw account ID.
+  const refusal = claimRefusalPattern.exec(order.last_failure_message ?? '')
+  const assignee = item.task.assignee
+  const assigned = refusal
+    ? assignee?.user_id === refusal[1] && (assignee.display_name || assignee.email)
+      ? `Assigned to ${assignee.display_name || assignee.email} — only they can pick this up.`
+      : 'Assigned to another person — only they can pick this up.'
+    : undefined
   return withDependencyContext(
     {
-      kind: 'released',
+      kind: order.last_attempt_outcome === 'released' ? 'released' : 'stalled',
       status: 'paused',
       stage,
       order,
       attemptId,
       title: `${stage} paused — recovery needed`,
-      blocker:
-        humanizeClaimRefusal(order.last_failure_message, item.task.assignee) ||
-        'The latest attempt released the work before completion.',
+      blocker: assigned || attemptOutcomeText(order),
       retry: 'No automatic retry is pending.',
       nextAction: 'Recover the work order to try again.',
-      facts: allFacts,
+      facts: stallFacts,
       action: 'recover',
     },
     item,
   )
+}
+
+// The paused card's blocker for an attempt's recorded outcome, in plain words.
+function attemptOutcomeText(order: WorkOrder): string {
+  switch (order.last_attempt_outcome) {
+    case 'released':
+      return 'The latest attempt released the work before completion.'
+    case 'child_failure':
+    case 'stalled':
+      return 'The latest attempt failed before completion.'
+    case 'cancelled':
+    case 'preempted':
+      return 'The latest attempt was stopped before completion.'
+    default:
+      return 'No agent is working on this order.'
+  }
 }
 
 // The release reason the plan-revision command records, mirrored here so the

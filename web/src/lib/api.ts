@@ -31,8 +31,8 @@ import type {
   TaskAuditResponse,
   TaskFlow,
   TaskHistoryPage,
-  TaskProgressReportPage,
   TaskHistorySelection,
+  TaskProgressReportPage,
   TaskRestartInput,
   TaskRestartResult,
   TaskState,
@@ -749,6 +749,10 @@ export class GateMutationError extends Error {
     readonly status: number,
     // The merge readiness a refused one-act merge names (DEC-64(3)).
     readonly readiness?: string,
+    // The undecoded response body. A caller may match it against refusals it
+    // knows, so a known refusal is named even when plainErrorText drops its
+    // text; it is never printed (req-operator-next-action AC-1.4, AC-1.9).
+    readonly body?: string,
   ) {
     super(message)
   }
@@ -792,7 +796,7 @@ async function gateMutationError(response: Response) {
   const message = readiness
     ? (mergeReadinessRefusals[readiness] ?? `Not merged: the pull request is ${readiness}.`)
     : apiErrorMessage(body, response.statusText)
-  return new GateMutationError(message, response.status, readiness)
+  return new GateMutationError(message, response.status, readiness, body)
 }
 
 // API failures arrive either as a JSON envelope or as plain text. This is the
@@ -1557,8 +1561,16 @@ export function fetchLineageImpact(
     signal,
   )
 }
-export function fetchMonitorStatus(workspace: string) {
-  return getJSON<MonitorStatus>(workspaceURL('/v1/monitor', workspace))
+/**
+ * `GET /v1/monitor`. The server pages observations and activity on their own,
+ * newest first, 50 of each by default, and serves both totals. A page names
+ * the shared limit and offset; without one the request sends neither and
+ * reads the default page (component-monitor-drift).
+ */
+export function fetchMonitorStatus(workspace: string, page?: { limit: number; offset?: number }) {
+  if (!page) return getJSON<MonitorStatus>(workspaceURL('/v1/monitor', workspace))
+  const query = new URLSearchParams({ limit: String(page.limit), offset: String(page.offset ?? 0) })
+  return getJSON<MonitorStatus>(workspaceURL(`/v1/monitor?${query}`, workspace))
 }
 export async function resolveMonitorDrift(
   workspace: string,

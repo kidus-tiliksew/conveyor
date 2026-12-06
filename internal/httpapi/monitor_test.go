@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -559,5 +561,206 @@ func TestMonitorStatusReportsRepositories(t *testing.T) {
 	}
 	if status.CurrentError != "web failed" || status.ForgeErrorCategory != "forge_status" || !status.LastSuccessfulAt.Equal(older) {
 		t.Fatalf("summary=%+v", status)
+	}
+}
+
+// pagedMonitorStore counts the bounded status reads that reach the store and
+// can fail them with a partial status, as a store failing after its first
+// statement would.
+type pagedMonitorStore struct {
+	monitor.Store
+	pages int
+	fail  error
+}
+
+func (s *pagedMonitorStore) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
+	s.pages++
+	if s.fail != nil {
+		partial := monitor.Status{WorkspaceID: "demo", Observations: []monitor.ObservationRecord{{State: "partial"}}}
+		partial.SetHistoryTotals(1, 1)
+		return partial, s.fail
+	}
+	return s.Store.MonitorStatusPage(ctx, enabled, now, page)
+}
+
+// TestMonitorStatusPaging proves GET /v1/monitor pages observations and
+// activity on their own, newest first, with a default page of 50, both totals,
+// and the three paging headers, while drift, health, and errors stay whole.
+// An invalid page answers 400 before any store read, and a valid offset past
+// a history's end answers an empty page (component-monitor-drift;
+// component-http-api invariant 19; DEC-105(4)).
+func TestMonitorStatusPaging(t *testing.T) {
+	st := store.NewMemory()
+	paged := &pagedMonitorStore{Store: st.(monitor.Store)}
+	server := NewServer(st)
+	server.Workspace, server.Repos, server.BearerToken = "demo", []string{"conveyor"}, "secret"
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	server.Monitor = &monitor.Service{Store: paged, WorkspaceID: "demo", Enabled: true, Now: func() time.Time { return now }}
+	handler := server.Handler()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	monitorStore := st.(monitor.Store)
+	const observations, activity, drift = 57, 63, 52
+	for i := range observations {
+		occurrence := fmt.Sprintf("commit-%03d", i)
+		if _, _, err := monitorStore.Observe(ctx, monitor.Observation{WorkspaceID: "demo", Repository: "conveyor", Kind: monitor.DirectPush, OccurrenceID: occurrence, SourceURL: "https://example.test/" + occurrence, CommitSHA: occurrence, ObservedAt: now.Add(-time.Hour).Add(time.Duration(i) * time.Second)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range activity {
+		if err := monitorStore.AuditMonitor(ctx, "monitor.observed", map[string]any{"index": i}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range drift + 1 {
+		if _, _, err := monitorStore.RecordDrift(ctx, monitor.Drift{ID: fmt.Sprintf("drift-%03d", i), WorkspaceID: "demo", Repository: "conveyor", Kind: monitor.DirectPush, SourceURL: "https://example.test/drift", TaskID: "task", DetectedAt: now.Add(-time.Duration(i+1) * time.Minute)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := monitorStore.ResolveDrift(ctx, fmt.Sprintf("drift-%03d", drift), "conflict_resolved", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := monitorStore.RecordMonitorFailure(ctx, "conveyor", "forge_status", "fixture failure", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	full, err := monitorStore.MonitorStatus(ctx, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func(query string) *httptest.ResponseRecorder {
+		t.Helper()
+		request := httptest.NewRequest(http.MethodGet, "/v1/monitor"+query, nil)
+		authenticatedMemoryRead(server, request)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	read := func(query string, limit, offset int) monitor.Status {
+		t.Helper()
+		response := get(query)
+		if response.Code != http.StatusOK {
+			t.Fatalf("GET /v1/monitor%s status=%d body=%s", query, response.Code, response.Body.String())
+		}
+		for header, want := range map[string]int{"X-Conveyor-Total": observations, "X-Conveyor-Limit": limit, "X-Conveyor-Offset": offset} {
+			if got := response.Header().Get(header); got != fmt.Sprint(want) {
+				t.Fatalf("%s %s=%q, want %d", query, header, got, want)
+			}
+		}
+		var status monitor.Status
+		if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.ObservationsTotal == nil || *status.ObservationsTotal != observations || status.ActivityTotal == nil || *status.ActivityTotal != activity {
+			t.Fatalf("%s totals=%v/%v", query, status.ObservationsTotal, status.ActivityTotal)
+		}
+		if status.DriftCount != drift || len(status.Drift) != drift || status.OldestDriftAge != time.Duration(drift)*time.Minute {
+			t.Fatalf("%s drift count=%d records=%d oldest=%s", query, status.DriftCount, len(status.Drift), status.OldestDriftAge)
+		}
+		if status.CurrentError != "fixture failure" || len(status.Repositories) != 1 || status.Observations == nil || status.Activity == nil {
+			t.Fatalf("%s status=%+v", query, status)
+		}
+		return status
+	}
+
+	// The default page: 50 of each history, newest first.
+	first := read("", defaultMonitorPageLimit, 0)
+	if len(first.Observations) != 50 || len(first.Activity) != 50 ||
+		first.Observations[0].OccurrenceID != "commit-056" || first.Activity[0].ID != full.Activity[activity-1].ID {
+		t.Fatalf("default page observations=%d activity=%d first=%s/%d", len(first.Observations), len(first.Activity), first.Observations[0].OccurrenceID, first.Activity[0].ID)
+	}
+	// A REST walk with unequal totals ends when both are exhausted, and
+	// returns each row once, as the full read holds it.
+	var walkedObservations []monitor.ObservationRecord
+	var walkedActivity []monitor.Activity
+	for offset := 0; offset < observations || offset < activity; offset += 20 {
+		page := read(fmt.Sprintf("?limit=20&offset=%d", offset), 20, offset)
+		walkedObservations = append(walkedObservations, page.Observations...)
+		walkedActivity = append(walkedActivity, page.Activity...)
+	}
+	wantObservations := slices.Clone(full.Observations)
+	slices.Reverse(wantObservations)
+	wantActivity := slices.Clone(full.Activity)
+	slices.Reverse(wantActivity)
+	for name, pair := range map[string][2]any{"observations": {walkedObservations, wantObservations}, "activity": {walkedActivity, wantActivity}} {
+		got, _ := json.Marshal(pair[0])
+		want, _ := json.Marshal(pair[1])
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s walk differs from the full read\n got %s\nwant %s", name, got, want)
+		}
+	}
+	// Offsets past one history's end, past both, and at the bounds.
+	if page := read("?limit=10&offset=57", 10, 57); len(page.Observations) != 0 || len(page.Activity) != 6 {
+		t.Fatalf("offset 57 observations=%d activity=%d", len(page.Observations), len(page.Activity))
+	}
+	for _, valid := range []struct {
+		query         string
+		limit, offset int
+		rows          int
+	}{
+		{"?limit=1", 1, 0, 1},
+		{"?limit=200", 200, 0, observations},
+		{"?limit=1&offset=0", 1, 0, 1},
+		{"?limit=200&offset=2147483647", 200, 2147483647, 0},
+	} {
+		if page := read(valid.query, valid.limit, valid.offset); len(page.Observations) != valid.rows {
+			t.Fatalf("%s observations=%d, want %d", valid.query, len(page.Observations), valid.rows)
+		}
+	}
+	if body := get("?limit=200&offset=2147483647").Body.String(); !strings.Contains(body, `"observations":[]`) || !strings.Contains(body, `"activity":[]`) {
+		t.Fatalf("an empty page is not an array: %s", body)
+	}
+
+	// Every invalid page answers 400 and reads nothing.
+	before := paged.pages
+	for _, query := range []string{
+		"?limit=0", "?limit=201", "?limit=-1", "?limit=abc", "?limit=1.5", "?limit=", "?limit=1&limit=2",
+		"?offset=1", "?offset=0", "?limit=1&offset=-1", "?limit=1&offset=2147483648", "?limit=1&offset=x",
+		"?limit=1&offset=1&offset=2", "?limit=%zz", "?limit=1&offset=%2", "?other=%zz",
+	} {
+		if response := get(query); response.Code != http.StatusBadRequest || response.Header().Get("X-Conveyor-Total") != "" {
+			t.Fatalf("GET /v1/monitor%s status=%d headers=%v body=%s", query, response.Code, response.Header(), response.Body.String())
+		}
+	}
+	if paged.pages != before {
+		t.Fatalf("invalid pages reached the store %d times", paged.pages-before)
+	}
+
+	// A server with no monitor still answers 501.
+	server.Monitor = nil
+	if response := get(""); response.Code != http.StatusNotImplemented {
+		t.Fatalf("no monitor status=%d", response.Code)
+	}
+}
+
+// TestMonitorStatusPagingStoreFailure proves a failed count or page read
+// answers a generic 500 with no partial body, no paging headers, and no error
+// text, and logs the redacted cause (DEC-105(1); component-http-api
+// invariant 16).
+func TestMonitorStatusPagingStoreFailure(t *testing.T) {
+	const private = "monitor-private-driver-text"
+	for _, failure := range []string{"count", "page"} {
+		t.Run(failure, func(t *testing.T) {
+			st := store.NewMemory()
+			paged := &pagedMonitorStore{Store: st.(monitor.Store), fail: fmt.Errorf("%s statement: %s", failure, private)}
+			server := NewServer(st)
+			server.Workspace, server.Repos, server.BearerToken = "demo", []string{"conveyor"}, "secret"
+			server.Monitor = &monitor.Service{Store: paged, WorkspaceID: "demo", Enabled: true}
+			var logged bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&logged)
+			t.Cleanup(func() { log.SetOutput(previous) })
+			request := httptest.NewRequest(http.MethodGet, "/v1/monitor?limit=5&offset=5", nil)
+			authenticatedMemoryRead(server, request)
+			response := httptest.NewRecorder()
+			server.Handler().ServeHTTP(response, request)
+			if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
+				t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
+			}
+			if strings.Contains(response.Body.String(), private) || response.Header().Get("X-Conveyor-Total") != "" || paged.pages != 1 {
+				t.Fatalf("failure leaked: headers=%v pages=%d", response.Header(), paged.pages)
+			}
+			if !strings.Contains(logged.String(), "store failure") || !strings.Contains(logged.String(), private) {
+				t.Fatalf("log=%q", logged.String())
+			}
+		})
 	}
 }

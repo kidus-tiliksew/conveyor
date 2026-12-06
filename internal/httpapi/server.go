@@ -4,6 +4,7 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -17,6 +18,7 @@ import (
 	"log"
 	"maps"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -327,6 +329,10 @@ func (s *Server) Handler() http.Handler {
 	r.With(oauthNoStore).HandleFunc("/oauth/revoke", oauthPostOnly(s.revokeOAuthToken))
 
 	r.Route("/v1", func(r chi.Router) {
+		// The JSON response adapter covers the /v1 mount only; it is not
+		// router-wide middleware (component-http-api v93, "Extending this
+		// component").
+		r.Use(compressAPIJSON)
 		r.Get("/version", func(w http.ResponseWriter, _ *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]string{"version": s.Release})
 		})
@@ -582,15 +588,15 @@ func (s *Server) Handler() http.Handler {
 	// claim-bound delivery routes below keep requireMCPAuth, which admits a
 	// personal access token only (component-mcp-protocol invariant 4).
 	r.With(s.requireMCPEndpointAuth).HandleFunc("/mcp", s.handleMCP)
-	r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace), s.requireMutationCapability(core.CapabilityOperateGates)).Post("/v1/work-orders/{id}/verification/permissions", s.grantVerificationPermissions)
+	r.With(compressAPIJSON, s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace), s.requireMutationCapability(core.CapabilityOperateGates)).Post("/v1/work-orders/{id}/verification/permissions", s.grantVerificationPermissions)
 	// The operator grant projection is user-only and registered before the
 	// generic MCP-authenticated operation routes (component-verification-runner).
-	r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace), s.requireWorkspaceCapability(core.CapabilityOperateGates)).Get("/v1/work-orders/{id}/verification/permissions", s.getVerificationPermissions)
-	r.With(s.requireMCPAuth).Post("/v1/work-orders/{id}/verification/{operation}", s.verificationOrder)
-	r.With(s.requireMCPAuth).Get("/v1/work-orders/{id}/verification/{operation}", s.verificationOrder)
-	r.With(s.requireMCPAuth).Get("/v1/work-orders/{id}/pull-request-template", s.getSubmissionTemplate)
-	r.With(s.requireMCPAuth).Post("/v1/work-orders/{id}/submit-for-review", s.submitWorkOrderReview)
-	r.With(s.requireMCPAuth).Post("/v1/work-orders/{id}/context-refresh", s.refreshWorkOrderContext)
+	r.With(compressAPIJSON, s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace), s.requireWorkspaceCapability(core.CapabilityOperateGates)).Get("/v1/work-orders/{id}/verification/permissions", s.getVerificationPermissions)
+	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/verification/{operation}", s.verificationOrder)
+	r.With(compressAPIJSON, s.requireMCPAuth).Get("/v1/work-orders/{id}/verification/{operation}", s.verificationOrder)
+	r.With(compressAPIJSON, s.requireMCPAuth).Get("/v1/work-orders/{id}/pull-request-template", s.getSubmissionTemplate)
+	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/submit-for-review", s.submitWorkOrderReview)
+	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/context-refresh", s.refreshWorkOrderContext)
 	r.Get("/", serveDashboard)
 	// The SPA router owns all non-API paths; adding a client route no longer
 	// requires duplicating it in the Go server.
@@ -3196,8 +3202,335 @@ func contains(xs []string, x string) bool {
 	return false
 }
 
+// writeJSON writes v as the JSON answer. Under the /v1 response adapter the
+// body is gzip-compressed when the request negotiates gzip and the route and
+// value are eligible (compressAPIJSON); every other writer encodes identity.
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	body, finish := io.Writer(w), func() {}
+	if adapter, ok := w.(apiJSONEncoder); ok {
+		body, finish = adapter.beginJSON(code, v)
+	}
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(body).Encode(v)
+	finish()
+}
+
+// Response compression for /v1 JSON answers. The adapter is mounted on the
+// /v1 mounts only and is not router-wide middleware (component-http-api
+// v93, "Extending this component"). Only writeJSON opts its outbound writer
+// in, so streams, downloads, direct encoders, and memo recorders keep their
+// bytes. The conditional JSON families keep their own validators and their
+// legacy gzip (writeJSONWithETag) unchanged.
+
+// apiJSONEncoder is the opt-in writeJSON uses. beginJSON decides the coding
+// of one JSON answer before its header commits and returns the body writer
+// and the call that ends it.
+type apiJSONEncoder interface {
+	beginJSON(code int, v any) (io.Writer, func())
+}
+
+// apiCodingRule names a route whose writeJSON answers keep a fixed identity
+// coding. unchanged keeps every answer of the route as on main, refusals
+// included, with no added variation header. freshSecret, when set, reports
+// whether one answer carries a fresh secret; such an answer stays identity
+// and every other answer follows the ordinary rule.
+type apiCodingRule struct {
+	unchanged   bool
+	freshSecret func(code int, header http.Header, v any) bool
+}
+
+// apiCodingRules is keyed by method and matched route pattern.
+var apiCodingRules = map[string]apiCodingRule{
+	// Conditional JSON families keep their tags, cursors, 304 admission, and
+	// legacy gzip exactly as on main.
+	"GET /v1/board":                  {unchanged: true},
+	"GET /v1/tasks":                  {unchanged: true},
+	"GET /v1/next-actions":           {unchanged: true},
+	"GET /v1/tasks/{id}/events":      {unchanged: true},
+	"GET /v1/tasks/{id}/next-action": {unchanged: true},
+	"GET /v1/tasks/{id}/observation": {unchanged: true},
+	"GET /v1/tasks/{id}/history":     {unchanged: true},
+	"GET /v1/activity":               {unchanged: true},
+	"GET /v1/reviews":                {unchanged: true},
+	"GET /v1/attention/tasks":        {unchanged: true},
+	// Answers that carry a fresh secret stay identity, so a secret never
+	// shares a compression context with reflected request data.
+	"POST /v1/tokens":                 {freshSecret: successAnswer},
+	"POST /v1/environments/{id}/keys": {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/github-app/webhook-secret":  {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/github-app/manifest":        {freshSecret: successAnswer},
+	"POST /v1/crates/{id}/reply-link":                               {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/members":                    {freshSecret: carriesSignInURL},
+	"POST /v1/workspaces/{workspace_id}/invitations/{email}/resend": {freshSecret: carriesSignInURL},
+	"POST /v1/sign-in/redeem":                                       {freshSecret: setsSessionCookie},
+	"POST /v1/sign-in/password":                                     {freshSecret: setsSessionCookie},
+	"GET /v1/workspaces/{workspace_id}/github-app":                  {freshSecret: carriesInstallationURL},
+	"POST /v1/oauth/authorize":                                      {freshSecret: carriesAuthorizationCode},
+}
+
+func successAnswer(code int, _ http.Header, _ any) bool {
+	return code >= 200 && code < 300
+}
+
+func carriesSignInURL(_ int, _ http.Header, v any) bool {
+	switch grant := v.(type) {
+	case core.MembershipGrant:
+		return grant.SignInURL != ""
+	case *core.MembershipGrant:
+		return grant != nil && grant.SignInURL != ""
+	}
+	return false
+}
+
+func setsSessionCookie(code int, header http.Header, _ any) bool {
+	if !successAnswer(code, header, nil) {
+		return false
+	}
+	for _, line := range header.Values("Set-Cookie") {
+		if strings.HasPrefix(line, dashboardSessionCookie+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func carriesInstallationURL(_ int, _ http.Header, v any) bool {
+	result, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	_, present := result["installation_url"]
+	return present
+}
+
+func carriesAuthorizationCode(_ int, _ http.Header, v any) bool {
+	result, ok := v.(map[string]string)
+	if !ok {
+		return false
+	}
+	target, err := url.Parse(result["redirect_to"])
+	if err != nil {
+		// An unreadable target is treated as carrying a code.
+		return result["redirect_to"] != ""
+	}
+	return target.Query().Has("code")
+}
+
+// compressAPIJSON mounts the /v1 response adapter.
+func compressAPIJSON(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		adapter := &apiResponseWriter{base: w, request: r}
+		next.ServeHTTP(adapter.wrapped(), r)
+	})
+}
+
+// apiResponseWriter passes every write through unchanged. Only beginJSON
+// can place a gzip writer in front of the base writer, and only for the one
+// JSON body writeJSON then encodes and ends.
+type apiResponseWriter struct {
+	base        http.ResponseWriter
+	request     *http.Request
+	wroteHeader bool
+}
+
+// wrapped exposes Flusher and Hijacker only when the base writer does, so a
+// handler's type assertion sees the capabilities it saw before.
+func (w *apiResponseWriter) wrapped() http.ResponseWriter {
+	_, flusher := w.base.(http.Flusher)
+	_, hijacker := w.base.(http.Hijacker)
+	switch {
+	case flusher && hijacker:
+		return apiFlushHijacker{w}
+	case flusher:
+		return apiFlusher{w}
+	case hijacker:
+		return apiHijacker{w}
+	default:
+		return w
+	}
+}
+
+func (w *apiResponseWriter) Header() http.Header { return w.base.Header() }
+
+func (w *apiResponseWriter) WriteHeader(code int) {
+	if code >= 200 || code == http.StatusSwitchingProtocols {
+		w.wroteHeader = true
+	}
+	w.base.WriteHeader(code)
+}
+
+func (w *apiResponseWriter) Write(body []byte) (int, error) {
+	w.wroteHeader = true
+	return w.base.Write(body)
+}
+
+func (w *apiResponseWriter) ReadFrom(source io.Reader) (int64, error) {
+	w.wroteHeader = true
+	if readerFrom, ok := w.base.(io.ReaderFrom); ok {
+		return readerFrom.ReadFrom(source)
+	}
+	return io.Copy(writerOnly{w.base}, source)
+}
+
+// Unwrap lets http.NewResponseController reach the base writer.
+func (w *apiResponseWriter) Unwrap() http.ResponseWriter { return w.base }
+
+func (w *apiResponseWriter) beginJSON(code int, v any) (io.Writer, func()) {
+	identity := func() (io.Writer, func()) { return w, func() {} }
+	if w.wroteHeader || w.request.Method == http.MethodHead || !statusCarriesBody(code) || code == http.StatusPartialContent {
+		return identity()
+	}
+	header := w.base.Header()
+	if header.Get("Content-Encoding") != "" {
+		return identity()
+	}
+	rule := apiCodingRules[w.request.Method+" "+routePattern(w.request)]
+	if rule.unchanged || (rule.freshSecret != nil && rule.freshSecret(code, header, v)) {
+		return identity()
+	}
+	addVary(header, "Accept-Encoding")
+	if !acceptsGzip(w.request.Header.Values("Accept-Encoding")) {
+		return identity()
+	}
+	header.Set("Content-Encoding", "gzip")
+	header.Del("Content-Length")
+	zw := gzipWriters.Get().(*gzip.Writer)
+	zw.Reset(w)
+	return zw, func() {
+		_ = zw.Close()
+		zw.Reset(io.Discard)
+		gzipWriters.Put(zw)
+	}
+}
+
+type apiFlusher struct{ *apiResponseWriter }
+
+func (w apiFlusher) Flush() { w.base.(http.Flusher).Flush() }
+
+type apiHijacker struct{ *apiResponseWriter }
+
+func (w apiHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.base.(http.Hijacker).Hijack()
+}
+
+type apiFlushHijacker struct{ *apiResponseWriter }
+
+func (w apiFlushHijacker) Flush() { w.base.(http.Flusher).Flush() }
+
+func (w apiFlushHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return w.base.(http.Hijacker).Hijack()
+}
+
+var gzipWriters = sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }}
+
+func routePattern(r *http.Request) string {
+	if routeContext := chi.RouteContext(r.Context()); routeContext != nil {
+		return routeContext.RoutePattern()
+	}
+	return ""
+}
+
+// statusCarriesBody reports whether a status can carry a body: 1xx, 204,
+// 205, and 304 cannot.
+func statusCarriesBody(code int) bool {
+	return code >= 200 && code != http.StatusNoContent && code != http.StatusResetContent && code != http.StatusNotModified
+}
+
+// addVary merges token into the Vary header without erasing other tokens.
+func addVary(header http.Header, token string) {
+	for _, line := range header.Values("Vary") {
+		for _, existing := range strings.Split(line, ",") {
+			existing = strings.TrimSpace(existing)
+			if existing == "*" || strings.EqualFold(existing, token) {
+				return
+			}
+		}
+	}
+	header.Add("Vary", token)
+}
+
+// acceptsGzip negotiates gzip from every Accept-Encoding field (RFC 9110,
+// section 12.5.3). Codings match case-insensitively and whole, so x-gzip is
+// not gzip. An explicit gzip with weight zero or an invalid weight refuses
+// gzip even when a duplicate or the wildcard offers it. A positive wildcard
+// offers gzip only when no gzip token is present. An explicit identity
+// weight above gzip's keeps identity, and a tie prefers gzip. Identity stays
+// the fallback when nothing is acceptable; no 406 is added.
+func acceptsGzip(fields []string) bool {
+	var gzipWeight, wildcardWeight, identityWeight float64
+	var gzipListed, gzipRefused, wildcardListed, identityListed bool
+	for _, field := range fields {
+		for _, member := range strings.Split(field, ",") {
+			member = strings.TrimSpace(member)
+			if member == "" {
+				continue
+			}
+			coding, parameters, _ := strings.Cut(member, ";")
+			coding = strings.ToLower(strings.TrimSpace(coding))
+			weight, valid := 1.0, true
+			if parameters != "" || strings.Contains(member, ";") {
+				weight, valid = parseCodingWeight(parameters)
+			}
+			switch coding {
+			case "gzip":
+				if !valid || weight == 0 {
+					gzipRefused = true
+					continue
+				}
+				gzipListed = true
+				gzipWeight = max(gzipWeight, weight)
+			case "*":
+				if valid && weight > 0 {
+					wildcardListed = true
+					wildcardWeight = max(wildcardWeight, weight)
+				}
+			case "identity":
+				if valid {
+					identityListed = true
+					identityWeight = max(identityWeight, weight)
+				}
+			}
+		}
+	}
+	if gzipRefused {
+		return false
+	}
+	weight := gzipWeight
+	if !gzipListed {
+		if !wildcardListed {
+			return false
+		}
+		weight = wildcardWeight
+	}
+	return !identityListed || identityWeight <= weight
+}
+
+// parseCodingWeight reads the single "q=" parameter of a coding. Any other
+// parameter, a second parameter, or a qvalue outside RFC 9110's grammar is
+// invalid.
+func parseCodingWeight(parameters string) (float64, bool) {
+	name, value, found := strings.Cut(strings.TrimSpace(parameters), "=")
+	if !found || strings.Contains(value, ";") || !strings.EqualFold(strings.TrimSpace(name), "q") {
+		return 0, false
+	}
+	value = strings.TrimSpace(value)
+	if len(value) == 0 || len(value) > 5 || (value[0] != '0' && value[0] != '1') {
+		return 0, false
+	}
+	if len(value) > 1 {
+		if value[1] != '.' {
+			return 0, false
+		}
+		for _, digit := range value[2:] {
+			if digit < '0' || digit > '9' || (value[0] == '1' && digit != '0') {
+				return 0, false
+			}
+		}
+	}
+	weight, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, false
+	}
+	return weight, true
 }

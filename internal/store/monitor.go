@@ -640,30 +640,15 @@ func DriftAmendmentVersion(drift monitor.Drift, current core.RequirementVersion)
 func (m *memory) MonitorStatus(ctx context.Context, enabled bool, now time.Time) (monitor.Status, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	workspace, ok := WorkspaceFromContext(ctx)
-	if !ok || workspace == "" {
-		return monitor.Status{}, ErrWorkspaceRequired
+	status, err := m.monitorStatusLocked(ctx, enabled, now)
+	if err != nil {
+		return monitor.Status{}, err
 	}
-	status := monitor.Status{WorkspaceID: workspace, Enabled: enabled}
-	status.Activity = append([]monitor.Activity(nil), m.monitorActivity[workspace]...)
-	prefix := workspace + "\x00"
-	var repositories []monitor.RepositoryStatus
-	for key, row := range m.monitorRepositories {
-		if strings.HasPrefix(key, prefix) {
-			repositories = append(repositories, row)
-		}
-	}
-	status.SetRepositories(repositories)
+	status.Activity = append([]monitor.Activity(nil), m.monitorActivity[status.WorkspaceID]...)
+	prefix := status.WorkspaceID + "\x00"
 	for key, record := range m.monitorObservations {
 		if strings.HasPrefix(key, prefix) {
 			status.Observations = append(status.Observations, record)
-		}
-	}
-	status.Drift = m.unresolvedDriftLocked(workspace)
-	status.DriftCount = len(status.Drift)
-	for _, drift := range status.Drift {
-		if age := now.Sub(drift.DetectedAt); age > status.OldestDriftAge {
-			status.OldestDriftAge = age
 		}
 	}
 	sort.Slice(status.Observations, func(i, j int) bool {
@@ -673,6 +658,150 @@ func (m *memory) MonitorStatus(ctx context.Context, enabled bool, now time.Time)
 		return status.Observations[i].CreatedAt.Before(status.Observations[j].CreatedAt)
 	})
 	return status, nil
+}
+
+// MonitorStatusPage counts the workspace's observations and activity and
+// copies only the requested page of each, newest first. Under the one read
+// lock it counts each history first and allocates no history data when the
+// offset reaches the count. Otherwise a bounded top-k pass keeps at most the
+// requested end, capped by the count, and the backing activity slice is never
+// sorted (component-monitor-drift; DEC-105(4)).
+func (m *memory) MonitorStatusPage(ctx context.Context, enabled bool, now time.Time, page monitor.StatusPageQuery) (monitor.Status, error) {
+	if err := page.Validate(); err != nil {
+		return monitor.Status{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	status, err := m.monitorStatusLocked(ctx, enabled, now)
+	if err != nil {
+		return monitor.Status{}, err
+	}
+	// Observations: count the workspace's keys, then select on keys. Every key
+	// is the workspace prefix and the identity, so the byte order of keys is
+	// the byte order of identities, and no identity string is built.
+	prefix := status.WorkspaceID + "\x00"
+	observationTotal := 0
+	for key := range m.monitorObservations {
+		if strings.HasPrefix(key, prefix) {
+			observationTotal++
+		}
+	}
+	type observationKey struct {
+		key       string
+		createdAt time.Time
+	}
+	selected := newestPage(observationTotal, page, func(visit func(observationKey)) {
+		for key, record := range m.monitorObservations {
+			if strings.HasPrefix(key, prefix) {
+				visit(observationKey{key: key, createdAt: record.CreatedAt})
+			}
+		}
+	}, func(a, b observationKey) bool {
+		// The order of monitor.NewerObservation.
+		if !a.createdAt.Equal(b.createdAt) {
+			return a.createdAt.After(b.createdAt)
+		}
+		return a.key > b.key
+	})
+	status.Observations = make([]monitor.ObservationRecord, 0, len(selected))
+	for _, item := range selected {
+		status.Observations = append(status.Observations, m.monitorObservations[item.key])
+	}
+	// Activity: the slice length is the count, and selection keeps indexes.
+	activity := m.monitorActivity[status.WorkspaceID]
+	indexes := newestPage(len(activity), page, func(visit func(int)) {
+		for i := range activity {
+			visit(i)
+		}
+	}, func(a, b int) bool { return monitor.NewerActivity(activity[a], activity[b]) })
+	status.Activity = make([]monitor.Activity, 0, len(indexes))
+	for _, i := range indexes {
+		status.Activity = append(status.Activity, activity[i])
+	}
+	status.SetHistoryTotals(observationTotal, len(activity))
+	return status, nil
+}
+
+// monitorStatusLocked reads the parts of a status outside the history pages:
+// the repository rows and every unresolved drift with its count and oldest
+// age. The caller holds the memory store read lock.
+func (m *memory) monitorStatusLocked(ctx context.Context, enabled bool, now time.Time) (monitor.Status, error) {
+	workspace, ok := WorkspaceFromContext(ctx)
+	if !ok || workspace == "" {
+		return monitor.Status{}, ErrWorkspaceRequired
+	}
+	status := monitor.Status{WorkspaceID: workspace, Enabled: enabled}
+	prefix := workspace + "\x00"
+	var repositories []monitor.RepositoryStatus
+	for key, row := range m.monitorRepositories {
+		if strings.HasPrefix(key, prefix) {
+			repositories = append(repositories, row)
+		}
+	}
+	status.SetRepositories(repositories)
+	status.Drift = m.unresolvedDriftLocked(workspace)
+	status.DriftCount = len(status.Drift)
+	for _, drift := range status.Drift {
+		if age := now.Sub(drift.DetectedAt); age > status.OldestDriftAge {
+			status.OldestDriftAge = age
+		}
+	}
+	return status, nil
+}
+
+// newestPage returns items [offset, offset+limit) of total items in the order
+// newer defines, newest first. It checks the offset against total before it
+// allocates anything: an offset at or past total returns nil and never calls
+// each. Otherwise each visits every item once, and a min-heap whose root is
+// the oldest kept item keeps at most offset+limit of them, capped by total,
+// so it never holds or sorts all of them. The bounds never overflow.
+func newestPage[T any](total int, page monitor.StatusPageQuery, each func(visit func(T)), newer func(a, b T) bool) []T {
+	if page.Offset >= total {
+		return nil
+	}
+	end := total
+	if page.Limit < total-page.Offset {
+		end = page.Offset + page.Limit
+	}
+	kept := make([]T, 0, end)
+	// older(i, j) orders the heap by position: the root is the oldest kept item.
+	older := func(i, j int) bool { return newer(kept[j], kept[i]) }
+	down := func(i int) {
+		for {
+			least := i
+			if left := 2*i + 1; left < len(kept) && older(left, least) {
+				least = left
+			}
+			if right := 2*i + 2; right < len(kept) && older(right, least) {
+				least = right
+			}
+			if least == i {
+				return
+			}
+			kept[i], kept[least] = kept[least], kept[i]
+			i = least
+		}
+	}
+	each(func(item T) {
+		if len(kept) < end {
+			kept = append(kept, item)
+			for i := len(kept) - 1; i > 0; {
+				parent := (i - 1) / 2
+				if !older(i, parent) {
+					break
+				}
+				kept[i], kept[parent] = kept[parent], kept[i]
+				i = parent
+			}
+			return
+		}
+		if newer(item, kept[0]) {
+			kept[0] = item
+			down(0)
+		}
+	})
+	sort.Slice(kept, func(i, j int) bool { return newer(kept[i], kept[j]) })
+	return kept[page.Offset:end]
 }
 
 func (m *memory) ListUnresolvedDrift(ctx context.Context) ([]monitor.Drift, error) {

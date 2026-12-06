@@ -8,27 +8,38 @@ import { completeActivityFor } from './bounded-detail'
 // (catalogue.go, choices.go), chosen from the activity fixture the page was
 // served. The dashboard itself never makes these decisions.
 
-type ChoiceSpec = [id: string, label: string, method: string, path: string]
+// Each choice carries the server's own effect sentence (choices.go), so a
+// surface that prints an effect prints the server's words, not the label.
+type ChoiceSpec = [id: string, label: string, method: string, path: string, effect: string]
 
 const review: ChoiceSpec[] = [
-  ['approve', 'Approve', 'POST', '/v1/tasks/{id}/review'],
-  ['redirect', 'Redirect', 'POST', '/v1/tasks/{id}/review'],
-  ['reject', 'Reject', 'POST', '/v1/tasks/{id}/review'],
+  ['approve', 'Approve', 'POST', '/v1/tasks/{id}/review', 'Accepts the gate.'],
+  ['redirect', 'Redirect', 'POST', '/v1/tasks/{id}/review', 'Sends the task back with guidance.'],
+  ['reject', 'Reject', 'POST', '/v1/tasks/{id}/review', 'Closes the task.'],
 ]
+export const startOverEffect =
+  "Cancels this task and creates a new task with a new branch. Conveyor also tries to close this task's open pull request."
+export const stalledRecoverEffect =
+  'Puts this work order back in the queue. Keeps this task, its branch, and any existing pull request.'
+export const parkedRecoverEffect = 'Puts this task back in the queue. Keeps its branch and any existing pull request.'
+// A stall on a running task: the server refuses redispatch ("task is already
+// active") and change_policy (no recovery refusal), so Recover and Start over
+// are the choices it offers.
 const stalledChoices: ChoiceSpec[] = [
-  ['recover', 'Recover', 'POST', '/v1/work-orders/{order_id}/recover'],
-  ['redispatch', 'Redispatch', 'POST', '/v1/tasks/{id}/redispatch'],
+  ['recover', 'Recover', 'POST', '/v1/work-orders/{order_id}/recover', stalledRecoverEffect],
+  ['start_over', 'Start over', 'POST', '/v1/tasks/{id}/restart', startOverEffect],
 ]
 
 const catalogue: Record<string, { label: string; summary: string; question?: string; choices: ChoiceSpec[] }> = {
   terminal: { label: 'Finished', summary: 'This task is finished.', choices: [] },
   parked: {
-    label: 'Parked',
+    label: 'Decide on a parked task',
     summary: 'This task is parked.',
     question: 'Put it back, or close it?',
     choices: [
-      ['recover', 'Recover', 'POST', '/v1/tasks/{id}/redispatch'],
-      ['close', 'Close', 'POST', '/v1/tasks/{id}/close'],
+      ['recover', 'Recover', 'POST', '/v1/tasks/{id}/redispatch', parkedRecoverEffect],
+      ['close', 'Close', 'POST', '/v1/tasks/{id}/close', 'Closes the task.'],
+      ['start_over', 'Start over', 'POST', '/v1/tasks/{id}/restart', startOverEffect],
     ],
   },
   plan_approval: {
@@ -42,9 +53,9 @@ const catalogue: Record<string, { label: string; summary: string; question?: str
     summary: 'Implementation asked to revise the plan.',
     question: 'Accept the revised plan?',
     choices: [
-      ['approve_revision', 'Approve revision', 'POST', '/v1/tasks/{id}/review'],
-      ['decline', 'Decline', 'POST', '/v1/tasks/{id}/review'],
-      ['reject', 'Reject', 'POST', '/v1/tasks/{id}/review'],
+      ['approve_revision', 'Approve revision', 'POST', '/v1/tasks/{id}/review', 'Accepts the revised plan.'],
+      ['decline', 'Decline', 'POST', '/v1/tasks/{id}/review', 'Sends the revision back with direction.'],
+      ['reject', 'Reject', 'POST', '/v1/tasks/{id}/review', 'Closes the task.'],
     ],
   },
   merge_approval: {
@@ -52,8 +63,8 @@ const catalogue: Record<string, { label: string; summary: string; question?: str
     summary: 'The reviewed branch is waiting for merge approval.',
     question: 'Approve the merge?',
     choices: [
-      ['approve', 'Approve', 'POST', '/v1/tasks/{id}/review'],
-      ['request_changes', 'Request changes', 'POST', '/v1/tasks/{id}/request-changes'],
+      ['approve', 'Approve', 'POST', '/v1/tasks/{id}/review', 'Approves the merge.'],
+      ['request_changes', 'Request changes', 'POST', '/v1/tasks/{id}/request-changes', 'Sends the branch back.'],
     ],
   },
   review_bounce_limit: {
@@ -66,16 +77,24 @@ const catalogue: Record<string, { label: string; summary: string; question?: str
   merge_conflict: {
     label: 'Merge conflict',
     summary: 'Automatic conflict fixes are exhausted.',
-    choices: [['fix_merge_conflict', 'Fix merge conflict', 'POST', '/v1/tasks/{id}/merge-conflict-fix']],
+    choices: [
+      [
+        'fix_merge_conflict',
+        'Fix merge conflict',
+        'POST',
+        '/v1/tasks/{id}/merge-conflict-fix',
+        'Dispatches a conflict-fix order.',
+      ],
+    ],
   },
   check_hold: {
     label: 'Checks hold the merge',
     summary: 'A failed check holds the merge of the approved head.',
     question: 'Rerun the failed check on GitHub, merge the approved head anyway, request changes, or close?',
     choices: [
-      ['merge', 'Merge', 'POST', '/v1/tasks/{id}/merge'],
-      ['request_changes', 'Request changes…', 'POST', '/v1/tasks/{id}/request-changes'],
-      ['close', 'Close…', 'POST', '/v1/tasks/{id}/close'],
+      ['merge', 'Merge', 'POST', '/v1/tasks/{id}/merge', 'Merges the approved head.'],
+      ['request_changes', 'Request changes…', 'POST', '/v1/tasks/{id}/request-changes', 'Sends the branch back.'],
+      ['close', 'Close…', 'POST', '/v1/tasks/{id}/close', 'Closes the task.'],
     ],
   },
   merge_execution: {
@@ -83,9 +102,9 @@ const catalogue: Record<string, { label: string; summary: string; question?: str
     summary: 'The merge gate is on and the branch is ready to merge.',
     question: 'Merge this branch?',
     choices: [
-      ['merge', 'Merge', 'POST', '/v1/tasks/{id}/merge'],
-      ['request_changes', 'Request changes', 'POST', '/v1/tasks/{id}/request-changes'],
-      ['close', 'Close', 'POST', '/v1/tasks/{id}/close'],
+      ['merge', 'Merge', 'POST', '/v1/tasks/{id}/merge', 'Merges the approved head.'],
+      ['request_changes', 'Request changes', 'POST', '/v1/tasks/{id}/request-changes', 'Sends the branch back.'],
+      ['close', 'Close', 'POST', '/v1/tasks/{id}/close', 'Closes the task.'],
     ],
   },
   merging: { label: 'Merging', summary: 'Conveyor is merging this branch.', choices: [] },
@@ -123,6 +142,14 @@ const catalogue: Record<string, { label: string; summary: string; question?: str
     choices: [],
   },
   stalled: { label: 'Stalled', summary: 'This order cannot be claimed.', choices: stalledChoices },
+  // The stall reasons of catalogue.go the fixtures reach. The reason code
+  // stays in details.stall_reason.
+  'stalled:retry_suppressed': {
+    label: 'Needs recovery',
+    summary: 'Automatic retries for this work order are paused.',
+    choices: stalledChoices,
+  },
+  'stalled:timed_out': { label: 'Timed out', summary: 'The execution deadline passed.', choices: stalledChoices },
   blocked: { label: 'Blocked', summary: 'This task is waiting on another task.', choices: [] },
   // The factory's own working row, and an agent's when its stage is unknown.
   working: { label: 'Working', summary: 'An agent is working on this task.', choices: [] },
@@ -196,7 +223,10 @@ function orderKind(item: ActivityItem): { kind: string; order?: WorkOrder } | un
     return undefined
   }
   if (paused.next_retry_at && !paused.retry_suppressed) return { kind: 'retrying', order: paused }
-  if (paused.last_failure_message === 'operator checkpoint reached') return { kind: 'agent_question', order: paused }
+  // Row 9 takes a checkpoint only with its decision request (project.go); a
+  // checkpoint without one is a retry-suppressed stall.
+  if (paused.last_failure_message === 'operator checkpoint reached' && paused.checkpoint?.decision_request?.trim())
+    return { kind: 'agent_question', order: paused }
   if (paused.stage === 'verify' && paused.checkpoint?.verification)
     return { kind: 'verification_disposition', order: paused }
   return { kind: 'stalled', order: paused }
@@ -261,13 +291,21 @@ export function projectNextAction(item: ActivityItem): NextAction {
       variant = proposals.size > 0 ? 'agent_question:cited_revisions' : 'agent_question:revision_needed'
     }
   }
+  if (kind === 'stalled' && order) {
+    // stall.go's precedence: retry suppression before a timed-out state.
+    const reason = order.retry_suppressed ? 'retry_suppressed' : order.state === 'timed_out' ? 'timed_out' : ''
+    if (reason) {
+      details.stall_reason = reason
+      variant = `stalled:${reason}`
+    }
+  }
   const entry = catalogue[variant]
   const agentWorking = kind === 'working' && order?.state === 'claimed'
   const summary = (agentWorking && order && workingByStage[order.stage]) || entry.summary
-  const choices: NextActionChoice[] = entry.choices.map(([id, label, method, path]) => ({
+  const choices: NextActionChoice[] = entry.choices.map(([id, label, method, path, effect]) => ({
     id,
     label,
-    effect: label,
+    effect,
     method,
     path: path.replace('{id}', task.id).replace('{order_id}', order?.id ?? ''),
     capability: '',

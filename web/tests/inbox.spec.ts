@@ -2,6 +2,7 @@ import { expect, type Locator, type Page, type Request, type Route } from '@play
 import { installBoundedDetail, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
+import { parkedRecoverEffect, startOverEffect } from './helpers/next-action-stub'
 import { controlWorkspaceChanges } from './helpers/workspace-changes'
 import { fixStatus, fixTask, report as reportFixture } from './reports-fixtures'
 
@@ -308,8 +309,8 @@ async function select(page: Page, text: string | RegExp) {
   return decisionDetail(page)
 }
 
-test('bands render in server order with the decision detail the server states', async ({ page }) => {
-  await serve(page, decisionsFixture())
+test('bands render in server order with the decision detail the server states', async ({ page }, testInfo) => {
+  const harness = await serve(page, decisionsFixture())
   await page.goto('/w/demo/inbox')
 
   await expect(decisionRows(page)).toHaveCount(3)
@@ -381,6 +382,98 @@ test('bands render in server order with the decision detail the server states', 
   const mid = await select(page, 'Mid item without a deadline')
   await expect(mid.locator('[data-context-heading]')).toHaveText('Latest review')
   await expect(mid.locator('[data-next-action-deadline]')).toHaveCount(0)
+
+  // A parked decision prints the Recover and Start over effects under its
+  // footer row before a click, and each button points at its effect. No title
+  // carries a method or route: Close keeps only its effect (AC-1.9, AC-2.1;
+  // component-next-action invariants 17, 41). With CONVEYOR_SCREENSHOT_DIR
+  // set, the detail is captured at 375 px and at a desktop width.
+  const parkedChoice = (id: string, label: string, effect: string, path: string, capability: string) => ({
+    id,
+    label,
+    effect,
+    method: 'POST',
+    path: `/v1/tasks/T-parked/${path}`,
+    capability,
+    allowed: true,
+  })
+  const parkedAction = {
+    kind: 'parked',
+    label: 'Decide on a parked task',
+    actor: 'operator',
+    judgment: true,
+    summary: 'This task is parked.',
+    deadline: null,
+  }
+  harness.fixture.items.push({
+    band: 'decisions',
+    task: task('T-parked', 'Parked after triage', 'parked'),
+    next_action: parkedAction,
+  })
+  harness.fixture.actions['T-parked'] = {
+    ...parkedAction,
+    question: 'Put it back, or close it?',
+    if_ignored: 'It stays parked.',
+    choices: [
+      parkedChoice('recover', 'Recover', parkedRecoverEffect, 'redispatch', 'recover_work'),
+      parkedChoice('close', 'Close', 'Closes the task.', 'close', 'operate_gates'),
+      parkedChoice('start_over', 'Start over', startOverEffect, 'restart', 'operate_gates'),
+    ],
+    details: { reason_code: 'triage.park' },
+  }
+  harness.fixture.activity = {
+    'T-parked': {
+      task: task('T-parked', 'Parked after triage', 'parked'),
+      // The bounded detail folds the park reason from this triage event.
+      events: [
+        {
+          id: 1,
+          task_id: 'T-parked',
+          kind: 'triage.completed',
+          actor_id: 'system',
+          actor_role: 'system',
+          payload: { route: 'parked', summary: 'The request names no repository to change.' },
+          at: proposedAt,
+        },
+      ],
+      jobs: [],
+      work_orders: [],
+      interventions: [],
+    },
+  }
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/w/demo/inbox')
+    const parked = await select(page, 'Parked after triage')
+    await expect(parked.locator('[data-park-reason]')).toContainText('The request names no repository to change.')
+    await expect(parked.locator('[data-choice-effect]')).toHaveText([
+      `Recover: ${parkedRecoverEffect}`,
+      `Start over: ${startOverEffect}`,
+    ])
+    await expect(parked.locator('[data-choice="recover"]')).toHaveAccessibleDescription(
+      `Recover: ${parkedRecoverEffect}`,
+    )
+    await expect(parked.locator('[data-choice="start_over"]')).toHaveAccessibleDescription(
+      `Start over: ${startOverEffect}`,
+    )
+    expect(
+      await parked
+        .locator('[data-choice]')
+        .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('title'))),
+    ).toEqual([null, 'Closes the task.', null])
+    await expectNoNextActionOmissions(parked, {
+      actor: 'operator',
+      sentences: ['Put it back, or close it?', 'It stays parked.'],
+      identifiers: ['/v1/tasks/T-parked', 'POST', 'triage.park'],
+    })
+    if (process.env.CONVEYOR_SCREENSHOT_DIR) {
+      const file = `inbox-parked-${width}.png`
+      await testInfo.attach(file, {
+        body: await page.screenshot({ path: `${process.env.CONVEYOR_SCREENSHOT_DIR}/${file}` }),
+        contentType: 'image/png',
+      })
+    }
+  }
 })
 
 test('a choice sends one request as stated, refetches the inbox and the badge, and the item leaves', async ({

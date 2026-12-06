@@ -4,7 +4,12 @@ import type { ActivityItem, TaskReviewSeatMetadata, TaskSummaries, WorkOrder } f
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
-import { serveNextActionsFromActivity } from './helpers/next-action-stub'
+import {
+  parkedRecoverEffect,
+  serveNextActionsFromActivity,
+  stalledRecoverEffect,
+  startOverEffect,
+} from './helpers/next-action-stub'
 
 // Task detail opens on its Timeline tab; pin it so a persisted Flow choice
 // can never hide the activity these cases check (component-web-task-surfaces,
@@ -23,6 +28,17 @@ const executionTitle = (page: Page) => nextActionBox(page).locator('#current-exe
 const checkpointProgress =
   'Choose whether the recovery should preserve the existing proposal or replace it with the newly confirmed lifecycle direction before implementation continues.'
 const detailRequestCounts = new Map<string, number>()
+// The free-form release reasons of the released implementation fixtures. An
+// ordinary release stores the agent's reason verbatim, so it can carry a
+// method, a route, and an order ID; a claim refusal names a raw account ID.
+const releaseReasons: Record<string, string> = {
+  'decision-blocker': 'DEC-2 is proposed but not confirmed.',
+  'operator-checkpoint': 'operator checkpoint reached',
+  'released-diagnostic': 'The request failed. POST /v1/work-orders/attempt-recovery-implement-1/recover returned 409.',
+  'claim-refused': 'task claim-refused is assigned to usr_hidden; only that assignee may claim its work orders',
+}
+const checkoutBlockedReason =
+  'checkout_blocked_dirty_primary: primary checkout has 77 pre-existing generated-dashboard changes'
 
 // The context a task carries. The proposal card is scoped by attachment as well
 // as origin, so which documents these name is what decides whether
@@ -82,7 +98,7 @@ function activity(taskId: string, overflowing: boolean, liveEventCount = 18) {
               ].join('\n\n')
             : '## Specification\n\nRegression marker at the bottom of the task content.'
   const reviewActivity =
-    taskId === 'attempt-recovery' || taskId === 'decision-blocker' || taskId === 'operator-checkpoint'
+    taskId === 'attempt-recovery' || taskId in releaseReasons
       ? {
           jobs: [],
           events: [
@@ -162,12 +178,7 @@ function activity(taskId: string, overflowing: boolean, liveEventCount = 18) {
               actor_role: 'runner' as const,
               payload: {
                 attempt_id: 'attempt-2',
-                reason:
-                  taskId === 'decision-blocker'
-                    ? 'DEC-2 is proposed but not confirmed.'
-                    : taskId === 'operator-checkpoint'
-                      ? 'operator checkpoint reached'
-                      : 'checkout_blocked_dirty_primary: primary checkout has 77 pre-existing generated-dashboard changes',
+                reason: releaseReasons[taskId] ?? checkoutBlockedReason,
                 outcome: 'released',
                 retry_suppressed: true,
               },
@@ -184,12 +195,7 @@ function activity(taskId: string, overflowing: boolean, liveEventCount = 18) {
               claimable: false,
               last_attempt_id: 'attempt-2',
               last_attempt_outcome: 'released',
-              last_failure_message:
-                taskId === 'decision-blocker'
-                  ? 'DEC-2 is proposed but not confirmed.'
-                  : taskId === 'operator-checkpoint'
-                    ? 'operator checkpoint reached'
-                    : 'checkout_blocked_dirty_primary: primary checkout has 77 pre-existing generated-dashboard changes',
+              last_failure_message: releaseReasons[taskId] ?? checkoutBlockedReason,
               last_failure_at: '2026-07-15T12:04:00Z',
               automatic_retry_count: 1,
               retry_suppressed: true,
@@ -2141,16 +2147,23 @@ test('recovery authorization refusal renders the API message instead of its JSON
   await expect(page.getByText(/\{"error":"workspace_not_found"/)).toHaveCount(0)
 })
 
-test('checkpoint recovery requires and submits operator direction', async ({ page }) => {
+test('checkpoint recovery requires and submits operator direction', async ({ page }, testInfo) => {
+  // The test walks a table of eight cards at two widths and twelve refused
+  // choices, so it takes the slow-test timeout under a loaded worker pool.
+  test.slow()
   let recoveryRequest = ''
   await page.route('**/v1/work-orders/*/recover*', async (route) => {
     recoveryRequest = route.request().postData() ?? ''
     await route.fulfill({ json: { id: 'operator-checkpoint-implement-1', state: 'queued', claimable: true } })
   })
   await page.goto('/w/demo/tasks/operator-checkpoint/full')
-  // A checkpoint without a decision request keeps the released wording
-  // (req-260820-394cac AC-1.3).
-  await expect(executionTitle(page)).toHaveText('Implementation paused — recovery needed')
+  // A checkpoint without a decision request is a retry-suppressed stall
+  // (req-260820-394cac AC-1.3). The server's summary is the card's only
+  // headline, so the card prints no generic paused title.
+  await expect(nextActionBox(page).getByRole('heading', { level: 2 })).toHaveText(
+    'Automatic retries for this work order are paused.',
+  )
+  await expect(executionTitle(page)).toHaveCount(0)
   await expect(page.getByText(/A decision is required before this work can continue/)).toBeVisible()
   await expect(page.getByText(/Recovery without direction will repeat the checkpoint/)).toBeVisible()
   const checkpointMessage = page.getByText('Agent checkpoint message').locator('..')
@@ -2165,6 +2178,581 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
   await action.click()
   await expect.poll(() => recoveryRequest).not.toBe('')
   await expect.poll(() => JSON.parse(recoveryRequest).direction).toBe('Proceed with the accepted amendment.')
+
+  // Each paused or parked card shows the server's badge and the stage once,
+  // the summary as its one headline, only the facts its cause adds, and the
+  // Recover and Start over effects before a click. No card text or tooltip
+  // carries an order ID, a reason code, a method, or a route
+  // (req-operator-next-action AC-1.7 to AC-1.9, AC-2.1, AC-7.1;
+  // component-next-action invariants 17, 33, 41; component-web-task-surfaces
+  // invariants 1, 2). With CONVEYOR_SCREENSHOT_DIR set, each card is captured
+  // at 375 px and at a desktop width.
+  const stalled = {
+    summary: 'Automatic retries for this work order are paused.',
+    recover: stalledRecoverEffect,
+    code: 'retry_suppressed',
+    route: '/v1/work-orders/',
+  }
+  const cards = [
+    {
+      task: 'operator-checkpoint',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'attempt-recovery-implement-1',
+      blocker: 'The latest attempt released the work before completion.',
+    },
+    // An ordinary release whose free-form reason names a method, a route, and
+    // the order ID: the blocker states the plain outcome instead.
+    {
+      task: 'released-diagnostic',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'attempt-recovery-implement-1',
+      blocker: 'The latest attempt released the work before completion.',
+      hidden: 'returned 409',
+    },
+    // A claim refusal whose assignee resolves to no name keeps its meaning
+    // without the raw account ID.
+    {
+      task: 'claim-refused',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'attempt-recovery-implement-1',
+      blocker: 'Assigned to another person — only they can pick this up.',
+      hidden: 'usr_hidden',
+    },
+    {
+      task: 'recovery',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Review',
+      order: 'recovery-review-1-seat-1',
+      blocker: 'The latest attempt failed before completion.',
+      hidden: 'harness exited',
+    },
+    {
+      task: 'timeout',
+      ...stalled,
+      label: 'Timed out',
+      summary: 'The execution deadline passed.',
+      code: 'timed_out',
+      stage: 'Review',
+      order: 'timeout-review',
+      blocker: 'The claim or execution window ended before completion.',
+    },
+    {
+      task: 'usage-suppressed',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'usage-suppressed-implement-1',
+      blocker: 'The provider usage or capacity limit stopped the last attempt.',
+      title: 'Provider limit reached',
+      next: 'Retry the implementation after the provider limit has cleared.',
+      hidden: 'harness exited',
+    },
+    {
+      task: 'checkout-blocked-recovery',
+      ...stalled,
+      label: 'Needs recovery',
+      stage: 'Implementation',
+      order: 'checkout-blocked-implement-1',
+      blocker: 'The primary checkout has pre-existing changes, so Conveyor left them untouched.',
+      title: 'Primary checkout needs attention',
+      next: 'Resolve the primary checkout changes, then retry the implementation.',
+      hidden: 'checkout_blocked_dirty_primary',
+    },
+    {
+      task: 'parked',
+      label: 'Decide on a parked task',
+      summary: 'This task is parked.',
+      recover: parkedRecoverEffect,
+      code: 'triage.park',
+      route: '/v1/tasks/parked/',
+    },
+  ]
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  for (const card of cards) {
+    for (const width of [375, 1280]) {
+      const name = `${card.task} at ${width} px`
+      await page.setViewportSize({ width, height: 900 })
+      await page.goto(`/w/demo/tasks/${card.task}/full`)
+      const box = nextActionBox(page)
+      await expect(box.getByRole('heading', { level: 2 }), name).toHaveText(card.summary)
+      await expect(box.getByText(card.label, { exact: true }), name).toHaveCount(1)
+      await expect(box.locator('[data-execution-stage]'), name).toHaveText(card.stage ? [card.stage] : [])
+      await expect(box.locator('[data-execution-status]'), name).toHaveCount(0)
+      expect(await box.evaluate((root, text) => root.textContent?.split(text).length, card.summary), name).toBe(2)
+      await expect(executionTitle(page), name).toHaveText(card.title ? [card.title] : [])
+      await expect(box.locator('dt', { hasText: /^Retry$/ }), name).toHaveCount(0)
+      await expect(box.locator('dt', { hasText: 'What to do next' }).locator('+ dd'), name).toHaveText(
+        card.next ? [card.next] : [],
+      )
+      if (card.blocker) {
+        const blocker = box.locator('dt', { hasText: 'Current blocker' }).locator('+ dd')
+        await expect(blocker, name).toHaveText(card.blocker)
+        const blockerBottom = (await blocker.boundingBox())?.y ?? Number.POSITIVE_INFINITY
+        const choicesTop = (await box.locator('[data-choice-row]').boundingBox())?.y ?? 0
+        expect(blockerBottom, `${name}: the blocker sits above the choices`).toBeLessThan(choicesTop)
+      }
+      const effects = box.locator('[data-choice-effect]')
+      await expect(effects, name).toHaveText([`Recover: ${card.recover}`, `Start over: ${startOverEffect}`])
+      for (const [id, effect] of [
+        ['recover', `Recover: ${card.recover}`],
+        ['start_over', `Start over: ${startOverEffect}`],
+      ]) {
+        const button = box.locator(`[data-choice="${id}"]`)
+        await expect(button, name).toHaveAccessibleDescription(effect)
+        expect(await button.getAttribute('title'), name).toBeNull()
+      }
+      const [recover, startOver] = [await effects.nth(0).boundingBox(), await effects.nth(1).boundingBox()]
+      if (width === 375) expect(startOver?.y, `${name}: the effects stack`).toBeGreaterThan(recover?.y ?? 0)
+      else expect(startOver?.y, `${name}: the effects sit side by side`).toBe(recover?.y)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), name).toBe(0)
+      await expectNoNextActionOmissions(box, {
+        identifiers: [card.order, card.code, card.route, 'POST', card.hidden],
+      })
+      if (shots) {
+        await page.evaluate(() => document.fonts.ready)
+        const file = `paused-card-${card.task}-${width}.png`
+        await testInfo.attach(file, {
+          body: await box.screenshot({ path: `${shots}/${file}` }),
+          contentType: 'image/png',
+        })
+      }
+    }
+  }
+  // A refused choice answers 409 with the route's refusal text, which can
+  // name the order or the task. The card states the refused condition in
+  // plain words, refetches, and sends the choice once (req-operator-next-action
+  // AC-1.4, AC-1.9; component-web-task-surfaces invariant 46). Recover on a
+  // stalled card posts to the work-order route; Recover on a parked card posts
+  // to the task redispatch route.
+  const order = 'attempt-recovery-implement-1'
+  const successor = 'attempt-recovery-implement-2'
+  // The store's exact refusals of a transition, with their allowed lists
+  // (core.ErrInvalidTransition).
+  const queuedRecoverRefusal =
+    'invalid task transition from "queued" with command "task.recover" (allowed: blueprint.close->closed, dispatch.fail_final->parked, dispatch.fail_retry->queued, dispatch.start->running, gate.spec->awaiting_human, merge.recover->merged, order.claim->running, plan.reroute->queued, refresh.recover->queued, task.cancel->closed, task.start_over->closed)'
+  const claimedRecoverRefusal =
+    'invalid work_order transition from "claimed" with command "order.recover" (allowed: claim.expire->queued, claim.preempt->queued, claim.release->queued, claim.renew->claimed, order.cancel->cancelled, order.stale->stale, order.timeout->timed_out, request_plan_revision->queued, submit_for_review->submitted, submit_review_verdict->completed, submit_risk_rating->completed, submit_spec->completed, submit_verification->completed)'
+  const workOrderRoute = '**/v1/work-orders/*/recover*'
+  const redispatchRoute = '**/v1/tasks/*/redispatch*'
+  // Each command a card choice applies, a source state core refuses it from
+  // (internal/core/lifecycle.go), the card sentence, and whether the
+  // refusal lists allowed transitions. The queued task.recover and the
+  // claimed order.recover rows use the store's exact text above.
+  const transitionRows: [string, string, string, string, boolean][] = [
+    ['task', 'task.recover', 'claiming', 'This task is still being taken in, so Conveyor cannot do this yet.', true],
+    ['task', 'task.recover', 'running', 'This task is already running.', true],
+    ['task', 'task.recover', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
+    ['task', 'task.recover', 'approved', 'This task is approved and waiting to merge.', true],
+    ['task', 'task.recover', 'merged', 'This task is already merged.', false],
+    ['task', 'task.recover', 'closed', 'This task is already closed.', false],
+    ['task', 'task.cancel', 'merged', 'This task is already merged.', false],
+    ['task', 'task.cancel', 'closed', 'This task is already closed.', false],
+    [
+      'task',
+      'intervention.redirect',
+      'claiming',
+      'This task is still being taken in, so Conveyor cannot do this yet.',
+      true,
+    ],
+    ['task', 'intervention.redirect', 'queued', 'This task is already in the queue.', true],
+    ['task', 'intervention.redirect', 'running', 'This task is already running.', true],
+    ['task', 'intervention.redirect', 'approved', 'This task is approved and waiting to merge.', true],
+    ['task', 'intervention.redirect', 'merged', 'This task is already merged.', false],
+    ['task', 'intervention.redirect', 'closed', 'This task is already closed.', false],
+    ['task', 'intervention.redirect', 'parked', 'This task is parked.', true],
+    ['task', 'refresh.review', 'claiming', 'This task is still being taken in, so Conveyor cannot do this yet.', true],
+    ['task', 'refresh.review', 'queued', 'This task is already in the queue.', true],
+    ['task', 'refresh.review', 'running', 'This task is already running.', true],
+    ['task', 'refresh.review', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
+    ['task', 'refresh.review', 'merged', 'This task is already merged.', false],
+    ['task', 'refresh.review', 'closed', 'This task is already closed.', false],
+    ['task', 'refresh.review', 'parked', 'This task is parked.', true],
+    ['task', 'intake.finalize', 'queued', 'This task is already in the queue.', true],
+    ['task', 'intake.finalize', 'running', 'This task is already running.', true],
+    ['task', 'intake.finalize', 'awaiting_human', 'This task is waiting for a decision from a person.', true],
+    ['task', 'intake.finalize', 'approved', 'This task is approved and waiting to merge.', true],
+    ['task', 'intake.finalize', 'merged', 'This task is already merged.', false],
+    ['task', 'intake.finalize', 'closed', 'This task is already closed.', false],
+    ['task', 'intake.finalize', 'parked', 'This task is parked.', true],
+    ['work_order', 'order.recover', 'queued', 'This work order is already in the queue.', true],
+    ['work_order', 'order.recover', 'submitted', 'This work order is already submitted for review.', true],
+    ['work_order', 'order.recover', 'completed', 'This work order is already finished.', false],
+    ['work_order', 'order.recover', 'cancelled', 'This work order was cancelled.', false],
+  ]
+  const refusals = [
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} is not released, expired, or retry-suppressed`,
+      reason: 'Conveyor can recover this work order only after it is released, expires, or has its retries paused.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered while task released-diagnostic awaits the pending plan-revision decision; use the plan-revision decision gate`,
+      reason: 'Conveyor cannot recover this work order while the task waits for a plan revision decision.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} changed during recovery`,
+      reason: 'The work order changed while Conveyor recovered it.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order}: resource not found`,
+      reason: 'Conveyor cannot find this work order or task.',
+    },
+    // The recovery guard both store backends run before the state check
+    // (store.WorkOrderRecoveryRefusal), and the rest of the recover route.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} was superseded by same-stage successor ${successor}`,
+      reason: 'A newer work order took over this stage.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because task released-diagnostic has advanced to review`,
+      reason: 'The task has moved past the stage of this work order, to review.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because task released-diagnostic has advanced to verify`,
+      reason: 'The task has moved past the stage of this work order, to verify.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because task released-diagnostic has passed the plan gate`,
+      reason: 'The task has moved past the plan stage of this work order.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify work order ${order} is superseded`,
+      reason: 'The task has moved past the verify stage of this work order.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered after its task reached the terminal task state`,
+      reason: 'The task is approved, merged, or closed, so this work order cannot be recovered.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered after its task reached the merge gate`,
+      reason: 'The task has reached the merge gate, so this work order cannot be recovered.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} cannot be recovered because stage triage is not a work-order stage`,
+      reason: 'This work order has a stage that Conveyor cannot recover.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: verify stage is off in task released-diagnostic's frozen policy`,
+      reason: 'The verify stage is off for this task.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: task released-diagnostic next_stage is review, not verify`,
+      reason: 'The task is no longer at the verify stage.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: the order has no head`,
+      reason: 'This verify order has no commit to verify.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order} cannot be claimed: order head ${'a'.repeat(40)} differs from the verify head ${'b'.repeat(40)}`,
+      reason: 'This verify order is for a different commit than the one to verify.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'decode plan-revision request for released-diagnostic: plan-revision gate is unreadable',
+      reason: 'Conveyor cannot read the plan revision request of this task.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'recovery request_id is required',
+      reason: 'The recovery request was incomplete.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'invalid work_order transition from "queued" with command "recover"',
+      reason: 'The current state of this task does not allow this choice.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task is already active',
+      reason: 'This task is already running, so Conveyor cannot put it back in the queue.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task stage is held by a work order; redispatch or recover the work order instead',
+      reason: 'A work order holds the stage of this task. Recover that work order instead.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task is waiting at the plan-revision decision gate; record the plan-revision decision instead',
+      reason: 'This task waits for a plan revision decision.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task has no decided next stage; record an explicit review redirect instead',
+      reason: 'This task has no next stage to go back to.',
+    },
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'invalid task transition from "parked" with command "task.recover"',
+      reason: 'The current state of this task does not allow this choice.',
+    },
+    // The shared decoder drops text that holds an angle bracket, such as a
+    // transition's allowed list; the card classifies the raw response first,
+    // so the condition is still named.
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'invalid task transition from "parked" with command "task.recover" (allowed: task.cancel->closed)',
+      reason: 'The current state of this task does not allow this choice.',
+    },
+    // A Redispatch that races a parked-to-queued move: the store refuses
+    // task.recover from queued and lists every allowed transition.
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: queuedRecoverRefusal,
+      reason: 'This task is already in the queue.',
+    },
+    // Every other source state core refuses each card command from names
+    // that state (round 6).
+    ...transitionRows
+      .filter(([space]) => space === 'task')
+      .map(([space, command, state, reason, allowed]) => ({
+        task: 'parked',
+        route: redispatchRoute,
+        body: `invalid ${space} transition from "${state}" with command "${command}"${allowed ? ' (allowed: task.cancel->closed)' : ''}`,
+        reason,
+      })),
+    {
+      task: 'parked',
+      route: redispatchRoute,
+      body: 'task is already terminal',
+      reason: 'This task is already closed or merged.',
+    },
+    // A refusal with no mapped condition keeps a plain generic reason.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `work order ${order} hit an unlisted refusal`,
+      reason: 'Conveyor refused this choice in the current state of the task. The card now shows that state.',
+    },
+    // Refusals the shared decoder drops on the recover route: a work-order
+    // transition with its allowed list, and a verify head mismatch whose
+    // long order ID and refresh suffix pass 240 characters.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: claimedRecoverRefusal,
+      reason: 'An agent is already working on this work order.',
+    },
+    ...transitionRows
+      .filter(([space]) => space === 'work_order')
+      .map(([space, command, state, reason, allowed]) => ({
+        task: 'released-diagnostic',
+        route: workOrderRoute,
+        body: `invalid ${space} transition from "${state}" with command "${command}"${allowed ? ' (allowed: order.cancel->cancelled)' : ''}`,
+        reason,
+      })),
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: `verify order ${order}-verify-attempt-0000000001 cannot be claimed: order head ${'a'.repeat(40)} differs from the verify head ${'b'.repeat(40)} (the refresh head, because approval_stale is set)`,
+      reason: 'This verify order is for a different commit than the one to verify.',
+    },
+    // Failures that are not refusals read by their kind, with no refetch.
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: 'internal server error',
+      status: 500,
+      reason: 'Conveyor could not record this choice because of a server error.',
+    },
+    {
+      task: 'released-diagnostic',
+      route: workOrderRoute,
+      body: '',
+      abort: true,
+      reason:
+        'Conveyor did not answer, so the choice may not have been recorded. Look at the task before you try again.',
+    },
+  ]
+  // Rows of one task share one page load; each click starts a fresh act.
+  let loaded = ''
+  for (const refusal of refusals as {
+    task: string
+    route: string
+    body: string
+    reason: string
+    status?: number
+    abort?: boolean
+  }[]) {
+    let posts = 0
+    await page.route(refusal.route, (route) => {
+      posts++
+      return refusal.abort
+        ? route.abort('failed')
+        : route.fulfill({ status: refusal.status ?? 409, body: `${refusal.body}\n` })
+    })
+    const refused = !refusal.abort && (refusal.status ?? 409) === 409
+    if (loaded !== refusal.task) {
+      await page.setViewportSize({ width: 1280, height: 900 })
+      await page.goto(`/w/demo/tasks/${refusal.task}/full`)
+      loaded = refusal.task
+    }
+    const box = nextActionBox(page)
+    await expect(box.locator('[data-choice="recover"]')).toBeEnabled()
+    const activityReads = detailRequestCounts.get(refusal.task) ?? 0
+    await box.locator('[data-choice="recover"]').click()
+    await expect(box.locator('p.text-failure'), refusal.body).toHaveText(refusal.reason)
+    await expect(box.locator('[data-choice-refusal] p').first(), refusal.body).toHaveText(
+      refused ? 'Conveyor refused Recover.' : 'Conveyor did not record Recover.',
+    )
+    // Only a 409 refetches the task (component-web-task-surfaces invariant 46).
+    if (refused)
+      await expect.poll(() => detailRequestCounts.get(refusal.task) ?? 0, refusal.body).toBeGreaterThan(activityReads)
+    expect(posts, refusal.body).toBe(1)
+    await expectNoNextActionOmissions(box, {
+      identifiers: [
+        order,
+        successor,
+        refusal.body,
+        'POST',
+        '/v1/',
+        'released-diagnostic awaits',
+        'a'.repeat(40),
+        'allowed:',
+        'transition',
+        'task.recover',
+        'order.recover',
+        'intervention.redirect',
+        'refresh.review',
+        'intake.finalize',
+        'task.cancel',
+        'internal server error',
+        'Failed to fetch',
+      ],
+    })
+    // With CONVEYOR_SCREENSHOT_DIR set, the first refusal of each route and
+    // the same-stage successor refusal are captured at 375 px and at a
+    // desktop width.
+    const shot =
+      refusal === refusals[0]
+        ? refusal.task
+        : refusal === refusals.find((row) => row.task === 'parked')
+          ? refusal.task
+          : refusal.body.includes('same-stage successor')
+            ? 'successor'
+            : ''
+    if (shots && shot) {
+      for (const width of [375, 1280]) {
+        await page.setViewportSize({ width, height: 900 })
+        const file = `refused-choice-${shot}-${width}.png`
+        await testInfo.attach(file, {
+          body: await box.screenshot({ path: `${shots}/${file}` }),
+          contentType: 'image/png',
+        })
+      }
+    }
+    await page.unroute(refusal.route)
+  }
+
+  // A newer order takes over: the 409 refetch shows it at work, so the card
+  // turns into the passive banner and the choice row unmounts. The plain
+  // reason stays under the banner, bound to the choice that was sent, and the
+  // page sent one POST.
+  let takeoverPosts = 0
+  let tookOver = false
+  await page.route(workOrderRoute, (route) => {
+    takeoverPosts++
+    tookOver = true
+    return route.fulfill({
+      status: 409,
+      body: `work order ${order} was superseded by same-stage successor ${successor}\n`,
+    })
+  })
+  await page.route('**/v1/tasks/released-diagnostic/activity*', (route) => {
+    if (!tookOver) return route.fallback()
+    const fixture = activity('released-diagnostic', false)
+    const [released] = fixture.work_orders ?? []
+    return route.fulfill({
+      json: {
+        ...fixture,
+        work_orders: [
+          {
+            ...released,
+            id: successor,
+            job_id: successor,
+            state: 'claimed',
+            last_attempt_outcome: undefined,
+            last_failure_message: undefined,
+            retry_suppressed: false,
+          },
+        ],
+      },
+    })
+  })
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/w/demo/tasks/released-diagnostic/full')
+  await nextActionBox(page).locator('[data-choice="recover"]').click()
+  const afterBanner = page.locator('[data-refusal-after-banner]')
+  await expect(afterBanner).toBeVisible()
+  await expect(page.locator('[data-choice="recover"]')).toHaveCount(0)
+  const notice = afterBanner.locator('[data-choice-refusal]')
+  await expect(notice.locator('p')).toHaveText([
+    'Conveyor refused Recover.',
+    'A newer work order took over this stage.',
+  ])
+  expect(takeoverPosts).toBe(1)
+  await expectNoNextActionOmissions(notice, {
+    identifiers: [order, successor, 'same-stage successor', 'superseded', 'POST', '/v1/'],
+  })
+  if (shots) {
+    for (const width of [375, 1280]) {
+      await page.setViewportSize({ width, height: 900 })
+      const file = `refused-choice-takeover-${width}.png`
+      await testInfo.attach(file, {
+        body: await afterBanner.screenshot({ path: `${shots}/${file}` }),
+        contentType: 'image/png',
+      })
+    }
+  }
 })
 
 // A released checkpoint order's report reads in its recovery card. The

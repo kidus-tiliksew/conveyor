@@ -234,6 +234,7 @@ function Kanban() {
           fallback={boardDefaultTaskFilter}
           className="min-w-0 flex-1"
           iconOnly
+          selection={arrival ?? filter}
         />
       </BoardToolbar>
       {error != null && !loadFailed && (
