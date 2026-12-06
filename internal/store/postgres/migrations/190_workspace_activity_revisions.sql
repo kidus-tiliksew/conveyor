@@ -114,25 +114,44 @@ CREATE OR REPLACE TRIGGER conveyor_activity_events_insert
 -- A jobs or task_specs row belongs to its task's workspace. The foreign keys
 -- to tasks do not cascade, so the task of a changed row still exists when
 -- the statement trigger runs. A task that does not resolve stops the write
--- rather than drop its scope. The read takes FOR KEY SHARE on the task row,
--- the lock a foreign-key check takes. A move of the task to another
--- workspace changes its (workspace_id, id) key and so takes FOR UPDATE on
--- the row. The lock orders the two writes. A child write that resolves
--- first holds the move back until the child commits. A child write that
--- comes after an open move waits for it and then reads the new workspace.
--- So a child write that keeps its task_id never stages a workspace the
--- task has already left. The lock is on a task row, not on a counter row,
--- so the counter locks stay at the commit flush.
-CREATE OR REPLACE FUNCTION conveyor_activity_task_workspace(row_task_id text) RETURNS text
+-- rather than drop its scope.
+--
+-- The read locks each parent task row FOR NO KEY UPDATE, in one statement
+-- and in bytewise task ID order. A move of a task to another workspace
+-- changes its (workspace_id, id) key and so needs FOR UPDATE on the row,
+-- which waits for this lock. A child write that resolves first holds the
+-- move back until the child commits, and a child write that comes after an
+-- open move waits for it and then reads the new workspace. So a child write
+-- that keeps its task_id never stages a workspace the task has already
+-- left. FOR NO KEY UPDATE is the lock the order claim and release paths
+-- take on the same row right after their jobs write, to refresh the task's
+-- activity columns. A weaker lock held from the jobs write until that
+-- refresh would let another claim pass its refresh and then block its
+-- FOR UPDATE on this transaction, while this transaction's refresh waits
+-- for it. The lock is on task rows, not on counter rows, so the counter
+-- locks stay at the commit flush.
+CREATE OR REPLACE FUNCTION conveyor_activity_task_workspaces(row_task_ids text[]) RETURNS SETOF text
 LANGUAGE plpgsql SET search_path FROM CURRENT AS $resolve$
 DECLARE
-    resolved text;
+    parent record;
+    resolved text[] := ARRAY[]::text[];
+    scopes text[] := ARRAY[]::text[];
+    unresolved text;
 BEGIN
-    SELECT t.workspace_id INTO resolved FROM tasks t WHERE t.id = row_task_id FOR KEY SHARE;
-    IF resolved IS NULL THEN
-        RAISE EXCEPTION 'activity revisions: task % of a covered row does not exist', row_task_id;
+    FOR parent IN
+        SELECT t.id, t.workspace_id FROM tasks t
+        WHERE t.id = ANY (row_task_ids)
+        ORDER BY t.id COLLATE "C"
+        FOR NO KEY UPDATE
+    LOOP
+        resolved := resolved || parent.id;
+        scopes := scopes || parent.workspace_id;
+    END LOOP;
+    SELECT x INTO unresolved FROM unnest(row_task_ids) AS x WHERE x <> ALL (resolved) LIMIT 1;
+    IF unresolved IS NOT NULL THEN
+        RAISE EXCEPTION 'activity revisions: task % of a covered row does not exist', unresolved;
     END IF;
-    RETURN resolved;
+    RETURN QUERY SELECT DISTINCT scope FROM unnest(scopes) AS scope;
 END
 $resolve$;
 
@@ -190,7 +209,7 @@ BEGIN
         -- scoped(%s) turns a row source into the counter keys it advances.
         scoped := CASE spec.scope
             WHEN 'workspace' THEN 'SELECT DISTINCT r.workspace_id FROM %s r'
-            WHEN 'task' THEN 'SELECT DISTINCT conveyor_activity_task_workspace(r.task_id) FROM (SELECT DISTINCT task_id FROM %s s) r'
+            WHEN 'task' THEN 'SELECT r.scope FROM conveyor_activity_task_workspaces(ARRAY(SELECT DISTINCT s.task_id FROM %s s)) AS r(scope)'
             WHEN 'member' THEN 'SELECT ''__global_users__''::text FROM %s r LIMIT 1'
         END;
         IF scoped IS NULL THEN

@@ -742,3 +742,96 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 		})
 	}
 }
+
+// TestActivityRevisionChildWriteLockOrderIntegration proves the parent-task
+// lock a jobs write takes for its scope adds no lock cycle with the order
+// claim and release paths, which take FOR NO KEY UPDATE on the task to
+// refresh its activity columns. A release updates its job and then
+// refreshes (worker.go). A claim of another order of the same task updates
+// its job, refreshes, and then reads the task FOR UPDATE
+// (work_orders_store.go). The release runs its job update first, the claim
+// runs until it waits, and then the release refreshes. A weaker lock held
+// from the release's job update would let the claim's refresh pass, block
+// its FOR UPDATE, and deadlock the release's refresh. Both must commit.
+func TestActivityRevisionChildWriteLockOrderIntegration(t *testing.T) {
+	f := newActivityRevisionFixture(t)
+	st, ctx := f.st, f.ctx
+	task := f.task(f.ws)
+	released, claimed := task+"-review-1", task+"-review-2"
+	for _, id := range []string{released, claimed} {
+		if err := st.CreateJob(ctx, core.Job{ID: id, TaskID: task, Stage: core.StageReview, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refresh := `SELECT id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`
+	release, err := st.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release.Rollback(ctx) //nolint:errcheck -- a no-op after the commit
+	if _, err = release.Exec(ctx, `UPDATE jobs SET state='pending',started_at=NULL,ended_at=NULL,updated_at=now() WHERE id=$1`, released); err != nil {
+		t.Fatal(err)
+	}
+	claimPID := make(chan uint32, 1)
+	claimDone := make(chan error, 1)
+	go func() {
+		claimDone <- func() error {
+			claim, err := st.pool.Begin(ctx)
+			if err != nil {
+				return err
+			}
+			defer claim.Rollback(ctx) //nolint:errcheck -- a no-op after the commit
+			claimPID <- claim.Conn().PgConn().PID()
+			for _, statement := range []struct {
+				sql  string
+				args []any
+			}{
+				{`UPDATE jobs SET state='running', updated_at=now() WHERE id=$1`, []any{claimed}},
+				{refresh, []any{f.ws, task}},
+				{`SELECT state FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, []any{f.ws, task}},
+			} {
+				if _, err := claim.Exec(ctx, statement.sql, statement.args...); err != nil {
+					return err
+				}
+			}
+			return claim.Commit(ctx)
+		}()
+	}()
+	pid := <-claimPID
+	// Let the claim run until it waits on a lock the release holds, or ends.
+	var claimErr error
+	claimEnded := false
+	deadline := time.Now().Add(10 * time.Second)
+	for !claimEnded {
+		select {
+		case claimErr = <-claimDone:
+			claimEnded = true
+			continue
+		default:
+		}
+		var waiting bool
+		if err = st.pool.QueryRow(ctx, `SELECT coalesce(bool_or(wait_event_type='Lock'), false) FROM pg_stat_activity WHERE pid=$1`, int32(pid)).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the claim never waited on the release")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	releaseErr := func() error {
+		if _, err := release.Exec(ctx, refresh, f.ws, task); err != nil {
+			return err
+		}
+		return release.Commit(ctx)
+	}()
+	if !claimEnded {
+		claimErr = <-claimDone
+	}
+	if releaseErr != nil || claimErr != nil {
+		t.Fatalf("release err=%v, claim err=%v; want both to commit", releaseErr, claimErr)
+	}
+	f.requireNoStaged()
+}
