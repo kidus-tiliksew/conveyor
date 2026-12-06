@@ -173,12 +173,14 @@ test.describe('screenshots of the Monitor page', () => {
   test.skip(!screenshotDir, 'CONVEYOR_SCREENSHOT_DIR is not set')
   test('renders the busy Monitor page at 375 px and 1440 px', async ({ browser, baseURL }) => {
     test.setTimeout(120_000)
-    for (const [name, width] of [
-      ['375', 375],
-      ['desktop', 1440],
+    // The page scrolls inside its own container, so each viewport is tall
+    // enough to hold the whole page down to the last observation row.
+    for (const [name, width, height] of [
+      ['375', 375, 2400],
+      ['desktop', 1440, 1500],
     ] as const) {
       await test.step(`${width} px`, async () => {
-        const context = await browser.newContext({ baseURL, viewport: { width, height: 900 } })
+        const context = await browser.newContext({ baseURL, viewport: { width, height } })
         const page = await context.newPage()
         await page.clock.setFixedTime(now)
         const server = await mockReportServer(page)
