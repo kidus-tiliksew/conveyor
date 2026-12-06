@@ -713,11 +713,20 @@ func TestActivityRevisionChildWriteRacesParentMoveIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer mover.Release()
 			moved := make(chan error, 1)
+			moverDone := make(chan struct{})
 			go func() {
+				defer close(moverDone)
 				_, err := mover.Exec(ctx, `UPDATE tasks SET workspace_id=$2 WHERE id=$1`, task, f.other)
 				moved <- err
+			}()
+			// The connection goes back to the pool only after the move
+			// returns. Ending the child write first lets a waiting move
+			// finish when the test stops early.
+			defer func() {
+				_ = child.Rollback(context.Background())
+				<-moverDone
+				mover.Release()
 			}()
 			if err = awaitLockWait(ctx, st, mover.Conn().PgConn().PID(), moved); err != nil {
 				t.Fatalf("the move did not wait for the open child write: %v", err)
@@ -800,29 +809,29 @@ func TestActivityRevisionChildWriteLockOrderIntegration(t *testing.T) {
 			return claim.Commit(ctx)
 		}()
 	}()
-	pid := <-claimPID
+	var pid uint32
+	select {
+	case pid = <-claimPID:
+	case err = <-claimDone:
+		if err != nil {
+			t.Fatalf("the claim failed before it was watched: %v", err)
+		}
+		// The claim already committed; its PID was sent first.
+		pid = <-claimPID
+		claimDone <- nil
+	}
 	// Let the claim run until it waits on a lock the release holds, or ends.
 	var claimErr error
 	claimEnded := false
-	deadline := time.Now().Add(10 * time.Second)
-	for !claimEnded {
-		select {
-		case claimErr = <-claimDone:
-			claimEnded = true
-			continue
-		default:
-		}
-		var waiting bool
-		if err = st.pool.QueryRow(ctx, `SELECT coalesce(bool_or(wait_event_type='Lock'), false) FROM pg_stat_activity WHERE pid=$1`, int32(pid)).Scan(&waiting); err != nil {
-			t.Fatal(err)
-		}
-		if waiting {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the claim never waited on the release")
-		}
-		time.Sleep(20 * time.Millisecond)
+	switch err = awaitLockWait(ctx, st, pid, claimDone); {
+	case err == nil:
+	case err == errEndedWithoutLockWait:
+		// The claim committed without waiting; its nil result is back on
+		// claimDone.
+	case errors.Is(err, errEndedWithoutLockWait):
+		claimEnded, claimErr = true, err
+	default:
+		t.Fatalf("watching the claim: %v", err)
 	}
 	releaseErr := func() error {
 		if _, err := release.Exec(ctx, refresh, f.ws, task); err != nil {
@@ -846,7 +855,7 @@ var errEndedWithoutLockWait = errors.New("the statement ended without waiting on
 // awaitLockWait returns nil once the backend pid is seen waiting on a heavy
 // lock. If done delivers first, it returns that result wrapped in
 // errEndedWithoutLockWait; a nil result is put back for the caller. It gives
-// up after ten seconds.
+// up after ten seconds, and each observation query ends by that deadline.
 func awaitLockWait(ctx context.Context, st *Store, pid uint32, done chan error) error {
 	deadline := time.Now().Add(10 * time.Second)
 	for {
@@ -860,7 +869,13 @@ func awaitLockWait(ctx context.Context, st *Store, pid uint32, done chan error) 
 		default:
 		}
 		var waiting bool
-		if err := st.pool.QueryRow(ctx, `SELECT coalesce(bool_or(wait_event_type='Lock'), false) FROM pg_stat_activity WHERE pid=$1`, int32(pid)).Scan(&waiting); err != nil {
+		queryCtx, cancel := context.WithDeadline(ctx, deadline)
+		err := st.pool.QueryRow(queryCtx, `SELECT coalesce(bool_or(wait_event_type='Lock'), false) FROM pg_stat_activity WHERE pid=$1`, int32(pid)).Scan(&waiting)
+		cancel()
+		if err != nil {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("no lock wait within ten seconds: %w", err)
+			}
 			return err
 		}
 		if waiting {
