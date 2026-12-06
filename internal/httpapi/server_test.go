@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -37,6 +39,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
@@ -6135,25 +6138,63 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			requireIdentityStream(t, h.handler, "/v1/tasks/compress-events/events/stream"+streamQuery(true))
 		}},
 		{"planning message and chat aliases", func(t *testing.T) {
+			// A real connection, with the planning agent held, keeps the
+			// handler open until the client has read the first frame.
 			st := store.NewMemory()
 			server := NewServer(st)
 			server.Workspace, server.BearerToken = "demo", "token"
-			server.Planning = &planning.Service{Store: st, Agent: planningHTTPAgent{output: `{"response_text":"Tell me the target repository.","tool_calls":[]}`}, Model: "planner", Prompt: planningHTTPPrompt}
-			handler := server.Handler()
+			agent := heldPlanningAgent{held: make(chan chan struct{})}
+			server.Planning = &planning.Service{Store: st, Agent: agent, Model: "planner", Prompt: planningHTTPPrompt}
+			live := httptest.NewServer(server.Handler())
+			defer live.Close()
+			client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
 			for _, alias := range []string{"messages", "chat"} {
-				pair := exchangeCodings(func(acceptEncoding string) *httptest.ResponseRecorder {
-					created := serveWith(handler, http.MethodPost, "/v1/planning-sessions", `{"title":"Plan"}`, bearer("token"))("")
+				for _, acceptEncoding := range []string{"", "gzip"} {
+					created := serveWith(live.Config.Handler, http.MethodPost, "/v1/planning-sessions", `{"title":"Plan"}`, bearer("token"))("")
 					var session struct {
 						ID string `json:"id"`
 					}
 					if err := json.Unmarshal(created.Body.Bytes(), &session); err != nil || session.ID == "" {
 						t.Fatalf("session = %s", created.Body)
 					}
-					return serveWith(handler, http.MethodPost, "/v1/planning-sessions/"+session.ID+"/"+alias, `{"message":{"role":"user","parts":[{"type":"text","text":"Plan retries."}]}}`, bearer("token"))(acceptEncoding)
-				})
-				requireIdentity(t, pair, http.StatusOK, false)
-				if !strings.HasPrefix(pair.gzip.Header().Get("Content-Type"), "text/event-stream") || pair.gzip.Header().Get("X-Vercel-AI-UI-Message-Stream") != "v1" || !pair.gzip.Flushed {
-					t.Fatalf("%s headers = %v flushed=%v", alias, pair.gzip.Header(), pair.gzip.Flushed)
+					request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, live.URL+"/v1/planning-sessions/"+session.ID+"/"+alias, strings.NewReader(`{"message":{"role":"user","parts":[{"type":"text","text":"Plan retries."}]}}`))
+					if err != nil {
+						t.Fatal(err)
+					}
+					request.Header.Set("Authorization", "Bearer token")
+					request.Header.Set("Content-Type", "application/json")
+					if acceptEncoding != "" {
+						request.Header.Set("Accept-Encoding", acceptEncoding)
+					}
+					response, err := client.Do(request)
+					if err != nil {
+						t.Fatal(err)
+					}
+					stream := bufio.NewReader(response.Body)
+					first, err := stream.ReadString('\n')
+					if err != nil || !strings.HasPrefix(first, `data: {"messageId":`) && !strings.HasPrefix(first, `data: {"type":"start"`) {
+						t.Fatalf("%s %q: first frame %q (%v)", alias, acceptEncoding, first, err)
+					}
+					// The agent has not returned, so the handler is still
+					// open while the client holds the first frame.
+					var release chan struct{}
+					select {
+					case release = <-agent.held:
+					case <-time.After(10 * time.Second):
+						t.Fatalf("%s %q: the planning turn never reached the agent", alias, acceptEncoding)
+					}
+					header := response.Header
+					if response.StatusCode != http.StatusOK || header.Get("Content-Encoding") != "" || varies(header) ||
+						header.Get("Content-Type") != "text/event-stream" || header.Get("Cache-Control") != "no-cache" ||
+						header.Get("X-Accel-Buffering") != "no" || header.Get("X-Vercel-AI-UI-Message-Stream") != "v1" {
+						t.Fatalf("%s %q: status=%d headers=%v", alias, acceptEncoding, response.StatusCode, header)
+					}
+					close(release)
+					rest, err := io.ReadAll(stream)
+					_ = response.Body.Close()
+					if err != nil || !strings.HasSuffix(string(rest), "data: [DONE]\n\n") || bytes.HasPrefix(rest, []byte{0x1f, 0x8b}) {
+						t.Fatalf("%s %q: rest of stream %q (%v)", alias, acceptEncoding, rest, err)
+					}
 				}
 			}
 		}},
@@ -6188,23 +6229,53 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 				t.Fatalf("download headers = %v body=%q", pair.gzip.Header(), pair.gzip.Body)
 			}
 			requireIdentity(t, exchangeCodings(serveWith(handler, http.MethodGet, "/v1/artifacts/missing", "", bearer("token"))), http.StatusNotFound, true)
+
+			// The verification evidence file download, with JSON evidence
+			// bytes: same status, bytes, and file headers with and without
+			// negotiation, and no gzip.
+			evidence := newVerificationEvidenceDownload(t)
+			download := func(target string) func(string) *httptest.ResponseRecorder {
+				return func(acceptEncoding string) *httptest.ResponseRecorder {
+					request := httptest.NewRequest(http.MethodGet, target, nil).WithContext(evidence.ctx)
+					request.Header.Set("X-Workspace-ID", "demo")
+					if acceptEncoding != "" {
+						request.Header.Set("Accept-Encoding", acceptEncoding)
+					}
+					response := httptest.NewRecorder()
+					evidence.handler.ServeHTTP(response, request)
+					return response
+				}
+			}
+			files := exchangeCodings(download(evidence.path))
+			requireIdentity(t, files, http.StatusOK, true)
+			for _, response := range []*httptest.ResponseRecorder{files.identity, files.gzip} {
+				got := response.Header()
+				if !bytes.Equal(response.Body.Bytes(), evidence.content) || varies(got) || got.Get("Content-Type") != "application/json" ||
+					got.Get("Content-Disposition") != "attachment" || got.Get("X-Content-Type-Options") != "nosniff" ||
+					got.Get("Cache-Control") != "no-store" || got.Get("Content-Length") != strconv.Itoa(len(evidence.content)) {
+					t.Fatalf("evidence download headers = %v body=%q", got, response.Body)
+				}
+			}
+			requireIdentity(t, exchangeCodings(download(evidence.path[:strings.LastIndex(evidence.path, "/")+1]+"foreign")), http.StatusNotFound, true)
 		}},
 		{"health, status-only, 1xx, 202 without body, 204, 205, 304, HEAD, redirects, pre-encoded bodies, and 206", func(t *testing.T) {
-			handler := NewServer(store.NewMemory()).Handler()
+			// Real status-only routes, read off the wire: zero body bytes,
+			// and offering gzip adds no length, coding, or variation.
+			real := httptest.NewServer(NewServer(store.NewMemory()).Handler())
+			defer real.Close()
 			for _, tc := range []struct{ method, target string }{
 				{http.MethodGet, "/healthz"}, {http.MethodHead, "/healthz"}, {http.MethodHead, "/v1/version"}, {http.MethodHead, "/"}, {http.MethodHead, jsFile},
 			} {
-				pair := exchangeCodings(serveWith(handler, tc.method, tc.target, "", nil))
-				requireIdentity(t, pair, pair.identity.Code, true)
-				if varies(pair.gzip.Header()) && tc.target == "/healthz" {
-					t.Fatalf("%s %s varies", tc.method, tc.target)
+				plain, offered := readWire(t, real, tc.method, tc.target, ""), readWire(t, real, tc.method, tc.target, "gzip")
+				requireSameWire(t, tc.method+" "+tc.target, offered, plain)
+				if len(offered.body) != 0 || offered.header.Get("Content-Length") != plain.header.Get("Content-Length") {
+					t.Fatalf("%s %s: %d body bytes, length %q", tc.method, tc.target, len(offered.body), offered.header.Get("Content-Length"))
 				}
 			}
-			// A writer fixture under the /v1 adapter covers the classes no
-			// real route produces on demand.
-			router := chi.NewRouter()
-			router.Route("/v1", func(r chi.Router) {
-				r.Use(compressAPIJSON)
+			// A writer fixture covers the classes no real route produces on
+			// demand. It is mounted twice: under the /v1 adapter, and bare as
+			// the baseline that main's behavior gives.
+			fixtureRoutes := func(r chi.Router) {
 				r.Get("/status/{code}", func(w http.ResponseWriter, r *http.Request) {
 					code, _ := strconv.Atoi(chi.URLParam(r, "code"))
 					writeJSON(w, code, map[string]string{"status": "fixture"})
@@ -6228,20 +6299,63 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 					w.WriteHeader(http.StatusOK)
 					writeJSON(w, http.StatusOK, map[string]string{"status": "fixture"})
 				})
+				r.Get("/empty/{code}", func(w http.ResponseWriter, r *http.Request) {
+					code, _ := strconv.Atoi(chi.URLParam(r, "code"))
+					w.WriteHeader(code)
+				})
+				r.Head("/head-json", func(w http.ResponseWriter, _ *http.Request) {
+					writeJSON(w, http.StatusOK, map[string]string{"status": "fixture"})
+				})
+				r.Head("/redirect", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/v1/version", http.StatusFound) })
+			}
+			router := chi.NewRouter()
+			router.Route("/v1", func(r chi.Router) {
+				r.Use(compressAPIJSON)
+				fixtureRoutes(r)
 			})
-			for _, code := range []int{http.StatusNoContent, http.StatusResetContent, http.StatusNotModified, http.StatusPartialContent} {
-				pair := exchangeCodings(serveWith(router, http.MethodGet, "/v1/status/"+strconv.Itoa(code), "", nil))
-				requireIdentity(t, pair, code, true)
-				if varies(pair.gzip.Header()) {
-					t.Fatalf("%d varies", code)
+			baselineRouter := chi.NewRouter()
+			baselineRouter.Route("/v1", fixtureRoutes)
+			adapted, baseline := httptest.NewServer(router), httptest.NewServer(baselineRouter)
+			defer adapted.Close()
+			defer baseline.Close()
+			// Each bodyless answer sends zero body bytes on the wire, and
+			// its status line and every header equal the bare baseline's,
+			// with and without gzip offered: no new length, coding, or
+			// variation.
+			for _, tc := range []struct{ method, target string }{
+				{http.MethodGet, "/v1/empty/202"},
+				{http.MethodGet, "/v1/empty/204"},
+				{http.MethodGet, "/v1/empty/205"},
+				{http.MethodGet, "/v1/empty/304"},
+				{http.MethodGet, "/v1/status/204"},
+				{http.MethodGet, "/v1/status/304"},
+				{http.MethodHead, "/v1/head-json"},
+				{http.MethodHead, "/v1/redirect"},
+			} {
+				for _, acceptEncoding := range []string{"", "gzip"} {
+					got := readWire(t, adapted, tc.method, tc.target, acceptEncoding)
+					requireSameWire(t, tc.method+" "+tc.target+" "+acceptEncoding, got, readWire(t, baseline, tc.method, tc.target, acceptEncoding))
+					if len(got.body) != 0 {
+						t.Fatalf("%s %s %q: %d body bytes on the wire: %q", tc.method, tc.target, acceptEncoding, len(got.body), got.body)
+					}
 				}
 			}
-			for _, target := range []string{"/v1/accepted", "/v1/redirect", "/v1/written-first"} {
-				pair := exchangeCodings(serveWith(router, http.MethodGet, target, "", nil))
-				requireIdentity(t, pair, pair.identity.Code, true)
-				if varies(pair.gzip.Header()) {
-					t.Fatalf("%s varies", target)
+			// Answers that carry a body without new gzip: a 206, a GET
+			// redirect's short note, a writeJSON 205 (net/http sends a 205
+			// body that a handler writes, as on main), and a body written
+			// after an explicit 200 header.
+			for _, target := range []string{"/v1/status/206", "/v1/redirect", "/v1/status/205", "/v1/written-first"} {
+				for _, acceptEncoding := range []string{"", "gzip"} {
+					got := readWire(t, adapted, http.MethodGet, target, acceptEncoding)
+					requireSameWire(t, target+" "+acceptEncoding, got, readWire(t, baseline, http.MethodGet, target, acceptEncoding))
+					if len(got.body) == 0 {
+						t.Fatalf("%s %q: no body", target, acceptEncoding)
+					}
 				}
+			}
+			partial := readWire(t, adapted, http.MethodGet, "/v1/status/206", "gzip")
+			if !strings.HasPrefix(partial.status, "HTTP/1.1 206") || partial.header.Get("Content-Range") != "" || !bytes.Contains(partial.body, []byte(`{"status":"fixture"}`)) {
+				t.Fatalf("206 answer = %q %v %q", partial.status, partial.header, partial.body)
 			}
 			encoded := exchangeCodings(serveWith(router, http.MethodGet, "/v1/pre-encoded", "", nil))
 			if encoded.gzip.Header().Get("Content-Encoding") != "br" || varies(encoded.gzip.Header()) || !bytes.Equal(encoded.gzip.Body.Bytes(), encoded.identity.Body.Bytes()) {
@@ -6380,4 +6494,139 @@ func (h *gitHubAppCompressionHarness) sessionProof(request *http.Request) {
 	request.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: h.session})
 	request.Header.Set("X-Conveyor-CSRF", "1")
 	request.Header.Set("Origin", oauthTestIssuer)
+}
+
+// wireAnswer is one answer read off a raw connection: the status line, the
+// header fields without Date, and every byte after the header block.
+type wireAnswer struct {
+	status string
+	header http.Header
+	body   []byte
+}
+
+// readWire sends one HTTP/1.1 request on its own connection and reads the
+// whole answer until the server closes it, so the body is the exact bytes
+// on the wire, chunk framing included.
+func readWire(t *testing.T, server *httptest.Server, method, target, acceptEncoding string) wireAnswer {
+	t.Helper()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	request := method + " " + target + " HTTP/1.1\r\nHost: wire.test\r\nConnection: close\r\n"
+	if acceptEncoding != "" {
+		request += "Accept-Encoding: " + acceptEncoding + "\r\n"
+	}
+	if _, err = io.WriteString(conn, request+"\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, body, found := bytes.Cut(raw, []byte("\r\n\r\n"))
+	if !found {
+		t.Fatalf("%s %s: no header block in %q", method, target, raw)
+	}
+	reader := textproto.NewReader(bufio.NewReader(bytes.NewReader(append(head, "\r\n\r\n"...))))
+	status, err := reader.ReadLine()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields, err := reader.ReadMIMEHeader()
+	if err != nil {
+		t.Fatal(err)
+	}
+	header := http.Header(fields)
+	header.Del("Date")
+	return wireAnswer{status: status, header: header, body: body}
+}
+
+// requireSameWire requires the same status line, headers, and body bytes,
+// with no coding and no Accept-Encoding variation.
+func requireSameWire(t *testing.T, name string, got, want wireAnswer) {
+	t.Helper()
+	if got.status != want.status || !reflect.DeepEqual(got.header, want.header) || !bytes.Equal(got.body, want.body) {
+		t.Fatalf("%s:\n got %q %v %q\nwant %q %v %q", name, got.status, got.header, got.body, want.status, want.header, want.body)
+	}
+	if got.header.Get("Content-Encoding") != "" || varies(got.header) {
+		t.Fatalf("%s: coding headers %v", name, got.header)
+	}
+}
+
+// heldPlanningAgent hands each turn's release channel to the test and
+// waits on it, so a planning stream stays open after its first frame.
+type heldPlanningAgent struct{ held chan chan struct{} }
+
+func (a heldPlanningAgent) Run(ctx context.Context, _ string, _ inprocess.Input) (inprocess.Result, error) {
+	release := make(chan struct{})
+	select {
+	case a.held <- release:
+	case <-ctx.Done():
+		return inprocess.Result{}, ctx.Err()
+	}
+	select {
+	case <-release:
+	case <-ctx.Done():
+		return inprocess.Result{}, ctx.Err()
+	}
+	return inprocess.Result{Output: `{"response_text":"Held turn complete.","tool_calls":[]}`}, nil
+}
+
+// verificationEvidenceDownload is a verification context with one evidence
+// item that links one JSON artifact, and an operator's request context.
+type verificationEvidenceDownload struct {
+	handler http.Handler
+	ctx     context.Context
+	path    string
+	content []byte
+}
+
+func newVerificationEvidenceDownload(t *testing.T) verificationEvidenceDownload {
+	t.Helper()
+	s, worker, id := verificationHTTPFixture(t)
+	b := s.Store.(store.Backend)
+	request := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(worker)
+	call := func(name string, args map[string]any) any {
+		t.Helper()
+		args["workspace_id"], args["work_order_id"], args["session_id"], args["client_token"] = "demo", id, "session", "token"
+		value, err := s.callMCPTool(request, name, args)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return value
+	}
+	snapshot := call("prepare_verification", map[string]any{"request_key": "prepare"}).(store.VerificationSnapshot)
+	contextID := snapshot.Contexts[0].ID
+	obligation := call("register_verification_obligation", map[string]any{"context_id": contextID, "obligation_id": "observe", "description": "Observe fixture", "sources": []any{map[string]any{"document_id": "req-fixture", "version": 1, "section_id": "REQ-1"}}, "observation_procedure": "Read fixture state", "contract": map[string]any{"id": "observe", "kind": "observation", "argv": []string{}, "cwd": ".", "timeout_seconds": 30, "stages": []string{"verify"}, "prerequisites": []any{}, "permissions": []any{}, "inputs": []any{}, "required_assertions": []string{}, "retry_policy": "safe_to_replay", "safety_basis": "read only", "operations": []any{}, "evidence_outputs": []any{map[string]any{"type": "operator_observation", "schema_version": 1, "minimum_items": 1}}, "supports": []any{}}}).(store.VerificationReceipt)
+	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest}
+	environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}
+	grantID := storetest.GrantVerificationFixture(t, b, worker, "verification-http", id, contextID, "grant", subject, nil)
+	run := call("start_verification_attempt", map[string]any{"grant_id": grantID, "effective_actions": []core.VerificationPermission{}, "coverage": store.VerificationCoverage{ObligationIDs: []string{"observe"}, Justification: "Fixture coverage", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Current observation", Subjects: []core.VerificationSubject{subject}}}}, "context_id": contextID, "start_key": "start", "subject": subject, "environment": environment, "effective_permissions": []any{}, "safe_inputs": map[string]any{}}).(store.VerificationReceipt)
+	content := []byte(`{"observed":"` + strings.Repeat("evidence value ", 64) + `"}`)
+	hash := fmt.Sprintf("%x", sha256.Sum256(content))
+	call("upload_verification_artifact", map[string]any{"context_id": contextID, "run_id": run.ID, "upload_id": "capture", "index": 0, "content": content})
+	call("upload_verification_artifact", map[string]any{"context_id": contextID, "run_id": run.ID, "upload_id": "capture", "finalize": map[string]any{"name": "capture.json", "content_type": "application/json", "size_bytes": len(content), "sha256": hash}})
+	order, err := s.Store.GetWorkOrder(worker, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	envelope := core.VerificationEvidence{SchemaVersion: 1, ID: "support", SubmissionKey: "support", Type: "state_observation", CapturedAt: at, CapturedBy: core.VerificationCaptureActor{Identity: "fixture", Kind: "tool", Version: "1", Attribution: "self_reported"}, WorkspaceID: "demo", TaskID: order.TaskID, WorkOrderID: id, WorkOrderAttemptID: order.AttemptID, ContextID: contextID, RunID: run.ID, Subject: subject, Revisions: snapshot.Contexts[0].Revisions, GoverningPins: snapshot.Contexts[0].GoverningPins, SafeInputs: map[string]json.RawMessage{}, Environment: environment, Artifacts: []core.VerificationArtifactReference{{ArtifactID: hash, SHA256: hash, MediaType: "application/json"}}, Payload: core.JSONPayload(core.StateObservationPayload{Target: "fixture", Method: "read", CapturedAt: at, Value: core.JSONPayload("observed")})}
+	call("submit_verification_evidence", map[string]any{"context_id": contextID, "run_id": run.ID, "submission_key": "support", "evidence": []core.VerificationEvidence{envelope}})
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	if _, err = b.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Test", Email: "owner@example.test", DisplayName: "Owner"}, "read-token"); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := b.VerifyPersonalAccessToken(ctx, "read-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := store.WithActor(store.WithCredential(ctx, core.AuthenticatedCredential{ID: "test", OwnerUserID: owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}), store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	if _, err = b.GrantWorkspaceRole(operator, owner.Email, "demo", core.WorkspaceRoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	return verificationEvidenceDownload{handler: s.Handler(), ctx: operator, path: "/v1/tasks/verification-http/verification/contexts/" + contextID + "/evidence/support/artifacts/" + hash, content: content}
 }
