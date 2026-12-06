@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 func TestCompactEventPayload(t *testing.T) {
@@ -48,5 +50,33 @@ func TestCompactEventPayload(t *testing.T) {
 				t.Fatalf("CompactEventPayload(%q, %s)=%s, want the stored bytes", tc.kind, stored, got)
 			}
 		})
+	}
+}
+
+func TestCompactTaskEventWindowOmitsSnapshotsAndMarksAudit(t *testing.T) {
+	// case: EVT-007
+	onlySnapshots := json.RawMessage(`{"governance_snapshot":{"a":1},"served_requirement_snapshot":{"b":2}}`)
+	window := TaskEventWindow{Events: []core.Event{
+		{ID: 1, Kind: "work_order.claimed", Payload: json.RawMessage(`{"id":"wo-1","governance_snapshot":{"a":1},"served_requirement_snapshot":[]}`)},
+		{ID: 2, Kind: "work_order.updated", Payload: onlySnapshots},
+		{ID: 3, Kind: "review.completed", Payload: json.RawMessage(`{"governance_snapshot":"kept"}`)},
+	}}
+	full := CompactTaskEventWindow(TaskEventWindowQuery{}, window)
+	if string(full.Events[0].Payload) != string(window.Events[0].Payload) || full.AuditKeysOmitted != nil {
+		t.Fatalf("default window compacted: %+v", full)
+	}
+	got := CompactTaskEventWindow(TaskEventWindowQuery{Compact: true}, window)
+	if bytes.Contains(got.Events[0].Payload, []byte("governance_snapshot")) || bytes.Contains(got.Events[0].Payload, []byte("served_requirement_snapshot")) {
+		t.Fatalf("compact payload=%s", got.Events[0].Payload)
+	}
+	if !got.AuditKeysOmitted[1] || !got.AuditKeysOmitted[2] {
+		t.Fatalf("audit omitted=%v", got.AuditKeysOmitted)
+	}
+	if string(got.Events[2].Payload) != `{"governance_snapshot":"kept"}` || got.AuditKeysOmitted[3] {
+		t.Fatalf("other kind payload=%s omitted=%v", got.Events[2].Payload, got.AuditKeysOmitted)
+	}
+	var empty map[string]any
+	if err := json.Unmarshal(got.Events[1].Payload, &empty); err != nil || len(empty) != 0 {
+		t.Fatalf("snapshot-only payload=%s", got.Events[1].Payload)
 	}
 }

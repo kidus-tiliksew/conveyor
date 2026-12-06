@@ -616,6 +616,21 @@ func (s *Store) ListEventPage(ctx context.Context, taskID string, page store.Pag
 	return store.EventPage{Events: events, Total: total}, nil
 }
 
+const eventPageRevisionSQL = `SELECT COUNT(*), COALESCE(MAX(e.id), 0) FROM events e
+		JOIN tasks t ON t.id = e.task_id
+		WHERE e.task_id = $1 AND t.workspace_id = $2`
+
+// EventPageRevision is the payload-free COUNT and MAX(id) for this task.
+// Postgres has no workspace_activity_revisions, so this still reads events.
+func (s *Store) EventPageRevision(ctx context.Context, taskID string) (store.EventPageRevision, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "EventPageRevision")
+	var revision store.EventPageRevision
+	if err := s.boundary.QueryRow(ctx, eventPageRevisionSQL, taskID, workspace(ctx)).Scan(&revision.Count, &revision.MaxID); err != nil {
+		return store.EventPageRevision{}, err
+	}
+	return revision, nil
+}
+
 // ListRecoveryActPage reads one page of the workspace's system recovery acts
 // with the count the query selects (component-next-action invariant 21).
 func (s *Store) ListRecoveryActPage(ctx context.Context, query store.RecoveryActQuery) (store.RecoveryActPage, error) {

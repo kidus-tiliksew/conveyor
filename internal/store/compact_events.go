@@ -27,16 +27,21 @@ var compactEventOmittedKeys = [...]string{"governance_snapshot", "served_require
 // a malformed payload, or an object holding neither key. Nested keys stay
 // (component-task-lifecycle invariant 51).
 func CompactEventPayload(kind string, payload json.RawMessage) json.RawMessage {
+	compact, _ := compactEventPayload(kind, payload)
+	return compact
+}
+
+func compactEventPayload(kind string, payload json.RawMessage) (json.RawMessage, bool) {
 	if !strings.HasPrefix(kind, compactEventKindPrefix) {
-		return payload
+		return payload, false
 	}
 	trimmed := bytes.TrimSpace(payload)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return payload
+		return payload, false
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(trimmed, &fields) != nil {
-		return payload
+		return payload, false
 	}
 	omitted := false
 	for _, key := range compactEventOmittedKeys {
@@ -46,13 +51,35 @@ func CompactEventPayload(kind string, payload json.RawMessage) json.RawMessage {
 		}
 	}
 	if !omitted {
-		return payload
+		return payload, false
 	}
 	compact, err := json.Marshal(fields)
 	if err != nil {
-		return payload
+		return payload, false
 	}
-	return compact
+	return compact, true
+}
+
+// CompactTaskEventWindow strips snapshot keys from returned payloads after
+// the window has already charged stored payload length.
+func CompactTaskEventWindow(q TaskEventWindowQuery, window TaskEventWindow) TaskEventWindow {
+	if !q.Compact {
+		return window
+	}
+	for i, event := range window.Events {
+		if window.OmittedPayloadBytes[event.ID] > 0 {
+			continue
+		}
+		compact, omitted := compactEventPayload(event.Kind, event.Payload)
+		window.Events[i].Payload = compact
+		if omitted {
+			if window.AuditKeysOmitted == nil {
+				window.AuditKeysOmitted = map[int64]bool{}
+			}
+			window.AuditKeysOmitted[event.ID] = true
+		}
+	}
+	return window
 }
 
 // ListCompactEvents is the volatile backend's compact ledger read: the

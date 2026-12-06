@@ -39,6 +39,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/releaseinfo"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -742,6 +743,7 @@ func (s *Server) requireMutationCapability(capability core.Capability) func(http
 			}
 			ctx := store.WithCredential(r.Context(), credential)
 			ctx = store.WithActor(ctx, store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser})
+			ctx = store.WithWorkspaceRoleMemo(ctx)
 			if workspaceID, scoped := store.WorkspaceFromContext(ctx); scoped && s.Workspaces != nil {
 				if s.Memberships == nil {
 					writeWorkspaceNotFound(w)
@@ -818,6 +820,7 @@ func (s *Server) withHumanCredential(w http.ResponseWriter, r *http.Request) (*h
 	}
 	ctx := store.WithCredential(r.Context(), credential)
 	ctx = store.WithActor(ctx, store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser})
+	ctx = store.WithWorkspaceRoleMemo(ctx)
 	return r.WithContext(ctx), true
 }
 
@@ -914,6 +917,7 @@ func (s *Server) requireMCPAuth(next http.Handler) http.Handler {
 			actor := store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser}
 			ctx := store.WithCredential(r.Context(), credential)
 			ctx = store.WithActor(ctx, actor)
+			ctx = store.WithWorkspaceRoleMemo(ctx)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -1719,19 +1723,55 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	page, err := s.Store.ListEventPage(r.Context(), chi.URLParam(r, "id"), listed.query())
-	if err != nil {
-		writeStoreFailure(w, r, err)
-		return
-	}
-	// This read may serve a row stored raw, so its text passes the redactor
-	// without rewriting the row (req-security-boundaries REQ-5). The paging
-	// headers go out only with the rows, so a failed read states no page.
 	redactor, err := s.mcpReadRedactor(r.Context())
 	if err != nil {
 		writeStoreFailure(w, r, err)
 		return
 	}
+	snap := redact.SnapshotOf(redactor)
+	if eventsETagProbe != nil {
+		eventsETagProbe()
+	}
+	var (
+		page        store.EventPage
+		etag        string
+		conditional bool
+	)
+	for range eventPageBindAttempts {
+		etag, conditional, err = s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed, snap)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		if conditional && !snap.Moved() && ifNoneMatchAdmits(r.Header.Values("If-None-Match"), etag) {
+			w.Header().Set("ETag", etag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if eventsPageBoundProbe != nil {
+			eventsPageBoundProbe()
+		}
+		page, err = s.Store.ListEventPage(r.Context(), chi.URLParam(r, "id"), listed.query())
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		if !conditional {
+			break
+		}
+		bound, boundConditional, err := s.eventsPageETag(r.Context(), chi.URLParam(r, "id"), listed, snap)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		if boundConditional && bound == etag {
+			break
+		}
+		etag = ""
+	}
+	// This read may serve a row stored raw, so its text passes the redactor
+	// without rewriting the row (req-security-boundaries REQ-5). The paging
+	// headers go out only with the rows, so a failed read states no page.
 	if err = s.annotateEventActorOwners(r.Context(), page.Events); err != nil {
 		writeStoreFailure(w, r, err)
 		return
@@ -1741,6 +1781,17 @@ func (s *Server) listEvents(w http.ResponseWriter, r *http.Request) {
 			writeStoreFailure(w, r, fmt.Errorf("event %d: %w", event.ID, err))
 			return
 		}
+	}
+	if eventsPageRenderedProbe != nil {
+		eventsPageRenderedProbe()
+	}
+	if snap.Moved() {
+		// A registry or event change after these bytes were rendered must not
+		// label them. A later conditional GET would keep the old text.
+		etag = ""
+	}
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 	listed.writeHeaders(w, page.Total)
 	writeJSON(w, http.StatusOK, page.Events)

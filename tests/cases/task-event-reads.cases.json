@@ -1,0 +1,342 @@
+{
+  "area": "task-event-reads",
+  "machines": {
+    "key-cache": {
+      "states": [
+        {"id": "empty", "label": "No cached key list"},
+        {"id": "fresh", "label": "Cached key list within TTL"},
+        {"id": "expired", "label": "Cached key list past 60s"}
+      ],
+      "transitions": [
+        {"from": "empty", "to": "fresh", "event": "load-ok"},
+        {"from": "fresh", "to": "empty", "event": "store-or-delete"},
+        {"from": "fresh", "to": "expired", "event": "ttl-elapse"},
+        {"from": "expired", "to": "fresh", "event": "load-ok"},
+        {"from": "expired", "to": "empty", "event": "load-fail"}
+      ]
+    },
+    "events-page": {
+      "states": [
+        {"id": "unknown", "label": "No page tag"},
+        {"id": "tagged", "label": "Events page has ETag"},
+        {"id": "not-modified", "label": "304 without event scan"}
+      ],
+      "transitions": [
+        {"from": "unknown", "to": "tagged", "event": "get-events"},
+        {"from": "tagged", "to": "not-modified", "event": "matching-if-none-match"},
+        {"from": "tagged", "to": "tagged", "event": "event-or-key-change"},
+        {"from": "tagged", "to": "unknown", "event": "redactor-fail"}
+      ]
+    },
+    "history-compact": {
+      "states": [
+        {"id": "full", "label": "History returns stored payloads"},
+        {"id": "compact", "label": "History omits snapshot keys"}
+      ],
+      "transitions": [
+        {"from": "full", "to": "compact", "event": "compact-true"}
+      ]
+    },
+    "role-memo": {
+      "states": [
+        {"id": "unread", "label": "No binding read this request"},
+        {"id": "cached", "label": "Role memoized on request"},
+        {"id": "next", "label": "Next request unread"}
+      ],
+      "transitions": [
+        {"from": "unread", "to": "cached", "event": "authorize"},
+        {"from": "cached", "to": "cached", "event": "authorize-again"},
+        {"from": "cached", "to": "next", "event": "new-request"}
+      ]
+    }
+  },
+  "cases": [
+    {
+      "id": "EVT-001",
+      "title": "Same-process invalidation of the cached key list",
+      "tier": "medium",
+      "given": "This process has a cached decrypted GitHub App key list from a prior redactor build.",
+      "when": "A GitHub App key is stored or deleted in this process.",
+      "then": "The cached key list is dropped before the next redactor build in this process.",
+      "why": "A key change in this process must not keep serving the previous decrypted list.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: cache decrypted GitHub App keys; stores bump process-local generation on StoreWorkspaceGitHubApp and DeleteWorkspaceGitHubApp success.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": ["store", "key-cache", "redactor"],
+        "setup": ["Cached key list is present in this process."],
+        "steps": [
+          {"actor": "store", "action": "Store or delete a workspace GitHub App key."},
+          {"actor": "key-cache", "action": "Drop the cached list and bump generation."},
+          {"actor": "redactor", "action": "Build from a fresh key load."}
+        ],
+        "asserts": [
+          {"text": "The next redactor build in this process does not reuse the dropped key list.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-002",
+      "title": "60-second other-process window",
+      "tier": "medium",
+      "given": "This process holds a cached GitHub App key list and no store or delete happened here.",
+      "when": "Another process changes a key, and this process builds a redactor before and after 60 seconds.",
+      "then": "This process may keep the cached list until 60 seconds elapse, then reloads.",
+      "why": "A push channel would need a new table, which this task forbids; the safety TTL is the other-process window.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: safety TTL is 60 seconds; another process sees a key change only when its TTL expires.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "state",
+        "machine": "key-cache",
+        "at": "fresh",
+        "event": "ttl-elapse",
+        "expect_state": "expired",
+        "asserts": [
+          {"text": "This process reloads the key list only after the 60-second TTL when it did not store or delete the key.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-003",
+      "title": "Fail-closed key load",
+      "tier": "medium",
+      "given": "The cached GitHub App key list has expired, or a decrypt fails while loading keys.",
+      "when": "A caller asks for a redactor.",
+      "then": "The read fails with the existing read-redaction error, serves no redactor, and does not serve a stale list after expiry. A decrypt error is still ErrGitHubAppKeyDecrypt.",
+      "why": "A refresh error must not keep redacting with expired keys.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: fail closed; a refresh error returns the existing read-redaction error and serves no redactor, including no stale list after expiry.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "state",
+        "machine": "key-cache",
+        "at": "expired",
+        "event": "load-fail",
+        "expect_state": "empty",
+        "asserts": [
+          {"text": "A failed refresh after expiry serves no cached redactor.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-004",
+      "title": "304 without an event scan",
+      "tier": "medium",
+      "given": "GET /v1/tasks/{id}/events has already returned an ETag for this page, and the redactor still builds.",
+      "when": "The client repeats the request with a matching If-None-Match.",
+      "then": "The response is 304. On SingleStore the handler does not query events_columnstore.",
+      "why": "The page tag is built from limit, offset, key-cache generation, registry revision, and the store revision, not by hashing the body.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: a matching tag returns 304 and does not query events_columnstore.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "state",
+        "machine": "events-page",
+        "at": "tagged",
+        "event": "matching-if-none-match",
+        "expect_state": "not-modified",
+        "asserts": [
+          {"text": "A matching If-None-Match returns 304 without scanning the event page.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-005",
+      "title": "A new event changing the page tag",
+      "tier": "medium",
+      "given": "GET /v1/tasks/{id}/events has an ETag for the current page.",
+      "when": "A new event is stored, or this process stores or deletes a GitHub App key, or the redactor registry revision changes.",
+      "then": "The next GET returns a different ETag. A redactor refresh error does not return 304.",
+      "why": "The tag must move when the page, the keys, or registered secrets change, and must not certify a body when redaction cannot be built.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: a new event, key store or delete, or registry revision changes the tag; a redactor refresh error does not return 304.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "state",
+        "machine": "events-page",
+        "at": "tagged",
+        "event": "event-or-key-change",
+        "expect_state": "tagged",
+        "asserts": [
+          {"text": "A new event, key store or delete, or registry revision changes the page tag.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-006",
+      "title": "Events route stays full",
+      "tier": "medium",
+      "given": "A task has work-order events whose stored payloads include governance_snapshot and served_requirement_snapshot.",
+      "when": "A client reads GET /v1/tasks/{id}/events.",
+      "then": "The response payloads stay full. The route has no compact query flag.",
+      "why": "component-task-lifecycle invariant 53 keeps ListEvents on that route; compact is history-only.",
+      "source": "Approved task 261205-65cd91 Risks: do not add compact=true on GET /v1/tasks/{id}/events. Compact flag is history-only.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": ["client", "events-route"],
+        "setup": ["A work-order event stores both snapshot keys."],
+        "steps": [
+          {"actor": "client", "action": "GET /v1/tasks/{id}/events"},
+          {"actor": "events-route", "action": "Return ListEvents payloads as stored."}
+        ],
+        "asserts": [
+          {"text": "GET /v1/tasks/{id}/events still returns full payloads with no compact query flag.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-007",
+      "title": "Compact history omits the two snapshot keys and sets audit_available",
+      "tier": "medium",
+      "given": "A work-order event stored governance_snapshot and served_requirement_snapshot, including a payload that holds only those keys.",
+      "when": "A client reads GET /v1/tasks/{id}/history with compact=true.",
+      "then": "The page omits those two keys on work_order object payloads and still sets audit_available when those keys were stored.",
+      "why": "The timeline must fetch audit when SQL already stripped the keys, including a strip that leaves no keys.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: compact flag on the history window query only; renderTaskEventView sets audit_available when those keys were removed.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "state",
+        "machine": "history-compact",
+        "at": "full",
+        "event": "compact-true",
+        "expect_state": "compact",
+        "asserts": [
+          {"text": "Compact history omits the two snapshot keys and sets audit_available.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-008",
+      "title": "Audit route still returns the snapshots",
+      "tier": "medium",
+      "given": "A work-order event stored governance_snapshot and served_requirement_snapshot, and compact history omitted them.",
+      "when": "A client reads GET /v1/tasks/{id}/audit/event/{event_id}.",
+      "then": "The audit route returns the stored snapshot keys. Other event reads stay full.",
+      "why": "Audit is the full read; compact history must not change the audit selector.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: the audit route stays a full read.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": ["history", "audit-route"],
+        "setup": ["Compact history omitted the two snapshot keys."],
+        "steps": [
+          {"actor": "audit-route", "action": "GET /v1/tasks/{id}/audit/event/{event_id}"},
+          {"actor": "audit-route", "action": "Return the stored snapshot bodies."}
+        ],
+        "asserts": [
+          {"text": "The audit route still returns the snapshots.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-009",
+      "title": "One role binding read per request",
+      "tier": "medium",
+      "given": "A request calls AuthorizeWorkspace or AuthorizeWorkspaceCapabilities more than once for the same user and workspace.",
+      "when": "The request is still in flight.",
+      "then": "Those later calls run no binding query. The memo is keyed by user and workspace and dies with the request.",
+      "why": "requireWorkspaceCapability and handlers currently read the same binding twice.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: memoize the resolved workspace role on the request context.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "state",
+        "machine": "role-memo",
+        "at": "cached",
+        "event": "authorize-again",
+        "expect_state": "cached",
+        "asserts": [
+          {"text": "Two AuthorizeWorkspace or AuthorizeWorkspaceCapabilities calls for the same user and workspace in one request run one binding query.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-010",
+      "title": "Next request reads the binding again",
+      "tier": "medium",
+      "given": "A prior request memoized a workspace role on its context.",
+      "when": "A new request authorizes the same user and workspace.",
+      "then": "The new request reads live bindings. There is no cross-request role cache.",
+      "why": "Live verification says the next request reads live bindings.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: the memo dies with the request; do not add a cross-request role cache.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "state",
+        "machine": "role-memo",
+        "at": "cached",
+        "event": "new-request",
+        "expect_state": "next",
+        "asserts": [
+          {"text": "The next request reads the binding again.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-011",
+      "title": "No history refetch on a non-event wake",
+      "tier": "medium",
+      "given": "The dashboard has loaded a task history page through use-task-history.",
+      "when": "The window focuses, the client reconnects, an interval fires, or the task stream invalidates other queries.",
+      "then": "use-task-history does not refetch that page.",
+      "why": "Existing use-task-history behavior already skips those wakes; this task documents it and does not change web unless a mock asserts omitted keys.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: use-task-history already skips refetch on focus, reconnect, interval, and stream invalidation. Leave that behavior.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": ["use-task-history", "network"],
+        "setup": ["A history page is loaded while its disclosure is open."],
+        "steps": [
+          {"actor": "use-task-history", "action": "Receive focus, reconnect, interval, or stream invalidation."},
+          {"actor": "network", "action": "Issue no history refetch."}
+        ],
+        "asserts": [
+          {"text": "use-task-history does not refetch on focus, reconnect, interval, or stream invalidation.", "polarity": "must"}
+        ]
+      }
+    },
+    {
+      "id": "EVT-012",
+      "title": "No request from a closed disclosure",
+      "tier": "medium",
+      "given": "A task history or audit disclosure is closed.",
+      "when": "The task page remains mounted.",
+      "then": "The closed disclosure issues no history or audit request.",
+      "why": "History mounts only while open; audit queries are enabled only by an open disclosure.",
+      "source": "Approved task 261205-65cd91 Changes and ownership: document existing use-task-history behavior; do not change web unless a mock asserts omitted keys.",
+      "status": "approved",
+      "approved_at": "2026-12-05",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": ["disclosure", "network"],
+        "setup": ["The history or audit disclosure is closed."],
+        "steps": [
+          {"actor": "disclosure", "action": "Remain closed on the mounted task page."},
+          {"actor": "network", "action": "Issue no request for that disclosure."}
+        ],
+        "asserts": [
+          {"text": "A closed disclosure issues no history or audit request.", "polarity": "must"}
+        ]
+      }
+    }
+  ]
+}

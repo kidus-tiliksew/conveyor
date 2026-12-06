@@ -68,6 +68,9 @@ type TaskEventWindowQuery struct {
 	Limit        int
 	MaxBytes     int
 	PayloadLimit int
+	// Compact projects work_order object payloads without the two snapshot
+	// keys after charging stored payload length. Default remains full.
+	Compact bool
 }
 
 // TaskEventWindow holds events ordered by ascending (At, ID). More reports that
@@ -79,6 +82,9 @@ type TaskEventWindow struct {
 	Events              []core.Event
 	More                bool
 	OmittedPayloadBytes map[int64]int
+	// AuditKeysOmitted is set when Compact removed governance_snapshot or
+	// served_requirement_snapshot, including a strip that leaves no keys.
+	AuditKeysOmitted map[int64]bool
 }
 
 // MatchesKind reports whether kind passes the query's kind filter.
@@ -262,5 +268,9 @@ func (m *memory) ReadTaskEventWindow(ctx context.Context, q TaskEventWindowQuery
 		return TaskEventWindow{}, ErrTaskEventHistoryChanged
 	}
 	sort.Slice(candidates.events, func(i, j int) bool { return first(candidates.events[i], candidates.events[j]) })
-	return BudgetTaskEventWindow(q, boundary, candidates.events)
+	window, err := BudgetTaskEventWindow(q, boundary, candidates.events)
+	if err != nil {
+		return window, err
+	}
+	return CompactTaskEventWindow(q, window), nil
 }

@@ -1,8 +1,11 @@
 package storetest
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +86,66 @@ func runListPages(t *testing.T, x Fixture) {
 		requireOK(t, err)
 		if past.Total != len(whole) || len(past.Events) != 0 {
 			t.Fatalf("past-the-end page = %+v", past)
+		}
+	})
+
+	t.Run("compact window and revision", func(t *testing.T) {
+		reviser, ok := st.(store.EventPageReviser)
+		if !ok {
+			t.Fatal("event page revision is required")
+		}
+		before, err := reviser.EventPageRevision(ctx, task.ID)
+		requireOK(t, err)
+		payload := json.RawMessage(`{"id":"wo-1","governance_snapshot":{"notes":["secret"]},"served_requirement_snapshot":[{"id":"req-1"}]}`)
+		requireOK(t, st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "work_order.claimed", ActorID: "dispatcher", ActorRole: core.ActorSystem,
+			At: now.Add(time.Minute), Payload: payload,
+		}))
+		after, err := reviser.EventPageRevision(ctx, task.ID)
+		requireOK(t, err)
+		if after.Count != before.Count+1 || after.MaxID <= before.MaxID {
+			t.Fatalf("revision after append = %+v, before %+v", after, before)
+		}
+		query := store.TaskEventWindowQuery{TaskID: task.ID, Limit: 50, MaxBytes: store.TaskEventWindowMaxBytes}
+		full, err := st.ReadTaskEventWindow(ctx, query)
+		requireOK(t, err)
+		compact, err := st.ReadTaskEventWindow(ctx, store.TaskEventWindowQuery{TaskID: task.ID, Limit: 50, MaxBytes: store.TaskEventWindowMaxBytes, Compact: true})
+		requireOK(t, err)
+		if !reflect.DeepEqual(eventIDs(full.Events), eventIDs(compact.Events)) {
+			t.Fatalf("compact membership %v, full %v", eventIDs(compact.Events), eventIDs(full.Events))
+		}
+		var sawSnapshot bool
+		for _, event := range compact.Events {
+			if !strings.HasPrefix(event.Kind, "work_order.") {
+				continue
+			}
+			if strings.Contains(string(event.Payload), "governance_snapshot") || strings.Contains(string(event.Payload), "served_requirement_snapshot") {
+				t.Fatalf("compact payload=%s", event.Payload)
+			}
+			if !compact.AuditKeysOmitted[event.ID] {
+				t.Fatalf("audit metadata missing for %d", event.ID)
+			}
+			sawSnapshot = true
+		}
+		if !sawSnapshot {
+			t.Fatal("compact window omitted the snapshot event")
+		}
+		for _, event := range full.Events {
+			if event.Kind == "work_order.claimed" && !strings.Contains(string(event.Payload), "governance_snapshot") {
+				t.Fatalf("default read stripped snapshots: %s", event.Payload)
+			}
+		}
+		marker := strings.Repeat("S", 20000)
+		requireOK(t, st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "work_order.compact_budget", ActorID: "dispatcher", ActorRole: core.ActorSystem,
+			At: now.Add(2 * time.Minute), Payload: json.RawMessage(`{"kept":"index-field","governance_snapshot":"` + marker + `"}`),
+		}))
+		_, err = st.ReadTaskEventWindow(ctx, store.TaskEventWindowQuery{
+			TaskID: task.ID, Kind: "work_order.compact_budget", Limit: 1, MaxBytes: 4000, Compact: true,
+		})
+		var tooLarge *store.TaskEventTooLargeError
+		if !errors.As(err, &tooLarge) {
+			t.Fatalf("compact window charged compact length, err=%v", err)
 		}
 	})
 

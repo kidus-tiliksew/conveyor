@@ -86,7 +86,7 @@ func (s *Server) getTaskHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
-	for _, name := range []string{"selection", "limit", "cursor"} {
+	for _, name := range []string{"selection", "limit", "cursor", "compact"} {
 		if len(query[name]) > 1 {
 			writeTaskHistoryError(w, http.StatusBadRequest, taskHistoryErrorRequest, name+" may appear once")
 			return
@@ -149,6 +149,18 @@ func (s *Server) getTaskHistory(w http.ResponseWriter, r *http.Request) {
 	if selection == taskHistoryHuman {
 		read.Kinds = humanTimelineEventKinds
 	}
+	if query.Has("compact") {
+		switch query.Get("compact") {
+		case "true", "false":
+		default:
+			writeTaskHistoryError(w, http.StatusBadRequest, taskHistoryErrorRequest, "compact must be true or false")
+			return
+		}
+	}
+	// compact=false is not a second view. The renderer already drops the
+	// snapshots, so every history read, including a later index reread, stays
+	// on the compact projection.
+	read.Compact = true
 	read.Limit = limit
 	window, err := s.Store.ReadTaskEventWindow(ctx, read)
 	if err != nil {
@@ -263,7 +275,7 @@ func (s *Server) renderTaskEventWindow(ctx context.Context, read store.TaskEvent
 	}
 	rendered := make([]json.RawMessage, 0, len(window.Events))
 	for _, event := range window.Events {
-		view, err := renderTaskEventView(event, window.OmittedPayloadBytes[event.ID], full[event.ID])
+		view, err := renderTaskEventView(event, window.OmittedPayloadBytes[event.ID], full[event.ID], window.AuditKeysOmitted[event.ID])
 		if err != nil {
 			return nil, err
 		}
@@ -300,6 +312,7 @@ func (s *Server) omittedTaskEventPayloads(ctx context.Context, read store.TaskEv
 			// IDs are integers, so (at, id-1) is immediately before the event.
 			After: &store.TaskEventPosition{At: event.At, ID: event.ID - 1},
 			Limit: min(len(events)-i, store.TaskEventWindowMaxEvents), MaxBytes: store.TaskEventWindowMaxBytes,
+			Compact: true,
 		})
 		var tooLarge *store.TaskEventTooLargeError
 		if errors.As(err, &tooLarge) {
