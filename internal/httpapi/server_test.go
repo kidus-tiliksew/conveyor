@@ -6139,7 +6139,11 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 		}},
 		{"planning message and chat aliases", func(t *testing.T) {
 			// A real connection, with the planning agent held, keeps the
-			// handler open until the client has read the first frame.
+			// handler open until the client has read the first frame. Each
+			// exchange has a deadline that starts before the request, so a
+			// stopped flush fails in seconds, and each exchange cancels,
+			// closes its body, and frees the agent before the server stops,
+			// also after a failed assertion.
 			st := store.NewMemory()
 			server := NewServer(st)
 			server.Workspace, server.BearerToken = "demo", "token"
@@ -6148,53 +6152,64 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			live := httptest.NewServer(server.Handler())
 			defer live.Close()
 			client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
+			exchange := func(t *testing.T, alias, acceptEncoding string) {
+				created := serveWith(live.Config.Handler, http.MethodPost, "/v1/planning-sessions", `{"title":"Plan"}`, bearer("token"))("")
+				var session struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(created.Body.Bytes(), &session); err != nil || session.ID == "" {
+					t.Fatalf("session = %s", created.Body)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), streamExchangeDeadline)
+				defer cancel()
+				request, err := http.NewRequestWithContext(ctx, http.MethodPost, live.URL+"/v1/planning-sessions/"+session.ID+"/"+alias, strings.NewReader(`{"message":{"role":"user","parts":[{"type":"text","text":"Plan retries."}]}}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.Header.Set("Authorization", "Bearer token")
+				request.Header.Set("Content-Type", "application/json")
+				if acceptEncoding != "" {
+					request.Header.Set("Accept-Encoding", acceptEncoding)
+				}
+				response, err := client.Do(request)
+				if err != nil {
+					t.Fatalf("%s %q: no answer before the deadline: %v", alias, acceptEncoding, err)
+				}
+				defer response.Body.Close()
+				var release chan struct{}
+				defer func() {
+					if release != nil {
+						close(release)
+					}
+				}()
+				stream := bufio.NewReader(response.Body)
+				first, err := stream.ReadString('\n')
+				if err != nil || !strings.HasPrefix(first, `data: {"messageId":`) && !strings.HasPrefix(first, `data: {"type":"start"`) {
+					t.Fatalf("%s %q: first frame %q (%v)", alias, acceptEncoding, first, err)
+				}
+				// The agent has not returned, so the handler is still open
+				// while the client holds the first frame.
+				select {
+				case release = <-agent.held:
+				case <-ctx.Done():
+					t.Fatalf("%s %q: the planning turn never reached the agent: %v", alias, acceptEncoding, ctx.Err())
+				}
+				header := response.Header
+				if response.StatusCode != http.StatusOK || header.Get("Content-Encoding") != "" || varies(header) ||
+					header.Get("Content-Type") != "text/event-stream" || header.Get("Cache-Control") != "no-cache" ||
+					header.Get("X-Accel-Buffering") != "no" || header.Get("X-Vercel-AI-UI-Message-Stream") != "v1" {
+					t.Fatalf("%s %q: status=%d headers=%v", alias, acceptEncoding, response.StatusCode, header)
+				}
+				close(release)
+				release = nil
+				rest, err := io.ReadAll(stream)
+				if err != nil || !strings.HasSuffix(string(rest), "data: [DONE]\n\n") || bytes.HasPrefix(rest, []byte{0x1f, 0x8b}) {
+					t.Fatalf("%s %q: rest of stream %q (%v)", alias, acceptEncoding, rest, err)
+				}
+			}
 			for _, alias := range []string{"messages", "chat"} {
 				for _, acceptEncoding := range []string{"", "gzip"} {
-					created := serveWith(live.Config.Handler, http.MethodPost, "/v1/planning-sessions", `{"title":"Plan"}`, bearer("token"))("")
-					var session struct {
-						ID string `json:"id"`
-					}
-					if err := json.Unmarshal(created.Body.Bytes(), &session); err != nil || session.ID == "" {
-						t.Fatalf("session = %s", created.Body)
-					}
-					request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, live.URL+"/v1/planning-sessions/"+session.ID+"/"+alias, strings.NewReader(`{"message":{"role":"user","parts":[{"type":"text","text":"Plan retries."}]}}`))
-					if err != nil {
-						t.Fatal(err)
-					}
-					request.Header.Set("Authorization", "Bearer token")
-					request.Header.Set("Content-Type", "application/json")
-					if acceptEncoding != "" {
-						request.Header.Set("Accept-Encoding", acceptEncoding)
-					}
-					response, err := client.Do(request)
-					if err != nil {
-						t.Fatal(err)
-					}
-					stream := bufio.NewReader(response.Body)
-					first, err := stream.ReadString('\n')
-					if err != nil || !strings.HasPrefix(first, `data: {"messageId":`) && !strings.HasPrefix(first, `data: {"type":"start"`) {
-						t.Fatalf("%s %q: first frame %q (%v)", alias, acceptEncoding, first, err)
-					}
-					// The agent has not returned, so the handler is still
-					// open while the client holds the first frame.
-					var release chan struct{}
-					select {
-					case release = <-agent.held:
-					case <-time.After(10 * time.Second):
-						t.Fatalf("%s %q: the planning turn never reached the agent", alias, acceptEncoding)
-					}
-					header := response.Header
-					if response.StatusCode != http.StatusOK || header.Get("Content-Encoding") != "" || varies(header) ||
-						header.Get("Content-Type") != "text/event-stream" || header.Get("Cache-Control") != "no-cache" ||
-						header.Get("X-Accel-Buffering") != "no" || header.Get("X-Vercel-AI-UI-Message-Stream") != "v1" {
-						t.Fatalf("%s %q: status=%d headers=%v", alias, acceptEncoding, response.StatusCode, header)
-					}
-					close(release)
-					rest, err := io.ReadAll(stream)
-					_ = response.Body.Close()
-					if err != nil || !strings.HasSuffix(string(rest), "data: [DONE]\n\n") || bytes.HasPrefix(rest, []byte{0x1f, 0x8b}) {
-						t.Fatalf("%s %q: rest of stream %q (%v)", alias, acceptEncoding, rest, err)
-					}
+					exchange(t, alias, acceptEncoding)
 				}
 			}
 		}},
@@ -6369,7 +6384,9 @@ func TestHTTPResponseCompressionMatrix(t *testing.T) {
 			// is still eligible. A real connection separates the two.
 			live := httptest.NewServer(router)
 			defer live.Close()
-			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, live.URL+"/v1/early-hints", nil)
+			hintsCtx, cancelHints := context.WithTimeout(t.Context(), streamExchangeDeadline)
+			defer cancelHints()
+			request, err := http.NewRequestWithContext(hintsCtx, http.MethodGet, live.URL+"/v1/early-hints", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -6449,7 +6466,10 @@ func requireIdentityStream(t *testing.T, handler http.Handler, target string) {
 	server := httptest.NewServer(handler)
 	defer server.Close()
 	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
-	ctx, cancel := context.WithCancel(t.Context())
+	// The deadline starts before the request, so a lost ready flush fails
+	// in seconds. The deferred cancel and body close run before the server
+	// closes, also after a failed assertion.
+	ctx, cancel := context.WithTimeout(t.Context(), streamExchangeDeadline)
 	defer cancel()
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+target, nil)
 	if err != nil {
@@ -6459,7 +6479,7 @@ func requireIdentityStream(t *testing.T, handler http.Handler, target string) {
 	request.Header.Set("Accept-Encoding", "gzip")
 	response, err := client.Do(request)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%s: no answer before the deadline: %v", target, err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK || response.Header.Get("Content-Encoding") != "" || varies(response.Header) || !strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
@@ -6496,6 +6516,10 @@ func (h *gitHubAppCompressionHarness) sessionProof(request *http.Request) {
 	request.Header.Set("Origin", oauthTestIssuer)
 }
 
+// streamExchangeDeadline bounds each live-connection exchange of the
+// matrix, from before its request to its last read.
+const streamExchangeDeadline = 10 * time.Second
+
 // wireAnswer is one answer read off a raw connection: the status line, the
 // header fields without Date, and every byte after the header block.
 type wireAnswer struct {
@@ -6509,12 +6533,17 @@ type wireAnswer struct {
 // on the wire, chunk framing included.
 func readWire(t *testing.T, server *httptest.Server, method, target, acceptEncoding string) wireAnswer {
 	t.Helper()
-	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	// The deadline starts before the dial and bounds every read, and the
+	// deferred close runs before the server closes, also after a failure.
+	deadline := time.Now().Add(streamExchangeDeadline)
+	conn, err := (&net.Dialer{Deadline: deadline}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err = conn.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
 	request := method + " " + target + " HTTP/1.1\r\nHost: wire.test\r\nConnection: close\r\n"
 	if acceptEncoding != "" {
 		request += "Accept-Encoding: " + acceptEncoding + "\r\n"
