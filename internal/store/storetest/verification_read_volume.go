@@ -322,8 +322,11 @@ func runVerificationReconcilerReads(t *testing.T, x Fixture) {
 	probe, stop := probeVerificationReads(t)
 	defer stop()
 	reconcile := func() (due, bodies int) {
-		probe.reset()
-		requireOK(t, x.Backend.ReconcileVerificationDeliveries(v.ctx))
+		// A busy pass runs again, and each run counts its own reads.
+		requireOK(t, retryVerificationDeliveryBusy(v.ctx, func(ctx context.Context) error {
+			probe.reset()
+			return x.Backend.ReconcileVerificationDeliveries(ctx)
+		}))
 		return probe.rows(x.Workspace, store.VerificationReadDue), probe.rows(x.Workspace, store.VerificationReadBodies)
 	}
 	// The first pass settles every earlier case's due rows.
