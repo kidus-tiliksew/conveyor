@@ -181,6 +181,9 @@ func runNotificationPreferences(t *testing.T, x Fixture) {
 	if saved.UpdatedAt.Location() != time.UTC || saved.UpdatedAt.Nanosecond()%1000 != 0 {
 		t.Fatal("first save: updated_at must be UTC at microsecond precision")
 	}
+	// A copy by value, so a backend that changed a shared timestamp in
+	// place could not move the expected value with it.
+	firstUpdatedAt := *saved.UpdatedAt
 	got := read("read after first save", owner.ID)
 	if got.Version != 1 || got.UpdatedAt == nil || !got.UpdatedAt.Equal(*saved.UpdatedAt) || !sameNotificationPreferences(got, first) {
 		t.Fatalf("read after first save: version=%d same=%t", got.Version, sameNotificationPreferences(got, first))
@@ -203,8 +206,8 @@ func runNotificationPreferences(t *testing.T, x Fixture) {
 	if _, err := st.PutNotificationPreferences(ctx, owner.ID, -1, first); err == nil || errors.Is(err, store.ErrVersionConflict) {
 		t.Fatalf("negative version: refused=%t conflict=%t", err != nil, errors.Is(err, store.ErrVersionConflict))
 	}
-	if again := read("read after stale writes", owner.ID); again.Version != 1 || !sameNotificationPreferences(again, first) || again.UpdatedAt == nil || !again.UpdatedAt.Equal(*saved.UpdatedAt) {
-		t.Fatalf("stale writes changed the set: version=%d updated unchanged=%t", again.Version, again.UpdatedAt != nil && again.UpdatedAt.Equal(*saved.UpdatedAt))
+	if again := read("read after stale writes", owner.ID); again.Version != 1 || !sameNotificationPreferences(again, first) || again.UpdatedAt == nil || !again.UpdatedAt.Equal(firstUpdatedAt) {
+		t.Fatalf("stale writes changed the set: version=%d updated unchanged=%t", again.Version, again.UpdatedAt != nil && again.UpdatedAt.Equal(firstUpdatedAt))
 	}
 
 	// A replacement with no overrides clears them and advances by one.
