@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -237,4 +239,74 @@ func notificationFailureClass(err error) string {
 	default:
 		return "store_error"
 	}
+}
+
+// notificationPreferencePath is the one path of both notification
+// preference routes.
+const notificationPreferencePath = "/v1/me/notifications"
+
+// notificationLoggedHost replaces the caller's Host header in the access log
+// line of a notification preference request.
+const notificationLoggedHost = "conveyord"
+
+// notificationOriginalRequestKey carries the routed request past the access
+// logger, which sees only the guarded copy.
+type notificationOriginalRequestKey struct{}
+
+// notificationAccessLog wraps the router's access logger. A request to any
+// other path goes to logger exactly as before, so its access log line does
+// not change. A request to the notification preference path goes to logger
+// as a copy with fixed route fields: the method when it is GET or PUT and
+// OTHER otherwise, the host conveyord, the path with no query, and the
+// protocol version numbers. The copy's request ID, which the access line
+// prints and every later log line reads, is the one notificationLogRequestID
+// returns: an ID this server made, or the fixed label caller_supplied. The
+// routed request keeps its own method, host, URL, and headers, so routing,
+// session proof, and the response do not change.
+func notificationAccessLog(logger func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		unchanged := logger(next)
+		guarded := logger(http.HandlerFunc(func(w http.ResponseWriter, lr *http.Request) {
+			original, ok := lr.Context().Value(notificationOriginalRequestKey{}).(*http.Request)
+			if !ok {
+				original = lr
+			}
+			next.ServeHTTP(w, original.WithContext(lr.Context()))
+		}))
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != notificationPreferencePath {
+				unchanged.ServeHTTP(w, r)
+				return
+			}
+			guarded.ServeHTTP(w, notificationLoggedRequest(r))
+		})
+	}
+}
+
+// notificationLoggedRequest builds the guarded copy that the access logger
+// sees for a notification preference request.
+func notificationLoggedRequest(r *http.Request) *http.Request {
+	ctx := context.WithValue(r.Context(), middleware.RequestIDKey, notificationLogRequestID(r))
+	ctx = context.WithValue(ctx, notificationOriginalRequestKey{}, r)
+	logged := r.Clone(ctx)
+	if r.Method != http.MethodGet && r.Method != http.MethodPut {
+		logged.Method = "OTHER"
+	}
+	logged.Host = notificationLoggedHost
+	logged.URL = &url.URL{Path: notificationPreferencePath}
+	logged.RequestURI = notificationPreferencePath
+	logged.Proto = fmt.Sprintf("HTTP/%d.%d", r.ProtoMajor, r.ProtoMinor)
+	return logged
+}
+
+// requireNotificationCredential is the self-service credential check of both
+// notification preference routes. A verification failure that is not a
+// refused credential logs a fixed action, a fixed failure class, and the
+// safe request ID, and never the error text.
+func (s *Server) requireNotificationCredential(next http.Handler) http.Handler {
+	return s.selfServiceCredential(next, logNotificationCredentialFailure)
+}
+
+func logNotificationCredentialFailure(r *http.Request, err error) {
+	log.Printf("httpapi: notification preferences: action=authenticate outcome=credential_verification_failed request_id=%s failure=%s", notificationLogRequestID(r), notificationFailureClass(err))
 }

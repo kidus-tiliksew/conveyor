@@ -6,12 +6,15 @@ package httpapi
 // code, a count, or a boolean. No message prints a body or an error text.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
@@ -629,5 +632,196 @@ func TestNotificationRESTFailureLogOmitsValues(t *testing.T) {
 		if leaked || !fixed || serverID != c.wantServerID || (!c.wantServerID && requestID != "caller_supplied") {
 			t.Fatalf("%s: leaked=%t fixed fields=%t server ID=%t caller label=%t", c.label, leaked, fixed, serverID, requestID == "caller_supplied")
 		}
+	}
+}
+
+// notificationOutputMarker is the value a request to the notification
+// preference routes carries in its request ID, query, Host header, body,
+// and the failing stores' error text. No process output may hold it.
+const notificationOutputMarker = "zq-output-marker-91c4"
+
+// notificationOutputChildEnv runs TestNotificationRESTRequestOutputOmitsValues
+// as the child process whose whole output the parent reads.
+const notificationOutputChildEnv = "CONVEYOR_NOTIFICATION_OUTPUT_CHILD"
+
+// leakingCredentials fails every credential verification with a store error
+// whose text holds the marker, so the credential failure line runs.
+type leakingCredentials struct{}
+
+func (leakingCredentials) VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error) {
+	return core.AuthenticatedCredential{}, errors.New("verify failed for " + notificationOutputMarker)
+}
+
+// TestNotificationRESTRequestOutputOmitsValues checks every writer that a
+// request to GET or PUT /v1/me/notifications can reach: chi's access logger,
+// which writes to the process's stdout through a logger made at package
+// init; the panic writer of chi's Recoverer, which writes to the process's
+// stderr; and the standard logger, which the child sends to stderr. The
+// test runs the requests in a child process of the same test binary and
+// reads the child's whole stdout and stderr, so no writer can be missed by a
+// redirect inside the process. Each request holds the marker in a
+// caller-supplied request ID, the query, the Host header, and the body. The
+// requests cover a success of each route, refused requests (a missing
+// If-Match, a body over 64 KiB, and an unknown field), store failures of
+// each route, and a credential verification failure. The test prints only
+// fixed labels, counts, and true/false values
+// (component-http-api invariant 16; DEC-105(1)).
+func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
+	if os.Getenv(notificationOutputChildEnv) == "1" {
+		runNotificationOutputScenarios(t)
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestNotificationRESTRequestOutputOmitsValues$", "-test.count=1")
+	cmd.Env = append(os.Environ(), notificationOutputChildEnv+"=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	runErr := cmd.Run()
+	if runErr != nil {
+		t.Fatalf("child run: passed=false stdout bytes=%d stderr bytes=%d", stdout.Len(), stderr.Len())
+	}
+	out, errOut := stdout.String(), stderr.String()
+	if strings.Contains(out, notificationOutputMarker) || strings.Contains(errOut, notificationOutputMarker) {
+		t.Fatalf("marker in child output: stdout=%t stderr=%t", strings.Contains(out, notificationOutputMarker), strings.Contains(errOut, notificationOutputMarker))
+	}
+	accessLines, guardedLines := 0, 0
+	for _, line := range strings.Split(out, "\n") {
+		if !strings.Contains(line, "/v1/me/notifications") {
+			continue
+		}
+		accessLines++
+		if strings.Contains(line, "[caller_supplied]") && strings.Contains(line, "http://conveyord/v1/me/notifications HTTP/1.1\"") {
+			guardedLines++
+		}
+	}
+	if accessLines != len(notificationOutputCases) || guardedLines != accessLines {
+		t.Fatalf("access lines=%d guarded=%d want %d", accessLines, guardedLines, len(notificationOutputCases))
+	}
+	handlerLines := strings.Count(errOut, "httpapi: notification preferences: action=read outcome=store_failure request_id=caller_supplied failure=store_error") +
+		strings.Count(errOut, "httpapi: notification preferences: action=replace outcome=store_failure request_id=caller_supplied failure=store_error")
+	credentialLines := strings.Count(errOut, "httpapi: notification preferences: action=authenticate outcome=credential_verification_failed request_id=caller_supplied failure=store_error")
+	if handlerLines != 2 || credentialLines != 1 {
+		t.Fatalf("standard logger lines: handler=%d credential=%d", handlerLines, credentialLines)
+	}
+}
+
+type notificationOutputCase struct {
+	label, method, ifMatch, body, store string
+	status                              int
+}
+
+// notificationOutputCases is the request table of the child run. store names
+// the failing store: notifications, credentials, or none.
+var notificationOutputCases = []notificationOutputCase{
+	{label: "read success", method: http.MethodGet, body: `{"probe":"` + notificationOutputMarker + `"}`, status: http.StatusOK},
+	{label: "replace success", method: http.MethodPut, ifMatch: "0", body: notificationBody(`{"` + notificationOutputMarker + `":"assigned_to_me"}`), status: http.StatusOK},
+	{label: "replace without If-Match", method: http.MethodPut, body: notificationBody(`{"` + notificationOutputMarker + `":"all"}`), status: http.StatusPreconditionRequired},
+	{label: "replace over 64 KiB", method: http.MethodPut, ifMatch: "1", body: notificationBody(`{"`+notificationOutputMarker+`":"all"}`) + strings.Repeat(" "+notificationOutputMarker, 64<<10/len(notificationOutputMarker)), status: http.StatusRequestEntityTooLarge},
+	{label: "replace with an unknown field", method: http.MethodPut, ifMatch: "1", body: `{"` + notificationOutputMarker + `":1}`, status: http.StatusUnprocessableEntity},
+	{label: "read store failure", method: http.MethodGet, body: notificationOutputMarker, store: "notifications", status: http.StatusInternalServerError},
+	{label: "replace store failure", method: http.MethodPut, ifMatch: "1", body: notificationBody(`{"` + notificationOutputMarker + `":"all"}`), store: "notifications", status: http.StatusInternalServerError},
+	{label: "credential verification failure", method: http.MethodGet, body: notificationOutputMarker, store: "credentials", status: http.StatusInternalServerError},
+}
+
+// runNotificationOutputScenarios is the child side. It sends the standard
+// logger to stderr, leaves chi's access logger and Recoverer writer as the
+// package made them, and checks each status. It prints only labels and
+// status codes.
+func runNotificationOutputScenarios(t *testing.T) {
+	log.SetOutput(os.Stderr)
+	h := newNotificationHarness(t)
+	system := store.WithActor(t.Context(), store.SystemActor())
+	if _, err := h.st.BootstrapWorkspaceConfig(store.WithWorkspace(system, notificationOutputMarker), &config.Config{Workspace: notificationOutputMarker}); err != nil {
+		t.Fatal("child: bootstrap the marker workspace failed")
+	}
+	if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, h.owner.Email, notificationOutputMarker, core.WorkspaceRoleOperator); err != nil {
+		t.Fatal("child: grant the marker workspace failed")
+	}
+	notifications, credentials := h.server.Notifications, h.server.Credentials
+	for _, c := range notificationOutputCases {
+		h.server.Notifications, h.server.Credentials = notifications, credentials
+		switch c.store {
+		case "notifications":
+			h.server.Notifications = leakingNotifications{notifications}
+		case "credentials":
+			h.server.Credentials = leakingCredentials{}
+		}
+		request := httptest.NewRequest(c.method, notificationPath+"?probe="+notificationOutputMarker, strings.NewReader(c.body))
+		request.Host = "host-" + notificationOutputMarker
+		request.Header.Set("Authorization", "Bearer "+notificationOwnerToken)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set(middleware.RequestIDHeader, "rid-"+notificationOutputMarker)
+		if c.ifMatch != "" {
+			request.Header.Set("If-Match", c.ifMatch)
+		}
+		response := httptest.NewRecorder()
+		h.server.Handler().ServeHTTP(response, request)
+		if response.Code != c.status {
+			t.Fatalf("child: %s: status=%d want %d", c.label, response.Code, c.status)
+		}
+	}
+}
+
+// recordingAccessLogger stands in for the router's access logger and records
+// the request it was given.
+type recordingAccessLogger struct{ seen *http.Request }
+
+func (l *recordingAccessLogger) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		l.seen = r
+		next.ServeHTTP(w, r)
+	})
+}
+
+// TestNotificationAccessLogLeavesOtherRoutesUnchanged proves that the
+// access log line of every other route stays as it was. The guard hands
+// the access logger the same request it received, and the logger's next
+// handler receives it too, for each path in a table. Through the full
+// router, an existing route's access line still prints the caller's request
+// ID, Host, and query exactly in chi's format, and only the elapsed time is
+// left out of the comparison. A notification request reaches its handler
+// with its own URL and Host. The test prints only labels and true/false
+// values.
+func TestNotificationAccessLogLeavesOtherRoutesUnchanged(t *testing.T) {
+	for _, path := range []string{"/v1/version", "/v1/me", "/v1/me/stage-preferences", "/v1/me/notifications/", "/v1/workspaces/alpha/github-app", "/healthz"} {
+		recorder := &recordingAccessLogger{}
+		var reached *http.Request
+		handler := notificationAccessLog(recorder.wrap)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { reached = r }))
+		request := httptest.NewRequest(http.MethodGet, path+"?probe="+notificationOutputMarker, nil)
+		handler.ServeHTTP(httptest.NewRecorder(), request)
+		if recorder.seen != request || reached != request {
+			t.Fatalf("other route: logger got the same request=%t next got the same request=%t", recorder.seen == request, reached == request)
+		}
+	}
+
+	recorder := &recordingAccessLogger{}
+	var reached *http.Request
+	handler := notificationAccessLog(recorder.wrap)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { reached = r }))
+	request := httptest.NewRequest(http.MethodPut, notificationPath+"?probe="+notificationOutputMarker, nil)
+	request.Host = "host-" + notificationOutputMarker
+	handler.ServeHTTP(httptest.NewRecorder(), request)
+	if reached == nil || reached.Host != request.Host || reached.URL.RawQuery != request.URL.RawQuery || recorder.seen == nil || recorder.seen.Host != notificationLoggedHost || recorder.seen.RequestURI != notificationPreferencePath {
+		t.Fatalf("notification route: handler keeps the request=%t logger sees fixed fields=%t", reached != nil && reached.Host == request.Host, recorder.seen != nil && recorder.seen.Host == notificationLoggedHost)
+	}
+
+	var logs bytes.Buffer
+	var mu sync.Mutex
+	original := middleware.DefaultLogger
+	middleware.DefaultLogger = middleware.RequestLogger(&middleware.DefaultLogFormatter{Logger: log.New(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return logs.Write(p)
+	}), "", 0), NoColor: true})
+	t.Cleanup(func() { middleware.DefaultLogger = original })
+	h := newNotificationHarness(t)
+	existing := httptest.NewRequest(http.MethodGet, "/v1/version?probe="+notificationOutputMarker, nil)
+	existing.Header.Set(middleware.RequestIDHeader, "rid-"+notificationOutputMarker)
+	response := httptest.NewRecorder()
+	h.server.Handler().ServeHTTP(response, existing)
+	mu.Lock()
+	line := strings.TrimSpace(logs.String())
+	mu.Unlock()
+	want := "[rid-" + notificationOutputMarker + "] \"GET http://example.com/v1/version?probe=" + notificationOutputMarker + " HTTP/1.1\" from 192.0.2.1:1234 - 200 " + strconv.Itoa(response.Body.Len()) + "B in "
+	if response.Code != http.StatusOK || strings.Count(line, "\n") != 0 || !strings.HasPrefix(line, want) || strings.Contains(line[len(want):], " ") {
+		t.Fatalf("existing route access line: status=%d one line=%t unchanged=%t", response.Code, strings.Count(line, "\n") == 0, strings.HasPrefix(line, want))
 	}
 }
