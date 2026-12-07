@@ -131,6 +131,18 @@ func (s *Store) InsertNotificationDigestEntry(ctx context.Context, entry store.N
 		return false, err
 	}
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		// A duplicate of the person's own source answers false with no write
+		// whatever ID it names, as the PostgreSQL pair arbiter answers it.
+		// The read runs on the person's partition before the claim and the
+		// insert, so a retry never reaches a primary-key report that would
+		// depend on which unique key the server checks first.
+		var duplicates int
+		if err := tx.QueryRowContext(ctx, notificationDigestOwnSource, prepared.UserID, prepared.SourceEventKey).Scan(&duplicates); err != nil {
+			return err
+		}
+		if duplicates > 0 {
+			return errNotificationDigestDuplicate
+		}
 		claim := notificationDigestIDClaimPrefix + prepared.ID
 		holder, err := claimKey(ctx, tx, claim)
 		if err != nil {
@@ -145,17 +157,8 @@ func (s *Store) InsertNotificationDigestEntry(ctx context.Context, entry store.N
 			heldElsewhere = others > 0
 		}
 		if heldElsewhere {
-			// A duplicate of the person's own source answers false with no
-			// write whatever ID it names, as the PostgreSQL pair arbiter
-			// and the volatile backend answer it. Only a new source with
-			// another person's ID is refused.
-			var duplicates int
-			if err := tx.QueryRowContext(ctx, notificationDigestOwnSource, prepared.UserID, prepared.SourceEventKey).Scan(&duplicates); err != nil {
-				return err
-			}
-			if duplicates > 0 {
-				return errNotificationDigestDuplicate
-			}
+			// The source is new for this person, so another person's ID is
+			// refused.
 			return errNotificationDigestIDOtherUser
 		}
 		_, err = tx.ExecContext(ctx, notificationDigestInsert,

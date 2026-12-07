@@ -359,6 +359,27 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 		t.Fatalf("own source again with another person's ID: read ok=%t owner keeps the entry=%t", err == nil, held)
 	}
 
+	// The same holds when the retry names an ID that another source of the
+	// same person holds: the duplicate source answers false with no write,
+	// and both stored entries keep their sources. The extra entry falls due
+	// after every later due read.
+	ownOther := entry(owner.ID, x.Workspace, "task-10:failure:order-2", base.Add(2*time.Hour))
+	ownOther.ID = "ndg_own_other_source"
+	if !insert("own entry for another source", ownOther) {
+		t.Fatal("own entry for another source: inserted=false")
+	}
+	ownRetry := early
+	ownRetry.ID = ownOther.ID
+	if inserted := insert("own source again with the ID of another own source", ownRetry); inserted {
+		t.Fatal("own source again with the ID of another own source: inserted=true")
+	}
+	for _, kept := range []store.NotificationDigestEntry{ownOther, {ID: firstID, SourceEventKey: early.SourceEventKey}} {
+		stored, held, err := inspector.NotificationDigestEntry(ctx, owner.ID, kept.ID)
+		if err != nil || !held || stored.SourceEventKey != kept.SourceEventKey {
+			t.Fatalf("own source again with the ID of another own source: read ok=%t entry keeps its source=%t", err == nil, held && stored.SourceEventKey == kept.SourceEventKey)
+		}
+	}
+
 	// A reused ID for another source of the same user fails and records
 	// nothing.
 	collision := entry(owner.ID, x.Workspace, "task-2:failure:order-1", base.Add(-time.Hour))
