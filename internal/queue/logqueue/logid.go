@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"sync"
 
@@ -39,50 +38,64 @@ const redactedTag = "redacted"
 // diagnosticSecretSize is the byte length of the tag secret.
 const diagnosticSecretSize = 32
 
-// diagnosticEntropyPath is the operating system's cryptographic random
-// device on every release target (linux and darwin). In Go 1.24,
-// crypto/rand.Read and crypto/rand.Reader end the process on a read error
-// and never return it, so the secret is read from the device here instead:
-// os.Open and io.ReadFull return every failure to the caller, and a failure
-// selects the fixed redacted tag (approved plan version 3).
-const diagnosticEntropyPath = "/dev/urandom"
+// The tag secret comes from one source per release target (approved plan
+// version 4):
+//
+//   - linux/amd64 and linux/arm64: only unix.Getrandom with GRND_NONBLOCK,
+//     retried on EINTR. EAGAIN (the kernel generator is not ready yet),
+//     ENOSYS, any other error, or a short count is a failure. There is no
+//     device fallback, and the read never waits and never ends the process
+//     (logid_entropy_linux.go).
+//   - darwin/amd64 and darwin/arm64: /dev/urandom through os.Open and
+//     io.ReadFull. A failed open or a read that cannot fill the buffer is a
+//     failure (logid_entropy_other.go).
+//
+// In Go 1.24, crypto/rand.Read and crypto/rand.Reader end the process on a
+// read error and wait for the Linux generator, so neither is used here. The
+// first protected diagnostic fills one 32-byte secret per process or caches
+// the failure, and a failure selects the fixed redacted tag.
 
 // diagnosticSecrets makes one secret on first use and keeps it, or the
-// failure, for the life of the value. open supplies the entropy source.
+// failure, for the life of the value. fill supplies the entropy.
 type diagnosticSecrets struct {
-	open   func() (io.ReadCloser, error)
+	fill   func([]byte) error
 	once   sync.Once
 	secret []byte
 	err    error
 }
 
 // get returns the secret, or the setup failure. The failure is never
-// formatted into a log line or an error.
+// formatted into a log line or an error, and a partial secret is never kept.
 func (s *diagnosticSecrets) get() ([]byte, error) {
 	s.once.Do(func() {
-		s.secret, s.err = readDiagnosticSecret(s.open)
+		secret := make([]byte, diagnosticSecretSize)
+		if err := s.fill(secret); err != nil {
+			s.err = err
+			return
+		}
+		s.secret = secret
 	})
 	return s.secret, s.err
 }
 
-func readDiagnosticSecret(open func() (io.ReadCloser, error)) ([]byte, error) {
-	source, err := open()
-	if err != nil {
-		return nil, err
+// deviceFill fills a buffer from the device that open returns. A failed open
+// or a read that cannot fill the whole buffer is an error.
+func deviceFill(open func() (io.ReadCloser, error)) func([]byte) error {
+	return func(b []byte) error {
+		source, err := open()
+		if err != nil {
+			return err
+		}
+		defer source.Close()
+		_, err = io.ReadFull(source, b)
+		return err
 	}
-	defer source.Close()
-	secret := make([]byte, diagnosticSecretSize)
-	if _, err := io.ReadFull(source, secret); err != nil {
-		return nil, err
-	}
-	return secret, nil
 }
 
 // processDiagnosticSecrets is the one secret of this process, shared by all
-// its runtimes. It lives in memory only.
-var processDiagnosticSecrets = &diagnosticSecrets{open: func() (io.ReadCloser, error) {
-	return os.Open(diagnosticEntropyPath)
-}}
+// its runtimes. It lives in memory only. processEntropyFill is the release
+// target's source.
+var processDiagnosticSecrets = &diagnosticSecrets{fill: processEntropyFill}
 
 // diagnosticTag frames workspace, kind, and key as separate inputs of the
 // HMAC, so no two different triples share an input.

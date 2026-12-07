@@ -910,113 +910,234 @@ func TestJobDiagnosticID(t *testing.T) {
 // failure text in a log line or an error shows.
 const entropyMarker = "ENTROPYFAIL"
 
-// failingEntropy reads n bytes, then fails with err.
-type failingEntropy struct {
-	n   int
-	err error
+// tagPattern captures the tag of an email_send label.
+var tagPattern = regexp.MustCompile(`job/email_send:key-([0-9a-f]{12}|redacted)`)
+
+// secretPaths is what a source produced through the runtime's own paths.
+type secretPaths struct {
+	// claimLines counts failed-claim lines; each run logs one.
+	claimLines int
+	// claimTag, rescueTag, and streamTag are the tags the claim line, the
+	// rescue error, and the stream label carried.
+	claimTag, rescueTag, streamTag string
+	// expected reports whether each tag equals the tag the cached secret
+	// gives for its stream; it is only meaningful when setup succeeded.
+	expected bool
+	// clean is false when any diagnostic held the key, the raw stream, the
+	// raw job ID, or the source failure text.
+	clean bool
+	// next is true when a later runtime operation still ran to completion.
+	next bool
 }
 
-func (f *failingEntropy) Read(b []byte) (int, error) {
-	if f.n <= 0 {
-		return 0, f.err
+// driveSecretPaths installs a cache over fill on a test runtime and drives
+// two failed claim writes, one failed rescue append, the stream label, and
+// then one ordinary job run.
+func driveSecretPaths(t *testing.T, fill func([]byte) error) secretPaths {
+	t.Helper()
+	h := newDiagHarness(t, time.Minute, nil)
+	h.rt.diagnostics = &diagnosticSecrets{fill: fill}
+	res := secretPaths{clean: true}
+	inspect := func(text string, job Job) {
+		if leaks(text, job) || strings.Contains(text, entropyMarker) {
+			res.clean = false
+		}
 	}
-	n := min(f.n, len(b))
+	tagOf := func(text string) string {
+		if m := tagPattern.FindStringSubmatch(text); m != nil {
+			return m[1]
+		}
+		return ""
+	}
+
+	job := h.seed(t, hiddenKind, hiddenKey, 3, time.Time{})
+	h.log.set(func(l *faultLog) {
+		l.appendErr = func(stream eventlog.StreamID, kind string) error {
+			if kind == KindClaimed {
+				return streamFault(stream)
+			}
+			return nil
+		}
+	})
+	for range 2 {
+		h.rt.run(h.ws, hiddenKind, job)
+	}
+	for _, line := range h.logs.take() {
+		inspect(line, job)
+		if strings.HasPrefix(line, "logqueue: claim ") {
+			res.claimLines++
+			res.claimTag = tagOf(line)
+		}
+	}
+
+	stuck := h.seed(t, hiddenKind, hiddenKey+"2", 3, time.Now().UTC().Add(-time.Hour))
+	h.log.set(func(l *faultLog) {
+		l.appendErr = func(stream eventlog.StreamID, kind string) error {
+			if kind == KindRescued {
+				return streamFault(stream)
+			}
+			return nil
+		}
+	})
+	if err := h.rt.rescue(context.Background(), h.ws); err != nil {
+		inspect(err.Error(), stuck)
+		res.rescueTag = tagOf(err.Error())
+	}
+	label := h.rt.logStreamID("ws", job.Stream)
+	inspect(label, job)
+	res.streamTag = tagOf(label)
+	for _, line := range h.logs.take() {
+		inspect(line, stuck)
+	}
+
+	if secret, err := h.rt.diagnostics.get(); err == nil {
+		want := func(stream eventlog.StreamID) string {
+			return tagOf(diagnosticStreamLabel(secret, nil, "ws", stream))
+		}
+		res.expected = res.claimTag == want(job.Stream) && res.streamTag == want(job.Stream) && res.rescueTag == want(stuck.Stream)
+	}
+
+	// The process keeps going: a later job still runs to completion.
+	h.log.set(func(l *faultLog) { l.appendErr = nil })
+	visible := h.seed(t, visibleKind, "task-next", 3, time.Time{})
+	h.rt.run(h.ws, visibleKind, visible)
+	if done, err := Load(context.Background(), h.log.Store, "ws", visible.Stream); err == nil && done.State == StateCompleted {
+		res.next = true
+	}
+	return res
+}
+
+// checkSecretPaths asserts the outcome of one source through the runtime.
+func checkSecretPaths(t *testing.T, label string, res secretPaths, wantRedacted bool) {
+	t.Helper()
+	if res.claimLines != 2 || !res.clean || !res.next {
+		t.Fatalf("%s: claim lines=%d clean=%t next operation ran=%t", label, res.claimLines, res.clean, res.next)
+	}
+	for _, tag := range []string{res.claimTag, res.rescueTag, res.streamTag} {
+		if (tag == redactedTag) != wantRedacted || tag == "" {
+			t.Fatalf("%s: a path carried the wrong tag kind (want redacted=%t)", label, wantRedacted)
+		}
+	}
+	if !wantRedacted && !res.expected {
+		t.Fatalf("%s: a path tag differs from the cached secret's tag", label)
+	}
+}
+
+// chunkedEntropy returns its bytes a few at a time, then fails with err, or
+// io.EOF when err is nil.
+type chunkedEntropy struct {
+	left  int
+	chunk int
+	err   error
+}
+
+func (c *chunkedEntropy) Read(b []byte) (int, error) {
+	if c.left <= 0 {
+		if c.err != nil {
+			return 0, c.err
+		}
+		return 0, io.EOF
+	}
+	n := min(c.left, c.chunk, len(b))
 	for i := range n {
-		b[i] = 7
+		b[i] = byte(c.left + i)
 	}
-	f.n -= n
+	c.left -= n
 	return n, nil
 }
 
-func (f *failingEntropy) Close() error { return nil }
+func (c *chunkedEntropy) Close() error { return nil }
 
-// TestJobDiagnosticSecretFailureUsesRedactedTag: when the runtime's own
-// secret setup fails (the source does not open, a read fails, or a read comes
-// up short), every protected line and error carries the fixed redacted tag.
-// The setup runs once, the process keeps going, and neither the key nor the
-// failure text reaches a diagnostic (approved plan version 3). The real
-// source returns a full secret.
+// TestJobDiagnosticSecretFailureUsesRedactedTag: the device adapter, which is
+// the macOS source, run through the runtime's claim, rescue, and stream
+// paths. A failed open, a failed read, or an incomplete read gives the fixed
+// redacted tag on every path. A full read split across chunks gives the cached
+// secret's tag on every path. Setup runs once, no diagnostic holds the key or
+// the failure text, and the next runtime operation runs (approved plan
+// version 4). This exercises the adapter on Linux; it does not claim a native
+// macOS run.
 func TestJobDiagnosticSecretFailureUsesRedactedTag(t *testing.T) {
 	failure := errors.New(entropyMarker + " " + hiddenKey)
 	cases := []struct {
-		name string
-		open func() (io.ReadCloser, error)
+		name     string
+		open     func() (io.ReadCloser, error)
+		redacted bool
 	}{
-		{name: "open fails", open: func() (io.ReadCloser, error) { return nil, failure }},
-		{name: "read fails", open: func() (io.ReadCloser, error) { return &failingEntropy{n: 0, err: failure}, nil }},
-		{name: "short read", open: func() (io.ReadCloser, error) { return &failingEntropy{n: 5, err: io.EOF}, nil }},
+		{name: "open fails", open: func() (io.ReadCloser, error) { return nil, failure }, redacted: true},
+		{name: "read fails", open: func() (io.ReadCloser, error) { return &chunkedEntropy{err: failure}, nil }, redacted: true},
+		{name: "incomplete read", open: func() (io.ReadCloser, error) { return &chunkedEntropy{left: 5, chunk: 5}, nil }, redacted: true},
+		{name: "full read in chunks", open: func() (io.ReadCloser, error) {
+			return &chunkedEntropy{left: diagnosticSecretSize, chunk: 7}, nil
+		}},
 	}
-	redacted := regexp.MustCompile(`job/email_send:key-redacted@[0-9]+`)
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			opens := 0
-			h := newDiagHarness(t, time.Minute, nil)
-			h.rt.diagnostics = &diagnosticSecrets{open: func() (io.ReadCloser, error) {
+			res := driveSecretPaths(t, deviceFill(func() (io.ReadCloser, error) {
 				opens++
 				return tc.open()
-			}}
-			clean := func(text string) bool { return !strings.Contains(text, entropyMarker) }
-
-			// A failed claim write logs through the runtime's claim line.
-			job := h.seed(t, hiddenKind, hiddenKey, 3, time.Time{})
-			h.log.set(func(l *faultLog) {
-				l.appendErr = func(stream eventlog.StreamID, kind string) error {
-					if kind == KindClaimed {
-						return streamFault(stream)
-					}
-					return nil
-				}
-			})
-			h.rt.run(h.ws, hiddenKind, job)
-			lines := h.logs.take()
-			checkLines(t, "claim", lines, job, "logqueue: claim job/email_send:key-redacted@", 1, redacted)
-			for _, line := range lines {
-				if !clean(line) {
-					t.Fatal("claim: a log line holds the setup failure")
-				}
-			}
-
-			// A failed rescue append returns a protected error with the tag.
-			stuck := h.seed(t, hiddenKind, hiddenKey+"2", 3, time.Now().UTC().Add(-time.Hour))
-			h.log.set(func(l *faultLog) {
-				l.appendErr = func(stream eventlog.StreamID, kind string) error {
-					if kind == KindRescued {
-						return streamFault(stream)
-					}
-					return nil
-				}
-			})
-			err := h.rt.rescue(context.Background(), h.ws)
-			checkError(t, "rescue", err, stuck, "rescue ", redacted, nil)
-			if !clean(err.Error()) {
-				t.Fatal("rescue: the error holds the setup failure")
-			}
-			if got := h.rt.logStreamID("ws", job.Stream); got != "job/email_send:key-redacted" || !clean(got) {
-				t.Fatal("stream label: not the fixed redacted marker")
-			}
+			}))
+			checkSecretPaths(t, tc.name, res, tc.redacted)
 			if opens != 1 {
-				t.Fatalf("secret setup ran %d times, want 1", opens)
-			}
-			// A kind without the flag keeps its original ID.
-			visible := Job{Workspace: "ws", Stream: StreamFor(visibleKind, "task-1"), Generation: 1}
-			if h.rt.logJobID(visible) != visible.ID() {
-				t.Fatal("a visible kind's ID changed")
+				t.Fatalf("%s: device opened %d times, want 1", tc.name, opens)
 			}
 		})
 	}
+}
 
-	t.Run("process source", func(t *testing.T) {
-		secret, err := processDiagnosticSecrets.get()
-		if err != nil || len(secret) != diagnosticSecretSize {
+// TestJobDiagnosticProcessSourceShared: one cache serves every runtime of a
+// process. Nothing reads the source before the first protected diagnostic;
+// after it, repeated diagnostics on two runtimes cause one setup and match.
+// The real platform source makes a valid tag on this ready host, and every
+// runtime from NewRuntime shares the process cache.
+func TestJobDiagnosticProcessSourceShared(t *testing.T) {
+	stream := StreamFor(hiddenKind, hiddenKey)
+	job := Job{Workspace: "ws", Stream: stream, Generation: 3}
+
+	t.Run("counted fixture", func(t *testing.T) {
+		setups := 0
+		shared := &diagnosticSecrets{fill: func(b []byte) error {
+			setups++
+			return processEntropyFill(b)
+		}}
+		first := newDiagHarness(t, 0, nil)
+		second := newDiagHarness(t, 0, nil)
+		first.rt.diagnostics, second.rt.diagnostics = shared, shared
+		if setups != 0 {
+			t.Fatalf("setups before first use=%d, want 0", setups)
+		}
+		labels := []string{}
+		for range 3 {
+			labels = append(labels, first.rt.logJobID(job), second.rt.logJobID(job), second.rt.logStreamID("ws", stream))
+		}
+		if setups != 1 {
+			t.Fatalf("setups after use=%d, want 1", setups)
+		}
+		for i, label := range labels {
+			if leaks(label, job) || strings.Contains(label, redactedTag) || tagPattern.FindStringSubmatch(label) == nil {
+				t.Fatalf("label %d is not a valid tag", i)
+			}
+			if tagPattern.FindStringSubmatch(label)[1] != tagPattern.FindStringSubmatch(labels[0])[1] {
+				t.Fatalf("label %d does not match the first label", i)
+			}
+		}
+	})
+
+	t.Run("real runtimes", func(t *testing.T) {
+		first := NewRuntime(newFaultLog(), Options{Workspaces: []string{"ws"}})
+		second := NewRuntime(newFaultLog(), Options{Workspaces: []string{"ws"}})
+		for _, rt := range []*Runtime{first, second} {
+			rt.Register(queue.Registration{Kind: hiddenKind, Handle: func(context.Context, queue.Job) error { return nil }, HideKeyInLogs: true})
+			if rt.diagnostics != processDiagnosticSecrets {
+				t.Fatal("a runtime does not use the process cache")
+			}
+		}
+		a, b := first.logJobID(job), second.logJobID(job)
+		if a != b || !labelPattern.MatchString(a) || strings.Contains(a, redactedTag) || leaks(a, job) {
+			t.Fatal("the real source did not give one valid shared tag")
+		}
+		if secret, err := processDiagnosticSecrets.get(); err != nil || len(secret) != diagnosticSecretSize {
 			t.Fatalf("process secret ok=%t length=%d", err == nil, len(secret))
-		}
-		h := newDiagHarness(t, 0, nil)
-		if h.rt.diagnostics != processDiagnosticSecrets {
-			t.Fatal("a runtime does not use the process secret")
-		}
-		job := Job{Workspace: "ws", Stream: StreamFor(hiddenKind, hiddenKey), Generation: 1}
-		if got := h.rt.logJobID(job); strings.Contains(got, redactedTag) || !labelPattern.MatchString(got) {
-			t.Fatal("the process source did not make a tag")
 		}
 	})
 }
