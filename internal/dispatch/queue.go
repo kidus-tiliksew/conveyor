@@ -247,6 +247,9 @@ func (d *Dispatcher) Registrations(shutdown *ShutdownMarker) []queue.Registratio
 			// queue.EmailSendMaxAttempts (component-email-delivery
 			// invariant 8).
 			RetryDelay: queue.DispatchTaskRetryDelay,
+			// The idempotency key stays out of the queue runtime's own log
+			// lines and logged error text.
+			HideKeyInLogs: true,
 		},
 	}
 }

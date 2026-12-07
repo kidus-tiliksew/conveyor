@@ -351,7 +351,7 @@ func (rt *Runtime) catchUp(ctx context.Context, ws *workspace) error {
 		for _, stream := range rt.unknownStreams(ws, events) {
 			job, err := rt.loadStream(ctx, ws, stream)
 			if err != nil {
-				return err
+				return rt.protectStreamError("load", ws.id, stream, err)
 			}
 			loadedStreams[stream] = &job
 		}
@@ -377,7 +377,9 @@ func (rt *Runtime) catchUp(ctx context.Context, ws *workspace) error {
 			}
 			if err := job.Apply(event); err != nil {
 				rt.mu.Unlock()
-				return err
+				// The privacy policy reads the registration, so it is
+				// resolved only after the lock is released.
+				return rt.protectStreamError("fold", ws.id, event.Stream, err)
 			}
 		}
 		rt.mu.Unlock()
@@ -515,7 +517,11 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 	}})
 	if err != nil {
 		if !eventlog.IsVersionConflict(err) && !errors.Is(err, context.Canceled) {
-			rt.opts.Logf("logqueue: claim %s: %v", job.ID(), err)
+			if rt.hidesKey(job.Stream) {
+				rt.opts.Logf("logqueue: claim %s: %s", rt.logJobID(job), causeClass(err))
+			} else {
+				rt.opts.Logf("logqueue: claim %s: %v", job.ID(), err)
+			}
 		}
 		rt.refresh(ws, job.Stream)
 		return
@@ -566,7 +572,11 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 	// event folds exactly once; until then the job reads as running, which
 	// keeps the worker from re-claiming it.
 	if err := rt.appendOutcome(context.Background(), job, outcomeKind, outcome, finished); err != nil {
-		rt.opts.Logf("logqueue: record %s for %s: %v", outcomeKind, job.ID(), err)
+		if rt.hidesKey(job.Stream) {
+			rt.opts.Logf("logqueue: record %s for %s: %s", outcomeKind, rt.logJobID(job), causeClass(err))
+		} else {
+			rt.opts.Logf("logqueue: record %s for %s: %v", outcomeKind, job.ID(), err)
+		}
 	}
 	signal(ws.fold)
 	signal(ws.alarmReread)
@@ -578,7 +588,11 @@ func (rt *Runtime) run(ws *workspace, kind string, job Job) {
 func (rt *Runtime) refresh(ws *workspace, stream eventlog.StreamID) {
 	job, err := rt.loadStream(context.Background(), ws, stream)
 	if err != nil {
-		rt.opts.Logf("logqueue: refresh %s: %v", stream, err)
+		if rt.hidesKey(stream) {
+			rt.opts.Logf("logqueue: refresh %s: %s", rt.logStreamID(ws.id, stream), causeClass(err))
+		} else {
+			rt.opts.Logf("logqueue: refresh %s: %v", stream, err)
+		}
 		return
 	}
 	rt.mu.Lock()

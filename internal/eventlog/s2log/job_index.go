@@ -228,7 +228,7 @@ ORDER BY s.stream_id`, workspace)
 	}
 	for i, stream := range streams {
 		if err := s.repairStream(ctx, workspace, stream); err != nil {
-			return i, err
+			return i, jobindex.WithRepairStream(stream, err)
 		}
 	}
 	return len(streams), nil

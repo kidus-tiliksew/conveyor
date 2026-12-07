@@ -74,6 +74,14 @@ type Registration struct {
 	// holder runs it. ctx ends before that claim can go stale, and the handler
 	// must make no write after ctx ends (component-durable-queue, Handlers).
 	Discarded func(ctx context.Context, job Job, reason string) error
+	// HideKeyInLogs, when set, keeps the kind's unique key out of the
+	// driver's own process log lines and the error text it logs. The driver
+	// names such a job by a key-free label instead. The stream, the handler's
+	// job ID, the stored events, and the outcome text do not change. The kind
+	// owner sets it when its key is sensitive, as email_send does for its
+	// idempotency key (component-email-delivery invariant 8;
+	// component-durable-queue invariant 11).
+	HideKeyInLogs bool
 }
 
 // Runtime is the worker side of a driver. Register every kind before Start.

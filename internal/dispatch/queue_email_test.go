@@ -806,3 +806,23 @@ func TestRecipientDomainAndProviderLabels(t *testing.T) {
 }
 
 var _ eventlog.Store = (*logqueue.NotifyingLog)(nil)
+
+// TestEmailSendRegistrationHidesKeyInLogs: the real email_send registration
+// keeps its idempotency key out of the queue runtime's own log lines, and no
+// other registration does (component-email-delivery invariant 8). The logqueue
+// tests prove what the flag changes.
+func TestEmailSendRegistrationHidesKeyInLogs(t *testing.T) {
+	hidden := 0
+	for _, registration := range (&Dispatcher{}).Registrations(&ShutdownMarker{}) {
+		if !registration.HideKeyInLogs {
+			continue
+		}
+		hidden++
+		if registration.Kind != "email_send" {
+			t.Fatal("a registration other than email_send hides its key")
+		}
+	}
+	if hidden != 1 {
+		t.Fatalf("registrations that hide their key=%d, want 1", hidden)
+	}
+}
