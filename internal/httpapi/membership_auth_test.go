@@ -744,7 +744,9 @@ func TestMCPGovernanceToolsRemainClaimGatedForEveryRole(t *testing.T) {
 				} else if !errors.Is(err, store.ErrWorkOrderClaimLost) {
 					t.Fatalf("%s error=%v, want claim loss", tool, err)
 				}
-				if len(fixture.capabilityCalls) != 1 || fixture.capabilityCalls[0] != core.CapabilityClaimWork {
+				// Workspace resolution checks membership first; the tool then
+				// asks only for claim_work.
+				if !slices.Equal(fixture.capabilityCalls, []core.Capability{core.CapabilityViewWorkspace, core.CapabilityClaimWork}) {
 					t.Fatalf("%s capability calls=%v", tool, fixture.capabilityCalls)
 				}
 			}

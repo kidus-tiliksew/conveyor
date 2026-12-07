@@ -1590,7 +1590,9 @@ func TestMCPUserRunExecutorClaimGovernance(t *testing.T) {
 					if !test.wantErr && err != nil {
 						t.Fatal(err)
 					}
-					if len(membership.capabilityCalls) != 1 || membership.capabilityCalls[0] != core.CapabilityClaimWork {
+					// Workspace resolution checks membership first; the tool
+					// then asks only for claim_work.
+					if len(membership.capabilityCalls) != 2 || membership.capabilityCalls[0] != core.CapabilityViewWorkspace || membership.capabilityCalls[1] != core.CapabilityClaimWork {
 						t.Fatalf("membership capabilities=%v", membership.capabilityCalls)
 					}
 				})

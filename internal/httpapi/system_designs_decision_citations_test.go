@@ -185,7 +185,9 @@ func TestDecisionCitationsHTTP(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("viewer status=%d body=%s", response.Code, response.Body.String())
 	}
-	if !reflect.DeepEqual(members.capabilityCalls, []core.Capability{core.CapabilityViewWorkspace}) {
+	// Workspace resolution checks membership, then the route checks
+	// view_workspace; durable stores answer both from one memoized binding.
+	if !reflect.DeepEqual(members.capabilityCalls, []core.Capability{core.CapabilityViewWorkspace, core.CapabilityViewWorkspace}) {
 		t.Fatalf("capability calls = %v, want only view_workspace", members.capabilityCalls)
 	}
 	item := func(decisionID, tier, documentID, title string) map[string]any {
