@@ -1079,6 +1079,17 @@ func (d *Dispatcher) buildStageInput(ctx context.Context, cfg *config.Config, st
 			}
 			return input, fmt.Errorf("read context artifact %s for task %s: %w", artifact.ID, task.ID, getErr)
 		}
+		// A document or audio body with no bytes would reach the provider as an
+		// empty data URL or an empty transcription upload, which the provider
+		// refuses with a nonretryable 400. Omitting it truncates nothing, so a
+		// task-owned body still meets invariant 16. The note counts as prompt
+		// text, and the delivery is marked omitted, as invariant 17 states
+		// (component-triage). An empty image keeps the client's refusal.
+		if len(content) == 0 && (kind == inprocess.AttachmentDocument || kind == inprocess.AttachmentAudio) {
+			fmt.Fprintf(&prompt, "\nContext artifact body omitted: %s from %s. The body is empty. %s\n", artifactIdentity(artifact.Name, artifact.ContentType, 0, artifact.ID), contextArtifactSource(artifact), artifactUntrustedNote(artifact))
+			markContextDeliveryOmitted(&input.ContextFreshness, artifact.ID)
+			continue
+		}
 		if stage == core.StageTriage {
 			if overage := triageAttachmentOverage(attachment, len(content), maxTriageInitialBytes); overage != nil {
 				if optional {

@@ -2,8 +2,12 @@ package dispatch
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -288,5 +292,307 @@ func TestTriageUnsupportedOmissionNoteCountsTowardTextBudget(t *testing.T) {
 	}
 	if measured := measureTriageInput(got).TextBytes; measured > maxTriageInitialBytes {
 		t.Fatalf("bounded input text bytes = %d exceed %d", measured, maxTriageInitialBytes)
+	}
+}
+
+// emptyBodyNote is the prompt note for a document or audio artifact whose body
+// has no bytes (component-triage).
+func emptyBodyNote(artifact core.Artifact) string {
+	return fmt.Sprintf("Context artifact body omitted: %q (%q, 0 bytes, id %s) from task %s. The body is empty. %s", artifact.Name, artifact.ContentType, artifact.ID, artifact.TaskID, artifactUntrustedNote(artifact))
+}
+
+// recordedProviderRequest is one request the recording provider received,
+// recorded before the stub replied.
+type recordedProviderRequest struct {
+	path   string
+	prompt string
+	files  []recordedInputFile
+}
+
+type recordedInputFile struct {
+	filename string
+	fileData string
+}
+
+// recordingProvider serves the Responses and transcription paths. It answers an
+// empty data URL with the HTTP 400 the provider reported in the failed triage
+// job and any other Responses request with a proceed verdict.
+type recordingProvider struct {
+	t        *testing.T
+	mu       sync.Mutex
+	requests []recordedProviderRequest
+}
+
+func (p *recordingProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	recorded := recordedProviderRequest{path: r.URL.Path}
+	if r.URL.Path == "/audio/transcriptions" {
+		p.record(recorded)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"Invalid file: empty audio upload","code":400}}`)
+		return
+	}
+	var request struct {
+		Input []json.RawMessage `json:"input"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Input) == 0 {
+		p.t.Errorf("decode provider request: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	var user struct {
+		Content []struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Filename string `json:"filename"`
+			FileData string `json:"file_data"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(request.Input[0], &user); err != nil {
+		p.t.Errorf("decode provider user message: %v", err)
+	}
+	emptyDataURL := false
+	for _, content := range user.Content {
+		switch content.Type {
+		case "input_text":
+			recorded.prompt += content.Text
+		case "input_file":
+			recorded.files = append(recorded.files, recordedInputFile{filename: content.Filename, fileData: content.FileData})
+			if strings.HasSuffix(content.FileData, ";base64,") {
+				emptyDataURL = true
+			}
+		}
+	}
+	p.record(recorded)
+	if emptyDataURL {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"Invalid base64 data URL: missing mime type or base64 content","code":400}}`)
+		return
+	}
+	output := "```conveyor:triage\n{\"class\":\"bug\",\"route\":\"proceed\",\"summary\":\"Ready.\"}\n```"
+	_ = json.NewEncoder(w).Encode(map[string]any{"output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": output}}}}})
+}
+
+func (p *recordingProvider) record(request recordedProviderRequest) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.requests = append(p.requests, request)
+}
+
+func (p *recordingProvider) snapshot() []recordedProviderRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]recordedProviderRequest(nil), p.requests...)
+}
+
+// useRecordingProvider replaces the fixture's dispatcher with one that runs
+// the real OpenAI client against a recording HTTP provider. It uses the
+// memory store directly, because the read-counting wrapper hides the
+// observation boundary that persists provider-input observations.
+func (f *unsupportedArtifactFixture) useRecordingProvider(t *testing.T) *recordingProvider {
+	t.Helper()
+	provider := &recordingProvider{t: t}
+	server := httptest.NewServer(provider)
+	t.Cleanup(server.Close)
+	d := New(f.st.Store, f.d.Cfg, &inprocess.OpenAI{APIKey: "test", BaseURL: server.URL, Client: server.Client(), RetryDelay: time.Millisecond})
+	d.Pack = f.d.Pack
+	f.d = d
+	return provider
+}
+
+// requireTriageProceeded checks that the triage job finished and recorded a
+// proceed verdict.
+func requireTriageProceeded(t *testing.T, f *unsupportedArtifactFixture, task core.Task) {
+	t.Helper()
+	jobs, err := f.st.ListJobs(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	triageJobs := 0
+	for _, job := range jobs {
+		if job.Stage != core.StageTriage {
+			continue
+		}
+		triageJobs++
+		if job.State != core.JobDone {
+			t.Errorf("triage job %s state = %s, want %s", job.ID, job.State, core.JobDone)
+		}
+	}
+	if triageJobs != 1 {
+		t.Errorf("triage jobs = %d, want 1", triageJobs)
+	}
+	events, err := f.st.ListEvents(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proceeded := false
+	for _, event := range events {
+		if event.Kind == "triage.completed" && strings.Contains(string(event.Payload), `"route":"proceed"`) {
+			proceeded = true
+		}
+	}
+	if !proceeded {
+		t.Error("no triage.completed event with a proceed verdict")
+	}
+}
+
+// observedOutcomes reads the persisted provider-input observation of each
+// artifact.
+func observedOutcomes(t *testing.T, f *unsupportedArtifactFixture, task core.Task) map[string]string {
+	t.Helper()
+	events, err := f.st.ListEvents(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outcomes := map[string]string{}
+	for _, event := range events {
+		if event.Kind != "context.artifact_fetch_observed" {
+			continue
+		}
+		var observation core.ContextObservation
+		if json.Unmarshal(event.Payload, &observation) != nil {
+			t.Fatalf("invalid observation payload: %s", event.Payload)
+		}
+		outcomes[observation.ArtifactID] = observation.Outcome
+	}
+	return outcomes
+}
+
+// A document body with no bytes never reaches the provider as an empty data
+// URL, whether it comes from another task through lineage or from the task
+// itself. The stage keeps its other input and triage completes
+// (component-triage invariants 4, 16, and 17).
+func TestTriageOmitsEmptyDocument(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ownEmpty bool
+	}{
+		{"adjacent empty document", false},
+		{"task-owned empty document", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUnsupportedArtifactFixture(t)
+			provider := f.useRecordingProvider(t)
+			task := f.task(t, "empty-document", "Exact task intent.")
+			emptyOwner := f.sibling.ID
+			if tc.ownEmpty {
+				emptyOwner = task.ID
+			}
+			empty := f.artifact(t, emptyOwner, "fmt-check.log.txt", "text/plain", nil)
+			// One space is the smallest body with bytes; it keeps today's path.
+			space := []byte(" ")
+			kept := f.artifact(t, f.sibling.ID, "notes.txt", "text/plain", space)
+			note := emptyBodyNote(empty)
+
+			input, err := f.d.buildStageInput(f.ctx, f.d.Cfg, core.StageTriage, task)
+			if err != nil {
+				t.Fatalf("buildStageInput error = %v, want the empty body omitted", err)
+			}
+			if _, ok := attachmentByID(input.Attachments, empty.ID); ok {
+				t.Error("prepared input attaches the empty document")
+			}
+			if got := strings.Count(input.Prompt, note); got != 1 {
+				t.Errorf("prepared prompt carries %d copies of note %q, want 1", got, note)
+			}
+			if delivery, ok := deliveryByID(input.ContextFreshness, empty.ID); !ok || !delivery.Omitted || delivery.Fetched {
+				t.Errorf("prepared empty delivery = %+v present=%t, want omitted and not fetched", delivery, ok)
+			}
+			if input.ContextFreshness.ObservationRevision != core.ContextDigest(input.ContextFreshness.Deliveries) {
+				t.Error("observation revision does not match the prepared deliveries")
+			}
+
+			if err = f.d.DispatchNow(f.ctx, task.ID); err != nil {
+				t.Errorf("DispatchNow error = %v", err)
+			}
+			requests := provider.snapshot()
+			if len(requests) == 0 {
+				t.Fatal("provider received no request")
+			}
+			first := requests[0]
+			if len(first.files) != 1 {
+				t.Errorf("provider request input_file count = %d, want 1", len(first.files))
+			} else {
+				want := "data:text/plain;base64," + base64.StdEncoding.EncodeToString(space)
+				if first.files[0].filename != kept.Name || first.files[0].fileData != want {
+					t.Errorf("provider input_file = %+v, want %s with %q", first.files[0], kept.Name, want)
+				}
+			}
+			if got := strings.Count(first.prompt, note); got != 1 {
+				t.Errorf("provider prompt carries %d copies of note %q, want 1", got, note)
+			}
+			outcomes := observedOutcomes(t, f, task)
+			if outcomes[empty.ID] != "omitted" {
+				t.Errorf("persisted empty delivery outcome = %q, want omitted", outcomes[empty.ID])
+			}
+			if outcomes[kept.ID] != "fetched" {
+				t.Errorf("persisted kept delivery outcome = %q, want fetched", outcomes[kept.ID])
+			}
+			requireTriageProceeded(t, f, task)
+		})
+	}
+}
+
+// An audio body with no bytes gets no transcription call in triage or in any
+// other stage that builds stage input, and it leaves the same note and omitted
+// delivery. Empty bodies share one digest, so this fixture holds no empty
+// document (component-triage invariants 4, 16, and 17).
+func TestStageInputOmitsEmptyAudio(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ownEmpty bool
+	}{
+		{"adjacent empty audio", false},
+		{"task-owned empty audio", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newUnsupportedArtifactFixture(t)
+			provider := f.useRecordingProvider(t)
+			task := f.task(t, "empty-audio", "Exact task intent.")
+			emptyOwner := f.sibling.ID
+			if tc.ownEmpty {
+				emptyOwner = task.ID
+			}
+			empty := f.artifact(t, emptyOwner, "voice.wav", "audio/wav", nil)
+			note := emptyBodyNote(empty)
+
+			plan, err := f.d.buildStageInput(f.ctx, f.d.Cfg, core.StageSpec, task)
+			if err != nil {
+				t.Errorf("plan-stage buildStageInput error = %v, want the empty body omitted", err)
+			} else {
+				if _, ok := attachmentByID(plan.Attachments, empty.ID); ok {
+					t.Error("plan-stage input attaches the empty audio")
+				}
+				if got := strings.Count(plan.Prompt, note); got != 1 {
+					t.Errorf("plan-stage prompt carries %d copies of note %q, want 1", got, note)
+				}
+				if delivery, ok := deliveryByID(plan.ContextFreshness, empty.ID); !ok || !delivery.Omitted || delivery.Fetched {
+					t.Errorf("plan-stage empty delivery = %+v present=%t, want omitted and not fetched", delivery, ok)
+				}
+			}
+
+			if err = f.d.DispatchNow(f.ctx, task.ID); err != nil {
+				t.Errorf("DispatchNow error = %v", err)
+			}
+			transcriptions, responses := 0, 0
+			for _, request := range provider.snapshot() {
+				if request.path == "/audio/transcriptions" {
+					transcriptions++
+					continue
+				}
+				responses++
+				if got := strings.Count(request.prompt, note); responses == 1 && got != 1 {
+					t.Errorf("triage provider prompt carries %d copies of note %q, want 1", got, note)
+				}
+			}
+			if transcriptions != 0 {
+				t.Errorf("transcription requests = %d, want 0", transcriptions)
+			}
+			if responses == 0 {
+				t.Error("triage made no Responses request")
+			}
+			if outcomes := observedOutcomes(t, f, task); outcomes[empty.ID] != "omitted" {
+				t.Errorf("persisted empty delivery outcome = %q, want omitted", outcomes[empty.ID])
+			}
+			requireTriageProceeded(t, f, task)
+		})
 	}
 }
