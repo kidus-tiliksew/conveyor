@@ -80,7 +80,7 @@ type fakeMailSender struct {
 
 func (f *fakeMailSender) Send(ctx context.Context, msg mailer.Message) (mailer.Receipt, error) {
 	if f.refuse != nil {
-		f.refuse.Errorf("unexpected mail send to %q", msg.To)
+		f.refuse.Error("unexpected mail send")
 	}
 	if ctx == nil {
 		return mailer.Receipt{}, errors.New("nil context")
@@ -121,10 +121,10 @@ func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
 			t.Fatal("issuing the invitation link failed")
 		}
 		if result.Delivery != "fallback" || result.SignInURL != "http://conveyor.example/sign-in#token=cv_signin_secret-1" {
-			t.Fatalf("delivery %q with link present=%v, want fallback with the expected link", result.Delivery, result.SignInURL != "")
+			t.Fatalf("delivery %q with link present=%v, want fallback with the expected link", invitationDeliveryLabel(result.Delivery), result.SignInURL != "")
 		}
 		if strings.Contains(result.SignInURL, "?token=") || len(fixture.deliveries) != 1 || fixture.deliveries[0] != "fallback" {
-			t.Fatalf("query-form link=%v, recorded deliveries %v", strings.Contains(result.SignInURL, "?token="), fixture.deliveries)
+			t.Fatalf("query-form link=%v, recorded deliveries %v", strings.Contains(result.SignInURL, "?token="), invitationDeliveryLabels(fixture.deliveries))
 		}
 	})
 
@@ -141,7 +141,7 @@ func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
 			t.Fatal("issuing the invitation link failed")
 		}
 		if result.Delivery != "sent" || result.SignInURL != "" {
-			t.Fatalf("delivery %q with link present=%v, want sent without a link", result.Delivery, result.SignInURL != "")
+			t.Fatalf("delivery %q with link present=%v, want sent without a link", invitationDeliveryLabel(result.Delivery), result.SignInURL != "")
 		}
 		sent := sender.sent()
 		link := "https://conveyor.example/sign-in#token=cv_signin_secret-1"
@@ -156,7 +156,7 @@ func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
 			t.Fatalf("the message text carries %d sign-in tokens, want 1", strings.Count(sent[0].Text, "cv_signin_"))
 		}
 		if fmt.Sprint(fixture.deliveries) != "[sent]" {
-			t.Fatalf("deliveries=%v", fixture.deliveries)
+			t.Fatalf("recorded deliveries %v, want [sent]", invitationDeliveryLabels(fixture.deliveries))
 		}
 	})
 
@@ -186,11 +186,11 @@ func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
 			}
 			if first.Delivery != "failed" || first.SignInURL != "" || second.Delivery != "failed" || second.SignInURL != "" {
 				t.Fatalf("deliveries %q and %q with links present=%v,%v, want failed without links",
-					first.Delivery, second.Delivery, first.SignInURL != "", second.SignInURL != "")
+					invitationDeliveryLabel(first.Delivery), invitationDeliveryLabel(second.Delivery), first.SignInURL != "", second.SignInURL != "")
 			}
 			if len(fixture.issued) != 2 || fixture.issued[0] == fixture.issued[1] || fmt.Sprint(fixture.deliveries) != "[failed failed]" || len(sender.sent()) != 2 {
 				t.Fatalf("issued %d links (rotated=%v), recorded deliveries %v, sends=%d",
-					len(fixture.issued), len(fixture.issued) == 2 && fixture.issued[0] != fixture.issued[1], fixture.deliveries, len(sender.sent()))
+					len(fixture.issued), len(fixture.issued) == 2 && fixture.issued[0] != fixture.issued[1], invitationDeliveryLabels(fixture.deliveries), len(sender.sent()))
 			}
 		})
 	}
@@ -220,15 +220,15 @@ func volatileSessionServer(t *testing.T) (*Server, store.Backend, core.Dashboard
 	t.Cleanup(st.Close)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
 	if _, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Cookie Org", Email: "cookie-owner@example.test", DisplayName: "Cookie Owner"}, "cookie-bootstrap"); err != nil {
-		t.Fatal(err)
+		t.Fatal("bootstrapping the cookie fixture identity failed")
 	}
 	link, err := st.IssueSignInLink(ctx, "cookie-owner@example.test")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("issuing the cookie fixture sign-in link failed")
 	}
 	session, _, err := st.RedeemSignInLink(ctx, link.Value)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("redeeming the cookie fixture sign-in link failed")
 	}
 	server := NewServer(st)
 	server.InvitationDelivery.PublicURL = "https://conveyor.example"
@@ -253,7 +253,7 @@ func TestDashboardSessionCookieRefreshContract(t *testing.T) {
 		server.InvitationSessions = refreshOutputSessions{InvitationSessionStore: st}
 		response := getMeWithSession(server, session.Value)
 		if response.Code != http.StatusOK || response.Header().Values("Set-Cookie") != nil {
-			t.Fatalf("status=%d set-cookie=%v body=%s", response.Code, response.Header().Values("Set-Cookie"), response.Body.String())
+			t.Fatalf("status=%d set-cookie headers=%d", response.Code, len(response.Header().Values("Set-Cookie")))
 		}
 	})
 	t.Run("winning refresh sends the stored expiry", func(t *testing.T) {
@@ -263,11 +263,13 @@ func TestDashboardSessionCookieRefreshContract(t *testing.T) {
 		response := getMeWithSession(server, session.Value)
 		cookies := response.Result().Cookies()
 		if response.Code != http.StatusOK || len(cookies) != 1 {
-			t.Fatalf("status=%d cookies=%+v body=%s", response.Code, cookies, response.Body.String())
+			t.Fatalf("status=%d cookies=%d", response.Code, len(cookies))
 		}
 		cookie := cookies[0]
 		if cookie.Name != dashboardSessionCookie || cookie.Value != session.Value || cookie.Path != "/v1" || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || !cookie.Expires.Equal(expires) || cookie.MaxAge <= 0 {
-			t.Fatalf("refreshed cookie=%+v, want the existing attributes expiring at %s", cookie, expires)
+			t.Fatalf("refreshed cookie differs: name=%v value=%v path=%v http-only=%v secure=%v same-site=%v expiry=%v max-age set=%v",
+				cookie.Name == dashboardSessionCookie, cookie.Value == session.Value, cookie.Path == "/v1", cookie.HttpOnly, cookie.Secure,
+				cookie.SameSite == http.SameSiteStrictMode, cookie.Expires.Equal(expires), cookie.MaxAge > 0)
 		}
 	})
 	t.Run("refusal sends no cookie", func(t *testing.T) {
@@ -275,14 +277,14 @@ func TestDashboardSessionCookieRefreshContract(t *testing.T) {
 		server.InvitationSessions = refreshOutputSessions{InvitationSessionStore: st, expires: time.Now().UTC().Add(time.Hour)}
 		auth, err := st.VerifyDashboardSession(t.Context(), session.Value)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("verifying the fixture session failed")
 		}
 		if err = st.RevokeDashboardSession(store.WithActor(t.Context(), store.SystemActor()), auth.OwnerUserID, session.ID); err != nil {
-			t.Fatal(err)
+			t.Fatal("revoking the fixture session failed")
 		}
 		response := getMeWithSession(server, session.Value)
 		if response.Code != http.StatusUnauthorized || response.Header().Values("Set-Cookie") != nil {
-			t.Fatalf("status=%d set-cookie=%v", response.Code, response.Header().Values("Set-Cookie"))
+			t.Fatalf("status=%d set-cookie headers=%d", response.Code, len(response.Header().Values("Set-Cookie")))
 		}
 	})
 }
@@ -294,7 +296,27 @@ func TestDashboardSessionFreshVerificationSetsNoCookie(t *testing.T) {
 	for call := 1; call <= 2; call++ {
 		response := getMeWithSession(server, session.Value)
 		if response.Code != http.StatusOK || response.Header().Values("Set-Cookie") != nil {
-			t.Fatalf("request %d status=%d set-cookie=%v body=%s", call, response.Code, response.Header().Values("Set-Cookie"), response.Body.String())
+			t.Fatalf("request %d status=%d set-cookie headers=%d", call, response.Code, len(response.Header().Values("Set-Cookie")))
 		}
 	}
+}
+
+// invitationDeliveryLabel names a delivery outcome from its closed set and labels
+// any other value unknown, so a failure message never prints a value the
+// code under test produced.
+func invitationDeliveryLabel(value string) string {
+	switch value {
+	case "fallback", "sent", "failed", "":
+		return value
+	}
+	return "unknown"
+}
+
+// invitationDeliveryLabels applies invitationDeliveryLabel to each recorded outcome.
+func invitationDeliveryLabels(values []string) []string {
+	labels := make([]string, len(values))
+	for index, value := range values {
+		labels[index] = invitationDeliveryLabel(value)
+	}
+	return labels
 }

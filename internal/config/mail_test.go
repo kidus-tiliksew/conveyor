@@ -117,6 +117,16 @@ func TestMailConfigProviderResolution(t *testing.T) {
 	}
 }
 
+// providerLabel names a provider from its closed set and labels any other
+// value unknown, so a failure message never prints a configured value.
+func providerLabel(provider string) string {
+	switch provider {
+	case MailProviderNone, MailProviderResend, MailProviderSMTP, "":
+		return provider
+	}
+	return "unknown"
+}
+
 // mailConfigDiff names the fields that differ, never their values, so a
 // failure message cannot print a credential (component-email-delivery
 // invariant 7).
@@ -204,7 +214,7 @@ func TestMailConfigRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := mailConfigFromLookup(lookup(tc.env))
 			if err == nil {
-				t.Fatalf("the loader accepted the configuration as provider %q, want a refusal", got.Provider)
+				t.Fatalf("the loader accepted the configuration as provider %q, want a refusal", providerLabel(got.Provider))
 			}
 			message := err.Error()
 			if !strings.Contains(message, tc.want) || !strings.HasPrefix(message, "mail settings: ") {
@@ -238,7 +248,7 @@ func TestMailConfigEnvironmentAndFormatting(t *testing.T) {
 		t.Fatal("the loader refused the environment configuration")
 	}
 	if cfg.Provider != MailProviderSMTP || cfg.SMTP.Password != testSMTPPassword || !cfg.Enabled() {
-		t.Fatalf("the environment resolved to provider %q enabled=%v", cfg.Provider, cfg.Enabled())
+		t.Fatalf("the environment resolved to provider %q enabled=%v", providerLabel(cfg.Provider), cfg.Enabled())
 	}
 	if got := cfg.String(); got != "mail delivery: provider=smtp from=Conveyor <conveyor@example.test>" {
 		t.Fatal("String does not give the expected SMTP status line")

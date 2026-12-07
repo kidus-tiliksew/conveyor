@@ -68,7 +68,7 @@ func TestConveyordMailStartupStatusLine(t *testing.T) {
 			server := httpapi.NewServer(nil)
 			server.MailSender = sender
 			if (sender != nil) != tc.enabled || server.MailConfigured() != tc.enabled {
-				t.Fatalf("sender=%T configured=%v, want enabled=%v", sender, server.MailConfigured(), tc.enabled)
+				t.Fatalf("sender present=%v configured=%v, want enabled=%v", sender != nil, server.MailConfigured(), tc.enabled)
 			}
 		})
 	}

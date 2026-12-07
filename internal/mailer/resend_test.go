@@ -136,7 +136,7 @@ func TestResendBasePathPrefix(t *testing.T) {
 		t.Fatal(errLabel(err))
 	}
 	if path := f.captured()[0].path; path != "/proxy/api/emails" {
-		t.Fatalf("path=%q", path)
+		t.Fatalf("the request path was not the prefixed emails path (length %d)", len(path))
 	}
 }
 
@@ -203,7 +203,7 @@ func TestResendStatusClassification(t *testing.T) {
 
 func TestParseRetryAfter(t *testing.T) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	for _, tc := range []struct {
+	for index, tc := range []struct {
 		value string
 		want  time.Duration
 		ok    bool
@@ -222,7 +222,7 @@ func TestParseRetryAfter(t *testing.T) {
 	} {
 		got, ok := parseRetryAfter(tc.value, now)
 		if got != tc.want || ok != tc.ok {
-			t.Fatalf("parseRetryAfter(%q)=%v,%v want %v,%v", tc.value, got, ok, tc.want, tc.ok)
+			t.Fatalf("parseRetryAfter case %d gave %v,%v want %v,%v", index, got, ok, tc.want, tc.ok)
 		}
 	}
 	// An HTTP date less than 1 second away is not usable; one exactly 1
@@ -401,7 +401,8 @@ func TestNewResendEndpointTable(t *testing.T) {
 	}
 }
 
-// jsonFieldDiff names the top-level fields that differ, never their values.
+// jsonFieldDiff names the expected top-level fields that differ, never their
+// values, and labels every unexpected field unknown.
 func jsonFieldDiff(got, want map[string]any) []string {
 	var fields []string
 	for key := range want {
@@ -411,7 +412,9 @@ func jsonFieldDiff(got, want map[string]any) []string {
 	}
 	for key := range got {
 		if _, ok := want[key]; !ok {
-			fields = append(fields, key)
+			// A key the test did not expect is a value the code under test
+			// produced, so it is printed only as a fixed label.
+			fields = append(fields, "unknown")
 		}
 	}
 	return fields

@@ -36,7 +36,7 @@ func countingListener(t *testing.T) (string, int, *atomic.Int64) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("opening the counting listener failed")
 	}
 	t.Cleanup(func() { listener.Close() })
 	var accepted atomic.Int64
@@ -131,7 +131,7 @@ func TestInvalidMessagesStopBeforeNetworkIO(t *testing.T) {
 					t.Fatalf("%s, want permanent %q", errLabel(err), tc.reason)
 				}
 				if provider, ok := ErrorProvider(err); !ok || provider != sender.provider {
-					t.Fatalf("provider=%q ok=%v", provider, ok)
+					t.Fatalf("provider=%q ok=%v", providerLabel(provider), ok)
 				}
 			})
 		}
@@ -172,7 +172,7 @@ func TestClassificationHelpers(t *testing.T) {
 			}
 			provider, ok := ErrorProvider(tc.err)
 			if provider != tc.provider || ok != (tc.provider != "") {
-				t.Fatalf("ErrorProvider=%q,%v", provider, ok)
+				t.Fatalf("ErrorProvider=%q,%v", providerLabel(provider), ok)
 			}
 			retry, hasRetry := RetryAfter(tc.err)
 			if retry != tc.retry || hasRetry != tc.hasRetry {
@@ -206,14 +206,14 @@ func TestNewSelectsDriverAndDisabledIsNilInterface(t *testing.T) {
 		t.Fatal("New refused the Resend configuration")
 	}
 	if _, ok := resend.(*resendSender); !ok {
-		t.Fatalf("resend sender=%T", resend)
+		t.Fatal("New did not build the Resend sender")
 	}
 	smtp, err := New(config.MailConfig{Provider: config.MailProviderSMTP, From: "conveyor@example.test", SMTP: config.SMTPMailConfig{Host: "smtp.example.test", Port: 587}})
 	if err != nil {
 		t.Fatal("New refused the SMTP configuration")
 	}
 	if _, ok := smtp.(*smtpSender); !ok {
-		t.Fatalf("smtp sender=%T", smtp)
+		t.Fatal("New did not build the SMTP sender")
 	}
 	if _, err := New(config.MailConfig{Provider: "sendgrid"}); err == nil {
 		t.Fatal("unknown provider built a sender")
@@ -258,7 +258,7 @@ func errLabel(err error) string {
 	if !errors.As(err, &sendErr) {
 		return "an unclassified error"
 	}
-	label := fmt.Sprintf("%s %s error (HTTP %d, SMTP %d)", sendErr.Provider, sendErr.Class, sendErr.HTTPStatus, sendErr.SMTPCode)
+	label := fmt.Sprintf("%s %s error (HTTP %d, SMTP %d)", providerLabel(sendErr.Provider), classLabel(sendErr.Class), sendErr.HTTPStatus, sendErr.SMTPCode)
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		label += " after the deadline"
@@ -270,5 +270,25 @@ func errLabel(err error) string {
 
 // receiptLabel describes a receipt without its message ID.
 func receiptLabel(receipt Receipt) string {
-	return fmt.Sprintf("receipt from %q with message ID set=%v", receipt.Provider, receipt.MessageID != "")
+	return fmt.Sprintf("receipt from %q with message ID set=%v", providerLabel(receipt.Provider), receipt.MessageID != "")
+}
+
+// providerLabel names a provider from its closed set and labels any other
+// value unknown.
+func providerLabel(provider string) string {
+	switch provider {
+	case ProviderResend, ProviderSMTP, "":
+		return provider
+	}
+	return "unknown"
+}
+
+// classLabel names a retry class from its closed set and labels any other
+// value unknown.
+func classLabel(class Class) string {
+	switch class {
+	case Transient, Permanent, "":
+		return string(class)
+	}
+	return "unknown"
 }

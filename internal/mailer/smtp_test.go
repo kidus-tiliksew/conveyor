@@ -47,7 +47,7 @@ func testCertificates(t *testing.T) testPKI {
 	pkiOnce.Do(func() {
 		caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
-			panic(err)
+			panic("generating the test CA key failed")
 		}
 		caTemplate := &x509.Certificate{
 			SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "mailer test CA"},
@@ -56,15 +56,15 @@ func testCertificates(t *testing.T) testPKI {
 		}
 		caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
 		if err != nil {
-			panic(err)
+			panic("creating the test CA certificate failed")
 		}
 		ca, err := x509.ParseCertificate(caDER)
 		if err != nil {
-			panic(err)
+			panic("parsing the test CA certificate failed")
 		}
 		leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
-			panic(err)
+			panic("generating the test leaf key failed")
 		}
 		leafTemplate := &x509.Certificate{
 			SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "127.0.0.1"},
@@ -74,7 +74,7 @@ func testCertificates(t *testing.T) testPKI {
 		}
 		leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, ca, &leafKey.PublicKey, caKey)
 		if err != nil {
-			panic(err)
+			panic("creating the test leaf certificate failed")
 		}
 		pki.roots = x509.NewCertPool()
 		pki.roots.AddCert(ca)
@@ -136,9 +136,9 @@ func newFakeSMTP(t *testing.T, configure func(*fakeSMTP)) *fakeSMTP {
 	listener, err := net.Listen("tcp", loopback)
 	if err != nil {
 		if f.ipv6 {
-			t.Skipf("IPv6 loopback is not available: %v", err)
+			t.Skip("IPv6 loopback is not available")
 		}
-		t.Fatal(err)
+		t.Fatal("opening the fake relay listener failed")
 	}
 	f.listener = listener
 	f.port = listener.Addr().(*net.TCPAddr).Port
@@ -227,7 +227,10 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 			return
 		}
 		verb := strings.ToUpper(strings.SplitN(line, " ", 2)[0])
-		record(func() { session.commands = append(session.commands, verb) })
+		// The session keeps only a known command label, never wire text, so
+		// no failure message can print part of a line the client sent.
+		label := commandLabel(verb)
+		record(func() { session.commands = append(session.commands, label) })
 		if f.stallOn[verb] {
 			select {
 			case <-f.done:
@@ -480,7 +483,7 @@ func TestSMTPDefaultStartTLSPlainTextMessage(t *testing.T) {
 	}
 	mediaType, _, err := mime.ParseMediaType(header.Get("Content-Type"))
 	if err != nil || mediaType != "text/plain" {
-		t.Fatalf("Content-Type=%q", header.Get("Content-Type"))
+		t.Fatalf("Content-Type parses=%v media type=%s, want text/plain", err == nil, mediaTypeLabel(mediaType))
 	}
 	body, _ := io.ReadAll(parsed.Body)
 	if decoded := decodeQP(string(body)); strings.Count(decoded, fakeLink) != 1 {
@@ -516,7 +519,7 @@ func TestSMTPMultipartAlternativeAndSuppliedMessageID(t *testing.T) {
 	}
 	mediaType, params, err := mime.ParseMediaType(parsed.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/alternative" {
-		t.Fatalf("Content-Type=%q", parsed.Header.Get("Content-Type"))
+		t.Fatalf("Content-Type parses=%v media type=%s, want multipart/alternative", err == nil, mediaTypeLabel(mediaType))
 	}
 	reader := multipart.NewReader(parsed.Body, params["boundary"])
 	var types []string
@@ -532,7 +535,11 @@ func TestSMTPMultipartAlternativeAndSuppliedMessageID(t *testing.T) {
 		types = append(types, partType)
 	}
 	if strings.Join(types, ",") != "text/plain,text/html" {
-		t.Fatalf("parts=%v", types)
+		labels := make([]string, len(types))
+		for index, partType := range types {
+			labels[index] = mediaTypeLabel(partType)
+		}
+		t.Fatalf("parts=%v, want [text/plain text/html]", labels)
 	}
 }
 
@@ -674,7 +681,7 @@ func TestSMTPReplyClassification(t *testing.T) {
 				t.Fatalf("the error text lacks the SMTP %d code", tc.code)
 			}
 			if provider, ok := ErrorProvider(err); !ok || provider != ProviderSMTP {
-				t.Fatalf("provider=%q", provider)
+				t.Fatalf("provider=%q", providerLabel(provider))
 			}
 			if _, ok := RetryAfter(err); ok {
 				t.Fatal("SMTP failure carried a retry delay")
@@ -725,7 +732,7 @@ func TestSMTPContextDeadlines(t *testing.T) {
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("opening the refused-port listener failed")
 	}
 	refusedPort := listener.Addr().(*net.TCPAddr).Port
 	listener.Close()
@@ -823,15 +830,52 @@ func TestSMTPAcceptedMessageIgnoresResetFailure(t *testing.T) {
 // sessionLabel describes a relay session without its credentials or message
 // data.
 func sessionLabel(session smtpSession) string {
-	return fmt.Sprintf("tls=%v version=%#x commands=%v auth=%q data bytes=%d", session.tls, session.tlsVersion, session.commands, session.authMech, len(session.data))
+	commands := make([]string, len(session.commands))
+	for index, command := range session.commands {
+		commands[index] = commandLabel(command)
+	}
+	mech := session.authMech
+	switch mech {
+	case "PLAIN", "LOGIN", "":
+	default:
+		mech = "unknown"
+	}
+	return fmt.Sprintf("tls=%v version=%#x commands=%v auth=%q data bytes=%d", session.tls, session.tlsVersion, commands, mech, len(session.data))
 }
 
-// headerNames lists header names only, never their values.
+// headerNames lists header names only, never their values, and labels a
+// name outside the expected set unknown.
 func headerNames(header mail.Header) []string {
 	names := make([]string, 0, len(header))
 	for name := range header {
-		names = append(names, name)
+		switch name {
+		case "Content-Transfer-Encoding", "Content-Type", "Date", "From", "In-Reply-To", "Message-Id",
+			"Mime-Version", "References", "Reply-To", "Subject", "To", "User-Agent", "X-Mailer":
+			names = append(names, name)
+		default:
+			names = append(names, "unknown")
+		}
 	}
 	slices.Sort(names)
 	return names
+}
+
+// commandLabel names an SMTP command from the closed set the fake relay
+// understands and labels any other first word UNKNOWN.
+func commandLabel(verb string) string {
+	switch verb {
+	case "EHLO", "HELO", "STARTTLS", "AUTH", "MAIL", "RCPT", "DATA", "NOOP", "RSET", "QUIT":
+		return verb
+	}
+	return "UNKNOWN"
+}
+
+// mediaTypeLabel names a media type from the expected set and labels any
+// other value unknown.
+func mediaTypeLabel(mediaType string) string {
+	switch mediaType {
+	case "text/plain", "text/html", "multipart/alternative", "multipart/mixed", "":
+		return mediaType
+	}
+	return "unknown"
 }
