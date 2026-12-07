@@ -438,7 +438,7 @@ func runVerificationPublicationDelivery(t *testing.T, x Fixture) {
 			requireOK(t, x.Backend.RecordVerificationPullRequest(v.ctx, pr))
 			v.apply(t, cmd)
 			requireOK(t, x.Backend.TranslateVerificationPublication(v.ctx, original))
-			requireOK(t, x.Backend.ReconcileVerificationDeliveries(v.ctx))
+			requireOK(t, retryVerificationDeliveryBusy(v.ctx, x.Backend.ReconcileVerificationDeliveries))
 			read()
 			if current.Generation != 1 || len(v.snapshot(t).Publications) != 1 {
 				t.Fatal("replay advanced generation")
@@ -547,7 +547,7 @@ func runVerificationPublicationDelivery(t *testing.T, x Fixture) {
 				next.NextAttemptAt = &past
 				return save("fail", next)
 			}))
-			requireOK(t, x.Backend.ReconcileVerificationDeliveries(v.ctx))
+			requireOK(t, retryVerificationDeliveryBusy(v.ctx, x.Backend.ReconcileVerificationDeliveries))
 			read()
 			if current.State != "pending" || current.Attempts != 1 || current.CycleAttempts != 0 {
 				t.Fatal("failed delivery did not retry independently")
@@ -579,7 +579,7 @@ func runVerificationDeliveryConverge(t *testing.T, x Fixture) {
 			next.NextAttemptAt = &past
 			return save("fail", next)
 		}))
-		requireOK(t, x.Backend.ReconcileVerificationDeliveries(v.ctx))
+		requireOK(t, retryVerificationDeliveryBusy(v.ctx, x.Backend.ReconcileVerificationDeliveries))
 		var current core.VerificationDelivery
 		requireOK(t, x.Backend.RunVerificationDelivery(v.ctx, args, func(d *core.VerificationDelivery, _ func(string, core.VerificationDelivery) error) error {
 			current = *d
@@ -686,4 +686,33 @@ func runVerificationPublicationLegacyAndRace(t *testing.T, x Fixture) {
 			}
 		}
 	})
+}
+
+// The bounds of retryVerificationDeliveryBusy: at most five runs of the
+// reconcile pass, all within 30 seconds or the caller's earlier deadline.
+const (
+	verificationDeliveryBusyRuns    = 5
+	verificationDeliveryBusyTimeout = 30 * time.Second
+)
+
+// retryVerificationDeliveryBusy runs the reconcile pass again while it reports
+// store.ErrVerificationDeliveryBusy, as the queue worker and the startup check
+// run a busy pass again. On SingleStore a pass reports busy when a key's
+// 250 ms lock deadline passes, even with no other holder. Success or any other
+// error returns at once. When a bound stops the next run, the last error
+// returns. Every run gets the bounded context.
+func retryVerificationDeliveryBusy(ctx context.Context, pass func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, verificationDeliveryBusyTimeout)
+	defer cancel()
+	var err error
+	for run := 0; run < verificationDeliveryBusyRuns; run++ {
+		if run > 0 && ctx.Err() != nil {
+			return err
+		}
+		err = pass(ctx)
+		if !errors.Is(err, store.ErrVerificationDeliveryBusy) {
+			return err
+		}
+	}
+	return err
 }

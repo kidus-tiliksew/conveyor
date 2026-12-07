@@ -86,6 +86,31 @@ func (c deliveryCase) job(t *testing.T) logqueue.Job {
 // case's task.
 func (c deliveryCase) reconcile(t *testing.T, now time.Time) (error, []store.DriftRepair) {
 	t.Helper()
+	ctx, repairs := c.reconcileContext(now)
+	err := c.x.Backend.ReconcileVerificationDeliveries(ctx)
+	return err, repairs()
+}
+
+// reconcileRetryingBusy runs the pass at now as reconcile does, and runs it
+// again while it reports busy, within the bounds of
+// retryVerificationDeliveryBusy. Every run uses the same clock value and adds
+// to the same drift list, because a busy pass can commit repairs for free
+// keys. A non-nil before runs before each run.
+func (c deliveryCase) reconcileRetryingBusy(t *testing.T, now time.Time, before func()) (error, []store.DriftRepair) {
+	t.Helper()
+	ctx, repairs := c.reconcileContext(now)
+	err := retryVerificationDeliveryBusy(ctx, func(ctx context.Context) error {
+		if before != nil {
+			before()
+		}
+		return c.x.Backend.ReconcileVerificationDeliveries(ctx)
+	})
+	return err, repairs()
+}
+
+// reconcileContext returns a pass context with the clock at now and the drift
+// this case's task reports so far.
+func (c deliveryCase) reconcileContext(now time.Time) (context.Context, func() []store.DriftRepair) {
 	var mu sync.Mutex
 	var repairs []store.DriftRepair
 	ctx := store.WithDriftRecorder(store.WithVerificationDeliveryClock(c.v.ctx, func() time.Time { return now }), func(r store.DriftRepair) {
@@ -95,8 +120,11 @@ func (c deliveryCase) reconcile(t *testing.T, now time.Time) (error, []store.Dri
 			mu.Unlock()
 		}
 	})
-	err := c.x.Backend.ReconcileVerificationDeliveries(ctx)
-	return err, repairs
+	return ctx, func() []store.DriftRepair {
+		mu.Lock()
+		defer mu.Unlock()
+		return repairs
+	}
 }
 
 func driftKinds(repairs []store.DriftRepair) []string {
@@ -259,12 +287,12 @@ func runDeliveryRetryAfterDiscard(t *testing.T, x Fixture) {
 		t.Fatalf("queue job after five failed attempts: %+v", before)
 	}
 	// Before the retry time nothing changes.
-	err, repairs := c.reconcile(t, exhausted.NextAttemptAt.Add(-time.Minute))
+	err, repairs := c.reconcileRetryingBusy(t, exhausted.NextAttemptAt.Add(-time.Minute), nil)
 	requireOK(t, err)
 	if d := c.read(t); d.State != "failed" || len(repairs) != 0 || c.job(t).Generation != before.Generation {
 		t.Fatalf("a pass before the retry time changed the row: %+v repairs %v", d, driftKinds(repairs))
 	}
-	err, repairs = c.reconcile(t, exhausted.NextAttemptAt.Add(time.Minute))
+	err, repairs = c.reconcileRetryingBusy(t, exhausted.NextAttemptAt.Add(time.Minute), nil)
 	requireOK(t, err)
 	retried := c.read(t)
 	if retried.State != "pending" || retried.ErrorClass != "forge" || retried.ErrorMessage == "" || retried.CycleAttempts != 0 || retried.Attempts != 5 || retried.NextAttemptAt != nil {
@@ -280,7 +308,7 @@ func runDeliveryRetryAfterDiscard(t *testing.T, x Fixture) {
 		}
 	}
 	// A later pass leaves the served row and its job alone.
-	err, _ = c.reconcile(t, exhausted.NextAttemptAt.Add(2*time.Minute))
+	err, _ = c.reconcileRetryingBusy(t, exhausted.NextAttemptAt.Add(2*time.Minute), nil)
 	requireOK(t, err)
 	if again := c.job(t); again.Generation != after.Generation || c.read(t).State != "pending" {
 		t.Fatalf("a second pass enqueued again: %+v", again)
@@ -298,7 +326,7 @@ func runDeliveryDiscardedRetryingFails(t *testing.T, x Fixture) {
 		t.Fatalf("after five stopped attempts: %+v", stopped)
 	}
 	job := c.job(t)
-	err, repairs := c.reconcile(t, time.Now().UTC())
+	err, repairs := c.reconcileRetryingBusy(t, time.Now().UTC(), nil)
 	requireOK(t, err)
 	failed := c.read(t)
 	if failed.State != "failed" || failed.ErrorClass != "forge" || failed.NextAttemptAt != nil {
@@ -329,7 +357,7 @@ func runDeliveryOlderDiscardKeepsNewerRow(t *testing.T, x Fixture) {
 	if late.State != "retrying" || late.Attempts != 6 || !late.UpdatedAt.After(job.DiscardedAt) {
 		t.Fatalf("late attempt: %+v discarded at %s", late, job.DiscardedAt)
 	}
-	err, repairs := c.reconcile(t, time.Now().UTC())
+	err, repairs := c.reconcileRetryingBusy(t, time.Now().UTC(), nil)
 	requireOK(t, err)
 	kept := c.read(t)
 	if kept.State != "retrying" || kept.ErrorClass != "" || kept.Attempts != 6 {
@@ -373,7 +401,7 @@ func runDeliverySupersedesOlderGenerations(t *testing.T, x Fixture) {
 	if !job.Active() {
 		t.Fatalf("newest generation has no job: %+v", job)
 	}
-	err, repairs := c.reconcile(t, time.Now().UTC())
+	err, repairs := c.reconcileRetryingBusy(t, time.Now().UTC(), nil)
 	requireOK(t, err)
 	if len(repairs) != 0 {
 		t.Fatalf("settling older generations reported drift: %v", driftKinds(repairs))
@@ -397,7 +425,7 @@ func runDeliverySupersedesOlderGenerations(t *testing.T, x Fixture) {
 	}
 	probe, stop := probeVerificationReads(t)
 	defer stop()
-	err, _ = c.reconcile(t, time.Now().UTC())
+	err, _ = c.reconcileRetryingBusy(t, time.Now().UTC(), probe.reset)
 	requireOK(t, err)
 	if due := probe.rows(x.Workspace, store.VerificationReadDue); due != 0 {
 		t.Fatalf("a pass after settling selected %d due rows, want none", due)
@@ -493,7 +521,7 @@ func runDeliveryPassSkipsHeldKey(t *testing.T, x Fixture) {
 	if d := held.read(t); d.State != "failed" {
 		t.Fatalf("held key changed while its lock was held: %+v", d)
 	}
-	err, _ := held.reconcile(t, time.Now().UTC())
+	err, _ := held.reconcileRetryingBusy(t, time.Now().UTC(), nil)
 	requireOK(t, err)
 	if d := held.read(t); d.State != "pending" {
 		t.Fatalf("a later pass did not settle the skipped key: %+v", d)
@@ -596,7 +624,7 @@ func runDeliveryWindowPastActiveJobs(t *testing.T, x Fixture) {
 	})
 	// Settle every earlier case's leftovers, so the window below holds only
 	// this case's rows.
-	err, _ := cases[0].reconcile(t, time.Now().UTC())
+	err, _ := cases[0].reconcileRetryingBusy(t, time.Now().UTC(), nil)
 	requireOK(t, err)
 	// The jobs of the last 50 rows in due order end without settling their
 	// rows, as a job does whose handler's outcome was lost; the first 100 keep
@@ -623,7 +651,7 @@ func runDeliveryWindowPastActiveJobs(t *testing.T, x Fixture) {
 	}
 	probe, stop := probeVerificationReads(t)
 	defer stop()
-	err, _ = cases[0].reconcile(t, time.Now().UTC())
+	err, _ = cases[0].reconcileRetryingBusy(t, time.Now().UTC(), probe.reset)
 	requireOK(t, err)
 	if due := probe.rows(x.Workspace, store.VerificationReadDue); due != total-served {
 		t.Fatalf("the pass selected %d due rows, want the %d rows without a job", due, total-served)
@@ -640,8 +668,7 @@ func runDeliveryWindowPastActiveJobs(t *testing.T, x Fixture) {
 			t.Fatalf("row %d after the pass: %+v", i, d)
 		}
 	}
-	probe.reset()
-	err, _ = cases[0].reconcile(t, time.Now().UTC())
+	err, _ = cases[0].reconcileRetryingBusy(t, time.Now().UTC(), probe.reset)
 	requireOK(t, err)
 	if due := probe.rows(x.Workspace, store.VerificationReadDue); due != 0 {
 		t.Fatalf("a pass after every row has a job selected %d rows", due)
