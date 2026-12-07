@@ -89,19 +89,6 @@ function assigneeForUser(
   return members.find((member) => member.user_id === userID)
 }
 
-export function humanizeClaimRefusal(
-  text: string | undefined,
-  assignee?: TaskAssignee,
-  members: WorkspaceMembership[] = [],
-): string | undefined {
-  if (!text) return text
-  const match = claimRefusalPattern.exec(text)
-  if (!match) return text
-  const resolved = assigneeForUser(match[1], assignee, members)
-  const name = resolved ? assigneeName(resolved) : match[1]
-  return `Assigned to ${name} — only they can pick this up.`
-}
-
 // The Board column a task occupies, read from server fields only
 // (component-web-task-surfaces invariant 5): the
 // next action's kind places merge work and recovery holds, and otherwise the
