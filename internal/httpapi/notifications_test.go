@@ -764,16 +764,12 @@ func (panickingCredentials) VerifyCredential(context.Context, string) (core.Auth
 	panic(errors.New("verify panicked for " + notificationOutputMarker))
 }
 
-// panickingStagePreferences makes an existing route panic with
-// notificationOtherRouteMarker.
-type panickingStagePreferences struct{}
+// panickingOtherRouteCredentials makes an existing route panic in
+// credential verification with notificationOtherRouteMarker.
+type panickingOtherRouteCredentials struct{}
 
-func (panickingStagePreferences) GetStagePreferences(context.Context, string) (store.StagePreferences, error) {
-	panic("stage preferences panicked for " + notificationOtherRouteMarker)
-}
-
-func (panickingStagePreferences) UpdateStagePreferences(context.Context, string, store.StagePreferenceUpdate) (store.StagePreferences, error) {
-	panic("stage preferences panicked for " + notificationOtherRouteMarker)
+func (panickingOtherRouteCredentials) VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error) {
+	panic("credential verification panicked for " + notificationOtherRouteMarker)
 }
 
 // runNotificationOutputScenarios is the child side. It sends the standard
@@ -819,9 +815,9 @@ func runNotificationOutputScenarios(t *testing.T) {
 	}
 
 	// An existing route that panics still goes through chi's Recoverer.
-	h.server.Notifications, h.server.Credentials = notifications, credentials
-	h.server.StagePreferences = panickingStagePreferences{}
-	request := httptest.NewRequest(http.MethodGet, "/v1/me/stage-preferences", nil)
+	h.server.Notifications = notifications
+	h.server.Credentials = panickingOtherRouteCredentials{}
+	request := httptest.NewRequest(http.MethodGet, "/v1/me", nil)
 	request.Header.Set("Authorization", "Bearer "+notificationOwnerToken)
 	response := httptest.NewRecorder()
 	h.server.Handler().ServeHTTP(response, request)
