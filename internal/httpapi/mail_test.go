@@ -1,0 +1,142 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
+)
+
+// POST /v1/mail/test on the real router over a volatile backend
+// (req-outbound-email AC-4.2; component-email-delivery invariant 9;
+// DEC-75). The deployment owner sends one test message. Every other signed-in
+// caller gets the uniform 404 before the handler reads the body or the
+// sender. No test reaches a mail provider.
+
+const mailTestBody = `{"to":"probe@example.test"}`
+
+func TestMailTestRouteAdmission(t *testing.T) {
+	t.Run("inadmissible credentials get 401", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		sender := &fakeMailSender{refuse: t}
+		h.server.MailSender = sender
+		for name, request := range map[string]instanceRequest{
+			"missing":       {},
+			"invalid":       {bearer: "not-a-credential"},
+			"retired agent": {bearer: h.agent},
+			"worker":        {bearer: h.worker},
+		} {
+			for _, body := range []string{mailTestBody, "{"} {
+				request.method, request.path, request.body = http.MethodPost, "/v1/mail/test", body
+				if response := h.do(request); response.Code != http.StatusUnauthorized {
+					t.Fatalf("%s body=%q status=%d response=%s", name, body, response.Code, response.Body.String())
+				}
+			}
+		}
+	})
+	t.Run("failed session proof gets 403", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		h.server.MailSender = &fakeMailSender{refuse: t}
+		for proof, headers := range map[string]map[string]string{
+			"missing CSRF":   {"Origin": "http://example.com"},
+			"foreign origin": {"X-Conveyor-CSRF": "1", "Origin": "http://attacker.test"},
+		} {
+			if response := h.do(instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: mailTestBody, session: h.session, headers: headers}); response.Code != http.StatusForbidden {
+				t.Fatalf("owner session %s status=%d response=%s", proof, response.Code, response.Body.String())
+			}
+		}
+	})
+	t.Run("signed-in non-owners get the uniform 404 with mail on or off", func(t *testing.T) {
+		for _, enabled := range []bool{true, false} {
+			h := newInstanceAdminHarness(t)
+			if enabled {
+				h.server.MailSender = &fakeMailSender{refuse: t}
+			}
+			for _, name := range append(append([]string{}, creatorNames...), lowerRoleNames...) {
+				for _, credential := range []string{"pat", "session"} {
+					for _, body := range []string{mailTestBody, "{", `{"to":"not-an-address"}`} {
+						request := h.asCredential(name, credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: body})
+						if response := h.do(request); response.Code != http.StatusNotFound || response.Body.String() != uniformNotFound {
+							t.Fatalf("enabled=%v %s %s body=%q status=%d response=%q", enabled, name, credential, body, response.Code, response.Body.String())
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+func TestMailTestRouteOwnerOutcomes(t *testing.T) {
+	t.Run("disabled mail answers mail_not_configured", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		for _, credential := range []string{"pat", "session"} {
+			response := h.do(h.asCredential("owner", credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: mailTestBody}))
+			var body map[string]string
+			if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["error"] != "mail_not_configured" || body["message"] == "" {
+				t.Fatalf("%s status=%d body=%s", credential, response.Code, response.Body.String())
+			}
+		}
+	})
+	t.Run("invalid input answers validation_failed without a send", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		h.server.MailSender = &fakeMailSender{refuse: t}
+		for _, body := range []string{
+			"", "{", `[]`, `{"to":""}`, `{"to":"not-an-address"}`, `{"to":"a@example.test, b@example.test"}`,
+			`{"to":"Name <a@example.test>"}`, `{"to":"a@example.test\r\nBcc: b@example.test"}`,
+			`{"to":"a@example.test","subject":"extra"}`, `{"to":` + strings.Repeat(" ", maxMailTestBody) + `"a@example.test"}`,
+		} {
+			response := h.do(h.asCredential("owner", "pat", instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: body}))
+			if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), `"error":"validation_failed"`) || !strings.Contains(response.Body.String(), `"field":"to"`) {
+				t.Fatalf("body=%q status=%d response=%s", body, response.Code, response.Body.String())
+			}
+		}
+	})
+	t.Run("success reports the provider and message ID", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		sender := &fakeMailSender{receipt: mailer.Receipt{Provider: mailer.ProviderResend, MessageID: "re_test_42"}}
+		h.server.MailSender = sender
+		for _, credential := range []string{"pat", "session"} {
+			response := h.do(h.asCredential("owner", credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: ` {"to":" probe@example.test "} `}))
+			if response.Code != http.StatusOK || response.Body.String() != "{\"message_id\":\"re_test_42\",\"provider\":\"resend\"}\n" {
+				t.Fatalf("%s status=%d body=%q", credential, response.Code, response.Body.String())
+			}
+		}
+		sent := sender.sent()
+		if len(sent) != 2 || sent[0].To != "probe@example.test" || sent[0].Subject != "Conveyor test email" || sent[0].Text == "" || sent[0].HTML != "" {
+			t.Fatalf("sent=%+v", sent)
+		}
+	})
+	t.Run("failures report the class and a safe reason", func(t *testing.T) {
+		transient := &mailer.SendError{Provider: mailer.ProviderSMTP, Class: mailer.Transient, Reason: "the SMTP server refused a command", SMTPCode: 451}
+		permanent := &mailer.SendError{Provider: mailer.ProviderResend, Class: mailer.Permanent, Reason: "the provider refused the credentials", HTTPStatus: 401}
+		for _, tc := range []struct {
+			name, class, message string
+			err                  error
+		}{
+			{"transient", "transient", transient.Error(), transient},
+			{"wrapped permanent", "permanent", permanent.Error(), errors.Join(errors.New("context re_secret_key"), permanent)},
+			{"unclassified", "permanent", "mail delivery failed for a reason that is not classified", errors.New("535 auth failed for user secret-user password hunter2")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newInstanceAdminHarness(t)
+				h.server.MailSender = &fakeMailSender{err: tc.err}
+				response := h.do(h.asCredential("owner", "pat", instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: mailTestBody}))
+				var body map[string]string
+				if response.Code != http.StatusBadGateway || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+					t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+				}
+				if len(body) != 3 || body["error"] != "mail_delivery_failed" || body["classification"] != tc.class || body["message"] != tc.message {
+					t.Fatalf("body=%v", body)
+				}
+				for _, secret := range []string{"re_secret_key", "secret-user", "hunter2", "probe@example.test"} {
+					if strings.Contains(response.Body.String(), secret) {
+						t.Fatalf("response carries %q: %s", secret, response.Body.String())
+					}
+				}
+			})
+		}
+	})
+}

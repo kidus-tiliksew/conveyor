@@ -38,6 +38,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/feedback"
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
@@ -216,6 +217,12 @@ type Server struct {
 	// crateBriefingJobsStarted counts those starts.
 	crateBriefingJobsStarted atomic.Int64
 
+	// MailSender is the process's one outbound mail sender. A nil
+	// interface means mail is disabled: invitations fall back to the
+	// manual link and POST /v1/mail/test answers mail_not_configured
+	// (component-email-delivery; req-outbound-email AC-3.2, AC-4.2).
+	MailSender mailer.Sender
+
 	// OAuth is the backend's OAuth store for the built-in `/mcp`
 	// authorization server. OAuth is enabled only when it is set and
 	// InvitationDelivery.PublicURL is a canonical origin (oauth.go;
@@ -376,6 +383,11 @@ func (s *Server) Handler() http.Handler {
 		// workspace and whose single policy function also serves /v1/me
 		// can_create_workspaces (req-accounts-and-membership AC-1.4).
 		r.With(s.requireInstanceAdministration).Post("/users", s.provisionIdentityUser)
+		// The deployment owner's synchronous test send keeps the same
+		// owner-only class: every other signed-in caller gets the uniform
+		// 404 (req-outbound-email AC-4.2; component-email-delivery
+		// invariant 9).
+		r.With(s.requireInstanceAdministration).Post("/mail/test", s.sendTestMail)
 		// Self-service credential routes carry no subject in the path: the owner
 		// is the presented credential, so no capability applies and no request
 		// can name another user's tokens (REQ-2/AC-2.1).
@@ -901,6 +913,10 @@ func (s *Server) requireWorkspaceCapability(capability core.Capability) func(htt
 func writeWorkspaceNotFound(w http.ResponseWriter) {
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "workspace_not_found", "message": "workspace not found"})
 }
+
+// MailConfigured reports whether the process has an outbound mail sender
+// (component-email-delivery).
+func (s *Server) MailConfigured() bool { return s.MailSender != nil }
 
 func (s *Server) requireMCPAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

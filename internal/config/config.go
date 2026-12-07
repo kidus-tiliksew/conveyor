@@ -7,7 +7,6 @@ package config
 
 import (
 	"bytes"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -273,28 +272,17 @@ func resolveLLMEnvironmentValue(getenv func(string) string, current, deprecated 
 	return deprecatedValue, fmt.Sprintf("%s is deprecated; falling back to it because %s is empty", deprecated, current)
 }
 
-// InvitationDelivery is process-only configuration. In particular, the SMTP
-// password can never enter YAML, the workspace API, or an event payload.
+// InvitationDelivery is process-only configuration for sign-in links. It
+// holds only the public URL that link, cookie, OAuth, GitHub App, and work
+// order code reads. Outbound mail settings live in MailConfig
+// (component-email-delivery; component-identity-membership invariant 26).
 type InvitationDelivery struct {
-	Host, Port, Username, Password, From, PublicURL string
-	// TLSConfig is an in-memory test/deployment trust override. Environment
-	// loading leaves it nil so system roots and TLS 1.2 remain the default.
-	TLSConfig *tls.Config `yaml:"-" json:"-"`
+	PublicURL string
 }
 
 func InvitationDeliveryFromEnvironment() InvitationDelivery {
-	c := InvitationDelivery{
-		Host: strings.TrimSpace(os.Getenv(SMTPHostEnv)), Port: strings.TrimSpace(os.Getenv(SMTPPortEnv)),
-		Username: strings.TrimSpace(os.Getenv(SMTPUsernameEnv)), Password: os.Getenv(SMTPPasswordEnv),
-		From: strings.TrimSpace(os.Getenv(SMTPFromEnv)), PublicURL: strings.TrimRight(strings.TrimSpace(os.Getenv(PublicURLEnv)), "/"),
-	}
-	if c.Port == "" {
-		c.Port = "587"
-	}
-	return c
+	return InvitationDelivery{PublicURL: strings.TrimRight(strings.TrimSpace(os.Getenv(PublicURLEnv)), "/")}
 }
-
-func (c InvitationDelivery) SMTPConfigured() bool { return c.Host != "" && c.From != "" }
 
 // FirstOperatorIdentity is process-only bootstrap input. It is deliberately
 // absent from Config and WorkspaceDocument so identity never enters persisted

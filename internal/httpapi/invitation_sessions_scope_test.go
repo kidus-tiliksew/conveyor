@@ -8,7 +8,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -229,16 +229,14 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := newScopedInvitationHarness(t)
+			var sender *fakeMailSender
 			if smtp {
-				// Any send to this closed port would fail; the assertion is
-				// that no issuance or delivery is attempted at all.
-				listener, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				host, port, _ := net.SplitHostPort(listener.Addr().String())
-				listener.Close()
-				h.server.InvitationDelivery = config.InvitationDelivery{Host: host, Port: port, From: "conveyor@example.test", PublicURL: "https://conveyor.example"}
+				// Existing-account grants must not send: the sender fails
+				// the test on any call until the invitation step below. Its
+				// send then fails, so the invitation reports failed.
+				sender = &fakeMailSender{refuse: t, err: &mailer.SendError{Provider: mailer.ProviderSMTP, Class: mailer.Transient, Reason: "a network error stopped the SMTP exchange"}}
+				h.server.InvitationDelivery = config.InvitationDelivery{PublicURL: "https://conveyor.example"}
+				h.server.MailSender = sender
 			}
 			existing, err := h.st.ProvisionIdentityUser(h.ownerCtx, "existing@example.test", "Existing")
 			if err != nil {
@@ -279,6 +277,9 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 
 			// An unknown email still receives its initial invitation link,
 			// which is not recorded as a resend.
+			if sender != nil {
+				sender.refuse = nil
+			}
 			response := h.call(http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"newcomer@example.test","role":"viewer"}`, nil)
 			if response.Code != http.StatusCreated {
 				t.Fatalf("invitation grant status=%d body=%q", response.Code, response.Body.String())
@@ -296,6 +297,11 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 			}
 			if _, hasURL := body["sign_in_url"]; hasURL == smtp {
 				t.Fatalf("invitation grant URL presence=%v with smtp=%v: %v", hasURL, smtp, body)
+			}
+			if smtp {
+				if sent := sender.sent(); len(sent) != 1 || sent[0].To != "newcomer@example.test" {
+					t.Fatalf("invitation sends=%+v", sent)
+				}
 			}
 			if got := h.sessions.scoped; len(got) != 1 || got[0] != "alpha|newcomer@example.test|invitation" {
 				t.Fatalf("scoped issuance=%v", got)

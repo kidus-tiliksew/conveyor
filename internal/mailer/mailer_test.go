@@ -1,0 +1,221 @@
+package mailer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+)
+
+// Shared message validation, classification helpers, and construction
+// (component-email-delivery invariants 6 and 7; req-outbound-email AC-2.2,
+// AC-2.3). No test reaches a live provider or holds a real credential.
+
+const (
+	fakeAPIKey   = "re_fake_api_key_never_shown"
+	fakeUser     = "fake-smtp-user-never-shown"
+	fakePassword = "fake-smtp-password-never-shown"
+	fakeLink     = "https://conveyor.example/sign-in#token=cv_signin_fake_never_shown"
+)
+
+func sampleMessage() Message {
+	return Message{To: "invitee@example.test", Subject: "Sign in to Conveyor", Text: "Use this link: " + fakeLink}
+}
+
+// countingListener counts accepted connections and answers nothing, so a
+// sender that reaches the network is seen.
+func countingListener(t *testing.T) (string, int, *atomic.Int64) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	var accepted atomic.Int64
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			conn.Close()
+		}
+	}()
+	address := listener.Addr().(*net.TCPAddr)
+	return address.IP.String(), address.Port, &accepted
+}
+
+// TestInvalidMessagesStopBeforeNetworkIO proves that both drivers refuse an
+// invalid message as a permanent failure before they dial or post.
+func TestInvalidMessagesStopBeforeNetworkIO(t *testing.T) {
+	var posts atomic.Int64
+	resendServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		posts.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(resendServer.Close)
+	resend, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: resendServer.URL, From: "conveyor@example.test", TLSConfig: resendServer.Client().Transport.(*http.Transport).TLSClientConfig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	host, port, dials := countingListener(t)
+	smtpSender, err := NewSMTP(SMTPConfig{Host: host, Port: port, From: "conveyor@example.test", TLS: config.SMTPTLSNone})
+	if err != nil {
+		t.Fatal(err)
+	}
+	with := func(edit func(*Message)) Message {
+		msg := sampleMessage()
+		edit(&msg)
+		return msg
+	}
+	cases := []struct {
+		name   string
+		msg    Message
+		reason string
+	}{
+		{"no recipient", with(func(m *Message) { m.To = " " }), "the message has no recipient"},
+		{"recipient list", with(func(m *Message) { m.To = "a@example.test, b@example.test" }), "the recipient is not one valid email address"},
+		{"recipient injection", with(func(m *Message) { m.To = "a@example.test\r\nBcc: b@example.test" }), "the recipient is not one valid email address"},
+		{"recipient not an address", with(func(m *Message) { m.To = "not an address" }), "the recipient is not one valid email address"},
+		{"no subject", with(func(m *Message) { m.Subject = "" }), "the message has no subject"},
+		{"subject CR", with(func(m *Message) { m.Subject = "Hello\rBcc: b@example.test" }), "the subject contains a line break"},
+		{"subject LF", with(func(m *Message) { m.Subject = "Hello\nBcc: b@example.test" }), "the subject contains a line break"},
+		{"no text", with(func(m *Message) { m.Text = "  " }), "the message has no plain-text body"},
+		{"reply-to injection", with(func(m *Message) { m.ReplyTo = "r@example.test\nBcc: b@example.test" }), "the reply-to address is not one valid email address"},
+		{"reply-to invalid", with(func(m *Message) { m.ReplyTo = "nobody" }), "the reply-to address is not one valid email address"},
+		{"header name with colon", with(func(m *Message) { m.Headers = map[string]string{"X-Bad:Name": "v"} }), "a custom header has an invalid name"},
+		{"header name with space", with(func(m *Message) { m.Headers = map[string]string{"X Bad": "v"} }), "a custom header has an invalid name"},
+		{"header name with LF", with(func(m *Message) { m.Headers = map[string]string{"X-Bad\n": "v"} }), "a custom header has an invalid name"},
+		{"header value CR", with(func(m *Message) { m.Headers = map[string]string{"X-Note": "v\r\nBcc: b@example.test"} }), "a custom header value contains a line break"},
+		{"idempotency key LF", with(func(m *Message) { m.IdempotencyKey = "key\nX: y" }), "the idempotency key contains a line break"},
+		{"bad message ID", with(func(m *Message) { m.Headers = map[string]string{"Message-ID": "no-brackets@example.test"} }), "the custom Message-ID header is not one valid message ID"},
+		{"message ID with space", with(func(m *Message) { m.Headers = map[string]string{"message-id": "<a b@example.test>"} }), "the custom Message-ID header is not one valid message ID"},
+		{"two message IDs", with(func(m *Message) {
+			m.Headers = map[string]string{"Message-ID": "<a@example.test>", "message-id": "<b@example.test>"}
+		}), "the message has more than one Message-ID header"},
+	}
+	for _, reserved := range []string{"From", "to", "CC", "Bcc", "subject", "DATE", "Content-Type"} {
+		cases = append(cases, struct {
+			name   string
+			msg    Message
+			reason string
+		}{"reserved " + reserved, with(func(m *Message) { m.Headers = map[string]string{reserved: "x@example.test"} }), "a custom header overrides a reserved header"})
+	}
+	for _, sender := range []struct {
+		provider string
+		sender   Sender
+	}{{ProviderResend, resend}, {ProviderSMTP, smtpSender}} {
+		for _, tc := range cases {
+			t.Run(sender.provider+"/"+tc.name, func(t *testing.T) {
+				receipt, err := sender.sender.Send(t.Context(), tc.msg)
+				if err == nil || receipt != (Receipt{}) {
+					t.Fatalf("receipt=%+v err=%v", receipt, err)
+				}
+				var sendErr *SendError
+				if !errors.As(err, &sendErr) || sendErr.Reason != tc.reason || !IsPermanent(err) || IsTransient(err) {
+					t.Fatalf("err=%#v, want permanent %q", err, tc.reason)
+				}
+				if provider, ok := ErrorProvider(err); !ok || provider != sender.provider {
+					t.Fatalf("provider=%q ok=%v", provider, ok)
+				}
+			})
+		}
+	}
+	if posts.Load() != 0 || dials.Load() != 0 {
+		t.Fatalf("invalid messages reached the network: posts=%d dials=%d", posts.Load(), dials.Load())
+	}
+}
+
+func TestClassificationHelpers(t *testing.T) {
+	transient := &SendError{Provider: ProviderResend, Class: Transient, Reason: "the provider limited the request rate", HTTPStatus: 429, retryAfter: 7 * time.Second, hasRetryAfter: true}
+	permanent := &SendError{Provider: ProviderSMTP, Class: Permanent, Reason: "the SMTP server refused a command", SMTPCode: 535}
+	wrappedTransient := fmt.Errorf("job: %w", fmt.Errorf("send: %w", transient))
+	wrappedPermanent := fmt.Errorf("job: %w", permanent)
+	for _, tc := range []struct {
+		name                 string
+		err                  error
+		transient, permanent bool
+		provider             string
+		retry                time.Duration
+		hasRetry             bool
+	}{
+		{"nil", nil, false, false, "", 0, false},
+		{"unrelated", errors.New("boom"), false, false, "", 0, false},
+		{"context", context.DeadlineExceeded, false, false, "", 0, false},
+		{"transient", transient, true, false, ProviderResend, 7 * time.Second, true},
+		{"wrapped transient", wrappedTransient, true, false, ProviderResend, 7 * time.Second, true},
+		{"permanent", permanent, false, true, ProviderSMTP, 0, false},
+		{"wrapped permanent", wrappedPermanent, false, true, ProviderSMTP, 0, false},
+		{"transient without delay", &SendError{Provider: ProviderResend, Class: Transient, HTTPStatus: 503}, true, false, ProviderResend, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsTransient(tc.err); got != tc.transient {
+				t.Fatalf("IsTransient=%v", got)
+			}
+			if got := IsPermanent(tc.err); got != tc.permanent {
+				t.Fatalf("IsPermanent=%v", got)
+			}
+			provider, ok := ErrorProvider(tc.err)
+			if provider != tc.provider || ok != (tc.provider != "") {
+				t.Fatalf("ErrorProvider=%q,%v", provider, ok)
+			}
+			retry, hasRetry := RetryAfter(tc.err)
+			if retry != tc.retry || hasRetry != tc.hasRetry {
+				t.Fatalf("RetryAfter=%v,%v", retry, hasRetry)
+			}
+		})
+	}
+	if got := permanent.Error(); got != "smtp mail delivery failed, permanent: the SMTP server refused a command (SMTP 535)" {
+		t.Fatalf("Error=%q", got)
+	}
+	if got := transient.Error(); got != "resend mail delivery failed, transient: the provider limited the request rate (HTTP 429)" {
+		t.Fatalf("Error=%q", got)
+	}
+	timedOut := contextFailure(ProviderSMTP, context.DeadlineExceeded)
+	if !errors.Is(timedOut, context.DeadlineExceeded) || !IsTransient(timedOut) || errors.Unwrap(permanent) != nil {
+		t.Fatalf("context failure=%v", timedOut)
+	}
+}
+
+// TestNewSelectsDriverAndDisabledIsNilInterface proves that disabled mail is
+// a nil Sender interface, not a typed nil.
+func TestNewSelectsDriverAndDisabledIsNilInterface(t *testing.T) {
+	for _, cfg := range []config.MailConfig{{}, {Provider: config.MailProviderNone}} {
+		sender, err := New(cfg)
+		if err != nil || sender != nil {
+			t.Fatalf("disabled sender=%#v err=%v", sender, err)
+		}
+	}
+	resend, err := New(config.MailConfig{Provider: config.MailProviderResend, From: "conveyor@example.test", Resend: config.ResendMailConfig{APIKey: fakeAPIKey, BaseURL: config.DefaultResendBaseURL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := resend.(*resendSender); !ok {
+		t.Fatalf("resend sender=%T", resend)
+	}
+	smtp, err := New(config.MailConfig{Provider: config.MailProviderSMTP, From: "conveyor@example.test", SMTP: config.SMTPMailConfig{Host: "smtp.example.test", Port: 587}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := smtp.(*smtpSender); !ok {
+		t.Fatalf("smtp sender=%T", smtp)
+	}
+	if _, err := New(config.MailConfig{Provider: "sendgrid"}); err == nil {
+		t.Fatal("unknown provider built a sender")
+	}
+	if _, err := NewResend(ResendConfig{BaseURL: config.DefaultResendBaseURL, From: "conveyor@example.test"}); err == nil || strings.Contains(err.Error(), fakeAPIKey) {
+		t.Fatalf("resend without key err=%v", err)
+	}
+	if _, err := NewSMTP(SMTPConfig{Host: "smtp.example.test", From: "conveyor@example.test", TLS: "opportunistic"}); err == nil {
+		t.Fatal("unknown TLS mode built a sender")
+	}
+}
