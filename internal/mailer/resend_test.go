@@ -225,6 +225,15 @@ func TestParseRetryAfter(t *testing.T) {
 			t.Fatalf("parseRetryAfter(%q)=%v,%v want %v,%v", tc.value, got, ok, tc.want, tc.ok)
 		}
 	}
+	// An HTTP date less than 1 second away is not usable; one exactly 1
+	// second away is (component-email-delivery v2, Public surfaces).
+	halfSecond := now.Add(500 * time.Millisecond)
+	if got, ok := parseRetryAfter("Mon, 07 Dec 2026 12:00:01 GMT", halfSecond); ok || got != 0 {
+		t.Fatalf("sub-second HTTP date gave %v,%v, want not usable", got, ok)
+	}
+	if got, ok := parseRetryAfter("Mon, 07 Dec 2026 12:00:01 GMT", now); !ok || got != time.Second {
+		t.Fatalf("one-second HTTP date gave %v,%v, want 1s", got, ok)
+	}
 }
 
 // TestResendFailuresAreSafe proves that no error text repeats the key, the

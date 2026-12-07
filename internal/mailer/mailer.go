@@ -118,7 +118,7 @@ func IsPermanent(err error) bool {
 }
 
 // RetryAfter returns the usable delay of an HTTP 429 Retry-After header
-// through wrapping. It does not cap the delay. False means the caller uses
+// through wrapping: a delay of 1 second or more. It does not cap the delay. False means the caller uses
 // its normal backoff.
 func RetryAfter(err error) (time.Duration, bool) {
 	var sendErr *SendError

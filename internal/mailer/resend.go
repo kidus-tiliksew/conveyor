@@ -195,7 +195,7 @@ func certificateFailure(err error) bool {
 }
 
 // parseRetryAfter reads delay-seconds or an HTTP date. A malformed value, a
-// zero or negative delay, and a date that has passed are not usable.
+// delay under 1 second, and a date that has passed are not usable.
 func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -211,8 +211,11 @@ func parseRetryAfter(value string, now time.Time) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
+	// A usable delay is 1 second or more (component-email-delivery v2,
+	// Public surfaces). An HTTP date can name a moment less than a second
+	// away, which is not usable.
 	delay := at.Sub(now)
-	if delay <= 0 {
+	if delay < time.Second {
 		return 0, false
 	}
 	return delay, true
