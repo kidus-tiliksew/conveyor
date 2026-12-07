@@ -11,6 +11,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
 // bindingCountingMemberships answers workspace capabilities the way the
@@ -73,8 +74,10 @@ func newResolutionCountingServer(t *testing.T) (*Server, *bindingCountingMembers
 		},
 	}
 	counted := &bindingCountingMemberships{membershipFixture: fixture}
-	server := NewServer(store.NewMemory())
+	st := store.NewMemory()
+	server := NewServer(st)
 	server.Workspaces, server.Memberships = fixture, counted
+	server.WorkOrders = &workorder.Service{Store: st}
 	server.Credentials = staticCredentialVerifier{
 		"single-token": {ID: "pat_single", OwnerUserID: "single", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
 		"multi-token":  {ID: "pat_multi", OwnerUserID: "multi", Kind: core.CredentialUser, Scope: core.CredentialScopeOperator},
@@ -157,20 +160,21 @@ func TestMCPExplicitWorkspaceResolutionSkipsMembershipListing(t *testing.T) {
 	server, counted := newResolutionCountingServer(t)
 	handler := server.Handler()
 	cases := []struct {
-		name, token string
-		args        map[string]any
-		isError     bool
-		text        string
-		lists       int
-		maxLoads    int
+		name, tool, token string
+		args              map[string]any
+		isError           bool
+		text              string
+		lists             int
+		maxLoads          int
 	}{
-		{"member", "single-token", map[string]any{"workspace_id": "alpha"}, false, "", 0, 1},
-		{"non-member", "single-token", map[string]any{"workspace_id": "beta"}, true, "workspace_not_found", 0, 1},
-		{"unknown workspace", "single-token", map[string]any{"workspace_id": "ghost"}, true, "workspace_not_found", 0, 1},
+		{"member", "list_tasks", "single-token", map[string]any{"workspace_id": "alpha"}, false, "", 0, 1},
+		{"member work orders", "list_work_orders", "single-token", map[string]any{"workspace_id": "alpha"}, false, "", 0, 1},
+		{"non-member", "list_tasks", "single-token", map[string]any{"workspace_id": "beta"}, true, "workspace_not_found", 0, 1},
+		{"unknown workspace", "list_tasks", "single-token", map[string]any{"workspace_id": "ghost"}, true, "workspace_not_found", 0, 1},
 	}
 	for _, tc := range cases {
 		counted.reset()
-		isError, text := mcpToolCallResult(t, handler, tc.token, "list_tasks", tc.args)
+		isError, text := mcpToolCallResult(t, handler, tc.token, tc.tool, tc.args)
 		if isError != tc.isError || !strings.Contains(text, tc.text) {
 			t.Fatalf("%s: isError=%v text=%q", tc.name, isError, text)
 		}

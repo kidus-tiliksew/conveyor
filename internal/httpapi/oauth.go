@@ -400,6 +400,9 @@ func (s *Server) requireMCPEndpointAuth(next http.Handler) http.Handler {
 		// (req-mcp-oauth AC-4.3; component-mcp-protocol invariant 4).
 		ctx := store.WithCredential(r.Context(), credential)
 		ctx = store.WithActor(ctx, store.Actor{ID: store.UserActorID(credential.OwnerUserID), Role: core.ActorUser})
+		// One call's workspace resolution and capability check share one
+		// binding read; the next call reads the binding again.
+		ctx = store.WithWorkspaceRoleMemo(ctx)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
