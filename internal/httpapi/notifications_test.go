@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -199,8 +200,10 @@ func TestNotificationRESTUnsavedDefaults(t *testing.T) {
 	h := newNotificationHarness(t)
 	raw := h.call(notificationRequest{method: http.MethodGet, token: notificationOwnerToken})
 	var shape map[string]any
-	if err := json.Unmarshal(raw.Body.Bytes(), &shape); err != nil || shape["updated_at"] != nil || shape["saved"] != false {
-		t.Fatalf("owner unsaved: updated_at null=%t saved false=%t", shape["updated_at"] == nil, shape["saved"] == false)
+	err := json.Unmarshal(raw.Body.Bytes(), &shape)
+	updatedAt, hasUpdatedAt := shape["updated_at"]
+	if err != nil || !hasUpdatedAt || updatedAt != nil || shape["saved"] != false {
+		t.Fatalf("owner unsaved: updated_at present=%t null=%t saved false=%t", hasUpdatedAt, updatedAt == nil, shape["saved"] == false)
 	}
 	if scopes, ok := shape["workspace_task_scopes"].(map[string]any); !ok || len(scopes) != 0 {
 		t.Fatal("owner unsaved: workspace_task_scopes must be an empty object")
@@ -362,6 +365,10 @@ func TestNotificationRESTPreconditionsAndBodies(t *testing.T) {
 		{label: "text If-Match", ifMatch: "latest", body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
 		{label: "negative If-Match", ifMatch: "-1", body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
 		{label: "fractional If-Match", ifMatch: "0.5", body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "unmatched opening quote", ifMatch: `"0`, body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "unmatched closing quote", ifMatch: `0"`, body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "weak unmatched quote", ifMatch: `W/"0`, body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "doubled quotes", ifMatch: `""0""`, body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
 		{label: "bare version 0", ifMatch: "0", body: valid, status: http.StatusOK, version: 1},
 		{label: "quoted version 1", ifMatch: `"1"`, body: valid, status: http.StatusOK, version: 2},
 		{label: "weak version 2", ifMatch: `W/"2"`, body: valid, status: http.StatusOK, version: 3},
@@ -454,6 +461,51 @@ func TestNotificationRESTWorkspaceAccess(t *testing.T) {
 	body := requireNotificationError(t, "override of a removed workspace", h.put(h.memberToken, "1", notificationBody(`{"beta":"all"}`)), http.StatusUnprocessableEntity, "validation_failed")
 	if refusedField(body) != "workspace_task_scopes.beta" || h.storedVersion(h.member.ID) != 1 {
 		t.Fatal("override of a removed workspace: wrong field or a write")
+	}
+}
+
+// nulRefusingMemberships stands in for PostgreSQL, which cannot bind a
+// workspace ID with a NUL character as text: such a lookup fails. It counts
+// those lookups.
+type nulRefusingMemberships struct {
+	store.MembershipStore
+	nulLookups *atomic.Int64
+}
+
+func (m nulRefusingMemberships) AuthorizeWorkspaceCapabilities(ctx context.Context, userID, workspaceID string, capabilities []core.Capability) (map[core.Capability]bool, error) {
+	if strings.ContainsRune(workspaceID, 0) {
+		m.nulLookups.Add(1)
+		return nil, errors.New("invalid byte sequence for encoding UTF8: 0x00")
+	}
+	return m.MembershipStore.AuthorizeWorkspaceCapabilities(ctx, userID, workspaceID, capabilities)
+}
+
+// TestNotificationRESTNULOverrideKey covers AC-1.3 and invariant 2 for an
+// override key with a JSON-escaped NUL character: no workspace has that ID,
+// so the PUT answers the field-level 422 before any membership lookup and
+// the saved set keeps its version.
+func TestNotificationRESTNULOverrideKey(t *testing.T) {
+	h := newNotificationHarness(t)
+	if saved := h.decode("first save", h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"assigned_to_me"}`))); saved.Version != 1 {
+		t.Fatalf("first save: version=%d", saved.Version)
+	}
+	var nulLookups atomic.Int64
+	h.server.Memberships = nulRefusingMemberships{MembershipStore: h.server.Memberships, nulLookups: &nulLookups}
+	for _, key := range []string{`alpha\u0000`, `\u0000`, `al\u0000pha`} {
+		response := h.put(notificationOwnerToken, "1", notificationBody(`{"alpha":"all","`+key+`":"assigned_to_me"}`))
+		body := requireNotificationError(t, "NUL override key", response, http.StatusUnprocessableEntity, "validation_failed")
+		if field := refusedField(body); !strings.HasPrefix(field, "workspace_task_scopes.") || !strings.ContainsRune(field, 0) {
+			t.Fatal("NUL override key: the refusal names another field")
+		}
+	}
+	if n := nulLookups.Load(); n != 0 {
+		t.Fatalf("NUL override key: membership lookups=%d want 0", n)
+	}
+	if got := h.storedVersion(h.owner.ID); got != 1 {
+		t.Fatalf("NUL override key: stored version=%d want 1", got)
+	}
+	if view := h.get(notificationOwnerToken); view.Version != 1 || view.WorkspaceTaskScopes["alpha"] != "assigned_to_me" || len(view.WorkspaceTaskScopes) != 1 {
+		t.Fatalf("NUL override key: version=%d overrides=%d", view.Version, len(view.WorkspaceTaskScopes))
 	}
 }
 
@@ -684,8 +736,13 @@ func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
 		t.Fatalf("child run: passed=false stdout bytes=%d stderr bytes=%d", stdout.Len(), stderr.Len())
 	}
 	out, errOut := stdout.String(), stderr.String()
-	if strings.Contains(out, notificationOutputMarker) || strings.Contains(errOut, notificationOutputMarker) {
-		t.Fatalf("marker in child output: stdout=%t stderr=%t", strings.Contains(out, notificationOutputMarker), strings.Contains(errOut, notificationOutputMarker))
+	// The request values carry notificationOutputMarker, and the store
+	// fake's errors carry notificationLogMarker. Neither reaches stdout or
+	// stderr.
+	for _, marker := range []string{notificationOutputMarker, notificationLogMarker} {
+		if strings.Contains(out, marker) || strings.Contains(errOut, marker) {
+			t.Fatalf("marker in child output: request marker=%t stdout=%t stderr=%t", marker == notificationOutputMarker, strings.Contains(out, marker), strings.Contains(errOut, marker))
+		}
 	}
 	accessLines, guardedLines := 0, 0
 	for _, line := range strings.Split(out, "\n") {
@@ -893,9 +950,8 @@ func TestNotificationAccessLogLeavesOtherRoutesUnchanged(t *testing.T) {
 
 // TestNotificationRecovererLeavesOtherRoutesUnchanged proves that every
 // other path reaches the router's recoverer with the same request, and that
-// a notification request recovers as chi's Recoverer does: 500 with an
-// empty body, no status written for a connection upgrade, and
-// http.ErrAbortHandler passed on. The test prints only labels and
+// a notification request recovers with 500 and an empty body, also when it
+// asks for a connection upgrade, and passes http.ErrAbortHandler on. The test prints only labels and
 // true/false values (component-http-api invariant 1).
 func TestNotificationRecovererLeavesOtherRoutesUnchanged(t *testing.T) {
 	for _, path := range []string{"/v1/version", "/v1/me", "/v1/me/stage-preferences", "/v1/me/notifications/", "/healthz"} {
@@ -925,7 +981,7 @@ func TestNotificationRecovererLeavesOtherRoutesUnchanged(t *testing.T) {
 	upgrade.Header.Set("Connection", "Upgrade")
 	response = httptest.NewRecorder()
 	panicking.ServeHTTP(response, upgrade)
-	if response.Code != http.StatusOK || response.Body.Len() != 0 {
+	if response.Code != http.StatusInternalServerError || response.Body.Len() != 0 {
 		t.Fatalf("notification panic on upgrade: status=%d empty body=%t", response.Code, response.Body.Len() == 0)
 	}
 	aborting := notificationRecoverer(recorder.wrap)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
@@ -936,6 +992,73 @@ func TestNotificationRecovererLeavesOtherRoutesUnchanged(t *testing.T) {
 	}()
 	if !passedOn {
 		t.Fatal("notification abort: http.ErrAbortHandler was not passed on")
+	}
+}
+
+// TestNotificationRESTPanicOnUpgradeAnswers500 covers component-http-api
+// invariant 1 through the real router: a store panic on either route and a
+// credential panic answer 500 with an empty body when the request asks for
+// a connection upgrade, because these routes never upgrade. The test prints
+// only labels and status codes.
+func TestNotificationRESTPanicOnUpgradeAnswers500(t *testing.T) {
+	previous := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	h := newNotificationHarness(t)
+	notifications, credentials := h.server.Notifications, h.server.Credentials
+	for _, c := range []struct{ label, method, fake string }{
+		{"read store panic", http.MethodGet, "store"},
+		{"replace store panic", http.MethodPut, "store"},
+		{"read credential panic", http.MethodGet, "credentials"},
+		{"replace credential panic", http.MethodPut, "credentials"},
+	} {
+		h.server.Notifications, h.server.Credentials = notifications, credentials
+		if c.fake == "store" {
+			h.server.Notifications = panickingNotifications{notifications}
+		} else {
+			h.server.Credentials = panickingCredentials{}
+		}
+		response := h.call(notificationRequest{method: c.method, token: notificationOwnerToken, body: notificationBody(`{}`),
+			header: map[string]string{"If-Match": "0", "Connection": "Upgrade", "Upgrade": "websocket"}})
+		if response.Code != http.StatusInternalServerError || response.Body.Len() != 0 {
+			t.Fatalf("%s on upgrade: status=%d empty body=%t", c.label, response.Code, response.Body.Len() == 0)
+		}
+	}
+}
+
+// brokenMethodsError is an error whose every method panics. Recovery names
+// its class without calling any of them.
+type brokenMethodsError struct{}
+
+func (brokenMethodsError) Error() string { panic("Error called") }
+func (brokenMethodsError) Unwrap() error { panic("Unwrap called") }
+func (brokenMethodsError) As(any) bool   { panic("As called") }
+func (brokenMethodsError) Is(error) bool { panic("Is called") }
+func (brokenMethodsError) RuntimeError() {}
+
+// TestNotificationPanicClass checks the panic class by dynamic type only.
+func TestNotificationPanicClass(t *testing.T) {
+	runtimeErr := func() (recovered any) {
+		defer func() { recovered = recover() }()
+		var values []int
+		_ = values[len(values)]
+		return nil
+	}()
+	for _, c := range []struct {
+		label     string
+		recovered any
+		want      string
+	}{
+		{"runtime error", runtimeErr, "runtime_error"},
+		{"runtime error type with broken methods", brokenMethodsError{}, "runtime_error"},
+		{"plain error", errors.New("plain"), "error"},
+		{"wrapped runtime error", fmt.Errorf("wrapped: %w", runtimeErr.(error)), "error"},
+		{"string", "text", "value"},
+		{"number", 7, "value"},
+	} {
+		if got := notificationPanicClass(c.recovered); got != c.want {
+			t.Fatalf("%s: class=%s want %s", c.label, got, c.want)
+		}
 	}
 }
 

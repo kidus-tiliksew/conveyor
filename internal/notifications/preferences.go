@@ -202,6 +202,13 @@ func parseWorkspaceScopes(raw json.RawMessage) (map[string]string, error) {
 		if strings.TrimSpace(workspaceID) == "" || workspaceID != strings.TrimSpace(workspaceID) {
 			return nil, invalid(field, "must name a workspace ID with no surrounding space")
 		}
+		// No workspace ID holds a NUL character, and PostgreSQL cannot
+		// bind one as text. Refuse it here, before any membership read, so
+		// the answer is the field-level 422 on every backend and nothing is
+		// written (AC-1.3; component-operator-notifications invariant 2).
+		if strings.ContainsRune(workspaceID, 0) {
+			return nil, invalid(field, "names a workspace that you cannot view")
+		}
 		scope, err := parseEnum(field, value, scopes)
 		if err != nil {
 			return nil, err

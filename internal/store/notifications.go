@@ -274,8 +274,8 @@ func PrepareNotificationDigestEntry(entry NotificationDigestEntry) (Notification
 		}
 		entry.ID = id
 	}
-	if entry.ID != strings.TrimSpace(entry.ID) || len(entry.ID) > maxNotificationDigestEntryIDBytes {
-		return NotificationDigestEntry{}, Refusef("a digest entry ID must be at most %d bytes with no surrounding space", maxNotificationDigestEntryIDBytes)
+	if entry.ID != strings.TrimSpace(entry.ID) || len(entry.ID) > maxNotificationDigestEntryIDBytes || strings.ContainsRune(entry.ID, 0) {
+		return NotificationDigestEntry{}, Refusef("a digest entry ID must be at most %d bytes with no surrounding space or NUL character", maxNotificationDigestEntryIDBytes)
 	}
 	entry.CreatedAt = NotificationTime(entry.CreatedAt)
 	entry.DeliverAfter = NotificationTime(entry.DeliverAfter)
@@ -287,13 +287,15 @@ func PrepareNotificationDigestEntry(entry NotificationDigestEntry) (Notification
 //
 // It drops every ID that no stored entry can hold under the insert rule of
 // PrepareNotificationDigestEntry: an empty ID, an ID with surrounding white
-// space, and an ID over the length bound. SingleStore's binary collation
-// ignores trailing spaces when it compares, so without this filter a padded
-// ID would mark the stored entry there and nowhere else.
+// space, an ID over the length bound, and an ID with a NUL character,
+// which PostgreSQL text cannot hold and which would fail the whole batch
+// there. SingleStore's binary collation ignores trailing spaces when it
+// compares, so without this filter a padded ID would mark the stored entry
+// there and nowhere else.
 func NotificationDigestEntryIDs(entryIDs []string) []string {
 	ids := make([]string, 0, len(entryIDs))
 	for _, id := range entryIDs {
-		if id != "" && id == strings.TrimSpace(id) && len(id) <= maxNotificationDigestEntryIDBytes {
+		if id != "" && id == strings.TrimSpace(id) && len(id) <= maxNotificationDigestEntryIDBytes && !strings.ContainsRune(id, 0) {
 			ids = append(ids, id)
 		}
 	}

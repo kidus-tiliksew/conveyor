@@ -203,8 +203,8 @@ func runNotificationPreferences(t *testing.T, x Fixture) {
 	if _, err := st.PutNotificationPreferences(ctx, owner.ID, -1, first); err == nil || errors.Is(err, store.ErrVersionConflict) {
 		t.Fatalf("negative version: refused=%t conflict=%t", err != nil, errors.Is(err, store.ErrVersionConflict))
 	}
-	if again := read("read after stale writes", owner.ID); again.Version != 1 || !sameNotificationPreferences(again, first) {
-		t.Fatalf("stale writes changed the set: version=%d", again.Version)
+	if again := read("read after stale writes", owner.ID); again.Version != 1 || !sameNotificationPreferences(again, first) || again.UpdatedAt == nil || !again.UpdatedAt.Equal(*saved.UpdatedAt) {
+		t.Fatalf("stale writes changed the set: version=%d updated unchanged=%t", again.Version, again.UpdatedAt != nil && again.UpdatedAt.Equal(*saved.UpdatedAt))
 	}
 
 	// A replacement with no overrides clears them and advances by one.
@@ -388,6 +388,14 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 		t.Fatalf("reused ID for another source: inserted=%t failed=%t", inserted, err != nil)
 	}
 
+	// An ID with a NUL character, which PostgreSQL text cannot hold, is
+	// refused before any write on every backend.
+	nulID := entry(owner.ID, x.Workspace, "task-2:failure:order-2", base.Add(-time.Hour))
+	nulID.ID = "ndg_nul\x00id"
+	if inserted, err := st.InsertNotificationDigestEntry(ctx, nulID); inserted || !errors.Is(err, store.ErrRefusal) {
+		t.Fatalf("ID with a NUL character: inserted=%t refused=%t", inserted, errors.Is(err, store.ErrRefusal))
+	}
+
 	// An ID that one person's entry holds is refused for another person, on
 	// every backend: PostgreSQL and the volatile backend key entries by id,
 	// and SingleStore claims the ID's lock row (component-persistence
@@ -529,9 +537,11 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 		t.Fatalf("padded mark: count=%d entry still pending=%t", len(marked), readErr == nil && held && pending.DeliveredAt == nil)
 	}
 
-	// One entry delivered earlier keeps its delivery time.
+	// One entry delivered earlier keeps its delivery time. The same call
+	// names an ID with a NUL character, which no entry can hold: it marks
+	// nothing and does not fail the call on any backend.
 	earlier := base.Add(-30 * time.Minute)
-	marked, err = st.MarkNotificationDigestEntriesDelivered(ctx, owner.ID, []string{atCutoffLower.ID}, earlier)
+	marked, err = st.MarkNotificationDigestEntriesDelivered(ctx, owner.ID, []string{atCutoffLower.ID, atCutoffLower.ID + "\x00"}, earlier)
 	noNotificationError(t, "earlier mark", err)
 	if !slices.Equal(marked, []string{atCutoffLower.ID}) {
 		t.Fatalf("earlier mark: count=%d", len(marked))
@@ -646,6 +656,14 @@ func runNotificationRecipients(t *testing.T, x Fixture) {
 	// The read takes no requesting person, so a context without a
 	// credential reads the same list, and the foreign workspace lists only
 	// its own active members.
+	// The read takes no requesting person: a context with no actor and no
+	// credential lists the same recipients.
+	unattended, err := st.ListNotificationRecipients(context.Background(), x.Workspace)
+	noNotificationError(t, "recipients with no actor", err)
+	if !slices.Equal(unattended, recipients) {
+		t.Fatalf("recipients with no actor: count=%d, want the %d of the first read", len(unattended), len(recipients))
+	}
+
 	foreignRecipients, err := st.ListNotificationRecipients(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), foreign), foreign)
 	noNotificationError(t, "foreign recipients", err)
 	found := false

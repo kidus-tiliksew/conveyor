@@ -126,6 +126,7 @@ func TestNotificationParseReplacementTable(t *testing.T) {
 		{"null override scope", []edit{set("workspace_task_scopes", map[string]any{"alpha": nil})}, "workspace_task_scopes.alpha"},
 		{"blank override workspace", []edit{set("workspace_task_scopes", map[string]any{"": "all"})}, "workspace_task_scopes."},
 		{"padded override workspace", []edit{set("workspace_task_scopes", map[string]any{" alpha": "all"})}, "workspace_task_scopes. alpha"},
+		{"override workspace with a NUL character", []edit{set("workspace_task_scopes", map[string]any{"alpha\x00": "all"})}, "workspace_task_scopes.alpha\x00"},
 		{"a user selector", []edit{set("user_id", "usr_other")}, "user_id"},
 		{"a workspace selector", []edit{set("workspace_id", "alpha")}, "workspace_id"},
 	}

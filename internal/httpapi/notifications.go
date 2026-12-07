@@ -105,16 +105,26 @@ func (s *Server) putNotificationPreferences(w http.ResponseWriter, r *http.Reque
 }
 
 // parseNotificationIfMatch reads the version a PUT is based on. It accepts
-// a bare, quoted, or weak version, and version 0 is the never-saved set.
+// a bare, quoted, or weak version, and version 0 is the never-saved set. A
+// quote that has no partner, or more than one pair of quotes, makes the
+// header malformed, so the PUT answers 428 and writes nothing (approved
+// plan v3: "A missing or malformed header returns 428").
 func parseNotificationIfMatch(value string) (int64, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return 0, errors.New("If-Match must hold the notification preferences version that you read. Use 0 before the first save")
 	}
-	value = strings.Trim(strings.TrimPrefix(value, "W/"), "\"")
+	malformed := errors.New("If-Match must hold a notification preferences version: a whole number of 0 or more")
+	value = strings.TrimPrefix(value, "W/")
+	if len(value) >= 2 && strings.HasPrefix(value, "\"") && strings.HasSuffix(value, "\"") {
+		value = value[1 : len(value)-1]
+	}
+	if strings.Contains(value, "\"") {
+		return 0, malformed
+	}
 	version, err := strconv.ParseInt(value, 10, 64)
 	if err != nil || version < 0 {
-		return 0, errors.New("If-Match must hold a notification preferences version: a whole number of 0 or more")
+		return 0, malformed
 	}
 	return version, nil
 }
@@ -316,8 +326,9 @@ func logNotificationCredentialFailure(r *http.Request, err error) {
 // other path goes to recoverer exactly as before, so its panic output and
 // response do not change. For a request to the notification preference
 // path it recovers the panic itself and answers as chi's Recoverer does: it
-// re-panics http.ErrAbortHandler, and otherwise answers 500 unless the
-// request asked for a connection upgrade (component-http-api invariant 1).
+// re-panics http.ErrAbortHandler and otherwise answers 500. These routes
+// never upgrade a connection, so a Connection: Upgrade header changes
+// nothing and the answer is still 500 (component-http-api invariant 1).
 // Its log line holds a fixed action, a fixed panic class, and the safe
 // request ID. It never prints the recovered value or a stack, because a
 // value from credential checking or the store can repeat a request or
@@ -339,9 +350,7 @@ func notificationRecoverer(recoverer func(http.Handler) http.Handler) func(http.
 					panic(recovered)
 				}
 				log.Printf("httpapi: notification preferences: action=%s outcome=panic request_id=%s failure=%s", notificationAction(r.Method), notificationLogRequestID(r), notificationPanicClass(recovered))
-				if r.Header.Get("Connection") != "Upgrade" {
-					w.WriteHeader(http.StatusInternalServerError)
-				}
+				w.WriteHeader(http.StatusInternalServerError)
 			}()
 			next.ServeHTTP(w, r)
 		})
@@ -360,14 +369,13 @@ func notificationAction(method string) string {
 }
 
 // notificationPanicClass names a recovered value by its kind and never by
-// its text.
+// its text. It checks the dynamic type only and calls no method of the
+// recovered value, so a value with a broken method cannot fail recovery.
 func notificationPanicClass(recovered any) string {
-	var runtimeErr runtime.Error
-	switch value := recovered.(type) {
+	switch recovered.(type) {
+	case runtime.Error:
+		return "runtime_error"
 	case error:
-		if errors.As(value, &runtimeErr) {
-			return "runtime_error"
-		}
 		return "error"
 	default:
 		return "value"
