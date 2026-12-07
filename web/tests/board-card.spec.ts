@@ -346,7 +346,12 @@ test('status marks follow the server actor and kind, with a recorded failure fir
     await expect(item.locator('[data-status-mark]')).toHaveAttribute('data-status-mark', tone)
     await expect(item.locator('[data-next-action-label]')).toHaveText(label)
   }
-  await expect(cardFor(page, 'Recover the stalled order')).toContainText('claim refused: no live claimant')
+  // A card prints no failure text: the failure mark and the label's colour are
+  // its only sign of the stall (component-web-task-surfaces invariant 3).
+  const failed = cardFor(page, 'Recover the stalled order')
+  await expect(failed.locator('[data-next-action-label]')).toHaveClass(/text-failure/)
+  await expect(failed.locator('.text-failure')).toHaveCount(1)
+  await expect(failed).not.toContainText('claim refused: no live claimant')
   // An assigned card shows the assignee's initials, so the label keeps its room.
   const assigned = cardFor(page, 'Build the opt-in stripe')
   await expect(assigned.getByRole('button', { name: /Kidus Tiliksew/ })).toContainText('KT')
@@ -364,11 +369,30 @@ test('an agent-question checkpoint card reads as the operator question, not a fa
   await expect(checkpoint).not.toContainText('operator checkpoint reached')
   await expect(checkpoint.locator('.text-failure')).toHaveCount(0)
   await expect(checkpoint).toHaveAccessibleDescription(agentQuestion.summary)
-  // A forge failure on the same task still prints and still sets the tone.
+  // A forge failure on the same task still sets the failure mark, and the card
+  // prints none of its text (component-web-task-surfaces invariant 3).
   const forge = cardFor(page, 'Publish the checkpoint comment')
   await expect(forge.locator('[data-status-mark]')).toHaveAttribute('data-status-mark', 'failure')
-  await expect(forge.getByText(/GitHub refused the comment/)).toHaveClass(/text-failure/)
+  await expect(forge.locator('[data-next-action-label]')).toHaveText(agentQuestion.label)
+  await expect(forge.locator('[data-next-action-label]')).toHaveClass(/text-failure/)
+  await expect(forge.locator('.text-failure')).toHaveCount(1)
+  for (const text of ['GitHub refused the comment', 'pull request comment', 'forge']) {
+    await expect(forge).not.toContainText(text)
+  }
   await expect(forge).not.toContainText('operator checkpoint reached')
+
+  // The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory
+  // outside the checkout to capture the board at a phone and a desktop width.
+  // Ordinary runs and CI leave it unset and capture nothing.
+  const screenshotDir = process.env.CONVEYOR_SCREENSHOT_DIR
+  if (screenshotDir) {
+    for (const width of [375, 1280]) {
+      await page.setViewportSize({ width, height: 900 })
+      await cardFor(page, 'Recover the stalled order').scrollIntoViewIfNeeded()
+      await forge.scrollIntoViewIfNeeded()
+      await page.screenshot({ path: `${screenshotDir}/board-failure-cards-${width}.png`, animations: 'disabled' })
+    }
+  }
 })
 
 test('an operator card is not tinted; only the mark and the label carry the colour', async ({ page }) => {

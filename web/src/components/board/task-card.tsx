@@ -1,11 +1,11 @@
 import { Link } from '@tanstack/react-router'
 import { Check, Workflow, X } from 'lucide-react'
 import { useId } from 'react'
-import { humanizeClaimRefusal, reviewDiagnosticBadge, taskWasRestarted } from '../../lib/activity'
+import { reviewDiagnosticBadge, taskWasRestarted } from '../../lib/activity'
 import { useShowStageProgress } from '../../lib/board-preferences'
 import type { ActivitySummary } from '../../lib/types'
 import { cn, relativeTime } from '../../lib/utils'
-import { useWorkspaceMembers, useWorkspaceSelection } from '../app-shell'
+import { useWorkspaceSelection } from '../app-shell'
 import { AssigneeChip } from '../task/assignee-chip'
 import { Badge } from '../ui/badge'
 import { StageStripe } from './stage-stripe'
@@ -65,7 +65,6 @@ const tooltip =
 // decisions stays calm and the column header counts them.
 export function TaskCard({ item, selected }: { item: ActivitySummary; selected: boolean }) {
   const { workspace } = useWorkspaceSelection()
-  const { data: members = [] } = useWorkspaceMembers()
   const showStageProgress = useShowStageProgress()
   const summaryId = useId()
   const lastAt = item.last_event_at || item.task.created_at
@@ -140,22 +139,6 @@ export function TaskCard({ item, selected }: { item: ActivitySummary; selected: 
           {restarted && <Badge variant="mono">restarted</Badge>}
           {reviewDiagnostic && <Badge variant={reviewDiagnostic.variant}>{reviewDiagnostic.label}</Badge>}
         </div>
-      )}
-      {item.stalled?.last_failure && !isAgentQuestion(item) && (
-        <p className="mt-2 line-clamp-2 text-[11px] leading-4 text-failure">
-          {humanizeClaimRefusal(item.stalled.last_failure, item.task.assignee, members)}
-        </p>
-      )}
-      {item.forge_failure && (
-        <p className="mt-2 line-clamp-2 text-[11px] leading-4 text-failure">
-          {item.forge_failure.category && (
-            <>
-              <span className="font-mono">{item.forge_failure.category}</span>
-              {' · '}
-            </>
-          )}
-          {item.forge_failure.surface}: {item.forge_failure.detail}
-        </p>
       )}
       {action?.summary && (
         // Hovering the dependency mark shows its own tooltip, so the summary
