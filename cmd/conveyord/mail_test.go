@@ -53,14 +53,14 @@ func TestConveyordMailStartupStatusLine(t *testing.T) {
 				lines = append(lines, fmt.Sprintf(format, args...))
 			})
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal("startup refused a valid mail configuration")
 			}
 			if len(lines) != 1 || lines[0] != tc.line {
-				t.Fatalf("status lines=%q, want exactly %q", lines, tc.line)
+				t.Fatalf("startup logged %d status lines, want exactly the expected one", len(lines))
 			}
-			for _, secret := range []string{startupResendKey, startupSMTPUser, startupSMTPPass} {
+			for index, secret := range []string{startupResendKey, startupSMTPUser, startupSMTPPass} {
 				if strings.Contains(lines[0], secret) {
-					t.Fatalf("status line %q carries a secret", lines[0])
+					t.Fatalf("the status line carries test secret %d", index)
 				}
 			}
 			// The daemon injects this value as the server's sender. Disabled
@@ -93,14 +93,14 @@ func TestConveyordMailStartupRefusesBadSettings(t *testing.T) {
 				lines = append(lines, fmt.Sprintf(format, args...))
 			})
 			if err == nil || sender != nil || len(lines) != 0 {
-				t.Fatalf("sender=%T err=%v lines=%q", sender, err, lines)
+				t.Fatalf("sender built=%v, error returned=%v, status lines=%d", sender != nil, err != nil, len(lines))
 			}
 			if !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error=%q, want %q", err, tc.want)
+				t.Fatalf("the startup error lacks the expected text %q", tc.want)
 			}
-			for _, secret := range []string{startupResendKey, startupSMTPUser, startupSMTPPass, "postmark", "maybe"} {
+			for index, secret := range []string{startupResendKey, startupSMTPUser, startupSMTPPass, "postmark", "maybe"} {
 				if strings.Contains(err.Error(), secret) {
-					t.Fatalf("error %q repeats %q", err, secret)
+					t.Fatalf("the startup error repeats test value %d", index)
 				}
 			}
 		})

@@ -252,16 +252,79 @@ func validMailbox(value string) bool {
 }
 
 func resendBaseURL(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" && !hasLineBreak(raw) {
 		return DefaultResendBaseURL, nil
 	}
-	invalid := fmt.Errorf("mail settings: %s must be an https URL with no user name, password, query, or fragment", ResendBaseURLEnv)
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.Opaque != "" || strings.ContainsAny(raw, "\r\n") {
-		return "", invalid
+	parsed, err := ParseResendBaseURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("mail settings: %s %s", ResendBaseURLEnv, resendBaseURLRule)
 	}
 	return strings.TrimRight(parsed.String(), "/"), nil
+}
+
+// resendBaseURLRule names what a Resend base URL must be. Refusals never
+// repeat the value.
+const resendBaseURLRule = "must be an https URL with a host name, an optional port from 1 to 65535, and no user name, password, query, or fragment"
+
+// ErrUnsafeResendBaseURL is the fixed refusal of ParseResendBaseURL. It never
+// repeats the URL.
+var ErrUnsafeResendBaseURL = errors.New("mail settings: the resend base URL " + resendBaseURLRule)
+
+// ParseResendBaseURL is the one check of a Resend endpoint. The startup
+// loader and the Resend driver constructor both use it, so neither can accept
+// an endpoint the other refuses (req-outbound-email AC-2.1;
+// component-email-delivery invariant 4). It trims surrounding spaces and
+// refuses a CR or LF anywhere, any "?" or "#" (also a bare one), a scheme
+// other than https, the opaque form, user information, an empty host name,
+// and an explicit port that is empty, not a number, or outside 1 to 65535.
+// The caller builds the request URL from the returned URL, never by joining
+// strings.
+func ParseResendBaseURL(raw string) (*url.URL, error) {
+	if hasLineBreak(raw) {
+		return nil, ErrUnsafeResendBaseURL
+	}
+	value := strings.TrimSpace(raw)
+	if value == "" || strings.ContainsAny(value, "?#") {
+		return nil, ErrUnsafeResendBaseURL
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "https" || parsed.Opaque != "" || parsed.User != nil ||
+		parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.RawFragment != "" ||
+		parsed.Hostname() == "" || !validExplicitPort(parsed.Host) {
+		return nil, ErrUnsafeResendBaseURL
+	}
+	return parsed, nil
+}
+
+// validExplicitPort accepts a URL host with no port, or with a port of 1 to
+// 65535 written as digits only. A trailing ":" with no digits is refused.
+func validExplicitPort(host string) bool {
+	rest := host
+	if strings.HasPrefix(host, "[") {
+		end := strings.LastIndex(host, "]")
+		if end < 0 {
+			return false
+		}
+		rest = host[end+1:]
+	} else if colon := strings.IndexByte(host, ':'); colon >= 0 {
+		rest = host[colon:]
+	} else {
+		rest = ""
+	}
+	if rest == "" {
+		return true
+	}
+	digits, ok := strings.CutPrefix(rest, ":")
+	if !ok || digits == "" || len(digits) > 5 {
+		return false
+	}
+	for index := 0; index < len(digits); index++ {
+		if digits[index] < '0' || digits[index] > '9' {
+			return false
+		}
+	}
+	port, err := strconv.Atoi(digits)
+	return err == nil && port >= 1 && port <= 65535
 }
 
 func smtpPort(raw string) (int, error) {

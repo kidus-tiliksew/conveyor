@@ -240,7 +240,7 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 			}
 			existing, err := h.st.ProvisionIdentityUser(h.ownerCtx, "existing@example.test", "Existing")
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal("provisioning the existing account failed")
 			}
 			for _, step := range []struct {
 				email string
@@ -251,24 +251,24 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 			} {
 				response := h.call(http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"`+step.email+`","role":"`+string(step.role)+`"}`, nil)
 				if response.Code != http.StatusCreated {
-					t.Fatalf("grant status=%d body=%q", response.Code, response.Body.String())
+					t.Fatalf("grant status=%d", response.Code)
 				}
 				var body map[string]any
 				if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-					t.Fatal(err)
+					t.Fatal("the grant answer is not JSON")
 				}
 				if _, ok := body["sign_in_url"]; ok {
-					t.Fatalf("existing-account grant returned a link: %v", body)
+					t.Fatal("existing-account grant returned a link")
 				}
 				if _, ok := body["delivery"]; ok {
-					t.Fatalf("existing-account grant reported delivery: %v", body)
+					t.Fatal("existing-account grant reported delivery")
 				}
 				if _, ok := body["invitation"]; ok || body["email"] != "existing@example.test" || body["role"] != string(step.role) || len(body) != 2 {
-					t.Fatalf("grant body=%v", body)
+					t.Fatalf("grant answer has %d fields, invitation field=%v, expected email=%v, expected role=%v", len(body), body["invitation"] != nil, body["email"] == "existing@example.test", body["role"] == string(step.role))
 				}
 				caller, err := h.st.GetCallerIdentity(store.WithActor(h.t.Context(), store.SystemActor()), existing.ID, "alpha")
 				if err != nil || caller.Role != step.role {
-					t.Fatalf("binding role=%q err=%v want %q", caller.Role, err, step.role)
+					t.Fatalf("binding role=%q lookup failed=%v want %q", caller.Role, err != nil, step.role)
 				}
 			}
 			if len(h.sessions.scoped) != 0 || h.sessions.unscoped != 0 || len(h.sessions.deliveries) != 0 {
@@ -282,25 +282,25 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 			}
 			response := h.call(http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"newcomer@example.test","role":"viewer"}`, nil)
 			if response.Code != http.StatusCreated {
-				t.Fatalf("invitation grant status=%d body=%q", response.Code, response.Body.String())
+				t.Fatalf("invitation grant status=%d", response.Code)
 			}
 			var body map[string]any
 			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
+				t.Fatal("the invitation grant answer is not JSON")
 			}
 			wantDelivery := "fallback"
 			if smtp {
 				wantDelivery = "failed"
 			}
 			if body["delivery"] != wantDelivery {
-				t.Fatalf("invitation grant body=%v want delivery %s", body, wantDelivery)
+				t.Fatalf("invitation grant delivery differs, want %s", wantDelivery)
 			}
 			if _, hasURL := body["sign_in_url"]; hasURL == smtp {
-				t.Fatalf("invitation grant URL presence=%v with smtp=%v: %v", hasURL, smtp, body)
+				t.Fatalf("invitation grant URL presence=%v with smtp=%v", hasURL, smtp)
 			}
 			if smtp {
 				if sent := sender.sent(); len(sent) != 1 || sent[0].To != "newcomer@example.test" {
-					t.Fatalf("invitation sends=%+v", sent)
+					t.Fatalf("invitation sends=%d, want one to the newcomer", len(sent))
 				}
 			}
 			if got := h.sessions.scoped; len(got) != 1 || got[0] != "alpha|newcomer@example.test|invitation" {

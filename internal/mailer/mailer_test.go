@@ -65,12 +65,12 @@ func TestInvalidMessagesStopBeforeNetworkIO(t *testing.T) {
 	t.Cleanup(resendServer.Close)
 	resend, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: resendServer.URL, From: "conveyor@example.test", TLSConfig: resendServer.Client().Transport.(*http.Transport).TLSClientConfig})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("NewResend refused the fixture endpoint")
 	}
 	host, port, dials := countingListener(t)
 	smtpSender, err := NewSMTP(SMTPConfig{Host: host, Port: port, From: "conveyor@example.test", TLS: config.SMTPTLSNone})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("NewSMTP refused the fixture relay")
 	}
 	with := func(edit func(*Message)) Message {
 		msg := sampleMessage()
@@ -124,11 +124,11 @@ func TestInvalidMessagesStopBeforeNetworkIO(t *testing.T) {
 			t.Run(sender.provider+"/"+tc.name, func(t *testing.T) {
 				receipt, err := sender.sender.Send(t.Context(), tc.msg)
 				if err == nil || receipt != (Receipt{}) {
-					t.Fatalf("receipt=%+v err=%v", receipt, err)
+					t.Fatalf("%s, %s", receiptLabel(receipt), errLabel(err))
 				}
 				var sendErr *SendError
 				if !errors.As(err, &sendErr) || sendErr.Reason != tc.reason || !IsPermanent(err) || IsTransient(err) {
-					t.Fatalf("err=%#v, want permanent %q", err, tc.reason)
+					t.Fatalf("%s, want permanent %q", errLabel(err), tc.reason)
 				}
 				if provider, ok := ErrorProvider(err); !ok || provider != sender.provider {
 					t.Fatalf("provider=%q ok=%v", provider, ok)
@@ -181,14 +181,14 @@ func TestClassificationHelpers(t *testing.T) {
 		})
 	}
 	if got := permanent.Error(); got != "smtp mail delivery failed, permanent: the SMTP server refused a command (SMTP 535)" {
-		t.Fatalf("Error=%q", got)
+		t.Fatal("Error does not give the expected fixed text")
 	}
 	if got := transient.Error(); got != "resend mail delivery failed, transient: the provider limited the request rate (HTTP 429)" {
-		t.Fatalf("Error=%q", got)
+		t.Fatal("Error does not give the expected fixed text")
 	}
 	timedOut := contextFailure(ProviderSMTP, context.DeadlineExceeded)
 	if !errors.Is(timedOut, context.DeadlineExceeded) || !IsTransient(timedOut) || errors.Unwrap(permanent) != nil {
-		t.Fatalf("context failure=%v", timedOut)
+		t.Fatalf("context failure: %s", errLabel(timedOut))
 	}
 }
 
@@ -198,19 +198,19 @@ func TestNewSelectsDriverAndDisabledIsNilInterface(t *testing.T) {
 	for _, cfg := range []config.MailConfig{{}, {Provider: config.MailProviderNone}} {
 		sender, err := New(cfg)
 		if err != nil || sender != nil {
-			t.Fatalf("disabled sender=%#v err=%v", sender, err)
+			t.Fatalf("disabled sender built=%v, error returned=%v", sender != nil, err != nil)
 		}
 	}
 	resend, err := New(config.MailConfig{Provider: config.MailProviderResend, From: "conveyor@example.test", Resend: config.ResendMailConfig{APIKey: fakeAPIKey, BaseURL: config.DefaultResendBaseURL}})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("New refused the Resend configuration")
 	}
 	if _, ok := resend.(*resendSender); !ok {
 		t.Fatalf("resend sender=%T", resend)
 	}
 	smtp, err := New(config.MailConfig{Provider: config.MailProviderSMTP, From: "conveyor@example.test", SMTP: config.SMTPMailConfig{Host: "smtp.example.test", Port: 587}})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("New refused the SMTP configuration")
 	}
 	if _, ok := smtp.(*smtpSender); !ok {
 		t.Fatalf("smtp sender=%T", smtp)
@@ -219,7 +219,7 @@ func TestNewSelectsDriverAndDisabledIsNilInterface(t *testing.T) {
 		t.Fatal("unknown provider built a sender")
 	}
 	if _, err := NewResend(ResendConfig{BaseURL: config.DefaultResendBaseURL, From: "conveyor@example.test"}); err == nil || strings.Contains(err.Error(), fakeAPIKey) {
-		t.Fatalf("resend without key err=%v", err)
+		t.Fatalf("resend without key: refused=%v", err != nil)
 	}
 	if _, err := NewSMTP(SMTPConfig{Host: "smtp.example.test", From: "conveyor@example.test", TLS: "opportunistic"}); err == nil {
 		t.Fatal("unknown TLS mode built a sender")
@@ -230,19 +230,45 @@ func TestNewSelectsDriverAndDisabledIsNilInterface(t *testing.T) {
 // line breaks, or with one at an edge, is refused rather than trimmed away to
 // the configured default (component-email-delivery invariant 6).
 func TestLineBreakReplyToNeverSelectsDefault(t *testing.T) {
-	for _, replyTo := range []string{"\n", "\r\n", " \r", "own@example.test\n", "\rown@example.test"} {
+	for index, replyTo := range []string{"\n", "\r\n", " \r", "own@example.test\n", "\rown@example.test"} {
 		msg := sampleMessage()
 		msg.ReplyTo = replyTo
 		_, err := validate(ProviderSMTP, msg, "default@example.test")
 		var sendErr *SendError
 		if !errors.As(err, &sendErr) || sendErr.Reason != "the reply-to address contains a line break" || !IsPermanent(err) {
-			t.Fatalf("reply-to %q: err=%v", replyTo, err)
+			t.Fatalf("reply-to case %d: %s", index, errLabel(err))
 		}
 	}
 	msg := sampleMessage()
 	msg.ReplyTo = "  "
 	valid, err := validate(ProviderSMTP, msg, "default@example.test")
 	if err != nil || valid.ReplyTo != "default@example.test" {
-		t.Fatalf("blank reply-to: valid=%q err=%v", valid.ReplyTo, err)
+		t.Fatalf("blank reply-to: default selected=%v, %s", valid.ReplyTo == "default@example.test", errLabel(err))
 	}
+}
+
+// errLabel describes an error by its class fields only. It never prints the
+// error text, so a failure message cannot print a credential, a sign-in link,
+// or provider text.
+func errLabel(err error) string {
+	if err == nil {
+		return "no error"
+	}
+	var sendErr *SendError
+	if !errors.As(err, &sendErr) {
+		return "an unclassified error"
+	}
+	label := fmt.Sprintf("%s %s error (HTTP %d, SMTP %d)", sendErr.Provider, sendErr.Class, sendErr.HTTPStatus, sendErr.SMTPCode)
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		label += " after the deadline"
+	case errors.Is(err, context.Canceled):
+		label += " after cancellation"
+	}
+	return label
+}
+
+// receiptLabel describes a receipt without its message ID.
+func receiptLabel(receipt Receipt) string {
+	return fmt.Sprintf("receipt from %q with message ID set=%v", receipt.Provider, receipt.MessageID != "")
 }

@@ -108,18 +108,40 @@ func TestMailConfigProviderResolution(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := mailConfigFromLookup(lookup(tc.env))
 			if err != nil {
-				t.Fatalf("error: %v", err)
+				t.Fatal("the loader refused a valid configuration")
 			}
 			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("config=%+v want %+v", got.debug(), tc.want.debug())
+				t.Fatalf("resolved configuration differs in fields %v", mailConfigDiff(got, tc.want))
 			}
 		})
 	}
 }
 
-// debug prints every field, secrets included, for test failure output only.
-func (c MailConfig) debug() string {
-	return fmt.Sprintf("{Provider:%q From:%q ReplyTo:%q Resend:%+v SMTP:%+v}", c.Provider, c.From, c.ReplyTo, c.Resend, c.SMTP)
+// mailConfigDiff names the fields that differ, never their values, so a
+// failure message cannot print a credential (component-email-delivery
+// invariant 7).
+func mailConfigDiff(got, want MailConfig) []string {
+	var fields []string
+	for _, field := range []struct {
+		name  string
+		equal bool
+	}{
+		{"Provider", got.Provider == want.Provider},
+		{"From", got.From == want.From},
+		{"ReplyTo", got.ReplyTo == want.ReplyTo},
+		{"Resend.APIKey", got.Resend.APIKey == want.Resend.APIKey},
+		{"Resend.BaseURL", got.Resend.BaseURL == want.Resend.BaseURL},
+		{"SMTP.Host", got.SMTP.Host == want.SMTP.Host},
+		{"SMTP.Port", got.SMTP.Port == want.SMTP.Port},
+		{"SMTP.Username", got.SMTP.Username == want.SMTP.Username},
+		{"SMTP.Password", got.SMTP.Password == want.SMTP.Password},
+		{"SMTP.TLS", got.SMTP.TLS == want.SMTP.TLS},
+	} {
+		if !field.equal {
+			fields = append(fields, field.name)
+		}
+	}
+	return fields
 }
 
 func TestMailConfigRefusals(t *testing.T) {
@@ -182,19 +204,19 @@ func TestMailConfigRefusals(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := mailConfigFromLookup(lookup(tc.env))
 			if err == nil {
-				t.Fatalf("config=%s, want error containing %q", got.debug(), tc.want)
+				t.Fatalf("the loader accepted the configuration as provider %q, want a refusal", got.Provider)
 			}
 			message := err.Error()
 			if !strings.Contains(message, tc.want) || !strings.HasPrefix(message, "mail settings: ") {
-				t.Fatalf("error=%q, want %q", message, tc.want)
+				t.Fatalf("the refusal message lacks the expected text %q", tc.want)
 			}
-			for _, secret := range []string{testResendKey, testSMTPPassword, testSMTPUser, "not-an-address", "opportunistic", "sendgrid", "submission", "smtp.example.test", "re_part", "ключ"} {
+			for index, secret := range []string{testResendKey, testSMTPPassword, testSMTPUser, "not-an-address", "opportunistic", "sendgrid", "submission", "smtp.example.test", "re_part", "ключ"} {
 				if strings.Contains(message, secret) {
-					t.Fatalf("error %q echoes the value %q", message, secret)
+					t.Fatalf("the refusal message repeats test value %d", index)
 				}
 			}
 			if !reflect.DeepEqual(got, MailConfig{}) {
-				t.Fatalf("refusal returned a partial config %s", got.debug())
+				t.Fatalf("the refusal returned a partial configuration in fields %v", mailConfigDiff(got, MailConfig{}))
 			}
 		})
 	}
@@ -213,31 +235,31 @@ func TestMailConfigEnvironmentAndFormatting(t *testing.T) {
 	t.Setenv(SMTPPasswordEnv, testSMTPPassword)
 	cfg, err := MailConfigFromEnvironment()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("the loader refused the environment configuration")
 	}
 	if cfg.Provider != MailProviderSMTP || cfg.SMTP.Password != testSMTPPassword || !cfg.Enabled() {
-		t.Fatalf("config=%s", cfg.debug())
+		t.Fatalf("the environment resolved to provider %q enabled=%v", cfg.Provider, cfg.Enabled())
 	}
 	if got := cfg.String(); got != "mail delivery: provider=smtp from=Conveyor <conveyor@example.test>" {
-		t.Fatalf("String=%q", got)
+		t.Fatal("String does not give the expected SMTP status line")
 	}
 	if got := (MailConfig{Provider: MailProviderNone}).String(); got != "mail delivery: disabled" {
-		t.Fatalf("disabled String=%q", got)
+		t.Fatal("String does not give the disabled status line")
 	}
 	resend := MailConfig{Provider: MailProviderResend, From: "conveyor@example.test", Resend: ResendMailConfig{APIKey: testResendKey, BaseURL: DefaultResendBaseURL}}
 	for _, value := range []MailConfig{cfg, resend} {
 		encodedJSON, err := json.Marshal(value)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("the configuration does not encode as JSON")
 		}
 		encodedYAML, err := yaml.Marshal(value)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("the configuration does not encode as YAML")
 		}
-		for _, text := range []string{fmt.Sprint(value), fmt.Sprintf("%+v", value), fmt.Sprintf("%#v", value), string(encodedJSON), string(encodedYAML)} {
-			for _, secret := range []string{testResendKey, testSMTPPassword, testSMTPUser} {
+		for form, text := range []string{fmt.Sprint(value), fmt.Sprintf("%+v", value), fmt.Sprintf("%#v", value), string(encodedJSON), string(encodedYAML)} {
+			for index, secret := range []string{testResendKey, testSMTPPassword, testSMTPUser} {
 				if strings.Contains(text, secret) {
-					t.Fatalf("formatted config carries a secret: %s", text)
+					t.Fatalf("formatted form %d carries test secret %d", form, index)
 				}
 			}
 		}
@@ -269,4 +291,68 @@ func TestMailConfigStaysOutOfPersistedConfig(t *testing.T) {
 	walk(reflect.TypeOf(Config{}), "Config")
 	walk(reflect.TypeOf(WorkspaceDocument{}), "WorkspaceDocument")
 	walk(reflect.TypeOf(InvitationDelivery{}), "InvitationDelivery")
+}
+
+// resendEndpointCases is the endpoint class table shared by the loader test
+// here and the driver constructor test in internal/mailer
+// (req-outbound-email AC-2.1; component-email-delivery invariant 4).
+var (
+	acceptedResendEndpoints = []struct{ raw, stored string }{
+		{"https://api.resend.com", "https://api.resend.com"},
+		{"https://api.resend.com/", "https://api.resend.com"},
+		{" https://api.resend.com ", "https://api.resend.com"},
+		{"https://host.example:8443", "https://host.example:8443"},
+		{"https://host.example/prefix", "https://host.example/prefix"},
+		{"https://host.example/prefix/", "https://host.example/prefix"},
+		{"https://127.0.0.1:8443", "https://127.0.0.1:8443"},
+		{"https://[::1]:8443", "https://[::1]:8443"},
+	}
+	refusedResendEndpoints = []string{
+		"http://api.resend.com", "ftp://api.resend.com", "api.resend.com",
+		"https://:443", "https:///emails", "https://",
+		"https://host.example:", "https://host.example:0", "https://host.example:65536", "https://host.example:abc", "https://[::1]:", "https://[::1]:99999",
+		"https://user@host.example", "https://user:pass@host.example",
+		"https://host.example?", "https://host.example/api?", "https://host.example/api?key=value",
+		"https://host.example#", "https://host.example/api#", "https://host.example/api#part",
+		"https:host.example",
+		"https://host.example\n", "https://host.\rexample", "\nhttps://host.example", "https://host.example/api\r\n",
+	}
+)
+
+func TestMailConfigResendBaseURL(t *testing.T) {
+	base := map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "conveyor@example.test"}
+	with := func(endpoint string) map[string]string {
+		env := map[string]string{ResendBaseURLEnv: endpoint}
+		for key, value := range base {
+			env[key] = value
+		}
+		return env
+	}
+	got, err := mailConfigFromLookup(lookup(base))
+	if err != nil || got.Resend.BaseURL != DefaultResendBaseURL {
+		t.Fatal("an unset base URL does not select the default")
+	}
+	for index, tc := range acceptedResendEndpoints {
+		got, err := mailConfigFromLookup(lookup(with(tc.raw)))
+		if err != nil || got.Resend.BaseURL != tc.stored {
+			t.Fatalf("accepted endpoint case %d was refused or stored a different URL", index)
+		}
+	}
+	// The loader makes no request for any value. A refusal returns no
+	// configuration, so no sender can be built from it.
+	for index, raw := range refusedResendEndpoints {
+		got, err := mailConfigFromLookup(lookup(with(raw)))
+		if err == nil || !reflect.DeepEqual(got, MailConfig{}) {
+			t.Fatalf("refused endpoint case %d was accepted", index)
+		}
+		message := err.Error()
+		if !strings.Contains(message, "CONVEYOR_RESEND_BASE_URL must be an https URL") {
+			t.Fatalf("refused endpoint case %d has an unexpected refusal message", index)
+		}
+		for _, part := range []string{strings.TrimSpace(raw), "host.example", "api.resend.com", "user@", "user:pass", ":abc", "65536", "99999", "[::1]"} {
+			if part != "" && strings.Contains(message, part) {
+				t.Fatalf("refused endpoint case %d repeats part of the value", index)
+			}
+		}
+	}
 }

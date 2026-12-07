@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,10 +32,10 @@ func TestMailTestRouteAdmission(t *testing.T) {
 			"retired agent": {bearer: h.agent},
 			"worker":        {bearer: h.worker},
 		} {
-			for _, body := range []string{mailTestBody, "{"} {
+			for index, body := range []string{mailTestBody, "{"} {
 				request.method, request.path, request.body = http.MethodPost, "/v1/mail/test", body
 				if response := h.do(request); response.Code != http.StatusUnauthorized {
-					t.Fatalf("%s body=%q status=%d response=%s", name, body, response.Code, response.Body.String())
+					t.Fatalf("%s body %d: %s", name, index, routeLabel(response))
 				}
 			}
 		}
@@ -47,7 +48,7 @@ func TestMailTestRouteAdmission(t *testing.T) {
 			"foreign origin": {"X-Conveyor-CSRF": "1", "Origin": "http://attacker.test"},
 		} {
 			if response := h.do(instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: mailTestBody, session: h.session, headers: headers}); response.Code != http.StatusForbidden {
-				t.Fatalf("owner session %s status=%d response=%s", proof, response.Code, response.Body.String())
+				t.Fatalf("owner session %s: %s", proof, routeLabel(response))
 			}
 		}
 	})
@@ -59,10 +60,10 @@ func TestMailTestRouteAdmission(t *testing.T) {
 			}
 			for _, name := range append(append([]string{}, creatorNames...), lowerRoleNames...) {
 				for _, credential := range []string{"pat", "session"} {
-					for _, body := range []string{mailTestBody, "{", `{"to":"not-an-address"}`} {
+					for index, body := range []string{mailTestBody, "{", `{"to":"not-an-address"}`} {
 						request := h.asCredential(name, credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: body})
 						if response := h.do(request); response.Code != http.StatusNotFound || response.Body.String() != uniformNotFound {
-							t.Fatalf("enabled=%v %s %s body=%q status=%d response=%q", enabled, name, credential, body, response.Code, response.Body.String())
+							t.Fatalf("enabled=%v %s %s body %d: %s", enabled, name, credential, index, routeLabel(response))
 						}
 					}
 				}
@@ -78,14 +79,14 @@ func TestMailTestRouteOwnerOutcomes(t *testing.T) {
 			response := h.do(h.asCredential("owner", credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: mailTestBody}))
 			var body map[string]string
 			if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["error"] != "mail_not_configured" || body["message"] == "" {
-				t.Fatalf("%s status=%d body=%s", credential, response.Code, response.Body.String())
+				t.Fatalf("%s: %s", credential, routeLabel(response))
 			}
 		}
 	})
 	t.Run("invalid input answers validation_failed without a send", func(t *testing.T) {
 		h := newInstanceAdminHarness(t)
 		h.server.MailSender = &fakeMailSender{refuse: t}
-		for _, body := range []string{
+		for index, body := range []string{
 			"", "{", `[]`, `{"to":""}`, `{"to":"not-an-address"}`, `{"to":"a@example.test, b@example.test"}`,
 			`{"to":"Name <a@example.test>"}`, `{"to":"a@example.test\r\nBcc: b@example.test"}`,
 			`{"to":"a@example.test","subject":"extra"}`, `{"to":"a@example.test\n"}`, `{"to":"\r\na@example.test"}`,
@@ -95,7 +96,7 @@ func TestMailTestRouteOwnerOutcomes(t *testing.T) {
 		} {
 			response := h.do(h.asCredential("owner", "pat", instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: body}))
 			if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), `"error":"validation_failed"`) || !strings.Contains(response.Body.String(), `"field":"to"`) {
-				t.Fatalf("body=%q status=%d response=%s", body, response.Code, response.Body.String())
+				t.Fatalf("invalid body %d: %s", index, routeLabel(response))
 			}
 		}
 	})
@@ -121,7 +122,7 @@ func TestMailTestRouteOwnerOutcomes(t *testing.T) {
 				h.server.Handler().ServeHTTP(response, request)
 				var answer map[string]string
 				if response.Code != http.StatusRequestEntityTooLarge || json.Unmarshal(response.Body.Bytes(), &answer) != nil || answer["error"] != "body_too_large" {
-					t.Fatalf("body %d declared=%v status=%d response=%s", index, declared, response.Code, response.Body.String())
+					t.Fatalf("body %d declared=%v: %s", index, declared, routeLabel(response))
 				}
 			}
 		}
@@ -133,12 +134,12 @@ func TestMailTestRouteOwnerOutcomes(t *testing.T) {
 		for _, credential := range []string{"pat", "session"} {
 			response := h.do(h.asCredential("owner", credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: " {\"to\":\" probe@example.test \"} \n"}))
 			if response.Code != http.StatusOK || response.Body.String() != "{\"message_id\":\"re_test_42\",\"provider\":\"resend\"}\n" {
-				t.Fatalf("%s status=%d body=%q", credential, response.Code, response.Body.String())
+				t.Fatalf("%s: %s, want the exact receipt body", credential, routeLabel(response))
 			}
 		}
 		sent := sender.sent()
 		if len(sent) != 2 || sent[0].To != "probe@example.test" || sent[0].Subject != "Conveyor test email" || sent[0].Text == "" || sent[0].HTML != "" {
-			t.Fatalf("sent=%+v", sent)
+			t.Fatalf("sent %d messages, want 2 fixed test messages to the requested address", len(sent))
 		}
 	})
 	t.Run("failures report the class and a safe reason", func(t *testing.T) {
@@ -158,17 +159,35 @@ func TestMailTestRouteOwnerOutcomes(t *testing.T) {
 				response := h.do(h.asCredential("owner", "pat", instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: mailTestBody}))
 				var body map[string]string
 				if response.Code != http.StatusBadGateway || json.Unmarshal(response.Body.Bytes(), &body) != nil {
-					t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+					t.Fatal(routeLabel(response))
 				}
 				if len(body) != 3 || body["error"] != "mail_delivery_failed" || body["classification"] != tc.class || body["message"] != tc.message {
-					t.Fatalf("body=%v", body)
+					t.Fatalf("502 body has %d fields, expected error=%v, expected classification=%v, expected message=%v", len(body), body["error"] == "mail_delivery_failed", body["classification"] == tc.class, body["message"] == tc.message)
 				}
-				for _, secret := range []string{"re_secret_key", "secret-user", "hunter2", "probe@example.test"} {
+				for index, secret := range []string{"re_secret_key", "secret-user", "hunter2", "probe@example.test"} {
 					if strings.Contains(response.Body.String(), secret) {
-						t.Fatalf("response carries %q: %s", secret, response.Body.String())
+						t.Fatalf("the response carries test value %d", index)
 					}
 				}
 			})
 		}
 	})
+}
+
+// routeLabel describes a response by its status and a known error code only.
+// It never prints the body, so a failure message cannot print a credential,
+// a sign-in link, or provider text.
+func routeLabel(response *httptest.ResponseRecorder) string {
+	var body struct {
+		Error string `json:"error"`
+	}
+	code := "no JSON error code"
+	if json.Unmarshal(response.Body.Bytes(), &body) == nil && body.Error != "" {
+		code = "unrecognized error code"
+		switch body.Error {
+		case "workspace_not_found", "mail_not_configured", "validation_failed", "body_too_large", "mail_delivery_failed":
+			code = "error code " + body.Error
+		}
+	}
+	return fmt.Sprintf("status %d, %s", response.Code, code)
 }

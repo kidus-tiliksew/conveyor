@@ -118,13 +118,13 @@ func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
 		request := httptest.NewRequest("POST", "http://conveyor.example/v1/workspaces/demo/members", nil)
 		result, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("issuing the invitation link failed")
 		}
 		if result.Delivery != "fallback" || result.SignInURL != "http://conveyor.example/sign-in#token=cv_signin_secret-1" {
-			t.Fatalf("result=%+v", result)
+			t.Fatalf("delivery %q with link present=%v, want fallback with the expected link", result.Delivery, result.SignInURL != "")
 		}
 		if strings.Contains(result.SignInURL, "?token=") || len(fixture.deliveries) != 1 || fixture.deliveries[0] != "fallback" {
-			t.Fatalf("result=%+v deliveries=%v", result, fixture.deliveries)
+			t.Fatalf("query-form link=%v, recorded deliveries %v", strings.Contains(result.SignInURL, "?token="), fixture.deliveries)
 		}
 	})
 
@@ -138,21 +138,22 @@ func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
 		request := httptest.NewRequest("POST", "https://conveyor.example/v1/workspaces/demo/members", nil)
 		result, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkInvitation)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("issuing the invitation link failed")
 		}
 		if result.Delivery != "sent" || result.SignInURL != "" {
-			t.Fatalf("result=%+v", result)
+			t.Fatalf("delivery %q with link present=%v, want sent without a link", result.Delivery, result.SignInURL != "")
 		}
 		sent := sender.sent()
 		link := "https://conveyor.example/sign-in#token=cv_signin_secret-1"
 		if len(sent) != 1 || sent[0].To != "invitee@example.test" || sent[0].Subject != "Sign in to Conveyor" || strings.Count(sent[0].Text, link) != 1 {
-			t.Fatalf("sent=%+v", sent)
+			t.Fatalf("sent %d messages, want one invitation with exactly one link", len(sent))
 		}
 		if sent[0].HTML != "" || sent[0].ReplyTo != "" || len(sent[0].Headers) != 0 || sent[0].IdempotencyKey != "" {
-			t.Fatalf("invitation message carries more than the link: %+v", sent[0])
+			t.Fatalf("invitation message carries more than the link: html=%v reply-to=%v headers=%d idempotency key=%v",
+				sent[0].HTML != "", sent[0].ReplyTo != "", len(sent[0].Headers), sent[0].IdempotencyKey != "")
 		}
 		if strings.Count(sent[0].Text, "cv_signin_") != 1 {
-			t.Fatalf("message text=%q", sent[0].Text)
+			t.Fatalf("the message text carries %d sign-in tokens, want 1", strings.Count(sent[0].Text, "cv_signin_"))
 		}
 		if fmt.Sprint(fixture.deliveries) != "[sent]" {
 			t.Fatalf("deliveries=%v", fixture.deliveries)
@@ -177,17 +178,19 @@ func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
 			request := httptest.NewRequest("POST", "https://conveyor.example/v1/workspaces/demo/members", nil)
 			first, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal("issuing the first invitation link failed")
 			}
 			second, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal("issuing the second invitation link failed")
 			}
 			if first.Delivery != "failed" || first.SignInURL != "" || second.Delivery != "failed" || second.SignInURL != "" {
-				t.Fatalf("first=%+v second=%+v", first, second)
+				t.Fatalf("deliveries %q and %q with links present=%v,%v, want failed without links",
+					first.Delivery, second.Delivery, first.SignInURL != "", second.SignInURL != "")
 			}
 			if len(fixture.issued) != 2 || fixture.issued[0] == fixture.issued[1] || fmt.Sprint(fixture.deliveries) != "[failed failed]" || len(sender.sent()) != 2 {
-				t.Fatalf("issued=%v deliveries=%v sends=%d", fixture.issued, fixture.deliveries, len(sender.sent()))
+				t.Fatalf("issued %d links (rotated=%v), recorded deliveries %v, sends=%d",
+					len(fixture.issued), len(fixture.issued) == 2 && fixture.issued[0] != fixture.issued[1], fixture.deliveries, len(sender.sent()))
 			}
 		})
 	}

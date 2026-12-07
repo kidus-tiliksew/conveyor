@@ -51,17 +51,19 @@ func runMailCLI(t *testing.T, status int, response string, args ...string) (stri
 func TestMailTestCommandSendsOneAuthenticatedRequest(t *testing.T) {
 	out, err, requests := runMailCLI(t, http.StatusOK, `{"provider":"resend","message_id":"re_cli_7"}`, "test", "owner@example.test")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("the mail test command failed")
 	}
 	if len(requests) != 1 {
-		t.Fatalf("requests=%+v", requests)
+		t.Fatalf("the command sent %d requests, want 1", len(requests))
 	}
 	request := requests[0]
 	if request.method != http.MethodPost || request.path != "/v1/mail/test" || request.auth != "Bearer "+mailCLIToken || request.contentType != "application/json" || request.body != `{"to":"owner@example.test"}` {
-		t.Fatalf("request=%+v", request)
+		t.Fatalf("request fields differ: method=%v path=%v auth=%v content-type=%v body=%v",
+			request.method == http.MethodPost, request.path == "/v1/mail/test", request.auth == "Bearer "+mailCLIToken,
+			request.contentType == "application/json", request.body == `{"to":"owner@example.test"}`)
 	}
 	if out != "Sent a test email through resend. Message ID: re_cli_7\n" {
-		t.Fatalf("output=%q", out)
+		t.Fatal("the output is not the expected success line")
 	}
 }
 
@@ -86,10 +88,10 @@ func TestMailTestCommandReportsSafeFailures(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			out, err, requests := runMailCLI(t, tc.status, tc.response, "test", "owner@example.test")
 			if err == nil || out != "" || len(requests) != 1 {
-				t.Fatalf("out=%q err=%v requests=%d", out, err, len(requests))
+				t.Fatalf("output bytes=%d, error returned=%v, requests=%d", len(out), err != nil, len(requests))
 			}
 			if !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), mailCLIToken) {
-				t.Fatalf("error=%q, want %q", err, tc.want)
+				t.Fatalf("the command error lacks the expected text %q or carries the token", tc.want)
 			}
 		})
 	}
@@ -99,7 +101,7 @@ func TestMailTestCommandNeedsOneAddress(t *testing.T) {
 	for _, args := range [][]string{{"test"}, {"test", "a@example.test", "b@example.test"}} {
 		_, err, requests := runMailCLI(t, http.StatusOK, `{}`, args...)
 		if err == nil || len(requests) != 0 {
-			t.Fatalf("args=%v err=%v requests=%d", args, err, len(requests))
+			t.Fatalf("argument count %d: error returned=%v, requests=%d", len(args), err != nil, len(requests))
 		}
 	}
 }

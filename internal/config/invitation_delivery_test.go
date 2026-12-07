@@ -18,16 +18,16 @@ func TestInvitationDeliveryIsProcessOnly(t *testing.T) {
 	t.Setenv(PublicURLEnv, " https://conveyor.example/ ")
 	got := InvitationDeliveryFromEnvironment()
 	if got.PublicURL != "https://conveyor.example" {
-		t.Fatalf("delivery=%+v", got)
+		t.Fatal("the public URL was not trimmed and normalized")
 	}
 	encoded, err := json.Marshal(got)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("the invitation delivery settings do not encode as JSON")
 	}
 	if strings.Contains(string(encoded), "super-secret") || strings.Contains(string(encoded), "smtp.example") {
-		t.Fatalf("invitation delivery carries mail settings: %s", encoded)
+		t.Fatal("the invitation delivery settings carry a mail setting")
 	}
 	if _, err := MarshalWorkspaceDocument(&Config{}); err != nil {
-		t.Fatal(err)
+		t.Fatal("an empty workspace document does not encode")
 	}
 }

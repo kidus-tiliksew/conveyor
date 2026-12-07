@@ -9,10 +9,11 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 )
 
 // DefaultResendTimeout bounds one Resend request.
@@ -54,7 +55,8 @@ func NewResend(cfg ResendConfig) (Sender, error) {
 	// it refuses any endpoint other than plain HTTPS before it can make a
 	// request (req-outbound-email AC-2.1; component-email-delivery
 	// invariant 4).
-	if !safeResendBaseURL(cfg.BaseURL) {
+	base, err := config.ParseResendBaseURL(cfg.BaseURL)
+	if err != nil {
 		return nil, errUnsafeResendBaseURL
 	}
 	timeout := cfg.Timeout
@@ -72,8 +74,10 @@ func NewResend(cfg ResendConfig) (Sender, error) {
 	}
 	transport.TLSClientConfig = tlsConfig
 	return &resendSender{
-		apiKey:   cfg.APIKey,
-		endpoint: strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/emails",
+		apiKey: cfg.APIKey,
+		// The send path joins the parsed path, so it can never land in a
+		// query or a fragment.
+		endpoint: base.JoinPath("emails").String(),
 		from:     cfg.From,
 		replyTo:  cfg.ReplyTo,
 		client: &http.Client{
@@ -89,18 +93,7 @@ func NewResend(cfg ResendConfig) (Sender, error) {
 
 // errUnsafeResendBaseURL is the fixed refusal of an unsafe Resend endpoint.
 // It never repeats the URL.
-var errUnsafeResendBaseURL = errors.New("mail settings: the resend base URL must be an https URL with no user name, password, query, or fragment")
-
-// safeResendBaseURL accepts an https URL with a host and no user
-// information, query, fragment, or line break.
-func safeResendBaseURL(raw string) bool {
-	if strings.ContainsAny(raw, "\r\n") {
-		return false
-	}
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	return err == nil && parsed.Scheme == "https" && parsed.Host != "" && parsed.User == nil &&
-		parsed.Opaque == "" && parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == ""
-}
+var errUnsafeResendBaseURL = config.ErrUnsafeResendBaseURL
 
 type resendRequest struct {
 	From    string            `json:"from"`

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"strings"
 	"sync"
@@ -57,7 +58,7 @@ func (f *resendFixture) sender(t *testing.T, edit func(*ResendConfig)) Sender {
 	}
 	sender, err := NewResend(cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("NewResend refused the fixture configuration")
 	}
 	return sender
 }
@@ -88,10 +89,10 @@ func TestResendRequestFieldsAndReceipt(t *testing.T) {
 	}
 	receipt, err := sender.Send(t.Context(), msg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(errLabel(err))
 	}
 	if receipt != (Receipt{Provider: ProviderResend, MessageID: "re_msg_123"}) {
-		t.Fatalf("receipt=%+v", receipt)
+		t.Fatalf("%s, want the fixture ID", receiptLabel(receipt))
 	}
 	calls := f.captured()
 	if len(calls) != 1 {
@@ -99,7 +100,8 @@ func TestResendRequestFieldsAndReceipt(t *testing.T) {
 	}
 	call := calls[0]
 	if call.method != http.MethodPost || call.path != "/emails" || call.auth != "Bearer "+fakeAPIKey || call.contentType != "application/json" || call.idempotency != "notify:approval:task-1" {
-		t.Fatalf("request=%+v", call)
+		t.Fatalf("request fields differ: method=%v path=%v auth=%v content-type=%v idempotency=%v",
+			call.method == http.MethodPost, call.path == "/emails", call.auth == "Bearer "+fakeAPIKey, call.contentType == "application/json", call.idempotency == "notify:approval:task-1")
 	}
 	want := map[string]any{
 		"from": "Conveyor <conveyor@example.test>", "to": []any{"invitee@example.test"}, "subject": "Hello",
@@ -107,23 +109,23 @@ func TestResendRequestFieldsAndReceipt(t *testing.T) {
 		"headers": map[string]any{"In-Reply-To": "<prev@example.test>", "References": "<prev@example.test>", "Message-ID": "<custom@example.test>"},
 	}
 	if !reflect.DeepEqual(call.body, want) {
-		t.Fatalf("body=%v\nwant %v", call.body, want)
+		t.Fatalf("request body differs in fields %v", jsonFieldDiff(call.body, want))
 	}
 
 	// Without an idempotency key, HTML, or headers the request omits them,
 	// and a message reply-to overrides the configured one.
 	if _, err := sender.Send(t.Context(), Message{To: "b@example.test", Subject: "S", Text: "T", ReplyTo: "own@example.test"}); err != nil {
-		t.Fatal(err)
+		t.Fatal(errLabel(err))
 	}
 	second := f.captured()[1]
 	if second.hasIdempotency {
-		t.Fatalf("idempotency header sent without a key: %+v", second)
+		t.Fatal("the idempotency header was sent without a key")
 	}
 	if _, ok := second.body["html"]; ok || second.body["reply_to"] != "own@example.test" {
-		t.Fatalf("body=%v", second.body)
+		t.Fatalf("html present=%v, message reply-to used=%v", ok, second.body["reply_to"] == "own@example.test")
 	}
 	if _, ok := second.body["headers"]; ok {
-		t.Fatalf("body=%v", second.body)
+		t.Fatal("headers were sent for a message without headers")
 	}
 }
 
@@ -131,7 +133,7 @@ func TestResendBasePathPrefix(t *testing.T) {
 	f := newResendFixture(t, answer(http.StatusOK, `{"id":"re_prefixed"}`, nil))
 	sender := f.sender(t, func(cfg *ResendConfig) { cfg.BaseURL += "/proxy/api" })
 	if _, err := sender.Send(t.Context(), sampleMessage()); err != nil {
-		t.Fatal(err)
+		t.Fatal(errLabel(err))
 	}
 	if path := f.captured()[0].path; path != "/proxy/api/emails" {
 		t.Fatalf("path=%q", path)
@@ -174,13 +176,13 @@ func TestResendStatusClassification(t *testing.T) {
 			receipt, err := f.sender(t, nil).Send(t.Context(), sampleMessage())
 			var sendErr *SendError
 			if !errors.As(err, &sendErr) || receipt != (Receipt{}) {
-				t.Fatalf("receipt=%+v err=%v", receipt, err)
+				t.Fatalf("%s, %s", receiptLabel(receipt), errLabel(err))
 			}
 			if sendErr.Class != tc.class || sendErr.Reason != tc.reason || sendErr.HTTPStatus != tc.status || sendErr.Provider != ProviderResend {
-				t.Fatalf("err=%+v", sendErr)
+				t.Fatalf("%s, want %s %q", errLabel(sendErr), tc.class, tc.reason)
 			}
 			if IsTransient(err) != (tc.class == Transient) || IsPermanent(err) != (tc.class == Permanent) {
-				t.Fatalf("class helpers disagree: %v", err)
+				t.Fatalf("class helpers disagree: %s", errLabel(err))
 			}
 			retry, ok := RetryAfter(err)
 			if ok != tc.hasRetry {
@@ -242,7 +244,7 @@ func TestResendFailuresAreSafe(t *testing.T) {
 	f := newResendFixture(t, answer(http.StatusOK, `{"id":"never"}`, nil))
 	_, err := f.sender(t, func(cfg *ResendConfig) { cfg.TLSConfig = nil }).Send(t.Context(), sampleMessage())
 	if !IsPermanent(err) || !strings.Contains(err.Error(), "TLS certificate is not trusted") {
-		t.Fatalf("untrusted certificate err=%v", err)
+		t.Fatalf("untrusted certificate: %s", errLabel(err))
 	}
 	assertSafeError(t, err, f.server.URL)
 	// A refused connection is transient and names no URL.
@@ -251,7 +253,7 @@ func TestResendFailuresAreSafe(t *testing.T) {
 	closed.server.Close()
 	_, err = sender.Send(t.Context(), sampleMessage())
 	if !IsTransient(err) || err.Error() != "resend mail delivery failed, transient: a network error stopped the request" {
-		t.Fatalf("closed server err=%v", err)
+		t.Fatalf("closed server: %s", errLabel(err))
 	}
 	assertSafeError(t, err, closed.server.URL)
 }
@@ -259,9 +261,9 @@ func TestResendFailuresAreSafe(t *testing.T) {
 func assertSafeError(t *testing.T, err error, extra ...string) {
 	t.Helper()
 	text := err.Error()
-	for _, secret := range append([]string{fakeAPIKey, fakeUser, fakePassword, fakeLink, "cv_signin_", "invitee@example.test", "Use this link", "127.0.0.1", "https://"}, extra...) {
+	for index, secret := range append([]string{fakeAPIKey, fakeUser, fakePassword, fakeLink, "cv_signin_", "invitee@example.test", "Use this link", "127.0.0.1", "https://"}, extra...) {
 		if secret != "" && strings.Contains(text, secret) {
-			t.Fatalf("error %q contains %q", text, secret)
+			t.Fatalf("the error text repeats checked value %d", index)
 		}
 	}
 }
@@ -284,7 +286,7 @@ func TestResendCancellationAndTimeouts(t *testing.T) {
 	cancel()
 	_, err := f.sender(t, nil).Send(canceled, sampleMessage())
 	if !IsTransient(err) || !errors.Is(err, context.Canceled) || len(f.captured()) != 0 {
-		t.Fatalf("canceled send err=%v calls=%d", err, len(f.captured()))
+		t.Fatalf("canceled send: %s, calls=%d", errLabel(err), len(f.captured()))
 	}
 
 	deadline, cancelDeadline := context.WithTimeout(t.Context(), 200*time.Millisecond)
@@ -292,56 +294,116 @@ func TestResendCancellationAndTimeouts(t *testing.T) {
 	begin := time.Now()
 	_, err = f.sender(t, nil).Send(deadline, sampleMessage())
 	if !IsTransient(err) || !errors.Is(err, context.DeadlineExceeded) || time.Since(begin) > 5*time.Second {
-		t.Fatalf("stalled send err=%v after %v", err, time.Since(begin))
+		t.Fatalf("stalled send: %s after %v", errLabel(err), time.Since(begin))
 	}
 	assertSafeError(t, err, f.server.URL)
 
 	begin = time.Now()
 	_, err = f.sender(t, func(cfg *ResendConfig) { cfg.Timeout = 200 * time.Millisecond }).Send(t.Context(), sampleMessage())
 	if !IsTransient(err) || err.Error() != "resend mail delivery failed, transient: the request timed out" || time.Since(begin) > 5*time.Second {
-		t.Fatalf("driver timeout err=%v after %v", err, time.Since(begin))
+		t.Fatalf("driver timeout: %s after %v", errLabel(err), time.Since(begin))
 	}
 	if started.Load() != 2 {
 		t.Fatalf("stalled requests=%d", started.Load())
 	}
 }
 
-// TestNewResendRefusesUnsafeEndpoints proves that the constructor refuses an
-// endpoint other than plain HTTPS with a fixed error, so no Bearer key or
-// message can reach it (req-outbound-email AC-2.1; component-email-delivery
+// recordingTransport answers every request with a fixed success and records
+// the request URL, so a test sees where a sender would post.
+type recordingTransport struct {
+	mu   sync.Mutex
+	urls []*url.URL
+}
+
+func (r *recordingTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	r.urls = append(r.urls, request.URL)
+	r.mu.Unlock()
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"id":"re_recorded"}`)), Request: request}, nil
+}
+
+// TestNewResendEndpointTable proves that the constructor accepts exactly the
+// endpoints the startup loader accepts, posts to <base path>/emails built
+// from the parsed URL, and refuses every other form with a fixed error and
+// no request (req-outbound-email AC-2.1; component-email-delivery
 // invariant 4).
-func TestNewResendRefusesUnsafeEndpoints(t *testing.T) {
+func TestNewResendEndpointTable(t *testing.T) {
+	accepted := []struct{ raw, request string }{
+		{"https://api.resend.com", "https://api.resend.com/emails"},
+		{"https://api.resend.com/", "https://api.resend.com/emails"},
+		{" https://api.resend.com ", "https://api.resend.com/emails"},
+		{"https://host.example:8443", "https://host.example:8443/emails"},
+		{"https://host.example/prefix", "https://host.example/prefix/emails"},
+		{"https://host.example/prefix/", "https://host.example/prefix/emails"},
+		{"https://127.0.0.1:8443", "https://127.0.0.1:8443/emails"},
+		{"https://[::1]:8443", "https://[::1]:8443/emails"},
+	}
+	for index, tc := range accepted {
+		sender, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: tc.raw, From: "conveyor@example.test"})
+		if err != nil {
+			t.Fatalf("accepted endpoint case %d was refused", index)
+		}
+		recorder := &recordingTransport{}
+		sender.(*resendSender).client.Transport = recorder
+		if _, err := sender.Send(t.Context(), sampleMessage()); err != nil {
+			t.Fatalf("accepted endpoint case %d failed to send", index)
+		}
+		if len(recorder.urls) != 1 || recorder.urls[0].String() != tc.request || recorder.urls[0].RawQuery != "" || recorder.urls[0].Fragment != "" {
+			t.Fatalf("accepted endpoint case %d posted to an unexpected URL (%d requests)", index, len(recorder.urls))
+		}
+	}
+
+	// A counting TLS server stands behind the refused forms that name a
+	// reachable host. No refused form may reach it.
 	var hits atomic.Int64
-	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
 		_, _ = io.WriteString(w, `{"id":"never"}`)
 	}))
-	t.Cleanup(plain.Close)
-	secure := newResendFixture(t, answer(http.StatusOK, `{"id":"re_ok"}`, nil)).server.URL
-	for index, base := range []string{
-		plain.URL,
-		"http://api.resend.com",
-		"https://user:" + fakeAPIKey + "@api.resend.com",
-		"https://api.resend.com/api?key=value",
-		"https://api.resend.com/api?",
-		"https://api.resend.com/api#part",
-		"https://api.resend.com\n",
-		"ftp://api.resend.com",
-		"https://",
-		"api.resend.com",
-	} {
-		sender, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: base, From: "conveyor@example.test"})
+	t.Cleanup(server.Close)
+	hostPort := strings.TrimPrefix(server.URL, "https://")
+	refused := []string{
+		"http://api.resend.com", "ftp://api.resend.com", "api.resend.com", "http://" + hostPort,
+		"https://:443", "https:///emails", "https://",
+		"https://host.example:", "https://host.example:0", "https://host.example:65536", "https://host.example:abc", "https://[::1]:", "https://[::1]:99999",
+		"https://user@host.example", "https://user:pass@host.example", "https://user:" + fakeAPIKey + "@" + hostPort,
+		"https://host.example?", "https://host.example/api?", "https://host.example/api?key=value", server.URL + "?", server.URL + "/api?",
+		"https://host.example#", "https://host.example/api#", "https://host.example/api#part", server.URL + "#", server.URL + "/api#",
+		"https:host.example", "https:" + hostPort,
+		"https://host.example\n", "https://host.\rexample", "\nhttps://host.example", server.URL + "\r\n",
+	}
+	for index, raw := range refused {
+		sender, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: raw, From: "conveyor@example.test", TLSConfig: server.Client().Transport.(*http.Transport).TLSClientConfig})
 		if err == nil || sender != nil {
-			t.Fatalf("endpoint %d: sender=%T err=%v", index, sender, err)
+			t.Fatalf("refused endpoint case %d was accepted", index)
 		}
-		if err.Error() != errUnsafeResendBaseURL.Error() || strings.Contains(err.Error(), fakeAPIKey) || strings.Contains(err.Error(), "resend.com") {
-			t.Fatalf("endpoint %d: err=%q", index, err)
+		message := err.Error()
+		if message != errUnsafeResendBaseURL.Error() {
+			t.Fatalf("refused endpoint case %d has an unexpected refusal message", index)
+		}
+		for _, part := range []string{strings.TrimSpace(raw), hostPort, "host.example", "api.resend.com", fakeAPIKey, "user@", "user:pass", ":abc", "65536", "99999", "[::1]"} {
+			if strings.Contains(message, part) {
+				t.Fatalf("refused endpoint case %d repeats part of the value", index)
+			}
 		}
 	}
 	if hits.Load() != 0 {
-		t.Fatalf("a refused endpoint received %d requests", hits.Load())
+		t.Fatalf("refused endpoints received %d requests", hits.Load())
 	}
-	if _, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: secure + "/prefix/", From: "conveyor@example.test"}); err != nil {
-		t.Fatalf("https endpoint refused: %v", err)
+}
+
+// jsonFieldDiff names the top-level fields that differ, never their values.
+func jsonFieldDiff(got, want map[string]any) []string {
+	var fields []string
+	for key := range want {
+		if !reflect.DeepEqual(got[key], want[key]) {
+			fields = append(fields, key)
+		}
 	}
+	for key := range got {
+		if _, ok := want[key]; !ok {
+			fields = append(fields, key)
+		}
+	}
+	return fields
 }

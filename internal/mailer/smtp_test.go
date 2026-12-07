@@ -18,6 +18,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/mail"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -396,7 +397,7 @@ func (f *fakeSMTP) sender(t *testing.T, edit func(*SMTPConfig)) Sender {
 	}
 	sender, err := NewSMTP(cfg)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("NewSMTP refused the fixture configuration")
 	}
 	return sender
 }
@@ -429,7 +430,7 @@ func TestSMTPModeAndPortSelection(t *testing.T) {
 	} {
 		sender, err := NewSMTP(SMTPConfig{Host: "smtp.example.test", Port: tc.port, TLS: tc.tls, From: "c@example.test", TLSConfig: &tls.Config{MinVersion: tls.VersionTLS10}})
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("NewSMTP refused a valid mode and port")
 		}
 		s := sender.(*smtpSender)
 		if s.mode != tc.mode || s.cfg.Port != tc.want {
@@ -438,7 +439,7 @@ func TestSMTPModeAndPortSelection(t *testing.T) {
 		// The test trust override cannot lower the TLS floor, and the
 		// server name defaults to the host.
 		if s.tls.MinVersion != tls.VersionTLS12 || s.tls.ServerName != "smtp.example.test" {
-			t.Fatalf("tls=%+v", s.tls)
+			t.Fatalf("TLS floor %#x, server name set=%v", s.tls.MinVersion, s.tls.ServerName == "smtp.example.test")
 		}
 	}
 	if _, err := NewSMTP(SMTPConfig{Host: "smtp.example.test", Port: 70000, From: "c@example.test"}); err == nil {
@@ -453,29 +454,29 @@ func TestSMTPDefaultStartTLSPlainTextMessage(t *testing.T) {
 		Headers: map[string]string{"X-Conveyor-Category": "invitation"},
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(errLabel(err))
 	}
 	session := server.only(t)
 	if !session.tls || session.tlsVersion < tls.VersionTLS12 || !contains(session.commands, "STARTTLS") || session.authMech != "" {
-		t.Fatalf("session=%+v", session)
+		t.Fatalf("session: %s", sessionLabel(session))
 	}
 	if index := strings.Index(strings.Join(session.commands, " "), "STARTTLS"); index > strings.Index(strings.Join(session.commands, " "), "MAIL") {
 		t.Fatalf("MAIL before STARTTLS: %v", session.commands)
 	}
 	parsed, err := mail.ReadMessage(strings.NewReader(session.data))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("the relay received a message that does not parse")
 	}
 	header := parsed.Header
 	if header.Get("From") != `"Conveyor" <conveyor@example.test>` || header.Get("To") != "<invitee@example.test>" || header.Get("Subject") != "Sign in to Conveyor" || header.Get("Reply-To") != `"Support" <support@example.test>` || header.Get("X-Conveyor-Category") != "invitation" {
-		t.Fatalf("headers=%v", header)
+		t.Fatalf("headers differ from the expected set; names present: %v", headerNames(header))
 	}
 	if _, err := header.Date(); err != nil {
-		t.Fatalf("Date=%q: %v", header.Get("Date"), err)
+		t.Fatal("the Date header does not parse")
 	}
 	messageID := header.Get("Message-ID")
 	if receipt.Provider != ProviderSMTP || receipt.MessageID == "" || receipt.MessageID != messageID || !strings.HasPrefix(messageID, "<") || !strings.Contains(messageID, "@") {
-		t.Fatalf("receipt=%+v Message-ID=%q", receipt, messageID)
+		t.Fatalf("%s, Message-ID present=%v, receipt matches header=%v", receiptLabel(receipt), messageID != "", receipt.MessageID == messageID)
 	}
 	mediaType, _, err := mime.ParseMediaType(header.Get("Content-Type"))
 	if err != nil || mediaType != "text/plain" {
@@ -483,10 +484,10 @@ func TestSMTPDefaultStartTLSPlainTextMessage(t *testing.T) {
 	}
 	body, _ := io.ReadAll(parsed.Body)
 	if decoded := decodeQP(string(body)); strings.Count(decoded, fakeLink) != 1 {
-		t.Fatalf("body carries the link %d times: %q", strings.Count(decoded, fakeLink), body)
+		t.Fatalf("the body carries the link %d times, want 1", strings.Count(decoded, fakeLink))
 	}
 	if header.Get("User-Agent") != "" || header.Get("X-Mailer") != "" {
-		t.Fatalf("library user agent headers: %v", header)
+		t.Fatal("the message carries a library user agent header")
 	}
 }
 
@@ -498,20 +499,20 @@ func TestSMTPMultipartAlternativeAndSuppliedMessageID(t *testing.T) {
 		Headers: map[string]string{"message-id": "<digest-1@conveyor.example>", "In-Reply-To": "<prev@conveyor.example>"},
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal(errLabel(err))
 	}
 	parsed, err := mail.ReadMessage(strings.NewReader(server.only(t).data))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("the relay received a message that does not parse")
 	}
 	if got := parsed.Header.Get("Message-ID"); got != "<digest-1@conveyor.example>" || receipt.MessageID != got {
-		t.Fatalf("Message-ID=%q receipt=%+v", got, receipt)
+		t.Fatalf("Message-ID matches the supplied ID=%v, receipt matches=%v", got == "<digest-1@conveyor.example>", receipt.MessageID == got)
 	}
 	if parsed.Header.Get("In-Reply-To") != "<prev@conveyor.example>" || parsed.Header.Get("Reply-To") != "<own@example.test>" {
-		t.Fatalf("headers=%v", parsed.Header)
+		t.Fatalf("headers differ from the expected set; names present: %v", headerNames(parsed.Header))
 	}
 	if ids := parsed.Header["Message-Id"]; len(ids) != 1 {
-		t.Fatalf("Message-ID headers=%v", parsed.Header)
+		t.Fatalf("the message has %d Message-ID headers, want 1", len(parsed.Header["Message-Id"]))
 	}
 	mediaType, params, err := mime.ParseMediaType(parsed.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/alternative" {
@@ -525,7 +526,7 @@ func TestSMTPMultipartAlternativeAndSuppliedMessageID(t *testing.T) {
 			break
 		}
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("a MIME part does not parse")
 		}
 		partType, _, _ := mime.ParseMediaType(part.Header.Get("Content-Type"))
 		types = append(types, partType)
@@ -542,10 +543,10 @@ func TestSMTPAcceptedMessageIgnoresQuitFailure(t *testing.T) {
 	server := newFakeSMTP(t, func(f *fakeSMTP) { f.dropAtQuit = true })
 	receipt, err := server.sender(t, nil).Send(t.Context(), sampleMessage())
 	if err != nil || receipt.Provider != ProviderSMTP || receipt.MessageID == "" {
-		t.Fatalf("receipt=%+v err=%v", receipt, err)
+		t.Fatalf("%s, %s", receiptLabel(receipt), errLabel(err))
 	}
 	if session := server.only(t); session.data == "" {
-		t.Fatalf("session=%+v", session)
+		t.Fatalf("session: %s", sessionLabel(session))
 	}
 }
 
@@ -553,29 +554,29 @@ func TestSMTPExplicitTLSModes(t *testing.T) {
 	t.Run("implicit", func(t *testing.T) {
 		server := newFakeSMTP(t, func(f *fakeSMTP) { f.implicit = true })
 		if _, err := server.sender(t, func(cfg *SMTPConfig) { cfg.TLS = config.SMTPTLSImplicit }).Send(t.Context(), sampleMessage()); err != nil {
-			t.Fatal(err)
+			t.Fatal(errLabel(err))
 		}
 		session := server.only(t)
 		if !session.tls || session.tlsVersion < tls.VersionTLS12 || contains(session.commands, "STARTTLS") || session.data == "" {
-			t.Fatalf("session=%+v", session)
+			t.Fatalf("session: %s", sessionLabel(session))
 		}
 	})
 	t.Run("starttls", func(t *testing.T) {
 		server := newFakeSMTP(t, nil)
 		if _, err := server.sender(t, func(cfg *SMTPConfig) { cfg.TLS = config.SMTPTLSStartTLS }).Send(t.Context(), sampleMessage()); err != nil {
-			t.Fatal(err)
+			t.Fatal(errLabel(err))
 		}
 		if session := server.only(t); !session.tls || !contains(session.commands, "STARTTLS") {
-			t.Fatalf("session=%+v", session)
+			t.Fatalf("session: %s", sessionLabel(session))
 		}
 	})
 	t.Run("none uses no TLS even when offered", func(t *testing.T) {
 		server := newFakeSMTP(t, nil)
 		if _, err := server.sender(t, func(cfg *SMTPConfig) { cfg.TLS = config.SMTPTLSNone }).Send(t.Context(), sampleMessage()); err != nil {
-			t.Fatal(err)
+			t.Fatal(errLabel(err))
 		}
 		if session := server.only(t); session.tls || contains(session.commands, "STARTTLS") || session.data == "" {
-			t.Fatalf("session=%+v", session)
+			t.Fatalf("session: %s", sessionLabel(session))
 		}
 	})
 }
@@ -598,11 +599,11 @@ func TestSMTPTLSRefusals(t *testing.T) {
 			_, err := server.sender(t, tc.edit).Send(t.Context(), sampleMessage())
 			var sendErr *SendError
 			if !errors.As(err, &sendErr) || sendErr.Reason != tc.reason || !IsPermanent(err) {
-				t.Fatalf("err=%v, want permanent %q", err, tc.reason)
+				t.Fatalf("%s, want permanent %q", errLabel(err), tc.reason)
 			}
 			for _, session := range server.snapshot() {
 				if contains(session.commands, "MAIL") || contains(session.commands, "AUTH") || session.data != "" {
-					t.Fatalf("message or credentials left without TLS: %+v", session)
+					t.Fatalf("message or credentials left without TLS: %s", sessionLabel(session))
 				}
 			}
 			assertSafeError(t, err)
@@ -622,11 +623,11 @@ func TestSMTPAuthentication(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			server := newFakeSMTP(t, func(f *fakeSMTP) { f.extensions = tc.extensions })
 			if _, err := server.sender(t, func(cfg *SMTPConfig) { cfg.Username, cfg.Password = fakeUser, fakePassword }).Send(t.Context(), sampleMessage()); err != nil {
-				t.Fatal(err)
+				t.Fatal(errLabel(err))
 			}
 			session := server.only(t)
 			if session.authMech != tc.mech || session.authUser != fakeUser || session.authPass != fakePassword || !session.tls {
-				t.Fatalf("session=%+v", session)
+				t.Fatalf("session: %s", sessionLabel(session))
 			}
 		})
 	}
@@ -634,7 +635,7 @@ func TestSMTPAuthentication(t *testing.T) {
 		server := newFakeSMTP(t, func(f *fakeSMTP) { f.extensions = []string{"STARTTLS", "AUTH CRAM-MD5"} })
 		_, err := server.sender(t, func(cfg *SMTPConfig) { cfg.Username, cfg.Password = fakeUser, fakePassword }).Send(t.Context(), sampleMessage())
 		if !IsPermanent(err) || !strings.Contains(err.Error(), "no safe PLAIN or LOGIN") {
-			t.Fatalf("err=%v", err)
+			t.Fatal(errLabel(err))
 		}
 		assertSafeError(t, err)
 	})
@@ -664,13 +665,13 @@ func TestSMTPReplyClassification(t *testing.T) {
 			receipt, err := server.sender(t, func(cfg *SMTPConfig) { cfg.Username, cfg.Password = fakeUser, fakePassword }).Send(t.Context(), sampleMessage())
 			var sendErr *SendError
 			if !errors.As(err, &sendErr) || receipt != (Receipt{}) {
-				t.Fatalf("receipt=%+v err=%v", receipt, err)
+				t.Fatalf("%s, %s", receiptLabel(receipt), errLabel(err))
 			}
 			if sendErr.Class != tc.class || sendErr.SMTPCode != tc.code || sendErr.Provider != ProviderSMTP {
-				t.Fatalf("err=%+v", sendErr)
+				t.Fatalf("%s, want %s with SMTP %d", errLabel(sendErr), tc.class, tc.code)
 			}
 			if !strings.Contains(err.Error(), fmt.Sprintf("(SMTP %d)", tc.code)) {
-				t.Fatalf("error=%q", err)
+				t.Fatalf("the error text lacks the SMTP %d code", tc.code)
 			}
 			if provider, ok := ErrorProvider(err); !ok || provider != ProviderSMTP {
 				t.Fatalf("provider=%q", provider)
@@ -693,12 +694,12 @@ func TestSMTPContextDeadlines(t *testing.T) {
 	begin := time.Now()
 	_, err := stalled.sender(t, nil).Send(ctx, sampleMessage())
 	if !IsTransient(err) || !errors.Is(err, context.DeadlineExceeded) || time.Since(begin) > 5*time.Second {
-		t.Fatalf("caller deadline err=%v after %v", err, time.Since(begin))
+		t.Fatalf("caller deadline: %s after %v", errLabel(err), time.Since(begin))
 	}
 	begin = time.Now()
 	_, err = stalled.sender(t, func(cfg *SMTPConfig) { cfg.SendTimeout = 300 * time.Millisecond }).Send(t.Context(), sampleMessage())
 	if !IsTransient(err) || time.Since(begin) > 5*time.Second {
-		t.Fatalf("send bound err=%v after %v", err, time.Since(begin))
+		t.Fatalf("send bound: %s after %v", errLabel(err), time.Since(begin))
 	}
 	implicitStalled := newFakeSMTP(t, func(f *fakeSMTP) { f.implicit, f.stallGreeting = true, true })
 	ctx, cancel = context.WithTimeout(t.Context(), 300*time.Millisecond)
@@ -706,7 +707,7 @@ func TestSMTPContextDeadlines(t *testing.T) {
 	begin = time.Now()
 	_, err = implicitStalled.sender(t, func(cfg *SMTPConfig) { cfg.TLS = config.SMTPTLSImplicit }).Send(ctx, sampleMessage())
 	if !IsTransient(err) || !errors.Is(err, context.DeadlineExceeded) || time.Since(begin) > 5*time.Second {
-		t.Fatalf("implicit caller deadline err=%v after %v", err, time.Since(begin))
+		t.Fatalf("implicit caller deadline: %s after %v", errLabel(err), time.Since(begin))
 	}
 
 	canceled, cancelNow := context.WithCancel(t.Context())
@@ -714,13 +715,13 @@ func TestSMTPContextDeadlines(t *testing.T) {
 	fresh := newFakeSMTP(t, nil)
 	_, err = fresh.sender(t, nil).Send(canceled, sampleMessage())
 	if !IsTransient(err) || !errors.Is(err, context.Canceled) || len(fresh.snapshot()) != 0 {
-		t.Fatalf("canceled send err=%v sessions=%d", err, len(fresh.snapshot()))
+		t.Fatalf("canceled send: %s, sessions=%d", errLabel(err), len(fresh.snapshot()))
 	}
 
 	host, port, _ := countingListener(t)
 	_, err = (&fakeSMTP{port: port}).sender(t, func(cfg *SMTPConfig) { cfg.Host = host; cfg.TLS = config.SMTPTLSNone }).Send(t.Context(), sampleMessage())
 	if !IsTransient(err) {
-		t.Fatalf("closed connection err=%v", err)
+		t.Fatalf("closed connection: %s", errLabel(err))
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -730,7 +731,7 @@ func TestSMTPContextDeadlines(t *testing.T) {
 	listener.Close()
 	_, err = (&fakeSMTP{port: refusedPort}).sender(t, nil).Send(t.Context(), sampleMessage())
 	if !IsTransient(err) || err.Error() != "smtp mail delivery failed, transient: a network error stopped the SMTP exchange" {
-		t.Fatalf("refused connection err=%v", err)
+		t.Fatalf("refused connection: %s", errLabel(err))
 	}
 }
 
@@ -746,10 +747,10 @@ func TestSMTPIPv6LiteralHost(t *testing.T) {
 	server := newFakeSMTP(t, func(f *fakeSMTP) { f.ipv6 = true })
 	receipt, err := server.sender(t, nil).Send(t.Context(), sampleMessage())
 	if err != nil || receipt.MessageID == "" {
-		t.Fatalf("receipt=%+v err=%v", receipt, err)
+		t.Fatalf("%s, %s", receiptLabel(receipt), errLabel(err))
 	}
 	if session := server.only(t); !session.tls || session.data == "" {
-		t.Fatalf("session=%+v", session)
+		t.Fatalf("session: %s", sessionLabel(session))
 	}
 }
 
@@ -758,12 +759,12 @@ func TestSMTPIPv6LiteralHost(t *testing.T) {
 func TestSMTPRefusesHostWithPort(t *testing.T) {
 	for _, host := range []string{"smtp.example.test:587", "[::1]:25", "[::1]", "smtp://smtp.example.test", "smtp example"} {
 		if _, err := NewSMTP(SMTPConfig{Host: host, From: "c@example.test"}); err == nil || strings.Contains(err.Error(), host) {
-			t.Fatalf("host form %d: err=%v", len(host), err)
+			t.Fatalf("host form of length %d: refused=%v", len(host), err != nil)
 		}
 	}
 	for _, host := range []string{"smtp.example.test", "127.0.0.1", "::1", "2001:db8::25"} {
 		if _, err := NewSMTP(SMTPConfig{Host: host, From: "c@example.test"}); err != nil {
-			t.Fatalf("valid host refused: %v", err)
+			t.Fatal("a valid host form was refused")
 		}
 	}
 }
@@ -786,12 +787,12 @@ func TestSMTPCommandTimeoutBoundsGreetingAndNoop(t *testing.T) {
 				cfg.Timeout, cfg.SendTimeout = 300*time.Millisecond, time.Minute
 			}).Send(t.Context(), sampleMessage())
 			if !IsTransient(err) || time.Since(begin) > 10*time.Second {
-				t.Fatalf("err=%v after %v", err, time.Since(begin))
+				t.Fatalf("%s after %v", errLabel(err), time.Since(begin))
 			}
 			assertSafeError(t, err)
 			for _, session := range server.snapshot() {
 				if contains(session.commands, "MAIL") || session.data != "" {
-					t.Fatalf("message sent after a stall: %+v", session)
+					t.Fatalf("message sent after a stall: %s", sessionLabel(session))
 				}
 			}
 		})
@@ -806,15 +807,31 @@ func TestSMTPAcceptedMessageIgnoresResetFailure(t *testing.T) {
 		server := newFakeSMTP(t, func(f *fakeSMTP) { f.replies["RSET"] = reply })
 		receipt, err := server.sender(t, nil).Send(t.Context(), sampleMessage())
 		if err != nil || receipt.Provider != ProviderSMTP || receipt.MessageID == "" {
-			t.Fatalf("RSET %s: receipt=%+v err=%v", reply[:3], receipt, err)
+			t.Fatalf("RSET %s: %s, %s", reply[:3], receiptLabel(receipt), errLabel(err))
 		}
 		if session := server.only(t); session.data == "" || !contains(session.commands, "RSET") {
-			t.Fatalf("session=%+v", session)
+			t.Fatalf("session: %s", sessionLabel(session))
 		}
 	}
 	// A refusal at the end of DATA is still a failure.
 	server := newFakeSMTP(t, func(f *fakeSMTP) { f.replies["DATA"] = "554 5.6.0 refused" })
 	if _, err := server.sender(t, nil).Send(t.Context(), sampleMessage()); !IsPermanent(err) {
-		t.Fatalf("refused DATA err=%v", err)
+		t.Fatalf("refused DATA: %s", errLabel(err))
 	}
+}
+
+// sessionLabel describes a relay session without its credentials or message
+// data.
+func sessionLabel(session smtpSession) string {
+	return fmt.Sprintf("tls=%v version=%#x commands=%v auth=%q data bytes=%d", session.tls, session.tlsVersion, session.commands, session.authMech, len(session.data))
+}
+
+// headerNames lists header names only, never their values.
+func headerNames(header mail.Header) []string {
+	names := make([]string, 0, len(header))
+	for name := range header {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
