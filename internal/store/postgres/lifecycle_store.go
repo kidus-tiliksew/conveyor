@@ -44,6 +44,36 @@ func lockTaskOperationTx(ctx context.Context, tx pgx.Tx, workspaceID, taskID str
 	return err
 }
 
+// Lock order for a command that closes or merges a child of a planned parent:
+// take the command's own task-operation lock, then its parent's
+// task-operation lock, then the command and dependent task rows, then the
+// parent row for the close check, followed by any dependent rows the parent
+// close itself must refresh. Both operation locks are held before the first
+// row write, so a sibling's terminal command waits on the parent's lock and
+// never while it holds its own child row. The foreign-key check of a repeat
+// child update takes FOR KEY SHARE on the parent row; the parent close takes
+// FOR NO KEY UPDATE, which does not conflict with it (component-persistence
+// invariant 7; component-task-lifecycle invariants 8 and 50; DEC-50).
+
+// lockParentTaskOperationTx takes the task-operation lock of the planned
+// parent of taskID, after the caller's own task-operation lock and before
+// the caller's first row lock or write. A task without a parent, or one that
+// does not exist, takes nothing; the caller's own read reports a missing task.
+func lockParentTaskOperationTx(ctx context.Context, tx pgx.Tx, workspaceID, taskID string) error {
+	var parentID *string
+	err := tx.QueryRow(ctx, `SELECT parent_task_id FROM tasks WHERE workspace_id=$1 AND id=$2`, workspaceID, taskID).Scan(&parentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if parentID == nil || *parentID == "" {
+		return nil
+	}
+	return lockTaskOperationTx(ctx, tx, workspaceID, *parentID)
+}
+
 // taskStateGuardError names the refusal when a guarded task-state write matched
 // no row: another writer moved the task after this command read it, so the
 // command must not overwrite that state (DEC-50; req-task-lifecycle-and-queue
@@ -77,6 +107,14 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 		state, err := core.TransitionTask(core.TaskState(before.State), command.Kind)
 		if err != nil {
 			return err
+		}
+		if before.ParentTaskID.Valid && core.TaskTerminal(state) {
+			// A terminal child command closes its parent inline, so it takes
+			// the parent's task-operation lock before its first write, in the
+			// lock order above lockParentTaskOperationTx.
+			if err = lockTaskOperationTx(ctx, tx, workspace(ctx), before.ParentTaskID.String); err != nil {
+				return err
+			}
 		}
 		ready, err := verifyReviewReadyTx(ctx, tx, taskFromDB(before))
 		if err != nil {
@@ -206,6 +244,8 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 			}
 		}
 		if command.Kind == core.TaskRecover {
+			// The recovered task is the parent here, and the caller holds its
+			// task-operation lock.
 			closed, closeErr := s.closeBlueprintParentTx(ctx, tx, q, id)
 			if closeErr != nil {
 				return closeErr
@@ -223,18 +263,18 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 	return result, err
 }
 
-// closeBlueprintParentTx applies the level-triggered blueprint close edge
-// while holding the same task-operation lock as every ordinary lifecycle
-// command and a row lock shared with human cancellation. State and child
-// eligibility are revalidated after both locks are held.
+// closeBlueprintParentTx applies the level-triggered blueprint close edge.
+// The caller already holds the parent's task-operation lock, the lock every
+// ordinary lifecycle command of the parent takes, from before its first row
+// write (the lock order above lockParentTaskOperationTx). The parent row lock
+// is FOR NO KEY UPDATE: no parent key changes, it still excludes every other
+// write of the parent row, and it does not wait on the FOR KEY SHARE that a
+// child's foreign-key check holds. State and child eligibility are
+// revalidated under both locks.
 func (s *Store) closeBlueprintParentTx(ctx context.Context, tx pgx.Tx, q *db.Queries, parentID string) (bool, error) {
-	parentKey := "conveyor:task-operation:" + workspace(ctx) + ":" + parentID
-	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", parentKey); err != nil {
-		return false, err
-	}
 	var parentState core.TaskState
 	if err := tx.QueryRow(ctx, `SELECT state FROM tasks
-		WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), parentID).Scan(&parentState); err != nil {
+		WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`, workspace(ctx), parentID).Scan(&parentState); err != nil {
 		return false, notFound(err, "task %s", parentID)
 	}
 	closed, err := core.TransitionTask(parentState, core.TaskBlueprintClose)

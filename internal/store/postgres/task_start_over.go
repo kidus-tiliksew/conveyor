@@ -34,6 +34,16 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 		if err := lockDependencyEdgesTx(ctx, tx, ws); err != nil {
 			return err
 		}
+		// The retiring task's own task-operation lock, then its parent's,
+		// come before the claim lock and the first row lock
+		// (lockParentTaskOperationTx). lockWorkOrderTaskTx takes the same
+		// task-operation lock again, which PostgreSQL grants to its holder.
+		if err := lockTaskOperationTx(ctx, tx, ws, r.TaskID); err != nil {
+			return err
+		}
+		if err := lockParentTaskOperationTx(ctx, tx, ws, r.TaskID); err != nil {
+			return err
+		}
 		if err := lockWorkOrderTaskTx(ctx, tx, ws, r.TaskID); err != nil {
 			return err
 		}

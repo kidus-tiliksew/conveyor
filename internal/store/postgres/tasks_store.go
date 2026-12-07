@@ -954,6 +954,11 @@ ORDER BY parent.created_at,parent.id`, workspace(ctx))
 	for _, parentID := range parentIDs {
 		didClose := false
 		err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+			// The parent's task-operation lock comes first, before its row
+			// lock (lockParentTaskOperationTx).
+			if lockErr := lockTaskOperationTx(ctx, tx, workspace(ctx), parentID); lockErr != nil {
+				return lockErr
+			}
 			var closeErr error
 			didClose, closeErr = s.closeBlueprintParentTx(ctx, tx, q, parentID)
 			return closeErr
@@ -1623,6 +1628,12 @@ func (s *Store) CancelTaskCommand(ctx context.Context, lease taskops.TaskLease, 
 		if err := lockTaskOperationTx(ctx, tx, workspace(ctx), intervention.TaskID); err != nil {
 			return err
 		}
+		// A child's cancellation takes its parent's task-operation lock
+		// before its own row lock, in the order every terminal child command
+		// uses (lockParentTaskOperationTx). It still closes no parent inline.
+		if err := lockParentTaskOperationTx(ctx, tx, workspace(ctx), intervention.TaskID); err != nil {
+			return err
+		}
 		return s.cancelTaskTx(ctx, tx, q, intervention)
 	})
 	if err != nil {
@@ -1671,6 +1682,14 @@ func (s *Store) MergeTaskAtGateCommand(ctx context.Context, lease taskops.TaskLe
 			job, getErr := q.GetJob(ctx, db.GetJobParams{ID: intervention.JobID, WorkspaceID: workspace(ctx)})
 			if getErr != nil || job.TaskID != intervention.TaskID {
 				return fmt.Errorf("job %s does not belong to task %s", intervention.JobID, intervention.TaskID)
+			}
+		}
+		if before.ParentTaskID.Valid {
+			// The merge is terminal and the shared command closes the parent
+			// inline, so the parent's task-operation lock comes before the
+			// intervention and approval writes (lockParentTaskOperationTx).
+			if err = lockTaskOperationTx(ctx, tx, workspace(ctx), before.ParentTaskID.String); err != nil {
+				return err
 			}
 		}
 		if _, err = q.InsertIntervention(ctx, interventionInsertParams(intervention)); err != nil {
