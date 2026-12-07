@@ -384,14 +384,18 @@ func (p *recordingProvider) snapshot() []recordedProviderRequest {
 	return append([]recordedProviderRequest(nil), p.requests...)
 }
 
-// useRecordingProvider points the fixture's dispatcher at the real OpenAI
-// client and a recording HTTP provider.
+// useRecordingProvider replaces the fixture's dispatcher with one that runs
+// the real OpenAI client against a recording HTTP provider. It uses the
+// memory store directly, because the read-counting wrapper hides the
+// observation boundary that persists provider-input observations.
 func (f *unsupportedArtifactFixture) useRecordingProvider(t *testing.T) *recordingProvider {
 	t.Helper()
 	provider := &recordingProvider{t: t}
 	server := httptest.NewServer(provider)
 	t.Cleanup(server.Close)
-	f.d.Agent = &inprocess.OpenAI{APIKey: "test", BaseURL: server.URL, Client: server.Client(), RetryDelay: time.Millisecond}
+	d := New(f.st.Store, f.d.Cfg, &inprocess.OpenAI{APIKey: "test", BaseURL: server.URL, Client: server.Client(), RetryDelay: time.Millisecond})
+	d.Pack = f.d.Pack
+	f.d = d
 	return provider
 }
 
