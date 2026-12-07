@@ -207,7 +207,7 @@ func TestNotificationDefaults(t *testing.T) {
 	}
 
 	if cadence, hour := DefaultDigestSchedule(); cadence != "daily" || hour != 9 {
-		t.Errorf("default digest schedule: daily=%t hour=%d", cadence == "daily", hour)
+		t.Errorf("default digest schedule: daily=%t hour 9=%t", cadence == "daily", hour == 9)
 	}
 }
 

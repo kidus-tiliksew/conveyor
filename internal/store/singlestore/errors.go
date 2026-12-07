@@ -51,6 +51,19 @@ var errNotificationDigestDuplicate = errors.New("notification digest entry sourc
 // stored entry before it answers.
 var errNotificationDigestIDTaken = errors.New("notification digest entry ID already in use")
 
+// notificationDigestIDClaimPrefix names the lock row that claims one digest
+// entry ID for one person across partitions (component-persistence
+// invariant 9).
+const notificationDigestIDClaimPrefix = "notification-digest-id:"
+
+// errNotificationDigestIDOtherUser and errNotificationDigestIDOtherSource
+// refuse a digest entry whose ID another person's entry, or another source
+// of the same person, already holds. Neither holds a value.
+var (
+	errNotificationDigestIDOtherUser   = errors.New("notification digest entry ID is held by another person's entry")
+	errNotificationDigestIDOtherSource = errors.New("notification digest entry ID is held by another source")
+)
+
 // omittedDriverMessage replaces every server message the log does not admit.
 const omittedDriverMessage = "server message omitted"
 

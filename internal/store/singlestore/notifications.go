@@ -30,8 +30,11 @@ const (
 	// named pair key duplicate becomes a false result.
 	notificationDigestInsert = `INSERT INTO notification_digest_entries (user_id, id, workspace_id, category, source_event_key, subject_type, subject_id, title, summary, target_path, created_at, deliver_after, delivered_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
 	notificationDigestSource = `SELECT source_event_key FROM notification_digest_entries WHERE user_id=? AND id=?`
-	notificationDigestDue    = `SELECT ` + notificationDigestColumns + ` FROM notification_digest_entries WHERE user_id=? AND delivered_at IS NULL AND deliver_after <= ? ORDER BY deliver_after, id`
-	notificationDigestMark   = `UPDATE notification_digest_entries SET delivered_at=? WHERE user_id=? AND id=? AND delivered_at IS NULL`
+	// notificationDigestIDOtherUsers counts committed entries of other people
+	// that hold an ID. It runs only when the ID's lock row has no holder.
+	notificationDigestIDOtherUsers = `SELECT COUNT(*) FROM notification_digest_entries WHERE id=? AND user_id<>?`
+	notificationDigestDue          = `SELECT ` + notificationDigestColumns + ` FROM notification_digest_entries WHERE user_id=? AND delivered_at IS NULL AND deliver_after <= ? ORDER BY deliver_after, id`
+	notificationDigestMark         = `UPDATE notification_digest_entries SET delivered_at=? WHERE user_id=? AND id=? AND delivered_at IS NULL`
 
 	notificationRecipients = `SELECT b.user_id, u.email, b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id WHERE b.workspace_id=? AND u.status='active' ORDER BY b.user_id`
 )
@@ -105,6 +108,16 @@ func (s *Store) PutNotificationPreferences(ctx context.Context, userID string, e
 // user and ID holds the same source event key, as a retried insert does.
 // Every other collision is an error (component-operator-notifications
 // invariant 8).
+//
+// The physical key (user_id, id) cannot keep an ID unique across people,
+// because each person's rows live on that person's partition. The insert
+// therefore claims the ID's lock row in its own transaction and records the
+// person on it, as identifierRule does for task IDs, so an ID that another
+// person's entry holds is refused, as the id key of PostgreSQL and the
+// volatile backend refuses it. A lock row with no holder also checks the
+// committed rows, which covers an entry written without a claim. Entries
+// are never deleted or given another ID, so a claim is never released
+// (component-persistence invariant 9; DEC-70).
 func (s *Store) InsertNotificationDigestEntry(ctx context.Context, entry store.NotificationDigestEntry) (bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "InsertNotificationDigestEntry")
 	prepared, err := store.PrepareNotificationDigestEntry(entry)
@@ -112,14 +125,34 @@ func (s *Store) InsertNotificationDigestEntry(ctx context.Context, entry store.N
 		return false, err
 	}
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, notificationDigestInsert,
+		claim := notificationDigestIDClaimPrefix + prepared.ID
+		holder, err := claimKey(ctx, tx, claim)
+		if err != nil {
+			return err
+		}
+		switch {
+		case holder == "":
+			var others int
+			if err := tx.QueryRowContext(ctx, notificationDigestIDOtherUsers, prepared.ID, prepared.UserID).Scan(&others); err != nil {
+				return err
+			}
+			if others > 0 {
+				return errNotificationDigestIDOtherUser
+			}
+		case holder != prepared.UserID:
+			return errNotificationDigestIDOtherUser
+		}
+		_, err = tx.ExecContext(ctx, notificationDigestInsert,
 			prepared.UserID, prepared.ID, prepared.WorkspaceID, prepared.Category, prepared.SourceEventKey,
 			prepared.SubjectType, prepared.SubjectID, prepared.Title, prepared.Summary, prepared.TargetPath,
 			prepared.CreatedAt, prepared.DeliverAfter)
 		if isDuplicateKey(err, "PRIMARY") {
 			return errNotificationDigestIDTaken
 		}
-		return err
+		if err != nil || holder != "" {
+			return err
+		}
+		return setClaim(ctx, tx, claim, prepared.UserID)
 	})
 	switch {
 	case err == nil:
@@ -131,10 +164,10 @@ func (s *Store) InsertNotificationDigestEntry(ctx context.Context, entry store.N
 	}
 	var stored string
 	if err := backendRow(ctx, s.db, notificationDigestSource, prepared.UserID, prepared.ID).Scan(&stored); err != nil {
-		return false, fmt.Errorf("read the digest entry that holds ID %s: %w", prepared.ID, err)
+		return false, err
 	}
 	if stored != prepared.SourceEventKey {
-		return false, fmt.Errorf("digest entry ID %s is already in use", prepared.ID)
+		return false, errNotificationDigestIDOtherSource
 	}
 	return false, nil
 }

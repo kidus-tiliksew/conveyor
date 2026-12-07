@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -49,7 +51,7 @@ func (s *Server) getNotificationPreferences(w http.ResponseWriter, r *http.Reque
 	credential, _ := store.CredentialFromContext(r.Context())
 	view, err := service.Read(r.Context(), credential.OwnerUserID)
 	if err != nil {
-		writeNotificationStoreError(w, r, "read notification preferences", err)
+		writeNotificationStoreError(w, r, "read", err)
 		return
 	}
 	s.writeNotificationPreferences(w, view)
@@ -93,7 +95,7 @@ func (s *Server) putNotificationPreferences(w http.ResponseWriter, r *http.Reque
 	case errors.Is(err, store.ErrVersionConflict):
 		writeJSON(w, http.StatusPreconditionFailed, map[string]any{"error": "version_conflict", "message": "Your notification preferences changed after you read them. Read them again and repeat your change."})
 	case err != nil:
-		writeNotificationStoreError(w, r, "replace notification preferences", err)
+		writeNotificationStoreError(w, r, "replace", err)
 	default:
 		s.writeNotificationPreferences(w, view)
 	}
@@ -188,10 +190,51 @@ func writeNotificationValidation(w http.ResponseWriter, refused *notifications.V
 	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation_failed", "fields": []map[string]any{{"field": refused.Field, "message": refused.Message}}})
 }
 
-// writeNotificationStoreError logs the cause with the request ID and answers
-// a generic 500. A failed membership read is a store failure, never a
-// refusal (DEC-105(1); component-http-api).
+// writeNotificationStoreError logs the failure and answers a generic 500. A
+// failed membership read is a store failure, never a refusal. The log line
+// holds a fixed action, a fixed class of the cause, and a correlation ID
+// that this server made. It holds no error text, because a store or
+// membership error can repeat a request value, and no caller-supplied
+// request ID (DEC-105(1); component-http-api invariant 16).
 func writeNotificationStoreError(w http.ResponseWriter, r *http.Request, action string, err error) {
-	log.Printf("httpapi: %s: request_id=%q error=%q", action, middleware.GetReqID(r.Context()), redactedErrorLogText(err))
+	log.Printf("httpapi: notification preferences: action=%s outcome=store_failure request_id=%s failure=%s", action, notificationLogRequestID(r), notificationFailureClass(err))
 	http.Error(w, "internal server error", http.StatusInternalServerError)
+}
+
+// notificationServerRequestID matches only an ID in the form the request ID
+// middleware makes itself: the host name, a slash, ten random characters, a
+// dash, and a counter.
+var notificationServerRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,253}/[A-Za-z0-9]{10}-[0-9]{6,20}$`)
+
+// notificationLogRequestID returns the request ID for a log line only when
+// this server made it. The middleware adopts a caller's X-Request-Id
+// header as the request ID, so a request that sent one logs the fixed label
+// caller_supplied, and an ID in any other form logs unavailable.
+func notificationLogRequestID(r *http.Request) string {
+	if r.Header.Get(middleware.RequestIDHeader) != "" {
+		return "caller_supplied"
+	}
+	if id := middleware.GetReqID(r.Context()); notificationServerRequestID.MatchString(id) {
+		return id
+	}
+	return "unavailable"
+}
+
+// notificationFailureClass names the cause of a failure by a fixed class and
+// never by its text.
+func notificationFailureClass(err error) string {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline_exceeded"
+	case errors.Is(err, store.ErrRetryable):
+		return "store_retryable"
+	case errors.Is(err, store.ErrBackendOperation):
+		return "backend_operation"
+	case errors.Is(err, store.ErrNotFound):
+		return "not_found"
+	default:
+		return "store_error"
+	}
 }

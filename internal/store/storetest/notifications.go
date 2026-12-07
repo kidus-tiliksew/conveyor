@@ -326,6 +326,48 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 		t.Fatalf("reused ID for another source: inserted=%t failed=%t", inserted, err != nil)
 	}
 
+	// An ID that one person's entry holds is refused for another person, on
+	// every backend: PostgreSQL and the volatile backend key entries by id,
+	// and SingleStore claims the ID's lock row (component-persistence
+	// invariant 9). The other person gains no entry.
+	otherReuse := entry(other.ID, x.Workspace, "task-8:approval:plan-6", base.Add(-time.Hour))
+	otherReuse.ID = firstID
+	if inserted, err := st.InsertNotificationDigestEntry(ctx, otherReuse); err == nil || inserted {
+		t.Fatalf("another person's entry with a held ID: inserted=%t failed=%t", inserted, err != nil)
+	}
+	if n := len(due("other user due after a held ID", other.ID, base)); n != 1 {
+		t.Fatalf("other user due after a held ID: count=%d", n)
+	}
+
+	// Two people who insert one new ID at the same time leave exactly one
+	// entry with it. The entries fall due after every later due read.
+	var (
+		raceWG     sync.WaitGroup
+		raceMu     sync.Mutex
+		raceWins   int
+		raceErrors int
+	)
+	for i, userID := range []string{owner.ID, other.ID} {
+		raceWG.Add(1)
+		go func() {
+			defer raceWG.Done()
+			contested := entry(userID, x.Workspace, "task-9:approval:race-"+string(rune('a'+i)), base.Add(2*time.Hour))
+			contested.ID = "ndg_contested_id"
+			ok, err := st.InsertNotificationDigestEntry(ctx, contested)
+			raceMu.Lock()
+			defer raceMu.Unlock()
+			if err != nil {
+				raceErrors++
+			} else if ok {
+				raceWins++
+			}
+		}()
+	}
+	raceWG.Wait()
+	if raceWins != 1 || raceErrors != 1 {
+		t.Fatalf("two people inserting one new ID: inserted=%d failed=%d", raceWins, raceErrors)
+	}
+
 	// Concurrent attempts for one new source record exactly one entry.
 	concurrent := entry(owner.ID, foreign, "task-3:completion:merge-1", base.Add(-time.Hour))
 	var (

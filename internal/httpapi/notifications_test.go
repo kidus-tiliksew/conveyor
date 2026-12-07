@@ -9,13 +9,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -547,5 +551,83 @@ func TestNotificationRESTStoreFailures(t *testing.T) {
 	h.server.Notifications = nil
 	if response := h.call(notificationRequest{method: http.MethodGet, token: notificationOwnerToken}); response.Code != http.StatusNotFound {
 		t.Fatalf("no notification store: status=%d", response.Code)
+	}
+}
+
+// leakingNotifications fails every store call with an error whose text
+// repeats request values, as a store or membership error can.
+type leakingNotifications struct{ store.NotificationStore }
+
+const notificationLogMarker = "notification-log-marker-4b7e"
+
+func (leakingNotifications) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
+	return store.NotificationPreferences{}, errors.New("read failed for " + notificationLogMarker + " user usr_secret password=hunter2")
+}
+
+func (leakingNotifications) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
+	return store.NotificationPreferences{}, errors.New("write failed for " + notificationLogMarker + " workspace " + notificationLogMarker)
+}
+
+// TestNotificationRESTFailureLogOmitsValues captures the route's failure log
+// lines and checks that they hold the fixed action, outcome, and class, a
+// correlation ID only when this server made it, and no error text or
+// caller-supplied request ID. The response stays the generic 500. The test
+// prints only labels, counts, and true/false values, never the capture
+// (DEC-105(1); component-http-api invariant 16).
+func TestNotificationRESTFailureLogOmitsValues(t *testing.T) {
+	h := newNotificationHarness(t)
+	h.server.Notifications = leakingNotifications{h.server.Notifications}
+	var captured strings.Builder
+	var mu sync.Mutex
+	previous := log.Writer()
+	log.SetOutput(writerFunc(func(p []byte) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return captured.Write(p)
+	}))
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	callerID := "caller-" + notificationLogMarker
+	cases := []struct {
+		label, method, body, requestID string
+		wantServerID                   bool
+	}{
+		{label: "read with a server request ID", method: http.MethodGet, wantServerID: true},
+		{label: "read with a caller request ID", method: http.MethodGet, requestID: callerID},
+		{label: "replace with a caller request ID", method: http.MethodPut, body: notificationBody(`{"alpha":"all"}`), requestID: callerID},
+	}
+	for _, c := range cases {
+		mu.Lock()
+		captured.Reset()
+		mu.Unlock()
+		header := map[string]string{"If-Match": "0"}
+		if c.requestID != "" {
+			header[middleware.RequestIDHeader] = c.requestID
+		}
+		response := h.call(notificationRequest{method: c.method, token: notificationOwnerToken, body: c.body, header: header})
+		if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
+			t.Fatalf("%s: status=%d generic body=%t", c.label, response.Code, response.Body.String() == "internal server error\n")
+		}
+		mu.Lock()
+		text := captured.String()
+		mu.Unlock()
+		var lines []string
+		for _, line := range strings.Split(text, "\n") {
+			if strings.Contains(line, "httpapi: notification preferences:") {
+				lines = append(lines, line)
+			}
+		}
+		if len(lines) != 1 {
+			t.Fatalf("%s: failure lines=%d, want 1", c.label, len(lines))
+		}
+		line := lines[0]
+		leaked := strings.Contains(line, notificationLogMarker) || strings.Contains(line, "hunter2") || strings.Contains(line, "usr_secret") || strings.Contains(line, "failed for")
+		fixed := strings.Contains(line, "outcome=store_failure") && strings.Contains(line, "failure=store_error")
+		_, after, _ := strings.Cut(line, "request_id=")
+		requestID, _, _ := strings.Cut(after, " ")
+		serverID := notificationServerRequestID.MatchString(requestID)
+		if leaked || !fixed || serverID != c.wantServerID || (!c.wantServerID && requestID != "caller_supplied") {
+			t.Fatalf("%s: leaked=%t fixed fields=%t server ID=%t caller label=%t", c.label, leaked, fixed, serverID, requestID == "caller_supplied")
+		}
 	}
 }
