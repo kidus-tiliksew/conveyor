@@ -2505,9 +2505,11 @@ func TestTaskDetailCapabilitiesThroughRoute(t *testing.T) {
 				}
 				continue
 			}
+			// Workspace resolution checks membership, then the route admits
+			// the caller; durable stores answer both from one memoized binding.
 			admission := 0
 			if c.server == d.server {
-				admission = 1
+				admission = 2
 			}
 			if counted.batch != c.batch || counted.single != admission {
 				t.Fatalf("%s: batch=%d single=%d, want batch=%d and only the %d admission decision", label, counted.batch, counted.single, c.batch, admission)

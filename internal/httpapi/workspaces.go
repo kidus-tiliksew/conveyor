@@ -456,19 +456,37 @@ func (s *Server) resolveWorkspaceContext(next http.Handler) http.Handler {
 				explicit = headerID
 			}
 		}
+		// A request that names its workspace checks that one binding through
+		// the request's role memo, so the capability check that follows reads
+		// no row again. Unknown and non-member workspaces stay one 404.
+		ctx := store.WithWorkspaceRoleMemo(r.Context())
 		var items []core.Workspace
 		if s.Workspaces != nil {
 			if s.Memberships == nil {
 				writeWorkspaceNotFound(w)
 				return
 			}
-			var err error
-			if credential, ok := store.CredentialFromContext(r.Context()); ok {
-				items, err = s.Memberships.ListWorkspacesForUser(r.Context(), credential.OwnerUserID)
-			} else {
+			credential, ok := store.CredentialFromContext(ctx)
+			if !ok {
 				writeWorkspaceNotFound(w)
 				return
 			}
+			if explicit != "" {
+				member, err := s.Memberships.AuthorizeWorkspace(ctx, credential.OwnerUserID, explicit, core.CapabilityViewWorkspace)
+				if err != nil {
+					log.Printf("handle workspace request: %v", err)
+					http.Error(w, "internal server error", http.StatusInternalServerError)
+					return
+				}
+				if !member {
+					writeWorkspaceNotFound(w)
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(store.WithWorkspace(ctx, explicit)))
+				return
+			}
+			var err error
+			items, err = s.Memberships.ListWorkspacesForUser(ctx, credential.OwnerUserID)
 			if err != nil {
 				log.Printf("handle workspace request: %v", err)
 				http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -507,6 +525,6 @@ func (s *Server) resolveWorkspaceContext(next http.Handler) http.Handler {
 			writeWorkspaceNotFound(w)
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(store.WithWorkspace(r.Context(), explicit)))
+		next.ServeHTTP(w, r.WithContext(store.WithWorkspace(ctx, explicit)))
 	})
 }

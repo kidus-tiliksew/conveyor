@@ -785,12 +785,24 @@ func (s *Server) resolveMCPWorkspace(ctx context.Context, explicit string) (stri
 		if s.Memberships == nil {
 			return "", errWorkspaceNotVisible
 		}
-		var err error
-		if credential, ok := store.CredentialFromContext(ctx); ok {
-			items, err = s.Memberships.ListWorkspacesForUser(ctx, credential.OwnerUserID)
-		} else {
+		credential, ok := store.CredentialFromContext(ctx)
+		if !ok {
 			return "", errWorkspaceNotVisible
 		}
+		// A named workspace is checked with one binding read through the
+		// request's role memo; the capability check that follows reuses it.
+		if explicit != "" {
+			member, err := s.Memberships.AuthorizeWorkspace(ctx, credential.OwnerUserID, explicit, core.CapabilityViewWorkspace)
+			if err != nil {
+				return "", err
+			}
+			if !member {
+				return "", errWorkspaceNotVisible
+			}
+			return explicit, nil
+		}
+		var err error
+		items, err = s.Memberships.ListWorkspacesForUser(ctx, credential.OwnerUserID)
 		if err != nil {
 			return "", err
 		}
