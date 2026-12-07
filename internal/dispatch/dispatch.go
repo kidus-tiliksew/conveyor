@@ -21,6 +21,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/corpus"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
@@ -82,9 +83,24 @@ type Dispatcher struct {
 	// (component-work-orders). Injectable for tests.
 	ReviewDiff         func(context.Context, *config.Config, core.Task) (string, error)
 	ReviewChangedPaths func(context.Context, *config.Config, core.Task) ([]string, error)
-	Now                func() time.Time
-	memoryQueue        chan queuedTask
-	durableQueue       bool
+	// MailSender is the process's one outbound mail sender, which the
+	// email_send worker uses. Nil means mail is disabled, and the worker
+	// completes each job without a send (component-email-delivery
+	// invariant 8, State and failure).
+	MailSender mailer.Sender
+	// CheckEmailRecipient, when set, runs before each send attempt of an
+	// email_send job that names a recipient person. It reports whether that
+	// person can still receive the email for the named workspaces. A refusal
+	// completes the job without a send. An error fails the attempt as a
+	// transient error (component-email-delivery invariant 8;
+	// component-operator-notifications invariants 7 and 9).
+	CheckEmailRecipient func(ctx context.Context, recipientUserID string, workspaceIDs []string) (allowed bool, err error)
+	Now                 func() time.Time
+	memoryQueue         chan queuedTask
+	durableQueue        bool
+	// emailLogf receives the email_send worker's process log lines; nil
+	// selects log.Printf. Tests capture it.
+	emailLogf func(string, ...any)
 }
 
 func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher {

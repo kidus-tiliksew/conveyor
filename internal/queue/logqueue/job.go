@@ -85,10 +85,27 @@ func Load(ctx context.Context, log eventlog.Store, workspace string, stream even
 // Enqueue appends a new job unless one is still active on the stream. It
 // reports whether it enqueued. A version conflict means another writer
 // enqueued first, which counts as "not inserted", the same answer a unique
-// index would give.
+// index would give. The job is claimable at once: Enqueue sets no time.
 func Enqueue(ctx context.Context, log eventlog.Store, workspace, kind, key string, args any, maxAttempts int, now time.Time) (bool, error) {
+	return EnqueueAt(ctx, log, workspace, kind, key, args, maxAttempts, now, time.Time{})
+}
+
+// EnqueueAt is Enqueue with a first run at scheduledAt. A scheduledAt later
+// than now appends the job directly in StateScheduled, and the runtime's
+// deadline alarm wakes the workers when it falls due, so the job costs no
+// statement while it waits (feature-email-and-operator-notifications, Change;
+// req-quiet-idle-runtime REQ-1, AC-2.4). A zero, equal, or earlier
+// scheduledAt is an immediate enqueue. A scheduled enqueue needs a nonzero
+// now, because the fold compares scheduled_at with the event's time. The
+// bool reports insertion, not delivery; duplicates collapse only while the
+// job is active, as with Enqueue.
+func EnqueueAt(ctx context.Context, log eventlog.Store, workspace, kind, key string, args any, maxAttempts int, now, scheduledAt time.Time) (bool, error) {
 	if maxAttempts <= 0 {
 		return false, errors.New("logqueue: max attempts must be positive")
+	}
+	firstRun, err := firstRunAt(now, scheduledAt)
+	if err != nil {
+		return false, err
 	}
 	encoded, err := json.Marshal(args)
 	if err != nil {
@@ -102,10 +119,11 @@ func Enqueue(ctx context.Context, log eventlog.Store, workspace, kind, key strin
 	if jobindex.Unfinished(state) {
 		return false, nil
 	}
-	// An enqueue is immediate; ScheduledAt is only ever set by a retry,
-	// snooze, or rescue. Writing now here would make the job's state depend
-	// on how the engine rounds the event time.
-	payload, err := json.Marshal(enqueuedPayload{Kind: kind, Key: key, Args: encoded, MaxAttempts: maxAttempts})
+	// An immediate enqueue writes no scheduled_at: writing now here would
+	// make the job's state depend on how the engine rounds the event time.
+	// A scheduled enqueue writes a time firstRunAt already placed after the
+	// stored event time.
+	payload, err := json.Marshal(enqueuedPayload{Kind: kind, Key: key, Args: encoded, MaxAttempts: maxAttempts, ScheduledAt: firstRun})
 	if err != nil {
 		return false, err
 	}
@@ -133,6 +151,33 @@ func Enqueue(ctx context.Context, log eventlog.Store, workspace, kind, key strin
 		return false, err
 	}
 	return true, nil
+}
+
+// firstRunAt is the scheduled_at an enqueue records: zero for an immediate
+// job, and otherwise scheduledAt rounded up to the next microsecond when it
+// has a finer part. Drivers store event times and index times truncated to
+// microseconds (eventlog.Normalize, jobindex.RowOf), so an unrounded time
+// within the microsecond of now could fold as available, or load from the
+// index as due, before scheduledAt. Rounded up, the time is a whole
+// microsecond later than now, so the fold, the index row, and the runtime's
+// claim check all agree that the job waits until at least scheduledAt.
+func firstRunAt(now, scheduledAt time.Time) (time.Time, error) {
+	if scheduledAt.IsZero() {
+		return time.Time{}, nil
+	}
+	if now.IsZero() {
+		return time.Time{}, errors.New("logqueue: a scheduled enqueue needs the enqueue time")
+	}
+	// UTC drops the monotonic reading, so both times compare as the wall
+	// times the fold compares after the payload round trip.
+	now, scheduledAt = now.UTC(), scheduledAt.UTC()
+	if !scheduledAt.After(now) {
+		return time.Time{}, nil
+	}
+	if whole := scheduledAt.Truncate(time.Microsecond); !whole.Equal(scheduledAt) {
+		scheduledAt = whole.Add(time.Microsecond)
+	}
+	return scheduledAt, nil
 }
 
 // enqueueHead returns the stream's job state and head from its job index row,

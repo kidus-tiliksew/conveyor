@@ -43,7 +43,7 @@ func (rt *Runtime) load(ctx context.Context, ws *workspace) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("repair job index: %w", err)
+		return rt.protectRepairError(ws.id, err)
 	}
 	if repaired > 0 {
 		rt.opts.Logf("logqueue: workspace %s: rebuilt %d job index rows that did not match their streams", ws.id, repaired)
@@ -89,15 +89,15 @@ func (rt *Runtime) markLoaded(ws *workspace, position eventlog.Position, jobs ma
 func (rt *Runtime) loadRow(ctx context.Context, ws *workspace, reader jobindex.Reader, row jobindex.Row) (Job, error) {
 	job, ok, err := jobindex.LoadCurrent(ctx, reader, row)
 	if err != nil {
-		return Job{}, fmt.Errorf("load %s: %w", row.Stream, err)
+		return Job{}, rt.loadError(ws.id, row.Stream, err)
 	}
 	if ok {
 		return job, nil
 	}
-	rt.opts.Logf("logqueue: workspace %s: job index row for %s disagrees with its current generation; folding the whole stream", ws.id, row.Stream)
+	rt.opts.Logf("logqueue: workspace %s: job index row for %s disagrees with its current generation; folding the whole stream", ws.id, rt.logStreamID(ws.id, row.Stream))
 	job, err = Load(ctx, rt.log, ws.id, row.Stream)
 	if err != nil {
-		return Job{}, fmt.Errorf("load %s: %w", row.Stream, err)
+		return Job{}, rt.loadError(ws.id, row.Stream, err)
 	}
 	return job, nil
 }
@@ -145,4 +145,14 @@ func nextLoadRetry(previous time.Duration) time.Duration {
 		return loadRetryMax
 	}
 	return previous * 2
+}
+
+// loadError is "load <stream>: <cause>" for a row load. A kind that hides its
+// key gets its label and a fixed cause class instead. Refresh and catch-up
+// reach this load too, and they add no second wrapper to a protected error.
+func (rt *Runtime) loadError(workspace string, stream eventlog.StreamID, err error) error {
+	if rt.hidesKey(stream) {
+		return protectedError("load", rt.logStreamID(workspace, stream), err)
+	}
+	return fmt.Errorf("load %s: %w", stream, err)
 }
