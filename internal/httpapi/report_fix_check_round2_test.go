@@ -307,6 +307,16 @@ func TestFeedbackFixCheckReportUploadSelectsItsKeys(t *testing.T) {
 // set and asks only for its admitted reports. A snapshot follow-up reads its
 // current records in one batch. A report with no fix task leaves fix_status
 // out (finding 4).
+//
+// Each measured request starts with the feedback worker idle, and each count
+// read or reset waits for it. A read can ask for background linking work and
+// fix checks (component-next-action invariant 23), and it does not wait for
+// them. A job that one request leaves queued can then run during the next
+// request. For example, the HTTP list asks for the linking of the report with
+// no fix task. When that job's store write lands during the Inbox read, its
+// workspace notice makes the Inbox response memo build again. That answer
+// then loads the merge facts and the live-status inputs twice. The counter
+// leaves out the job's own reads, because the job runs as the system.
 func TestFeedbackFixStatusOneLoadPerAnswer(t *testing.T) {
 	early, merge, deployed := readsCommit("a1a1a1a1"), readsCommit("b2b2b2b2"), readsCommit("c3c3c3c3")
 	h := &fixHarness{reportRoutesHarness: &reportRoutesHarness{readsHarness: newReadsHarness(t, early, merge, deployed)}}
@@ -350,6 +360,7 @@ func TestFeedbackFixStatusOneLoadPerAnswer(t *testing.T) {
 	}
 	// A fresh MCP page of one, while every check is due: one load, and an
 	// ask for the admitted report only.
+	h.settle()
 	page := readAs(t, h.handler, h.manager(), "list_feedback_reports", map[string]any{"workspace_id": "alpha", "limit": 1})
 	if len(page.Items) != 1 || page.Snapshot == "" {
 		t.Fatalf("fresh MCP page=%+v", page)
@@ -358,6 +369,7 @@ func TestFeedbackFixStatusOneLoadPerAnswer(t *testing.T) {
 	if err := json.Unmarshal(page.Items[0], &item); err != nil {
 		t.Fatal(err)
 	}
+	h.settle()
 	requireOneLoad("fresh MCP page")
 	if got := takeAsked(); len(got) != 1 || got[item["id"].(string)] != 1 {
 		t.Fatalf("fresh MCP page asked %v, want only its admitted report %v", got, item["id"])
@@ -367,21 +379,26 @@ func TestFeedbackFixStatusOneLoadPerAnswer(t *testing.T) {
 	if len(follow.Items) != 1 {
 		t.Fatalf("snapshot follow-up=%+v", follow)
 	}
-	requireOneLoad("MCP snapshot follow-up")
 	h.settle()
+	requireOneLoad("MCP snapshot follow-up")
 	takeAsked()
 	h.want(http.StatusOK, http.MethodGet, "/v1/feedback-reports", "")
+	h.settle()
 	requireOneLoad("HTTP list")
 	h.detail(fixed[0].ID)
+	h.settle()
 	requireOneLoad("HTTP single read")
 	h.want(http.StatusOK, http.MethodPut, "/v1/feedback-reports/"+fixed[0].ID+"/fix-task", fmt.Sprintf(`{"task_id":%q}`, fix.ID))
+	h.settle()
 	requireOneLoad("act answer")
 	// The Inbox item: a closed report that a later entry reopens.
 	h.storeAct(store.FeedbackReportAct{Kind: store.FeedbackReportActClose, ReportID: fixed[1].ID, Reason: "fixed"})
 	h.advance(time.Minute)
 	h.storeReport(fixed[1].Key, func(e *store.FeedbackReportEntry) { e.Repository, e.Commit = "app", early[:12] })
+	h.settle()
 	counting.total()
 	h.inbox("")
+	h.settle()
 	requireOneLoad("Inbox")
 	// Finding 4: no fix task, no fix_status member, on the HTTP read and in
 	// MCP.
