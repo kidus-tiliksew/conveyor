@@ -322,6 +322,10 @@ type Membership interface {
 	ListWorkspacesForUser(ctx context.Context, userID string) ([]core.Workspace, error)
 	AuthorizeWorkspaceCapabilities(ctx context.Context, userID, workspaceID string, capabilities []core.Capability) (map[core.Capability]bool, error)
 	GetCallerIdentity(ctx context.Context, userID, workspaceID string) (core.CallerIdentity, error)
+	// GetWorkspace reads one workspace record. It resolves the name of a
+	// workspace that the direct check of an override grants while the list
+	// read leaves it out.
+	GetWorkspace(ctx context.Context, workspaceID string) (core.Workspace, error)
 }
 
 // WorkspaceAccess is one workspace the person can view, with the person's
@@ -385,9 +389,10 @@ func (s *Service) Read(ctx context.Context, userID string) (View, error) {
 // surfaces: PUT returns the updated payload). Every override in it passed
 // the workspace check of invariant 2 before the write, so the reply keeps
 // all of them. When an override passes only through the direct check,
-// because the person gained the workspace after the projection read, the
-// projection is read once more, still before the write, so the reply also
-// lists that workspace.
+// because the list read left its workspace out, that workspace is resolved
+// on its own (record, capabilities, and role), still before the write, and
+// added to the projection, so the reply also lists it. A failed read there
+// is an error with no write, as for the list read.
 func (s *Service) Replace(ctx context.Context, userID string, expectedVersion int64, body []byte) (View, error) {
 	prefs, err := ParseReplacement(body)
 	if err != nil {
@@ -406,7 +411,6 @@ func (s *Service) Replace(ctx context.Context, userID string, expectedVersion in
 		overrides = append(overrides, workspaceID)
 	}
 	slices.Sort(overrides)
-	joined := false
 	for _, workspaceID := range overrides {
 		if viewable[workspaceID] {
 			continue
@@ -418,11 +422,19 @@ func (s *Service) Replace(ctx context.Context, userID string, expectedVersion in
 		if !allowed[core.CapabilityViewWorkspace] {
 			return View{}, invalid("workspace_task_scopes."+workspaceID, "names a workspace that you cannot view")
 		}
-		joined = true
-	}
-	if joined {
-		if access, err = s.workspaces(ctx, userID); err != nil {
+		record, err := s.Members.GetWorkspace(ctx, workspaceID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
 			return View{}, err
+		}
+		workspace, listed, err := s.workspaceAccess(ctx, userID, record)
+		if err != nil {
+			return View{}, err
+		}
+		if listed {
+			access = append(access, workspace)
 		}
 	}
 	saved, err := s.Store.PutNotificationPreferences(ctx, userID, expectedVersion, prefs)
@@ -442,26 +454,40 @@ func (s *Service) workspaces(ctx context.Context, userID string) ([]WorkspaceAcc
 	}
 	access := make([]WorkspaceAccess, 0, len(listed))
 	for _, workspace := range listed {
-		capabilities, err := s.Members.AuthorizeWorkspaceCapabilities(ctx, userID, workspace.ID, []core.Capability{core.CapabilityViewWorkspace, core.CapabilityOperateGates, core.CapabilityConfirmDocuments})
+		entry, ok, err := s.workspaceAccess(ctx, userID, workspace)
 		if err != nil {
 			return nil, err
 		}
-		if !capabilities[core.CapabilityViewWorkspace] {
-			continue
+		if ok {
+			access = append(access, entry)
 		}
-		identity, err := s.Members.GetCallerIdentity(ctx, userID, workspace.ID)
-		if errors.Is(err, store.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		access = append(access, WorkspaceAccess{
-			ID: workspace.ID, Name: workspace.Name, Role: identity.Role,
-			OperateGates: capabilities[core.CapabilityOperateGates], ConfirmDocuments: capabilities[core.CapabilityConfirmDocuments],
-		})
 	}
 	return access, nil
+}
+
+// workspaceAccess resolves one workspace of the projection: the person's
+// capabilities and role there. It answers false, with no error, when the
+// person cannot view the workspace or the membership disappears during the
+// read.
+func (s *Service) workspaceAccess(ctx context.Context, userID string, workspace core.Workspace) (WorkspaceAccess, bool, error) {
+	capabilities, err := s.Members.AuthorizeWorkspaceCapabilities(ctx, userID, workspace.ID, []core.Capability{core.CapabilityViewWorkspace, core.CapabilityOperateGates, core.CapabilityConfirmDocuments})
+	if err != nil {
+		return WorkspaceAccess{}, false, err
+	}
+	if !capabilities[core.CapabilityViewWorkspace] {
+		return WorkspaceAccess{}, false, nil
+	}
+	identity, err := s.Members.GetCallerIdentity(ctx, userID, workspace.ID)
+	if errors.Is(err, store.ErrNotFound) {
+		return WorkspaceAccess{}, false, nil
+	}
+	if err != nil {
+		return WorkspaceAccess{}, false, err
+	}
+	return WorkspaceAccess{
+		ID: workspace.ID, Name: workspace.Name, Role: identity.Role,
+		OperateGates: capabilities[core.CapabilityOperateGates], ConfirmDocuments: capabilities[core.CapabilityConfirmDocuments],
+	}, true, nil
 }
 
 // BuildView resolves the view of prefs over the person's workspaces. Before

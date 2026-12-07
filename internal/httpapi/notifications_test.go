@@ -496,20 +496,19 @@ func (m lateMemberships) ListWorkspacesForUser(ctx context.Context, userID strin
 // TestNotificationRESTReplyKeepsDirectlyCheckedOverride covers the PUT reply
 // for an override that passes only through the direct workspace check
 // (component-operator-notifications Public surfaces and invariant 2). The
-// reply holds the saved override, and a replacement made from the reply's
-// editable fields with its version keeps it. The membership reads stay
+// reply holds the saved override and an entry for its workspace with the
+// workspace's ID, name, role, and effective categories, also when every
+// list read leaves the workspace out. A replacement made from the reply's
+// editable fields with its version keeps both. The membership reads stay
 // before the write. The test prints only labels, counts, and true/false
 // values.
 func TestNotificationRESTReplyKeepsDirectlyCheckedOverride(t *testing.T) {
 	for _, c := range []struct {
-		label        string
-		joinOnList   bool
-		listsGamma   bool
-		listReads    int64
-		workspaceIDs int
+		label      string
+		joinOnList bool
 	}{
-		{label: "joined after the projection read", joinOnList: true, listsGamma: true, listReads: 2, workspaceIDs: 3},
-		{label: "left out of every list read", joinOnList: false, listsGamma: false, listReads: 2, workspaceIDs: 2},
+		{label: "joined after the projection read", joinOnList: true},
+		{label: "left out of every list read", joinOnList: false},
 	} {
 		h := newNotificationHarness(t)
 		grantGamma := func() {
@@ -526,18 +525,37 @@ func TestNotificationRESTReplyKeepsDirectlyCheckedOverride(t *testing.T) {
 			late.hidden = "gamma"
 		}
 		h.server.Memberships = late
-		saved := h.decode(c.label, h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","gamma":"assigned_to_me"}`)))
-		listedGamma := false
-		for _, workspace := range saved.Workspaces {
-			if workspace.ID == "gamma" {
-				listedGamma = workspace.Role == "maintainer" && workspace.Name != ""
+		record, err := h.st.GetWorkspace(t.Context(), "gamma")
+		if err != nil || record.Name == "" {
+			t.Fatalf("%s: read the gamma record failed=%t named=%t", c.label, err != nil, record.Name != "")
+		}
+		// gammaEntry finds gamma in a reply's workspaces and checks its ID,
+		// name, role, and effective categories. The saved set's modes apply
+		// in every workspace (Public surfaces), so they are savedCategories.
+		gammaEntry := func(label string, reply notificationPreferencesJSON) {
+			t.Helper()
+			found := 0
+			for _, workspace := range reply.Workspaces {
+				if workspace.ID != "gamma" {
+					continue
+				}
+				found++
+				if workspace.Name != record.Name || workspace.Role != "maintainer" || workspace.EffectiveCategories != savedCategories {
+					t.Fatalf("%s: gamma entry name=%t role=%t categories=%t", label, workspace.Name == record.Name, workspace.Role == "maintainer", workspace.EffectiveCategories == savedCategories)
+				}
+			}
+			if found != 1 || len(reply.Workspaces) != 3 {
+				t.Fatalf("%s: gamma entries=%d workspaces=%d", label, found, len(reply.Workspaces))
 			}
 		}
+
+		saved := h.decode(c.label, h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","gamma":"assigned_to_me"}`)))
 		if saved.Version != 1 || saved.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || saved.WorkspaceTaskScopes["alpha"] != "all" || len(saved.WorkspaceTaskScopes) != 2 {
 			t.Fatalf("%s: version=%d gamma override in reply=%t overrides=%d", c.label, saved.Version, saved.WorkspaceTaskScopes["gamma"] == "assigned_to_me", len(saved.WorkspaceTaskScopes))
 		}
-		if listedGamma != c.listsGamma || len(saved.Workspaces) != c.workspaceIDs || lists.Load() != c.listReads || h.storedVersion(h.owner.ID) != 1 {
-			t.Fatalf("%s: gamma listed=%t workspaces=%d list reads=%d", c.label, listedGamma, len(saved.Workspaces), lists.Load())
+		gammaEntry(c.label, saved)
+		if lists.Load() != 1 || h.storedVersion(h.owner.ID) != 1 {
+			t.Fatalf("%s: list reads=%d", c.label, lists.Load())
 		}
 
 		// The reply's editable fields, sent back whole with its version,
@@ -557,6 +575,7 @@ func TestNotificationRESTReplyKeepsDirectlyCheckedOverride(t *testing.T) {
 		if again.Version != 2 || again.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || stored.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || len(stored.WorkspaceTaskScopes) != 2 {
 			t.Fatalf("%s sent back: version=%d gamma kept in reply=%t stored=%t", c.label, again.Version, again.WorkspaceTaskScopes["gamma"] == "assigned_to_me", stored.WorkspaceTaskScopes["gamma"] == "assigned_to_me")
 		}
+		gammaEntry(c.label+" sent back", again)
 	}
 }
 
@@ -673,6 +692,12 @@ func (failingMemberships) ListWorkspacesForUser(context.Context, string) ([]core
 	return nil, errors.New("pq: connection refused to secret-host")
 }
 
+type failingWorkspaces struct{ store.WorkspaceControlStore }
+
+func (failingWorkspaces) GetWorkspace(context.Context, string) (core.Workspace, error) {
+	return core.Workspace{}, errors.New("pq: connection refused to secret-host")
+}
+
 // TestNotificationRESTStoreFailures covers DEC-105(1): a store or membership
 // failure answers a generic 500 with no cause, a failed membership read
 // writes nothing, and a server without the store answers 404.
@@ -699,6 +724,20 @@ func TestNotificationRESTStoreFailures(t *testing.T) {
 		t.Fatal("a failed membership read was followed by a write")
 	}
 	h.server.Memberships = memberships
+
+	// A failed workspace record read for a directly checked override is a
+	// generic 500 with no write.
+	if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, h.owner.Email, "gamma", core.WorkspaceRoleViewer); err != nil {
+		t.Fatal("grant the owner gamma failed")
+	}
+	workspaces := h.server.Workspaces
+	h.server.Memberships = lateMemberships{MembershipStore: memberships, lists: &atomic.Int64{}, hidden: "gamma"}
+	h.server.Workspaces = failingWorkspaces{workspaces}
+	generic("workspace record PUT", h.put(notificationOwnerToken, "0", notificationBody(`{"gamma":"all"}`)))
+	if h.storedVersion(h.owner.ID) != 0 {
+		t.Fatal("a failed workspace record read was followed by a write")
+	}
+	h.server.Memberships, h.server.Workspaces = memberships, workspaces
 
 	h.server.Notifications = nil
 	if response := h.call(notificationRequest{method: http.MethodGet, token: notificationOwnerToken}); response.Code != http.StatusNotFound {

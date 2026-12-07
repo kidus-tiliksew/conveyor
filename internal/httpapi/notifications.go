@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -25,19 +26,32 @@ import (
 const maxNotificationPreferenceBody = 64 << 10
 
 // notificationService returns the preference service over the server's
-// backend, or nil when the backend keeps no notification preferences or no
-// membership.
+// backend, or nil when the backend keeps no notification preferences, no
+// membership, or no workspace records.
 func (s *Server) notificationService() *notifications.Service {
 	if s.Notifications == nil || s.Memberships == nil || s.CallerIdentities == nil {
 		return nil
 	}
-	return &notifications.Service{Store: s.Notifications, Members: notificationMembership{s.Memberships, s.CallerIdentities}}
+	workspaces := s.Workspaces
+	if workspaces == nil {
+		workspaces, _ = s.Notifications.(store.WorkspaceControlStore)
+	}
+	if workspaces == nil {
+		return nil
+	}
+	return &notifications.Service{Store: s.Notifications, Members: notificationMembership{s.Memberships, s.CallerIdentities, workspaces}}
 }
 
-// notificationMembership joins the two stores the preference view reads.
+// notificationMembership joins the three stores the preference view reads:
+// memberships, the caller's role, and workspace records.
 type notificationMembership struct {
 	store.MembershipStore
 	store.CallerIdentityStore
+	workspaces store.WorkspaceControlStore
+}
+
+func (m notificationMembership) GetWorkspace(ctx context.Context, workspaceID string) (core.Workspace, error) {
+	return m.workspaces.GetWorkspace(ctx, workspaceID)
 }
 
 // getNotificationPreferences serves GET /v1/me/notifications in the
