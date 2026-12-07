@@ -3,12 +3,13 @@ package logqueue
 import (
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"sync"
 
@@ -35,14 +36,53 @@ const diagnosticTagLen = 12
 // redactedTag stands in for the tag when the process secret cannot be made.
 const redactedTag = "redacted"
 
-// processDiagnosticSecret is the one secret of this process.
-var processDiagnosticSecret = sync.OnceValues(func() ([]byte, error) {
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
+// diagnosticSecretSize is the byte length of the tag secret.
+const diagnosticSecretSize = 32
+
+// diagnosticEntropyPath is the operating system's cryptographic random
+// device on every release target (linux and darwin). In Go 1.24,
+// crypto/rand.Read and crypto/rand.Reader end the process on a read error
+// and never return it, so the secret is read from the device here instead:
+// os.Open and io.ReadFull return every failure to the caller, and a failure
+// selects the fixed redacted tag (approved plan version 3).
+const diagnosticEntropyPath = "/dev/urandom"
+
+// diagnosticSecrets makes one secret on first use and keeps it, or the
+// failure, for the life of the value. open supplies the entropy source.
+type diagnosticSecrets struct {
+	open   func() (io.ReadCloser, error)
+	once   sync.Once
+	secret []byte
+	err    error
+}
+
+// get returns the secret, or the setup failure. The failure is never
+// formatted into a log line or an error.
+func (s *diagnosticSecrets) get() ([]byte, error) {
+	s.once.Do(func() {
+		s.secret, s.err = readDiagnosticSecret(s.open)
+	})
+	return s.secret, s.err
+}
+
+func readDiagnosticSecret(open func() (io.ReadCloser, error)) ([]byte, error) {
+	source, err := open()
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	secret := make([]byte, diagnosticSecretSize)
+	if _, err := io.ReadFull(source, secret); err != nil {
 		return nil, err
 	}
 	return secret, nil
-})
+}
+
+// processDiagnosticSecrets is the one secret of this process, shared by all
+// its runtimes. It lives in memory only.
+var processDiagnosticSecrets = &diagnosticSecrets{open: func() (io.ReadCloser, error) {
+	return os.Open(diagnosticEntropyPath)
+}}
 
 // diagnosticTag frames workspace, kind, and key as separate inputs of the
 // HMAC, so no two different triples share an input.
@@ -89,7 +129,7 @@ func (rt *Runtime) logStreamID(workspace string, stream eventlog.StreamID) strin
 	if !rt.hidesKey(stream) {
 		return string(stream)
 	}
-	secret, err := processDiagnosticSecret()
+	secret, err := rt.diagnostics.get()
 	return diagnosticStreamLabel(secret, err, workspace, stream)
 }
 
@@ -98,7 +138,7 @@ func (rt *Runtime) logJobID(job Job) string {
 	if !rt.hidesKey(job.Stream) {
 		return job.ID()
 	}
-	secret, err := processDiagnosticSecret()
+	secret, err := rt.diagnostics.get()
 	return fmt.Sprintf("%s@%d", diagnosticStreamLabel(secret, err, job.Workspace, job.Stream), job.Generation)
 }
 

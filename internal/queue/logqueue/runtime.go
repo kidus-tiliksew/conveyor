@@ -48,6 +48,9 @@ type Runtime struct {
 	cancelRun  context.CancelFunc
 	wg         sync.WaitGroup
 	clockKind  string
+	// diagnostics holds the secret of key-free log labels; NewRuntime sets
+	// the process-wide one.
+	diagnostics *diagnosticSecrets
 }
 
 // Options configure the runtime.
@@ -134,7 +137,7 @@ func NewRuntime(log eventlog.Store, opts Options) *Runtime {
 	if hub == nil {
 		hub = changes.NewHub()
 	}
-	rt := &Runtime{log: log, opts: opts, hub: hub, regs: map[string]queue.Registration{}, spaces: map[string]*workspace{}}
+	rt := &Runtime{log: log, opts: opts, hub: hub, regs: map[string]queue.Registration{}, spaces: map[string]*workspace{}, diagnostics: processDiagnosticSecrets}
 	rt.clockKind = queue.OrderClockArgs{}.Kind()
 	for _, id := range opts.Workspaces {
 		rt.spaces[id] = newWorkspace(id)

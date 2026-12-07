@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"sync"
@@ -903,4 +904,119 @@ func TestJobDiagnosticID(t *testing.T) {
 	if h.rt.logStreamID("ws", "task/x") != "task/x" || h.rt.logStreamID("ws", StreamFor("other", "k")) != string(StreamFor("other", "k")) {
 		t.Fatal("an unregistered stream's ID changed")
 	}
+}
+
+// entropyMarker sits in every injected entropy failure, so any copy of the
+// failure text in a log line or an error shows.
+const entropyMarker = "ENTROPYFAIL"
+
+// failingEntropy reads n bytes, then fails with err.
+type failingEntropy struct {
+	n   int
+	err error
+}
+
+func (f *failingEntropy) Read(b []byte) (int, error) {
+	if f.n <= 0 {
+		return 0, f.err
+	}
+	n := min(f.n, len(b))
+	for i := range n {
+		b[i] = 7
+	}
+	f.n -= n
+	return n, nil
+}
+
+func (f *failingEntropy) Close() error { return nil }
+
+// TestJobDiagnosticSecretFailureUsesRedactedTag: when the runtime's own
+// secret setup fails (the source does not open, a read fails, or a read comes
+// up short), every protected line and error carries the fixed redacted tag.
+// The setup runs once, the process keeps going, and neither the key nor the
+// failure text reaches a diagnostic (approved plan version 3). The real
+// source returns a full secret.
+func TestJobDiagnosticSecretFailureUsesRedactedTag(t *testing.T) {
+	failure := errors.New(entropyMarker + " " + hiddenKey)
+	cases := []struct {
+		name string
+		open func() (io.ReadCloser, error)
+	}{
+		{name: "open fails", open: func() (io.ReadCloser, error) { return nil, failure }},
+		{name: "read fails", open: func() (io.ReadCloser, error) { return &failingEntropy{n: 0, err: failure}, nil }},
+		{name: "short read", open: func() (io.ReadCloser, error) { return &failingEntropy{n: 5, err: io.EOF}, nil }},
+	}
+	redacted := regexp.MustCompile(`job/email_send:key-redacted@[0-9]+`)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opens := 0
+			h := newDiagHarness(t, time.Minute, nil)
+			h.rt.diagnostics = &diagnosticSecrets{open: func() (io.ReadCloser, error) {
+				opens++
+				return tc.open()
+			}}
+			clean := func(text string) bool { return !strings.Contains(text, entropyMarker) }
+
+			// A failed claim write logs through the runtime's claim line.
+			job := h.seed(t, hiddenKind, hiddenKey, 3, time.Time{})
+			h.log.set(func(l *faultLog) {
+				l.appendErr = func(stream eventlog.StreamID, kind string) error {
+					if kind == KindClaimed {
+						return streamFault(stream)
+					}
+					return nil
+				}
+			})
+			h.rt.run(h.ws, hiddenKind, job)
+			lines := h.logs.take()
+			checkLines(t, "claim", lines, job, "logqueue: claim job/email_send:key-redacted@", 1, redacted)
+			for _, line := range lines {
+				if !clean(line) {
+					t.Fatal("claim: a log line holds the setup failure")
+				}
+			}
+
+			// A failed rescue append returns a protected error with the tag.
+			stuck := h.seed(t, hiddenKind, hiddenKey+"2", 3, time.Now().UTC().Add(-time.Hour))
+			h.log.set(func(l *faultLog) {
+				l.appendErr = func(stream eventlog.StreamID, kind string) error {
+					if kind == KindRescued {
+						return streamFault(stream)
+					}
+					return nil
+				}
+			})
+			err := h.rt.rescue(context.Background(), h.ws)
+			checkError(t, "rescue", err, stuck, "rescue ", redacted, nil)
+			if !clean(err.Error()) {
+				t.Fatal("rescue: the error holds the setup failure")
+			}
+			if got := h.rt.logStreamID("ws", job.Stream); got != "job/email_send:key-redacted" || !clean(got) {
+				t.Fatal("stream label: not the fixed redacted marker")
+			}
+			if opens != 1 {
+				t.Fatalf("secret setup ran %d times, want 1", opens)
+			}
+			// A kind without the flag keeps its original ID.
+			visible := Job{Workspace: "ws", Stream: StreamFor(visibleKind, "task-1"), Generation: 1}
+			if h.rt.logJobID(visible) != visible.ID() {
+				t.Fatal("a visible kind's ID changed")
+			}
+		})
+	}
+
+	t.Run("process source", func(t *testing.T) {
+		secret, err := processDiagnosticSecrets.get()
+		if err != nil || len(secret) != diagnosticSecretSize {
+			t.Fatalf("process secret ok=%t length=%d", err == nil, len(secret))
+		}
+		h := newDiagHarness(t, 0, nil)
+		if h.rt.diagnostics != processDiagnosticSecrets {
+			t.Fatal("a runtime does not use the process secret")
+		}
+		job := Job{Workspace: "ws", Stream: StreamFor(hiddenKind, hiddenKey), Generation: 1}
+		if got := h.rt.logJobID(job); strings.Contains(got, redactedTag) || !labelPattern.MatchString(got) {
+			t.Fatal("the process source did not make a tag")
+		}
+	})
 }
