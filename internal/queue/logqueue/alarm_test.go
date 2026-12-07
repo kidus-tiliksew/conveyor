@@ -214,7 +214,7 @@ func newAlarmFixture(t *testing.T, deadlines *storedDeadline, opts Options) *ala
 func (f *alarmFixture) start(t *testing.T) {
 	t.Helper()
 	if err := f.rt.Start(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -333,7 +333,7 @@ func TestAlarmTimelessOrPastNoticeFiresAtOnce(t *testing.T) {
 			fired := f.fire(t, name+" notice", alarmBudget)
 			within(t, name+" notice", sent, fired.entered)
 			if err := spacingError(first, fired, 0); err != nil {
-				t.Fatal(err)
+				t.Fatal("this step returned an error")
 			}
 			f.idle(t, "after the notice")
 		})
@@ -443,7 +443,7 @@ func TestAlarmWakesWorkersForAJobRetryWithoutWorkerTimer(t *testing.T) {
 	}, RetryDelay: func(int) time.Duration { return 1500 * time.Millisecond }})
 	f.start(t)
 	if _, err := Enqueue(context.Background(), f.log, "ws", "demo", "retry", demoArgs{Key: "retry"}, 3, time.Now().UTC()); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	select {
 	case <-started:
@@ -469,14 +469,14 @@ func TestAlarmRescuesAForeignClaimAtItsRescueTime(t *testing.T) {
 	f := newRuntimeFixture(t, Options{RescueStuckAfter: threshold})
 	ctx := context.Background()
 	if _, err := Enqueue(ctx, f.log, "ws", "demo", "foreign", demoArgs{Key: "foreign"}, 3, time.Now().UTC()); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	// Another process claims the job before this runtime starts, then dies.
 	job := f.state(t, "foreign")
 	claimedAt := time.Now().UTC()
 	payload, _ := jsonMarshal(claimedPayload{Attempt: 1, Worker: "dead-replica", ClaimedAt: claimedAt})
 	if _, err := f.log.Append(ctx, "ws", job.Stream, job.Head, []eventlog.NewEvent{{Kind: KindClaimed, ActorID: "dead-replica", ActorRole: "system", Payload: payload, At: claimedAt}}); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	f.start(t)
 	due := claimedAt.Add(threshold)
@@ -539,20 +539,20 @@ func TestAlarmRetriesAFailedRescue(t *testing.T) {
 	}, RetryDelay: func(int) time.Duration { return 30 * time.Millisecond }})
 	ctx := context.Background()
 	if _, err := Enqueue(ctx, log, "ws", "demo", "stuck", demoArgs{Key: "stuck"}, 3, time.Now().UTC()); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	// Another process claimed the job and died.
 	job, err := Load(ctx, log, "ws", StreamFor("demo", "stuck"))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	claimedAt := time.Now().UTC()
 	payload, _ := jsonMarshal(claimedPayload{Attempt: 1, Worker: "dead-replica", ClaimedAt: claimedAt})
 	if _, err := log.Append(ctx, "ws", job.Stream, job.Head, []eventlog.NewEvent{{Kind: KindClaimed, ActorID: "dead-replica", ActorRole: "system", Payload: payload, At: claimedAt}}); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	if err := rt.Start(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -604,7 +604,7 @@ func TestAlarmRetriesAFailedOrderClock(t *testing.T) {
 		return nil
 	}})
 	if err := rt.Start(context.Background()); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	t.Cleanup(func() {
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -681,7 +681,7 @@ func TestAlarmRunsAScheduledFirstRunOnTimeAndStaysQuiet(t *testing.T) {
 				firstRun = enqueue()
 			}
 			if err := rt.Start(ctx); err != nil {
-				t.Fatal(err)
+				t.Fatal("this step returned an error")
 			}
 			t.Cleanup(func() {
 				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

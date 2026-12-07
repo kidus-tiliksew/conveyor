@@ -150,7 +150,7 @@ func seedJobHistory(t *testing.T, log eventlog.Store, workspace, key string, n i
 	}
 	payload, err := json.Marshal(enqueuedPayload{Kind: "demo", Key: key, Args: []byte(`{}`), MaxAttempts: 9})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	events := []eventlog.NewEvent{{Kind: KindEnqueued, Payload: payload, At: now}}
 	remaining := n - 1
@@ -175,7 +175,7 @@ func seedJobHistory(t *testing.T, log eventlog.Store, workspace, key string, n i
 		events = append(events, eventlog.NewEvent{Kind: KindCompleted, Payload: mustJSON(outcomePayload{Attempt: 1}), At: now})
 	}
 	if _, err := log.Append(ctx, workspace, stream, 0, events); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 }
 
@@ -215,11 +215,11 @@ func TestEnqueueUsesJobIndexWithoutHistoricalReads(t *testing.T) {
 				defer notices.Close()
 				got, err := Enqueue(ctx, indexLog, "ws", "demo", "k", demoArgs{Key: "k"}, 3, now)
 				if err != nil {
-					t.Fatal(err)
+					t.Fatal("this step returned an error")
 				}
 				want, err := Enqueue(ctx, storeOnly{folded}, "ws", "demo", "k", demoArgs{Key: "k"}, 3, now)
 				if err != nil {
-					t.Fatal(err)
+					t.Fatal("this step returned an error")
 				}
 				if got != want {
 					t.Fatalf("indexed inserted=%t fold inserted=%t", got, want)
@@ -259,7 +259,7 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 		log := memlog.New()
 		stream := StreamFor("demo", "missing")
 		if _, err := log.Append(ctx, "ws", stream, 0, []eventlog.NewEvent{{Kind: KindEnqueued, Payload: mustJSON(enqueuedPayload{Kind: "demo", Key: "missing", Args: []byte(`{}`), MaxAttempts: 3}), At: now}}); err != nil {
-			t.Fatal(err)
+			t.Fatal("this step returned an error")
 		}
 		appendKind(t, log, "ws", stream, 1, KindClaimed, claimedPayload{Attempt: 1, Worker: "w", ClaimedAt: now})
 		appendKind(t, log, "ws", stream, 2, KindCompleted, outcomePayload{Attempt: 1})
@@ -267,7 +267,7 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 		counted := &countingIndexLog{inner: log}
 		inserted, err := Enqueue(ctx, counted, "ws", "demo", "missing", demoArgs{}, 3, now)
 		if err != nil || !inserted {
-			t.Fatalf("inserted=%t err=%v", inserted, err)
+			t.Fatalf("inserted=%t failed=%t", inserted, err != nil)
 		}
 		if counted.reads.Load() != 1 {
 			t.Fatalf("reads=%d, want one fold", counted.reads.Load())
@@ -279,7 +279,7 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 		seedJobHistory(t, log, "ws", "plain", 8, true)
 		inserted, err := Enqueue(ctx, storeOnly{log}, "ws", "demo", "plain", demoArgs{}, 3, now)
 		if err != nil || !inserted {
-			t.Fatalf("inserted=%t err=%v", inserted, err)
+			t.Fatalf("inserted=%t failed=%t", inserted, err != nil)
 		}
 	})
 
@@ -287,7 +287,7 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 		want := errors.New("index unavailable")
 		_, err := Enqueue(ctx, &errIndexLog{Store: memlog.New(), err: want}, "ws", "demo", "err", demoArgs{}, 3, now)
 		if !errors.Is(err, want) {
-			t.Fatalf("err=%v, want the reader error", err)
+			t.Fatalf("reader error returned=%t, want the reader error", errors.Is(err, want))
 		}
 	})
 
@@ -297,11 +297,11 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 		stream := StreamFor("demo", "stale")
 		row, ok, err := log.JobIndexRow(ctx, "ws", stream)
 		if err != nil || !ok {
-			t.Fatalf("row ok=%v err=%v", ok, err)
+			t.Fatalf("row ok=%t failed=%t", ok, err != nil)
 		}
 		inserted, err := Enqueue(ctx, log, "ws", "demo", "stale", demoArgs{}, 3, now)
 		if err != nil || !inserted {
-			t.Fatalf("second generation inserted=%t err=%v", inserted, err)
+			t.Fatalf("second generation inserted=%t failed=%t", inserted, err != nil)
 		}
 		stale := &staleIndexLog{Store: log, row: row}
 		hub := changes.NewHub()
@@ -310,7 +310,7 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 		defer notices.Close()
 		inserted, err = Enqueue(ctx, notifying, "ws", "demo", "stale", demoArgs{}, 3, now)
 		if err != nil || inserted {
-			t.Fatalf("stale terminal inserted=%t err=%v", inserted, err)
+			t.Fatalf("stale terminal inserted=%t failed=%t", inserted, err != nil)
 		}
 		if drainJobNotices(notices) != 0 {
 			t.Fatal("stale terminal enqueue raised a notice")
@@ -331,7 +331,7 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 				defer wg.Done()
 				ok, err := Enqueue(ctx, notifying, "ws", "demo", "race", demoArgs{}, 3, now)
 				if err != nil {
-					t.Errorf("enqueue: %v", err)
+					t.Error("an enqueue returned an error")
 					return
 				}
 				if ok {
@@ -358,7 +358,7 @@ func TestEnqueueIndexFallbacksAndConflicts(t *testing.T) {
 		defer notices.Close()
 		inserted, err := Enqueue(ctx, notifying, "ws", "demo", "conflict", demoArgs{}, 3, now)
 		if err != nil || inserted {
-			t.Fatalf("inserted=%t err=%v", inserted, err)
+			t.Fatalf("inserted=%t failed=%t", inserted, err != nil)
 		}
 		if drainJobNotices(notices) != 0 {
 			t.Fatal("conflicting enqueue raised a notice")
@@ -383,7 +383,7 @@ func TestLoadDiscardedReadsOnlyCurrentGeneration(t *testing.T) {
 	}
 	first = append(first, eventlog.NewEvent{Kind: KindCompleted, Payload: mustJSON(outcomePayload{Attempt: 1}), At: now})
 	if _, err := log.Append(ctx, "ws", stream, 0, first); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	currentStart := eventlog.Version(len(first) + 1)
 	second, _ := json.Marshal(enqueuedPayload{Kind: "demo", Key: "discard", Args: []byte(`{"n":2}`), MaxAttempts: 2})
@@ -394,15 +394,15 @@ func TestLoadDiscardedReadsOnlyCurrentGeneration(t *testing.T) {
 		{Kind: KindClaimed, Payload: mustJSON(claimedPayload{Attempt: 2, Worker: "w", ClaimedAt: now}), At: now},
 		{Kind: KindDiscarded, Payload: mustJSON(outcomePayload{Attempt: 2, Error: "exhausted"}), At: now},
 	}); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	counter := &genReadCounter{Store: log}
 	job, discarded, err := LoadDiscarded(ctx, counter, "ws", stream)
 	if err != nil || !discarded {
-		t.Fatalf("discarded=%t err=%v job=%+v", discarded, err, job)
+		t.Fatalf("discarded=%t failed=%t state=%s attempt=%d", discarded, err != nil, job.State, job.Attempt)
 	}
 	if job.Attempt != 2 || job.MaxAttempts != 2 || job.Generation != 2 {
-		t.Fatalf("job=%+v", job)
+		t.Fatalf("state=%s attempt=%d generation=%d", job.State, job.Attempt, job.Generation)
 	}
 	if counter.earliest != currentStart {
 		t.Fatalf("read from version %d, want current generation %d", counter.earliest, currentStart)
@@ -430,7 +430,7 @@ func TestEnqueueFiveStreamFixtureBoundsReturnedRows(t *testing.T) {
 	for i := range 5 {
 		ok, err := Enqueue(ctx, counted, "ws", "demo", fmt.Sprintf("s%d", i), demoArgs{}, 3, now)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("this step returned an error")
 		}
 		if ok {
 			inserted++
@@ -467,7 +467,7 @@ func TestLoadDiscardedReportsTheCurrentDiscardTime(t *testing.T) {
 				{Kind: KindDiscarded, Payload: mustJSON(outcomePayload{Attempt: 1, Error: "exhausted"}), At: at},
 			})
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal("this step returned an error")
 			}
 			version = next
 		}
@@ -477,7 +477,7 @@ func TestLoadDiscardedReportsTheCurrentDiscardTime(t *testing.T) {
 		t.Helper()
 		job, discarded, err := LoadDiscarded(ctx, log, "ws", stream)
 		if err != nil || !discarded {
-			t.Fatalf("discarded=%t err=%v", discarded, err)
+			t.Fatalf("discarded=%t failed=%t", discarded, err != nil)
 		}
 		if !job.DiscardedAt.Equal(secondAt) {
 			t.Fatalf("discarded at %s, want the current generation's %s", job.DiscardedAt, secondAt)
@@ -499,15 +499,15 @@ func TestLoadDiscardedReportsTheCurrentDiscardTime(t *testing.T) {
 	t.Run("reenqueuedClearsTheTime", func(t *testing.T) {
 		log, stream := seed(t)
 		if inserted, err := Enqueue(ctx, log, "ws", "demo", "discard-at", demoArgs{}, 1, secondAt.Add(time.Minute)); err != nil || !inserted {
-			t.Fatalf("inserted=%t err=%v", inserted, err)
+			t.Fatalf("inserted=%t failed=%t", inserted, err != nil)
 		}
 		job, discarded, err := LoadDiscarded(ctx, log, "ws", stream)
 		if err != nil || discarded || !job.DiscardedAt.IsZero() {
-			t.Fatalf("a new generation kept a discard: discarded=%t at=%s err=%v", discarded, job.DiscardedAt, err)
+			t.Fatalf("a new generation kept a discard: discarded=%t at=%s failed=%t", discarded, job.DiscardedAt, err != nil)
 		}
 		folded, err := Load(ctx, log, "ws", stream)
 		if err != nil || !folded.DiscardedAt.IsZero() {
-			t.Fatalf("fold of a new generation kept a discard time %s err=%v", folded.DiscardedAt, err)
+			t.Fatalf("fold of a new generation kept a discard time %s failed=%t", folded.DiscardedAt, err != nil)
 		}
 	})
 }
