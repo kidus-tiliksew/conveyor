@@ -631,3 +631,102 @@ func TestAlarmRetriesAFailedOrderClock(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// TestAlarmRunsAScheduledFirstRunOnTimeAndStaysQuiet: a job enqueued with a
+// later first run waits in StateScheduled. After the enqueue's one catch-up
+// folds it, the alarm arms at its first run and the runtime sends no Tail and
+// reads no stored deadline until then. The handler runs once, not before the
+// first run and within the five-second budget after it. A runtime that loads
+// the scheduled job at start behaves the same, which covers a restart
+// (feature-email-and-operator-notifications, Change; req-quiet-idle-runtime
+// REQ-1, AC-2.4).
+func TestAlarmRunsAScheduledFirstRunOnTimeAndStaysQuiet(t *testing.T) {
+	for _, loadedAtStart := range []bool{false, true} {
+		name := "enqueued after start"
+		if loadedAtStart {
+			name = "loaded at start"
+		}
+		t.Run(name, func(t *testing.T) {
+			hub := changes.NewHub()
+			log := &countingLog{NotifyingLog: Notify(notifyingLog().Store, hub)}
+			var reads atomic.Int32
+			started := make(chan time.Time, 4)
+			rt := NewRuntime(log, Options{
+				Workspaces: []string{"ws"},
+				Deadlines: func(context.Context, string, time.Time) (time.Time, bool, error) {
+					reads.Add(1)
+					return time.Time{}, false, nil
+				},
+			})
+			rt.Register(queue.Registration{Kind: "demo", Handle: func(context.Context, queue.Job) error {
+				started <- time.Now().UTC()
+				return nil
+			}})
+			ctx := context.Background()
+			enqueue := func() time.Time {
+				now := time.Now().UTC()
+				due := now.Add(1500 * time.Millisecond)
+				inserted, err := EnqueueAt(ctx, log, "ws", "demo", "later", demoArgs{Key: "later"}, 3, now, due)
+				if err != nil || !inserted {
+					t.Fatalf("inserted=%t err=%t", inserted, err != nil)
+				}
+				job, err := Load(ctx, log, "ws", StreamFor("demo", "later"))
+				if err != nil || job.State != StateScheduled || job.Attempt != 0 || job.ScheduledAt.Before(due) {
+					t.Fatalf("state=%s attempt=%d, want scheduled with attempt 0 at its first run", job.State, job.Attempt)
+				}
+				return job.ScheduledAt
+			}
+			var firstRun time.Time
+			if loadedAtStart {
+				firstRun = enqueue()
+			}
+			if err := rt.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = rt.StopAndCancel(stopCtx)
+			})
+			if !loadedAtStart {
+				// Let the start catch-up and the start fire settle first, so
+				// the enqueue's own catch-up is the one that folds the job.
+				deadline := time.Now().Add(alarmBudget)
+				for reads.Load() == 0 || log.tails.Load() == 0 {
+					if time.Now().After(deadline) {
+						t.Fatal("the runtime did not start")
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				firstRun = enqueue()
+			}
+			waitTarget(t, rt, firstRun)
+			tails, deadlineReads := log.tails.Load(), reads.Load()
+			// Hold until shortly before the first run: nothing runs, tails,
+			// or reads a deadline while the job waits.
+			time.Sleep(time.Until(firstRun.Add(-200 * time.Millisecond)))
+			select {
+			case <-started:
+				t.Fatal("the scheduled job ran before its first run")
+			default:
+			}
+			if got := log.tails.Load(); got != tails {
+				t.Fatalf("waiting runtime tailed %d more times", got-tails)
+			}
+			if got := reads.Load(); got != deadlineReads {
+				t.Fatalf("waiting runtime read deadlines %d more times", got-deadlineReads)
+			}
+			select {
+			case at := <-started:
+				within(t, "scheduled first run", firstRun, at)
+			case <-time.After(alarmBudget + time.Second):
+				t.Fatal("the scheduled job never ran")
+			}
+			select {
+			case <-started:
+				t.Fatal("the scheduled job ran twice")
+			case <-time.After(200 * time.Millisecond):
+			}
+		})
+	}
+}

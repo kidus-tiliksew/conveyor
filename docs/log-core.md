@@ -34,7 +34,12 @@ is an append of `job.claimed` naming the version the worker observed, so
 replicas racing for one job have exactly one win, with no lock and no
 SKIP LOCKED. Completion, failure with a retry time, snooze (which hands the
 attempt back), rescue of a claim older than the threshold, and discard after
-the last attempt are events on the same stream. The runtime tails each
+the last attempt are events on the same stream. `Enqueue` makes a job
+claimable at once. `EnqueueAt` can name a later first run: its
+`job.enqueued` carries `scheduled_at`, rounded up to a whole microsecond, and
+the job folds as scheduled. The deadline alarm wakes the workers at that time,
+so a waiting job sends no statement. A time that is not later than the
+enqueue time is an immediate enqueue. The runtime tails each
 workspace's log into an in-memory job index and drains it one job at a time
 per kind. A failed catch-up, whether its index load or a tail, and a failed
 rescue are retried on their own backoff of 5 seconds doubling to one minute,

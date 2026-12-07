@@ -511,3 +511,279 @@ func TestLoadDiscardedReportsTheCurrentDiscardTime(t *testing.T) {
 		}
 	})
 }
+
+// TestEnqueueAtSchedulesTheFirstRun: a scheduled enqueue appends one
+// job.enqueued whose fold, index row, and claim check agree on the first run,
+// and a zero, equal, or earlier time stays immediate as Enqueue is
+// (feature-email-and-operator-notifications, Change; component-durable-queue
+// invariant 13). The indexed and the folded paths give the same answer.
+func TestEnqueueAtSchedulesTheFirstRun(t *testing.T) {
+	ctx := context.Background()
+	// A clock reading with nanoseconds, as Linux gives, inside a microsecond.
+	now := time.Date(2026, 12, 7, 18, 39, 4, 24384203, time.UTC)
+	nextMicro := time.Date(2026, 12, 7, 18, 39, 4, 24385000, time.UTC)
+	cases := []struct {
+		name      string
+		scheduled time.Time
+		// want is the recorded first run; zero means immediate.
+		want time.Time
+	}{
+		{name: "zero", scheduled: time.Time{}},
+		{name: "equal", scheduled: now},
+		{name: "past", scheduled: now.Add(-time.Hour)},
+		{name: "one nanosecond later", scheduled: now.Add(time.Nanosecond), want: nextMicro},
+		{name: "same microsecond", scheduled: now.Add(500 * time.Nanosecond), want: nextMicro},
+		{name: "whole microsecond", scheduled: nextMicro.Add(2 * time.Second), want: nextMicro.Add(2 * time.Second)},
+		{name: "rounded up", scheduled: now.Add(90 * time.Second), want: nextMicro.Add(90 * time.Second)},
+		{name: "other zone", scheduled: now.Add(time.Minute).In(time.FixedZone("east", 3*3600)), want: nextMicro.Add(time.Minute)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, indexed := range []bool{true, false} {
+				base := memlog.New()
+				hub := changes.NewHub()
+				var log eventlog.Store = Notify(base, hub)
+				if !indexed {
+					log = storeOnly{Notify(base, hub)}
+				}
+				notices := hub.Subscribe("ws", changes.Job)
+				inserted, err := EnqueueAt(ctx, log, "ws", "demo", "k", demoArgs{Key: "k"}, 6, now, tc.scheduled)
+				if err != nil || !inserted {
+					notices.Close()
+					t.Fatalf("indexed=%t inserted=%t err=%t", indexed, inserted, err != nil)
+				}
+				if raised := drainJobNotices(notices); raised != 1 {
+					t.Fatalf("indexed=%t notices=%d, want 1", indexed, raised)
+				}
+				notices.Close()
+				stream := StreamFor("demo", "k")
+				job, err := Load(ctx, base, "ws", stream)
+				if err != nil {
+					t.Fatalf("indexed=%t load failed", indexed)
+				}
+				row, found, err := base.JobIndexRow(ctx, "ws", stream)
+				if err != nil || !found {
+					t.Fatalf("indexed=%t row found=%t err=%t", indexed, found, err != nil)
+				}
+				events, err := base.Read(ctx, "ws", stream, 0, 0)
+				if err != nil || len(events) != 1 || events[0].Kind != KindEnqueued {
+					t.Fatalf("indexed=%t events=%d, want one job.enqueued", indexed, len(events))
+				}
+				var payload enqueuedPayload
+				if err := json.Unmarshal(events[0].Payload, &payload); err != nil {
+					t.Fatalf("indexed=%t payload does not decode", indexed)
+				}
+				if job.Attempt != 0 || job.Generation != 1 || job.MaxAttempts != 6 {
+					t.Fatalf("indexed=%t attempt=%d generation=%d max=%d", indexed, job.Attempt, job.Generation, job.MaxAttempts)
+				}
+				if tc.want.IsZero() {
+					if job.State != StateAvailable || !job.ScheduledAt.IsZero() || !payload.ScheduledAt.IsZero() {
+						t.Fatalf("indexed=%t state=%s scheduled_zero=%t payload_zero=%t, want immediate", indexed, job.State, job.ScheduledAt.IsZero(), payload.ScheduledAt.IsZero())
+					}
+					if row.State != StateAvailable || !row.NextAt.IsZero() || !job.Claimable(now) {
+						t.Fatalf("indexed=%t row state=%s next_zero=%t, want available", indexed, row.State, row.NextAt.IsZero())
+					}
+					return
+				}
+				if job.State != StateScheduled || row.State != StateScheduled {
+					t.Fatalf("indexed=%t fold=%s row=%s, want scheduled", indexed, job.State, row.State)
+				}
+				if !payload.ScheduledAt.Equal(tc.want) || !job.ScheduledAt.Equal(tc.want) || !row.NextAt.Equal(tc.want) {
+					t.Fatalf("indexed=%t payload=%s fold=%s row=%s, want %s", indexed, payload.ScheduledAt, job.ScheduledAt, row.NextAt, tc.want)
+				}
+				if tc.want.Before(tc.scheduled) {
+					t.Fatalf("indexed=%t first run %s is before the requested %s", indexed, tc.want, tc.scheduled)
+				}
+				// The fold from the index row agrees with the stream fold, so a
+				// runtime that loads the row never claims early.
+				fromRow := Job{State: row.State, ScheduledAt: row.NextAt}
+				for _, at := range []time.Time{now, tc.scheduled.Add(-time.Nanosecond), tc.want.Add(-time.Nanosecond)} {
+					if job.Claimable(at) || fromRow.Claimable(at) {
+						t.Fatalf("indexed=%t claimable at %s, before the first run %s", indexed, at, tc.want)
+					}
+				}
+				if !job.Claimable(tc.want) || !fromRow.Claimable(tc.want) {
+					t.Fatalf("indexed=%t not claimable at its first run", indexed)
+				}
+			}
+		})
+	}
+
+	t.Run("zero now refuses a schedule", func(t *testing.T) {
+		log := memlog.New()
+		inserted, err := EnqueueAt(ctx, log, "ws", "demo", "k", demoArgs{}, 3, time.Time{}, now.Add(time.Minute))
+		if err == nil || inserted {
+			t.Fatalf("inserted=%t refused=%t, want refused", inserted, err != nil)
+		}
+		if head, _ := log.Head(ctx, "ws", StreamFor("demo", "k")); head != 0 {
+			t.Fatalf("refused enqueue appended; head=%d", head)
+		}
+		inserted, err = EnqueueAt(ctx, log, "ws", "demo", "k", demoArgs{}, 3, time.Time{}, time.Time{})
+		if err != nil || !inserted {
+			t.Fatalf("immediate zero-time enqueue inserted=%t err=%t", inserted, err != nil)
+		}
+	})
+
+	t.Run("zero max attempts", func(t *testing.T) {
+		if _, err := EnqueueAt(ctx, memlog.New(), "ws", "demo", "k", demoArgs{}, 0, now, now.Add(time.Minute)); err == nil {
+			t.Fatal("zero max attempts accepted")
+		}
+	})
+}
+
+// TestEnqueueAtDuplicatesAndGenerations: a scheduled, available, or running
+// job suppresses any enqueue of its key with no notice and no append,
+// whatever time the duplicate names; a terminal job lets the next generation
+// in; and the key is per workspace (component-durable-queue invariants 11,
+// 13, and 14).
+func TestEnqueueAtDuplicatesAndGenerations(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	later := now.Add(time.Hour)
+	stream := StreamFor("demo", "k")
+	for _, active := range []State{StateScheduled, StateAvailable, StateRunning} {
+		t.Run(string(active), func(t *testing.T) {
+			base := memlog.New()
+			first := time.Time{}
+			if active == StateScheduled {
+				first = later
+			}
+			if inserted, err := EnqueueAt(ctx, base, "ws", "demo", "k", demoArgs{}, 3, now, first); err != nil || !inserted {
+				t.Fatalf("first inserted=%t err=%t", inserted, err != nil)
+			}
+			if active == StateRunning {
+				appendKind(t, base, "ws", stream, 1, KindClaimed, claimedPayload{Attempt: 1, Worker: "w", ClaimedAt: now})
+			}
+			hub := changes.NewHub()
+			counted := &countingIndexLog{inner: Notify(base, hub)}
+			notices := hub.Subscribe("ws", changes.Job)
+			defer notices.Close()
+			for _, at := range []time.Time{{}, now, later, later.Add(time.Hour)} {
+				inserted, err := EnqueueAt(ctx, counted, "ws", "demo", "k", demoArgs{}, 3, now, at)
+				if err != nil || inserted {
+					t.Fatalf("duplicate inserted=%t err=%t", inserted, err != nil)
+				}
+			}
+			if counted.appends.Load() != 0 || drainJobNotices(notices) != 0 {
+				t.Fatalf("suppressed enqueues appended %d times or raised a notice", counted.appends.Load())
+			}
+			if counted.reads.Load() != 0 {
+				t.Fatalf("suppressed enqueues folded the stream %d times", counted.reads.Load())
+			}
+			job, err := Load(ctx, base, "ws", stream)
+			if err != nil || job.State != active || job.Generation != 1 {
+				t.Fatalf("state=%s generation=%d, want %s and 1", job.State, job.Generation, active)
+			}
+			// Another workspace keeps its own job for the same key.
+			if inserted, err := EnqueueAt(ctx, base, "other", "demo", "k", demoArgs{}, 3, now, later); err != nil || !inserted {
+				t.Fatalf("other workspace inserted=%t err=%t", inserted, err != nil)
+			}
+		})
+	}
+
+	for _, terminal := range []string{KindCompleted, KindDiscarded} {
+		t.Run("after "+terminal, func(t *testing.T) {
+			base := memlog.New()
+			if inserted, err := EnqueueAt(ctx, base, "ws", "demo", "k", demoArgs{}, 1, now, time.Time{}); err != nil || !inserted {
+				t.Fatalf("first inserted=%t err=%t", inserted, err != nil)
+			}
+			appendKind(t, base, "ws", stream, 1, KindClaimed, claimedPayload{Attempt: 1, Worker: "w", ClaimedAt: now})
+			appendKind(t, base, "ws", stream, 2, terminal, outcomePayload{Attempt: 1})
+			inserted, err := EnqueueAt(ctx, base, "ws", "demo", "k", demoArgs{}, 3, now, later)
+			if err != nil || !inserted {
+				t.Fatalf("next generation inserted=%t err=%t", inserted, err != nil)
+			}
+			job, err := Load(ctx, base, "ws", stream)
+			if err != nil || job.State != StateScheduled || job.Generation != 2 || job.Attempt != 0 || !job.ScheduledAt.Equal(later) {
+				t.Fatalf("state=%s generation=%d attempt=%d", job.State, job.Generation, job.Attempt)
+			}
+		})
+	}
+}
+
+// TestEnqueueAtIndexFallbacksAndConflicts: a scheduled enqueue takes the same
+// index paths as Enqueue: a missing row folds once, a conflict on an indexed
+// append folds once and retries once with the same first run, a second
+// conflict counts as not inserted, and concurrent writers insert once.
+func TestEnqueueAtIndexFallbacksAndConflicts(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	at := now.Add(time.Minute)
+
+	t.Run("missingRowFoldsOnce", func(t *testing.T) {
+		log := memlog.New()
+		seedJobHistory(t, log, "ws", "missing", 3, true)
+		log.DropJobIndexRow("ws", StreamFor("demo", "missing"))
+		counted := &countingIndexLog{inner: log}
+		inserted, err := EnqueueAt(ctx, counted, "ws", "demo", "missing", demoArgs{}, 3, now, at)
+		if err != nil || !inserted || counted.reads.Load() != 1 {
+			t.Fatalf("inserted=%t err=%t reads=%d, want one fold", inserted, err != nil, counted.reads.Load())
+		}
+		job, _ := Load(ctx, log, "ws", StreamFor("demo", "missing"))
+		if job.State != StateScheduled || !job.ScheduledAt.Equal(at) {
+			t.Fatalf("state=%s, want scheduled at the requested time", job.State)
+		}
+	})
+
+	t.Run("conflictRetriesOnce", func(t *testing.T) {
+		log := memlog.New()
+		seedJobHistory(t, log, "ws", "conflict", 4, true)
+		hub := changes.NewHub()
+		notifying := Notify(&conflictIndexLog{Store: log, remaining: 1}, hub)
+		notices := hub.Subscribe("ws", changes.Job)
+		defer notices.Close()
+		inserted, err := EnqueueAt(ctx, notifying, "ws", "demo", "conflict", demoArgs{}, 3, now, at)
+		if err != nil || !inserted || drainJobNotices(notices) != 1 {
+			t.Fatalf("inserted=%t err=%t, want inserted with one notice", inserted, err != nil)
+		}
+		job, _ := Load(ctx, log, "ws", StreamFor("demo", "conflict"))
+		if job.State != StateScheduled || !job.ScheduledAt.Equal(at) || job.Generation != 2 {
+			t.Fatalf("state=%s generation=%d, want scheduled generation 2", job.State, job.Generation)
+		}
+	})
+
+	t.Run("secondConflictStops", func(t *testing.T) {
+		log := memlog.New()
+		seedJobHistory(t, log, "ws", "conflict", 4, true)
+		hub := changes.NewHub()
+		notifying := Notify(&conflictIndexLog{Store: log, remaining: 2}, hub)
+		notices := hub.Subscribe("ws", changes.Job)
+		defer notices.Close()
+		inserted, err := EnqueueAt(ctx, notifying, "ws", "demo", "conflict", demoArgs{}, 3, now, at)
+		if err != nil || inserted || drainJobNotices(notices) != 0 {
+			t.Fatalf("inserted=%t err=%t, want not inserted and no notice", inserted, err != nil)
+		}
+	})
+
+	t.Run("concurrentWinner", func(t *testing.T) {
+		log := memlog.New()
+		hub := changes.NewHub()
+		notifying := Notify(log, hub)
+		notices := hub.Subscribe("ws", changes.Job)
+		defer notices.Close()
+		var inserted, failed atomic.Int64
+		var wg sync.WaitGroup
+		for i := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				first := at
+				if i%2 == 0 {
+					first = time.Time{}
+				}
+				ok, err := EnqueueAt(ctx, notifying, "ws", "demo", "race", demoArgs{}, 3, now, first)
+				if err != nil {
+					failed.Add(1)
+					return
+				}
+				if ok {
+					inserted.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		if failed.Load() != 0 || inserted.Load() != 1 || drainJobNotices(notices) != 1 {
+			t.Fatalf("failed=%d inserted=%d, want one insert and one notice", failed.Load(), inserted.Load())
+		}
+	})
+}

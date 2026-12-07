@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -242,11 +243,14 @@ func jobIndexPool(t *testing.T, databaseURL, prefix, schema string, tracer pgx.Q
 	return pool, schema
 }
 
-// statement is one traced query: its SQL, arguments, and rows returned.
+// statement is one traced query: its SQL, arguments, rows returned, and
+// the time it started, so a statement that starts early and ends late is
+// still seen as early.
 type statement struct {
-	sql  string
-	args []any
-	rows int64
+	sql     string
+	args    []any
+	rows    int64
+	started time.Time
 }
 
 // statementTracer records every statement a pool runs, with the row count
@@ -258,15 +262,20 @@ type statementTracer struct {
 
 type traceStartKey struct{}
 
+type traceStart struct {
+	data pgx.TraceQueryStartData
+	at   time.Time
+}
+
 func (s *statementTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	return context.WithValue(ctx, traceStartKey{}, data)
+	return context.WithValue(ctx, traceStartKey{}, traceStart{data: data, at: time.Now()})
 }
 
 func (s *statementTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
-	start, _ := ctx.Value(traceStartKey{}).(pgx.TraceQueryStartData)
+	start, _ := ctx.Value(traceStartKey{}).(traceStart)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.list = append(s.list, statement{sql: start.SQL, args: start.Args, rows: data.CommandTag.RowsAffected()})
+	s.list = append(s.list, statement{sql: start.data.SQL, args: start.data.Args, rows: data.CommandTag.RowsAffected(), started: start.at})
 }
 
 func (s *statementTracer) take() []statement {
@@ -524,4 +533,189 @@ func tracerSnapshot(tracer *statementTracer) []statement {
 	tracer.mu.Lock()
 	defer tracer.mu.Unlock()
 	return append([]statement(nil), tracer.list...)
+}
+
+// TestEmailSendScheduledFirstRunIsQuietUntilDueIntegration: on PostgreSQL an
+// email_send job enqueued with a later first run is stored scheduled, in its
+// stream and in its job index row. Once the runtime's one catch-up for the
+// enqueue arms the alarm at the first run, the runtime starts no statement
+// until that time, no claim either, and the registered email worker sends at
+// the first run, within the five-second budget, and completes the job
+// (feature-email-and-operator-notifications, Change;
+// component-email-delivery invariant 8; req-quiet-idle-runtime REQ-1,
+// AC-2.4). The enqueue's own statements, the start reads, and the catch-up
+// are not idle time. Failure messages hold counts, states, and durations only.
+func TestEmailSendScheduledFirstRunIsQuietUntilDueIntegration(t *testing.T) {
+	const lead = 4 * time.Second
+	databaseURL := dispatchIntegrationDatabaseURL(t)
+	setup, schema := jobIndexPool(t, databaseURL, "email_send_scheduled", "", nil)
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	if err := pglog.EnsureSchema(ctx, setup); err != nil {
+		t.Fatal("event log schema setup failed")
+	}
+	ws := "email-" + core.NewTaskID()
+	hub := changes.NewHub()
+	tracer := &statementTracer{}
+	traced, _ := jobIndexPool(t, databaseURL, "", schema, tracer)
+	// The setup log and the daemon log share one notice hub, as one daemon's
+	// store and runtime do; only the daemon's pool is traced.
+	setupLog := logqueue.Notify(pglog.New(setup), hub)
+	daemonLog := logqueue.Notify(pglog.New(traced), hub)
+
+	sent := make(chan time.Time, 4)
+	sender := &fakeSender{onSend: func() { sent <- time.Now() }}
+	d := &Dispatcher{MailSender: sender, emailLogf: func(string, ...any) {}}
+	var email *queue.Registration
+	for _, registration := range d.Registrations(&ShutdownMarker{}) {
+		if registration.Kind == (queue.EmailSendArgs{}).Kind() {
+			email = &registration
+		}
+	}
+	if email == nil {
+		t.Fatal("no email_send registration")
+	}
+	// The deadline source sends a real statement on the traced pool, as the
+	// daemon's store does, and stores no deadline.
+	var deadlineReads atomic.Int32
+	deadlines := func(ctx context.Context, _ string, _ time.Time) (time.Time, bool, error) {
+		deadlineReads.Add(1)
+		var next *time.Time
+		if err := traced.QueryRow(ctx, `SELECT NULL::timestamptz`).Scan(&next); err != nil {
+			return time.Time{}, false, err
+		}
+		return time.Time{}, false, nil
+	}
+	var runtimeLines atomic.Int32
+	rt := logqueue.NewRuntime(daemonLog, logqueue.Options{
+		Workspaces: []string{ws}, WorkerID: "test", Changes: hub, Deadlines: deadlines,
+		Logf: func(string, ...any) { runtimeLines.Add(1) },
+	})
+	rt.Register(*email)
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal("runtime did not start")
+	}
+	t.Cleanup(func() {
+		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = rt.StopAndCancel(stop)
+	})
+	// settle waits until the traced pool starts no new statement for 300ms.
+	settle := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		last := len(tracerSnapshot(tracer))
+		for quiet := 0; quiet < 3; {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the runtime did not settle", what)
+			}
+			time.Sleep(100 * time.Millisecond)
+			if now := len(tracerSnapshot(tracer)); now == last {
+				quiet++
+			} else {
+				last, quiet = now, 0
+			}
+		}
+	}
+	waitStart := time.Now().Add(10 * time.Second)
+	for classify(tracerSnapshot(tracer)).tails == 0 || deadlineReads.Load() == 0 {
+		if time.Now().After(waitStart) {
+			t.Fatal("the runtime did not catch up and fire at start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	settle("start")
+
+	args := queue.EmailSendArgs{
+		WorkspaceID: ws, IdempotencyKey: "scheduled-" + core.NewTaskID(), To: "person@example.test", Subject: "subject", Text: "text",
+	}
+	enqueuedAt := time.Now().UTC()
+	due := enqueuedAt.Add(lead)
+	inserted, err := logqueue.EnqueueAt(ctx, setupLog, ws, args.Kind(), args.UniqueKey(), args, queue.EmailSendMaxAttempts, enqueuedAt, due)
+	if err != nil || !inserted {
+		t.Fatalf("enqueue inserted=%t failed=%t", inserted, err != nil)
+	}
+	stream := logqueue.StreamFor(args.Kind(), args.UniqueKey())
+	job, err := logqueue.Load(ctx, setupLog, ws, stream)
+	if err != nil {
+		t.Fatal("job stream did not load")
+	}
+	firstRun := job.ScheduledAt
+	if job.State != logqueue.StateScheduled || job.Attempt != 0 || job.MaxAttempts != queue.EmailSendMaxAttempts || firstRun.Before(due) || firstRun.Sub(due) >= time.Microsecond {
+		t.Fatalf("stream fold state=%s attempt=%d max=%d first run offset=%s", job.State, job.Attempt, job.MaxAttempts, firstRun.Sub(due))
+	}
+	row, found, err := pglog.New(setup).JobIndexRow(ctx, ws, stream)
+	if err != nil || !found || row.State != logqueue.StateScheduled || !row.NextAt.Equal(firstRun) {
+		t.Fatalf("index row found=%t state=%s next_at_matches=%t", found, row.State, row.NextAt.Equal(firstRun))
+	}
+
+	// The enqueue's one catch-up folds the job and arms the alarm at its
+	// first run. The baseline needs enough lead time before the first run.
+	for {
+		if at, armed := rt.AlarmTarget(ws); armed && at.Equal(firstRun) {
+			break
+		}
+		if time.Until(firstRun) < time.Second {
+			t.Fatalf("the alarm did not arm at the first run with %s of lead time left", time.Until(firstRun).Round(time.Millisecond))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	settle("enqueue catch-up")
+	baseline := time.Now()
+	if time.Until(firstRun) < 500*time.Millisecond {
+		t.Fatalf("only %s of lead time left after the baseline", time.Until(firstRun).Round(time.Millisecond))
+	}
+	time.Sleep(time.Until(firstRun.Add(-200 * time.Millisecond)))
+	select {
+	case <-sent:
+		t.Fatal("the email was sent before its first run")
+	default:
+	}
+
+	select {
+	case at := <-sent:
+		if at.Before(firstRun) {
+			t.Fatalf("the email was sent %s before its first run", firstRun.Sub(at))
+		}
+		if late := at.Sub(firstRun); late > 5*time.Second {
+			t.Fatalf("the email was sent %s after its first run; the budget is 5s", late)
+		}
+	case <-time.After(time.Until(firstRun) + 6*time.Second):
+		t.Fatal("the email was never sent")
+	}
+	completeBy := time.Now().Add(10 * time.Second)
+	for {
+		job, err = logqueue.Load(ctx, setupLog, ws, stream)
+		if err != nil {
+			t.Fatal("job stream did not load")
+		}
+		if job.State == logqueue.StateCompleted {
+			break
+		}
+		if time.Now().After(completeBy) {
+			t.Fatalf("job state=%s, want completed", job.State)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if job.Attempt != 1 || job.Generation != 1 || len(sender.sent()) != 1 {
+		t.Fatalf("attempt=%d generation=%d sends=%d, want 1, 1, and 1", job.Attempt, job.Generation, len(sender.sent()))
+	}
+	// No runtime statement started between the baseline and the first run.
+	early, claims := 0, 0
+	for _, st := range tracerSnapshot(tracer) {
+		if st.started.Before(baseline) {
+			continue
+		}
+		if st.started.Before(firstRun) {
+			early++
+		}
+		if strings.Contains(st.sql, "INSERT INTO event_log (") {
+			claims++
+		}
+	}
+	if early != 0 {
+		t.Fatalf("the runtime started %d statements while the job waited", early)
+	}
+	if claims == 0 {
+		t.Fatal("the runtime appended no claim at the first run")
+	}
 }

@@ -239,6 +239,15 @@ func (d *Dispatcher) Registrations(shutdown *ShutdownMarker) []queue.Registratio
 		{Kind: queue.ReviewPolicyStatusArgs{}.Kind(), Handle: policyWorker.Work, Discarded: policyWorker.Discarded},
 		{Kind: queue.PullRequestCloseArgs{}.Kind(), Handle: (&pullRequestCloseWorker{dispatcher: d}).Work, RetryDelay: queue.DispatchTaskRetryDelay},
 		{Kind: queue.OrderClockArgs{}.Kind(), Handle: (&orderClockWorker{dispatcher: d}).Work},
+		{
+			Kind:   queue.EmailSendArgs{}.Kind(),
+			Handle: (&emailSendWorker{dispatcher: d}).Work,
+			// The dispatch_task arithmetic: 10 seconds doubling to 5 minutes
+			// between counted attempts. Producers pass
+			// queue.EmailSendMaxAttempts (component-email-delivery
+			// invariant 8).
+			RetryDelay: queue.DispatchTaskRetryDelay,
+		},
 	}
 }
 
