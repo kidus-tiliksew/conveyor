@@ -464,6 +464,102 @@ func TestNotificationRESTWorkspaceAccess(t *testing.T) {
 	}
 }
 
+// lateMemberships changes what the person's workspace list shows during a
+// save. With onFirstList set, it runs that function right after the first
+// list read, so the person joins a workspace between the projection read
+// and the direct check of an override. With hidden set, every list read
+// leaves that workspace out while the direct check still grants it.
+type lateMemberships struct {
+	store.MembershipStore
+	lists       *atomic.Int64
+	onFirstList func()
+	hidden      string
+}
+
+func (m lateMemberships) ListWorkspacesForUser(ctx context.Context, userID string) ([]core.Workspace, error) {
+	listed, err := m.MembershipStore.ListWorkspacesForUser(ctx, userID)
+	if m.lists.Add(1) == 1 && m.onFirstList != nil {
+		m.onFirstList()
+	}
+	if err != nil {
+		return nil, err
+	}
+	shown := make([]core.Workspace, 0, len(listed))
+	for _, workspace := range listed {
+		if workspace.ID != m.hidden {
+			shown = append(shown, workspace)
+		}
+	}
+	return shown, nil
+}
+
+// TestNotificationRESTReplyKeepsDirectlyCheckedOverride covers the PUT reply
+// for an override that passes only through the direct workspace check
+// (component-operator-notifications Public surfaces and invariant 2). The
+// reply holds the saved override, and a replacement made from the reply's
+// editable fields with its version keeps it. The membership reads stay
+// before the write. The test prints only labels, counts, and true/false
+// values.
+func TestNotificationRESTReplyKeepsDirectlyCheckedOverride(t *testing.T) {
+	for _, c := range []struct {
+		label        string
+		joinOnList   bool
+		listsGamma   bool
+		listReads    int64
+		workspaceIDs int
+	}{
+		{label: "joined after the projection read", joinOnList: true, listsGamma: true, listReads: 2, workspaceIDs: 3},
+		{label: "left out of every list read", joinOnList: false, listsGamma: false, listReads: 2, workspaceIDs: 2},
+	} {
+		h := newNotificationHarness(t)
+		grantGamma := func() {
+			if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, h.owner.Email, "gamma", core.WorkspaceRoleMaintainer); err != nil {
+				t.Fatalf("%s: grant the owner gamma failed", c.label)
+			}
+		}
+		lists := &atomic.Int64{}
+		late := lateMemberships{MembershipStore: h.server.Memberships, lists: lists}
+		if c.joinOnList {
+			late.onFirstList = grantGamma
+		} else {
+			grantGamma()
+			late.hidden = "gamma"
+		}
+		h.server.Memberships = late
+		saved := h.decode(c.label, h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","gamma":"assigned_to_me"}`)))
+		listedGamma := false
+		for _, workspace := range saved.Workspaces {
+			if workspace.ID == "gamma" {
+				listedGamma = workspace.Role == "maintainer" && workspace.Name != ""
+			}
+		}
+		if saved.Version != 1 || saved.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || saved.WorkspaceTaskScopes["alpha"] != "all" || len(saved.WorkspaceTaskScopes) != 2 {
+			t.Fatalf("%s: version=%d gamma override in reply=%t overrides=%d", c.label, saved.Version, saved.WorkspaceTaskScopes["gamma"] == "assigned_to_me", len(saved.WorkspaceTaskScopes))
+		}
+		if listedGamma != c.listsGamma || len(saved.Workspaces) != c.workspaceIDs || lists.Load() != c.listReads || h.storedVersion(h.owner.ID) != 1 {
+			t.Fatalf("%s: gamma listed=%t workspaces=%d list reads=%d", c.label, listedGamma, len(saved.Workspaces), lists.Load())
+		}
+
+		// The reply's editable fields, sent back whole with its version,
+		// keep the override.
+		editable, err := json.Marshal(map[string]any{
+			"categories": saved.Categories, "default_task_scope": saved.DefaultTaskScope,
+			"digest": saved.Digest, "workspace_task_scopes": saved.WorkspaceTaskScopes,
+		})
+		if err != nil {
+			t.Fatalf("%s: encode the reply's editable fields failed", c.label)
+		}
+		again := h.decode(c.label+" sent back", h.put(notificationOwnerToken, notificationVersionText(saved.Version), string(editable)))
+		stored, err := h.st.GetNotificationPreferences(t.Context(), h.owner.ID)
+		if err != nil {
+			t.Fatalf("%s: read the stored set failed", c.label)
+		}
+		if again.Version != 2 || again.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || stored.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || len(stored.WorkspaceTaskScopes) != 2 {
+			t.Fatalf("%s sent back: version=%d gamma kept in reply=%t stored=%t", c.label, again.Version, again.WorkspaceTaskScopes["gamma"] == "assigned_to_me", stored.WorkspaceTaskScopes["gamma"] == "assigned_to_me")
+		}
+	}
+}
+
 // nulRefusingMemberships stands in for PostgreSQL, which cannot bind a
 // workspace ID with a NUL character as text: such a lookup fails. It counts
 // those lookups.

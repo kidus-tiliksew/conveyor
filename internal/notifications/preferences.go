@@ -380,6 +380,14 @@ func (s *Service) Read(ctx context.Context, userID string) (View, error) {
 // store.ErrVersionConflict, and neither writes anything (AC-1.3, AC-1.4).
 // The workspace projection is read before the write, so a failed membership
 // read never follows a committed write.
+//
+// The reply is the saved set (component-operator-notifications, Public
+// surfaces: PUT returns the updated payload). Every override in it passed
+// the workspace check of invariant 2 before the write, so the reply keeps
+// all of them. When an override passes only through the direct check,
+// because the person gained the workspace after the projection read, the
+// projection is read once more, still before the write, so the reply also
+// lists that workspace.
 func (s *Service) Replace(ctx context.Context, userID string, expectedVersion int64, body []byte) (View, error) {
 	prefs, err := ParseReplacement(body)
 	if err != nil {
@@ -398,6 +406,7 @@ func (s *Service) Replace(ctx context.Context, userID string, expectedVersion in
 		overrides = append(overrides, workspaceID)
 	}
 	slices.Sort(overrides)
+	joined := false
 	for _, workspaceID := range overrides {
 		if viewable[workspaceID] {
 			continue
@@ -409,12 +418,18 @@ func (s *Service) Replace(ctx context.Context, userID string, expectedVersion in
 		if !allowed[core.CapabilityViewWorkspace] {
 			return View{}, invalid("workspace_task_scopes."+workspaceID, "names a workspace that you cannot view")
 		}
+		joined = true
+	}
+	if joined {
+		if access, err = s.workspaces(ctx, userID); err != nil {
+			return View{}, err
+		}
 	}
 	saved, err := s.Store.PutNotificationPreferences(ctx, userID, expectedVersion, prefs)
 	if err != nil {
 		return View{}, err
 	}
-	return BuildView(saved, access), nil
+	return buildView(saved, access, false), nil
 }
 
 // workspaces lists the workspaces the person can view now, with role and
@@ -457,6 +472,14 @@ func (s *Service) workspaces(ctx context.Context, userID string) ([]WorkspaceAcc
 // Public surfaces and invariant 4). Overrides appear only for workspaces in
 // access.
 func BuildView(prefs store.NotificationPreferences, access []WorkspaceAccess) View {
+	return buildView(prefs, access, true)
+}
+
+// buildView is BuildView with a choice for overrides. A read filters them
+// to the workspaces in access. A replacement passes filterOverrides false,
+// because every override it saved passed the workspace check before the
+// write.
+func buildView(prefs store.NotificationPreferences, access []WorkspaceAccess, filterOverrides bool) View {
 	view := View{Preferences: store.CloneNotificationPreferences(prefs), Workspaces: make([]WorkspaceView, 0, len(access))}
 	anyOperate, anyConfirm := false, false
 	for _, workspace := range access {
@@ -488,7 +511,7 @@ func BuildView(prefs store.NotificationPreferences, access []WorkspaceAccess) Vi
 	}
 	view.TaskScopes = map[string]string{}
 	for workspaceID, scope := range prefs.WorkspaceTaskScopes {
-		if viewable[workspaceID] {
+		if !filterOverrides || viewable[workspaceID] {
 			view.TaskScopes[workspaceID] = scope
 		}
 	}
