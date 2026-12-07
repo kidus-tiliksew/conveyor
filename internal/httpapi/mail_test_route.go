@@ -1,8 +1,8 @@
 package httpapi
 
 import (
-	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/mail"
@@ -28,17 +28,28 @@ func (s *Server) sendTestMail(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	// The whole body is read and checked before any send: a body over the
+	// bound answers 413, whether its length is declared or not, and trailing
+	// data after the JSON object answers 422 (component-http-api invariant
+	// 17; DEC-105(3)).
 	var request struct {
 		To string `json:"to"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMailTestBody))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil {
-		writeValidationError(w, "to", errors.New("must be valid JSON with only a to field"))
+	if err := decodeStrictBoundedJSON(w, r, maxMailTestBody, &request); err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{
+				"error":   "body_too_large",
+				"message": fmt.Sprintf("The request body must be at most %d bytes.", maxMailTestBody),
+			})
+			return
+		}
+		writeValidationError(w, "to", errors.New("must be one JSON object with only a to field"))
 		return
 	}
+	// Line breaks are checked before trimming, so an edge line break is
+	// refused rather than trimmed away.
 	to := strings.TrimSpace(request.To)
-	if address, err := mail.ParseAddress(to); err != nil || address.Address != to || strings.ContainsAny(to, "\r\n") {
+	if address, err := mail.ParseAddress(to); err != nil || address.Address != to || strings.ContainsAny(request.To, "\r\n") {
 		writeValidationError(w, "to", errors.New("must be one valid email address"))
 		return
 	}

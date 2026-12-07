@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +50,13 @@ func NewResend(cfg ResendConfig) (Sender, error) {
 	if strings.TrimSpace(cfg.APIKey) == "" || strings.TrimSpace(cfg.BaseURL) == "" || strings.TrimSpace(cfg.From) == "" {
 		return nil, errors.New("mail settings: the resend provider needs an API key, a base URL, and a sender")
 	}
+	// The driver sends the Bearer key and the message to this endpoint, so
+	// it refuses any endpoint other than plain HTTPS before it can make a
+	// request (req-outbound-email AC-2.1; component-email-delivery
+	// invariant 4).
+	if !safeResendBaseURL(cfg.BaseURL) {
+		return nil, errUnsafeResendBaseURL
+	}
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = DefaultResendTimeout
@@ -65,7 +73,7 @@ func NewResend(cfg ResendConfig) (Sender, error) {
 	transport.TLSClientConfig = tlsConfig
 	return &resendSender{
 		apiKey:   cfg.APIKey,
-		endpoint: strings.TrimRight(cfg.BaseURL, "/") + "/emails",
+		endpoint: strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/") + "/emails",
 		from:     cfg.From,
 		replyTo:  cfg.ReplyTo,
 		client: &http.Client{
@@ -77,6 +85,21 @@ func NewResend(cfg ResendConfig) (Sender, error) {
 		},
 		now: time.Now,
 	}, nil
+}
+
+// errUnsafeResendBaseURL is the fixed refusal of an unsafe Resend endpoint.
+// It never repeats the URL.
+var errUnsafeResendBaseURL = errors.New("mail settings: the resend base URL must be an https URL with no user name, password, query, or fragment")
+
+// safeResendBaseURL accepts an https URL with a host and no user
+// information, query, fragment, or line break.
+func safeResendBaseURL(raw string) bool {
+	if strings.ContainsAny(raw, "\r\n") {
+		return false
+	}
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && parsed.Scheme == "https" && parsed.Host != "" && parsed.User == nil &&
+		parsed.Opaque == "" && parsed.RawQuery == "" && !parsed.ForceQuery && parsed.Fragment == ""
 }
 
 type resendRequest struct {

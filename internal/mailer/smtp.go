@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/textproto"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -68,6 +69,11 @@ type smtpSender struct {
 func NewSMTP(cfg SMTPConfig) (Sender, error) {
 	if strings.TrimSpace(cfg.Host) == "" || strings.TrimSpace(cfg.From) == "" {
 		return nil, errors.New("mail settings: the smtp provider needs a host and a sender")
+	}
+	// The host never carries a port, because Port holds it. An IPv6 literal
+	// is accepted without brackets.
+	if net.ParseIP(cfg.Host) == nil && strings.ContainsAny(cfg.Host, ":[]/ \t\r\n") {
+		return nil, errors.New("mail settings: the smtp host must be a host name or an IP address with no port")
 	}
 	if cfg.Port == 0 {
 		cfg.Port = config.DefaultSMTPPort
@@ -154,13 +160,14 @@ func (s *smtpSender) Send(ctx context.Context, msg Message) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, classifySMTP(ctx, err)
 	}
-	if err := client.SendWithSMTPClient(smtpClient, message); err != nil {
+	// go-mail marks the message delivered when the relay accepts DATA, and
+	// then sends RSET. A failed RSET or QUIT after acceptance does not change
+	// the outcome, so a retry cannot send the message a second time.
+	if err := client.SendWithSMTPClient(smtpClient, message); err != nil && !message.IsDelivered() {
 		_ = client.CloseWithSMTPClient(smtpClient)
 		return Receipt{}, classifySMTP(ctx, err)
 	}
-	// The relay accepted the message at the end of DATA. QUIT gets a short
-	// bound, and its result does not change the outcome, so a relay that
-	// drops the connection at QUIT cannot cause a second send.
+	// QUIT gets a short bound, and its result is ignored.
 	if dialed != nil {
 		_ = dialed.SetDeadline(time.Now().Add(quitTimeout))
 	}
@@ -223,7 +230,10 @@ func (s *smtpSender) buildMessage(valid validMessage) (*gomail.Msg, error) {
 // is returned as dialed, so the SMTP client still sees a *tls.Conn in
 // implicit mode.
 func (s *smtpSender) dialer(ctx context.Context, dialed *net.Conn) gomail.DialContextFunc {
-	return func(dialCtx context.Context, network, address string) (net.Conn, error) {
+	// go-mail formats its address as host:port, which is not valid for an
+	// IPv6 literal, so the dialer builds the address itself.
+	address := net.JoinHostPort(s.cfg.Host, strconv.Itoa(s.cfg.Port))
+	return func(dialCtx context.Context, network, _ string) (net.Conn, error) {
 		netDialer := &net.Dialer{}
 		var conn net.Conn
 		var err error
@@ -237,9 +247,14 @@ func (s *smtpSender) dialer(ctx context.Context, dialed *net.Conn) gomail.DialCo
 		}
 		*dialed = conn
 		context.AfterFunc(ctx, func() { _ = conn.Close() })
-		if deadline, ok := ctx.Deadline(); ok {
-			_ = conn.SetDeadline(deadline)
+		// go-mail resets the deadline only after NOOP, so this deadline
+		// bounds the greeting, the opening commands, and the NOOP reply by
+		// Timeout, never later than the send deadline.
+		deadline := time.Now().Add(s.cfg.Timeout)
+		if sendDeadline, ok := ctx.Deadline(); ok && sendDeadline.Before(deadline) {
+			deadline = sendDeadline
 		}
+		_ = conn.SetDeadline(deadline)
 		return conn, nil
 	}
 }
@@ -282,6 +297,11 @@ func (a *plainOrLoginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
 func classifySMTP(ctx context.Context, err error) *SendError {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return contextFailure(ProviderSMTP, ctxErr)
+	}
+	// The connection deadline can equal the send deadline, so a read can
+	// time out a moment before ctx reports expiry.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return contextFailure(ProviderSMTP, context.DeadlineExceeded)
 	}
 	var reply *textproto.Error
 	if errors.As(err, &reply) {

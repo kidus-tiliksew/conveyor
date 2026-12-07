@@ -69,7 +69,7 @@ func testCertificates(t *testing.T) testPKI {
 			SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "127.0.0.1"},
 			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-			IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, DNSNames: []string{"localhost"},
+			IPAddresses: []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}, DNSNames: []string{"localhost"},
 		}
 		leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, ca, &leafKey.PublicKey, caKey)
 		if err != nil {
@@ -107,6 +107,10 @@ type fakeSMTP struct {
 	tlsMax uint16
 	// stallGreeting accepts and never greets.
 	stallGreeting bool
+	// stallOn names commands that get no reply until the client closes.
+	stallOn map[string]bool
+	// ipv6 listens on [::1] instead of 127.0.0.1.
+	ipv6 bool
 	// dropAtQuit closes the connection at QUIT without a reply.
 	dropAtQuit bool
 	// replies override the final reply of a command: AUTH, MAIL, RCPT, and
@@ -124,8 +128,15 @@ func newFakeSMTP(t *testing.T, configure func(*fakeSMTP)) *fakeSMTP {
 	if configure != nil {
 		configure(f)
 	}
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	loopback := "127.0.0.1:0"
+	if f.ipv6 {
+		loopback = "[::1]:0"
+	}
+	listener, err := net.Listen("tcp", loopback)
 	if err != nil {
+		if f.ipv6 {
+			t.Skipf("IPv6 loopback is not available: %v", err)
+		}
 		t.Fatal(err)
 	}
 	f.listener = listener
@@ -216,6 +227,13 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 		}
 		verb := strings.ToUpper(strings.SplitN(line, " ", 2)[0])
 		record(func() { session.commands = append(session.commands, verb) })
+		if f.stallOn[verb] {
+			select {
+			case <-f.done:
+			case <-closed(conn):
+			}
+			return
+		}
 		switch verb {
 		case "EHLO", "HELO":
 			lines := []string{"250-fake.example"}
@@ -305,7 +323,7 @@ func (f *fakeSMTP) serve(conn net.Conn) {
 				return
 			}
 		case "NOOP", "RSET":
-			if !reply("250 ok") {
+			if !reply(final(verb, "250 ok")) {
 				return
 			}
 		case "QUIT":
@@ -360,10 +378,17 @@ func (f *fakeSMTP) only(t *testing.T) smtpSession {
 	return sessions[0]
 }
 
+func (f *fakeSMTP) host() string {
+	if f.ipv6 {
+		return "::1"
+	}
+	return "127.0.0.1"
+}
+
 func (f *fakeSMTP) sender(t *testing.T, edit func(*SMTPConfig)) Sender {
 	t.Helper()
 	cfg := SMTPConfig{
-		Host: "127.0.0.1", Port: f.port, From: "Conveyor <conveyor@example.test>",
+		Host: f.host(), Port: f.port, From: "Conveyor <conveyor@example.test>",
 		TLSConfig: &tls.Config{RootCAs: testCertificates(t).roots},
 	}
 	if edit != nil {
@@ -713,4 +738,83 @@ func decodeQP(body string) string {
 	body = strings.ReplaceAll(body, "=\r\n", "")
 	body = strings.ReplaceAll(body, "=3D", "=")
 	return body
+}
+
+// TestSMTPIPv6LiteralHost proves that an IPv6 literal host dials as
+// [host]:port, with STARTTLS verified against the literal.
+func TestSMTPIPv6LiteralHost(t *testing.T) {
+	server := newFakeSMTP(t, func(f *fakeSMTP) { f.ipv6 = true })
+	receipt, err := server.sender(t, nil).Send(t.Context(), sampleMessage())
+	if err != nil || receipt.MessageID == "" {
+		t.Fatalf("receipt=%+v err=%v", receipt, err)
+	}
+	if session := server.only(t); !session.tls || session.data == "" {
+		t.Fatalf("session=%+v", session)
+	}
+}
+
+// TestSMTPRefusesHostWithPort proves that the constructor refuses a host that
+// carries a port or another non-host form, before any network I/O.
+func TestSMTPRefusesHostWithPort(t *testing.T) {
+	for _, host := range []string{"smtp.example.test:587", "[::1]:25", "[::1]", "smtp://smtp.example.test", "smtp example"} {
+		if _, err := NewSMTP(SMTPConfig{Host: host, From: "c@example.test"}); err == nil || strings.Contains(err.Error(), host) {
+			t.Fatalf("host form %d: err=%v", len(host), err)
+		}
+	}
+	for _, host := range []string{"smtp.example.test", "127.0.0.1", "::1", "2001:db8::25"} {
+		if _, err := NewSMTP(SMTPConfig{Host: host, From: "c@example.test"}); err != nil {
+			t.Fatalf("valid host refused: %v", err)
+		}
+	}
+}
+
+// TestSMTPCommandTimeoutBoundsGreetingAndNoop proves that Timeout, not the
+// longer send bound, ends a relay that stalls before its greeting or before
+// its NOOP reply.
+func TestSMTPCommandTimeoutBoundsGreetingAndNoop(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*fakeSMTP)
+	}{
+		{"greeting", func(f *fakeSMTP) { f.stallGreeting = true }},
+		{"NOOP", func(f *fakeSMTP) { f.stallOn = map[string]bool{"NOOP": true} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newFakeSMTP(t, tc.configure)
+			begin := time.Now()
+			_, err := server.sender(t, func(cfg *SMTPConfig) {
+				cfg.Timeout, cfg.SendTimeout = 300*time.Millisecond, time.Minute
+			}).Send(t.Context(), sampleMessage())
+			if !IsTransient(err) || time.Since(begin) > 10*time.Second {
+				t.Fatalf("err=%v after %v", err, time.Since(begin))
+			}
+			assertSafeError(t, err)
+			for _, session := range server.snapshot() {
+				if contains(session.commands, "MAIL") || session.data != "" {
+					t.Fatalf("message sent after a stall: %+v", session)
+				}
+			}
+		})
+	}
+}
+
+// TestSMTPAcceptedMessageIgnoresResetFailure proves that a failed RSET after
+// the relay accepted DATA still yields a receipt, so the caller never
+// reports an accepted message as failed.
+func TestSMTPAcceptedMessageIgnoresResetFailure(t *testing.T) {
+	for _, reply := range []string{"421 4.3.2 closing", "554 5.0.0 refused"} {
+		server := newFakeSMTP(t, func(f *fakeSMTP) { f.replies["RSET"] = reply })
+		receipt, err := server.sender(t, nil).Send(t.Context(), sampleMessage())
+		if err != nil || receipt.Provider != ProviderSMTP || receipt.MessageID == "" {
+			t.Fatalf("RSET %s: receipt=%+v err=%v", reply[:3], receipt, err)
+		}
+		if session := server.only(t); session.data == "" || !contains(session.commands, "RSET") {
+			t.Fatalf("session=%+v", session)
+		}
+	}
+	// A refusal at the end of DATA is still a failure.
+	server := newFakeSMTP(t, func(f *fakeSMTP) { f.replies["DATA"] = "554 5.6.0 refused" })
+	if _, err := server.sender(t, nil).Send(t.Context(), sampleMessage()); !IsPermanent(err) {
+		t.Fatalf("refused DATA err=%v", err)
+	}
 }

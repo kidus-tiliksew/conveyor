@@ -176,6 +176,15 @@ func validate(provider string, msg Message, defaultReplyTo string) (validMessage
 	refuse := func(reason string) (validMessage, error) {
 		return validMessage{}, &SendError{Provider: provider, Class: Permanent, Reason: reason}
 	}
+	// Line breaks are checked on the raw values before trimming, so a line
+	// break at either edge is refused and a Reply-To made only of line breaks
+	// never falls back to the configured default.
+	if hasLineBreak(msg.To) {
+		return refuse("the recipient contains a line break")
+	}
+	if hasLineBreak(msg.ReplyTo) {
+		return refuse("the reply-to address contains a line break")
+	}
 	out := validMessage{Message: msg}
 	out.To = strings.TrimSpace(msg.To)
 	if out.To == "" {
@@ -184,11 +193,11 @@ func validate(provider string, msg Message, defaultReplyTo string) (validMessage
 	if !singleMailbox(out.To) {
 		return refuse("the recipient is not one valid email address")
 	}
-	if strings.TrimSpace(msg.Subject) == "" {
-		return refuse("the message has no subject")
-	}
 	if hasLineBreak(msg.Subject) {
 		return refuse("the subject contains a line break")
+	}
+	if strings.TrimSpace(msg.Subject) == "" {
+		return refuse("the message has no subject")
 	}
 	if strings.TrimSpace(msg.Text) == "" {
 		return refuse("the message has no plain-text body")

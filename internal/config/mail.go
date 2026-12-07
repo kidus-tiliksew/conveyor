@@ -9,6 +9,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/mail"
 	"net/url"
 	"os"
@@ -111,7 +112,19 @@ func mailConfigFromLookup(getenv func(string) string) (MailConfig, error) {
 		// Explicit disablement wins over every other mail variable
 		// (AC-1.4).
 		return MailConfig{Provider: MailProviderNone}, nil
-	case MailProviderResend, MailProviderSMTP:
+	case MailProviderResend, MailProviderSMTP, "":
+	default:
+		return MailConfig{}, fmt.Errorf("mail settings: %s must be resend, smtp, or none", MailProviderEnv)
+	}
+	// Line breaks are checked on the raw values before any trimming, so a
+	// value made only of line breaks never reads as unset
+	// (component-email-delivery invariants 2 and 6).
+	for _, name := range []string{ResendAPIKeyEnv, SMTPHostEnv, MailFromEnv, SMTPFromEnv, MailReplyToEnv} {
+		if hasLineBreak(getenv(name)) {
+			return MailConfig{}, fmt.Errorf("mail settings: %s must not contain a line break", name)
+		}
+	}
+	switch provider {
 	case "":
 		// Auto-detection (AC-1.3).
 		switch {
@@ -124,8 +137,6 @@ func mailConfigFromLookup(getenv func(string) string) (MailConfig, error) {
 		default:
 			return MailConfig{Provider: MailProviderNone}, nil
 		}
-	default:
-		return MailConfig{}, fmt.Errorf("mail settings: %s must be resend, smtp, or none", MailProviderEnv)
 	}
 
 	cfg := MailConfig{Provider: provider}
@@ -133,6 +144,9 @@ func mailConfigFromLookup(getenv func(string) string) (MailConfig, error) {
 	case MailProviderResend:
 		if resendKey == "" {
 			return MailConfig{}, fmt.Errorf("mail settings: the resend provider needs %s", ResendAPIKeyEnv)
+		}
+		if !bearerToken(resendKey) {
+			return MailConfig{}, fmt.Errorf("mail settings: %s must be one Bearer token of letters, digits, and the characters - . _ ~ + / =", ResendAPIKeyEnv)
 		}
 		baseURL, err := resendBaseURL(getenv(ResendBaseURLEnv))
 		if err != nil {
@@ -143,8 +157,8 @@ func mailConfigFromLookup(getenv func(string) string) (MailConfig, error) {
 		if smtpHost == "" {
 			return MailConfig{}, fmt.Errorf("mail settings: the smtp provider needs %s", SMTPHostEnv)
 		}
-		if strings.ContainsAny(smtpHost, "\r\n/ ") {
-			return MailConfig{}, fmt.Errorf("mail settings: %s must be a host name or an IP address", SMTPHostEnv)
+		if !smtpHostName(smtpHost) {
+			return MailConfig{}, fmt.Errorf("mail settings: %s must be a host name or an IP address with no port. Set the port in %s", SMTPHostEnv, SMTPPortEnv)
 		}
 		port, err := smtpPort(getenv(SMTPPortEnv))
 		if err != nil {
@@ -181,6 +195,52 @@ func mailConfigFromLookup(getenv func(string) string) (MailConfig, error) {
 	return cfg, nil
 }
 
+func hasLineBreak(value string) bool { return strings.ContainsAny(value, "\r\n") }
+
+// bearerToken accepts the RFC 6750 b64token syntax, so the key always forms
+// one valid Authorization header value. It checks syntax only and never
+// contacts the provider.
+func bearerToken(value string) bool {
+	body := strings.TrimRight(value, "=")
+	if body == "" {
+		return false
+	}
+	for index := 0; index < len(body); index++ {
+		char := body[index]
+		switch {
+		case char >= 'A' && char <= 'Z', char >= 'a' && char <= 'z', char >= '0' && char <= '9':
+		case strings.IndexByte("-._~+/", char) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// smtpHostName accepts an IP address, IPv6 without brackets, or a DNS host
+// name. It refuses a host with a port, because CONVEYOR_SMTP_PORT holds the
+// port. It checks syntax only and never resolves the name.
+func smtpHostName(host string) bool {
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(strings.TrimSuffix(host, "."), ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for index := 0; index < len(label); index++ {
+			char := label[index]
+			if !(char >= 'A' && char <= 'Z' || char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '-' || char == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // validMailbox accepts exactly one mailbox, with or without a display name,
 // and refuses CR and LF (component-email-delivery invariant 6).
 func validMailbox(value string) bool {
@@ -198,7 +258,7 @@ func resendBaseURL(raw string) (string, error) {
 	}
 	invalid := fmt.Errorf("mail settings: %s must be an https URL with no user name, password, query, or fragment", ResendBaseURLEnv)
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" || strings.ContainsAny(raw, "\r\n") {
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" || parsed.Opaque != "" || strings.ContainsAny(raw, "\r\n") {
 		return "", invalid
 	}
 	return strings.TrimRight(parsed.String(), "/"), nil

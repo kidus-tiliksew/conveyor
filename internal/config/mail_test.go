@@ -85,6 +85,21 @@ func TestMailConfigProviderResolution(t *testing.T) {
 			want: MailConfig{Provider: MailProviderSMTP, From: "mail@example.test", SMTP: SMTPMailConfig{Host: "smtp.example.test", Port: 2525, TLS: SMTPTLSNone}},
 		},
 		{
+			name: "IPv6 literal host and padded b64token key are accepted",
+			env:  map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "::1", SMTPFromEnv: "smtp@example.test", ResendAPIKeyEnv: "re_A-b.c~d+e/f=="},
+			want: MailConfig{Provider: MailProviderSMTP, From: "smtp@example.test", SMTP: SMTPMailConfig{Host: "::1", Port: DefaultSMTPPort}},
+		},
+		{
+			name: "IPv4 host with trailing dot name",
+			env:  map[string]string{SMTPHostEnv: "relay_1.example.test.", SMTPFromEnv: "smtp@example.test"},
+			want: MailConfig{Provider: MailProviderSMTP, From: "smtp@example.test", SMTP: SMTPMailConfig{Host: "relay_1.example.test.", Port: DefaultSMTPPort}},
+		},
+		{
+			name: "explicit none ignores line breaks",
+			env:  map[string]string{MailProviderEnv: "none", ResendAPIKeyEnv: "\n", SMTPHostEnv: "a:1", MailFromEnv: "\r"},
+			want: MailConfig{Provider: MailProviderNone},
+		},
+		{
 			name: "starttls override",
 			env:  map[string]string{SMTPHostEnv: "smtp.example.test", SMTPFromEnv: "smtp@example.test", SMTPTLSEnv: "starttls", SMTPPortEnv: "465"},
 			want: MailConfig{Provider: MailProviderSMTP, From: "smtp@example.test", SMTP: SMTPMailConfig{Host: "smtp.example.test", Port: 465, TLS: SMTPTLSStartTLS}},
@@ -133,7 +148,7 @@ func TestMailConfigRefusals(t *testing.T) {
 		{"legacy host without sender", map[string]string{SMTPHostEnv: "smtp.example.test", SMTPPasswordEnv: testSMTPPassword}, "needs CONVEYOR_MAIL_FROM or CONVEYOR_SMTP_FROM"},
 		{"invalid mail sender", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "not-an-address " + testResendKey}, "CONVEYOR_MAIL_FROM must be one valid email address"},
 		{"sender list", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "a@example.test, b@example.test"}, "CONVEYOR_MAIL_FROM must be one valid email address"},
-		{"sender with line break", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "a@example.test\r\nBcc: b@example.test"}, "CONVEYOR_MAIL_FROM must be one valid email address"},
+		{"sender with line break", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "a@example.test\r\nBcc: b@example.test"}, "CONVEYOR_MAIL_FROM must not contain a line break"},
 		{"invalid legacy sender", map[string]string{SMTPHostEnv: "smtp.example.test", SMTPFromEnv: testSMTPPassword}, "CONVEYOR_SMTP_FROM must be one valid email address"},
 		{"invalid reply-to", with(map[string]string{MailProviderEnv: "resend", MailFromEnv: "conveyor@example.test", MailReplyToEnv: "reply " + testResendKey}), "CONVEYOR_MAIL_REPLY_TO must be one valid email address"},
 		{"plain http resend base", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "conveyor@example.test", ResendBaseURLEnv: "http://api.resend.com"}, "CONVEYOR_RESEND_BASE_URL must be an https URL"},
@@ -143,7 +158,26 @@ func TestMailConfigRefusals(t *testing.T) {
 		{"smtp port too large", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "smtp.example.test", MailFromEnv: "conveyor@example.test", SMTPPortEnv: "65536"}), "CONVEYOR_SMTP_PORT must be a number from 1 to 65535"},
 		{"smtp port not a number", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "smtp.example.test", MailFromEnv: "conveyor@example.test", SMTPPortEnv: "submission"}), "CONVEYOR_SMTP_PORT must be a number from 1 to 65535"},
 		{"smtp tls value", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "smtp.example.test", MailFromEnv: "conveyor@example.test", SMTPTLSEnv: "opportunistic"}), "CONVEYOR_SMTP_TLS must be starttls, implicit, or none"},
-		{"smtp host with line break", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "smtp.example.test\r\nRCPT", MailFromEnv: "conveyor@example.test"}), "CONVEYOR_SMTP_HOST must be a host name"},
+		{"smtp host with line break", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "smtp.example.test\r\nRCPT", MailFromEnv: "conveyor@example.test"}), "CONVEYOR_SMTP_HOST must not contain a line break"},
+		{"smtp host with port", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "smtp.example.test:2525", MailFromEnv: "conveyor@example.test"}), "CONVEYOR_SMTP_HOST must be a host name or an IP address with no port"},
+		{"auto smtp host with port", map[string]string{SMTPHostEnv: "smtp.example.test:587", MailFromEnv: "conveyor@example.test", SMTPPasswordEnv: testSMTPPassword}, "CONVEYOR_SMTP_HOST must be a host name or an IP address with no port"},
+		{"smtp bracketed IPv6 with port", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "[::1]:25", MailFromEnv: "conveyor@example.test"}), "CONVEYOR_SMTP_HOST must be a host name or an IP address with no port"},
+		{"smtp bracketed IPv6", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "[::1]", MailFromEnv: "conveyor@example.test"}), "CONVEYOR_SMTP_HOST must be a host name or an IP address with no port"},
+		{"smtp host URL", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "smtp://smtp.example.test", MailFromEnv: "conveyor@example.test"}), "CONVEYOR_SMTP_HOST must be a host name or an IP address with no port"},
+		{"smtp host bad label", with(map[string]string{MailProviderEnv: "smtp", SMTPHostEnv: "-smtp.example.test", MailFromEnv: "conveyor@example.test"}), "CONVEYOR_SMTP_HOST must be a host name or an IP address with no port"},
+		{"smtp host only line break", map[string]string{SMTPHostEnv: "\n", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_SMTP_HOST must not contain a line break"},
+		{"resend key with space", map[string]string{ResendAPIKeyEnv: "re_part one", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_RESEND_API_KEY must be one Bearer token"},
+		{"resend key with control character", map[string]string{ResendAPIKeyEnv: "re_part\x01one", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_RESEND_API_KEY must be one Bearer token"},
+		{"resend key with non-ASCII", map[string]string{ResendAPIKeyEnv: "re_ключ", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_RESEND_API_KEY must be one Bearer token"},
+		{"resend key with colon", map[string]string{ResendAPIKeyEnv: "re:part", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_RESEND_API_KEY must be one Bearer token"},
+		{"resend key only padding", map[string]string{ResendAPIKeyEnv: "==", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_RESEND_API_KEY must be one Bearer token"},
+		{"resend key trailing line break", map[string]string{ResendAPIKeyEnv: testResendKey + "\n", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_RESEND_API_KEY must not contain a line break"},
+		{"resend key only line break", map[string]string{ResendAPIKeyEnv: "\r\n", MailFromEnv: "conveyor@example.test"}, "CONVEYOR_RESEND_API_KEY must not contain a line break"},
+		{"mail sender trailing line break", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "conveyor@example.test\n"}, "CONVEYOR_MAIL_FROM must not contain a line break"},
+		{"mail sender only line break", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "\n", SMTPFromEnv: "smtp@example.test"}, "CONVEYOR_MAIL_FROM must not contain a line break"},
+		{"legacy sender leading line break", map[string]string{SMTPHostEnv: "smtp.example.test", SMTPFromEnv: "\rconveyor@example.test"}, "CONVEYOR_SMTP_FROM must not contain a line break"},
+		{"reply-to only line break", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "conveyor@example.test", MailReplyToEnv: "\r\n"}, "CONVEYOR_MAIL_REPLY_TO must not contain a line break"},
+		{"resend base bare query marker", map[string]string{ResendAPIKeyEnv: testResendKey, MailFromEnv: "conveyor@example.test", ResendBaseURLEnv: "https://api.resend.com/api?"}, "CONVEYOR_RESEND_BASE_URL must be an https URL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := mailConfigFromLookup(lookup(tc.env))
@@ -154,7 +188,7 @@ func TestMailConfigRefusals(t *testing.T) {
 			if !strings.Contains(message, tc.want) || !strings.HasPrefix(message, "mail settings: ") {
 				t.Fatalf("error=%q, want %q", message, tc.want)
 			}
-			for _, secret := range []string{testResendKey, testSMTPPassword, testSMTPUser, "not-an-address", "opportunistic", "sendgrid", "submission"} {
+			for _, secret := range []string{testResendKey, testSMTPPassword, testSMTPUser, "not-an-address", "opportunistic", "sendgrid", "submission", "smtp.example.test", "re_part", "ключ"} {
 				if strings.Contains(message, secret) {
 					t.Fatalf("error %q echoes the value %q", message, secret)
 				}

@@ -84,13 +84,19 @@ func TestInvalidMessagesStopBeforeNetworkIO(t *testing.T) {
 	}{
 		{"no recipient", with(func(m *Message) { m.To = " " }), "the message has no recipient"},
 		{"recipient list", with(func(m *Message) { m.To = "a@example.test, b@example.test" }), "the recipient is not one valid email address"},
-		{"recipient injection", with(func(m *Message) { m.To = "a@example.test\r\nBcc: b@example.test" }), "the recipient is not one valid email address"},
+		{"recipient injection", with(func(m *Message) { m.To = "a@example.test\r\nBcc: b@example.test" }), "the recipient contains a line break"},
+		{"recipient trailing LF", with(func(m *Message) { m.To = "a@example.test\n" }), "the recipient contains a line break"},
+		{"recipient leading CR", with(func(m *Message) { m.To = "\ra@example.test" }), "the recipient contains a line break"},
+		{"recipient only line breaks", with(func(m *Message) { m.To = "\r\n" }), "the recipient contains a line break"},
 		{"recipient not an address", with(func(m *Message) { m.To = "not an address" }), "the recipient is not one valid email address"},
 		{"no subject", with(func(m *Message) { m.Subject = "" }), "the message has no subject"},
 		{"subject CR", with(func(m *Message) { m.Subject = "Hello\rBcc: b@example.test" }), "the subject contains a line break"},
 		{"subject LF", with(func(m *Message) { m.Subject = "Hello\nBcc: b@example.test" }), "the subject contains a line break"},
 		{"no text", with(func(m *Message) { m.Text = "  " }), "the message has no plain-text body"},
-		{"reply-to injection", with(func(m *Message) { m.ReplyTo = "r@example.test\nBcc: b@example.test" }), "the reply-to address is not one valid email address"},
+		{"reply-to injection", with(func(m *Message) { m.ReplyTo = "r@example.test\nBcc: b@example.test" }), "the reply-to address contains a line break"},
+		{"reply-to trailing CRLF", with(func(m *Message) { m.ReplyTo = "r@example.test\r\n" }), "the reply-to address contains a line break"},
+		{"reply-to only line breaks", with(func(m *Message) { m.ReplyTo = "\n" }), "the reply-to address contains a line break"},
+		{"subject only line break", with(func(m *Message) { m.Subject = "\n" }), "the subject contains a line break"},
 		{"reply-to invalid", with(func(m *Message) { m.ReplyTo = "nobody" }), "the reply-to address is not one valid email address"},
 		{"header name with colon", with(func(m *Message) { m.Headers = map[string]string{"X-Bad:Name": "v"} }), "a custom header has an invalid name"},
 		{"header name with space", with(func(m *Message) { m.Headers = map[string]string{"X Bad": "v"} }), "a custom header has an invalid name"},
@@ -217,5 +223,26 @@ func TestNewSelectsDriverAndDisabledIsNilInterface(t *testing.T) {
 	}
 	if _, err := NewSMTP(SMTPConfig{Host: "smtp.example.test", From: "conveyor@example.test", TLS: "opportunistic"}); err == nil {
 		t.Fatal("unknown TLS mode built a sender")
+	}
+}
+
+// TestLineBreakReplyToNeverSelectsDefault proves that a Reply-To made only of
+// line breaks, or with one at an edge, is refused rather than trimmed away to
+// the configured default (component-email-delivery invariant 6).
+func TestLineBreakReplyToNeverSelectsDefault(t *testing.T) {
+	for _, replyTo := range []string{"\n", "\r\n", " \r", "own@example.test\n", "\rown@example.test"} {
+		msg := sampleMessage()
+		msg.ReplyTo = replyTo
+		_, err := validate(ProviderSMTP, msg, "default@example.test")
+		var sendErr *SendError
+		if !errors.As(err, &sendErr) || sendErr.Reason != "the reply-to address contains a line break" || !IsPermanent(err) {
+			t.Fatalf("reply-to %q: err=%v", replyTo, err)
+		}
+	}
+	msg := sampleMessage()
+	msg.ReplyTo = "  "
+	valid, err := validate(ProviderSMTP, msg, "default@example.test")
+	if err != nil || valid.ReplyTo != "default@example.test" {
+		t.Fatalf("blank reply-to: valid=%q err=%v", valid.ReplyTo, err)
 	}
 }

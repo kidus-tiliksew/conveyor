@@ -3,7 +3,9 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -86,11 +88,41 @@ func TestMailTestRouteOwnerOutcomes(t *testing.T) {
 		for _, body := range []string{
 			"", "{", `[]`, `{"to":""}`, `{"to":"not-an-address"}`, `{"to":"a@example.test, b@example.test"}`,
 			`{"to":"Name <a@example.test>"}`, `{"to":"a@example.test\r\nBcc: b@example.test"}`,
-			`{"to":"a@example.test","subject":"extra"}`, `{"to":` + strings.Repeat(" ", maxMailTestBody) + `"a@example.test"}`,
+			`{"to":"a@example.test","subject":"extra"}`, `{"to":"a@example.test\n"}`, `{"to":"\r\na@example.test"}`,
+			// Trailing data after one valid object never reaches the sender.
+			`{"to":"probe@example.test"}garbage`, `{"to":"probe@example.test"}{"to":"other@example.test"}`,
+			`{"to":"probe@example.test"} []`,
 		} {
 			response := h.do(h.asCredential("owner", "pat", instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: body}))
 			if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), `"error":"validation_failed"`) || !strings.Contains(response.Body.String(), `"field":"to"`) {
 				t.Fatalf("body=%q status=%d response=%s", body, response.Code, response.Body.String())
+			}
+		}
+	})
+	t.Run("oversized bodies answer 413 without a send", func(t *testing.T) {
+		h := newInstanceAdminHarness(t)
+		h.server.MailSender = &fakeMailSender{refuse: t}
+		bodies := []string{
+			`{"to":"probe@example.test"}` + strings.Repeat(" ", maxMailTestBody),
+			`{"to":"` + strings.Repeat("a", maxMailTestBody) + `@example.test"}`,
+		}
+		for index, body := range bodies {
+			for _, declared := range []bool{true, false} {
+				request := httptest.NewRequest(http.MethodPost, "/v1/mail/test", strings.NewReader(body))
+				request.Header.Set("Content-Type", "application/json")
+				request.Header.Set("Authorization", "Bearer "+h.ownerPAT)
+				if !declared {
+					// An unknown length is refused once the read passes the
+					// bound.
+					request.ContentLength = -1
+					request.Body = io.NopCloser(io.MultiReader(strings.NewReader(body)))
+				}
+				response := httptest.NewRecorder()
+				h.server.Handler().ServeHTTP(response, request)
+				var answer map[string]string
+				if response.Code != http.StatusRequestEntityTooLarge || json.Unmarshal(response.Body.Bytes(), &answer) != nil || answer["error"] != "body_too_large" {
+					t.Fatalf("body %d declared=%v status=%d response=%s", index, declared, response.Code, response.Body.String())
+				}
 			}
 		}
 	})
@@ -99,7 +131,7 @@ func TestMailTestRouteOwnerOutcomes(t *testing.T) {
 		sender := &fakeMailSender{receipt: mailer.Receipt{Provider: mailer.ProviderResend, MessageID: "re_test_42"}}
 		h.server.MailSender = sender
 		for _, credential := range []string{"pat", "session"} {
-			response := h.do(h.asCredential("owner", credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: ` {"to":" probe@example.test "} `}))
+			response := h.do(h.asCredential("owner", credential, instanceRequest{method: http.MethodPost, path: "/v1/mail/test", body: " {\"to\":\" probe@example.test \"} \n"}))
 			if response.Code != http.StatusOK || response.Body.String() != "{\"message_id\":\"re_test_42\",\"provider\":\"resend\"}\n" {
 				t.Fatalf("%s status=%d body=%q", credential, response.Code, response.Body.String())
 			}

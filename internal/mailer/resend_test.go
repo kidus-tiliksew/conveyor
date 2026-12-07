@@ -305,3 +305,43 @@ func TestResendCancellationAndTimeouts(t *testing.T) {
 		t.Fatalf("stalled requests=%d", started.Load())
 	}
 }
+
+// TestNewResendRefusesUnsafeEndpoints proves that the constructor refuses an
+// endpoint other than plain HTTPS with a fixed error, so no Bearer key or
+// message can reach it (req-outbound-email AC-2.1; component-email-delivery
+// invariant 4).
+func TestNewResendRefusesUnsafeEndpoints(t *testing.T) {
+	var hits atomic.Int64
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, `{"id":"never"}`)
+	}))
+	t.Cleanup(plain.Close)
+	secure := newResendFixture(t, answer(http.StatusOK, `{"id":"re_ok"}`, nil)).server.URL
+	for index, base := range []string{
+		plain.URL,
+		"http://api.resend.com",
+		"https://user:" + fakeAPIKey + "@api.resend.com",
+		"https://api.resend.com/api?key=value",
+		"https://api.resend.com/api?",
+		"https://api.resend.com/api#part",
+		"https://api.resend.com\n",
+		"ftp://api.resend.com",
+		"https://",
+		"api.resend.com",
+	} {
+		sender, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: base, From: "conveyor@example.test"})
+		if err == nil || sender != nil {
+			t.Fatalf("endpoint %d: sender=%T err=%v", index, sender, err)
+		}
+		if err.Error() != errUnsafeResendBaseURL.Error() || strings.Contains(err.Error(), fakeAPIKey) || strings.Contains(err.Error(), "resend.com") {
+			t.Fatalf("endpoint %d: err=%q", index, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("a refused endpoint received %d requests", hits.Load())
+	}
+	if _, err := NewResend(ResendConfig{APIKey: fakeAPIKey, BaseURL: secure + "/prefix/", From: "conveyor@example.test"}); err != nil {
+		t.Fatalf("https endpoint refused: %v", err)
+	}
+}

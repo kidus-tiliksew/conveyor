@@ -315,7 +315,7 @@ Server (read by `conveyord`):
 | `CONVEYOR_MAIL_REPLY_TO` | Optional default `Reply-To` address. |
 | `CONVEYOR_RESEND_API_KEY` | Resend API key. Setting it selects Resend when `CONVEYOR_MAIL_PROVIDER` is unset. |
 | `CONVEYOR_RESEND_BASE_URL` | Resend API base URL (default `https://api.resend.com`). Must be an `https` URL with no user name, password, query, or fragment. |
-| `CONVEYOR_SMTP_HOST` | SMTP relay host. Setting it selects SMTP when `CONVEYOR_MAIL_PROVIDER` is unset. |
+| `CONVEYOR_SMTP_HOST` | SMTP relay host name or IP address, with no port. An IPv6 address has no brackets. Setting it selects SMTP when `CONVEYOR_MAIL_PROVIDER` is unset. |
 | `CONVEYOR_SMTP_PORT` | SMTP relay port (default `587`). |
 | `CONVEYOR_SMTP_USERNAME` / `CONVEYOR_SMTP_PASSWORD` | Optional SMTP credentials, sent with `PLAIN` or `LOGIN` only over TLS. |
 | `CONVEYOR_SMTP_FROM` | Sender address used when `CONVEYOR_MAIL_FROM` is unset. |
