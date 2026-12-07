@@ -108,11 +108,13 @@ func (rt *Runtime) rescue(ctx context.Context, ws *workspace) error {
 		}
 		if err := rt.appendOutcome(ctx, job, kind, payload, now); err != nil {
 			if !eventlog.IsVersionConflict(err) {
-				errs = append(errs, err)
+				// Each protected cause is wrapped before the join, so the
+				// joined text keeps other kinds' causes as they are.
+				errs = append(errs, rt.rescueAppendError(job, err))
 			}
 			continue
 		}
-		rt.opts.Logf("logqueue: rescued %s attempt %d/%d as %s", job.ID(), job.Attempt, job.MaxAttempts, kind)
+		rt.opts.Logf("logqueue: rescued %s attempt %d/%d as %s", rt.logJobID(job), job.Attempt, job.MaxAttempts, kind)
 	}
 	return errors.Join(errs...)
 }
@@ -170,7 +172,7 @@ func (rt *Runtime) finishDiscard(ws *workspace, reg queue.Registration, job Job,
 			return nil
 		}
 		rt.rememberDiscard(ws, job, reason, handled)
-		return fmt.Errorf("claim discard of %s: %w", job.ID(), err)
+		return rt.discardError("claim discard of", job, err)
 	}
 	job = claimed
 	if !handled {
@@ -179,7 +181,7 @@ func (rt *Runtime) finishDiscard(ws *workspace, reg queue.Registration, job Job,
 		}, reason)
 		if err != nil {
 			rt.rememberDiscard(ws, job, reason, false)
-			return fmt.Errorf("discard handler for %s: %w", job.ID(), err)
+			return rt.discardError("discard handler for", job, err)
 		}
 	}
 	now := rt.opts.Now().UTC()
@@ -189,12 +191,12 @@ func (rt *Runtime) finishDiscard(ws *workspace, reg queue.Registration, job Job,
 			return nil
 		}
 		rt.rememberDiscard(ws, job, reason, true)
-		return fmt.Errorf("record discard of %s: %w", job.ID(), err)
+		return rt.discardError("record discard of", job, err)
 	}
 	rt.mu.Lock()
 	delete(ws.discards, job.Stream)
 	rt.mu.Unlock()
-	rt.opts.Logf("logqueue: discarded %s attempt %d/%d", job.ID(), job.Attempt, job.MaxAttempts)
+	rt.opts.Logf("logqueue: discarded %s attempt %d/%d", rt.logJobID(job), job.Attempt, job.MaxAttempts)
 	signal(ws.fold)
 	signal(ws.alarmReread)
 	return nil
@@ -237,9 +239,28 @@ func (rt *Runtime) rememberDiscard(ws *workspace, job Job, reason string, handle
 // abandonDiscard drops a discard this process no longer owns and re-reads the
 // stream, so a partial history never stands in for the truth.
 func (rt *Runtime) abandonDiscard(ws *workspace, job Job) {
-	rt.opts.Logf("logqueue: %s moved on; another owner finishes its discard", job.ID())
+	rt.opts.Logf("logqueue: %s moved on; another owner finishes its discard", rt.logJobID(job))
 	rt.mu.Lock()
 	delete(ws.discards, job.Stream)
 	rt.mu.Unlock()
 	rt.refresh(ws, job.Stream)
+}
+
+// discardError is "<operation> <job ID>: <cause>" for a discard step. A kind
+// that hides its key gets its label and a fixed cause class instead.
+func (rt *Runtime) discardError(operation string, job Job, err error) error {
+	if rt.hidesKey(job.Stream) {
+		return protectedError(operation, rt.logJobID(job), err)
+	}
+	return fmt.Errorf("%s %s: %w", operation, job.ID(), err)
+}
+
+// rescueAppendError is a failed rescue append as the joined rescue error
+// carries it: the cause itself, or for a kind that hides its key, its label
+// and a fixed cause class.
+func (rt *Runtime) rescueAppendError(job Job, err error) error {
+	if rt.hidesKey(job.Stream) {
+		return protectedError("rescue", rt.logJobID(job), err)
+	}
+	return err
 }

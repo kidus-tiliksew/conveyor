@@ -197,3 +197,26 @@ func CurrentGeneration(events []eventlog.Event, version eventlog.Version) []even
 	}
 	return events
 }
+
+// StreamRepairError carries the stream whose per-stream index repair failed,
+// so a caller can tell which job the failure belongs to without reading the
+// error text. Error and Unwrap return the cause's own text and the cause
+// unchanged, so the error a caller logs or tests is the same as before
+// (component-durable-queue, The job index).
+type StreamRepairError struct {
+	Stream eventlog.StreamID
+	Err    error
+}
+
+func (e *StreamRepairError) Error() string { return e.Err.Error() }
+
+func (e *StreamRepairError) Unwrap() error { return e.Err }
+
+// WithRepairStream attaches stream to a per-stream repair failure. A nil err
+// stays nil.
+func WithRepairStream(stream eventlog.StreamID, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &StreamRepairError{Stream: stream, Err: err}
+}

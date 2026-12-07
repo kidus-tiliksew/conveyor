@@ -86,6 +86,43 @@ type PullRequestCloseArgs struct {
 func (PullRequestCloseArgs) Kind() string        { return "pull_request.close" }
 func (a PullRequestCloseArgs) UniqueKey() string { return a.TaskID }
 
+// EmailSendMaxAttempts is the attempt limit producers pass when they enqueue
+// email_send: the first send and five retries (component-email-delivery
+// invariant 8; req-outbound-email AC-3.1). The registration sets the delay
+// between attempts, not their number.
+const EmailSendMaxAttempts = 6
+
+// EmailSendArgs is one outbound email for the durable email_send job
+// (component-email-delivery invariant 8;
+// feature-email-and-operator-notifications, Change). IdempotencyKey is the
+// job key, so an enqueue for a key whose job is still active collapses into
+// that job, and a finished key can enqueue again as a new generation. The
+// worker passes the key unchanged to the transport. The handler takes the
+// workspace from the runtime envelope, never from WorkspaceID.
+//
+// RecipientUserID and RecipientWorkspaceIDs name the person the email is for
+// and the workspaces it reports on. When RecipientUserID is set, the worker
+// runs the dispatcher's recipient check with both fields before each send
+// attempt (component-operator-notifications invariants 7 and 9). An email for
+// no person, such as an address-only message, leaves both empty.
+type EmailSendArgs struct {
+	WorkspaceID           string            `json:"workspace_id"`
+	IdempotencyKey        string            `json:"idempotency_key"`
+	To                    string            `json:"to"`
+	Subject               string            `json:"subject"`
+	Text                  string            `json:"text"`
+	HTML                  string            `json:"html,omitempty"`
+	ReplyTo               string            `json:"reply_to,omitempty"`
+	Headers               map[string]string `json:"headers,omitempty"`
+	RecipientUserID       string            `json:"recipient_user_id,omitempty"`
+	RecipientWorkspaceIDs []string          `json:"recipient_workspace_ids,omitempty"`
+}
+
+func (EmailSendArgs) Kind() string { return "email_send" }
+
+// UniqueKey is the idempotency key: one active job per key and workspace.
+func (a EmailSendArgs) UniqueKey() string { return a.IdempotencyKey }
+
 type OrderClockArgs struct {
 	WorkspaceID string `json:"workspace_id"`
 }
@@ -100,6 +137,7 @@ func Identity(kind string, args []byte) (workspace, key string, ok bool) {
 		TaskID            string `json:"task_id"`
 		ReviewWorkOrderID string `json:"review_work_order_id"`
 		HeadSHA           string `json:"head_sha"`
+		IdempotencyKey    string `json:"idempotency_key"`
 	}
 	if err := json.Unmarshal(args, &decoded); err != nil {
 		return "", "", false
@@ -112,6 +150,8 @@ func Identity(kind string, args []byte) (workspace, key string, ok bool) {
 	case ReviewPolicyStatusArgs{}.Kind():
 		key := ReviewPolicyStatusArgs{TaskID: decoded.TaskID, HeadSHA: decoded.HeadSHA}.UniqueKey()
 		return decoded.WorkspaceID, key, decoded.TaskID != "" && decoded.HeadSHA != ""
+	case EmailSendArgs{}.Kind():
+		return decoded.WorkspaceID, decoded.IdempotencyKey, decoded.IdempotencyKey != ""
 	}
 	return decoded.WorkspaceID, "", false
 }

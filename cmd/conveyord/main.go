@@ -220,6 +220,9 @@ func main() {
 	agent.RedactionSecrets = st
 	d := dispatch.New(st, cfg, agent)
 	d.Pack = packBundle
+	// The email_send worker uses the same sender as the HTTP server; nil
+	// when mail is disabled (component-email-delivery invariant 8).
+	d.MailSender = mailSender
 	var queueRuntime shutdownQueue
 	var addWorkspaceQueue func(string, *config.Config) error
 	var workspaceQueues *dispatch.WorkspaceQueueRegistrar

@@ -216,7 +216,7 @@ func (s *Store) RepairJobIndex(_ context.Context, workspace string) (int, error)
 		}
 		job, err := jobindex.Fold(workspace, stream, events)
 		if err != nil {
-			return repaired, fmt.Errorf("memlog: repair job index %s: %w", stream, err)
+			return repaired, jobindex.WithRepairStream(stream, fmt.Errorf("memlog: repair job index %s: %w", stream, err))
 		}
 		w.index[stream] = jobindex.RowOf(job)
 		repaired++

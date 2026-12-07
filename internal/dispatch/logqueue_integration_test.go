@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,7 +34,7 @@ func TestLogQueueShutdownInterruptionPreservesAttemptIntegration(t *testing.T) {
 	defer cancel()
 	st, err := storepg.Open(ctx, databaseURL)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	defer st.Close()
 
@@ -42,7 +43,7 @@ func TestLogQueueShutdownInterruptionPreservesAttemptIntegration(t *testing.T) {
 	cfg := dispatchRaceConfig(workspace)
 	actorCtx := store.WithActor(ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
 	if _, err = st.CreateWorkspace(actorCtx, workspace, "Log queue interrupt "+suffix, cfg); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	taskCtx := store.WithWorkspace(ctx, workspace)
 	task := core.Task{
@@ -51,12 +52,12 @@ func TestLogQueueShutdownInterruptionPreservesAttemptIntegration(t *testing.T) {
 		State: core.TaskQueued, NextStage: core.StageTriage, CreatedAt: time.Now().UTC(),
 	}
 	if err = st.CreateTask(taskCtx, task); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	stream := logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), task.ID)
 	before, err := logqueue.Load(ctx, st.Log(), workspace, stream)
 	if err != nil || before.State != logqueue.StateAvailable {
-		t.Fatalf("job before dispatch=%+v err=%v", before, err)
+		t.Fatalf("job before dispatch state=%s failed=%t", before.State, err != nil)
 	}
 
 	blocking := &blockingDispatchStore{Store: st, taskID: task.ID, started: make(chan struct{})}
@@ -64,13 +65,13 @@ func TestLogQueueShutdownInterruptionPreservesAttemptIntegration(t *testing.T) {
 	marker := &ShutdownMarker{}
 	runtime := logqueue.NewRuntime(st.Log(), logqueue.Options{
 		Workspaces:       []string{workspace},
-		RescueStuckAfter: time.Hour, WorkerID: "test-" + suffix, Logf: t.Logf,
+		RescueStuckAfter: time.Hour, WorkerID: "test-" + suffix, Logf: func(string, ...any) {},
 	})
 	for _, registration := range dispatcher.Registrations(marker) {
 		runtime.Register(registration)
 	}
 	if err = runtime.Start(store.WithActor(context.Background(), store.SystemActor())); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	select {
 	case <-blocking.started:
@@ -79,27 +80,27 @@ func TestLogQueueShutdownInterruptionPreservesAttemptIntegration(t *testing.T) {
 	}
 	running, err := logqueue.Load(ctx, st.Log(), workspace, stream)
 	if err != nil || running.State != logqueue.StateRunning || running.Attempt != 1 {
-		t.Fatalf("job while running=%+v err=%v", running, err)
+		t.Fatalf("job while running state=%s attempt=%d failed=%t", running.State, running.Attempt, err != nil)
 	}
 
 	stopCtx, stopCancel := context.WithTimeout(store.WithActor(context.Background(), store.SystemActor()), 5*time.Second)
 	defer stopCancel()
 	if err = NewMarkedRuntime(runtime, marker).StopAndCancel(stopCtx); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	after, err := logqueue.Load(ctx, st.Log(), workspace, stream)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	if after.State != logqueue.StateScheduled || after.Attempt != 0 || after.Generation != 1 {
-		t.Fatalf("job after interruption=%+v, want scheduled with attempt 0 on the same generation", after)
+		t.Fatalf("job after interruption state=%s attempt=%d generation=%d, want scheduled with attempt 0 on the same generation", after.State, after.Attempt, after.Generation)
 	}
 	if count, countErr := st.CountEvents(taskCtx, task.ID, "dispatch.failed"); countErr != nil || count != 0 {
-		t.Fatalf("dispatch.failed events=%d err=%v, want 0", count, countErr)
+		t.Fatalf("dispatch.failed events=%d failed=%t, want 0", count, countErr != nil)
 	}
 	current, err := st.GetTask(taskCtx, task.ID)
 	if err != nil || current.State != core.TaskQueued {
-		t.Fatalf("task=%+v err=%v, want no failure transition", current, err)
+		t.Fatalf("task state=%s failed=%t, want no failure transition", current.State, err != nil)
 	}
 }
 
@@ -114,7 +115,7 @@ func TestDiscardFinalizationRecoversOnPostgresIntegration(t *testing.T) {
 	defer cancel()
 	st, err := storepg.Open(ctx, databaseURL)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	defer st.Close()
 	suffix := core.NewTaskID()
@@ -122,7 +123,7 @@ func TestDiscardFinalizationRecoversOnPostgresIntegration(t *testing.T) {
 	cfg := dispatchRaceConfig(workspace)
 	actorCtx := store.WithActor(ctx, store.Actor{ID: "operator", Role: core.ActorHuman})
 	if _, err = st.CreateWorkspace(actorCtx, workspace, "Log queue discard "+suffix, cfg); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	taskCtx := store.WithWorkspace(ctx, workspace)
 	task := core.Task{
@@ -131,35 +132,35 @@ func TestDiscardFinalizationRecoversOnPostgresIntegration(t *testing.T) {
 		State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(),
 	}
 	if err = st.CreateTask(taskCtx, task); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	kind := queue.DispatchTaskArgs{}.Kind()
 	stream := logqueue.StreamFor(kind, task.ID)
 	claimedAt := time.Now().UTC().Add(-2 * time.Hour)
 	if _, err = logqueue.Enqueue(ctx, st.Log(), workspace, kind, task.ID, queue.DispatchTaskArgs{WorkspaceID: workspace, TaskID: task.ID}, queue.DispatchTaskMaxAttempts, claimedAt); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	enqueued, err := logqueue.Load(ctx, st.Log(), workspace, stream)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	claim, err := json.Marshal(map[string]any{"attempt": queue.DispatchTaskMaxAttempts, "worker": "dead", "claimed_at": claimedAt})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	if _, err = st.Log().Append(ctx, workspace, stream, enqueued.Head, []eventlog.NewEvent{{Kind: logqueue.KindClaimed, Payload: claim, At: claimedAt}}); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	flaky := &flakyStore{Store: st, getTaskID: task.ID}
 	flaky.getTask.Store(1)
 	runtime := logqueue.NewRuntime(st.Log(), logqueue.Options{
-		Workspaces: []string{workspace}, RescueStuckAfter: time.Hour, WorkerID: "test-" + suffix, Logf: t.Logf,
+		Workspaces: []string{workspace}, RescueStuckAfter: time.Hour, WorkerID: "test-" + suffix, Logf: func(string, ...any) {},
 	})
 	for _, registration := range New(flaky, cfg, nil).Registrations(&ShutdownMarker{}) {
 		runtime.Register(registration)
 	}
 	if err = runtime.Start(store.WithActor(context.Background(), store.SystemActor())); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	defer func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -169,21 +170,21 @@ func TestDiscardFinalizationRecoversOnPostgresIntegration(t *testing.T) {
 	for {
 		job, loadErr := logqueue.Load(ctx, st.Log(), workspace, stream)
 		if loadErr != nil {
-			t.Fatal(loadErr)
+			t.Fatal("this step returned an error")
 		}
 		current, getErr := st.GetTask(taskCtx, task.ID)
 		if getErr != nil {
-			t.Fatal(getErr)
+			t.Fatal("this step returned an error")
 		}
 		if job.State == logqueue.StateDiscarded && current.State == core.TaskParked {
 			if job.Generation != enqueued.Generation {
-				t.Fatalf("job=%+v started a newer generation", job)
+				t.Fatalf("job generation=%d started a newer generation", job.Generation)
 			}
 			break
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("not finalized: job=%+v task state=%s", job, current.State)
+			t.Fatalf("not finalized: job state=%s attempt=%d task state=%s", job.State, job.Attempt, current.State)
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
@@ -191,11 +192,11 @@ func TestDiscardFinalizationRecoversOnPostgresIntegration(t *testing.T) {
 		t.Fatal("the failure was not injected")
 	}
 	if count, countErr := st.CountEvents(taskCtx, task.ID, "dispatch.failed"); countErr != nil || count != 1 {
-		t.Fatalf("dispatch.failed=%d err=%v", count, countErr)
+		t.Fatalf("dispatch.failed=%d failed=%t", count, countErr != nil)
 	}
 	events, err := st.ListEvents(taskCtx, task.ID)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	finals := 0
 	for _, event := range events {
@@ -215,12 +216,12 @@ func jobIndexPool(t *testing.T, databaseURL, prefix, schema string, tracer pgx.Q
 	if schema == "" {
 		admin, err := pgxpool.New(t.Context(), databaseURL)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("this step returned an error")
 		}
 		t.Cleanup(admin.Close)
 		schema = prefix + "_" + strings.ReplaceAll(core.NewTaskID(), "-", "_")
 		if _, err = admin.Exec(t.Context(), "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
-			t.Fatal(err)
+			t.Fatal("this step returned an error")
 		}
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -230,23 +231,26 @@ func jobIndexPool(t *testing.T, databaseURL, prefix, schema string, tracer pgx.Q
 	}
 	config, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	config.ConnConfig.RuntimeParams["search_path"] = schema
 	config.ConnConfig.Tracer = tracer
 	pool, err := pgxpool.NewWithConfig(t.Context(), config)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	t.Cleanup(pool.Close)
 	return pool, schema
 }
 
-// statement is one traced query: its SQL, arguments, and rows returned.
+// statement is one traced query: its SQL, arguments, rows returned, and
+// the time it started, so a statement that starts early and ends late is
+// still seen as early.
 type statement struct {
-	sql  string
-	args []any
-	rows int64
+	sql     string
+	args    []any
+	rows    int64
+	started time.Time
 }
 
 // statementTracer records every statement a pool runs, with the row count
@@ -258,15 +262,20 @@ type statementTracer struct {
 
 type traceStartKey struct{}
 
+type traceStart struct {
+	data pgx.TraceQueryStartData
+	at   time.Time
+}
+
 func (s *statementTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	return context.WithValue(ctx, traceStartKey{}, data)
+	return context.WithValue(ctx, traceStartKey{}, traceStart{data: data, at: time.Now()})
 }
 
 func (s *statementTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
-	start, _ := ctx.Value(traceStartKey{}).(pgx.TraceQueryStartData)
+	start, _ := ctx.Value(traceStartKey{}).(traceStart)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.list = append(s.list, statement{sql: start.SQL, args: start.Args, rows: data.CommandTag.RowsAffected()})
+	s.list = append(s.list, statement{sql: start.data.SQL, args: start.data.Args, rows: data.CommandTag.RowsAffected(), started: start.at})
 }
 
 func (s *statementTracer) take() []statement {
@@ -352,7 +361,7 @@ func TestRuntimeStartReadsOnlyUnfinishedJobsIntegration(t *testing.T) {
 	// enough; the migration fill itself is covered by
 	// TestMigration155FillsJobIndexIntegration.
 	if err := pglog.EnsureSchema(ctx, setup); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	ws := "job-index-" + core.NewTaskID()
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -366,22 +375,22 @@ SELECT $1, (g - 1) * 2 + v, 'job/finished:' || g, v,
               ELSE jsonb_build_object('attempt', 1) END,
        $2
 FROM generate_series(1, $3::integer) AS g, generate_series(1, 2) AS v`, ws, now.Add(-time.Hour), finished); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	if _, err := setup.Exec(ctx, `
 INSERT INTO event_log_streams (workspace_id, stream_id, version)
 SELECT $1, 'job/finished:' || g, 2 FROM generate_series(1, $2::integer) AS g`, ws, finished); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	if _, err := setup.Exec(ctx, `INSERT INTO event_log_positions (workspace_id, position) VALUES ($1, $2)`, ws, finished*2); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	t.Logf("seeded in %s", time.Since(seedStarted).Round(time.Millisecond))
 	fillStarted := time.Now()
 	filled, err := pglog.FillJobIndex(ctx, setup)
 	t.Logf("filled in %s", time.Since(fillStarted).Round(time.Millisecond))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	if filled < finished {
 		t.Fatalf("fill folded %d streams, want at least %d", filled, finished)
@@ -395,10 +404,10 @@ SELECT $1, 'job/finished:' || g, 2 FROM generate_series(1, $2::integer) AS g`, w
 		t.Helper()
 		raw, err := json.Marshal(payload)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("this step returned an error")
 		}
 		if _, err := log.Append(ctx, ws, jobindex.StreamFor("demo", key), expected, []eventlog.NewEvent{{Kind: kind, ActorID: "test", ActorRole: "system", Payload: raw}}); err != nil {
-			t.Fatal(err)
+			t.Fatal("this step returned an error")
 		}
 	}
 	enqueue := func(key string, expected eventlog.Version) {
@@ -426,7 +435,7 @@ SELECT $1, 'job/finished:' || g, 2 FROM generate_series(1, $2::integer) AS g`, w
 	const currentGenerationEvents = 7
 	var head int64
 	if err := setup.QueryRow(ctx, `SELECT position FROM event_log_positions WHERE workspace_id = $1`, ws).Scan(&head); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 
 	// First start: no handler, so the load is all that reads.
@@ -444,7 +453,7 @@ SELECT $1, 'job/finished:' || g, 2 FROM generate_series(1, $2::integer) AS g`, w
 	started := time.Now()
 	rt := logqueue.NewRuntime(daemonLog, logqueue.Options{Workspaces: []string{ws}, Logf: logf})
 	if err := rt.Start(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	var line string
 	select {
@@ -459,7 +468,7 @@ SELECT $1, 'job/finished:' || g, 2 FROM generate_series(1, $2::integer) AS g`, w
 	}
 	stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	if err := rt.Stop(stopCtx); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	cancel()
 	reads := classify(tracer.take())
@@ -479,7 +488,7 @@ SELECT $1, 'job/finished:' || g, 2 FROM generate_series(1, $2::integer) AS g`, w
 		t.Fatalf("tails: %d from %d returned %d rows, want tails from the head %d returning no row", reads.tails, reads.firstTailFrom, reads.tailRows, head)
 	}
 	if len(reads.otherEventReads) != 0 {
-		t.Fatalf("unexpected event_log reads: %v", reads.otherEventReads)
+		t.Fatalf("unexpected event_log reads: %d", len(reads.otherEventReads))
 	}
 	for stream := range reads.streamsRead {
 		if !unfinished[stream] {
@@ -496,7 +505,7 @@ SELECT $1, 'job/finished:' || g, 2 FROM generate_series(1, $2::integer) AS g`, w
 		return nil
 	}, RetryDelay: func(int) time.Duration { return 10 * time.Millisecond }})
 	if err := rt.Start(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatal("this step returned an error")
 	}
 	t.Cleanup(func() {
 		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -524,4 +533,189 @@ func tracerSnapshot(tracer *statementTracer) []statement {
 	tracer.mu.Lock()
 	defer tracer.mu.Unlock()
 	return append([]statement(nil), tracer.list...)
+}
+
+// TestEmailSendScheduledFirstRunIsQuietUntilDueIntegration: on PostgreSQL an
+// email_send job enqueued with a later first run is stored scheduled, in its
+// stream and in its job index row. Once the runtime's one catch-up for the
+// enqueue arms the alarm at the first run, the runtime starts no statement
+// until that time, no claim either, and the registered email worker sends at
+// the first run, within the five-second budget, and completes the job
+// (feature-email-and-operator-notifications, Change;
+// component-email-delivery invariant 8; req-quiet-idle-runtime REQ-1,
+// AC-2.4). The enqueue's own statements, the start reads, and the catch-up
+// are not idle time. Failure messages hold counts, states, and durations only.
+func TestEmailSendScheduledFirstRunIsQuietUntilDueIntegration(t *testing.T) {
+	const lead = 4 * time.Second
+	databaseURL := dispatchIntegrationDatabaseURL(t)
+	setup, schema := jobIndexPool(t, databaseURL, "email_send_scheduled", "", nil)
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	if err := pglog.EnsureSchema(ctx, setup); err != nil {
+		t.Fatal("event log schema setup failed")
+	}
+	ws := "email-" + core.NewTaskID()
+	hub := changes.NewHub()
+	tracer := &statementTracer{}
+	traced, _ := jobIndexPool(t, databaseURL, "", schema, tracer)
+	// The setup log and the daemon log share one notice hub, as one daemon's
+	// store and runtime do; only the daemon's pool is traced.
+	setupLog := logqueue.Notify(pglog.New(setup), hub)
+	daemonLog := logqueue.Notify(pglog.New(traced), hub)
+
+	sent := make(chan time.Time, 4)
+	sender := &fakeSender{onSend: func() { sent <- time.Now() }}
+	d := &Dispatcher{MailSender: sender, emailLogf: func(string, ...any) {}}
+	var email *queue.Registration
+	for _, registration := range d.Registrations(&ShutdownMarker{}) {
+		if registration.Kind == (queue.EmailSendArgs{}).Kind() {
+			email = &registration
+		}
+	}
+	if email == nil {
+		t.Fatal("no email_send registration")
+	}
+	// The deadline source sends a real statement on the traced pool, as the
+	// daemon's store does, and stores no deadline.
+	var deadlineReads atomic.Int32
+	deadlines := func(ctx context.Context, _ string, _ time.Time) (time.Time, bool, error) {
+		deadlineReads.Add(1)
+		var next *time.Time
+		if err := traced.QueryRow(ctx, `SELECT NULL::timestamptz`).Scan(&next); err != nil {
+			return time.Time{}, false, err
+		}
+		return time.Time{}, false, nil
+	}
+	var runtimeLines atomic.Int32
+	rt := logqueue.NewRuntime(daemonLog, logqueue.Options{
+		Workspaces: []string{ws}, WorkerID: "test", Changes: hub, Deadlines: deadlines,
+		Logf: func(string, ...any) { runtimeLines.Add(1) },
+	})
+	rt.Register(*email)
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal("runtime did not start")
+	}
+	t.Cleanup(func() {
+		stop, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = rt.StopAndCancel(stop)
+	})
+	// settle waits until the traced pool starts no new statement for 300ms.
+	settle := func(what string) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		last := len(tracerSnapshot(tracer))
+		for quiet := 0; quiet < 3; {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: the runtime did not settle", what)
+			}
+			time.Sleep(100 * time.Millisecond)
+			if now := len(tracerSnapshot(tracer)); now == last {
+				quiet++
+			} else {
+				last, quiet = now, 0
+			}
+		}
+	}
+	waitStart := time.Now().Add(10 * time.Second)
+	for classify(tracerSnapshot(tracer)).tails == 0 || deadlineReads.Load() == 0 {
+		if time.Now().After(waitStart) {
+			t.Fatal("the runtime did not catch up and fire at start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	settle("start")
+
+	args := queue.EmailSendArgs{
+		WorkspaceID: ws, IdempotencyKey: "scheduled-" + core.NewTaskID(), To: "person@example.test", Subject: "subject", Text: "text",
+	}
+	enqueuedAt := time.Now().UTC()
+	due := enqueuedAt.Add(lead)
+	inserted, err := logqueue.EnqueueAt(ctx, setupLog, ws, args.Kind(), args.UniqueKey(), args, queue.EmailSendMaxAttempts, enqueuedAt, due)
+	if err != nil || !inserted {
+		t.Fatalf("enqueue inserted=%t failed=%t", inserted, err != nil)
+	}
+	stream := logqueue.StreamFor(args.Kind(), args.UniqueKey())
+	job, err := logqueue.Load(ctx, setupLog, ws, stream)
+	if err != nil {
+		t.Fatal("job stream did not load")
+	}
+	firstRun := job.ScheduledAt
+	if job.State != logqueue.StateScheduled || job.Attempt != 0 || job.MaxAttempts != queue.EmailSendMaxAttempts || firstRun.Before(due) || firstRun.Sub(due) >= time.Microsecond {
+		t.Fatalf("stream fold state=%s attempt=%d max=%d first run offset=%s", job.State, job.Attempt, job.MaxAttempts, firstRun.Sub(due))
+	}
+	row, found, err := pglog.New(setup).JobIndexRow(ctx, ws, stream)
+	if err != nil || !found || row.State != logqueue.StateScheduled || !row.NextAt.Equal(firstRun) {
+		t.Fatalf("index row found=%t state=%s next_at_matches=%t", found, row.State, row.NextAt.Equal(firstRun))
+	}
+
+	// The enqueue's one catch-up folds the job and arms the alarm at its
+	// first run. The baseline needs enough lead time before the first run.
+	for {
+		if at, armed := rt.AlarmTarget(ws); armed && at.Equal(firstRun) {
+			break
+		}
+		if time.Until(firstRun) < time.Second {
+			t.Fatalf("the alarm did not arm at the first run with %s of lead time left", time.Until(firstRun).Round(time.Millisecond))
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	settle("enqueue catch-up")
+	baseline := time.Now()
+	if time.Until(firstRun) < 500*time.Millisecond {
+		t.Fatalf("only %s of lead time left after the baseline", time.Until(firstRun).Round(time.Millisecond))
+	}
+	time.Sleep(time.Until(firstRun.Add(-200 * time.Millisecond)))
+	select {
+	case <-sent:
+		t.Fatal("the email was sent before its first run")
+	default:
+	}
+
+	select {
+	case at := <-sent:
+		if at.Before(firstRun) {
+			t.Fatalf("the email was sent %s before its first run", firstRun.Sub(at))
+		}
+		if late := at.Sub(firstRun); late > 5*time.Second {
+			t.Fatalf("the email was sent %s after its first run; the budget is 5s", late)
+		}
+	case <-time.After(time.Until(firstRun) + 6*time.Second):
+		t.Fatal("the email was never sent")
+	}
+	completeBy := time.Now().Add(10 * time.Second)
+	for {
+		job, err = logqueue.Load(ctx, setupLog, ws, stream)
+		if err != nil {
+			t.Fatal("job stream did not load")
+		}
+		if job.State == logqueue.StateCompleted {
+			break
+		}
+		if time.Now().After(completeBy) {
+			t.Fatalf("job state=%s, want completed", job.State)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if job.Attempt != 1 || job.Generation != 1 || len(sender.sent()) != 1 {
+		t.Fatalf("attempt=%d generation=%d sends=%d, want 1, 1, and 1", job.Attempt, job.Generation, len(sender.sent()))
+	}
+	// No runtime statement started between the baseline and the first run.
+	early, claims := 0, 0
+	for _, st := range tracerSnapshot(tracer) {
+		if st.started.Before(baseline) {
+			continue
+		}
+		if st.started.Before(firstRun) {
+			early++
+		}
+		if strings.Contains(st.sql, "INSERT INTO event_log (") {
+			claims++
+		}
+	}
+	if early != 0 {
+		t.Fatalf("the runtime started %d statements while the job waited", early)
+	}
+	if claims == 0 {
+		t.Fatal("the runtime appended no claim at the first run")
+	}
 }
