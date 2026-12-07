@@ -1,0 +1,162 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// notificationDigestSourceKey is the exact (user_id, source_event_key) pair
+// that identifies one digest entry (component-operator-notifications
+// invariant 8).
+type notificationDigestSourceKey struct{ userID, sourceEventKey string }
+
+// notificationState holds the notification tables of the volatile backend.
+// Every read and write holds the memory mutex.
+type notificationState struct {
+	preferences map[string]NotificationPreferences
+	entries     map[string]NotificationDigestEntry
+	sources     map[notificationDigestSourceKey]string
+}
+
+func newNotificationState() notificationState {
+	return notificationState{
+		preferences: map[string]NotificationPreferences{},
+		entries:     map[string]NotificationDigestEntry{},
+		sources:     map[notificationDigestSourceKey]string{},
+	}
+}
+
+// GetNotificationPreferences implements NotificationStore. A person with no
+// saved set reads the zero-value set and nothing is written.
+func (m *volatileMemory) GetNotificationPreferences(_ context.Context, userID string) (NotificationPreferences, error) {
+	if err := RequireNotificationUser(userID); err != nil {
+		return NotificationPreferences{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return CloneNotificationPreferences(m.notificationState.preferences[userID]), nil
+}
+
+// PutNotificationPreferences implements NotificationStore. The memory mutex
+// covers the version check and the replacement, so concurrent writers
+// serialize and exactly one writer of a version succeeds
+// (component-operator-notifications invariant 3).
+func (m *volatileMemory) PutNotificationPreferences(_ context.Context, userID string, expectedVersion int64, prefs NotificationPreferences) (NotificationPreferences, error) {
+	if err := RequireNotificationUser(userID); err != nil {
+		return NotificationPreferences{}, err
+	}
+	if err := RequireNotificationVersion(expectedVersion); err != nil {
+		return NotificationPreferences{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.notificationState.preferences[userID]
+	if current.Version != expectedVersion {
+		return NotificationPreferences{}, ErrVersionConflict
+	}
+	saved, err := SavedNotificationPreferences(prefs, current.Version+1, time.Now())
+	if err != nil {
+		return NotificationPreferences{}, err
+	}
+	m.notificationState.preferences[userID] = saved
+	return CloneNotificationPreferences(saved), nil
+}
+
+// InsertNotificationDigestEntry implements NotificationStore. The exact
+// user and source pair decides a duplicate. An ID that another entry
+// already holds is an error, not a duplicate.
+func (m *volatileMemory) InsertNotificationDigestEntry(_ context.Context, entry NotificationDigestEntry) (bool, error) {
+	prepared, err := PrepareNotificationDigestEntry(entry)
+	if err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := &m.notificationState
+	source := notificationDigestSourceKey{prepared.UserID, prepared.SourceEventKey}
+	if _, exists := state.sources[source]; exists {
+		return false, nil
+	}
+	if _, taken := state.entries[prepared.ID]; taken {
+		return false, fmt.Errorf("digest entry ID %s is already in use", prepared.ID)
+	}
+	state.entries[prepared.ID] = prepared
+	state.sources[source] = prepared.ID
+	return true, nil
+}
+
+// ListDueNotificationDigestEntries implements NotificationStore.
+func (m *volatileMemory) ListDueNotificationDigestEntries(_ context.Context, userID string, now time.Time) ([]NotificationDigestEntry, error) {
+	if err := RequireNotificationUser(userID); err != nil {
+		return nil, err
+	}
+	now = NotificationTime(now)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var due []NotificationDigestEntry
+	for _, entry := range m.notificationState.entries {
+		if entry.UserID == userID && entry.DeliveredAt == nil && !entry.DeliverAfter.After(now) {
+			due = append(due, CloneNotificationDigestEntry(entry))
+		}
+	}
+	slices.SortFunc(due, func(a, b NotificationDigestEntry) int {
+		if c := a.DeliverAfter.Compare(b.DeliverAfter); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return due, nil
+}
+
+// MarkNotificationDigestEntriesDelivered implements NotificationStore. One
+// mutex hold checks and marks, so overlapping callers receive disjoint IDs.
+func (m *volatileMemory) MarkNotificationDigestEntriesDelivered(_ context.Context, userID string, entryIDs []string, deliveredAt time.Time) ([]string, error) {
+	if err := RequireNotificationUser(userID); err != nil {
+		return nil, err
+	}
+	ids := NotificationDigestEntryIDs(entryIDs)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	at := NotificationTime(deliveredAt)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var marked []string
+	for _, id := range ids {
+		entry, ok := m.notificationState.entries[id]
+		if !ok || entry.UserID != userID || entry.DeliveredAt != nil {
+			continue
+		}
+		delivered := at
+		entry.DeliveredAt = &delivered
+		m.notificationState.entries[id] = entry
+		marked = append(marked, id)
+	}
+	return marked, nil
+}
+
+// ListNotificationRecipients implements NotificationStore: the workspace's
+// bound members whose accounts are active, ordered by user ID.
+func (m *volatileMemory) ListNotificationRecipients(_ context.Context, workspaceID string) ([]NotificationRecipient, error) {
+	if strings.TrimSpace(workspaceID) == "" {
+		return nil, ErrWorkspaceRequired
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var recipients []NotificationRecipient
+	for key, binding := range m.memberships {
+		if key.workspace != workspaceID {
+			continue
+		}
+		user, ok := m.users[key.id]
+		if !ok || user.Status != "active" {
+			continue
+		}
+		recipients = append(recipients, NotificationRecipient{UserID: key.id, Email: user.Email, Role: binding.Role})
+	}
+	slices.SortFunc(recipients, func(a, b NotificationRecipient) int { return strings.Compare(a.UserID, b.UserID) })
+	return recipients, nil
+}

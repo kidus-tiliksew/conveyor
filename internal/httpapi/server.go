@@ -177,7 +177,10 @@ type Server struct {
 	// StagePreferences is the backend's stage preference store. Only the
 	// component's own handlers in stage_preferences*.go and
 	// mcp_stage_preferences*.go reach it (component-stage-preferences).
-	StagePreferences    store.StagePreferenceStore
+	StagePreferences store.StagePreferenceStore
+	// Notifications is the backend's notification preference store
+	// (component-operator-notifications).
+	Notifications       store.NotificationStore
 	PersonalTokens      store.PersonalAccessTokenStore
 	WorkspaceGitHubApps store.WorkspaceGitHubAppStore
 	GitHubApps          *github.AppClient
@@ -268,6 +271,9 @@ func NewServer(s store.Store) *Server {
 	}
 	if preferences, ok := s.(store.StagePreferenceStore); ok {
 		server.StagePreferences = preferences
+	}
+	if notifications, ok := s.(store.NotificationStore); ok {
+		server.Notifications = notifications
 	}
 	if tokens, ok := s.(store.PersonalAccessTokenStore); ok {
 		server.PersonalTokens = tokens
@@ -375,6 +381,11 @@ func (s *Server) Handler() http.Handler {
 		// a personal access token (component-stage-preferences; DEC-116(2)).
 		r.With(s.requireSelfServiceCredential).Get("/me/stage-preferences", s.getStagePreferences)
 		r.With(s.requireSelfServiceCredential).Put("/me/stage-preferences", s.putStagePreferences)
+		// One global notification preference set per person, read and
+		// replaced with a dashboard session or a personal access token
+		// (component-operator-notifications invariant 1).
+		r.With(s.requireSelfServiceCredential).Get("/me/notifications", s.getNotificationPreferences)
+		r.With(s.requireSelfServiceCredential).Put("/me/notifications", s.putNotificationPreferences)
 		// Instance administration (DEC-75(2), DEC-75(5)): only the deployment
 		// marker owner's own user credential reaches account provisioning;
 		// every other authenticated human, a workspace operator included, gets

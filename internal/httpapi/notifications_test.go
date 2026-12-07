@@ -1,0 +1,551 @@
+package httpapi
+
+// REST routes for notification preferences (req-operator-notifications
+// AC-1.1 to AC-1.4, AC-2.4; component-operator-notifications invariants 1 to
+// 4; DEC-105(1), (3)). Every failure message holds a fixed label, a status
+// code, a count, or a boolean. No message prints a body or an error text.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+const (
+	notificationPath       = "/v1/me/notifications"
+	notificationOwnerToken = "notifications-owner-token"
+	notificationOrigin     = "http://example.com"
+)
+
+// notificationHarness serves the real router over a volatile backend. The
+// owner is an operator of alpha and beta. The member is a viewer of alpha
+// and a maintainer of beta. Nobody but the owner's own grant reaches gamma,
+// where only the member is bound. The loner has no membership.
+type notificationHarness struct {
+	t                       *testing.T
+	st                      store.Backend
+	server                  *Server
+	owner, member, loner    core.IdentityUser
+	memberToken, lonerToken string
+	ownerSession            string
+	ownerCtx                context.Context
+	mail                    *countingMailSender
+}
+
+// countingMailSender is the merged sender interface with a fake that sends
+// nothing and counts each call, so no production mail leaves a test.
+type countingMailSender struct{ sends atomic.Int64 }
+
+func (s *countingMailSender) Send(context.Context, mailer.Message) (mailer.Receipt, error) {
+	s.sends.Add(1)
+	return mailer.Receipt{}, errors.New("test sender sends nothing")
+}
+
+func newNotificationHarness(t *testing.T) *notificationHarness {
+	t.Helper()
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	system := store.WithActor(t.Context(), store.SystemActor())
+	must := func(label string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("harness: %s failed", label)
+		}
+	}
+	for _, workspace := range []string{"alpha", "beta", "gamma"} {
+		_, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(system, workspace), &config.Config{Workspace: workspace})
+		must("bootstrap workspace", err)
+	}
+	_, err := st.BootstrapIdentity(system, config.FirstOperatorIdentity{OrganizationName: "Notifications", Email: "owner@example.test", DisplayName: "Owner"}, notificationOwnerToken)
+	must("bootstrap identity", err)
+	owner, err := st.VerifyPersonalAccessToken(system, notificationOwnerToken)
+	must("verify owner token", err)
+	ownerCtx := store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "owner", OwnerUserID: owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}),
+		store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	member, err := st.ProvisionIdentityUser(ownerCtx, "member@example.test", "Member")
+	must("provision member", err)
+	loner, err := st.ProvisionIdentityUser(ownerCtx, "loner@example.test", "Loner")
+	must("provision loner", err)
+	for _, grant := range []struct {
+		email, workspace string
+		role             core.WorkspaceRole
+	}{
+		{owner.Email, "alpha", core.WorkspaceRoleOperator}, {owner.Email, "beta", core.WorkspaceRoleOperator},
+		{member.Email, "alpha", core.WorkspaceRoleViewer}, {member.Email, "beta", core.WorkspaceRoleMaintainer},
+		{member.Email, "gamma", core.WorkspaceRoleViewer},
+	} {
+		_, err := st.GrantWorkspaceRole(ownerCtx, grant.email, grant.workspace, grant.role)
+		must("grant role", err)
+	}
+	token := func(user core.IdentityUser) string {
+		issued, err := st.IssueOwnPersonalAccessToken(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, "notifications test")
+		must("issue token", err)
+		return issued.Value
+	}
+	link, err := st.IssueSignInLink(system, owner.Email)
+	must("issue sign-in link", err)
+	session, _, err := st.RedeemSignInLink(system, link.Value)
+	must("redeem sign-in link", err)
+	server := NewServer(st)
+	server.Workspaces = st
+	server.ConfigStore = st
+	mail := &countingMailSender{}
+	t.Cleanup(func() {
+		if n := mail.sends.Load(); n != 0 {
+			t.Errorf("a notification preference route sent mail: count=%d", n)
+		}
+	})
+	return &notificationHarness{t: t, st: st, server: server, owner: owner, member: member, loner: loner,
+		memberToken: token(member), lonerToken: token(loner), ownerSession: session.Value, ownerCtx: ownerCtx, mail: mail}
+}
+
+type notificationRequest struct {
+	method, body, token, session, query string
+	header                              map[string]string
+}
+
+func (h *notificationHarness) call(r notificationRequest) *httptest.ResponseRecorder {
+	h.t.Helper()
+	request := httptest.NewRequest(r.method, notificationPath+r.query, strings.NewReader(r.body))
+	if r.token != "" {
+		request.Header.Set("Authorization", "Bearer "+r.token)
+	}
+	if r.session != "" {
+		request.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: r.session})
+	}
+	request.Header.Set("Content-Type", "application/json")
+	for key, value := range r.header {
+		request.Header.Set(key, value)
+	}
+	response := httptest.NewRecorder()
+	h.server.Handler().ServeHTTP(response, request)
+	return response
+}
+
+func (h *notificationHarness) get(token string) notificationPreferencesJSON {
+	h.t.Helper()
+	return h.decode("GET", h.call(notificationRequest{method: http.MethodGet, token: token}))
+}
+
+func (h *notificationHarness) put(token, ifMatch, body string) *httptest.ResponseRecorder {
+	h.t.Helper()
+	return h.call(notificationRequest{method: http.MethodPut, token: token, body: body, header: map[string]string{"If-Match": ifMatch}})
+}
+
+func (h *notificationHarness) decode(label string, response *httptest.ResponseRecorder) notificationPreferencesJSON {
+	h.t.Helper()
+	if response.Code != http.StatusOK {
+		h.t.Fatalf("%s: status=%d, want 200", label, response.Code)
+	}
+	var body notificationPreferencesJSON
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		h.t.Fatalf("%s: the response is not the preference JSON", label)
+	}
+	if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("ETag") != `"`+notificationVersionText(body.Version)+`"` {
+		h.t.Fatalf("%s: no-store=%t etag matches version=%t", label, response.Header().Get("Cache-Control") == "no-store", response.Header().Get("ETag") == `"`+notificationVersionText(body.Version)+`"`)
+	}
+	return body
+}
+
+// storedVersion reads the stored version directly, so a test can prove a
+// refused request wrote nothing.
+func (h *notificationHarness) storedVersion(userID string) int64 {
+	h.t.Helper()
+	prefs, err := h.st.GetNotificationPreferences(h.t.Context(), userID)
+	if err != nil {
+		h.t.Fatal("read the stored set failed")
+	}
+	return prefs.Version
+}
+
+func notificationVersionText(v int64) string { return strconv.FormatInt(v, 10) }
+
+func notificationBody(overrides string) string {
+	return `{"categories":{"approvals":"digest","failures":"immediate","proposals":"off","feedback":"off","completions":"immediate"},` +
+		`"default_task_scope":"assigned_to_me","digest":{"cadence":"hourly","utc_hour":17},"workspace_task_scopes":` + overrides + `}`
+}
+
+var (
+	operatorDefaults   = notificationCategoriesJSON{Approvals: "immediate", Failures: "immediate", Proposals: "digest", Feedback: "digest", Completions: "off"}
+	maintainerDefaults = notificationCategoriesJSON{Approvals: "immediate", Failures: "immediate", Proposals: "off", Feedback: "digest", Completions: "off"}
+	allOff             = notificationCategoriesJSON{Approvals: "off", Failures: "off", Proposals: "off", Feedback: "off", Completions: "off"}
+	savedCategories    = notificationCategoriesJSON{Approvals: "digest", Failures: "immediate", Proposals: "off", Feedback: "off", Completions: "immediate"}
+)
+
+// TestNotificationRESTUnsavedDefaults covers AC-1.2 and the Public surfaces
+// before the first save: version 0, role defaults per workspace, global
+// defaults over every workspace, and all off with no membership.
+func TestNotificationRESTUnsavedDefaults(t *testing.T) {
+	h := newNotificationHarness(t)
+	raw := h.call(notificationRequest{method: http.MethodGet, token: notificationOwnerToken})
+	var shape map[string]any
+	if err := json.Unmarshal(raw.Body.Bytes(), &shape); err != nil || shape["updated_at"] != nil || shape["saved"] != false {
+		t.Fatalf("owner unsaved: updated_at null=%t saved false=%t", shape["updated_at"] == nil, shape["saved"] == false)
+	}
+	if scopes, ok := shape["workspace_task_scopes"].(map[string]any); !ok || len(scopes) != 0 {
+		t.Fatal("owner unsaved: workspace_task_scopes must be an empty object")
+	}
+	owner := h.decode("owner unsaved", raw)
+	if owner.Version != 0 || owner.Saved || owner.MailConfigured || owner.Categories != operatorDefaults || owner.DefaultTaskScope != "all" ||
+		owner.Digest != (notificationDigestJSON{Cadence: "daily", UTCHour: 9}) || len(owner.Workspaces) != 2 {
+		t.Fatalf("owner unsaved: version=%d defaults=%t workspaces=%d", owner.Version, owner.Categories == operatorDefaults, len(owner.Workspaces))
+	}
+	for _, workspace := range owner.Workspaces {
+		if workspace.Role != "operator" || workspace.EffectiveCategories != operatorDefaults || workspace.Name == "" {
+			t.Fatalf("owner unsaved: workspace operator=%t defaults=%t", workspace.Role == "operator", workspace.EffectiveCategories == operatorDefaults)
+		}
+	}
+
+	// The member's global categories take each default that any workspace
+	// grants. Each workspace keeps its own.
+	member := h.get(h.memberToken)
+	if member.Categories != maintainerDefaults || len(member.Workspaces) != 3 {
+		t.Fatalf("member unsaved: global maintainer defaults=%t workspaces=%d", member.Categories == maintainerDefaults, len(member.Workspaces))
+	}
+	want := map[string]struct {
+		role       string
+		categories notificationCategoriesJSON
+	}{"alpha": {"viewer", allOff}, "beta": {"maintainer", maintainerDefaults}, "gamma": {"viewer", allOff}}
+	for _, workspace := range member.Workspaces {
+		if expected, ok := want[workspace.ID]; !ok || workspace.Role != expected.role || workspace.EffectiveCategories != expected.categories {
+			t.Fatalf("member unsaved: workspace known=%t role matches=%t categories match=%t", ok, workspace.Role == expected.role, workspace.EffectiveCategories == expected.categories)
+		}
+	}
+
+	// No active membership: every category is off and the list is empty.
+	raw = h.call(notificationRequest{method: http.MethodGet, token: h.lonerToken})
+	if err := json.Unmarshal(raw.Body.Bytes(), &shape); err != nil {
+		t.Fatal("loner unsaved: the response is not JSON")
+	}
+	if list, ok := shape["workspaces"].([]any); !ok || len(list) != 0 {
+		t.Fatal("loner unsaved: workspaces must be an empty array")
+	}
+	if loner := h.decode("loner unsaved", raw); loner.Categories != allOff {
+		t.Fatal("loner unsaved: categories must all be off")
+	}
+	if h.storedVersion(h.owner.ID) != 0 || h.storedVersion(h.member.ID) != 0 {
+		t.Fatal("a read wrote a preference set")
+	}
+}
+
+// TestNotificationRESTMailConfigured covers AC-2.4: the flag follows the
+// process's mail sender, and preferences stay readable and editable with
+// mail off and on. The fake sender sends nothing.
+func TestNotificationRESTMailConfigured(t *testing.T) {
+	h := newNotificationHarness(t)
+	if h.get(notificationOwnerToken).MailConfigured {
+		t.Fatal("mail off: mail_configured=true")
+	}
+	if saved := h.decode("save with mail off", h.put(notificationOwnerToken, "0", notificationBody(`{}`))); saved.MailConfigured || saved.Version != 1 {
+		t.Fatalf("save with mail off: mail_configured=%t version=%d", saved.MailConfigured, saved.Version)
+	}
+	h.server.MailSender = h.mail
+	if !h.get(notificationOwnerToken).MailConfigured {
+		t.Fatal("mail on: mail_configured=false")
+	}
+	if saved := h.decode("save with mail on", h.put(notificationOwnerToken, "1", notificationBody(`{}`))); !saved.MailConfigured || saved.Version != 2 {
+		t.Fatalf("save with mail on: mail_configured=%t version=%d", saved.MailConfigured, saved.Version)
+	}
+}
+
+// TestNotificationRESTReplacement covers AC-1.1 and AC-1.4: the first save
+// at version 0, the saved set across workspaces, a stale write, and a second
+// save that clears every override.
+func TestNotificationRESTReplacement(t *testing.T) {
+	h := newNotificationHarness(t)
+	saved := h.decode("first save", h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all"}`)))
+	if saved.Version != 1 || !saved.Saved || saved.UpdatedAt == nil || saved.Categories != savedCategories || saved.DefaultTaskScope != "assigned_to_me" ||
+		saved.Digest != (notificationDigestJSON{Cadence: "hourly", UTCHour: 17}) || saved.WorkspaceTaskScopes["alpha"] != "all" || len(saved.WorkspaceTaskScopes) != 1 {
+		t.Fatalf("first save: version=%d saved=%t categories match=%t", saved.Version, saved.Saved, saved.Categories == savedCategories)
+	}
+	at, err := time.Parse(time.RFC3339Nano, *saved.UpdatedAt)
+	if err != nil || !strings.HasSuffix(*saved.UpdatedAt, "Z") || at.IsZero() {
+		t.Fatal("first save: updated_at must be an RFC 3339 UTC time")
+	}
+	for _, workspace := range saved.Workspaces {
+		if workspace.EffectiveCategories != savedCategories {
+			t.Fatal("first save: a workspace does not use the saved categories")
+		}
+	}
+	if read := h.get(notificationOwnerToken); read.Version != 1 || read.UpdatedAt == nil || *read.UpdatedAt != *saved.UpdatedAt || read.Categories != savedCategories {
+		t.Fatalf("read after first save: version=%d same time=%t", read.Version, read.UpdatedAt != nil && *read.UpdatedAt == *saved.UpdatedAt)
+	}
+
+	stale := h.put(notificationOwnerToken, "0", notificationBody(`{}`))
+	requireNotificationError(t, "stale save", stale, http.StatusPreconditionFailed, "version_conflict")
+	if h.storedVersion(h.owner.ID) != 1 {
+		t.Fatal("a stale save wrote")
+	}
+
+	cleared := h.decode("second save", h.put(notificationOwnerToken, "1", notificationBody(`{}`)))
+	if cleared.Version != 2 || cleared.WorkspaceTaskScopes == nil || len(cleared.WorkspaceTaskScopes) != 0 {
+		t.Fatalf("second save: version=%d overrides=%d", cleared.Version, len(cleared.WorkspaceTaskScopes))
+	}
+}
+
+// requireNotificationError checks a refusal's status and JSON shape: 422
+// carries fields and no top-level message, and every other refusal carries
+// a message.
+func requireNotificationError(t *testing.T, label string, response *httptest.ResponseRecorder, status int, code string) map[string]any {
+	t.Helper()
+	var body map[string]any
+	if response.Code != status || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["error"] != code {
+		t.Fatalf("%s: status=%d want %d, code matches=%t", label, response.Code, status, body["error"] == code)
+	}
+	_, hasMessage := body["message"].(string)
+	fields, hasFields := body["fields"].([]any)
+	if status == http.StatusUnprocessableEntity {
+		if hasMessage || !hasFields || len(fields) != 1 {
+			t.Fatalf("%s: 422 has message=%t fields=%d", label, hasMessage, len(fields))
+		}
+		field, _ := fields[0].(map[string]any)
+		if _, ok := field["field"].(string); !ok {
+			t.Fatalf("%s: 422 field entry has no field name", label)
+		}
+		if message, ok := field["message"].(string); !ok || message == "" {
+			t.Fatalf("%s: 422 field entry has no message", label)
+		}
+	} else if !hasMessage || hasFields {
+		t.Fatalf("%s: has message=%t has fields=%t", label, hasMessage, hasFields)
+	}
+	return body
+}
+
+func refusedField(body map[string]any) string {
+	field, _ := body["fields"].([]any)[0].(map[string]any)
+	name, _ := field["field"].(string)
+	return name
+}
+
+// paddedBody returns a valid body padded with spaces to exactly size bytes.
+func paddedBody(size int) string {
+	body := notificationBody(`{}`)
+	return body[:len(body)-1] + strings.Repeat(" ", size-len(body)) + "}"
+}
+
+// TestNotificationRESTPreconditionsAndBodies covers AC-1.3, AC-1.4, and the
+// stage preference request rules in one table: If-Match forms, the 64 KiB
+// bound, missing fields, malformed JSON, and trailing data. Each refusal
+// writes nothing.
+func TestNotificationRESTPreconditionsAndBodies(t *testing.T) {
+	h := newNotificationHarness(t)
+	valid := notificationBody(`{}`)
+	cases := []struct {
+		label, ifMatch, body string
+		omitIfMatch          bool
+		status               int
+		code, field          string
+		version              int64
+	}{
+		{label: "missing If-Match", omitIfMatch: true, body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "blank If-Match", ifMatch: " ", body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "text If-Match", ifMatch: "latest", body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "negative If-Match", ifMatch: "-1", body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "fractional If-Match", ifMatch: "0.5", body: valid, status: http.StatusPreconditionRequired, code: "if_match_required"},
+		{label: "bare version 0", ifMatch: "0", body: valid, status: http.StatusOK, version: 1},
+		{label: "quoted version 1", ifMatch: `"1"`, body: valid, status: http.StatusOK, version: 2},
+		{label: "weak version 2", ifMatch: `W/"2"`, body: valid, status: http.StatusOK, version: 3},
+		{label: "stale version", ifMatch: "1", body: valid, status: http.StatusPreconditionFailed, code: "version_conflict"},
+		{label: "future version", ifMatch: "9", body: valid, status: http.StatusPreconditionFailed, code: "version_conflict"},
+		{label: "body at 64 KiB", ifMatch: "3", body: paddedBody(64 << 10), status: http.StatusOK, version: 4},
+		{label: "body over 64 KiB", ifMatch: "4", body: paddedBody(64<<10 + 1), status: http.StatusRequestEntityTooLarge, code: "body_too_large"},
+		{label: "missing categories", ifMatch: "4", body: `{"default_task_scope":"all","digest":{"cadence":"daily","utc_hour":9},"workspace_task_scopes":{}}`, status: http.StatusUnprocessableEntity, code: "validation_failed", field: "categories"},
+		{label: "missing digest hour", ifMatch: "4", body: strings.Replace(valid, `,"utc_hour":17`, ``, 1), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "digest.utc_hour"},
+		{label: "hour out of range", ifMatch: "4", body: strings.Replace(valid, `"utc_hour":17`, `"utc_hour":24`, 1), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "digest.utc_hour"},
+		{label: "unknown mode", ifMatch: "4", body: strings.Replace(valid, `"approvals":"digest"`, `"approvals":"weekly"`, 1), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "categories.approvals"},
+		{label: "malformed JSON", ifMatch: "4", body: `{"categories":`, status: http.StatusUnprocessableEntity, code: "validation_failed", field: "body"},
+		{label: "empty body", ifMatch: "4", body: ``, status: http.StatusUnprocessableEntity, code: "validation_failed", field: "body"},
+		{label: "trailing data", ifMatch: "4", body: valid + ` {}`, status: http.StatusUnprocessableEntity, code: "validation_failed", field: "body"},
+		{label: "repeated key", ifMatch: "4", body: strings.Replace(valid, `"default_task_scope":"assigned_to_me"`, `"default_task_scope":"all","default_task_scope":"assigned_to_me"`, 1), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "default_task_scope"},
+	}
+	for _, c := range cases {
+		header := map[string]string{"If-Match": c.ifMatch}
+		if c.omitIfMatch {
+			header = nil
+		}
+		before := h.storedVersion(h.owner.ID)
+		response := h.call(notificationRequest{method: http.MethodPut, token: notificationOwnerToken, body: c.body, header: header})
+		if c.status == http.StatusOK {
+			if got := h.decode(c.label, response); got.Version != c.version {
+				t.Fatalf("%s: version=%d want %d", c.label, got.Version, c.version)
+			}
+			continue
+		}
+		body := requireNotificationError(t, c.label, response, c.status, c.code)
+		if c.field != "" && refusedField(body) != c.field {
+			t.Fatalf("%s: the refusal names another field", c.label)
+		}
+		if after := h.storedVersion(h.owner.ID); after != before {
+			t.Fatalf("%s: a refused request wrote (version %d then %d)", c.label, before, after)
+		}
+	}
+}
+
+// TestNotificationRESTWorkspaceAccess covers AC-1.3 and invariant 2 for
+// overrides, and invariant 4 for role changes and removal.
+func TestNotificationRESTWorkspaceAccess(t *testing.T) {
+	h := newNotificationHarness(t)
+	for _, c := range []struct{ label, workspace string }{{"a workspace the owner is not bound to", "gamma"}, {"a workspace that does not exist", "nowhere"}} {
+		response := h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","`+c.workspace+`":"assigned_to_me"}`))
+		body := requireNotificationError(t, c.label, response, http.StatusUnprocessableEntity, "validation_failed")
+		if refusedField(body) != "workspace_task_scopes."+c.workspace {
+			t.Fatalf("%s: the refusal names another field", c.label)
+		}
+	}
+	if h.storedVersion(h.owner.ID) != 0 {
+		t.Fatal("a refused override wrote")
+	}
+	if saved := h.decode("member override", h.put(h.memberToken, "0", notificationBody(`{"gamma":"assigned_to_me"}`))); saved.WorkspaceTaskScopes["gamma"] != "assigned_to_me" {
+		t.Fatal("member override: gamma override not saved")
+	}
+
+	// A role change moves the unsaved defaults. The member saved a set
+	// above, so the change is read on a person with none.
+	lonerBefore := h.get(h.lonerToken)
+	if len(lonerBefore.Workspaces) != 0 {
+		t.Fatal("loner before a grant: a workspace is listed")
+	}
+	if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, h.loner.Email, "alpha", core.WorkspaceRoleViewer); err != nil {
+		t.Fatal("grant the loner viewer failed")
+	}
+	if viewer := h.get(h.lonerToken); len(viewer.Workspaces) != 1 || viewer.Workspaces[0].Role != "viewer" || viewer.Workspaces[0].EffectiveCategories != allOff || viewer.Categories != allOff {
+		t.Fatalf("loner as viewer: workspaces=%d all off=%t", len(viewer.Workspaces), viewer.Categories == allOff)
+	}
+	if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, h.loner.Email, "alpha", core.WorkspaceRoleOperator); err != nil {
+		t.Fatal("change the loner's alpha role failed")
+	}
+	if operator := h.get(h.lonerToken); len(operator.Workspaces) != 1 || operator.Workspaces[0].Role != "operator" || operator.Workspaces[0].EffectiveCategories != operatorDefaults || operator.Categories != operatorDefaults {
+		t.Fatalf("loner as operator: workspaces=%d operator defaults=%t", len(operator.Workspaces), operator.Categories == operatorDefaults)
+	}
+
+	// A removed member loses the workspace from the view and from overrides.
+	if err := h.st.RevokeWorkspaceRole(h.ownerCtx, h.member.ID, "beta"); err != nil {
+		t.Fatal("remove the member from beta failed")
+	}
+	member := h.get(h.memberToken)
+	for _, workspace := range member.Workspaces {
+		if workspace.ID == "beta" {
+			t.Fatal("member after removal: beta is still listed")
+		}
+	}
+	if len(member.Workspaces) != 2 {
+		t.Fatalf("member after removal: workspaces=%d", len(member.Workspaces))
+	}
+	body := requireNotificationError(t, "override of a removed workspace", h.put(h.memberToken, "1", notificationBody(`{"beta":"all"}`)), http.StatusUnprocessableEntity, "validation_failed")
+	if refusedField(body) != "workspace_task_scopes.beta" || h.storedVersion(h.member.ID) != 1 {
+		t.Fatal("override of a removed workspace: wrong field or a write")
+	}
+}
+
+// TestNotificationRESTCredentials covers invariant 1 and the self-service
+// class: a session needs its mutation proof, a token needs none, no request
+// value selects another person, and one person's save never reaches another.
+func TestNotificationRESTCredentials(t *testing.T) {
+	h := newNotificationHarness(t)
+	body := notificationBody(`{}`)
+	if response := h.call(notificationRequest{method: http.MethodGet}); response.Code != http.StatusUnauthorized {
+		t.Fatalf("no credential: status=%d", response.Code)
+	}
+	if response := h.call(notificationRequest{method: http.MethodPut, body: body, header: map[string]string{"If-Match": "0"}}); response.Code != http.StatusUnauthorized {
+		t.Fatalf("no credential PUT: status=%d", response.Code)
+	}
+	if response := h.call(notificationRequest{method: http.MethodPut, session: h.ownerSession, body: body, header: map[string]string{"If-Match": "0"}}); response.Code != http.StatusForbidden {
+		t.Fatalf("session without proof: status=%d", response.Code)
+	}
+	if response := h.call(notificationRequest{method: http.MethodPut, session: h.ownerSession, body: body, header: map[string]string{"If-Match": "0", "X-Conveyor-CSRF": "1", "Origin": "https://attacker.example"}}); response.Code != http.StatusForbidden {
+		t.Fatalf("session from a foreign origin: status=%d", response.Code)
+	}
+	if h.storedVersion(h.owner.ID) != 0 {
+		t.Fatal("a refused session write wrote")
+	}
+	saved := h.decode("session save", h.call(notificationRequest{method: http.MethodPut, session: h.ownerSession, body: body, header: map[string]string{"If-Match": "0", "X-Conveyor-CSRF": "1", "Origin": notificationOrigin}}))
+	if saved.Version != 1 {
+		t.Fatalf("session save: version=%d", saved.Version)
+	}
+	if read := h.decode("session read", h.call(notificationRequest{method: http.MethodGet, session: h.ownerSession})); read.Version != 1 {
+		t.Fatalf("session read: version=%d", read.Version)
+	}
+
+	// Query and header selectors change nothing: the member reads only the
+	// member's own set.
+	read := h.decode("member read with selectors", h.call(notificationRequest{method: http.MethodGet, token: h.memberToken, query: "?user_id=" + h.owner.ID + "&workspace_id=alpha", header: map[string]string{"X-Workspace-ID": "alpha"}}))
+	if read.Version != 0 || read.Saved {
+		t.Fatal("member read with selectors: the owner's set leaked")
+	}
+	refused := requireNotificationError(t, "body user selector", h.put(h.memberToken, "0", strings.Replace(body, `{"categories"`, `{"user_id":"`+h.owner.ID+`","categories"`, 1)), http.StatusUnprocessableEntity, "validation_failed")
+	if refusedField(refused) != "user_id" {
+		t.Fatal("body user selector: the refusal names another field")
+	}
+	memberSaved := h.decode("member save", h.put(h.memberToken, "0", strings.Replace(body, `"utc_hour":17`, `"utc_hour":3`, 1)))
+	if memberSaved.Version != 1 || memberSaved.Digest.UTCHour != 3 {
+		t.Fatal("member save: version or hour differs")
+	}
+	if owner := h.get(notificationOwnerToken); owner.Version != 1 || owner.Digest.UTCHour != 17 {
+		t.Fatal("the member's save reached the owner")
+	}
+}
+
+// failingNotifications fails every store call with a text that must never
+// reach a response.
+type failingNotifications struct{ store.NotificationStore }
+
+func (failingNotifications) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
+	return store.NotificationPreferences{}, errors.New("pq: connection refused to secret-host")
+}
+
+func (failingNotifications) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
+	return store.NotificationPreferences{}, errors.New("pq: connection refused to secret-host")
+}
+
+// failingMemberships fails the membership list, which must be a 500, never a
+// refusal.
+type failingMemberships struct{ store.MembershipStore }
+
+func (failingMemberships) ListWorkspacesForUser(context.Context, string) ([]core.Workspace, error) {
+	return nil, errors.New("pq: connection refused to secret-host")
+}
+
+// TestNotificationRESTStoreFailures covers DEC-105(1): a store or membership
+// failure answers a generic 500 with no cause, a failed membership read
+// writes nothing, and a server without the store answers 404.
+func TestNotificationRESTStoreFailures(t *testing.T) {
+	h := newNotificationHarness(t)
+	generic := func(label string, response *httptest.ResponseRecorder) {
+		t.Helper()
+		text := response.Body.String()
+		if response.Code != http.StatusInternalServerError || strings.Contains(text, "secret-host") || strings.Contains(text, "version") || strings.Contains(text, "{") {
+			t.Fatalf("%s: status=%d generic=%t", label, response.Code, !strings.Contains(text, "secret-host"))
+		}
+	}
+	backend := h.server.Notifications
+	h.server.Notifications = failingNotifications{backend}
+	generic("store GET", h.call(notificationRequest{method: http.MethodGet, token: notificationOwnerToken}))
+	generic("store PUT", h.put(notificationOwnerToken, "0", notificationBody(`{}`)))
+	h.server.Notifications = backend
+
+	memberships := h.server.Memberships
+	h.server.Memberships = failingMemberships{memberships}
+	generic("membership GET", h.call(notificationRequest{method: http.MethodGet, token: notificationOwnerToken}))
+	generic("membership PUT", h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all"}`)))
+	if h.storedVersion(h.owner.ID) != 0 {
+		t.Fatal("a failed membership read was followed by a write")
+	}
+	h.server.Memberships = memberships
+
+	h.server.Notifications = nil
+	if response := h.call(notificationRequest{method: http.MethodGet, token: notificationOwnerToken}); response.Code != http.StatusNotFound {
+		t.Fatalf("no notification store: status=%d", response.Code)
+	}
+}

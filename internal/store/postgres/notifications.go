@@ -1,0 +1,205 @@
+package postgres
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
+	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
+)
+
+// GetNotificationPreferences implements store.NotificationStore. No row, and
+// the reserved version-0 row, read as the never-saved set, and the read writes
+// nothing (component-operator-notifications, State and failure).
+func (s *Store) GetNotificationPreferences(ctx context.Context, userID string) (store.NotificationPreferences, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "GetNotificationPreferences")
+	if err := store.RequireNotificationUser(userID); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	row, err := s.queries.GetNotificationPreferences(ctx, userID)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		return store.NotificationPreferences{}, nil
+	}
+	if err != nil {
+		return store.NotificationPreferences{}, translateBackendConflict(err)
+	}
+	return notificationPreferencesFromDB(row)
+}
+
+// PutNotificationPreferences implements store.NotificationStore. The writer
+// reserves the person's row at version 0 when it is absent, takes that row's
+// lock, checks the expected version, and replaces the set in one
+// transaction. A mismatch or any error rolls the transaction back, which
+// removes a reserved row again (component-operator-notifications
+// invariant 3).
+func (s *Store) PutNotificationPreferences(ctx context.Context, userID string, expectedVersion int64, prefs store.NotificationPreferences) (store.NotificationPreferences, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "PutNotificationPreferences")
+	if err := store.RequireNotificationUser(userID); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	if err := store.RequireNotificationVersion(expectedVersion); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	columns, err := store.EncodeNotificationPreferenceColumns(prefs)
+	if err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	now := store.NotificationTime(time.Now())
+	var saved store.NotificationPreferences
+	err = s.inTx(ctx, func(_ pgx.Tx, q *db.Queries) error {
+		if err := q.ReserveNotificationPreferences(ctx, db.ReserveNotificationPreferencesParams{UserID: userID, UpdatedAt: timestamp(now)}); err != nil {
+			return err
+		}
+		current, err := q.LockNotificationPreferences(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if current.Version != expectedVersion {
+			return store.ErrVersionConflict
+		}
+		version := expectedVersion + 1
+		affected, err := q.UpdateNotificationPreferences(ctx, db.UpdateNotificationPreferencesParams{
+			UserID: userID, Version: version, CategoriesJson: columns.Categories,
+			DefaultTaskScope: prefs.DefaultTaskScope, DigestCadence: prefs.DigestCadence,
+			DigestUtcHour: int32(prefs.DigestUTCHour), WorkspaceTaskScopesJson: columns.WorkspaceTaskScopes,
+			UpdatedAt: timestamp(now), ExpectedVersion: expectedVersion,
+		})
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return errors.New("notification preferences changed under the row lock")
+		}
+		saved, err = store.SavedNotificationPreferences(prefs, version, now)
+		return err
+	})
+	if err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	return saved, nil
+}
+
+// InsertNotificationDigestEntry implements store.NotificationStore. Only the
+// (user_id, source_event_key) pair is the statement's arbiter, so a duplicate
+// source reports false and a primary-key collision for another source fails
+// (component-operator-notifications invariant 8).
+func (s *Store) InsertNotificationDigestEntry(ctx context.Context, entry store.NotificationDigestEntry) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "InsertNotificationDigestEntry")
+	prepared, err := store.PrepareNotificationDigestEntry(entry)
+	if err != nil {
+		return false, err
+	}
+	affected, err := s.queries.InsertNotificationDigestEntry(ctx, db.InsertNotificationDigestEntryParams{
+		ID: prepared.ID, UserID: prepared.UserID, WorkspaceID: prepared.WorkspaceID, Category: prepared.Category,
+		SourceEventKey: prepared.SourceEventKey, SubjectType: prepared.SubjectType, SubjectID: prepared.SubjectID,
+		Title: prepared.Title, Summary: prepared.Summary, TargetPath: prepared.TargetPath,
+		CreatedAt: timestamp(prepared.CreatedAt), DeliverAfter: timestamp(prepared.DeliverAfter),
+	})
+	if err != nil {
+		return false, translateBackendConflict(err)
+	}
+	return affected == 1, nil
+}
+
+// ListDueNotificationDigestEntries implements store.NotificationStore.
+func (s *Store) ListDueNotificationDigestEntries(ctx context.Context, userID string, now time.Time) ([]store.NotificationDigestEntry, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListDueNotificationDigestEntries")
+	if err := store.RequireNotificationUser(userID); err != nil {
+		return nil, err
+	}
+	rows, err := s.queries.ListDueNotificationDigestEntries(ctx, db.ListDueNotificationDigestEntriesParams{UserID: userID, Now: timestamp(store.NotificationTime(now))})
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	var entries []store.NotificationDigestEntry
+	for _, row := range rows {
+		entries = append(entries, notificationDigestEntryFromDB(row))
+	}
+	return entries, nil
+}
+
+// MarkNotificationDigestEntriesDelivered implements store.NotificationStore
+// with one conditional UPDATE ... RETURNING. Its predicate on the user, the
+// requested IDs, and the undelivered state runs on the write path, so two
+// overlapping callers receive disjoint IDs (component-operator-notifications
+// invariant 9).
+func (s *Store) MarkNotificationDigestEntriesDelivered(ctx context.Context, userID string, entryIDs []string, deliveredAt time.Time) ([]string, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MarkNotificationDigestEntriesDelivered")
+	if err := store.RequireNotificationUser(userID); err != nil {
+		return nil, err
+	}
+	ids := store.NotificationDigestEntryIDs(entryIDs)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	marked, err := s.queries.MarkNotificationDigestEntriesDelivered(ctx, db.MarkNotificationDigestEntriesDeliveredParams{
+		UserID: userID, IDs: ids, DeliveredAt: timestamp(store.NotificationTime(deliveredAt)),
+	})
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	slices.Sort(marked)
+	return marked, nil
+}
+
+// ListNotificationRecipients implements store.NotificationStore: the
+// workspace's bound members whose accounts are active, ordered by user ID.
+// It takes no requesting person (component-operator-notifications
+// invariant 14).
+func (s *Store) ListNotificationRecipients(ctx context.Context, workspaceID string) ([]store.NotificationRecipient, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListNotificationRecipients")
+	if workspaceID == "" {
+		return nil, store.ErrWorkspaceRequired
+	}
+	rows, err := s.queries.ListNotificationRecipients(ctx, workspaceID)
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	var recipients []store.NotificationRecipient
+	for _, row := range rows {
+		recipients = append(recipients, store.NotificationRecipient{UserID: row.UserID, Email: row.Email, Role: core.WorkspaceRole(row.Role)})
+	}
+	return recipients, nil
+}
+
+func notificationPreferencesFromDB(row db.UserNotificationPreference) (store.NotificationPreferences, error) {
+	if row.Version == 0 {
+		return store.NotificationPreferences{}, nil
+	}
+	categories, scopes, err := store.DecodeNotificationPreferenceColumns(store.NotificationPreferenceColumns{Categories: row.CategoriesJson, WorkspaceTaskScopes: row.WorkspaceTaskScopesJson})
+	if err != nil {
+		return store.NotificationPreferences{}, fmt.Errorf("read notification preferences: %w", err)
+	}
+	at := store.NotificationTime(row.UpdatedAt.Time)
+	return store.NotificationPreferences{
+		Version: row.Version, Categories: categories, DefaultTaskScope: row.DefaultTaskScope,
+		DigestCadence: row.DigestCadence, DigestUTCHour: int(row.DigestUtcHour),
+		WorkspaceTaskScopes: scopes, UpdatedAt: &at,
+	}, nil
+}
+
+func notificationDigestEntryFromDB(row db.NotificationDigestEntry) store.NotificationDigestEntry {
+	return store.NotificationDigestEntry{
+		ID: row.ID, UserID: row.UserID, WorkspaceID: row.WorkspaceID, Category: row.Category,
+		SourceEventKey: row.SourceEventKey, SubjectType: row.SubjectType, SubjectID: row.SubjectID,
+		Title: row.Title, Summary: row.Summary, TargetPath: row.TargetPath,
+		CreatedAt: store.NotificationTime(row.CreatedAt.Time), DeliverAfter: store.NotificationTime(row.DeliverAfter.Time),
+		DeliveredAt: notificationTimestamp(row.DeliveredAt),
+	}
+}
+
+func notificationTimestamp(value pgtype.Timestamptz) *time.Time {
+	if !value.Valid {
+		return nil
+	}
+	at := store.NotificationTime(value.Time)
+	return &at
+}

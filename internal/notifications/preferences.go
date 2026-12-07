@@ -1,0 +1,488 @@
+// Package notifications holds operator notification preferences: the closed
+// schema of a person's one global preference set, the role-aware defaults
+// that apply before a person saves one, and the self-service read and
+// replacement that the REST routes serve (req-operator-notifications REQ-1;
+// component-operator-notifications; DEC-159(1), (2)).
+package notifications
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// The five categories in display order (req-operator-notifications AC-1.1).
+const (
+	CategoryApprovals   = "approvals"
+	CategoryFailures    = "failures"
+	CategoryProposals   = "proposals"
+	CategoryFeedback    = "feedback"
+	CategoryCompletions = "completions"
+)
+
+// Delivery modes, task scopes, and digest cadences
+// (req-operator-notifications AC-1.1; component-operator-notifications
+// invariant 2).
+const (
+	ModeOff       = "off"
+	ModeImmediate = "immediate"
+	ModeDigest    = "digest"
+
+	ScopeAll          = "all"
+	ScopeAssignedToMe = "assigned_to_me"
+
+	CadenceHourly = "hourly"
+	CadenceDaily  = "daily"
+
+	// MaxUTCHour is the last valid digest hour. The first is 0.
+	MaxUTCHour = 23
+)
+
+// Categories lists the category keys in display order.
+var Categories = []string{CategoryApprovals, CategoryFailures, CategoryProposals, CategoryFeedback, CategoryCompletions}
+
+var (
+	modes    = []string{ModeOff, ModeImmediate, ModeDigest}
+	scopes   = []string{ScopeAll, ScopeAssignedToMe}
+	cadences = []string{CadenceHourly, CadenceDaily}
+	// topLevelFields is the whole replacement body. Every field is required
+	// (component-operator-notifications, Public surfaces).
+	topLevelFields = []string{"categories", "default_task_scope", "digest", "workspace_task_scopes"}
+	digestFields   = []string{"cadence", "utc_hour"}
+	// wholeNumber is a JSON integer literal with no fraction or exponent.
+	wholeNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
+)
+
+// DefaultDigestSchedule returns the digest schedule of a person who never
+// saved a set: daily at 09:00 UTC (req-operator-notifications AC-1.2).
+func DefaultDigestSchedule() (cadence string, utcHour int) {
+	return CadenceDaily, 9
+}
+
+// DefaultCategories returns the role-aware category modes for one set of
+// capabilities: approvals and failures immediate and feedback digest with
+// operate_gates, proposals digest with confirm_documents, and everything else
+// off (req-operator-notifications AC-1.2; component-operator-notifications
+// invariant 4). It returns a fresh map.
+func DefaultCategories(operateGates, confirmDocuments bool) map[string]string {
+	categories := map[string]string{}
+	for _, category := range Categories {
+		categories[category] = ModeOff
+	}
+	if operateGates {
+		categories[CategoryApprovals] = ModeImmediate
+		categories[CategoryFailures] = ModeImmediate
+		categories[CategoryFeedback] = ModeDigest
+	}
+	if confirmDocuments {
+		categories[CategoryProposals] = ModeDigest
+	}
+	return categories
+}
+
+// EffectiveCategories returns the category modes that apply to a person in
+// one workspace where the person holds the named capabilities. Before the
+// first save, version 0, they are the role-aware defaults. After it, the
+// saved modes apply in every workspace (invariant 4). It returns a fresh map.
+func EffectiveCategories(prefs store.NotificationPreferences, operateGates, confirmDocuments bool) map[string]string {
+	if prefs.Version == 0 {
+		return DefaultCategories(operateGates, confirmDocuments)
+	}
+	categories := make(map[string]string, len(Categories))
+	for _, category := range Categories {
+		mode, ok := prefs.Categories[category]
+		if !ok {
+			mode = ModeOff
+		}
+		categories[category] = mode
+	}
+	return categories
+}
+
+// EffectiveTaskScope returns the task scope that applies to a person in one
+// workspace: all before the first save, and otherwise the workspace's
+// override or the saved default (invariant 6).
+func EffectiveTaskScope(prefs store.NotificationPreferences, workspaceID string) string {
+	if prefs.Version == 0 {
+		return ScopeAll
+	}
+	if scope, ok := prefs.WorkspaceTaskScopes[workspaceID]; ok {
+		return scope
+	}
+	if prefs.DefaultTaskScope == "" {
+		return ScopeAll
+	}
+	return prefs.DefaultTaskScope
+}
+
+// ValidationError names the refused field of a replacement body
+// (invariant 2).
+type ValidationError struct {
+	Field   string
+	Message string
+}
+
+func (e *ValidationError) Error() string { return e.Field + ": " + e.Message }
+
+func invalid(field, format string, args ...any) error {
+	return &ValidationError{Field: field, Message: fmt.Sprintf(format, args...)}
+}
+
+// ParseReplacement decodes a whole replacement body under the closed schema.
+// The body is one JSON object with exactly the four fields, categories with
+// exactly the five categories, and digest with both cadence and utc_hour.
+// It refuses an unknown or repeated key, a missing field, a null, a value of
+// the wrong type, and a value outside its set (req-operator-notifications
+// AC-1.1, AC-1.3; component-operator-notifications invariant 2). An empty
+// workspace_task_scopes object clears every override. Workspace access is
+// checked by the caller.
+func ParseReplacement(body []byte) (store.NotificationPreferences, error) {
+	top, err := closedObject("body", body, topLevelFields, true)
+	if err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	var prefs store.NotificationPreferences
+	if prefs.Categories, err = parseCategories(top["categories"]); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	if prefs.DefaultTaskScope, err = parseEnum("default_task_scope", top["default_task_scope"], scopes); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	digest, err := closedObject("digest", top["digest"], digestFields, true)
+	if err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	if prefs.DigestCadence, err = parseEnum("digest.cadence", digest["cadence"], cadences); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	if prefs.DigestUTCHour, err = parseHour("digest.utc_hour", digest["utc_hour"]); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	if prefs.WorkspaceTaskScopes, err = parseWorkspaceScopes(top["workspace_task_scopes"]); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	return prefs, nil
+}
+
+func parseCategories(raw json.RawMessage) (map[string]string, error) {
+	object, err := closedObject("categories", raw, Categories, true)
+	if err != nil {
+		return nil, err
+	}
+	categories := make(map[string]string, len(Categories))
+	for _, category := range Categories {
+		mode, err := parseEnum("categories."+category, object[category], modes)
+		if err != nil {
+			return nil, err
+		}
+		categories[category] = mode
+	}
+	return categories, nil
+}
+
+func parseWorkspaceScopes(raw json.RawMessage) (map[string]string, error) {
+	object, err := closedObject("workspace_task_scopes", raw, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	overrides := make(map[string]string, len(object))
+	for workspaceID, value := range object {
+		field := "workspace_task_scopes." + workspaceID
+		if strings.TrimSpace(workspaceID) == "" || workspaceID != strings.TrimSpace(workspaceID) {
+			return nil, invalid(field, "must name a workspace ID with no surrounding space")
+		}
+		scope, err := parseEnum(field, value, scopes)
+		if err != nil {
+			return nil, err
+		}
+		overrides[workspaceID] = scope
+	}
+	return overrides, nil
+}
+
+func parseEnum(field string, raw json.RawMessage, allowed []string) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return "", invalid(field, "must be one of %s", listOf(allowed))
+	}
+	var value string
+	if err := json.Unmarshal(trimmed, &value); err != nil || !slices.Contains(allowed, value) {
+		return "", invalid(field, "must be one of %s", listOf(allowed))
+	}
+	return value, nil
+}
+
+func parseHour(field string, raw json.RawMessage) (int, error) {
+	literal := string(bytes.TrimSpace(raw))
+	if !wholeNumber.MatchString(literal) {
+		return 0, invalid(field, "must be a whole number from 0 to %d", MaxUTCHour)
+	}
+	hour, err := strconv.Atoi(literal)
+	if err != nil || hour < 0 || hour > MaxUTCHour {
+		return 0, invalid(field, "must be a whole number from 0 to %d", MaxUTCHour)
+	}
+	return hour, nil
+}
+
+// closedObject decodes one JSON object with no repeated key. With allowed
+// set, it refuses a key outside allowed and, when required is true, a
+// missing key. A null or other non-object value is refused. The first
+// problem in the body's own order is the one reported, so a refusal always
+// names the same field.
+func closedObject(field string, raw json.RawMessage, allowed []string, required bool) (map[string]json.RawMessage, error) {
+	shape := "must be a JSON object"
+	if len(allowed) > 0 {
+		shape = "must be an object with the fields " + listOf(allowed)
+	}
+	prefix := field + "."
+	if field == "body" {
+		prefix = ""
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, invalid(field, "%s", shape)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	if _, err := decoder.Token(); err != nil {
+		return nil, invalid(field, "%s", shape)
+	}
+	object := map[string]json.RawMessage{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return nil, invalid(field, "%s", shape)
+		}
+		key, ok := token.(string)
+		if !ok {
+			return nil, invalid(field, "%s", shape)
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, invalid(field, "%s", shape)
+		}
+		if _, repeated := object[key]; repeated {
+			return nil, invalid(prefix+key, "must appear only once")
+		}
+		if len(allowed) > 0 && !slices.Contains(allowed, key) {
+			return nil, invalid(prefix+key, "is not a known field here. The allowed fields are %s", listOf(allowed))
+		}
+		object[key] = value
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, invalid(field, "%s", shape)
+	}
+	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
+		return nil, invalid(field, "%s", shape)
+	}
+	if required {
+		for _, name := range allowed {
+			value, present := object[name]
+			if !present || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+				return nil, invalid(prefix+name, "is required")
+			}
+		}
+	}
+	return object, nil
+}
+
+func listOf(values []string) string {
+	switch len(values) {
+	case 0:
+		return ""
+	case 1:
+		return values[0]
+	case 2:
+		return values[0] + " or " + values[1]
+	}
+	return strings.Join(values[:len(values)-1], ", ") + ", or " + values[len(values)-1]
+}
+
+// Membership is the read of a person's workspaces and capabilities that the
+// preference view needs. The store's MembershipStore and CallerIdentityStore
+// together provide it.
+type Membership interface {
+	ListWorkspacesForUser(ctx context.Context, userID string) ([]core.Workspace, error)
+	AuthorizeWorkspaceCapabilities(ctx context.Context, userID, workspaceID string, capabilities []core.Capability) (map[core.Capability]bool, error)
+	GetCallerIdentity(ctx context.Context, userID, workspaceID string) (core.CallerIdentity, error)
+}
+
+// WorkspaceAccess is one workspace the person can view, with the person's
+// role and the two capabilities the defaults read.
+type WorkspaceAccess struct {
+	ID, Name         string
+	Role             core.WorkspaceRole
+	OperateGates     bool
+	ConfirmDocuments bool
+}
+
+// WorkspaceView is one workspace of the preference view with its effective
+// category modes.
+type WorkspaceView struct {
+	WorkspaceAccess
+	EffectiveCategories map[string]string
+}
+
+// View is the whole preference view a read or a replacement returns:
+// the stored set, the global category modes, and each workspace the person
+// can view (component-operator-notifications, Public surfaces).
+type View struct {
+	Preferences      store.NotificationPreferences
+	Categories       map[string]string
+	DefaultTaskScope string
+	DigestCadence    string
+	DigestUTCHour    int
+	TaskScopes       map[string]string
+	Workspaces       []WorkspaceView
+}
+
+// Service reads and replaces a person's set. The person is always the
+// caller's own account, which the route takes from the credential, never
+// from the request (invariant 1).
+type Service struct {
+	Store   store.NotificationStore
+	Members Membership
+}
+
+// Read returns the caller's view. It writes nothing.
+func (s *Service) Read(ctx context.Context, userID string) (View, error) {
+	prefs, err := s.Store.GetNotificationPreferences(ctx, userID)
+	if err != nil {
+		return View{}, err
+	}
+	access, err := s.workspaces(ctx, userID)
+	if err != nil {
+		return View{}, err
+	}
+	return BuildView(prefs, access), nil
+}
+
+// Replace validates body, checks that the caller can view every workspace
+// that an override names, and replaces the set at expectedVersion. A
+// refusal returns a *ValidationError, a stale version returns
+// store.ErrVersionConflict, and neither writes anything (AC-1.3, AC-1.4).
+// The workspace projection is read before the write, so a failed membership
+// read never follows a committed write.
+func (s *Service) Replace(ctx context.Context, userID string, expectedVersion int64, body []byte) (View, error) {
+	prefs, err := ParseReplacement(body)
+	if err != nil {
+		return View{}, err
+	}
+	access, err := s.workspaces(ctx, userID)
+	if err != nil {
+		return View{}, err
+	}
+	viewable := map[string]bool{}
+	for _, workspace := range access {
+		viewable[workspace.ID] = true
+	}
+	overrides := make([]string, 0, len(prefs.WorkspaceTaskScopes))
+	for workspaceID := range prefs.WorkspaceTaskScopes {
+		overrides = append(overrides, workspaceID)
+	}
+	slices.Sort(overrides)
+	for _, workspaceID := range overrides {
+		if viewable[workspaceID] {
+			continue
+		}
+		allowed, err := s.Members.AuthorizeWorkspaceCapabilities(ctx, userID, workspaceID, []core.Capability{core.CapabilityViewWorkspace})
+		if err != nil {
+			return View{}, err
+		}
+		if !allowed[core.CapabilityViewWorkspace] {
+			return View{}, invalid("workspace_task_scopes."+workspaceID, "names a workspace that you cannot view")
+		}
+	}
+	saved, err := s.Store.PutNotificationPreferences(ctx, userID, expectedVersion, prefs)
+	if err != nil {
+		return View{}, err
+	}
+	return BuildView(saved, access), nil
+}
+
+// workspaces lists the workspaces the person can view now, with role and
+// capabilities. A workspace whose membership disappears during the read is
+// left out. A failed read is an error, never a denial.
+func (s *Service) workspaces(ctx context.Context, userID string) ([]WorkspaceAccess, error) {
+	listed, err := s.Members.ListWorkspacesForUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	access := make([]WorkspaceAccess, 0, len(listed))
+	for _, workspace := range listed {
+		capabilities, err := s.Members.AuthorizeWorkspaceCapabilities(ctx, userID, workspace.ID, []core.Capability{core.CapabilityViewWorkspace, core.CapabilityOperateGates, core.CapabilityConfirmDocuments})
+		if err != nil {
+			return nil, err
+		}
+		if !capabilities[core.CapabilityViewWorkspace] {
+			continue
+		}
+		identity, err := s.Members.GetCallerIdentity(ctx, userID, workspace.ID)
+		if errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		access = append(access, WorkspaceAccess{
+			ID: workspace.ID, Name: workspace.Name, Role: identity.Role,
+			OperateGates: capabilities[core.CapabilityOperateGates], ConfirmDocuments: capabilities[core.CapabilityConfirmDocuments],
+		})
+	}
+	return access, nil
+}
+
+// BuildView resolves the view of prefs over the person's workspaces. Before
+// the first save, a global category takes its role default when the person
+// holds the needed capability in at least one workspace and is off
+// otherwise, and each workspace uses only its own capabilities. After it,
+// the saved modes apply everywhere (component-operator-notifications,
+// Public surfaces and invariant 4).
+func BuildView(prefs store.NotificationPreferences, access []WorkspaceAccess) View {
+	view := View{Preferences: store.CloneNotificationPreferences(prefs), Workspaces: make([]WorkspaceView, 0, len(access))}
+	anyOperate, anyConfirm := false, false
+	for _, workspace := range access {
+		anyOperate = anyOperate || workspace.OperateGates
+		anyConfirm = anyConfirm || workspace.ConfirmDocuments
+		view.Workspaces = append(view.Workspaces, WorkspaceView{
+			WorkspaceAccess:     workspace,
+			EffectiveCategories: EffectiveCategories(prefs, workspace.OperateGates, workspace.ConfirmDocuments),
+		})
+	}
+	if prefs.Version == 0 {
+		view.Categories = DefaultCategories(anyOperate, anyConfirm)
+		view.DefaultTaskScope = ScopeAll
+		view.DigestCadence, view.DigestUTCHour = DefaultDigestSchedule()
+		view.TaskScopes = map[string]string{}
+		return view
+	}
+	view.Categories = EffectiveCategories(prefs, false, false)
+	view.DefaultTaskScope = prefs.DefaultTaskScope
+	view.DigestCadence = prefs.DigestCadence
+	view.DigestUTCHour = prefs.DigestUTCHour
+	view.TaskScopes = map[string]string{}
+	for workspaceID, scope := range prefs.WorkspaceTaskScopes {
+		view.TaskScopes[workspaceID] = scope
+	}
+	return view
+}
+
+// UpdatedAt returns the saved set's update time in UTC, or nil before the
+// first save.
+func (v View) UpdatedAt() *time.Time {
+	if v.Preferences.UpdatedAt == nil {
+		return nil
+	}
+	at := v.Preferences.UpdatedAt.UTC()
+	return &at
+}

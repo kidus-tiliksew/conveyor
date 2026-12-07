@@ -36,6 +36,21 @@ const driverLogMessageLimit = store.DriverLogMessageLimit
 // duplicateEntryError is the server's error number for a unique-key violation.
 const duplicateEntryError uint16 = 1062
 
+// notificationDigestSourceKey is the unique (user_id, source_event_key) key of
+// notification_digest_entries (migration 0061).
+const notificationDigestSourceKey = "notification_digest_user_source"
+
+// errNotificationDigestDuplicate is the internal sentinel for a duplicate of
+// notificationDigestSourceKey. InsertNotificationDigestEntry answers it as
+// false with no error, and nothing else receives it
+// (component-operator-notifications invariant 8).
+var errNotificationDigestDuplicate = errors.New("notification digest entry source already recorded")
+
+// errNotificationDigestIDTaken is the internal sentinel for a primary-key
+// duplicate of a digest entry insert. InsertNotificationDigestEntry reads the
+// stored entry before it answers.
+var errNotificationDigestIDTaken = errors.New("notification digest entry ID already in use")
+
 // omittedDriverMessage replaces every server message the log does not admit.
 const omittedDriverMessage = "server message omitted"
 
@@ -124,6 +139,8 @@ func translateBackendConflict(err error) error {
 			return store.ErrReferenceDocumentNameConflict
 		case isDuplicateKey(driverErr, "task_start_over_task"):
 			return store.ErrTaskAlreadyStartedOver
+		case isDuplicateKey(driverErr, notificationDigestSourceKey):
+			return errNotificationDigestDuplicate
 		}
 	case 1205, 1213:
 		return store.ErrRetryable

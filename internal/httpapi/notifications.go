@@ -1,0 +1,197 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// maxNotificationPreferenceBody bounds a whole-set PUT, as the stage
+// preference route does (component-operator-notifications, Public surfaces).
+const maxNotificationPreferenceBody = 64 << 10
+
+// notificationService returns the preference service over the server's
+// backend, or nil when the backend keeps no notification preferences or no
+// membership.
+func (s *Server) notificationService() *notifications.Service {
+	if s.Notifications == nil || s.Memberships == nil || s.CallerIdentities == nil {
+		return nil
+	}
+	return &notifications.Service{Store: s.Notifications, Members: notificationMembership{s.Memberships, s.CallerIdentities}}
+}
+
+// notificationMembership joins the two stores the preference view reads.
+type notificationMembership struct {
+	store.MembershipStore
+	store.CallerIdentityStore
+}
+
+// getNotificationPreferences serves GET /v1/me/notifications in the
+// self-service class. The subject is the credential's owner, and no path,
+// query, or body value names another person or a workspace
+// (req-operator-notifications AC-1.1, AC-1.2; component-operator-notifications
+// invariants 1 and 4).
+func (s *Server) getNotificationPreferences(w http.ResponseWriter, r *http.Request) {
+	service := s.notificationService()
+	if service == nil {
+		http.Error(w, "Notification preferences are not available on this server.", http.StatusNotFound)
+		return
+	}
+	credential, _ := store.CredentialFromContext(r.Context())
+	view, err := service.Read(r.Context(), credential.OwnerUserID)
+	if err != nil {
+		writeNotificationStoreError(w, r, "read notification preferences", err)
+		return
+	}
+	s.writeNotificationPreferences(w, view)
+}
+
+// putNotificationPreferences serves PUT /v1/me/notifications. It accepts a
+// dashboard session with its mutation proof, or a personal access token.
+// If-Match carries the version the caller read, 0 before the first save
+// (req-operator-notifications AC-1.3, AC-1.4; component-operator-notifications
+// invariants 2 and 3).
+func (s *Server) putNotificationPreferences(w http.ResponseWriter, r *http.Request) {
+	service := s.notificationService()
+	if service == nil {
+		http.Error(w, "Notification preferences are not available on this server.", http.StatusNotFound)
+		return
+	}
+	expected, err := parseNotificationIfMatch(r.Header.Get("If-Match"))
+	if err != nil {
+		writeJSON(w, http.StatusPreconditionRequired, map[string]any{"error": "if_match_required", "message": err.Error()})
+		return
+	}
+	// The strict whole-body read takes one JSON value with no trailing data.
+	// A body over the bound answers 413 before any store access, so nothing
+	// is written (component-http-api invariant 17; DEC-105(3)).
+	var body json.RawMessage
+	err = decodeStrictBoundedJSON(w, r, maxNotificationPreferenceBody, &body)
+	if errors.Is(err, errBodyTooLarge) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "body_too_large", "message": "The notification preferences body must be 64 KiB or less."})
+		return
+	}
+	if err != nil {
+		writeNotificationValidation(w, &notifications.ValidationError{Field: "body", Message: "must be one JSON object"})
+		return
+	}
+	credential, _ := store.CredentialFromContext(r.Context())
+	view, err := service.Replace(r.Context(), credential.OwnerUserID, expected, body)
+	var refused *notifications.ValidationError
+	switch {
+	case errors.As(err, &refused):
+		writeNotificationValidation(w, refused)
+	case errors.Is(err, store.ErrVersionConflict):
+		writeJSON(w, http.StatusPreconditionFailed, map[string]any{"error": "version_conflict", "message": "Your notification preferences changed after you read them. Read them again and repeat your change."})
+	case err != nil:
+		writeNotificationStoreError(w, r, "replace notification preferences", err)
+	default:
+		s.writeNotificationPreferences(w, view)
+	}
+}
+
+// parseNotificationIfMatch reads the version a PUT is based on. It accepts
+// a bare, quoted, or weak version, and version 0 is the never-saved set.
+func parseNotificationIfMatch(value string) (int64, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, errors.New("If-Match must hold the notification preferences version that you read. Use 0 before the first save")
+	}
+	value = strings.Trim(strings.TrimPrefix(value, "W/"), "\"")
+	version, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || version < 0 {
+		return 0, errors.New("If-Match must hold a notification preferences version: a whole number of 0 or more")
+	}
+	return version, nil
+}
+
+// notificationCategoriesJSON keeps the five categories in display order.
+type notificationCategoriesJSON struct {
+	Approvals   string `json:"approvals"`
+	Failures    string `json:"failures"`
+	Proposals   string `json:"proposals"`
+	Feedback    string `json:"feedback"`
+	Completions string `json:"completions"`
+}
+
+func notificationCategories(modes map[string]string) notificationCategoriesJSON {
+	return notificationCategoriesJSON{
+		Approvals: modes[notifications.CategoryApprovals], Failures: modes[notifications.CategoryFailures],
+		Proposals: modes[notifications.CategoryProposals], Feedback: modes[notifications.CategoryFeedback],
+		Completions: modes[notifications.CategoryCompletions],
+	}
+}
+
+type notificationDigestJSON struct {
+	Cadence string `json:"cadence"`
+	UTCHour int    `json:"utc_hour"`
+}
+
+type notificationWorkspaceJSON struct {
+	ID                  string                     `json:"id"`
+	Name                string                     `json:"name"`
+	Role                string                     `json:"role"`
+	EffectiveCategories notificationCategoriesJSON `json:"effective_categories"`
+}
+
+// notificationPreferencesJSON is the GET and PUT response
+// (component-operator-notifications, Public surfaces).
+type notificationPreferencesJSON struct {
+	Version             int64                       `json:"version"`
+	Saved               bool                        `json:"saved"`
+	MailConfigured      bool                        `json:"mail_configured"`
+	Categories          notificationCategoriesJSON  `json:"categories"`
+	DefaultTaskScope    string                      `json:"default_task_scope"`
+	Digest              notificationDigestJSON      `json:"digest"`
+	WorkspaceTaskScopes map[string]string           `json:"workspace_task_scopes"`
+	Workspaces          []notificationWorkspaceJSON `json:"workspaces"`
+	UpdatedAt           *string                     `json:"updated_at"`
+}
+
+// writeNotificationPreferences answers 200 with the view. mail_configured
+// comes from the process's one mail sender and nothing else
+// (req-operator-notifications AC-2.4).
+func (s *Server) writeNotificationPreferences(w http.ResponseWriter, view notifications.View) {
+	body := notificationPreferencesJSON{
+		Version: view.Preferences.Version, Saved: view.Preferences.Version > 0, MailConfigured: s.MailConfigured(),
+		Categories: notificationCategories(view.Categories), DefaultTaskScope: view.DefaultTaskScope,
+		Digest:              notificationDigestJSON{Cadence: view.DigestCadence, UTCHour: view.DigestUTCHour},
+		WorkspaceTaskScopes: view.TaskScopes, Workspaces: make([]notificationWorkspaceJSON, 0, len(view.Workspaces)),
+	}
+	for _, workspace := range view.Workspaces {
+		body.Workspaces = append(body.Workspaces, notificationWorkspaceJSON{
+			ID: workspace.ID, Name: workspace.Name, Role: string(workspace.Role),
+			EffectiveCategories: notificationCategories(workspace.EffectiveCategories),
+		})
+	}
+	if at := view.UpdatedAt(); at != nil {
+		formatted := at.UTC().Format(time.RFC3339Nano)
+		body.UpdatedAt = &formatted
+	}
+	w.Header().Set("ETag", strconv.Quote(strconv.FormatInt(body.Version, 10)))
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, body)
+}
+
+// writeNotificationValidation answers 422 validation_failed naming the
+// refused field, with no top-level message (invariant 2).
+func writeNotificationValidation(w http.ResponseWriter, refused *notifications.ValidationError) {
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation_failed", "fields": []map[string]any{{"field": refused.Field, "message": refused.Message}}})
+}
+
+// writeNotificationStoreError logs the cause with the request ID and answers
+// a generic 500. A failed membership read is a store failure, never a
+// refusal (DEC-105(1); component-http-api).
+func writeNotificationStoreError(w http.ResponseWriter, r *http.Request, action string, err error) {
+	log.Printf("httpapi: %s: request_id=%q error=%q", action, middleware.GetReqID(r.Context()), redactedErrorLogText(err))
+	http.Error(w, "internal server error", http.StatusInternalServerError)
+}

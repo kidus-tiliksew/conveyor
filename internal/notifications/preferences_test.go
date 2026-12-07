@@ -1,0 +1,276 @@
+package notifications
+
+// Closed schema and role-aware defaults (req-operator-notifications AC-1.1,
+// AC-1.2, AC-1.3; component-operator-notifications invariants 2 and 4).
+// Every failure message holds a fixed label, a count, or a boolean.
+
+import (
+	"encoding/json"
+	"errors"
+	"maps"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// validReplacement returns a whole, valid body as a mutable value.
+func validReplacement() map[string]any {
+	return map[string]any{
+		"categories":            map[string]any{"approvals": "immediate", "failures": "immediate", "proposals": "off", "feedback": "digest", "completions": "off"},
+		"default_task_scope":    "all",
+		"digest":                map[string]any{"cadence": "daily", "utc_hour": 9},
+		"workspace_task_scopes": map[string]any{},
+	}
+}
+
+func encodeReplacement(t *testing.T, body map[string]any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal("encode the test body failed")
+	}
+	return raw
+}
+
+func TestNotificationParseReplacementTable(t *testing.T) {
+	type edit func(map[string]any)
+	setCategory := func(category string, value any) edit {
+		return func(body map[string]any) { body["categories"].(map[string]any)[category] = value }
+	}
+	setDigest := func(field string, value any) edit {
+		return func(body map[string]any) { body["digest"].(map[string]any)[field] = value }
+	}
+	set := func(field string, value any) edit { return func(body map[string]any) { body[field] = value } }
+	drop := func(field string) edit { return func(body map[string]any) { delete(body, field) } }
+
+	accepted := []struct {
+		label string
+		edits []edit
+		check func(store.NotificationPreferences) bool
+	}{
+		{"the base body", nil, func(p store.NotificationPreferences) bool {
+			return p.DefaultTaskScope == "all" && p.DigestCadence == "daily" && p.DigestUTCHour == 9 && len(p.WorkspaceTaskScopes) == 0 && p.WorkspaceTaskScopes != nil
+		}},
+		{"assigned_to_me default scope", []edit{set("default_task_scope", "assigned_to_me")}, func(p store.NotificationPreferences) bool { return p.DefaultTaskScope == "assigned_to_me" }},
+		{"hourly cadence keeps its hour", []edit{setDigest("cadence", "hourly"), setDigest("utc_hour", 4)}, func(p store.NotificationPreferences) bool {
+			return p.DigestCadence == "hourly" && p.DigestUTCHour == 4
+		}},
+		{"hour 0", []edit{setDigest("utc_hour", 0)}, func(p store.NotificationPreferences) bool { return p.DigestUTCHour == 0 }},
+		{"hour 23", []edit{setDigest("utc_hour", 23)}, func(p store.NotificationPreferences) bool { return p.DigestUTCHour == 23 }},
+		{"both override scopes", []edit{set("workspace_task_scopes", map[string]any{"alpha": "assigned_to_me", "beta": "all"})}, func(p store.NotificationPreferences) bool {
+			return maps.Equal(p.WorkspaceTaskScopes, map[string]string{"alpha": "assigned_to_me", "beta": "all"})
+		}},
+	}
+	for _, category := range Categories {
+		for _, mode := range []string{"off", "immediate", "digest"} {
+			accepted = append(accepted, struct {
+				label string
+				edits []edit
+				check func(store.NotificationPreferences) bool
+			}{"mode " + mode + " for " + category, []edit{setCategory(category, mode)}, func(p store.NotificationPreferences) bool { return p.Categories[category] == mode }})
+		}
+	}
+	for _, c := range accepted {
+		body := validReplacement()
+		for _, e := range c.edits {
+			e(body)
+		}
+		prefs, err := ParseReplacement(encodeReplacement(t, body))
+		if err != nil {
+			t.Errorf("%s: refused", c.label)
+			continue
+		}
+		if len(prefs.Categories) != 5 || !c.check(prefs) {
+			t.Errorf("%s: parsed set differs (categories=%d)", c.label, len(prefs.Categories))
+		}
+	}
+
+	refused := []struct {
+		label string
+		edits []edit
+		field string
+	}{
+		{"hour -1", []edit{setDigest("utc_hour", -1)}, "digest.utc_hour"},
+		{"hour 24", []edit{setDigest("utc_hour", 24)}, "digest.utc_hour"},
+		{"fractional hour", []edit{setDigest("utc_hour", 9.5)}, "digest.utc_hour"},
+		{"hour as text", []edit{setDigest("utc_hour", "9")}, "digest.utc_hour"},
+		{"null hour", []edit{setDigest("utc_hour", nil)}, "digest.utc_hour"},
+		{"missing hour for hourly", []edit{setDigest("cadence", "hourly"), func(b map[string]any) { delete(b["digest"].(map[string]any), "utc_hour") }}, "digest.utc_hour"},
+		{"weekly cadence", []edit{setDigest("cadence", "weekly")}, "digest.cadence"},
+		{"upper-case cadence", []edit{setDigest("cadence", "Daily")}, "digest.cadence"},
+		{"blank cadence", []edit{setDigest("cadence", "")}, "digest.cadence"},
+		{"numeric cadence", []edit{setDigest("cadence", 1)}, "digest.cadence"},
+		{"unknown digest field", []edit{setDigest("timezone", "UTC")}, "digest.timezone"},
+		{"null digest", []edit{set("digest", nil)}, "digest"},
+		{"digest as text", []edit{set("digest", "daily")}, "digest"},
+		{"unknown mode", []edit{setCategory("approvals", "never")}, "categories.approvals"},
+		{"upper-case mode", []edit{setCategory("failures", "OFF")}, "categories.failures"},
+		{"blank mode", []edit{setCategory("proposals", "")}, "categories.proposals"},
+		{"null mode", []edit{setCategory("feedback", nil)}, "categories.feedback"},
+		{"numeric mode", []edit{setCategory("completions", 1)}, "categories.completions"},
+		{"unknown category", []edit{setCategory("mentions", "off")}, "categories.mentions"},
+		{"missing category", []edit{func(b map[string]any) { delete(b["categories"].(map[string]any), "completions") }}, "categories.completions"},
+		{"categories as a list", []edit{set("categories", []any{"off"})}, "categories"},
+		{"unknown default scope", []edit{set("default_task_scope", "mine")}, "default_task_scope"},
+		{"null default scope", []edit{set("default_task_scope", nil)}, "default_task_scope"},
+		{"missing default scope", []edit{drop("default_task_scope")}, "default_task_scope"},
+		{"missing categories", []edit{drop("categories")}, "categories"},
+		{"missing digest", []edit{drop("digest")}, "digest"},
+		{"missing overrides", []edit{drop("workspace_task_scopes")}, "workspace_task_scopes"},
+		{"null overrides", []edit{set("workspace_task_scopes", nil)}, "workspace_task_scopes"},
+		{"overrides as a list", []edit{set("workspace_task_scopes", []any{})}, "workspace_task_scopes"},
+		{"unknown override scope", []edit{set("workspace_task_scopes", map[string]any{"alpha": "none"})}, "workspace_task_scopes.alpha"},
+		{"null override scope", []edit{set("workspace_task_scopes", map[string]any{"alpha": nil})}, "workspace_task_scopes.alpha"},
+		{"blank override workspace", []edit{set("workspace_task_scopes", map[string]any{"": "all"})}, "workspace_task_scopes."},
+		{"padded override workspace", []edit{set("workspace_task_scopes", map[string]any{" alpha": "all"})}, "workspace_task_scopes. alpha"},
+		{"a user selector", []edit{set("user_id", "usr_other")}, "user_id"},
+		{"a workspace selector", []edit{set("workspace_id", "alpha")}, "workspace_id"},
+	}
+	for _, c := range refused {
+		body := validReplacement()
+		for _, e := range c.edits {
+			e(body)
+		}
+		_, err := ParseReplacement(encodeReplacement(t, body))
+		var invalid *ValidationError
+		if !errors.As(err, &invalid) || invalid.Field != c.field || invalid.Message == "" {
+			t.Errorf("%s: refused=%t named the expected field=%t", c.label, errors.As(err, &invalid), invalid != nil && invalid.Field == c.field)
+		}
+	}
+
+	base := string(encodeReplacement(t, validReplacement()))
+	raw := []struct {
+		label, body, field string
+	}{
+		{"repeated top-level key", `{"categories":{"approvals":"off","failures":"off","proposals":"off","feedback":"off","completions":"off"},` + base[1:], "categories"},
+		{"repeated category", strings.Replace(base, `"approvals":"immediate"`, `"approvals":"immediate","approvals":"off"`, 1), "categories.approvals"},
+		{"repeated override", strings.Replace(base, `"workspace_task_scopes":{}`, `"workspace_task_scopes":{"alpha":"all","alpha":"assigned_to_me"}`, 1), "workspace_task_scopes.alpha"},
+		{"a list body", `[]`, "body"},
+		{"a text body", `"notifications"`, "body"},
+		{"a null body", `null`, "body"},
+		{"an empty body", ``, "body"},
+		{"a cut body", base[:len(base)-1], "body"},
+		{"a second value", base + ` {}`, "body"},
+		{"exponent hour", strings.Replace(base, `"utc_hour":9`, `"utc_hour":9e0`, 1), "digest.utc_hour"},
+		{"decimal hour", strings.Replace(base, `"utc_hour":9`, `"utc_hour":9.0`, 1), "digest.utc_hour"},
+	}
+	for _, c := range raw {
+		_, err := ParseReplacement([]byte(c.body))
+		var invalid *ValidationError
+		if !errors.As(err, &invalid) || invalid.Field != c.field {
+			t.Errorf("%s: refused=%t named the expected field=%t", c.label, errors.As(err, &invalid), invalid != nil && invalid.Field == c.field)
+		}
+	}
+}
+
+func TestNotificationDefaults(t *testing.T) {
+	cases := []struct {
+		label                string
+		operate, confirm     bool
+		approvals, proposals string
+		failures, feedback   string
+	}{
+		{"neither capability", false, false, "off", "off", "off", "off"},
+		{"operate_gates only", true, false, "immediate", "off", "immediate", "digest"},
+		{"confirm_documents only", false, true, "off", "digest", "off", "off"},
+		{"both capabilities", true, true, "immediate", "digest", "immediate", "digest"},
+	}
+	for _, c := range cases {
+		want := map[string]string{"approvals": c.approvals, "failures": c.failures, "proposals": c.proposals, "feedback": c.feedback, "completions": "off"}
+		if got := DefaultCategories(c.operate, c.confirm); !maps.Equal(got, want) {
+			t.Errorf("%s: defaults differ", c.label)
+		}
+		unsaved := EffectiveCategories(store.NotificationPreferences{}, c.operate, c.confirm)
+		if !maps.Equal(unsaved, want) {
+			t.Errorf("%s: unsaved effective categories differ from the defaults", c.label)
+		}
+		unsaved["completions"] = "immediate"
+		if again := EffectiveCategories(store.NotificationPreferences{}, c.operate, c.confirm); again["completions"] != "off" {
+			t.Errorf("%s: a caller's edit reached the next result", c.label)
+		}
+	}
+
+	// A saved set applies in every workspace whatever the capabilities.
+	saved := store.NotificationPreferences{Version: 3, Categories: map[string]string{"approvals": "digest", "failures": "off", "proposals": "immediate", "feedback": "off", "completions": "immediate"}}
+	for _, caps := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+		got := EffectiveCategories(saved, caps[0], caps[1])
+		if !maps.Equal(got, saved.Categories) {
+			t.Errorf("saved set with operate=%t confirm=%t: effective categories differ", caps[0], caps[1])
+		}
+		got["approvals"] = "off"
+		if saved.Categories["approvals"] != "digest" {
+			t.Fatal("saved set: the result shares its map with the stored set")
+		}
+	}
+
+	if cadence, hour := DefaultDigestSchedule(); cadence != "daily" || hour != 9 {
+		t.Errorf("default digest schedule: daily=%t hour=%d", cadence == "daily", hour)
+	}
+}
+
+func TestNotificationEffectiveTaskScope(t *testing.T) {
+	saved := store.NotificationPreferences{Version: 1, DefaultTaskScope: "assigned_to_me", WorkspaceTaskScopes: map[string]string{"alpha": "all"}}
+	cases := []struct {
+		label     string
+		prefs     store.NotificationPreferences
+		workspace string
+		want      string
+	}{
+		{"unsaved set", store.NotificationPreferences{DefaultTaskScope: "assigned_to_me", WorkspaceTaskScopes: map[string]string{"alpha": "assigned_to_me"}}, "alpha", "all"},
+		{"workspace override", saved, "alpha", "all"},
+		{"saved default", saved, "beta", "assigned_to_me"},
+	}
+	for _, c := range cases {
+		if got := EffectiveTaskScope(c.prefs, c.workspace); got != c.want {
+			t.Errorf("%s: scope matches=%t", c.label, got == c.want)
+		}
+	}
+}
+
+func TestNotificationBuildView(t *testing.T) {
+	// No active membership: every global category is off and the list is
+	// empty, not null.
+	empty := BuildView(store.NotificationPreferences{}, nil)
+	if !maps.Equal(empty.Categories, DefaultCategories(false, false)) || empty.Workspaces == nil || len(empty.Workspaces) != 0 || empty.TaskScopes == nil ||
+		empty.DefaultTaskScope != "all" || empty.DigestCadence != "daily" || empty.DigestUTCHour != 9 || empty.UpdatedAt() != nil {
+		t.Fatal("no membership: the unsaved view differs")
+	}
+
+	// Different roles: each global category takes its default when any
+	// workspace grants its capability, and each workspace keeps its own.
+	access := []WorkspaceAccess{
+		{ID: "alpha", Name: "Alpha", Role: core.WorkspaceRoleMaintainer, OperateGates: true},
+		{ID: "beta", Name: "Beta", Role: core.WorkspaceRoleViewer},
+		{ID: "gamma", Name: "Gamma", Role: core.WorkspaceRoleOperator, OperateGates: true, ConfirmDocuments: true},
+	}
+	unsaved := BuildView(store.NotificationPreferences{}, access[:2])
+	if !maps.Equal(unsaved.Categories, DefaultCategories(true, false)) {
+		t.Error("unsaved view: global categories differ from the maintainer defaults")
+	}
+	if len(unsaved.Workspaces) != 2 || !maps.Equal(unsaved.Workspaces[0].EffectiveCategories, DefaultCategories(true, false)) || !maps.Equal(unsaved.Workspaces[1].EffectiveCategories, DefaultCategories(false, false)) {
+		t.Error("unsaved view: per-workspace categories differ")
+	}
+	all := BuildView(store.NotificationPreferences{}, access)
+	if !maps.Equal(all.Categories, DefaultCategories(true, true)) {
+		t.Error("unsaved view with an operator workspace: global categories differ")
+	}
+
+	// A saved set applies everywhere and carries its own schedule and
+	// overrides.
+	at := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	saved := store.NotificationPreferences{Version: 2, Categories: map[string]string{"approvals": "off", "failures": "digest", "proposals": "off", "feedback": "off", "completions": "immediate"},
+		DefaultTaskScope: "assigned_to_me", DigestCadence: "hourly", DigestUTCHour: 5, WorkspaceTaskScopes: map[string]string{"beta": "all"}, UpdatedAt: &at}
+	view := BuildView(saved, access)
+	if !maps.Equal(view.Categories, saved.Categories) || view.DefaultTaskScope != "assigned_to_me" || view.DigestCadence != "hourly" || view.DigestUTCHour != 5 ||
+		!maps.Equal(view.TaskScopes, saved.WorkspaceTaskScopes) || view.UpdatedAt() == nil || !view.UpdatedAt().Equal(at) {
+		t.Fatal("saved view differs from the saved set")
+	}
+	for _, workspace := range view.Workspaces {
+		if !maps.Equal(workspace.EffectiveCategories, saved.Categories) {
+			t.Errorf("saved view: workspace with operate=%t has other categories", workspace.OperateGates)
+		}
+	}
+}

@@ -26,6 +26,9 @@ type volatileMemory struct {
 	workspaceGitHubApps     map[string]workspaceAppRecord
 	gitHubWebhookDeliveries map[string]map[string]time.Time
 	stagePreferences        map[string]StagePreferences
+	// notificationState holds notification preferences and digest entries
+	// under the memory mutex (component-operator-notifications).
+	notificationState notificationState
 	// oauth holds the deployment OAuth tables (component-persistence
 	// invariant 21) under the memory mutex.
 	oauth oauthState
@@ -59,10 +62,11 @@ func NewVolatileBackend() Backend {
 		signInLinks: map[string]signInLink{},
 		sessions:    map[string]dashboardSession{},
 		// stagePreferences is keyed by user ID (component-stage-preferences).
-		stagePreferences: map[string]StagePreferences{},
-		oauth:            newOAuthState(),
-		environmentState: newEnvironmentState(),
-		feedbackState:    newFeedbackState(),
+		stagePreferences:  map[string]StagePreferences{},
+		notificationState: newNotificationState(),
+		oauth:             newOAuthState(),
+		environmentState:  newEnvironmentState(),
+		feedbackState:     newFeedbackState(),
 		// feedbackReportState is keyed by workspace and environment ID.
 		feedbackReportState: newFeedbackReportState(),
 		orgName:             "Conveyor",
