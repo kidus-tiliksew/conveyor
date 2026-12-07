@@ -1,20 +1,19 @@
 package httpapi
 
 import (
-	"bufio"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
+	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -68,207 +67,132 @@ func (f *invitationSessionFixture) RecordInvitationDelivery(_ context.Context, _
 	return nil
 }
 
+// fakeMailSender records every send and answers with err or a receipt. A
+// nil err with an empty receipt answers a fixed SMTP receipt.
+type fakeMailSender struct {
+	mu       sync.Mutex
+	messages []mailer.Message
+	err      error
+	receipt  mailer.Receipt
+	// refuse, when set, fails the test on any send.
+	refuse *testing.T
+}
+
+func (f *fakeMailSender) Send(ctx context.Context, msg mailer.Message) (mailer.Receipt, error) {
+	if f.refuse != nil {
+		f.refuse.Error("unexpected mail send")
+	}
+	if ctx == nil {
+		return mailer.Receipt{}, errors.New("nil context")
+	}
+	f.mu.Lock()
+	f.messages = append(f.messages, msg)
+	f.mu.Unlock()
+	if f.err != nil {
+		return mailer.Receipt{}, f.err
+	}
+	if f.receipt != (mailer.Receipt{}) {
+		return f.receipt, nil
+	}
+	return mailer.Receipt{Provider: mailer.ProviderSMTP, MessageID: "<fake@conveyor.example>"}, nil
+}
+
+func (f *fakeMailSender) sent() []mailer.Message {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]mailer.Message(nil), f.messages...)
+}
+
+// TestInvitationLinkResponsePolicyAndFragmentFormat covers the three
+// delivery outcomes through the shared sender (req-outbound-email AC-3.2;
+// req-invitations-and-sign-in AC-1.1, AC-1.4; component-identity-membership
+// invariant 26).
 func TestInvitationLinkResponsePolicyAndFragmentFormat(t *testing.T) {
-	t.Run("no SMTP surfaces one fragment link", func(t *testing.T) {
+	t.Run("no mail surfaces one fragment link", func(t *testing.T) {
 		fixture := &invitationSessionFixture{}
 		server := NewServer(nil)
 		server.InvitationSessions = fixture
+		if server.MailConfigured() {
+			t.Fatal("a new server has mail configured")
+		}
 		request := httptest.NewRequest("POST", "http://conveyor.example/v1/workspaces/demo/members", nil)
 		result, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("issuing the invitation link failed")
 		}
 		if result.Delivery != "fallback" || result.SignInURL != "http://conveyor.example/sign-in#token=cv_signin_secret-1" {
-			t.Fatalf("result=%+v", result)
+			t.Fatalf("delivery %q with link present=%v, want fallback with the expected link", invitationDeliveryLabel(result.Delivery), result.SignInURL != "")
 		}
 		if strings.Contains(result.SignInURL, "?token=") || len(fixture.deliveries) != 1 || fixture.deliveries[0] != "fallback" {
-			t.Fatalf("result=%+v deliveries=%v", result, fixture.deliveries)
+			t.Fatalf("query-form link=%v, recorded deliveries %v", strings.Contains(result.SignInURL, "?token="), invitationDeliveryLabels(fixture.deliveries))
 		}
 	})
 
-	t.Run("configured SMTP failure never returns link and resend rotates", func(t *testing.T) {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		host, port, _ := net.SplitHostPort(listener.Addr().String())
-		listener.Close()
+	t.Run("configured mail sends one message with exactly one link", func(t *testing.T) {
 		fixture := &invitationSessionFixture{}
+		sender := &fakeMailSender{}
 		server := NewServer(nil)
 		server.InvitationSessions = fixture
-		server.InvitationDelivery = config.InvitationDelivery{Host: host, Port: port, From: "conveyor@example.test", PublicURL: "https://conveyor.example"}
+		server.InvitationDelivery = config.InvitationDelivery{PublicURL: "https://conveyor.example"}
+		server.MailSender = sender
 		request := httptest.NewRequest("POST", "https://conveyor.example/v1/workspaces/demo/members", nil)
-		first, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
+		result, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkInvitation)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("issuing the invitation link failed")
 		}
-		second, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
-		if err != nil {
-			t.Fatal(err)
+		if result.Delivery != "sent" || result.SignInURL != "" {
+			t.Fatalf("delivery %q with link present=%v, want sent without a link", invitationDeliveryLabel(result.Delivery), result.SignInURL != "")
 		}
-		if first.Delivery != "failed" || first.SignInURL != "" || second.Delivery != "failed" || second.SignInURL != "" {
-			t.Fatalf("first=%+v second=%+v", first, second)
+		sent := sender.sent()
+		link := "https://conveyor.example/sign-in#token=cv_signin_secret-1"
+		if len(sent) != 1 || sent[0].To != "invitee@example.test" || sent[0].Subject != "Sign in to Conveyor" || strings.Count(sent[0].Text, link) != 1 {
+			t.Fatalf("sent %d messages, want one invitation with exactly one link", len(sent))
 		}
-		if len(fixture.issued) != 2 || fixture.issued[0] == fixture.issued[1] || fmt.Sprint(fixture.deliveries) != "[failed failed]" {
-			t.Fatalf("issued=%v deliveries=%v", fixture.issued, fixture.deliveries)
+		if sent[0].HTML != "" || sent[0].ReplyTo != "" || len(sent[0].Headers) != 0 || sent[0].IdempotencyKey != "" {
+			t.Fatalf("invitation message carries more than the link: html=%v reply-to=%v headers=%d idempotency key=%v",
+				sent[0].HTML != "", sent[0].ReplyTo != "", len(sent[0].Headers), sent[0].IdempotencyKey != "")
+		}
+		if strings.Count(sent[0].Text, "cv_signin_") != 1 {
+			t.Fatalf("the message text carries %d sign-in tokens, want 1", strings.Count(sent[0].Text, "cv_signin_"))
+		}
+		if fmt.Sprint(fixture.deliveries) != "[sent]" {
+			t.Fatalf("recorded deliveries %v, want [sent]", invitationDeliveryLabels(fixture.deliveries))
 		}
 	})
-}
 
-func TestSendSignInMailRequiresSTARTTLSAndSendsExactlyOneLink(t *testing.T) {
-	certificateServer := httptest.NewTLSServer(nil)
-	certificate := certificateServer.TLS.Certificates[0]
-	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	certificateServer.Close()
-	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	body := make(chan string, 1)
-	serverErr := make(chan error, 1)
-	go func() {
-		conn, acceptErr := listener.Accept()
-		if acceptErr != nil {
-			serverErr <- acceptErr
-			return
-		}
-		defer conn.Close()
-		read := bufio.NewReader(conn)
-		write := bufio.NewWriter(conn)
-		reply := func(line string) error {
-			if _, e := fmt.Fprintf(write, "%s\r\n", line); e != nil {
-				return e
+	for _, failure := range []struct {
+		name string
+		err  error
+	}{
+		{"transient", &mailer.SendError{Provider: mailer.ProviderResend, Class: mailer.Transient, Reason: "the provider had a server error", HTTPStatus: 503}},
+		{"permanent", &mailer.SendError{Provider: mailer.ProviderSMTP, Class: mailer.Permanent, Reason: "the SMTP server refused the recipient", SMTPCode: 550}},
+		{"unclassified", errors.New("dial tcp: secret-bearing text cv_signin_secret")},
+	} {
+		t.Run("configured "+failure.name+" failure never returns link and resend rotates", func(t *testing.T) {
+			fixture := &invitationSessionFixture{}
+			sender := &fakeMailSender{err: failure.err}
+			server := NewServer(nil)
+			server.InvitationSessions = fixture
+			server.InvitationDelivery = config.InvitationDelivery{PublicURL: "https://conveyor.example"}
+			server.MailSender = sender
+			request := httptest.NewRequest("POST", "https://conveyor.example/v1/workspaces/demo/members", nil)
+			first, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
+			if err != nil {
+				t.Fatal("issuing the first invitation link failed")
 			}
-			return write.Flush()
-		}
-		command := func(prefix string) error {
-			line, e := read.ReadString('\n')
-			if e != nil {
-				return e
+			second, err := server.issueAndDeliverSignInLink(request, "demo", "invitee@example.test", store.SignInLinkResend)
+			if err != nil {
+				t.Fatal("issuing the second invitation link failed")
 			}
-			if !strings.HasPrefix(strings.TrimSpace(line), prefix) {
-				return fmt.Errorf("command %q, want %s", line, prefix)
+			if first.Delivery != "failed" || first.SignInURL != "" || second.Delivery != "failed" || second.SignInURL != "" {
+				t.Fatalf("deliveries %q and %q with links present=%v,%v, want failed without links",
+					invitationDeliveryLabel(first.Delivery), invitationDeliveryLabel(second.Delivery), first.SignInURL != "", second.SignInURL != "")
 			}
-			return nil
-		}
-		if e := reply("220 fake-smtp ESMTP"); e != nil {
-			serverErr <- e
-			return
-		}
-		if e := command("EHLO"); e != nil {
-			serverErr <- e
-			return
-		}
-		if e := reply("250-fake-smtp"); e != nil {
-			serverErr <- e
-			return
-		}
-		if e := reply("250 STARTTLS"); e != nil {
-			serverErr <- e
-			return
-		}
-		if e := command("STARTTLS"); e != nil {
-			serverErr <- e
-			return
-		}
-		if e := reply("220 ready"); e != nil {
-			serverErr <- e
-			return
-		}
-		tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
-		if e := tlsConn.Handshake(); e != nil {
-			serverErr <- e
-			return
-		}
-		read = bufio.NewReader(tlsConn)
-		write = bufio.NewWriter(tlsConn)
-		if e := command("EHLO"); e != nil {
-			serverErr <- e
-			return
-		}
-		if e := reply("250 fake-smtp"); e != nil {
-			serverErr <- e
-			return
-		}
-		for _, prefix := range []string{"MAIL FROM:", "RCPT TO:", "DATA"} {
-			if e := command(prefix); e != nil {
-				serverErr <- e
-				return
+			if len(fixture.issued) != 2 || fixture.issued[0] == fixture.issued[1] || fmt.Sprint(fixture.deliveries) != "[failed failed]" || len(sender.sent()) != 2 {
+				t.Fatalf("issued %d links (rotated=%v), recorded deliveries %v, sends=%d",
+					len(fixture.issued), len(fixture.issued) == 2 && fixture.issued[0] != fixture.issued[1], invitationDeliveryLabels(fixture.deliveries), len(sender.sent()))
 			}
-			response := "250 ok"
-			if prefix == "DATA" {
-				response = "354 end with dot"
-			}
-			if e := reply(response); e != nil {
-				serverErr <- e
-				return
-			}
-		}
-		var lines []string
-		for {
-			line, e := read.ReadString('\n')
-			if e != nil {
-				serverErr <- e
-				return
-			}
-			if strings.TrimSpace(line) == "." {
-				break
-			}
-			lines = append(lines, line)
-		}
-		body <- strings.Join(lines, "")
-		if e := reply("250 queued"); e != nil {
-			serverErr <- e
-			return
-		}
-		if e := command("QUIT"); e != nil {
-			serverErr <- e
-			return
-		}
-		serverErr <- reply("221 bye")
-	}()
-	host, port, _ := net.SplitHostPort(listener.Addr().String())
-	cfg := config.InvitationDelivery{Host: host, Port: port, From: "Conveyor <conveyor@example.test>", TLSConfig: &tls.Config{RootCAs: roots, ServerName: "example.com", MinVersion: tls.VersionTLS12}}
-	link := "https://conveyor.example/sign-in#token=one-secret"
-	if err := sendSignInMail(cfg, "invitee@example.test", link); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-serverErr; err != nil {
-		t.Fatal(err)
-	}
-	message := <-body
-	if strings.Count(message, link) != 1 {
-		t.Fatalf("message contains link %d times: %q", strings.Count(message, link), message)
-	}
-}
-
-func TestSendSignInMailRefusesPlainSMTP(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	go func() {
-		conn, _ := listener.Accept()
-		if conn == nil {
-			return
-		}
-		defer conn.Close()
-		fmt.Fprint(conn, "220 plain\r\n")
-		read := bufio.NewReader(conn)
-		read.ReadString('\n')
-		fmt.Fprint(conn, "250 plain\r\n")
-	}()
-	host, port, _ := net.SplitHostPort(listener.Addr().String())
-	err = sendSignInMail(config.InvitationDelivery{Host: host, Port: port, From: "conveyor@example.test"}, "invitee@example.test", "https://example.test")
-	if err == nil || !strings.Contains(err.Error(), "STARTTLS") {
-		t.Fatalf("error=%v, want STARTTLS refusal", err)
+		})
 	}
 }
 
@@ -296,15 +220,15 @@ func volatileSessionServer(t *testing.T) (*Server, store.Backend, core.Dashboard
 	t.Cleanup(st.Close)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
 	if _, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Cookie Org", Email: "cookie-owner@example.test", DisplayName: "Cookie Owner"}, "cookie-bootstrap"); err != nil {
-		t.Fatal(err)
+		t.Fatal("bootstrapping the cookie fixture identity failed")
 	}
 	link, err := st.IssueSignInLink(ctx, "cookie-owner@example.test")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("issuing the cookie fixture sign-in link failed")
 	}
 	session, _, err := st.RedeemSignInLink(ctx, link.Value)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("redeeming the cookie fixture sign-in link failed")
 	}
 	server := NewServer(st)
 	server.InvitationDelivery.PublicURL = "https://conveyor.example"
@@ -329,7 +253,7 @@ func TestDashboardSessionCookieRefreshContract(t *testing.T) {
 		server.InvitationSessions = refreshOutputSessions{InvitationSessionStore: st}
 		response := getMeWithSession(server, session.Value)
 		if response.Code != http.StatusOK || response.Header().Values("Set-Cookie") != nil {
-			t.Fatalf("status=%d set-cookie=%v body=%s", response.Code, response.Header().Values("Set-Cookie"), response.Body.String())
+			t.Fatalf("status=%d set-cookie headers=%d", response.Code, len(response.Header().Values("Set-Cookie")))
 		}
 	})
 	t.Run("winning refresh sends the stored expiry", func(t *testing.T) {
@@ -339,11 +263,13 @@ func TestDashboardSessionCookieRefreshContract(t *testing.T) {
 		response := getMeWithSession(server, session.Value)
 		cookies := response.Result().Cookies()
 		if response.Code != http.StatusOK || len(cookies) != 1 {
-			t.Fatalf("status=%d cookies=%+v body=%s", response.Code, cookies, response.Body.String())
+			t.Fatalf("status=%d cookies=%d", response.Code, len(cookies))
 		}
 		cookie := cookies[0]
 		if cookie.Name != dashboardSessionCookie || cookie.Value != session.Value || cookie.Path != "/v1" || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || !cookie.Expires.Equal(expires) || cookie.MaxAge <= 0 {
-			t.Fatalf("refreshed cookie=%+v, want the existing attributes expiring at %s", cookie, expires)
+			t.Fatalf("refreshed cookie differs: name=%v value=%v path=%v http-only=%v secure=%v same-site=%v expiry=%v max-age set=%v",
+				cookie.Name == dashboardSessionCookie, cookie.Value == session.Value, cookie.Path == "/v1", cookie.HttpOnly, cookie.Secure,
+				cookie.SameSite == http.SameSiteStrictMode, cookie.Expires.Equal(expires), cookie.MaxAge > 0)
 		}
 	})
 	t.Run("refusal sends no cookie", func(t *testing.T) {
@@ -351,14 +277,14 @@ func TestDashboardSessionCookieRefreshContract(t *testing.T) {
 		server.InvitationSessions = refreshOutputSessions{InvitationSessionStore: st, expires: time.Now().UTC().Add(time.Hour)}
 		auth, err := st.VerifyDashboardSession(t.Context(), session.Value)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("verifying the fixture session failed")
 		}
 		if err = st.RevokeDashboardSession(store.WithActor(t.Context(), store.SystemActor()), auth.OwnerUserID, session.ID); err != nil {
-			t.Fatal(err)
+			t.Fatal("revoking the fixture session failed")
 		}
 		response := getMeWithSession(server, session.Value)
 		if response.Code != http.StatusUnauthorized || response.Header().Values("Set-Cookie") != nil {
-			t.Fatalf("status=%d set-cookie=%v", response.Code, response.Header().Values("Set-Cookie"))
+			t.Fatalf("status=%d set-cookie headers=%d", response.Code, len(response.Header().Values("Set-Cookie")))
 		}
 	})
 }
@@ -370,7 +296,27 @@ func TestDashboardSessionFreshVerificationSetsNoCookie(t *testing.T) {
 	for call := 1; call <= 2; call++ {
 		response := getMeWithSession(server, session.Value)
 		if response.Code != http.StatusOK || response.Header().Values("Set-Cookie") != nil {
-			t.Fatalf("request %d status=%d set-cookie=%v body=%s", call, response.Code, response.Header().Values("Set-Cookie"), response.Body.String())
+			t.Fatalf("request %d status=%d set-cookie headers=%d", call, response.Code, len(response.Header().Values("Set-Cookie")))
 		}
 	}
+}
+
+// invitationDeliveryLabel names a delivery outcome from its closed set and labels
+// any other value unknown, so a failure message never prints a value the
+// code under test produced.
+func invitationDeliveryLabel(value string) string {
+	switch value {
+	case "fallback", "sent", "failed", "":
+		return value
+	}
+	return "unknown"
+}
+
+// invitationDeliveryLabels applies invitationDeliveryLabel to each recorded outcome.
+func invitationDeliveryLabels(values []string) []string {
+	labels := make([]string, len(values))
+	for index, value := range values {
+		labels[index] = invitationDeliveryLabel(value)
+	}
+	return labels
 }

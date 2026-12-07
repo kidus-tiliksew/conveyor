@@ -27,6 +27,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/envfile"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
@@ -76,6 +77,24 @@ func readDeploymentToken(getenv func(string) string) (string, error) {
 	return apiToken, nil
 }
 
+// resolveConveyordMailSender reads the mail settings from the process
+// environment, builds the one shared sender, and logs exactly one status
+// line: "mail delivery: disabled" or "mail delivery: provider=<provider>
+// from=<from>". The line and every error name no API key, user name, or
+// password. Disabled mail returns a nil Sender interface.
+func resolveConveyordMailSender(logf func(string, ...any)) (mailer.Sender, error) {
+	cfg, err := config.MailConfigFromEnvironment()
+	if err != nil {
+		return nil, err
+	}
+	sender, err := mailer.New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	logf("%s", cfg.String())
+	return sender, nil
+}
+
 func main() {
 	if handled, err := runServiceVerb(context.Background(), os.Args[1:], os.Stdout, os.Stderr); handled {
 		if err != nil {
@@ -106,6 +125,13 @@ func main() {
 	}
 	if *workerRetryDelay <= 0 || *workerRetryMaximum < *workerRetryDelay {
 		log.Fatal("worker retry delay must be positive and worker retry max must be at least the initial delay")
+	}
+	// Mail settings are checked before the deployment and store start, so a
+	// bad mail setting stops conveyord at once (req-outbound-email AC-1.1 to
+	// AC-1.4, AC-4.1; component-email-delivery invariants 2 and 3).
+	mailSender, err := resolveConveyordMailSender(log.Printf)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	deployment, err := config.LoadDeployment(*configPath, log.Printf)
@@ -313,6 +339,7 @@ func main() {
 	srv.WorkspaceInfo = httpapi.NewWorkspaceInfo(cfg)
 	srv.Deployment = deployment
 	srv.InvitationDelivery = config.InvitationDeliveryFromEnvironment()
+	srv.MailSender = mailSender
 	srv.BearerToken = apiToken
 	srv.OnCreate = d.Enqueue
 	srv.GenerateTaskTitle = d.GenerateTaskTitle

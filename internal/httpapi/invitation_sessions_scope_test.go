@@ -8,7 +8,6 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -65,15 +65,15 @@ func newScopedInvitationHarness(t *testing.T) *scopedInvitationHarness {
 	t.Cleanup(st.Close)
 	for _, workspace := range []string{"alpha", "beta"} {
 		if _, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), workspace), &config.Config{Workspace: workspace}); err != nil {
-			t.Fatal(err)
+			t.Fatal("bootstrapping a fixture workspace failed")
 		}
 	}
 	if _, err := st.BootstrapIdentity(store.WithActor(t.Context(), store.SystemActor()), config.FirstOperatorIdentity{OrganizationName: "Scoped", Email: "owner@example.test", DisplayName: "Owner"}, scopedOwnerToken); err != nil {
-		t.Fatal(err)
+		t.Fatal("bootstrapping the fixture identity failed")
 	}
 	owner, err := st.VerifyPersonalAccessToken(store.WithActor(t.Context(), store.SystemActor()), scopedOwnerToken)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("verifying the fixture owner token failed")
 	}
 	ownerCtx := store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "owner", OwnerUserID: owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}),
 		store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
@@ -81,7 +81,7 @@ func newScopedInvitationHarness(t *testing.T) *scopedInvitationHarness {
 	// deployment owner's workspace binding explicitly.
 	for _, workspace := range []string{"alpha", "beta"} {
 		if _, err := st.GrantWorkspaceRole(ownerCtx, owner.Email, workspace, core.WorkspaceRoleOperator); err != nil {
-			t.Fatal(err)
+			t.Fatal("granting the fixture owner binding failed")
 		}
 	}
 	server := NewServer(st)
@@ -94,7 +94,7 @@ func newScopedInvitationHarness(t *testing.T) *scopedInvitationHarness {
 func (h *scopedInvitationHarness) grant(email, workspace string, role core.WorkspaceRole) {
 	h.t.Helper()
 	if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, email, workspace, role); err != nil {
-		h.t.Fatalf("grant %s in %s: %v", email, workspace, err)
+		h.t.Fatal("granting a fixture binding failed")
 	}
 }
 
@@ -115,7 +115,7 @@ func (h *scopedInvitationHarness) workspaceEvents(workspace, kind string) []core
 	h.t.Helper()
 	events, err := h.st.ListEvents(store.WithWorkspace(store.WithActor(h.t.Context(), store.SystemActor()), workspace), "")
 	if err != nil {
-		h.t.Fatal(err)
+		h.t.Fatal("listing workspace events failed")
 	}
 	var out []core.Event
 	for _, event := range events {
@@ -130,25 +130,25 @@ func TestWorkspaceInvitationResendScope(t *testing.T) {
 	h := newScopedInvitationHarness(t)
 	victim, err := h.st.ProvisionIdentityUser(h.ownerCtx, "victim@example.test", "Victim")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("provisioning the fixture account failed")
 	}
 	h.grant(victim.Email, "beta", core.WorkspaceRoleOperator)
 	if _, err := h.st.ProvisionIdentityUser(h.ownerCtx, "bound@example.test", "Bound"); err != nil {
-		t.Fatal(err)
+		t.Fatal("provisioning the bound fixture account failed")
 	}
 	h.grant("bound@example.test", "alpha", core.WorkspaceRoleViewer)
 	h.grant("betaonly@example.test", "beta", core.WorkspaceRoleViewer)
 	h.grant("revoked@example.test", "alpha", core.WorkspaceRoleViewer)
 	if err := h.st.RevokeWorkspaceInvitation(h.ownerCtx, "revoked@example.test", "alpha"); err != nil {
-		t.Fatal(err)
+		t.Fatal("revoking the fixture invitation failed")
 	}
 	h.grant("redeemed@example.test", "alpha", core.WorkspaceRoleViewer)
 	redeemLink, err := h.st.IssueInvitationSignInLink(h.ownerCtx, "alpha", "redeemed@example.test", store.SignInLinkInvitation)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("issuing the fixture sign-in link failed")
 	}
 	if _, _, err := h.st.RedeemSignInLink(store.WithActor(h.t.Context(), store.SystemActor()), redeemLink.Value); err != nil {
-		t.Fatal(err)
+		t.Fatal("redeeming the fixture sign-in link failed")
 	}
 
 	for _, email := range []string{
@@ -171,10 +171,10 @@ func TestWorkspaceInvitationResendScope(t *testing.T) {
 				t.Fatalf("resend did not reach scoped issuance: attempts=%d", h.sessions.attempts)
 			}
 			if response.Code != http.StatusNotFound || response.Body.String() != canonicalWorkspaceNotFoundBody() {
-				t.Fatalf("status=%d body=%q", response.Code, response.Body.String())
+				t.Fatalf("status=%d, uniform not-found body=%v", response.Code, response.Body.String() == canonicalWorkspaceNotFoundBody())
 			}
 			if strings.Contains(response.Body.String(), "sign_in_url") || len(h.sessions.scoped) != before || len(h.sessions.deliveries) != deliveries {
-				t.Fatalf("refusal issued or delivered: scoped=%v deliveries=%v", h.sessions.scoped, h.sessions.deliveries)
+				t.Fatalf("refusal issued or delivered: link field present=%v, issuances=%d (before %d), deliveries=%d (before %d)", strings.Contains(response.Body.String(), "sign_in_url"), len(h.sessions.scoped), before, len(h.sessions.deliveries), deliveries)
 			}
 		})
 	}
@@ -190,34 +190,35 @@ func TestWorkspaceInvitationResendScope(t *testing.T) {
 	h.grant("Pending@Example.test", "alpha", core.WorkspaceRoleExecutor)
 	response := h.call(http.MethodPost, "/v1/workspaces/alpha/invitations/PENDING%40example.TEST/resend", "", map[string]string{"X-Conveyor-Actor": "user:" + victim.ID})
 	if response.Code != http.StatusOK {
-		t.Fatalf("pending resend status=%d body=%q", response.Code, response.Body.String())
+		t.Fatalf("pending resend status=%d", response.Code)
 	}
 	var result map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
-		t.Fatal(err)
+		t.Fatal("the pending resend answer is not JSON")
 	}
-	if result["delivery"] != "fallback" || !strings.Contains(result["sign_in_url"].(string), "/sign-in#token=cv_signin_") || result["email"] != "pending@example.test" {
-		t.Fatalf("pending resend result=%v", result)
+	signInURL, urlIsString := result["sign_in_url"].(string)
+	if result["delivery"] != "fallback" || !urlIsString || !strings.Contains(signInURL, "/sign-in#token=cv_signin_") || result["email"] != "pending@example.test" {
+		t.Fatalf("pending resend: fallback=%v, link is text=%v, link has the fragment form=%v, expected email=%v", result["delivery"] == "fallback", urlIsString, strings.Contains(signInURL, "/sign-in#token=cv_signin_"), result["email"] == "pending@example.test")
 	}
 	if got := h.sessions.scoped; len(got) == 0 || got[len(got)-1] != "alpha|pending@example.test|resend" {
-		t.Fatalf("scoped issuance=%v", got)
+		t.Fatalf("scoped issuances=%d, last is the expected resend=%v", len(got), len(got) > 0 && got[len(got)-1] == "alpha|pending@example.test|resend")
 	}
 	events := h.workspaceEvents("alpha", "workspace.invitation_resent")
 	if len(events) != 1 {
 		t.Fatalf("resent events=%d", len(events))
 	}
 	if events[0].ActorID != store.UserActorID(h.owner.ID) || events[0].ActorRole != core.ActorUser {
-		t.Fatalf("resent actor=%s/%s want credential owner %s", events[0].ActorID, events[0].ActorRole, h.owner.ID)
+		t.Fatalf("resent actor is the credential owner=%v, actor role is user=%v", events[0].ActorID == store.UserActorID(h.owner.ID), events[0].ActorRole == core.ActorUser)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(events[0].Payload, &payload); err != nil {
-		t.Fatal(err)
+		t.Fatal("the resent event payload is not JSON")
 	}
 	if payload["workspace_id"] != "alpha" || payload["email"] != "pending@example.test" || payload["resent_by"] != h.owner.ID || len(payload) != 3 {
-		t.Fatalf("resent payload=%v", payload)
+		t.Fatalf("resent payload has %d fields, expected workspace=%v, expected email=%v, expected resent_by=%v", len(payload), payload["workspace_id"] == "alpha", payload["email"] == "pending@example.test", payload["resent_by"] == h.owner.ID)
 	}
 	if strings.Contains(string(events[0].Payload), "cv_signin_") || strings.Contains(string(events[0].Payload), "sign-in") {
-		t.Fatalf("resent payload carries link material: %s", events[0].Payload)
+		t.Fatal("the resent payload carries link material")
 	}
 }
 
@@ -229,20 +230,18 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			h := newScopedInvitationHarness(t)
+			var sender *fakeMailSender
 			if smtp {
-				// Any send to this closed port would fail; the assertion is
-				// that no issuance or delivery is attempted at all.
-				listener, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatal(err)
-				}
-				host, port, _ := net.SplitHostPort(listener.Addr().String())
-				listener.Close()
-				h.server.InvitationDelivery = config.InvitationDelivery{Host: host, Port: port, From: "conveyor@example.test", PublicURL: "https://conveyor.example"}
+				// Existing-account grants must not send: the sender fails
+				// the test on any call until the invitation step below. Its
+				// send then fails, so the invitation reports failed.
+				sender = &fakeMailSender{refuse: t, err: &mailer.SendError{Provider: mailer.ProviderSMTP, Class: mailer.Transient, Reason: "a network error stopped the SMTP exchange"}}
+				h.server.InvitationDelivery = config.InvitationDelivery{PublicURL: "https://conveyor.example"}
+				h.server.MailSender = sender
 			}
 			existing, err := h.st.ProvisionIdentityUser(h.ownerCtx, "existing@example.test", "Existing")
 			if err != nil {
-				t.Fatal(err)
+				t.Fatal("provisioning the existing account failed")
 			}
 			for _, step := range []struct {
 				email string
@@ -253,52 +252,60 @@ func TestWorkspaceGrantExistingAccountDoesNotIssueLink(t *testing.T) {
 			} {
 				response := h.call(http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"`+step.email+`","role":"`+string(step.role)+`"}`, nil)
 				if response.Code != http.StatusCreated {
-					t.Fatalf("grant status=%d body=%q", response.Code, response.Body.String())
+					t.Fatalf("grant status=%d", response.Code)
 				}
 				var body map[string]any
 				if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-					t.Fatal(err)
+					t.Fatal("the grant answer is not JSON")
 				}
 				if _, ok := body["sign_in_url"]; ok {
-					t.Fatalf("existing-account grant returned a link: %v", body)
+					t.Fatal("existing-account grant returned a link")
 				}
 				if _, ok := body["delivery"]; ok {
-					t.Fatalf("existing-account grant reported delivery: %v", body)
+					t.Fatal("existing-account grant reported delivery")
 				}
 				if _, ok := body["invitation"]; ok || body["email"] != "existing@example.test" || body["role"] != string(step.role) || len(body) != 2 {
-					t.Fatalf("grant body=%v", body)
+					t.Fatalf("grant answer has %d fields, invitation field=%v, expected email=%v, expected role=%v", len(body), body["invitation"] != nil, body["email"] == "existing@example.test", body["role"] == string(step.role))
 				}
 				caller, err := h.st.GetCallerIdentity(store.WithActor(h.t.Context(), store.SystemActor()), existing.ID, "alpha")
 				if err != nil || caller.Role != step.role {
-					t.Fatalf("binding role=%q err=%v want %q", caller.Role, err, step.role)
+					t.Fatalf("binding role matches=%v, lookup failed=%v, want role %q", caller.Role == step.role, err != nil, step.role)
 				}
 			}
 			if len(h.sessions.scoped) != 0 || h.sessions.unscoped != 0 || len(h.sessions.deliveries) != 0 {
-				t.Fatalf("existing-account grants issued or delivered: scoped=%v unscoped=%d deliveries=%v", h.sessions.scoped, h.sessions.unscoped, h.sessions.deliveries)
+				t.Fatalf("existing-account grants issued or delivered: scoped=%d unscoped=%d deliveries=%d", len(h.sessions.scoped), h.sessions.unscoped, len(h.sessions.deliveries))
 			}
 
 			// An unknown email still receives its initial invitation link,
 			// which is not recorded as a resend.
+			if sender != nil {
+				sender.refuse = nil
+			}
 			response := h.call(http.MethodPost, "/v1/workspaces/alpha/members", `{"email":"newcomer@example.test","role":"viewer"}`, nil)
 			if response.Code != http.StatusCreated {
-				t.Fatalf("invitation grant status=%d body=%q", response.Code, response.Body.String())
+				t.Fatalf("invitation grant status=%d", response.Code)
 			}
 			var body map[string]any
 			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
+				t.Fatal("the invitation grant answer is not JSON")
 			}
 			wantDelivery := "fallback"
 			if smtp {
 				wantDelivery = "failed"
 			}
 			if body["delivery"] != wantDelivery {
-				t.Fatalf("invitation grant body=%v want delivery %s", body, wantDelivery)
+				t.Fatalf("invitation grant delivery differs, want %s", wantDelivery)
 			}
 			if _, hasURL := body["sign_in_url"]; hasURL == smtp {
-				t.Fatalf("invitation grant URL presence=%v with smtp=%v: %v", hasURL, smtp, body)
+				t.Fatalf("invitation grant URL presence=%v with smtp=%v", hasURL, smtp)
+			}
+			if smtp {
+				if sent := sender.sent(); len(sent) != 1 || sent[0].To != "newcomer@example.test" {
+					t.Fatalf("invitation sends=%d, want one to the newcomer", len(sent))
+				}
 			}
 			if got := h.sessions.scoped; len(got) != 1 || got[0] != "alpha|newcomer@example.test|invitation" {
-				t.Fatalf("scoped issuance=%v", got)
+				t.Fatalf("scoped issuances=%d, first is the expected invitation=%v", len(got), len(got) > 0 && got[0] == "alpha|newcomer@example.test|invitation")
 			}
 			if events := h.workspaceEvents("alpha", "workspace.invitation_resent"); len(events) != 0 {
 				t.Fatalf("initial invitation recorded %d resend events", len(events))
@@ -374,13 +381,13 @@ func TestMaintainerMembershipMutationRefusals(t *testing.T) {
 			fixture.capabilityCalls, fixture.mutations, sessions.scoped, sessions.issued, sessions.deliveries = nil, nil, nil, nil, nil
 			response := call(route.method, route.path, "maintainer-token", route.body)
 			if response.Code != http.StatusNotFound || response.Body.String() != canonicalWorkspaceNotFoundBody() {
-				t.Fatalf("maintainer status=%d body=%q", response.Code, response.Body.String())
+				t.Fatalf("maintainer status=%d, uniform not-found body=%v", response.Code, response.Body.String() == canonicalWorkspaceNotFoundBody())
 			}
 			if len(fixture.capabilityCalls) == 0 || fixture.capabilityCalls[len(fixture.capabilityCalls)-1] != core.CapabilityManageMembership {
-				t.Fatalf("maintainer capability calls=%v", fixture.capabilityCalls)
+				t.Fatalf("maintainer capability calls=%d, last is manage_membership=%v", len(fixture.capabilityCalls), len(fixture.capabilityCalls) > 0 && fixture.capabilityCalls[len(fixture.capabilityCalls)-1] == core.CapabilityManageMembership)
 			}
 			if len(fixture.mutations) != 0 || len(sessions.scoped) != 0 || len(sessions.issued) != 0 || len(sessions.deliveries) != 0 {
-				t.Fatalf("maintainer reached mutation=%v issuance=%v deliveries=%v", fixture.mutations, sessions.scoped, sessions.deliveries)
+				t.Fatalf("maintainer reached mutations=%d issuances=%d unscoped issuances=%d deliveries=%d", len(fixture.mutations), len(sessions.scoped), len(sessions.issued), len(sessions.deliveries))
 			}
 
 			// The operator passes the same capability check and reaches the
@@ -388,16 +395,16 @@ func TestMaintainerMembershipMutationRefusals(t *testing.T) {
 			fixture.capabilityCalls, fixture.mutations, sessions.scoped = nil, nil, nil
 			response = call(route.method, route.path, "operator-token", route.body)
 			if response.Code == http.StatusNotFound && response.Body.String() == canonicalWorkspaceNotFoundBody() && route.mutation != "" {
-				t.Fatalf("operator refused: status=%d body=%q", response.Code, response.Body.String())
+				t.Fatalf("operator refused: status=%d", response.Code)
 			}
 			if len(fixture.capabilityCalls) == 0 || fixture.capabilityCalls[len(fixture.capabilityCalls)-1] != core.CapabilityManageMembership {
-				t.Fatalf("operator capability calls=%v", fixture.capabilityCalls)
+				t.Fatalf("operator capability calls=%d, last is manage_membership=%v", len(fixture.capabilityCalls), len(fixture.capabilityCalls) > 0 && fixture.capabilityCalls[len(fixture.capabilityCalls)-1] == core.CapabilityManageMembership)
 			}
 			if route.mutation != "" && (len(fixture.mutations) != 1 || fixture.mutations[0] != route.mutation) {
-				t.Fatalf("operator mutations=%v want %s", fixture.mutations, route.mutation)
+				t.Fatalf("operator mutations=%d, first is the expected %s=%v", len(fixture.mutations), route.mutation, len(fixture.mutations) > 0 && fixture.mutations[0] == route.mutation)
 			}
 			if route.mutation == "" && (len(sessions.scoped) != 1 || sessions.scoped[0] != "alpha|invitee@example.test|resend") {
-				t.Fatalf("operator resend issuance=%v", sessions.scoped)
+				t.Fatalf("operator resend issuances=%d, first is the expected resend=%v", len(sessions.scoped), len(sessions.scoped) > 0 && sessions.scoped[0] == "alpha|invitee@example.test|resend")
 			}
 		})
 	}

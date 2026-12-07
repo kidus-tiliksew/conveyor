@@ -310,13 +310,71 @@ Server (read by `conveyord`):
 | `CONVEYOR_DEBUG_ADDR` | Opt-in `net/http/pprof` listener as `host:port` (default off); used when `-debug-addr` is not explicitly set. The host must be a loopback IP address such as `127.0.0.1` or `[::1]` unless `-debug-addr-allow-remote` is passed; any other address stops startup. Never mounted on the API port. |
 | `GOMEMLIMIT` | Go runtime soft memory limit, read by the Go runtime rather than by Conveyor. Set it to about 75–80% of the container memory limit; [Container memory limit](#container-memory-limit) explains why, and [Heap profiles](#heap-profiles) describes the profile listener. |
 | `CONVEYOR_GITHUB_APP_KEY_ENCRYPTION_KEY` | Base64 of exactly 32 bytes; encrypts workspace GitHub App private keys. Required before connecting an app. `CONVEYOR_FORGE_TOKEN_ENCRYPTION_KEY` is its deprecated alias: set alone, it supplies the key and `conveyord` logs one startup warning; set to a different value beside the new name, `conveyord` refuses to start. When renaming, move the existing value; a new value cannot decrypt stored App keys. |
-| `CONVEYOR_SMTP_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` / `_FROM` | Invitation email delivery. Configured only when host and from are both set; otherwise links are surfaced for manual delivery. |
+| `CONVEYOR_MAIL_PROVIDER` | Outbound email provider: `resend`, `smtp`, or `none`. When unset, `conveyord` selects the provider from the other mail settings. See [Outbound email](#outbound-email). |
+| `CONVEYOR_MAIL_FROM` | Sender address of all outbound email. When unset, `CONVEYOR_SMTP_FROM` is used. |
+| `CONVEYOR_MAIL_REPLY_TO` | Optional default `Reply-To` address. |
+| `CONVEYOR_RESEND_API_KEY` | Resend API key. Setting it selects Resend when `CONVEYOR_MAIL_PROVIDER` is unset. |
+| `CONVEYOR_RESEND_BASE_URL` | Resend API base URL (default `https://api.resend.com`). Must be an absolute `https` URL with a host name, an optional port from 1 to 65535, and an optional path. `conveyord` refuses a user name or password, a query, a fragment, a bare `?` or `#`, or a line break. Email is sent to `<base>/emails`. |
+| `CONVEYOR_SMTP_HOST` | SMTP relay host name or IP address, with no port. An IPv6 address has no brackets. Setting it selects SMTP when `CONVEYOR_MAIL_PROVIDER` is unset. |
+| `CONVEYOR_SMTP_PORT` | SMTP relay port (default `587`). |
+| `CONVEYOR_SMTP_USERNAME` / `CONVEYOR_SMTP_PASSWORD` | Optional SMTP credentials, sent with `PLAIN` or `LOGIN` only over TLS. |
+| `CONVEYOR_SMTP_FROM` | Sender address used when `CONVEYOR_MAIL_FROM` is unset. |
+| `CONVEYOR_SMTP_TLS` | SMTP TLS mode: `starttls`, `implicit`, or `none`. When unset, port 465 uses implicit TLS and every other port uses mandatory STARTTLS. |
 | `CONVEYOR_ORGANIZATION_NAME`, `CONVEYOR_FIRST_OPERATOR_EMAIL`, `CONVEYOR_FIRST_OPERATOR_DISPLAY_NAME` | First-operator identity at bootstrap. |
 | `CONVEYOR_CONTROL_PLANE_MODEL`, `CONVEYOR_TRIAGE_MODEL`, `CONVEYOR_PLANNING_MODEL` | Process-level model overrides for in-process stages; never change stored config. |
 
 The database read statistics count wire bytes. When compression is negotiated,
 the reported bytes are compressed and are not directly comparable with
 statistics collected before compression was enabled.
+
+### Outbound email
+
+`conveyord` sends invitation email, and the deployment owner's test email,
+through one outbound email provider. It reads the mail settings only from the
+process environment. It never writes them to `conveyor.yaml`, a workspace
+document, the database, or an event.
+
+`conveyord` selects the provider at startup:
+
+| `CONVEYOR_MAIL_PROVIDER` | Result |
+|---|---|
+| `none` | Email is off, even when other mail settings are set. |
+| `resend` | Resend. `CONVEYOR_RESEND_API_KEY` and a sender address are required. |
+| `smtp` | SMTP. `CONVEYOR_SMTP_HOST` and a sender address are required. |
+| unset | Resend when only `CONVEYOR_RESEND_API_KEY` is set. SMTP when only `CONVEYOR_SMTP_HOST` is set. Email is off when neither is set. `conveyord` stops when both are set. |
+
+The sender address is `CONVEYOR_MAIL_FROM`, or `CONVEYOR_SMTP_FROM` when
+`CONVEYOR_MAIL_FROM` is unset. It must be one valid email address, with or
+without a display name. `conveyord` stops at startup when a mail setting is
+not valid. The error names the setting and never prints its value.
+
+At startup `conveyord` logs one status line: `mail delivery: disabled` or
+`mail delivery: provider=<provider> from=<from>`. The line never contains an
+API key, a user name, or a password.
+
+SMTP uses TLS 1.2 or later. Port 465 uses implicit TLS. Every other port uses
+STARTTLS, and the send fails when the relay does not offer it. Set
+`CONVEYOR_SMTP_TLS` to choose the mode yourself. The mode never changes the
+port. Use `none` only for a local development relay.
+
+When email is off, an invitation answer shows the sign-in link for manual
+delivery. When a configured send fails, the invitation stays pending and the
+answer reports `failed` without the link. Resend the invitation to try again.
+
+A deployment that set only `CONVEYOR_SMTP_HOST`, `CONVEYOR_SMTP_PORT`, and
+`CONVEYOR_SMTP_FROM` keeps the same relay with no change. One case now stops
+startup: `CONVEYOR_SMTP_HOST` without a sender address. Before this change,
+that case turned email off with no message.
+
+The deployment owner can send one test email:
+
+```sh
+conveyor mail test you@example.com
+```
+
+The command calls `POST /v1/mail/test` and prints the provider and the
+message ID. On a failure it prints whether the failure is transient or
+permanent, and the reason. Other accounts receive a not-found answer.
 
 Client (read by `conveyor`):
 

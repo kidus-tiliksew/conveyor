@@ -87,6 +87,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(
 		authCmd(),
 		userCmd(),
+		mailCmd(),
 		preferencesCmd(),
 		mcpCmd(),
 		skillsCmd(),
