@@ -33,8 +33,14 @@ const (
 	// notificationDigestIDOtherUsers counts committed entries of other people
 	// that hold an ID. It runs only when the ID's lock row has no holder.
 	notificationDigestIDOtherUsers = `SELECT COUNT(*) FROM notification_digest_entries WHERE id=? AND user_id<>?`
-	notificationDigestDue          = `SELECT ` + notificationDigestColumns + ` FROM notification_digest_entries WHERE user_id=? AND delivered_at IS NULL AND deliver_after <= ? ORDER BY deliver_after, id`
-	notificationDigestMark         = `UPDATE notification_digest_entries SET delivered_at=? WHERE user_id=? AND id=? AND delivered_at IS NULL`
+	// notificationDigestOwnSource counts the person's own entries with a
+	// source event key, on that person's partition.
+	notificationDigestOwnSource = `SELECT COUNT(*) FROM notification_digest_entries WHERE user_id=? AND source_event_key=?`
+	// The inspector reads (store.NotificationStoreInspector).
+	notificationPreferenceRowExists = `SELECT COUNT(*) FROM user_notification_preferences WHERE user_id=?`
+	notificationDigestByID          = `SELECT ` + notificationDigestColumns + ` FROM notification_digest_entries WHERE user_id=? AND id=?`
+	notificationDigestDue           = `SELECT ` + notificationDigestColumns + ` FROM notification_digest_entries WHERE user_id=? AND delivered_at IS NULL AND deliver_after <= ? ORDER BY deliver_after, id`
+	notificationDigestMark          = `UPDATE notification_digest_entries SET delivered_at=? WHERE user_id=? AND id=? AND delivered_at IS NULL`
 
 	notificationRecipients = `SELECT b.user_id, u.email, b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id WHERE b.workspace_id=? AND u.status='active' ORDER BY b.user_id`
 )
@@ -130,16 +136,26 @@ func (s *Store) InsertNotificationDigestEntry(ctx context.Context, entry store.N
 		if err != nil {
 			return err
 		}
-		switch {
-		case holder == "":
+		heldElsewhere := holder != "" && holder != prepared.UserID
+		if holder == "" {
 			var others int
 			if err := tx.QueryRowContext(ctx, notificationDigestIDOtherUsers, prepared.ID, prepared.UserID).Scan(&others); err != nil {
 				return err
 			}
-			if others > 0 {
-				return errNotificationDigestIDOtherUser
+			heldElsewhere = others > 0
+		}
+		if heldElsewhere {
+			// A duplicate of the person's own source answers false with no
+			// write whatever ID it names, as the PostgreSQL pair arbiter
+			// and the volatile backend answer it. Only a new source with
+			// another person's ID is refused.
+			var duplicates int
+			if err := tx.QueryRowContext(ctx, notificationDigestOwnSource, prepared.UserID, prepared.SourceEventKey).Scan(&duplicates); err != nil {
+				return err
 			}
-		case holder != prepared.UserID:
+			if duplicates > 0 {
+				return errNotificationDigestDuplicate
+			}
 			return errNotificationDigestIDOtherUser
 		}
 		_, err = tx.ExecContext(ctx, notificationDigestInsert,
@@ -318,4 +334,46 @@ func scanNotificationPreferences(row interface{ Scan(...any) error }) (store.Not
 		Version: version, Categories: categories, DefaultTaskScope: scope, DigestCadence: cadence,
 		DigestUTCHour: hour, WorkspaceTaskScopes: scopes, UpdatedAt: &at,
 	}, nil
+}
+
+var _ store.NotificationStoreInspector = (*Store)(nil)
+
+// NotificationPreferencesRowExists implements store.NotificationStoreInspector.
+func (s *Store) NotificationPreferencesRowExists(ctx context.Context, userID string) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "NotificationPreferencesRowExists")
+	var rows int
+	if err := backendRow(ctx, s.db, notificationPreferenceRowExists, userID).Scan(&rows); err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
+// NotificationDigestEntry implements store.NotificationStoreInspector. The
+// stored ID must equal entryID byte for byte, so a padded ID that the
+// binary collation would match reads as absent.
+func (s *Store) NotificationDigestEntry(ctx context.Context, userID, entryID string) (store.NotificationDigestEntry, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "NotificationDigestEntry")
+	var (
+		entry       store.NotificationDigestEntry
+		deliveredAt sql.NullTime
+	)
+	err := backendRow(ctx, s.db, notificationDigestByID, userID, entryID).Scan(&entry.ID, &entry.UserID, &entry.WorkspaceID, &entry.Category, &entry.SourceEventKey,
+		&entry.SubjectType, &entry.SubjectID, &entry.Title, &entry.Summary, &entry.TargetPath,
+		&entry.CreatedAt, &entry.DeliverAfter, &deliveredAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.NotificationDigestEntry{}, false, nil
+	}
+	if err != nil {
+		return store.NotificationDigestEntry{}, false, err
+	}
+	if entry.ID != entryID {
+		return store.NotificationDigestEntry{}, false, nil
+	}
+	entry.CreatedAt = store.NotificationTime(entry.CreatedAt)
+	entry.DeliverAfter = store.NotificationTime(entry.DeliverAfter)
+	if deliveredAt.Valid {
+		at := store.NotificationTime(deliveredAt.Time)
+		entry.DeliveredAt = &at
+	}
+	return entry, true, nil
 }

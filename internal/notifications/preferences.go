@@ -447,7 +447,8 @@ func (s *Service) workspaces(ctx context.Context, userID string) ([]WorkspaceAcc
 // holds the needed capability in at least one workspace and is off
 // otherwise, and each workspace uses only its own capabilities. After it,
 // the saved modes apply everywhere (component-operator-notifications,
-// Public surfaces and invariant 4).
+// Public surfaces and invariant 4). Overrides appear only for workspaces in
+// access.
 func BuildView(prefs store.NotificationPreferences, access []WorkspaceAccess) View {
 	view := View{Preferences: store.CloneNotificationPreferences(prefs), Workspaces: make([]WorkspaceView, 0, len(access))}
 	anyOperate, anyConfirm := false, false
@@ -470,9 +471,19 @@ func BuildView(prefs store.NotificationPreferences, access []WorkspaceAccess) Vi
 	view.DefaultTaskScope = prefs.DefaultTaskScope
 	view.DigestCadence = prefs.DigestCadence
 	view.DigestUTCHour = prefs.DigestUTCHour
+	// The view returns overrides only for workspaces the person can view
+	// now. A stored override for a workspace the person lost stays out of
+	// the view, so a client that sends the view back as the whole set
+	// passes the workspace check of invariant 2 and so drops that override.
+	viewable := make(map[string]bool, len(access))
+	for _, workspace := range access {
+		viewable[workspace.ID] = true
+	}
 	view.TaskScopes = map[string]string{}
 	for workspaceID, scope := range prefs.WorkspaceTaskScopes {
-		view.TaskScopes[workspaceID] = scope
+		if viewable[workspaceID] {
+			view.TaskScopes[workspaceID] = scope
+		}
 	}
 	return view
 }

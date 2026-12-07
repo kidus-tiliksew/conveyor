@@ -203,3 +203,28 @@ func notificationTimestamp(value pgtype.Timestamptz) *time.Time {
 	at := store.NotificationTime(value.Time)
 	return &at
 }
+
+var _ store.NotificationStoreInspector = (*Store)(nil)
+
+// NotificationPreferencesRowExists implements store.NotificationStoreInspector.
+func (s *Store) NotificationPreferencesRowExists(ctx context.Context, userID string) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "NotificationPreferencesRowExists")
+	exists, err := s.queries.NotificationPreferencesRowExists(ctx, userID)
+	if err != nil {
+		return false, translateBackendConflict(err)
+	}
+	return exists, nil
+}
+
+// NotificationDigestEntry implements store.NotificationStoreInspector.
+func (s *Store) NotificationDigestEntry(ctx context.Context, userID, entryID string) (store.NotificationDigestEntry, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "NotificationDigestEntry")
+	row, err := s.queries.GetNotificationDigestEntry(ctx, db.GetNotificationDigestEntryParams{UserID: userID, ID: entryID})
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		return store.NotificationDigestEntry{}, false, nil
+	}
+	if err != nil {
+		return store.NotificationDigestEntry{}, false, translateBackendConflict(err)
+	}
+	return notificationDigestEntryFromDB(row), true, nil
+}

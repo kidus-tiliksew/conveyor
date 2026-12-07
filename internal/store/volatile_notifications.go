@@ -160,3 +160,25 @@ func (m *volatileMemory) ListNotificationRecipients(_ context.Context, workspace
 	slices.SortFunc(recipients, func(a, b NotificationRecipient) int { return strings.Compare(a.UserID, b.UserID) })
 	return recipients, nil
 }
+
+var _ NotificationStoreInspector = (*volatileMemory)(nil)
+
+// NotificationPreferencesRowExists implements NotificationStoreInspector.
+// The volatile backend stores a set only on a successful write.
+func (m *volatileMemory) NotificationPreferencesRowExists(_ context.Context, userID string) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.notificationState.preferences[userID]
+	return ok, nil
+}
+
+// NotificationDigestEntry implements NotificationStoreInspector.
+func (m *volatileMemory) NotificationDigestEntry(_ context.Context, userID, entryID string) (NotificationDigestEntry, bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	entry, ok := m.notificationState.entries[entryID]
+	if !ok || entry.UserID != userID {
+		return NotificationDigestEntry{}, false, nil
+	}
+	return CloneNotificationDigestEntry(entry), true, nil
+}

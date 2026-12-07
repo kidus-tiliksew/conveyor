@@ -9,12 +9,14 @@
 -- 0 is the transient row a writer inserts to take the person's row lock.
 --
 -- notification_digest_entries holds pending and delivered digest items. It
--- shards by user, and every key starts with user_id as feedback_deploys does.
+-- shards by user, and every unique key starts with user_id as feedback_deploys does.
 -- The physical primary key (user_id, id) is the SingleStore form of the
 -- design's id key. The pair (user_id, source_event_key) is unique, so a hook
 -- that runs again records no second entry (invariant 8). The binary collation
 -- compares event keys exactly. The due index serves the one read of a
 -- person's undelivered entries whose deliver_after has passed (invariant 9).
+-- The id key serves the insert's check for an ID that another person's
+-- entry holds, which names no user and so reads every partition.
 -- Nothing polls this table (invariant 10).
 --
 -- SingleStore commits each DDL statement on its own. Each statement creates
@@ -50,5 +52,6 @@ CREATE ROWSTORE TABLE IF NOT EXISTS notification_digest_entries (
  PRIMARY KEY (user_id, id),
  UNIQUE KEY notification_digest_user_source (user_id, source_event_key),
  KEY notification_digest_due (user_id, delivered_at, deliver_after),
+ KEY notification_digest_id (id),
  SHARD KEY (user_id)
 ) COLLATE utf8mb4_bin;

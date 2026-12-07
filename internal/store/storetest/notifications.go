@@ -102,6 +102,17 @@ func deactivateNotificationUser(t *testing.T, x Fixture, ctx context.Context, us
 	noNotificationError(t, "deactivate a member", err)
 }
 
+// notificationInspector returns the backend's exact-row reads. Every backend
+// under the suite implements them.
+func notificationInspector(t *testing.T, x Fixture) store.NotificationStoreInspector {
+	t.Helper()
+	inspector, ok := x.Backend.(store.NotificationStoreInspector)
+	if !ok {
+		t.Fatal("backend does not implement the notification store inspector")
+	}
+	return inspector
+}
+
 func notificationPreferenceSet(approvals, scope string, hour int, overrides map[string]string) store.NotificationPreferences {
 	return store.NotificationPreferences{
 		Categories:          map[string]string{"approvals": approvals, "failures": "immediate", "proposals": "off", "feedback": "digest", "completions": "off"},
@@ -139,12 +150,26 @@ func runNotificationPreferences(t *testing.T, x Fixture) {
 	}
 
 	// Reads before the first save return the zero-value set and write
-	// nothing, so version 1 is still refused afterwards.
+	// nothing, so version 1 is still refused afterwards. The exact-row read
+	// proves that neither the reads nor the refused write left a row, the
+	// transient version-0 row included.
+	inspector := notificationInspector(t, x)
+	noRow := func(label string) {
+		t.Helper()
+		exists, err := inspector.NotificationPreferencesRowExists(ctx, owner.ID)
+		noNotificationError(t, label, err)
+		if exists {
+			t.Fatalf("%s: a preference row exists", label)
+		}
+	}
 	unsaved("first read", read("first read", owner.ID))
+	noRow("row after the first read")
 	unsaved("second read", read("second read", owner.ID))
+	noRow("row after the second read")
 	if _, err := st.PutNotificationPreferences(ctx, owner.ID, 1, notificationPreferenceSet("immediate", "all", 9, nil)); !errors.Is(err, store.ErrVersionConflict) {
 		t.Fatalf("a write at version 1 before any save: conflict=%t", errors.Is(err, store.ErrVersionConflict))
 	}
+	noRow("row after a refused first write")
 	unsaved("read after a refused first write", read("read after a refused first write", owner.ID))
 
 	first := notificationPreferenceSet("immediate", "assigned_to_me", 7, map[string]string{x.Workspace: "all"})
@@ -318,6 +343,22 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 		t.Fatal("other user's entry: inserted=false")
 	}
 
+	// A retry of a person's own source answers false with no write on
+	// every backend, even when it names an ID that another person's entry
+	// holds. Only a primary-key collision for a different source fails.
+	inspector := notificationInspector(t, x)
+	otherRetry := otherEntry
+	otherRetry.ID = firstID
+	if inserted := insert("own source again with another person's ID", otherRetry); inserted {
+		t.Fatal("own source again with another person's ID: inserted=true")
+	}
+	if _, held, err := inspector.NotificationDigestEntry(ctx, other.ID, firstID); err != nil || held {
+		t.Fatalf("own source again with another person's ID: read ok=%t other person holds the ID=%t", err == nil, held)
+	}
+	if ownerEntry, held, err := inspector.NotificationDigestEntry(ctx, owner.ID, firstID); err != nil || !held || ownerEntry.SourceEventKey != early.SourceEventKey {
+		t.Fatalf("own source again with another person's ID: read ok=%t owner keeps the entry=%t", err == nil, held)
+	}
+
 	// A reused ID for another source of the same user fails and records
 	// nothing.
 	collision := entry(owner.ID, x.Workspace, "task-2:failure:order-1", base.Add(-time.Hour))
@@ -346,6 +387,7 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 		raceMu     sync.Mutex
 		raceWins   int
 		raceErrors int
+		raceWinner string
 	)
 	for i, userID := range []string{owner.ID, other.ID} {
 		raceWG.Add(1)
@@ -360,12 +402,28 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 				raceErrors++
 			} else if ok {
 				raceWins++
+				raceWinner = userID
 			}
 		}()
 	}
 	raceWG.Wait()
 	if raceWins != 1 || raceErrors != 1 {
 		t.Fatalf("two people inserting one new ID: inserted=%d failed=%d", raceWins, raceErrors)
+	}
+	// Exactly one row holds the contested ID, and it is the winner's.
+	contestedRows := 0
+	for _, userID := range []string{owner.ID, other.ID} {
+		_, held, err := inspector.NotificationDigestEntry(ctx, userID, "ndg_contested_id")
+		noNotificationError(t, "read the contested ID", err)
+		if held {
+			contestedRows++
+			if userID != raceWinner {
+				t.Fatal("two people inserting one new ID: the stored row is not the winner's")
+			}
+		}
+	}
+	if contestedRows != 1 {
+		t.Fatalf("two people inserting one new ID: stored rows=%d", contestedRows)
 	}
 
 	// Concurrent attempts for one new source record exactly one entry.
@@ -442,6 +500,14 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 		t.Fatalf("empty mark: count=%d", len(marked))
 	}
 
+	// An ID with surrounding space matches no stored ID, on every backend,
+	// and marks nothing.
+	marked, err = st.MarkNotificationDigestEntriesDelivered(ctx, owner.ID, []string{atCutoffLower.ID + " ", " " + atCutoffLower.ID}, base)
+	noNotificationError(t, "padded mark", err)
+	if pending, held, readErr := inspector.NotificationDigestEntry(ctx, owner.ID, atCutoffLower.ID); len(marked) != 0 || readErr != nil || !held || pending.DeliveredAt != nil {
+		t.Fatalf("padded mark: count=%d entry still pending=%t", len(marked), readErr == nil && held && pending.DeliveredAt == nil)
+	}
+
 	// One entry delivered earlier keeps its delivery time.
 	earlier := base.Add(-30 * time.Minute)
 	marked, err = st.MarkNotificationDigestEntriesDelivered(ctx, owner.ID, []string{atCutoffLower.ID}, earlier)
@@ -496,6 +562,11 @@ func runNotificationDigestEntries(t *testing.T, x Fixture) {
 	}
 	if marked, err := st.MarkNotificationDigestEntriesDelivered(ctx, owner.ID, request, base.Add(time.Hour)); err != nil || len(marked) != 0 {
 		t.Fatalf("repeat mark: ok=%t count=%d", err == nil, len(marked))
+	}
+	delivered, held, err := inspector.NotificationDigestEntry(ctx, owner.ID, atCutoffLower.ID)
+	noNotificationError(t, "read the earlier delivered entry", err)
+	if !held || delivered.DeliveredAt == nil || !delivered.DeliveredAt.Equal(store.NotificationTime(earlier)) {
+		t.Fatalf("earlier delivery time after racing and repeated marks: held=%t unchanged=%t", held, held && delivered.DeliveredAt != nil && delivered.DeliveredAt.Equal(store.NotificationTime(earlier)))
 	}
 	if n := len(due("other user due after the owner's marks", other.ID, base)); n != 1 {
 		t.Fatalf("other user due after the owner's marks: count=%d", n)

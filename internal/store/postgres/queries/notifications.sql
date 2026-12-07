@@ -53,3 +53,13 @@ FROM workspace_role_bindings b
 JOIN users u ON u.id = b.user_id
 WHERE b.workspace_id = $1 AND u.status = 'active'
 ORDER BY b.user_id COLLATE "C";
+
+-- name: NotificationPreferencesRowExists :one
+-- Reads any stored row, the transient version-0 row included, for the
+-- conformance suite's no-write checks.
+SELECT EXISTS (SELECT 1 FROM user_notification_preferences WHERE user_id = $1);
+
+-- name: GetNotificationDigestEntry :one
+SELECT id, user_id, workspace_id, category, source_event_key, subject_type, subject_id, title, summary, target_path, created_at, deliver_after, delivered_at
+FROM notification_digest_entries
+WHERE user_id = $1 AND id = $2;

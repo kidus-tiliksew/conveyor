@@ -290,3 +290,46 @@ func (q *Queries) ListNotificationRecipients(ctx context.Context, workspaceID st
 	}
 	return items, nil
 }
+
+const notificationPreferencesRowExists = `-- name: NotificationPreferencesRowExists :one
+SELECT EXISTS (SELECT 1 FROM user_notification_preferences WHERE user_id = $1)
+`
+
+func (q *Queries) NotificationPreferencesRowExists(ctx context.Context, userID string) (bool, error) {
+	row := q.db.QueryRow(ctx, notificationPreferencesRowExists, userID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const getNotificationDigestEntry = `-- name: GetNotificationDigestEntry :one
+SELECT id, user_id, workspace_id, category, source_event_key, subject_type, subject_id, title, summary, target_path, created_at, deliver_after, delivered_at
+FROM notification_digest_entries
+WHERE user_id = $1 AND id = $2
+`
+
+type GetNotificationDigestEntryParams struct {
+	UserID string `json:"user_id"`
+	ID     string `json:"id"`
+}
+
+func (q *Queries) GetNotificationDigestEntry(ctx context.Context, arg GetNotificationDigestEntryParams) (NotificationDigestEntry, error) {
+	row := q.db.QueryRow(ctx, getNotificationDigestEntry, arg.UserID, arg.ID)
+	var i NotificationDigestEntry
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.WorkspaceID,
+		&i.Category,
+		&i.SourceEventKey,
+		&i.SubjectType,
+		&i.SubjectID,
+		&i.Title,
+		&i.Summary,
+		&i.TargetPath,
+		&i.CreatedAt,
+		&i.DeliverAfter,
+		&i.DeliveredAt,
+	)
+	return i, err
+}

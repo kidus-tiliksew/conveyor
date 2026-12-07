@@ -262,10 +262,12 @@ func TestNotificationBuildView(t *testing.T) {
 	// overrides.
 	at := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	saved := store.NotificationPreferences{Version: 2, Categories: map[string]string{"approvals": "off", "failures": "digest", "proposals": "off", "feedback": "off", "completions": "immediate"},
-		DefaultTaskScope: "assigned_to_me", DigestCadence: "hourly", DigestUTCHour: 5, WorkspaceTaskScopes: map[string]string{"beta": "all"}, UpdatedAt: &at}
+		DefaultTaskScope: "assigned_to_me", DigestCadence: "hourly", DigestUTCHour: 5, WorkspaceTaskScopes: map[string]string{"beta": "all", "removed": "assigned_to_me"}, UpdatedAt: &at}
 	view := BuildView(saved, access)
+	// The override of a workspace that is not in access stays out of the
+	// view.
 	if !maps.Equal(view.Categories, saved.Categories) || view.DefaultTaskScope != "assigned_to_me" || view.DigestCadence != "hourly" || view.DigestUTCHour != 5 ||
-		!maps.Equal(view.TaskScopes, saved.WorkspaceTaskScopes) || view.UpdatedAt() == nil || !view.UpdatedAt().Equal(at) {
+		!maps.Equal(view.TaskScopes, map[string]string{"beta": "all"}) || len(saved.WorkspaceTaskScopes) != 2 || view.UpdatedAt() == nil || !view.UpdatedAt().Equal(at) {
 		t.Fatal("saved view differs from the saved set")
 	}
 	for _, workspace := range view.Workspaces {

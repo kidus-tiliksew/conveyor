@@ -45,12 +45,17 @@ const maxNotificationDigestEntryIDBytes = 64
 //
 // InsertNotificationDigestEntry records one pending entry and reports false
 // when the person already holds an entry with the same source event key
-// (invariant 8). ListDueNotificationDigestEntries returns one person's
+// (invariant 8). That duplicate answers false with no write whatever ID the
+// call names, the ID of another person's entry included, because only a
+// primary-key collision for a different source is an error. An
+// ID that another person's entry, or another source of the same person,
+// already holds is an error for a new source. ListDueNotificationDigestEntries returns one person's
 // undelivered entries whose deliver_after is at or before now, across every
 // workspace, ordered by deliver_after and then ID. MarkNotificationDigestEntriesDelivered
 // marks only the named entries of that person that are still undelivered and
 // returns the IDs this call marked, so two overlapping callers receive
-// disjoint IDs (invariant 9).
+// disjoint IDs (invariant 9). A requested ID matches only a stored ID with
+// exactly the same bytes, on every backend.
 //
 // ListNotificationRecipients lists a workspace's active members with user ID,
 // email, and role for notification routing only. It takes no requesting
@@ -62,6 +67,22 @@ type NotificationStore interface {
 	ListDueNotificationDigestEntries(ctx context.Context, userID string, now time.Time) ([]NotificationDigestEntry, error)
 	MarkNotificationDigestEntriesDelivered(ctx context.Context, userID string, entryIDs []string, deliveredAt time.Time) (markedIDs []string, err error)
 	ListNotificationRecipients(ctx context.Context, workspaceID string) ([]NotificationRecipient, error)
+}
+
+// NotificationStoreInspector reads notification rows exactly as stored. It
+// is not part of NotificationStore or Backend, no route serves it, and
+// notification routing never calls it. The shared conformance suite uses it
+// to prove what the contract's reads cannot show: that a read or a refused
+// write leaves no preference row, and that a second mark keeps the first
+// delivery time (component-operator-notifications invariants 3 and 9).
+//
+// NotificationPreferencesRowExists reports whether the person has a stored
+// row of any version, the transient version-0 row included.
+// NotificationDigestEntry returns the person's entry with exactly that ID,
+// delivered or not.
+type NotificationStoreInspector interface {
+	NotificationPreferencesRowExists(ctx context.Context, userID string) (bool, error)
+	NotificationDigestEntry(ctx context.Context, userID, entryID string) (NotificationDigestEntry, bool, error)
 }
 
 // NotificationRecipient is one active member of a workspace as notification
@@ -263,10 +284,16 @@ func PrepareNotificationDigestEntry(entry NotificationDigestEntry) (Notification
 
 // NotificationDigestEntryIDs returns the distinct non-empty IDs in sorted
 // order, the order the durable backends update them in.
+//
+// It drops every ID that no stored entry can hold under the insert rule of
+// PrepareNotificationDigestEntry: an empty ID, an ID with surrounding white
+// space, and an ID over the length bound. SingleStore's binary collation
+// ignores trailing spaces when it compares, so without this filter a padded
+// ID would mark the stored entry there and nowhere else.
 func NotificationDigestEntryIDs(entryIDs []string) []string {
 	ids := make([]string, 0, len(entryIDs))
 	for _, id := range entryIDs {
-		if id != "" {
+		if id != "" && id == strings.TrimSpace(id) && len(id) <= maxNotificationDigestEntryIDBytes {
 			ids = append(ids, id)
 		}
 	}

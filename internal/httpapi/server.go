@@ -323,7 +323,10 @@ func (s *Server) Handler() http.Handler {
 	// preference routes to githubAppRequestLogger unchanged, and gives
 	// those two routes fixed fields and a safe correlation ID
 	// (component-operator-notifications; notifications.go).
-	r.Use(middleware.RequestID, notificationAccessLog(githubAppRequestLogger), refuseOAuthBearerOutsideMCP, s.refuseEnvironmentKeyOutsideSignals, s.serverTiming, middleware.Recoverer)
+	// notificationRecoverer passes every other request to chi's Recoverer
+	// unchanged, and gives those two routes the same 500 recovery with a
+	// fixed panic line (component-http-api invariant 1).
+	r.Use(middleware.RequestID, notificationAccessLog(githubAppRequestLogger), refuseOAuthBearerOutsideMCP, s.refuseEnvironmentKeyOutsideSignals, s.serverTiming, notificationRecoverer(middleware.Recoverer))
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

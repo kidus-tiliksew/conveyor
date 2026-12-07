@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -309,4 +310,66 @@ func (s *Server) requireNotificationCredential(next http.Handler) http.Handler {
 
 func logNotificationCredentialFailure(r *http.Request, err error) {
 	log.Printf("httpapi: notification preferences: action=authenticate outcome=credential_verification_failed request_id=%s failure=%s", notificationLogRequestID(r), notificationFailureClass(err))
+}
+
+// notificationRecoverer wraps the router's panic recovery. A request to any
+// other path goes to recoverer exactly as before, so its panic output and
+// response do not change. For a request to the notification preference
+// path it recovers the panic itself and answers as chi's Recoverer does: it
+// re-panics http.ErrAbortHandler, and otherwise answers 500 unless the
+// request asked for a connection upgrade (component-http-api invariant 1).
+// Its log line holds a fixed action, a fixed panic class, and the safe
+// request ID. It never prints the recovered value or a stack, because a
+// value from credential checking or the store can repeat a request or
+// preference value.
+func notificationRecoverer(recoverer func(http.Handler) http.Handler) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		unchanged := recoverer(next)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != notificationPreferencePath {
+				unchanged.ServeHTTP(w, r)
+				return
+			}
+			defer func() {
+				recovered := recover()
+				if recovered == nil {
+					return
+				}
+				if recovered == http.ErrAbortHandler {
+					panic(recovered)
+				}
+				log.Printf("httpapi: notification preferences: action=%s outcome=panic request_id=%s failure=%s", notificationAction(r.Method), notificationLogRequestID(r), notificationPanicClass(recovered))
+				if r.Header.Get("Connection") != "Upgrade" {
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// notificationAction names the route's act for a log line.
+func notificationAction(method string) string {
+	switch method {
+	case http.MethodGet:
+		return "read"
+	case http.MethodPut:
+		return "replace"
+	}
+	return "other"
+}
+
+// notificationPanicClass names a recovered value by its kind and never by
+// its text.
+func notificationPanicClass(recovered any) string {
+	var runtimeErr runtime.Error
+	switch value := recovered.(type) {
+	case error:
+		if errors.As(value, &runtimeErr) {
+			return "runtime_error"
+		}
+		return "error"
+	default:
+		return "value"
+	}
 }

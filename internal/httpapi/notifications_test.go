@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -663,7 +664,10 @@ func (leakingCredentials) VerifyCredential(context.Context, string) (core.Authen
 // caller-supplied request ID, the query, the Host header, and the body. The
 // requests cover a success of each route, refused requests (a missing
 // If-Match, a body over 64 KiB, and an unknown field), store failures of
-// each route, and a credential verification failure. The test prints only
+// each route, a credential verification failure, store panics of each
+// route, and a credential verification panic. A panic's recovered value
+// holds the marker too. A last case makes an existing route panic and checks
+// that chi's Recoverer still prints its value. The test prints only
 // fixed labels, counts, and true/false values
 // (component-http-api invariant 16; DEC-105(1)).
 func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
@@ -702,6 +706,16 @@ func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
 	if handlerLines != 2 || credentialLines != 1 {
 		t.Fatalf("standard logger lines: handler=%d credential=%d", handlerLines, credentialLines)
 	}
+	panicLines := strings.Count(errOut, "httpapi: notification preferences: action=read outcome=panic request_id=caller_supplied failure=error") +
+		strings.Count(errOut, "httpapi: notification preferences: action=replace outcome=panic request_id=caller_supplied failure=value")
+	if panicLines != 3 || strings.Count(errOut, "outcome=panic") != 3 {
+		t.Fatalf("panic lines: fixed form=%d all=%d want 3", panicLines, strings.Count(errOut, "outcome=panic"))
+	}
+	// chi's Recoverer still prints an existing route's panic value to
+	// stderr, so that route's panic output did not change.
+	if !strings.Contains(errOut, notificationOtherRouteMarker) || strings.Contains(out, notificationOtherRouteMarker) {
+		t.Fatalf("existing route panic: value on stderr=%t value on stdout=%t", strings.Contains(errOut, notificationOtherRouteMarker), strings.Contains(out, notificationOtherRouteMarker))
+	}
 }
 
 type notificationOutputCase struct {
@@ -720,6 +734,46 @@ var notificationOutputCases = []notificationOutputCase{
 	{label: "read store failure", method: http.MethodGet, body: notificationOutputMarker, store: "notifications", status: http.StatusInternalServerError},
 	{label: "replace store failure", method: http.MethodPut, ifMatch: "1", body: notificationBody(`{"` + notificationOutputMarker + `":"all"}`), store: "notifications", status: http.StatusInternalServerError},
 	{label: "credential verification failure", method: http.MethodGet, body: notificationOutputMarker, store: "credentials", status: http.StatusInternalServerError},
+	{label: "read store panic", method: http.MethodGet, body: notificationOutputMarker, store: "panic-notifications", status: http.StatusInternalServerError},
+	{label: "replace store panic", method: http.MethodPut, ifMatch: "1", body: notificationBody(`{"` + notificationOutputMarker + `":"all"}`), store: "panic-notifications", status: http.StatusInternalServerError},
+	{label: "credential verification panic", method: http.MethodGet, body: notificationOutputMarker, store: "panic-credentials", status: http.StatusInternalServerError},
+}
+
+// notificationOtherRouteMarker is the panic value of the existing route's
+// case. chi's Recoverer prints it, which proves that other routes keep
+// their panic output.
+const notificationOtherRouteMarker = "zq-other-route-panic-55d1"
+
+// panickingNotifications panics in every store call with a value that holds
+// the marker: an error on a read and a string on a replacement.
+type panickingNotifications struct{ store.NotificationStore }
+
+func (panickingNotifications) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
+	panic(errors.New("read panicked for " + notificationOutputMarker))
+}
+
+func (panickingNotifications) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
+	panic("replace panicked for " + notificationOutputMarker)
+}
+
+// panickingCredentials panics in credential verification with an error
+// that holds the marker.
+type panickingCredentials struct{}
+
+func (panickingCredentials) VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error) {
+	panic(errors.New("verify panicked for " + notificationOutputMarker))
+}
+
+// panickingStagePreferences makes an existing route panic with
+// notificationOtherRouteMarker.
+type panickingStagePreferences struct{}
+
+func (panickingStagePreferences) GetStagePreferences(context.Context, string) (store.StagePreferences, error) {
+	panic("stage preferences panicked for " + notificationOtherRouteMarker)
+}
+
+func (panickingStagePreferences) UpdateStagePreferences(context.Context, string, store.StagePreferenceUpdate) (store.StagePreferences, error) {
+	panic("stage preferences panicked for " + notificationOtherRouteMarker)
 }
 
 // runNotificationOutputScenarios is the child side. It sends the standard
@@ -744,6 +798,10 @@ func runNotificationOutputScenarios(t *testing.T) {
 			h.server.Notifications = leakingNotifications{notifications}
 		case "credentials":
 			h.server.Credentials = leakingCredentials{}
+		case "panic-notifications":
+			h.server.Notifications = panickingNotifications{notifications}
+		case "panic-credentials":
+			h.server.Credentials = panickingCredentials{}
 		}
 		request := httptest.NewRequest(c.method, notificationPath+"?probe="+notificationOutputMarker, strings.NewReader(c.body))
 		request.Host = "host-" + notificationOutputMarker
@@ -758,6 +816,17 @@ func runNotificationOutputScenarios(t *testing.T) {
 		if response.Code != c.status {
 			t.Fatalf("child: %s: status=%d want %d", c.label, response.Code, c.status)
 		}
+	}
+
+	// An existing route that panics still goes through chi's Recoverer.
+	h.server.Notifications, h.server.Credentials = notifications, credentials
+	h.server.StagePreferences = panickingStagePreferences{}
+	request := httptest.NewRequest(http.MethodGet, "/v1/me/stage-preferences", nil)
+	request.Header.Set("Authorization", "Bearer "+notificationOwnerToken)
+	response := httptest.NewRecorder()
+	h.server.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("child: existing route panic: status=%d want %d", response.Code, http.StatusInternalServerError)
 	}
 }
 
@@ -823,5 +892,88 @@ func TestNotificationAccessLogLeavesOtherRoutesUnchanged(t *testing.T) {
 	want := "[rid-" + notificationOutputMarker + "] \"GET http://example.com/v1/version?probe=" + notificationOutputMarker + " HTTP/1.1\" from 192.0.2.1:1234 - 200 " + strconv.Itoa(response.Body.Len()) + "B in "
 	if response.Code != http.StatusOK || strings.Count(line, "\n") != 0 || !strings.HasPrefix(line, want) || strings.Contains(line[len(want):], " ") {
 		t.Fatalf("existing route access line: status=%d one line=%t unchanged=%t", response.Code, strings.Count(line, "\n") == 0, strings.HasPrefix(line, want))
+	}
+}
+
+// TestNotificationRecovererLeavesOtherRoutesUnchanged proves that every
+// other path reaches the router's recoverer with the same request, and that
+// a notification request recovers as chi's Recoverer does: 500 with an
+// empty body, no status written for a connection upgrade, and
+// http.ErrAbortHandler passed on. The test prints only labels and
+// true/false values (component-http-api invariant 1).
+func TestNotificationRecovererLeavesOtherRoutesUnchanged(t *testing.T) {
+	for _, path := range []string{"/v1/version", "/v1/me", "/v1/me/stage-preferences", "/v1/me/notifications/", "/healthz"} {
+		recorder := &recordingAccessLogger{}
+		var reached *http.Request
+		handler := notificationRecoverer(recorder.wrap)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { reached = r }))
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		handler.ServeHTTP(httptest.NewRecorder(), request)
+		if recorder.seen != request || reached != request {
+			t.Fatalf("other route: recoverer got the same request=%t next got the same request=%t", recorder.seen == request, reached == request)
+		}
+	}
+
+	recorder := &recordingAccessLogger{}
+	panicking := notificationRecoverer(recorder.wrap)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(errors.New("panicked for " + notificationOutputMarker))
+	}))
+	previous := log.Writer()
+	log.SetOutput(io.Discard)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	response := httptest.NewRecorder()
+	panicking.ServeHTTP(response, httptest.NewRequest(http.MethodPut, notificationPath, nil))
+	if recorder.seen != nil || response.Code != http.StatusInternalServerError || response.Body.Len() != 0 {
+		t.Fatalf("notification panic: chi recoverer used=%t status=%d empty body=%t", recorder.seen != nil, response.Code, response.Body.Len() == 0)
+	}
+	upgrade := httptest.NewRequest(http.MethodGet, notificationPath, nil)
+	upgrade.Header.Set("Connection", "Upgrade")
+	response = httptest.NewRecorder()
+	panicking.ServeHTTP(response, upgrade)
+	if response.Code != http.StatusOK || response.Body.Len() != 0 {
+		t.Fatalf("notification panic on upgrade: status=%d empty body=%t", response.Code, response.Body.Len() == 0)
+	}
+	aborting := notificationRecoverer(recorder.wrap)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	passedOn := func() (passed bool) {
+		defer func() { passed = recover() == http.ErrAbortHandler }()
+		aborting.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, notificationPath, nil))
+		return false
+	}()
+	if !passedOn {
+		t.Fatal("notification abort: http.ErrAbortHandler was not passed on")
+	}
+}
+
+// TestNotificationRESTRemovedWorkspaceOverride covers a stored override of a
+// workspace the person lost: the view leaves it out, so sending the view
+// back as the whole set passes the workspace check and drops it
+// (component-operator-notifications Public surfaces and invariant 2). The
+// test prints only labels, counts, status codes, and true/false values.
+func TestNotificationRESTRemovedWorkspaceOverride(t *testing.T) {
+	h := newNotificationHarness(t)
+	saved := h.decode("member save", h.put(h.memberToken, "0", notificationBody(`{"beta":"assigned_to_me","gamma":"all"}`)))
+	if len(saved.WorkspaceTaskScopes) != 2 {
+		t.Fatalf("member save: overrides=%d", len(saved.WorkspaceTaskScopes))
+	}
+	if err := h.st.RevokeWorkspaceRole(h.ownerCtx, h.member.ID, "beta"); err != nil {
+		t.Fatal("remove the member from beta failed")
+	}
+	view := h.get(h.memberToken)
+	if _, listed := view.WorkspaceTaskScopes["beta"]; listed || view.WorkspaceTaskScopes["gamma"] != "all" || len(view.WorkspaceTaskScopes) != 1 {
+		t.Fatalf("view after removal: beta listed=%t overrides=%d", listed, len(view.WorkspaceTaskScopes))
+	}
+	body, err := json.Marshal(map[string]any{
+		"categories": view.Categories, "default_task_scope": view.DefaultTaskScope,
+		"digest": view.Digest, "workspace_task_scopes": view.WorkspaceTaskScopes,
+	})
+	if err != nil {
+		t.Fatal("encode the view as a replacement failed")
+	}
+	resaved := h.decode("save the view back", h.put(h.memberToken, "1", string(body)))
+	stored, err := h.st.GetNotificationPreferences(h.t.Context(), h.member.ID)
+	if err != nil {
+		t.Fatal("read the stored set failed")
+	}
+	if _, kept := stored.WorkspaceTaskScopes["beta"]; resaved.Version != 2 || kept || len(stored.WorkspaceTaskScopes) != 1 {
+		t.Fatalf("save the view back: version=%d removed override kept=%t overrides=%d", resaved.Version, kept, len(stored.WorkspaceTaskScopes))
 	}
 }
