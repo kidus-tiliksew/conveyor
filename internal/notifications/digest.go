@@ -243,6 +243,13 @@ func subjectOpen(ctx context.Context, reader SubjectReader, task TaskOccurrence,
 		if err != nil {
 			return false, err
 		}
+		if wantReason == ReasonStalled {
+			// A stall's identity names the write that turned it on, which a
+			// later read cannot recompute, so a stored stall stands while
+			// the task is still stalled on the stored order and no claim of
+			// that order ended the stall since its opening (stalledStands).
+			return reason == ReasonStalled && stalledStands(wantOccurrence, occurrence), nil
+		}
 		return reason == wantReason && occurrence == wantOccurrence, nil
 	case SubjectRequirement:
 		id, version, ok := splitVersioned(entry.SubjectID)

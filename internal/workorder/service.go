@@ -1739,7 +1739,7 @@ func (s *Service) submitStageDocument(ctx context.Context, id, session string, a
 	var result map[string]any
 	lockCtx, release := ctx, func() {}
 	if s.Dispatcher != nil {
-		lockCtx, release = s.Dispatcher.Notifications.HoldUntilUnlocked(ctx)
+		lockCtx, release = s.Dispatcher.Notifications.HoldUntilUnlocked(ctx, order.TaskID)
 	}
 	defer release()
 	err = s.Store.WithTaskSideEffectLock(lockCtx, order.TaskID, func(locked context.Context) error {

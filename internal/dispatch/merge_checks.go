@@ -354,7 +354,7 @@ func (d *Dispatcher) watchTasks(ctx context.Context, taskIDs ...string) (context
 // notification that a watched write inside fn finds is routed after the
 // lock is released (component-operator-notifications invariant 14).
 func (d *Dispatcher) withTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
-	ctx, release := d.Notifications.HoldUntilUnlocked(ctx)
+	ctx, release := d.Notifications.HoldUntilUnlocked(ctx, taskID)
 	err := d.Store.WithTaskSideEffectLock(ctx, taskID, fn)
 	release()
 	return err

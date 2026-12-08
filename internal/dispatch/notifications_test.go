@@ -343,14 +343,19 @@ func TestNotificationRecipientCheckSeam(t *testing.T) {
 	}
 }
 
-// lockTrackingStore reports whether a task side-effect lock is held.
+// lockTrackingStore reports whether a task side-effect lock is held, and,
+// when taken is set, whether one was taken yet.
 type lockTrackingStore struct {
 	store.Store
-	held *atomic.Bool
+	held  *atomic.Bool
+	taken *atomic.Bool
 }
 
 func (s lockTrackingStore) WithTaskSideEffectLock(ctx context.Context, id string, fn func(context.Context) error) error {
 	return s.Store.WithTaskSideEffectLock(ctx, id, func(locked context.Context) error {
+		if s.taken != nil {
+			s.taken.Store(true)
+		}
 		s.held.Store(true)
 		defer s.held.Store(false)
 		return fn(locked)
@@ -375,16 +380,19 @@ func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
 	d.ReadCommitChecks = func(context.Context, string, string) (github.CheckStatus, error) {
 		return github.CheckStatus{Checks: []github.Check{{Name: "e2e", State: github.CheckFailed}}}, nil
 	}
-	held := &atomic.Bool{}
-	d.Store = lockTrackingStore{Store: st, held: held}
+	held, taken := &atomic.Bool{}, &atomic.Bool{}
+	d.Store = lockTrackingStore{Store: st, held: held, taken: taken}
 	routing, jobs := &notifyStore{held: held}, &jobRecorder{}
 	d.Notifications = notificationService(st, routing, jobs)
-	var underLock, reads, readsUnderLock atomic.Int32
+	var underLock, reads, readsUnderLock, readsBeforeLock atomic.Int32
 	readTask := d.Notifications.Tasks
 	d.Notifications.Tasks = func(ctx context.Context, taskID string, now time.Time) (notifications.TaskState, error) {
 		reads.Add(1)
 		if held.Load() {
 			readsUnderLock.Add(1)
+		}
+		if !taken.Load() {
+			readsBeforeLock.Add(1)
 		}
 		return readTask(ctx, taskID, now)
 	}
@@ -409,6 +417,12 @@ func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
 	// for the release (review finding 3, round 2).
 	if reads.Load() == 0 || readsUnderLock.Load() != 0 || routing.underLock != 0 {
 		t.Fatalf("hook task reads = %d, under the lock = %d, routing reads under the lock = %d; want reads only after the release", reads.Load(), readsUnderLock.Load(), routing.underLock)
+	}
+	// The stall comparison's read before the write is taken before the lock
+	// (operator decision of 2026-12-08: "The first read is taken before the
+	// task lock, so nothing of the hook runs under the lock").
+	if readsBeforeLock.Load() != 1 || reads.Load() != 2 {
+		t.Fatalf("hook reads before the lock = %d of %d, want one before the lock and one after the release", readsBeforeLock.Load(), reads.Load())
 	}
 }
 
@@ -443,9 +457,12 @@ func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 	routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: notifications.ScopeAssignedToMe}
 	d.Notifications = notificationService(st, routing, jobs)
 	readTask := d.Notifications.Tasks
-	reassigned := false
+	reassigned, reads := false, 0
 	d.Notifications.Tasks = func(ctx context.Context, taskID string, now time.Time) (notifications.TaskState, error) {
-		if !reassigned {
+		// The first read is the stall comparison's read before the lock;
+		// the second is the hook's read after the release.
+		reads++
+		if reads == 2 && !reassigned {
 			reassigned = true
 			if _, err := taskops.New(st).SetAssignee(ctx, taskID, "other"); err != nil {
 				return notifications.TaskState{}, err
@@ -503,7 +520,7 @@ func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
 		t.Fatal("order clock failed")
 	}
 	got := jobs.forTask(task.ID)
-	if len(got) != 1 || !strings.Contains(got[0].key, ":task:timeout:stalled:event-") {
+	if len(got) != 1 || !strings.Contains(got[0].key, ":task:timeout:stalled:stall-timeout-implement-1-event-") {
 		t.Fatalf("execution timeout emails = %d, want one stalled", len(got))
 	}
 	// A second pass that changes nothing notifies nobody.

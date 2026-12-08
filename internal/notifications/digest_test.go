@@ -399,6 +399,7 @@ func TestStoreSubjectsTable(t *testing.T) {
 		return store.NotificationDigestEntry{WorkspaceID: "ws", SubjectType: SubjectTask, SubjectID: "t1", SourceEventKey: "ws:" + TaskEventKey("t1", reason, "event-3")}
 	}
 	noOccurrence := store.NotificationDigestEntry{WorkspaceID: "ws", SubjectType: SubjectTask, SubjectID: "t1", SourceEventKey: "ws:task:t1:plan_approval"}
+	stallEntry := store.NotificationDigestEntry{WorkspaceID: "ws", SubjectType: SubjectTask, SubjectID: "t1", SourceEventKey: "ws:" + TaskEventKey("t1", ReasonStalled, StallOccurrence("o1", 7))}
 	cases := []struct {
 		label  string
 		reader subjectReader
@@ -412,6 +413,10 @@ func TestStoreSubjectsTable(t *testing.T) {
 		{"parked task recovered and parked again", subjectReader{reason: ReasonParked, occurrence: "event-12"}, taskEntry(ReasonParked), false},
 		{"task no longer exists", subjectReader{missingTask: true}, taskEntry(ReasonParked), false},
 		{"a key with no occurrence", subjectReader{reason: "plan_approval", occurrence: "event-3"}, noOccurrence, false},
+		{"task still stalled on the stored order", subjectReader{reason: ReasonStalled, occurrence: liveStall("o1", 2, "")}, stallEntry, true},
+		{"the stalled order was claimed since the opening", subjectReader{reason: ReasonStalled, occurrence: liveStall("o1", 9, "")}, stallEntry, false},
+		{"task stalled on another order", subjectReader{reason: ReasonStalled, occurrence: liveStall("o2", 0, "")}, stallEntry, false},
+		{"task no longer stalled", subjectReader{reason: "working"}, stallEntry, false},
 		{"pending requirement", subjectReader{requirement: core.RequirementVersion{}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, true},
 		{"confirmed requirement", subjectReader{requirement: core.RequirementVersion{Confirmed: true}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, false},
 		{"retired requirement", subjectReader{requirement: core.RequirementVersion{Retired: true}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, false},

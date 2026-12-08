@@ -44,7 +44,15 @@ func (s *Service) SubmitForReviewWithReviewSeats(ctx context.Context, id, sessio
 		return nil, err
 	}
 	var result map[string]any
-	err = s.Store.WithTaskSideEffectLock(ctx, order.TaskID, func(ctx context.Context) error {
+	// The stage advance inside is a watched write. Its notification hook
+	// reads and routes only after the lock is released, as in
+	// submitStageDocument (component-operator-notifications invariant 14).
+	lockCtx, release := ctx, func() {}
+	if s.Dispatcher != nil {
+		lockCtx, release = s.Dispatcher.Notifications.HoldUntilUnlocked(ctx, order.TaskID)
+	}
+	defer release()
+	err = s.Store.WithTaskSideEffectLock(lockCtx, order.TaskID, func(ctx context.Context) error {
 		var submitErr error
 		result, submitErr = s.submitForReviewLocked(ctx, id, session, headSHA, reviewSeats, dispositions)
 		return submitErr

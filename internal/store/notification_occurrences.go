@@ -16,6 +16,7 @@ type CommittedTaskEvent struct {
 	TaskID  string
 	ID      int64
 	Kind    string
+	JobID   string
 	ActorID string
 	Role    core.ActorRole
 }
@@ -55,7 +56,7 @@ func NoteCommittedTaskEvent(ctx context.Context, event core.Event) {
 		return
 	}
 	committed := CommittedTaskEvent{
-		TaskID: event.TaskID, ID: event.ID, Kind: event.Kind, ActorID: event.ActorID, Role: event.ActorRole,
+		TaskID: event.TaskID, ID: event.ID, Kind: event.Kind, JobID: event.JobID, ActorID: event.ActorID, Role: event.ActorRole,
 	}
 	for ; collector != nil; collector = collector.parent {
 		collector.mu.Lock()

@@ -3,6 +3,7 @@ package notifications
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,8 +87,9 @@ func (s *Router) route(ctx context.Context, e Event, recipient store.Notificatio
 // Category mapping). Every other name is a next-action reason of
 // component-next-action; parked and merged are task states.
 const (
-	ReasonParked = "parked"
-	ReasonMerged = "merged"
+	ReasonParked  = "parked"
+	ReasonMerged  = "merged"
+	ReasonStalled = "stalled"
 )
 
 // TaskReasonCategory returns the category of a task's primary next-action
@@ -159,6 +161,10 @@ type TaskState struct {
 	OrderID     string
 	StallReason string
 	Occurrence  string
+	// assigneeAt, when set, returns the assignee as committed at a task
+	// event, for an occurrence whose opening event the reader does not know
+	// (a stall, whose opening this write's events name).
+	assigneeAt func(eventID int64) string
 }
 
 // TaskStateReader reads one task's TaskState at now. The daemon wires it to
@@ -260,12 +266,6 @@ func orderEvent(e core.Event, orderID string, kinds ...string) bool {
 	return slices.Contains(kinds, e.Kind) && (orderID == "" || e.JobID == orderID)
 }
 
-var stallOpeningKinds = []string{
-	"work_order.timed_out", "work_order.expired", "work_order.released", "work_order.recovered",
-	"work_order.recovery_exhausted", "work_order.child_failed", "work_order.created",
-	"work_order.redispatched", "work_order.requeued",
-}
-
 // occurrenceRules maps each task reason of the category mapping to its
 // opening events (approved plan, item 4, hook map and identifier table).
 var occurrenceRules = map[string]occurrenceRule{
@@ -287,14 +287,9 @@ var occurrenceRules = map[string]occurrenceRule{
 	"merge_conflict":           {live: mergeConflictOccurrence},
 	"forge_failure":            {live: forgeFailureOccurrence},
 	"dependency_unsatisfiable": {live: dependencyOccurrence},
-	"stalled": {
-		opens: func(e core.Event, orderID string) bool {
-			return orderEvent(e, orderID, stallOpeningKinds...) || e.Kind == "task.assignee.set" || e.Kind == "task.assignee.cleared"
-		},
-		resets: func(e core.Event, orderID string) bool {
-			return orderEvent(e, orderID, "work_order.claimed") || anyStateChange(e, orderID)
-		},
-	},
+	// stalled has no rule here: the hook compares the task's stall before
+	// and after the write (stallBefore, afterStall), and digest pruning
+	// matches a stored stall by its order (stalledStands).
 }
 
 // LiveOccurrence returns the identity of the live occurrence of reason from
@@ -661,6 +656,10 @@ type heldWork struct {
 	mu       sync.Mutex
 	work     []func(context.Context)
 	released bool
+	// clock and before are the stall reads HoldUntilUnlocked took before the
+	// lock, one per task it names.
+	clock  time.Time
+	before map[string]stallBefore
 }
 
 // HoldUntilUnlocked returns a context for the callback of a task side-effect
@@ -674,14 +673,27 @@ type heldWork struct {
 // the clock the watch started at, and the write's own committed events still
 // decide whether it notifies. A held context inside another held context
 // adds to the outer one. Work added after release runs at once.
-func (s *Router) HoldUntilUnlocked(ctx context.Context) (context.Context, func()) {
+//
+// Before the caller takes the lock, it reads whether each named task is
+// stalled, at one clock, for the stall comparison of the watches under the
+// lock (stallBefore). So the before read also runs outside the lock
+// (operator decision of 2026-12-08: "The first read is taken before the task
+// lock, so nothing of the hook runs under the lock").
+func (s *Router) HoldUntilUnlocked(ctx context.Context, taskIDs ...string) (context.Context, func()) {
 	if !s.enabled() {
 		return ctx, func() {}
 	}
 	if _, ok := ctx.Value(heldKey{}).(*heldWork); ok {
 		return ctx, func() {}
 	}
-	held := &heldWork{}
+	held := &heldWork{clock: s.now(), before: map[string]stallBefore{}}
+	if s.Tasks != nil {
+		for _, id := range taskIDs {
+			if id != "" {
+				held.before[id] = s.readStallBefore(ctx, id, held.clock)
+			}
+		}
+	}
 	unlocked := context.WithoutCancel(ctx)
 	ctx = context.WithValue(ctx, heldKey{}, held)
 	return ctx, func() {
@@ -693,6 +705,48 @@ func (s *Router) HoldUntilUnlocked(ctx context.Context) (context.Context, func()
 			run(unlocked)
 		}
 	}
+}
+
+// heldBefore returns the stall read HoldUntilUnlocked took for a task before
+// the lock, with its clock. A held context that read no such task, because
+// the lock's caller did not name it, reports false.
+func heldBefore(ctx context.Context, taskID string) (stallBefore, time.Time, bool) {
+	held, ok := ctx.Value(heldKey{}).(*heldWork)
+	if !ok {
+		return stallBefore{}, time.Time{}, false
+	}
+	before, read := held.before[taskID]
+	return before, held.clock, read
+}
+
+func isHeld(ctx context.Context) bool {
+	_, ok := ctx.Value(heldKey{}).(*heldWork)
+	return ok
+}
+
+// stallBefore is what the stall comparison knows about a task just before a
+// write: whether its primary reason was stalled, and on which order. known is
+// false when no read could be taken outside a lock, or the read failed; then
+// the write opens no stall notification.
+type stallBefore struct {
+	known   bool
+	stalled bool
+	orderID string
+}
+
+// readStallBefore reads whether a task is stalled at clock. A task that does
+// not exist yet is not stalled.
+func (s *Router) readStallBefore(ctx context.Context, taskID string, clock time.Time) stallBefore {
+	state, err := s.Tasks(ctx, taskID, clock)
+	if errors.Is(err, store.ErrNotFound) {
+		return stallBefore{known: true}
+	}
+	if err != nil {
+		s.logf("notification stall comparison skipped: the task read before the write failed. error=%q", logText(err))
+		return stallBefore{}
+	}
+	reason, _, ok := taskReason(state)
+	return stallBefore{known: true, stalled: ok && reason == ReasonStalled, orderID: state.OrderID}
 }
 
 // holdUntilUnlocked queues work for the release of the enclosing side-effect
@@ -734,6 +788,13 @@ func holdUntilUnlocked(ctx context.Context, work func(context.Context)) bool {
 // inside another watch of the same task does nothing, so one write notifies
 // once.
 //
+// The stalled reason is the exception: its opening depends on claimant
+// availability and on refusals derived at read time, which no event records,
+// so the watch also reads each task just before the write, at the same
+// clock, and notifies a stall only when this write turned it on (afterStall;
+// operator decision of 2026-12-08). Under a held lock that read is the one
+// HoldUntilUnlocked took before the lock.
+//
 // The same function also notifies each dependent whose live
 // dependency_unsatisfiable occurrence is a marker this write committed.
 //
@@ -757,6 +818,22 @@ func (s *Router) WatchTasks(ctx context.Context, taskIDs ...string) (context.Con
 		watched[id] = true
 		ids = append(ids, id)
 	}
+	// The stall comparison reads each task before the write, at the clock
+	// the after read uses. Under a held lock that read was taken by
+	// HoldUntilUnlocked before the lock, and its clock is used for both
+	// reads; a task it did not read gets no stall notification from this
+	// write, because no read may run under the lock.
+	before := map[string]stallBefore{}
+	for _, id := range ids {
+		if read, heldClock, ok := heldBefore(ctx, id); ok {
+			before[id], clock = read, heldClock
+		}
+	}
+	if !isHeld(ctx) {
+		for _, id := range ids {
+			before[id] = s.readStallBefore(ctx, id, clock)
+		}
+	}
 	holder, _ := ctx.Value(openingsKey{}).(*openings)
 	if holder == nil {
 		holder = &openings{byID: map[string]string{}}
@@ -775,7 +852,7 @@ func (s *Router) WatchTasks(ctx context.Context, taskIDs ...string) (context.Con
 				}
 			}()
 			for _, id := range ids {
-				s.afterTaskWrite(run, id, collector, holder, clock)
+				s.afterTaskWrite(run, id, collector, holder, clock, before[id])
 			}
 			if len(outer) == 0 {
 				s.afterDependencyOutcome(run, watched, collector, clock)
@@ -805,13 +882,17 @@ func taskReason(state TaskState) (reason, category string, ok bool) {
 	return TaskReasonCategory(state.Reason)
 }
 
-func (s *Router) afterTaskWrite(ctx context.Context, taskID string, collector *store.OccurrenceCollector, holder *openings, clock time.Time) {
+func (s *Router) afterTaskWrite(ctx context.Context, taskID string, collector *store.OccurrenceCollector, holder *openings, clock time.Time, before stallBefore) {
 	after, err := s.Tasks(ctx, taskID, clock)
 	if err != nil {
 		s.logf("notification not routed: the task read after the write failed. error=%q", logText(err))
 		return
 	}
 	reason, category, ok := taskReason(after)
+	if ok && reason == ReasonStalled {
+		s.afterStall(ctx, taskID, after, collector, holder, before)
+		return
+	}
 	if !ok || after.Occurrence == "" {
 		return
 	}
@@ -827,6 +908,134 @@ func (s *Router) afterTaskWrite(ctx context.Context, taskID string, collector *s
 		return
 	}
 	s.Notify(ctx, s.taskEvent(taskID, after, reason, category, after.Occurrence, actor))
+}
+
+// afterStall notifies a stall only when this write turned it on: the task
+// was not stalled on the same order just before the write, at the same
+// clock, and this write committed the identity of the opening (operator
+// decision of 2026-12-08: "Read whether the task is stalled just before the
+// write and again after it, and notify when the write turned the stall
+// on"; approved plan, item 4: "Compare the primary next action before and
+// after the committed write, with the established precedence and the same
+// clock for the comparison"; hook map, stalled: "Only a committed change
+// counts"). A write on a task already stalled on that order leaves the
+// stall open and notifies nobody, and so does a change of time or of
+// claimant availability, which no write commits.
+//
+// The identity is the order plus this write's opening event (identifier
+// table, stalled: "Work order ID plus opening write event ID"): the first
+// event this write committed on the stalled order, else its first
+// assignment event, else its first event on the task. A claim-failure stall,
+// which no event records, takes the claim-failure record this write returned
+// ("For the claim-failure projection use its persisted first-crossing marker
+// identity if there is no event row"). A write that committed neither
+// notifies nobody.
+func (s *Router) afterStall(ctx context.Context, taskID string, after TaskState, collector *store.OccurrenceCollector, holder *openings, before stallBefore) {
+	if !before.known || after.OrderID == "" || (before.stalled && before.orderID == after.OrderID) {
+		return
+	}
+	identity, actor := "", ""
+	if opening := holder.get(taskID); opening != "" && stalledOrderOf(opening) == after.OrderID {
+		identity = opening
+	} else if opened, ok := stallOpening(collector, taskID, after.OrderID); ok {
+		identity, actor = StallOccurrence(after.OrderID, opened.ID), PersonActor(opened.ActorID, opened.Role)
+		if after.assigneeAt != nil {
+			after.Assignee = after.assigneeAt(opened.ID)
+		}
+	} else {
+		return
+	}
+	s.Notify(ctx, s.taskEvent(taskID, after, ReasonStalled, CategoryFailures, identity, actor))
+}
+
+// stallOpening picks the opening event of a stall from this write's
+// committed events on the task.
+func stallOpening(collector *store.OccurrenceCollector, taskID, orderID string) (store.CommittedTaskEvent, bool) {
+	var own []store.CommittedTaskEvent
+	for _, event := range collector.Events() {
+		if event.TaskID == taskID {
+			own = append(own, event)
+		}
+	}
+	slices.SortFunc(own, func(a, b store.CommittedTaskEvent) int { return cmpInt64(a.ID, b.ID) })
+	for _, match := range []func(store.CommittedTaskEvent) bool{
+		func(e store.CommittedTaskEvent) bool { return e.JobID == orderID },
+		func(e store.CommittedTaskEvent) bool {
+			return e.Kind == "task.assignee.set" || e.Kind == "task.assignee.cleared"
+		},
+		func(store.CommittedTaskEvent) bool { return true },
+	} {
+		for _, event := range own {
+			if match(event) {
+				return event, true
+			}
+		}
+	}
+	return store.CommittedTaskEvent{}, false
+}
+
+// StallOccurrence is the identity of a stall that a task event opened: the
+// order and the event, "stall-<order>-event-<id>".
+func StallOccurrence(orderID string, eventID int64) string {
+	return "stall-" + orderID + "-" + eventOccurrence(eventID)
+}
+
+// stalledOrderOf reads the order back from a stored stall identity, either
+// form, and the event ID of the event form.
+func stalledOrderOf(occurrence string) string {
+	order, _ := parseStall(occurrence)
+	return order
+}
+
+func parseStall(occurrence string) (order string, eventID int64) {
+	if rest, ok := strings.CutPrefix(occurrence, "stall-"); ok {
+		i := strings.LastIndex(rest, "-event-")
+		if i <= 0 {
+			return "", 0
+		}
+		id, isEvent := eventOccurrenceID(rest[i+1:])
+		if !isEvent {
+			return "", 0
+		}
+		return rest[:i], id
+	}
+	if rest, ok := strings.CutPrefix(occurrence, "claim-failure-"); ok {
+		if i := strings.LastIndex(rest, "-"); i > 0 {
+			return rest[:i], 0
+		}
+	}
+	return "", 0
+}
+
+// liveStall is the live stall as digest pruning compares it: the order the
+// next action names, the ID of that order's latest work_order.claimed event
+// (a claim ends any stall of the order before it), and the identity of the
+// order's live claim-failure run when the stall reason is claim_failing.
+// It is a comparison value and is never stored.
+func liveStall(orderID string, lastClaim int64, claimFailure string) string {
+	return "live-stall|" + orderID + "|" + strconv.FormatInt(lastClaim, 10) + "|" + claimFailure
+}
+
+// stalledStands reports whether a stored stall identity is still the live
+// stall: the same order, still the primary stall, not ended by a later
+// claim of the order, and for a claim-failure stall still the same failure
+// run when the live stall is one (approved plan, flush: "Confirm the
+// referenced action still stands, not merely that the task exists"; first
+// review: "Match the exact task occurrence at digest flush").
+func stalledStands(stored, live string) bool {
+	parts := strings.Split(live, "|")
+	if len(parts) != 4 || parts[0] != "live-stall" {
+		return false
+	}
+	order, eventID := parseStall(stored)
+	if order == "" || order != parts[1] {
+		return false
+	}
+	if eventID > 0 {
+		lastClaim, err := strconv.ParseInt(parts[2], 10, 64)
+		return err == nil && eventID > lastClaim
+	}
+	return parts[3] == "" || parts[3] == stored
 }
 
 func (s *Router) afterDependencyOutcome(ctx context.Context, watched map[string]bool, collector *store.OccurrenceCollector, clock time.Time) {
@@ -903,21 +1112,33 @@ func StoreTaskStates(st store.Store, trusted TrustedAuthors) TaskStateReader {
 		if !ok {
 			return state, nil
 		}
-		if reason == "stalled" && state.StallReason == "claim_failing" && state.OrderID != "" {
-			records, err := st.ListWorkOrderClaimFailures(ctx, []string{state.OrderID})
-			if err != nil {
-				return TaskState{}, err
-			}
-			for _, record := range records {
-				if record.WorkOrderID == state.OrderID {
-					state.Occurrence = ClaimFailureOccurrence(record)
-				}
-			}
-			return state, nil
-		}
 		events, err := st.ListEvents(ctx, taskID)
 		if err != nil {
 			return TaskState{}, err
+		}
+		if reason == ReasonStalled {
+			claimFailure := ""
+			if state.StallReason == "claim_failing" && state.OrderID != "" {
+				records, err := st.ListWorkOrderClaimFailures(ctx, []string{state.OrderID})
+				if err != nil {
+					return TaskState{}, err
+				}
+				for _, record := range records {
+					if record.WorkOrderID == state.OrderID {
+						claimFailure = ClaimFailureOccurrence(record)
+					}
+				}
+			}
+			lastClaim := int64(0)
+			for _, event := range events {
+				if event.Kind == "work_order.claimed" && event.JobID == state.OrderID && event.ID > lastClaim {
+					lastClaim = event.ID
+				}
+			}
+			state.Occurrence = liveStall(state.OrderID, lastClaim, claimFailure)
+			current := state.Assignee
+			state.assigneeAt = func(opening int64) string { return assigneeAt(events, opening, current) }
+			return state, nil
 		}
 		state.Occurrence = LiveOccurrence(reason, OccurrenceScope{OrderID: state.OrderID, CheckHead: store.CheckStatusHead(task)}, events)
 		if opening, ok := eventOccurrenceID(state.Occurrence); ok {

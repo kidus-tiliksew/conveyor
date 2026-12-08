@@ -18,9 +18,12 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-// scriptedTasks serves each task's state after a write.
+// scriptedTasks serves each task's state after a write. A state in before
+// is served once, to the first read of the task: the stall comparison's
+// read before the write.
 type scriptedTasks struct {
 	after  map[string]TaskState
+	before map[string]TaskState
 	reads  map[string]int
 	clocks []time.Time
 	err    error
@@ -32,6 +35,10 @@ func (s *scriptedTasks) read(_ context.Context, taskID string, now time.Time) (T
 		return TaskState{}, s.err
 	}
 	s.reads[taskID]++
+	if state, ok := s.before[taskID]; ok {
+		delete(s.before, taskID)
+		return state, nil
+	}
 	return s.after[taskID], nil
 }
 
@@ -41,7 +48,7 @@ func newWatchFixture(t *testing.T) (*Router, *fakeQueue, *scriptedTasks) {
 	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 	st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
 	service, _ := newTestService(st, q)
-	tasks := &scriptedTasks{after: map[string]TaskState{}, reads: map[string]int{}}
+	tasks := &scriptedTasks{after: map[string]TaskState{}, before: map[string]TaskState{}, reads: map[string]int{}}
 	service.Tasks = tasks.read
 	return service, q, tasks
 }
@@ -101,8 +108,11 @@ func TestWatchTasksTriggerTable(t *testing.T) {
 func TestWatchTasksClaimFailureIdentityFromTheWriterResult(t *testing.T) {
 	record := core.WorkOrderClaimFailure{WorkOrderID: "o1", FirstFailedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)}
 	occurrence := ClaimFailureOccurrence(record)
+	stalled := live("stalled", "")
+	stalled.OrderID = "o1"
 	service, q, tasks := newWatchFixture(t)
-	tasks.after["t1"] = live("stalled", occurrence)
+	tasks.before["t1"] = live("queued", "")
+	tasks.after["t1"] = stalled
 	ctx, done := service.WatchTasks(t.Context(), "t1")
 	NoteOpening(ctx, "t1", occurrence)
 	done(nil)
@@ -110,7 +120,8 @@ func TestWatchTasksClaimFailureIdentityFromTheWriterResult(t *testing.T) {
 		t.Fatalf("a claim-failure stall the write's record names did not notify once")
 	}
 	service, q, tasks = newWatchFixture(t)
-	tasks.after["t1"] = live("stalled", occurrence)
+	tasks.before["t1"] = live("queued", "")
+	tasks.after["t1"] = stalled
 	_, done = service.WatchTasks(t.Context(), "t1")
 	done(nil)
 	if len(q.jobs) != 0 {
@@ -158,8 +169,7 @@ func TestLiveOccurrenceTable(t *testing.T) {
 		{"a new marker after the run ended opens a new run", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(10, "task.dependency_removed", "b1"), dep(12, "task.dependency_unsatisfiable", "b2")}, "event-12"},
 		{"a state change leaves the run open", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), transition(5, core.TaskQueued, core.TaskRecover)}, "event-4"},
 		{"a removed dependency added again is unsatisfiable again", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(10, "task.dependency_removed", "b1"), dep(13, "task.dependency_added", "b1")}, "event-4"},
-		{"a stall of the named order starts at its first opening since its claim", "stalled", OccurrenceScope{OrderID: "o1"}, []core.Event{event(1, "work_order.created", "o1", nil), event(2, "work_order.claimed", "o1", nil), event(3, "work_order.timed_out", "o1", nil), event(4, "work_order.released", "o2", nil)}, "event-3"},
-		{"an execution timeout of a claimed order opens a stall", "stalled", OccurrenceScope{OrderID: "o1"}, []core.Event{event(2, "work_order.claimed", "o1", nil), event(5, "work_order.timed_out", "o1", nil)}, "event-5"},
+		{"stalled has no event rule: the hook compares before and after", "stalled", OccurrenceScope{OrderID: "o1"}, []core.Event{event(3, "work_order.timed_out", "o1", nil)}, ""},
 		{"a checkpoint release of the named order", "agent_question", OccurrenceScope{OrderID: "o1"}, []core.Event{event(1, "work_order.released", "o1", nil), event(7, "work_order.released", "o2", nil)}, "event-1"},
 		{"events out of order are read by ID", "merge_conflict", OccurrenceScope{}, []core.Event{heads(8, "merge.conflict_dispatch_exhausted", "a", "b"), heads(3, "merge.conflict_dispatch_exhausted", "a", "b"), heads(1, "merge.blocked", "a", "b")}, "event-3"},
 		{"a new blocked episode is a new conflict", "merge_conflict", OccurrenceScope{}, []core.Event{heads(1, "merge.blocked", "a", "b"), heads(2, "merge.conflict_dispatch_exhausted", "a", "b"), heads(3, "merge.blocked", "a", "c"), heads(4, "merge.conflict_dispatch_exhausted", "a", "c")}, "event-4"},
@@ -279,7 +289,7 @@ func TestWatchTasksCategoryMapping(t *testing.T) {
 			t.Errorf("%s is not a failure", kind)
 		}
 		reason, _, _ := TaskReasonCategory(kind)
-		if _, ruled := occurrenceRules[reason]; !ruled {
+		if _, ruled := occurrenceRules[reason]; !ruled && reason != ReasonStalled {
 			t.Errorf("%s has no occurrence rule", kind)
 		}
 	}
@@ -387,8 +397,8 @@ func TestWatchNewTasksAndHeldRouting(t *testing.T) {
 	ctx, done := service.WatchNewTasks(t.Context(), "new")
 	write(ctx, core.Event{TaskID: "new", ID: 2, Kind: "task.created"})
 	done(nil)
-	if len(q.jobs) != 1 || tasks.reads["new"] != 1 {
-		t.Fatalf("a task created at its plan gate did not notify once after one read")
+	if len(q.jobs) != 1 || tasks.reads["new"] != 2 {
+		t.Fatalf("a task created at its plan gate did not notify once after one read before and one after the write")
 	}
 	// A plan gate a later write opened is not the create write's.
 	tasks.after["queued"] = live("plan_approval", "event-8")
@@ -432,8 +442,11 @@ func TestWatchTasksReadsAtTheClockTheWatchStarted(t *testing.T) {
 	tasks.after["t1"] = live("working", "")
 	_, done := service.WatchTasks(t.Context(), "t1")
 	done(nil)
-	if len(tasks.clocks) != 1 || !tasks.clocks[0].Equal(testNow.Add(time.Minute)) {
-		t.Fatalf("reads = %d, want one at the clock the watch started", len(tasks.clocks))
+	// One read before the write and one after it, both at the clock the
+	// watch started (approved plan, item 4: "the same clock for the
+	// comparison").
+	if len(tasks.clocks) != 2 || !tasks.clocks[0].Equal(testNow.Add(time.Minute)) || !tasks.clocks[1].Equal(tasks.clocks[0]) {
+		t.Fatalf("reads = %d, want two at the clock the watch started", len(tasks.clocks))
 	}
 }
 
@@ -512,5 +525,128 @@ func TestForgeFailureOverlappingSurfacesOnTheStore(t *testing.T) {
 	}
 	if after := step("review.publication_published", map[string]any{"review_work_order_id": "r1"}); after != "" || len(q.jobs) != 2 {
 		t.Fatalf("the review's answer left a forge occurrence or notified; emails = %d", len(q.jobs))
+	}
+}
+
+// The stall comparison (operator decision of 2026-12-08: "Read whether the
+// task is stalled just before the write and again after it, and notify when
+// the write turned the stall on"; approved plan, item 4: "Notify only when
+// that write opens a new primary occurrence. Do not notify on a write that
+// leaves it open, a secondary reason, or a time or claimant change alone";
+// hook map, stalled: "Only a committed change counts"; identifier table,
+// stalled: "Work order ID plus opening write event ID").
+func TestWatchTasksStallComparison(t *testing.T) {
+	stall := func(order, reason string) TaskState {
+		state := live("stalled", "")
+		state.OrderID, state.StallReason = order, reason
+		return state
+	}
+	human := func(id int64, kind, job string) core.Event {
+		return core.Event{TaskID: "t1", ID: id, Kind: kind, JobID: job, ActorID: "user:usr_a", ActorRole: core.ActorHuman}
+	}
+	cases := []struct {
+		label   string
+		before  TaskState
+		after   TaskState
+		events  []core.Event
+		wantKey string
+	}{
+		{"an assignment to a person who is not a live claimant", live("queued", ""), stall("o1", "unclaimable"), []core.Event{human(7, "task.assignee.set", "")}, "notif:ws:task:t1:stalled:stall-o1-event-7:op"},
+		{"the release that brings dispatch failures to two", live("queued", ""), stall("o1", "dispatch_failing"), []core.Event{{TaskID: "t1", ID: 9, Kind: "work_order.child_failed", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-9:op"},
+		{"a write after which a refusal is derived at read time", live("queued", ""), stall("o1", "unclaimable"), []core.Event{{TaskID: "t1", ID: 11, Kind: "task.state_changed"}}, "notif:ws:task:t1:stalled:stall-o1-event-11:op"},
+		{"the stalled order's own event names the opening", live("working", ""), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 20, Kind: "task.state_changed"}, {TaskID: "t1", ID: 21, Kind: "work_order.timed_out", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-21:op"},
+		{"a stall of another order is a new stall", stall("o0", "timed_out"), stall("o1", "unclaimable"), []core.Event{{TaskID: "t1", ID: 13, Kind: "work_order.created", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-13:op"},
+		{"a later write on a task already stalled on the order notifies nobody", stall("o1", "unclaimable"), stall("o1", "unclaimable"), []core.Event{human(15, "task.assignee.set", "")}, ""},
+		{"a changed stall reason on the same order leaves the stall open", stall("o1", "timed_out"), stall("o1", "automatic_recovery_exhausted"), []core.Event{{TaskID: "t1", ID: 16, Kind: "work_order.recovery_exhausted", JobID: "o1"}}, ""},
+		{"a change of time or claimant with no committed event notifies nobody", live("queued", ""), stall("o1", "unclaimable"), nil, ""},
+		{"an event of another task opens nothing here", live("queued", ""), stall("o1", "unclaimable"), []core.Event{{TaskID: "t2", ID: 17, Kind: "task.assignee.set"}}, ""},
+	}
+	for _, c := range cases {
+		service, q, tasks := newWatchFixture(t)
+		tasks.before["t1"], tasks.after["t1"] = c.before, c.after
+		ctx, done := service.WatchTasks(t.Context(), "t1")
+		write(ctx, c.events...)
+		done(nil)
+		jobs := q.ofKind("email_send")
+		if c.wantKey == "" {
+			if len(jobs) != 0 {
+				t.Errorf("%s: emails = %d, want 0", c.label, len(jobs))
+			}
+			continue
+		}
+		if len(jobs) != 1 || jobs[0].key != c.wantKey {
+			t.Errorf("%s: emails = %d, want one with the stall key", c.label, len(jobs))
+		}
+	}
+}
+
+// Under a held lock the before read is the one HoldUntilUnlocked took before
+// the lock, and nothing reads until the release. A watch for a task the lock
+// did not name has no before read and opens no stall (operator decision of
+// 2026-12-08: "The first read is taken before the task lock, so nothing of
+// the hook runs under the lock").
+func TestWatchTasksStallBeforeReadPrecedesTheLock(t *testing.T) {
+	stalled := live("stalled", "")
+	stalled.OrderID = "o1"
+	service, q, tasks := newWatchFixture(t)
+	tasks.before["t1"], tasks.after["t1"] = live("queued", ""), stalled
+	locked, release := service.HoldUntilUnlocked(t.Context(), "t1")
+	if tasks.reads["t1"] != 1 {
+		t.Fatalf("reads before the lock = %d, want 1", tasks.reads["t1"])
+	}
+	ctx, done := service.WatchTasks(locked, "t1")
+	write(ctx, core.Event{TaskID: "t1", ID: 5, Kind: "work_order.timed_out", JobID: "o1"})
+	done(nil)
+	if tasks.reads["t1"] != 1 || len(q.jobs) != 0 {
+		t.Fatalf("the held watch read or routed under the lock")
+	}
+	release()
+	if tasks.reads["t1"] != 2 || len(q.ofKind("email_send")) != 1 {
+		t.Fatalf("after release reads = %d, emails = %d; want 2 and 1", tasks.reads["t1"], len(q.ofKind("email_send")))
+	}
+
+	service, q, tasks = newWatchFixture(t)
+	tasks.after["t2"] = stalled
+	locked, release = service.HoldUntilUnlocked(t.Context(), "t1")
+	ctx, done = service.WatchTasks(locked, "t2")
+	write(ctx, core.Event{TaskID: "t2", ID: 6, Kind: "work_order.timed_out", JobID: "o1"})
+	done(nil)
+	release()
+	if len(q.jobs) != 0 {
+		t.Fatalf("a held watch with no before read notified a stall")
+	}
+}
+
+// Digest pruning keeps a stored stall while the task is still stalled on the
+// stored order and no claim of that order ended it since the opening, and a
+// claim-failure stall while its live run is the stored one (approved plan,
+// flush: "Confirm the referenced action still stands, not merely that the
+// task exists").
+func TestStalledStandsTable(t *testing.T) {
+	run := ClaimFailureOccurrence(core.WorkOrderClaimFailure{WorkOrderID: "o-1", FirstFailedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)})
+	other := ClaimFailureOccurrence(core.WorkOrderClaimFailure{WorkOrderID: "o-1", FirstFailedAt: time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)})
+	cases := []struct {
+		label  string
+		stored string
+		live   string
+		want   bool
+	}{
+		{"same order, opened after the last claim", StallOccurrence("o-1", 9), liveStall("o-1", 4, ""), true},
+		{"a task state change leaves the stall standing", StallOccurrence("o-1", 9), liveStall("o-1", 0, ""), true},
+		{"a claim after the opening ended that stall", StallOccurrence("o-1", 9), liveStall("o-1", 12, ""), false},
+		{"another order's stall", StallOccurrence("o-1", 9), liveStall("o-2", 0, ""), false},
+		{"the same claim-failure run", run, liveStall("o-1", 0, run), true},
+		{"a later claim-failure run", run, liveStall("o-1", 0, other), false},
+		{"a claim-failure stall whose live reason changed on the order", run, liveStall("o-1", 0, ""), true},
+		{"an identity of no stall form", "event-9", liveStall("o-1", 0, ""), false},
+		{"no live stall", StallOccurrence("o-1", 9), "event-3", false},
+	}
+	for _, c := range cases {
+		if got := stalledStands(c.stored, c.live); got != c.want {
+			t.Errorf("%s: stands = %v, want %v", c.label, got, c.want)
+		}
+	}
+	if order := stalledOrderOf(StallOccurrence("261207-5732a4-implement-3", 41)); order != "261207-5732a4-implement-3" {
+		t.Errorf("the order of a stall identity did not read back")
 	}
 }
