@@ -1,9 +1,9 @@
 // The crate line's presentation of served values: the colour and name of each
-// phase, the six stations in line order, and the line at one moment of the
-// replay. Every phase, station, and step comes from the crate insight view;
-// this file derives none of them from tasks or events (component-crates
-// invariant 21; DEC-143(3)).
-import type { CrateInsight, CratePhase, CrateStation } from '../../lib/types'
+// phase, the six stations in line order, and the place of each served task.
+// Every phase and station comes from the crate insight view; this file
+// derives none of them from tasks or events (component-crates invariants 21
+// and 34; DEC-143(3); DEC-161(1)).
+import type { CrateInsightTask, CratePhase, CrateStation } from '../../lib/types'
 
 // One block on the line: a member task where the insight view places it,
 // with the title and the verbatim next-action label from the crate read.
@@ -56,43 +56,17 @@ export const lineStations: Array<{ id: LineStation; label: string }> = [
   { id: 'crate', label: 'Merged' },
 ]
 
-// The replay's span in milliseconds: the first member's creation to the read
-// instant. `usable` is false when the span is empty, so the page offers no
-// replay and never divides by zero.
-export function replaySpan(insight: CrateInsight) {
-  const start = Date.parse(insight.replay.start)
-  const end = Date.parse(insight.replay.end)
-  const usable = insight.tasks.length > 0 && Number.isFinite(start) && Number.isFinite(end) && end > start
-  return { start, end, usable }
-}
-
-// Where each task is at `at`, in the served task order. With `at` null the
-// line is the present: the served `tasks`. Otherwise each task is at its last
-// served step at or before `at`, and a task with no such step is not on the
-// line yet (req-crate-insights AC-1.4; component-crates invariant 25).
-export function placesAt(
-  insight: CrateInsight,
-  at: number | null,
+// Where each served task is, in the served task order: its served phase,
+// station, and base branch (component-crates invariant 34).
+export function placesOf(
+  tasks: CrateInsightTask[],
 ): Array<{ id: string; phase: CratePhase; station: CrateStation; baseBranch: string }> {
-  if (at === null)
-    return insight.tasks.map((task) => ({
-      id: task.id,
-      phase: task.phase,
-      station: task.station,
-      baseBranch: task.base_branch,
-    }))
-  const last = new Map<string, { phase: CratePhase; station: CrateStation }>()
-  // The served steps are in time order, so the first later step ends the walk.
-  for (const step of insight.replay.steps) {
-    if (Date.parse(step.at) > at) break
-    last.set(step.task_id, { phase: step.phase, station: step.station })
-  }
-  const result: Array<{ id: string; phase: CratePhase; station: CrateStation; baseBranch: string }> = []
-  for (const task of insight.tasks) {
-    const place = last.get(task.id)
-    if (place) result.push({ id: task.id, ...place, baseBranch: task.base_branch })
-  }
-  return result
+  return tasks.map((task) => ({
+    id: task.id,
+    phase: task.phase,
+    station: task.station,
+    baseBranch: task.base_branch,
+  }))
 }
 
 // The number of blocks at each station of the line.

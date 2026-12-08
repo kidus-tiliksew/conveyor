@@ -1,10 +1,11 @@
 // The top of a crate's page: the crate's name, counts, shipped or closed
 // statement, and target date (req-crates AC-5.2) over the line of stations
-// and its replay (req-crate-insights REQ-1; component-crates invariants 33
-// and 34). Every count, `shipped`, station, phase, and replay step is the
-// server's (component-crates invariants 9 and 21; DEC-143(3)). The page
-// formats them and derives none.
-import { Archive, CalendarPlus, CircleCheck, Pause, Play, RotateCw } from 'lucide-react'
+// (req-crate-insights REQ-1; component-crates invariants 33 and 34). The line
+// shows each member task where it is at the read and offers no control that
+// shows an earlier moment (DEC-161(1)). Every count, `shipped`, station, and
+// phase is the server's (component-crates invariants 9 and 21; DEC-143(3)).
+// The page formats them and derives none.
+import { Archive, CalendarPlus, CircleCheck, RotateCw } from 'lucide-react'
 import { Component, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CrateDetail, CrateInsight, CrateInsightTask } from '../../lib/types'
 import { useMediaQuery } from '../../lib/use-media-query'
@@ -13,16 +14,13 @@ import { Button } from '../ui/button'
 import type { CrateEmphasis } from './crate-emphasis'
 import { formatTargetDate, targetDateHint } from './crate-parts'
 import { linksKey, relatedMembers, type WaitLink, waitLinks } from './dependency-model'
-import { type LineBlock, lineStations, phaseMeta, phasesInUse, placesAt, replaySpan, stationCounts } from './line-model'
+import { type LineBlock, lineStations, phaseMeta, phasesInUse, placesOf, stationCounts } from './line-model'
 
 // three.js and its React bindings load with this chunk only (DEC-143(2)).
 const LineScene = lazy(() => import('./line-scene'))
 
 // The task list the scene gets before the insight view loads.
 const noTasks: CrateInsightTask[] = []
-
-// A replay plays the crate's whole history in this many milliseconds.
-const REPLAY_MS = 9000
 
 // Reports a scene that fails to draw, so the page shows the station counts
 // as text in its place (req-crate-insights AC-1.5).
@@ -54,8 +52,6 @@ function webglAvailable() {
   }
   return webglAnswer
 }
-
-const replayLabel = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', hour: 'numeric' })
 
 function useDarkTheme() {
   const [dark, setDark] = useState(() => document.documentElement.dataset.theme === 'dark')
@@ -110,45 +106,13 @@ export function CrateStage({
     return () => observer.disconnect()
   }, [])
 
-  // Replay: the line as it stood at an earlier moment, played forward to
-  // the present. `cursor` null is the present.
-  const span = insight ? replaySpan(insight) : { start: 0, end: 0, usable: false }
-  const { start, end, usable } = span
-  const [cursor, setCursor] = useState<number | null>(null)
-  const [playing, setPlaying] = useState(false)
-  // A refresh can move the span: the cursor stays inside it, and a cursor
-  // at or past the end is the present.
-  const at = cursor === null || !usable || cursor >= end ? null : Math.max(cursor, start)
-  const atRef = useRef(at)
-  atRef.current = at
-  useEffect(() => {
-    if (!playing || !usable) return
-    let frame = 0
-    let last = performance.now()
-    let value = atRef.current ?? start
-    const tick = (now: number) => {
-      value += ((now - last) / REPLAY_MS) * (end - start)
-      last = now
-      if (value >= end) {
-        // The replay ends at the present (req-crate-insights AC-1.4).
-        setPlaying(false)
-        setCursor(null)
-        return
-      }
-      setCursor(value)
-      frame = requestAnimationFrame(tick)
-    }
-    frame = requestAnimationFrame(tick)
-    return () => cancelAnimationFrame(frame)
-  }, [playing, usable, start, end])
-
-  // The blocks at the shown moment, joined by task ID to the crate read's
+  // The blocks of the served tasks, joined by task ID to the crate read's
   // title and verbatim next-action label. The scene gets a new list only
   // when a task changes place.
   const rows = useMemo(() => new Map(crate.tasks.map((task) => [task.id, task])), [crate.tasks])
   const shown = useRef<{ key: string; blocks: LineBlock[] }>({ key: '', blocks: [] })
   const blocks = useMemo(() => {
-    const next: LineBlock[] = (insight ? placesAt(insight, at) : []).map((place) => {
+    const next: LineBlock[] = (insight ? placesOf(insight.tasks) : []).map((place) => {
       const row = rows.get(place.id)
       return { ...place, title: row?.title, label: row?.next_action.label }
     })
@@ -157,23 +121,23 @@ export function CrateStage({
       .join('|')
     if (key !== shown.current.key) shown.current = { key, blocks: next }
     return shown.current.blocks
-  }, [insight, at, rows])
+  }, [insight, rows])
   const counts = useMemo(() => stationCounts(blocks), [blocks])
   const legend = useMemo(() => phasesInUse(blocks), [blocks])
 
   // The served dependencies, kept apart from the block cache above so a
-  // change to them alone reaches the scene. At the present the scene stands
-  // a member behind the member it waits on at the same station, and draws a
-  // link for each `waiting` member entry of the emphasized task. A replay
-  // shows neither (req-crate-insights AC-6.5; component-crates invariant
-  // 39; DEC-151(3), (4)). The dimming holds at every moment (AC-6.6).
-  const presentLinks = useRef<{ key: string; links: WaitLink[] }>({ key: '', links: [] })
+  // change to them alone reaches the scene. The scene stands a member behind
+  // the member it waits on at the same station, and draws a link only for
+  // each `waiting` member entry of the emphasized task (req-crate-insights
+  // AC-6.5; component-crates invariant 39; DEC-151(3), (4)). The dimming
+  // follows the emphasis (AC-6.6).
+  const servedLinks = useRef<{ key: string; links: WaitLink[] }>({ key: '', links: [] })
   const links = useMemo(() => {
-    const next = insight && at === null ? waitLinks(insight.tasks) : []
+    const next = insight ? waitLinks(insight.tasks) : []
     const key = linksKey(next)
-    if (key !== presentLinks.current.key) presentLinks.current = { key, links: next }
-    return presentLinks.current.links
-  }, [insight, at])
+    if (key !== servedLinks.current.key) servedLinks.current = { key, links: next }
+    return servedLinks.current.links
+  }, [insight])
   const emphasizedId = emphasis.emphasizedId
   const related = useMemo(() => relatedMembers(insight?.tasks ?? [], emphasizedId), [insight, emphasizedId])
 
@@ -224,7 +188,7 @@ export function CrateStage({
                     <LineScene
                       blocks={blocks}
                       counts={counts}
-                      shipped={crate.shipped && at === null}
+                      shipped={crate.shipped}
                       closed={!open}
                       compact={compact}
                       dark={dark}
@@ -293,53 +257,6 @@ export function CrateStage({
               </li>
             ))}
           </ul>
-        )}
-
-        {usable && (
-          <div
-            data-replay
-            className={cn(
-              'flex w-max items-center gap-2 rounded-full border border-border bg-card/90 py-1 pr-3 pl-1 shadow-xs backdrop-blur',
-              textMode ? 'mx-5 mb-4 sm:mx-6' : 'absolute bottom-3 left-4 sm:left-5',
-            )}
-          >
-            <button
-              type="button"
-              aria-label={
-                playing
-                  ? 'Pause the replay'
-                  : at === null
-                    ? 'Replay this crate from its first task'
-                    : 'Continue the replay'
-              }
-              title={playing ? 'Pause' : at === null ? 'Replay this crate from its first task' : 'Continue the replay'}
-              onClick={() => {
-                if (!playing && at === null) setCursor(start)
-                setPlaying(!playing)
-              }}
-              className="grid size-6 place-items-center rounded-full bg-foreground text-card hover:opacity-85 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-            >
-              {playing ? <Pause aria-hidden className="size-3" /> : <Play aria-hidden className="ml-px size-3" />}
-            </button>
-            <input
-              type="range"
-              aria-label="Moment in the crate's history"
-              aria-valuetext={at === null ? 'Now' : replayLabel.format(new Date(at))}
-              min={start}
-              max={end}
-              step={(end - start) / 400}
-              value={at ?? end}
-              onChange={(event) => {
-                const value = Number(event.target.value)
-                setPlaying(false)
-                setCursor(value >= end ? null : value)
-              }}
-              className="h-1 w-24 cursor-pointer accent-primary sm:w-36"
-            />
-            <span data-replay-time className="w-[5.5rem] whitespace-nowrap text-[11px] tabular-nums text-muted">
-              {at === null ? 'Now' : replayLabel.format(new Date(at))}
-            </span>
-          </div>
         )}
       </div>
 

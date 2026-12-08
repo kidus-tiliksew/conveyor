@@ -273,7 +273,7 @@ function insight(detail: CrateDetail): CrateInsight {
     },
     first_review: { approved: 0, reviewed: 0 },
     forecast_days_before_target: null,
-    replay: { start, end: '2026-11-26T10:00:00Z', steps: [] },
+    span: { start, end: '2026-11-26T10:00:00Z' },
   } as unknown as CrateInsight
 }
 
