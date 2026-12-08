@@ -288,6 +288,11 @@ func TestForgeFailureOccurrenceFollowsTheStoreFold(t *testing.T) {
 // the occurrence, not from the task row the hook reads later (review
 // finding 2).
 func TestAssigneeAtTheOpeningEvent(t *testing.T) {
+	// timed sets an event's time on 2026-12-08, hour:minute UTC.
+	timed := func(e core.Event, hour, minute int) core.Event {
+		e.At = time.Date(2026, 12, 8, hour, minute, 0, 0, time.UTC)
+		return e
+	}
 	created := event(1, "task.created", "", map[string]any{"assignee": map[string]any{"user_id": "alice"}})
 	cases := []struct {
 		label   string
@@ -302,6 +307,8 @@ func TestAssigneeAtTheOpeningEvent(t *testing.T) {
 		{"a clear before the opening", []core.Event{created, event(3, "task.assignee.cleared", "", map[string]any{"assignee_user_id": ""}), event(5, "task.state_changed", "", nil)}, 5, "", ""},
 		{"no history keeps the read assignee", []core.Event{event(5, "task.state_changed", "", nil)}, 5, "carol", "carol"},
 		{"no history and a later assignment: unknown", []core.Event{event(5, "task.state_changed", "", nil), event(6, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"})}, 5, "bob", ""},
+		{"an assignment with a higher ID but an earlier time is before the opening", []core.Event{timed(created, 9, 0), timed(event(32, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"}), 9, 5), timed(event(31, "task.state_changed", "", nil), 9, 10)}, 31, "bob", "bob"},
+		{"an assignment with a lower ID but a later time is after the opening", []core.Event{timed(created, 9, 0), timed(event(30, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"}), 9, 15), timed(event(31, "task.state_changed", "", nil), 9, 10)}, 31, "bob", "alice"},
 	}
 	for _, c := range cases {
 		if got := assigneeAt(c.events, c.opening, c.current); got != c.want {
@@ -576,6 +583,10 @@ func TestWatchTasksStallComparison(t *testing.T) {
 		state.OrderID, state.StallReason = order, reason
 		return state
 	}
+	byClock := func(state TaskState) TaskState {
+		state.StallByClock = true
+		return state
+	}
 	human := func(id int64, kind, job string) core.Event {
 		return core.Event{TaskID: "t1", ID: id, Kind: kind, JobID: job, ActorID: "user:usr_a", ActorRole: core.ActorHuman}
 	}
@@ -593,10 +604,12 @@ func TestWatchTasksStallComparison(t *testing.T) {
 		{"a stall of another order is a new stall", stall("o0", "timed_out"), stall("o1", "unclaimable"), []core.Event{{TaskID: "t1", ID: 13, Kind: "work_order.created", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-13:op"},
 		{"a later write on a task already stalled on the order notifies nobody", stall("o1", "unclaimable"), stall("o1", "unclaimable"), []core.Event{human(15, "task.assignee.set", "")}, ""},
 		{"a changed stall reason on the same order leaves the stall open", stall("o1", "timed_out"), stall("o1", "unclaimable"), []core.Event{human(16, "task.assignee.set", "")}, ""},
-		{"the timeout write of a stall the read before projected from the clock", stall("o1", "timed_out"), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 18, Kind: "work_order.timed_out", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-18:op"},
-		{"the expiry write of a stall the read before projected from the clock", stall("o1", "retry_suppressed"), stall("o1", "retry_suppressed"), []core.Event{{TaskID: "t1", ID: 19, Kind: "work_order.expired", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-19:op"},
-		{"the recovery exhaustion of a timed-out order whose recovery came due", stall("o1", "timed_out"), stall("o1", "automatic_recovery_exhausted"), []core.Event{{TaskID: "t1", ID: 22, Kind: "work_order.recovery_exhausted", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-22:op"},
-		{"a clock event of another order does not count", stall("o1", "timed_out"), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 23, Kind: "work_order.timed_out", JobID: "o2"}}, ""},
+		{"the timeout write of a stall the read before projected from the clock", byClock(stall("o1", "timed_out")), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 18, Kind: "work_order.timed_out", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-18:op"},
+		{"the expiry write of a stall the read before projected from the clock", byClock(stall("o1", "retry_suppressed")), stall("o1", "retry_suppressed"), []core.Event{{TaskID: "t1", ID: 19, Kind: "work_order.expired", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-19:op"},
+		{"the recovery exhaustion of a timed-out order whose recovery came due", byClock(stall("o1", "timed_out")), stall("o1", "automatic_recovery_exhausted"), []core.Event{{TaskID: "t1", ID: 22, Kind: "work_order.recovery_exhausted", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-22:op"},
+		{"a clock event of another order does not count", byClock(stall("o1", "timed_out")), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 23, Kind: "work_order.timed_out", JobID: "o2"}}, ""},
+		{"a recovery exhaustion on a stall a release already stored notifies nobody again", stall("o1", "retry_suppressed"), stall("o1", "automatic_recovery_exhausted"), []core.Event{{TaskID: "t1", ID: 25, Kind: "work_order.recovery_exhausted", JobID: "o1"}}, ""},
+		{"a clock event on a stored stall notifies nobody again", stall("o1", "timed_out"), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 26, Kind: "work_order.expired", JobID: "o1"}}, ""},
 		{"a timeout that schedules a recovery leaves no stall", live("working", ""), live("retrying", ""), []core.Event{{TaskID: "t1", ID: 24, Kind: "work_order.timed_out", JobID: "o1"}}, ""},
 		{"a change of time or claimant with no committed event notifies nobody", live("queued", ""), stall("o1", "unclaimable"), nil, ""},
 		{"an event of another task opens nothing here", live("queued", ""), stall("o1", "unclaimable"), []core.Event{{TaskID: "t2", ID: 17, Kind: "task.assignee.set"}}, ""},

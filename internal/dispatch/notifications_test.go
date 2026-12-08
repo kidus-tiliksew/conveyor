@@ -519,8 +519,8 @@ func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
 	}
 	time.Sleep(20 * time.Millisecond)
 	before, err := notifications.StoreTaskStates(st, nil)(ctx, task.ID, time.Now().UTC())
-	if err != nil || before.Reason != "stalled" {
-		t.Fatalf("the read before the clock write does not already project the stall")
+	if err != nil || before.Reason != "stalled" || !before.StallByClock {
+		t.Fatalf("the read before the clock write does not already project the stall by the clock")
 	}
 	later := time.Now().UTC()
 	if _, err := taskops.New(st).TickOrderClock(ctx, later); err != nil {
@@ -529,6 +529,13 @@ func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
 	got := jobs.forTask(task.ID)
 	if len(got) != 1 || !strings.Contains(got[0].key, ":task:timeout:stalled:stall-timeout-implement-1-event-") {
 		t.Fatalf("execution timeout emails = %d, want one stalled", len(got))
+	}
+	// Once the clock write stored the timeout, the stall is no longer by the
+	// clock, so a later clock event on the same order would leave it open
+	// (CodeRabbit thread on router.go:965).
+	stored, err := notifications.StoreTaskStates(st, nil)(ctx, task.ID, time.Now().UTC())
+	if err != nil || stored.Reason != "stalled" || stored.StallByClock {
+		t.Fatalf("the stored stall still reads as one by the clock")
 	}
 	// A second pass that changes nothing notifies nobody.
 	if _, err := taskops.New(st).TickOrderClock(ctx, later.Add(time.Hour)); err != nil {

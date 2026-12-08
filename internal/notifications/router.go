@@ -161,6 +161,13 @@ type TaskState struct {
 	OrderID     string
 	StallReason string
 	Occurrence  string
+	// StallByClock is true when the task is stalled on OrderID only because
+	// the read projects the clock onto stored state that no write changed: a
+	// claimed order past its execution deadline or lease
+	// (store.ProjectWorkOrderAt), or a timed-out order whose scheduled
+	// automatic recovery came due. A stall that a write already stored is
+	// not by the clock.
+	StallByClock bool
 	// assigneeAt, when set, returns the assignee as committed at a task
 	// event, for an occurrence whose opening event the reader does not know
 	// (a stall, whose opening this write's events name).
@@ -760,6 +767,10 @@ type stallBefore struct {
 	known   bool
 	stalled bool
 	orderID string
+	// byClock is true when the stall the read showed exists only because
+	// the read projects the clock onto unchanged stored state
+	// (TaskState.StallByClock).
+	byClock bool
 }
 
 // readStallBefore reads whether a task is stalled at clock. A task that does
@@ -774,7 +785,7 @@ func (s *Router) readStallBefore(ctx context.Context, taskID string, clock time.
 		return stallBefore{}
 	}
 	reason, _, ok := taskReason(state)
-	return stallBefore{known: true, stalled: ok && reason == ReasonStalled, orderID: state.OrderID}
+	return stallBefore{known: true, stalled: ok && reason == ReasonStalled, orderID: state.OrderID, byClock: state.StallByClock}
 }
 
 // holdUntilUnlocked queues work for the release of the enclosing side-effect
@@ -962,7 +973,7 @@ func (s *Router) afterStall(ctx context.Context, taskID string, after TaskState,
 	if !before.known || after.OrderID == "" {
 		return
 	}
-	if before.stalled && before.orderID == after.OrderID && !persistsClockStall(collector, taskID, after.OrderID) {
+	if before.stalled && before.orderID == after.OrderID && !(before.byClock && persistsClockStall(collector, taskID, after.OrderID)) {
 		return
 	}
 	identity, actor := "", ""
@@ -998,7 +1009,13 @@ var clockStallKinds = []string{"work_order.timed_out", "work_order.expired", "wo
 // write, never notifies. For `stalled`, the writes include at least an
 // order-clock timeout, a claim expiry, a recovery result or refusal ...";
 // CodeRabbit thread on router.go:934). A timeout that schedules a recovery
-// leaves no stall after the write, so it still notifies nobody.
+// leaves no stall after the write, so it still notifies nobody. The caller
+// applies it only when the read before the write showed the stall by the
+// clock (TaskState.StallByClock): a stall that a write already stored and
+// that stays open, such as a release that used up the attempt retries
+// followed by a recovery exhaustion on the same order, notifies nobody again
+// (invariant 13: "A later write that leaves the same occurrence open
+// notifies nobody"; CodeRabbit thread on router.go:965).
 func persistsClockStall(collector *store.OccurrenceCollector, taskID, orderID string) bool {
 	for _, event := range collector.Events() {
 		if event.TaskID == taskID && event.JobID == orderID && slices.Contains(clockStallKinds, event.Kind) {
@@ -1017,7 +1034,8 @@ func stallOpening(collector *store.OccurrenceCollector, taskID, orderID string) 
 			own = append(own, event)
 		}
 	}
-	slices.SortFunc(own, func(a, b store.CommittedTaskEvent) int { return cmpInt64(a.ID, b.ID) })
+	// The collector keeps the write's events in the order the write appended
+	// them, which is their store order; no numeric ID decides which is first.
 	for _, match := range []func(store.CommittedTaskEvent) bool{
 		func(e store.CommittedTaskEvent) bool { return e.JobID == orderID },
 		func(e store.CommittedTaskEvent) bool {
@@ -1218,6 +1236,14 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 			return TaskState{}, err
 		}
 		if reason == ReasonStalled {
+			if state.OrderID != "" {
+				order, err := st.GetWorkOrder(ctx, state.OrderID)
+				if err != nil {
+					return TaskState{}, err
+				}
+				recoveryDue := !order.NextAutomaticRecoveryAt.IsZero() && !order.NextAutomaticRecoveryAt.After(now)
+				state.StallByClock = order.ClaimExpiryUnpersisted || order.State == core.WorkOrderClaimed || recoveryDue
+			}
 			state.Occurrence = liveStall(state.OrderID)
 			current := state.Assignee
 			state.assigneeAt = func(opening int64) string { return assigneeAt(events, opening, current) }
@@ -1241,24 +1267,40 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 // event and no assignment before the opening keeps current, the task's
 // assignee at the read, unless a later assignment changed it; then the
 // assignee at the opening is unknown and none is used.
+//
+// "Up to" is the position in the store's order of events, by time and then
+// ID, as ListEvents returns them, not a comparison of numeric IDs: a backend
+// may give a later insert a lower ID (CodeRabbit thread on router.go:1261).
 func assigneeAt(events []core.Event, opening int64, current string) string {
-	sorted := slices.Clone(events)
-	slices.SortFunc(sorted, func(a, b core.Event) int { return cmpInt64(a.ID, b.ID) })
+	sorted := inStoreOrder(events)
+	cut := -1
+	for i, event := range sorted {
+		if event.ID == opening {
+			cut = i
+			break
+		}
+	}
+	if cut < 0 {
+		// The opening event is not in the history read: nothing orders the
+		// assignment events against it.
+		return current
+	}
 	assignee, known, changedLater := "", false, false
-	for _, event := range sorted {
+	for i, event := range sorted {
+		after := i > cut
 		switch event.Kind {
 		case "task.created":
 			var created struct {
 				Assignee *core.TaskAssignee `json:"assignee"`
 			}
-			if event.ID <= opening && json.Unmarshal(event.Payload, &created) == nil {
+			if !after && json.Unmarshal(event.Payload, &created) == nil {
 				assignee, known = "", true
 				if created.Assignee != nil {
 					assignee = strings.TrimSpace(created.Assignee.UserID)
 				}
 			}
 		case "task.assignee.set", "task.assignee.cleared":
-			if event.ID > opening {
+			if after {
 				changedLater = true
 				continue
 			}
