@@ -19,6 +19,7 @@ import (
 	"context"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,6 +28,8 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog/jobindex"
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
@@ -124,12 +127,22 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 	if digest == nil {
 		t.Fatal("no notification_digest registration")
 	}
-	runtime := logqueue.NewRuntime(st.Log(), logqueue.Options{
-		Workspaces: []string{workspace}, WorkerID: "notify-test", Changes: st.Changes(), Deadlines: dispatch.StoreDeadlines(st),
+	// The runtime reads the store only through its log, the log's job
+	// index, its deadline source, and the handlers it runs. The log and the
+	// deadline source are observed, so the test sees each of the runtime's
+	// own reads start and return (CodeRabbit thread on this file; fifth
+	// review, finding 2). The handler's store is the counted one above.
+	observer := &runtimeObserver{}
+	reader, ok := jobindex.ReaderOf(st.Log())
+	if !ok {
+		t.Fatal("the store's log keeps no job index")
+	}
+	runtime := logqueue.NewRuntime(&observedLog{Store: st.Log(), reader: reader, observer: observer}, logqueue.Options{
+		Workspaces: []string{workspace}, WorkerID: "notify-test", Changes: st.Changes(), Deadlines: observer.deadlines(dispatch.StoreDeadlines(st)),
 		Logf: func(string, ...any) {},
 	})
 	runtime.Register(*digest)
-	startFrom := databaseNow(t, admin)
+	started := time.Now()
 	if err = runtime.Start(context.Background()); err != nil {
 		t.Fatal("start the runtime failed")
 	}
@@ -141,13 +154,20 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 
 	// Idle with no digest entry: no connection of the store starts a
 	// statement, and the notification service makes no call. The window
-	// opens once the runtime's startup reads are over, as the database
-	// itself shows them (awaitQuiet), not after a fixed wait (CodeRabbit
-	// thread on this file).
-	idleFrom := awaitQuiet(t, admin, application, startFrom)
+	// opens when startup is observed to be over: the catch-up's tail read
+	// returned its final, short batch, which follows the job index load, and
+	// the deadline alarm's first deadline read returned. The baseline is
+	// taken with no read of the runtime in flight and none started while it
+	// was taken (settled).
+	idleFrom, idleCalls := observer.settled(t, admin, "startup", func(o *runtimeObserver) bool {
+		return o.finalTailAfter(started) && o.deadlineReads > 0
+	})
 	time.Sleep(2 * time.Second)
 	if got := statementsSince(t, admin, application, idleFrom); got != 0 {
 		t.Fatalf("the idle store started %d statements with no digest pending, want 0", got)
+	}
+	if got := observer.calls() - idleCalls; got != 0 {
+		t.Fatalf("the idle runtime started %d reads with no digest pending, want 0", got)
 	}
 	if got := counted.calls.Load(); got != 0 {
 		t.Fatalf("idle notification service made %d store calls, want 0", got)
@@ -163,35 +183,36 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 		t.Fatal("insert the digest entry failed")
 	}
 	args := queue.NotificationDigestArgs{WorkspaceID: workspace, UserID: owner.ID, WindowKey: "integration@" + due.Format(time.RFC3339Nano), DeliverAfter: due}
-	enqueueFrom := databaseNow(t, admin)
 	if inserted, enqueueErr := logqueue.EnqueueAt(ctx, st.Log(), workspace, args.Kind(), args.UniqueKey(), args, 5, now, due); enqueueErr != nil || !inserted {
 		t.Fatal("schedule the digest job failed")
 	}
+	enqueued := time.Now()
 
 	// From the end of the enqueue's own catch-up until shortly before the
 	// deadline, no connection of the store starts a statement and the
-	// service makes no call. The catch-up is over when the deadline alarm
-	// targets the job's time, which shows the job was folded, and the
-	// store's connections have gone quiet since the enqueue, which shows no
-	// further tail read of that catch-up is still to come (awaitQuiet).
-	caughtUp := time.Now().Add(3 * time.Second)
-	for {
-		if target, armed := runtime.AlarmTarget(workspace); armed && target.Sub(due).Abs() < time.Millisecond {
-			break
-		}
-		if time.Now().After(caughtUp) {
-			t.Fatal("the runtime's alarm did not target the scheduled digest job")
-		}
-		time.Sleep(10 * time.Millisecond)
+	// service makes no call. The catch-up is observed to be over when a tail
+	// read that started after the enqueue returned its final, short batch
+	// and the alarm targets the job's time, which shows the job was folded.
+	// The baseline is settled as above, and the window up to 300 ms before
+	// the deadline must still be at least one second long, so a window that
+	// already ran out fails instead of passing.
+	waitFrom, waitCalls := observer.settled(t, admin, "the enqueue's catch-up", func(o *runtimeObserver) bool {
+		target, armed := runtime.AlarmTarget(workspace)
+		return o.finalTailAfter(enqueued) && armed && target.Sub(due).Abs() < time.Millisecond
+	})
+	window := time.Until(due.Add(-300 * time.Millisecond))
+	if window < time.Second {
+		t.Fatalf("the window before the deadline is %s after the catch-up, want at least 1s", window)
 	}
-	waitFrom := awaitQuiet(t, admin, application, enqueueFrom)
-
-	time.Sleep(time.Until(due.Add(-300 * time.Millisecond)))
+	time.Sleep(window)
 	if got := statementsSince(t, admin, application, waitFrom); got != 0 {
 		t.Fatalf("the store started %d statements while the digest waited, want 0", got)
 	}
 	if got := counted.calls.Load(); got != 0 {
 		t.Fatalf("the notification service made %d store calls before the deadline, want 0", got)
+	}
+	if got := observer.calls() - waitCalls; got != 0 {
+		t.Fatalf("the runtime started %d reads while the digest waited, want 0", got)
 	}
 
 	// The flush runs within five seconds of the deadline and marks the entry.
@@ -228,49 +249,152 @@ func databaseNow(t *testing.T, admin *pgxpool.Pool) time.Time {
 	return now
 }
 
-// awaitQuiet is the barrier before an idle window, observed in the database
-// itself: it waits until at least one statement of the store's connections
-// started after since, then until those connections show no statement in
-// flight and no newer statement start across quietReads consecutive reads
-// quietEvery apart, and returns the database clock at that point. It polls
-// within a bound and never waits a fixed time for work to finish. A runtime
-// that kept polling more often than the quiet span would never reach the
-// barrier, so the test fails at the bound; one that polls less often reaches
-// it and is caught by the window that follows. So the barrier cannot hide a
-// poll that the window would otherwise see.
-func awaitQuiet(t *testing.T, admin *pgxpool.Pool, application string, since time.Time) time.Time {
+// runtimeObserver records the runtime's own reads and writes of the store:
+// how many started, how many are in flight, when each tail read that
+// returned a final batch started, and how many deadline reads returned.
+type runtimeObserver struct {
+	mu            sync.Mutex
+	started       int64
+	inFlight      int
+	finalTails    []time.Time
+	deadlineReads int
+}
+
+func (o *runtimeObserver) begin() time.Time {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.started++
+	o.inFlight++
+	return time.Now()
+}
+
+func (o *runtimeObserver) end() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.inFlight--
+}
+
+func (o *runtimeObserver) calls() int64 {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.started
+}
+
+// finalTailAfter reports whether a tail read that started after at has
+// returned a final batch. The caller holds o.mu.
+func (o *runtimeObserver) finalTailAfter(at time.Time) bool {
+	for _, start := range o.finalTails {
+		if start.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
+func (o *runtimeObserver) deadlines(source logqueue.DeadlineSource) logqueue.DeadlineSource {
+	return func(ctx context.Context, workspace string, after time.Time) (time.Time, bool, error) {
+		o.begin()
+		defer func() {
+			o.mu.Lock()
+			o.deadlineReads++
+			o.mu.Unlock()
+			o.end()
+		}()
+		return source(ctx, workspace, after)
+	}
+}
+
+// settled waits, within a bound, until ready holds with no read of the
+// runtime in flight. It then takes the database clock as the baseline and
+// checks that no read of the runtime started while it was taken, so no
+// statement of the runtime can fall between the observation and the
+// baseline. It returns the baseline and the runtime's read count at it.
+func (o *runtimeObserver) settled(t *testing.T, admin *pgxpool.Pool, what string, ready func(*runtimeObserver) bool) (time.Time, int64) {
 	t.Helper()
-	const (
-		quietReads = 5
-		quietEvery = 100 * time.Millisecond
-	)
 	bound := time.Now().Add(10 * time.Second)
-	var last time.Time
-	stable := 0
 	for {
-		var active int
-		var latest *time.Time
-		if err := admin.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE state = 'active'), max(query_start)
-			FROM pg_stat_activity WHERE left(application_name, length($1)) = $1`, application).Scan(&active, &latest); err != nil {
-			t.Fatal("read pg_stat_activity failed")
-		}
-		switch {
-		case latest == nil || !latest.After(since) || active > 0 || !latest.Equal(last):
-			stable = 0
-		default:
-			stable++
-		}
-		if latest != nil {
-			last = *latest
-		}
-		if stable >= quietReads {
-			return databaseNow(t, admin)
+		o.mu.Lock()
+		done, before := ready(o) && o.inFlight == 0, o.started
+		o.mu.Unlock()
+		if done {
+			base := databaseNow(t, admin)
+			o.mu.Lock()
+			still := o.started == before && o.inFlight == 0
+			o.mu.Unlock()
+			if still {
+				return base, before
+			}
 		}
 		if time.Now().After(bound) {
-			t.Fatal("the store's connections did not go quiet")
+			t.Fatalf("%s was not observed to finish", what)
 		}
-		time.Sleep(quietEvery)
+		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// observedLog is the store's log as the runtime sees it, with each call
+// recorded by the observer. It forwards the job index, which the runtime
+// finds by type (jobindex.ReaderOf).
+type observedLog struct {
+	eventlog.Store
+	reader   jobindex.Reader
+	observer *runtimeObserver
+}
+
+func (l *observedLog) Append(ctx context.Context, workspace string, stream eventlog.StreamID, expected eventlog.Version, events []eventlog.NewEvent) (eventlog.Version, error) {
+	l.observer.begin()
+	defer l.observer.end()
+	return l.Store.Append(ctx, workspace, stream, expected, events)
+}
+
+func (l *observedLog) Read(ctx context.Context, workspace string, stream eventlog.StreamID, after eventlog.Version, limit int) ([]eventlog.Event, error) {
+	l.observer.begin()
+	defer l.observer.end()
+	return l.Store.Read(ctx, workspace, stream, after, limit)
+}
+
+func (l *observedLog) Head(ctx context.Context, workspace string, stream eventlog.StreamID) (eventlog.Version, error) {
+	l.observer.begin()
+	defer l.observer.end()
+	return l.Store.Head(ctx, workspace, stream)
+}
+
+// Tail records the start of each read that returns a final batch, one
+// shorter than its limit: the catch-up stops after it.
+func (l *observedLog) Tail(ctx context.Context, workspace string, after eventlog.Position, limit int) ([]eventlog.Event, error) {
+	start := l.observer.begin()
+	defer l.observer.end()
+	events, err := l.Store.Tail(ctx, workspace, after, limit)
+	if err == nil && (limit == 0 || len(events) < limit) {
+		l.observer.mu.Lock()
+		l.observer.finalTails = append(l.observer.finalTails, start)
+		l.observer.mu.Unlock()
+	}
+	return events, err
+}
+
+func (l *observedLog) UnfinishedJobs(ctx context.Context, workspace string) (eventlog.Position, []jobindex.Row, error) {
+	l.observer.begin()
+	defer l.observer.end()
+	return l.reader.UnfinishedJobs(ctx, workspace)
+}
+
+func (l *observedLog) JobIndexRow(ctx context.Context, workspace string, stream eventlog.StreamID) (jobindex.Row, bool, error) {
+	l.observer.begin()
+	defer l.observer.end()
+	return l.reader.JobIndexRow(ctx, workspace, stream)
+}
+
+func (l *observedLog) ReadGeneration(ctx context.Context, workspace string, stream eventlog.StreamID, version eventlog.Version) ([]eventlog.Event, error) {
+	l.observer.begin()
+	defer l.observer.end()
+	return l.reader.ReadGeneration(ctx, workspace, stream, version)
+}
+
+func (l *observedLog) RepairJobIndex(ctx context.Context, workspace string) (int, error) {
+	l.observer.begin()
+	defer l.observer.end()
+	return l.reader.RepairJobIndex(ctx, workspace)
 }
 
 // statementsSince counts the store's connections, by application_name, that
