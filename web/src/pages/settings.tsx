@@ -3,6 +3,7 @@ import { useLocation, useNavigate, useSearch } from '@tanstack/react-router'
 import { CheckCircle2 } from 'lucide-react'
 import { useEffect } from 'react'
 import { useWorkspaceCapability, useWorkspaceSelection } from '../components/app-shell'
+import { NotificationsCard } from '../components/notifications/notifications-card'
 import { BoardPreferencesCard } from '../components/settings/board-preferences-card'
 import { ConnectAgentRow } from '../components/settings/connect-agent-row'
 import { OAuthGrantsCard } from '../components/settings/oauth-grants-card'
@@ -96,6 +97,14 @@ export function SettingsPage() {
             >
               <ConnectAgentRow endpoint={endpoint} />
               <StagePreferencesCard />
+            </SettingsGroup>
+            {/* One account-wide set, the same in every workspace, so the card
+                takes no workspace key (req-operator-notifications AC-4.1). */}
+            <SettingsGroup
+              title="Notifications"
+              description="Email that Conveyor sends you. One set applies across all workspaces."
+            >
+              <NotificationsCard />
             </SettingsGroup>
             <SettingsGroup title="This browser" description="Display choices saved on this device only.">
               <ThemeRow />

@@ -130,6 +130,41 @@ export async function mockSettingsPage(page: Page, { role = 'operator' }: { role
     if (path === '/v1/tokens') return route.fulfill({ json: state.tokens })
     if (path === '/v1/me/stage-preferences')
       return route.fulfill({ json: { version: 4, updated_at: '2026-11-12T09:00:00Z', stages: state.stages } })
+    // A never-saved notification set, so every Settings
+    // reader gets a valid card. tests/notifications.spec.ts serves its own.
+    if (path === '/v1/me/notifications' && request.method() === 'GET')
+      return route.fulfill({
+        json: {
+          version: 0,
+          saved: false,
+          mail_configured: true,
+          categories: {
+            approvals: 'immediate',
+            failures: 'immediate',
+            proposals: 'digest',
+            feedback: 'digest',
+            completions: 'off',
+          },
+          default_task_scope: 'all',
+          digest: { cadence: 'daily', utc_hour: 9 },
+          workspace_task_scopes: {},
+          workspaces: [
+            {
+              id: 'demo',
+              name: 'Demo',
+              role,
+              effective_categories: {
+                approvals: 'immediate',
+                failures: 'immediate',
+                proposals: 'digest',
+                feedback: 'digest',
+                completions: 'off',
+              },
+            },
+          ],
+          updated_at: null,
+        },
+      })
     if (path === '/v1/workspaces/demo/github-app') {
       if (state.githubFailure)
         return route.fulfill({ status: 403, json: { error: 'github_app_permission', message: 'refused' } })

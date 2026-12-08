@@ -1,4 +1,10 @@
 import { onlineManager } from '@tanstack/react-query'
+import type {
+  NotificationCategories,
+  NotificationPreferences,
+  NotificationPreferencesUpdate,
+  NotificationWorkspace,
+} from './notifications'
 import { describeStagePreferenceField, type StagePreferenceStages, type StagePreferences } from './stage-preferences'
 import type {
   ActivityItem,
@@ -599,6 +605,157 @@ function stagePreferenceRefusedField(body: string) {
   } catch {
     return null
   }
+}
+
+/**
+ * A failed notification preference read or save. `status` is kept beside the
+ * message, so the Notifications card branches on 412, 422, and 428 without
+ * reading message text or the response body (component-web-dashboard
+ * invariant 13). Status 0 is a request with no HTTP answer or an answer this
+ * page cannot read.
+ */
+export class NotificationPreferencesError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+const notificationPreferencesPath = '/v1/me/notifications'
+const unreadableNotificationPreferences = 'Conveyor sent notification settings that this page cannot read. Try again.'
+
+/**
+ * Read the caller's own notification preferences
+ * (req-operator-notifications AC-4.1; component-operator-notifications,
+ * Public surfaces). The query's abort signal stops a read that the card no
+ * longer needs.
+ */
+export async function fetchNotificationPreferences(signal?: AbortSignal): Promise<NotificationPreferences> {
+  let response: Response
+  try {
+    response = await fetch(notificationPreferencesPath, { cache: 'no-store', signal })
+  } catch (cause) {
+    if (signal?.aborted) throw cause
+    throw new NotificationPreferencesError('Conveyor could not read your notification settings. Try again.', 0)
+  }
+  if (!response.ok) {
+    throw new NotificationPreferencesError(
+      response.status === 404
+        ? 'This server does not offer notification settings.'
+        : 'Conveyor could not read your notification settings. Try again.',
+      response.status,
+    )
+  }
+  return readNotificationPreferences(await response.json().catch(() => undefined))
+}
+
+/**
+ * Replace the whole set. `version` is the version the person reviewed, 0
+ * before the first save. It goes in If-Match in its quoted form. The server
+ * refuses a stale version with 412, a missing or malformed one with 428, and
+ * an invalid set with 422, and writes nothing for any of them
+ * (req-operator-notifications AC-1.3, AC-1.4, AC-4.2). The message comes from
+ * the status alone: the card prints no part of the response body.
+ */
+export async function saveNotificationPreferences(
+  update: NotificationPreferencesUpdate,
+  version: number,
+): Promise<NotificationPreferences> {
+  let response: Response
+  try {
+    response = await fetch(notificationPreferencesPath, {
+      method: 'PUT',
+      headers: { ...mutationHeaders(), 'If-Match': `"${version}"` },
+      body: JSON.stringify(update),
+    })
+  } catch {
+    throw new NotificationPreferencesError(notificationSaveFailure, 0)
+  }
+  if (!response.ok) {
+    throw new NotificationPreferencesError(notificationSaveMessage(response.status), response.status)
+  }
+  return readNotificationPreferences(await response.json().catch(() => undefined))
+}
+
+const notificationSaveFailure =
+  'Conveyor could not save your notification settings. Your changes are still here. Try again.'
+
+function notificationSaveMessage(status: number) {
+  switch (status) {
+    case 412:
+      return 'Your notification settings changed elsewhere. Review your changes, then save again.'
+    case 422:
+      return 'Conveyor did not save your notification settings. Check your choices and try again.'
+    case 428:
+      return 'Conveyor needs the current version of your notification settings. Read them again, then save.'
+    default:
+      return notificationSaveFailure
+  }
+}
+
+// A read or save answer must carry the whole projection. Anything else is an
+// error, never a partial set shown as current: one bad category, scope,
+// override, or workspace refuses the whole answer.
+function readNotificationPreferences(body: unknown): NotificationPreferences {
+  const set = plainObject(body)
+  const digest = plainObject(set?.digest)
+  const overrides = plainObject(set?.workspace_task_scopes)
+  if (
+    !set ||
+    !digest ||
+    !overrides ||
+    !isWholeNumber(set.version) ||
+    typeof set.saved !== 'boolean' ||
+    typeof set.mail_configured !== 'boolean' ||
+    !isNotificationCategories(set.categories) ||
+    !isNotificationTaskScope(set.default_task_scope) ||
+    (digest.cadence !== 'hourly' && digest.cadence !== 'daily') ||
+    !isWholeNumber(digest.utc_hour) ||
+    digest.utc_hour > 23 ||
+    !Object.values(overrides).every(isNotificationTaskScope) ||
+    !Array.isArray(set.workspaces) ||
+    !set.workspaces.every(isNotificationWorkspace) ||
+    (set.updated_at !== null && typeof set.updated_at !== 'string')
+  ) {
+    throw new NotificationPreferencesError(unreadableNotificationPreferences, 0)
+  }
+  return set as unknown as NotificationPreferences
+}
+
+function plainObject(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null
+}
+
+function isWholeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+}
+
+function isNotificationTaskScope(value: unknown) {
+  return value === 'all' || value === 'assigned_to_me'
+}
+
+function isNotificationCategories(value: unknown): value is NotificationCategories {
+  const categories = plainObject(value)
+  return Boolean(
+    categories &&
+      ['approvals', 'failures', 'proposals', 'feedback', 'completions'].every((key) =>
+        ['off', 'immediate', 'digest'].includes(categories[key] as string),
+      ),
+  )
+}
+
+function isNotificationWorkspace(value: unknown): value is NotificationWorkspace {
+  const workspace = plainObject(value)
+  return Boolean(
+    workspace &&
+      typeof workspace.id === 'string' &&
+      workspace.id !== '' &&
+      typeof workspace.name === 'string' &&
+      typeof workspace.role === 'string' &&
+      isNotificationCategories(workspace.effective_categories),
+  )
 }
 
 export async function signOutDashboardSession() {
