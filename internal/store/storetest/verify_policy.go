@@ -197,8 +197,33 @@ func runVerifyAdmission(t *testing.T, x Fixture) {
 	}
 	// A dependency closed without merging must surface on both activity reads,
 	// including the queued verify order's blocker and claimability projection.
-	_, err = taskops.New(st).Cancel(ctx, core.Intervention{TaskID: dependency.ID, Action: core.InterventionCancel, ReasonCode: "operator_cancel", Comment: "verify dependency closed without merging"})
+	//
+	// The closing write's own result names the dependent it marked
+	// unsatisfiable, with the ID of the marker event it stored, through the
+	// write-scoped collector (feature-email-and-operator-notifications,
+	// Change, hook row; component-operator-notifications invariant 14).
+	closeCtx, closed := store.WithOccurrenceCollector(ctx)
+	_, err = taskops.New(st).Cancel(closeCtx, core.Intervention{TaskID: dependency.ID, Action: core.InterventionCancel, ReasonCode: "operator_cancel", Comment: "verify dependency closed without merging"})
 	requireOK(t, err)
+	requireDependencyOutcome(t, x, closed, order.TaskID)
+	// A repeated close of the same blocker fails or marks nothing again, and a
+	// failed write and an unrelated close expose no dependent.
+	repeatCtx, repeated := store.WithOccurrenceCollector(ctx)
+	_, _ = taskops.New(st).Cancel(repeatCtx, core.Intervention{TaskID: dependency.ID, Action: core.InterventionCancel, ReasonCode: "operator_cancel", Comment: "close again"})
+	failedCtx, failed := store.WithOccurrenceCollector(ctx)
+	if _, err = taskops.New(st).Cancel(failedCtx, core.Intervention{TaskID: "missing-" + core.NewTaskID(), Action: core.InterventionCancel, ReasonCode: "operator_cancel", Comment: "no such task"}); err == nil {
+		t.Fatal("cancel of a missing task succeeded")
+	}
+	unrelatedCtx, unrelated := store.WithOccurrenceCollector(ctx)
+	_, err = taskops.New(st).Cancel(unrelatedCtx, core.Intervention{TaskID: newAggregateTask(t, x).ID, Action: core.InterventionCancel, ReasonCode: "operator_cancel", Comment: "no dependents"})
+	requireOK(t, err)
+	for label, collector := range map[string]*store.OccurrenceCollector{"repeated close": repeated, "failed close": failed, "unrelated close": unrelated} {
+		for _, event := range collector.Events() {
+			if event.Kind == "task.dependency_unsatisfiable" {
+				t.Fatalf("%s exposed a dependent marked unsatisfiable", label)
+			}
+		}
+	}
 	for _, scoped := range []bool{false, true} {
 		var markers []store.ActivityMarker
 		if scoped {
@@ -368,4 +393,31 @@ func runVerifyPolicyStranded(t *testing.T, x Fixture) {
 			}
 		})
 	}
+}
+
+// requireDependencyOutcome checks that a closing write's collector holds
+// exactly one task.dependency_unsatisfiable event, for the dependent, whose ID
+// and actor match the marker stored on the dependent.
+func requireDependencyOutcome(t *testing.T, x Fixture, collector *store.OccurrenceCollector, dependentID string) {
+	t.Helper()
+	var marked []store.CommittedTaskEvent
+	for _, event := range collector.Events() {
+		if event.Kind == "task.dependency_unsatisfiable" {
+			marked = append(marked, event)
+		}
+	}
+	if len(marked) != 1 || marked[0].TaskID != dependentID || marked[0].ID == 0 {
+		t.Fatalf("closing write exposed %d dependents marked unsatisfiable, want the one dependent", len(marked))
+	}
+	events, err := x.Backend.ListEvents(x.Context, dependentID)
+	requireOK(t, err)
+	for _, event := range events {
+		if event.Kind == "task.dependency_unsatisfiable" {
+			if event.ID != marked[0].ID || event.ActorID != marked[0].ActorID {
+				t.Fatalf("exposed marker id or actor differs from the stored marker")
+			}
+			return
+		}
+	}
+	t.Fatal("the dependent has no stored marker")
 }

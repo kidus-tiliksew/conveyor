@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -495,12 +496,19 @@ func (p *replyLinkPublic) message(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	r = admission.scope(r)
-	_, err := writer.RecordReplyMessage(r.Context(), store.ReplyMessage{LinkID: admission.link.ID, Type: messageType, Text: text, ArrivedAt: admission.arrived})
+	report, err := writer.RecordReplyMessage(r.Context(), store.ReplyMessage{LinkID: admission.link.ID, Type: messageType, Text: text, ArrivedAt: admission.arrived})
 	var field *store.FeedbackFieldError
 	switch {
 	case err == nil:
 		logReplyLink(r.Context(), admission.link.CrateID, admission.link.ID, "message_stored")
 		writeJSON(w, http.StatusAccepted, struct{}{})
+		// The stored message enters the Inbox and notifies the feedback
+		// category by its report ID. A link is no person, and the event
+		// carries neither the link secret nor the message text
+		// (component-operator-notifications invariants 13 and 14).
+		if workspace, ok := store.WorkspaceFromContext(r.Context()); ok && p.server.Notifier.Enabled() && report.ID != "" {
+			p.server.Notifier.Notify(context.WithoutCancel(r.Context()), notifications.FeedbackReportEvent(workspace, report.ID, true))
+		}
 	case errors.Is(err, store.ErrReplyLinkRevoked), errors.Is(err, store.ErrNotFound):
 		// The link was revoked after the first check (invariants 5 and 10).
 		logReplyLink(r.Context(), admission.link.CrateID, admission.link.ID, "message_refused_link_not_active")

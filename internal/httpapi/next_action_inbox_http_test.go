@@ -563,7 +563,7 @@ func TestFeedbackInboxMembershipAndCountAgree(t *testing.T) {
 	staging := h.create(`{"name":"Staging"}`)
 	stagingKey := h.issue(staging.ID)
 	h.advance(time.Second)
-	if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportAlert, Key: "staging", Summary: "Staging queue is deep"}}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportAlert, Key: "staging", Summary: "Staging queue is deep"}}})); err != nil {
 		t.Fatal(err)
 	}
 	stagingReports, err := h.st.ListEnvironmentFeedbackReports(h.ctx, staging.ID)
@@ -579,7 +579,7 @@ func TestFeedbackInboxMembershipAndCountAgree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.st.RecordFeedbackReports(h.betaCtx, store.FeedbackReportBatch{EnvironmentID: foreignEnvironment.ID, KeyID: foreignKey.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "foreign", Summary: "Foreign"}}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.betaCtx, store.FeedbackReportBatch{EnvironmentID: foreignEnvironment.ID, KeyID: foreignKey.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "foreign", Summary: "Foreign"}}})); err != nil {
 		t.Fatal(err)
 	}
 	all := []string{never.ID, confirmed.ID, added.ID, removed.ID, closedReport.ID, fixed.ID, unchanged.ID, userReopened.ID, reportReopened.ID, stagingReports[0].ID}
@@ -688,10 +688,10 @@ func TestFeedbackInboxOrderPagingAndFilters(t *testing.T) {
 	// Two reports stored by one request enter at one time. A page boundary
 	// between them still lists each once, in sort-key order.
 	h.advance(time.Second)
-	if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{
+	if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{
 		{Kind: store.FeedbackReportError, Key: "tie-b", Summary: "Tie B"},
 		{Kind: store.FeedbackReportError, Key: "tie-a", Summary: "Tie A"},
-	}}); err != nil {
+	}})); err != nil {
 		t.Fatal(err)
 	}
 	tieA, tieB := h.reportByKey("tie-a"), h.reportByKey("tie-b")
@@ -881,7 +881,7 @@ func TestFeedbackInboxAboveOneThousandOpenReportsActedOn(t *testing.T) {
 				entries = append(entries, store.FeedbackReportEntry{Kind: store.FeedbackReportError, Key: fmt.Sprintf("region-%d-%03d", e, i), Summary: "Acted on"})
 			}
 			h.advance(time.Second)
-			if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: h.clock(), Entries: entries}); err != nil {
+			if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: h.clock(), Entries: entries})); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -961,7 +961,7 @@ func (h *reportRoutesHarness) storeInboxReports(environments, perEnvironment, su
 				entries = append(entries, store.FeedbackReportEntry{Kind: store.FeedbackReportError, Key: fmt.Sprintf("inbox-%d-%03d", e, i), Summary: strings.Repeat("s", summaryLength)})
 			}
 			h.advance(time.Second)
-			if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: h.clock(), Entries: entries}); err != nil {
+			if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: h.clock(), Entries: entries})); err != nil {
 				h.t.Fatal(err)
 			}
 		}

@@ -422,7 +422,7 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 // UNKNOWN is an ordinary pending result and never creates merge.failed noise.
 func (d *Dispatcher) ReadMergeReadiness(ctx context.Context, task core.Task) (MergeReadiness, error) {
 	var result MergeReadiness
-	err := d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+	err := d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		var lockedErr error
 		result, lockedErr = d.readMergeReadinessLocked(lockedCtx, task, false)
 		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
@@ -661,7 +661,7 @@ func (d *Dispatcher) DispatchConflictFix(ctx context.Context, task core.Task) (c
 	// refresh state before the durable command so watcher and queue paths share
 	// one serialized admission decision.
 	var result core.WorkOrder
-	err = d.Store.WithTaskSideEffectLock(ctx, current.ID, func(lockedCtx context.Context) error {
+	err = d.withTaskSideEffectLock(ctx, current.ID, func(lockedCtx context.Context) error {
 		var lockedErr error
 		current, lockedErr = d.Store.GetTask(lockedCtx, current.ID)
 		if lockedErr != nil {
@@ -744,7 +744,7 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 	}
 	if dispatchState.Failures >= 3 && !dispatchState.Exhausted {
 		payload := map[string]any{"workspace": current.Workspace, "task_id": current.ID, "reason_code": "merge-conflict", "approved_head": episode.ApprovedHead, "new_head": episode.NewHead, "failure_count": dispatchState.Failures, "retry_suppressed": true, "error": "conflict-fix replacement budget exhausted"}
-		if err = d.Store.AppendEvent(ctx, core.Event{TaskID: current.ID, Kind: "merge.conflict_dispatch_exhausted", Payload: core.JSONPayload(payload)}); err != nil {
+		if err = d.appendWatched(ctx, core.Event{TaskID: current.ID, Kind: "merge.conflict_dispatch_exhausted", Payload: core.JSONPayload(payload)}); err != nil {
 			return core.WorkOrder{}, err
 		}
 		dispatchState.Exhausted = true
@@ -820,7 +820,7 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 		}
 		if failures >= 3 && !dispatchState.Exhausted {
 			payload["retry_suppressed"] = true
-			if eventErr := d.Store.AppendEvent(systemCtx, core.Event{TaskID: current.ID, Kind: "merge.conflict_dispatch_exhausted", Payload: core.JSONPayload(payload)}); eventErr != nil {
+			if eventErr := d.appendWatched(systemCtx, core.Event{TaskID: current.ID, Kind: "merge.conflict_dispatch_exhausted", Payload: core.JSONPayload(payload)}); eventErr != nil {
 				return core.WorkOrder{}, fmt.Errorf("conflict dispatch failed: %v; record exhaustion: %w", err, eventErr)
 			}
 		}
@@ -884,7 +884,7 @@ type mergeAct struct {
 // restart safe by reconciling a PR that GitHub already merged
 // (component-work-orders).
 func (d *Dispatcher) MergeApprovedTask(ctx context.Context, task core.Task, actor core.Actor) error {
-	return d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+	return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		err := d.mergeApprovedTaskLocked(lockedCtx, task, mergeAct{operator: &actor})
 		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
 		return err
@@ -909,7 +909,7 @@ func (d *Dispatcher) MergeApprovedTaskAutomatically(ctx context.Context, task co
 
 // readAndMergeAutomatically is one read and merge, which arranges no retry.
 func (d *Dispatcher) readAndMergeAutomatically(ctx context.Context, task core.Task) error {
-	return d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+	return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		err := d.mergeApprovedTaskLocked(lockedCtx, task, mergeAct{})
 		d.syncReviewPolicyStatusAfter(lockedCtx, task, true)
 		return err
@@ -1173,7 +1173,7 @@ func (d *Dispatcher) readUncertainMerge(ctx context.Context, task core.Task, git
 // transition authority (AC-3.5; component-submission-merge "Observed merges").
 func (d *Dispatcher) ReconcileObservedPullRequest(ctx context.Context, repository, githubRepo, taskID string, pr github.PullRequest) (bool, error) {
 	reconciled := false
-	err := d.Store.WithTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
+	err := d.withTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
 		task, err := d.Store.GetTask(lockedCtx, taskID)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil
@@ -1393,7 +1393,7 @@ func (d *Dispatcher) gateOnMergeReadiness(ctx context.Context, task core.Task) (
 		return false, nil
 	}
 	before := task.State
-	if err := d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+	if err := d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		_, lockedErr := d.readMergeReadinessLocked(lockedCtx, task, true)
 		return lockedErr
 	}); err != nil {
@@ -1564,7 +1564,9 @@ func (d *Dispatcher) recordMergeFailureWithAuthor(ctx context.Context, task core
 		payload["approving_operator_user_id"] = author.UserID
 		payload["approving_operator_display_name"] = author.DisplayName
 	}
-	if err := d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "merge.failed", Payload: core.JSONPayload(payload)}); err != nil {
+	// A merge failure can open forge_failure (component-operator-
+	// notifications invariant 13).
+	if err := d.appendWatched(ctx, core.Event{TaskID: task.ID, Kind: "merge.failed", Payload: core.JSONPayload(payload)}); err != nil {
 		return fmt.Errorf("%v; record merge failure: %w", mergeErr, err)
 	}
 	return mergeErr

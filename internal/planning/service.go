@@ -24,6 +24,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/gitx"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -51,17 +52,21 @@ type Service struct {
 	Git               *gitx.Manager
 	GitHubApps        *github.AppClient
 	CredentialContext func(context.Context, string) (context.Context, error)
-	gitMu             sync.Mutex
-	Model             string
-	Effort            string
-	Prompt            string
-	MaxSteps          int
-	MaxCallsPerStep   int
-	MaxContextBytes   int
-	MaxToolBytes      int
-	MaxDuration       time.Duration
-	consultedMu       sync.Mutex
-	consulted         map[string]struct{}
+	// Notifier routes each new pending proposal a planning tool commits
+	// (component-operator-notifications invariants 13 and 14). Nil routes
+	// nothing.
+	Notifier        *notifications.Service
+	gitMu           sync.Mutex
+	Model           string
+	Effort          string
+	Prompt          string
+	MaxSteps        int
+	MaxCallsPerStep int
+	MaxContextBytes int
+	MaxToolBytes    int
+	MaxDuration     time.Duration
+	consultedMu     sync.Mutex
+	consulted       map[string]struct{}
 }
 
 type decision struct {
@@ -2312,6 +2317,9 @@ func (s *Service) systemDesignTool(ctx context.Context, session core.PlanningSes
 	if err != nil {
 		return toolExecution{}, planningStoreError(err)
 	}
+	s.notifyProposal(ctx, func(workspace, actor string) (notifications.Event, bool) {
+		return notifications.SystemDesignProposalEvent(workspace, document.Title, version, actor)
+	})
 	return toolExecution{Output: map[string]any{"document": document, "version": version, "confirmation_required": true}, Produced: &produced{SystemDesignID: targetID, Title: document.Title}}, nil
 }
 
@@ -2324,6 +2332,9 @@ func (s *Service) decisionTool(ctx context.Context, session core.PlanningSession
 	if err != nil {
 		return toolExecution{}, planningStoreError(err)
 	}
+	s.notifyProposal(ctx, func(workspace, actor string) (notifications.Event, bool) {
+		return notifications.DecisionProposalEvent(workspace, decision, actor)
+	})
 	return toolExecution{Output: map[string]any{"decision": decision, "confirmation_required": true}}, nil
 }
 
@@ -2461,6 +2472,9 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 	if err != nil {
 		return toolExecution{}, planningStoreError(err)
 	}
+	s.notifyProposal(ctx, func(workspace, actor string) (notifications.Event, bool) {
+		return notifications.RequirementProposalEvent(workspace, requirement.Title, version, actor)
+	})
 	return toolExecution{
 		Output:   map[string]any{"requirement": requirement, "version": version, "confirmation_required": true},
 		Produced: &produced{RequirementID: requirementID, Title: requirement.Title},
@@ -2864,4 +2878,21 @@ func workspaceDefaultPlanState(cfg *config.Config) core.PlanState {
 		return state
 	}
 	return core.PlanNeeded
+}
+
+// notifyProposal routes the proposals event of a planning write that already
+// returned success. The key holds the document and its pending version, so a
+// tool call that returns an existing version notifies nobody again
+// (component-operator-notifications invariants 8, 13, and 14).
+func (s *Service) notifyProposal(ctx context.Context, build func(workspace, actorUserID string) (notifications.Event, bool)) {
+	if !s.Notifier.Enabled() {
+		return
+	}
+	workspace, ok := store.WorkspaceFromContext(ctx)
+	if !ok {
+		return
+	}
+	if event, ok := build(workspace, notifications.ActorUserID(ctx)); ok {
+		s.Notifier.Notify(context.WithoutCancel(ctx), event)
+	}
 }

@@ -212,8 +212,11 @@ type ReportStore interface {
 	// is revoked, or whose environment is archived, by the time of the write
 	// answers ErrInvalidEnvironmentKey, a value the rules refuse answers
 	// FeedbackFieldError, and a request over the open-report limit answers
-	// ErrOpenReportLimit. Each records nothing.
-	RecordFeedbackReports(ctx context.Context, batch FeedbackReportBatch) error
+	// ErrOpenReportLimit. Each records nothing. On success it returns the IDs
+	// of the reports the request created, in plan order, and never the ID
+	// of a report it updated or reopened (feature-email-and-operator-
+	// notifications, Change, hook row). A failed request returns none.
+	RecordFeedbackReports(ctx context.Context, batch FeedbackReportBatch) (createdIDs []string, err error)
 	// ListEnvironmentFeedbackReports returns every report of one environment,
 	// open and closed, ordered by ID.
 	ListEnvironmentFeedbackReports(ctx context.Context, environmentID string) ([]FeedbackReport, error)
@@ -771,6 +774,18 @@ func addFeedbackCount(stored, added int64) int64 {
 // Each new report gets an ID that no other report of the request and no
 // stored report of the workspace holds, drawn from the context's draw
 // (allocateFeedbackReportID). taken answers for the stored reports.
+// CreatedFeedbackReportIDs returns the IDs of the plan's new reports, in plan
+// order. An update or a reopening is not new.
+func CreatedFeedbackReportIDs(plan FeedbackReportPlan) []string {
+	ids := []string{}
+	for _, change := range plan.Changes {
+		if change.New {
+			ids = append(ids, change.Report.ID)
+		}
+	}
+	return ids
+}
+
 func PlanFeedbackReports(ctx context.Context, prepared PreparedFeedbackReports, label string, stored map[string]FeedbackReport, open int, taken FeedbackReportIDTaken) (FeedbackReportPlan, error) {
 	origin := FeedbackReportOriginFor(label)
 	arrived := prepared.ArrivedAt

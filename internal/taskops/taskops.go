@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -151,7 +152,10 @@ func (p *Plane) RequestChanges(ctx context.Context, request RequestChanges) (cor
 	if !ok {
 		return core.Task{}, fmt.Errorf("taskops backend does not support request changes")
 	}
-	return backend.RequestChangesCommand(ctx, TaskLease{taskID: request.TaskID, command: RequestChangesCommand, seal: &leaseSeal{}}, request)
+	ctx, done := watch(ctx, request.TaskID)
+	task, err := backend.RequestChangesCommand(ctx, TaskLease{taskID: request.TaskID, command: RequestChangesCommand, seal: &leaseSeal{}}, request)
+	done(err)
+	return task, err
 }
 
 func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) (core.Task, error) {
@@ -167,7 +171,10 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 	if !ok {
 		return core.Task{}, fmt.Errorf("taskops backend does not support assignment")
 	}
-	return backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
+	ctx, done := watch(ctx, taskID)
+	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
+	done(err)
+	return task, err
 }
 
 // ExecuteSetupChange admits one store-specific frozen-policy change to the
@@ -213,7 +220,10 @@ func (p *Plane) ClaimWorkOrder(ctx context.Context, taskID, orderID string, clai
 	if taskID == "" || orderID == "" {
 		return core.WorkOrder{}, fmt.Errorf("task and work-order ids are required")
 	}
-	return p.backend.ClaimWorkOrderCommand(ctx, TaskLease{taskID: taskID, command: string(core.WorkOrderCmdClaim), seal: &leaseSeal{}}, orderID, claim)
+	ctx, done := watch(ctx, taskID)
+	order, err := p.backend.ClaimWorkOrderCommand(ctx, TaskLease{taskID: taskID, command: string(core.WorkOrderCmdClaim), seal: &leaseSeal{}}, orderID, claim)
+	done(err)
+	return order, err
 }
 
 type durableBackend interface{ IsDurable() bool }
@@ -225,7 +235,10 @@ func (p *Plane) Cancel(ctx context.Context, intervention core.Intervention) (cor
 	if intervention.TaskID == "" {
 		return core.Task{}, fmt.Errorf("taskops task id is required")
 	}
-	return p.backend.CancelTaskCommand(ctx, TaskLease{taskID: intervention.TaskID, seal: &leaseSeal{}}, intervention)
+	ctx, done := watch(ctx, intervention.TaskID)
+	task, err := p.backend.CancelTaskCommand(ctx, TaskLease{taskID: intervention.TaskID, seal: &leaseSeal{}}, intervention)
+	done(err)
+	return task, err
 }
 
 // MergeAtGate completes a confirmed forge merge at the merge_approval gate in
@@ -244,7 +257,10 @@ func (p *Plane) MergeAtGateWithApproval(ctx context.Context, intervention core.I
 	if intervention.TaskID == "" || confirmed.TaskID != intervention.TaskID {
 		return core.Task{}, fmt.Errorf("taskops gate merge requires one task id")
 	}
-	return p.backend.MergeTaskAtGateCommand(ctx, TaskLease{taskID: intervention.TaskID, command: string(core.TaskInterventionMerge), seal: &leaseSeal{}}, intervention, approvedHead, confirmed, final)
+	ctx, done := watch(ctx, intervention.TaskID)
+	task, err := p.backend.MergeTaskAtGateCommand(ctx, TaskLease{taskID: intervention.TaskID, command: string(core.TaskInterventionMerge), seal: &leaseSeal{}}, intervention, approvedHead, confirmed, final)
+	done(err)
+	return task, err
 }
 
 func (p *Plane) AcceptReviewDecision(ctx context.Context, decision core.ReviewDecision) error {
@@ -254,7 +270,10 @@ func (p *Plane) AcceptReviewDecision(ctx context.Context, decision core.ReviewDe
 	if decision.TaskID == "" {
 		return fmt.Errorf("taskops task id is required")
 	}
-	return p.backend.AcceptReviewDecisionCommand(ctx, TaskLease{taskID: decision.TaskID, seal: &leaseSeal{}}, decision)
+	ctx, done := watch(ctx, decision.TaskID)
+	err := p.backend.AcceptReviewDecisionCommand(ctx, TaskLease{taskID: decision.TaskID, seal: &leaseSeal{}}, decision)
+	done(err)
+	return err
 }
 
 // TickOrderClock sends deadline commands for every task with elapsed work-order
@@ -281,7 +300,9 @@ func (p *Plane) TickOrderClock(ctx context.Context, now time.Time) (int, error) 
 			errs = append(errs, ctxErr)
 			break
 		}
-		count, applyErr := p.backend.ApplyWorkOrderClock(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, now)
+		watched, done := watch(ctx, taskID)
+		count, applyErr := p.backend.ApplyWorkOrderClock(watched, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, now)
+		done(applyErr)
 		if applyErr != nil {
 			errs = append(errs, fmt.Errorf("task %s: %w", taskID, applyErr))
 			continue
@@ -289,6 +310,44 @@ func (p *Plane) TickOrderClock(ctx context.Context, now time.Time) (int, error) 
 		total += count
 	}
 	return total, errors.Join(errs...)
+}
+
+// Watch is the post-commit notification hook seam of the command plane
+// (component-operator-notifications invariants 13 and 14;
+// feature-email-and-operator-notifications, Change, hook row). Before a
+// command's write it receives the task IDs the command writes and returns
+// the context for that write and a function the plane calls with the write's
+// result after the write returns, outside the backend's transaction. The
+// hook decides from the state before and after the write whether the write
+// opened a new occurrence; it never changes the write or its result.
+type Watch func(ctx context.Context, taskIDs ...string) (context.Context, func(error))
+
+var installedWatch atomic.Pointer[Watch]
+
+// InstallWatch installs the plane's hook. The daemon installs it once before
+// its queue workers start. Nil removes it, and with none installed every
+// command runs exactly as before.
+func InstallWatch(watch Watch) {
+	if watch == nil {
+		installedWatch.Store(nil)
+		return
+	}
+	installedWatch.Store(&watch)
+}
+
+func noWatch(error) {}
+
+// watch starts the installed hook for one write.
+func watch(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
+	installed := installedWatch.Load()
+	if installed == nil {
+		return ctx, noWatch
+	}
+	watched, done := (*installed)(ctx, taskIDs...)
+	if watched == nil || done == nil {
+		return ctx, noWatch
+	}
+	return watched, done
 }
 
 type Plane struct{ backend Backend }
@@ -312,7 +371,9 @@ func (p *Plane) Perform(ctx context.Context, taskID string, cmd Command) (Outcom
 		return Outcome{}, fmt.Errorf("task start over requires Plane.StartOver and its operator input")
 	}
 
+	ctx, done := watch(ctx, taskID)
 	task, err := p.backend.ApplyTaskCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, cmd)
+	done(err)
 	if err != nil {
 		return Outcome{}, err
 	}
@@ -345,7 +406,10 @@ func (p *Plane) StartOver(ctx context.Context, request core.TaskStartOverRequest
 	if !ok {
 		return core.TaskStartOverResult{}, fmt.Errorf("taskops backend does not support start over")
 	}
-	return backend.StartOverTaskCommand(ctx, TaskLease{taskID: request.TaskID, command: string(core.TaskStartOver), seal: &leaseSeal{}}, request)
+	ctx, done := watch(ctx, request.TaskID)
+	result, err := backend.StartOverTaskCommand(ctx, TaskLease{taskID: request.TaskID, command: string(core.TaskStartOver), seal: &leaseSeal{}}, request)
+	done(err)
+	return result, err
 }
 
 // ExecuteVerification admits only the registered VK command vocabulary. Every

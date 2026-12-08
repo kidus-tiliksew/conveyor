@@ -29,6 +29,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
@@ -36,6 +37,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/releaseinfo"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/backend"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
@@ -223,6 +225,16 @@ func main() {
 	// The email_send worker uses the same sender as the HTTP server; nil
 	// when mail is disabled (component-email-delivery invariant 8).
 	d.MailSender = mailSender
+	// Operator notifications route committed events after their writes
+	// return and flush scheduled digests. With mail disabled the service
+	// routes nothing and reads nothing (component-operator-notifications
+	// invariants 11, 13, and 14; req-operator-notifications AC-2.4). The
+	// hook and the recipient check are installed before any queue worker
+	// starts.
+	notifier := newNotificationService(st, mailSender != nil, config.InvitationDeliveryFromEnvironment().PublicURL)
+	d.Notifications = notifier
+	d.CheckEmailRecipient = notifier.CheckRecipient
+	taskops.InstallWatch(notifier.WatchTasks)
 	var queueRuntime shutdownQueue
 	var addWorkspaceQueue func(string, *config.Config) error
 	var workspaceQueues *dispatch.WorkspaceQueueRegistrar
@@ -343,6 +355,7 @@ func main() {
 	srv.Deployment = deployment
 	srv.InvitationDelivery = config.InvitationDeliveryFromEnvironment()
 	srv.MailSender = mailSender
+	srv.Notifier = notifier
 	srv.BearerToken = apiToken
 	srv.OnCreate = d.Enqueue
 	srv.GenerateTaskTitle = d.GenerateTaskTitle
@@ -367,7 +380,7 @@ func main() {
 	srv.WorkOrders = workOrders
 	srv.Planning = &planning.Service{
 		Store: st, Agent: agent, ConfigProvider: workOrders.ConfigProvider,
-		Prompt: planningRole,
+		Prompt: planningRole, Notifier: notifier,
 	}
 	if err := srv.Planning.CleanupSnapshots(ctx, cfg); err != nil {
 		log.Fatalf("clean planning snapshots: %v", err)
@@ -394,6 +407,9 @@ func main() {
 			},
 		}
 		srv.Monitor.RedactionSecrets = st
+		srv.Monitor.NotifyDrift = func(ctx context.Context, drift monitor.Drift) {
+			notifier.Notify(ctx, notifications.DriftEvent(drift.WorkspaceID, drift.ID, drift.Repository))
+		}
 		d.ObserveDesignMerge = func(ctx context.Context, observation monitor.Observation, taskID string) error {
 			_, err := srv.Monitor.ProcessDesignMerge(ctx, observation, taskID)
 			return err
@@ -590,4 +606,32 @@ func workspaceMonitorGitHubRunner(ctx context.Context, st githubtrigger.AppStore
 		return nil, err
 	}
 	return githubtrigger.RESTRunner(token, githubtrigger.AppIdentity(workspace)), nil
+}
+
+// newNotificationService wires the notification service to the store, the
+// event log, and the store's next-action and subject reads.
+func newNotificationService(st store.Backend, mailEnabled bool, publicURL string) *notifications.Service {
+	now := func() time.Time { return time.Now().UTC() }
+	tasks := notifications.StoreTaskStates(st, now)
+	return &notifications.Service{
+		Store: st, Identities: st, MailEnabled: mailEnabled, PublicURL: publicURL,
+		Enqueue: func(ctx context.Context, workspace, kind, key string, args any, maxAttempts int, at, scheduledAt time.Time) (bool, error) {
+			return logqueue.EnqueueAt(ctx, st.Log(), workspace, kind, key, args, maxAttempts, at, scheduledAt)
+		},
+		Tasks: tasks,
+		Subjects: notifications.StoreSubjects(st, notifications.StoreTaskReason(tasks), func(ctx context.Context, driftID string) (bool, error) {
+			open, err := st.ListUnresolvedDrift(ctx)
+			if err != nil {
+				return false, err
+			}
+			for _, drift := range open {
+				if drift.ID == driftID {
+					return true, nil
+				}
+			}
+			return false, nil
+		}),
+		Now:  now,
+		Logf: log.Printf,
+	}
 }

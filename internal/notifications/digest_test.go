@@ -1,0 +1,388 @@
+package notifications
+
+// Digest deadlines, flush, pruning, and the marking call
+// (req-operator-notifications AC-2.2, AC-2.3, AC-3.3, AC-3.4;
+// component-operator-notifications invariants 7, 9, 10, and 11, State and
+// failure). Failure messages print fixed labels and counts.
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+func TestNextDigestWindowTable(t *testing.T) {
+	at := func(h, m, s int) time.Time { return time.Date(2026, 12, 8, h, m, s, 0, time.UTC) }
+	cases := []struct {
+		label   string
+		now     time.Time
+		cadence string
+		hour    int
+		want    time.Time
+		key     string
+	}{
+		{"hourly mid hour", at(10, 30, 0), CadenceHourly, 0, at(11, 0, 0), "hourly@2026-12-08T11Z"},
+		{"hourly exactly on the hour is strictly later", at(10, 0, 0), CadenceHourly, 0, at(11, 0, 0), "hourly@2026-12-08T11Z"},
+		{"hourly last second of the day", at(23, 59, 59), CadenceHourly, 0, time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC), "hourly@2026-12-09T00Z"},
+		{"daily before the hour", at(8, 59, 59), CadenceDaily, 9, at(9, 0, 0), "daily@2026-12-08T09Z"},
+		{"daily exactly at the hour is tomorrow", at(9, 0, 0), CadenceDaily, 9, time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC), "daily@2026-12-09T09Z"},
+		{"daily after the hour", at(10, 0, 0), CadenceDaily, 9, time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC), "daily@2026-12-09T09Z"},
+		{"daily hour 0", at(10, 0, 0), CadenceDaily, 0, time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC), "daily@2026-12-09T00Z"},
+		{"daily hour 23", at(10, 0, 0), CadenceDaily, 23, at(23, 0, 0), "daily@2026-12-08T23Z"},
+		{"a non-UTC clock is read in UTC", time.Date(2026, 12, 8, 4, 30, 0, 0, time.FixedZone("x", -6*3600)), CadenceHourly, 0, at(11, 0, 0), "hourly@2026-12-08T11Z"},
+		{"an unknown cadence reads as daily", at(10, 0, 0), "weekly", 9, time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC), "daily@2026-12-09T09Z"},
+	}
+	for _, c := range cases {
+		got, key := NextDigestWindow(c.now, c.cadence, c.hour)
+		if !got.Equal(c.want) || key != c.key {
+			t.Errorf("%s: got %s %s, want %s %s", c.label, got.Format(time.RFC3339), key, c.want.Format(time.RFC3339), c.key)
+		}
+	}
+}
+
+// digestFixture is one person, "op", with digest entries in two workspaces.
+type digestFixture struct {
+	st      *fakeStore
+	q       *fakeQueue
+	service *Service
+	open    map[string]bool // subject ID -> still open
+	readErr error
+}
+
+func newDigestFixture(t *testing.T) *digestFixture {
+	t.Helper()
+	f := &digestFixture{st: newFakeStore(), q: &fakeQueue{}, open: map[string]bool{}}
+	f.st.member("alpha", "op", "op@example.test", core.WorkspaceRoleOperator)
+	f.st.member("beta", "op", "op@example.test", core.WorkspaceRoleOperator)
+	f.service, _ = newTestService(f.st, f.q)
+	f.service.Subjects = func(_ context.Context, entry store.NotificationDigestEntry) (bool, error) {
+		if f.readErr != nil {
+			return false, f.readErr
+		}
+		return f.open[entry.SubjectID], nil
+	}
+	return f
+}
+
+func (f *digestFixture) entry(id, workspace, category, subjectType, subject string, due time.Time) {
+	f.st.entries = append(f.st.entries, store.NotificationDigestEntry{
+		ID: id, UserID: "op", WorkspaceID: workspace, Category: category,
+		SourceEventKey: workspace + ":" + subjectType + ":" + subject + ":" + id,
+		SubjectType:    subjectType, SubjectID: subject, Title: "Title " + id, Summary: "Summary " + id,
+		TargetPath: "/w/" + workspace + "/tasks/" + subject, CreatedAt: due.Add(-time.Hour), DeliverAfter: due,
+	})
+}
+
+func (f *digestFixture) args(workspace string) queue.NotificationDigestArgs {
+	return queue.NotificationDigestArgs{WorkspaceID: workspace, UserID: "op", WindowKey: "hourly@2026-12-08T10Z", DeliverAfter: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)}
+}
+
+func (f *digestFixture) delivered() []string {
+	var out []string
+	for _, entry := range f.st.entries {
+		if entry.DeliveredAt != nil {
+			out = append(out, entry.ID)
+		}
+	}
+	return out
+}
+
+func TestFlushDigestConsolidatesAcrossWorkspaces(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.entry("e1", "beta", CategoryFeedback, SubjectFeedbackReport, "rpt-1", due)
+	f.entry("e2", "alpha", CategoryProposals, SubjectDecision, "DEC-1", due)
+	f.entry("e3", "alpha", CategoryCompletions, SubjectTask, "t9", due)
+	f.entry("later", "alpha", CategoryProposals, SubjectDecision, "DEC-2", due.Add(2*time.Hour))
+	f.open["rpt-1"], f.open["DEC-1"], f.open["DEC-2"] = true, true, true
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	jobs := f.q.ofKind("email_send")
+	if len(jobs) != 1 {
+		t.Fatalf("digest emails = %d, want 1", len(jobs))
+	}
+	email := jobs[0].args.(queue.EmailSendArgs)
+	if jobs[0].key != "digest:op:hourly@2026-12-08T10Z" || email.RecipientUserID != "op" || email.To != "op@example.test" {
+		t.Fatalf("digest email key or recipient is wrong")
+	}
+	if !slices.Equal(email.RecipientWorkspaceIDs, []string{"alpha", "beta"}) {
+		t.Fatalf("digest email names %d workspaces, want both represented workspaces", len(email.RecipientWorkspaceIDs))
+	}
+	if !slices.Equal(f.delivered(), []string{"e1", "e2", "e3"}) {
+		t.Fatalf("delivered entries = %v, want the three due entries", f.delivered())
+	}
+	alpha, beta := strings.Index(email.Text, "Name of alpha"), strings.Index(email.Text, "Name of beta")
+	proposals, completions := strings.Index(email.Text, "Proposals"), strings.Index(email.Text, "Completions")
+	if alpha < 0 || beta < alpha || proposals < alpha || completions < proposals || completions > beta {
+		t.Fatalf("digest text is not grouped by workspace and then category")
+	}
+	if strings.Contains(email.Text, "Title later") || !strings.Contains(email.HTML, "Title e1") {
+		t.Fatalf("digest holds an entry that is not due, or lacks a due one")
+	}
+	if !strings.Contains(email.Subject, "3 items") {
+		t.Fatalf("digest subject does not count the items")
+	}
+}
+
+func TestFlushDigestPrunesAndSuppressesEmpty(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.entry("resolved", "alpha", CategoryApprovals, SubjectTask, "t1", due)
+	f.entry("closed", "alpha", CategoryFeedback, SubjectFeedbackReport, "rpt-closed", due)
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	if len(f.q.ofKind("email_send")) != 0 {
+		t.Fatalf("an all-resolved digest sent an email")
+	}
+	if len(f.delivered()) != 2 {
+		t.Fatalf("resolved entries were not marked delivered")
+	}
+}
+
+func TestFlushDigestDropsRevokedWorkspaceAndInactivePerson(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.entry("kept", "alpha", CategoryCompletions, SubjectTask, "t1", due)
+	f.entry("revoked", "gamma", CategoryCompletions, SubjectTask, "t2", due)
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	jobs := f.q.ofKind("email_send")
+	if len(jobs) != 1 {
+		t.Fatalf("digest emails = %d, want 1", len(jobs))
+	}
+	email := jobs[0].args.(queue.EmailSendArgs)
+	if strings.Contains(email.Text, "Title revoked") || !slices.Equal(email.RecipientWorkspaceIDs, []string{"alpha"}) {
+		t.Fatalf("an entry of a workspace the person can no longer view was sent")
+	}
+	if len(f.delivered()) != 2 {
+		t.Fatalf("the revoked entry was not marked delivered with the others")
+	}
+
+	g := newDigestFixture(t)
+	g.entry("e1", "alpha", CategoryCompletions, SubjectTask, "t1", due)
+	g.st.inactive["op"] = true
+	if err := g.service.FlushDigest(t.Context(), "alpha", g.args("alpha")); err != nil || len(g.q.jobs) != 0 {
+		t.Fatalf("a deactivated account got a digest")
+	}
+}
+
+func TestFlushDigestCompetingWorkersSendOnce(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.entry("a1", "alpha", CategoryCompletions, SubjectTask, "t1", due)
+	f.entry("b1", "beta", CategoryCompletions, SubjectTask, "t2", due)
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("first flush returned an error")
+	}
+	if err := f.service.FlushDigest(t.Context(), "beta", f.args("beta")); err != nil {
+		t.Fatalf("second flush returned an error")
+	}
+	if got := len(f.q.ofKind("email_send")); got != 1 {
+		t.Fatalf("two workers that load the same entries sent %d emails, want 1", got)
+	}
+}
+
+// markOnly wraps the fake so the marking call returns only some IDs, as when
+// a competing worker marked the others first.
+type markOnly struct {
+	*fakeStore
+	allowed []string
+}
+
+func (m markOnly) MarkNotificationDigestEntriesDelivered(ctx context.Context, userID string, ids []string, at time.Time) ([]string, error) {
+	var kept []string
+	for _, id := range ids {
+		if slices.Contains(m.allowed, id) {
+			kept = append(kept, id)
+		}
+	}
+	return m.fakeStore.MarkNotificationDigestEntriesDelivered(ctx, userID, kept, at)
+}
+
+func TestFlushDigestUsesOnlyReturnedMarkedIDs(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.entry("mine", "alpha", CategoryCompletions, SubjectTask, "t1", due)
+	f.entry("theirs", "alpha", CategoryCompletions, SubjectTask, "t2", due)
+	f.service.Store = markOnly{fakeStore: f.st, allowed: []string{"mine"}}
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	jobs := f.q.ofKind("email_send")
+	if len(jobs) != 1 {
+		t.Fatalf("digest emails = %d, want 1", len(jobs))
+	}
+	email := jobs[0].args.(queue.EmailSendArgs)
+	if !strings.Contains(email.Text, "Title mine") || strings.Contains(email.Text, "Title theirs") {
+		t.Fatalf("the email holds an entry that this call did not mark")
+	}
+}
+
+func TestFlushDigestReadFailuresAndLosses(t *testing.T) {
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		label       string
+		breakIt     func(*digestFixture)
+		wantErr     bool
+		wantMarked  int
+		wantEmails  int
+		wantLogLine bool
+	}{
+		{"a subject read error retries with nothing marked", func(f *digestFixture) { f.readErr = errors.New("read failed") }, true, 0, 0, false},
+		{"an identity read error retries with nothing marked", func(f *digestFixture) { f.st.identityErr = errors.New("read failed") }, true, 0, 0, false},
+		{"a list read error retries", func(f *digestFixture) { f.st.listErr = errors.New("read failed") }, true, 0, 0, false},
+		{"a marking error retries", func(f *digestFixture) { f.st.markErr = errors.New("write failed") }, true, 0, 0, false},
+		{"an enqueue failure after marking loses the entries", func(f *digestFixture) { f.q.err = errors.New("queue down") }, false, 1, 0, true},
+	}
+	for _, c := range cases {
+		f := newDigestFixture(t)
+		var logs []string
+		f.service.Logf = func(format string, _ ...any) { logs = append(logs, format) }
+		f.entry("e1", "alpha", CategoryApprovals, SubjectTask, "t1", due)
+		f.open["t1"] = true
+		c.breakIt(f)
+		err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha"))
+		if (err != nil) != c.wantErr {
+			t.Errorf("%s: error = %v, want error %v", c.label, err != nil, c.wantErr)
+		}
+		if err != nil && strings.Contains(err.Error(), "read failed") {
+			t.Errorf("%s: the returned error carries read text", c.label)
+		}
+		if got := len(f.delivered()); got != c.wantMarked {
+			t.Errorf("%s: marked = %d, want %d", c.label, got, c.wantMarked)
+		}
+		if got := len(f.q.ofKind("email_send")); got != c.wantEmails {
+			t.Errorf("%s: emails = %d, want %d", c.label, got, c.wantEmails)
+		}
+		if (len(logs) > 0) != c.wantLogLine {
+			t.Errorf("%s: log lines = %d", c.label, len(logs))
+		}
+		// A retry after the loss sends nothing for the marked entries.
+		f.q.err = nil
+		if c.wantMarked > 0 {
+			_ = f.service.FlushDigest(t.Context(), "alpha", f.args("alpha"))
+			if len(f.q.ofKind("email_send")) != 0 {
+				t.Errorf("%s: a marked entry was sent again", c.label)
+			}
+		}
+	}
+}
+
+func TestFlushDigestRefusesForeignWorkspaceAndEarlyRun(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.entry("e1", "alpha", CategoryCompletions, SubjectTask, "t1", due)
+	if err := f.service.FlushDigest(t.Context(), "beta", f.args("alpha")); err != nil || f.st.count() != 0 {
+		t.Fatalf("a job whose data names another workspace was not completed before any read")
+	}
+	early := f.args("alpha")
+	early.DeliverAfter = testNow.Add(10 * time.Minute)
+	err := f.service.FlushDigest(t.Context(), "alpha", early)
+	var snooze *queue.SnoozeError
+	if !errors.As(err, &snooze) || snooze.Duration != 10*time.Minute || f.st.count() != 0 {
+		t.Fatalf("an early run did not snooze until the deadline with no read")
+	}
+}
+
+func TestFlushDigestKeepsOnlyTheNewestTaskOccurrence(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	older := store.NotificationDigestEntry{ID: "old", UserID: "op", WorkspaceID: "alpha", Category: CategoryApprovals,
+		SourceEventKey: "alpha:" + TaskEventKey("t1", "plan_approval", "event-1"), SubjectType: SubjectTask, SubjectID: "t1",
+		Title: "Title old", CreatedAt: due.Add(-2 * time.Hour), DeliverAfter: due}
+	newer := older
+	newer.ID, newer.Title, newer.SourceEventKey, newer.CreatedAt = "new", "Title new", "alpha:"+TaskEventKey("t1", "plan_approval", "event-9"), due.Add(-time.Hour)
+	f.st.entries = append(f.st.entries, older, newer)
+	f.open["t1"] = true
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	email := f.q.ofKind("email_send")[0].args.(queue.EmailSendArgs)
+	if strings.Contains(email.Text, "Title old") || !strings.Contains(email.Text, "Title new") {
+		t.Fatalf("an older wait of the same reason on the same task stayed in the digest")
+	}
+}
+
+// subjectReader is a fixed SubjectReader for StoreSubjects.
+type subjectReader struct {
+	task         core.Task
+	requirement  core.RequirementVersion
+	design       core.SystemDesignVersion
+	decision     core.Decision
+	report       store.FeedbackReport
+	err          error
+	reason       string
+	openDrift    bool
+	missingTasks bool
+}
+
+func (r subjectReader) GetTask(context.Context, string) (core.Task, error) {
+	if r.missingTasks {
+		return core.Task{}, store.ErrNotFound
+	}
+	return r.task, r.err
+}
+func (r subjectReader) GetRequirementVersion(context.Context, string, int) (core.RequirementVersion, error) {
+	return r.requirement, r.err
+}
+func (r subjectReader) GetSystemDesignVersion(context.Context, string, int) (core.SystemDesignVersion, error) {
+	return r.design, r.err
+}
+func (r subjectReader) GetDecision(context.Context, string) (core.Decision, error) {
+	return r.decision, r.err
+}
+func (r subjectReader) GetFeedbackReport(context.Context, string) (store.FeedbackReport, error) {
+	return r.report, r.err
+}
+
+func TestStoreSubjectsTable(t *testing.T) {
+	taskEntry := func(reason string) store.NotificationDigestEntry {
+		return store.NotificationDigestEntry{WorkspaceID: "ws", SubjectType: SubjectTask, SubjectID: "t1", SourceEventKey: "ws:" + TaskEventKey("t1", reason, "event-3")}
+	}
+	cases := []struct {
+		label  string
+		reader subjectReader
+		entry  store.NotificationDigestEntry
+		want   bool
+	}{
+		{"task still waits on the reason", subjectReader{reason: "plan_approval"}, taskEntry("plan_approval"), true},
+		{"task moved on", subjectReader{reason: "working"}, taskEntry("plan_approval"), false},
+		{"parked task still parked", subjectReader{task: core.Task{State: core.TaskParked}}, taskEntry(ReasonParked), true},
+		{"parked task left parked", subjectReader{task: core.Task{State: core.TaskQueued}}, taskEntry(ReasonParked), false},
+		{"task no longer exists", subjectReader{missingTasks: true}, taskEntry(ReasonParked), false},
+		{"pending requirement", subjectReader{requirement: core.RequirementVersion{}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, true},
+		{"confirmed requirement", subjectReader{requirement: core.RequirementVersion{Confirmed: true}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, false},
+		{"retired requirement", subjectReader{requirement: core.RequirementVersion{Retired: true}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, false},
+		{"pending design", subjectReader{}, store.NotificationDigestEntry{SubjectType: SubjectSystemDesign, SubjectID: VersionedSubject("component-x", 3)}, true},
+		{"dismissed design", subjectReader{design: core.SystemDesignVersion{Dismissed: true}}, store.NotificationDigestEntry{SubjectType: SubjectSystemDesign, SubjectID: VersionedSubject("component-x", 3)}, false},
+		{"proposed decision", subjectReader{decision: core.Decision{Status: core.DecisionProposed}}, store.NotificationDigestEntry{SubjectType: SubjectDecision, SubjectID: "DEC-1"}, true},
+		{"confirmed decision", subjectReader{decision: core.Decision{Status: core.DecisionConfirmed}}, store.NotificationDigestEntry{SubjectType: SubjectDecision, SubjectID: "DEC-1"}, false},
+		{"open drift", subjectReader{openDrift: true}, store.NotificationDigestEntry{SubjectType: SubjectDrift, SubjectID: "d1"}, true},
+		{"resolved drift", subjectReader{}, store.NotificationDigestEntry{SubjectType: SubjectDrift, SubjectID: "d1"}, false},
+		{"open report", subjectReader{report: store.FeedbackReport{State: store.FeedbackReportOpen}}, store.NotificationDigestEntry{SubjectType: SubjectFeedbackReport, SubjectID: "rpt-1"}, true},
+		{"closed report", subjectReader{report: store.FeedbackReport{State: store.FeedbackReportClosed}}, store.NotificationDigestEntry{SubjectType: SubjectFeedbackReport, SubjectID: "rpt-1"}, false},
+		{"malformed versioned subject", subjectReader{}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: "req-1"}, false},
+	}
+	for _, c := range cases {
+		reader := c.reader
+		check := StoreSubjects(reader, func(context.Context, string) (string, error) { return reader.reason, nil }, func(context.Context, string) (bool, error) { return reader.openDrift, nil })
+		got, err := check(t.Context(), c.entry)
+		if err != nil || got != c.want {
+			t.Errorf("%s: open=%v err=%v, want %v", c.label, got, err != nil, c.want)
+		}
+	}
+	failing := StoreSubjects(subjectReader{err: errors.New("read failed")}, nil, nil)
+	if _, err := failing(t.Context(), store.NotificationDigestEntry{SubjectType: SubjectDecision, SubjectID: "DEC-1"}); err == nil {
+		t.Fatalf("a read error read as a closed subject")
+	}
+}

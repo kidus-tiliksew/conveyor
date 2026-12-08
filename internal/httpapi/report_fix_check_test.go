@@ -639,8 +639,8 @@ func TestFeedbackFixStatusPendingPerEnvironment(t *testing.T) {
 	}
 	h.settle()
 	production := h.storeReport("production", func(e *store.FeedbackReportEntry) { e.Repository, e.Commit = "app", early[:12] })
-	if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock(),
-		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "staging", Summary: "Staging failed", Repository: "app", Commit: early[:12]}}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock(),
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "staging", Summary: "Staging failed", Repository: "app", Commit: early[:12]}}})); err != nil {
 		t.Fatal(err)
 	}
 	var stagingReport store.FeedbackReport
@@ -900,8 +900,8 @@ func TestFeedbackFixStatusNotLiveCases(t *testing.T) {
 	h.settle()
 	record := func(environmentID, keyID, key string) store.FeedbackReport {
 		t.Helper()
-		if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environmentID, KeyID: keyID, ArrivedAt: h.clock(),
-			Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: key, Summary: "Failed " + key, Repository: "app", Commit: early[:12]}}}); err != nil {
+		if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environmentID, KeyID: keyID, ArrivedAt: h.clock(),
+			Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: key, Summary: "Failed " + key, Repository: "app", Commit: early[:12]}}})); err != nil {
 			t.Fatal(err)
 		}
 		listed, err := h.st.ListEnvironmentFeedbackReports(h.ctx, environmentID)

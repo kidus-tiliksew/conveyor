@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -56,13 +57,13 @@ func (w *githubIssuePublicationWorker) Work(ctx context.Context, job queue.Job) 
 		lifecycle.Outcome = "skipped"
 		lifecycle.ForgeErrorCategory = ""
 		lifecycle.LastError = ""
-		return w.dispatcher.Store.UpdateGitHubLifecycle(ctx, lifecycle)
+		return w.dispatcher.updateGitHubLifecycle(ctx, lifecycle)
 	}
 	lifecycle.Attempts++
 	lifecycle.State = core.GitHubPublicationRetrying
 	lifecycle.ForgeErrorCategory = ""
 	lifecycle.LastError = ""
-	if err = w.dispatcher.Store.UpdateGitHubLifecycle(ctx, lifecycle); err != nil {
+	if err = w.dispatcher.updateGitHubLifecycle(ctx, lifecycle); err != nil {
 		return err
 	}
 	task, err := w.dispatcher.Store.GetTask(ctx, lifecycle.TaskID)
@@ -112,7 +113,7 @@ func (w *githubIssuePublicationWorker) Work(ctx context.Context, job queue.Job) 
 		if job.Attempt >= job.MaxAttempts {
 			lifecycle.State = core.GitHubPublicationFailed
 		}
-		if updateErr := w.dispatcher.Store.UpdateGitHubLifecycle(ctx, lifecycle); updateErr != nil {
+		if updateErr := w.dispatcher.updateGitHubLifecycle(ctx, lifecycle); updateErr != nil {
 			return fmt.Errorf("publish GitHub issue: %v; record retry: %w", publishErr, updateErr)
 		}
 		return publishErr
@@ -130,7 +131,7 @@ func (w *githubIssuePublicationWorker) Work(ctx context.Context, job queue.Job) 
 	}
 	lifecycle.LastError = ""
 	lifecycle.ForgeErrorCategory = ""
-	if err = w.dispatcher.Store.UpdateGitHubLifecycle(ctx, lifecycle); err != nil {
+	if err = w.dispatcher.updateGitHubLifecycle(ctx, lifecycle); err != nil {
 		return err
 	}
 	return nil
@@ -146,7 +147,7 @@ func (w *githubIssuePublicationWorker) failEarly(ctx context.Context, job queue.
 	if job.Attempt >= job.MaxAttempts {
 		lifecycle.State = core.GitHubPublicationFailed
 	}
-	if updateErr := w.dispatcher.Store.UpdateGitHubLifecycle(ctx, lifecycle); updateErr != nil {
+	if updateErr := w.dispatcher.updateGitHubLifecycle(ctx, lifecycle); updateErr != nil {
 		return fmt.Errorf("%s: %v; record retry: %w", step, cause, updateErr)
 	}
 	return cause
@@ -177,7 +178,7 @@ func (w *githubIssuePublicationWorker) Discarded(ctx context.Context, job queue.
 	}
 	lifecycle.State = core.GitHubPublicationFailed
 	lifecycle.LastError = reason
-	return w.dispatcher.Store.UpdateGitHubLifecycle(ctx, lifecycle)
+	return w.dispatcher.updateGitHubLifecycle(ctx, lifecycle)
 }
 
 func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error {
@@ -195,7 +196,7 @@ func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error
 	publication.State = core.ReviewPublicationRetrying
 	publication.ForgeErrorCategory = ""
 	publication.LastError = ""
-	if err = w.dispatcher.Store.UpdateReviewPublication(ctx, publication); err != nil {
+	if err = w.dispatcher.updateReviewPublication(ctx, publication); err != nil {
 		return err
 	}
 	task, err := w.dispatcher.Store.GetTask(ctx, publication.TaskID)
@@ -262,7 +263,7 @@ func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error
 		if job.Attempt >= job.MaxAttempts {
 			publication.State = core.ReviewPublicationFailed
 		}
-		if updateErr := w.dispatcher.Store.UpdateReviewPublication(ctx, publication); updateErr != nil {
+		if updateErr := w.dispatcher.updateReviewPublication(ctx, publication); updateErr != nil {
 			return fmt.Errorf("publish review: %v; record retry: %w", publishErr, updateErr)
 		}
 		return publishErr
@@ -275,7 +276,7 @@ func (w *reviewPublicationWorker) Work(ctx context.Context, job queue.Job) error
 	publication.ReviewedCommitSHA = result.ReviewedCommitSHA
 	publication.ForgeErrorCategory = ""
 	publication.LastError = ""
-	return w.dispatcher.Store.UpdateReviewPublication(ctx, publication)
+	return w.dispatcher.updateReviewPublication(ctx, publication)
 }
 
 // failEarly records an attempt that stopped before its forge call. The row
@@ -288,7 +289,7 @@ func (w *reviewPublicationWorker) failEarly(ctx context.Context, job queue.Job, 
 	if job.Attempt >= job.MaxAttempts {
 		publication.State = core.ReviewPublicationFailed
 	}
-	if updateErr := w.dispatcher.Store.UpdateReviewPublication(ctx, publication); updateErr != nil {
+	if updateErr := w.dispatcher.updateReviewPublication(ctx, publication); updateErr != nil {
 		return fmt.Errorf("%s: %v; record retry: %w", step, cause, updateErr)
 	}
 	return cause
@@ -321,7 +322,7 @@ func (w *reviewPublicationWorker) Discarded(ctx context.Context, job queue.Job, 
 	}
 	publication.State = core.ReviewPublicationFailed
 	publication.LastError = reason
-	return w.dispatcher.Store.UpdateReviewPublication(ctx, publication)
+	return w.dispatcher.updateReviewPublication(ctx, publication)
 }
 
 func reviewRoundStatus(events []core.Event, round int, seatVerdict string) string {
@@ -407,4 +408,31 @@ func reviewHistory(events []core.Event) []github.ReviewHistoryItem {
 		}
 	}
 	return history
+}
+
+// updateGitHubLifecycle writes the issue publication row. A write that turns
+// the row failed runs under the notification hook, since it can open
+// forge_failure (component-operator-notifications invariant 13). The
+// occurrence names the task's issue publication.
+func (d *Dispatcher) updateGitHubLifecycle(ctx context.Context, lifecycle core.GitHubLifecycle) error {
+	if lifecycle.State != core.GitHubPublicationFailed {
+		return d.Store.UpdateGitHubLifecycle(ctx, lifecycle)
+	}
+	ctx, done := d.watchTasks(notifications.WithOpenedBy(ctx, "issue-publication-failed"), lifecycle.TaskID)
+	err := d.Store.UpdateGitHubLifecycle(ctx, lifecycle)
+	done(err)
+	return err
+}
+
+// updateReviewPublication writes the review publication row, under the
+// notification hook when the write turns it failed. The occurrence names the
+// review work order the publication belongs to.
+func (d *Dispatcher) updateReviewPublication(ctx context.Context, publication core.ReviewPublication) error {
+	if publication.State != core.ReviewPublicationFailed {
+		return d.Store.UpdateReviewPublication(ctx, publication)
+	}
+	ctx, done := d.watchTasks(notifications.WithOpenedBy(ctx, "review-publication-failed-"+publication.ReviewWorkOrderID), publication.TaskID)
+	err := d.Store.UpdateReviewPublication(ctx, publication)
+	done(err)
+	return err
 }

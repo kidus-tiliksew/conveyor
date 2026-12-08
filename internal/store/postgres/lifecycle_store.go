@@ -399,6 +399,7 @@ func (s *Store) recordDependencyOutcomeTx(ctx context.Context, tx pgx.Tx, depend
 		if err != nil {
 			return err
 		}
+		store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: dependentID, ID: insertedID, Kind: "task.dependency_unsatisfiable", ActorID: actor.ID, ActorRole: actor.Role})
 		raiseTaskNotice(ctx, tx, dependentID)
 		if err = refreshTaskActivityColumns(ctx, tx, dependentID); err != nil {
 			return err

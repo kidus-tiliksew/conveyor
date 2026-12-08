@@ -547,7 +547,7 @@ func runFixCheckLatestArrival(t *testing.T, x Fixture) {
 	f.setFixTask(other.ID, recorded)
 	entry := reportEntry("delayed")
 	entry.Repository, entry.Commit = "app", "abcdef0"
-	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(2*time.Minute, entry)))
+	requireOK(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(2*time.Minute, entry))))
 	report = f.stored()
 	requireArrival("a write stored after the fix task", report, arrived)
 	if report.FixTaskID != other.ID || report.FixTaskSetAt == nil || !report.FixTaskSetAt.Equal(store.EnvironmentTime(recorded)) || !report.LatestArrivedAt.Before(*report.FixTaskSetAt) {
@@ -598,7 +598,9 @@ func runFixCheckSaveAgainstEntry(t *testing.T, x Fixture) {
 				applied, err = x.Backend.SaveFeedbackFixCheck(x.Context, store.FeedbackFixCheckSave{ReportID: began.ID, Latest: began.Latest, FixTaskID: f.task.ID, MergeCommit: f.merge, Answer: store.FeedbackFixContains, At: feedbackTime(time.Minute)})
 				return err
 			},
-			func() error { return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, entry)) },
+			func() error {
+				return ingestErr(x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, entry)))
+			},
 		)
 		for _, err := range errs {
 			requireOK(t, err)
@@ -939,7 +941,7 @@ func runFixReturnArrival(t *testing.T, x Fixture) {
 	recorded := feedbackTime(time.Hour)
 	f.replaceFixTask(recorded, "")
 	// Arrived before the recording: neither write returns.
-	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour-time.Microsecond, f.fixStated("abcdef0"))))
+	requireOK(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour-time.Microsecond, f.fixStated("abcdef0")))))
 	f.save(store.FeedbackFixContains, "", feedbackTime(2*time.Hour))
 	requireNoReturn(t, x, f.stored(), 0, "an entry that arrived before the fix task")
 	// Arrived at the recording: a tie is not after.
@@ -1210,7 +1212,7 @@ func runFixReturnEntryAgainstAnswer(t *testing.T, x Fixture) {
 				return err
 			},
 			func() error {
-				return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0")))
+				return ingestErr(x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0"))))
 			},
 		)
 		for _, err := range errs {
@@ -1278,7 +1280,7 @@ func runFixReturnSameWriteTwice(t *testing.T, x Fixture) {
 		f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute))
 		began := f.stored()
 		send := func() error {
-			return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0")))
+			return ingestErr(x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0"))))
 		}
 		for _, err := range runConcurrently(send, send) {
 			requireOK(t, err)
@@ -1322,7 +1324,7 @@ func runFixReturnAgainstAct(t *testing.T, x Fixture) {
 			return err
 		}},
 		{"the entry", func(f *fixFixture) { f.save(store.FeedbackFixContains, "", feedbackTime(time.Minute)) }, func(f *fixFixture) error {
-			return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0")))
+			return ingestErr(x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(time.Hour, f.fixStated("abcdef0"))))
 		}},
 	}
 	for _, w := range writers {

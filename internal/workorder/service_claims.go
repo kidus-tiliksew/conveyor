@@ -106,9 +106,14 @@ func (s *Service) ReleaseClaim(ctx context.Context, claim core.WorkOrderClaimIde
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	order, err := taskops.ExecuteWorkOrder(ctx, s.Store, current.TaskID, core.WorkOrderCmdRelease, func(taskLease taskops.TaskLease) (core.WorkOrder, error) {
-		return s.Store.ReleaseWorkerClaimCommand(ctx, taskLease, id, claim, release)
+	// A checkpoint release opens agent_question and an ordinary release can
+	// open stalled; the watch notifies only a new primary reason
+	// (component-operator-notifications invariant 13).
+	watched, done := s.watchTasks(ctx, current.TaskID)
+	order, err := taskops.ExecuteWorkOrder(watched, s.Store, current.TaskID, core.WorkOrderCmdRelease, func(taskLease taskops.TaskLease) (core.WorkOrder, error) {
+		return s.Store.ReleaseWorkerClaimCommand(watched, taskLease, id, claim, release)
 	})
+	done(err)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -273,10 +278,25 @@ func (s *Service) RequestPlanRevisionClaim(ctx context.Context, claim core.WorkO
 	if err != nil {
 		return store.PlanRevisionRequestResult{}, err
 	}
-	return taskops.ExecuteWorkOrder(ctx, s.Store, current.TaskID, core.WorkOrderCmdRequestPlanRevision, func(taskLease taskops.TaskLease) (store.PlanRevisionRequestResult, error) {
+	// The request opens plan_revision (component-operator-notifications
+	// invariant 13).
+	watched, done := s.watchTasks(ctx, current.TaskID)
+	result, err := taskops.ExecuteWorkOrder(watched, s.Store, current.TaskID, core.WorkOrderCmdRequestPlanRevision, func(taskLease taskops.TaskLease) (store.PlanRevisionRequestResult, error) {
 		claim.SessionID = sessionID
-		return s.Store.RequestPlanRevisionCommand(ctx, taskLease, id, claim, rationale)
+		return s.Store.RequestPlanRevisionCommand(watched, taskLease, id, claim, rationale)
 	})
+	done(err)
+	return result, err
+}
+
+// watchTasks starts the notification hook for one write
+// (component-operator-notifications invariants 13 and 14). With no
+// dispatcher or no notification service it does nothing.
+func (s *Service) watchTasks(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
+	if s.Dispatcher == nil {
+		return ctx, func(error) {}
+	}
+	return s.Dispatcher.Notifications.WatchTasks(ctx, taskIDs...)
 }
 
 func transientConnectivityFailure(detail string) bool {

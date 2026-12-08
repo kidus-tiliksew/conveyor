@@ -346,7 +346,7 @@ func TestFeedbackWorkspaceStreamWritesOneFrameForAReturn(t *testing.T) {
 	entry := store.FeedbackReportEntry{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash", Commit: "abcdef0"}
 	send := func(arrived time.Time) {
 		t.Helper()
-		if err := base.RecordFeedbackReports(demo, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived, Entries: []store.FeedbackReportEntry{entry}}); err != nil {
+		if err := ingestErr(base.RecordFeedbackReports(demo, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived, Entries: []store.FeedbackReportEntry{entry}})); err != nil {
 			t.Fatal(err)
 		}
 	}

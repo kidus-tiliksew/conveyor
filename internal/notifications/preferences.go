@@ -360,9 +360,21 @@ type View struct {
 // Service reads and replaces a person's set. The person is always the
 // caller's own account, which the route takes from the credential, never
 // from the request (invariant 1).
+//
+// The same service routes committed events and flushes digests; the
+// fields after Members configure that and are documented in service.go.
 type Service struct {
 	Store   store.NotificationStore
 	Members Membership
+
+	Identities  IdentityReader
+	MailEnabled bool
+	PublicURL   string
+	Enqueue     EnqueueFunc
+	Subjects    SubjectCheck
+	Tasks       TaskStateReader
+	Now         func() time.Time
+	Logf        func(format string, args ...any)
 }
 
 // Read returns the caller's view. It writes nothing.

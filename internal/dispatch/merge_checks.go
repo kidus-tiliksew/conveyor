@@ -337,7 +337,35 @@ func (d *Dispatcher) recordCheckHold(ctx context.Context, task core.Task, head s
 	if reason == nextaction.CheckHoldPermission {
 		payload["remedy"] = CheckReadRemedy
 	}
-	return d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: store.EventCheckHold, Payload: core.JSONPayload(payload)})
+	// The hold's first append opens check_hold (component-operator-
+	// notifications invariant 13); a changed hold that stays open
+	// notifies nobody.
+	return d.appendWatched(ctx, core.Event{TaskID: task.ID, Kind: store.EventCheckHold, Payload: core.JSONPayload(payload)})
+}
+
+// watchTasks starts the notification hook for one write
+// (component-operator-notifications invariants 13 and 14). A nil
+// notification service makes it a no-op.
+func (d *Dispatcher) watchTasks(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
+	return d.Notifications.WatchTasks(ctx, taskIDs...)
+}
+
+// withTaskSideEffectLock runs fn under the task's side-effect lock. A
+// notification that a watched write inside fn finds is routed after the
+// lock is released (component-operator-notifications invariant 14).
+func (d *Dispatcher) withTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
+	ctx, release := d.Notifications.HoldUntilUnlocked(ctx)
+	err := d.Store.WithTaskSideEffectLock(ctx, taskID, fn)
+	release()
+	return err
+}
+
+// appendWatched appends one task event under the notification hook.
+func (d *Dispatcher) appendWatched(ctx context.Context, event core.Event) error {
+	ctx, done := d.watchTasks(ctx, event.TaskID)
+	err := d.Store.AppendEvent(ctx, event)
+	done(err)
+	return err
 }
 
 func sameChecks(recorded []nextaction.CheckRef, read []github.Check) bool {
@@ -545,7 +573,7 @@ func (d *Dispatcher) readCheckStatusAttempt(ctx context.Context, task core.Task,
 // readAndMergeIfRetryDue is one attempt's read and merge, if its read is still
 // due once it holds the task lock.
 func (d *Dispatcher) readAndMergeIfRetryDue(ctx context.Context, taskID string) error {
-	return d.Store.WithTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
+	return d.withTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
 		current, err := d.Store.GetTask(lockedCtx, taskID)
 		if err != nil {
 			return err
@@ -562,7 +590,7 @@ func (d *Dispatcher) readAndMergeIfRetryDue(ctx context.Context, taskID string) 
 // ended, so the task reads truthfully and an active job finds nothing due. It
 // moves no deadline. A later failed read opens the retries again.
 func (d *Dispatcher) recordCheckReadRetriesEnded(ctx context.Context, taskID string, attempts int) error {
-	return d.Store.WithTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
+	return d.withTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
 		task, err := d.Store.GetTask(lockedCtx, taskID)
 		if err != nil {
 			return err

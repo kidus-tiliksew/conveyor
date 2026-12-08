@@ -1081,6 +1081,7 @@ func (m *memory) appendEventLocked(ctx context.Context, event core.Event) {
 	m.nextEventID++
 	event.ID = m.nextEventID
 	m.events[event.TaskID] = append(m.events[event.TaskID], event)
+	NoteCommittedTaskEvent(ctx, event)
 	workspace := workspaceOrDefault(ctx, "")
 	if event.TaskID != "" {
 		if task, ok := m.tasks[event.TaskID]; ok {

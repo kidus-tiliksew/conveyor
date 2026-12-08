@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -105,7 +106,8 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 	// reservation and opens no window, so an immediate resend is admitted
 	// (component-feedback-reports, Refusals; component-persistence invariant
 	// 8).
-	if err := backend.RecordFeedbackReports(r.Context(), batch); err != nil {
+	created, err := backend.RecordFeedbackReports(r.Context(), batch)
+	if err != nil {
 		writeFeedbackReportError(w, r, err)
 		return
 	}
@@ -123,6 +125,16 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 	}
 	s.enqueueFeedbackReports(scope.key.Workspace, batch)
 	s.enqueueFeedbackFixCheckReports(scope.key.Workspace, batch)
+	// Each report this request created enters the Inbox and notifies the
+	// feedback category; an updated or reopened report does not
+	// (component-operator-notifications, Category mapping; invariants 13 and
+	// 14). An environment key is no person, so no recipient is suppressed.
+	if s.Notifier.Enabled() {
+		ctx := context.WithoutCancel(r.Context())
+		for _, id := range created {
+			s.Notifier.Notify(ctx, notifications.FeedbackReportEvent(scope.key.Workspace, id, false))
+		}
+	}
 }
 
 // checkFeedbackReportsBeforeReservation runs every check that can refuse a

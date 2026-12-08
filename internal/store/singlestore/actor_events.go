@@ -193,6 +193,7 @@ func insertWorkspaceEventInto(ctx context.Context, tx *sql.Tx, event core.Event,
 	if err != nil {
 		return err
 	}
+	store.NoteCommittedTaskEvent(ctx, event)
 	projection := store.ProjectLineageEvent(ws, event)
 	for _, l := range projection.Suppresses {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM links WHERE workspace_id=? AND src_type=? AND src_id=? AND dst_type=? AND dst_id=? AND kind=?`, ws, l.SrcType, l.SrcID, l.DstType, l.DstID, l.Kind); err != nil {

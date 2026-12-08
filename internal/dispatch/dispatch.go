@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
@@ -95,9 +96,13 @@ type Dispatcher struct {
 	// transient error (component-email-delivery invariant 8;
 	// component-operator-notifications invariants 7 and 9).
 	CheckEmailRecipient func(ctx context.Context, recipientUserID string, workspaceIDs []string) (allowed bool, err error)
-	Now                 func() time.Time
-	memoryQueue         chan queuedTask
-	durableQueue        bool
+	// Notifications routes committed workspace events to people and flushes
+	// scheduled digests (component-operator-notifications). Nil routes
+	// nothing, and every hook call is then a no-op.
+	Notifications *notifications.Service
+	Now           func() time.Time
+	memoryQueue   chan queuedTask
+	durableQueue  bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -469,7 +474,7 @@ func (d *Dispatcher) preDispatchConflictCheck(ctx context.Context, cfg *config.C
 		return false, nil
 	}
 	routed := false
-	err = d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+	err = d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		current, lockedErr := d.Store.GetTask(lockedCtx, task.ID)
 		if lockedErr != nil {
 			return lockedErr
@@ -1960,7 +1965,7 @@ func (d *Dispatcher) HandleIntervention(ctx context.Context, task core.Task, lat
 			}
 			return nil
 		}
-		return d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+		return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 			current, err := d.Store.GetTask(lockedCtx, task.ID)
 			if err != nil {
 				return err

@@ -123,6 +123,26 @@ func (EmailSendArgs) Kind() string { return "email_send" }
 // UniqueKey is the idempotency key: one active job per key and workspace.
 func (a EmailSendArgs) UniqueKey() string { return a.IdempotencyKey }
 
+// NotificationDigestArgs is one person's scheduled digest flush
+// (component-operator-notifications, Public surfaces, invariants 9 and 10;
+// feature-email-and-operator-notifications, Change, durable-queue row). The
+// producer enqueues it with logqueue.EnqueueAt for DeliverAfter, so no
+// statement runs until the deadline. The key holds the person and the window,
+// so the entries of one window share one active job. The handler takes the
+// workspace from the runtime envelope and refuses arguments that name
+// another workspace.
+type NotificationDigestArgs struct {
+	WorkspaceID  string    `json:"workspace_id"`
+	UserID       string    `json:"user_id"`
+	WindowKey    string    `json:"window_key"`
+	DeliverAfter time.Time `json:"deliver_after"`
+}
+
+func (NotificationDigestArgs) Kind() string { return "notification_digest" }
+
+// UniqueKey is <user_id>:<window_key>.
+func (a NotificationDigestArgs) UniqueKey() string { return a.UserID + ":" + a.WindowKey }
+
 type OrderClockArgs struct {
 	WorkspaceID string `json:"workspace_id"`
 }
@@ -138,6 +158,8 @@ func Identity(kind string, args []byte) (workspace, key string, ok bool) {
 		ReviewWorkOrderID string `json:"review_work_order_id"`
 		HeadSHA           string `json:"head_sha"`
 		IdempotencyKey    string `json:"idempotency_key"`
+		UserID            string `json:"user_id"`
+		WindowKey         string `json:"window_key"`
 	}
 	if err := json.Unmarshal(args, &decoded); err != nil {
 		return "", "", false
@@ -152,6 +174,9 @@ func Identity(kind string, args []byte) (workspace, key string, ok bool) {
 		return decoded.WorkspaceID, key, decoded.TaskID != "" && decoded.HeadSHA != ""
 	case EmailSendArgs{}.Kind():
 		return decoded.WorkspaceID, decoded.IdempotencyKey, decoded.IdempotencyKey != ""
+	case NotificationDigestArgs{}.Kind():
+		key := NotificationDigestArgs{UserID: decoded.UserID, WindowKey: decoded.WindowKey}.UniqueKey()
+		return decoded.WorkspaceID, key, decoded.UserID != "" && decoded.WindowKey != ""
 	}
 	return decoded.WorkspaceID, "", false
 }

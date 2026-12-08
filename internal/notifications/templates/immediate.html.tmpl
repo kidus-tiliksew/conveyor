@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html lang="en">
+<body style="font-family: sans-serif; line-height: 1.5; color: #1f2328;">
+<p>{{.Summary}}</p>
+<p>Workspace: {{.WorkspaceName}}<br>Item: {{.Title}}</p>
+{{- if .SubjectURL}}
+<p><a href="{{.SubjectURL}}">Open it in Conveyor</a></p>
+{{- end}}
+<p style="color: #59636e; font-size: 0.9em;">You get this email because of your notification settings in Conveyor.
+{{- if .SettingsURL}} To change these emails, go to <a href="{{.SettingsURL}}">Settings</a>.{{end}}</p>
+</body>
+</html>

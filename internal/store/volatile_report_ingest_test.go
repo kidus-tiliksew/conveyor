@@ -97,7 +97,7 @@ func TestVolatileFeedbackReportStorage(t *testing.T) {
 	batch := FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: time.Now(), Entries: []FeedbackReportEntry{
 		{Kind: FeedbackReportError, Key: "crash", Summary: "Crash", File: "main.go", Line: 3, Commit: "abcdef0"},
 	}}
-	if err := st.RecordFeedbackReports(ctx, batch); err != nil {
+	if err := ingestErr(st.RecordFeedbackReports(ctx, batch)); err != nil {
 		t.Fatal(err)
 	}
 	m.mu.RLock()
@@ -216,3 +216,7 @@ func TestMergeEventDecoders(t *testing.T) {
 		}
 	}
 }
+
+// ingestErr keeps the error of a report ingest write and drops the created
+// report IDs, which these callers do not read.
+func ingestErr(_ []string, err error) error { return err }

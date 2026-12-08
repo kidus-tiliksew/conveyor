@@ -1,0 +1,490 @@
+package notifications
+
+// Routing of committed events (req-operator-notifications AC-2.1, AC-2.2,
+// AC-2.4, AC-3.1, AC-3.2, AC-3.3; component-operator-notifications
+// invariants 4 to 8, 11, and 14). Failure messages print fixed labels and
+// counts, never an address.
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+type enqueued struct {
+	workspace, kind, key string
+	args                 any
+	maxAttempts          int
+	scheduledAt          time.Time
+}
+
+// fakeStore is a counting NotificationStore and IdentityReader.
+type fakeStore struct {
+	mu          sync.Mutex
+	calls       int
+	prefs       map[string]store.NotificationPreferences
+	recipients  map[string][]store.NotificationRecipient
+	members     map[string]core.WorkspaceRole // workspace + "/" + user
+	inactive    map[string]bool
+	entries     []store.NotificationDigestEntry
+	identityErr error
+	listErr     error
+	markErr     error
+	insertErr   error
+}
+
+func newFakeStore() *fakeStore {
+	return &fakeStore{prefs: map[string]store.NotificationPreferences{}, recipients: map[string][]store.NotificationRecipient{}, members: map[string]core.WorkspaceRole{}, inactive: map[string]bool{}}
+}
+
+func (f *fakeStore) member(workspace, user, email string, role core.WorkspaceRole) {
+	f.members[workspace+"/"+user] = role
+	f.recipients[workspace] = append(f.recipients[workspace], store.NotificationRecipient{UserID: user, Email: email, Role: role})
+}
+
+func (f *fakeStore) count() int { f.mu.Lock(); defer f.mu.Unlock(); return f.calls }
+
+func (f *fakeStore) GetNotificationPreferences(_ context.Context, userID string) (store.NotificationPreferences, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.prefs[userID], nil
+}
+
+func (f *fakeStore) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
+	return store.NotificationPreferences{}, errors.New("not used")
+}
+
+func (f *fakeStore) InsertNotificationDigestEntry(_ context.Context, entry store.NotificationDigestEntry) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.insertErr != nil {
+		return false, f.insertErr
+	}
+	for _, stored := range f.entries {
+		if stored.UserID == entry.UserID && stored.SourceEventKey == entry.SourceEventKey {
+			return false, nil
+		}
+	}
+	f.entries = append(f.entries, entry)
+	return true, nil
+}
+
+func (f *fakeStore) ListDueNotificationDigestEntries(_ context.Context, userID string, now time.Time) ([]store.NotificationDigestEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var out []store.NotificationDigestEntry
+	for _, entry := range f.entries {
+		if entry.UserID == userID && entry.DeliveredAt == nil && !entry.DeliverAfter.After(now) {
+			out = append(out, entry)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) MarkNotificationDigestEntriesDelivered(_ context.Context, userID string, ids []string, at time.Time) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.markErr != nil {
+		return nil, f.markErr
+	}
+	var marked []string
+	for i := range f.entries {
+		if f.entries[i].UserID == userID && f.entries[i].DeliveredAt == nil && slices.Contains(ids, f.entries[i].ID) {
+			delivered := at
+			f.entries[i].DeliveredAt = &delivered
+			marked = append(marked, f.entries[i].ID)
+		}
+	}
+	return marked, nil
+}
+
+func (f *fakeStore) ListNotificationRecipients(_ context.Context, workspaceID string) ([]store.NotificationRecipient, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	var out []store.NotificationRecipient
+	for _, recipient := range f.recipients[workspaceID] {
+		if !f.inactive[recipient.UserID] {
+			out = append(out, recipient)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) GetCallerIdentity(_ context.Context, userID, workspaceID string) (core.CallerIdentity, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	if f.identityErr != nil {
+		return core.CallerIdentity{}, f.identityErr
+	}
+	if f.inactive[userID] {
+		return core.CallerIdentity{}, store.ErrNotFound
+	}
+	identity := core.CallerIdentity{ID: userID, Email: userID + "@example.test"}
+	if workspaceID == "" {
+		return identity, nil
+	}
+	role, ok := f.members[workspaceID+"/"+userID]
+	if !ok {
+		return core.CallerIdentity{}, store.ErrNotFound
+	}
+	identity.Role = role
+	return identity, nil
+}
+
+func (f *fakeStore) GetWorkspace(_ context.Context, id string) (core.Workspace, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return core.Workspace{ID: id, Name: "Name of " + id}, nil
+}
+
+// fakeQueue collapses an enqueue while a job of the same kind, workspace,
+// and key is active, as logqueue does.
+type fakeQueue struct {
+	mu     sync.Mutex
+	jobs   []enqueued
+	active map[string]bool
+	err    error
+}
+
+func (q *fakeQueue) enqueue(_ context.Context, workspace, kind, key string, args any, maxAttempts int, _, scheduledAt time.Time) (bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.err != nil {
+		return false, q.err
+	}
+	if q.active == nil {
+		q.active = map[string]bool{}
+	}
+	id := workspace + "|" + kind + "|" + key
+	if q.active[id] {
+		return false, nil
+	}
+	q.active[id] = true
+	q.jobs = append(q.jobs, enqueued{workspace: workspace, kind: kind, key: key, args: args, maxAttempts: maxAttempts, scheduledAt: scheduledAt})
+	return true, nil
+}
+
+func (q *fakeQueue) complete() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.active = nil
+}
+
+func (q *fakeQueue) ofKind(kind string) []enqueued {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []enqueued
+	for _, job := range q.jobs {
+		if job.kind == kind {
+			out = append(out, job)
+		}
+	}
+	return out
+}
+
+var testNow = time.Date(2026, 12, 8, 10, 30, 0, 0, time.UTC)
+
+func newTestService(st *fakeStore, q *fakeQueue) (*Service, *[]string) {
+	var logs []string
+	var mu sync.Mutex
+	clock := testNow
+	return &Service{
+		Store: st, Identities: st, MailEnabled: true, PublicURL: "https://conveyor.example.test/",
+		Enqueue: q.enqueue,
+		Now:     func() time.Time { return clock },
+		Logf: func(format string, args ...any) {
+			mu.Lock()
+			defer mu.Unlock()
+			logs = append(logs, format)
+		},
+	}, &logs
+}
+
+func taskApproval(workspace string) Event {
+	return Event{WorkspaceID: workspace, Key: TaskEventKey("t1", "plan_approval", "event-7"), Category: CategoryApprovals,
+		SubjectType: SubjectTask, SubjectID: "t1", Title: "Add a thing", Summary: "A plan waits for your approval.", TargetPath: TaskPath(workspace, "t1")}
+}
+
+func savedPrefs(mode map[string]string, scope string, overrides map[string]string) store.NotificationPreferences {
+	return store.NotificationPreferences{Version: 1, Categories: mode, DefaultTaskScope: scope, DigestCadence: CadenceHourly, DigestUTCHour: 0, WorkspaceTaskScopes: overrides}
+}
+
+func allModes(mode string) map[string]string {
+	out := map[string]string{}
+	for _, category := range Categories {
+		out[category] = mode
+	}
+	return out
+}
+
+func TestNotifyRoutingTable(t *testing.T) {
+	cases := []struct {
+		label     string
+		setup     func(*fakeStore)
+		event     func() Event
+		immediate int
+		digest    int
+	}{
+		{"unsaved operator gets an immediate approval", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return taskApproval("ws") }, 1, 0},
+		{"unsaved viewer gets nothing", func(st *fakeStore) { st.member("ws", "v", "v@example.test", core.WorkspaceRoleViewer) }, func() Event { return taskApproval("ws") }, 0, 0},
+		{"unsaved operator gets feedback in the digest", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
+			return FeedbackReportEvent("ws", "rpt-1", false)
+		}, 0, 1},
+		{"unsaved operator gets no completion", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
+			e := taskApproval("ws")
+			e.Category = CategoryCompletions
+			return e
+		}, 0, 0},
+		{"saved digest overrides the role default", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(ModeDigest), ScopeAll, nil)
+		}, func() Event { return taskApproval("ws") }, 0, 1},
+		{"saved off sends nothing", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(ModeOff), ScopeAll, nil)
+		}, func() Event { return taskApproval("ws") }, 0, 0},
+		{"the actor is suppressed", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
+			e := taskApproval("ws")
+			e.ActorUserID = "op"
+			return e
+		}, 0, 0},
+		{"another actor does not suppress", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
+			e := taskApproval("ws")
+			e.ActorUserID = "someone-else"
+			return e
+		}, 1, 0},
+		{"assigned_to_me drops a task of another assignee", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+		}, func() Event {
+			e := taskApproval("ws")
+			e.TaskAssignee = "other"
+			return e
+		}, 0, 0},
+		{"assigned_to_me keeps the person's own task", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+		}, func() Event {
+			e := taskApproval("ws")
+			e.TaskAssignee = "op"
+			return e
+		}, 1, 0},
+		{"a workspace override to all beats the default scope", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, map[string]string{"ws": ScopeAll})
+		}, func() Event { return taskApproval("ws") }, 1, 0},
+		{"assigned_to_me never filters a proposal", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+		}, func() Event {
+			e, _ := DecisionProposalEvent("ws", core.Decision{ID: "DEC-9", Status: core.DecisionProposed}, "")
+			return e
+		}, 1, 0},
+		{"assigned_to_me never filters feedback", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+		}, func() Event { return FeedbackReportEvent("ws", "rpt-2", true) }, 1, 0},
+		{"a deactivated account is not routed", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.inactive["op"] = true
+		}, func() Event { return taskApproval("ws") }, 0, 0},
+		{"a member of another workspace is not routed", func(st *fakeStore) { st.member("other", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return taskApproval("ws") }, 0, 0},
+		{"an unknown category routes nothing", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
+			e := taskApproval("ws")
+			e.Category = "unknown"
+			return e
+		}, 0, 0},
+	}
+	for _, c := range cases {
+		st, q := newFakeStore(), &fakeQueue{}
+		c.setup(st)
+		service, _ := newTestService(st, q)
+		service.Notify(t.Context(), c.event())
+		if got := len(q.ofKind("email_send")); got != c.immediate {
+			t.Errorf("%s: immediate emails = %d, want %d", c.label, got, c.immediate)
+		}
+		if got := len(st.entries); got != c.digest {
+			t.Errorf("%s: digest entries = %d, want %d", c.label, got, c.digest)
+		}
+		if got := len(q.ofKind("notification_digest")); got != c.digest {
+			t.Errorf("%s: digest jobs = %d, want %d", c.label, got, c.digest)
+		}
+	}
+}
+
+func TestNotifyDisabledOrNilMakesNoStoreCall(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+	service, _ := newTestService(st, q)
+	service.MailEnabled = false
+	service.Notify(t.Context(), taskApproval("ws"))
+	ctx, done := service.WatchTasks(t.Context(), "t1")
+	done(nil)
+	if err := service.FlushDigest(ctx, "ws", queue.NotificationDigestArgs{WorkspaceID: "ws", UserID: "op", WindowKey: "w"}); err != nil {
+		t.Fatalf("disabled flush returned an error")
+	}
+	var nilService *Service
+	nilService.Notify(t.Context(), taskApproval("ws"))
+	_, nilDone := nilService.WatchTasks(t.Context(), "t1")
+	nilDone(nil)
+	if err := nilService.FlushDigest(t.Context(), "ws", queue.NotificationDigestArgs{}); err != nil {
+		t.Fatalf("nil flush returned an error")
+	}
+	if st.count() != 0 || len(q.jobs) != 0 {
+		t.Fatalf("disabled mail made %d store calls and %d enqueues, want 0 and 0", st.count(), len(q.jobs))
+	}
+}
+
+func TestNotifyImmediateEmailJob(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+	service, _ := newTestService(st, q)
+	event := taskApproval("ws")
+	service.Notify(t.Context(), event)
+	service.Notify(t.Context(), event)
+	jobs := q.ofKind("email_send")
+	if len(jobs) != 1 {
+		t.Fatalf("immediate jobs while active = %d, want 1", len(jobs))
+	}
+	args := jobs[0].args.(queue.EmailSendArgs)
+	wantKey := "notif:ws:" + event.Key + ":op"
+	if jobs[0].key != wantKey || args.IdempotencyKey != wantKey {
+		t.Fatalf("immediate key does not follow notif:<workspace>:<event_key>:<user_id>")
+	}
+	if args.RecipientUserID != "op" || !slices.Equal(args.RecipientWorkspaceIDs, []string{"ws"}) || jobs[0].maxAttempts != queue.EmailSendMaxAttempts || !jobs[0].scheduledAt.IsZero() {
+		t.Fatalf("immediate job does not name its person, workspace, and attempt limit")
+	}
+	if !strings.Contains(args.Text, "https://conveyor.example.test/w/ws/tasks/t1") || !strings.Contains(args.Text, "Name of ws") || !strings.Contains(args.Text, "/w/ws/settings") {
+		t.Fatalf("immediate text holds no workspace name, subject link, or Settings link")
+	}
+	// After the job finished, a hook that runs again enqueues the same key
+	// again; the provider key drops the duplicate (invariant 8).
+	q.complete()
+	service.Notify(t.Context(), event)
+	if again := q.ofKind("email_send"); len(again) != 2 || again[1].key != wantKey {
+		t.Fatalf("a replay after completion did not enqueue the same key once more")
+	}
+}
+
+func TestNotifyDigestEntryAndDeadlineJob(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+	st.prefs["op"] = savedPrefs(allModes(ModeDigest), ScopeAll, nil)
+	service, _ := newTestService(st, q)
+	event := taskApproval("ws")
+	service.Notify(t.Context(), event)
+	service.Notify(t.Context(), event)
+	if len(st.entries) != 1 {
+		t.Fatalf("digest entries = %d, want 1 for one occurrence", len(st.entries))
+	}
+	jobs := q.ofKind("notification_digest")
+	if len(jobs) != 1 {
+		t.Fatalf("digest jobs = %d, want 1: a duplicate entry schedules nothing", len(jobs))
+	}
+	entry := st.entries[0]
+	wantDeadline := time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)
+	if !entry.DeliverAfter.Equal(wantDeadline) || !jobs[0].scheduledAt.Equal(wantDeadline) {
+		t.Fatalf("hourly digest deadline is not the next UTC hour")
+	}
+	args := jobs[0].args.(queue.NotificationDigestArgs)
+	if args.UserID != "op" || args.WorkspaceID != "ws" || jobs[0].key != args.UniqueKey() || !strings.HasPrefix(args.WindowKey, "hourly@") || !args.DeliverAfter.Equal(wantDeadline) {
+		t.Fatalf("digest job does not carry the person, workspace, window, and deadline")
+	}
+	if entry.SourceEventKey != "ws:"+event.Key || entry.TargetPath != event.TargetPath || entry.Category != CategoryApprovals {
+		t.Fatalf("digest entry does not keep the occurrence key, target, and category")
+	}
+}
+
+func TestNotifyFailuresAreLoggedAndIsolated(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{err: errors.New("queue down")}
+	st.member("ws", "a", "a@example.test", core.WorkspaceRoleOperator)
+	st.member("ws", "b", "b@example.test", core.WorkspaceRoleOperator)
+	service, logs := newTestService(st, q)
+	service.Notify(t.Context(), taskApproval("ws"))
+	if len(*logs) != 2 {
+		t.Fatalf("log lines = %d, want one per failed recipient", len(*logs))
+	}
+	st.insertErr = errors.New("insert failed")
+	st.prefs["a"] = savedPrefs(allModes(ModeDigest), ScopeAll, nil)
+	q.err = nil
+	service.Notify(t.Context(), taskApproval("ws"))
+	if len(q.ofKind("email_send")) != 1 {
+		t.Fatalf("a digest write failure for one person stopped another person's email")
+	}
+}
+
+func TestCheckRecipientTable(t *testing.T) {
+	st := newFakeStore()
+	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+	st.member("ws2", "op", "op@example.test", core.WorkspaceRoleViewer)
+	st.member("ws", "gone", "gone@example.test", core.WorkspaceRoleOperator)
+	st.inactive["gone"] = true
+	service, _ := newTestService(st, &fakeQueue{})
+	cases := []struct {
+		label      string
+		user       string
+		workspaces []string
+		want       bool
+	}{
+		{"active member", "op", []string{"ws"}, true},
+		{"every named workspace viewable", "op", []string{"ws", "ws2"}, true},
+		{"one workspace removed", "op", []string{"ws", "ws3"}, false},
+		{"deactivated account", "gone", []string{"ws"}, false},
+		{"no person", "", []string{"ws"}, false},
+		{"no workspace and active", "op", nil, true},
+		{"no workspace and deactivated", "gone", nil, false},
+	}
+	for _, c := range cases {
+		got, err := service.CheckRecipient(t.Context(), c.user, c.workspaces)
+		if err != nil || got != c.want {
+			t.Errorf("%s: allowed=%v err=%v, want %v", c.label, got, err != nil, c.want)
+		}
+	}
+	st.identityErr = errors.New("read failed")
+	if _, err := service.CheckRecipient(t.Context(), "op", []string{"ws"}); err == nil {
+		t.Fatalf("a failed read did not return an error")
+	}
+}
+
+func TestPersonActorTable(t *testing.T) {
+	cases := []struct {
+		id   string
+		role core.ActorRole
+		want string
+	}{
+		{"user:usr_1", core.ActorHuman, "usr_1"},
+		{" user:usr_1 ", core.ActorHuman, "usr_1"},
+		{"usr_1", core.ActorHuman, ""},
+		{"user:", core.ActorHuman, ""},
+		{"user:a:b", core.ActorHuman, ""},
+		{"agent:cred_1", core.ActorAgent, ""},
+		{"user:usr_1", core.ActorAgent, ""},
+		{"system:notifications", core.ActorSystem, ""},
+		{"user:usr_1", core.ActorSystem, ""},
+		{"worker:w1", core.ActorRunner, ""},
+		{"", core.ActorHuman, ""},
+	}
+	for _, c := range cases {
+		if got := PersonActor(c.id, c.role); got != c.want {
+			t.Errorf("PersonActor(%q, %q) = %q, want %q", c.id, c.role, got, c.want)
+		}
+	}
+}
