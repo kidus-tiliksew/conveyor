@@ -131,10 +131,25 @@ operator acts, Change plan state and Attach plan, to members with
 ## Crates
 
 A crate groups tasks of one workspace for tracking and reporting. It has a
-name, an optional target date, a list of declared requirements, and a state of
-`open` or `closed`. A crate is not authority. No dispatch, claim, gate, review,
-merge, next action, or lineage reads it, so a crate changes no task's delivery
-(`req-crates` REQ-4; DEC-141; `component-crates`).
+name, an optional target date, an optional `branch`, a list of declared
+requirements, and a state of `open` or `closed`. A crate is not authority, and
+it changes no gate, plan state, review, next action, or queue order
+(`req-crates` REQ-4; DEC-141; `component-crates`). When `branch` is set, it
+participates in three branch-delivery steps (`req-crates` AC-7, AC-8;
+DEC-155(7)–(8)):
+
+- **Default base branch at intake.** Creating a task in an open crate with a
+  `branch` defaults an omitted `base_branch` to the crate's `branch`. An
+  explicit `base_branch` is kept, and editing or clearing `branch` never
+  changes existing tasks.
+- **Branch creation at implement claim.** Before committing an `implement`
+  claim for a task whose `base_branch` equals its crate's `branch`, Conveyor
+  ensures that branch exists on GitHub (creating it from the repository's base
+  branch with the workspace GitHub App). A forge failure refuses the claim
+  without side effects and leaves the order queued.
+- **Merged branch-deletion exemption.** When `delete_merged_task_branch` is on,
+  Conveyor never deletes any open or closed crate's branch (see
+  [Merged branch deletion](github-lifecycle.md#merged-branch-deletion)).
 
 A task belongs to one crate or to none. Its membership changes only at
 creation or by a membership act of a person with `create_tasks`:
@@ -143,11 +158,13 @@ creation or by a membership act of a person with `create_tasks`:
   workspace. The server checks it in the transaction that creates the task. A
   missing crate, or a crate of another workspace, answers 404 `crate_not_found`.
   A closed crate answers 409 `crate_closed`. Both name the crate and record no
-  task. A crate attaches no requirement by itself: the task gets only the
-  `requirement_ids` that its request names. An idempotent retry, a request
-  that repeats the multipart form's `idempotency_key`, compares `crate_id`
-  with the request that created the task. A different value is a conflict,
-  also after the task moves to another crate.
+  task. When the crate has a `branch` and `base_branch` is omitted, the task's
+  `base_branch` defaults to the crate's `branch`. A crate attaches no
+  requirement by itself: the task gets only the `requirement_ids` that its
+  request names. An idempotent retry, a request that repeats the multipart
+  form's `idempotency_key`, compares `crate_id` with the request that created
+  the task. A different value is a conflict, also after the task moves to
+  another crate.
 - **Join.** `PUT /v1/tasks/{id}/crate` with `crate_id` moves the task into an
   open crate. The task leaves the crate it was in. A closed crate answers 409
   `crate_closed`.
@@ -167,9 +184,13 @@ and the MCP tools that return a task. Two places carry no `crate`: the task
 in a work order's context, because a crate reaches an order only through the
 order's own crate context, and a task reference inside another record, such as
 a dependency, a child, a requirement's serving task, or a row on the crate
-page. The `crate` filter on
-`GET /v1/tasks` and `GET /v1/activity` selects the members of one crate by
-its ID, and it works with the other filters before paging and totals.
+page. The `crate` filter on `GET /v1/tasks` and `GET /v1/activity` selects the
+members of one crate by its ID, and it works with the other filters before
+paging and totals. On `GET /v1/tasks`, `no_crate=true` selects tasks that
+belong to no crate (`no_crate=false` leaves the filter off); repeating
+`no_crate`, passing another value, or combining `no_crate=true` with `crate`
+answers 400 (with JSON `invalid_input` when combined with `crate`). The
+dashboard Crates page shows those uncrated tasks under its Independent tab.
 
 The crate routes are in the workspace group. A read needs `view_workspace`,
 and a change needs `create_tasks`:
@@ -177,9 +198,9 @@ and a change needs `create_tasks`:
 | Route | Request and response |
 | --- | --- |
 | `GET /v1/crates` | `state` is `open` (the default), `closed`, or `all`. A list of crate rows, ordered by target date with the soonest first, then crates with no date, then name, then ID |
-| `POST /v1/crates` | `name`, and optional `target_date` and `requirement_ids`. 201 with the crate row |
+| `POST /v1/crates` | `name`, and optional `target_date`, `branch`, and `requirement_ids`. 201 with the crate row |
 | `GET /v1/crates/{id}` | The crate row with `requirements`, `undeclared_requirements`, and `tasks` |
-| `PATCH /v1/crates/{id}` | Any of `name`, `target_date`, `requirement_ids`, and `state`. A `target_date` of `null` removes the date. The crate row |
+| `PATCH /v1/crates/{id}` | Any of `name`, `target_date`, `branch`, `requirement_ids`, and `state`. A `target_date` or `branch` of `null` removes that field. The crate row |
 | `GET /v1/crates/{id}/activity` | `limit` (1 to 200, default 50) and `cursor`. `events`, newest first, and `next_cursor` when more remain |
 | `GET /v1/crates/{id}/insight` | The insight view: where each member is, its branch history, the branch lanes, the delivery numbers, and `span`, with `start` at the first member's creation and `end` at the read |
 | `GET /v1/crates/{id}/briefing` | The briefing view: `briefing` (null, or the stored `headline`, `account`, `look_first`, `model`, `generated_at`, `generated_by`, and `current`), the live `fingerprint`, and `can_generate`. This read never calls the model |
@@ -187,10 +208,10 @@ and a change needs `create_tasks`:
 | `PUT /v1/tasks/{id}/crate` | `crate_id`. The task with its crate |
 | `DELETE /v1/tasks/{id}/crate` | The task with no crate |
 
-A crate row has `id`, `name`, `target_date`, `state`, `shipped`, `created_by`,
-`created_at`, `closed_at`, `open_task_count`, `merged_task_count`, and
-`total_task_count`. The server makes the ID, in the form
-`crate-<yymmdd>-<6 hex>`. The counts follow these rules:
+A crate row has `id`, `name`, `target_date`, `branch`, `state`, `shipped`,
+`created_by`, `created_at`, `closed_at`, `open_task_count`,
+`merged_task_count`, and `total_task_count`. The server makes the ID, in the
+form `crate-<yymmdd>-<6 hex>`. The counts follow these rules:
 
 - `total_task_count` counts the member tasks.
 - `merged_task_count` counts the members in state `merged`.
@@ -230,11 +251,14 @@ the target date, and `null` without both dates. `replay` holds each change of
 a member's phase or station from the first member's creation to the read time.
 
 A name is 1 to 120 characters after the server removes the spaces at each end.
-A target date is a calendar date written `YYYY-MM-DD`, or `null`. Each declared
-requirement must be a confirmed requirement of the workspace that is not
-archived. A change to the declared list replaces the whole list and changes no
-task's context attachments. Closing and reopening a crate change only its
-state, so a reopened crate has the same members. A crate cannot be deleted.
+A target date is a calendar date written `YYYY-MM-DD`, or `null`. A `branch` is
+a legal Git branch name after trimming spaces, or `null`, and must not equal
+any configured repository base branch of the workspace; editing or clearing
+`branch` changes no existing task's `base_branch`. Each declared requirement
+must be a confirmed requirement of the workspace that is not archived. A change
+to the declared list replaces the whole list and changes no task's context
+attachments. Closing and reopening a crate change only its state, so a reopened
+crate has the same members. A crate cannot be deleted.
 
 Each crate change records one workspace event, `crate.created`,
 `crate.updated`, `crate.closed`, or `crate.reopened`. The event names the
@@ -247,6 +271,8 @@ records nothing. The refusals are:
 - 404 `crate_not_found` with the `crate_id`. A crate of another workspace
   answers the same.
 - 409 `crate_closed` with the `crate_id`.
+- 503 `unavailable` when workspace configuration cannot be read while checking
+  a `branch` against configured repository base branches.
 
 ## Ordering, blocking, and eligibility
 
