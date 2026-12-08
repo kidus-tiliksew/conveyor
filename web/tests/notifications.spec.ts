@@ -102,6 +102,23 @@ async function backgroundRead(page: Page) {
   await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
 }
 
+/**
+ * Counts the card's save-settled events in the page: the card sends one after
+ * each save's success or refusal handler has finished. Call it once after the
+ * first page load. The count lasts through in-page navigation.
+ */
+async function watchSaveSettled(page: Page) {
+  await page.evaluate(() => {
+    const counted = window as unknown as { saveSettled: number }
+    counted.saveSettled = 0
+    window.addEventListener('conveyor:notification-save-settled', () => {
+      counted.saveSettled++
+    })
+  })
+}
+
+const settledMarks = (page: Page) => page.evaluate(() => (window as unknown as { saveSettled: number }).saveSettled)
+
 const primaryLink = (page: Page, name: string) =>
   page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name, exact: true })
 
@@ -230,6 +247,7 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
 test('saves the whole set with the read version and keeps the draft through refused saves', async ({ page }) => {
   const state = await serveNotifications(page, projection())
   await page.goto('/w/demo/settings')
+  await watchSaveSettled(page)
   await expect(field(page, 'Approvals')).toHaveValue('immediate')
 
   await field(page, 'Approvals').selectOption('digest')
@@ -436,11 +454,9 @@ test('saves the whole set with the read version and keeps the draft through refu
   // A completion barrier for B's save: the card marks each save after its
   // success or refusal handler has finished, so C is checked only after B's
   // handler ran.
-  const settledMarks = () =>
-    page.evaluate(() => performance.getEntriesByName('conveyor:notification-save-settled').length)
-  const settledBefore = await settledMarks()
+  const settledBefore = await settledMarks(page)
   heldSave.open()
-  await expect.poll(settledMarks).toBe(settledBefore + 1)
+  await expect.poll(() => settledMarks(page)).toBe(settledBefore + 1)
   await expect(page.getByText('Your notification settings are saved.')).toHaveCount(0)
   await expect(field(page, 'Completions')).toHaveValue('off')
   state.puts.push({ status: 428, json: { error: 'if_match_required', message: 'server text' } })
@@ -458,6 +474,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await page.clock.install()
   const state = await serveNotifications(page, savedProjection(3))
   await page.goto('/w/demo/settings')
+  await watchSaveSettled(page)
   await expect(field(page, 'Approvals')).toHaveValue('immediate')
 
   await field(page, 'Approvals').selectOption('digest')
@@ -742,6 +759,55 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await page.getByRole('button', { name: 'Remove unavailable edits' }).click()
   await expect(invalidNotice).toHaveCount(0)
   await expect(saveButton(page)).toBeEnabled()
+
+  // A same-version save reply does not bring back a workspace that a later
+  // read removed. Version 9 lists Beta with a saved override again. The save
+  // of the remaining Completions edit commits version 10, and its held reply
+  // still lists Beta, because the server took its workspace view before the
+  // write. Meanwhile access to Beta ends, and a background read publishes
+  // version 10 without Beta. When the reply arrives, the save completes, and
+  // the later read's workspace facts stay.
+  const withBeta = {
+    workspaces: [
+      { id: 'alpha', name: 'Alpha', role: 'operator', effective_categories: roleDefaults },
+      { id: 'beta', name: 'Beta', role: 'viewer', effective_categories: allOff },
+    ],
+    workspace_task_scopes: { beta: 'assigned_to_me' },
+  }
+  state.current = { ...savedAgain, ...withBeta }
+  await backgroundRead(page)
+  await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
+  const committed = { ...savedAgain, version: 10, categories: { ...savedAgain.categories, completions: 'off' } }
+  const heldReply = gate()
+  state.puts.push({ status: 200, json: { ...committed, ...withBeta }, wait: heldReply.opened })
+  const marksBeforeSave = await settledMarks(page)
+  await saveButton(page).click()
+  await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
+  await expect.poll(() => state.sent.length).toBe(7)
+  expect(state.sent[6].headers()['if-match']).toBe('"9"')
+  expect(state.sent[6].postDataJSON().workspace_task_scopes).toEqual({ beta: 'assigned_to_me' })
+  state.current = { ...committed, workspace_task_scopes: {} }
+  const servedBeforeLoss = state.served
+  await backgroundRead(page)
+  await expect.poll(() => state.served).toBeGreaterThan(servedBeforeLoss)
+  await expect(field(page, 'Beta')).toHaveCount(0)
+  heldReply.open()
+  await expect.poll(() => settledMarks(page)).toBe(marksBeforeSave + 1)
+  await expect(page.getByText('Your notification settings are saved.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Discard changes' })).toHaveCount(0)
+  await expect(field(page, 'Beta')).toHaveCount(0)
+  await expect(field(page, 'Completions')).toHaveValue('off')
+  // The next unrelated edit sends version 10 and no override for Beta.
+  state.puts.push({
+    status: 200,
+    json: { ...committed, version: 11, categories: { ...committed.categories, proposals: 'digest' } },
+  })
+  await field(page, 'Proposals').selectOption('digest')
+  await saveButton(page).click()
+  await expect.poll(() => state.sent.length).toBe(8)
+  expect(state.sent[7].headers()['if-match']).toBe('"10"')
+  expect(state.sent[7].postDataJSON().workspace_task_scopes).toEqual({})
+  await expect(page.getByText('Your notification settings are saved.')).toBeVisible()
 })
 
 // The visual check of the changed Settings screen at 375 px and a desktop

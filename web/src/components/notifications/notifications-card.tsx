@@ -42,7 +42,16 @@ type Draft = { base: NotificationPreferences; edits: Map<FieldKey, FieldValue> }
 // and so do the draft and its base, so a card that mounts while the save runs
 // can take the person's edits back if the save is refused (the plan: "Keep the
 // exact submitted payload and version with the pending mutation").
-type Sent = { id: number; update: NotificationPreferencesUpdate; version: number; session: unknown; draft: Draft }
+type Sent = {
+  id: number
+  update: NotificationPreferencesUpdate
+  version: number
+  session: unknown
+  draft: Draft
+  // The publication order when the save started. A same-version reply does
+  // not replace a projection that a later read published after that point.
+  orderAtStart: number
+}
 type Status = { text: string; failed: boolean } | null
 // The read that follows a 412. Only a read that started after the refusal,
 // is not older than S, and answers a version past the refused one unlocks
@@ -169,10 +178,11 @@ const saveMutationKey = ['notification-preferences-save'] as const
 // order marker, not elapsed time, decides (the plan: "Accept updated
 // workspace and mail metadata at the same version").
 let publicationOrder = 0
-// The performance mark that a save adds after its success or refusal
-// handler has finished. Only the smoke test reads it, to wait for the old
-// save of an earlier sign-in before it checks the next account.
-const saveSettledMark = 'conveyor:notification-save-settled'
+// The window event that a save sends after its success or refusal handler
+// has finished. Only the smoke test reads it, to wait for a save's handler
+// before it checks what the handler left. A window event, not a performance
+// mark, because the test's fake clock replaces performance.mark.
+const saveSettledEvent = 'conveyor:notification-save-settled'
 
 export function NotificationsCard() {
   const id = useId()
@@ -348,8 +358,18 @@ export function NotificationsCard() {
       // it before the saved set goes in the cache.
       await queryClient.cancelQueries({ queryKey, exact: true })
       if (cacheSession() !== sent.session) return
-      publicationOrder++
-      queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, saved))
+      // The save is complete either way. At the same version, a usable
+      // publication made after the save started came from a later read, so
+      // its workspace and mail facts win over the reply's, which the server
+      // took before its write (the plan: "Accept updated workspace and mail
+      // metadata at the same version" and "Do not send override keys absent
+      // from the latest accessible workspace list").
+      const cached = queryClient.getQueryData<NotificationPreferences>(queryKey)
+      const publishedAfterStart = publicationOrder !== sent.orderAtStart
+      if (!cached || saved.version > cached.version || (saved.version === cached.version && !publishedAfterStart)) {
+        publicationOrder++
+        queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, saved))
+      }
       releaseSave(sent)
       save.reset()
       setDraft(null)
@@ -366,7 +386,7 @@ export function NotificationsCard() {
       applyRefusal(cause, sent)
     },
     onSettled: () => {
-      performance.mark(saveSettledMark)
+      window.dispatchEvent(new Event(saveSettledEvent))
     },
   })
 
@@ -511,6 +531,7 @@ export function NotificationsCard() {
       version: server.version,
       session: cacheSession(),
       draft: draft as Draft,
+      orderAtStart: publicationOrder,
     }
     activeSave.current = sent.id
     setStatus(null)
