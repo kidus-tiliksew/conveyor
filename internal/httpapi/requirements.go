@@ -18,6 +18,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -341,6 +342,9 @@ func (s *Server) createRequirement(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), requirementMutationStatus(err))
 		return
 	}
+	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
+		return notifications.RequirementProposalEvent(workspace, requirement.Title, version, actor)
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{"requirement": requirement, "version": version})
 }
 
@@ -351,7 +355,8 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	id := chi.URLParam(r, "id")
-	if _, err := s.Store.GetRequirement(r.Context(), id); err != nil {
+	requirement, err := s.Store.GetRequirement(r.Context(), id)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
@@ -372,6 +377,9 @@ func (s *Server) proposeRequirementVersion(w http.ResponseWriter, r *http.Reques
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
+		return notifications.RequirementProposalEvent(workspace, requirement.Title, version, actor)
+	})
 	writeJSON(w, http.StatusCreated, version)
 }
 

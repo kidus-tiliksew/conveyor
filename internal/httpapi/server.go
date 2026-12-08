@@ -41,6 +41,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/planning"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/releaseinfo"
@@ -180,7 +181,11 @@ type Server struct {
 	StagePreferences store.StagePreferenceStore
 	// Notifications is the backend's notification preference store
 	// (component-operator-notifications).
-	Notifications       store.NotificationStore
+	Notifications store.NotificationStore
+	// Notifier routes committed workspace events to people after the write
+	// returns (component-operator-notifications invariants 13 and 14). Nil
+	// routes nothing.
+	Notifier            *notifications.Router
 	PersonalTokens      store.PersonalAccessTokenStore
 	WorkspaceGitHubApps store.WorkspaceGitHubAppStore
 	GitHubApps          *github.AppClient
@@ -3580,4 +3585,23 @@ func parseCodingWeight(parameters string) (float64, bool) {
 		return 0, false
 	}
 	return weight, true
+}
+
+// notifyProposal routes the proposals event of a write that already
+// returned success. build receives the request's workspace and the person
+// who made the change, and reports false when the stored result is not a
+// new pending proposal. A nil or disabled notifier reads nothing, and no
+// failure reaches the response (component-operator-notifications
+// invariants 11, 13, and 14).
+func (s *Server) notifyProposal(ctx context.Context, build func(workspace, actorUserID string) (notifications.Event, bool)) {
+	if !s.Notifier.Enabled() {
+		return
+	}
+	workspace, ok := store.WorkspaceFromContext(ctx)
+	if !ok {
+		return
+	}
+	if event, ok := build(workspace, notifications.ActorUserID(ctx)); ok {
+		s.Notifier.Notify(context.WithoutCancel(ctx), event)
+	}
 }

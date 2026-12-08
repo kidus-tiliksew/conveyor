@@ -565,7 +565,7 @@ func TestFeedbackInboxConditionalReadSeesALaterEntry(t *testing.T) {
 	// its lifetime.
 	h.server.Changes = nil
 	h.advance(time.Millisecond)
-	if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "conditional", Summary: "Again", Count: 41}}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "conditional", Summary: "Again", Count: 41}}})); err != nil {
 		t.Fatal(err)
 	}
 	if response := conditional(); response.Code != http.StatusNotModified {

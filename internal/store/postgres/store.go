@@ -1116,6 +1116,7 @@ func insertEventWithID(ctx context.Context, q *db.Queries, event core.Event) (in
 	raiseTaskNotice(ctx, q.DB(), event.TaskID)
 	raiseEventDeadline(q.DB(), workspace(ctx), event.Kind, event.Payload, event.At)
 	event.ID, event.At = inserted.ID, inserted.At.Time
+	store.NoteCommittedTaskEvent(ctx, event)
 	projection := store.ProjectLineageEvent(inserted.WorkspaceID, event)
 	for _, link := range projection.Suppresses {
 		if err = q.DeleteLineageLink(ctx, db.DeleteLineageLinkParams{

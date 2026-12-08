@@ -404,6 +404,15 @@ func (s *Service) Verification(ctx context.Context, id, session, token, operatio
 		}
 		return nil, store.ErrVerificationAccess
 	}
+	if command.Kind == store.VerificationSeal {
+		// A seal that asks for a disposition opens
+		// verification_disposition (component-operator-notifications
+		// invariant 13). A replayed seal appends nothing and opens nothing.
+		watched, done := s.watchTasks(ctx, a.TaskID)
+		result, err := backend.ApplyVerification(watched, command)
+		done(err)
+		return result, err
+	}
 	return backend.ApplyVerification(ctx, command)
 }
 

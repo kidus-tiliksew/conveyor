@@ -21,6 +21,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
@@ -368,7 +369,25 @@ func (s *Service) recordClaimFailure(ctx context.Context, id string) {
 	if strings.TrimSpace(id) == "" {
 		return
 	}
-	if _, err := s.Store.RecordWorkOrderClaimFailure(context.WithoutCancel(ctx), id, core.WorkOrderClaimFailureClassBackendOperation, time.Now().UTC()); err != nil {
+	ctx = context.WithoutCancel(ctx)
+	// A recorded claim failure can open stalled (component-operator-
+	// notifications invariant 13). The watch reads the order's task only
+	// when notifications are on.
+	done, taskID := func(error) {}, ""
+	if s.Dispatcher != nil && s.Dispatcher.Notifications.Enabled() {
+		if order, err := s.Store.GetWorkOrder(ctx, id); err == nil {
+			taskID = order.TaskID
+			ctx, done = s.watchTasks(ctx, taskID)
+		}
+	}
+	record, err := s.Store.RecordWorkOrderClaimFailure(ctx, id, core.WorkOrderClaimFailureClassBackendOperation, time.Now().UTC())
+	if err == nil {
+		// No task event records a claim failure, so the record this write
+		// returned identifies the claim-failure stall it can open.
+		notifications.NoteOpening(ctx, taskID, notifications.ClaimFailureOccurrence(record))
+	}
+	done(err)
+	if err != nil {
 		log.Printf("work order %s: record claim failure: %v", id, err)
 	}
 }
@@ -526,14 +545,21 @@ func (s *Service) Recover(ctx context.Context, id, requestID string, suppliedDir
 		// component-work-orders). Generic recovery must not bypass that gate.
 		return core.WorkOrder{}, store.Refusef("work order %s cannot be recovered while task %s awaits the pending plan-revision decision; use the plan-revision decision gate", id, order.TaskID)
 	}
+	// A recovery result or refusal can open stalled (component-operator-
+	// notifications invariant 13).
+	watched, done := s.watchTasks(ctx, order.TaskID)
+	var recovered core.WorkOrder
 	if change := recoveryRefreeze(task, order); change != nil {
-		return taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdRecover, func(lease taskops.TaskLease) (core.WorkOrder, error) {
-			return s.Store.RecoverWorkOrderCommand(ctx, lease, id, requestID, direction, timeout, change)
+		recovered, err = taskops.ExecuteWorkOrder(watched, s.Store, order.TaskID, core.WorkOrderCmdRecover, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			return s.Store.RecoverWorkOrderCommand(watched, lease, id, requestID, direction, timeout, change)
+		})
+	} else {
+		recovered, err = taskops.ExecuteWorkOrder(watched, s.Store, order.TaskID, core.WorkOrderCmdRecover, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			return s.Store.RecoverWorkOrderCommand(watched, lease, id, requestID, direction, timeout)
 		})
 	}
-	return taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdRecover, func(lease taskops.TaskLease) (core.WorkOrder, error) {
-		return s.Store.RecoverWorkOrderCommand(ctx, lease, id, requestID, direction, timeout)
-	})
+	done(err)
+	return recovered, err
 }
 
 func frozenStageTimeout(task core.Task, stage core.Stage) string {
@@ -1711,7 +1737,12 @@ func (s *Service) submitStageDocument(ctx context.Context, id, session string, a
 	// interleave with a submission that already passed its claim check
 	// (component-plan-state invariants 4 and 5).
 	var result map[string]any
-	err = s.Store.WithTaskSideEffectLock(ctx, order.TaskID, func(locked context.Context) error {
+	lockCtx, release := ctx, func() {}
+	if s.Dispatcher != nil {
+		lockCtx, release = s.Dispatcher.Notifications.HoldUntilUnlocked(ctx, order.TaskID)
+	}
+	defer release()
+	err = s.Store.WithTaskSideEffectLock(lockCtx, order.TaskID, func(locked context.Context) error {
 		var submitErr error
 		result, submitErr = s.submitStageDocumentLocked(locked, id, session, apply)
 		return submitErr

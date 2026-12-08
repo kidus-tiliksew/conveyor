@@ -177,26 +177,29 @@ func (s *Store) CheckFeedbackReportRepositories(ctx context.Context, batch store
 // a later holder sees every row this request wrote, and the open count it
 // reads holds until it commits (component-feedback-reports invariants 6 and
 // 8; component-persistence invariant 8).
-func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) error {
+func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) ([]string, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordFeedbackReports")
 	// A request without an actor is refused before any write
 	// (component-persistence, Actor context).
 	if _, err := store.RequireActor(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	prepared, err := store.PrepareFeedbackReports(ctx, s, batch)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ws, err := workspace(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// SingleStore has no CHECK constraint, so the store holds the reference.
 	if prepared.EnvironmentID == "" || prepared.KeyID == "" {
-		return store.ErrInvalidEnvironmentKey
+		return nil, store.ErrInvalidEnvironmentKey
 	}
-	return s.withTx(ctx, func(tx *sql.Tx) error {
+	// Only the try that commits sets created, so a retried transaction
+	// reports the IDs of the reports it stored.
+	var created []string
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		claim, err := claimEnvironments(ctx, tx, ws)
 		if err != nil {
 			return err
@@ -262,6 +265,7 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 			}
 		}
 		plan.ApplyReturns(merges)
+		created = nil
 		for _, change := range plan.Changes {
 			if err := writeFeedbackReport(ctx, tx, ws, change); err != nil {
 				return err
@@ -275,8 +279,16 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 		if err := touchEnvironmentKey(ctx, tx, ws, prepared.KeyID); err != nil {
 			return err
 		}
-		return claim.touchEnvironment(ctx, tx, prepared.EnvironmentID)
+		if err := claim.touchEnvironment(ctx, tx, prepared.EnvironmentID); err != nil {
+			return err
+		}
+		created = store.CreatedFeedbackReportIDs(plan)
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 
 // writeFeedbackReport inserts a new report or writes the members that a

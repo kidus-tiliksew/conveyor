@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -251,7 +252,35 @@ func (d *Dispatcher) Registrations(shutdown *ShutdownMarker) []queue.Registratio
 			// lines and logged error text.
 			HideKeyInLogs: true,
 		},
+		{
+			// One person's scheduled digest flush (component-operator-
+			// notifications invariants 9 and 10). The key, <user_id>:
+			// <window_key>, holds no credential or address, so queue log
+			// lines show it as they show other keys
+			// (component-email-delivery invariant 7 forbids only an API key
+			// or SMTP password in a log line).
+			Kind:   queue.NotificationDigestArgs{}.Kind(),
+			Handle: (&notificationDigestWorker{dispatcher: d}).Work,
+		},
 	}
+}
+
+// notificationDigestWorker runs one scheduled notification_digest job. The
+// workspace comes from the runtime envelope. Job data that does not decode
+// completes the job, because no retry can repair it.
+type notificationDigestWorker struct {
+	dispatcher *Dispatcher
+}
+
+func (w *notificationDigestWorker) Work(ctx context.Context, job queue.Job) error {
+	args, err := queue.DecodeArgs[queue.NotificationDigestArgs](job)
+	// The job's own stream names its key, so data that names another
+	// person or window than the stream it runs on is not valid either.
+	if err != nil || (job.ID != "" && !strings.HasPrefix(job.ID, string(logqueue.StreamFor(args.Kind(), args.UniqueKey()))+"@")) {
+		log.Printf("notification digest not sent: the job data is not valid, so the job completes. workspace=%s", job.WorkspaceID)
+		return nil
+	}
+	return w.dispatcher.Notifications.FlushDigest(ctx, job.WorkspaceID, args)
 }
 
 // QueueRescueThreshold bounds crash recovery above every stage that may

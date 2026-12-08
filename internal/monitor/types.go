@@ -423,6 +423,21 @@ type Service struct {
 	Now              func() time.Time
 	ResolveScope     func(context.Context) (workspace string, enabled bool, repositories map[string]struct{}, err error)
 	RedactionSecrets redact.SecretSource
+	// NotifyDrift receives each drift record that RecordDrift stored fresh,
+	// after that write returns (component-operator-notifications
+	// invariants 13 and 14). A repeated observation of a stored drift is
+	// not fresh and notifies nobody. Nil notifies nobody.
+	NotifyDrift func(ctx context.Context, drift Drift)
+}
+
+// notifyDrift calls the drift hook for a fresh record. The record is already
+// committed, so the hook runs with a context that keeps the request's values
+// but not its cancellation: a client that disconnects after the write does
+// not drop the notification.
+func (s *Service) notifyDrift(ctx context.Context, drift Drift) {
+	if s.NotifyDrift != nil {
+		s.NotifyDrift(context.WithoutCancel(ctx), drift)
+	}
 }
 
 // Status is the full status read: both histories in full, oldest first.
@@ -775,19 +790,24 @@ func withRecoveryTask(observation Observation, taskID string) Observation {
 }
 
 func (s *Service) recordRepositoryDrift(ctx context.Context, observation Observation, taskID string) error {
-	_, fresh, err := s.Store.RecordDrift(ctx, Drift{
+	drift := Drift{
 		ID: observation.Identity(), WorkspaceID: observation.WorkspaceID,
 		Repository: observation.Repository, Kind: observation.Kind,
 		SourceURL: observation.SourceURL, CommitSHA: observation.CommitSHA,
 		RequirementID: observation.RequirementID, TaskID: taskID,
 		DetectedAt: observation.ObservedAt,
-	})
+	}
+	stored, fresh, err := s.Store.RecordDrift(ctx, drift)
 	if err != nil {
 		return err
 	}
 	if !fresh {
 		return nil
 	}
+	if stored.ID != "" {
+		drift = stored
+	}
+	defer s.notifyDrift(ctx, drift)
 	_ = s.Store.AuditMonitor(ctx, "monitor.drift_detected", map[string]any{
 		"drift_id": observation.Identity(), "task_id": taskID,
 		"commit_sha": observation.CommitSHA,
@@ -837,12 +857,17 @@ func (s *Service) recordSystemDesignDrift(ctx context.Context, observation Obser
 		if judgment.CausalEventValid {
 			causalEventID = observation.CausalEventID
 		}
-		_, fresh, recordErr := s.Store.RecordDrift(ctx, Drift{ID: id, WorkspaceID: observation.WorkspaceID, Repository: observation.Repository, Kind: observation.Kind, SourceURL: observation.SourceURL, CommitSHA: observation.CommitSHA, SystemDesignID: design.ID, SystemDesignVersion: design.Version, CausalEventID: causalEventID, MatchingPaths: match.MatchingPaths, TaskID: taskID, DetectedAt: observation.ObservedAt})
+		drift := Drift{ID: id, WorkspaceID: observation.WorkspaceID, Repository: observation.Repository, Kind: observation.Kind, SourceURL: observation.SourceURL, CommitSHA: observation.CommitSHA, SystemDesignID: design.ID, SystemDesignVersion: design.Version, CausalEventID: causalEventID, MatchingPaths: match.MatchingPaths, TaskID: taskID, DetectedAt: observation.ObservedAt}
+		stored, fresh, recordErr := s.Store.RecordDrift(ctx, drift)
 		if recordErr != nil {
 			return recordErr
 		}
 		if fresh {
 			_ = s.Store.AuditMonitor(ctx, "system_design.drift_detected", map[string]any{"drift_id": id, "document_id": design.ID, "version": design.Version, "causal_event_id": causalEventID, "matching_paths": match.MatchingPaths})
+			if stored.ID != "" {
+				drift = stored
+			}
+			s.notifyDrift(ctx, drift)
 		}
 	}
 	return nil

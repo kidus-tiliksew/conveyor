@@ -187,7 +187,7 @@ func (f *fixReportsFixture) entryWithSummary(key string, count int64, summary st
 	}
 	batch := store.FeedbackReportBatch{EnvironmentID: f.env.ID, KeyID: f.keyID, ArrivedAt: time.Now().UTC(),
 		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: key, Summary: summary, Service: "api", Count: count}}}
-	if err := f.st.RecordFeedbackReports(f.ctx, batch); err != nil {
+	if err := ingestErr(f.st.RecordFeedbackReports(f.ctx, batch)); err != nil {
 		f.t.Fatal(err)
 	}
 }
@@ -801,3 +801,7 @@ func TestWorkOrderFixReportsReviewNoteOnlyWithReports(t *testing.T) {
 		t.Fatalf("after the report moved to another fix task the review prompt differs from the prompt without reports:\nwithout %q\nagain   %q", without.RolePrompt, again.RolePrompt)
 	}
 }
+
+// ingestErr keeps the error of a report ingest write and drops the created
+// report IDs, which these callers do not read.
+func ingestErr(_ []string, err error) error { return err }

@@ -191,7 +191,7 @@ func runReplyMessageWrite(t *testing.T, x Fixture) {
 	env := newFeedbackEnvironment(t, x, "Production", "watcher")
 	entry := reportEntry("long")
 	entry.Summary = strings.Repeat("w", 1001)
-	if err := x.Backend.RecordFeedbackReports(x.Context, env.reportBatch(0, entry)); !errors.As(err, new(*store.FeedbackFieldError)) {
+	if err := ingestErr(x.Backend.RecordFeedbackReports(x.Context, env.reportBatch(0, entry))); !errors.As(err, new(*store.FeedbackFieldError)) {
 		t.Fatalf("a watcher entry of 1,001 characters = %v, want a field refusal", err)
 	}
 }

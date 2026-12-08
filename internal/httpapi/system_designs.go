@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -223,6 +224,9 @@ func (s *Server) createSystemDesign(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), systemDesignMutationStatus(err))
 		return
 	}
+	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
+		return notifications.SystemDesignProposalEvent(workspace, document.Title, version, actor)
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{"document": document, "version": version})
 }
 func (s *Server) proposeSystemDesignVersion(w http.ResponseWriter, r *http.Request) {
@@ -249,6 +253,13 @@ func (s *Server) proposeSystemDesignVersion(w http.ResponseWriter, r *http.Reque
 		http.Error(w, err.Error(), systemDesignMutationStatus(err))
 		return
 	}
+	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
+		title := version.DocumentID
+		if document, getErr := s.Store.GetSystemDesign(r.Context(), version.DocumentID); getErr == nil {
+			title = document.Title
+		}
+		return notifications.SystemDesignProposalEvent(workspace, title, version, actor)
+	})
 	writeJSON(w, http.StatusCreated, version)
 }
 func (s *Server) confirmSystemDesignVersion(w http.ResponseWriter, r *http.Request) {
@@ -428,6 +439,9 @@ func (s *Server) proposeDecision(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), systemDesignMutationStatus(err))
 		return
 	}
+	s.notifyProposal(r.Context(), func(workspace, actor string) (notifications.Event, bool) {
+		return notifications.DecisionProposalEvent(workspace, item, actor)
+	})
 	writeJSON(w, http.StatusCreated, item)
 }
 func (s *Server) confirmDecision(w http.ResponseWriter, r *http.Request) {

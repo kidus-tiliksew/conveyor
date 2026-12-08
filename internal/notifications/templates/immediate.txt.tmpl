@@ -1,0 +1,15 @@
+{{.Summary}}
+
+Workspace: {{.WorkspaceName}}
+Item: {{.Title}}
+{{- if .SubjectURL}}
+
+Open it in Conveyor:
+{{.SubjectURL}}
+{{- end}}
+
+You get this email because of your notification settings in Conveyor.
+{{- if .SettingsURL}}
+To change these emails, go to Settings:
+{{.SettingsURL}}
+{{- end}}

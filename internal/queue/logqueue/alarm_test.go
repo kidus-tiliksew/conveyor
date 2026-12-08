@@ -730,3 +730,91 @@ func TestAlarmRunsAScheduledFirstRunOnTimeAndStaysQuiet(t *testing.T) {
 		})
 	}
 }
+
+// TestAlarmWakesTheNotificationDigestAtItsDeadline: a notification_digest
+// job enqueued for its digest deadline folds as scheduled under its
+// <user_id>:<window_key> stream, its identity decodes from its own data, and
+// the alarm runs it once at the deadline with no deadline read or tail while
+// it waits (component-operator-notifications, Public surfaces, invariant 10;
+// req-operator-notifications AC-3.4; req-quiet-idle-runtime AC-2.4).
+func TestAlarmWakesTheNotificationDigestAtItsDeadline(t *testing.T) {
+	hub := changes.NewHub()
+	log := &countingLog{NotifyingLog: Notify(notifyingLog().Store, hub)}
+	var reads atomic.Int32
+	type digestRun struct {
+		args queue.NotificationDigestArgs
+		at   time.Time
+	}
+	started := make(chan digestRun, 2)
+	rt := NewRuntime(log, Options{
+		Workspaces: []string{"ws"},
+		Deadlines: func(context.Context, string, time.Time) (time.Time, bool, error) {
+			reads.Add(1)
+			return time.Time{}, false, nil
+		},
+	})
+	rt.Register(queue.Registration{Kind: queue.NotificationDigestArgs{}.Kind(), Handle: func(_ context.Context, job queue.Job) error {
+		args, err := queue.DecodeArgs[queue.NotificationDigestArgs](job)
+		if err != nil {
+			t.Error("digest job data did not decode")
+		}
+		started <- digestRun{args: args, at: time.Now().UTC()}
+		return nil
+	}})
+	ctx := context.Background()
+	if err := rt.Start(ctx); err != nil {
+		t.Fatal("this step returned an error")
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = rt.StopAndCancel(stopCtx)
+	})
+	deadline := time.Now().Add(alarmBudget)
+	for reads.Load() == 0 || log.tails.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the runtime did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	now := time.Now().UTC()
+	due := now.Add(1500 * time.Millisecond)
+	args := queue.NotificationDigestArgs{WorkspaceID: "ws", UserID: "usr_1", WindowKey: "hourly@2026-12-08T11Z", DeliverAfter: due}
+	if inserted, err := EnqueueAt(ctx, log, "ws", args.Kind(), args.UniqueKey(), args, 5, now, due); err != nil || !inserted {
+		t.Fatalf("inserted=%t err=%t", inserted, err != nil)
+	}
+	job, err := Load(ctx, log, "ws", StreamFor("notification_digest", "usr_1:hourly@2026-12-08T11Z"))
+	if err != nil || job.State != StateScheduled || job.ScheduledAt.Before(due) {
+		t.Fatalf("state=%s, want scheduled at the digest deadline", job.State)
+	}
+	if workspace, key, ok := queue.Identity(args.Kind(), job.Args); !ok || workspace != "ws" || key != args.UniqueKey() {
+		t.Fatal("the digest job identity does not decode from its data")
+	}
+	waitTarget(t, rt, job.ScheduledAt)
+	tails, deadlineReads := log.tails.Load(), reads.Load()
+	time.Sleep(time.Until(job.ScheduledAt.Add(-200 * time.Millisecond)))
+	select {
+	case <-started:
+		t.Fatal("the digest job ran before its deadline")
+	default:
+	}
+	if log.tails.Load() != tails || reads.Load() != deadlineReads {
+		t.Fatal("the waiting runtime tailed or read deadlines while the digest waited")
+	}
+	select {
+	case got := <-started:
+		if got.args.UserID != "usr_1" || !got.args.DeliverAfter.Equal(due) {
+			t.Fatal("the digest job ran with other data")
+		}
+		// The handler starts at or after the scheduled first run, and within
+		// the alarm budget of it.
+		within(t, "digest job", job.ScheduledAt, got.at)
+	case <-time.After(alarmBudget + time.Second):
+		t.Fatal("the digest job never ran")
+	}
+	select {
+	case <-started:
+		t.Fatal("the digest job ran twice")
+	case <-time.After(200 * time.Millisecond):
+	}
+}

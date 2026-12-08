@@ -71,7 +71,7 @@ func (e feedbackEnvironment) reportBatch(arrival time.Duration, entries ...store
 
 func (e feedbackEnvironment) sendReports(t *testing.T, arrival time.Duration, entries ...store.FeedbackReportEntry) {
 	t.Helper()
-	requireOK(t, e.x.Backend.RecordFeedbackReports(e.x.Context, e.reportBatch(arrival, entries...)))
+	requireOK(t, ingestErr(e.x.Backend.RecordFeedbackReports(e.x.Context, e.reportBatch(arrival, entries...))))
 }
 
 func (e feedbackEnvironment) reports(t *testing.T) []store.FeedbackReport {
@@ -309,7 +309,13 @@ func runFeedbackReportReopen(t *testing.T, x Fixture) {
 	entry.FirstSeen, entry.LastSeen = feedbackReportTimePtr(time.Minute), feedbackReportTimePtr(time.Minute+time.Microsecond)
 	batch := e.reportBatch(2*time.Minute, entry)
 	batch.KeyID = second.ID
-	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, batch))
+	created, err := x.Backend.RecordFeedbackReports(x.Context, batch)
+	requireOK(t, err)
+	// A reopening creates no report, so the write's result names none
+	// (feature-email-and-operator-notifications, Change, hook row).
+	if len(created) != 0 {
+		t.Fatalf("a reopening returned %d created report IDs, want 0", len(created))
+	}
 	got := e.reportByKey(t, "flaky")
 	want := report
 	want.Count = 2
@@ -343,7 +349,7 @@ func runFeedbackReportSubMicrosecond(t *testing.T, x Fixture) {
 	before := e.reportState(t)
 	reversed := reportEntry("reversed")
 	reversed.FirstSeen, reversed.LastSeen = at(500), at(100)
-	requireFeedbackField(t, x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(0, reversed)), "reports[0].first_seen")
+	requireFeedbackField(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(0, reversed))), "reports[0].first_seen")
 	if after := e.reportState(t); after != before {
 		t.Fatalf("a reversed pair within one microsecond changed the store:\nbefore %s\nafter  %s", before, after)
 	}
@@ -397,7 +403,7 @@ func runFeedbackReportArrivalMicrosecond(t *testing.T, x Fixture) {
 	// closing time and leaves out both times reopens the report.
 	e.sendReports(t, -time.Hour, reportEntry("omitted"))
 	x.CloseFeedbackReport(t, x.Context, e.reportByKey(t, "omitted").ID, base)
-	requireOK(t, x.Backend.RecordFeedbackReports(x.Context, batch(900, reportEntry("omitted"))))
+	requireOK(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, batch(900, reportEntry("omitted")))))
 	if got := e.reportByKey(t, "omitted"); got.State != store.FeedbackReportOpen || got.ReopenedAt == nil || !got.ReopenedAt.Equal(base) || !got.LastSeen.Equal(base) {
 		t.Fatalf("omitted times 900 nanoseconds after the closing gave %+v, want the report reopened at %v", got, base)
 	}
@@ -456,7 +462,7 @@ func runFeedbackReportArrivalMicrosecond(t *testing.T, x Fixture) {
 			value := at(*c.last)
 			entry.LastSeen = store.StatedFeedbackReportTime(value)
 		}
-		err := x.Backend.RecordFeedbackReports(x.Context, batch(c.arrival, entry))
+		err := ingestErr(x.Backend.RecordFeedbackReports(x.Context, batch(c.arrival, entry)))
 		if c.refused {
 			requireFeedbackField(t, err, "reports[0].first_seen")
 			continue
@@ -525,10 +531,10 @@ func runFeedbackReportTimeFloor(t *testing.T, x Fixture) {
 	before := e.reportState(t)
 	below := reportEntry("below")
 	below.FirstSeen = store.StatedFeedbackReportTime(floor.Add(-time.Nanosecond))
-	requireFeedbackField(t, x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(2*time.Second, reportEntry("floor"), below)), "reports[1].first_seen")
+	requireFeedbackField(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(2*time.Second, reportEntry("floor"), below))), "reports[1].first_seen")
 	belowLast := reportEntry("below")
 	belowLast.LastSeen = store.StatedFeedbackReportTime(floor.Add(-time.Nanosecond))
-	requireFeedbackField(t, x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(2*time.Second, belowLast)), "reports[0].last_seen")
+	requireFeedbackField(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(2*time.Second, belowLast))), "reports[0].last_seen")
 	if after := e.reportState(t); after != before {
 		t.Fatalf("a time before the floor changed the store:\nbefore %s\nafter  %s", before, after)
 	}
@@ -578,21 +584,28 @@ func runFeedbackReportLimit(t *testing.T, x Fixture) {
 	update.Count = 5
 	before := e.reportState(t)
 	mixed := e.reportBatch(time.Second, update, reportEntry("new-a"), reportEntry("new-b"), reportEntry("new-c"))
-	if err := x.Backend.RecordFeedbackReports(x.Context, mixed); !errors.Is(err, store.ErrOpenReportLimit) {
-		t.Fatalf("three new reports at %d open err=%v, want the limit", store.MaxOpenFeedbackReports-2, err)
+	// A refused request records nothing and its result names no report.
+	if created, err := x.Backend.RecordFeedbackReports(x.Context, mixed); !errors.Is(err, store.ErrOpenReportLimit) || len(created) != 0 {
+		t.Fatalf("three new reports at %d open err=%v created=%d, want the limit and none", store.MaxOpenFeedbackReports-2, err, len(created))
 	}
 	if after := e.reportState(t); after != before {
 		t.Fatalf("a refused request changed the store:\nbefore %s\nafter  %s", before, after)
 	}
 	// One new report is admitted at 199 open reports.
 	e.sendReports(t, time.Second, reportEntry("new-a"))
-	e.sendReports(t, 2*time.Second, update, reportEntry("new-b"))
+	// A request with an update and a new report names only the new report
+	// (feature-email-and-operator-notifications, Change, hook row).
+	created, err := x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(2*time.Second, update, reportEntry("new-b")))
+	requireOK(t, err)
+	if newB := e.reportByKey(t, "new-b"); len(created) != 1 || created[0] != newB.ID {
+		t.Fatalf("an update and a new report returned %d created IDs, want only the new report", len(created))
+	}
 	if open := e.openReports(t); open != store.MaxOpenFeedbackReports {
 		t.Fatalf("open reports=%d, want %d", open, store.MaxOpenFeedbackReports)
 	}
 	// At 200 open reports a new report is refused, and updates alone are not.
 	before = e.reportState(t)
-	if err := x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(3*time.Second, update, reportEntry("new-c"))); !errors.Is(err, store.ErrOpenReportLimit) {
+	if err := ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(3*time.Second, update, reportEntry("new-c")))); !errors.Is(err, store.ErrOpenReportLimit) {
 		t.Fatalf("a new report at %d open err=%v, want the limit", store.MaxOpenFeedbackReports, err)
 	}
 	if after := e.reportState(t); after != before {
@@ -633,7 +646,7 @@ func runFeedbackReportLastSlot(t *testing.T, x Fixture) {
 	for i, key := range []string{e.key.ID, second.ID, e.key.ID, second.ID} {
 		batch := e.reportBatch(time.Second, reportEntry(fmt.Sprintf("race-%d", i)))
 		batch.KeyID = key
-		acts = append(acts, func() error { return x.Backend.RecordFeedbackReports(x.Context, batch) })
+		acts = append(acts, func() error { return ingestErr(x.Backend.RecordFeedbackReports(x.Context, batch)) })
 	}
 	results := environmentRace(acts...)
 	if environmentWinners(results) != 1 {
@@ -670,12 +683,12 @@ func runFeedbackReportTwoEntries(t *testing.T, x Fixture) {
 	before := e.reportState(t)
 	bad := reportEntry("three")
 	bad.Kind = "panic"
-	requireFeedbackField(t, x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second, reportEntry("one"), bad)), "reports[1].kind")
+	requireFeedbackField(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second, reportEntry("one"), bad))), "reports[1].kind")
 	ghost := reportEntry("three")
 	ghost.Repository = "ghost"
 	// Both refusals name the field and repeat no submitted value.
 	for _, err := range []error{
-		x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second, reportEntry("one"), ghost)),
+		ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second, reportEntry("one"), ghost))),
 		x.Backend.CheckFeedbackReportRepositories(x.Context, e.reportBatch(20*time.Second, reportEntry("one"), ghost)),
 	} {
 		requireFeedbackField(t, err, "reports[1].repository")
@@ -734,7 +747,7 @@ func runFeedbackReportRefusals(t *testing.T, x Fixture) {
 		})}},
 		{"reports[0].repository", []store.FeedbackReportEntry{with(func(e *store.FeedbackReportEntry) { e.Repository = "App" })}},
 	} {
-		err := x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(10*time.Second, c.entries...))
+		err := ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(10*time.Second, c.entries...)))
 		requireFeedbackField(t, err, c.field)
 		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "ghost") {
 			t.Fatalf("refusal %q repeats a submitted value", err)
@@ -764,7 +777,7 @@ func runFeedbackReportIsolation(t *testing.T, x Fixture) {
 	// A key of one environment cannot write a report of another.
 	batch := staging.reportBatch(30*time.Second, reportEntry("crossed"))
 	batch.EnvironmentID = production.id
-	if err := x.Backend.RecordFeedbackReports(x.Context, batch); !errors.Is(err, store.ErrInvalidEnvironmentKey) {
+	if err := ingestErr(x.Backend.RecordFeedbackReports(x.Context, batch)); !errors.Is(err, store.ErrInvalidEnvironmentKey) {
 		t.Fatalf("a key of another environment err=%v", err)
 	}
 	if reports := production.reports(t); len(reports) != 2 {
@@ -778,7 +791,7 @@ func runFeedbackReportKeyValidity(t *testing.T, x Fixture) {
 	before := e.reportState(t)
 	archiveEnvironment(t, x, e.id, true)
 	archived := e.reportState(t)
-	if err := x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(10*time.Second, reportEntry("kept"), reportEntry("new"))); !errors.Is(err, store.ErrInvalidEnvironmentKey) {
+	if err := ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(10*time.Second, reportEntry("kept"), reportEntry("new")))); !errors.Is(err, store.ErrInvalidEnvironmentKey) {
 		t.Fatalf("a request of an archived environment err=%v", err)
 	}
 	if after := e.reportState(t); after != archived {
@@ -787,7 +800,7 @@ func runFeedbackReportKeyValidity(t *testing.T, x Fixture) {
 	archiveEnvironment(t, x, e.id, false)
 	requireOK(t, x.Backend.RevokeEnvironmentKey(x.Context, e.id, e.key.ID))
 	revoked := e.reportState(t)
-	if err := x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second, reportEntry("kept"))); !errors.Is(err, store.ErrInvalidEnvironmentKey) {
+	if err := ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second, reportEntry("kept")))); !errors.Is(err, store.ErrInvalidEnvironmentKey) {
 		t.Fatalf("a request under a revoked key err=%v", err)
 	}
 	if after := e.reportState(t); after != revoked {
@@ -814,7 +827,7 @@ func runFeedbackReportLastUse(t *testing.T, x Fixture) {
 	}
 	x.AgeEnvironmentKey(t, x.Context, e.key.ID, 2*time.Minute)
 	aged := environmentLastUse(t, x, e.key.ID)
-	requireFeedbackField(t, x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second)), "reports")
+	requireFeedbackField(t, ingestErr(x.Backend.RecordFeedbackReports(x.Context, e.reportBatch(20*time.Second))), "reports")
 	if again := environmentLastUse(t, x, e.key.ID); !again.Equal(*aged) {
 		t.Fatalf("a refused report moved the last use from %v to %v", aged, again)
 	}
@@ -899,3 +912,7 @@ func runFeedbackReportObservesOnly(t *testing.T, x Fixture) {
 		t.Fatalf("a report changed a task, a work order, a task event, or the signal state:\nbefore %s\nafter  %s", before, after)
 	}
 }
+
+// ingestErr keeps the error of a report ingest write and drops the created
+// report IDs, which these callers do not read.
+func ingestErr(_ []string, err error) error { return err }

@@ -1,0 +1,21 @@
+Your Conveyor digest has {{.Count}} {{if eq .Count 1}}item{{else}}items{{end}}.
+{{- range .Workspaces}}
+
+Workspace: {{.Name}}
+{{- range .Groups}}
+
+{{.Label}}
+{{- range .Items}}
+- {{.Title}}: {{.Summary}}
+{{- if .URL}}
+  {{.URL}}
+{{- end}}
+{{- end}}
+{{- end}}
+{{- end}}
+
+You get this email because of your notification settings in Conveyor.
+{{- if .SettingsURL}}
+To change these emails, go to Settings:
+{{.SettingsURL}}
+{{- end}}

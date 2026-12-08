@@ -296,7 +296,7 @@ func TestFeedbackReportTimesWithinOneMicrosecond(t *testing.T) {
 	var received []store.FeedbackReportEntry
 	h.use(feedbackReportStore{Backend: h.st, record: func(ctx context.Context, batch store.FeedbackReportBatch) error {
 		received = batch.Entries
-		return h.st.RecordFeedbackReports(ctx, batch)
+		return ingestErr(h.st.RecordFeedbackReports(ctx, batch))
 	}})
 	h.acceptReport(reportBody(reportEntryJSON("ordered", `"first_seen":"2026-11-25T11:00:00.0000001Z","last_seen":"2026-11-25T13:00:00.0000005+02:00"`)))
 	first, last := time.Date(2026, 11, 25, 11, 0, 0, 100, time.UTC), time.Date(2026, 11, 25, 11, 0, 0, 500, time.UTC)
@@ -687,12 +687,16 @@ func (f feedbackReportStore) CheckFeedbackReportRepositories(ctx context.Context
 	return f.checkRepositories(ctx, batch)
 }
 
-func (f feedbackReportStore) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) error {
+func (f feedbackReportStore) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) ([]string, error) {
 	if f.record == nil {
 		return f.Backend.RecordFeedbackReports(ctx, batch)
 	}
-	return f.record(ctx, batch)
+	return nil, f.record(ctx, batch)
 }
+
+// ingestErr keeps the error of a report ingest write and drops the created
+// report IDs, which these tests do not read.
+func ingestErr(_ []string, err error) error { return err }
 
 // TestFeedbackReportStoredSecretBeforeReservation proves that a stored
 // secret in a text other than the summary is refused before the rate
@@ -717,7 +721,7 @@ func TestFeedbackReportStoredSecretBeforeReservation(t *testing.T) {
 		},
 		record: func(ctx context.Context, batch store.FeedbackReportBatch) error {
 			writes.Add(1)
-			return h.st.RecordFeedbackReports(ctx, batch)
+			return ingestErr(h.st.RecordFeedbackReports(ctx, batch))
 		},
 	})
 	h.acceptReport(feedbackMinimalReport)
@@ -860,7 +864,7 @@ func TestFeedbackReportWaitEndsWithTheRequest(t *testing.T) {
 			close(entered)
 			<-release
 		}
-		return h.st.RecordFeedbackReports(ctx, batch)
+		return ingestErr(h.st.RecordFeedbackReports(ctx, batch))
 	}})
 	request := func(ctx context.Context) *http.Request {
 		r := httptest.NewRequestWithContext(ctx, http.MethodPost, environmentReportPath, strings.NewReader(feedbackMinimalReport))

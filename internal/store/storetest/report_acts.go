@@ -763,7 +763,7 @@ func runFeedbackActConcurrentEntry(t *testing.T, x Fixture) {
 			// order the two run in, the report ends closed.
 			e := entry
 			e.FirstSeen, e.LastSeen = feedbackReportTimePtr(0), feedbackReportTimePtr(30*time.Minute)
-			return x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(2*time.Hour, e))
+			return ingestErr(x.Backend.RecordFeedbackReports(x.Context, f.env.reportBatch(2*time.Hour, e)))
 		})
 	for _, err := range errs {
 		requireOK(t, err)

@@ -141,15 +141,15 @@ func (m *volatileMemory) CheckFeedbackReportRepositories(ctx context.Context, ba
 // RecordFeedbackReports implements ReportStore. The summaries are redacted
 // before the mutex is taken. Every check and the whole plan run before the
 // first write, so a refusal leaves the store as it was.
-func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch FeedbackReportBatch) error {
+func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch FeedbackReportBatch) ([]string, error) {
 	// The events carry the system actor, and a request without an actor is
 	// refused before any write (component-persistence, Actor context).
 	if _, err := RequireActor(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	prepared, err := PrepareFeedbackReports(ctx, m, batch)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	workspace := workspaceOrDefault(ctx, "")
 	scope := memoryScopedKey{workspace: workspace, id: prepared.EnvironmentID}
@@ -159,14 +159,14 @@ func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch Feedba
 	environment, found := m.environmentState.environments[scope]
 	key, issued := m.environmentState.keys[keyScope]
 	if !found || environment.Archived || !issued || key.EnvironmentID != prepared.EnvironmentID || key.RevokedAt != nil {
-		return ErrInvalidEnvironmentKey
+		return nil, ErrInvalidEnvironmentKey
 	}
 	repositories, err := m.environmentRepositoriesLocked(workspace)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := CheckFeedbackReportRepositories(prepared.FeedbackReportBatch, repositories); err != nil {
-		return err
+		return nil, err
 	}
 	stored := m.feedbackReportState.reports[scope]
 	open := 0
@@ -194,7 +194,7 @@ func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch Feedba
 	}
 	plan, err := PlanFeedbackReports(ctx, prepared, key.Label, matched, open, func(id string) (bool, error) { return held[id], nil })
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// The return to the Inbox is decided under the same mutex, with the
 	// merge commits of the fix tasks of the reports that may return
@@ -220,7 +220,7 @@ func (m *volatileMemory) RecordFeedbackReports(ctx context.Context, batch Feedba
 		m.appendEventLocked(ctx, event)
 	}
 	m.touchEnvironmentKeyLocked(keyScope)
-	return nil
+	return CreatedFeedbackReportIDs(plan), nil
 }
 
 // ListEnvironmentFeedbackReports implements ReportStore.

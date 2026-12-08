@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<body style="font-family: sans-serif; line-height: 1.5; color: #1f2328;">
+<p>Your Conveyor digest has {{.Count}} {{if eq .Count 1}}item{{else}}items{{end}}.</p>
+{{- range .Workspaces}}
+<h2 style="font-size: 1.1em;">Workspace: {{.Name}}</h2>
+{{- range .Groups}}
+<h3 style="font-size: 1em;">{{.Label}}</h3>
+<ul>
+{{- range .Items}}
+<li>{{if .URL}}<a href="{{.URL}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}: {{.Summary}}</li>
+{{- end}}
+</ul>
+{{- end}}
+{{- end}}
+<p style="color: #59636e; font-size: 0.9em;">You get this email because of your notification settings in Conveyor.
+{{- if .SettingsURL}} To change these emails, go to <a href="{{.SettingsURL}}">Settings</a>.{{end}}</p>
+</body>
+</html>

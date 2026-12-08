@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
@@ -95,9 +96,13 @@ type Dispatcher struct {
 	// transient error (component-email-delivery invariant 8;
 	// component-operator-notifications invariants 7 and 9).
 	CheckEmailRecipient func(ctx context.Context, recipientUserID string, workspaceIDs []string) (allowed bool, err error)
-	Now                 func() time.Time
-	memoryQueue         chan queuedTask
-	durableQueue        bool
+	// Notifications routes committed workspace events to people and flushes
+	// scheduled digests (component-operator-notifications). Nil routes
+	// nothing, and every hook call is then a no-op.
+	Notifications *notifications.Router
+	Now           func() time.Time
+	memoryQueue   chan queuedTask
+	durableQueue  bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -325,6 +330,14 @@ func (d *Dispatcher) Run(ctx context.Context) {
 	}
 }
 
+// LiveTrustedAuthors is the live trusted_authors list of a task's repository,
+// the resolver the dispatcher's own next-action and approval reads use
+// (req-risk-based-review AC-9.3). The notification task hook passes it to
+// its next-action read, so both read the same primary reason.
+func (d *Dispatcher) LiveTrustedAuthors(ctx context.Context, task core.Task) ([]string, error) {
+	return d.trustedAuthorsFor(ctx, task)
+}
+
 func (d *Dispatcher) currentConfig(ctx context.Context) (*config.Config, error) {
 	if d.ConfigProvider != nil {
 		return d.ConfigProvider(ctx)
@@ -469,7 +482,7 @@ func (d *Dispatcher) preDispatchConflictCheck(ctx context.Context, cfg *config.C
 		return false, nil
 	}
 	routed := false
-	err = d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+	err = d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		current, lockedErr := d.Store.GetTask(lockedCtx, task.ID)
 		if lockedErr != nil {
 			return lockedErr
@@ -759,9 +772,14 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 			}
 		}
 	}
-	created, err := taskops.ExecuteWorkOrder(ctx, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (bool, error) {
-		return d.Store.CreateStageWorkOrderCommand(ctx, lease, job, order)
+	// A queued stage order can open stalled, as a verify order whose dispatch
+	// the frozen policy refuses does (component-operator-notifications
+	// invariant 13; component-next-action).
+	watched, done := d.watchTasks(ctx, task.ID)
+	created, err := taskops.ExecuteWorkOrder(watched, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (bool, error) {
+		return d.Store.CreateStageWorkOrderCommand(watched, lease, job, order)
 	})
+	done(err)
 	if err != nil {
 		return err
 	}
@@ -1960,7 +1978,7 @@ func (d *Dispatcher) HandleIntervention(ctx context.Context, task core.Task, lat
 			}
 			return nil
 		}
-		return d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+		return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 			current, err := d.Store.GetTask(lockedCtx, task.ID)
 			if err != nil {
 				return err

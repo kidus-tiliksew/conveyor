@@ -252,11 +252,18 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 	task.Context = intakeTaskContext(attached)
 	var createErr error
 	createCtx := store.WithTaskTitleRedactions(ctx, titleStats)
+	// A task created at its plan gate, with an inline plan, opens
+	// plan_approval. The watch reads nothing before the write, because the
+	// task does not exist yet, and notifies only after a fresh create: an
+	// intake replay returns the stored task without one
+	// (component-operator-notifications invariant 13).
+	createCtx, created := s.Notifier.WatchNewTasks(createCtx, task.ID)
 	if req.multipartIntake {
 		createErr = s.Store.CreateTaskWithAttachments(createCtx, task, req.DependsOn, attached, req.attachments)
 	} else {
 		createErr = s.Store.CreateTaskWithDependenciesAndContext(createCtx, task, req.DependsOn, attached)
 	}
+	created(createErr)
 	if err := createErr; err != nil {
 		// A concurrent retry may win the unique intake-key race between the
 		// lookup and insert. Resolve that race as the same idempotent result.

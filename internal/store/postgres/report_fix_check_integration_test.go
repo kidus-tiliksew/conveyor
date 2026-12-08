@@ -51,8 +51,8 @@ AND column_name IN ('latest_arrived_at','fix_check_answers','fix_check_next_atte
 		t.Fatal(err)
 	}
 	arrived := time.Date(2026, 11, 25, 12, 0, 0, 123456789, time.UTC)
-	if err := st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived,
-		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash", Commit: "abcdef0"}}}); err != nil {
+	if err := ingestErr(st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived,
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash", Commit: "abcdef0"}}})); err != nil {
 		t.Fatal(err)
 	}
 	reports, err := st.ListEnvironmentFeedbackReports(ctx, environment.ID)
@@ -177,8 +177,8 @@ func seedContendedFixCheck(t *testing.T, ctx context.Context, st *Store) (store.
 		t.Fatal(err)
 	}
 	arrived := time.Date(2026, 11, 25, 11, 0, 0, 0, time.UTC)
-	if err := st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived,
-		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash", Commit: "abcdef0"}}}); err != nil {
+	if err := ingestErr(st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived,
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash", Commit: "abcdef0"}}})); err != nil {
 		t.Fatal(err)
 	}
 	report := readFixCheckReport(t, ctx, st, environment.ID)

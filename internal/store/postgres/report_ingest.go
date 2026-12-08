@@ -173,19 +173,22 @@ func (s *Store) CheckFeedbackReportRepositories(ctx context.Context, batch store
 // report and signal writes of one environment, the first insert included,
 // run one at a time, and the open count it reads holds until it commits
 // (component-feedback-reports invariants 6 and 8).
-func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) error {
+func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) ([]string, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RecordFeedbackReports")
 	// A request without an actor is refused before any write
 	// (component-persistence, Actor context).
 	if _, err := store.RequireActor(ctx); err != nil {
-		return err
+		return nil, err
 	}
 	prepared, err := store.PrepareFeedbackReports(ctx, s, batch)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	workspaceID := workspace(ctx)
-	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+	// Only the try that commits sets created, so a retried transaction
+	// reports the IDs of the reports it stored.
+	var created []string
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		label, err := lockEnvironmentKey(ctx, tx, workspaceID, prepared.EnvironmentID, prepared.KeyID)
 		if err != nil {
 			return err
@@ -240,6 +243,7 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 			}
 		}
 		plan.ApplyReturns(merges)
+		created = nil
 		for _, change := range plan.Changes {
 			if err := writeFeedbackReport(ctx, tx, workspaceID, change); err != nil {
 				return err
@@ -250,8 +254,16 @@ func (s *Store) RecordFeedbackReports(ctx context.Context, batch store.FeedbackR
 				return err
 			}
 		}
-		return touchEnvironmentKey(ctx, tx, workspaceID, prepared.KeyID)
+		if err := touchEnvironmentKey(ctx, tx, workspaceID, prepared.KeyID); err != nil {
+			return err
+		}
+		created = store.CreatedFeedbackReportIDs(plan)
+		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
 }
 
 // feedbackReportIDTaken answers whether a stored report of the workspace

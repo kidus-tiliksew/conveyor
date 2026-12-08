@@ -43,7 +43,7 @@ func (h *reportRoutesHarness) storeReport(key string, edit func(*store.FeedbackR
 		edit(&entry)
 	}
 	h.advance(time.Second)
-	if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{entry}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: h.environment.ID, KeyID: h.key.ID, ArrivedAt: h.clock(), Entries: []store.FeedbackReportEntry{entry}})); err != nil {
 		h.t.Fatal(err)
 	}
 	return h.reportByKey(key)
@@ -303,8 +303,8 @@ func TestFeedbackReportListRoute(t *testing.T) {
 	c := h.storeReport("c", nil)
 	closed := h.storeReport("closed", nil)
 	h.advance(time.Second)
-	if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock(),
-		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportAlert, Key: "s", Summary: "Staging alert"}}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock(),
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportAlert, Key: "s", Summary: "Staging alert"}}})); err != nil {
 		t.Fatal(err)
 	}
 	s, err := h.st.ListEnvironmentFeedbackReports(h.ctx, staging.ID)
@@ -389,8 +389,8 @@ func TestFeedbackReportReadAccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.st.RecordFeedbackReports(h.betaCtx, store.FeedbackReportBatch{EnvironmentID: foreignEnvironment.ID, KeyID: foreignKey.ID, ArrivedAt: h.clock(),
-		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "beta-only", Summary: "Beta secret text"}}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.betaCtx, store.FeedbackReportBatch{EnvironmentID: foreignEnvironment.ID, KeyID: foreignKey.ID, ArrivedAt: h.clock(),
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "beta-only", Summary: "Beta secret text"}}})); err != nil {
 		t.Fatal(err)
 	}
 	foreignReports, err := h.st.ListEnvironmentFeedbackReports(h.betaCtx, foreignEnvironment.ID)

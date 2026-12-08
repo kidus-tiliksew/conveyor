@@ -91,8 +91,8 @@ func TestMCPFeedbackReportRead(t *testing.T) {
 	stagingKey := h.issue(staging.ID)
 	a, b, closed := h.storeReport("a", nil), h.storeReport("b", nil), h.storeReport("closed", nil)
 	h.advance(1)
-	if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock().Add(1),
-		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportMessage, Key: "s", Summary: "Staging message"}}}); err != nil {
+	if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: staging.ID, KeyID: stagingKey.ID, ArrivedAt: h.clock().Add(1),
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportMessage, Key: "s", Summary: "Staging message"}}})); err != nil {
 		t.Fatal(err)
 	}
 	s, err := h.st.ListEnvironmentFeedbackReports(h.ctx, staging.ID)
@@ -229,7 +229,7 @@ func TestMCPFeedbackReportReadOverTheItemLimit(t *testing.T) {
 				stored++
 			}
 			h.advance(1)
-			if err := h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: keys[i].ID, ArrivedAt: h.clock(), Entries: entries}); err != nil {
+			if err := ingestErr(h.st.RecordFeedbackReports(h.ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: keys[i].ID, ArrivedAt: h.clock(), Entries: entries})); err != nil {
 				t.Fatal(err)
 			}
 		}

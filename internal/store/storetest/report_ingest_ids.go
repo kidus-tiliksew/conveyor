@@ -99,13 +99,19 @@ func runFeedbackReportIDCollisions(t *testing.T, x Fixture) {
 	production := newFeedbackEnvironment(t, x, "Production", "watcher")
 	staging := newFeedbackEnvironment(t, x, "Staging", "watcher")
 	record := func(e feedbackEnvironment, script *reportIDScript, arrival time.Duration, entries ...store.FeedbackReportEntry) error {
-		return x.Backend.RecordFeedbackReports(script.context(x.Context), e.reportBatch(arrival, entries...))
+		return ingestErr(x.Backend.RecordFeedbackReports(script.context(x.Context), e.reportBatch(arrival, entries...)))
 	}
 
 	// Within one request: the second new report draws the ID the first one
 	// took, and draws again.
 	batch := &reportIDScript{script: []string{first, first, second}}
-	requireOK(t, record(production, batch, 0, reportEntry("batch-one"), reportEntry("batch-two")))
+	// The write's result names the IDs it created, in request order
+	// (feature-email-and-operator-notifications, Change, hook row).
+	created, err := x.Backend.RecordFeedbackReports(batch.context(x.Context), production.reportBatch(0, reportEntry("batch-one"), reportEntry("batch-two")))
+	requireOK(t, err)
+	if !slices.Equal(created, []string{first, second}) {
+		t.Fatalf("created IDs within one request=%v, want %v", created, []string{first, second})
+	}
 	if got := []string{production.reportByKey(t, "batch-one").ID, production.reportByKey(t, "batch-two").ID}; !slices.Equal(got, []string{first, second}) || batch.count() != 3 {
 		t.Fatalf("IDs within one request=%v after %d draws, want %v after 3", got, batch.count(), []string{first, second})
 	}
@@ -114,7 +120,11 @@ func runFeedbackReportIDCollisions(t *testing.T, x Fixture) {
 	// Against a stored report: of the same environment, and of another
 	// environment of the workspace.
 	same := &reportIDScript{script: []string{first, second, third}}
-	requireOK(t, record(production, same, time.Second, reportEntry("batch-one"), reportEntry("stored-same")))
+	created, err = x.Backend.RecordFeedbackReports(same.context(x.Context), production.reportBatch(time.Second, reportEntry("batch-one"), reportEntry("stored-same")))
+	requireOK(t, err)
+	if !slices.Equal(created, []string{third}) {
+		t.Fatalf("created IDs with an update and a new report=%v, want only %s", created, third)
+	}
 	if got := production.reportByKey(t, "stored-same").ID; got != third || same.count() != 3 {
 		t.Fatalf("ID against stored reports of the environment=%s after %d draws, want %s after 3", got, same.count(), third)
 	}
@@ -150,7 +160,11 @@ func runFeedbackReportIDCollisions(t *testing.T, x Fixture) {
 	for range store.MaxFeedbackReportIDDraws {
 		stuck.script = append(stuck.script, first)
 	}
-	err := record(production, stuck, 3*time.Second, reportEntry("batch-one"), reportEntry("never-free"))
+	// A request that rolls back names no created report.
+	created, err = x.Backend.RecordFeedbackReports(stuck.context(x.Context), production.reportBatch(3*time.Second, reportEntry("batch-one"), reportEntry("never-free")))
+	if len(created) != 0 {
+		t.Fatalf("a request that rolled back returned %d created IDs, want 0", len(created))
+	}
 	if !errors.Is(err, store.ErrRetryable) || stuck.count() != store.MaxFeedbackReportIDDraws {
 		t.Fatalf("a draw with no free ID err=%v after %d draws, want ErrRetryable after %d", err, stuck.count(), store.MaxFeedbackReportIDDraws)
 	}

@@ -220,8 +220,8 @@ func TestActivityRevisionCoveredWritesIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: time.Now().UTC(),
-		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "revisions.crash", Summary: "Crash"}}}); err != nil {
+	if err = ingestErr(st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: time.Now().UTC(),
+		Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "revisions.crash", Summary: "Crash"}}})); err != nil {
 		t.Fatal(err)
 	}
 	f.requireNoStaged()

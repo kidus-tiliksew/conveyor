@@ -131,7 +131,7 @@ func (d *Dispatcher) peekGateMergeReadinessLocked(ctx context.Context, task core
 // failure leaves the gate pending with no intervention.
 func (d *Dispatcher) MergeAtGate(ctx context.Context, task core.Task, actor core.Actor) (core.Task, error) {
 	var out core.Task
-	err := d.Store.WithTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
+	err := d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 		var lockedErr error
 		out, lockedErr = d.mergeAtGateLocked(lockedCtx, task.ID, actor)
 		// The act may record an approval, a merge, or neither; the policy

@@ -84,8 +84,8 @@ func TestReplyLinkMigrationIntegration(t *testing.T) {
 	arrived := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
 	record := func() {
 		t.Helper()
-		if err := st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived,
-			Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash"}}}); err != nil {
+		if err := ingestErr(st.RecordFeedbackReports(ctx, store.FeedbackReportBatch{EnvironmentID: environment.ID, KeyID: key.ID, ArrivedAt: arrived,
+			Entries: []store.FeedbackReportEntry{{Kind: store.FeedbackReportError, Key: "crash", Summary: "Crash"}}})); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -301,3 +301,7 @@ func TestReplyLinkWitnessTimeoutWritesNothingIntegration(t *testing.T) {
 		t.Fatalf("a revoke with no link wrote %d lock rows err=%v", lockRows, err)
 	}
 }
+
+// ingestErr keeps the error of a report ingest write and drops the created
+// report IDs, which these callers do not read.
+func ingestErr(_ []string, err error) error { return err }
