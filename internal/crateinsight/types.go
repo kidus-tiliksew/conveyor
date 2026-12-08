@@ -1,9 +1,9 @@
 // Package crateinsight computes a crate's insight view from its insight
-// inputs: each member's phase and station, the replay steps, the branch
-// lanes and whereabouts, the delivery numbers, the member order, and the
-// dependency values (component-crates invariants 21, 23 to 28, and 38;
-// feature-crate-insights CI-1; req-crate-insights REQ-1, REQ-2, REQ-4,
-// REQ-6). Every function is pure: it reads
+// inputs: each member's phase and station, the span of the branch map's
+// time axis, the branch lanes and whereabouts, the delivery numbers, the
+// member order, and the dependency values (component-crates, Insight view
+// and invariants 21, 23 to 28, and 38; req-crate-insights REQ-1, REQ-2,
+// REQ-4, REQ-6). Every function is pure: it reads
 // only its arguments, performs no I/O, reads no clock, and never mutates an
 // input. The package imports no store, HTTP, database, or model client, so
 // the crate briefing and the crate page parts reuse it as it stands.
@@ -214,29 +214,15 @@ type FirstReview struct {
 	Reviewed int `json:"reviewed"`
 }
 
-// Step is one replay step: a change of one member's phase or station at one
-// time (component-crates invariant 25).
-type Step struct {
-	// At is the time of the change.
-	At time.Time `json:"at"`
-	// TaskID names the member that changed.
-	TaskID string `json:"task_id"`
-	// Phase is the member's phase from this time.
-	Phase Phase `json:"phase"`
-	// Station is the member's station from this time.
-	Station Station `json:"station"`
-}
-
-// Replay is the line's history from the first member's creation to the read
-// instant (req-crate-insights AC-1.4).
-type Replay struct {
+// Span is the time span of the branch map's axis, from the first member's
+// creation to the read instant (component-crates, Insight view and
+// invariant 25; DEC-161(2); req-crate-insights AC-2.1). The view serves no
+// history of a member's phase or station.
+type Span struct {
 	// Start is the earliest member creation. With no member it equals End.
 	Start time.Time `json:"start"`
 	// End is the read instant.
 	End time.Time `json:"end"`
-	// Steps hold every change in (at, task ID) order. Steps of one member
-	// that share a time keep their event order.
-	Steps []Step `json:"steps"`
 }
 
 // View is the insight view GET /v1/crates/{id}/insight serves
@@ -258,6 +244,6 @@ type View struct {
 	// whole days: positive when the forecast falls before the target date,
 	// negative when after. It is null without both.
 	ForecastDaysBeforeTarget *int `json:"forecast_days_before_target"`
-	// Replay is the line's history.
-	Replay Replay `json:"replay"`
+	// Span is the time span of the branch map's axis.
+	Span Span `json:"span"`
 }

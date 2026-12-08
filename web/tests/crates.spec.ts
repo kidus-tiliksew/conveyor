@@ -15,7 +15,6 @@ import type {
   CrateInsightTask,
   CrateListRow,
   CratePhase,
-  CrateReplayStep,
   CrateStation,
   CrateTask,
 } from '../src/lib/types'
@@ -378,10 +377,6 @@ function insightTask(
   }
 }
 
-function step(at: string, taskId: string, phase: CratePhase, station: CrateStation): CrateReplayStep {
-  return { at, task_id: taskId, phase, station }
-}
-
 function emptyProgress(): CrateInsight['progress'] {
   return {
     daily: [],
@@ -395,31 +390,6 @@ function emptyProgress(): CrateInsight['progress'] {
     status_mix: { delivered: 0, closed: 0, open: [] },
   }
 }
-
-// The line crate's history, in (at, task ID) order. Each task's last step is
-// its entry in `tasks`.
-const lineSteps: CrateReplayStep[] = [
-  step('2026-11-10T09:00:00Z', '261115-a01', 'queued', 'intake'),
-  step('2026-11-10T12:00:00Z', '261115-a01', 'building', 'build'),
-  step('2026-11-11T09:00:00Z', '261115-c11', 'queued', 'intake'),
-  step('2026-11-11T10:00:00Z', '261115-a01', 'review', 'review'),
-  step('2026-11-12T09:00:00Z', '261115-b02', 'queued', 'intake'),
-  step('2026-11-12T15:00:00Z', '261115-c11', 'building', 'build'),
-  step('2026-11-13T09:00:00Z', '261115-a01', 'merged', 'crate'),
-  step('2026-11-13T10:00:00Z', '261115-f07', 'queued', 'intake'),
-  step('2026-11-14T09:00:00Z', '261115-a03', 'queued', 'intake'),
-  step('2026-11-14T11:00:00Z', '261115-f07', 'building', 'build'),
-  step('2026-11-15T09:00:00Z', '261115-g04', 'queued', 'intake'),
-  step('2026-11-15T12:00:00Z', '261115-b02', 'building', 'build'),
-  step('2026-11-16T09:00:00Z', '261115-d09', 'queued', 'intake'),
-  step('2026-11-16T10:00:00Z', '261115-g04', 'closed', 'aside'),
-  step('2026-11-16T14:00:00Z', '261115-a03', 'needs_you', 'plan'),
-  step('2026-11-17T09:00:00Z', '261115-e05', 'queued', 'intake'),
-  step('2026-11-17T10:00:00Z', '261115-b02', 'review', 'review'),
-  step('2026-11-17T16:00:00Z', '261115-f07', 'review', 'review'),
-  step('2026-11-18T08:00:00Z', '261115-f07', 'needs_you', 'gate'),
-  step('2026-11-18T09:00:00Z', '261115-d09', 'blocked', 'intake'),
-]
 
 const lineInsight: CrateInsight = {
   tasks: [
@@ -451,11 +421,11 @@ const lineInsight: CrateInsight = {
   progress: { ...emptyProgress(), delivered: 1, total: 7, open: 6 },
   first_review: { approved: 1, reviewed: 1 },
   forecast_days_before_target: null,
-  replay: { start: '2026-11-10T09:00:00Z', end: lineNow, steps: lineSteps },
+  span: { start: '2026-11-10T09:00:00Z', end: lineNow },
 }
 
 // A plain insight view for a crate whose test does not look at the line:
-// each member at the place its state suggests, from one step at creation.
+// each member at the place its state suggests.
 function plainInsight(crate: CrateDetail): CrateInsight {
   const place = (task: CrateTask): [CratePhase, CrateStation] =>
     task.state === 'merged'
@@ -475,11 +445,7 @@ function plainInsight(crate: CrateDetail): CrateInsight {
     progress: emptyProgress(),
     first_review: { approved: 0, reviewed: 0 },
     forecast_days_before_target: null,
-    replay: {
-      start: crate.tasks.length ? start : lineNow,
-      end: lineNow,
-      steps: crate.tasks.map((task) => step(start, task.id, ...place(task))),
-    },
+    span: { start: crate.tasks.length ? start : lineNow, end: lineNow },
   }
 }
 
@@ -598,26 +564,7 @@ const depsInsight: CrateInsight = {
   progress: { ...emptyProgress(), delivered: 2, total: 6, open: 4 },
   first_review: { approved: 2, reviewed: 2 },
   forecast_days_before_target: null,
-  replay: {
-    start: '2026-11-10T09:00:00Z',
-    end: lineNow,
-    steps: [
-      step('2026-11-10T09:00:00Z', deps.index, 'queued', 'intake'),
-      step('2026-11-10T12:00:00Z', deps.tax, 'queued', 'intake'),
-      step('2026-11-11T09:00:00Z', deps.history, 'queued', 'intake'),
-      step('2026-11-11T12:00:00Z', deps.exporter, 'queued', 'intake'),
-      step('2026-11-12T09:00:00Z', deps.price, 'queued', 'intake'),
-      step('2026-11-12T15:00:00Z', deps.price, 'building', 'build'),
-      step('2026-11-13T09:00:00Z', deps.total, 'queued', 'intake'),
-      step('2026-11-13T09:00:00Z', deps.exporter, 'closed', 'aside'),
-      step('2026-11-14T09:00:00Z', deps.index, 'merged', 'crate'),
-      step('2026-11-15T09:00:00Z', deps.coupon, 'queued', 'intake'),
-      step('2026-11-16T09:00:00Z', deps.tax, 'merged', 'crate'),
-      step('2026-11-17T10:00:00Z', deps.total, 'review', 'review'),
-      step('2026-11-17T12:00:00Z', deps.history, 'review', 'review'),
-      step('2026-11-18T09:00:00Z', deps.coupon, 'blocked', 'build'),
-    ],
-  },
+  span: { start: '2026-11-10T09:00:00Z', end: lineNow },
 }
 
 type Role = 'viewer' | 'maintainer' | 'operator'
@@ -1053,6 +1000,8 @@ test('crates branch and Independent screenshots', async ({ page }, testInfo) => 
     await shootSweep(page, testInfo, `crates-independent-${width}.png`)
     await page.goto('/w/demo/crates/crate-billing')
     await expect(page.locator('[data-crate-branch]')).toHaveText('release')
+    // The header capture shows the drawn line and its foot.
+    await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
     await shootSweep(page, testInfo, `crate-header-branch-${width}.png`)
     await page.getByRole('button', { name: 'Crate actions' }).click()
     await page.getByRole('menuitem', { name: 'Edit crate' }).click()
@@ -1727,6 +1676,8 @@ test('at 1280 x 900 keyboard focus on a branch map line shows both cards of its 
   await serveCrates(page, { insights: { [depsCrate.id]: manyWaitsInsight } })
   await page.goto('/w/demo/crates/crate-deps')
   await expect(page.locator('[data-station-sign="build"]')).toBeVisible()
+  // The line offers no control that shows an earlier moment (DEC-161(1)).
+  await expect(page.locator('[data-replay]')).toHaveCount(0)
   await page.keyboard.press('Tab')
   await branchLine(page, deps.total).focus()
   const lineCard = page.locator(`[data-line-card="${deps.total}"]`)

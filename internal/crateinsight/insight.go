@@ -56,7 +56,7 @@ func Compute(inputs Inputs, actions map[string]nextaction.Compact, now time.Time
 		Whereabouts: []Whereabouts{},
 		Progress:    Progress(inputs, actions, now),
 		FirstReview: FirstReviewOf(inputs),
-		Replay:      ReplayOf(inputs, actions, now),
+		Span:        SpanOf(inputs, now),
 	}
 	view.ForecastDaysBeforeTarget = ForecastDaysBeforeTarget(inputs.Crate.TargetDate, view.Progress.Forecast)
 	dependencies := DependenciesOf(inputs.Members)
@@ -355,119 +355,21 @@ func WhereaboutsOf(tasks []Task, branches []string) []Whereabouts {
 	return out
 }
 
-// position is one phase and station pair on the line.
-type position struct {
-	phase   Phase
-	station Station
-}
-
-// replayPosition returns the position an event places a member at, and
-// false for an event that places it nowhere (component-crates invariant 25).
-func replayPosition(event Event) (position, bool) {
-	switch event.Kind {
-	case kindClaimed:
-		switch event.Stage {
-		case core.StageTriage, core.StageSpec:
-			return position{PhasePlanning, StationPlan}, true
-		case core.StageImplement:
-			return position{PhaseBuilding, StationBuild}, true
-		case core.StageReview, core.StageVerify, core.StageRisk:
-			return position{PhaseReview, StationReview}, true
-		}
-	case core.EventTaskPlanStateChanged:
-		var change core.PlanStateChange
-		if json.Unmarshal(event.Payload, &change) == nil && change.To == core.PlanAwaitingApproval {
-			return position{PhaseNeedsYou, StationPlan}, true
-		}
-	case kindPullRequestOpened:
-		return position{PhaseReview, StationReview}, true
-	case kindReviewRound:
-		// An approving round places the member nowhere by itself: the
-		// recorded gate transition below says whether the merge waits on a
-		// person.
-		if reviewVerdict(event) == verdictChanges {
-			return position{PhaseBuilding, StationBuild}, true
-		}
-	case kindMergeConfirmed, kindMergeReconciled:
-		return position{PhaseMerged, StationCrate}, true
-	case kindTaskCancelled:
-		return position{PhaseClosed, StationAside}, true
-	case kindStateChanged:
-		var payload struct {
-			To      core.TaskState   `json:"to"`
-			Command core.TaskCommand `json:"command"`
-		}
-		if json.Unmarshal(event.Payload, &payload) == nil {
-			// Every store records the round's entry to the merge gate as
-			// gate.merge into awaiting_human, whether the frozen merge gate
-			// or a risk hold requires the person (DEC-124(2)). An admitted
-			// approval records review.accept and enters no gate.
-			if payload.Command == core.TaskGateMerge && payload.To == core.TaskAwaiting {
-				return position{PhaseNeedsYou, StationGate}, true
-			}
-			switch payload.To {
-			case core.TaskMerged:
-				return position{PhaseMerged, StationCrate}, true
-			case core.TaskClosed:
-				return position{PhaseClosed, StationAside}, true
-			}
-		}
-	}
-	return position{}, false
-}
-
-// MemberSteps returns one member's replay steps: queued at intake at its
-// creation, then each change its events record in (at, id) order, then,
-// when the last step differs from the live position, one step at the read
-// instant that closes the difference (component-crates invariant 25).
-func MemberSteps(member Member, action nextaction.Compact, now time.Time) []Step {
-	task := member.Task
-	current := position{PhaseQueued, StationIntake}
-	steps := []Step{{At: task.CreatedAt.UTC(), TaskID: task.ID, Phase: current.phase, Station: current.station}}
-	for _, event := range sortedEvents(member.Events) {
-		// The replay ends at the read instant, so a later event is not yet
-		// history. Events are in time order, so none after it is either.
-		if event.At.After(now) {
-			break
-		}
-		next, ok := replayPosition(event)
-		if !ok || next == current {
-			continue
-		}
-		current = next
-		steps = append(steps, Step{At: event.At.UTC(), TaskID: task.ID, Phase: next.phase, Station: next.station})
-	}
-	opened := pullRequestOpened(member)
-	phase := PhaseOf(task, action, opened)
-	live := position{phase, StationOf(task, action, phase, opened)}
-	if live != current {
-		steps = append(steps, Step{At: now.UTC(), TaskID: task.ID, Phase: live.phase, Station: live.station})
-	}
-	return steps
-}
-
-// ReplayOf returns the line's history: every member's steps in (at, task
-// ID) order, keeping event order for one member's steps at one time.
-// Start is the earliest member creation, or now with no member; End is now
-// (component-crates invariant 25; req-crate-insights AC-1.4).
-func ReplayOf(inputs Inputs, actions map[string]nextaction.Compact, now time.Time) Replay {
+// SpanOf returns the time span the branch map's axis runs over. Start is
+// the creation of the first member, or the earliest creation of any later
+// member that is before it; with no member it is now. End is now
+// (component-crates, Insight view and invariant 25; DEC-161(2);
+// req-crate-insights AC-2.1). The span takes no event and no next action.
+func SpanOf(inputs Inputs, now time.Time) Span {
 	now = now.UTC()
-	replay := Replay{Start: now, End: now, Steps: []Step{}}
+	span := Span{Start: now, End: now}
 	for i, member := range inputs.Members {
 		created := member.Task.CreatedAt.UTC()
-		if i == 0 || created.Before(replay.Start) {
-			replay.Start = created
+		if i == 0 || created.Before(span.Start) {
+			span.Start = created
 		}
-		replay.Steps = append(replay.Steps, MemberSteps(member, actions[member.Task.ID], now)...)
 	}
-	sort.SliceStable(replay.Steps, func(i, j int) bool {
-		a, b := replay.Steps[i], replay.Steps[j]
-		if !a.At.Equal(b.At) {
-			return a.At.Before(b.At)
-		}
-		return a.TaskID < b.TaskID
-	})
-	return replay
+	return span
 }
 
 // ServingTasks adapts the members to the requirement insight inputs: a

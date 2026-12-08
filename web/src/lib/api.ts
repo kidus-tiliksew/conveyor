@@ -2535,7 +2535,8 @@ export function fetchCrateActivity(workspace: string, crateId: string, cursor = 
 }
 
 // The crate insight view (component-crates, Insight view): each member's
-// phase and station, the replay steps, and the delivery numbers.
+// phase and station, the span of the branch map's time axis, and the
+// delivery numbers.
 export function fetchCrateInsight(workspace: string, crateId: string) {
   return getJSON<import('./types').CrateInsight>(
     workspaceURL(`/v1/crates/${encodeURIComponent(crateId)}/insight`, workspace),

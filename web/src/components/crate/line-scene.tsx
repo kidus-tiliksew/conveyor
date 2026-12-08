@@ -9,10 +9,10 @@
 // The scene is built in code from primitive shapes and ships no model,
 // texture, or font file (DEC-143(1)). The station signs and the card of the
 // pointed-at task are page elements placed from scene positions (DEC-143(4)).
-// So is each dependency link: it shows only at the present, only while the
-// emphasized task waits on a member, from the block of each member it waits
-// on to the emphasized block (req-crate-insights AC-6.5; component-crates
-// invariant 39; DEC-151(3), (4)).
+// So is each dependency link: it shows only while the emphasized task waits
+// on a member, from the block of each member it waits on to the emphasized
+// block (req-crate-insights AC-6.5; component-crates invariant 39;
+// DEC-151(3), (4)).
 // The page loads this file on demand, so three.js stays out of every other
 // route's bundle (DEC-143(2)).
 import { ContactShadows, RoundedBox } from '@react-three/drei'
@@ -52,8 +52,8 @@ export interface LineSceneProps {
   // The members left undimmed while a task is emphasized: that task and the
   // members its dependencies connect it to (AC-6.6). Null with no emphasis.
   related: Set<string> | null
-  // Each served `waiting` entry that names a member, at the present. Empty
-  // during a replay (AC-6.5).
+  // Each served `waiting` entry that names a member. The scene draws only
+  // those of the emphasized task (AC-6.5).
   links: WaitLink[]
   onEmphasize: (id: string | null) => void
   onSelect: (id: string) => void

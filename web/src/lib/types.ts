@@ -433,17 +433,10 @@ export interface CrateWhereabouts {
   task_ids: string[]
 }
 
-// One change of one member's phase or station (component-crates invariant 25).
-export interface CrateReplayStep {
-  at: string
-  task_id: string
-  phase: CratePhase
-  station: CrateStation
-}
-
 // The crate insight view (component-crates, Insight view). The server
 // computes every value; the page formats them and derives none (invariant 21;
-// DEC-61). With no member, `replay.start` equals `replay.end`.
+// DEC-61). `span` runs from the first member's creation to the read instant,
+// and with no member `span.start` equals `span.end` (invariant 25).
 export interface CrateInsight {
   tasks: CrateInsightTask[]
   branches: string[]
@@ -451,7 +444,7 @@ export interface CrateInsight {
   progress: RequirementInsightProgress
   first_review: { approved: number; reviewed: number }
   forecast_days_before_target: number | null
-  replay: { start: string; end: string; steps: CrateReplayStep[] }
+  span: { start: string; end: string }
 }
 
 // One task the briefing names to look at first, with the served tone of its
