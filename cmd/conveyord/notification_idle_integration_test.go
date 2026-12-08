@@ -186,19 +186,29 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 	if inserted, enqueueErr := logqueue.EnqueueAt(ctx, st.Log(), workspace, args.Kind(), args.UniqueKey(), args, 5, now, due); enqueueErr != nil || !inserted {
 		t.Fatal("schedule the digest job failed")
 	}
-	enqueued := time.Now()
+	// The enqueued job's last event, read by the test, so the barrier can
+	// wait for the catch-up that reached its log position, not for a read
+	// that merely started after a clock reading.
+	stream := logqueue.StreamFor(args.Kind(), args.UniqueKey())
+	jobEvents, err := st.Log().Read(ctx, workspace, stream, 0, 0)
+	if err != nil || len(jobEvents) == 0 {
+		t.Fatal("read the enqueued job's events failed")
+	}
+	enqueuedAt := jobEvents[len(jobEvents)-1].Position
 
 	// From the end of the enqueue's own catch-up until shortly before the
 	// deadline, no connection of the store starts a statement and the
 	// service makes no call. The catch-up is observed to be over when a tail
-	// read that started after the enqueue returned its final, short batch
-	// and the alarm targets the job's time, which shows the job was folded.
+	// read that reached the enqueued event's log position returned its
+	// final, short batch, and the alarm targets the job's time, which shows
+	// the job was folded (CodeRabbit thread on this file: tie the barrier
+	// to the event's position, not to a time taken after the enqueue).
 	// The baseline is settled as above, and the window up to 300 ms before
 	// the deadline must still be at least one second long, so a window that
 	// already ran out fails instead of passing.
 	waitFrom, waitCalls := observer.settled(t, admin, "the enqueue's catch-up", func(o *runtimeObserver) bool {
 		target, armed := runtime.AlarmTarget(workspace)
-		return o.finalTailAfter(enqueued) && armed && target.Sub(due).Abs() < time.Millisecond
+		return o.finalTailReached(enqueuedAt) && armed && target.Sub(due).Abs() < time.Millisecond
 	})
 	window := time.Until(due.Add(-300 * time.Millisecond))
 	if window < time.Second {
@@ -216,7 +226,6 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 	}
 
 	// The flush runs within five seconds of the deadline and marks the entry.
-	stream := logqueue.StreamFor(args.Kind(), args.UniqueKey())
 	for {
 		job, loadErr := logqueue.Load(ctx, st.Log(), workspace, stream)
 		if loadErr == nil && job.State == logqueue.StateCompleted {
@@ -257,6 +266,7 @@ type runtimeObserver struct {
 	started       int64
 	inFlight      int
 	finalTails    []time.Time
+	finalReached  []eventlog.Position
 	deadlineReads int
 }
 
@@ -285,6 +295,18 @@ func (o *runtimeObserver) calls() int64 {
 func (o *runtimeObserver) finalTailAfter(at time.Time) bool {
 	for _, start := range o.finalTails {
 		if start.After(at) {
+			return true
+		}
+	}
+	return false
+}
+
+// finalTailReached reports whether a tail read returned a final batch that
+// reached position: its last event, or its starting point for an empty
+// batch, is at or past it. The caller holds o.mu.
+func (o *runtimeObserver) finalTailReached(position eventlog.Position) bool {
+	for _, reached := range o.finalReached {
+		if reached >= position {
 			return true
 		}
 	}
@@ -359,15 +381,21 @@ func (l *observedLog) Head(ctx context.Context, workspace string, stream eventlo
 	return l.Store.Head(ctx, workspace, stream)
 }
 
-// Tail records the start of each read that returns a final batch, one
-// shorter than its limit: the catch-up stops after it.
+// Tail records the start and the reached log position of each read that
+// returns a final batch, one shorter than its limit: the catch-up stops
+// after it.
 func (l *observedLog) Tail(ctx context.Context, workspace string, after eventlog.Position, limit int) ([]eventlog.Event, error) {
 	start := l.observer.begin()
 	defer l.observer.end()
 	events, err := l.Store.Tail(ctx, workspace, after, limit)
 	if err == nil && (limit == 0 || len(events) < limit) {
+		reached := after
+		if len(events) > 0 {
+			reached = events[len(events)-1].Position
+		}
 		l.observer.mu.Lock()
 		l.observer.finalTails = append(l.observer.finalTails, start)
+		l.observer.finalReached = append(l.observer.finalReached, reached)
 		l.observer.mu.Unlock()
 	}
 	return events, err
