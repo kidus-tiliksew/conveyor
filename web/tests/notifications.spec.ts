@@ -552,9 +552,11 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await expect(field(page, 'Hour')).toHaveValue('17')
   await expect(page.getByText(readErrorText)).toBeVisible()
   await expect(saveButton(page)).toBeDisabled()
+  // The person stays away longer than the five-minute retention of an unused
+  // query entry, in the same sign-in session.
   await primaryLink(page, 'Inbox').click()
   await expect(field(page, 'Hour')).toHaveCount(0)
-  await page.clock.fastForward(6000)
+  await page.clock.fastForward(5 * 60_000 + 6000)
   const heldRemount = gate()
   state.gets.push({ status: 200, json: savedProjection(2), wait: heldRemount.opened })
   const readsBeforeRemount = state.getCount
@@ -597,7 +599,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   // The return's own read answers the older version 2, which is not usable.
   await primaryLink(page, 'Inbox').click()
   await expect(field(page, 'Hour')).toHaveCount(0)
-  await page.clock.fastForward(6000)
+  await page.clock.fastForward(5 * 60_000 + 6000)
   const servedBeforeReturn = state.served
   await primaryLink(page, 'Settings').click()
   await expect.poll(() => state.served).toBeGreaterThan(servedBeforeReturn)

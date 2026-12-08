@@ -180,6 +180,14 @@ export function NotificationsCard() {
       return read
     },
     structuralSharing: keepHighest,
+    // S and its version stay for the whole sign-in session, like the read
+    // error below. With the default five-minute retention, an unused entry
+    // would expire while the person is away, and the first reply after the
+    // return would pass the version check with nothing to compare against.
+    // The cache clear on sign-out and sign-in still ends both (the plan:
+    // "Reject older versions that arrive late" and "rely on the existing
+    // session cache clear on sign-out").
+    gcTime: Number.POSITIVE_INFINITY,
   })
   const server = query.data ?? null
   const [draft, setDraft] = useState<Draft | null>(null)
