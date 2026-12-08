@@ -62,6 +62,7 @@ async function serveNotifications(page: Page, current: Projection) {
     gets: [] as Array<Reply & { wait?: Promise<void> }>,
     puts: [] as Array<Reply & { wait?: Promise<void> }>,
     getCount: 0,
+    failReads: false,
     sent: [] as Request[],
   }
   await mockSettingsPage(page)
@@ -69,6 +70,7 @@ async function serveNotifications(page: Page, current: Projection) {
     const request = route.request()
     if (request.method() === 'GET') {
       state.getCount++
+      if (state.failReads) return route.fulfill({ status: 500, json: { error: 'internal' } })
       const reply = state.gets.shift()
       await reply?.wait
       return route.fulfill(reply ? { status: reply.status, json: reply.json } : { json: state.current })
@@ -151,11 +153,27 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
         await expect(saveButton(page)).toBeEnabled()
       },
     },
+    {
+      name: 'first read fails',
+      json: projection(),
+      // Every read fails until the test lets one through.
+      failReads: true,
+      check: async () => {
+        const card = page.getByRole('region', { name: 'Notifications', exact: true })
+        await expect(card.getByText('Conveyor could not read your notification settings. Try again.')).toBeVisible()
+        await expect(field(page, 'Approvals')).toHaveCount(0)
+        await expect(saveButton(page)).toHaveCount(0)
+        state.failReads = false
+        await card.getByRole('button', { name: 'Try again' }).click()
+        await expect(field(page, 'Approvals')).toHaveValue('immediate')
+      },
+    },
   ]
   const state = await serveNotifications(page, projection())
   for (const item of cases) {
     await test.step(item.name, async () => {
       state.current = item.json
+      state.failReads = item.failReads ?? false
       await page.goto('/w/demo/settings')
       await expect(page.getByRole('region', { name: 'Notifications', exact: true })).toBeVisible()
       await item.check()
@@ -164,7 +182,7 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
   expect(state.sent).toHaveLength(0)
 })
 
-test('saves the whole set with the read version and recovers from a missing version', async ({ page }) => {
+test('saves the whole set with the read version and keeps the draft through refused saves', async ({ page }) => {
   const state = await serveNotifications(page, projection())
   await page.goto('/w/demo/settings')
   await expect(field(page, 'Approvals')).toHaveValue('immediate')
@@ -176,6 +194,29 @@ test('saves the whole set with the read version and recovers from a missing vers
   await field(page, 'Default').selectOption('assigned_to_me')
   await field(page, 'Alpha').selectOption('all')
   await field(page, 'Beta').selectOption('assigned_to_me')
+
+  // 422: the notice comes from the status, and Save waits for an edit.
+  state.puts.push({
+    status: 422,
+    json: { error: 'validation_failed', fields: [{ field: 'body', message: 'server text' }] },
+  })
+  await saveButton(page).click()
+  const invalid = page.getByText('Conveyor did not save your notification settings. Check your choices and try again.')
+  await expect(invalid).toBeVisible()
+  await expect(page.getByText('server text')).toHaveCount(0)
+  await expect(saveButton(page)).toBeDisabled()
+  await field(page, 'Feedback').selectOption('immediate')
+  await expect(invalid).toHaveCount(0)
+  await expect(saveButton(page)).toBeEnabled()
+
+  // Another failure keeps the draft and allows a deliberate retry.
+  state.puts.push({ status: 500, json: { error: 'internal' } })
+  await saveButton(page).click()
+  await expect(
+    page.getByText('Conveyor could not save your notification settings. Your changes are still here. Try again.'),
+  ).toBeVisible()
+  await expect(field(page, 'Approvals')).toHaveValue('digest')
+  await expect(saveButton(page)).toBeEnabled()
 
   // 428: the draft stays, and Save waits for a fresh read. A same-version
   // read with a renamed workspace satisfies it and keeps every edit.
@@ -200,7 +241,7 @@ test('saves the whole set with the read version and recovers from a missing vers
   // The save in flight disables the form until its answer arrives.
   const held = gate()
   const savedOnce = savedProjection(1, {
-    categories: { ...roleDefaults, approvals: 'digest', completions: 'immediate' },
+    categories: { ...roleDefaults, approvals: 'digest', feedback: 'immediate', completions: 'immediate' },
     default_task_scope: 'assigned_to_me',
     digest: { cadence: 'hourly', utc_hour: 9 },
     workspace_task_scopes: { alpha: 'all', beta: 'assigned_to_me' },
@@ -209,8 +250,9 @@ test('saves the whole set with the read version and recovers from a missing vers
   await saveButton(page).click()
   await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
   await expect(field(page, 'Approvals')).toBeDisabled()
-  const sent = state.sent[1]
-  expect(sent.headers()['if-match']).toBe('"0"')
+  // Every save so far sent the version that the person read.
+  expect(state.sent.map((request) => request.headers()['if-match'])).toEqual(['"0"', '"0"', '"0"', '"0"'])
+  const sent = state.sent[3]
   expect(sent.headers()['x-conveyor-csrf']).toBe('1')
   expect(sent.headers().authorization).toBeUndefined()
   expect(sent.postDataJSON()).toEqual({
@@ -218,7 +260,7 @@ test('saves the whole set with the read version and recovers from a missing vers
       approvals: 'digest',
       failures: 'immediate',
       proposals: 'digest',
-      feedback: 'digest',
+      feedback: 'immediate',
       completions: 'immediate',
     },
     default_task_scope: 'assigned_to_me',
@@ -239,9 +281,9 @@ test('saves the whole set with the read version and recovers from a missing vers
   await field(page, 'Beta').selectOption('')
   await saveButton(page).click()
   await expect(page.getByText('Your notification settings are saved.')).toBeVisible()
-  expect(state.sent).toHaveLength(3)
-  expect(state.sent[2].headers()['if-match']).toBe('"1"')
-  expect(state.sent[2].postDataJSON()).toMatchObject({
+  expect(state.sent).toHaveLength(5)
+  expect(state.sent[4].headers()['if-match']).toBe('"1"')
+  expect(state.sent[4].postDataJSON()).toMatchObject({
     digest: { cadence: 'hourly', utc_hour: 9 },
     workspace_task_scopes: {},
   })
