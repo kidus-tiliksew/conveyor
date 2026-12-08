@@ -109,8 +109,10 @@ func renderDigest(model digestModel) (renderedEmail, error) {
 
 // link resolves a trusted relative path against CONVEYOR_PUBLIC_URL. It
 // returns empty when no public URL is set, the URL is not absolute HTTP(S),
-// or the path is not a rooted relative path, so the email carries no link
-// (invariant 12).
+// the URL holds user information, a query, or a fragment (the path would land
+// inside that component), or the path is not a rooted relative path, so the
+// email carries no link (invariant 12). A path prefix on the public URL is
+// kept.
 func link(publicURL, path string) string {
 	publicURL = strings.TrimSpace(publicURL)
 	if publicURL == "" || path == "" || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") {
@@ -118,6 +120,9 @@ func link(publicURL, path string) string {
 	}
 	base, err := url.Parse(publicURL)
 	if err != nil || (base.Scheme != "https" && base.Scheme != "http") || base.Host == "" {
+		return ""
+	}
+	if base.User != nil || base.RawQuery != "" || base.ForceQuery || base.Fragment != "" || strings.ContainsAny(publicURL, "?#") {
 		return ""
 	}
 	return strings.TrimRight(base.String(), "/") + path

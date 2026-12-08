@@ -44,12 +44,12 @@ func (r *hookRecorder) count() int {
 	return len(r.jobs)
 }
 
-func hookNotifier(st store.Backend) (*notifications.Service, *hookRecorder) {
+func hookNotifier(st store.Backend) (*notifications.Router, *hookRecorder) {
 	recorder := &hookRecorder{}
 	now := func() time.Time { return time.Now().UTC() }
-	return &notifications.Service{
+	return &notifications.Router{
 		Store: st, Identities: st, MailEnabled: true, PublicURL: "https://conveyor.example.test",
-		Enqueue: recorder.enqueue, Tasks: notifications.StoreTaskStates(st), Now: now,
+		Enqueue: recorder.enqueue, Tasks: notifications.StoreTaskStates(st, nil), Now: now,
 		Logf: func(string, ...any) {},
 	}, recorder
 }
@@ -207,9 +207,9 @@ func TestNotificationHookIntakeWithPlanOpensPlanApprovalAtTriage(t *testing.T) {
 	f := newSessionIntakeFixture(t)
 	recorder := &hookRecorder{}
 	now := func() time.Time { return time.Now().UTC() }
-	f.server.Notifier = &notifications.Service{
+	f.server.Notifier = &notifications.Router{
 		Store: intakeRouting{}, Identities: intakeRouting{}, MailEnabled: true, Enqueue: recorder.enqueue,
-		Tasks: notifications.StoreTaskStates(f.store), Now: now, Logf: func(string, ...any) {},
+		Tasks: notifications.StoreTaskStates(f.store, nil), Now: now, Logf: func(string, ...any) {},
 	}
 	taskops.InstallWatch(f.server.Notifier.WatchTasks)
 	t.Cleanup(func() { taskops.InstallWatch(nil) })

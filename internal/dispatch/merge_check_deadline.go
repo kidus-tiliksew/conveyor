@@ -70,8 +70,12 @@ func checkStatusDeadlineDue(task core.Task, now time.Time) bool {
 // fireCheckStatusDeadline applies one due deadline under the task lock. It
 // decides from the row it reads there, so a second fire or a read that got the
 // lock first leaves it nothing to do and costs no GitHub call.
+//
+// A notification that a watched write under the lock finds, such as the
+// hold this fire appends, is routed after the lock is released
+// (withTaskSideEffectLock).
 func (d *Dispatcher) fireCheckStatusDeadline(ctx context.Context, taskID string, now time.Time) error {
-	return d.Store.WithTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
+	return d.withTaskSideEffectLock(ctx, taskID, func(lockedCtx context.Context) error {
 		task, err := d.Store.GetTask(lockedCtx, taskID)
 		if errors.Is(err, store.ErrNotFound) {
 			return nil

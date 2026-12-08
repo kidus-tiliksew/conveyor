@@ -430,10 +430,13 @@ type Service struct {
 	NotifyDrift func(ctx context.Context, drift Drift)
 }
 
-// notifyDrift calls the drift hook for a fresh record.
+// notifyDrift calls the drift hook for a fresh record. The record is already
+// committed, so the hook runs with a context that keeps the request's values
+// but not its cancellation: a client that disconnects after the write does
+// not drop the notification.
 func (s *Service) notifyDrift(ctx context.Context, drift Drift) {
 	if s.NotifyDrift != nil {
-		s.NotifyDrift(ctx, drift)
+		s.NotifyDrift(context.WithoutCancel(ctx), drift)
 	}
 }
 

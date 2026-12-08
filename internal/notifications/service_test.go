@@ -202,11 +202,11 @@ func (q *fakeQueue) ofKind(kind string) []enqueued {
 
 var testNow = time.Date(2026, 12, 8, 10, 30, 0, 0, time.UTC)
 
-func newTestService(st *fakeStore, q *fakeQueue) (*Service, *[]string) {
+func newTestService(st *fakeStore, q *fakeQueue) (*Router, *[]string) {
 	var logs []string
 	var mu sync.Mutex
 	clock := testNow
-	return &Service{
+	return &Router{
 		Store: st, Identities: st, MailEnabled: true, PublicURL: "https://conveyor.example.test/",
 		Enqueue: q.enqueue,
 		Now:     func() time.Time { return clock },
@@ -341,7 +341,7 @@ func TestNotifyDisabledOrNilMakesNoStoreCall(t *testing.T) {
 	if err := service.FlushDigest(ctx, "ws", queue.NotificationDigestArgs{WorkspaceID: "ws", UserID: "op", WindowKey: "w"}); err != nil {
 		t.Fatalf("disabled flush returned an error")
 	}
-	var nilService *Service
+	var nilService *Router
 	nilService.Notify(t.Context(), taskApproval("ws"))
 	_, nilDone := nilService.WatchTasks(t.Context(), "t1")
 	nilDone(nil)

@@ -60,7 +60,7 @@ func (p *proposalJobs) enqueue(_ context.Context, _, _, key string, _ any, _ int
 func TestNotificationHookPlanningProposals(t *testing.T) {
 	ctx, st, session := planningFixture(t, "session-261208-notify")
 	jobs := &proposalJobs{}
-	service := &Service{Store: st, Notifier: &notifications.Service{
+	service := &Service{Store: st, Notifier: &notifications.Router{
 		Store: proposalRouting{}, Identities: proposalRouting{}, MailEnabled: true, Enqueue: jobs.enqueue,
 		Logf: func(string, ...any) {},
 	}}
@@ -72,7 +72,7 @@ func TestNotificationHookPlanningProposals(t *testing.T) {
 	}
 	requirement := requirementArgs{Title: "Notified planning", Prose: "# Proposals notify.", Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "A proposal notifies."}}}
 	for range 2 {
-		// The second call returns the same pending version.
+		// The second call returns the pending version the first call stored.
 		if _, err = service.requirementTool(ctx, session, toolCall{ID: "r1", Name: "finalize_requirement", ArgumentsJSON: jsonString(t, requirement)}); err != nil {
 			t.Fatal("requirement tool failed")
 		}
@@ -93,13 +93,10 @@ func TestNotificationHookPlanningProposals(t *testing.T) {
 			designs++
 		}
 	}
-	if decisions != 1 || designs != 1 || len(jobs.keys) != 4 {
-		t.Fatalf("proposal emails: decisions=%d designs=%d total=%d", decisions, designs, len(jobs.keys))
-	}
-	// The repeated requirement call enqueues the same key; the email job
-	// collapses it while active (invariant 8).
-	if requirements != 2 {
-		t.Fatalf("requirement emails = %d, want the same key twice", requirements)
+	// The repeated requirement call returns the version the first call
+	// stored, commits no new pending version, and notifies nobody.
+	if decisions != 1 || designs != 1 || requirements != 1 || len(jobs.keys) != 3 {
+		t.Fatalf("proposal emails: decisions=%d designs=%d requirements=%d total=%d, want 1, 1, 1, and 3", decisions, designs, requirements, len(jobs.keys))
 	}
 }
 

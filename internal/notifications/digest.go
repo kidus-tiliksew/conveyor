@@ -62,7 +62,7 @@ func newEntryID() (string, error) {
 // error before the marking call is returned so the queue retries. After the
 // marking call nothing is retried: a render or enqueue failure loses those
 // entries, within the advisory limit of DEC-159(4).
-func (s *Service) FlushDigest(ctx context.Context, workspaceID string, args queue.NotificationDigestArgs) error {
+func (s *Router) FlushDigest(ctx context.Context, workspaceID string, args queue.NotificationDigestArgs) error {
 	if !s.enabled() {
 		return nil
 	}
@@ -142,20 +142,14 @@ func (s *Service) FlushDigest(ctx context.Context, workspaceID string, args queu
 var errDigestRead = errors.New("notification digest: a read before the send failed")
 
 // qualifying returns the IDs of entries the person can still view whose
-// action still stands (invariant 9). Of several entries for the same task
-// and reason, only the newest qualifies, so a later wait of the same kind
-// never makes an older one read as open.
-func (s *Service) qualifying(ctx context.Context, userID string, entries []store.NotificationDigestEntry) (map[string]bool, error) {
+// action still stands (invariant 9). A task entry stands only while the
+// task's live occurrence is the one the entry stores, so an entry of a wait
+// that closed never reads as open because a later wait of the same reason
+// opened, whether or not that later wait has an entry of its own (approved
+// plan: "preserve the specific gate/order/head/proposal occurrence so
+// digest pruning never treats a later, unrelated wait as the original").
+func (s *Router) qualifying(ctx context.Context, userID string, entries []store.NotificationDigestEntry) (map[string]bool, error) {
 	visible := map[string]bool{}
-	newest := map[string]store.NotificationDigestEntry{}
-	for _, entry := range entries {
-		if reason, ok := taskReasonOf(entry); ok {
-			key := entry.WorkspaceID + "\x00" + entry.SubjectID + "\x00" + reason
-			if current, seen := newest[key]; !seen || entry.CreatedAt.After(current.CreatedAt) || (entry.CreatedAt.Equal(current.CreatedAt) && entry.ID > current.ID) {
-				newest[key] = entry
-			}
-		}
-	}
 	out := map[string]bool{}
 	for _, entry := range entries {
 		allowed, seen := visible[entry.WorkspaceID]
@@ -169,12 +163,6 @@ func (s *Service) qualifying(ctx context.Context, userID string, entries []store
 		}
 		if !allowed {
 			continue
-		}
-		if reason, ok := taskReasonOf(entry); ok {
-			key := entry.WorkspaceID + "\x00" + entry.SubjectID + "\x00" + reason
-			if newest[key].ID != entry.ID {
-				continue
-			}
 		}
 		if actionRequired(entry.Category) && s.Subjects != nil {
 			open, err := s.Subjects(store.WithWorkspace(ctx, entry.WorkspaceID), entry)
@@ -197,45 +185,45 @@ func TaskEventKey(taskID, reason, opened string) string {
 	return SubjectTask + ":" + taskID + ":" + reason + ":" + opened
 }
 
-// taskReasonOf reads the reason back from a task entry's source key.
-func taskReasonOf(entry store.NotificationDigestEntry) (string, bool) {
+// taskOccurrenceOf reads the reason and the occurrence identity back from a
+// task entry's source key, "<workspace>:task:<task>:<reason>:<occurrence>".
+func taskOccurrenceOf(entry store.NotificationDigestEntry) (reason, occurrence string, ok bool) {
 	if entry.SubjectType != SubjectTask {
-		return "", false
+		return "", "", false
 	}
 	rest, ok := strings.CutPrefix(entry.SourceEventKey, entry.WorkspaceID+":"+SubjectTask+":"+entry.SubjectID+":")
 	if !ok {
-		return "", false
+		return "", "", false
 	}
-	reason, _, ok := strings.Cut(rest, ":")
-	return reason, ok && reason != ""
+	reason, occurrence, ok = strings.Cut(rest, ":")
+	return reason, occurrence, ok && reason != "" && occurrence != ""
 }
 
 // SubjectReader is what StoreSubjects reads. store.Store satisfies it.
 type SubjectReader interface {
-	GetTask(ctx context.Context, id string) (core.Task, error)
 	GetRequirementVersion(ctx context.Context, requirementID string, version int) (core.RequirementVersion, error)
 	GetSystemDesignVersion(ctx context.Context, documentID string, version int) (core.SystemDesignVersion, error)
 	GetDecision(ctx context.Context, id string) (core.Decision, error)
 	GetFeedbackReport(ctx context.Context, reportID string) (store.FeedbackReport, error)
 }
 
-// TaskReason reads a task's primary next-action reason. The daemon wires it
-// to the store's next-action read.
-type TaskReason func(ctx context.Context, taskID string) (string, error)
+// TaskOccurrence reads a task's notified reason and the identity of its live
+// occurrence (StoreTaskOccurrence).
+type TaskOccurrence func(ctx context.Context, taskID string) (reason, occurrence string, err error)
 
 // DriftOpen reports whether a drift record is still unresolved.
 type DriftOpen func(ctx context.Context, driftID string) (bool, error)
 
 // StoreSubjects returns the digest subject check over the store
-// (invariant 9; AC-2.3). A task entry stays while the task's primary reason
-// is still the entry's reason; a parked entry stays while the task is
-// parked. A proposal entry stays while its version is pending, a drift entry
+// (invariant 9; AC-2.3). A task entry stays while the task's notified reason
+// is the entry's reason and its live occurrence is the entry's occurrence. A
+// proposal entry stays while its version is pending, a drift entry
 // while the drift record is unresolved, and a feedback entry while the
 // report is open. A subject that no longer exists does not qualify. Every
 // other read error is returned.
-func StoreSubjects(reader SubjectReader, reason TaskReason, drift DriftOpen) SubjectCheck {
+func StoreSubjects(reader SubjectReader, task TaskOccurrence, drift DriftOpen) SubjectCheck {
 	return func(ctx context.Context, entry store.NotificationDigestEntry) (bool, error) {
-		open, err := subjectOpen(ctx, reader, reason, drift, entry)
+		open, err := subjectOpen(ctx, reader, task, drift, entry)
 		if errors.Is(err, store.ErrNotFound) {
 			return false, nil
 		}
@@ -243,25 +231,19 @@ func StoreSubjects(reader SubjectReader, reason TaskReason, drift DriftOpen) Sub
 	}
 }
 
-func subjectOpen(ctx context.Context, reader SubjectReader, reason TaskReason, drift DriftOpen, entry store.NotificationDigestEntry) (bool, error) {
+func subjectOpen(ctx context.Context, reader SubjectReader, task TaskOccurrence, drift DriftOpen, entry store.NotificationDigestEntry) (bool, error) {
 	switch entry.SubjectType {
 	case SubjectTask:
-		want, ok := taskReasonOf(entry)
+		wantReason, wantOccurrence, ok := taskOccurrenceOf(entry)
 		if !ok {
-			return true, nil
+			// A key with no occurrence names no wait that can be checked.
+			return false, nil
 		}
-		if want == ReasonParked {
-			task, err := reader.GetTask(ctx, entry.SubjectID)
-			if err != nil {
-				return false, err
-			}
-			return task.State == core.TaskParked, nil
-		}
-		current, err := reason(ctx, entry.SubjectID)
+		reason, occurrence, err := task(ctx, entry.SubjectID)
 		if err != nil {
 			return false, err
 		}
-		return current == want, nil
+		return reason == wantReason && occurrence == wantOccurrence, nil
 	case SubjectRequirement:
 		id, version, ok := splitVersioned(entry.SubjectID)
 		if !ok {
@@ -339,7 +321,7 @@ func itoa(n int) string {
 // digestView groups the selected entries by workspace and category in a
 // fixed order: workspace name, category display order, then deliver time
 // and ID.
-func (s *Service) digestView(ctx context.Context, entries []store.NotificationDigestEntry) digestModel {
+func (s *Router) digestView(ctx context.Context, entries []store.NotificationDigestEntry) digestModel {
 	names := map[string]string{}
 	for _, entry := range entries {
 		if _, ok := names[entry.WorkspaceID]; ok {

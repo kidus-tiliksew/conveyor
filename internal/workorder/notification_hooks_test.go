@@ -75,9 +75,9 @@ func (h *hookJobs) matching(part string) int {
 func withNotifications(service *Service, st store.Store) *hookJobs {
 	jobs := &hookJobs{}
 	now := func() time.Time { return time.Now().UTC() }
-	service.Dispatcher = &dispatch.Dispatcher{Notifications: &notifications.Service{
+	service.Dispatcher = &dispatch.Dispatcher{Notifications: &notifications.Router{
 		Store: hookRouting{}, Identities: hookRouting{}, MailEnabled: true, Enqueue: jobs.enqueue,
-		Tasks: notifications.StoreTaskStates(st), Now: now, Logf: func(string, ...any) {},
+		Tasks: notifications.StoreTaskStates(st, nil), Now: now, Logf: func(string, ...any) {},
 	}}
 	return jobs
 }

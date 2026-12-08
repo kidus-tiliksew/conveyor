@@ -51,7 +51,7 @@ func TestNextDigestWindowTable(t *testing.T) {
 type digestFixture struct {
 	st      *fakeStore
 	q       *fakeQueue
-	service *Service
+	service *Router
 	open    map[string]bool // subject ID -> still open
 	readErr error
 }
@@ -316,16 +316,49 @@ func TestFlushDigestJobDataTable(t *testing.T) {
 	}
 }
 
-func TestFlushDigestKeepsOnlyTheNewestTaskOccurrence(t *testing.T) {
+// liveSubjects is the digest subject check over a fixed live occurrence per
+// task, with the store's identity rule (StoreSubjects).
+func liveSubjects(live map[string][2]string) SubjectCheck {
+	return StoreSubjects(subjectReader{}, func(_ context.Context, taskID string) (string, string, error) {
+		current := live[taskID]
+		return current[0], current[1], nil
+	}, nil)
+}
+
+func taskEntryAt(id, workspace, taskID, reason, occurrence string, created, due time.Time) store.NotificationDigestEntry {
+	return store.NotificationDigestEntry{ID: id, UserID: "op", WorkspaceID: workspace, Category: CategoryApprovals,
+		SourceEventKey: workspace + ":" + TaskEventKey(taskID, reason, occurrence), SubjectType: SubjectTask, SubjectID: taskID,
+		Title: "Title " + id, CreatedAt: created, DeliverAfter: due}
+}
+
+// A plan gate opened and closed, and a later plan gate opened whose actor
+// is the recipient, so it made no entry for them. The old entry has the same
+// reason as the live wait but not its occurrence, and is dropped (review
+// finding 1; req-operator-notifications AC-2.3).
+func TestFlushDigestDropsAReplacedWaitWithNoNewerEntry(t *testing.T) {
 	f := newDigestFixture(t)
 	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
-	older := store.NotificationDigestEntry{ID: "old", UserID: "op", WorkspaceID: "alpha", Category: CategoryApprovals,
-		SourceEventKey: "alpha:" + TaskEventKey("t1", "plan_approval", "event-1"), SubjectType: SubjectTask, SubjectID: "t1",
-		Title: "Title old", CreatedAt: due.Add(-2 * time.Hour), DeliverAfter: due}
-	newer := older
-	newer.ID, newer.Title, newer.SourceEventKey, newer.CreatedAt = "new", "Title new", "alpha:"+TaskEventKey("t1", "plan_approval", "event-9"), due.Add(-time.Hour)
-	f.st.entries = append(f.st.entries, older, newer)
-	f.open["t1"] = true
+	f.st.entries = append(f.st.entries, taskEntryAt("old", "alpha", "t1", "plan_approval", "event-1", due.Add(-time.Hour), due))
+	f.service.Subjects = liveSubjects(map[string][2]string{"t1": {"plan_approval", "event-9"}})
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	if len(f.q.ofKind("email_send")) != 0 {
+		t.Fatalf("a replaced wait was sent as if it were still open")
+	}
+	if len(f.delivered()) != 1 {
+		t.Fatalf("the replaced entry was not marked delivered")
+	}
+}
+
+// With both the old and the live occurrence due, only the live one is sent.
+func TestFlushDigestKeepsOnlyTheLiveTaskOccurrence(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.st.entries = append(f.st.entries,
+		taskEntryAt("old", "alpha", "t1", "plan_approval", "event-1", due.Add(-2*time.Hour), due),
+		taskEntryAt("new", "alpha", "t1", "plan_approval", "event-9", due.Add(-time.Hour), due))
+	f.service.Subjects = liveSubjects(map[string][2]string{"t1": {"plan_approval", "event-9"}})
 	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
 		t.Fatalf("flush returned an error")
 	}
@@ -337,23 +370,17 @@ func TestFlushDigestKeepsOnlyTheNewestTaskOccurrence(t *testing.T) {
 
 // subjectReader is a fixed SubjectReader for StoreSubjects.
 type subjectReader struct {
-	task         core.Task
-	requirement  core.RequirementVersion
-	design       core.SystemDesignVersion
-	decision     core.Decision
-	report       store.FeedbackReport
-	err          error
-	reason       string
-	openDrift    bool
-	missingTasks bool
+	requirement core.RequirementVersion
+	design      core.SystemDesignVersion
+	decision    core.Decision
+	report      store.FeedbackReport
+	err         error
+	reason      string
+	occurrence  string
+	openDrift   bool
+	missingTask bool
 }
 
-func (r subjectReader) GetTask(context.Context, string) (core.Task, error) {
-	if r.missingTasks {
-		return core.Task{}, store.ErrNotFound
-	}
-	return r.task, r.err
-}
 func (r subjectReader) GetRequirementVersion(context.Context, string, int) (core.RequirementVersion, error) {
 	return r.requirement, r.err
 }
@@ -371,17 +398,20 @@ func TestStoreSubjectsTable(t *testing.T) {
 	taskEntry := func(reason string) store.NotificationDigestEntry {
 		return store.NotificationDigestEntry{WorkspaceID: "ws", SubjectType: SubjectTask, SubjectID: "t1", SourceEventKey: "ws:" + TaskEventKey("t1", reason, "event-3")}
 	}
+	noOccurrence := store.NotificationDigestEntry{WorkspaceID: "ws", SubjectType: SubjectTask, SubjectID: "t1", SourceEventKey: "ws:task:t1:plan_approval"}
 	cases := []struct {
 		label  string
 		reader subjectReader
 		entry  store.NotificationDigestEntry
 		want   bool
 	}{
-		{"task still waits on the reason", subjectReader{reason: "plan_approval"}, taskEntry("plan_approval"), true},
+		{"task still waits on the same occurrence", subjectReader{reason: "plan_approval", occurrence: "event-3"}, taskEntry("plan_approval"), true},
+		{"a later wait of the same reason replaced it", subjectReader{reason: "plan_approval", occurrence: "event-9"}, taskEntry("plan_approval"), false},
 		{"task moved on", subjectReader{reason: "working"}, taskEntry("plan_approval"), false},
-		{"parked task still parked", subjectReader{task: core.Task{State: core.TaskParked}}, taskEntry(ReasonParked), true},
-		{"parked task left parked", subjectReader{task: core.Task{State: core.TaskQueued}}, taskEntry(ReasonParked), false},
-		{"task no longer exists", subjectReader{missingTasks: true}, taskEntry(ReasonParked), false},
+		{"parked task still in the same park", subjectReader{reason: ReasonParked, occurrence: "event-3"}, taskEntry(ReasonParked), true},
+		{"parked task recovered and parked again", subjectReader{reason: ReasonParked, occurrence: "event-12"}, taskEntry(ReasonParked), false},
+		{"task no longer exists", subjectReader{missingTask: true}, taskEntry(ReasonParked), false},
+		{"a key with no occurrence", subjectReader{reason: "plan_approval", occurrence: "event-3"}, noOccurrence, false},
 		{"pending requirement", subjectReader{requirement: core.RequirementVersion{}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, true},
 		{"confirmed requirement", subjectReader{requirement: core.RequirementVersion{Confirmed: true}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, false},
 		{"retired requirement", subjectReader{requirement: core.RequirementVersion{Retired: true}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, false},
@@ -397,7 +427,12 @@ func TestStoreSubjectsTable(t *testing.T) {
 	}
 	for _, c := range cases {
 		reader := c.reader
-		check := StoreSubjects(reader, func(context.Context, string) (string, error) { return reader.reason, nil }, func(context.Context, string) (bool, error) { return reader.openDrift, nil })
+		check := StoreSubjects(reader, func(context.Context, string) (string, string, error) {
+			if reader.missingTask {
+				return "", "", store.ErrNotFound
+			}
+			return reader.reason, reader.occurrence, nil
+		}, func(context.Context, string) (bool, error) { return reader.openDrift, nil })
 		got, err := check(t.Context(), c.entry)
 		if err != nil || got != c.want {
 			t.Errorf("%s: open=%v err=%v, want %v", c.label, got, err != nil, c.want)

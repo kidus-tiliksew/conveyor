@@ -26,8 +26,8 @@ type CommittedTaskEvent struct {
 // and no global listener or read-side trigger exists. The caller reads it
 // only after the write returned success, so a refused write exposes nothing
 // to a hook. A backend that retries a transaction can record the events of
-// the rolled-back try as well; a reader takes the newest event of a task,
-// which belongs to the try that committed.
+// the rolled-back try as well; a reader matches the committed event a later
+// read names by its ID, which a rolled-back try never stored.
 type OccurrenceCollector struct {
 	mu     sync.Mutex
 	events []CommittedTaskEvent
@@ -74,14 +74,14 @@ func (c *OccurrenceCollector) Events() []CommittedTaskEvent {
 	return append([]CommittedTaskEvent(nil), c.events...)
 }
 
-// Latest returns the newest recorded event of a task, by ID.
-func (c *OccurrenceCollector) Latest(taskID string) (CommittedTaskEvent, bool) {
-	var latest CommittedTaskEvent
-	found := false
+// Find returns the recorded event of a task with exactly that ID. A hook
+// uses it to tell whether the event that opened a live occurrence is one
+// this write committed.
+func (c *OccurrenceCollector) Find(taskID string, id int64) (CommittedTaskEvent, bool) {
 	for _, event := range c.Events() {
-		if event.TaskID == taskID && (!found || event.ID > latest.ID) {
-			latest, found = event, true
+		if event.TaskID == taskID && event.ID == id {
+			return event, true
 		}
 	}
-	return latest, found
+	return CommittedTaskEvent{}, false
 }

@@ -2,6 +2,8 @@ package notifications
 
 import (
 	"context"
+	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,7 +56,7 @@ func knownCategory(category string) bool {
 // req-operator-notifications AC-3.1, AC-3.2, AC-3.3). The member list comes
 // from the requester-free recipients read (invariant 14), so the role is the
 // person's current role in the event's workspace.
-func (s *Service) route(ctx context.Context, e Event, recipient store.NotificationRecipient) (string, store.NotificationPreferences, bool) {
+func (s *Router) route(ctx context.Context, e Event, recipient store.NotificationRecipient) (string, store.NotificationPreferences, bool) {
 	if recipient.UserID == "" || recipient.Email == "" {
 		return "", store.NotificationPreferences{}, false
 	}
@@ -141,28 +143,235 @@ func reasonSummary(reason string) string {
 	return "The task needs your attention."
 }
 
-// TaskState is what a task watch reads before and after a write: the task's
-// workspace, title, state, assignee, and primary next-action reason, and the
-// order the next action names.
+// TaskState is what a task hook and digest pruning read about one task: its
+// workspace, title, state, assignee, primary next-action reason, the order
+// the next action names with its stall reason, and the identity of the live
+// occurrence of that reason (Occurrence; see LiveOccurrence). A merged task
+// carries the identity of its merge.
 type TaskState struct {
-	Workspace string
-	Title     string
-	State     core.TaskState
-	Assignee  string
-	Reason    string
-	OrderID   string
+	Workspace   string
+	Title       string
+	State       core.TaskState
+	Assignee    string
+	Reason      string
+	OrderID     string
+	StallReason string
+	Occurrence  string
 }
 
 // TaskStateReader reads one task's TaskState at now. The daemon wires it to
-// the store's task and next-action reads. A watch passes the same now to its
-// read before the write and its read after it, so a deadline that passes in
-// between never reads as an occurrence the write opened (approved plan,
-// item 4: the same clock for the comparison).
+// the store's task, next-action, event, and claim-failure reads.
 type TaskStateReader func(ctx context.Context, taskID string, now time.Time) (TaskState, error)
+
+// Occurrence identities (component-operator-notifications invariants 8, 9,
+// and 13; approved plan, "Committed identifiers for notification
+// occurrences"). An occurrence of a task reason is identified by the
+// committed task event that opened it, "event-<id>". A claim-failure stall,
+// which no task event records, is identified by its persisted claim-failure
+// record: the order and the time of the first failure of the run,
+// "claim-failure-<order>-<unix microseconds>".
+
+// eventOccurrence is the identity of an occurrence that a task event opened.
+func eventOccurrence(id int64) string { return "event-" + strconv.FormatInt(id, 10) }
+
+// eventOccurrenceID reads the event ID back from an event identity.
+func eventOccurrenceID(occurrence string) (int64, bool) {
+	raw, ok := strings.CutPrefix(occurrence, "event-")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	return id, err == nil && id > 0
+}
+
+// ClaimFailureOccurrence is the identity of the claim-failure stall a
+// persisted claim-failure record names.
+func ClaimFailureOccurrence(record core.WorkOrderClaimFailure) string {
+	if record.WorkOrderID == "" || record.FirstFailedAt.IsZero() {
+		return ""
+	}
+	return "claim-failure-" + record.WorkOrderID + "-" + strconv.FormatInt(record.FirstFailedAt.UTC().UnixMicro(), 10)
+}
+
+// occurrenceRule says which committed task events open an occurrence of one
+// reason. With resets nil each opening event starts a new occurrence that
+// replaces the one before, as a new transition into a gate does. With resets
+// set, the occurrence is the run of the reason from its first opening event
+// to the next reset event, and a later opening event in the same run, such
+// as a second dependency marker or a changed check hold, leaves the same
+// occurrence open (invariant 13: "A later write that leaves the same
+// occurrence open notifies nobody").
+type occurrenceRule struct {
+	opens  func(e core.Event, orderID string) bool
+	resets func(e core.Event, orderID string) bool
+}
+
+type stateChange struct {
+	To      string `json:"to"`
+	Command string `json:"command"`
+}
+
+func readStateChange(e core.Event) (stateChange, bool) {
+	if e.Kind != "task.state_changed" {
+		return stateChange{}, false
+	}
+	var change stateChange
+	if json.Unmarshal(e.Payload, &change) != nil {
+		return stateChange{}, false
+	}
+	return change, true
+}
+
+func transitionBy(command core.TaskCommand) func(core.Event, string) bool {
+	return func(e core.Event, _ string) bool {
+		change, ok := readStateChange(e)
+		return ok && change.Command == string(command)
+	}
+}
+
+func transitionTo(state core.TaskState) func(core.Event, string) bool {
+	return func(e core.Event, _ string) bool {
+		change, ok := readStateChange(e)
+		return ok && change.To == string(state)
+	}
+}
+
+func kindIn(kinds ...string) func(core.Event, string) bool {
+	return func(e core.Event, _ string) bool { return slices.Contains(kinds, e.Kind) }
+}
+
+func anyStateChange(e core.Event, _ string) bool { return e.Kind == "task.state_changed" }
+
+// orderEvent reports whether an order event belongs to the order the next
+// action names. Order events carry the order's job ID.
+func orderEvent(e core.Event, orderID string, kinds ...string) bool {
+	return slices.Contains(kinds, e.Kind) && (orderID == "" || e.JobID == orderID)
+}
+
+var stallOpeningKinds = []string{
+	"work_order.timed_out", "work_order.expired", "work_order.released", "work_order.recovered",
+	"work_order.recovery_exhausted", "work_order.child_failed", "work_order.created",
+	"work_order.redispatched", "work_order.requeued",
+}
+
+// occurrenceRules maps each task reason of the category mapping to its
+// opening events (approved plan, item 4, hook map and identifier table).
+var occurrenceRules = map[string]occurrenceRule{
+	"plan_approval":       {opens: transitionBy(core.TaskGateSpec)},
+	"plan_revision":       {opens: transitionBy(core.TaskGatePlanRevision)},
+	"merge_approval":      {opens: transitionBy(core.TaskGateMerge)},
+	"review_bounce_limit": {opens: transitionBy(core.TaskStageBounceLimit)},
+	"job_failure":         {opens: transitionBy(core.TaskJobFail)},
+	"merge_execution":     {opens: transitionTo(core.TaskApproved)},
+	ReasonParked:          {opens: transitionTo(core.TaskParked)},
+	ReasonMerged:          {opens: transitionTo(core.TaskMerged)},
+	"agent_question": {opens: func(e core.Event, orderID string) bool {
+		return orderEvent(e, orderID, "work_order.released")
+	}},
+	"verification_disposition": {opens: func(e core.Event, orderID string) bool {
+		return orderEvent(e, orderID, "work_order.released")
+	}},
+	"check_hold": {
+		opens:  kindIn("merge.check_hold"),
+		resets: func(e core.Event, o string) bool { return e.Kind == "merge.check_hold_cleared" || anyStateChange(e, o) },
+	},
+	"merge_conflict": {
+		opens:  kindIn("merge.conflict_dispatch_exhausted"),
+		resets: func(e core.Event, o string) bool { return e.Kind == "merge.conflict_cleared" || anyStateChange(e, o) },
+	},
+	"forge_failure": {
+		opens: kindIn("merge.failed", "review.publication_failed", "github_issue.publication_failed"),
+		resets: func(e core.Event, o string) bool {
+			return anyStateChange(e, o) || slices.Contains([]string{"merge.confirmed", "review.publication_published", "github_issue.publication_published"}, e.Kind)
+		},
+	},
+	"dependency_unsatisfiable": {
+		opens:  kindIn("task.dependency_unsatisfiable"),
+		resets: func(e core.Event, o string) bool { return e.Kind == "task.dependency_removed" || anyStateChange(e, o) },
+	},
+	"stalled": {
+		opens: func(e core.Event, orderID string) bool {
+			return orderEvent(e, orderID, stallOpeningKinds...) || e.Kind == "task.assignee.set" || e.Kind == "task.assignee.cleared"
+		},
+		resets: func(e core.Event, orderID string) bool {
+			return orderEvent(e, orderID, "work_order.claimed") || anyStateChange(e, orderID)
+		},
+	},
+}
+
+// LiveOccurrence returns the identity of the live occurrence of reason from
+// a task's committed events: the newest opening event for a reason whose
+// openings replace each other, or the first opening event since the last
+// reset for a reason that stays open across later openings. It returns
+// empty when no committed event opened the reason.
+func LiveOccurrence(reason, orderID string, events []core.Event) string {
+	rule, ok := occurrenceRules[reason]
+	if !ok {
+		return ""
+	}
+	sorted := slices.Clone(events)
+	slices.SortFunc(sorted, func(a, b core.Event) int { return cmpInt64(a.ID, b.ID) })
+	live := ""
+	for _, event := range sorted {
+		if rule.resets != nil && rule.resets(event, orderID) {
+			live = ""
+			continue
+		}
+		if !rule.opens(event, orderID) {
+			continue
+		}
+		if rule.resets == nil || live == "" {
+			live = eventOccurrence(event.ID)
+		}
+	}
+	return live
+}
+
+func cmpInt64(a, b int64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
+}
 
 type watchedTasksKey struct{}
 
-type openedByKey struct{}
+type openingsKey struct{}
+
+// openings holds occurrence identities that a watched write returned in its
+// own result, for an occurrence no task event records.
+type openings struct {
+	mu   sync.Mutex
+	byID map[string]string
+}
+
+// NoteOpening records, for the watch around the current write, the identity
+// that the write's own result gives the occurrence it may have opened, such
+// as a claim-failure record (approved plan, item 4: "Pass committed source
+// identifiers ... from the committing result"). The writer calls it after
+// its write returns and before it ends the watch. Without a watch it does
+// nothing.
+func NoteOpening(ctx context.Context, taskID, occurrence string) {
+	holder, _ := ctx.Value(openingsKey{}).(*openings)
+	if holder == nil || taskID == "" || occurrence == "" {
+		return
+	}
+	holder.mu.Lock()
+	defer holder.mu.Unlock()
+	holder.byID[taskID] = occurrence
+}
+
+func (o *openings) get(taskID string) string {
+	if o == nil {
+		return ""
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.byID[taskID]
+}
 
 type heldKey struct{}
 
@@ -180,7 +389,7 @@ type heldNotifications struct {
 // appends happen outside the lock (approved plan, item 4: the hook runs
 // outside the existing transaction and side-effect lock). A held context
 // inside another held context adds to the outer one.
-func (s *Service) HoldUntilUnlocked(ctx context.Context) (context.Context, func()) {
+func (s *Router) HoldUntilUnlocked(ctx context.Context) (context.Context, func()) {
 	if !s.enabled() {
 		return ctx, func() {}
 	}
@@ -202,7 +411,7 @@ func (s *Service) HoldUntilUnlocked(ctx context.Context) (context.Context, func(
 
 // notifyOrHold routes an event now, or holds it until the enclosing side
 // effect lock is released.
-func (s *Service) notifyOrHold(ctx context.Context, event Event) {
+func (s *Router) notifyOrHold(ctx context.Context, event Event) {
 	if held, ok := ctx.Value(heldKey{}).(*heldNotifications); ok {
 		held.mu.Lock()
 		held.events = append(held.events, event)
@@ -212,48 +421,38 @@ func (s *Service) notifyOrHold(ctx context.Context, event Event) {
 	s.Notify(ctx, event)
 }
 
-// WithOpenedBy names the committed record a watched write changes when that
-// write appends no task event, such as a publication row that turns failed.
-// The watch uses it as the occurrence identifier only when the write's
-// collector holds no event of the task.
-func WithOpenedBy(ctx context.Context, opened string) context.Context {
-	return context.WithValue(ctx, openedByKey{}, opened)
-}
-
-// WatchTasks is the task hook seam (invariants 13 and 14). It reads each
-// task's primary next action before the caller's write and returns a context
-// for the write and a function the caller runs when the write returns. On
-// success that function reads the tasks again and notifies each task whose
-// write opened a new primary reason in a category, or merged it. The key of
-// the occurrence holds the ID of the newest task event that write appended,
-// read from the write's own collector (store.WithOccurrenceCollector). A
-// write that leaves the same reason open, fails, or rolls back notifies
-// nobody. A watch inside another watch of the same task does nothing, so one
-// write notifies once.
+// WatchTasks is the task hook seam (component-operator-notifications
+// invariants 13 and 14). It returns a context for the caller's write and a
+// function the caller runs with the write's result. The write's task event
+// writers record each event they commit into the context's collector
+// (store.WithOccurrenceCollector), so the write's own result names the
+// events it committed and the actor of each.
 //
-// The same function also notifies the dependents that the write marked
-// unsatisfiable: the collector holds their task.dependency_unsatisfiable
-// events.
+// On success the function reads each task once, at the clock the watch
+// started, and takes the identity of the live occurrence of its primary
+// reason (LiveOccurrence). It notifies only when that identity is an event
+// this write committed, or the identity this write's result gave through
+// NoteOpening. The key and the actor come from that committed opening. So a
+// reason that another write opened notifies nobody here, a write that
+// leaves an open occurrence open notifies nobody, and a write that replaces
+// an occurrence with a new one of the same reason notifies (approved plan,
+// item 4: "Pass committed source identifiers and the recorded user actor
+// from the committing result, never a later 'latest event' read or
+// timestamp guess"). A failed or rolled-back write notifies nobody. A watch
+// inside another watch of the same task does nothing, so one write notifies
+// once.
+//
+// The same function also notifies each dependent whose live
+// dependency_unsatisfiable occurrence is a marker this write committed.
 //
 // With mail disabled, or no reader, it reads nothing (invariant 11).
-func (s *Service) WatchTasks(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
-	return s.watch(ctx, true, taskIDs)
-}
-
-// WatchNewTasks is WatchTasks for a write that creates the tasks: it reads
-// nothing before the write, and a reason the new task opens counts as new.
-func (s *Service) WatchNewTasks(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
-	return s.watch(ctx, false, taskIDs)
-}
-
-func (s *Service) watch(ctx context.Context, readBefore bool, taskIDs []string) (context.Context, func(error)) {
+func (s *Router) WatchTasks(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
 	noop := func(error) {}
 	if !s.enabled() || s.Tasks == nil {
 		return ctx, noop
 	}
 	outer, _ := ctx.Value(watchedTasksKey{}).(map[string]bool)
 	clock := s.now()
-	before := map[string]TaskState{}
 	watched := map[string]bool{}
 	for id := range outer {
 		watched[id] = true
@@ -264,18 +463,12 @@ func (s *Service) watch(ctx context.Context, readBefore bool, taskIDs []string) 
 			continue
 		}
 		watched[id] = true
-		var state TaskState
-		if readBefore {
-			var err error
-			state, err = s.Tasks(ctx, id, clock)
-			if err != nil {
-				// Without the state before the write, a reason cannot be
-				// called new, so this task notifies nobody.
-				continue
-			}
-		}
-		before[id] = state
 		ids = append(ids, id)
+	}
+	holder, _ := ctx.Value(openingsKey{}).(*openings)
+	if holder == nil {
+		holder = &openings{byID: map[string]string{}}
+		ctx = context.WithValue(ctx, openingsKey{}, holder)
 	}
 	ctx = context.WithValue(ctx, watchedTasksKey{}, watched)
 	ctx, collector := store.WithOccurrenceCollector(ctx)
@@ -289,7 +482,7 @@ func (s *Service) watch(ctx context.Context, readBefore bool, taskIDs []string) 
 			}
 		}()
 		for _, id := range ids {
-			s.afterTaskWrite(ctx, id, before[id], collector, clock)
+			s.afterTaskWrite(ctx, id, collector, holder, clock)
 		}
 		if len(outer) == 0 {
 			s.afterDependencyOutcome(ctx, watched, collector, clock)
@@ -297,45 +490,47 @@ func (s *Service) watch(ctx context.Context, readBefore bool, taskIDs []string) 
 	}
 }
 
-func (s *Service) afterTaskWrite(ctx context.Context, taskID string, before TaskState, collector *store.OccurrenceCollector, clock time.Time) {
-	after, err := s.Tasks(ctx, taskID, clock)
-	if err != nil {
-		s.logf("notification not routed: the task read after the write failed. workspace=%s error=%q", before.Workspace, logText(err))
-		return
-	}
-	opened, hasEvent := collector.Latest(taskID)
-	actor := ""
-	if hasEvent {
-		actor = PersonActor(opened.ActorID, opened.Role)
-	}
-	openedID := ""
-	if hasEvent {
-		openedID = "event-" + strconv.FormatInt(opened.ID, 10)
-	} else if opened, _ := ctx.Value(openedByKey{}).(string); opened != "" {
-		openedID = opened
-	} else if after.OrderID != "" {
-		// A write with no task event, such as a recorded claim failure,
-		// names the order it changed.
-		openedID = "order-" + after.OrderID
-	}
-	if openedID == "" {
-		return
-	}
-	if after.State == core.TaskMerged && before.State != core.TaskMerged {
-		s.notifyOrHold(ctx, s.taskEvent(taskID, after, ReasonMerged, CategoryCompletions, openedID, actor))
-		return
-	}
-	reason, category, ok := TaskReasonCategory(after.Reason)
-	if !ok {
-		return
-	}
-	if previous, _, wasOK := TaskReasonCategory(before.Reason); wasOK && previous == reason {
-		return
-	}
-	s.notifyOrHold(ctx, s.taskEvent(taskID, after, reason, category, openedID, actor))
+// WatchNewTasks is WatchTasks for a write that creates the tasks. The rule
+// is the same: a new task notifies only for an occurrence its create write
+// committed, never for one a later write such as triage opened.
+func (s *Router) WatchNewTasks(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
+	return s.WatchTasks(ctx, taskIDs...)
 }
 
-func (s *Service) afterDependencyOutcome(ctx context.Context, watched map[string]bool, collector *store.OccurrenceCollector, clock time.Time) {
+// taskReason returns the notified reason and category of a task state, with
+// the first merge as the completion.
+func taskReason(state TaskState) (reason, category string, ok bool) {
+	if state.State == core.TaskMerged {
+		return ReasonMerged, CategoryCompletions, true
+	}
+	return TaskReasonCategory(state.Reason)
+}
+
+func (s *Router) afterTaskWrite(ctx context.Context, taskID string, collector *store.OccurrenceCollector, holder *openings, clock time.Time) {
+	after, err := s.Tasks(ctx, taskID, clock)
+	if err != nil {
+		s.logf("notification not routed: the task read after the write failed. error=%q", logText(err))
+		return
+	}
+	reason, category, ok := taskReason(after)
+	if !ok || after.Occurrence == "" {
+		return
+	}
+	actor := ""
+	if id, isEvent := eventOccurrenceID(after.Occurrence); isEvent {
+		opened, found := collector.Find(taskID, id)
+		if !found {
+			// Another write opened the live occurrence.
+			return
+		}
+		actor = PersonActor(opened.ActorID, opened.Role)
+	} else if holder.get(taskID) != after.Occurrence {
+		return
+	}
+	s.notifyOrHold(ctx, s.taskEvent(taskID, after, reason, category, after.Occurrence, actor))
+}
+
+func (s *Router) afterDependencyOutcome(ctx context.Context, watched map[string]bool, collector *store.OccurrenceCollector, clock time.Time) {
 	seen := map[string]bool{}
 	for _, event := range collector.Events() {
 		if event.Kind != "task.dependency_unsatisfiable" || seen[event.TaskID] || watched[event.TaskID] {
@@ -350,15 +545,23 @@ func (s *Service) afterDependencyOutcome(ctx context.Context, watched map[string
 		if after.Reason != "dependency_unsatisfiable" {
 			continue
 		}
-		latest, _ := collector.Latest(event.TaskID)
-		s.notifyOrHold(ctx, s.taskEvent(event.TaskID, after, after.Reason, CategoryFailures, "event-"+strconv.FormatInt(latest.ID, 10), PersonActor(latest.ActorID, latest.Role)))
+		id, isEvent := eventOccurrenceID(after.Occurrence)
+		if !isEvent {
+			continue
+		}
+		opened, found := collector.Find(event.TaskID, id)
+		if !found {
+			// The dependent was already unsatisfiable from an earlier marker.
+			continue
+		}
+		s.notifyOrHold(ctx, s.taskEvent(event.TaskID, after, after.Reason, CategoryFailures, after.Occurrence, PersonActor(opened.ActorID, opened.Role)))
 	}
 }
 
-func (s *Service) taskEvent(taskID string, state TaskState, reason, category, openedID, actor string) Event {
+func (s *Router) taskEvent(taskID string, state TaskState, reason, category, occurrence, actor string) Event {
 	return Event{
 		WorkspaceID:  state.Workspace,
-		Key:          TaskEventKey(taskID, reason, openedID),
+		Key:          TaskEventKey(taskID, reason, occurrence),
 		ActorUserID:  actor,
 		Category:     category,
 		SubjectType:  SubjectTask,
@@ -370,41 +573,70 @@ func (s *Service) taskEvent(taskID string, state TaskState, reason, category, op
 	}
 }
 
-// StoreTaskStates reads a task and its primary next action from the store
-// at now (component-next-action), for WatchTasks and digest pruning.
-func StoreTaskStates(st store.Store) TaskStateReader {
+// TrustedAuthors returns the live trusted_authors list of a task's
+// repository (req-risk-based-review AC-9.3), as the HTTP and dispatch
+// next-action reads use it.
+type TrustedAuthors func(ctx context.Context, task core.Task) ([]string, error)
+
+// StoreTaskStates reads a task, its primary next action at now
+// (component-next-action) with the live trusted-author list, and the live
+// occurrence of its primary reason from its committed events, or from the
+// claim-failure record of a claim-failure stall.
+func StoreTaskStates(st store.Store, trusted TrustedAuthors) TaskStateReader {
 	return func(ctx context.Context, taskID string, now time.Time) (TaskState, error) {
 		task, err := st.GetTask(ctx, taskID)
 		if err != nil {
 			return TaskState{}, err
 		}
 		ctx = store.WithWorkspace(ctx, task.Workspace)
-		action, err := store.ReadNextAction(ctx, st, taskID, store.NextActionOptions{Now: now.UTC(), CompactOnly: true})
+		action, err := store.ReadNextAction(ctx, st, taskID, store.NextActionOptions{Now: now.UTC(), CompactOnly: true, TrustedAuthors: trusted})
 		if err != nil {
 			return TaskState{}, err
 		}
-		state := TaskState{Workspace: task.Workspace, Title: task.Title, State: task.State, Reason: action.Kind}
+		state := TaskState{Workspace: task.Workspace, Title: task.Title, State: task.State, Reason: action.Kind, StallReason: action.Details.StallReason}
 		if task.Assignee != nil {
 			state.Assignee = task.Assignee.UserID
 		}
 		if action.CurrentOrder != nil {
 			state.OrderID = action.CurrentOrder.ID
 		}
+		reason, _, ok := taskReason(state)
+		if !ok {
+			return state, nil
+		}
+		if reason == "stalled" && state.StallReason == "claim_failing" && state.OrderID != "" {
+			records, err := st.ListWorkOrderClaimFailures(ctx, []string{state.OrderID})
+			if err != nil {
+				return TaskState{}, err
+			}
+			for _, record := range records {
+				if record.WorkOrderID == state.OrderID {
+					state.Occurrence = ClaimFailureOccurrence(record)
+				}
+			}
+			return state, nil
+		}
+		events, err := st.ListEvents(ctx, taskID)
+		if err != nil {
+			return TaskState{}, err
+		}
+		state.Occurrence = LiveOccurrence(reason, state.OrderID, events)
 		return state, nil
 	}
 }
 
-// StoreTaskReason reads a task's primary reason for digest pruning at now,
-// with dispatch_exhausted read as parked.
-func StoreTaskReason(read TaskStateReader, now func() time.Time) TaskReason {
-	return func(ctx context.Context, taskID string) (string, error) {
+// StoreTaskOccurrence reads a task's notified reason and live occurrence
+// for digest pruning at now, with dispatch_exhausted read as parked.
+func StoreTaskOccurrence(read TaskStateReader, now func() time.Time) TaskOccurrence {
+	return func(ctx context.Context, taskID string) (string, string, error) {
 		state, err := read(ctx, taskID, now())
 		if err != nil {
-			return "", err
+			return "", "", err
 		}
-		if reason, _, ok := TaskReasonCategory(state.Reason); ok {
-			return reason, nil
+		reason, _, ok := taskReason(state)
+		if !ok {
+			return state.Reason, "", nil
 		}
-		return state.Reason, nil
+		return reason, state.Occurrence, nil
 	}
 }

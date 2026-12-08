@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
-	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -412,26 +411,28 @@ func reviewHistory(events []core.Event) []github.ReviewHistoryItem {
 
 // updateGitHubLifecycle writes the issue publication row. A write that turns
 // the row failed runs under the notification hook, since it can open
-// forge_failure (component-operator-notifications invariant 13). The
-// occurrence names the task's issue publication.
+// forge_failure (component-operator-notifications invariant 13). The store
+// appends github_issue.publication_failed with the row, and that committed
+// event is the occurrence.
 func (d *Dispatcher) updateGitHubLifecycle(ctx context.Context, lifecycle core.GitHubLifecycle) error {
 	if lifecycle.State != core.GitHubPublicationFailed {
 		return d.Store.UpdateGitHubLifecycle(ctx, lifecycle)
 	}
-	ctx, done := d.watchTasks(notifications.WithOpenedBy(ctx, "issue-publication-failed"), lifecycle.TaskID)
+	ctx, done := d.watchTasks(ctx, lifecycle.TaskID)
 	err := d.Store.UpdateGitHubLifecycle(ctx, lifecycle)
 	done(err)
 	return err
 }
 
 // updateReviewPublication writes the review publication row, under the
-// notification hook when the write turns it failed. The occurrence names the
-// review work order the publication belongs to.
+// notification hook when the write turns it failed. The store appends
+// review.publication_failed with the row, and that committed event is the
+// occurrence.
 func (d *Dispatcher) updateReviewPublication(ctx context.Context, publication core.ReviewPublication) error {
 	if publication.State != core.ReviewPublicationFailed {
 		return d.Store.UpdateReviewPublication(ctx, publication)
 	}
-	ctx, done := d.watchTasks(notifications.WithOpenedBy(ctx, "review-publication-failed-"+publication.ReviewWorkOrderID), publication.TaskID)
+	ctx, done := d.watchTasks(ctx, publication.TaskID)
 	err := d.Store.UpdateReviewPublication(ctx, publication)
 	done(err)
 	return err

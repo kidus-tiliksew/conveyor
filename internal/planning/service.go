@@ -55,7 +55,7 @@ type Service struct {
 	// Notifier routes each new pending proposal a planning tool commits
 	// (component-operator-notifications invariants 13 and 14). Nil routes
 	// nothing.
-	Notifier        *notifications.Service
+	Notifier        *notifications.Router
 	gitMu           sync.Mutex
 	Model           string
 	Effort          string
@@ -2396,6 +2396,11 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 	requirementID := targetRequirementID
 	var requirement core.Requirement
 	var version core.RequirementVersion
+	// reused is true when this call returns a version an earlier call of
+	// the session stored, so it commits no new pending version and notifies
+	// nobody (approved plan, item 4: "After outer success for a newly
+	// committed pending version").
+	reused := false
 	if requirementID == "" {
 		requirementID = "req-" + plannedID(session.ID)
 		title := strings.TrimSpace(args.Title)
@@ -2416,7 +2421,7 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 			}
 			requirement = existing
 			if latest.Content == document.Markdown && sameRequirementDerivation(latest.DerivedFrom, args.DerivedFrom) {
-				version = latest
+				version, reused = latest, true
 			} else {
 				version, err = s.Store.ProposeRequirementVersion(ctx, core.RequirementVersion{
 					RequirementID: requirementID, Content: document.Markdown,
@@ -2454,7 +2459,7 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 		if len(versions) > 0 {
 			latest := versions[len(versions)-1]
 			if latest.Content == document.Markdown && latest.OriginSessionID == session.ID && sameRequirementDerivation(latest.DerivedFrom, args.DerivedFrom) {
-				version = latest
+				version, reused = latest, true
 			}
 		}
 		if version.Version == 0 {
@@ -2472,9 +2477,11 @@ func (s *Service) requirementTool(ctx context.Context, session core.PlanningSess
 	if err != nil {
 		return toolExecution{}, planningStoreError(err)
 	}
-	s.notifyProposal(ctx, func(workspace, actor string) (notifications.Event, bool) {
-		return notifications.RequirementProposalEvent(workspace, requirement.Title, version, actor)
-	})
+	if !reused {
+		s.notifyProposal(ctx, func(workspace, actor string) (notifications.Event, bool) {
+			return notifications.RequirementProposalEvent(workspace, requirement.Title, version, actor)
+		})
+	}
 	return toolExecution{
 		Output:   map[string]any{"requirement": requirement, "version": version, "confirmation_required": true},
 		Produced: &produced{RequirementID: requirementID, Title: requirement.Title},

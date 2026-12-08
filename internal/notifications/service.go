@@ -75,35 +75,51 @@ type EnqueueFunc func(ctx context.Context, workspace, kind, key string, args any
 // (invariant 9).
 type SubjectCheck func(ctx context.Context, entry store.NotificationDigestEntry) (open bool, err error)
 
-// Routing configuration of Service (req-operator-notifications REQ-2,
-// REQ-3; component-operator-notifications invariants 5 to 14):
+// Router routes committed workspace events to people and flushes scheduled
+// digests (req-operator-notifications REQ-2, REQ-3;
+// component-operator-notifications invariants 5 to 14). It is this task's
+// own type, so the preference service in preferences.go stays as the
+// preference task shipped it.
 //
+//   - Store holds preferences, digest entries, and the recipients read.
 //   - Identities reads accounts, memberships, and workspace names.
 //   - MailEnabled is true when the process has an outbound mail sender.
 //     False skips routing before any store call (invariant 11; AC-2.4).
 //   - PublicURL is CONVEYOR_PUBLIC_URL. Empty omits every link (invariant 12).
 //   - Enqueue is logqueue.EnqueueAt on the process's event log.
 //   - Subjects checks action-required digest entries at flush time.
+//   - Tasks reads a task's state and live occurrence for the task hook.
 //   - Now is the injected UTC clock; nil reads time.Now.
 //
-// A nil *Service, or one with mail disabled, routes nothing.
+// A nil *Router, or one with mail disabled, routes nothing.
+type Router struct {
+	Store       store.NotificationStore
+	Identities  IdentityReader
+	MailEnabled bool
+	PublicURL   string
+	Enqueue     EnqueueFunc
+	Subjects    SubjectCheck
+	Tasks       TaskStateReader
+	Now         func() time.Time
+	Logf        func(format string, args ...any)
+}
 
 // Enabled reports whether the service routes events: it is wired and the
 // process has a mail sender (invariant 11).
-func (s *Service) Enabled() bool { return s.enabled() }
+func (s *Router) Enabled() bool { return s.enabled() }
 
-func (s *Service) enabled() bool {
+func (s *Router) enabled() bool {
 	return s != nil && s.MailEnabled && s.Store != nil && s.Identities != nil && s.Enqueue != nil
 }
 
-func (s *Service) now() time.Time {
+func (s *Router) now() time.Time {
 	if s.Now != nil {
 		return s.Now().UTC()
 	}
 	return time.Now().UTC()
 }
 
-func (s *Service) logf(format string, args ...any) {
+func (s *Router) logf(format string, args ...any) {
 	if s.Logf != nil {
 		s.Logf(format, args...)
 		return
@@ -146,7 +162,7 @@ func immediateKey(workspaceID, key, userID string) string {
 // Notify routes one committed event. It returns nothing: every failure is
 // logged and never reaches the write that committed the event (invariant 11;
 // AC-2.4).
-func (s *Service) Notify(ctx context.Context, e Event) {
+func (s *Router) Notify(ctx context.Context, e Event) {
 	if !s.enabled() {
 		return
 	}
@@ -160,7 +176,9 @@ func (s *Service) Notify(ctx context.Context, e Event) {
 		s.logf("notification not routed: the event has no workspace, key, or known category. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		return
 	}
-	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), e.WorkspaceID)
+	// The event is committed: routing keeps the caller's values but not its
+	// cancellation, so a caller that ends early does not drop the routing.
+	ctx = store.WithWorkspace(store.WithActor(context.WithoutCancel(ctx), store.SystemActor("notifications")), e.WorkspaceID)
 	recipients, err := s.Store.ListNotificationRecipients(ctx, e.WorkspaceID)
 	if err != nil {
 		s.logf("notification not routed: the recipient read failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
@@ -189,7 +207,7 @@ func (s *Service) Notify(ctx context.Context, e Event) {
 	}
 }
 
-func (s *Service) enqueueImmediate(ctx context.Context, e Event, workspaceName string, recipient store.NotificationRecipient, now time.Time) {
+func (s *Router) enqueueImmediate(ctx context.Context, e Event, workspaceName string, recipient store.NotificationRecipient, now time.Time) {
 	message, err := renderImmediate(immediateView(e, workspaceName, s.PublicURL))
 	if err != nil {
 		s.logf("notification not sent: the email did not render. workspace=%s category=%s", e.WorkspaceID, e.Category)
@@ -211,7 +229,7 @@ func (s *Service) enqueueImmediate(ctx context.Context, e Event, workspaceName s
 	}
 }
 
-func (s *Service) recordDigest(ctx context.Context, e Event, recipient store.NotificationRecipient, prefs store.NotificationPreferences, now time.Time) {
+func (s *Router) recordDigest(ctx context.Context, e Event, recipient store.NotificationRecipient, prefs store.NotificationPreferences, now time.Time) {
 	cadence, hour := prefs.DigestCadence, prefs.DigestUTCHour
 	if prefs.Version == 0 || (cadence != CadenceHourly && cadence != CadenceDaily) {
 		cadence, hour = DefaultDigestSchedule()
@@ -250,7 +268,7 @@ func (s *Service) recordDigest(ctx context.Context, e Event, recipient store.Not
 // reads fresh: the account must be active and hold view_workspace in every
 // named workspace. A refusal is (false, nil); a read error is returned so the
 // attempt fails as a transient error.
-func (s *Service) CheckRecipient(ctx context.Context, userID string, workspaceIDs []string) (bool, error) {
+func (s *Router) CheckRecipient(ctx context.Context, userID string, workspaceIDs []string) (bool, error) {
 	if s == nil || s.Identities == nil {
 		return false, errors.New("notification recipient check: no identity reader")
 	}
@@ -275,7 +293,7 @@ func (s *Service) CheckRecipient(ctx context.Context, userID string, workspaceID
 
 // canView reads whether an active account holds view_workspace in one
 // workspace. A missing account or membership is (false, nil).
-func (s *Service) canView(ctx context.Context, userID, workspaceID string) (bool, error) {
+func (s *Router) canView(ctx context.Context, userID, workspaceID string) (bool, error) {
 	if workspaceID == "" {
 		return false, nil
 	}
@@ -327,11 +345,14 @@ func ActorUserID(ctx context.Context) string {
 }
 
 // RequirementProposalEvent is the proposals event of a newly committed
-// pending requirement version, or false when the version is not pending
+// pending requirement version, or false when the version is not pending or
+// is an equivalent pending version an earlier write stored (deduplicated)
 // (component-operator-notifications, Category mapping). The key holds the
 // requirement and its pending version.
 func RequirementProposalEvent(workspaceID, title string, version core.RequirementVersion, actorUserID string) (Event, bool) {
-	if version.Confirmed || version.Retired || version.RequirementID == "" || version.Version <= 0 {
+	// A deduplicated version is a pending version an earlier write stored:
+	// this write committed no new one.
+	if version.Confirmed || version.Retired || version.Deduplicated || version.RequirementID == "" || version.Version <= 0 {
 		return Event{}, false
 	}
 	return Event{
@@ -345,9 +366,10 @@ func RequirementProposalEvent(workspaceID, title string, version core.Requiremen
 }
 
 // SystemDesignProposalEvent is the proposals event of a newly committed
-// pending System Design version, or false when the version is not pending.
+// pending System Design version, or false when the version is not pending
+// or is deduplicated.
 func SystemDesignProposalEvent(workspaceID, title string, version core.SystemDesignVersion, actorUserID string) (Event, bool) {
-	if version.Confirmed || version.Dismissed || version.DocumentID == "" || version.Version <= 0 {
+	if version.Confirmed || version.Dismissed || version.Deduplicated || version.DocumentID == "" || version.Version <= 0 {
 		return Event{}, false
 	}
 	return Event{

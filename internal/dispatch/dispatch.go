@@ -99,7 +99,7 @@ type Dispatcher struct {
 	// Notifications routes committed workspace events to people and flushes
 	// scheduled digests (component-operator-notifications). Nil routes
 	// nothing, and every hook call is then a no-op.
-	Notifications *notifications.Service
+	Notifications *notifications.Router
 	Now           func() time.Time
 	memoryQueue   chan queuedTask
 	durableQueue  bool
@@ -328,6 +328,14 @@ func (d *Dispatcher) Run(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// LiveTrustedAuthors is the live trusted_authors list of a task's repository,
+// the resolver the dispatcher's own next-action and approval reads use
+// (req-risk-based-review AC-9.3). The notification task hook passes it to
+// its next-action read, so both read the same primary reason.
+func (d *Dispatcher) LiveTrustedAuthors(ctx context.Context, task core.Task) ([]string, error) {
+	return d.trustedAuthorsFor(ctx, task)
 }
 
 func (d *Dispatcher) currentConfig(ctx context.Context) (*config.Config, error) {

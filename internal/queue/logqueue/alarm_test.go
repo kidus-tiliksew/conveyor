@@ -741,7 +741,11 @@ func TestAlarmWakesTheNotificationDigestAtItsDeadline(t *testing.T) {
 	hub := changes.NewHub()
 	log := &countingLog{NotifyingLog: Notify(notifyingLog().Store, hub)}
 	var reads atomic.Int32
-	started := make(chan queue.NotificationDigestArgs, 2)
+	type digestRun struct {
+		args queue.NotificationDigestArgs
+		at   time.Time
+	}
+	started := make(chan digestRun, 2)
 	rt := NewRuntime(log, Options{
 		Workspaces: []string{"ws"},
 		Deadlines: func(context.Context, string, time.Time) (time.Time, bool, error) {
@@ -754,7 +758,7 @@ func TestAlarmWakesTheNotificationDigestAtItsDeadline(t *testing.T) {
 		if err != nil {
 			t.Error("digest job data did not decode")
 		}
-		started <- args
+		started <- digestRun{args: args, at: time.Now().UTC()}
 		return nil
 	}})
 	ctx := context.Background()
@@ -799,9 +803,12 @@ func TestAlarmWakesTheNotificationDigestAtItsDeadline(t *testing.T) {
 	}
 	select {
 	case got := <-started:
-		if got.UserID != "usr_1" || !got.DeliverAfter.Equal(due) {
+		if got.args.UserID != "usr_1" || !got.args.DeliverAfter.Equal(due) {
 			t.Fatal("the digest job ran with other data")
 		}
+		// The handler starts at or after the scheduled first run, and within
+		// the alarm budget of it.
+		within(t, "digest job", job.ScheduledAt, got.at)
 	case <-time.After(alarmBudget + time.Second):
 		t.Fatal("the digest job never ran")
 	}

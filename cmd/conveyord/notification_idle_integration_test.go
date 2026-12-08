@@ -7,13 +7,23 @@ package main
 // req-quiet-idle-runtime REQ-1, AC-2.4; component-operator-notifications
 // invariant 10). CI runs it in the PostgreSQL integration tests' runtime
 // shard; it skips when CONVEYOR_TEST_DATABASE_URL is unset.
+//
+// The idle evidence is read from the database: the store's connections carry
+// one application_name, and pg_stat_activity, read through a separate admin
+// connection, shows that no connection of the store started a statement in
+// either idle window (the mechanism of the change-notice integration tests
+// in internal/store/postgres). The count of notification store calls is kept
+// beside it.
 
 import (
 	"context"
+	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
@@ -63,11 +73,24 @@ func (c *countingNotificationStore) GetWorkspace(ctx context.Context, id string)
 func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 	raw := durableStartupDatabase(t, "postgres")
 	system := store.WithActor(t.Context(), store.SystemActor())
-	st, err := backend.Open(system, config.Database{Backend: "postgres", URL: raw})
+	application := "notifyidle" + strings.ReplaceAll(core.NewTaskID(), "-", "")
+	storeURL, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal("parse the database URL failed")
+	}
+	query := storeURL.Query()
+	query.Set("application_name", application)
+	storeURL.RawQuery = query.Encode()
+	st, err := backend.Open(system, config.Database{Backend: "postgres", URL: storeURL.String()})
 	if err != nil {
 		t.Fatal("open the store failed")
 	}
 	defer st.Close()
+	admin, err := pgxpool.New(t.Context(), raw)
+	if err != nil {
+		t.Fatal("open the admin connection failed")
+	}
+	defer admin.Close()
 	const workspace = "notify"
 	ctx := store.WithWorkspace(system, workspace)
 	if _, err = st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "app", URL: "https://example.test/app", Base: "main"}}}); err != nil {
@@ -89,7 +112,7 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 
 	// The daemon's own wiring, with every notification store call counted.
 	counted := &countingNotificationStore{Backend: st}
-	service := newNotificationService(st, true, "")
+	service := newNotificationService(st, true, "", nil)
 	service.Store, service.Identities = counted, counted
 	d := &dispatch.Dispatcher{Notifications: service}
 	var digest *queue.Registration
@@ -115,15 +138,21 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 		_ = runtime.StopAndCancel(stopCtx)
 	})
 
-	// Idle with no digest entry: the notification service makes no call.
-	time.Sleep(1500 * time.Millisecond)
+	// Idle with no digest entry: no connection of the store starts a
+	// statement, and the notification service makes no call.
+	time.Sleep(500 * time.Millisecond)
+	idleFrom := databaseNow(t, admin)
+	time.Sleep(2 * time.Second)
+	if got := statementsSince(t, admin, application, idleFrom); got != 0 {
+		t.Fatalf("the idle store started %d statements with no digest pending, want 0", got)
+	}
 	if got := counted.calls.Load(); got != 0 {
 		t.Fatalf("idle notification service made %d store calls, want 0", got)
 	}
 
-	// One entry and its scheduled job, due in three seconds.
+	// One entry and its scheduled job, due in four seconds.
 	now := time.Now().UTC()
-	due := now.Add(3 * time.Second).Truncate(time.Microsecond)
+	due := now.Add(4 * time.Second).Truncate(time.Microsecond)
 	entry := store.NotificationDigestEntry{ID: "nde_idle_integration", UserID: owner.ID, WorkspaceID: workspace, Category: notifications.CategoryCompletions,
 		SourceEventKey: workspace + ":" + notifications.TaskEventKey("t1", notifications.ReasonMerged, "event-1"), SubjectType: notifications.SubjectTask, SubjectID: "t1",
 		Title: "Merged task", Summary: "The task merged.", TargetPath: notifications.TaskPath(workspace, "t1"), CreatedAt: now, DeliverAfter: due}
@@ -135,8 +164,15 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 		t.Fatal("schedule the digest job failed")
 	}
 
-	// Until shortly before the deadline, still no call.
+	// From shortly after the enqueue's own catch-up until shortly before
+	// the deadline, no connection of the store starts a statement and the
+	// service makes no call.
+	time.Sleep(500 * time.Millisecond)
+	waitFrom := databaseNow(t, admin)
 	time.Sleep(time.Until(due.Add(-300 * time.Millisecond)))
+	if got := statementsSince(t, admin, application, waitFrom); got != 0 {
+		t.Fatalf("the store started %d statements while the digest waited, want 0", got)
+	}
 	if got := counted.calls.Load(); got != 0 {
 		t.Fatalf("the notification service made %d store calls before the deadline, want 0", got)
 	}
@@ -163,4 +199,30 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 	if err != nil || email.Generation == 0 {
 		t.Fatal("the flush queued no digest email")
 	}
+}
+
+// databaseNow is the database's clock, read through the admin connection.
+func databaseNow(t *testing.T, admin *pgxpool.Pool) time.Time {
+	t.Helper()
+	var now time.Time
+	if err := admin.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		t.Fatal("read the database clock failed")
+	}
+	return now
+}
+
+// statementsSince counts the store's connections, by application_name, that
+// started a statement after since. It first requires that the store holds at
+// least one connection, so a filter that matches nothing cannot pass.
+func statementsSince(t *testing.T, admin *pgxpool.Pool, application string, since time.Time) int {
+	t.Helper()
+	var connections, started int
+	if err := admin.QueryRow(t.Context(), `SELECT count(*), count(*) FILTER (WHERE query_start > $2)
+		FROM pg_stat_activity WHERE left(application_name, length($1)) = $1`, application, since).Scan(&connections, &started); err != nil {
+		t.Fatal("read pg_stat_activity failed")
+	}
+	if connections == 0 {
+		t.Fatal("pg_stat_activity shows no connection of the store")
+	}
+	return started
 }

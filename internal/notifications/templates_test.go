@@ -34,13 +34,13 @@ func TestImmediateEmailEscapesAndLinks(t *testing.T) {
 }
 
 func TestEmailsOmitLinksWithoutPublicURL(t *testing.T) {
-	for _, publicURL := range []string{"", "  ", "ftp://conveyor.example.test", "not a url", "https://"} {
+	for i, publicURL := range []string{"", "  ", "ftp://conveyor.example.test", "not a url", "https://", "https://conveyor.example.test/#section", "https://conveyor.example.test/?a=b", "https://conveyor.example.test/?", "https://conveyor.example.test/#", "https://user:pass@conveyor.example.test"} {
 		message, err := renderImmediate(immediateView(Event{WorkspaceID: "ws", Category: CategoryFailures, Title: "T", Summary: "S", TargetPath: TaskPath("ws", "t1")}, "ws", publicURL))
 		if err != nil {
 			t.Fatalf("render failed")
 		}
 		if strings.Contains(message.Text, "/w/ws") || strings.Contains(message.HTML, "href") {
-			t.Errorf("public URL %q: the email carries a link", publicURL)
+			t.Errorf("public URL case %d: the email carries a link", i)
 		}
 	}
 }
@@ -85,6 +85,12 @@ func TestEventBuildersTable(t *testing.T) {
 	}
 	if _, ok := SystemDesignProposalEvent("ws", "", core.SystemDesignVersion{DocumentID: "component-x", Version: 2, Confirmed: true}, ""); ok {
 		t.Errorf("a confirmed design version notified")
+	}
+	if _, ok := RequirementProposalEvent("ws", "Title", core.RequirementVersion{RequirementID: "req-1", Version: 3, Deduplicated: true}, ""); ok {
+		t.Errorf("a deduplicated requirement version notified")
+	}
+	if _, ok := SystemDesignProposalEvent("ws", "", core.SystemDesignVersion{DocumentID: "component-x", Version: 2, Deduplicated: true}, ""); ok {
+		t.Errorf("a deduplicated design version notified")
 	}
 	if _, ok := DecisionProposalEvent("ws", core.Decision{ID: "DEC-1", Status: core.DecisionConfirmed}, ""); ok {
 		t.Errorf("a confirmed decision notified")

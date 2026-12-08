@@ -21,6 +21,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/lineagecontext"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
@@ -372,13 +373,19 @@ func (s *Service) recordClaimFailure(ctx context.Context, id string) {
 	// A recorded claim failure can open stalled (component-operator-
 	// notifications invariant 13). The watch reads the order's task only
 	// when notifications are on.
-	done := func(error) {}
+	done, taskID := func(error) {}, ""
 	if s.Dispatcher != nil && s.Dispatcher.Notifications.Enabled() {
 		if order, err := s.Store.GetWorkOrder(ctx, id); err == nil {
-			ctx, done = s.watchTasks(ctx, order.TaskID)
+			taskID = order.TaskID
+			ctx, done = s.watchTasks(ctx, taskID)
 		}
 	}
-	_, err := s.Store.RecordWorkOrderClaimFailure(ctx, id, core.WorkOrderClaimFailureClassBackendOperation, time.Now().UTC())
+	record, err := s.Store.RecordWorkOrderClaimFailure(ctx, id, core.WorkOrderClaimFailureClassBackendOperation, time.Now().UTC())
+	if err == nil {
+		// No task event records a claim failure, so the record this write
+		// returned identifies the claim-failure stall it can open.
+		notifications.NoteOpening(ctx, taskID, notifications.ClaimFailureOccurrence(record))
+	}
 	done(err)
 	if err != nil {
 		log.Printf("work order %s: record claim failure: %v", id, err)

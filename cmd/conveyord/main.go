@@ -231,7 +231,7 @@ func main() {
 	// invariants 11, 13, and 14; req-operator-notifications AC-2.4). The
 	// hook and the recipient check are installed before any queue worker
 	// starts.
-	notifier := newNotificationService(st, mailSender != nil, config.InvitationDeliveryFromEnvironment().PublicURL)
+	notifier := newNotificationService(st, mailSender != nil, config.InvitationDeliveryFromEnvironment().PublicURL, d.LiveTrustedAuthors)
 	d.Notifications = notifier
 	d.CheckEmailRecipient = notifier.CheckRecipient
 	taskops.InstallWatch(notifier.WatchTasks)
@@ -610,16 +610,16 @@ func workspaceMonitorGitHubRunner(ctx context.Context, st githubtrigger.AppStore
 
 // newNotificationService wires the notification service to the store, the
 // event log, and the store's next-action and subject reads.
-func newNotificationService(st store.Backend, mailEnabled bool, publicURL string) *notifications.Service {
+func newNotificationService(st store.Backend, mailEnabled bool, publicURL string, trusted notifications.TrustedAuthors) *notifications.Router {
 	now := func() time.Time { return time.Now().UTC() }
-	tasks := notifications.StoreTaskStates(st)
-	return &notifications.Service{
+	tasks := notifications.StoreTaskStates(st, trusted)
+	return &notifications.Router{
 		Store: st, Identities: st, MailEnabled: mailEnabled, PublicURL: publicURL,
 		Enqueue: func(ctx context.Context, workspace, kind, key string, args any, maxAttempts int, at, scheduledAt time.Time) (bool, error) {
 			return logqueue.EnqueueAt(ctx, st.Log(), workspace, kind, key, args, maxAttempts, at, scheduledAt)
 		},
 		Tasks: tasks,
-		Subjects: notifications.StoreSubjects(st, notifications.StoreTaskReason(tasks, now), func(ctx context.Context, driftID string) (bool, error) {
+		Subjects: notifications.StoreSubjects(st, notifications.StoreTaskOccurrence(tasks, now), func(ctx context.Context, driftID string) (bool, error) {
 			open, err := st.ListUnresolvedDrift(ctx)
 			if err != nil {
 				return false, err

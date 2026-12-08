@@ -185,7 +185,7 @@ type Server struct {
 	// Notifier routes committed workspace events to people after the write
 	// returns (component-operator-notifications invariants 13 and 14). Nil
 	// routes nothing.
-	Notifier            *notifications.Service
+	Notifier            *notifications.Router
 	PersonalTokens      store.PersonalAccessTokenStore
 	WorkspaceGitHubApps store.WorkspaceGitHubAppStore
 	GitHubApps          *github.AppClient

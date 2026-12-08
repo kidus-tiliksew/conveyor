@@ -11,6 +11,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,18 +132,18 @@ func (r *jobRecorder) forTask(taskID string) []recordedJob {
 	return out
 }
 
-func notificationService(st store.Store, routing *notifyStore, jobs *jobRecorder) *notifications.Service {
+func notificationService(st store.Store, routing *notifyStore, jobs *jobRecorder) *notifications.Router {
 	now := func() time.Time { return time.Now().UTC() }
-	return &notifications.Service{
+	return &notifications.Router{
 		Store: routing, Identities: routing, MailEnabled: true, PublicURL: "https://conveyor.example.test",
-		Enqueue: jobs.enqueue, Tasks: notifications.StoreTaskStates(st), Now: now,
+		Enqueue: jobs.enqueue, Tasks: notifications.StoreTaskStates(st, nil), Now: now,
 		Logf: func(string, ...any) {},
 	}
 }
 
 // installWatch installs the plane hook for one test. The test runs alone, as
 // no test here calls t.Parallel.
-func installWatch(t *testing.T, service *notifications.Service) {
+func installWatch(t *testing.T, service *notifications.Router) {
 	t.Helper()
 	taskops.InstallWatch(service.WatchTasks)
 	t.Cleanup(func() { taskops.InstallWatch(nil) })
@@ -327,5 +328,110 @@ func TestNotificationRecipientCheckSeam(t *testing.T) {
 		if allowed != c.allowed || (err != nil) != c.wantErr {
 			t.Errorf("%s: allowed=%v err=%v", c.label, allowed, err != nil)
 		}
+	}
+}
+
+// lockTrackingStore reports whether a task side-effect lock is held.
+type lockTrackingStore struct {
+	store.Store
+	held *atomic.Bool
+}
+
+func (s lockTrackingStore) WithTaskSideEffectLock(ctx context.Context, id string, fn func(context.Context) error) error {
+	return s.Store.WithTaskSideEffectLock(ctx, id, func(locked context.Context) error {
+		s.held.Store(true)
+		defer s.held.Store(false)
+		return fn(locked)
+	})
+}
+
+// The check-status deadline fires under the task lock and appends a hold.
+// Its notification is routed after that lock is released, so the recipient
+// reads and the queue append run outside the lock (review finding 3;
+// approved plan, item 4: "The hook runs outside the existing transaction and
+// side-effect lock").
+func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
+	ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+	if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
+		t.Fatal("bind approval failed")
+	}
+	due := time.Now().UTC().Add(-time.Minute)
+	pending := core.Event{TaskID: task.ID, Kind: store.EventCheckPending, Payload: core.JSONPayload(map[string]any{"head_sha": "head", "reason": "pending"})}
+	if _, err := st.RecordCheckStatusDeadline(ctx, task.ID, "head", due, pending); err != nil {
+		t.Fatal("record deadline failed")
+	}
+	d.ReadCommitChecks = func(context.Context, string, string) (github.CheckStatus, error) {
+		return github.CheckStatus{Checks: []github.Check{{Name: "e2e", State: github.CheckFailed}}}, nil
+	}
+	held := &atomic.Bool{}
+	d.Store = lockTrackingStore{Store: st, held: held}
+	routing, jobs := &notifyStore{}, &jobRecorder{}
+	d.Notifications = notificationService(st, routing, jobs)
+	var underLock atomic.Int32
+	enqueue := jobs.enqueue
+	d.Notifications.Enqueue = func(ctx context.Context, workspace, kind, key string, args any, max int, now, at time.Time) (bool, error) {
+		if held.Load() {
+			underLock.Add(1)
+		}
+		return enqueue(ctx, workspace, kind, key, args, max, now, at)
+	}
+	if err := d.ApplyDueCheckStatusDeadlines(ctx); err != nil {
+		t.Fatal("deadline pass failed")
+	}
+	got := jobs.forTask(task.ID)
+	if len(got) != 1 || !strings.Contains(got[0].key, ":check_hold:event-") {
+		t.Fatalf("deadline hold emails = %d, want one check_hold", len(got))
+	}
+	if underLock.Load() != 0 {
+		t.Fatalf("the deadline hold was queued while the task lock was held")
+	}
+}
+
+// The order clock times out a claimed order whose execution deadline passed.
+// The projection already read the order as timed out before the write, so a
+// before-and-after comparison saw no change; the committed
+// work_order.timed_out event is the live stall's opening, and the clock's
+// write committed it, so the stall notifies once (CodeRabbit thread on
+// taskops.go; approved plan, hook map row stalled: "After any qualifying
+// order-clock timeout").
+func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+	st := store.NewMemory()
+	routing, jobs := &notifyStore{}, &jobRecorder{}
+	service := notificationService(st, routing, jobs)
+	installWatch(t, service)
+	now := time.Now().UTC()
+	task := core.Task{ID: "timeout", Workspace: "test", Repo: "app", Title: "Timeout", State: core.TaskRunning, NextStage: core.StageImplement, PolicyVersion: 1, CreatedAt: now}
+	if err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal("create task failed")
+	}
+	job := core.Job{ID: "timeout-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal("create job failed")
+	}
+	later := now.Add(48 * time.Hour)
+	// The order already used its automatic recoveries in the window, so the
+	// timeout leaves a stall instead of a scheduled recovery.
+	order := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour),
+		AutomaticRecoveryCount: 99, AutomaticRecoveryWindowStartedAt: later.Add(-time.Minute)}
+	if err := storetest.For(st).CreateWorkOrder(ctx, order); err != nil {
+		t.Fatal("create order failed")
+	}
+	if _, err := storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{ClaimantID: "agent", SessionID: "s1", ClientToken: "token", Lease: 72 * time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+		t.Fatal("claim failed")
+	}
+	if _, err := taskops.New(st).TickOrderClock(ctx, later); err != nil {
+		t.Fatal("order clock failed")
+	}
+	got := jobs.forTask(task.ID)
+	if len(got) != 1 || !strings.Contains(got[0].key, ":task:timeout:stalled:event-") {
+		t.Fatalf("execution timeout emails = %d, want one stalled", len(got))
+	}
+	// A second pass that changes nothing notifies nobody.
+	if _, err := taskops.New(st).TickOrderClock(ctx, later.Add(time.Hour)); err != nil {
+		t.Fatal("second order clock failed")
+	}
+	if len(jobs.forTask(task.ID)) != 1 {
+		t.Fatalf("an unchanged stall notified again")
 	}
 }
