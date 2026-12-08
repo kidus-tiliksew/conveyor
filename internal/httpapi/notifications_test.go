@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -746,29 +747,77 @@ func TestNotificationRESTStoreFailures(t *testing.T) {
 	}
 }
 
-// leakingNotifications fails every store call with an error whose text
-// repeats request values, as a store or membership error can.
+// The failing stores' errors name their cause with these texts. A log line
+// must keep them after redaction, because they tell one cause from another.
+const (
+	notificationReadCause       = "read notification preferences: lock wait timed out on the preference row"
+	notificationReplaceCause    = "replace notification preferences: connection reset during commit"
+	notificationCredentialCause = "verify credential: session store unavailable"
+)
+
+// leakingNotifications fails every store call with an error that holds the
+// sensitive data a store error can repeat, beside the text that names its
+// cause:
+//   - a credential, failingStoreCredential, inside a database address, the
+//     same credential that the store failure tests of every other route use;
+//   - the request values the call received: the caller's user ID and, for a
+//     replacement, each workspace that an override names (round 1 of this
+//     task's review called these sensitive).
+//
+// The error wraps store.ErrBackendOperation, as a durable backend's error
+// does, so it is a store error and not a raw driver error.
 type leakingNotifications struct{ store.NotificationStore }
 
 const notificationLogMarker = "notification-log-marker-4b7e"
 
-func (leakingNotifications) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
-	return store.NotificationPreferences{}, errors.New("read failed for " + notificationLogMarker + " user usr_secret password=hunter2")
+func (leakingNotifications) GetNotificationPreferences(_ context.Context, userID string) (store.NotificationPreferences, error) {
+	return store.NotificationPreferences{}, fmt.Errorf("%s for user %s at postgres://conveyor:%s@db.internal: %w", notificationReadCause, userID, failingStoreCredential, store.ErrBackendOperation)
 }
 
-func (leakingNotifications) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
-	return store.NotificationPreferences{}, errors.New("write failed for " + notificationLogMarker + " workspace " + notificationLogMarker)
+func (leakingNotifications) PutNotificationPreferences(_ context.Context, userID string, _ int64, prefs store.NotificationPreferences) (store.NotificationPreferences, error) {
+	workspaces := make([]string, 0, len(prefs.WorkspaceTaskScopes))
+	for workspaceID := range prefs.WorkspaceTaskScopes {
+		workspaces = append(workspaces, workspaceID)
+	}
+	sort.Strings(workspaces)
+	return store.NotificationPreferences{}, fmt.Errorf("%s for user %s, workspaces %s, at postgres://conveyor:%s@db.internal: %w", notificationReplaceCause, userID, strings.Join(workspaces, ","), failingStoreCredential, store.ErrBackendOperation)
 }
 
-// TestNotificationRESTFailureLogOmitsValues captures the route's failure log
-// lines and checks that they hold the fixed action, outcome, and class, a
-// correlation ID only when this server made it, and no error text or
-// caller-supplied request ID. The response stays the generic 500. The test
-// prints only labels, counts, and true/false values, never the capture
-// (DEC-105(1); component-http-api invariant 16).
-func TestNotificationRESTFailureLogOmitsValues(t *testing.T) {
+// notificationFailureLines returns the notification preference lines of a
+// standard logger capture.
+func notificationFailureLines(text string) []string {
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "httpapi: notification preferences:") {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// notificationLoggedCause returns the unquoted cause field of a line and
+// whether the line has one.
+func notificationLoggedCause(line string) (string, bool) {
+	_, after, found := strings.Cut(line, " cause=")
+	if !found {
+		return "", false
+	}
+	cause, err := strconv.Unquote(after)
+	return cause, err == nil
+}
+
+// TestNotificationRESTFailureLogRedactsCause covers component-http-api
+// invariant 16 and DEC-105(1) on both routes and on their credential check.
+// A failed request answers the generic 500 and logs one line with a fixed
+// action, outcome, and class, the request ID that this server made, and the
+// cause, redacted. The text that names the cause survives redaction. The
+// sensitive data in the error does not: the credential, the caller's user
+// ID, the workspaces the request named, the presented token, and the
+// caller's own request ID. Two causes of one class log two different causes.
+// The test prints only labels and true/false values, never the capture.
+func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
 	h := newNotificationHarness(t)
-	h.server.Notifications = leakingNotifications{h.server.Notifications}
+	notifications := h.server.Notifications
 	var captured strings.Builder
 	var mu sync.Mutex
 	previous := log.Writer()
@@ -781,14 +830,25 @@ func TestNotificationRESTFailureLogOmitsValues(t *testing.T) {
 
 	callerID := "caller-" + notificationLogMarker
 	cases := []struct {
-		label, method, body, requestID string
-		wantServerID                   bool
+		label, method, body, requestID, action, outcome, cause string
+		fake, answer                                           string
+		requestValues                                          []string
 	}{
-		{label: "read with a server request ID", method: http.MethodGet, wantServerID: true},
-		{label: "read with a caller request ID", method: http.MethodGet, requestID: callerID},
-		{label: "replace with a caller request ID", method: http.MethodPut, body: notificationBody(`{"alpha":"all"}`), requestID: callerID},
+		{label: "read with a server request ID", method: http.MethodGet, action: "read", outcome: "store_failure", cause: notificationReadCause, fake: "store", answer: "internal server error\n"},
+		{label: "read with a caller request ID", method: http.MethodGet, requestID: callerID, action: "read", outcome: "store_failure", cause: notificationReadCause, fake: "store", answer: "internal server error\n"},
+		{label: "replace with a caller request ID", method: http.MethodPut, body: notificationBody(`{"alpha":"all","beta":"assigned_to_me"}`), requestID: callerID,
+			action: "replace", outcome: "store_failure", cause: notificationReplaceCause, fake: "store", answer: "internal server error\n", requestValues: []string{"alpha", "beta"}},
+		{label: "credential check with a caller request ID", method: http.MethodGet, requestID: callerID, action: "authenticate", outcome: "credential_verification_failed", cause: notificationCredentialCause, fake: "credentials", answer: "credential verification failed\n"},
 	}
+	causes := map[string]string{}
 	for _, c := range cases {
+		h.server.Notifications = notifications
+		credentials := h.server.Credentials
+		if c.fake == "store" {
+			h.server.Notifications = leakingNotifications{notifications}
+		} else {
+			h.server.Credentials = leakingCredentials{}
+		}
 		mu.Lock()
 		captured.Reset()
 		mu.Unlock()
@@ -797,32 +857,77 @@ func TestNotificationRESTFailureLogOmitsValues(t *testing.T) {
 			header[middleware.RequestIDHeader] = c.requestID
 		}
 		response := h.call(notificationRequest{method: c.method, token: notificationOwnerToken, body: c.body, header: header})
-		if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
-			t.Fatalf("%s: status=%d generic body=%t", c.label, response.Code, response.Body.String() == "internal server error\n")
+		h.server.Credentials = credentials
+		// The answer is the route's generic 500: the store failure body, or
+		// the existing credential check's body.
+		if response.Code != http.StatusInternalServerError || response.Body.String() != c.answer {
+			t.Fatalf("%s: status=%d generic body=%t", c.label, response.Code, response.Body.String() == c.answer)
 		}
 		mu.Lock()
-		text := captured.String()
+		lines := notificationFailureLines(captured.String())
 		mu.Unlock()
-		var lines []string
-		for _, line := range strings.Split(text, "\n") {
-			if strings.Contains(line, "httpapi: notification preferences:") {
-				lines = append(lines, line)
-			}
-		}
 		if len(lines) != 1 {
 			t.Fatalf("%s: failure lines=%d, want 1", c.label, len(lines))
 		}
 		line := lines[0]
-		leaked := strings.Contains(line, notificationLogMarker) || strings.Contains(line, "hunter2") || strings.Contains(line, "usr_secret") || strings.Contains(line, "failed for")
-		fixed := strings.Contains(line, "outcome=store_failure") && strings.Contains(line, "failure=store_error")
+		fixed := strings.HasPrefix(line[strings.Index(line, "httpapi:"):], "httpapi: notification preferences: action="+c.action+" outcome="+c.outcome+" request_id=") &&
+			strings.Contains(line, " failure=backend_operation cause=")
 		_, after, _ := strings.Cut(line, "request_id=")
 		requestID, _, _ := strings.Cut(after, " ")
 		// Every case logs an ID this server made; a request that sent its
 		// own X-Request-Id gets a new one, never the caller's value.
 		serverID := notificationServerRequestID.MatchString(requestID)
-		if leaked || !fixed || !serverID || requestID == c.requestID {
-			t.Fatalf("%s: leaked=%t fixed fields=%t server ID=%t caller value=%t", c.label, leaked, fixed, serverID, requestID == c.requestID)
+		if !fixed || !serverID || requestID == c.requestID {
+			t.Fatalf("%s: fixed fields=%t server ID=%t caller value=%t", c.label, fixed, serverID, requestID == c.requestID)
 		}
+		cause, ok := notificationLoggedCause(line)
+		survived := ok && strings.HasPrefix(cause, c.cause)
+		sensitive := []string{failingStoreCredential, h.owner.ID, notificationOwnerToken, callerID}
+		sensitive = append(sensitive, c.requestValues...)
+		leaked := 0
+		for _, value := range sensitive {
+			if strings.Contains(line, value) {
+				leaked++
+			}
+		}
+		if !survived || leaked != 0 || !strings.Contains(cause, "[REDACTED:") {
+			t.Fatalf("%s: cause survived=%t sensitive values in the line=%d redaction marks=%t", c.label, survived, leaked, strings.Contains(cause, "[REDACTED:"))
+		}
+		causes[c.action] = cause
+	}
+	if causes["read"] == causes["replace"] || causes["read"] == causes["authenticate"] {
+		t.Fatal("two causes of one class: the logged causes are the same")
+	}
+}
+
+// TestNotificationLogCause pins the cause a log line of the two routes
+// carries: the request's own values and every credential replaced, the
+// text that names the cause kept, and the length cut on a rune boundary.
+// The test prints only labels and true/false values.
+func TestNotificationLogCause(t *testing.T) {
+	for _, c := range []struct {
+		label, text, keeps string
+		values, gone       []string
+	}{
+		{"credential in a database address", "connection refused at postgres://conveyor:" + failingStoreCredential + "@db.internal", "connection refused", nil, []string{failingStoreCredential}},
+		{"Conveyor credential", "verify failed for cv_pat_abcdefghijklmnop0123", "verify failed for", nil, []string{"cv_pat_abcdefghijklmnop0123"}},
+		{"bearer credential", "rejected Bearer abcdefghijklmnopqrstuvwxyz012345", "rejected", nil, []string{"abcdefghijklmnopqrstuvwxyz012345"}},
+		{"request value", "lock wait timed out for user usr_6f1d workspace alpha", "lock wait timed out", []string{"usr_6f1d", "alpha"}, []string{"usr_6f1d", "alpha"}},
+		{"quoted request value", `no row for "ws \"x\""`, "no row for", []string{`ws "x"`}, []string{`ws \"x\"`}},
+		{"empty request value", "deadline exceeded", "deadline exceeded", []string{""}, nil},
+	} {
+		cause := notificationLogCause(errors.New(c.text), c.values)
+		gone := true
+		for _, value := range c.gone {
+			gone = gone && !strings.Contains(cause, value)
+		}
+		if !strings.Contains(cause, c.keeps) || !gone {
+			t.Fatalf("%s: cause kept=%t sensitive value gone=%t", c.label, strings.Contains(cause, c.keeps), gone)
+		}
+	}
+	long := notificationLogCause(errors.New(strings.Repeat("é", errorLogLimit)), nil)
+	if len(long) > errorLogLimit || strings.ContainsRune(long, '\uFFFD') {
+		t.Fatalf("long cause: length=%d cut on a rune boundary=%t", len(long), !strings.ContainsRune(long, '\uFFFD'))
 	}
 }
 
@@ -858,7 +963,7 @@ func TestNotificationRESTRequestIDsCorrelate(t *testing.T) {
 	h := newNotificationHarness(t)
 	h.server.Notifications = leakingNotifications{h.server.Notifications}
 	accessID := regexp.MustCompile(`^\[(` + notificationServerIDPattern + `)\] "`)
-	failureID := regexp.MustCompile(`outcome=store_failure request_id=(` + notificationServerIDPattern + `) failure=store_error`)
+	failureID := regexp.MustCompile(`outcome=store_failure request_id=(` + notificationServerIDPattern + `) failure=backend_operation cause=`)
 	ids := make([]string, 0, 2)
 	for _, c := range []struct{ label, method, callerID string }{
 		{"first failed read", http.MethodGet, "rid-first-" + notificationLogMarker},
@@ -901,11 +1006,12 @@ const notificationOutputMarker = "zq-output-marker-91c4"
 const notificationOutputChildEnv = "CONVEYOR_NOTIFICATION_OUTPUT_CHILD"
 
 // leakingCredentials fails every credential verification with a store error
-// whose text holds the marker, so the credential failure line runs.
+// that repeats the presented token and holds failingStoreCredential beside
+// the text that names its cause, so the credential failure line runs.
 type leakingCredentials struct{}
 
-func (leakingCredentials) VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error) {
-	return core.AuthenticatedCredential{}, errors.New("verify failed for " + notificationOutputMarker)
+func (leakingCredentials) VerifyCredential(_ context.Context, token string) (core.AuthenticatedCredential, error) {
+	return core.AuthenticatedCredential{}, fmt.Errorf("%s for %s at postgres://conveyor:%s@db.internal: %w", notificationCredentialCause, token, failingStoreCredential, store.ErrBackendOperation)
 }
 
 // TestNotificationRESTRequestOutputOmitsValues checks every writer that a
@@ -939,10 +1045,12 @@ func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
 		t.Fatalf("child run: passed=false stdout bytes=%d stderr bytes=%d", stdout.Len(), stderr.Len())
 	}
 	out, errOut := stdout.String(), stderr.String()
-	// The request values carry notificationOutputMarker, and the store
-	// fake's errors carry notificationLogMarker. Neither reaches stdout or
+	// The request values carry notificationOutputMarker, and the PUT store
+	// failure's error repeats it as an override workspace. The failing
+	// stores' errors also hold failingStoreCredential, and the credential
+	// fake's error repeats the presented token. None reaches stdout or
 	// stderr.
-	for _, marker := range []string{notificationOutputMarker, notificationLogMarker} {
+	for _, marker := range []string{notificationOutputMarker, failingStoreCredential, notificationOwnerToken} {
 		if strings.Contains(out, marker) || strings.Contains(errOut, marker) {
 			t.Fatalf("marker in child output: request marker=%t stdout=%t stderr=%t", marker == notificationOutputMarker, strings.Contains(out, marker), strings.Contains(errOut, marker))
 		}
@@ -969,9 +1077,10 @@ func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
 		return len(regexp.MustCompile(pattern).FindAllString(errOut, -1))
 	}
 	id := `request_id=` + notificationServerIDPattern
-	handlerLines := count(`httpapi: notification preferences: action=read outcome=store_failure `+id+` failure=store_error`) +
-		count(`httpapi: notification preferences: action=replace outcome=store_failure `+id+` failure=store_error`)
-	credentialLines := count(`httpapi: notification preferences: action=authenticate outcome=credential_verification_failed ` + id + ` failure=store_error`)
+	cause := func(text string) string { return ` failure=backend_operation cause="` + regexp.QuoteMeta(text) + ` ` }
+	handlerLines := count(`httpapi: notification preferences: action=read outcome=store_failure `+id+cause(notificationReadCause)) +
+		count(`httpapi: notification preferences: action=replace outcome=store_failure `+id+cause(notificationReplaceCause))
+	credentialLines := count(`httpapi: notification preferences: action=authenticate outcome=credential_verification_failed ` + id + cause(notificationCredentialCause))
 	if handlerLines != 2 || credentialLines != 1 {
 		t.Fatalf("standard logger lines: handler=%d credential=%d", handlerLines, credentialLines)
 	}
