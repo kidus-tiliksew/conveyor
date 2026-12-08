@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -816,10 +817,77 @@ func TestNotificationRESTFailureLogOmitsValues(t *testing.T) {
 		fixed := strings.Contains(line, "outcome=store_failure") && strings.Contains(line, "failure=store_error")
 		_, after, _ := strings.Cut(line, "request_id=")
 		requestID, _, _ := strings.Cut(after, " ")
+		// Every case logs an ID this server made; a request that sent its
+		// own X-Request-Id gets a new one, never the caller's value.
 		serverID := notificationServerRequestID.MatchString(requestID)
-		if leaked || !fixed || serverID != c.wantServerID || (!c.wantServerID && requestID != "caller_supplied") {
-			t.Fatalf("%s: leaked=%t fixed fields=%t server ID=%t caller label=%t", c.label, leaked, fixed, serverID, requestID == "caller_supplied")
+		if leaked || !fixed || !serverID || requestID == c.requestID {
+			t.Fatalf("%s: leaked=%t fixed fields=%t server ID=%t caller value=%t", c.label, leaked, fixed, serverID, requestID == c.requestID)
 		}
+	}
+}
+
+// notificationServerIDPattern matches a request ID in the form this server
+// makes: the host name, a slash, ten random characters, a dash, and a
+// counter.
+const notificationServerIDPattern = `[A-Za-z0-9._-]{1,253}/[A-Za-z0-9]{10}-[0-9]{6,20}`
+
+// TestNotificationRESTRequestIDsCorrelate covers component-http-api
+// invariant 16 and DEC-105(1) for two failed requests that each send their
+// own X-Request-Id. Each request gets its own ID that this server made. The
+// access line and the failure line of one request carry the same ID, the
+// two requests carry different IDs, and neither caller value is logged. The
+// response stays the generic 500. The test prints only labels and
+// true/false values.
+func TestNotificationRESTRequestIDsCorrelate(t *testing.T) {
+	var access, failures bytes.Buffer
+	var mu sync.Mutex
+	writer := func(buffer *bytes.Buffer) io.Writer {
+		return writerFunc(func(p []byte) (int, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return buffer.Write(p)
+		})
+	}
+	original := middleware.DefaultLogger
+	middleware.DefaultLogger = middleware.RequestLogger(&middleware.DefaultLogFormatter{Logger: log.New(writer(&access), "", 0), NoColor: true})
+	t.Cleanup(func() { middleware.DefaultLogger = original })
+	previous := log.Writer()
+	log.SetOutput(writer(&failures))
+	t.Cleanup(func() { log.SetOutput(previous) })
+
+	h := newNotificationHarness(t)
+	h.server.Notifications = leakingNotifications{h.server.Notifications}
+	accessID := regexp.MustCompile(`^\[(` + notificationServerIDPattern + `)\] "`)
+	failureID := regexp.MustCompile(`outcome=store_failure request_id=(` + notificationServerIDPattern + `) failure=store_error`)
+	ids := make([]string, 0, 2)
+	for _, c := range []struct{ label, method, callerID string }{
+		{"first failed read", http.MethodGet, "rid-first-" + notificationLogMarker},
+		{"second failed replace", http.MethodPut, "rid-second-" + notificationLogMarker},
+	} {
+		mu.Lock()
+		access.Reset()
+		failures.Reset()
+		mu.Unlock()
+		response := h.call(notificationRequest{method: c.method, token: notificationOwnerToken, body: notificationBody(`{}`),
+			header: map[string]string{"If-Match": "0", middleware.RequestIDHeader: c.callerID}})
+		if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
+			t.Fatalf("%s: status=%d generic body=%t", c.label, response.Code, response.Body.String() == "internal server error\n")
+		}
+		mu.Lock()
+		accessText, failureText := access.String(), failures.String()
+		mu.Unlock()
+		inAccess := accessID.FindStringSubmatch(strings.TrimSpace(accessText))
+		inFailure := failureID.FindAllStringSubmatch(failureText, -1)
+		if inAccess == nil || len(inFailure) != 1 || inAccess[1] != inFailure[0][1] {
+			t.Fatalf("%s: access ID found=%t failure lines=%d same ID=%t", c.label, inAccess != nil, len(inFailure), inAccess != nil && len(inFailure) == 1 && inAccess[1] == inFailure[0][1])
+		}
+		if strings.Contains(accessText, c.callerID) || strings.Contains(failureText, c.callerID) || strings.Contains(accessText+failureText, notificationLogMarker) {
+			t.Fatalf("%s: caller value in access=%t in failure=%t", c.label, strings.Contains(accessText, c.callerID), strings.Contains(failureText, c.callerID))
+		}
+		ids = append(ids, inAccess[1])
+	}
+	if ids[0] == ids[1] {
+		t.Fatal("two failed requests: the same request ID")
 	}
 }
 
@@ -879,27 +947,36 @@ func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
 			t.Fatalf("marker in child output: request marker=%t stdout=%t stderr=%t", marker == notificationOutputMarker, strings.Contains(out, marker), strings.Contains(errOut, marker))
 		}
 	}
+	// Each request sent its own X-Request-Id, so each access line carries a
+	// new ID this server made, one per request.
+	accessID := regexp.MustCompile(`\[(` + notificationServerIDPattern + `)\] "(GET|PUT) http://conveyord/v1/me/notifications HTTP/1\.1"`)
 	accessLines, guardedLines := 0, 0
+	seen := map[string]bool{}
 	for _, line := range strings.Split(out, "\n") {
 		if !strings.Contains(line, "/v1/me/notifications") {
 			continue
 		}
 		accessLines++
-		if strings.Contains(line, "[caller_supplied]") && strings.Contains(line, "http://conveyord/v1/me/notifications HTTP/1.1\"") {
+		if match := accessID.FindStringSubmatch(line); match != nil && !seen[match[1]] {
+			seen[match[1]] = true
 			guardedLines++
 		}
 	}
 	if accessLines != len(notificationOutputCases) || guardedLines != accessLines {
-		t.Fatalf("access lines=%d guarded=%d want %d", accessLines, guardedLines, len(notificationOutputCases))
+		t.Fatalf("access lines=%d guarded with distinct server IDs=%d want %d", accessLines, guardedLines, len(notificationOutputCases))
 	}
-	handlerLines := strings.Count(errOut, "httpapi: notification preferences: action=read outcome=store_failure request_id=caller_supplied failure=store_error") +
-		strings.Count(errOut, "httpapi: notification preferences: action=replace outcome=store_failure request_id=caller_supplied failure=store_error")
-	credentialLines := strings.Count(errOut, "httpapi: notification preferences: action=authenticate outcome=credential_verification_failed request_id=caller_supplied failure=store_error")
+	count := func(pattern string) int {
+		return len(regexp.MustCompile(pattern).FindAllString(errOut, -1))
+	}
+	id := `request_id=` + notificationServerIDPattern
+	handlerLines := count(`httpapi: notification preferences: action=read outcome=store_failure `+id+` failure=store_error`) +
+		count(`httpapi: notification preferences: action=replace outcome=store_failure `+id+` failure=store_error`)
+	credentialLines := count(`httpapi: notification preferences: action=authenticate outcome=credential_verification_failed ` + id + ` failure=store_error`)
 	if handlerLines != 2 || credentialLines != 1 {
 		t.Fatalf("standard logger lines: handler=%d credential=%d", handlerLines, credentialLines)
 	}
-	panicLines := strings.Count(errOut, "httpapi: notification preferences: action=read outcome=panic request_id=caller_supplied failure=error") +
-		strings.Count(errOut, "httpapi: notification preferences: action=replace outcome=panic request_id=caller_supplied failure=value")
+	panicLines := count(`httpapi: notification preferences: action=read outcome=panic `+id+` failure=error`) +
+		count(`httpapi: notification preferences: action=replace outcome=panic `+id+` failure=value`)
 	if panicLines != 3 || strings.Count(errOut, "outcome=panic") != 3 {
 		t.Fatalf("panic lines: fixed form=%d all=%d want 3", panicLines, strings.Count(errOut, "outcome=panic"))
 	}

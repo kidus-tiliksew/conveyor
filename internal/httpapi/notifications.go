@@ -2,12 +2,14 @@ package httpapi
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -233,16 +235,67 @@ func writeNotificationStoreError(w http.ResponseWriter, r *http.Request, action 
 // dash, and a counter.
 var notificationServerRequestID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,253}/[A-Za-z0-9]{10}-[0-9]{6,20}$`)
 
-// notificationLogRequestID returns the request ID for a log line only when
-// this server made it. The middleware adopts a caller's X-Request-Id
-// header as the request ID, so a request that sent one logs the fixed label
-// caller_supplied, and an ID in any other form logs unavailable.
-func notificationLogRequestID(r *http.Request) string {
+// notificationRequestIDKey holds the safe request ID that
+// notificationAccessLog chose for a notification preference request. Every
+// log line of the two routes reads it, so the access line and a failure line
+// of one request carry the same ID (component-http-api invariant 16;
+// DEC-105(1)).
+type notificationRequestIDKey struct{}
+
+// notificationRequestIDPrefix is the host part and random part of the IDs
+// that notificationAccessLog makes, in the form the request ID middleware
+// uses: the host name, a slash, and ten random characters.
+var notificationRequestIDPrefix = newNotificationRequestIDPrefix()
+
+func newNotificationRequestIDPrefix() string {
+	host, _ := os.Hostname()
+	host = strings.Map(func(c rune) rune {
+		if c == '.' || c == '_' || c == '-' || ('0' <= c && c <= '9') || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') {
+			return c
+		}
+		return -1
+	}, host)
+	if host == "" || len(host) > 253 {
+		host = "localhost"
+	}
+	const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	random := make([]byte, 10)
+	_, _ = rand.Read(random)
+	for i, b := range random {
+		random[i] = letters[int(b)%len(letters)]
+	}
+	return host + "/" + string(random)
+}
+
+// notificationSafeRequestID returns the request ID that the logs of a
+// notification preference request carry. The request ID middleware adopts a
+// caller's X-Request-Id header, so a request that sent one gets a new ID
+// that this server makes, unique per request, and the caller's value is
+// never logged. A request that sent none keeps the middleware's own ID. An
+// ID in any other form becomes the fixed label unavailable.
+func notificationSafeRequestID(r *http.Request) string {
 	if r.Header.Get(middleware.RequestIDHeader) != "" {
-		return "caller_supplied"
+		return fmt.Sprintf("%s-%06d", notificationRequestIDPrefix, middleware.NextRequestID())
 	}
 	if id := middleware.GetReqID(r.Context()); notificationServerRequestID.MatchString(id) {
 		return id
+	}
+	return "unavailable"
+}
+
+// notificationLogRequestID returns the request ID for a log line of the two
+// routes: the safe ID that notificationAccessLog chose for the request. A
+// request that did not pass through it gets the same rules without a new ID:
+// a server ID is logged as it is, and anything else is the fixed label
+// unavailable.
+func notificationLogRequestID(r *http.Request) string {
+	if id, ok := r.Context().Value(notificationRequestIDKey{}).(string); ok {
+		return id
+	}
+	if r.Header.Get(middleware.RequestIDHeader) == "" {
+		if id := middleware.GetReqID(r.Context()); notificationServerRequestID.MatchString(id) {
+			return id
+		}
 	}
 	return "unavailable"
 }
@@ -284,8 +337,9 @@ type notificationOriginalRequestKey struct{}
 // as a copy with fixed route fields: the method when it is GET or PUT and
 // OTHER otherwise, the host conveyord, the path with no query, and the
 // protocol version numbers. The copy's request ID, which the access line
-// prints and every later log line reads, is the one notificationLogRequestID
-// returns: an ID this server made, or the fixed label caller_supplied. The
+// prints and every later log line reads, is the one notificationSafeRequestID
+// returns: an ID this server made, also a new one for each request that sent
+// its own X-Request-Id, so the caller's value is never logged. The
 // routed request keeps its own method, host, URL, and headers, so routing,
 // session proof, and the response do not change.
 func notificationAccessLog(logger func(http.Handler) http.Handler) func(http.Handler) http.Handler {
@@ -311,7 +365,9 @@ func notificationAccessLog(logger func(http.Handler) http.Handler) func(http.Han
 // notificationLoggedRequest builds the guarded copy that the access logger
 // sees for a notification preference request.
 func notificationLoggedRequest(r *http.Request) *http.Request {
-	ctx := context.WithValue(r.Context(), middleware.RequestIDKey, notificationLogRequestID(r))
+	id := notificationSafeRequestID(r)
+	ctx := context.WithValue(r.Context(), middleware.RequestIDKey, id)
+	ctx = context.WithValue(ctx, notificationRequestIDKey{}, id)
 	ctx = context.WithValue(ctx, notificationOriginalRequestKey{}, r)
 	logged := r.Clone(ctx)
 	if r.Method != http.MethodGet && r.Method != http.MethodPut {
