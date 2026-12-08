@@ -483,13 +483,15 @@ func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 	}
 }
 
-// The order clock times out a claimed order whose execution deadline passed.
-// The projection already read the order as timed out before the write, so a
-// before-and-after comparison saw no change; the committed
-// work_order.timed_out event is the live stall's opening, and the clock's
-// write committed it, so the stall notifies once (CodeRabbit thread on
-// taskops.go; approved plan, hook map row stalled: "After any qualifying
-// order-clock timeout").
+// The order clock times out a claimed order whose execution deadline passed,
+// for the store's own read clock too: the read before the write already
+// projects the claimed order as timed out (store.ProjectWorkOrderAt), so the
+// task reads as stalled before the write. That was a change of time alone;
+// the clock's write commits work_order.timed_out, the listed write that
+// opens the stall, so it notifies once. A second pass that commits nothing
+// notifies nobody (component-operator-notifications invariant 13; CodeRabbit
+// threads on taskops.go:305 and router.go:934; approved plan, hook map row
+// stalled: "After any qualifying order-clock timeout").
 func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
 	st := store.NewMemory()
@@ -505,17 +507,22 @@ func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
 	if err := st.CreateJob(ctx, job); err != nil {
 		t.Fatal("create job failed")
 	}
-	later := now.Add(48 * time.Hour)
 	// The order already used its automatic recoveries in the window, so the
 	// timeout leaves a stall instead of a scheduled recovery.
 	order := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour),
-		AutomaticRecoveryCount: 99, AutomaticRecoveryWindowStartedAt: later.Add(-time.Minute)}
+		AutomaticRecoveryCount: 99, AutomaticRecoveryWindowStartedAt: now}
 	if err := storetest.For(st).CreateWorkOrder(ctx, order); err != nil {
 		t.Fatal("create order failed")
 	}
-	if _, err := storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{ClaimantID: "agent", SessionID: "s1", ClientToken: "token", Lease: 72 * time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+	if _, err := storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{ClaimantID: "agent", SessionID: "s1", ClientToken: "token", Lease: 72 * time.Hour, ExecutionTimeout: time.Millisecond}); err != nil {
 		t.Fatal("claim failed")
 	}
+	time.Sleep(20 * time.Millisecond)
+	before, err := notifications.StoreTaskStates(st, nil)(ctx, task.ID, time.Now().UTC())
+	if err != nil || before.Reason != "stalled" {
+		t.Fatalf("the read before the clock write does not already project the stall")
+	}
+	later := time.Now().UTC()
 	if _, err := taskops.New(st).TickOrderClock(ctx, later); err != nil {
 		t.Fatal("order clock failed")
 	}

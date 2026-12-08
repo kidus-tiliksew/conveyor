@@ -303,8 +303,7 @@ func LiveOccurrence(reason string, scope OccurrenceScope, events []core.Event) s
 	if !ok {
 		return ""
 	}
-	sorted := slices.Clone(events)
-	slices.SortFunc(sorted, func(a, b core.Event) int { return cmpInt64(a.ID, b.ID) })
+	sorted := inStoreOrder(events)
 	if rule.live != nil {
 		return rule.live(sorted, scope)
 	}
@@ -602,6 +601,20 @@ func implementationSubmission(event core.Event) (string, string, bool) {
 	return id, head, true
 }
 
+// inStoreOrder returns events in the order every backend's ListEvents and
+// check-status read return them and the store folds read them: by time,
+// then by ID (CodeRabbit thread on router.go:307).
+func inStoreOrder(events []core.Event) []core.Event {
+	sorted := slices.Clone(events)
+	slices.SortFunc(sorted, func(a, b core.Event) int {
+		if c := a.At.Compare(b.At); c != 0 {
+			return c
+		}
+		return cmpInt64(a.ID, b.ID)
+	})
+	return sorted
+}
+
 func cmpInt64(a, b int64) int {
 	switch {
 	case a < b:
@@ -620,7 +633,13 @@ type openingsKey struct{}
 // own result, for an occurrence no task event records.
 type openings struct {
 	mu   sync.Mutex
-	byID map[string]string
+	byID map[string]noted
+}
+
+// noted is an identity a write's result gave, with the person actor of that
+// write, if any.
+type noted struct {
+	occurrence, actor string
 }
 
 // NoteOpening records, for the watch around the current write, the identity
@@ -629,19 +648,28 @@ type openings struct {
 // identifiers ... from the committing result"). The writer calls it after
 // its write returns and before it ends the watch. Without a watch it does
 // nothing.
+//
+// The opening also carries the person actor the write ran as, read from the
+// write's own context: the authenticated person of an MCP claim that
+// records a claim failure, and none for a system action, so self-action
+// suppression covers an opening no task event records (component-operator-
+// notifications invariant 14: "passes the occurrence with its stored
+// identifiers and its recorded user actor, if any"; CodeRabbit thread on
+// workorder/service.go:387).
 func NoteOpening(ctx context.Context, taskID, occurrence string) {
 	holder, _ := ctx.Value(openingsKey{}).(*openings)
 	if holder == nil || taskID == "" || occurrence == "" {
 		return
 	}
+	actor := store.ActorFromContext(ctx)
 	holder.mu.Lock()
 	defer holder.mu.Unlock()
-	holder.byID[taskID] = occurrence
+	holder.byID[taskID] = noted{occurrence: occurrence, actor: PersonActor(actor.ID, actor.Role)}
 }
 
-func (o *openings) get(taskID string) string {
+func (o *openings) get(taskID string) noted {
 	if o == nil {
-		return ""
+		return noted{}
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -836,7 +864,7 @@ func (s *Router) WatchTasks(ctx context.Context, taskIDs ...string) (context.Con
 	}
 	holder, _ := ctx.Value(openingsKey{}).(*openings)
 	if holder == nil {
-		holder = &openings{byID: map[string]string{}}
+		holder = &openings{byID: map[string]noted{}}
 		ctx = context.WithValue(ctx, openingsKey{}, holder)
 	}
 	ctx = context.WithValue(ctx, watchedTasksKey{}, watched)
@@ -904,7 +932,7 @@ func (s *Router) afterTaskWrite(ctx context.Context, taskID string, collector *s
 			return
 		}
 		actor = PersonActor(opened.ActorID, opened.Role)
-	} else if holder.get(taskID) != after.Occurrence {
+	} else if holder.get(taskID).occurrence != after.Occurrence {
 		return
 	}
 	s.Notify(ctx, s.taskEvent(taskID, after, reason, category, after.Occurrence, actor))
@@ -931,12 +959,15 @@ func (s *Router) afterTaskWrite(ctx context.Context, taskID string, collector *s
 // identity if there is no event row"). A write that committed neither
 // notifies nobody.
 func (s *Router) afterStall(ctx context.Context, taskID string, after TaskState, collector *store.OccurrenceCollector, holder *openings, before stallBefore) {
-	if !before.known || after.OrderID == "" || (before.stalled && before.orderID == after.OrderID) {
+	if !before.known || after.OrderID == "" {
+		return
+	}
+	if before.stalled && before.orderID == after.OrderID && !persistsClockStall(collector, taskID, after.OrderID) {
 		return
 	}
 	identity, actor := "", ""
-	if opening := holder.get(taskID); opening != "" && stalledOrderOf(opening) == after.OrderID {
-		identity = opening
+	if opening := holder.get(taskID); opening.occurrence != "" && stalledOrderOf(opening.occurrence) == after.OrderID {
+		identity, actor = opening.occurrence, opening.actor
 	} else if opened, ok := stallOpening(collector, taskID, after.OrderID); ok {
 		identity, actor = StallOccurrence(after.OrderID, opened.ID), PersonActor(opened.ActorID, opened.Role)
 		if after.assigneeAt != nil {
@@ -946,6 +977,35 @@ func (s *Router) afterStall(ctx context.Context, taskID string, after TaskState,
 		return
 	}
 	s.Notify(ctx, s.taskEvent(taskID, after, ReasonStalled, CategoryFailures, identity, actor))
+}
+
+// clockStallKinds are the order events of a write that persists a stall the
+// read before the write could already show only by projecting the clock
+// onto stored state: an execution timeout and a claim expiry, which the
+// order read projects from a claimed order past its deadline or lease
+// (store.ProjectWorkOrderAt), and an automatic recovery's exhaustion, whose
+// timed-out order the projection shows as stalled once its scheduled
+// recovery comes due. The store commits each one only when the stored order
+// changes, so an unchanged pass commits none.
+var clockStallKinds = []string{"work_order.timed_out", "work_order.expired", "work_order.recovery_exhausted"}
+
+// persistsClockStall reports whether this write committed, on the stalled
+// order, the event that persists a stall the read before the write showed
+// only through the clock. Then the stall's appearance before the write was
+// a change of time alone, which never notifies, and this write is the
+// listed write that opens it (component-operator-notifications invariant
+// 13: "A change of time or of claimant availability alone, with no such
+// write, never notifies. For `stalled`, the writes include at least an
+// order-clock timeout, a claim expiry, a recovery result or refusal ...";
+// CodeRabbit thread on router.go:934). A timeout that schedules a recovery
+// leaves no stall after the write, so it still notifies nobody.
+func persistsClockStall(collector *store.OccurrenceCollector, taskID, orderID string) bool {
+	for _, event := range collector.Events() {
+		if event.TaskID == taskID && event.JobID == orderID && slices.Contains(clockStallKinds, event.Kind) {
+			return true
+		}
+	}
+	return false
 }
 
 // stallOpening picks the opening event of a stall from this write's

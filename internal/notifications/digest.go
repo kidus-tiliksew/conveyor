@@ -256,8 +256,11 @@ func foldStalls(selected []store.NotificationDigestEntry, stalls map[string]stal
 		if keep[entry.WorkspaceID+"\x00"+entry.SubjectID] != i {
 			continue
 		}
-		if line.title != "" {
-			entry.Title = line.title
+		// The current title gets the same cleaning a stored title got when
+		// the entry was recorded; an empty result keeps the stored title
+		// (CodeRabbit thread on digest.go:260).
+		if title := cleanLine(line.title, maxTitleRunes); title != "" {
+			entry.Title = title
 		}
 		entry.Summary = line.summary
 		out = append(out, entry)

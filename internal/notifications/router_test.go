@@ -119,6 +119,31 @@ func TestWatchTasksClaimFailureIdentityFromTheWriterResult(t *testing.T) {
 	if jobs := q.ofKind("email_send"); len(jobs) != 1 || !strings.Contains(jobs[0].key, ":stalled:"+occurrence+":") {
 		t.Fatalf("a claim-failure stall the write's record names did not notify once")
 	}
+	// The claim that recorded the failure was the recipient's own MCP claim:
+	// the opening carries that person as its actor, so the recipient is not
+	// told of their own action; a system write carries no person actor and
+	// still notifies (CodeRabbit thread on workorder/service.go:387).
+	service, q, tasks = newWatchFixture(t)
+	tasks.before["t1"] = live("queued", "")
+	tasks.after["t1"] = stalled
+	own := store.WithActor(t.Context(), store.Actor{ID: store.UserActorID("op"), Role: core.ActorHuman})
+	ctx, done = service.WatchTasks(own, "t1")
+	NoteOpening(ctx, "t1", occurrence)
+	done(nil)
+	if len(q.ofKind("email_send")) != 0 {
+		t.Fatalf("the claimant was told of the claim failure their own claim recorded")
+	}
+	service, q, tasks = newWatchFixture(t)
+	tasks.before["t1"] = live("queued", "")
+	tasks.after["t1"] = stalled
+	system := store.WithActor(t.Context(), store.SystemActor())
+	ctx, done = service.WatchTasks(system, "t1")
+	NoteOpening(ctx, "t1", occurrence)
+	done(nil)
+	if len(q.ofKind("email_send")) != 1 {
+		t.Fatalf("a claim failure a system write recorded did not notify")
+	}
+
 	service, q, tasks = newWatchFixture(t)
 	tasks.before["t1"] = live("queued", "")
 	tasks.after["t1"] = stalled
@@ -141,6 +166,11 @@ func transition(id int64, to core.TaskState, command core.TaskCommand) core.Even
 func TestLiveOccurrenceTable(t *testing.T) {
 	hold := func(id int64, kind, head string) core.Event {
 		return event(id, kind, "", map[string]any{"head_sha": head, "reason": "failed"})
+	}
+	// at sets an event's time on 2026-12-08, hour:minute UTC.
+	at := func(e core.Event, hour, minute int) core.Event {
+		e.At = time.Date(2026, 12, 8, hour, minute, 0, 0, time.UTC)
+		return e
 	}
 	dep := func(id int64, kind, dependency string) core.Event {
 		return event(id, kind, "", map[string]any{"depends_on_task_id": dependency})
@@ -175,6 +205,11 @@ func TestLiveOccurrenceTable(t *testing.T) {
 		{"a new blocked episode is a new conflict", "merge_conflict", OccurrenceScope{}, []core.Event{heads(1, "merge.blocked", "a", "b"), heads(2, "merge.conflict_dispatch_exhausted", "a", "b"), heads(3, "merge.blocked", "a", "c"), heads(4, "merge.conflict_dispatch_exhausted", "a", "c")}, "event-4"},
 		{"an exhaustion of another episode's heads opens nothing", "merge_conflict", OccurrenceScope{}, []core.Event{heads(1, "merge.blocked", "a", "c"), heads(2, "merge.conflict_dispatch_exhausted", "a", "b")}, ""},
 		{"a state change leaves the conflict episode open", "merge_conflict", OccurrenceScope{}, []core.Event{heads(1, "merge.blocked", "a", "b"), heads(2, "merge.conflict_dispatch_exhausted", "a", "b"), transition(3, core.TaskApproved, core.TaskInterventionApproveReview)}, "event-2"},
+		{"a hold with a later ID but an earlier clear time stays open, as the store folds it", "check_hold", OccurrenceScope{CheckHead: "h1"}, []core.Event{at(hold(20, "merge.check_hold", "h1"), 10, 0), at(hold(21, "merge.check_hold_cleared", "h1"), 9, 59)}, "event-20"},
+		{"a refresh after the clear in time keeps the first hold after the clear", "check_hold", OccurrenceScope{CheckHead: "h1"}, []core.Event{at(hold(30, "merge.check_hold_cleared", "h1"), 9, 0), at(hold(32, "merge.check_hold", "h1"), 9, 5), at(hold(31, "merge.check_hold", "h1"), 9, 10)}, "event-32"},
+		{"an issue failure written at a later time than its publication stays open", "forge_failure", OccurrenceScope{}, []core.Event{at(event(5, "github_issue.publication_failed", "", map[string]any{}), 10, 0), at(event(6, "github_issue.publication_published", "", map[string]any{}), 9, 59)}, "event-5"},
+		{"an exhaustion with a lower ID but a later time than its blocked episode opens it", "merge_conflict", OccurrenceScope{}, []core.Event{at(heads(4, "merge.blocked", "a", "b"), 9, 0), at(heads(3, "merge.conflict_dispatch_exhausted", "a", "b"), 9, 30)}, "event-3"},
+		{"a dependency removed earlier in time than its marker stays unsatisfiable", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{at(dep(8, "task.dependency_unsatisfiable", "b1"), 9, 30), at(dep(9, "task.dependency_removed", "b1"), 9, 10)}, "event-8"},
 		{"no opening", "forge_failure", OccurrenceScope{}, []core.Event{event(1, "merge.requested", "", nil)}, ""},
 		{"a reason with no rule", "working", OccurrenceScope{}, []core.Event{event(1, "task.state_changed", "", nil)}, ""},
 	}
@@ -557,7 +592,12 @@ func TestWatchTasksStallComparison(t *testing.T) {
 		{"the stalled order's own event names the opening", live("working", ""), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 20, Kind: "task.state_changed"}, {TaskID: "t1", ID: 21, Kind: "work_order.timed_out", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-21:op"},
 		{"a stall of another order is a new stall", stall("o0", "timed_out"), stall("o1", "unclaimable"), []core.Event{{TaskID: "t1", ID: 13, Kind: "work_order.created", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-13:op"},
 		{"a later write on a task already stalled on the order notifies nobody", stall("o1", "unclaimable"), stall("o1", "unclaimable"), []core.Event{human(15, "task.assignee.set", "")}, ""},
-		{"a changed stall reason on the same order leaves the stall open", stall("o1", "timed_out"), stall("o1", "automatic_recovery_exhausted"), []core.Event{{TaskID: "t1", ID: 16, Kind: "work_order.recovery_exhausted", JobID: "o1"}}, ""},
+		{"a changed stall reason on the same order leaves the stall open", stall("o1", "timed_out"), stall("o1", "unclaimable"), []core.Event{human(16, "task.assignee.set", "")}, ""},
+		{"the timeout write of a stall the read before projected from the clock", stall("o1", "timed_out"), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 18, Kind: "work_order.timed_out", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-18:op"},
+		{"the expiry write of a stall the read before projected from the clock", stall("o1", "retry_suppressed"), stall("o1", "retry_suppressed"), []core.Event{{TaskID: "t1", ID: 19, Kind: "work_order.expired", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-19:op"},
+		{"the recovery exhaustion of a timed-out order whose recovery came due", stall("o1", "timed_out"), stall("o1", "automatic_recovery_exhausted"), []core.Event{{TaskID: "t1", ID: 22, Kind: "work_order.recovery_exhausted", JobID: "o1"}}, "notif:ws:task:t1:stalled:stall-o1-event-22:op"},
+		{"a clock event of another order does not count", stall("o1", "timed_out"), stall("o1", "timed_out"), []core.Event{{TaskID: "t1", ID: 23, Kind: "work_order.timed_out", JobID: "o2"}}, ""},
+		{"a timeout that schedules a recovery leaves no stall", live("working", ""), live("retrying", ""), []core.Event{{TaskID: "t1", ID: 24, Kind: "work_order.timed_out", JobID: "o1"}}, ""},
 		{"a change of time or claimant with no committed event notifies nobody", live("queued", ""), stall("o1", "unclaimable"), nil, ""},
 		{"an event of another task opens nothing here", live("queued", ""), stall("o1", "unclaimable"), []core.Event{{TaskID: "t2", ID: 17, Kind: "task.assignee.set"}}, ""},
 	}

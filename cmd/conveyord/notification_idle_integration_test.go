@@ -164,10 +164,23 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 		t.Fatal("schedule the digest job failed")
 	}
 
-	// From shortly after the enqueue's own catch-up until shortly before
-	// the deadline, no connection of the store starts a statement and the
-	// service makes no call.
-	time.Sleep(500 * time.Millisecond)
+	// From the end of the enqueue's own catch-up until shortly before the
+	// deadline, no connection of the store starts a statement and the
+	// service makes no call. The catch-up is over when the deadline alarm
+	// targets the job's time: the alarm reads the new target from the index
+	// that the catch-up's last read folded, with no statement of its own
+	// (logqueue alarmLoop), so this barrier is observed, not slept
+	// (CodeRabbit thread on this file).
+	caughtUp := time.Now().Add(3 * time.Second)
+	for {
+		if target, armed := runtime.AlarmTarget(workspace); armed && target.Sub(due).Abs() < time.Millisecond {
+			break
+		}
+		if time.Now().After(caughtUp) {
+			t.Fatal("the runtime's alarm did not target the scheduled digest job")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	waitFrom := databaseNow(t, admin)
 	time.Sleep(time.Until(due.Add(-300 * time.Millisecond)))
 	if got := statementsSince(t, admin, application, waitFrom); got != 0 {

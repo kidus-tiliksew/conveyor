@@ -542,3 +542,29 @@ func TestFlushDigestFoldsStallsIntoTheCurrentStall(t *testing.T) {
 		}
 	}
 }
+
+// The current title of a stalled task gets the cleaning a stored title got:
+// an embedded line separator becomes a space, and a title that cleans to
+// nothing keeps the stored one (CodeRabbit thread on digest.go:260).
+func TestFlushDigestCleansTheCurrentStallTitle(t *testing.T) {
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		label, live, want string
+	}{
+		{"a line separator in the current title", "Live title", "- Live title: "},
+		{"a current title that cleans to nothing", "   ", "- Stored title s1: "},
+	}
+	for _, c := range cases {
+		f := newDigestFixture(t)
+		f.st.entries = append(f.st.entries, stallEntryAt("s1", StallOccurrence("o-1", 3), due.Add(-time.Hour), due))
+		live := TaskState{Workspace: "alpha", Title: c.live, State: core.TaskRunning, Reason: ReasonStalled, OrderID: "o-1", StallReason: "timed_out"}
+		f.service.Tasks = func(context.Context, string, time.Time) (TaskState, error) { return live, nil }
+		if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+			t.Fatalf("%s: flush returned an error", c.label)
+		}
+		emails := f.q.ofKind("email_send")
+		if len(emails) != 1 || !strings.Contains(emails[0].args.(queue.EmailSendArgs).Text, c.want+stallSummary("timed_out")) {
+			t.Errorf("%s: the digest line does not carry the cleaned title", c.label)
+		}
+	}
+}
