@@ -150,6 +150,12 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
         default_task_scope: 'assigned_to_me',
         digest: { cadence: 'hourly', utc_hour: 14 },
         workspace_task_scopes: { beta: 'all' },
+        workspaces: [
+          { id: 'alpha', name: 'Alpha', role: 'operator', effective_categories: roleDefaults },
+          { id: 'beta', name: 'Beta', role: 'viewer', effective_categories: allOff },
+          // A workspace ID that names an inherited object property.
+          { id: 'constructor', name: 'Constructor', role: 'viewer', effective_categories: allOff },
+        ],
       }),
       check: async () => {
         await expect(page.getByText('Not saved yet')).toHaveCount(0)
@@ -160,6 +166,13 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
         await expect(field(page, 'Default')).toHaveValue('assigned_to_me')
         await expect(field(page, 'Alpha')).toHaveValue('')
         await expect(field(page, 'Beta')).toHaveValue('all')
+        // No override for "constructor" reads as Use default, so an edit
+        // back to it is no edit.
+        await expect(field(page, 'Constructor')).toHaveValue('')
+        await field(page, 'Constructor').selectOption('all')
+        await expect(page.getByRole('button', { name: 'Discard changes' })).toBeVisible()
+        await field(page, 'Constructor').selectOption('')
+        await expect(page.getByRole('button', { name: 'Discard changes' })).toHaveCount(0)
       },
     },
     {
@@ -284,6 +297,8 @@ test('saves the whole set with the read version and keeps the draft through refu
   await expect(field(page, 'Approvals')).toBeDisabled()
   // Every save so far sent the version that the person read.
   expect(state.sent.map((request) => request.headers()['if-match'])).toEqual(['"0"', '"0"', '"0"', '"0"'])
+  // The mock records the PUT while its answer is held.
+  await expect.poll(() => state.sent.length).toBe(4)
   const sent = state.sent[3]
   expect(sent.headers()['x-conveyor-csrf']).toBe('1')
   expect(sent.headers().authorization).toBeUndefined()
@@ -417,8 +432,16 @@ test('saves the whole set with the read version and keeps the draft through refu
   state.current = accountC
   await switchAccount(page)
   await expect(field(page, 'Proposals')).toHaveValue('off')
-  expect(state.sent.at(-1)?.headers()['if-match']).toBe('"1"')
+  await expect.poll(() => state.sent.at(-1)?.headers()['if-match']).toBe('"1"')
+  // A completion barrier for B's save: its answer arrives in the page, and
+  // two task turns let its handlers run, before C is checked.
+  const saveFinished = page.waitForEvent(
+    'requestfinished',
+    (request) => request.method() === 'PUT' && request.url().endsWith('/v1/me/notifications'),
+  )
   heldSave.open()
+  await saveFinished
+  await page.evaluate(() => new Promise<void>((resolve) => setTimeout(() => setTimeout(resolve, 0), 0)))
   await expect(page.getByText('Your notification settings are saved.')).toHaveCount(0)
   await expect(field(page, 'Completions')).toHaveValue('off')
   state.puts.push({ status: 428, json: { error: 'if_match_required', message: 'server text' } })
@@ -447,6 +470,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   state.puts.push({ status: 412, json: { error: 'version_conflict', message: 'server text' }, wait: heldSave.opened })
   await saveButton(page).click()
   await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
+  await expect.poll(() => state.sent.length).toBe(1)
   expect(state.sent[0].headers()['if-match']).toBe('"3"')
   state.current = savedProjection(4, { categories: { ...roleDefaults, proposals: 'off' } })
   await backgroundRead(page)
@@ -577,10 +601,33 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await field(page, 'Feedback').selectOption('off')
   await expect(saveButton(page)).toBeDisabled()
   expect(state.sent).toHaveLength(2)
-  state.gets.push({ status: 200, json: saved })
+  // Two answers at version 6 finish out of start order. The held direct
+  // read started first and answers without Beta. A background read that
+  // started later publishes Beta and its override. The later publication's
+  // facts win, so Beta's override is not lost.
+  const heldDirect = gate()
+  state.gets.push({ status: 200, json: saved, wait: heldDirect.opened })
   await page.getByRole('button', { name: 'Read settings again' }).click()
+  await expect(page.getByRole('button', { name: 'Read settings again' })).toBeDisabled()
+  state.current = {
+    ...saved,
+    workspaces: [
+      { id: 'alpha', name: 'Alpha', role: 'operator', effective_categories: roleDefaults },
+      { id: 'beta', name: 'Beta', role: 'viewer', effective_categories: allOff },
+    ],
+    workspace_task_scopes: { beta: 'assigned_to_me' },
+  }
+  const servedBeforeFocus = state.served
+  await backgroundRead(page)
+  await expect.poll(() => state.served).toBeGreaterThan(servedBeforeFocus)
+  await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
+  const servedBeforeDirect = state.served
+  heldDirect.open()
+  await expect.poll(() => state.served).toBeGreaterThan(servedBeforeDirect)
   await expect(page.getByText(readErrorText)).toHaveCount(0)
+  await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
   await expect(saveButton(page)).toBeEnabled()
+  state.current = savedProjection(2)
 
   // A 412 whose fresh read fails, then Discard changes: the conflict and the
   // draft go, and the read error, its control, and the Save lock stay until
@@ -592,6 +639,9 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await expect(
     page.getByText('Conveyor could not read your current settings. Your changes are still here.'),
   ).toBeVisible()
+  // The save kept Beta's override from the later publication.
+  expect(state.sent).toHaveLength(3)
+  expect(state.sent[2].postDataJSON().workspace_task_scopes).toEqual({ beta: 'assigned_to_me' })
   await page.getByRole('button', { name: 'Discard changes' }).click()
   await expect(page.getByRole('region', { name: 'Review your changes' })).toHaveCount(0)
   await expect(page.getByText(readErrorText)).toBeVisible()
@@ -609,6 +659,81 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   state.gets.push({ status: 200, json: { ...saved, version: 7 } })
   await page.getByRole('button', { name: 'Read settings again' }).click()
   await expect(page.getByText(readErrorText)).toHaveCount(0)
+  await expect(saveButton(page)).toBeEnabled()
+
+  // A save refused after the person left Settings and came back: the
+  // returned card takes back the draft, shows the conflict, reads the
+  // current set, and saves the reviewed merge only on purpose.
+  const heldRefusal = gate()
+  state.puts.push({
+    status: 412,
+    json: { error: 'version_conflict', message: 'server text' },
+    wait: heldRefusal.opened,
+  })
+  await saveButton(page).click()
+  await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
+  await expect.poll(() => state.sent.length).toBe(4)
+  expect(state.sent[3].headers()['if-match']).toBe('"7"')
+  const elsewhere = {
+    ...saved,
+    version: 8,
+    categories: { ...roleDefaults, approvals: 'digest', failures: 'off', proposals: 'off', completions: 'digest' },
+  }
+  state.current = elsewhere
+  await primaryLink(page, 'Inbox').click()
+  await expect(field(page, 'Hour')).toHaveCount(0)
+  await primaryLink(page, 'Settings').click()
+  await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
+  heldRefusal.open()
+  await expect(
+    page.getByText('Your notification settings changed elsewhere. Review your changes, then save again.'),
+  ).toBeVisible()
+  await expect(field(page, 'Feedback')).toHaveValue('off')
+  await expect(field(page, 'Completions')).toHaveValue('digest')
+  await expect(saveButton(page)).toHaveText('Save reviewed changes')
+  await expect(saveButton(page)).toBeEnabled()
+  const savedAgain = { ...elsewhere, version: 9, categories: { ...elsewhere.categories, feedback: 'off' } }
+  state.puts.push({ status: 200, json: savedAgain })
+  await saveButton(page).click()
+  await expect(page.getByText('Your notification settings are saved.')).toBeVisible()
+  expect(state.sent).toHaveLength(5)
+  expect(state.sent[4].headers()['if-match']).toBe('"8"')
+  expect(state.sent[4].postDataJSON().categories).toEqual({
+    approvals: 'digest',
+    failures: 'off',
+    proposals: 'off',
+    feedback: 'off',
+    completions: 'digest',
+  })
+
+  // After a 422, removing the unavailable edit is an edit, so it ends the
+  // 422 lock and the remaining change can save.
+  state.current = {
+    ...savedAgain,
+    workspaces: [
+      { id: 'alpha', name: 'Alpha', role: 'operator', effective_categories: roleDefaults },
+      { id: 'beta', name: 'Beta', role: 'viewer', effective_categories: allOff },
+    ],
+  }
+  await backgroundRead(page)
+  await expect(field(page, 'Beta')).toHaveValue('')
+  await field(page, 'Beta').selectOption('assigned_to_me')
+  await field(page, 'Completions').selectOption('off')
+  state.puts.push({
+    status: 422,
+    json: { error: 'validation_failed', fields: [{ field: 'body', message: 'server text' }] },
+  })
+  await saveButton(page).click()
+  const invalidNotice = page.getByText(
+    'Conveyor did not save your notification settings. Check your choices and try again.',
+  )
+  await expect(invalidNotice).toBeVisible()
+  await expect(saveButton(page)).toBeDisabled()
+  state.current = savedAgain
+  await backgroundRead(page)
+  await expect(page.getByText('You can no longer view Beta.')).toBeVisible()
+  await page.getByRole('button', { name: 'Remove unavailable edits' }).click()
+  await expect(invalidNotice).toHaveCount(0)
   await expect(saveButton(page)).toBeEnabled()
 })
 

@@ -1,4 +1,4 @@
-import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsMutating, useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell } from 'lucide-react'
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
@@ -38,7 +38,11 @@ import { Select } from '../ui/input'
 type FieldKey = string
 type FieldValue = string | number | null
 type Draft = { base: NotificationPreferences; edits: Map<FieldKey, FieldValue> }
-type Sent = { id: number; update: NotificationPreferencesUpdate; version: number; session: unknown }
+// The exact submitted payload and version stay with the pending mutation,
+// and so do the draft and its base, so a card that mounts while the save runs
+// can take the person's edits back if the save is refused (the plan: "Keep the
+// exact submitted payload and version with the pending mutation").
+type Sent = { id: number; update: NotificationPreferencesUpdate; version: number; session: unknown; draft: Draft }
 type Status = { text: string; failed: boolean } | null
 // The read that follows a 412. Only a read that started after the refusal,
 // is not older than S, and answers a version past the refused one unlocks
@@ -84,7 +88,12 @@ function hourLabel(hour: number) {
 
 /** The value of one field in a projection. An override absent is null: the workspace uses the default. */
 function fieldValue(set: NotificationPreferences, key: FieldKey): FieldValue {
-  if (key.startsWith(workspacePrefix)) return set.workspace_task_scopes[key.slice(workspacePrefix.length)] ?? null
+  if (key.startsWith(workspacePrefix)) {
+    // An own property only: a workspace ID such as "constructor" must not
+    // read an inherited value.
+    const workspaceID = key.slice(workspacePrefix.length)
+    return Object.hasOwn(set.workspace_task_scopes, workspaceID) ? set.workspace_task_scopes[workspaceID] : null
+  }
   if (key === cadenceKey) return set.digest.cadence
   if (key === hourKey) return set.digest.utc_hour
   if (key === scopeKey) return set.default_task_scope
@@ -154,6 +163,9 @@ const readErrorKey = ['notification-read-error'] as const
 // Saves of the one person-scoped set, so a card that mounts while an earlier
 // card's save runs waits for it (the plan: "Serialize saves").
 const saveMutationKey = ['notification-preferences-save'] as const
+// Refused saves that a card has already shown. A refusal that arrives while
+// no card is mounted is shown by the next card that mounts in the session.
+const shownRefusals = new WeakSet<object>()
 
 export function NotificationsCard() {
   const id = useId()
@@ -216,6 +228,7 @@ export function NotificationsCard() {
   const activeSave = useRef(0)
   const conflictRead = useRef(0)
   const readAbort = useRef<AbortController | null>(null)
+  const mounted = useRef(true)
   usableRead.current = () => setReadError(null)
 
   useEffect(() => {
@@ -224,7 +237,13 @@ export function NotificationsCard() {
 
   // A direct GET that the card no longer shows stops when the card unmounts
   // (the plan: "Pass the query abort signal into GET").
-  useEffect(() => () => readAbort.current?.abort(), [])
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      readAbort.current?.abort()
+    }
+  }, [])
 
   // One GET that starts now, after any GET in flight is cancelled, so it
   // never is a read that began before a refusal. It returns the projection
@@ -239,11 +258,17 @@ export function NotificationsCard() {
     setReading(true)
     try {
       await queryClient.cancelQueries({ queryKey, exact: true })
+      const startedAt = Date.now()
       const read = await fetchNotificationPreferences(controller.signal)
       if (controller.signal.aborted || cacheSession() !== session) return null
       const cached = queryClient.getQueryData<NotificationPreferences>(queryKey)
       if (!cached || read.version >= cached.version) {
-        queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, read))
+        // At the same version, a publication made after this GET started
+        // came from a later read, so its workspace and mail facts win.
+        const publishedAfterStart = (queryClient.getQueryState(queryKey)?.dataUpdatedAt ?? 0) > startedAt
+        if (!cached || read.version > cached.version || !publishedAfterStart) {
+          queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, read))
+        }
         setReadError(null)
       }
       return { read, current: cached }
@@ -288,6 +313,9 @@ export function NotificationsCard() {
 
   const save = useMutation({
     mutationKey: saveMutationKey,
+    // A refused save stays until a card shows it or the session's cache
+    // clear removes it.
+    gcTime: Number.POSITIVE_INFINITY,
     retry: false,
     mutationFn: (sent: Sent) => saveNotificationPreferences(sent.update, sent.version),
     onSuccess: async (saved, sent) => {
@@ -305,26 +333,57 @@ export function NotificationsCard() {
     },
     onError: (cause, sent) => {
       if (sent.id !== activeSave.current || cacheSession() !== sent.session) return
-      const refused = cause instanceof NotificationPreferencesError ? cause : null
-      const message = cause instanceof Error ? cause.message : 'Conveyor could not save your notification settings.'
-      switch (refused?.status) {
-        case 412:
-          setStatus(null)
-          setConflict({ message, sentVersion: sent.version, read: 'reading' })
-          void readAfterRefusal()
-          return
-        case 422:
-          setStatus(null)
-          setInvalid(message)
-          return
-        case 428:
-          setStatus(null)
-          setNeedsRead(message)
-          return
-        default:
-          setStatus({ text: message, failed: true })
-      }
+      // A card that unmounted leaves the refusal to the next card.
+      if (!mounted.current) return
+      shownRefusals.add(sent)
+      applyRefusal(cause, sent)
     },
+  })
+
+  // The state table's "Save in flight / Save answers ..." columns: hold D and
+  // show the refusal (412 conflict and its fresh read, 422, 428, or another
+  // error).
+  function applyRefusal(cause: unknown, sent: Sent) {
+    const refused = cause instanceof NotificationPreferencesError ? cause : null
+    const message = cause instanceof Error ? cause.message : 'Conveyor could not save your notification settings.'
+    switch (refused?.status) {
+      case 412:
+        setStatus(null)
+        setConflict({ message, sentVersion: sent.version, read: 'reading' })
+        void readAfterRefusal()
+        return
+      case 422:
+        setStatus(null)
+        setInvalid(message)
+        return
+      case 428:
+        setStatus(null)
+        setNeedsRead(message)
+        return
+      default:
+        setStatus({ text: message, failed: true })
+    }
+  }
+
+  // A save that an earlier card started and that was refused after that card
+  // unmounted: this card takes back its draft and shows its refusal, so a
+  // 412 still reads the current set and keeps the unsaved edits
+  // (req-operator-notifications AC-4.2).
+  const refusedSaves = useMutationState({
+    filters: { mutationKey: saveMutationKey, status: 'error' },
+    select: (mutation) => mutation,
+  })
+  useEffect(() => {
+    const pending = refusedSaves.filter((mutation) => {
+      const sent = mutation.state.variables as Sent | undefined
+      return sent && !shownRefusals.has(sent) && sent.session === cacheSession()
+    })
+    const latest = pending.at(-1)
+    if (!latest) return
+    for (const mutation of pending) shownRefusals.add(mutation.state.variables as Sent)
+    const sent = latest.state.variables as Sent
+    setDraft(sent.draft)
+    applyRefusal(latest.state.error, sent)
   })
 
   const savesRunning = useIsMutating({ mutationKey: saveMutationKey })
@@ -364,6 +423,9 @@ export function NotificationsCard() {
     const next = new Map(draft.edits)
     for (const workspace of ids) next.delete(workspaceKey(workspace))
     setDraft(next.size === 0 && !conflict ? null : { ...draft, edits: next })
+    // Removing an edit is an edit, so it ends a 422 lock like any other edit
+    // (the plan's Controls: "After 422, require an edit before resubmission").
+    setInvalid(null)
   }
 
   if (!server) {
@@ -408,7 +470,13 @@ export function NotificationsCard() {
 
   const submit = () => {
     if (saveDisabled) return
-    const sent: Sent = { id: activeSave.current + 1, update, version: server.version, session: cacheSession() }
+    const sent: Sent = {
+      id: activeSave.current + 1,
+      update,
+      version: server.version,
+      session: cacheSession(),
+      draft: draft as Draft,
+    }
     activeSave.current = sent.id
     setStatus(null)
     save.mutate(sent)
