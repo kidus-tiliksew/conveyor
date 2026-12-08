@@ -943,7 +943,7 @@ func TestCrateInsightRoute(t *testing.T) {
 	if status != http.StatusOK {
 		t.Fatalf("insight status=%d body=%s", status, raw)
 	}
-	if got, want := crateJSONKeys(t, raw), crateSortedStrings("tasks", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "replay"); !slices.Equal(got, want) {
+	if got, want := crateJSONKeys(t, raw), crateSortedStrings("tasks", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "span"); !slices.Equal(got, want) {
 		t.Fatalf("view keys %v, want %v", got, want)
 	}
 	var view crateinsight.View
@@ -953,12 +953,9 @@ func TestCrateInsightRoute(t *testing.T) {
 	var shape struct {
 		Tasks       []json.RawMessage `json:"tasks"`
 		Whereabouts []json.RawMessage `json:"whereabouts"`
-		Replay      struct {
-			Steps []json.RawMessage `json:"steps"`
-		} `json:"replay"`
-		ReplayRaw   json.RawMessage `json:"-"`
-		FirstReview json.RawMessage `json:"first_review"`
-		Progress    json.RawMessage `json:"progress"`
+		Span        json.RawMessage   `json:"span"`
+		FirstReview json.RawMessage   `json:"first_review"`
+		Progress    json.RawMessage   `json:"progress"`
 	}
 	if err := json.Unmarshal(raw, &shape); err != nil {
 		t.Fatal(err)
@@ -970,7 +967,7 @@ func TestCrateInsightRoute(t *testing.T) {
 	}{
 		{"task", shape.Tasks[0], crateSortedStrings("id", "phase", "station", "base_branch", "created_at", "pull_request_opened_at", "changes_requested_at", "review_rounds", "merged_at", "closed_at", "depends_on", "wait_depth", "waited_on_by")},
 		{"whereabouts", shape.Whereabouts[0], crateSortedStrings("key", "branch", "task_ids")},
-		{"step", shape.Replay.Steps[0], crateSortedStrings("at", "task_id", "phase", "station")},
+		{"span", shape.Span, crateSortedStrings("start", "end")},
 		{"first_review", shape.FirstReview, crateSortedStrings("approved", "reviewed")},
 		{"progress", shape.Progress, crateSortedStrings("daily", "forecast", "weekly", "delivered", "total", "open", "throughput_per_week", "median_cycle_seconds", "status_mix")},
 	} {
@@ -1032,8 +1029,8 @@ func TestCrateInsightRoute(t *testing.T) {
 	if last.Key != crateinsight.WhereaboutsMerged || last.Branch == nil || *last.Branch != "main" || len(last.TaskIDs) != 0 {
 		t.Fatalf("last whereabouts %+v, want an empty main entry", last)
 	}
-	if !view.Replay.End.Equal(readAt) || !view.Replay.Start.Equal(merged.CreatedAt) {
-		t.Fatalf("replay span %s to %s", view.Replay.Start, view.Replay.End)
+	if !view.Span.End.Equal(readAt) || !view.Span.Start.Equal(merged.CreatedAt) {
+		t.Fatalf("span %s to %s", view.Span.Start, view.Span.End)
 	}
 	if view.FirstReview != (crateinsight.FirstReview{Approved: 1, Reviewed: 2}) {
 		t.Fatalf("first review %+v", view.FirstReview)
@@ -1221,7 +1218,7 @@ func TestCrateInsightRouteDependencies(t *testing.T) {
 }
 
 // TestCrateInsightRouteEmptyCrate serves an empty crate's view with empty
-// lists and a replay span at the read instant.
+// lists and a span that starts and ends at the read instant.
 func TestCrateInsightRouteEmptyCrate(t *testing.T) {
 	f := newCrateFixture(t)
 	readAt := time.Now().UTC().Truncate(time.Second)
@@ -1235,7 +1232,7 @@ func TestCrateInsightRouteEmptyCrate(t *testing.T) {
 	if err := json.Unmarshal(raw, &view); err != nil {
 		t.Fatal(err)
 	}
-	if len(view.Tasks) != 0 || view.Tasks == nil || len(view.Replay.Steps) != 0 || !view.Replay.Start.Equal(readAt) || !view.Replay.End.Equal(readAt) || view.Progress.Forecast != nil {
+	if len(view.Tasks) != 0 || view.Tasks == nil || !view.Span.Start.Equal(readAt) || !view.Span.End.Equal(readAt) || view.Progress.Forecast != nil {
 		t.Fatalf("empty crate view %s", raw)
 	}
 }
@@ -1260,12 +1257,12 @@ func TestCrateInsightRouteRefusalsAndCapability(t *testing.T) {
 		t.Fatalf("beta member read of an alpha crate status=%d body=%s", status, raw)
 	}
 	for _, token := range []string{f.viewer, f.nonMaker, f.editor} {
-		if status, raw := f.do(t, token, http.MethodGet, "/v1/crates/"+crate.ID+"/insight", nil); status != http.StatusOK || !strings.Contains(string(raw), `"replay"`) {
+		if status, raw := f.do(t, token, http.MethodGet, "/v1/crates/"+crate.ID+"/insight", nil); status != http.StatusOK || !strings.Contains(string(raw), `"span"`) {
 			t.Fatalf("%s insight status=%d body=%s", token, status, raw)
 		}
 	}
 	status, raw := f.do(t, "pat-unbound", http.MethodGet, "/v1/crates/"+crate.ID+"/insight", nil)
-	if status != http.StatusNotFound || strings.Contains(string(raw), `"replay"`) || strings.Contains(string(raw), crate.ID) {
+	if status != http.StatusNotFound || strings.Contains(string(raw), `"span"`) || strings.Contains(string(raw), crate.ID) {
 		t.Fatalf("unbound insight status=%d body=%s", status, raw)
 	}
 	if after := f.recorded(t); after != before {

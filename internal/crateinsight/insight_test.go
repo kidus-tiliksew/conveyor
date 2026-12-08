@@ -119,180 +119,23 @@ func TestPhaseAndStationRules(t *testing.T) {
 	}
 }
 
-// TestReplayRules covers invariant 25: creation, claims by stage, a plan
-// that waits for approval, a review round that asks for changes and a new
-// pull request after it, an approval whose merge waits on a person, merge,
-// close, and the closing step at the read instant.
-func TestReplayRules(t *testing.T) {
-	created := ago(100 * hour)
-	step := func(at time.Time, id string, phase Phase, station Station) Step {
-		return Step{At: at, TaskID: id, Phase: phase, Station: station}
-	}
-	for _, tc := range []struct {
-		name   string
-		task   core.Task
-		action nextaction.Compact
-		events []Event
-		want   []Step
-	}{
-		{
-			name: "changes requested then a new pull request",
-			task: task("a", core.TaskQueued, core.StageReview, created), action: queued,
-			events: []Event{
-				claim(1, core.StageSpec, ago(90*hour)), planWaits(2, ago(85*hour)), claim(3, core.StageImplement, ago(80*hour)),
-				opened(4, ago(70*hour)), claim(5, core.StageReview, ago(65*hour)), review(6, verdictChanges, ago(60*hour)),
-				claim(7, core.StageImplement, ago(55*hour)), opened(8, ago(50*hour)),
-			},
-			want: []Step{
-				step(created, "a", PhaseQueued, StationIntake), step(ago(90*hour), "a", PhasePlanning, StationPlan),
-				step(ago(85*hour), "a", PhaseNeedsYou, StationPlan), step(ago(80*hour), "a", PhaseBuilding, StationBuild),
-				step(ago(70*hour), "a", PhaseReview, StationReview), step(ago(60*hour), "a", PhaseBuilding, StationBuild),
-				step(ago(50*hour), "a", PhaseReview, StationReview),
-			},
-		},
-		{
-			name: "approved and waiting on merge approval",
-			task: func() core.Task {
-				waiting := task("b", core.TaskAwaiting, core.StageGate, created)
-				waiting.MergeApproval = true
-				return waiting
-			}(), action: mergeGate,
-			events: []Event{
-				claim(1, core.StageImplement, ago(90*hour)), opened(2, ago(80*hour)), claim(3, core.StageVerify, ago(79*hour)),
-				review(4, verdictApprove, ago(70*hour)), transition(5, core.TaskGateMerge, core.TaskAwaiting, ago(70*hour)),
-			},
-			want: []Step{
-				step(created, "b", PhaseQueued, StationIntake), step(ago(90*hour), "b", PhaseBuilding, StationBuild),
-				step(ago(80*hour), "b", PhaseReview, StationReview), step(ago(70*hour), "b", PhaseNeedsYou, StationGate),
-			},
-		},
-		{
-			// DEC-124(2): a risk hold sends the approved round to the merge
-			// gate although the frozen merge_approval is off.
-			name: "risk hold with the merge gate off still waits on a person",
-			task: task("h", core.TaskAwaiting, core.StageGate, created), action: mergeGate,
-			events: []Event{
-				claim(1, core.StageImplement, ago(90*hour)), opened(2, ago(80*hour)),
-				review(3, verdictApprove, ago(70*hour)), transition(4, core.TaskGateMerge, core.TaskAwaiting, ago(70*hour)),
-			},
-			want: []Step{
-				step(created, "h", PhaseQueued, StationIntake), step(ago(90*hour), "h", PhaseBuilding, StationBuild),
-				step(ago(80*hour), "h", PhaseReview, StationReview), step(ago(70*hour), "h", PhaseNeedsYou, StationGate),
-			},
-		},
-		{
-			// The first round enters the merge gate. The refresh round's
-			// approval takes review.accept, so it adds no second wait even
-			// though the frozen merge_approval is on.
-			name: "refresh approval that takes review accept bypasses the gate",
-			task: func() core.Task {
-				merged := task("r", core.TaskMerged, "", created)
-				merged.MergeApproval = true
-				return merged
-			}(), action: terminal,
-			events: []Event{
-				claim(1, core.StageImplement, ago(90*hour)), opened(2, ago(80*hour)),
-				review(3, verdictApprove, ago(70*hour)), transition(4, core.TaskGateMerge, core.TaskAwaiting, ago(70*hour)),
-				claim(5, core.StageReview, ago(60*hour)),
-				review(6, verdictApprove, ago(55*hour)), transition(7, core.TaskReviewAccept, core.TaskApproved, ago(55*hour)),
-				event(8, kindMergeConfirmed, ago(50*hour), map[string]any{"sha": "abc"}), stateChanged(9, core.TaskMerged, ago(50*hour)),
-			},
-			want: []Step{
-				step(created, "r", PhaseQueued, StationIntake), step(ago(90*hour), "r", PhaseBuilding, StationBuild),
-				step(ago(80*hour), "r", PhaseReview, StationReview), step(ago(70*hour), "r", PhaseNeedsYou, StationGate),
-				step(ago(60*hour), "r", PhaseReview, StationReview), step(ago(50*hour), "r", PhaseMerged, StationCrate),
-			},
-		},
-		{
-			name: "approval without the merge gate moves nothing until the merge",
-			task: task("c", core.TaskMerged, "", created), action: terminal,
-			events: []Event{
-				claim(1, core.StageImplement, ago(90*hour)), opened(2, ago(80*hour)), review(3, verdictApprove, ago(70*hour)),
-				event(4, kindMergeConfirmed, ago(69*hour), map[string]any{"sha": "abc"}), stateChanged(5, core.TaskMerged, ago(69*hour)),
-			},
-			want: []Step{
-				step(created, "c", PhaseQueued, StationIntake), step(ago(90*hour), "c", PhaseBuilding, StationBuild),
-				step(ago(80*hour), "c", PhaseReview, StationReview), step(ago(69*hour), "c", PhaseMerged, StationCrate),
-			},
-		},
-		{
-			name: "closed member",
-			task: task("d", core.TaskClosed, core.StageImplement, created), action: terminal,
-			events: []Event{claim(1, core.StageImplement, ago(90*hour)), event(2, kindTaskCancelled, ago(80*hour), map[string]any{"reason": "dropped"}), stateChanged(3, core.TaskClosed, ago(80*hour))},
-			want: []Step{
-				step(created, "d", PhaseQueued, StationIntake), step(ago(90*hour), "d", PhaseBuilding, StationBuild),
-				step(ago(80*hour), "d", PhaseClosed, StationAside),
-			},
-		},
-		{
-			name: "closing step at the read instant",
-			task: task("e", core.TaskRunning, core.StageImplement, created), action: working,
-			events: []Event{claim(1, core.StageSpec, ago(90*hour)), event(2, "task.crate_set", ago(89*hour), map[string]any{"crate_id": "crate-1"})},
-			want: []Step{
-				step(created, "e", PhaseQueued, StationIntake), step(ago(90*hour), "e", PhasePlanning, StationPlan),
-				step(now, "e", PhaseBuilding, StationBuild),
-			},
-		},
-		{
-			name: "no closing step when the last step is the live position",
-			task: task("f", core.TaskQueued, core.StageSpec, created), action: queued,
-			events: []Event{event(1, "task.created", created, nil), stateChanged(2, core.TaskQueued, ago(99*hour))},
-			want:   []Step{step(created, "f", PhaseQueued, StationIntake)},
-		},
-		{
-			// The replay ends at the read instant: a claim recorded after it
-			// adds no step, and the live position still closes the history.
-			name: "events after the read instant add no step",
-			task: task("l", core.TaskRunning, core.StageReview, created), action: working,
-			events: []Event{claim(1, core.StageSpec, ago(90*hour)), opened(2, now), claim(3, core.StageImplement, now.Add(hour))},
-			want: []Step{
-				step(created, "l", PhaseQueued, StationIntake), step(ago(90*hour), "l", PhasePlanning, StationPlan),
-				step(now, "l", PhaseReview, StationReview),
-			},
-		},
-		{
-			name: "merge reconciled and a later state change repeat no step",
-			task: task("g", core.TaskMerged, "", created), action: terminal,
-			events: []Event{event(1, kindMergeReconciled, ago(10*hour), map[string]any{"result": "merged_outside_conveyor"}), stateChanged(2, core.TaskMerged, ago(9*hour))},
-			want:   []Step{step(created, "g", PhaseQueued, StationIntake), step(ago(10*hour), "g", PhaseMerged, StationCrate)},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			got := MemberSteps(Member{Task: tc.task, Events: tc.events}, tc.action, now)
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("steps:\n got %+v\nwant %+v", got, tc.want)
-			}
-		})
-	}
-}
-
-// TestReplayOrdersStepsByTimeThenTask holds the replay's (at, task ID)
-// order, event order for one member's steps at one time, and the start and
-// end of the span.
-func TestReplayOrdersStepsByTimeThenTask(t *testing.T) {
-	tie := ago(50 * hour)
+// TestSpanRunsFromEarliestMemberToReadInstant holds invariant 25 for a
+// crate with members: the span that Compute serves starts at the earliest
+// member creation, wherever that member sits in the inputs, and ends at the
+// read instant, both in UTC (component-crates, Insight view; DEC-161(2)).
+func TestSpanRunsFromEarliestMemberToReadInstant(t *testing.T) {
+	zone := time.FixedZone("UTC+3", 3*60*60)
 	inputs := Inputs{Members: []Member{
-		{Task: task("b", core.TaskQueued, core.StageReview, ago(80*hour)), Events: []Event{
-			// Unsorted on purpose: the fold reads (at, id) order.
-			opened(9, tie), claim(8, core.StageImplement, tie),
-		}},
-		{Task: task("a", core.TaskQueued, core.StageReview, ago(70*hour)), Events: []Event{opened(3, tie)}},
+		{Task: task("b", core.TaskQueued, core.StageReview, ago(70*hour)), Events: []Event{opened(3, ago(60*hour))}},
+		// The earliest member is not first, and its creation is in another
+		// zone: the span takes the earliest instant and serves it in UTC.
+		{Task: task("a", core.TaskQueued, core.StageImplement, ago(80*hour).In(zone)), Events: []Event{claim(8, core.StageImplement, ago(50*hour))}},
+		{Task: task("c", core.TaskMerged, "", ago(75*hour)), Events: []Event{stateChanged(9, core.TaskMerged, ago(10*hour))}},
 	}}
-	replay := ReplayOf(inputs, map[string]nextaction.Compact{"a": queued, "b": queued}, now)
-	if !replay.Start.Equal(ago(80*hour)) || !replay.End.Equal(now) {
-		t.Fatalf("span %s to %s", replay.Start, replay.End)
-	}
-	type key struct {
-		id    string
-		phase Phase
-	}
-	var got []key
-	for _, step := range replay.Steps {
-		got = append(got, key{step.TaskID, step.Phase})
-	}
-	want := []key{{"b", PhaseQueued}, {"a", PhaseQueued}, {"a", PhaseReview}, {"b", PhaseBuilding}, {"b", PhaseReview}}
-	if !slices.Equal(got, want) {
-		t.Fatalf("steps %+v, want %+v", got, want)
+	view := Compute(inputs, map[string]nextaction.Compact{"a": working, "b": queued, "c": terminal}, now.In(zone))
+	want := Span{Start: ago(80 * hour), End: now}
+	if view.Span != want || view.Span.Start.Location() != time.UTC || view.Span.End.Location() != time.UTC {
+		t.Fatalf("span %+v, want %+v in UTC", view.Span, want)
 	}
 }
 
@@ -399,15 +242,15 @@ func TestBranchesAndWhereabouts(t *testing.T) {
 }
 
 // TestEmptyCrate holds an empty crate's view: empty lists, no forecast, and
-// a replay span that starts and ends at the read instant.
+// a span that starts and ends at the read instant (invariant 25).
 func TestEmptyCrate(t *testing.T) {
 	target := "2026-12-01"
 	view := Compute(Inputs{Crate: Crate{ID: "crate-1", TargetDate: &target}}, nil, now)
-	if len(view.Tasks) != 0 || len(view.Branches) != 0 || len(view.Whereabouts) != 0 || len(view.Replay.Steps) != 0 {
+	if len(view.Tasks) != 0 || len(view.Branches) != 0 || len(view.Whereabouts) != 0 {
 		t.Fatalf("empty crate view %+v", view)
 	}
-	if !view.Replay.Start.Equal(now) || !view.Replay.End.Equal(now) {
-		t.Fatalf("empty replay span %s to %s", view.Replay.Start, view.Replay.End)
+	if view.Span != (Span{Start: now, End: now}) {
+		t.Fatalf("empty span %s to %s", view.Span.Start, view.Span.End)
 	}
 	if view.Progress.Forecast != nil || view.ForecastDaysBeforeTarget != nil || view.FirstReview != (FirstReview{}) {
 		t.Fatalf("empty crate numbers %+v", view)
@@ -419,7 +262,7 @@ func TestEmptyCrate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{`"tasks":[]`, `"branches":[]`, `"whereabouts":[]`, `"steps":[]`, `"forecast_days_before_target":null`} {
+	for _, field := range []string{`"tasks":[]`, `"branches":[]`, `"whereabouts":[]`, `"span":{"start":"2026-11-18T15:00:00Z","end":"2026-11-18T15:00:00Z"}`, `"forecast_days_before_target":null`} {
 		if !strings.Contains(string(raw), field) {
 			t.Fatalf("empty view JSON %s lacks %s", raw, field)
 		}
@@ -613,10 +456,7 @@ func TestViewFieldsAreExactlyTheInsightView(t *testing.T) {
 		Tasks       []map[string]json.RawMessage `json:"tasks"`
 		Whereabouts []map[string]json.RawMessage `json:"whereabouts"`
 		FirstReview map[string]json.RawMessage   `json:"first_review"`
-		Replay      struct {
-			Steps []map[string]json.RawMessage `json:"steps"`
-		} `json:"replay"`
-		ReplayKeys map[string]json.RawMessage
+		Span        map[string]json.RawMessage   `json:"span"`
 	}
 	requireKeys := func(name string, got map[string]json.RawMessage, want ...string) {
 		t.Helper()
@@ -636,10 +476,7 @@ func TestViewFieldsAreExactlyTheInsightView(t *testing.T) {
 	if err := json.Unmarshal(raw, &view); err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(view.Top["replay"], &view.ReplayKeys); err != nil {
-		t.Fatal(err)
-	}
-	requireKeys("view", view.Top, "tasks", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "replay")
+	requireKeys("view", view.Top, "tasks", "branches", "whereabouts", "progress", "first_review", "forecast_days_before_target", "span")
 	requireKeys("task", view.Tasks[0], "id", "phase", "station", "base_branch", "created_at", "pull_request_opened_at", "changes_requested_at", "review_rounds", "merged_at", "closed_at", "depends_on", "wait_depth", "waited_on_by")
 	var dependsOn []map[string]json.RawMessage
 	if err := json.Unmarshal(view.Tasks[0]["depends_on"], &dependsOn); err != nil || len(dependsOn) != 1 {
@@ -648,8 +485,7 @@ func TestViewFieldsAreExactlyTheInsightView(t *testing.T) {
 	requireKeys("depends_on", dependsOn[0], "id", "title", "state", "member", "waiting")
 	requireKeys("whereabouts", view.Whereabouts[0], "key", "branch", "task_ids")
 	requireKeys("first_review", view.FirstReview, "approved", "reviewed")
-	requireKeys("replay", view.ReplayKeys, "start", "end", "steps")
-	requireKeys("step", view.Replay.Steps[0], "at", "task_id", "phase", "station")
+	requireKeys("span", view.Span, "start", "end")
 }
 
 // TestComputeDoesNotMutateInputs holds the purity rule of invariant 21 for
@@ -810,8 +646,8 @@ func TestDependencyValues(t *testing.T) {
 			t.Fatalf("task %s without dependencies = %+v, want empty lists and depth 0", other.ID, other)
 		}
 	}
-	if !reflect.DeepEqual(view.Replay, without.Replay) || !reflect.DeepEqual(view.Whereabouts, without.Whereabouts) || !reflect.DeepEqual(view.Branches, without.Branches) {
-		t.Fatal("dependencies changed the replay, the whereabouts, or the branches")
+	if view.Span != without.Span || !reflect.DeepEqual(view.Whereabouts, without.Whereabouts) || !reflect.DeepEqual(view.Branches, without.Branches) {
+		t.Fatal("dependencies changed the span, the whereabouts, or the branches")
 	}
 	raw, err := json.Marshal(without)
 	if err != nil {
