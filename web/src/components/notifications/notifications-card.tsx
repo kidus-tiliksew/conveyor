@@ -163,9 +163,16 @@ const readErrorKey = ['notification-read-error'] as const
 // Saves of the one person-scoped set, so a card that mounts while an earlier
 // card's save runs waits for it (the plan: "Serialize saves").
 const saveMutationKey = ['notification-preferences-save'] as const
-// Refused saves that a card has already shown. A refusal that arrives while
-// no card is mounted is shown by the next card that mounts in the session.
-const shownRefusals = new WeakSet<object>()
+// The order of usable publications to S in this page. A direct read notes it
+// when it starts. A same-version answer does not replace S when a usable
+// publication came after that start, because the later read's facts win. An
+// order marker, not elapsed time, decides (the plan: "Accept updated
+// workspace and mail metadata at the same version").
+let publicationOrder = 0
+// The performance mark that a save adds after its success or refusal
+// handler has finished. Only the smoke test reads it, to wait for the old
+// save of an earlier sign-in before it checks the next account.
+const saveSettledMark = 'conveyor:notification-save-settled'
 
 export function NotificationsCard() {
   const id = useId()
@@ -188,7 +195,10 @@ export function NotificationsCard() {
     queryFn: async ({ signal }) => {
       const read = await fetchNotificationPreferences(signal)
       const cached = queryClient.getQueryData<NotificationPreferences>(queryKey)
-      if (!cached || read.version >= cached.version) usableRead.current()
+      if (!cached || read.version >= cached.version) {
+        publicationOrder++
+        usableRead.current()
+      }
       return read
     },
     structuralSharing: keepHighest,
@@ -232,8 +242,8 @@ export function NotificationsCard() {
   usableRead.current = () => setReadError(null)
 
   useEffect(() => {
-    if (query.isError && query.errorUpdatedAt > 0) setReadError(readErrorMessage)
-  }, [query.isError, query.errorUpdatedAt])
+    if (query.isError && query.errorUpdateCount > 0) setReadError(readErrorMessage)
+  }, [query.isError, query.errorUpdateCount])
 
   // A direct GET that the card no longer shows stops when the card unmounts
   // (the plan: "Pass the query abort signal into GET").
@@ -258,15 +268,17 @@ export function NotificationsCard() {
     setReading(true)
     try {
       await queryClient.cancelQueries({ queryKey, exact: true })
-      const startedAt = Date.now()
+      const orderAtStart = publicationOrder
       const read = await fetchNotificationPreferences(controller.signal)
       if (controller.signal.aborted || cacheSession() !== session) return null
       const cached = queryClient.getQueryData<NotificationPreferences>(queryKey)
       if (!cached || read.version >= cached.version) {
-        // At the same version, a publication made after this GET started
-        // came from a later read, so its workspace and mail facts win.
-        const publishedAfterStart = (queryClient.getQueryState(queryKey)?.dataUpdatedAt ?? 0) > startedAt
+        // At the same version, a usable publication made after this GET
+        // started came from a later read, so its workspace and mail facts
+        // win.
+        const publishedAfterStart = publicationOrder !== orderAtStart
         if (!cached || read.version > cached.version || !publishedAfterStart) {
+          publicationOrder++
           queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, read))
         }
         setReadError(null)
@@ -311,10 +323,21 @@ export function NotificationsCard() {
     setNeedsRead(null)
   }
 
+  // A save's copy of the draft, its base, the payload, and the result leaves
+  // the mutation cache when the save succeeds or when a card shows its
+  // refusal. Only a refusal that arrives while no card is mounted stays,
+  // until the next card takes it back or the session's cache clear removes
+  // it (the plan: "Keep the draft and its edit base in card state. Keep the
+  // exact submitted payload and version with the pending mutation").
+  const releaseSave = (sent: Sent) => {
+    const mutations = queryClient.getMutationCache()
+    for (const mutation of mutations.findAll({ mutationKey: saveMutationKey })) {
+      if (mutation.state.variables === sent) mutations.remove(mutation)
+    }
+  }
+
   const save = useMutation({
     mutationKey: saveMutationKey,
-    // A refused save stays until a card shows it or the session's cache
-    // clear removes it.
     gcTime: Number.POSITIVE_INFINITY,
     retry: false,
     mutationFn: (sent: Sent) => saveNotificationPreferences(sent.update, sent.version),
@@ -325,7 +348,10 @@ export function NotificationsCard() {
       // it before the saved set goes in the cache.
       await queryClient.cancelQueries({ queryKey, exact: true })
       if (cacheSession() !== sent.session) return
+      publicationOrder++
       queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, saved))
+      releaseSave(sent)
+      save.reset()
       setDraft(null)
       setConflict(null)
       setInvalid(null)
@@ -335,8 +361,12 @@ export function NotificationsCard() {
       if (sent.id !== activeSave.current || cacheSession() !== sent.session) return
       // A card that unmounted leaves the refusal to the next card.
       if (!mounted.current) return
-      shownRefusals.add(sent)
+      releaseSave(sent)
+      save.reset()
       applyRefusal(cause, sent)
+    },
+    onSettled: () => {
+      performance.mark(saveSettledMark)
     },
   })
 
@@ -376,12 +406,13 @@ export function NotificationsCard() {
   useEffect(() => {
     const pending = refusedSaves.filter((mutation) => {
       const sent = mutation.state.variables as Sent | undefined
-      return sent && !shownRefusals.has(sent) && sent.session === cacheSession()
+      return sent && sent.session === cacheSession()
     })
     const latest = pending.at(-1)
     if (!latest) return
-    for (const mutation of pending) shownRefusals.add(mutation.state.variables as Sent)
     const sent = latest.state.variables as Sent
+    // Taking the refusal back releases every kept copy.
+    for (const mutation of pending) releaseSave(mutation.state.variables as Sent)
     setDraft(sent.draft)
     applyRefusal(latest.state.error, sent)
   })
@@ -460,6 +491,10 @@ export function NotificationsCard() {
   const reviewing = Boolean(draft && (conflict || server.version !== draft.base.version))
   const saveDisabled =
     busy ||
+    // A direct read is a required reload: a 412 reload, a 428 reload, or a
+    // retry after a read error (the plan's Controls: "during a required
+    // reload").
+    reading ||
     !draft ||
     !changed ||
     Boolean(invalid) ||

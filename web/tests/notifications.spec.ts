@@ -295,10 +295,10 @@ test('saves the whole set with the read version and keeps the draft through refu
   await saveButton(page).click()
   await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
   await expect(field(page, 'Approvals')).toBeDisabled()
-  // Every save so far sent the version that the person read.
-  expect(state.sent.map((request) => request.headers()['if-match'])).toEqual(['"0"', '"0"', '"0"', '"0"'])
-  // The mock records the PUT while its answer is held.
+  // The mock records the PUT while its answer is held. Every save so far
+  // sent the version that the person read.
   await expect.poll(() => state.sent.length).toBe(4)
+  expect(state.sent.map((request) => request.headers()['if-match'])).toEqual(['"0"', '"0"', '"0"', '"0"'])
   const sent = state.sent[3]
   expect(sent.headers()['x-conveyor-csrf']).toBe('1')
   expect(sent.headers().authorization).toBeUndefined()
@@ -433,15 +433,14 @@ test('saves the whole set with the read version and keeps the draft through refu
   await switchAccount(page)
   await expect(field(page, 'Proposals')).toHaveValue('off')
   await expect.poll(() => state.sent.at(-1)?.headers()['if-match']).toBe('"1"')
-  // A completion barrier for B's save: its answer arrives in the page, and
-  // two task turns let its handlers run, before C is checked.
-  const saveFinished = page.waitForEvent(
-    'requestfinished',
-    (request) => request.method() === 'PUT' && request.url().endsWith('/v1/me/notifications'),
-  )
+  // A completion barrier for B's save: the card marks each save after its
+  // success or refusal handler has finished, so C is checked only after B's
+  // handler ran.
+  const settledMarks = () =>
+    page.evaluate(() => performance.getEntriesByName('conveyor:notification-save-settled').length)
+  const settledBefore = await settledMarks()
   heldSave.open()
-  await saveFinished
-  await page.evaluate(() => new Promise<void>((resolve) => setTimeout(() => setTimeout(resolve, 0), 0)))
+  await expect.poll(settledMarks).toBe(settledBefore + 1)
   await expect(page.getByText('Your notification settings are saved.')).toHaveCount(0)
   await expect(field(page, 'Completions')).toHaveValue('off')
   state.puts.push({ status: 428, json: { error: 'if_match_required', message: 'server text' } })
@@ -601,10 +600,15 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await field(page, 'Feedback').selectOption('off')
   await expect(saveButton(page)).toBeDisabled()
   expect(state.sent).toHaveLength(2)
-  // Two answers at version 6 finish out of start order. The held direct
-  // read started first and answers without Beta. A background read that
-  // started later publishes Beta and its override. The later publication's
-  // facts win, so Beta's override is not lost.
+  // Two answers at version 6 finish out of start order, in one clock tick.
+  // The read is made stale first, then the clock stands still. The held
+  // direct read starts first and answers without Beta. A background read
+  // that starts later publishes Beta and its override at the same clock
+  // value. The later publication's facts win by order, not by time, so
+  // Beta's override is not lost.
+  await page.clock.fastForward(6000)
+  const frozenAt = await page.evaluate(() => Date.now())
+  await page.clock.setFixedTime(frozenAt)
   const heldDirect = gate()
   state.gets.push({ status: 200, json: saved, wait: heldDirect.opened })
   await page.getByRole('button', { name: 'Read settings again' }).click()
@@ -618,15 +622,18 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
     workspace_task_scopes: { beta: 'assigned_to_me' },
   }
   const servedBeforeFocus = state.served
-  await backgroundRead(page)
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
   await expect.poll(() => state.served).toBeGreaterThan(servedBeforeFocus)
   await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
-  const servedBeforeDirect = state.served
+  expect(await page.evaluate(() => Date.now())).toBe(frozenAt)
+  // The direct read is a required reload, so Save waits for it.
+  await expect(saveButton(page)).toBeDisabled()
   heldDirect.open()
-  await expect.poll(() => state.served).toBeGreaterThan(servedBeforeDirect)
+  // Save becomes enabled only when the direct read has finished.
+  await expect(saveButton(page)).toBeEnabled()
   await expect(page.getByText(readErrorText)).toHaveCount(0)
   await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
-  await expect(saveButton(page)).toBeEnabled()
+  await page.clock.setSystemTime(frozenAt + 1000)
   state.current = savedProjection(2)
 
   // A 412 whose fresh read fails, then Discard changes: the conflict and the
