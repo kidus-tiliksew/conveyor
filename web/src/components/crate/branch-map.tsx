@@ -240,11 +240,10 @@ function BranchMapChart({
   const rows = useMemo(() => new Map(crate.tasks.map((task) => [task.id, task])), [crate.tasks])
 
   const model = useMemo(() => {
-    // The time axis runs over the served replay span, from the first member
-    // task's creation to the read instant (AC-2.1). The replay slider does
-    // not move it.
-    const end = served(insight.replay.end)
-    const startServed = served(insight.replay.start)
+    // The time axis runs over the served span, from the first member task's
+    // creation to the read instant (AC-2.1; component-crates invariant 25).
+    const end = served(insight.span.end)
+    const startServed = served(insight.span.start)
     const now = end ?? startServed ?? 0
     const first = startServed === null ? now : Math.min(startServed, now)
     const span = Math.max(now - first, DAY / 4)
