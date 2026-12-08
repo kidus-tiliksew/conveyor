@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell } from 'lucide-react'
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { type ReactNode, useId, useRef, useState } from 'react'
 import {
   fetchNotificationPreferences,
   maxDigestUTCHour,
@@ -40,10 +40,11 @@ type FieldValue = string | number | null
 type Draft = { base: NotificationPreferences; edits: Map<FieldKey, FieldValue> }
 type Sent = { id: number; update: NotificationPreferencesUpdate; version: number }
 type Status = { text: string; failed: boolean } | null
-// The read that follows a 412. Only a read that started after the refusal
-// and answers another version unlocks Save. A failed read keeps the draft and
+// The read that follows a 412. Only a read that started after the refusal,
+// is not older than S, and answers a version past the refused one unlocks
+// Save. An older or same-version answer is stale. A failed read keeps the draft and
 // the notice (component-operator-notifications, State and failure).
-type Conflict = { message: string; sentVersion: number; read: 'reading' | 'failed' | 'same' | 'ready' }
+type Conflict = { message: string; sentVersion: number; read: 'reading' | 'failed' | 'stale' | 'ready' }
 
 const categoryLabels: Record<NotificationCategory, string> = {
   approvals: 'Approvals',
@@ -131,51 +132,86 @@ function unavailableWorkspaces(set: NotificationPreferences, edits: Map<FieldKey
 }
 
 /** S keeps the higher version. The same version brings fresh workspace and mail facts. */
-function newer(current: NotificationPreferences | null, next: NotificationPreferences) {
+function newer(current: NotificationPreferences | null | undefined, next: NotificationPreferences) {
   return current && current.version > next.version ? current : next
+}
+
+// The query cache keeps the highest version it has seen. A read or a save
+// answer with a lower version never replaces it, and a same-version answer
+// brings fresh workspace and mail facts. The cache is the only copy of S, so
+// a remount shows the same set (component-web-dashboard invariant 14).
+function keepHighest(cached: unknown, next: unknown) {
+  return newer(cached as NotificationPreferences | undefined, next as NotificationPreferences)
 }
 
 export function NotificationsCard() {
   const id = useId()
   const queryClient = useQueryClient()
+  const queryKey = notificationPreferencesQueryKey()
   const query = useQuery({
-    queryKey: notificationPreferencesQueryKey(),
+    queryKey,
     queryFn: ({ signal }) => fetchNotificationPreferences(signal),
+    structuralSharing: keepHighest,
   })
-  const [server, setServer] = useState<NotificationPreferences | null>(() => query.data ?? null)
+  const server = query.data ?? null
   const [draft, setDraft] = useState<Draft | null>(null)
   const [conflict, setConflict] = useState<Conflict | null>(null)
   const [needsRead, setNeedsRead] = useState<string | null>(null)
   const [invalid, setInvalid] = useState<string | null>(null)
   const [status, setStatus] = useState<Status>(null)
+  const [reading, setReading] = useState(false)
   const activeSave = useRef(0)
   const conflictRead = useRef(0)
 
-  useEffect(() => {
-    const data = query.data
-    if (data) setServer((current) => newer(current, data))
-  }, [query.data])
+  // One GET that starts now, after any GET in flight is cancelled, so it
+  // never is a read that began before a refusal. It returns the projection
+  // that this GET answered, or null when it failed. An answer with a lower
+  // version than S goes nowhere: it does not enter the cache and clears no
+  // read error.
+  const freshRead = async () => {
+    setReading(true)
+    try {
+      await queryClient.cancelQueries({ queryKey, exact: true })
+      const read = await fetchNotificationPreferences()
+      const cached = queryClient.getQueryData<NotificationPreferences>(queryKey)
+      if (!cached || read.version >= cached.version) {
+        queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, read))
+      }
+      return { read, current: cached }
+    } catch {
+      return null
+    } finally {
+      setReading(false)
+    }
+  }
 
-  // A new GET that starts now, never one that began before the refusal.
+  // The read that a 412 requires. Only an answer that advances past the
+  // refused version, and is not older than S, unlocks Save ("Save refused as
+  // stale or conflict shown" in the plan's state table).
   const readAfterRefusal = async () => {
     const token = ++conflictRead.current
     setConflict((current) => current && { ...current, read: 'reading' })
-    const result = await query.refetch({ cancelRefetch: true })
+    const result = await freshRead()
     if (token !== conflictRead.current) return
-    if (result.status !== 'success') {
+    if (!result) {
       setConflict((current) => current && { ...current, read: 'failed' })
       return
     }
-    const read = result.data
-    setServer((current) => newer(current, read))
-    setConflict((current) => current && { ...current, read: read.version === current.sentVersion ? 'same' : 'ready' })
+    const { read, current: cached } = result
+    const usable = !cached || read.version >= cached.version
+    setConflict(
+      (current) => current && { ...current, read: usable && read.version > current.sentVersion ? 'ready' : 'stale' },
+    )
   }
 
+  // The read that a 428 or a failed read requires. A fresh answer at the
+  // version of S, or a newer one, satisfies it. An older answer does not
+  // ("Save failed for another reason" in the plan's state table).
   const readAgain = async () => {
-    const result = await query.refetch({ cancelRefetch: true })
-    if (result.status !== 'success') return
-    const read = result.data
-    setServer((current) => newer(current, read))
+    const result = await freshRead()
+    if (!result) return
+    const { read, current: cached } = result
+    if (cached && read.version < cached.version) return
     setNeedsRead(null)
   }
 
@@ -186,12 +222,8 @@ export function NotificationsCard() {
       if (sent.id !== activeSave.current) return
       // A GET that started before the save can answer the older set. Cancel
       // it before the saved set goes in the cache.
-      await queryClient.cancelQueries({ queryKey: notificationPreferencesQueryKey(), exact: true })
-      const cached = queryClient.getQueryData<NotificationPreferences>(notificationPreferencesQueryKey())
-      if (!cached || saved.version >= cached.version) {
-        queryClient.setQueryData<NotificationPreferences>(notificationPreferencesQueryKey(), saved)
-      }
-      setServer((current) => newer(current, saved))
+      await queryClient.cancelQueries({ queryKey, exact: true })
+      queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, saved))
       setDraft(null)
       setConflict(null)
       setInvalid(null)
@@ -239,10 +271,15 @@ export function NotificationsCard() {
     setStatus(null)
   }
 
+  // Discard clears D, a conflict, and every save refusal, including a 428
+  // notice. A failed read stays, because it comes from the query
+  // (the plan's Controls: "It clears D and conflict or save status, not a
+  // read error").
   const discard = () => {
     conflictRead.current++
     setDraft(null)
     setConflict(null)
+    setNeedsRead(null)
     setInvalid(null)
     setStatus(null)
   }
@@ -282,7 +319,7 @@ export function NotificationsCard() {
   const update = buildUpdate(server, edits)
   const changed = JSON.stringify(update) !== JSON.stringify(buildUpdate(server, new Map()))
   const unavailable = unavailableWorkspaces(server, edits)
-  const conflictReady = conflict?.read === 'ready' && server.version !== conflict.sentVersion
+  const conflictReady = conflict?.read === 'ready' && server.version > conflict.sentVersion
   const reviewing = Boolean(draft && (conflict || server.version !== draft.base.version))
   const saveDisabled =
     busy ||
@@ -389,7 +426,7 @@ export function NotificationsCard() {
             type="button"
             variant="secondary"
             size="sm"
-            disabled={query.isFetching || busy}
+            disabled={query.isFetching || reading || busy}
             onClick={() => void readAgain()}
           >
             Read settings again
@@ -410,18 +447,18 @@ export function NotificationsCard() {
               Loading your current settings…
             </p>
           )}
-          {conflict && (conflict.read === 'failed' || conflict.read === 'same') && (
+          {conflict && (conflict.read === 'failed' || conflict.read === 'stale') && (
             <div className="space-y-2">
               <p className="text-sm text-failure">
                 {conflict.read === 'failed'
                   ? 'Conveyor could not read your current settings. Your changes are still here.'
-                  : 'Conveyor read the same version that it refused. Read your settings again before you save.'}
+                  : 'Conveyor did not get settings newer than the refused save. Read your settings again before you save.'}
               </p>
               <Button
                 type="button"
                 variant="secondary"
                 size="sm"
-                disabled={query.isFetching || busy}
+                disabled={query.isFetching || reading || busy}
                 onClick={() => void readAfterRefusal()}
               >
                 Read settings again
