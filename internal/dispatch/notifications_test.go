@@ -35,13 +35,25 @@ type notifyStore struct {
 	removed bool
 	readErr error
 	entries []store.NotificationDigestEntry
+	prefs   store.NotificationPreferences
+	// held, when set, reports whether a task side-effect lock is held, and
+	// underLock counts the routing reads made while it is.
+	held      *atomic.Bool
+	underLock int
 }
 
-func (n *notifyStore) hit() { n.mu.Lock(); n.calls++; n.mu.Unlock() }
+func (n *notifyStore) hit() {
+	n.mu.Lock()
+	n.calls++
+	if n.held != nil && n.held.Load() {
+		n.underLock++
+	}
+	n.mu.Unlock()
+}
 
 func (n *notifyStore) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
 	n.hit()
-	return store.NotificationPreferences{}, nil
+	return n.prefs, nil
 }
 func (n *notifyStore) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
 	return store.NotificationPreferences{}, errors.New("not used")
@@ -365,9 +377,17 @@ func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
 	}
 	held := &atomic.Bool{}
 	d.Store = lockTrackingStore{Store: st, held: held}
-	routing, jobs := &notifyStore{}, &jobRecorder{}
+	routing, jobs := &notifyStore{held: held}, &jobRecorder{}
 	d.Notifications = notificationService(st, routing, jobs)
-	var underLock atomic.Int32
+	var underLock, reads, readsUnderLock atomic.Int32
+	readTask := d.Notifications.Tasks
+	d.Notifications.Tasks = func(ctx context.Context, taskID string, now time.Time) (notifications.TaskState, error) {
+		reads.Add(1)
+		if held.Load() {
+			readsUnderLock.Add(1)
+		}
+		return readTask(ctx, taskID, now)
+	}
 	enqueue := jobs.enqueue
 	d.Notifications.Enqueue = func(ctx context.Context, workspace, kind, key string, args any, max int, now, at time.Time) (bool, error) {
 		if held.Load() {
@@ -384,6 +404,65 @@ func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
 	}
 	if underLock.Load() != 0 {
 		t.Fatalf("the deadline hold was queued while the task lock was held")
+	}
+	// The hook's task and occurrence read and its routing reads also wait
+	// for the release (review finding 3, round 2).
+	if reads.Load() == 0 || readsUnderLock.Load() != 0 || routing.underLock != 0 {
+		t.Fatalf("hook task reads = %d, under the lock = %d, routing reads under the lock = %d; want reads only after the release", reads.Load(), readsUnderLock.Load(), routing.underLock)
+	}
+}
+
+// A hold opens while the task is assigned to "op". Before the hook reads the
+// task, after the lock is released, an assignment to "other" commits. The
+// hook still applies the assignee as committed at the hold's own opening
+// event, so "op", who chose assigned_to_me, is notified (review finding 2,
+// round 2; approved plan, item 4: "apply `assigned_to_me` only to task
+// categories, using the assignee on the triggering occurrence").
+func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
+	ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+	for _, user := range []string{"op", "other"} {
+		if err := store.SetMemoryWorkspaceMember(st, "test", user, true); err != nil {
+			t.Fatal("add member failed")
+		}
+	}
+	if _, err := taskops.New(st).SetAssignee(ctx, task.ID, "op"); err != nil {
+		t.Fatal("assign failed")
+	}
+	if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
+		t.Fatal("bind approval failed")
+	}
+	due := time.Now().UTC().Add(-time.Minute)
+	pending := core.Event{TaskID: task.ID, Kind: store.EventCheckPending, Payload: core.JSONPayload(map[string]any{"head_sha": "head", "reason": "pending"})}
+	if _, err := st.RecordCheckStatusDeadline(ctx, task.ID, "head", due, pending); err != nil {
+		t.Fatal("record deadline failed")
+	}
+	d.ReadCommitChecks = func(context.Context, string, string) (github.CheckStatus, error) {
+		return github.CheckStatus{Checks: []github.Check{{Name: "e2e", State: github.CheckFailed}}}, nil
+	}
+	routing, jobs := &notifyStore{}, &jobRecorder{}
+	routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: notifications.ScopeAssignedToMe}
+	d.Notifications = notificationService(st, routing, jobs)
+	readTask := d.Notifications.Tasks
+	reassigned := false
+	d.Notifications.Tasks = func(ctx context.Context, taskID string, now time.Time) (notifications.TaskState, error) {
+		if !reassigned {
+			reassigned = true
+			if _, err := taskops.New(st).SetAssignee(ctx, taskID, "other"); err != nil {
+				return notifications.TaskState{}, err
+			}
+		}
+		return readTask(ctx, taskID, now)
+	}
+	if err := d.ApplyDueCheckStatusDeadlines(ctx); err != nil {
+		t.Fatal("deadline pass failed")
+	}
+	current, err := st.GetTask(ctx, task.ID)
+	if err != nil || current.Assignee == nil || current.Assignee.UserID != "other" {
+		t.Fatal("the assignment between the commit and the read did not commit")
+	}
+	got := jobs.forTask(task.ID)
+	if !reassigned || len(got) != 1 || !strings.Contains(got[0].key, ":check_hold:event-") {
+		t.Fatalf("emails to the assignee at the opening = %d, want one check_hold", len(got))
 	}
 }
 

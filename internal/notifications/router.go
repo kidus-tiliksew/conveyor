@@ -147,7 +147,9 @@ func reasonSummary(reason string) string {
 // workspace, title, state, assignee, primary next-action reason, the order
 // the next action names with its stall reason, and the identity of the live
 // occurrence of that reason (Occurrence; see LiveOccurrence). A merged task
-// carries the identity of its merge.
+// carries the identity of its merge. When a task event opened the live
+// occurrence, Assignee is the assignee as committed at that event
+// (assigneeAt), not the assignee at the read.
 type TaskState struct {
 	Workspace   string
 	Title       string
@@ -201,9 +203,23 @@ func ClaimFailureOccurrence(record core.WorkOrderClaimFailure) string {
 // as a second dependency marker or a changed check hold, leaves the same
 // occurrence open (invariant 13: "A later write that leaves the same
 // occurrence open notifies nobody").
+//
+// A reason whose existing fold tracks more than one run at a time, such as
+// the forge fold's separate surfaces or the check-status fold's head, sets
+// live instead: its own fold over the task's events, which names the same
+// occurrence the existing fold selects.
 type occurrenceRule struct {
 	opens  func(e core.Event, orderID string) bool
 	resets func(e core.Event, orderID string) bool
+	live   func(events []core.Event, scope OccurrenceScope) string
+}
+
+// OccurrenceScope is what an occurrence fold reads besides the task's
+// events: the order the next action names, and the head the task's check
+// status is folded at (store.CheckStatusHead).
+type OccurrenceScope struct {
+	OrderID   string
+	CheckHead string
 }
 
 type stateChange struct {
@@ -234,10 +250,6 @@ func transitionTo(state core.TaskState) func(core.Event, string) bool {
 		change, ok := readStateChange(e)
 		return ok && change.To == string(state)
 	}
-}
-
-func kindIn(kinds ...string) func(core.Event, string) bool {
-	return func(e core.Event, _ string) bool { return slices.Contains(kinds, e.Kind) }
 }
 
 func anyStateChange(e core.Event, _ string) bool { return e.Kind == "task.state_changed" }
@@ -271,24 +283,10 @@ var occurrenceRules = map[string]occurrenceRule{
 	"verification_disposition": {opens: func(e core.Event, orderID string) bool {
 		return orderEvent(e, orderID, "work_order.released")
 	}},
-	"check_hold": {
-		opens:  kindIn("merge.check_hold"),
-		resets: func(e core.Event, o string) bool { return e.Kind == "merge.check_hold_cleared" || anyStateChange(e, o) },
-	},
-	"merge_conflict": {
-		opens:  kindIn("merge.conflict_dispatch_exhausted"),
-		resets: func(e core.Event, o string) bool { return e.Kind == "merge.conflict_cleared" || anyStateChange(e, o) },
-	},
-	"forge_failure": {
-		opens: kindIn("merge.failed", "review.publication_failed", "github_issue.publication_failed"),
-		resets: func(e core.Event, o string) bool {
-			return anyStateChange(e, o) || slices.Contains([]string{"merge.confirmed", "review.publication_published", "github_issue.publication_published"}, e.Kind)
-		},
-	},
-	"dependency_unsatisfiable": {
-		opens:  kindIn("task.dependency_unsatisfiable"),
-		resets: func(e core.Event, o string) bool { return e.Kind == "task.dependency_removed" || anyStateChange(e, o) },
-	},
+	"check_hold":               {live: checkHoldOccurrence},
+	"merge_conflict":           {live: mergeConflictOccurrence},
+	"forge_failure":            {live: forgeFailureOccurrence},
+	"dependency_unsatisfiable": {live: dependencyOccurrence},
 	"stalled": {
 		opens: func(e core.Event, orderID string) bool {
 			return orderEvent(e, orderID, stallOpeningKinds...) || e.Kind == "task.assignee.set" || e.Kind == "task.assignee.cleared"
@@ -301,23 +299,27 @@ var occurrenceRules = map[string]occurrenceRule{
 
 // LiveOccurrence returns the identity of the live occurrence of reason from
 // a task's committed events: the newest opening event for a reason whose
-// openings replace each other, or the first opening event since the last
-// reset for a reason that stays open across later openings. It returns
-// empty when no committed event opened the reason.
-func LiveOccurrence(reason, orderID string, events []core.Event) string {
+// openings replace each other, the first opening event since the last reset
+// for a reason that stays open across later openings, or what the reason's
+// own fold names. It returns empty when no committed event opened the
+// reason.
+func LiveOccurrence(reason string, scope OccurrenceScope, events []core.Event) string {
 	rule, ok := occurrenceRules[reason]
 	if !ok {
 		return ""
 	}
 	sorted := slices.Clone(events)
 	slices.SortFunc(sorted, func(a, b core.Event) int { return cmpInt64(a.ID, b.ID) })
+	if rule.live != nil {
+		return rule.live(sorted, scope)
+	}
 	live := ""
 	for _, event := range sorted {
-		if rule.resets != nil && rule.resets(event, orderID) {
+		if rule.resets != nil && rule.resets(event, scope.OrderID) {
 			live = ""
 			continue
 		}
-		if !rule.opens(event, orderID) {
+		if !rule.opens(event, scope.OrderID) {
 			continue
 		}
 		if rule.resets == nil || live == "" {
@@ -325,6 +327,284 @@ func LiveOccurrence(reason, orderID string, events []core.Event) string {
 		}
 	}
 	return live
+}
+
+// checkHoldOccurrence follows store.FoldCheckStatus: only the check-status
+// events of the head the task's check status is folded at count. A hold
+// stands from its first merge.check_hold until a merge.check_hold_cleared of
+// that head, and a later hold of the same head, which replaces what the
+// standing hold names, leaves the same occurrence open (approved plan,
+// identifier table, check_hold: "Opening hold event ID, scoped to approved
+// head"; hook map: "no emission on unchanged hold or deadline refresh").
+func checkHoldOccurrence(events []core.Event, scope OccurrenceScope) string {
+	if scope.CheckHead == "" {
+		return ""
+	}
+	live := ""
+	for _, event := range events {
+		if event.Kind != store.EventCheckHold && event.Kind != store.EventCheckHoldCleared {
+			continue
+		}
+		var payload struct {
+			HeadSHA string `json:"head_sha"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil || payload.HeadSHA != scope.CheckHead {
+			continue
+		}
+		if event.Kind == store.EventCheckHoldCleared {
+			live = ""
+		} else if live == "" {
+			live = eventOccurrence(event.ID)
+		}
+	}
+	return live
+}
+
+// mergeConflictOccurrence follows store.MergeConflictDispatchState: every
+// merge.blocked starts a new conflict episode for its head pair, a
+// merge.conflict_cleared ends the episode, and the first
+// merge.conflict_dispatch_exhausted of the episode's head pair opens the
+// occurrence (approved plan, identifier table, merge_conflict: "Opening
+// actionable exhaustion event ID, with conflict episode head pair"). An
+// episode exhausted only by its count of failed fix orders has no exhaustion
+// event yet, so no committed event opened it.
+func mergeConflictOccurrence(events []core.Event, _ OccurrenceScope) string {
+	pair := func(event core.Event) (string, bool) {
+		var payload struct {
+			ApprovedHead string `json:"approved_head"`
+			NewHead      string `json:"new_head"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil {
+			return "", false
+		}
+		return payload.ApprovedHead + "\x00" + payload.NewHead, true
+	}
+	episode, inside, live := "", false, ""
+	for _, event := range events {
+		switch event.Kind {
+		case "merge.conflict_cleared":
+			inside, live = false, ""
+		case "merge.blocked":
+			episode, inside = pair(event)
+			live = ""
+		case "merge.conflict_dispatch_exhausted":
+			if heads, ok := pair(event); inside && ok && heads == episode && live == "" {
+				live = eventOccurrence(event.ID)
+			}
+		}
+	}
+	return live
+}
+
+// dependencyOccurrence follows the dependency blockers the next action reads
+// (store ListDependencyBlockers): a dependency is unsatisfiable from the
+// task.dependency_unsatisfiable marker of its terminal outcome until its
+// task.dependency_removed, and comes back with a later task.dependency_added
+// of the same dependency, whose marker the store does not append again. The
+// occurrence is the run in which at least one dependency is unsatisfiable,
+// opened by the marker that started the run: a second marker in the run
+// leaves it open, and only the removal of the last unsatisfiable dependency
+// ends it (approved plan, identifier table, dependency_unsatisfiable: "Newly
+// appended `task.dependency_unsatisfiable` event ID for that dependent
+// task"). A task state change does not end the run, as it does not change
+// the blockers.
+func dependencyOccurrence(events []core.Event, _ OccurrenceScope) string {
+	markers := map[string]int64{}
+	unsatisfiable := map[string]bool{}
+	live := ""
+	for _, event := range events {
+		var payload struct {
+			DependsOnTaskID string `json:"depends_on_task_id"`
+		}
+		if json.Unmarshal(event.Payload, &payload) != nil {
+			payload.DependsOnTaskID = ""
+		}
+		dependency := payload.DependsOnTaskID
+		switch event.Kind {
+		case "task.dependency_unsatisfiable":
+			if _, seen := markers[dependency]; !seen {
+				markers[dependency] = event.ID
+			}
+			unsatisfiable[dependency] = true
+			if live == "" {
+				live = eventOccurrence(event.ID)
+			}
+		case "task.dependency_removed":
+			delete(unsatisfiable, dependency)
+			if len(unsatisfiable) == 0 {
+				live = ""
+			}
+		case "task.dependency_added":
+			if marker, seen := markers[dependency]; seen {
+				unsatisfiable[dependency] = true
+				if live == "" {
+					live = eventOccurrence(marker)
+				}
+			}
+		}
+	}
+	return live
+}
+
+// forgeSurface is one open failure in the forge fold: the event that opened
+// its run and the time of its newest failure, by which
+// store.LatestForgeFailure selects the actionable one.
+type forgeSurface struct {
+	opened   int64
+	at       time.Time
+	conflict bool
+}
+
+func (f *forgeSurface) failed(event core.Event) *forgeSurface {
+	if f == nil {
+		return &forgeSurface{opened: event.ID, at: event.At}
+	}
+	f.at = event.At
+	return f
+}
+
+// forgeFailureOccurrence follows store.LatestForgeFailure event for event. It
+// keeps the GitHub issue publication, each review order's publication, the
+// merge, and the conflict recovery as separate surfaces, each open from its
+// first failure until the event that answers that surface alone, and
+// selects the surface LatestForgeFailure selects: the one with the newest
+// failure, with ties going to the surface considered first. The occurrence is
+// the event that opened the selected surface's run, not its last retry
+// (approved plan, identifier table, forge_failure: "Opening publication/merge
+// failure event ID, not the last retry event"). So a failure of one surface
+// never stands for another, and an answer to one surface leaves another
+// surface's run open.
+//
+// A selected conflict surface is a merge-conflict event, not a publication or
+// merge failure. Its identity, "conflict-event-<id>", is no task event
+// identity, so the hook sends nothing for it, as before (hook map,
+// forge_failure: "Do not send again for the same event already mapped as a
+// conflict"), and digest pruning still sees the change of surface.
+func forgeFailureOccurrence(events []core.Event, _ OccurrenceScope) string {
+	var issue, merge, conflict *forgeSurface
+	reviews := map[string]*forgeSurface{}
+	mergeHead, submittedHead := "", ""
+	submitted := map[string]bool{}
+	for _, event := range events {
+		var payload struct {
+			ReviewWorkOrderID  string `json:"review_work_order_id"`
+			WorkOrderID        string `json:"work_order_id"`
+			ForgeErrorCategory string `json:"forge_error_category"`
+			LastError          string `json:"last_error"`
+			Error              string `json:"error"`
+			Automatic          bool   `json:"automatic"`
+			HeadSHA            string `json:"head_sha"`
+			ExpectedHeadSHA    string `json:"expected_head_sha"`
+		}
+		// The same fields as LatestForgeFailure's, so a payload decodes
+		// here exactly when it decodes there.
+		decoded := json.Unmarshal(event.Payload, &payload) == nil
+		reviewKey := payload.ReviewWorkOrderID
+		if reviewKey == "" {
+			reviewKey = event.JobID
+		}
+		switch event.Kind {
+		case "github_issue.publication_failed":
+			if decoded {
+				issue = issue.failed(event)
+			}
+		case "github_issue.publication_published":
+			issue = nil
+		case "review.publication_failed":
+			if decoded {
+				reviews[reviewKey] = reviews[reviewKey].failed(event)
+			}
+		case "review.publication_published":
+			if decoded {
+				delete(reviews, reviewKey)
+			}
+		case "merge.failed":
+			if decoded {
+				merge = merge.failed(event)
+				mergeHead = strings.TrimSpace(payload.HeadSHA)
+				if mergeHead == "" {
+					mergeHead = strings.TrimSpace(payload.ExpectedHeadSHA)
+				}
+				if mergeHead == "" {
+					mergeHead = submittedHead
+				}
+			}
+		case "merge.confirmed", "merge.reconciled":
+			merge, mergeHead = nil, ""
+		case "merge.conflict_fix_dispatched":
+			conflict = nil
+			if decoded && strings.TrimSpace(payload.WorkOrderID) != "" {
+				merge, mergeHead = nil, ""
+			}
+		case "merge.blocked", "merge.conflict_cleared":
+			conflict = nil
+		case "work_order.updated":
+			id, head, ok := implementationSubmission(event)
+			if !ok || submitted[id] {
+				continue
+			}
+			submitted[id] = true
+			submittedHead = head
+			if merge != nil && head != mergeHead {
+				merge, mergeHead = nil, ""
+			}
+		case "merge.conflict_recovery_blocked", "merge.conflict_dispatch_exhausted":
+			if decoded {
+				conflict = conflict.failed(event)
+				conflict.conflict = true
+			}
+		}
+	}
+	var latest *forgeSurface
+	consider := func(candidate *forgeSurface) {
+		if candidate != nil && (latest == nil || candidate.at.After(latest.at)) {
+			latest = candidate
+		}
+	}
+	consider(issue)
+	// LatestForgeFailure reads review surfaces in map order, so two review
+	// failures at the same instant have no fixed winner there; here the
+	// earlier-opened one is considered first.
+	keys := make([]string, 0, len(reviews))
+	for key := range reviews {
+		keys = append(keys, key)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return cmpInt64(reviews[a].opened, reviews[b].opened) })
+	for _, key := range keys {
+		consider(reviews[key])
+	}
+	consider(merge)
+	consider(conflict)
+	switch {
+	case latest == nil:
+		return ""
+	case latest.conflict:
+		return "conflict-" + eventOccurrence(latest.opened)
+	}
+	return eventOccurrence(latest.opened)
+}
+
+// implementationSubmission reads the order ID and head of a
+// work_order.updated event that records an implement order submitted with a
+// head, as store.LatestForgeFailure reads it.
+func implementationSubmission(event core.Event) (string, string, bool) {
+	if event.Kind != "work_order.updated" {
+		return "", "", false
+	}
+	var order struct {
+		ID      string              `json:"id"`
+		Stage   core.Stage          `json:"stage"`
+		State   core.WorkOrderState `json:"state"`
+		HeadSHA string              `json:"head_sha"`
+	}
+	if json.Unmarshal(event.Payload, &order) != nil || order.Stage != core.StageImplement || order.State != core.WorkOrderSubmitted {
+		return "", "", false
+	}
+	id, head := strings.TrimSpace(order.ID), strings.TrimSpace(order.HeadSHA)
+	if id == "" || head == "" {
+		return "", "", false
+	}
+	return id, head, true
 }
 
 func cmpInt64(a, b int64) int {
@@ -375,50 +655,60 @@ func (o *openings) get(taskID string) string {
 
 type heldKey struct{}
 
-// heldNotifications are the events of watched writes made while the caller
-// holds a task side-effect lock.
-type heldNotifications struct {
-	mu     sync.Mutex
-	events []Event
+// heldWork is the hook work of watched writes made while the caller holds a
+// task side-effect lock.
+type heldWork struct {
+	mu       sync.Mutex
+	work     []func(context.Context)
+	released bool
 }
 
 // HoldUntilUnlocked returns a context for the callback of a task side-effect
-// lock and the function to run once the lock is released. A watch under that
-// context reads the task right after its write, as always, but routes the
-// events it found only when release runs, so routing reads and queue
-// appends happen outside the lock (approved plan, item 4: the hook runs
-// outside the existing transaction and side-effect lock). A held context
-// inside another held context adds to the outer one.
+// lock and the function to run once the lock is released. A watch whose
+// write runs under that context does no hook work when its write returns:
+// its task and occurrence reads, its routing reads, and its queue appends
+// all run when release runs, after the lock is released and with the
+// context the caller had before it took the lock, which holds no locked
+// connection (approved plan, item 4: "The hook runs outside the existing
+// transaction and side-effect lock"; review finding 3). The reads still use
+// the clock the watch started at, and the write's own committed events still
+// decide whether it notifies. A held context inside another held context
+// adds to the outer one. Work added after release runs at once.
 func (s *Router) HoldUntilUnlocked(ctx context.Context) (context.Context, func()) {
 	if !s.enabled() {
 		return ctx, func() {}
 	}
-	if _, ok := ctx.Value(heldKey{}).(*heldNotifications); ok {
+	if _, ok := ctx.Value(heldKey{}).(*heldWork); ok {
 		return ctx, func() {}
 	}
-	held := &heldNotifications{}
+	held := &heldWork{}
+	unlocked := context.WithoutCancel(ctx)
 	ctx = context.WithValue(ctx, heldKey{}, held)
 	return ctx, func() {
 		held.mu.Lock()
-		events := held.events
-		held.events = nil
+		work := held.work
+		held.work, held.released = nil, true
 		held.mu.Unlock()
-		for _, event := range events {
-			s.Notify(context.WithoutCancel(ctx), event)
+		for _, run := range work {
+			run(unlocked)
 		}
 	}
 }
 
-// notifyOrHold routes an event now, or holds it until the enclosing side
-// effect lock is released.
-func (s *Router) notifyOrHold(ctx context.Context, event Event) {
-	if held, ok := ctx.Value(heldKey{}).(*heldNotifications); ok {
-		held.mu.Lock()
-		held.events = append(held.events, event)
-		held.mu.Unlock()
-		return
+// holdUntilUnlocked queues work for the release of the enclosing side-effect
+// lock and reports true, or reports false when no lock holds it.
+func holdUntilUnlocked(ctx context.Context, work func(context.Context)) bool {
+	held, ok := ctx.Value(heldKey{}).(*heldWork)
+	if !ok {
+		return false
 	}
-	s.Notify(ctx, event)
+	held.mu.Lock()
+	defer held.mu.Unlock()
+	if held.released {
+		return false
+	}
+	held.work = append(held.work, work)
+	return true
 }
 
 // WatchTasks is the task hook seam (component-operator-notifications
@@ -430,7 +720,9 @@ func (s *Router) notifyOrHold(ctx context.Context, event Event) {
 //
 // On success the function reads each task once, at the clock the watch
 // started, and takes the identity of the live occurrence of its primary
-// reason (LiveOccurrence). It notifies only when that identity is an event
+// reason (LiveOccurrence). When the write ran under a held side-effect lock
+// (HoldUntilUnlocked), that read and everything after it run when the lock
+// is released. It notifies only when that identity is an event
 // this write committed, or the identity this write's result gave through
 // NoteOpening. The key and the actor come from that committed opening. So a
 // reason that another write opened notifies nobody here, a write that
@@ -476,16 +768,23 @@ func (s *Router) WatchTasks(ctx context.Context, taskIDs ...string) (context.Con
 		if err != nil {
 			return
 		}
-		defer func() {
-			if recover() != nil {
-				s.logf("notification not routed: the task hook stopped on an internal fault")
+		work := func(run context.Context) {
+			defer func() {
+				if recover() != nil {
+					s.logf("notification not routed: the task hook stopped on an internal fault")
+				}
+			}()
+			for _, id := range ids {
+				s.afterTaskWrite(run, id, collector, holder, clock)
 			}
-		}()
-		for _, id := range ids {
-			s.afterTaskWrite(ctx, id, collector, holder, clock)
+			if len(outer) == 0 {
+				s.afterDependencyOutcome(run, watched, collector, clock)
+			}
 		}
-		if len(outer) == 0 {
-			s.afterDependencyOutcome(ctx, watched, collector, clock)
+		// Under a held side-effect lock, every read and queue append of the
+		// hook waits for the lock's release.
+		if !holdUntilUnlocked(ctx, work) {
+			work(ctx)
 		}
 	}
 }
@@ -527,7 +826,7 @@ func (s *Router) afterTaskWrite(ctx context.Context, taskID string, collector *s
 	} else if holder.get(taskID) != after.Occurrence {
 		return
 	}
-	s.notifyOrHold(ctx, s.taskEvent(taskID, after, reason, category, after.Occurrence, actor))
+	s.Notify(ctx, s.taskEvent(taskID, after, reason, category, after.Occurrence, actor))
 }
 
 func (s *Router) afterDependencyOutcome(ctx context.Context, watched map[string]bool, collector *store.OccurrenceCollector, clock time.Time) {
@@ -554,7 +853,7 @@ func (s *Router) afterDependencyOutcome(ctx context.Context, watched map[string]
 			// The dependent was already unsatisfiable from an earlier marker.
 			continue
 		}
-		s.notifyOrHold(ctx, s.taskEvent(event.TaskID, after, after.Reason, CategoryFailures, after.Occurrence, PersonActor(opened.ActorID, opened.Role)))
+		s.Notify(ctx, s.taskEvent(event.TaskID, after, after.Reason, CategoryFailures, after.Occurrence, PersonActor(opened.ActorID, opened.Role)))
 	}
 }
 
@@ -620,9 +919,60 @@ func StoreTaskStates(st store.Store, trusted TrustedAuthors) TaskStateReader {
 		if err != nil {
 			return TaskState{}, err
 		}
-		state.Occurrence = LiveOccurrence(reason, state.OrderID, events)
+		state.Occurrence = LiveOccurrence(reason, OccurrenceScope{OrderID: state.OrderID, CheckHead: store.CheckStatusHead(task)}, events)
+		if opening, ok := eventOccurrenceID(state.Occurrence); ok {
+			state.Assignee = assigneeAt(events, opening, state.Assignee)
+		}
 		return state, nil
 	}
+}
+
+// assigneeAt is the task's assignee as committed at the event that opened
+// an occurrence: the assignee of the task.created event, changed by each
+// task.assignee.set or task.assignee.cleared event up to and including the
+// opening event. An assignment committed after the opening, even before the
+// hook reads the task, does not change it (approved plan, item 4: "apply
+// `assigned_to_me` only to task categories, using the assignee on the
+// triggering occurrence"; review finding 2). A history with no task.created
+// event and no assignment before the opening keeps current, the task's
+// assignee at the read, unless a later assignment changed it; then the
+// assignee at the opening is unknown and none is used.
+func assigneeAt(events []core.Event, opening int64, current string) string {
+	sorted := slices.Clone(events)
+	slices.SortFunc(sorted, func(a, b core.Event) int { return cmpInt64(a.ID, b.ID) })
+	assignee, known, changedLater := "", false, false
+	for _, event := range sorted {
+		switch event.Kind {
+		case "task.created":
+			var created struct {
+				Assignee *core.TaskAssignee `json:"assignee"`
+			}
+			if event.ID <= opening && json.Unmarshal(event.Payload, &created) == nil {
+				assignee, known = "", true
+				if created.Assignee != nil {
+					assignee = strings.TrimSpace(created.Assignee.UserID)
+				}
+			}
+		case "task.assignee.set", "task.assignee.cleared":
+			if event.ID > opening {
+				changedLater = true
+				continue
+			}
+			var change struct {
+				AssigneeUserID string `json:"assignee_user_id"`
+			}
+			if json.Unmarshal(event.Payload, &change) == nil {
+				assignee, known = strings.TrimSpace(change.AssigneeUserID), true
+			}
+		}
+	}
+	switch {
+	case known:
+		return assignee
+	case changedLater:
+		return ""
+	}
+	return current
 }
 
 // StoreTaskOccurrence reads a task's notified reason and live occurrence

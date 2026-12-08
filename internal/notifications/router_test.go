@@ -128,29 +128,139 @@ func transition(id int64, to core.TaskState, command core.TaskCommand) core.Even
 }
 
 func TestLiveOccurrenceTable(t *testing.T) {
+	hold := func(id int64, kind, head string) core.Event {
+		return event(id, kind, "", map[string]any{"head_sha": head, "reason": "failed"})
+	}
+	dep := func(id int64, kind, dependency string) core.Event {
+		return event(id, kind, "", map[string]any{"depends_on_task_id": dependency})
+	}
+	heads := func(id int64, kind, approved, base string) core.Event {
+		return event(id, kind, "", map[string]any{"approved_head": approved, "new_head": base})
+	}
 	cases := []struct {
 		label  string
 		reason string
-		order  string
+		scope  OccurrenceScope
 		events []core.Event
 		want   string
 	}{
-		{"a gate's newest entry is live", "plan_approval", "", []core.Event{transition(1, core.TaskAwaiting, core.TaskGateSpec), transition(2, core.TaskQueued, core.TaskInterventionApproveSpec), transition(3, core.TaskAwaiting, core.TaskGateSpec)}, "event-3"},
-		{"another gate's entry is not this gate", "plan_approval", "", []core.Event{transition(1, core.TaskAwaiting, core.TaskGateSpec), transition(2, core.TaskAwaiting, core.TaskGateMerge)}, "event-1"},
-		{"a parked task parked again is a new park", ReasonParked, "", []core.Event{transition(1, core.TaskParked, core.TaskTriagePark), transition(2, core.TaskQueued, core.TaskRecover), transition(3, core.TaskParked, core.TaskDispatchFailFinal)}, "event-3"},
-		{"a changed hold keeps the hold's first event", "check_hold", "", []core.Event{event(1, "merge.check_hold", "", nil), event(2, "merge.check_hold", "", nil)}, "event-1"},
-		{"a hold after a clear is a new hold", "check_hold", "", []core.Event{event(1, "merge.check_hold", "", nil), event(2, "merge.check_hold_cleared", "", nil), event(3, "merge.check_hold", "", nil)}, "event-3"},
-		{"a second dependency marker keeps the first", "dependency_unsatisfiable", "", []core.Event{event(4, "task.dependency_unsatisfiable", "", nil), event(9, "task.dependency_unsatisfiable", "", nil)}, "event-4"},
-		{"a stall of the named order starts at its first opening since its claim", "stalled", "o1", []core.Event{event(1, "work_order.created", "o1", nil), event(2, "work_order.claimed", "o1", nil), event(3, "work_order.timed_out", "o1", nil), event(4, "work_order.released", "o2", nil)}, "event-3"},
-		{"an execution timeout of a claimed order opens a stall", "stalled", "o1", []core.Event{event(2, "work_order.claimed", "o1", nil), event(5, "work_order.timed_out", "o1", nil)}, "event-5"},
-		{"a checkpoint release of the named order", "agent_question", "o1", []core.Event{event(1, "work_order.released", "o1", nil), event(7, "work_order.released", "o2", nil)}, "event-1"},
-		{"events out of order are read by ID", "merge_conflict", "", []core.Event{event(8, "merge.conflict_dispatch_exhausted", "", nil), event(3, "merge.conflict_dispatch_exhausted", "", nil)}, "event-3"},
-		{"no opening", "forge_failure", "", []core.Event{event(1, "merge.requested", "", nil)}, ""},
-		{"a reason with no rule", "working", "", []core.Event{event(1, "task.state_changed", "", nil)}, ""},
+		{"a gate's newest entry is live", "plan_approval", OccurrenceScope{}, []core.Event{transition(1, core.TaskAwaiting, core.TaskGateSpec), transition(2, core.TaskQueued, core.TaskInterventionApproveSpec), transition(3, core.TaskAwaiting, core.TaskGateSpec)}, "event-3"},
+		{"another gate's entry is not this gate", "plan_approval", OccurrenceScope{}, []core.Event{transition(1, core.TaskAwaiting, core.TaskGateSpec), transition(2, core.TaskAwaiting, core.TaskGateMerge)}, "event-1"},
+		{"a parked task parked again is a new park", ReasonParked, OccurrenceScope{}, []core.Event{transition(1, core.TaskParked, core.TaskTriagePark), transition(2, core.TaskQueued, core.TaskRecover), transition(3, core.TaskParked, core.TaskDispatchFailFinal)}, "event-3"},
+		{"a changed hold keeps the hold's first event", "check_hold", OccurrenceScope{CheckHead: "h1"}, []core.Event{hold(1, "merge.check_hold", "h1"), hold(2, "merge.check_hold", "h1")}, "event-1"},
+		{"a hold after a clear is a new hold", "check_hold", OccurrenceScope{CheckHead: "h1"}, []core.Event{hold(1, "merge.check_hold", "h1"), hold(2, "merge.check_hold_cleared", "h1"), hold(3, "merge.check_hold", "h1")}, "event-3"},
+		{"a hold of another head is not the folded head's", "check_hold", OccurrenceScope{CheckHead: "h2"}, []core.Event{hold(1, "merge.check_hold", "h1"), hold(2, "merge.check_hold", "h2"), hold(3, "merge.check_hold_cleared", "h1")}, "event-2"},
+		{"a state change leaves the folded hold open", "check_hold", OccurrenceScope{CheckHead: "h1"}, []core.Event{hold(1, "merge.check_hold", "h1"), transition(2, core.TaskApproved, core.TaskInterventionApproveReview), hold(3, "merge.check_hold", "h1")}, "event-1"},
+		{"no folded head holds nothing", "check_hold", OccurrenceScope{}, []core.Event{hold(1, "merge.check_hold", "")}, ""},
+		{"a second dependency marker keeps the first", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(9, "task.dependency_unsatisfiable", "b2")}, "event-4"},
+		{"removing one of two unsatisfiable dependencies leaves the run open", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(9, "task.dependency_unsatisfiable", "b2"), dep(10, "task.dependency_removed", "b1")}, "event-4"},
+		{"removing the last unsatisfiable dependency ends the run", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(10, "task.dependency_removed", "b1"), dep(11, "task.dependency_removed", "b3")}, ""},
+		{"a new marker after the run ended opens a new run", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(10, "task.dependency_removed", "b1"), dep(12, "task.dependency_unsatisfiable", "b2")}, "event-12"},
+		{"a state change leaves the run open", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), transition(5, core.TaskQueued, core.TaskRecover)}, "event-4"},
+		{"a removed dependency added again is unsatisfiable again", "dependency_unsatisfiable", OccurrenceScope{}, []core.Event{dep(4, "task.dependency_unsatisfiable", "b1"), dep(10, "task.dependency_removed", "b1"), dep(13, "task.dependency_added", "b1")}, "event-4"},
+		{"a stall of the named order starts at its first opening since its claim", "stalled", OccurrenceScope{OrderID: "o1"}, []core.Event{event(1, "work_order.created", "o1", nil), event(2, "work_order.claimed", "o1", nil), event(3, "work_order.timed_out", "o1", nil), event(4, "work_order.released", "o2", nil)}, "event-3"},
+		{"an execution timeout of a claimed order opens a stall", "stalled", OccurrenceScope{OrderID: "o1"}, []core.Event{event(2, "work_order.claimed", "o1", nil), event(5, "work_order.timed_out", "o1", nil)}, "event-5"},
+		{"a checkpoint release of the named order", "agent_question", OccurrenceScope{OrderID: "o1"}, []core.Event{event(1, "work_order.released", "o1", nil), event(7, "work_order.released", "o2", nil)}, "event-1"},
+		{"events out of order are read by ID", "merge_conflict", OccurrenceScope{}, []core.Event{heads(8, "merge.conflict_dispatch_exhausted", "a", "b"), heads(3, "merge.conflict_dispatch_exhausted", "a", "b"), heads(1, "merge.blocked", "a", "b")}, "event-3"},
+		{"a new blocked episode is a new conflict", "merge_conflict", OccurrenceScope{}, []core.Event{heads(1, "merge.blocked", "a", "b"), heads(2, "merge.conflict_dispatch_exhausted", "a", "b"), heads(3, "merge.blocked", "a", "c"), heads(4, "merge.conflict_dispatch_exhausted", "a", "c")}, "event-4"},
+		{"an exhaustion of another episode's heads opens nothing", "merge_conflict", OccurrenceScope{}, []core.Event{heads(1, "merge.blocked", "a", "c"), heads(2, "merge.conflict_dispatch_exhausted", "a", "b")}, ""},
+		{"a state change leaves the conflict episode open", "merge_conflict", OccurrenceScope{}, []core.Event{heads(1, "merge.blocked", "a", "b"), heads(2, "merge.conflict_dispatch_exhausted", "a", "b"), transition(3, core.TaskApproved, core.TaskInterventionApproveReview)}, "event-2"},
+		{"no opening", "forge_failure", OccurrenceScope{}, []core.Event{event(1, "merge.requested", "", nil)}, ""},
+		{"a reason with no rule", "working", OccurrenceScope{}, []core.Event{event(1, "task.state_changed", "", nil)}, ""},
 	}
 	for _, c := range cases {
-		if got := LiveOccurrence(c.reason, c.order, c.events); got != c.want {
+		if got := LiveOccurrence(c.reason, c.scope, c.events); got != c.want {
 			t.Errorf("%s: live = %q, want %q", c.label, got, c.want)
+		}
+	}
+}
+
+// The forge fold keeps the issue publication, each review order's
+// publication, and the merge as separate surfaces, as store.LatestForgeFailure
+// does, and names the opening event of the surface LatestForgeFailure selects
+// (review finding 1; approved plan, identifier table, forge_failure: "Opening
+// publication/merge failure event ID, not the last retry event"). Each case
+// also checks that LatestForgeFailure selects the surface the case expects.
+func TestForgeFailureOccurrenceFollowsTheStoreFold(t *testing.T) {
+	base := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+	at := func(e core.Event) core.Event {
+		e.At = base.Add(time.Duration(e.ID) * time.Minute)
+		return e
+	}
+	issueFailed := func(id int64) core.Event {
+		return at(event(id, "github_issue.publication_failed", "", map[string]any{"forge_error_category": "rate_limited"}))
+	}
+	issuePublished := func(id int64) core.Event {
+		return at(event(id, "github_issue.publication_published", "", map[string]any{}))
+	}
+	reviewFailed := func(id int64, order string) core.Event {
+		return at(event(id, "review.publication_failed", "", map[string]any{"review_work_order_id": order}))
+	}
+	reviewPublished := func(id int64, order string) core.Event {
+		return at(event(id, "review.publication_published", "", map[string]any{"review_work_order_id": order}))
+	}
+	mergeFailed := func(id int64, head string) core.Event {
+		return at(event(id, "merge.failed", "", map[string]any{"head_sha": head}))
+	}
+	submitted := func(id int64, order, head string) core.Event {
+		return at(event(id, "work_order.updated", order, map[string]any{"id": order, "stage": core.StageImplement, "state": core.WorkOrderSubmitted, "head_sha": head}))
+	}
+	exhausted := func(id int64) core.Event {
+		return at(event(id, "merge.conflict_dispatch_exhausted", "", map[string]any{"approved_head": "a", "new_head": "b"}))
+	}
+	cases := []struct {
+		label   string
+		events  []core.Event
+		want    string
+		surface string
+	}{
+		{"an issue failure, then a review failure: the review's", []core.Event{issueFailed(1), reviewFailed(2, "r1")}, "event-2", "GitHub review publication"},
+		{"the issue published: the review failure stays open", []core.Event{issueFailed(1), reviewFailed(2, "r1"), issuePublished(3)}, "event-2", "GitHub review publication"},
+		{"the review published: the issue failure stays open", []core.Event{issueFailed(1), reviewFailed(2, "r1"), reviewPublished(3, "r1")}, "event-1", "GitHub issue publication"},
+		{"a retried issue failure keeps its opening and is selected again", []core.Event{issueFailed(1), reviewFailed(2, "r1"), issueFailed(3)}, "event-1", "GitHub issue publication"},
+		{"two review orders: one order's answer leaves the other's", []core.Event{reviewFailed(1, "r1"), reviewFailed(2, "r2"), reviewPublished(3, "r2")}, "event-1", "GitHub review publication"},
+		{"a review failure keyed by its job", []core.Event{at(event(1, "review.publication_failed", "r9", map[string]any{})), at(event(2, "review.publication_published", "r9", map[string]any{}))}, "", ""},
+		{"a merge failure after an issue failure", []core.Event{issueFailed(1), mergeFailed(2, "h1")}, "event-2", "GitHub merge"},
+		{"a new head answers the merge failure only", []core.Event{issueFailed(1), mergeFailed(2, "h1"), submitted(3, "o2", "h2")}, "event-1", "GitHub issue publication"},
+		{"the same head does not answer the merge failure", []core.Event{mergeFailed(1, "h1"), submitted(2, "o2", "h1"), mergeFailed(3, "h1")}, "event-1", "GitHub merge"},
+		{"a dispatched conflict fix answers the merge failure", []core.Event{reviewFailed(1, "r1"), mergeFailed(2, "h1"), at(event(3, "merge.conflict_fix_dispatched", "", map[string]any{"work_order_id": "c1"}))}, "event-1", "GitHub review publication"},
+		{"a selected conflict is no publication or merge failure", []core.Event{mergeFailed(1, "h1"), exhausted(2)}, "conflict-event-2", "Merge conflict dispatch"},
+		{"a cleared conflict leaves the merge failure", []core.Event{mergeFailed(1, "h1"), exhausted(2), at(event(3, "merge.conflict_cleared", "", map[string]any{}))}, "event-1", "GitHub merge"},
+		{"a state change leaves the failure open", []core.Event{issueFailed(1), at(transition(2, core.TaskAwaiting, core.TaskGateSpec))}, "event-1", "GitHub issue publication"},
+	}
+	for _, c := range cases {
+		if got := LiveOccurrence("forge_failure", OccurrenceScope{}, c.events); got != c.want {
+			t.Errorf("%s: live = %q, want %q", c.label, got, c.want)
+		}
+		selected := store.LatestForgeFailure(c.events)
+		if (selected == nil) != (c.surface == "") || (selected != nil && selected.Surface != c.surface) {
+			t.Errorf("%s: the store fold selected another surface", c.label)
+		}
+	}
+}
+
+// The assignee comes from the committed events up to the event that opened
+// the occurrence, not from the task row the hook reads later (review
+// finding 2).
+func TestAssigneeAtTheOpeningEvent(t *testing.T) {
+	created := event(1, "task.created", "", map[string]any{"assignee": map[string]any{"user_id": "alice"}})
+	cases := []struct {
+		label   string
+		events  []core.Event
+		opening int64
+		current string
+		want    string
+	}{
+		{"the creation's assignee", []core.Event{created, event(5, "task.state_changed", "", nil)}, 5, "alice", "alice"},
+		{"an assignment after the opening is not used", []core.Event{created, event(5, "task.state_changed", "", nil), event(6, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"})}, 5, "bob", "alice"},
+		{"an assignment before the opening is used", []core.Event{created, event(3, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"}), event(5, "task.state_changed", "", nil)}, 5, "bob", "bob"},
+		{"a clear before the opening", []core.Event{created, event(3, "task.assignee.cleared", "", map[string]any{"assignee_user_id": ""}), event(5, "task.state_changed", "", nil)}, 5, "", ""},
+		{"no history keeps the read assignee", []core.Event{event(5, "task.state_changed", "", nil)}, 5, "carol", "carol"},
+		{"no history and a later assignment: unknown", []core.Event{event(5, "task.state_changed", "", nil), event(6, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"})}, 5, "bob", ""},
+	}
+	for _, c := range cases {
+		if got := assigneeAt(c.events, c.opening, c.current); got != c.want {
+			t.Errorf("%s: assignee = %q, want %q", c.label, got, c.want)
 		}
 	}
 }
@@ -295,12 +405,20 @@ func TestWatchNewTasksAndHeldRouting(t *testing.T) {
 	ctx, done = service.WatchTasks(locked, "t1")
 	write(ctx, core.Event{TaskID: "t1", ID: 3, Kind: "merge.check_hold"})
 	done(nil)
-	if len(q.jobs) != 0 {
-		t.Fatalf("a watch inside the lock routed before the lock was released")
+	if len(q.jobs) != 0 || tasks.reads["t1"] != 0 {
+		t.Fatalf("a watch inside the lock read the task or routed before the lock was released")
 	}
 	release()
-	if len(q.jobs) != 1 {
-		t.Fatalf("the held notification was not routed after release")
+	if len(q.jobs) != 1 || tasks.reads["t1"] != 1 {
+		t.Fatalf("the held hook did not read once and route after release")
+	}
+	// Work added after the release runs at once.
+	tasks.after["t2"] = live("check_hold", "event-4")
+	ctx, done = service.WatchTasks(locked, "t2")
+	write(ctx, core.Event{TaskID: "t2", ID: 4, Kind: "merge.check_hold"})
+	done(nil)
+	if len(q.jobs) != 2 {
+		t.Fatalf("a watch after the release did not route at once")
 	}
 }
 
@@ -347,5 +465,52 @@ func TestStoreTaskStatesPassesTheTrustedAuthors(t *testing.T) {
 	failing := StoreTaskStates(st, func(context.Context, core.Task) ([]string, error) { return nil, errors.New("config read failed") })
 	if _, err := failing(ctx, task.ID, time.Now()); err == nil {
 		t.Fatal("a failed trusted-author read did not fail the task state read")
+	}
+}
+
+// The review's case on the store: an issue publication failure, then a
+// review publication failure, then the issue publishes. The review write
+// opens the forge occurrence the store selects and notifies; the issue's
+// answer leaves the review occurrence open, notifies nobody, and keeps the
+// review notice through digest pruning (review finding 1, round 2).
+func TestForgeFailureOverlappingSurfacesOnTheStore(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "ws")
+	st := store.NewMemory()
+	if err := st.CreateTask(ctx, core.Task{ID: "forge", Workspace: "ws", Repo: "app", Title: "Forge title", State: core.TaskRunning, PolicyVersion: 1, CreatedAt: time.Now()}); err != nil {
+		t.Fatal("create task failed")
+	}
+	service, q, _ := newWatchFixture(t)
+	service.Tasks = StoreTaskStates(st, nil)
+	occurrence := StoreTaskOccurrence(service.Tasks, time.Now)
+	keys := func() []string {
+		var out []string
+		for _, job := range q.jobs {
+			out = append(out, job.key)
+		}
+		return out
+	}
+	step := func(kind string, payload map[string]any) string {
+		watched, done := service.WatchTasks(ctx, "forge")
+		err := st.AppendEvent(watched, core.Event{TaskID: "forge", Kind: kind, Payload: core.JSONPayload(payload)})
+		done(err)
+		if err != nil {
+			t.Fatal("append failed")
+		}
+		_, live, err := occurrence(ctx, "forge")
+		if err != nil {
+			t.Fatal("occurrence read failed")
+		}
+		return live
+	}
+	issue := step("github_issue.publication_failed", map[string]any{"forge_error_category": "rate_limited"})
+	review := step("review.publication_failed", map[string]any{"review_work_order_id": "r1"})
+	if issue == "" || review == "" || issue == review || len(q.jobs) != 2 || !strings.Contains(keys()[1], ":forge_failure:"+review+":") {
+		t.Fatalf("emails = %d, want one for the issue failure and one for the later review failure", len(q.jobs))
+	}
+	if after := step("github_issue.publication_published", map[string]any{}); after != review || len(q.jobs) != 2 {
+		t.Fatalf("the issue's answer changed the review occurrence or notified; emails = %d", len(q.jobs))
+	}
+	if after := step("review.publication_published", map[string]any{"review_work_order_id": "r1"}); after != "" || len(q.jobs) != 2 {
+		t.Fatalf("the review's answer left a forge occurrence or notified; emails = %d", len(q.jobs))
 	}
 }
