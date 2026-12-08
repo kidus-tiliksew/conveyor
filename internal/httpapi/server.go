@@ -177,7 +177,10 @@ type Server struct {
 	// StagePreferences is the backend's stage preference store. Only the
 	// component's own handlers in stage_preferences*.go and
 	// mcp_stage_preferences*.go reach it (component-stage-preferences).
-	StagePreferences    store.StagePreferenceStore
+	StagePreferences store.StagePreferenceStore
+	// Notifications is the backend's notification preference store
+	// (component-operator-notifications).
+	Notifications       store.NotificationStore
 	PersonalTokens      store.PersonalAccessTokenStore
 	WorkspaceGitHubApps store.WorkspaceGitHubAppStore
 	GitHubApps          *github.AppClient
@@ -269,6 +272,9 @@ func NewServer(s store.Store) *Server {
 	if preferences, ok := s.(store.StagePreferenceStore); ok {
 		server.StagePreferences = preferences
 	}
+	if notifications, ok := s.(store.NotificationStore); ok {
+		server.Notifications = notifications
+	}
 	if tokens, ok := s.(store.PersonalAccessTokenStore); ok {
 		server.PersonalTokens = tokens
 	}
@@ -313,7 +319,14 @@ func (s *Server) Handler() http.Handler {
 	// An environment key is refused on every route but the signal route in the
 	// same way (component-environments invariant 15; req-security-boundaries
 	// AC-1.5).
-	r.Use(middleware.RequestID, githubAppRequestLogger, refuseOAuthBearerOutsideMCP, s.refuseEnvironmentKeyOutsideSignals, s.serverTiming, middleware.Recoverer)
+	// notificationAccessLog passes every request but the notification
+	// preference routes to githubAppRequestLogger unchanged, and gives
+	// those two routes fixed fields and a safe correlation ID
+	// (component-operator-notifications; notifications.go).
+	// notificationRecoverer passes every other request to chi's Recoverer
+	// unchanged, and gives those two routes the same 500 recovery with a
+	// fixed panic line (component-http-api invariant 1).
+	r.Use(middleware.RequestID, notificationAccessLog(githubAppRequestLogger), refuseOAuthBearerOutsideMCP, s.refuseEnvironmentKeyOutsideSignals, s.serverTiming, notificationRecoverer(middleware.Recoverer))
 
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -375,6 +388,11 @@ func (s *Server) Handler() http.Handler {
 		// a personal access token (component-stage-preferences; DEC-116(2)).
 		r.With(s.requireSelfServiceCredential).Get("/me/stage-preferences", s.getStagePreferences)
 		r.With(s.requireSelfServiceCredential).Put("/me/stage-preferences", s.putStagePreferences)
+		// One global notification preference set per person, read and
+		// replaced with a dashboard session or a personal access token
+		// (component-operator-notifications invariant 1).
+		r.With(s.requireNotificationCredential).Get("/me/notifications", s.getNotificationPreferences)
+		r.With(s.requireNotificationCredential).Put("/me/notifications", s.putNotificationPreferences)
 		// Instance administration (DEC-75(2), DEC-75(5)): only the deployment
 		// marker owner's own user credential reaches account provisioning;
 		// every other authenticated human, a workspace operator included, gets
@@ -851,11 +869,24 @@ func (s *Server) withHumanCredential(w http.ResponseWriter, r *http.Request) (*h
 // because the rule for store failures applies before the handler too
 // (DEC-105(1), (5); component-http-api invariant 16).
 func (s *Server) requireSelfServiceCredential(next http.Handler) http.Handler {
+	return s.selfServiceCredential(next, logCredentialVerificationFailure)
+}
+
+// logCredentialVerificationFailure is the self-service class's log line for
+// a verification failure that is not a refused credential.
+func logCredentialVerificationFailure(r *http.Request, err error) {
+	log.Printf("httpapi: credential verification failed: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+}
+
+// selfServiceCredential is requireSelfServiceCredential with the log line of
+// a verification failure given by logFailure. A route whose log must hold
+// fixed fields only passes its own (notifications.go).
+func (s *Server) selfServiceCredential(next http.Handler, logFailure func(*http.Request, error)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		credential, err := s.authenticateHumanCredential(w, r)
 		if err != nil {
 			if !errors.Is(err, core.ErrInvalidCredential) {
-				log.Printf("httpapi: credential verification failed: request_id=%q method=%s path=%q error=%q", middleware.GetReqID(r.Context()), r.Method, r.URL.Path, redactedErrorLogText(err))
+				logFailure(r, err)
 			}
 			writeCredentialVerificationError(w, err)
 			return

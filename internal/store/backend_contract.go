@@ -32,6 +32,7 @@ type Backend interface {
 	AgentActorOwnerStore
 	WorkspaceControlStore
 	StagePreferenceStore
+	NotificationStore
 	CrateStore
 	EnvironmentStore
 	FeedbackStore

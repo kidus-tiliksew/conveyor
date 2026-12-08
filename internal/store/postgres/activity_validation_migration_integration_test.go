@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
@@ -189,8 +190,22 @@ func TestActivityRevisionMigrationCutoverIntegration(t *testing.T) {
 	if err = <-writer; err != nil {
 		t.Fatalf("the waiting write: %v", err)
 	}
-	if version, table, triggers := state(); version != 190 || !table || triggers != 3*len(store.ActivityValidationTables)+2 {
-		t.Fatalf("after the upgrade: version %d, counter table %t, triggers %d", version, table, triggers)
+	// The unbounded upgrade applies 190 and every later embedded migration,
+	// so the ledger holds 190 and reaches the latest embedded version.
+	embeddedFiles, err := fs.Glob(migrationFiles, "migrations/*.sql")
+	if err != nil {
+		t.Fatal("list the embedded migrations failed")
+	}
+	latest, err := latestMigrationVersion(embeddedFiles)
+	if err != nil {
+		t.Fatal("read the latest embedded migration version failed")
+	}
+	var has190 bool
+	if err = pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conveyor_schema_migrations WHERE version=190)`).Scan(&has190); err != nil {
+		t.Fatal("read the migration 190 ledger row failed")
+	}
+	if version, table, triggers := state(); !has190 || version != latest || !table || triggers != 3*len(store.ActivityValidationTables)+2 {
+		t.Fatalf("after the upgrade: 190 recorded %t, version %d of %d, counter table %t, triggers %d", has190, version, latest, table, triggers)
 	}
 
 	if count, digest := ledger(maxBefore); count != countBefore || digest != digestBefore {
