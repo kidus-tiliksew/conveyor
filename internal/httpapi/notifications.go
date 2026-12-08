@@ -20,7 +20,6 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
-	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -71,7 +70,7 @@ func (s *Server) getNotificationPreferences(w http.ResponseWriter, r *http.Reque
 	credential, _ := store.CredentialFromContext(r.Context())
 	view, err := service.Read(r.Context(), credential.OwnerUserID)
 	if err != nil {
-		writeNotificationStoreError(w, r, "read", err, credential.ID, credential.OwnerUserID)
+		writeNotificationStoreError(w, r, "read", err)
 		return
 	}
 	s.writeNotificationPreferences(w, view)
@@ -115,15 +114,7 @@ func (s *Server) putNotificationPreferences(w http.ResponseWriter, r *http.Reque
 	case errors.Is(err, store.ErrVersionConflict):
 		writeJSON(w, http.StatusPreconditionFailed, map[string]any{"error": "version_conflict", "message": "Your notification preferences changed after you read them. Read them again and repeat your change."})
 	case err != nil:
-		// The values this request gave the store: the caller's account and
-		// every workspace that an override names.
-		values := []string{credential.ID, credential.OwnerUserID}
-		if prefs, parseErr := notifications.ParseReplacement(body); parseErr == nil {
-			for workspaceID := range prefs.WorkspaceTaskScopes {
-				values = append(values, workspaceID)
-			}
-		}
-		writeNotificationStoreError(w, r, "replace", err, values...)
+		writeNotificationStoreError(w, r, "replace", err)
 	default:
 		s.writeNotificationPreferences(w, view)
 	}
@@ -230,49 +221,16 @@ func writeNotificationValidation(w http.ResponseWriter, refused *notifications.V
 
 // writeNotificationStoreError logs the failure and answers a generic 500. A
 // failed membership read is a store failure, never a refusal. The log line
-// holds a fixed action, the request ID that this server made, a fixed class
-// of the cause, and the cause, redacted (DEC-105(1); component-http-api
-// invariant 16). requestValues are the values this request gave the store.
-func writeNotificationStoreError(w http.ResponseWriter, r *http.Request, action string, err error, requestValues ...string) {
-	log.Printf("httpapi: notification preferences: action=%s outcome=store_failure request_id=%s failure=%s cause=%q", action, notificationLogRequestID(r), notificationFailureClass(err), notificationLogCause(err, requestValues))
+// holds a fixed action and outcome, the request ID that this server made, a
+// fixed class of the cause, and the cause, redacted, by the shared
+// redactedErrorLogText that every other route's store failure line uses:
+// credentials and every registered secret removed, and the text cut at
+// errorLogLimit (DEC-105(1); component-http-api invariant 16). Nothing else
+// is removed, so a store error that repeats a workspace ID or a preference
+// value shows it, as on every other route (operator decision, 2026-12-08).
+func writeNotificationStoreError(w http.ResponseWriter, r *http.Request, action string, err error) {
+	log.Printf("httpapi: notification preferences: action=%s outcome=store_failure request_id=%s failure=%s cause=%q", action, notificationLogRequestID(r), notificationFailureClass(err), redactedErrorLogText(err))
 	http.Error(w, "internal server error", http.StatusInternalServerError)
-}
-
-// notificationLogCause is the cause of a failure as a log line of the two
-// routes carries it: the error's text with the request's own values
-// replaced first, then the shared redaction of every other route's store
-// failure line, redactedErrorLogText, which replaces credentials and every
-// registered secret and cuts the text at errorLogLimit. Both passes use the
-// same redactor, so a request value in any of its encoded forms is replaced
-// too. The rest of the text, which names the cause, stays. The text is the
-// error the store returned: every durable backend replaces a driver error
-// that has no store meaning with store.ErrBackendOperation and logs the
-// driver detail itself, so no driver message reaches this line
-// (component-persistence; DEC-38).
-func notificationLogCause(err error, requestValues []string) string {
-	values := make([]string, 0, len(requestValues))
-	for _, value := range requestValues {
-		if value != "" {
-			values = append(values, value)
-		}
-	}
-	scrubbed, _ := redact.New(values).Redact(err.Error())
-	return redactedErrorLogText(errors.New(scrubbed))
-}
-
-// notificationPresentedCredentials returns the credential values a request
-// presents: its Authorization header, the bearer value in it, and its
-// dashboard session cookie.
-func notificationPresentedCredentials(r *http.Request) []string {
-	header := r.Header.Get("Authorization")
-	values := []string{header}
-	if _, bearer, ok := strings.Cut(header, " "); ok {
-		values = append(values, strings.TrimSpace(bearer))
-	}
-	if cookie, err := r.Cookie(dashboardSessionCookie); err == nil {
-		values = append(values, cookie.Value)
-	}
-	return values
 }
 
 // notificationServerRequestID matches only an ID in the form the request ID
@@ -427,15 +385,16 @@ func notificationLoggedRequest(r *http.Request) *http.Request {
 
 // requireNotificationCredential is the self-service credential check of both
 // notification preference routes. A verification failure that is not a
-// refused credential logs a fixed action, the safe request ID, a fixed
-// failure class, and the cause with the presented credentials and every
-// other credential redacted (DEC-105(1); component-http-api invariant 16).
+// refused credential logs a fixed action and outcome, the safe request ID,
+// a fixed failure class, and the cause, redacted by the shared
+// redactedErrorLogText, as logCredentialVerificationFailure does for every
+// other self-service route (DEC-105(1); component-http-api invariant 16).
 func (s *Server) requireNotificationCredential(next http.Handler) http.Handler {
 	return s.selfServiceCredential(next, logNotificationCredentialFailure)
 }
 
 func logNotificationCredentialFailure(r *http.Request, err error) {
-	log.Printf("httpapi: notification preferences: action=authenticate outcome=credential_verification_failed request_id=%s failure=%s cause=%q", notificationLogRequestID(r), notificationFailureClass(err), notificationLogCause(err, notificationPresentedCredentials(r)))
+	log.Printf("httpapi: notification preferences: action=authenticate outcome=credential_verification_failed request_id=%s failure=%s cause=%q", notificationLogRequestID(r), notificationFailureClass(err), redactedErrorLogText(err))
 }
 
 // notificationRecoverer wraps the router's panic recovery. A request to any

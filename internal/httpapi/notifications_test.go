@@ -707,9 +707,10 @@ func TestNotificationRESTStoreFailures(t *testing.T) {
 	h := newNotificationHarness(t)
 	generic := func(label string, response *httptest.ResponseRecorder) {
 		t.Helper()
-		text := response.Body.String()
-		if response.Code != http.StatusInternalServerError || strings.Contains(text, "secret-host") || strings.Contains(text, "version") || strings.Contains(text, "{") {
-			t.Fatalf("%s: status=%d generic=%t", label, response.Code, !strings.Contains(text, "secret-host"))
+		// The body is exactly the generic message of component-http-api
+		// invariant 16, so an empty 500 from a recovered panic fails.
+		if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" {
+			t.Fatalf("%s: status=%d generic body=%t", label, response.Code, response.Body.String() == "internal server error\n")
 		}
 	}
 	backend := h.server.Notifications
@@ -755,14 +756,25 @@ const (
 	notificationCredentialCause = "verify credential: session store unavailable"
 )
 
-// leakingNotifications fails every store call with an error that holds the
-// sensitive data a store error can repeat, beside the text that names its
-// cause:
+// failingStoreCredentialBody is the body of failingStoreCredential, the
+// part after its ghp_ prefix. A test checks it as well as the whole value,
+// so a redaction that left part of the credential would fail.
+var failingStoreCredentialBody = strings.TrimPrefix(failingStoreCredential, "ghp_")
+
+// notificationRedactedAddress is the database address of the failing stores'
+// errors as the shared redaction prints it: failingStoreCredential matches a
+// credential pattern, so it becomes the pattern mark.
+const notificationRedactedAddress = "postgres://conveyor:[REDACTED:pattern]@db.internal"
+
+// leakingNotifications fails every store call with an error that holds, beside
+// the text that names its cause:
 //   - a credential, failingStoreCredential, inside a database address, the
-//     same credential that the store failure tests of every other route use;
-//   - the request values the call received: the caller's user ID and, for a
-//     replacement, each workspace that an override names (round 1 of this
-//     task's review called these sensitive).
+//     same credential that the store failure tests of every other route use.
+//     The shared redaction removes it, so no line may hold it or its body;
+//   - the values the call received: the caller's user ID and, for a
+//     replacement, each workspace that an override names. The shared
+//     redaction does not remove these, so the cause shows them, as on every
+//     other route (operator decision, 2026-12-08).
 //
 // The error wraps store.ErrBackendOperation, as a durable backend's error
 // does, so it is a store error and not a raw driver error.
@@ -806,18 +818,11 @@ func notificationLoggedCause(line string) (string, bool) {
 	return cause, err == nil
 }
 
-// TestNotificationRESTFailureLogRedactsCause covers component-http-api
-// invariant 16 and DEC-105(1) on both routes and on their credential check.
-// A failed request answers the generic 500 and logs one line with a fixed
-// action, outcome, and class, the request ID that this server made, and the
-// cause, redacted. The text that names the cause survives redaction. The
-// sensitive data in the error does not: the credential, the caller's user
-// ID, the workspaces the request named, the presented token, and the
-// caller's own request ID. Two causes of one class log two different causes.
-// The test prints only labels and true/false values, never the capture.
-func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
-	h := newNotificationHarness(t)
-	notifications := h.server.Notifications
+// notificationCaptureLog sends the standard logger to a buffer for the test
+// and returns a function that takes the notification preference lines
+// written since the last call.
+func notificationCaptureLog(t *testing.T) func() []string {
+	t.Helper()
 	var captured strings.Builder
 	var mu sync.Mutex
 	previous := log.Writer()
@@ -827,20 +832,52 @@ func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
 		return captured.Write(p)
 	}))
 	t.Cleanup(func() { log.SetOutput(previous) })
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		lines := notificationFailureLines(captured.String())
+		captured.Reset()
+		return lines
+	}
+}
+
+// TestNotificationRESTFailureLogRedactsCause covers component-http-api
+// invariant 16 and DEC-105(1) on both routes and on their credential check.
+// A failed request answers the generic 500 and logs one line with a fixed
+// action, outcome, and class, the request ID that this server made, and the
+// cause, redacted by the shared redactedErrorLogText as on every other
+// route. Each logged cause is checked exactly:
+//   - the text that names the cause stays, so two causes of one class log
+//     two different causes;
+//   - failingStoreCredential, a credential, is replaced by the pattern mark,
+//     and neither it nor its body is anywhere in the line;
+//   - the caller's user ID and the workspaces the request named, which the
+//     store error repeats, stay in the cause, as on every other route
+//     (operator decision, 2026-12-08);
+//   - the caller's own request ID is not in the line (rounds 2 and 7).
+//
+// The test prints only labels and true/false values, never the capture.
+func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
+	h := newNotificationHarness(t)
+	notifications := h.server.Notifications
+	lines := notificationCaptureLog(t)
 
 	callerID := "caller-" + notificationLogMarker
 	cases := []struct {
 		label, method, body, requestID, action, outcome, cause string
 		fake, answer                                           string
-		requestValues                                          []string
 	}{
-		{label: "read with a server request ID", method: http.MethodGet, action: "read", outcome: "store_failure", cause: notificationReadCause, fake: "store", answer: "internal server error\n"},
-		{label: "read with a caller request ID", method: http.MethodGet, requestID: callerID, action: "read", outcome: "store_failure", cause: notificationReadCause, fake: "store", answer: "internal server error\n"},
+		{label: "read with a server request ID", method: http.MethodGet, action: "read", outcome: "store_failure", fake: "store", answer: "internal server error\n",
+			cause: fmt.Sprintf("%s for user %s at %s: database operation failed", notificationReadCause, h.owner.ID, notificationRedactedAddress)},
+		{label: "read with a caller request ID", method: http.MethodGet, requestID: callerID, action: "read", outcome: "store_failure", fake: "store", answer: "internal server error\n",
+			cause: fmt.Sprintf("%s for user %s at %s: database operation failed", notificationReadCause, h.owner.ID, notificationRedactedAddress)},
 		{label: "replace with a caller request ID", method: http.MethodPut, body: notificationBody(`{"alpha":"all","beta":"assigned_to_me"}`), requestID: callerID,
-			action: "replace", outcome: "store_failure", cause: notificationReplaceCause, fake: "store", answer: "internal server error\n", requestValues: []string{"alpha", "beta"}},
-		{label: "credential check with a caller request ID", method: http.MethodGet, requestID: callerID, action: "authenticate", outcome: "credential_verification_failed", cause: notificationCredentialCause, fake: "credentials", answer: "credential verification failed\n"},
+			action: "replace", outcome: "store_failure", fake: "store", answer: "internal server error\n",
+			cause: fmt.Sprintf("%s for user %s, workspaces alpha,beta, at %s: database operation failed", notificationReplaceCause, h.owner.ID, notificationRedactedAddress)},
+		{label: "credential check with a caller request ID", method: http.MethodGet, requestID: callerID, action: "authenticate", outcome: "credential_verification_failed", fake: "credentials",
+			answer: "credential verification failed\n", cause: fmt.Sprintf("%s at %s: database operation failed", notificationCredentialCause, notificationRedactedAddress)},
 	}
-	causes := map[string]string{}
+	causes := map[string]bool{}
 	for _, c := range cases {
 		h.server.Notifications = notifications
 		credentials := h.server.Credentials
@@ -849,9 +886,7 @@ func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
 		} else {
 			h.server.Credentials = leakingCredentials{}
 		}
-		mu.Lock()
-		captured.Reset()
-		mu.Unlock()
+		lines()
 		header := map[string]string{"If-Match": "0"}
 		if c.requestID != "" {
 			header[middleware.RequestIDHeader] = c.requestID
@@ -863,13 +898,11 @@ func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
 		if response.Code != http.StatusInternalServerError || response.Body.String() != c.answer {
 			t.Fatalf("%s: status=%d generic body=%t", c.label, response.Code, response.Body.String() == c.answer)
 		}
-		mu.Lock()
-		lines := notificationFailureLines(captured.String())
-		mu.Unlock()
-		if len(lines) != 1 {
-			t.Fatalf("%s: failure lines=%d, want 1", c.label, len(lines))
+		logged := lines()
+		if len(logged) != 1 {
+			t.Fatalf("%s: failure lines=%d, want 1", c.label, len(logged))
 		}
-		line := lines[0]
+		line := logged[0]
 		fixed := strings.HasPrefix(line[strings.Index(line, "httpapi:"):], "httpapi: notification preferences: action="+c.action+" outcome="+c.outcome+" request_id=") &&
 			strings.Contains(line, " failure=backend_operation cause=")
 		_, after, _ := strings.Cut(line, "request_id=")
@@ -877,57 +910,72 @@ func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
 		// Every case logs an ID this server made; a request that sent its
 		// own X-Request-Id gets a new one, never the caller's value.
 		serverID := notificationServerRequestID.MatchString(requestID)
-		if !fixed || !serverID || requestID == c.requestID {
-			t.Fatalf("%s: fixed fields=%t server ID=%t caller value=%t", c.label, fixed, serverID, requestID == c.requestID)
+		if !fixed || !serverID || requestID == c.requestID || strings.Contains(line, callerID) {
+			t.Fatalf("%s: fixed fields=%t server ID=%t caller value=%t", c.label, fixed, serverID, requestID == c.requestID || strings.Contains(line, callerID))
 		}
 		cause, ok := notificationLoggedCause(line)
-		survived := ok && strings.HasPrefix(cause, c.cause)
-		sensitive := []string{failingStoreCredential, h.owner.ID, notificationOwnerToken, callerID}
-		sensitive = append(sensitive, c.requestValues...)
-		leaked := 0
-		for _, value := range sensitive {
-			if strings.Contains(line, value) {
-				leaked++
-			}
+		credential := strings.Contains(line, failingStoreCredential) || strings.Contains(line, failingStoreCredentialBody)
+		if !ok || cause != c.cause || credential {
+			t.Fatalf("%s: cause is the expected redacted cause=%t credential or its body in the line=%t", c.label, ok && cause == c.cause, credential)
 		}
-		if !survived || leaked != 0 || !strings.Contains(cause, "[REDACTED:") {
-			t.Fatalf("%s: cause survived=%t sensitive values in the line=%d redaction marks=%t", c.label, survived, leaked, strings.Contains(cause, "[REDACTED:"))
-		}
-		causes[c.action] = cause
+		causes[cause] = true
 	}
-	if causes["read"] == causes["replace"] || causes["read"] == causes["authenticate"] {
-		t.Fatal("two causes of one class: the logged causes are the same")
+	if len(causes) != 3 {
+		t.Fatalf("causes of one class: distinct logged causes=%d want 3", len(causes))
 	}
 }
 
-// TestNotificationLogCause pins the cause a log line of the two routes
-// carries: the request's own values and every credential replaced, the
-// text that names the cause kept, and the length cut on a rune boundary.
-// The test prints only labels and true/false values.
-func TestNotificationLogCause(t *testing.T) {
+// erroringMemberships fails the workspace list read with err, so a PUT
+// reaches its store failure line before any override is checked.
+type erroringMemberships struct {
+	store.MembershipStore
+	err error
+}
+
+func (m erroringMemberships) ListWorkspacesForUser(context.Context, string) ([]core.Workspace, error) {
+	return nil, m.err
+}
+
+// TestNotificationRESTCauseIgnoresRequestText covers the ninth review's two
+// cases on the replace route. The cause is the shared redaction of the
+// store error alone, so text in the request cannot change it:
+//   - an override key equal to the whole safe cause leaves the cause as it is;
+//   - override keys that overlap failingStoreCredential, its prefix and its
+//     tail, leave the credential redacted, with neither the credential nor
+//     its body in the line.
+//
+// The answer stays the generic 500 with no write. The test prints only
+// labels and true/false values.
+func TestNotificationRESTCauseIgnoresRequestText(t *testing.T) {
+	h := newNotificationHarness(t)
+	memberships := h.server.Memberships
+	lines := notificationCaptureLog(t)
 	for _, c := range []struct {
-		label, text, keeps string
-		values, gone       []string
+		label, overrides, cause string
+		err                     error
 	}{
-		{"credential in a database address", "connection refused at postgres://conveyor:" + failingStoreCredential + "@db.internal", "connection refused", nil, []string{failingStoreCredential}},
-		{"Conveyor credential", "verify failed for cv_pat_abcdefghijklmnop0123", "verify failed for", nil, []string{"cv_pat_abcdefghijklmnop0123"}},
-		{"bearer credential", "rejected Bearer abcdefghijklmnopqrstuvwxyz012345", "rejected", nil, []string{"abcdefghijklmnopqrstuvwxyz012345"}},
-		{"request value", "lock wait timed out for user usr_6f1d workspace alpha", "lock wait timed out", []string{"usr_6f1d", "alpha"}, []string{"usr_6f1d", "alpha"}},
-		{"quoted request value", `no row for "ws \"x\""`, "no row for", []string{`ws "x"`}, []string{`ws \"x\"`}},
-		{"empty request value", "deadline exceeded", "deadline exceeded", []string{""}, nil},
+		{"override key equal to the whole cause", `{"PostgreSQL database operation failed":"all"}`, "PostgreSQL database operation failed",
+			fmt.Errorf("PostgreSQL %w", store.ErrBackendOperation)},
+		{"override keys overlapping a credential", `{"ghp_abcdefghijklmn":"all","0123456789":"all"}`, "list memberships at " + notificationRedactedAddress + ": PostgreSQL database operation failed",
+			fmt.Errorf("list memberships at postgres://conveyor:%s@db.internal: PostgreSQL %w", failingStoreCredential, store.ErrBackendOperation)},
 	} {
-		cause := notificationLogCause(errors.New(c.text), c.values)
-		gone := true
-		for _, value := range c.gone {
-			gone = gone && !strings.Contains(cause, value)
+		h.server.Memberships = erroringMemberships{MembershipStore: memberships, err: c.err}
+		lines()
+		response := h.put(notificationOwnerToken, "0", notificationBody(c.overrides))
+		h.server.Memberships = memberships
+		if response.Code != http.StatusInternalServerError || response.Body.String() != "internal server error\n" || h.storedVersion(h.owner.ID) != 0 {
+			t.Fatalf("%s: status=%d generic body=%t no write=%t", c.label, response.Code, response.Body.String() == "internal server error\n", h.storedVersion(h.owner.ID) == 0)
 		}
-		if !strings.Contains(cause, c.keeps) || !gone {
-			t.Fatalf("%s: cause kept=%t sensitive value gone=%t", c.label, strings.Contains(cause, c.keeps), gone)
+		logged := lines()
+		if len(logged) != 1 {
+			t.Fatalf("%s: failure lines=%d, want 1", c.label, len(logged))
 		}
-	}
-	long := notificationLogCause(errors.New(strings.Repeat("é", errorLogLimit)), nil)
-	if len(long) > errorLogLimit || strings.ContainsRune(long, '\uFFFD') {
-		t.Fatalf("long cause: length=%d cut on a rune boundary=%t", len(long), !strings.ContainsRune(long, '\uFFFD'))
+		cause, ok := notificationLoggedCause(logged[0])
+		credential := strings.Contains(logged[0], failingStoreCredential) || strings.Contains(logged[0], failingStoreCredentialBody)
+		fixed := strings.Contains(logged[0], "action=replace outcome=store_failure request_id=") && strings.Contains(logged[0], " failure=backend_operation cause=")
+		if !fixed || !ok || cause != c.cause || credential {
+			t.Fatalf("%s: fixed fields=%t cause kept exactly=%t credential or its body in the line=%t", c.label, fixed, ok && cause == c.cause, credential)
+		}
 	}
 }
 
@@ -1006,12 +1054,12 @@ const notificationOutputMarker = "zq-output-marker-91c4"
 const notificationOutputChildEnv = "CONVEYOR_NOTIFICATION_OUTPUT_CHILD"
 
 // leakingCredentials fails every credential verification with a store error
-// that repeats the presented token and holds failingStoreCredential beside
-// the text that names its cause, so the credential failure line runs.
+// that holds failingStoreCredential, a credential, beside the text that
+// names its cause, so the credential failure line runs.
 type leakingCredentials struct{}
 
-func (leakingCredentials) VerifyCredential(_ context.Context, token string) (core.AuthenticatedCredential, error) {
-	return core.AuthenticatedCredential{}, fmt.Errorf("%s for %s at postgres://conveyor:%s@db.internal: %w", notificationCredentialCause, token, failingStoreCredential, store.ErrBackendOperation)
+func (leakingCredentials) VerifyCredential(context.Context, string) (core.AuthenticatedCredential, error) {
+	return core.AuthenticatedCredential{}, fmt.Errorf("%s at postgres://conveyor:%s@db.internal: %w", notificationCredentialCause, failingStoreCredential, store.ErrBackendOperation)
 }
 
 // TestNotificationRESTRequestOutputOmitsValues checks every writer that a
@@ -1045,15 +1093,25 @@ func TestNotificationRESTRequestOutputOmitsValues(t *testing.T) {
 		t.Fatalf("child run: passed=false stdout bytes=%d stderr bytes=%d", stdout.Len(), stderr.Len())
 	}
 	out, errOut := stdout.String(), stderr.String()
-	// The request values carry notificationOutputMarker, and the PUT store
-	// failure's error repeats it as an override workspace. The failing
-	// stores' errors also hold failingStoreCredential, and the credential
-	// fake's error repeats the presented token. None reaches stdout or
-	// stderr.
-	for _, marker := range []string{notificationOutputMarker, failingStoreCredential, notificationOwnerToken} {
+	// Credentials: the failing stores' errors hold failingStoreCredential, and
+	// every request presents notificationOwnerToken. Neither, nor the
+	// credential's body, reaches stdout or stderr.
+	for _, marker := range []string{failingStoreCredential, failingStoreCredentialBody, notificationOwnerToken} {
 		if strings.Contains(out, marker) || strings.Contains(errOut, marker) {
-			t.Fatalf("marker in child output: request marker=%t stdout=%t stderr=%t", marker == notificationOutputMarker, strings.Contains(out, marker), strings.Contains(errOut, marker))
+			t.Fatalf("credential in child output: stdout=%t stderr=%t", strings.Contains(out, marker), strings.Contains(errOut, marker))
 		}
+	}
+	// Request text: every request holds notificationOutputMarker in its
+	// caller-supplied request ID, query, Host header, and body. It reaches
+	// no access line, panic line, or request ID. The one place it appears is
+	// the cause of the replace store failure, whose store error repeats the
+	// request's override workspace, as on every other route (operator
+	// decision, 2026-12-08).
+	causeField := regexp.MustCompile(` cause="(?:[^"\\]|\\.)*"`)
+	causes := strings.Join(causeField.FindAllString(errOut, -1), "\n")
+	outsideCauses := causeField.ReplaceAllString(errOut, " cause=<checked apart>")
+	if strings.Contains(out, notificationOutputMarker) || strings.Contains(outsideCauses, notificationOutputMarker) || strings.Count(causes, notificationOutputMarker) != 1 {
+		t.Fatalf("request marker: stdout=%t stderr outside causes=%t in causes=%d want 1", strings.Contains(out, notificationOutputMarker), strings.Contains(outsideCauses, notificationOutputMarker), strings.Count(causes, notificationOutputMarker))
 	}
 	// Each request sent its own X-Request-Id, so each access line carries a
 	// new ID this server made, one per request.
