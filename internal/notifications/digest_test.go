@@ -278,13 +278,35 @@ func TestFlushDigestReadFailuresAndLosses(t *testing.T) {
 	}
 }
 
-func TestFlushDigestRefusesForeignWorkspaceAndEarlyRun(t *testing.T) {
-	f := newDigestFixture(t)
+func TestFlushDigestJobDataTable(t *testing.T) {
 	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
-	f.entry("e1", "alpha", CategoryCompletions, SubjectTask, "t1", due)
-	if err := f.service.FlushDigest(t.Context(), "beta", f.args("alpha")); err != nil || f.st.count() != 0 {
-		t.Fatalf("a job whose data names another workspace was not completed before any read")
+	refused := []struct {
+		label    string
+		envelope string
+		edit     func(*queue.NotificationDigestArgs)
+	}{
+		{"no envelope workspace", "", func(*queue.NotificationDigestArgs) {}},
+		{"data names another workspace", "beta", func(*queue.NotificationDigestArgs) {}},
+		{"no data workspace", "alpha", func(a *queue.NotificationDigestArgs) { a.WorkspaceID = "" }},
+		{"no person", "alpha", func(a *queue.NotificationDigestArgs) { a.UserID = "" }},
+		{"no window", "alpha", func(a *queue.NotificationDigestArgs) { a.WindowKey = "" }},
 	}
+	for _, c := range refused {
+		f := newDigestFixture(t)
+		f.entry("e1", "alpha", CategoryCompletions, SubjectTask, "t1", due)
+		args := f.args("alpha")
+		c.edit(&args)
+		if err := f.service.FlushDigest(t.Context(), c.envelope, args); err != nil || f.st.count() != 0 || len(f.q.jobs) != 0 {
+			t.Errorf("%s: the job was not completed before any read", c.label)
+		}
+	}
+	accepted := newDigestFixture(t)
+	accepted.entry("e1", "alpha", CategoryCompletions, SubjectTask, "t1", due)
+	if err := accepted.service.FlushDigest(t.Context(), "alpha", accepted.args("alpha")); err != nil || len(accepted.q.jobs) != 1 {
+		t.Fatal("valid job data did not flush")
+	}
+
+	f := newDigestFixture(t)
 	early := f.args("alpha")
 	early.DeliverAfter = testNow.Add(10 * time.Minute)
 	err := f.service.FlushDigest(t.Context(), "alpha", early)

@@ -135,7 +135,7 @@ func notificationService(st store.Store, routing *notifyStore, jobs *jobRecorder
 	now := func() time.Time { return time.Now().UTC() }
 	return &notifications.Service{
 		Store: routing, Identities: routing, MailEnabled: true, PublicURL: "https://conveyor.example.test",
-		Enqueue: jobs.enqueue, Tasks: notifications.StoreTaskStates(st, now), Now: now,
+		Enqueue: jobs.enqueue, Tasks: notifications.StoreTaskStates(st), Now: now,
 		Logf: func(string, ...any) {},
 	}
 }
@@ -292,7 +292,12 @@ func TestNotificationDigestRegistrationAndWorker(t *testing.T) {
 		t.Fatal("job data that names another workspace was read")
 	}
 	valid, _ := json.Marshal(queue.NotificationDigestArgs{WorkspaceID: "test", UserID: "op", WindowKey: "hourly@w", DeliverAfter: due})
-	if err := digest.Handle(t.Context(), queue.Job{WorkspaceID: "test", Kind: "notification_digest", Args: valid}); err != nil {
+	// Data that names another person or window than the job's own stream
+	// completes with no read.
+	if err := digest.Handle(t.Context(), queue.Job{WorkspaceID: "test", ID: "job/notification_digest:someone:hourly@w@1", Kind: "notification_digest", Args: valid}); err != nil || routing.calls != 0 {
+		t.Fatal("job data that names another stream was read")
+	}
+	if err := digest.Handle(t.Context(), queue.Job{WorkspaceID: "test", ID: "job/notification_digest:op:hourly@w@1", Kind: "notification_digest", Args: valid}); err != nil {
 		t.Fatal("the digest flush failed")
 	}
 	if len(jobs.jobs) != 1 || jobs.jobs[0].key != "digest:op:hourly@w" || jobs.jobs[0].workspace != "test" {

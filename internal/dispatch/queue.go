@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -273,7 +274,9 @@ type notificationDigestWorker struct {
 
 func (w *notificationDigestWorker) Work(ctx context.Context, job queue.Job) error {
 	args, err := queue.DecodeArgs[queue.NotificationDigestArgs](job)
-	if err != nil {
+	// The job's own stream names its key, so data that names another
+	// person or window than the stream it runs on is not valid either.
+	if err != nil || (job.ID != "" && !strings.HasPrefix(job.ID, string(logqueue.StreamFor(args.Kind(), args.UniqueKey()))+"@")) {
 		log.Printf("notification digest not sent: the job data is not valid, so the job completes. workspace=%s", job.WorkspaceID)
 		return nil
 	}

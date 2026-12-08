@@ -153,9 +153,12 @@ type TaskState struct {
 	OrderID   string
 }
 
-// TaskStateReader reads one task's TaskState. The daemon wires it to the
-// store's task and next-action reads.
-type TaskStateReader func(ctx context.Context, taskID string) (TaskState, error)
+// TaskStateReader reads one task's TaskState at now. The daemon wires it to
+// the store's task and next-action reads. A watch passes the same now to its
+// read before the write and its read after it, so a deadline that passes in
+// between never reads as an occurrence the write opened (approved plan,
+// item 4: the same clock for the comparison).
+type TaskStateReader func(ctx context.Context, taskID string, now time.Time) (TaskState, error)
 
 type watchedTasksKey struct{}
 
@@ -249,6 +252,7 @@ func (s *Service) watch(ctx context.Context, readBefore bool, taskIDs []string) 
 		return ctx, noop
 	}
 	outer, _ := ctx.Value(watchedTasksKey{}).(map[string]bool)
+	clock := s.now()
 	before := map[string]TaskState{}
 	watched := map[string]bool{}
 	for id := range outer {
@@ -263,7 +267,7 @@ func (s *Service) watch(ctx context.Context, readBefore bool, taskIDs []string) 
 		var state TaskState
 		if readBefore {
 			var err error
-			state, err = s.Tasks(ctx, id)
+			state, err = s.Tasks(ctx, id, clock)
 			if err != nil {
 				// Without the state before the write, a reason cannot be
 				// called new, so this task notifies nobody.
@@ -285,16 +289,16 @@ func (s *Service) watch(ctx context.Context, readBefore bool, taskIDs []string) 
 			}
 		}()
 		for _, id := range ids {
-			s.afterTaskWrite(ctx, id, before[id], collector)
+			s.afterTaskWrite(ctx, id, before[id], collector, clock)
 		}
 		if len(outer) == 0 {
-			s.afterDependencyOutcome(ctx, watched, collector)
+			s.afterDependencyOutcome(ctx, watched, collector, clock)
 		}
 	}
 }
 
-func (s *Service) afterTaskWrite(ctx context.Context, taskID string, before TaskState, collector *store.OccurrenceCollector) {
-	after, err := s.Tasks(ctx, taskID)
+func (s *Service) afterTaskWrite(ctx context.Context, taskID string, before TaskState, collector *store.OccurrenceCollector, clock time.Time) {
+	after, err := s.Tasks(ctx, taskID, clock)
 	if err != nil {
 		s.logf("notification not routed: the task read after the write failed. workspace=%s error=%q", before.Workspace, logText(err))
 		return
@@ -331,14 +335,14 @@ func (s *Service) afterTaskWrite(ctx context.Context, taskID string, before Task
 	s.notifyOrHold(ctx, s.taskEvent(taskID, after, reason, category, openedID, actor))
 }
 
-func (s *Service) afterDependencyOutcome(ctx context.Context, watched map[string]bool, collector *store.OccurrenceCollector) {
+func (s *Service) afterDependencyOutcome(ctx context.Context, watched map[string]bool, collector *store.OccurrenceCollector, clock time.Time) {
 	seen := map[string]bool{}
 	for _, event := range collector.Events() {
 		if event.Kind != "task.dependency_unsatisfiable" || seen[event.TaskID] || watched[event.TaskID] {
 			continue
 		}
 		seen[event.TaskID] = true
-		after, err := s.Tasks(ctx, event.TaskID)
+		after, err := s.Tasks(ctx, event.TaskID, clock)
 		if err != nil {
 			s.logf("notification not routed: the dependent task read failed. error=%q", logText(err))
 			continue
@@ -367,16 +371,15 @@ func (s *Service) taskEvent(taskID string, state TaskState, reason, category, op
 }
 
 // StoreTaskStates reads a task and its primary next action from the store
-// (component-next-action), for WatchTasks. now is the clock of both reads of
-// one watch.
-func StoreTaskStates(st store.Store, now func() time.Time) TaskStateReader {
-	return func(ctx context.Context, taskID string) (TaskState, error) {
+// at now (component-next-action), for WatchTasks and digest pruning.
+func StoreTaskStates(st store.Store) TaskStateReader {
+	return func(ctx context.Context, taskID string, now time.Time) (TaskState, error) {
 		task, err := st.GetTask(ctx, taskID)
 		if err != nil {
 			return TaskState{}, err
 		}
 		ctx = store.WithWorkspace(ctx, task.Workspace)
-		action, err := store.ReadNextAction(ctx, st, taskID, store.NextActionOptions{Now: now(), CompactOnly: true})
+		action, err := store.ReadNextAction(ctx, st, taskID, store.NextActionOptions{Now: now.UTC(), CompactOnly: true})
 		if err != nil {
 			return TaskState{}, err
 		}
@@ -391,11 +394,11 @@ func StoreTaskStates(st store.Store, now func() time.Time) TaskStateReader {
 	}
 }
 
-// StoreTaskReason reads a task's primary reason for digest pruning, with
-// dispatch_exhausted read as parked.
-func StoreTaskReason(read TaskStateReader) TaskReason {
+// StoreTaskReason reads a task's primary reason for digest pruning at now,
+// with dispatch_exhausted read as parked.
+func StoreTaskReason(read TaskStateReader, now func() time.Time) TaskReason {
 	return func(ctx context.Context, taskID string) (string, error) {
-		state, err := read(ctx, taskID)
+		state, err := read(ctx, taskID, now())
 		if err != nil {
 			return "", err
 		}

@@ -764,9 +764,14 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 			}
 		}
 	}
-	created, err := taskops.ExecuteWorkOrder(ctx, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (bool, error) {
-		return d.Store.CreateStageWorkOrderCommand(ctx, lease, job, order)
+	// A queued stage order can open stalled, as a verify order whose dispatch
+	// the frozen policy refuses does (component-operator-notifications
+	// invariant 13; component-next-action).
+	watched, done := d.watchTasks(ctx, task.ID)
+	created, err := taskops.ExecuteWorkOrder(watched, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (bool, error) {
+		return d.Store.CreateStageWorkOrderCommand(watched, lease, job, order)
 	})
+	done(err)
 	if err != nil {
 		return err
 	}

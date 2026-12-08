@@ -612,14 +612,14 @@ func workspaceMonitorGitHubRunner(ctx context.Context, st githubtrigger.AppStore
 // event log, and the store's next-action and subject reads.
 func newNotificationService(st store.Backend, mailEnabled bool, publicURL string) *notifications.Service {
 	now := func() time.Time { return time.Now().UTC() }
-	tasks := notifications.StoreTaskStates(st, now)
+	tasks := notifications.StoreTaskStates(st)
 	return &notifications.Service{
 		Store: st, Identities: st, MailEnabled: mailEnabled, PublicURL: publicURL,
 		Enqueue: func(ctx context.Context, workspace, kind, key string, args any, maxAttempts int, at, scheduledAt time.Time) (bool, error) {
 			return logqueue.EnqueueAt(ctx, st.Log(), workspace, kind, key, args, maxAttempts, at, scheduledAt)
 		},
 		Tasks: tasks,
-		Subjects: notifications.StoreSubjects(st, notifications.StoreTaskReason(tasks), func(ctx context.Context, driftID string) (bool, error) {
+		Subjects: notifications.StoreSubjects(st, notifications.StoreTaskReason(tasks, now), func(ctx context.Context, driftID string) (bool, error) {
 			open, err := st.ListUnresolvedDrift(ctx)
 			if err != nil {
 				return false, err

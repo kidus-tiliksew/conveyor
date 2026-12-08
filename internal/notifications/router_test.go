@@ -9,6 +9,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -19,10 +20,12 @@ import (
 type scriptedTasks struct {
 	before, after map[string]TaskState
 	reads         map[string]int
+	clocks        []time.Time
 	err           error
 }
 
-func (s *scriptedTasks) read(_ context.Context, taskID string) (TaskState, error) {
+func (s *scriptedTasks) read(_ context.Context, taskID string, now time.Time) (TaskState, error) {
+	s.clocks = append(s.clocks, now)
 	if s.err != nil {
 		return TaskState{}, s.err
 	}
@@ -243,5 +246,20 @@ func TestWatchNewTasksAndHeldRouting(t *testing.T) {
 	release()
 	if len(q.jobs) != 1 {
 		t.Fatalf("the held notification was not routed after release")
+	}
+}
+
+func TestWatchTasksReadsBothStatesAtOneClock(t *testing.T) {
+	service, _, tasks := newWatchFixture(t)
+	calls := 0
+	service.Now = func() time.Time {
+		calls++
+		return testNow.Add(time.Duration(calls) * time.Minute)
+	}
+	tasks.before["t1"], tasks.after["t1"] = state("working"), state("working")
+	_, done := service.WatchTasks(t.Context(), "t1")
+	done(nil)
+	if len(tasks.clocks) != 2 || !tasks.clocks[0].Equal(tasks.clocks[1]) {
+		t.Fatalf("reads = %d, want two at the same clock", len(tasks.clocks))
 	}
 }
