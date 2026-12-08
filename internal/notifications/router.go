@@ -1007,35 +1007,42 @@ func parseStall(occurrence string) (order string, eventID int64) {
 	return "", 0
 }
 
-// liveStall is the live stall as digest pruning compares it: the order the
-// next action names, the ID of that order's latest work_order.claimed event
-// (a claim ends any stall of the order before it), and the identity of the
-// order's live claim-failure run when the stall reason is claim_failing.
-// It is a comparison value and is never stored.
-func liveStall(orderID string, lastClaim int64, claimFailure string) string {
-	return "live-stall|" + orderID + "|" + strconv.FormatInt(lastClaim, 10) + "|" + claimFailure
+// liveStall is the live stall as the digest flush compares it: the order the
+// next action names. It is a comparison value and is never stored.
+func liveStall(orderID string) string { return "live-stall|" + orderID }
+
+// stalledStands reports whether a stored stall entry is for the order the
+// task is stalled on now (operator decision of 2026-12-08 05:40:56Z: "At
+// send time the digest shows a stalled task once, if it is stalled now on
+// that work order, described by its current stall. Older entries for the
+// same order fold into that one line, and entries for an order that is no
+// longer stalled are dropped"). An entry written for an earlier stall of the
+// same order stands too; the flush folds it into the one line that the
+// current stall describes (FlushDigest, foldStalls), which is the cost the
+// operator accepted.
+func stalledStands(stored, live string) bool {
+	order, ok := strings.CutPrefix(live, "live-stall|")
+	return ok && order != "" && stalledOrderOf(stored) == order
 }
 
-// stalledStands reports whether a stored stall identity is still the live
-// stall: the same order, still the primary stall, not ended by a later
-// claim of the order, and for a claim-failure stall still the same failure
-// run when the live stall is one (approved plan, flush: "Confirm the
-// referenced action still stands, not merely that the task exists"; first
-// review: "Match the exact task occurrence at digest flush").
-func stalledStands(stored, live string) bool {
-	parts := strings.Split(live, "|")
-	if len(parts) != 4 || parts[0] != "live-stall" {
-		return false
+// stallSummary is the digest line of a stall, from the stall reason the
+// next action states now.
+func stallSummary(stallReason string) string {
+	switch stallReason {
+	case "timed_out":
+		return "Work on the task stopped: the work order ran past its time limit."
+	case "automatic_recovery_exhausted":
+		return "Work on the task stopped: automatic recovery of the work order is used up."
+	case "retry_suppressed":
+		return "Work on the task stopped: automatic retries of the work order stopped."
+	case "unclaimable":
+		return "Work on the task stopped: no agent can claim the work order."
+	case "claim_failing":
+		return "Work on the task stopped: claims of the work order keep failing."
+	case "dispatch_failing":
+		return "Work on the task stopped: attempts at the work order keep failing."
 	}
-	order, eventID := parseStall(stored)
-	if order == "" || order != parts[1] {
-		return false
-	}
-	if eventID > 0 {
-		lastClaim, err := strconv.ParseInt(parts[2], 10, 64)
-		return err == nil && eventID > lastClaim
-	}
-	return parts[3] == "" || parts[3] == stored
+	return reasonSummary(ReasonStalled)
 }
 
 func (s *Router) afterDependencyOutcome(ctx context.Context, watched map[string]bool, collector *store.OccurrenceCollector, clock time.Time) {
@@ -1086,18 +1093,52 @@ func (s *Router) taskEvent(taskID string, state TaskState, reason, category, occ
 // next-action reads use it.
 type TrustedAuthors func(ctx context.Context, task core.Task) ([]string, error)
 
-// StoreTaskStates reads a task, its primary next action at now
-// (component-next-action) with the live trusted-author list, and the live
-// occurrence of its primary reason from its committed events, or from the
-// claim-failure record of a claim-failure stall.
+// NextActionInputs returns the options of the next-action read that the
+// hook's read before a write, its read after the write, and the digest flush
+// share: one place, so the three reads always use the same inputs. The
+// reader sets Now to the read's clock and CompactOnly, whose compact fields
+// are projected from the same input as a full read (component-next-action
+// invariant 15).
+type NextActionInputs func(ctx context.Context) store.NextActionOptions
+
+// InboxInputs are the inputs the product's own next-action reads pass that
+// decide a task's reason, order, and stall: the live trusted-author list, as
+// the inbox's statement read passes it, and no live-claimant view, which no
+// product read supplies today (store.NextActionOptions.LiveClaimants is set by
+// no caller). The inbox selects and counts its rows with a read for no caller
+// (store.ListCallerAttentionTaskPage, the attention count). The caller view
+// its statement read adds, Capabilities, CallerUserID, and the HTTP server's
+// last-known MergeReadiness peek, words the choices and details of the
+// statement and never changes its reason, order, or stall reason
+// (nextaction/choices.go, project.go:379), so a read made for no one before
+// routing passes none of it (review finding 2, round 3; operator answer of
+// 2026-12-08: notifications read a task with the same inputs the inbox
+// uses).
+func InboxInputs(trusted TrustedAuthors) NextActionInputs {
+	return func(context.Context) store.NextActionOptions {
+		return store.NextActionOptions{TrustedAuthors: trusted}
+	}
+}
+
+// StoreTaskStates is StoreTaskStatesWith the inbox inputs.
 func StoreTaskStates(st store.Store, trusted TrustedAuthors) TaskStateReader {
+	return StoreTaskStatesWith(st, InboxInputs(trusted))
+}
+
+// StoreTaskStatesWith reads a task, its primary next action at now
+// (component-next-action) with the given inputs, and the live occurrence of
+// its primary reason from its committed events. For a stall it reads the
+// order the task is stalled on, and the assignee as committed at any event.
+func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReader {
 	return func(ctx context.Context, taskID string, now time.Time) (TaskState, error) {
 		task, err := st.GetTask(ctx, taskID)
 		if err != nil {
 			return TaskState{}, err
 		}
 		ctx = store.WithWorkspace(ctx, task.Workspace)
-		action, err := store.ReadNextAction(ctx, st, taskID, store.NextActionOptions{Now: now.UTC(), CompactOnly: true, TrustedAuthors: trusted})
+		opts := inputs(ctx)
+		opts.Now, opts.CompactOnly = now.UTC(), true
+		action, err := store.ReadNextAction(ctx, st, taskID, opts)
 		if err != nil {
 			return TaskState{}, err
 		}
@@ -1117,25 +1158,7 @@ func StoreTaskStates(st store.Store, trusted TrustedAuthors) TaskStateReader {
 			return TaskState{}, err
 		}
 		if reason == ReasonStalled {
-			claimFailure := ""
-			if state.StallReason == "claim_failing" && state.OrderID != "" {
-				records, err := st.ListWorkOrderClaimFailures(ctx, []string{state.OrderID})
-				if err != nil {
-					return TaskState{}, err
-				}
-				for _, record := range records {
-					if record.WorkOrderID == state.OrderID {
-						claimFailure = ClaimFailureOccurrence(record)
-					}
-				}
-			}
-			lastClaim := int64(0)
-			for _, event := range events {
-				if event.Kind == "work_order.claimed" && event.JobID == state.OrderID && event.ID > lastClaim {
-					lastClaim = event.ID
-				}
-			}
-			state.Occurrence = liveStall(state.OrderID, lastClaim, claimFailure)
+			state.Occurrence = liveStall(state.OrderID)
 			current := state.Assignee
 			state.assigneeAt = func(opening int64) string { return assigneeAt(events, opening, current) }
 			return state, nil

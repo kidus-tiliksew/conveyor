@@ -531,3 +531,113 @@ func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
 		t.Fatalf("an unchanged stall notified again")
 	}
 }
+
+// The assignee case through the store-backed reader (review finding 2,
+// round 3; operator answer of 2026-12-08: notifications read a task with the
+// same inputs the inbox uses, so this case notifies nobody today and starts
+// to notify on the day the product supplies the live-claimant list). Each
+// write runs outside any task lock, so both reads do too.
+func TestStoreBackedAssigneeStallFollowsTheClaimantInput(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+	now := time.Now().UTC()
+	setup := func(t *testing.T) (store.Store, string) {
+		st := store.NewMemory()
+		task := core.Task{ID: "assigned", Workspace: "test", Repo: "app", Title: "Assigned", State: core.TaskRunning, NextStage: core.StageImplement, PolicyVersion: 1, CreatedAt: now}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal("create task failed")
+		}
+		job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal("create job failed")
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour)}); err != nil {
+			t.Fatal("create order failed")
+		}
+		for _, user := range []string{"here", "away"} {
+			if err := store.SetMemoryWorkspaceMember(st, "test", user, true); err != nil {
+				t.Fatal("add member failed")
+			}
+		}
+		return st, job.ID
+	}
+	assign := func(t *testing.T, service *notifications.Router, st store.Store, user string) {
+		taskops.InstallWatch(service.WatchTasks)
+		defer taskops.InstallWatch(nil)
+		if _, err := taskops.New(st).SetAssignee(ctx, "assigned", user); err != nil {
+			t.Fatalf("assign failed: %v", err)
+		}
+	}
+
+	// With the product's inputs no read projects an assignee outside a
+	// claimant view, so the committed assignment notifies nobody today.
+	st, _ := setup(t)
+	jobs := &jobRecorder{}
+	service := notificationService(st, &notifyStore{}, jobs)
+	assign(t, service, st, "away")
+	if len(jobs.forTask("assigned")) != 0 {
+		t.Fatalf("an assignment notified with the product's inputs")
+	}
+
+	// The same committed change, read with a live-claimant view supplied
+	// through the reader's inputs, turns the stall on and notifies once.
+	st, order := setup(t)
+	view := &nextaction.ClaimantView{UserIDs: []string{"here"}}
+	jobs = &jobRecorder{}
+	service = notificationService(st, &notifyStore{}, jobs)
+	service.Tasks = notifications.StoreTaskStatesWith(st, func(context.Context) store.NextActionOptions {
+		return store.NextActionOptions{LiveClaimants: view}
+	})
+	assign(t, service, st, "here")
+	if len(jobs.forTask("assigned")) != 0 {
+		t.Fatalf("an assignment to a live claimant notified")
+	}
+	assign(t, service, st, "away")
+	emails := jobs.forTask("assigned")
+	if len(emails) != 1 || !strings.Contains(emails[0].key, ":stalled:stall-"+order+"-event-") {
+		t.Fatalf("stall emails after an assignment outside the claimant view = %d, want 1", len(emails))
+	}
+	// The caller view the inbox's statement read adds (the caller's
+	// capabilities and user ID, and the merge-readiness peek) changes no
+	// part of what the hook and the flush read: the reason, the order, and
+	// the stall reason.
+	hookOpts := store.NextActionOptions{Now: now, CompactOnly: true, LiveClaimants: view}
+	inboxOpts := store.NextActionOptions{Now: now, LiveClaimants: view, CallerUserID: "op",
+		Capabilities: map[core.Capability]bool{core.CapabilityOperateGates: true, core.CapabilityConfirmDocuments: true, core.CapabilityRecoverWork: true},
+		MergeReadiness: func(context.Context, core.Task) *nextaction.MergeReadiness {
+			return &nextaction.MergeReadiness{State: "ready", Summary: "ready"}
+		}}
+	fromHook, err := store.ReadNextAction(ctx, st, "assigned", hookOpts)
+	if err != nil {
+		t.Fatal("hook read failed")
+	}
+	fromInbox, err := store.ReadNextAction(ctx, st, "assigned", inboxOpts)
+	if err != nil {
+		t.Fatal("inbox read failed")
+	}
+	if fromHook.Kind != nextaction.KindStalled || fromHook.Kind != fromInbox.Kind || fromHook.Details.StallReason != fromInbox.Details.StallReason ||
+		fromHook.CurrentOrder == nil || fromInbox.CurrentOrder == nil || fromHook.CurrentOrder.ID != fromInbox.CurrentOrder.ID {
+		t.Fatalf("the inbox's caller view changed the reason, order, or stall reason")
+	}
+
+	// A change of claimant availability alone commits no write and sends
+	// nothing; a later write that commits an unrelated event finds the task
+	// already stalled before it, and sends nothing either.
+	st, _ = setup(t)
+	jobs = &jobRecorder{}
+	service = notificationService(st, &notifyStore{}, jobs)
+	view = &nextaction.ClaimantView{UserIDs: []string{"here"}}
+	service.Tasks = notifications.StoreTaskStatesWith(st, func(context.Context) store.NextActionOptions {
+		return store.NextActionOptions{LiveClaimants: view}
+	})
+	assign(t, service, st, "here")
+	view.UserIDs = nil
+	watched, done := service.WatchTasks(ctx, "assigned")
+	err = st.AppendEvent(watched, core.Event{TaskID: "assigned", Kind: "task.note", Payload: core.JSONPayload(map[string]any{})})
+	done(err)
+	if err != nil {
+		t.Fatal("append failed")
+	}
+	if len(jobs.forTask("assigned")) != 0 {
+		t.Fatalf("a change of claimant availability notified")
+	}
+}

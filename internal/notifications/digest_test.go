@@ -413,9 +413,8 @@ func TestStoreSubjectsTable(t *testing.T) {
 		{"parked task recovered and parked again", subjectReader{reason: ReasonParked, occurrence: "event-12"}, taskEntry(ReasonParked), false},
 		{"task no longer exists", subjectReader{missingTask: true}, taskEntry(ReasonParked), false},
 		{"a key with no occurrence", subjectReader{reason: "plan_approval", occurrence: "event-3"}, noOccurrence, false},
-		{"task still stalled on the stored order", subjectReader{reason: ReasonStalled, occurrence: liveStall("o1", 2, "")}, stallEntry, true},
-		{"the stalled order was claimed since the opening", subjectReader{reason: ReasonStalled, occurrence: liveStall("o1", 9, "")}, stallEntry, false},
-		{"task stalled on another order", subjectReader{reason: ReasonStalled, occurrence: liveStall("o2", 0, "")}, stallEntry, false},
+		{"task still stalled on the stored order", subjectReader{reason: ReasonStalled, occurrence: liveStall("o1")}, stallEntry, true},
+		{"task stalled on another order", subjectReader{reason: ReasonStalled, occurrence: liveStall("o2")}, stallEntry, false},
 		{"task no longer stalled", subjectReader{reason: "working"}, stallEntry, false},
 		{"pending requirement", subjectReader{requirement: core.RequirementVersion{}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, true},
 		{"confirmed requirement", subjectReader{requirement: core.RequirementVersion{Confirmed: true}}, store.NotificationDigestEntry{SubjectType: SubjectRequirement, SubjectID: VersionedSubject("req-1", 2)}, false},
@@ -446,5 +445,100 @@ func TestStoreSubjectsTable(t *testing.T) {
 	failing := StoreSubjects(subjectReader{err: errors.New("read failed")}, nil, nil)
 	if _, err := failing(t.Context(), store.NotificationDigestEntry{SubjectType: SubjectDecision, SubjectID: "DEC-1"}); err == nil {
 		t.Fatalf("a read error read as a closed subject")
+	}
+}
+
+// stallEntryAt is a stored stalled entry of task t1 in workspace alpha.
+func stallEntryAt(id, occurrence string, created, due time.Time) store.NotificationDigestEntry {
+	return store.NotificationDigestEntry{ID: id, UserID: "op", WorkspaceID: "alpha", Category: CategoryFailures,
+		SourceEventKey: "alpha:" + TaskEventKey("t1", ReasonStalled, occurrence), SubjectType: SubjectTask, SubjectID: "t1",
+		Title: "Stored title " + id, Summary: "Stored summary " + id, CreatedAt: created, DeliverAfter: due}
+}
+
+// The digest shows a task stalled now once, on the work order it is stalled
+// on now, described by its current stall; older entries for that order fold
+// into the line, and entries for an order no longer stalled are dropped.
+// Every loaded entry is marked delivered (operator decision of 2026-12-08
+// 05:40:56Z; review finding 1, round 3: "Test both replacements and a
+// continuous stall across a task state change. Verify that only the live
+// entry reaches the rendered digest"; approved plan, flush: "mark every
+// loaded row delivered in one conditional store call, including excluded
+// rows").
+func TestFlushDigestFoldsStallsIntoTheCurrentStall(t *testing.T) {
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	first := StallOccurrence("o-1", 3)
+	later := StallOccurrence("o-1", 9)
+	run := ClaimFailureOccurrence(core.WorkOrderClaimFailure{WorkOrderID: "o-1", FirstFailedAt: due.Add(-5 * time.Hour)})
+	stalled := func(order, reason string) TaskState {
+		return TaskState{Workspace: "alpha", Title: "Live title", State: core.TaskRunning, Reason: ReasonStalled, OrderID: order, StallReason: reason}
+	}
+	cases := []struct {
+		label       string
+		entries     []store.NotificationDigestEntry
+		live        TaskState
+		wantSummary string
+	}{
+		{"a stall that ended without a claim, and a later stall of the same order",
+			[]store.NotificationDigestEntry{stallEntryAt("s1", first, due.Add(-3*time.Hour), due), stallEntryAt("s2", later, due.Add(-time.Hour), due)},
+			stalled("o-1", "unclaimable"), stallSummary("unclaimable")},
+		{"claim failures, a successful claim, then a timeout of the same order",
+			[]store.NotificationDigestEntry{stallEntryAt("c1", run, due.Add(-4*time.Hour), due), stallEntryAt("s3", StallOccurrence("o-1", 12), due.Add(-time.Hour), due)},
+			stalled("o-1", "timed_out"), stallSummary("timed_out")},
+		{"an old claim-failure entry alone, the order now timed out",
+			[]store.NotificationDigestEntry{stallEntryAt("c2", run, due.Add(-4*time.Hour), due)},
+			stalled("o-1", "timed_out"), stallSummary("timed_out")},
+		{"a continuous stall across a task state change",
+			[]store.NotificationDigestEntry{stallEntryAt("s4", first, due.Add(-2*time.Hour), due)},
+			stalled("o-1", "dispatch_failing"), stallSummary("dispatch_failing")},
+		{"the order is no longer stalled",
+			[]store.NotificationDigestEntry{stallEntryAt("s5", first, due.Add(-2*time.Hour), due), stallEntryAt("s6", later, due.Add(-time.Hour), due)},
+			TaskState{Workspace: "alpha", Title: "Live title", State: core.TaskRunning, Reason: "working"}, ""},
+		{"stalled now on another order",
+			[]store.NotificationDigestEntry{stallEntryAt("s7", first, due.Add(-2*time.Hour), due)},
+			stalled("o-2", "timed_out"), ""},
+	}
+	for _, c := range cases {
+		f := newDigestFixture(t)
+		f.st.entries = append(f.st.entries, c.entries...)
+		f.entry("other", "alpha", CategoryFeedback, SubjectFeedbackReport, "rpt-1", due)
+		f.open["rpt-1"] = true
+		reads := 0
+		f.service.Tasks = func(_ context.Context, taskID string, _ time.Time) (TaskState, error) {
+			reads++
+			if taskID != "t1" {
+				return TaskState{}, store.ErrNotFound
+			}
+			return c.live, nil
+		}
+		if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+			t.Fatalf("%s: flush returned an error", c.label)
+		}
+		if len(f.delivered()) != len(c.entries)+1 {
+			t.Errorf("%s: delivered %d of %d loaded entries", c.label, len(f.delivered()), len(c.entries)+1)
+		}
+		if reads != 1 {
+			t.Errorf("%s: task reads = %d, want one per task", c.label, reads)
+		}
+		emails := f.q.ofKind("email_send")
+		if len(emails) != 1 {
+			t.Fatalf("%s: digests = %d, want 1", c.label, len(emails))
+		}
+		text := emails[0].args.(queue.EmailSendArgs).Text
+		if strings.Contains(text, "Stored title") || strings.Contains(text, "Stored summary") {
+			t.Errorf("%s: a stored stall title or summary reached the digest", c.label)
+		}
+		want := 0
+		if c.wantSummary != "" {
+			want = 1
+		}
+		if got := strings.Count(text, "- Live title: "); got != want {
+			t.Errorf("%s: stalled lines = %d, want %d", c.label, got, want)
+		}
+		if c.wantSummary != "" && !strings.Contains(text, "- Live title: "+c.wantSummary) {
+			t.Errorf("%s: the line does not describe the current stall", c.label)
+		}
+		if !strings.Contains(text, "Title other") {
+			t.Errorf("%s: another entry was lost", c.label)
+		}
 	}
 }

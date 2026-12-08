@@ -90,7 +90,7 @@ func (s *Router) FlushDigest(ctx context.Context, workspaceID string, args queue
 	if len(entries) == 0 {
 		return nil
 	}
-	qualifying, err := s.qualifying(ctx, args.UserID, entries)
+	qualifying, stalls, err := s.qualifying(ctx, args.UserID, entries, now)
 	if err != nil {
 		return errDigestRead
 	}
@@ -112,6 +112,7 @@ func (s *Router) FlushDigest(ctx context.Context, workspaceID string, args queue
 			selected = append(selected, entry)
 		}
 	}
+	selected = foldStalls(selected, stalls)
 	if len(selected) == 0 {
 		return nil
 	}
@@ -148,26 +149,57 @@ var errDigestRead = errors.New("notification digest: a read before the send fail
 // opened, whether or not that later wait has an entry of its own (approved
 // plan: "preserve the specific gate/order/head/proposal occurrence so
 // digest pruning never treats a later, unrelated wait as the original").
-func (s *Router) qualifying(ctx context.Context, userID string, entries []store.NotificationDigestEntry) (map[string]bool, error) {
+//
+// A stalled entry stands while the task is stalled now on the entry's work
+// order. Its live stall is read once per task, before the entries are
+// marked, and returned with the entry, so the digest line can describe the
+// current stall (stallLine; operator decision of 2026-12-08 05:40:56Z).
+func (s *Router) qualifying(ctx context.Context, userID string, entries []store.NotificationDigestEntry, now time.Time) (map[string]bool, map[string]stallLine, error) {
 	visible := map[string]bool{}
 	out := map[string]bool{}
+	stalls := map[string]stallLine{}
+	live := map[string]*stallLine{}
 	for _, entry := range entries {
 		allowed, seen := visible[entry.WorkspaceID]
 		if !seen {
 			var err error
 			allowed, err = s.canView(store.WithWorkspace(ctx, entry.WorkspaceID), userID, entry.WorkspaceID)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			visible[entry.WorkspaceID] = allowed
 		}
 		if !allowed {
 			continue
 		}
+		if order := stalledEntryOrder(entry); order != "" && s.Tasks != nil {
+			key := entry.WorkspaceID + "\x00" + entry.SubjectID
+			line, read := live[key]
+			if !read {
+				state, err := s.Tasks(store.WithWorkspace(ctx, entry.WorkspaceID), entry.SubjectID, now)
+				switch {
+				case errors.Is(err, store.ErrNotFound):
+				case err != nil:
+					return nil, nil, err
+				default:
+					if reason, _, ok := taskReason(state); ok && reason == ReasonStalled && state.OrderID != "" {
+						line = &stallLine{orderID: state.OrderID, title: state.Title, summary: stallSummary(state.StallReason)}
+					}
+				}
+				live[key] = line
+			}
+			if line == nil || line.orderID != order {
+				// No longer stalled, or stalled on another order: dropped.
+				continue
+			}
+			out[entry.ID] = true
+			stalls[entry.ID] = *line
+			continue
+		}
 		if actionRequired(entry.Category) && s.Subjects != nil {
 			open, err := s.Subjects(store.WithWorkspace(ctx, entry.WorkspaceID), entry)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if !open {
 				continue
@@ -175,7 +207,69 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 		}
 		out[entry.ID] = true
 	}
-	return out, nil
+	return out, stalls, nil
+}
+
+// stallLine is a task's current stall as a digest line shows it: the order it
+// is stalled on, the task's title now, and the summary of the stall reason
+// now.
+type stallLine struct {
+	orderID, title, summary string
+}
+
+// stalledEntryOrder returns the work order a stalled task entry names, or
+// empty for any other entry.
+func stalledEntryOrder(entry store.NotificationDigestEntry) string {
+	reason, occurrence, ok := taskOccurrenceOf(entry)
+	if !ok || reason != ReasonStalled {
+		return ""
+	}
+	return stalledOrderOf(occurrence)
+}
+
+// foldStalls keeps one line per stalled task: of the selected entries for a
+// task stalled now, the newest one, with the title and summary of the
+// current stall in place of the stored ones. The other entries of that task
+// were marked delivered with every loaded entry and are not shown (operator
+// decision of 2026-12-08 05:40:56Z: "At send time the digest shows a
+// stalled task once, if it is stalled now on that work order, described by
+// its current stall. Older entries for the same order fold into that one
+// line ... Nothing new is stored").
+func foldStalls(selected []store.NotificationDigestEntry, stalls map[string]stallLine) []store.NotificationDigestEntry {
+	keep := map[string]int{}
+	for i, entry := range selected {
+		if _, stalled := stalls[entry.ID]; !stalled {
+			continue
+		}
+		key := entry.WorkspaceID + "\x00" + entry.SubjectID
+		if j, seen := keep[key]; !seen || newerEntry(entry, selected[j]) {
+			keep[key] = i
+		}
+	}
+	out := make([]store.NotificationDigestEntry, 0, len(selected))
+	for i, entry := range selected {
+		line, stalled := stalls[entry.ID]
+		if !stalled {
+			out = append(out, entry)
+			continue
+		}
+		if keep[entry.WorkspaceID+"\x00"+entry.SubjectID] != i {
+			continue
+		}
+		if line.title != "" {
+			entry.Title = line.title
+		}
+		entry.Summary = line.summary
+		out = append(out, entry)
+	}
+	return out
+}
+
+func newerEntry(a, b store.NotificationDigestEntry) bool {
+	if !a.CreatedAt.Equal(b.CreatedAt) {
+		return a.CreatedAt.After(b.CreatedAt)
+	}
+	return a.ID > b.ID
 }
 
 // TaskEventKey is the occurrence key of a task reason: the task, the reason,
@@ -244,10 +338,10 @@ func subjectOpen(ctx context.Context, reader SubjectReader, task TaskOccurrence,
 			return false, err
 		}
 		if wantReason == ReasonStalled {
-			// A stall's identity names the write that turned it on, which a
-			// later read cannot recompute, so a stored stall stands while
-			// the task is still stalled on the stored order and no claim of
-			// that order ended the stall since its opening (stalledStands).
+			// A stored stall stands while the task is stalled now on the
+			// stored work order (stalledStands). The flush itself reads the
+			// live stall and folds a task's stall entries into one line;
+			// this check serves a router with no task reader.
 			return reason == ReasonStalled && stalledStands(wantOccurrence, occurrence), nil
 		}
 		return reason == wantReason && occurrence == wantOccurrence, nil

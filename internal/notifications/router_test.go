@@ -617,28 +617,22 @@ func TestWatchTasksStallBeforeReadPrecedesTheLock(t *testing.T) {
 	}
 }
 
-// Digest pruning keeps a stored stall while the task is still stalled on the
-// stored order and no claim of that order ended it since the opening, and a
-// claim-failure stall while its live run is the stored one (approved plan,
-// flush: "Confirm the referenced action still stands, not merely that the
-// task exists").
+// A stored stall entry stands while the task is stalled now on the entry's
+// work order, with no claim cut-off and no failure-run match (operator
+// decision of 2026-12-08 05:40:56Z: "if it is stalled now on that work
+// order").
 func TestStalledStandsTable(t *testing.T) {
 	run := ClaimFailureOccurrence(core.WorkOrderClaimFailure{WorkOrderID: "o-1", FirstFailedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)})
-	other := ClaimFailureOccurrence(core.WorkOrderClaimFailure{WorkOrderID: "o-1", FirstFailedAt: time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)})
 	cases := []struct {
 		label  string
 		stored string
 		live   string
 		want   bool
 	}{
-		{"same order, opened after the last claim", StallOccurrence("o-1", 9), liveStall("o-1", 4, ""), true},
-		{"a task state change leaves the stall standing", StallOccurrence("o-1", 9), liveStall("o-1", 0, ""), true},
-		{"a claim after the opening ended that stall", StallOccurrence("o-1", 9), liveStall("o-1", 12, ""), false},
-		{"another order's stall", StallOccurrence("o-1", 9), liveStall("o-2", 0, ""), false},
-		{"the same claim-failure run", run, liveStall("o-1", 0, run), true},
-		{"a later claim-failure run", run, liveStall("o-1", 0, other), false},
-		{"a claim-failure stall whose live reason changed on the order", run, liveStall("o-1", 0, ""), true},
-		{"an identity of no stall form", "event-9", liveStall("o-1", 0, ""), false},
+		{"stalled now on the stored order", StallOccurrence("o-1", 9), liveStall("o-1"), true},
+		{"a claim-failure entry of the order stalled now for another reason", run, liveStall("o-1"), true},
+		{"another order's stall", StallOccurrence("o-1", 9), liveStall("o-2"), false},
+		{"an identity of no stall form", "event-9", liveStall("o-1"), false},
 		{"no live stall", StallOccurrence("o-1", 9), "event-3", false},
 	}
 	for _, c := range cases {
