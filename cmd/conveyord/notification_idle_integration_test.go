@@ -129,6 +129,7 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 		Logf: func(string, ...any) {},
 	})
 	runtime.Register(*digest)
+	startFrom := databaseNow(t, admin)
 	if err = runtime.Start(context.Background()); err != nil {
 		t.Fatal("start the runtime failed")
 	}
@@ -139,9 +140,11 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 	})
 
 	// Idle with no digest entry: no connection of the store starts a
-	// statement, and the notification service makes no call.
-	time.Sleep(500 * time.Millisecond)
-	idleFrom := databaseNow(t, admin)
+	// statement, and the notification service makes no call. The window
+	// opens once the runtime's startup reads are over, as the database
+	// itself shows them (awaitQuiet), not after a fixed wait (CodeRabbit
+	// thread on this file).
+	idleFrom := awaitQuiet(t, admin, application, startFrom)
 	time.Sleep(2 * time.Second)
 	if got := statementsSince(t, admin, application, idleFrom); got != 0 {
 		t.Fatalf("the idle store started %d statements with no digest pending, want 0", got)
@@ -160,6 +163,7 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 		t.Fatal("insert the digest entry failed")
 	}
 	args := queue.NotificationDigestArgs{WorkspaceID: workspace, UserID: owner.ID, WindowKey: "integration@" + due.Format(time.RFC3339Nano), DeliverAfter: due}
+	enqueueFrom := databaseNow(t, admin)
 	if inserted, enqueueErr := logqueue.EnqueueAt(ctx, st.Log(), workspace, args.Kind(), args.UniqueKey(), args, 5, now, due); enqueueErr != nil || !inserted {
 		t.Fatal("schedule the digest job failed")
 	}
@@ -167,10 +171,9 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 	// From the end of the enqueue's own catch-up until shortly before the
 	// deadline, no connection of the store starts a statement and the
 	// service makes no call. The catch-up is over when the deadline alarm
-	// targets the job's time: the alarm reads the new target from the index
-	// that the catch-up's last read folded, with no statement of its own
-	// (logqueue alarmLoop), so this barrier is observed, not slept
-	// (CodeRabbit thread on this file).
+	// targets the job's time, which shows the job was folded, and the
+	// store's connections have gone quiet since the enqueue, which shows no
+	// further tail read of that catch-up is still to come (awaitQuiet).
 	caughtUp := time.Now().Add(3 * time.Second)
 	for {
 		if target, armed := runtime.AlarmTarget(workspace); armed && target.Sub(due).Abs() < time.Millisecond {
@@ -181,7 +184,8 @@ func TestNotificationDigestQuietIdleIntegration(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	waitFrom := databaseNow(t, admin)
+	waitFrom := awaitQuiet(t, admin, application, enqueueFrom)
+
 	time.Sleep(time.Until(due.Add(-300 * time.Millisecond)))
 	if got := statementsSince(t, admin, application, waitFrom); got != 0 {
 		t.Fatalf("the store started %d statements while the digest waited, want 0", got)
@@ -222,6 +226,51 @@ func databaseNow(t *testing.T, admin *pgxpool.Pool) time.Time {
 		t.Fatal("read the database clock failed")
 	}
 	return now
+}
+
+// awaitQuiet is the barrier before an idle window, observed in the database
+// itself: it waits until at least one statement of the store's connections
+// started after since, then until those connections show no statement in
+// flight and no newer statement start across quietReads consecutive reads
+// quietEvery apart, and returns the database clock at that point. It polls
+// within a bound and never waits a fixed time for work to finish. A runtime
+// that kept polling more often than the quiet span would never reach the
+// barrier, so the test fails at the bound; one that polls less often reaches
+// it and is caught by the window that follows. So the barrier cannot hide a
+// poll that the window would otherwise see.
+func awaitQuiet(t *testing.T, admin *pgxpool.Pool, application string, since time.Time) time.Time {
+	t.Helper()
+	const (
+		quietReads = 5
+		quietEvery = 100 * time.Millisecond
+	)
+	bound := time.Now().Add(10 * time.Second)
+	var last time.Time
+	stable := 0
+	for {
+		var active int
+		var latest *time.Time
+		if err := admin.QueryRow(t.Context(), `SELECT count(*) FILTER (WHERE state = 'active'), max(query_start)
+			FROM pg_stat_activity WHERE left(application_name, length($1)) = $1`, application).Scan(&active, &latest); err != nil {
+			t.Fatal("read pg_stat_activity failed")
+		}
+		switch {
+		case latest == nil || !latest.After(since) || active > 0 || !latest.Equal(last):
+			stable = 0
+		default:
+			stable++
+		}
+		if latest != nil {
+			last = *latest
+		}
+		if stable >= quietReads {
+			return databaseNow(t, admin)
+		}
+		if time.Now().After(bound) {
+			t.Fatal("the store's connections did not go quiet")
+		}
+		time.Sleep(quietEvery)
+	}
 }
 
 // statementsSince counts the store's connections, by application_name, that
