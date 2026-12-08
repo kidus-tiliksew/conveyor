@@ -164,9 +164,10 @@ type TaskState struct {
 	// StallByClock is true when the task is stalled on OrderID only because
 	// the read projects the clock onto stored state that no write changed: a
 	// claimed order past its execution deadline or lease
-	// (store.ProjectWorkOrderAt), or a timed-out order whose scheduled
-	// automatic recovery came due. A stall that a write already stored is
-	// not by the clock.
+	// (store.ProjectWorkOrderAt), or an order, timed out or queued, whose
+	// scheduled automatic recovery came due: the stall walk skips an order
+	// while that recovery is still ahead. A stall that a write already stored
+	// is not by the clock.
 	StallByClock bool
 	// assigneeAt, when set, returns the assignee as committed at a task
 	// event, for an occurrence whose opening event the reader does not know
@@ -995,8 +996,8 @@ func (s *Router) afterStall(ctx context.Context, taskID string, after TaskState,
 // onto stored state: an execution timeout and a claim expiry, which the
 // order read projects from a claimed order past its deadline or lease
 // (store.ProjectWorkOrderAt), and an automatic recovery's exhaustion, whose
-// timed-out order the projection shows as stalled once its scheduled
-// recovery comes due. The store commits each one only when the stored order
+// order, timed out or queued, the projection shows as stalled once its
+// scheduled recovery comes due. The store commits each one only when the stored order
 // changes, so an unchanged pass commits none.
 var clockStallKinds = []string{"work_order.timed_out", "work_order.expired", "work_order.recovery_exhausted"}
 

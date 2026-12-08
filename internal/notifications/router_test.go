@@ -697,3 +697,56 @@ func TestStalledStandsTable(t *testing.T) {
 		t.Errorf("the order of a stall identity did not read back")
 	}
 }
+
+// A stall from repeated failed claims has no event to read the assignee
+// from, so the "assigned to me" filter uses the assignee read right after the
+// failure is saved (operator decision of 2026-12-08 07:35:35Z: "Accept the
+// gap, as your decision. For a stall from repeated failed claims only, the
+// "assigned to me" filter uses the assignee read right after the failure is
+// saved."). A reassignment that lands between the failure write and that
+// read moves the notice to the new assignee for a person with
+// assigned_to_me, and a person with all is notified either way.
+func TestClaimFailureStallAssigneeIsReadAfterTheFailure(t *testing.T) {
+	record := core.WorkOrderClaimFailure{WorkOrderID: "o1", FirstFailedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)}
+	occurrence := ClaimFailureOccurrence(record)
+	cases := []struct {
+		label string
+		scope string
+		wantA bool
+		wantB bool
+	}{
+		{"assigned_to_me", ScopeAssignedToMe, false, true},
+		{"all", ScopeAll, true, true},
+	}
+	for _, c := range cases {
+		service, q, tasks := newWatchFixture(t)
+		st := service.Store.(*fakeStore)
+		st.member("ws", "usr_a", "a@example.test", core.WorkspaceRoleOperator)
+		st.member("ws", "usr_b", "b@example.test", core.WorkspaceRoleOperator)
+		st.prefs["op"] = savedPrefs(allModes(ModeOff), ScopeAll, nil)
+		st.prefs["usr_a"] = savedPrefs(allModes(ModeImmediate), c.scope, nil)
+		st.prefs["usr_b"] = savedPrefs(allModes(ModeImmediate), c.scope, nil)
+		before := live("queued", "")
+		before.Assignee = "usr_a"
+		after := live("stalled", "")
+		after.OrderID, after.StallReason = "o1", "claim_failing"
+		// The reassignment from usr_a to usr_b landed after the failure was
+		// saved and before the hook's read.
+		after.Assignee = "usr_b"
+		tasks.before["t1"], tasks.after["t1"] = before, after
+		ctx, done := service.WatchTasks(t.Context(), "t1")
+		NoteOpening(ctx, "t1", occurrence)
+		done(nil)
+		got := map[string]bool{}
+		for _, job := range q.ofKind("email_send") {
+			for _, user := range []string{"usr_a", "usr_b"} {
+				if strings.HasSuffix(job.key, ":"+user) {
+					got[user] = true
+				}
+			}
+		}
+		if got["usr_a"] != c.wantA || got["usr_b"] != c.wantB {
+			t.Errorf("%s: emailed usr_a=%v usr_b=%v, want %v %v", c.label, got["usr_a"], got["usr_b"], c.wantA, c.wantB)
+		}
+	}
+}
