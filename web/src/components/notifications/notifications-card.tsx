@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell } from 'lucide-react'
-import { type ReactNode, useId, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   fetchNotificationPreferences,
   maxDigestUTCHour,
@@ -38,7 +38,7 @@ import { Select } from '../ui/input'
 type FieldKey = string
 type FieldValue = string | number | null
 type Draft = { base: NotificationPreferences; edits: Map<FieldKey, FieldValue> }
-type Sent = { id: number; update: NotificationPreferencesUpdate; version: number }
+type Sent = { id: number; update: NotificationPreferencesUpdate; version: number; session: unknown }
 type Status = { text: string; failed: boolean } | null
 // The read that follows a 412. Only a read that started after the refusal,
 // is not older than S, and answers a version past the refused one unlocks
@@ -144,43 +144,85 @@ function keepHighest(cached: unknown, next: unknown) {
   return newer(cached as NotificationPreferences | undefined, next as NotificationPreferences)
 }
 
+const readErrorMessage =
+  'Conveyor could not read your notification settings. The form shows the last settings that Conveyor read.'
+
 export function NotificationsCard() {
   const id = useId()
   const queryClient = useQueryClient()
   const queryKey = notificationPreferencesQueryKey()
+  // The query object of this key stands for the sign-in session that reads
+  // it. Sign-out and sign-in clear the whole cache, which removes this object,
+  // so a request that started under another object belongs to an earlier
+  // session and publishes nothing (the plan: "rely on the existing session
+  // cache clear on sign-out"; component-web-dashboard invariant 25, own
+  // account).
+  const cacheSession = () => queryClient.getQueryCache().find({ queryKey, exact: true })
+  // A query read clears the read error only when its answer is usable: not
+  // older than S. An older answer still ends the fetch as a success, so the
+  // query alone cannot tell (the plan's Controls: "after an unresolved read
+  // error").
+  const usableRead = useRef<() => void>(() => {})
   const query = useQuery({
     queryKey,
-    queryFn: ({ signal }) => fetchNotificationPreferences(signal),
+    queryFn: async ({ signal }) => {
+      const read = await fetchNotificationPreferences(signal)
+      const cached = queryClient.getQueryData<NotificationPreferences>(queryKey)
+      if (!cached || read.version >= cached.version) usableRead.current()
+      return read
+    },
     structuralSharing: keepHighest,
   })
   const server = query.data ?? null
   const [draft, setDraft] = useState<Draft | null>(null)
   const [conflict, setConflict] = useState<Conflict | null>(null)
   const [needsRead, setNeedsRead] = useState<string | null>(null)
+  // The unresolved read error. A failed query read or direct GET sets it.
+  // Only a usable read clears it, and Discard changes leaves it, so Save
+  // stays locked and Read settings again stays until a read succeeds.
+  const [readError, setReadError] = useState<string | null>(() => (query.isError ? readErrorMessage : null))
   const [invalid, setInvalid] = useState<string | null>(null)
   const [status, setStatus] = useState<Status>(null)
   const [reading, setReading] = useState(false)
   const activeSave = useRef(0)
   const conflictRead = useRef(0)
+  const readAbort = useRef<AbortController | null>(null)
+  usableRead.current = () => setReadError(null)
+
+  useEffect(() => {
+    if (query.isError && query.errorUpdatedAt > 0) setReadError(readErrorMessage)
+  }, [query.isError, query.errorUpdatedAt])
+
+  // A direct GET that the card no longer shows stops when the card unmounts
+  // (the plan: "Pass the query abort signal into GET").
+  useEffect(() => () => readAbort.current?.abort(), [])
 
   // One GET that starts now, after any GET in flight is cancelled, so it
   // never is a read that began before a refusal. It returns the projection
   // that this GET answered, or null when it failed. An answer with a lower
   // version than S goes nowhere: it does not enter the cache and clears no
-  // read error.
+  // read error. An answer or failure that arrives after the session's cache
+  // was cleared, or after the card unmounted, publishes nothing.
   const freshRead = async () => {
+    const session = cacheSession()
+    const controller = new AbortController()
+    readAbort.current = controller
     setReading(true)
     try {
       await queryClient.cancelQueries({ queryKey, exact: true })
-      const read = await fetchNotificationPreferences()
+      const read = await fetchNotificationPreferences(controller.signal)
+      if (controller.signal.aborted || cacheSession() !== session) return null
       const cached = queryClient.getQueryData<NotificationPreferences>(queryKey)
       if (!cached || read.version >= cached.version) {
         queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, read))
+        setReadError(null)
       }
       return { read, current: cached }
     } catch {
+      if (!controller.signal.aborted && cacheSession() === session) setReadError(readErrorMessage)
       return null
     } finally {
+      if (readAbort.current === controller) readAbort.current = null
       setReading(false)
     }
   }
@@ -219,10 +261,12 @@ export function NotificationsCard() {
     retry: false,
     mutationFn: (sent: Sent) => saveNotificationPreferences(sent.update, sent.version),
     onSuccess: async (saved, sent) => {
-      if (sent.id !== activeSave.current) return
+      // A reply from an earlier session never enters this session's cache.
+      if (sent.id !== activeSave.current || cacheSession() !== sent.session) return
       // A GET that started before the save can answer the older set. Cancel
       // it before the saved set goes in the cache.
       await queryClient.cancelQueries({ queryKey, exact: true })
+      if (cacheSession() !== sent.session) return
       queryClient.setQueryData<NotificationPreferences>(queryKey, (current) => newer(current, saved))
       setDraft(null)
       setConflict(null)
@@ -230,7 +274,7 @@ export function NotificationsCard() {
       setStatus({ text: 'Your notification settings are saved.', failed: false })
     },
     onError: (cause, sent) => {
-      if (sent.id !== activeSave.current) return
+      if (sent.id !== activeSave.current || cacheSession() !== sent.session) return
       const refused = cause instanceof NotificationPreferencesError ? cause : null
       const message = cause instanceof Error ? cause.message : 'Conveyor could not save your notification settings.'
       switch (refused?.status) {
@@ -254,7 +298,7 @@ export function NotificationsCard() {
   })
 
   const busy = save.isPending
-  const readFailed = query.isError
+  const readFailed = readError !== null
   const base = draft?.base ?? server
   const edits = draft?.edits ?? new Map<FieldKey, FieldValue>()
   const shown = (key: FieldKey) => (server ? editedValue(server, edits, key) : null)
@@ -333,7 +377,7 @@ export function NotificationsCard() {
 
   const submit = () => {
     if (saveDisabled) return
-    const sent: Sent = { id: activeSave.current + 1, update, version: server.version }
+    const sent: Sent = { id: activeSave.current + 1, update, version: server.version, session: cacheSession() }
     activeSave.current = sent.id
     setStatus(null)
     save.mutate(sent)
@@ -418,10 +462,8 @@ export function NotificationsCard() {
 
       {(readFailed || needsRead) && (!conflict || conflict.read === 'ready') && (
         <div className="space-y-2" role="alert">
-          <p className="text-sm text-failure">
-            {needsRead ??
-              'Conveyor could not read your notification settings. The form shows the last settings that Conveyor read.'}
-          </p>
+          {needsRead && <p className="text-sm text-failure">{needsRead}</p>}
+          {readError && <p className="text-sm text-failure">{readError}</p>}
           <Button
             type="button"
             variant="secondary"

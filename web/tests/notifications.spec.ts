@@ -74,14 +74,17 @@ async function serveNotifications(page: Page, current: Projection) {
       if (state.failReads) return route.fulfill({ status: 500, json: { error: 'internal' } })
       const reply = state.gets.shift()
       await reply?.wait
-      await route.fulfill(reply ? { status: reply.status, json: reply.json } : { json: state.current })
+      // A request that the page aborted cannot be fulfilled any more.
+      await route
+        .fulfill(reply ? { status: reply.status, json: reply.json } : { json: state.current })
+        .catch(() => undefined)
       state.served++
       return
     }
     state.sent.push(request)
     const reply = state.puts.shift() ?? { status: 500, json: { error: 'unexpected' } }
     await reply.wait
-    return route.fulfill({ status: reply.status, json: reply.json })
+    return route.fulfill({ status: reply.status, json: reply.json }).catch(() => undefined)
   })
   return state
 }
@@ -101,6 +104,19 @@ async function backgroundRead(page: Page) {
 
 const primaryLink = (page: Page, name: string) =>
   page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name, exact: true })
+
+const readErrorText =
+  'Conveyor could not read your notification settings. The form shows the last settings that Conveyor read.'
+
+/** Signs out from the shell and signs in again with a password in the same page, then opens Settings. */
+async function switchAccount(page: Page) {
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  const signIn = page.getByRole('form', { name: 'Password sign-in' })
+  await signIn.getByLabel('Email address').fill('next@example.test')
+  await signIn.getByLabel('Password').fill('a synthetic password')
+  await signIn.getByRole('button', { name: 'Sign in' }).click()
+  await primaryLink(page, 'Settings').click()
+}
 
 test('shows saved, never saved, mail off, and no workspace states', async ({ page }) => {
   const cases = [
@@ -340,6 +356,67 @@ test('saves the whole set with the read version and keeps the draft through refu
   await field(page, 'Completions').selectOption('digest')
   await expect(saveButton(page)).toBeEnabled()
   expect(state.getCount).toBe(readsBefore)
+
+  // A failed read after a 428 is a read error, not a save refusal. Discard
+  // changes clears the refusal and the draft, but the read error, its
+  // control, and the Save lock stay until a usable read.
+  state.puts.push({ status: 428, json: { error: 'if_match_required', message: 'server text' } })
+  await saveButton(page).click()
+  await expect(missingVersion).toBeVisible()
+  state.gets.push({ status: 500 })
+  await page.getByRole('button', { name: 'Read settings again' }).click()
+  await expect(page.getByText(readErrorText)).toBeVisible()
+  await page.getByRole('button', { name: 'Discard changes' }).click()
+  await expect(missingVersion).toHaveCount(0)
+  await expect(page.getByText(readErrorText)).toBeVisible()
+  await field(page, 'Completions').selectOption('digest')
+  await expect(saveButton(page)).toBeDisabled()
+  state.gets.push({ status: 200, json: savedProjection(2, { workspace_task_scopes: {} }) })
+  await page.getByRole('button', { name: 'Read settings again' }).click()
+  await expect(page.getByText(readErrorText)).toHaveCount(0)
+  await expect(saveButton(page)).toBeEnabled()
+  await page.getByRole('button', { name: 'Discard changes' }).click()
+
+  // A reply that started under one sign-in never enters the cache of the
+  // next one. A held direct GET from account A, and then a held save from
+  // account B, answer version 9 only after the next account signed in. The
+  // next account's read at its own version still lifts a 428, so version 9
+  // never reached its cache.
+  const accountA = savedProjection(9, { categories: { ...roleDefaults, completions: 'immediate' } })
+  const accountB = savedProjection(1, { categories: { ...roleDefaults, completions: 'digest' } })
+  state.puts.push({ status: 428, json: { error: 'if_match_required', message: 'server text' } })
+  await field(page, 'Completions').selectOption('immediate')
+  await saveButton(page).click()
+  await expect(missingVersion).toBeVisible()
+  const heldRead = gate()
+  state.gets.push({ status: 200, json: accountA, wait: heldRead.opened })
+  await page.getByRole('button', { name: 'Read settings again' }).click()
+  state.current = accountB
+  await switchAccount(page)
+  await expect(field(page, 'Completions')).toHaveValue('digest')
+  heldRead.open()
+  const heldSave = gate()
+  state.puts.push({ status: 200, json: accountA, wait: heldSave.opened })
+  await field(page, 'Feedback').selectOption('off')
+  await saveButton(page).click()
+  await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
+  const accountC = savedProjection(3, { categories: { ...roleDefaults, completions: 'off', proposals: 'off' } })
+  state.current = accountC
+  await switchAccount(page)
+  await expect(field(page, 'Proposals')).toHaveValue('off')
+  expect(state.sent.at(-1)?.headers()['if-match']).toBe('"1"')
+  heldSave.open()
+  await expect(page.getByText('Your notification settings are saved.')).toHaveCount(0)
+  await expect(field(page, 'Completions')).toHaveValue('off')
+  state.puts.push({ status: 428, json: { error: 'if_match_required', message: 'server text' } })
+  await field(page, 'Feedback').selectOption('off')
+  await saveButton(page).click()
+  await expect(missingVersion).toBeVisible()
+  expect(state.sent.at(-1)?.headers()['if-match']).toBe('"3"')
+  await page.getByRole('button', { name: 'Read settings again' }).click()
+  await expect(missingVersion).toHaveCount(0)
+  await expect(saveButton(page)).toBeEnabled()
+  await expect(field(page, 'Proposals')).toHaveValue('off')
 })
 
 test('keeps edits through a version conflict and saves the reviewed merge on purpose', async ({ page }) => {
@@ -446,11 +523,22 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   // A late read answers the older version 2. The query cache keeps version
   // 6, so the card shows it after it leaves Settings and mounts again, while
   // its own read of version 2 waits and after that read answers.
-  state.current = savedProjection(2)
-  const readsBeforeLate = state.getCount
+  // First a background read fails, so a read error locks Save. The late
+  // read's older answer ends as a query success but is not a usable read, so
+  // the error and the lock stay.
+  state.failReads = true
   await backgroundRead(page)
-  await expect.poll(() => state.getCount).toBeGreaterThan(readsBeforeLate)
+  await expect(page.getByText(readErrorText)).toBeVisible()
+  state.failReads = false
+  await field(page, 'Completions').selectOption('digest')
+  await expect(saveButton(page)).toBeDisabled()
+  state.current = savedProjection(2)
+  const servedBeforeLate = state.served
+  await backgroundRead(page)
+  await expect.poll(() => state.served).toBeGreaterThan(servedBeforeLate)
   await expect(field(page, 'Hour')).toHaveValue('17')
+  await expect(page.getByText(readErrorText)).toBeVisible()
+  await expect(saveButton(page)).toBeDisabled()
   await primaryLink(page, 'Inbox').click()
   await expect(field(page, 'Hour')).toHaveCount(0)
   await page.clock.fastForward(6000)
@@ -467,6 +555,26 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await expect(field(page, 'Hour')).toHaveValue('17')
   await expect(field(page, 'Approvals')).toHaveValue('digest')
   await expect(saveButton(page)).toBeDisabled()
+
+  // A 412 whose fresh read fails, then Discard changes: the conflict and the
+  // draft go, and the read error, its control, and the Save lock stay until
+  // a usable read.
+  state.puts.push({ status: 412, json: { error: 'version_conflict', message: 'server text' } })
+  state.gets.push({ status: 500 })
+  await field(page, 'Feedback').selectOption('off')
+  await saveButton(page).click()
+  await expect(
+    page.getByText('Conveyor could not read your current settings. Your changes are still here.'),
+  ).toBeVisible()
+  await page.getByRole('button', { name: 'Discard changes' }).click()
+  await expect(page.getByRole('region', { name: 'Review your changes' })).toHaveCount(0)
+  await expect(page.getByText(readErrorText)).toBeVisible()
+  await field(page, 'Feedback').selectOption('off')
+  await expect(saveButton(page)).toBeDisabled()
+  state.gets.push({ status: 200, json: { ...saved, version: 7 } })
+  await page.getByRole('button', { name: 'Read settings again' }).click()
+  await expect(page.getByText(readErrorText)).toHaveCount(0)
+  await expect(saveButton(page)).toBeEnabled()
 })
 
 // The visual check of the changed Settings screen at 375 px and a desktop
