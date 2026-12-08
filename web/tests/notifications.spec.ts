@@ -300,11 +300,19 @@ test('saves the whole set with the read version and keeps the draft through refu
     digest: { cadence: 'hourly', utc_hour: 9 },
     workspace_task_scopes: { alpha: 'all', beta: 'assigned_to_me' },
   })
+  // Leaving Settings and returning while the save runs keeps it the only
+  // save: the new card waits for it.
+  await primaryLink(page, 'Inbox').click()
+  await expect(field(page, 'Approvals')).toHaveCount(0)
+  await primaryLink(page, 'Settings').click()
+  await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
+  await expect(field(page, 'Approvals')).toBeDisabled()
   held.open()
-  await expect(page.getByText('Your notification settings are saved.')).toBeVisible()
+  await expect(field(page, 'Approvals')).toBeEnabled()
+  await expect(field(page, 'Approvals')).toHaveValue('digest')
   await expect(page.getByText('Not saved yet')).toHaveCount(0)
   await expect(page.getByRole('region', { name: 'Defaults until you save' })).toHaveCount(0)
-  await expect(field(page, 'Approvals')).toBeEnabled()
+  await expect(saveButton(page)).toBeDisabled()
 
   // "Use default" leaves the key out. With no override left the map is an
   // empty object, sent with the version that the save returned. A 428 on
@@ -388,12 +396,17 @@ test('saves the whole set with the read version and keeps the draft through refu
   await field(page, 'Completions').selectOption('immediate')
   await saveButton(page).click()
   await expect(missingVersion).toBeVisible()
+  // Account A also has an unresolved read error. It ends with A's session.
+  state.gets.push({ status: 500 })
+  await page.getByRole('button', { name: 'Read settings again' }).click()
+  await expect(page.getByText(readErrorText)).toBeVisible()
   const heldRead = gate()
   state.gets.push({ status: 200, json: accountA, wait: heldRead.opened })
   await page.getByRole('button', { name: 'Read settings again' }).click()
   state.current = accountB
   await switchAccount(page)
   await expect(field(page, 'Completions')).toHaveValue('digest')
+  await expect(page.getByText(readErrorText)).toHaveCount(0)
   heldRead.open()
   const heldSave = gate()
   state.puts.push({ status: 200, json: accountA, wait: heldSave.opened })
@@ -555,6 +568,17 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await expect(field(page, 'Hour')).toHaveValue('17')
   await expect(field(page, 'Approvals')).toHaveValue('digest')
   await expect(saveButton(page)).toBeDisabled()
+  // The read error, its control, and the Save lock came back with the card,
+  // because no read since the failure was usable. A new edit cannot save
+  // until a usable read lifts the lock.
+  await expect(page.getByText(readErrorText)).toBeVisible()
+  await field(page, 'Feedback').selectOption('off')
+  await expect(saveButton(page)).toBeDisabled()
+  expect(state.sent).toHaveLength(2)
+  state.gets.push({ status: 200, json: saved })
+  await page.getByRole('button', { name: 'Read settings again' }).click()
+  await expect(page.getByText(readErrorText)).toHaveCount(0)
+  await expect(saveButton(page)).toBeEnabled()
 
   // A 412 whose fresh read fails, then Discard changes: the conflict and the
   // draft go, and the read error, its control, and the Save lock stay until
@@ -568,6 +592,15 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   ).toBeVisible()
   await page.getByRole('button', { name: 'Discard changes' }).click()
   await expect(page.getByRole('region', { name: 'Review your changes' })).toHaveCount(0)
+  await expect(page.getByText(readErrorText)).toBeVisible()
+  // The failed direct read also survives leaving Settings and returning.
+  // The return's own read answers the older version 2, which is not usable.
+  await primaryLink(page, 'Inbox').click()
+  await expect(field(page, 'Hour')).toHaveCount(0)
+  await page.clock.fastForward(6000)
+  const servedBeforeReturn = state.served
+  await primaryLink(page, 'Settings').click()
+  await expect.poll(() => state.served).toBeGreaterThan(servedBeforeReturn)
   await expect(page.getByText(readErrorText)).toBeVisible()
   await field(page, 'Feedback').selectOption('off')
   await expect(saveButton(page)).toBeDisabled()

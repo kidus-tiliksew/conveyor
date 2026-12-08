@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell } from 'lucide-react'
 import { type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
@@ -147,6 +147,14 @@ function keepHighest(cached: unknown, next: unknown) {
 const readErrorMessage =
   'Conveyor could not read your notification settings. The form shows the last settings that Conveyor read.'
 
+// The unresolved read error of this person's settings. One element only, so
+// the shell's workspace switch, which removes keys whose second element is
+// the old workspace, never removes it.
+const readErrorKey = ['notification-read-error'] as const
+// Saves of the one person-scoped set, so a card that mounts while an earlier
+// card's save runs waits for it (the plan: "Serialize saves").
+const saveMutationKey = ['notification-preferences-save'] as const
+
 export function NotificationsCard() {
   const id = useId()
   const queryClient = useQueryClient()
@@ -179,8 +187,21 @@ export function NotificationsCard() {
   const [needsRead, setNeedsRead] = useState<string | null>(null)
   // The unresolved read error. A failed query read or direct GET sets it.
   // Only a usable read clears it, and Discard changes leaves it, so Save
-  // stays locked and Read settings again stays until a read succeeds.
-  const [readError, setReadError] = useState<string | null>(() => (query.isError ? readErrorMessage : null))
+  // stays locked and Read settings again stays until a read succeeds. It
+  // lives in the query cache beside S, with no garbage collection, so it
+  // outlives the card when the person leaves Settings and returns, and the
+  // cache clear on sign-out and sign-in ends it with the session (the plan's
+  // Controls: "after an unresolved read error"; component-web-dashboard
+  // invariant 14).
+  const readErrorQuery = useQuery({
+    queryKey: readErrorKey,
+    queryFn: () => queryClient.getQueryData<string | null>(readErrorKey) ?? null,
+    initialData: null,
+    staleTime: Number.POSITIVE_INFINITY,
+    gcTime: Number.POSITIVE_INFINITY,
+  })
+  const readError = readErrorQuery.data
+  const setReadError = (value: string | null) => queryClient.setQueryData<string | null>(readErrorKey, value)
   const [invalid, setInvalid] = useState<string | null>(null)
   const [status, setStatus] = useState<Status>(null)
   const [reading, setReading] = useState(false)
@@ -258,6 +279,7 @@ export function NotificationsCard() {
   }
 
   const save = useMutation({
+    mutationKey: saveMutationKey,
     retry: false,
     mutationFn: (sent: Sent) => saveNotificationPreferences(sent.update, sent.version),
     onSuccess: async (saved, sent) => {
@@ -297,7 +319,8 @@ export function NotificationsCard() {
     },
   })
 
-  const busy = save.isPending
+  const savesRunning = useIsMutating({ mutationKey: saveMutationKey })
+  const busy = save.isPending || savesRunning > 0
   const readFailed = readError !== null
   const base = draft?.base ?? server
   const edits = draft?.edits ?? new Map<FieldKey, FieldValue>()
