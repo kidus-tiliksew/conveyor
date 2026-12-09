@@ -8,6 +8,7 @@ package notifications
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -485,6 +486,66 @@ func TestPersonActorTable(t *testing.T) {
 	for _, c := range cases {
 		if got := PersonActor(c.id, c.role); got != c.want {
 			t.Errorf("PersonActor(%q, %q) = %q, want %q", c.id, c.role, got, c.want)
+		}
+	}
+}
+
+// Notify reads an event's station once, for the first immediate email, and
+// reuses it for every later recipient. A recipient who is suppressed, off,
+// or on a digest, and a router with mail disabled, read no station. A failed
+// station read sends every email without a belt and logs one line without the
+// title (task body items 3 and 4; invariants 10, 11, and 15).
+func TestNotifyStationReads(t *testing.T) {
+	cases := []struct {
+		label      string
+		modes      map[string]string // user -> mode
+		actor      string
+		disabled   bool
+		stationErr error
+		wantEmails int
+		wantReads  int
+		wantBelt   bool
+	}{
+		{"two immediate recipients read once", map[string]string{"a": ModeImmediate, "b": ModeImmediate}, "", false, nil, 2, 1, true},
+		{"an immediate and a digest recipient read once", map[string]string{"a": ModeDigest, "b": ModeImmediate}, "", false, nil, 1, 1, true},
+		{"digest recipients read nothing", map[string]string{"a": ModeDigest, "b": ModeDigest}, "", false, nil, 0, 0, false},
+		{"recipients whose mode is off read nothing", map[string]string{"a": ModeOff, "b": ModeOff}, "", false, nil, 0, 0, false},
+		{"a suppressed actor and an off recipient read nothing", map[string]string{"a": ModeImmediate, "b": ModeOff}, "a", false, nil, 0, 0, false},
+		{"disabled mail reads nothing", map[string]string{"a": ModeImmediate, "b": ModeImmediate}, "", true, nil, 0, 0, false},
+		{"a failed station read sends every email without a belt", map[string]string{"a": ModeImmediate, "b": ModeImmediate}, "", false, errors.New("marker read failed"), 2, 1, false},
+	}
+	for _, c := range cases {
+		st, q := newFakeStore(), &fakeQueue{}
+		for _, user := range []string{"a", "b"} {
+			st.member("ws", user, user+"@example.test", core.WorkspaceRoleOperator)
+			st.prefs[user] = savedPrefs(allModes(c.modes[user]), ScopeAll, nil)
+		}
+		service, _ := newTestService(st, q)
+		service.MailEnabled = !c.disabled
+		var logs []string
+		service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+		reads := 0
+		event := taskApproval("ws")
+		event.Title = "Secret task title"
+		event.ActorUserID = c.actor
+		event.station = func(context.Context) (string, error) {
+			reads++
+			return StationImplement, c.stationErr
+		}
+		service.Notify(t.Context(), event)
+		jobs := q.ofKind("email_send")
+		if len(jobs) != c.wantEmails || reads != c.wantReads {
+			t.Errorf("%s: emails = %d after %d station reads, want %d after %d", c.label, len(jobs), reads, c.wantEmails, c.wantReads)
+			continue
+		}
+		for _, job := range jobs {
+			html := job.args.(queue.EmailSendArgs).HTML
+			if strings.Contains(html, currentLabel(CategoryApprovals, StationImplement)) != c.wantBelt {
+				t.Errorf("%s: an email belt does not match the station read", c.label)
+			}
+		}
+		if c.stationErr != nil && (len(logs) != 1 || strings.Contains(logs[0], "Secret task title")) {
+			t.Errorf("%s: log lines = %d, want one line without the title", c.label, len(logs))
 		}
 	}
 }

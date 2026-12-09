@@ -9,11 +9,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -747,6 +749,130 @@ func TestClaimFailureStallAssigneeIsReadAfterTheFailure(t *testing.T) {
 		}
 		if got["usr_a"] != c.wantA || got["usr_b"] != c.wantB {
 			t.Errorf("%s: emailed usr_a=%v usr_b=%v, want %v %v", c.label, got["usr_a"], got["usr_b"], c.wantA, c.wantB)
+		}
+	}
+}
+
+// markerCounter counts the activity marker reads of the task state reader
+// and serves scripted markers.
+type markerCounter struct {
+	store.Store
+	reads   int
+	markers []store.ActivityMarker
+	err     error
+}
+
+func (m *markerCounter) ListActivityMarkersForTasks(_ context.Context, _ []string) ([]store.ActivityMarker, error) {
+	m.reads++
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.markers, nil
+}
+
+// The task state read prepares the Board column from the task and next
+// action it already holds, and reads the latest stage only when the station
+// is asked for (task body item 3; component-operator-notifications
+// invariants 10, 11, and 15). The next-action read inside the state read
+// reads the markers itself; the count here is the reads the station adds.
+func TestStoreTaskStatesReadsTheLatestStageOnlyForAStation(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "ws")
+	memory := store.NewMemory()
+	for _, task := range []core.Task{
+		{ID: "running", Workspace: "ws", Repo: "app", Title: "Running", State: core.TaskRunning, PolicyVersion: 1, CreatedAt: time.Now()},
+		{ID: "queued", Workspace: "ws", Repo: "app", Title: "Queued", State: core.TaskQueued, NextStage: core.StageImplement, PolicyVersion: 1, CreatedAt: time.Now()},
+	} {
+		if err := memory.CreateTask(ctx, task); err != nil {
+			t.Fatal("create task failed")
+		}
+	}
+	counter := &markerCounter{Store: memory, markers: []store.ActivityMarker{{TaskID: "running", LatestStage: core.StageReview}}}
+	read := StoreTaskStates(counter, nil)
+	state, err := read(ctx, "running", time.Now())
+	if err != nil {
+		t.Fatal("task state read failed")
+	}
+	base := counter.reads
+	if base != 1 {
+		t.Fatalf("the task state read made %d marker reads, want only the next-action read's 1", base)
+	}
+	column, ok, err := state.Column(ctx)
+	if err != nil || !ok || column != ColumnReview || counter.reads != base+1 {
+		t.Fatalf("column = %q after %d added marker reads, want review after 1", column, counter.reads-base)
+	}
+	event := (&Router{}).taskEvent("running", state, "job_failure", CategoryFailures, "event-1", "")
+	if station, err := event.station(ctx); err != nil || station != StationReview || counter.reads != base+2 {
+		t.Fatalf("the task event station = %q, want Review from the captured state", station)
+	}
+	queued, err := read(ctx, "queued", time.Now())
+	if err != nil {
+		t.Fatal("task state read failed")
+	}
+	base = counter.reads
+	if column, _, err := queued.Column(ctx); err != nil || column != ColumnImplement || counter.reads != base {
+		t.Fatalf("a queued task with a next stage read the marker or got %q", column)
+	}
+	counter.err = errors.New("marker read failed")
+	if _, ok, err := state.Column(ctx); err == nil || ok {
+		t.Fatal("a failed marker read did not fail the column")
+	}
+}
+
+// A hook passes the station of the state read that built its event to the
+// immediate email. A hook run that notifies nobody, a recipient whose mode is
+// off, and a digest recipient read no station. A failed station read sends
+// the email without a belt and logs one line without the title (task body
+// items 3 and 4; invariants 11 and 15).
+func TestWatchTasksStationReads(t *testing.T) {
+	cases := []struct {
+		label       string
+		mode        string
+		events      []core.Event
+		columnErr   error
+		wantEmails  int
+		wantReads   int
+		wantStation bool
+	}{
+		{"a write that opens the occurrence reads the station once", ModeImmediate, []core.Event{{TaskID: "t1", ID: 41, Kind: "task.state_changed"}}, nil, 1, 1, true},
+		{"a write that notifies nobody reads nothing", ModeImmediate, []core.Event{{TaskID: "t1", ID: 42, Kind: "pull_request.opened"}}, nil, 0, 0, false},
+		{"a recipient whose mode is off reads nothing", ModeOff, []core.Event{{TaskID: "t1", ID: 41, Kind: "task.state_changed"}}, nil, 0, 0, false},
+		{"a digest recipient reads the station at the flush", ModeDigest, []core.Event{{TaskID: "t1", ID: 41, Kind: "task.state_changed"}}, nil, 0, 0, false},
+		{"a failed station read still sends the email", ModeImmediate, []core.Event{{TaskID: "t1", ID: 41, Kind: "task.state_changed"}}, errors.New("marker read failed"), 1, 1, false},
+	}
+	for _, c := range cases {
+		service, q, tasks := newWatchFixture(t)
+		service.Store.(*fakeStore).prefs["op"] = savedPrefs(allModes(c.mode), ScopeAll, nil)
+		var logs []string
+		service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+		reads := 0
+		state := live("plan_approval", "event-41")
+		state.Title = "Secret task title"
+		state.State = core.TaskAwaiting
+		state.column = func(context.Context) (BoardColumn, error) {
+			reads++
+			return ColumnPlan, c.columnErr
+		}
+		tasks.after["t1"] = state
+		ctx, done := service.WatchTasks(t.Context(), "t1")
+		write(ctx, c.events...)
+		done(nil)
+		jobs := q.ofKind("email_send")
+		if len(jobs) != c.wantEmails || reads != c.wantReads {
+			t.Errorf("%s: emails = %d after %d station reads, want %d after %d", c.label, len(jobs), reads, c.wantEmails, c.wantReads)
+			continue
+		}
+		if len(jobs) == 1 {
+			html := jobs[0].args.(queue.EmailSendArgs).HTML
+			if strings.Contains(html, currentLabel(CategoryApprovals, StationPlan)) != c.wantStation || strings.Contains(html, `class="cv-belt"`) != c.wantStation {
+				t.Errorf("%s: the email belt does not match the station read", c.label)
+			}
+		}
+		if c.columnErr != nil {
+			if len(logs) != 1 || strings.Contains(logs[0], "Secret task title") || !strings.Contains(logs[0], "station") {
+				t.Errorf("%s: log lines = %d, want one station line without the title", c.label, len(logs))
+			}
+		} else if len(logs) != 0 {
+			t.Errorf("%s: unexpected log lines = %d", c.label, len(logs))
 		}
 	}
 }

@@ -1,19 +1,42 @@
 <!DOCTYPE html>
 <html lang="en">
-<body style="font-family: sans-serif; line-height: 1.5; color: #1f2328;">
-<p>Your Conveyor digest has {{.Count}} {{if eq .Count 1}}item{{else}}items{{end}}.</p>
+{{template "head"}}
+<body class="cv-page" style="margin: 0; padding: 0; background: #f5f6f8;">
+<table role="presentation" class="cv-page" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #f5f6f8;">
+<tr><td align="center" style="padding: 28px 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width: 560px;">
+<tr><td class="cv-card" style="background: #ffffff; border: 1px solid #e8e9ed; border-radius: 12px;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr><td class="cv-pad" style="padding: 20px 28px;">{{template "brand" ""}}</td></tr>
+<tr><td class="cv-pad" style="padding: 0 28px;"><div class="cv-rule" style="border-top: 1px solid #e8e9ed; font-size: 0; line-height: 0;">&nbsp;</div></td></tr>
+<tr><td class="cv-pad" style="padding: 24px 28px 4px 28px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif;">
+<h1 class="cv-text" style="margin: 0; font-size: 22px; line-height: 30px; font-weight: 700; letter-spacing: -0.01em; color: #1d1f24;">Your Conveyor digest has {{.Count}} {{if eq .Count 1}}item{{else}}items{{end}}.</h1>
+</td></tr>
 {{- range .Workspaces}}
-<h2 style="font-size: 1.1em;">Workspace: {{.Name}}</h2>
+<tr><td style="padding: 20px 16px 0 16px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0"><tr><td class="cv-panel cv-text" bgcolor="#f5f6f8" style="background: #f5f6f8; border-radius: 8px; padding: 8px 12px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 14px; line-height: 20px; font-weight: 600; color: #1d1f24;"><span class="cv-muted" style="font-weight: 400; color: #5e636e;">Workspace:</span> {{.Name}}</td></tr></table></td></tr>
+<tr><td class="cv-pad" style="padding: 0 28px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif;">
 {{- range .Groups}}
-<h3 style="font-size: 1em;">{{.Label}}</h3>
-<ul>
-{{- range .Items}}
-<li>{{if .URL}}<a href="{{.URL}}">{{.Title}}</a>{{else}}{{.Title}}{{end}}: {{.Summary}}</li>
+<div class="cv-tone-{{.Tone.Name}}" style="margin-top: 18px; font-size: 12px; line-height: 18px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: {{.Tone.Text}};">{{.Label}}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+{{- range $i, $item := .Items}}
+<tr>
+<td class="cv-rule" valign="top" style="padding: 10px 0;{{if $i}} border-top: 1px solid #e8e9ed;{{end}}">
+<div style="font-size: 14px; line-height: 21px; font-weight: 500;">{{if .URL}}<a class="cv-link" href="{{.URL}}" style="color: #4453d6; text-decoration: none;">{{.Title}}</a>{{else}}<span class="cv-text" style="color: #1d1f24;">{{.Title}}</span>{{end}}</div>
+<div class="cv-muted" style="font-size: 13px; line-height: 20px; color: #5e636e;">{{.Summary}}</div>
+</td>
+<td class="cv-rule" valign="top" align="right" width="112" style="width: 112px; padding: 15px 0 10px 12px;{{if $i}} border-top: 1px solid #e8e9ed;{{end}}">{{if .Belt}}{{template "minibelt" .Belt}}{{end}}</td>
+</tr>
 {{- end}}
-</ul>
+</table>
 {{- end}}
+</td></tr>
 {{- end}}
-<p style="color: #59636e; font-size: 0.9em;">You get this email because of your notification settings in Conveyor.
-{{- if .SettingsURL}} To change these emails, go to <a href="{{.SettingsURL}}">Settings</a>.{{end}}</p>
+<tr><td style="height: 20px; font-size: 0; line-height: 0;">&nbsp;</td></tr>
+</table>
+</td></tr>
+<tr><td>{{template "footer" .SettingsURL}}</td></tr>
+</table>
+</td></tr>
+</table>
 </body>
 </html>

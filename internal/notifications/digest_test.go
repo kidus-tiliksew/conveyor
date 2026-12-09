@@ -8,6 +8,7 @@ package notifications
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -566,5 +567,83 @@ func TestFlushDigestCleansTheCurrentStallTitle(t *testing.T) {
 		if len(emails) != 1 || !strings.Contains(emails[0].args.(queue.EmailSendArgs).Text, c.want+stallSummary("timed_out")) {
 			t.Errorf("%s: the digest line does not carry the cleaned title", c.label)
 		}
+	}
+}
+
+// A digest reads each task row's station when it is sent, at the flush
+// clock. Rows that are not about a task read nothing and show no belt. A
+// failed read gives that row no belt, logs one line without the title, and
+// never fails the digest. Stations change no grouping, order, or text part
+// (task body item 4; invariants 9, 11, and 15).
+func TestFlushDigestTaskStations(t *testing.T) {
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	build := func(withStations bool) (*digestFixture, map[string]int, []time.Time, *[]string) {
+		f := newDigestFixture(t)
+		f.entry("e1", "alpha", CategoryApprovals, SubjectTask, "t1", due)
+		f.entry("e2", "alpha", CategoryFailures, SubjectTask, "t2", due)
+		f.entry("e3", "alpha", CategoryFeedback, SubjectFeedbackReport, "rpt-1", due)
+		f.entry("e4", "beta", CategoryApprovals, SubjectTask, "t3", due)
+		f.entry("e5", "alpha", CategoryProposals, SubjectDecision, "DEC-9", due)
+		for _, subject := range []string{"t1", "t2", "rpt-1", "t3", "DEC-9"} {
+			f.open[subject] = true
+		}
+		reads := map[string]int{}
+		var clocks []time.Time
+		var logs []string
+		f.service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+		if withStations {
+			f.service.Tasks = func(_ context.Context, taskID string, now time.Time) (TaskState, error) {
+				reads[taskID]++
+				clocks = append(clocks, now)
+				switch taskID {
+				case "t1":
+					return TaskState{Title: "Secret task title", State: core.TaskRunning, column: func(context.Context) (BoardColumn, error) { return ColumnReview, nil }}, nil
+				case "t2":
+					return TaskState{Title: "Secret task title", State: core.TaskAwaiting, column: func(context.Context) (BoardColumn, error) { return "", errors.New("marker read failed") }}, nil
+				case "t3":
+					return TaskState{Title: "Secret task title", State: core.TaskAwaiting, column: func(context.Context) (BoardColumn, error) { return ColumnPlan, nil }}, nil
+				}
+				return TaskState{}, errors.New("unexpected task read")
+			}
+		}
+		if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+			t.Fatalf("flush returned an error")
+		}
+		return f, reads, clocks, &logs
+	}
+	plain, _, _, _ := build(false)
+	f, reads, clocks, logs := build(true)
+	emails, plainEmails := f.q.ofKind("email_send"), plain.q.ofKind("email_send")
+	if len(emails) != 1 || len(plainEmails) != 1 {
+		t.Fatalf("digests = %d, want 1: a station read failure must not stop the digest", len(emails))
+	}
+	args, plainArgs := emails[0].args.(queue.EmailSendArgs), plainEmails[0].args.(queue.EmailSendArgs)
+	if args.Text != plainArgs.Text || args.Subject != plainArgs.Subject {
+		t.Fatalf("stations changed the text part or the subject")
+	}
+	if reads["t1"] != 1 || reads["t2"] != 1 || reads["t3"] != 1 || len(reads) != 3 {
+		t.Fatalf("task reads = %v, want one per task row and none for other rows", reads)
+	}
+	for _, clock := range clocks {
+		if !clock.Equal(testNow) {
+			t.Fatalf("a station was read at %s, want the flush clock", clock)
+		}
+	}
+	if strings.Count(args.HTML, "width: 18px; height: 8px;") != 2 || !strings.Contains(args.HTML, `font-weight: 700; color: #96590c;">Review</td>`) || !strings.Contains(args.HTML, `font-weight: 700; color: #96590c;">Plan</td>`) {
+		t.Fatalf("the digest does not show one small belt on each task row whose station read")
+	}
+	if len(*logs) != 1 || strings.Contains((*logs)[0], "Secret task title") || !strings.Contains((*logs)[0], "station") {
+		t.Fatalf("log lines = %d, want one station line without the title", len(*logs))
+	}
+	// Order is unchanged: workspace, then category display order.
+	html := args.HTML
+	order := []string{"Title e1", "Title e2", "Title e5", "Title e3", "Title e4"}
+	last := -1
+	for _, title := range order {
+		at := strings.Index(html, title)
+		if at < last {
+			t.Fatalf("the digest order changed at %s", title)
+		}
+		last = at
 	}
 }

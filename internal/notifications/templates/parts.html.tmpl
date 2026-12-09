@@ -1,0 +1,102 @@
+{{define "head" -}}
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="supported-color-schemes" content="light dark">
+<style>
+@media (prefers-color-scheme: dark) {
+  .cv-page { background: #17191e !important; }
+  .cv-card { background: #1f2228 !important; border-color: #2a2d35 !important; }
+  .cv-panel { background: #17191e !important; }
+  .cv-belt { background: #4a4f5b !important; }
+  .cv-seg-ahead { background: #3b3f49 !important; }
+  .cv-rule { border-color: #2a2d35 !important; }
+  .cv-text { color: #e4e6ea !important; }
+  .cv-body { color: #cdd0d7 !important; }
+  .cv-muted { color: #a5aab5 !important; }
+  .cv-ahead { color: #6b707c !important; }
+  .cv-link { color: #9aa5f4 !important; }
+  .cv-button { background: #5a67de !important; }
+  .cv-tone-approvals { color: #e8b26a !important; }
+  .cv-tone-failures { color: #ea8f89 !important; }
+  .cv-tone-proposals { color: #b9aef0 !important; }
+  .cv-tone-feedback { color: #83c3e6 !important; }
+  .cv-tone-completions { color: #76c79a !important; }
+}
+@media (max-width: 620px) {
+  .cv-pad { padding-left: 20px !important; padding-right: 20px !important; }
+}
+</style>
+</head>
+{{- end}}
+
+{{define "brand" -}}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr>
+<td style="vertical-align: middle;">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="24" height="24" align="center" bgcolor="#4453d6" style="width: 24px; height: 24px; border-radius: 6px; background: #4453d6; color: #ffffff; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; line-height: 24px;">C</td>
+<td class="cv-text" style="padding-left: 9px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 15px; font-weight: 600; color: #1d1f24;">Conveyor</td>
+</tr></table>
+</td>
+{{- if .}}
+<td class="cv-muted" align="right" style="vertical-align: middle; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 13px; color: #5e636e;">{{.}}</td>
+{{- end}}
+</tr>
+</table>
+{{- end}}
+
+{{/* The belt: one crate row, one belt row, one label row. The crate sits at the current station. */}}
+{{define "belt" -}}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="table-layout: fixed;">
+<tr>
+{{- range .Stations}}
+{{- if .Current}}
+<td align="center" valign="bottom" style="height: 34px;"><div style="width: 24px; height: 24px; margin: 0 auto; border-radius: 5px; background: {{$.Tone.Fill}}; border: 2px solid {{$.Tone.Edge}}; box-sizing: border-box;"><div style="height: 2px; margin-top: 9px; background: {{$.Tone.Edge}}; font-size: 0; line-height: 0;">&nbsp;</div></div></td>
+{{- else}}
+<td style="height: 34px; font-size: 0; line-height: 0;">&nbsp;</td>
+{{- end}}
+{{- end}}
+</tr>
+<tr>
+{{- range .Stations}}
+<td class="cv-belt" align="center" bgcolor="#2b2e37" style="height: 14px; background: #2b2e37; border-radius: {{.Radius}}; font-size: 0; line-height: 0;"><div style="width: 4px; height: 4px; margin: 0 auto; border-radius: 2px; background: #8a8f9b; font-size: 0; line-height: 0;">&nbsp;</div></td>
+{{- end}}
+</tr>
+<tr>
+{{- range .Stations}}
+{{- if .Current}}
+<td class="cv-tone-{{$.Tone.Name}}" align="center" style="padding-top: 8px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; line-height: 16px; font-weight: 700; color: {{$.Tone.Text}};">{{.Name}}</td>
+{{- else if .Passed}}
+<td class="cv-muted" align="center" style="padding-top: 8px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; line-height: 16px; font-weight: 500; color: #5e636e;">{{.Name}}</td>
+{{- else}}
+<td class="cv-ahead" align="center" style="padding-top: 8px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; line-height: 16px; font-weight: 500; color: #a3a7b1;">{{.Name}}</td>
+{{- end}}
+{{- end}}
+</tr>
+</table>
+{{- end}}
+
+{{/* The small belt of a digest row: five segments, the current one in the tone colour. */}}
+{{define "minibelt" -}}
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" align="right">
+<tr>
+{{- range .Stations}}
+{{- if .Current}}
+<td style="padding-left: 3px;"><div style="width: 18px; height: 8px; border-radius: 2px; background: {{$.Tone.Fill}}; border: 1px solid {{$.Tone.Edge}}; box-sizing: border-box; font-size: 0; line-height: 0;">&nbsp;</div></td>
+{{- else}}
+<td style="padding-left: 3px;">{{if .Passed}}<div style="width: 18px; height: 4px; border-radius: 2px; background: #8a8f9b; font-size: 0; line-height: 0;">&nbsp;</div>{{else}}<div class="cv-seg-ahead" style="width: 18px; height: 4px; border-radius: 2px; background: #d7d9df; font-size: 0; line-height: 0;">&nbsp;</div>{{end}}</td>
+{{- end}}
+{{- end}}
+</tr>
+<tr><td colspan="5" class="cv-tone-{{.Tone.Name}}" align="right" style="padding-top: 5px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 11px; line-height: 14px; font-weight: 700; color: {{.Tone.Text}};">{{.Current}}</td></tr>
+</table>
+{{- end}}
+
+{{define "footer" -}}
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+<tr><td class="cv-muted cv-pad" style="padding: 16px 28px 0 28px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 12px; line-height: 18px; color: #696e7a;">You get this email because of your notification settings in Conveyor.
+{{- if .}} To change these emails, go to <a class="cv-link" href="{{.}}" style="color: #4453d6;">Settings</a>.{{end}}</td></tr>
+</table>
+{{- end}}

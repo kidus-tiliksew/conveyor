@@ -90,7 +90,7 @@ func (s *Router) FlushDigest(ctx context.Context, workspaceID string, args queue
 	if len(entries) == 0 {
 		return nil
 	}
-	qualifying, stalls, err := s.qualifying(ctx, args.UserID, entries, now)
+	qualifying, stalls, states, err := s.qualifying(ctx, args.UserID, entries, now)
 	if err != nil {
 		return errDigestRead
 	}
@@ -116,7 +116,7 @@ func (s *Router) FlushDigest(ctx context.Context, workspaceID string, args queue
 	if len(selected) == 0 {
 		return nil
 	}
-	view := s.digestView(ctx, selected)
+	view := s.digestView(ctx, selected, states, now)
 	message, err := renderDigest(view)
 	if err != nil {
 		s.logf("notification digest not sent: the email did not render. workspace=%s", workspaceID)
@@ -154,10 +154,13 @@ var errDigestRead = errors.New("notification digest: a read before the send fail
 // order. Its live stall is read once per task, before the entries are
 // marked, and returned with the entry, so the digest line can describe the
 // current stall (stallLine; operator decision of 2026-12-08 05:40:56Z).
-func (s *Router) qualifying(ctx context.Context, userID string, entries []store.NotificationDigestEntry, now time.Time) (map[string]bool, map[string]stallLine, error) {
+// Each task state it reads is returned by workspace and task ID, so the
+// digest rows reuse it and read each task once (rowStations).
+func (s *Router) qualifying(ctx context.Context, userID string, entries []store.NotificationDigestEntry, now time.Time) (map[string]bool, map[string]stallLine, map[string]TaskState, error) {
 	visible := map[string]bool{}
 	out := map[string]bool{}
 	stalls := map[string]stallLine{}
+	states := map[string]TaskState{}
 	live := map[string]*stallLine{}
 	for _, entry := range entries {
 		allowed, seen := visible[entry.WorkspaceID]
@@ -165,7 +168,7 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 			var err error
 			allowed, err = s.canView(store.WithWorkspace(ctx, entry.WorkspaceID), userID, entry.WorkspaceID)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			visible[entry.WorkspaceID] = allowed
 		}
@@ -180,8 +183,9 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 				switch {
 				case errors.Is(err, store.ErrNotFound):
 				case err != nil:
-					return nil, nil, err
+					return nil, nil, nil, err
 				default:
+					states[key] = state
 					if reason, _, ok := taskReason(state); ok && reason == ReasonStalled && state.OrderID != "" {
 						line = &stallLine{orderID: state.OrderID, title: state.Title, summary: stallSummary(state.StallReason)}
 					}
@@ -199,7 +203,7 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 		if actionRequired(entry.Category) && s.Subjects != nil {
 			open, err := s.Subjects(store.WithWorkspace(ctx, entry.WorkspaceID), entry)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if !open {
 				continue
@@ -207,7 +211,7 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 		}
 		out[entry.ID] = true
 	}
-	return out, stalls, nil
+	return out, stalls, states, nil
 }
 
 // stallLine is a task's current stall as a digest line shows it: the order it
@@ -424,8 +428,9 @@ func itoa(n int) string {
 
 // digestView groups the selected entries by workspace and category in a
 // fixed order: workspace name, category display order, then deliver time
-// and ID.
-func (s *Router) digestView(ctx context.Context, entries []store.NotificationDigestEntry) digestModel {
+// and ID. Each task row shows the task's station as the task reads at now
+// (rowStations); states holds the task states this flush already read.
+func (s *Router) digestView(ctx context.Context, entries []store.NotificationDigestEntry, states map[string]TaskState, now time.Time) digestModel {
 	names := map[string]string{}
 	for _, entry := range entries {
 		if _, ok := names[entry.WorkspaceID]; ok {
@@ -457,6 +462,7 @@ func (s *Router) digestView(ctx context.Context, entries []store.NotificationDig
 		}
 		return a.ID < b.ID
 	})
+	stations := s.rowStations(ctx, sorted, states, now)
 	model := digestModel{Count: len(sorted)}
 	for _, entry := range sorted {
 		if len(model.Workspaces) == 0 || model.Workspaces[len(model.Workspaces)-1].ID != entry.WorkspaceID {
@@ -467,15 +473,57 @@ func (s *Router) digestView(ctx context.Context, entries []store.NotificationDig
 		}
 		workspace := &model.Workspaces[len(model.Workspaces)-1]
 		if len(workspace.Groups) == 0 || workspace.Groups[len(workspace.Groups)-1].Category != entry.Category {
-			workspace.Groups = append(workspace.Groups, digestGroup{Category: entry.Category, Label: categoryLabel(entry.Category)})
+			workspace.Groups = append(workspace.Groups, digestGroup{Category: entry.Category, Label: categoryLabel(entry.Category), Tone: toneFor(entry.Category)})
 		}
 		group := &workspace.Groups[len(workspace.Groups)-1]
-		group.Items = append(group.Items, digestItem{
-			Title: entry.Title, Summary: entry.Summary, URL: link(s.PublicURL, entry.TargetPath),
-		})
+		item := digestItem{Title: entry.Title, Summary: entry.Summary, URL: link(s.PublicURL, entry.TargetPath)}
+		if entry.SubjectType == SubjectTask {
+			item.Belt = newBelt(entry.Category, stations[entry.WorkspaceID+"\x00"+entry.SubjectID])
+		}
+		group.Items = append(group.Items, item)
 	}
 	if len(model.Workspaces) > 0 {
 		model.SettingsURL = model.Workspaces[0].SettingsURL
 	}
 	return model
+}
+
+// rowStations reads the station of each task the entries name, once per
+// task, at now: the column the task is in when the digest is sent
+// (component-operator-notifications invariant 15). Only rows whose subject is
+// a task are read. A failed read gives that task's rows no station and logs
+// one line that holds no title; it never fails the digest (invariant 11).
+// A task state that this flush already read at now, for the stall check, is
+// reused. The map keys are the workspace and the task ID.
+func (s *Router) rowStations(ctx context.Context, entries []store.NotificationDigestEntry, states map[string]TaskState, now time.Time) map[string]string {
+	stations := map[string]string{}
+	if s.Tasks == nil {
+		return stations
+	}
+	read := map[string]bool{}
+	for _, entry := range entries {
+		key := entry.WorkspaceID + "\x00" + entry.SubjectID
+		if entry.SubjectType != SubjectTask || read[key] {
+			continue
+		}
+		read[key] = true
+		scoped := store.WithWorkspace(ctx, entry.WorkspaceID)
+		state, known := states[key]
+		var err error
+		if !known {
+			state, err = s.Tasks(scoped, entry.SubjectID, now)
+		}
+		var name string
+		if err == nil {
+			if resolve := state.station(); resolve != nil {
+				name, err = resolve(scoped)
+			}
+		}
+		if err != nil {
+			s.logf("notification digest station not shown: the task station read failed, so the row has no belt. workspace=%s error=%q", entry.WorkspaceID, logText(err))
+			continue
+		}
+		stations[key] = name
+	}
+	return stations
 }
