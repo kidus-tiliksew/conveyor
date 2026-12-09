@@ -31,6 +31,12 @@ import (
 // empty when a system actor, a link, or a provider made it. TaskAssignee is
 // the task's assignee at the occurrence, for task categories. TargetPath is
 // the subject's path relative to the public URL, built by trusted code.
+//
+// station, set only on a task event, returns the task's belt station from
+// the task state read that built the event (TaskState.station); an empty
+// station is no belt. Notify calls it at most once, and only when an
+// immediate email renders (component-operator-notifications invariants 11
+// and 15).
 type Event struct {
 	WorkspaceID  string
 	Key          string
@@ -42,6 +48,7 @@ type Event struct {
 	Title        string
 	Summary      string
 	TargetPath   string
+	station      func(ctx context.Context) (string, error)
 }
 
 // Subject types that digest pruning reads (invariant 9).
@@ -186,7 +193,8 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 	}
 	workspaceName := e.WorkspaceID
 	now := s.now()
-	nameRead := false
+	nameRead, stationRead := false, false
+	var eventBelt *belt
 	for _, recipient := range recipients {
 		mode, prefs, ok := s.route(ctx, e, recipient)
 		if !ok || mode == ModeOff {
@@ -200,15 +208,39 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 		}
 		switch mode {
 		case ModeImmediate:
-			s.enqueueImmediate(ctx, e, workspaceName, recipient, now)
+			// The station is read once, for the first immediate email, and
+			// every later recipient reuses it. A digest entry reads its
+			// station when the digest is sent.
+			if !stationRead {
+				stationRead = true
+				eventBelt = s.eventBelt(ctx, e)
+			}
+			s.enqueueImmediate(ctx, e, workspaceName, eventBelt, recipient, now)
 		case ModeDigest:
 			s.recordDigest(ctx, e, recipient, prefs, now)
 		}
 	}
 }
 
-func (s *Router) enqueueImmediate(ctx context.Context, e Event, workspaceName string, recipient store.NotificationRecipient, now time.Time) {
-	message, err := renderImmediate(immediateView(e, workspaceName, s.PublicURL))
+// eventBelt returns the belt of an immediate email, or nil when the event
+// names no station. A failed station read gives no belt and logs one line
+// that holds no title; the email still sends (invariants 11 and 15).
+func (s *Router) eventBelt(ctx context.Context, e Event) *belt {
+	if e.station == nil {
+		return nil
+	}
+	name, err := e.station(ctx)
+	if err != nil {
+		s.logf("notification station not shown: the task station read failed, so the email has no belt. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
+		return nil
+	}
+	return newBelt(e.Category, name)
+}
+
+func (s *Router) enqueueImmediate(ctx context.Context, e Event, workspaceName string, eventBelt *belt, recipient store.NotificationRecipient, now time.Time) {
+	model := immediateView(e, workspaceName, s.PublicURL)
+	model.Belt = eventBelt
+	message, err := renderImmediate(model)
 	if err != nil {
 		s.logf("notification not sent: the email did not render. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		return

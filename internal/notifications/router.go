@@ -173,6 +173,144 @@ type TaskState struct {
 	// event, for an occurrence whose opening event the reader does not know
 	// (a stall, whose opening this write's events name).
 	assigneeAt func(eventID int64) string
+	// column, when set, returns the task's Board column from the task and
+	// next action this read holds (boardColumn). It reads the task's latest
+	// stage only when it is called and the rule needs it, so a read that
+	// renders no email adds no store read (component-operator-notifications
+	// invariants 10, 11, and 15).
+	column func(ctx context.Context) (BoardColumn, error)
+}
+
+// Column returns the task's Board column at this read, and false when the
+// read prepared none.
+func (s TaskState) Column(ctx context.Context) (BoardColumn, bool, error) {
+	if s.column == nil {
+		return "", false, nil
+	}
+	column, err := s.column(ctx)
+	return column, err == nil, err
+}
+
+// station returns a resolver of the task's belt station at this read, or nil
+// when the read prepared no column. An empty station is no belt.
+func (s TaskState) station() func(ctx context.Context) (string, error) {
+	if s.column == nil {
+		return nil
+	}
+	state := s.State
+	return func(ctx context.Context) (string, error) {
+		column, err := s.column(ctx)
+		if err != nil {
+			return "", err
+		}
+		return stationFor(column, state), nil
+	}
+}
+
+// BoardColumn is a column of the dashboard Board
+// (component-web-task-surfaces invariant 5).
+type BoardColumn string
+
+// The Board columns, with the keys the dashboard uses.
+const (
+	ColumnTriage    BoardColumn = "triage"
+	ColumnPlan      BoardColumn = "spec"
+	ColumnImplement BoardColumn = "implement"
+	ColumnVerify    BoardColumn = "verify"
+	ColumnReview    BoardColumn = "review"
+	ColumnMerge     BoardColumn = "merge"
+	ColumnCompleted BoardColumn = "done"
+)
+
+// boardColumn returns the Board column of a task. It copies the rule of
+// boardColumnFor in web/src/lib/activity.ts, so an email names the column the
+// Board shows (component-operator-notifications invariant 15):
+//
+//   - A merged or closed task is in Completed.
+//   - A next-action kind of merge_approval, merge_execution, check_hold,
+//     merge_conflict, or merging is in Merge.
+//   - A next-action kind of parked or dispatch_exhausted is in Triage.
+//   - Otherwise the stage decides. A queued or running task reads its next
+//     stage before its latest stage. Every other state reads the latest stage
+//     before the next stage. An empty stage reads the other one.
+//   - A stage outside spec, implement, verify, review, and merge is Triage.
+//
+// latest returns the latest stage (store.ActivityMarker.LatestStage). The
+// rule calls it only when the stage decides and the next stage does not
+// settle it alone.
+func boardColumn(state core.TaskState, nextStage core.Stage, kind string, latest func() (core.Stage, error)) (BoardColumn, error) {
+	if state == core.TaskMerged || state == core.TaskClosed {
+		return ColumnCompleted, nil
+	}
+	switch kind {
+	case "merge_approval", "merge_execution", "check_hold", "merge_conflict", "merging":
+		return ColumnMerge, nil
+	case "parked", "dispatch_exhausted":
+		return ColumnTriage, nil
+	}
+	stage := nextStage
+	if (state != core.TaskQueued && state != core.TaskRunning) || stage == "" {
+		read, err := latest()
+		if err != nil {
+			return "", err
+		}
+		if read != "" {
+			stage = read
+		}
+	}
+	switch stage {
+	case core.StageSpec:
+		return ColumnPlan, nil
+	case core.StageImplement:
+		return ColumnImplement, nil
+	case core.StageVerify:
+		return ColumnVerify, nil
+	case core.StageReview:
+		return ColumnReview, nil
+	case core.StageMerge:
+		return ColumnMerge, nil
+	}
+	return ColumnTriage, nil
+}
+
+// stationFor returns the belt station of a Board column, or empty for no
+// belt. A merged task's crate sits at Merge. Triage and a task closed without
+// a merge show no belt (invariant 15).
+func stationFor(column BoardColumn, state core.TaskState) string {
+	switch column {
+	case ColumnPlan:
+		return StationPlan
+	case ColumnImplement:
+		return StationImplement
+	case ColumnVerify:
+		return StationVerify
+	case ColumnReview:
+		return StationReview
+	case ColumnMerge:
+		return StationMerge
+	case ColumnCompleted:
+		if state == core.TaskMerged {
+			return StationMerge
+		}
+	}
+	return ""
+}
+
+// latestStageReader returns the task's latest stage from its activity
+// marker. A task with no marker has no latest stage.
+func latestStageReader(ctx context.Context, st store.Store, workspace, taskID string) func() (core.Stage, error) {
+	return func() (core.Stage, error) {
+		markers, err := st.ListActivityMarkersForTasks(store.WithWorkspace(ctx, workspace), []string{taskID})
+		if err != nil {
+			return "", err
+		}
+		for _, marker := range markers {
+			if marker.TaskID == taskID {
+				return marker.LatestStage, nil
+			}
+		}
+		return "", nil
+	}
 }
 
 // TaskStateReader reads one task's TaskState at now. The daemon wires it to
@@ -1164,6 +1302,7 @@ func (s *Router) taskEvent(taskID string, state TaskState, reason, category, occ
 		Title:        state.Title,
 		Summary:      reasonSummary(reason),
 		TargetPath:   TaskPath(state.Workspace, taskID),
+		station:      state.station(),
 	}
 }
 
@@ -1222,6 +1361,12 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 			return TaskState{}, err
 		}
 		state := TaskState{Workspace: task.Workspace, Title: task.Title, State: task.State, Reason: action.Kind, StallReason: action.Details.StallReason}
+		// The column reads the task and next action of this read; only the
+		// latest stage is read later, and only when the rule needs it.
+		taskState, nextStage, kind, workspace := task.State, task.NextStage, action.Kind, task.Workspace
+		state.column = func(ctx context.Context) (BoardColumn, error) {
+			return boardColumn(taskState, nextStage, kind, latestStageReader(ctx, st, workspace, taskID))
+		}
 		if task.Assignee != nil {
 			state.Assignee = task.Assignee.UserID
 		}

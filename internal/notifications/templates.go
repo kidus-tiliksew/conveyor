@@ -4,24 +4,28 @@ import (
 	"bytes"
 	"embed"
 	htmltemplate "html/template"
+	"math"
 	"net/url"
+	"slices"
 	"strings"
 	texttemplate "text/template"
+	"unicode/utf8"
 )
 
-// The four embedded email templates: plain text and HTML for an immediate
-// email and for a digest (component-operator-notifications invariant 12).
-// The HTML templates escape every value; the text templates carry only
-// values that cleanLine already folded to one line.
+// The embedded email templates: plain text and HTML for an immediate email
+// and for a digest, and the HTML parts both HTML templates share
+// (component-operator-notifications invariants 12 and 15). The HTML
+// templates escape every value; the text templates carry only values that
+// cleanLine already folded to one line.
 //
 //go:embed templates/*.tmpl
 var templateFiles embed.FS
 
 var (
 	immediateText = texttemplate.Must(texttemplate.ParseFS(templateFiles, "templates/immediate.txt.tmpl"))
-	immediateHTML = htmltemplate.Must(htmltemplate.ParseFS(templateFiles, "templates/immediate.html.tmpl"))
+	immediateHTML = htmltemplate.Must(htmltemplate.ParseFS(templateFiles, "templates/immediate.html.tmpl", "templates/parts.html.tmpl"))
 	digestText    = texttemplate.Must(texttemplate.ParseFS(templateFiles, "templates/digest.txt.tmpl"))
-	digestHTML    = htmltemplate.Must(htmltemplate.ParseFS(templateFiles, "templates/digest.html.tmpl"))
+	digestHTML    = htmltemplate.Must(htmltemplate.ParseFS(templateFiles, "templates/digest.html.tmpl", "templates/parts.html.tmpl"))
 )
 
 // renderedEmail is one email's subject and both parts.
@@ -29,12 +33,22 @@ type renderedEmail struct {
 	Subject, Text, HTML string
 }
 
+// immediateModel is what both parts of an immediate email render. The text
+// part reads only WorkspaceName, Title, Summary, SubjectURL, and
+// SettingsURL. Kicker, Tone, and Belt are for the HTML part only, and Belt
+// is nil when the email shows no station (invariant 15). subject is the
+// subject line, built from the uncut inputs (immediateSubject), so its
+// bounds never change what the text part shows.
 type immediateModel struct {
 	WorkspaceName string
 	Title         string
 	Summary       string
 	SubjectURL    string
 	SettingsURL   string
+	Kicker        string
+	Tone          tone
+	Belt          *belt
+	subject       string
 }
 
 type digestModel struct {
@@ -51,11 +65,94 @@ type digestWorkspace struct {
 
 type digestGroup struct {
 	Category, Label string
+	Tone            tone
 	Items           []digestItem
 }
 
+// digestItem is one digest row. Belt is the row's small belt, and nil for a
+// row with no station (invariant 15).
 type digestItem struct {
 	Title, Summary, URL string
+	Belt                *belt
+}
+
+// tone is the closed colour set of one category (invariant 12). Name is the
+// category key, which the HTML part uses as a class suffix. Text, Fill, and
+// Edge come only from toneFor's literal table, never from an event, a task,
+// or a workspace, so they are typed as trusted CSS and never filtered to
+// ZgotmplZ.
+type tone struct {
+	Name             string
+	Text, Fill, Edge htmltemplate.CSS
+}
+
+// toneFor returns the approved colours of a category. An unknown category,
+// which routing never records, gets the muted text colour of the footer and
+// no tone class rule.
+func toneFor(category string) tone {
+	switch category {
+	case CategoryApprovals:
+		return tone{Name: CategoryApprovals, Text: "#96590c", Fill: "#e8960f", Edge: "#96590c"}
+	case CategoryFailures:
+		return tone{Name: CategoryFailures, Text: "#b83a34", Fill: "#d9534c", Edge: "#b83a34"}
+	case CategoryProposals:
+		return tone{Name: CategoryProposals, Text: "#6b47c4", Fill: "#8a66e0", Edge: "#6b47c4"}
+	case CategoryFeedback:
+		return tone{Name: CategoryFeedback, Text: "#11699a", Fill: "#2a8fc4", Edge: "#11699a"}
+	case CategoryCompletions:
+		return tone{Name: CategoryCompletions, Text: "#1a7a4c", Fill: "#2fa36b", Edge: "#1a7a4c"}
+	}
+	return tone{Name: "unknown", Text: "#5e636e", Fill: "#5e636e", Edge: "#5e636e"}
+}
+
+// The five stations of the belt, in Board order (invariant 15;
+// component-web-task-surfaces invariant 5).
+const (
+	StationPlan      = "Plan"
+	StationImplement = "Implement"
+	StationVerify    = "Verify"
+	StationReview    = "Review"
+	StationMerge     = "Merge"
+)
+
+var stationNames = [...]string{StationPlan, StationImplement, StationVerify, StationReview, StationMerge}
+
+// belt is the line of five stations with the crate at Current. Stations
+// before the crate are passed and stations after it are ahead.
+type belt struct {
+	Tone     tone
+	Current  string
+	Stations []station
+}
+
+// station is one station of a belt. Radius rounds the ends of the belt and
+// comes only from the closed values in newBelt.
+type station struct {
+	Name            string
+	Current, Passed bool
+	Radius          htmltemplate.CSS
+}
+
+// newBelt returns the belt of a category's email with the crate at the named
+// station, or nil when the name is not one of the five stations: such an
+// email shows no belt.
+func newBelt(category, current string) *belt {
+	at := slices.Index(stationNames[:], current)
+	if at < 0 {
+		return nil
+	}
+	out := &belt{Tone: toneFor(category), Current: current, Stations: make([]station, len(stationNames))}
+	for i, name := range stationNames {
+		radius := htmltemplate.CSS("0")
+		switch i {
+		case 0:
+			radius = "7px 0 0 7px"
+		case len(stationNames) - 1:
+			radius = "0 7px 7px 0"
+		}
+		out.Stations[i] = station{Name: name, Current: i == at, Passed: i < at, Radius: radius}
+	}
+	return out
 }
 
 func (m digestModel) workspaceIDs() []string {
@@ -66,6 +163,8 @@ func (m digestModel) workspaceIDs() []string {
 	return ids
 }
 
+// immediateView is the model of an immediate email with no belt; the caller
+// sets Belt from the event's station.
 func immediateView(e Event, workspaceName, publicURL string) immediateModel {
 	title := cleanLine(e.Title, maxTitleRunes)
 	if title == "" {
@@ -77,6 +176,9 @@ func immediateView(e Event, workspaceName, publicURL string) immediateModel {
 		Summary:       cleanLine(e.Summary, maxSummaryRunes),
 		SubjectURL:    link(publicURL, e.TargetPath),
 		SettingsURL:   link(publicURL, settingsPath(e.WorkspaceID)),
+		Kicker:        kickerLabel(e.Category),
+		Tone:          toneFor(e.Category),
+		subject:       immediateSubject(e, workspaceName),
 	}
 }
 
@@ -88,8 +190,43 @@ func renderImmediate(model immediateModel) (renderedEmail, error) {
 	if err := immediateHTML.Execute(&html, model); err != nil {
 		return renderedEmail{}, err
 	}
-	subject := cleanLine("Conveyor: "+model.WorkspaceName+": "+model.Title, maxTitleRunes)
-	return renderedEmail{Subject: subject, Text: text.String(), HTML: html.String()}, nil
+	return renderedEmail{Subject: model.subject, Text: text.String(), HTML: html.String()}, nil
+}
+
+// Subject line bounds (invariant 12): the whole subject is at most
+// maxTitleRunes runes, and the workspace name at most maxSubjectWorkspaceRunes.
+const maxSubjectWorkspaceRunes = 60
+
+// immediateSubject is the subject line of an immediate email:
+// "<summary without its final period>: <title> (<workspace name>)". A
+// feedback email has no title part. Every part is one clean line. The
+// summary, which is fixed copy, is never cut. The workspace name is cut to
+// maxSubjectWorkspaceRunes runes, and the title takes the rest of the
+// maxTitleRunes bound. A cut part ends with "…", which counts toward its
+// bound. An empty title is the category label.
+func immediateSubject(e Event, workspaceName string) string {
+	summary := strings.TrimSuffix(cleanLine(e.Summary, maxSummaryRunes), ".")
+	workspace := cutRunes(cleanLine(workspaceName, math.MaxInt), maxSubjectWorkspaceRunes)
+	if e.SubjectType == SubjectFeedbackReport {
+		return summary + " (" + workspace + ")"
+	}
+	title := cleanLine(e.Title, math.MaxInt)
+	if title == "" {
+		title = categoryLabel(e.Category)
+	}
+	const punctuation = len(": ") + len(" (") + len(")")
+	budget := maxTitleRunes - utf8.RuneCountInString(summary) - utf8.RuneCountInString(workspace) - punctuation
+	return summary + ": " + cutRunes(title, max(budget, 1)) + " (" + workspace + ")"
+}
+
+// cutRunes returns text when it has at most limit runes. Otherwise it
+// returns the first limit-1 runes, without trailing spaces, and "…".
+func cutRunes(text string, limit int) string {
+	if utf8.RuneCountInString(text) <= limit {
+		return text
+	}
+	runes := []rune(text)
+	return strings.TrimRight(string(runes[:limit-1]), " ") + "…"
 }
 
 func renderDigest(model digestModel) (renderedEmail, error) {
@@ -154,6 +291,24 @@ func MonitorPath(workspaceID string) string {
 
 func settingsPath(workspaceID string) string {
 	return "/w/" + url.PathEscape(workspaceID) + "/settings"
+}
+
+// kickerLabel is the singular category name above an immediate email's
+// summary. Digest groups keep the plural categoryLabel.
+func kickerLabel(category string) string {
+	switch category {
+	case CategoryApprovals:
+		return "Approval"
+	case CategoryFailures:
+		return "Failure"
+	case CategoryProposals:
+		return "Proposal"
+	case CategoryFeedback:
+		return "Feedback"
+	case CategoryCompletions:
+		return "Completion"
+	}
+	return "Notification"
 }
 
 func categoryLabel(category string) string {
