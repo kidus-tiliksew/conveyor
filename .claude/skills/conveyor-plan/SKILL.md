@@ -1,6 +1,6 @@
 ---
 name: conveyor-plan
-description: Draft and push Conveyor planning documents from a local session — requirements (v2 REQ→AC), System Design documents, DEC-n decision records, task items, and product-overview uploads — through a local draft that `conveyor plan` checks, approves item by item, and pushes as proposals, with the propose→confirm discipline intact. Use when the operator wants to plan features, write or revise any document tier, promote an overview claim into a requirement, or record a decision, without using the in-product planning chat; for testing-strategy documents use conveyor-testing-doc.
+description: Draft and push Conveyor planning documents from a local session — requirements (v2 REQ→AC), System Design documents, DEC-n decision records, task items, and product-overview uploads — through a local draft that `conveyor plan` checks and pushes directly as proposals once the design is settled, with operator approval only for task execution plan files and the propose→confirm discipline intact. Use when the operator wants to plan features, write or revise any document tier, promote an overview claim into a requirement, or record a decision, without using the in-product planning chat. For testing-strategy documents, use conveyor-testing-doc.
 ---
 
 # Conveyor local planning
@@ -15,10 +15,15 @@ Read and follow [docs/playbooks/conveyor-planning.md](../../../docs/playbooks/co
 ID discipline, promotion).
 
 Non-negotiables, restated: every draft item reaches the factory only through
-`conveyor plan push`, never a proposal or task-creation endpoint. Record a
-draft approval only from the operator's own approval, at the digests the
-operator was shown. Every push is a **proposal** — the operator confirms, in
-the UI or on their explicit word in this conversation, never you. No
+`conveyor plan push`, never a proposal or task-creation endpoint. Once the
+design decisions are settled and `conveyor plan check` passes, push each ready
+layer directly. Do not stop for a local approval or a `--dry-run` go-ahead.
+Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs
+`conveyor plan approve`. Record that approval only from the operator's own
+approval, at the digest the operator was shown (DEC-162(4)). Every push is a
+**proposal** — the operator confirms, in the UI or on their explicit word in
+this conversation, never you. Offer confirm or dismiss as message text, never
+through a question tool that blocks the turn. No
 operator-only acts (gate approvals, drift resolution). No fabricated lineage
 or origins. The confirmed factory document corpus — requirements with
 REQ-n/AC-n.m statements, System Design documents, and DEC-n decisions — is

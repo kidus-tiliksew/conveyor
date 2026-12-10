@@ -1269,6 +1269,45 @@ func TestRepoInitGuidanceOnlyAndPlaybooksCarryNoPlanTierRule(t *testing.T) {
 	}
 }
 
+// Full `conveyor repo init` installs the conveyor-plan skill with its
+// direct-push guidance, and guidance-only init installs no skill
+// (req-local-planning AC-4.3, AC-4.4; DEC-162(4); component-cli-onboarding
+// invariant 31).
+func TestRepoInitInstallsConveyorPlanDirectPush(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	mustGit(t, root, "init", "-b", "main")
+	guidance := repoCmd()
+	guidance.SetArgs([]string{"init", "--guidance-only"})
+	guidance.SetOut(&bytes.Buffer{})
+	if err := guidance.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".claude", "skills", "conveyor-plan")); !os.IsNotExist(err) {
+		t.Fatalf("guidance-only init installed the conveyor-plan skill: %v", err)
+	}
+	full := repoCmd()
+	full.SetArgs([]string{"init"})
+	var out bytes.Buffer
+	full.SetOut(&out)
+	if err := full.Execute(); err != nil {
+		t.Fatalf("repo init: %v\n%s", err, out.String())
+	}
+	for _, name := range []string{"SKILL.md", "conveyor-planning.md"} {
+		content, err := os.ReadFile(filepath.Join(root, ".claude", "skills", "conveyor-plan", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertConveyorPlanDirectPush(t, "repo init", name, content)
+	}
+}
+
 // Full `conveyor repo init` writes every embedded skill under the Antigravity
 // project root .agents/skills even when no `agy` binary is on PATH, and a
 // rerun reports every one unchanged (req-agent-guidance-install AC-2.3,

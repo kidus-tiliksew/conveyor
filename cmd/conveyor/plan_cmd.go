@@ -1,7 +1,7 @@
 package main
 
 // `conveyor plan` command group (feature-local-planning-drafts LP-2–LP-5;
-// req-local-planning REQ-1–REQ-3, AC-4.1; DEC-69). check, approve, and status
+// req-local-planning REQ-1–REQ-3, AC-4.1; DEC-69, DEC-162). check, approve, and status
 // never construct the REST client, make a network request, serve a page, or
 // open a listening port. Only push reaches the factory.
 
@@ -18,8 +18,9 @@ func planCmd() *cobra.Command {
 		Use:   "plan",
 		Short: "Check, approve, inspect, and push a local planning draft",
 		Long: "Work with a local planning draft: a git-ignored directory of requirement, decision, System Design, and task items.\n" +
-			"check, approve, and status run offline. A local approval only permits a later push of unconfirmed proposals; it confirms nothing.\n" +
-			"push posts one approved layer as unconfirmed proposals and tasks; an operator confirms them.",
+			"check, approve, and status run offline. A local approval confirms nothing.\n" +
+			"Only a task with an execution plan file (tasks/<name>.plan.md) needs approve before push. Other items push directly after check passes.\n" +
+			"push posts one checked layer as unconfirmed proposals and tasks. An operator confirms them.",
 	}
 	command.AddCommand(planCheckCmd(), planApproveCmd(), planStatusCmd(), planPushCmd())
 	return command
@@ -65,7 +66,10 @@ func planApproveCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "approve <draft-dir> <item-id>@<digest>...",
 		Short: "Record approval of draft items at their current digests, all or none",
-		Args:  cobra.MinimumNArgs(2),
+		Long: "Record approval of the named draft items at their current digests. The command records all named items or none.\n" +
+			"Push needs an approval only for a task with an execution plan file (tasks/<name>.plan.md). Push files that plan as approved.\n" +
+			"Requirements, decisions, System Design documents, and tasks without a plan file push without an approval.",
+		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			draft, _, err := ReadPlanDraft(cmd.Context(), args[0])
 			if err != nil {
@@ -136,9 +140,11 @@ func planPushCmd() *cobra.Command {
 	var options planPushOptions
 	command := &cobra.Command{
 		Use:   "push <draft-dir> --layer requirements|decisions|system-designs|tasks [--dry-run]",
-		Short: "Post one approved draft layer as unconfirmed proposals and tasks",
+		Short: "Post one checked draft layer as unconfirmed proposals and tasks",
 		Long: "Run the draft check and every read-only pre-check for the layer, then post its items in dependency order.\n" +
+			"Only a task with an execution plan file (tasks/<name>.plan.md) needs conveyor plan approve at its current digest. Other items need no approval.\n" +
 			"Any refused item stops the whole layer before its first post. A rerun recovers an interrupted post from factory state.\n" +
+			"A real push saves a new draft_id when the draft has none. --dry-run uses a placeholder and writes no state.\n" +
 			"Push calls no confirm or dismiss route. --dry-run applies every check, prints each request, and posts nothing.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
