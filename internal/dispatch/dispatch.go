@@ -1875,6 +1875,32 @@ func (d *Dispatcher) failAuthorityBudget(ctx context.Context, task core.Task, ca
 }
 
 func (d *Dispatcher) HandleIntervention(ctx context.Context, task core.Task, latest core.Job, intervention core.Intervention) error {
+	committed := false
+	err := d.handleIntervention(ctx, task, latest, intervention, &committed)
+	if err != nil && committed {
+		// The intervention's first durable write is committed and a later
+		// step failed: the error carries that commit
+		// (component-operator-notifications invariant 17).
+		return &InterventionCommittedError{Err: err}
+	}
+	return err
+}
+
+// InterventionCommittedError reports an intervention error that followed the
+// intervention's first committed durable write: an approved plan version, a
+// lifecycle transition, a cancelled contested order, or a bound approval.
+// The error text and every errors.Is or errors.As match are those of Err, so
+// a route answers it as before.
+type InterventionCommittedError struct {
+	Err error
+}
+
+func (e *InterventionCommittedError) Error() string { return e.Err.Error() }
+func (e *InterventionCommittedError) Unwrap() error { return e.Err }
+
+// handleIntervention sets committed once the intervention's first durable
+// write succeeds.
+func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, latest core.Job, intervention core.Intervention, committed *bool) error {
 	current, err := d.Store.GetTask(ctx, task.ID)
 	if err != nil {
 		return err
@@ -1903,6 +1929,7 @@ func (d *Dispatcher) HandleIntervention(ctx context.Context, task core.Task, lat
 				if err = d.cancelContestedImplementationOrder(ctx, planRevision.WorkOrderID, planRevision.AttemptID); err != nil {
 					return err
 				}
+				*committed = true
 				// An approved request sets planning needed: a revision of
 				// the approved plan, or planning for a task that required
 				// none (component-work-orders invariant 58;
@@ -1935,6 +1962,7 @@ func (d *Dispatcher) HandleIntervention(ctx context.Context, task core.Task, lat
 				if err = d.transition(ctx, task.ID, core.TaskInterventionRedirect, core.StageImplement, ""); err != nil {
 					return err
 				}
+				*committed = true
 				_, err = taskops.ExecuteWorkOrder(ctx, d.Store, task.ID, core.WorkOrderCmdRecover, func(lease taskops.TaskLease) (core.WorkOrder, error) {
 					return d.Store.RecoverWorkOrderCommand(ctx, lease, planRevision.WorkOrderID, requestID, intervention.Comment, queueTimeout)
 				})
@@ -1964,6 +1992,7 @@ func (d *Dispatcher) HandleIntervention(ctx context.Context, task core.Task, lat
 			if err != nil {
 				return err
 			}
+			*committed = true
 			if err = d.queueApprovedIssue(ctx, task, spec); err != nil {
 				return err
 			}
@@ -2015,6 +2044,7 @@ func (d *Dispatcher) HandleIntervention(ctx context.Context, task core.Task, lat
 			if err = d.transition(lockedCtx, current.ID, core.TaskInterventionApproveReview, "", ""); err != nil {
 				return err
 			}
+			*committed = true
 			if err = d.Store.BindTaskApproval(lockedCtx, current.ID, head); err != nil {
 				return err
 			}

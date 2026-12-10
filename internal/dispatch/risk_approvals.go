@@ -244,6 +244,12 @@ func (d *Dispatcher) recordApprovalLocked(ctx context.Context, current core.Task
 	}
 	after, err := d.EvaluateApprovals(ctx, current, "")
 	if err != nil {
+		if created {
+			// The approval is committed; only the evaluation after it
+			// failed. The marker keeps that commit for the caller
+			// (component-operator-notifications invariant 17).
+			return evaluation, &ApprovalRecordedError{Err: err}
+		}
 		return evaluation, err
 	}
 	if after.Status.Satisfied {
@@ -251,6 +257,17 @@ func (d *Dispatcher) recordApprovalLocked(ctx context.Context, current core.Task
 	}
 	return after, &RiskApprovalPending{Recorded: created, Evaluation: after}
 }
+
+// ApprovalRecordedError reports an error that followed a newly recorded
+// approval: the approval is committed, and the act still failed. The error
+// text and every errors.Is or errors.As match are those of Err, so a route
+// answers it as before.
+type ApprovalRecordedError struct {
+	Err error
+}
+
+func (e *ApprovalRecordedError) Error() string { return e.Err.Error() }
+func (e *ApprovalRecordedError) Unwrap() error { return e.Err }
 
 // RecordApproval is the approve act on an enforcing task at the merge gate:
 // POST /v1/tasks/{id}/approvals and the merge gate's Approve. Under the task

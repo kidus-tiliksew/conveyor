@@ -330,7 +330,7 @@ type participationHarness struct {
 // "api" to both operators. With mail on, the notifier routes through the
 // subscription log; with mail off it routes nothing and still records
 // subscriptions.
-func newParticipationHarness(t *testing.T, mail bool) *participationHarness {
+func newParticipationHarness(t *testing.T, mail bool, wrap ...func(store.Store) store.Store) *participationHarness {
 	t.Helper()
 	st := store.NewMemory()
 	// The memory store keeps tasks and memberships; a separate volatile
@@ -349,7 +349,11 @@ func newParticipationHarness(t *testing.T, mail bool) *participationHarness {
 		Execution: config.ExecutionPolicy{DefaultPlanState: "not_required"}, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}, {}}},
 		Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP, TimeoutText: "1h"}}}}
 	provider := func(context.Context) (*config.Config, error) { copied := *cfg; return &copied, nil }
-	server := NewServer(st)
+	served := st
+	for _, w := range wrap {
+		served = w(served)
+	}
+	server := NewServer(served)
 	server.Workspaces, server.Memberships = membership, membership
 	server.ConfigProvider = provider
 	server.WorkOrders = &workorder.Service{Store: st, ConfigProvider: provider, ReviewTarget: func(context.Context, string, string) (githubtrigger.ReviewTarget, error) {
@@ -1016,6 +1020,482 @@ func TestAssignmentSubscriptions(t *testing.T) {
 		taskops.InstallWatch(nil)
 		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), `"isError":true`) || h.state("mcp-assigned", "usr_peer") != store.TaskSubscriptionSubscribed {
 			t.Fatalf("mail=%v: an MCP assignment did not subscribe the assignee: %s", mail, response.Body)
+		}
+	}
+}
+
+// Commit-error paths (component-operator-notifications v4 invariant 17,
+// "Automatic subscription recording runs on committed task mutations"; plan
+// v3, "Approved revision: committed writes followed by errors"). Each
+// trigger's write commits and then the call fails: the act still subscribes
+// the person, before routing is released, and answers exactly as the same
+// error does when nothing committed.
+
+var errReadAfterCommit = errors.New("read after commit failed")
+
+// commitErrorStore wraps the memory store. In "committed" mode each wrapped
+// write commits through the memory store, routes a nested occurrence of its
+// task, and then answers the committed result of a failed read after the
+// commit. In "precommit" mode it commits nothing and answers the same read
+// error alone. With no mode it passes every call through.
+type commitErrorStore struct {
+	crateBackend
+	mode  string
+	route func(ctx context.Context, taskID string)
+}
+
+func (s *commitErrorStore) committed(ctx context.Context, taskID string) {
+	if s.route != nil {
+		s.route(ctx, taskID)
+	}
+}
+
+func (s *commitErrorStore) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
+	switch s.mode {
+	case "precommit":
+		return core.Task{}, errReadAfterCommit
+	case "committed":
+		task, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID)
+		if err != nil {
+			return task, err
+		}
+		s.committed(ctx, id)
+		return core.Task{}, &taskops.CommittedAssignmentError{Task: core.Task{ID: id, Workspace: task.Workspace, Assignee: task.Assignee}, Err: errReadAfterCommit}
+	}
+	return s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID)
+}
+
+func (s *commitErrorStore) UpdateTaskContext(ctx context.Context, taskID string, change store.TaskContextChange) (core.TaskContext, error) {
+	switch s.mode {
+	case "precommit":
+		return core.TaskContext{}, errReadAfterCommit
+	case "committed":
+		if _, err := s.crateBackend.UpdateTaskContext(ctx, taskID, change); err != nil {
+			return core.TaskContext{}, err
+		}
+		s.committed(ctx, taskID)
+		return core.TaskContext{}, &store.TaskContextCommittedError{Err: errReadAfterCommit}
+	}
+	return s.crateBackend.UpdateTaskContext(ctx, taskID, change)
+}
+
+func (s *commitErrorStore) AddTaskDependency(ctx context.Context, request store.DependencyAdditionRequest) (store.DependencyAdditionResult, error) {
+	switch s.mode {
+	case "precommit":
+		return store.DependencyAdditionResult{}, errReadAfterCommit
+	case "committed":
+		result, err := s.crateBackend.AddTaskDependency(ctx, request)
+		if err != nil {
+			return result, err
+		}
+		s.committed(ctx, request.TaskID)
+		return store.DependencyAdditionResult{RequestID: request.RequestID, Added: result.Added}, errReadAfterCommit
+	}
+	return s.crateBackend.AddTaskDependency(ctx, request)
+}
+
+func (s *commitErrorStore) RemoveTaskDependency(ctx context.Context, request store.DependencyRemovalRequest) (store.DependencyRemovalResult, error) {
+	switch s.mode {
+	case "precommit":
+		return store.DependencyRemovalResult{}, errReadAfterCommit
+	case "committed":
+		result, err := s.crateBackend.RemoveTaskDependency(ctx, request)
+		if err != nil {
+			return result, err
+		}
+		s.committed(ctx, request.TaskID)
+		return store.DependencyRemovalResult{RequestID: request.RequestID, Removed: result.Removed}, errReadAfterCommit
+	}
+	return s.crateBackend.RemoveTaskDependency(ctx, request)
+}
+
+func (s *commitErrorStore) ClearTaskCrate(ctx context.Context, taskID string) (core.Task, error) {
+	switch s.mode {
+	case "precommit":
+		return core.Task{}, errReadAfterCommit
+	case "committed":
+		if _, err := s.crateBackend.ClearTaskCrate(ctx, taskID); err != nil {
+			return core.Task{}, err
+		}
+		s.committed(ctx, taskID)
+		return core.Task{}, &store.CrateMoveCommittedError{Err: errReadAfterCommit}
+	}
+	return s.crateBackend.ClearTaskCrate(ctx, taskID)
+}
+
+// commitErrorTrigger is one trigger whose write can commit and then fail.
+// setup prepares the task and returns the request; for a dispatcher
+// trigger it installs a callback that, when committed is true, records an
+// event, routes a nested occurrence, and returns the dispatcher's committed
+// error, and otherwise returns plain, the same error before any write.
+// subscriber is the person the act subscribes and override its rule;
+// committedWrite reports whether the write is stored.
+type commitErrorTrigger struct {
+	name           string
+	setup          func(h *participationHarness, committed bool) (taskID, method, path, body string)
+	subscriber     string
+	committedWrite func(h *participationHarness, taskID string) bool
+}
+
+// dispatcherCommit records the stand-in for a dispatcher's committed write
+// and routes a nested occurrence of the task from inside the callback.
+func (h *participationHarness) dispatcherCommit(ctx context.Context, taskID string) {
+	h.t.Helper()
+	requireOKHTTP(h.t, h.st.AppendEvent(h.ctx, core.Event{TaskID: taskID, Kind: "test.committed_write", Payload: core.JSONPayload(map[string]any{})}))
+	h.routeNested(ctx, taskID)
+}
+
+func (h *participationHarness) eventCount(taskID, kind string) int {
+	h.t.Helper()
+	count, err := h.st.CountEvents(h.ctx, taskID, kind)
+	requireOKHTTP(h.t, err)
+	return count
+}
+
+func commitErrorTriggers() []commitErrorTrigger {
+	enforcingGate := func(task *core.Task) {
+		policy := riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}
+		task.State, task.GateKind, task.SetupContract.Risk, task.ReviewedHeadSHA = core.TaskAwaiting, core.GateKindMergeApproval, &policy, "head"
+	}
+	dispatcherWrite := func(h *participationHarness, taskID string) bool {
+		return h.eventCount(taskID, "test.committed_write") == 1
+	}
+	refusal := store.Refusef("the forge refused the merge")
+	return []commitErrorTrigger{
+		{"setTaskAssignee", func(h *participationHarness, _ bool) (string, string, string, string) {
+			h.task("assign", nil)
+			h.setState("assign", "usr_peer", store.TaskSubscriptionUnsubscribed)
+			return "assign", http.MethodPut, "/v1/tasks/assign/assignee", `{"assignee_user_id":"usr_peer"}`
+		}, "usr_peer", func(h *participationHarness, taskID string) bool {
+			task, err := h.st.GetTask(h.ctx, taskID)
+			return err == nil && task.Assignee != nil && task.Assignee.UserID == "usr_peer"
+		}},
+		{"updateTaskContext", func(h *participationHarness, _ bool) (string, string, string, string) {
+			requirement, version, err := h.st.CreateRequirement(h.ctx, core.Requirement{ID: "req-hook", Title: "Hook"}, core.RequirementVersion{Content: "# Hook", Origin: core.RequirementOriginOperator, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "A hook."}}})
+			requireOKHTTP(h.t, err)
+			_, _, err = h.st.ConfirmRequirementVersion(h.ctx, requirement.ID, version.Version)
+			requireOKHTTP(h.t, err)
+			h.task("context", nil)
+			return "context", http.MethodPost, "/v1/tasks/context/context", `{"add":{"requirement_ids":["req-hook"]}}`
+		}, "usr_op", func(h *participationHarness, taskID string) bool {
+			attached, err := store.TaskContextForTask(h.ctx, h.st, taskID)
+			return err == nil && len(attached.Requirements) == 1
+		}},
+		{"addTaskDependency", func(h *participationHarness, _ bool) (string, string, string, string) {
+			h.task("blocker", nil)
+			h.task("dependent", func(task *core.Task) { task.State = core.TaskQueued })
+			return "dependent", http.MethodPost, "/v1/tasks/dependent/dependencies", `{"depends_on_task_id":"blocker","reason":"Needs it.","request_id":"dep-1"}`
+		}, "usr_op", func(h *participationHarness, taskID string) bool {
+			task, err := h.st.GetTask(h.ctx, taskID)
+			return err == nil && len(task.Dependencies) == 1
+		}},
+		{"removeTaskDependency", func(h *participationHarness, _ bool) (string, string, string, string) {
+			h.task("blocker", nil)
+			h.task("dependent", func(task *core.Task) { task.State = core.TaskQueued })
+			_, err := h.st.AddTaskDependency(h.ctx, store.DependencyAdditionRequest{TaskID: "dependent", DependsOnTaskID: "blocker", Reason: "Needs it.", RequestID: "dep-seed"})
+			requireOKHTTP(h.t, err)
+			return "dependent", http.MethodDelete, "/v1/tasks/dependent/dependencies/blocker", `{"reason":"Not needed.","request_id":"dep-2"}`
+		}, "usr_op", func(h *participationHarness, taskID string) bool {
+			task, err := h.st.GetTask(h.ctx, taskID)
+			return err == nil && len(task.Dependencies) == 0
+		}},
+		{"clearTaskCrate", func(h *participationHarness, _ bool) (string, string, string, string) {
+			crate, err := h.st.(store.CrateStore).CreateCrate(h.ctx, store.CrateInput{Name: "Hooks"})
+			requireOKHTTP(h.t, err)
+			h.task("crate-leave", func(task *core.Task) { task.Crate = &core.TaskCrate{ID: crate.ID} })
+			return "crate-leave", http.MethodDelete, "/v1/tasks/crate-leave/crate", ""
+		}, "usr_op", func(h *participationHarness, taskID string) bool {
+			task, err := h.st.GetTask(h.ctx, taskID)
+			return err == nil && task.Crate == nil
+		}},
+		{"recordTaskApproval", func(h *participationHarness, committed bool) (string, string, string, string) {
+			h.task("approval", enforcingGate)
+			h.server.OnRecordApproval = func(ctx context.Context, task core.Task, _ core.Actor, _ string) (store.ApprovalEvaluation, error) {
+				if !committed {
+					return store.ApprovalEvaluation{}, errReadAfterCommit
+				}
+				h.dispatcherCommit(ctx, task.ID)
+				return store.ApprovalEvaluation{}, &dispatch.ApprovalRecordedError{Err: errReadAfterCommit}
+			}
+			return "approval", http.MethodPost, "/v1/tasks/approval/approvals", `{"head_sha":"head"}`
+		}, "usr_op", dispatcherWrite},
+		{"reviewTask merge-gate approval", func(h *participationHarness, committed bool) (string, string, string, string) {
+			h.task("gate-approve", enforcingGate)
+			h.server.OnRecordApproval = func(ctx context.Context, task core.Task, _ core.Actor, _ string) (store.ApprovalEvaluation, error) {
+				if !committed {
+					return store.ApprovalEvaluation{}, errReadAfterCommit
+				}
+				h.dispatcherCommit(ctx, task.ID)
+				return store.ApprovalEvaluation{}, &dispatch.ApprovalRecordedError{Err: errReadAfterCommit}
+			}
+			return "gate-approve", http.MethodPost, "/v1/tasks/gate-approve/review", `{"action":"approve","reason_code":"approved"}`
+		}, "usr_op", dispatcherWrite},
+		{"mergeTask", func(h *participationHarness, committed bool) (string, string, string, string) {
+			h.task("merge", func(task *core.Task) { task.State = core.TaskApproved })
+			h.server.OnMerge = func(ctx context.Context, task core.Task, _ core.Actor) error {
+				if !committed {
+					return refusal
+				}
+				h.dispatcherCommit(ctx, task.ID)
+				return &dispatch.MergeAttemptRecordedError{Err: refusal}
+			}
+			return "merge", http.MethodPost, "/v1/tasks/merge/merge", ""
+		}, "usr_op", dispatcherWrite},
+		{"mergeTaskAtGate", func(h *participationHarness, committed bool) (string, string, string, string) {
+			h.task("gate-merge", func(task *core.Task) { task.State, task.GateKind = core.TaskAwaiting, core.GateKindMergeApproval })
+			unconfirmed := fmt.Errorf("%w: pull request acme/api#9 is not merged", dispatch.ErrGateMergeUnconfirmed)
+			h.server.OnGateMerge = func(ctx context.Context, task core.Task, _ core.Actor) (core.Task, error) {
+				if !committed {
+					return core.Task{}, unconfirmed
+				}
+				h.dispatcherCommit(ctx, task.ID)
+				return core.Task{}, &dispatch.MergeAttemptRecordedError{Err: unconfirmed}
+			}
+			return "gate-merge", http.MethodPost, "/v1/tasks/gate-merge/merge", ""
+		}, "usr_op", dispatcherWrite},
+		{"fixMergeConflict", func(h *participationHarness, committed bool) (string, string, string, string) {
+			h.task("conflict", func(task *core.Task) { task.State = core.TaskApproved })
+			h.server.OnConflictFix = func(ctx context.Context, task core.Task) (core.WorkOrder, error) {
+				if !committed {
+					return core.WorkOrder{}, dispatch.ErrConflictFixNotDispatched
+				}
+				h.dispatcherCommit(ctx, task.ID)
+				return core.WorkOrder{}, &dispatch.ConflictFixRecordedError{Err: dispatch.ErrConflictFixNotDispatched}
+			}
+			return "conflict", http.MethodPost, "/v1/tasks/conflict/merge-conflict-fix", ""
+		}, "usr_op", dispatcherWrite},
+		{"reviewTask intervention", func(h *participationHarness, committed bool) (string, string, string, string) {
+			h.task("review", func(task *core.Task) { task.State, task.GateKind = core.TaskAwaiting, core.GateKindPlanApproval })
+			h.server.OnIntervention = func(ctx context.Context, task core.Task, _ core.Job, _ core.Intervention) error {
+				if !committed {
+					return errReadAfterCommit
+				}
+				h.dispatcherCommit(ctx, task.ID)
+				return &dispatch.InterventionCommittedError{Err: errReadAfterCommit}
+			}
+			return "review", http.MethodPost, "/v1/tasks/review/review", `{"action":"approve","reason_code":"approved"}`
+		}, "usr_op", dispatcherWrite},
+		{"reviewTask agent question", func(h *participationHarness, committed bool) (string, string, string, string) {
+			h.task("question", func(task *core.Task) { task.State, task.GateKind = core.TaskAwaiting, core.GateKindJobFailure })
+			h.server.OnIntervention = func(ctx context.Context, task core.Task, _ core.Job, _ core.Intervention) error {
+				if !committed {
+					return &core.ErrInvalidTransition{From: string(core.TaskAwaiting), Command: string(core.TaskInterventionRedirect)}
+				}
+				h.dispatcherCommit(ctx, task.ID)
+				return &dispatch.InterventionCommittedError{Err: &core.ErrInvalidTransition{From: string(core.TaskAwaiting), Command: string(core.TaskInterventionRedirect)}}
+			}
+			return "question", http.MethodPost, "/v1/tasks/question/review", `{"action":"redirect","reason_code":"answered","comment":"Use the second option."}`
+		}, "usr_op", dispatcherWrite},
+	}
+}
+
+func (h *participationHarness) ensureCount(userID string) int {
+	n := 0
+	for _, op := range h.log.snapshot() {
+		if strings.HasPrefix(op, "ensure ") && strings.HasSuffix(op, " "+userID) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestCommitErrorsSubscribeBeforeRouting runs every trigger whose write can
+// commit and then fail, with mail on and off. A committed write followed by
+// an error subscribes the person before routing reads the task's
+// subscriptions, keeps the write, and answers with the same status and body
+// as the same error before any write. A failure before the commit attempts
+// no subscription. With mail off nothing is routed or read.
+func TestCommitErrorsSubscribeBeforeRouting(t *testing.T) {
+	for _, trigger := range commitErrorTriggers() {
+		for _, mail := range []bool{true, false} {
+			answers := map[bool]*httptest.ResponseRecorder{}
+			for _, committed := range []bool{true, false} {
+				var wrapped *commitErrorStore
+				h := newParticipationHarness(t, mail, func(st store.Store) store.Store {
+					wrapped = &commitErrorStore{crateBackend: st.(crateBackend)}
+					return wrapped
+				})
+				wrapped.route = h.routeNested
+				taskID, method, path, body := trigger.setup(h, committed)
+				wrapped.mode = map[bool]string{true: "committed", false: "precommit"}[committed]
+				response := h.do(participantToken, method, path, body)
+				answers[committed] = response
+				label := fmt.Sprintf("%s, mail=%v, committed=%v", trigger.name, mail, committed)
+				if response.Code < 400 {
+					t.Errorf("%s: status=%d, want the error's answer", label, response.Code)
+				}
+				if got := trigger.committedWrite(h, taskID); got != committed {
+					t.Errorf("%s: stored write = %v", label, got)
+				}
+				ensured := h.ensureCount(trigger.subscriber)
+				switch {
+				case !committed:
+					if ensured != 0 {
+						t.Errorf("%s: a failure before the commit attempted a subscription", label)
+					}
+				case h.state(taskID, trigger.subscriber) != store.TaskSubscriptionSubscribed || ensured == 0:
+					t.Errorf("%s: the committed write did not subscribe %s", label, trigger.subscriber)
+				case !mail:
+					if h.jobs.count() != 0 || slices.ContainsFunc(h.log.snapshot(), func(op string) bool { return strings.HasPrefix(op, "list ") }) {
+						t.Errorf("%s: mail off routed or read subscriptions", label)
+					}
+				default:
+					if !h.ensuredBeforeListed(taskID, trigger.subscriber) || h.emailedTo(taskID, trigger.subscriber) != 1 {
+						t.Errorf("%s: routing read the task before the subscription: %v", label, h.log.snapshot())
+					}
+				}
+			}
+			if answers[true].Code != answers[false].Code || answers[true].Body.String() != answers[false].Body.String() {
+				t.Errorf("%s, mail=%v: committed answer %d %q differs from the plain error's %d %q", trigger.name, mail,
+					answers[true].Code, answers[true].Body, answers[false].Code, answers[false].Body)
+			}
+		}
+	}
+}
+
+// A failed subscription write on a committed-error path is logged and
+// leaves the act's own error answer unchanged (DEC-163(4)).
+func TestCommitErrorSubscriptionFailureKeepsTheAnswer(t *testing.T) {
+	trigger := commitErrorTriggers()[0]
+	answers := map[bool]*httptest.ResponseRecorder{}
+	for _, failing := range []bool{false, true} {
+		var wrapped *commitErrorStore
+		h := newParticipationHarness(t, true, func(st store.Store) store.Store {
+			wrapped = &commitErrorStore{crateBackend: st.(crateBackend)}
+			return wrapped
+		})
+		_, method, path, body := trigger.setup(h, true)
+		wrapped.mode = "committed"
+		if failing {
+			h.log.ensureErr = errors.New("subscription write failed")
+		}
+		answers[failing] = h.do(participantToken, method, path, body)
+		if failing && !slices.Contains(*h.logs, "task subscription not recorded: the write failed. workspace=%s task=%s error=%q") {
+			t.Fatal("the failed subscription write was not logged")
+		}
+	}
+	if answers[true].Code != answers[false].Code || answers[true].Body.String() != answers[false].Body.String() {
+		t.Fatalf("a failed subscription write changed the answer")
+	}
+}
+
+// approvalFailureStore is the dispatcher's store for the real approval
+// callback: it grants operate_gates to every person, and once armed it fails
+// the approval evaluation's risk rating read. armAfterRecord arms it only
+// after RecordTaskApproval stored a new approval, so the failure follows the
+// commit; armed from the start, the failure precedes any approval.
+type approvalFailureStore struct {
+	store.Store
+	mu             sync.Mutex
+	armed          bool
+	armAfterRecord bool
+}
+
+func (s *approvalFailureStore) RecordTaskApproval(ctx context.Context, approval core.TaskApproval) (core.TaskApproval, bool, error) {
+	recorded, created, err := s.Store.RecordTaskApproval(ctx, approval)
+	if err == nil && created && s.armAfterRecord {
+		s.mu.Lock()
+		s.armed = true
+		s.mu.Unlock()
+	}
+	return recorded, created, err
+}
+
+func (s *approvalFailureStore) ListRiskRatingsForTasks(ctx context.Context, taskIDs []string) (map[string][]core.RiskRating, error) {
+	s.mu.Lock()
+	armed := s.armed
+	s.mu.Unlock()
+	if armed {
+		return nil, errReadAfterCommit
+	}
+	return s.Store.ListRiskRatingsForTasks(ctx, taskIDs)
+}
+
+func (s *approvalFailureStore) AuthorizeWorkspace(_ context.Context, userID, _ string, capability core.Capability) (bool, error) {
+	return userID != "" && capability == core.CapabilityOperateGates, nil
+}
+
+func (s *approvalFailureStore) AuthorizeWorkspaceUsers(ctx context.Context, userIDs []string, workspaceID string, capability core.Capability) (map[string]bool, error) {
+	out := make(map[string]bool, len(userIDs))
+	for _, userID := range userIDs {
+		out[userID], _ = s.AuthorizeWorkspace(ctx, userID, workspaceID, capability)
+	}
+	return out, nil
+}
+
+// enforcingGateTask creates an enforcing task at the merge gate whose rated
+// tier requires two human approvals, with a settled review round and an open
+// pull request at its reviewed head, and the real dispatcher whose
+// approval callback the server serves.
+func (h *participationHarness) enforcingGateTask(id string, failures *approvalFailureStore) *dispatch.Dispatcher {
+	h.t.Helper()
+	const head = "reviewed-head"
+	policy := riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}
+	h.task(id, func(task *core.Task) {
+		task.NextStage, task.ReviewedHeadSHA, task.SetupContract.Risk = core.StageReview, head, &policy
+	})
+	_, _, err := h.st.RecordRiskRating(h.ctx, core.RiskRating{TaskID: id, Key: core.PathRiskKey(head), Source: core.RiskSourcePathRule, Tier: riskpolicy.TierMedium,
+		HeadSHA: head, BaseSHA: "base", DeclarationState: riskpolicy.DeclarationPresent, Reason: "path rule", HumanApprovals: 2})
+	requireOKHTTP(h.t, err)
+	_, err = taskops.New(h.st).Perform(h.ctx, id, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+	requireOKHTTP(h.t, err)
+	requireOKHTTP(h.t, h.st.AppendEvent(h.ctx, core.Event{TaskID: id, Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]any{"repository": "acme/api", "number": 7, "head_sha": head})}))
+	seat := id + "-review-1-seat-1"
+	requireOKHTTP(h.t, h.st.CreateJob(h.ctx, core.Job{ID: seat, TaskID: id, Stage: core.StageReview, State: core.JobDone}))
+	requireOKHTTP(h.t, storetest.For(h.st).CreateWorkOrder(h.ctx, core.WorkOrder{ID: seat, TaskID: id, JobID: seat, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: 1, HeadSHA: head}))
+	reviews := []map[string]any{
+		{"review_work_order_id": seat, "verdict": "approve", "review_round": 1, "review_seat": 1, "reviewed_commit_sha": head},
+		{"review_work_order_id": id + "-review-1-seat-2", "verdict": "approve", "review_round": 1, "review_seat": 2, "reviewed_commit_sha": head},
+	}
+	requireOKHTTP(h.t, h.st.AppendEvent(h.ctx, core.Event{TaskID: id, Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{
+		"review_round": 1, "verdict": "approve", "reason_code": "approved", "approved_head_sha": head, "reviews": reviews})}))
+	failures.Store = h.st
+	d := dispatch.New(failures, &config.Config{Workspace: "alpha", Repos: []config.Repo{{Name: "api", GitHub: "acme/api", Base: "main"}}}, nil)
+	d.PublishPolicyStatus = func(context.Context, githubtrigger.PolicyStatusPublication) (githubtrigger.PolicyStatusResult, error) {
+		return githubtrigger.PolicyStatusResult{Written: true}, nil
+	}
+	d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+		return githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", HeadSHA: head, HeadRef: "conveyor/task-" + id}, nil
+	}
+	h.server.OnRecordApproval = d.RecordApproval
+	return d
+}
+
+// The real dispatcher callback records the approval, then its evaluation
+// fails: the approval row and event stay, the route answers the failure as
+// before, and the person is subscribed. A failure before the approval is
+// recorded stores no approval and attempts no subscription (proposal B;
+// component-operator-notifications invariant 17).
+func TestRecordedApprovalWithFailedEvaluationSubscribes(t *testing.T) {
+	for _, mail := range []bool{true, false} {
+		answers := map[bool]*httptest.ResponseRecorder{}
+		for _, afterRecord := range []bool{true, false} {
+			h := newParticipationHarness(t, mail)
+			failures := &approvalFailureStore{armAfterRecord: afterRecord, armed: !afterRecord}
+			h.enforcingGateTask("approval", failures)
+			response := h.do(participantToken, http.MethodPost, "/v1/tasks/approval/approvals", `{"head_sha":"reviewed-head"}`)
+			answers[afterRecord] = response
+			approvals, err := h.st.ListTaskApprovals(h.ctx, "approval")
+			requireOKHTTP(t, err)
+			label := fmt.Sprintf("mail=%v, after record=%v", mail, afterRecord)
+			if response.Code != http.StatusInternalServerError {
+				t.Fatalf("%s: status=%d body=%s, want the evaluation failure's 500", label, response.Code, response.Body)
+			}
+			if afterRecord {
+				if len(approvals) != 1 || approvals[0].UserID != "usr_op" || h.eventCount("approval", "risk.approval_recorded") != 1 {
+					t.Fatalf("%s: approvals=%+v events=%d, want the committed approval and its event", label, approvals, h.eventCount("approval", "risk.approval_recorded"))
+				}
+				if h.ensureCount("usr_op") == 0 || h.state("approval", "usr_op") != store.TaskSubscriptionSubscribed {
+					t.Fatalf("%s: the committed approval did not subscribe the person", label)
+				}
+				continue
+			}
+			if len(approvals) != 0 || h.ensureCount("usr_op") != 0 {
+				t.Fatalf("%s: a failure before the approval stored %d approvals or attempted a subscription", label, len(approvals))
+			}
+		}
+		if answers[true].Body.String() != answers[false].Body.String() {
+			t.Fatalf("mail=%v: the committed approval's answer %q differs from the plain failure's %q", mail, answers[true].Body, answers[false].Body)
 		}
 	}
 }

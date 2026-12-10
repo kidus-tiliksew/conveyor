@@ -81,6 +81,17 @@ type CrateRecord struct {
 }
 
 // CrateInput is a create request after trimming. TargetDate is nil for no date.
+// CrateMoveCommittedError reports a crate move that committed a change,
+// followed by a failed read of the task after the commit. The error text and
+// every errors.Is or errors.As match are those of Err, so a caller answers it
+// as before (component-operator-notifications invariant 17).
+type CrateMoveCommittedError struct {
+	Err error
+}
+
+func (e *CrateMoveCommittedError) Error() string { return e.Err.Error() }
+func (e *CrateMoveCommittedError) Unwrap() error { return e.Err }
+
 type CrateInput struct {
 	Name           string
 	TargetDate     *string

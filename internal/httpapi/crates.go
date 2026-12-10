@@ -488,11 +488,17 @@ func (s *Server) clearTaskCrate(w http.ResponseWriter, r *http.Request) {
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
 	task, err := backend.ClearTaskCrate(r.Context(), chi.URLParam(r, "id"))
+	// Leaving a crate is the person's participation in the task, also when
+	// only the read after the commit failed (req-operator-notifications
+	// AC-5.4; component-operator-notifications invariant 17).
+	var moveCommitted *store.CrateMoveCommittedError
+	if err == nil || errors.As(err, &moveCommitted) {
+		s.participate(r.Context(), task.Workspace, chi.URLParam(r, "id"))
+	}
 	if err != nil {
 		writeCrateError(w, r, err)
 		return
 	}
-	s.participate(r.Context(), task.Workspace, chi.URLParam(r, "id"))
 	s.writeCrateTask(w, r, task)
 }
 

@@ -1122,6 +1122,12 @@ func (s *Server) addTaskDependency(w http.ResponseWriter, r *http.Request) {
 		TaskID: chi.URLParam(r, "id"), DependsOnTaskID: request.DependsOnTaskID,
 		Reason: request.Reason, RequestID: request.RequestID,
 	})
+	// Added with an error reports a committed edge whose response read
+	// failed; it subscribes the person as a success does
+	// (component-operator-notifications invariant 17).
+	if err == nil || result.Added {
+		s.participate(r.Context(), "", chi.URLParam(r, "id"))
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrNotFound):
@@ -1135,7 +1141,6 @@ func (s *Server) addTaskDependency(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	s.writeTaskJSON(w, r, http.StatusOK, result)
 }
 
@@ -1151,6 +1156,12 @@ func (s *Server) removeTaskDependency(w http.ResponseWriter, r *http.Request) {
 		TaskID: chi.URLParam(r, "id"), DependsOnTaskID: chi.URLParam(r, "dependency_id"),
 		Reason: request.Reason, RequestID: request.RequestID,
 	})
+	// Removed with an error reports a committed removal whose response read
+	// failed; it subscribes the person as a success does
+	// (component-operator-notifications invariant 17).
+	if err == nil || result.Removed {
+		s.participate(r.Context(), "", chi.URLParam(r, "id"))
+	}
 	if err != nil {
 		writeClassifiedStoreError(w, r, err,
 			refuseSentinel(store.ErrTaskDependencyInvalid, http.StatusBadRequest, store.ErrTaskDependencyInvalid.Error()),
@@ -1159,7 +1170,6 @@ func (s *Server) removeTaskDependency(w http.ResponseWriter, r *http.Request) {
 			refuseSentinel(store.ErrNotFound, http.StatusBadRequest, "task not found"))
 		return
 	}
-	s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	s.writeTaskJSON(w, r, http.StatusOK, result)
 }
 
@@ -1382,6 +1392,13 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.OnIntervention != nil {
 		if err := s.OnIntervention(r.Context(), task, latestJob, intervention); err != nil {
+			// A failure after the intervention's first durable write still
+			// subscribes the person; the answer stays the error's own
+			// (component-operator-notifications invariant 17).
+			var interventionCommitted *dispatch.InterventionCommittedError
+			if errors.As(err, &interventionCommitted) {
+				participate()
+			}
 			var invalidTransition *core.ErrInvalidTransition
 			var riskOpen *store.PlanRiskRatingOpenError
 			switch {
@@ -1570,6 +1587,13 @@ func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
 	}
 	order, err := s.OnConflictFix(r.Context(), task)
 	if err != nil {
+		// A failure after the blocked event committed still subscribes the
+		// person; the answer stays the error's own (component-operator-
+		// notifications invariant 17).
+		var fixRecorded *dispatch.ConflictFixRecordedError
+		if errors.As(err, &fixRecorded) {
+			s.participate(r.Context(), task.Workspace, task.ID)
+		}
 		writeMergeRouteError(w, r, err)
 		return
 	}

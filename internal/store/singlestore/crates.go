@@ -539,7 +539,12 @@ func (s *Store) JoinTaskCrate(ctx context.Context, taskID, crateID string) (core
 // ClearTaskCrate implements store.CrateStore.
 func (s *Store) ClearTaskCrate(ctx context.Context, taskID string) (core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ClearTaskCrate")
-	task, _, err := s.moveTaskCrate(ctx, taskID, "")
+	task, changed, err := s.moveTaskCrate(ctx, taskID, "")
+	if err != nil && changed {
+		// The removal is committed and only the response read failed
+		// (component-operator-notifications invariant 17).
+		return task, &store.CrateMoveCommittedError{Err: err}
+	}
 	return task, err
 }
 

@@ -661,6 +661,7 @@ func (d *Dispatcher) DispatchConflictFix(ctx context.Context, task core.Task) (c
 	// refresh state before the durable command so watcher and queue paths share
 	// one serialized admission decision.
 	var result core.WorkOrder
+	blocked := false
 	err = d.withTaskSideEffectLock(ctx, current.ID, func(lockedCtx context.Context) error {
 		var lockedErr error
 		current, lockedErr = d.Store.GetTask(lockedCtx, current.ID)
@@ -671,9 +672,16 @@ func (d *Dispatcher) DispatchConflictFix(ctx context.Context, task core.Task) (c
 		if approved == "" {
 			approved = current.ReviewedHeadSHA
 		}
+		// The blocked step appends merge.blocked unless the same episode
+		// already stands; only an appended event is this act's commit.
+		episode, active, lockedErr := d.currentMergeConflictEpisode(lockedCtx, current.ID)
+		if lockedErr != nil {
+			return lockedErr
+		}
 		if lockedErr = d.recordMergeConflictBlocked(lockedCtx, current, approved, pr.HeadSHA, "merge-conflict"); lockedErr != nil {
 			return lockedErr
 		}
+		blocked = !(active && episode.ApprovedHead == approved && episode.NewHead == pr.HeadSHA)
 		result, lockedErr = d.dispatchConflictFixLocked(lockedCtx, current, pr, cfg, true, "")
 		return lockedErr
 	})
@@ -682,10 +690,35 @@ func (d *Dispatcher) DispatchConflictFix(ctx context.Context, task core.Task) (c
 	// so the recovery-blocked event stands, and the automatic callers of
 	// dispatchConflictFixLocked keep their empty result.
 	if err == nil && result.ID == "" {
-		return core.WorkOrder{}, ErrConflictFixNotDispatched
+		result, err = core.WorkOrder{}, ErrConflictFixNotDispatched
+	}
+	if err != nil && blocked {
+		// The blocked event is committed: the failure carries the act's
+		// commit (component-operator-notifications invariant 17).
+		return result, &ConflictFixRecordedError{Err: err}
 	}
 	return result, err
 }
+
+// MergeAttemptRecordedError reports an error of a person's merge act that
+// followed a committed write of that act: merge.requested, or a recorded
+// approval. ConflictFixRecordedError reports an error of a conflict-fix act
+// after its blocked event committed. For both, the error text and every
+// errors.Is or errors.As match are those of Err, so a route answers it as
+// before.
+type MergeAttemptRecordedError struct {
+	Err error
+}
+
+func (e *MergeAttemptRecordedError) Error() string { return e.Err.Error() }
+func (e *MergeAttemptRecordedError) Unwrap() error { return e.Err }
+
+type ConflictFixRecordedError struct {
+	Err error
+}
+
+func (e *ConflictFixRecordedError) Error() string { return e.Err.Error() }
+func (e *ConflictFixRecordedError) Unwrap() error { return e.Err }
 
 // dispatchConflictFixLocked admits one conflict-fix implement order under the
 // episode budget. An empty baselineHead is the approved-task path: the fix's
@@ -998,6 +1031,13 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return err
 		}
 	} else if final, err = d.riskOperatorMergeLocked(ctx, current, *act.operator, pr); err != nil {
+		// An approval recorded before the failure is a committed merge act
+		// (component-operator-notifications invariant 17). A pending result
+		// keeps its own Recorded flag.
+		var recorded *ApprovalRecordedError
+		if errors.As(err, &recorded) {
+			return &MergeAttemptRecordedError{Err: err}
+		}
 		return err
 	}
 	// A queued or claimed conflict-fix order defers conflict clearing,
@@ -1097,13 +1137,17 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	if err := d.Store.AppendEvent(ctx, core.Event{TaskID: current.ID, Kind: "merge.requested", Payload: core.JSONPayload(requestPayload)}); err != nil {
 		return err
 	}
+	// merge.requested is committed: every later failure, merge.failed,
+	// refused, and unconfirmed outcomes included, carries the merge act's
+	// commit (MergeAttemptRecordedError; component-operator-notifications
+	// invariant 17).
 	requestMerge := d.RequestMerge
 	// The forge merges only the approved head (DEC-64(5); component-submission-merge step 6).
 	ctx = github.WithExpectedHead(github.WithMergeMessage(ctx, mergeMessage), approvedHead)
 	var confirmed github.PullRequest
 	if requestErr := requestMerge(ctx, repo.GitHub, pr.Number); requestErr != nil {
 		if github.MergeRefused(requestErr) {
-			return d.recordMergeFailureWithAuthor(ctx, current, "forge_merge_failed", store.Refuse(fmt.Errorf("GitHub could not merge pull request %s#%d; resolve required checks or branch protection and retry: %w", repo.GitHub, pr.Number, requestErr)), author)
+			return &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "forge_merge_failed", store.Refuse(fmt.Errorf("GitHub could not merge pull request %s#%d; resolve required checks or branch protection and retry: %w", repo.GitHub, pr.Number, requestErr)), author)}
 		}
 		// Any other failure can hide a landed merge, so one read settles the
 		// request and nothing repeats it (DEC-64(6);
@@ -1111,15 +1155,15 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		// failure).
 		var reason string
 		if confirmed, reason, err = d.readUncertainMerge(ctx, current, repo.GitHub, pr.Number, approvedHead, requestErr); err != nil {
-			return d.recordMergeFailureWithAuthor(ctx, current, reason, err, author)
+			return &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, reason, err, author)}
 		}
 	} else {
 		confirmed, err = d.ViewPullRequest(ctx, repo.GitHub, current.Branch)
 		if err != nil {
-			return d.recordMergeFailureWithAuthor(ctx, current, "merge_verification_failed", store.Refuse(fmt.Errorf("GitHub accepted the merge request but Conveyor could not verify pull request %s#%d; inspect it and retry reconciliation: %w", repo.GitHub, pr.Number, err)), author)
+			return &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_verification_failed", store.Refuse(fmt.Errorf("GitHub accepted the merge request but Conveyor could not verify pull request %s#%d; inspect it and retry reconciliation: %w", repo.GitHub, pr.Number, err)), author)}
 		}
 		if !confirmed.Merged {
-			return d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", store.Refusef("GitHub did not confirm pull request %s#%d as merged; inspect checks or merge-queue status and retry", repo.GitHub, pr.Number), author)
+			return &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", store.Refusef("GitHub did not confirm pull request %s#%d as merged; inspect checks or merge-queue status and retry", repo.GitHub, pr.Number), author)}
 		}
 	}
 	if held {
@@ -1127,17 +1171,17 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		// leaves merge.requested naming the operator, which the observed-merge
 		// path turns into the same event.
 		if err := d.recordCheckOverrideLocked(ctx, current, approvedHead, author.UserID, author.DisplayName); err != nil {
-			return err
+			return &MergeAttemptRecordedError{Err: err}
 		}
 	}
 	confirmedPayload := map[string]any{"repository": repo.GitHub, "pull_request": confirmed.Number, "url": confirmed.URL, "base_sha": confirmed.BaseSHA, "head_sha": confirmed.HeadSHA, "merged_by": confirmed.MergedBy, "merge_commit_sha": confirmed.MergeCommitSHA}
 	addForgeAuthor(confirmedPayload, author)
 	if err := d.Store.AppendEvent(ctx, core.Event{TaskID: current.ID, Kind: "merge.confirmed", Payload: core.JSONPayload(confirmedPayload)}); err != nil {
-		return err
+		return &MergeAttemptRecordedError{Err: err}
 	}
 	d.observeConfirmedMerge(ctx, current, repo.GitHub, confirmed, "merge.confirmed")
 	if err := d.confirmTaskMergedWithApproval(ctx, current.ID, final); err != nil {
-		return err
+		return &MergeAttemptRecordedError{Err: err}
 	}
 	d.deleteMergedTaskBranch(ctx, current, repo.GitHub, confirmed)
 	return nil

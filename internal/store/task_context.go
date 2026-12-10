@@ -181,6 +181,17 @@ type CheckpointContextCandidate struct {
 	State core.TaskState `json:"state"`
 }
 
+// TaskContextCommittedError reports a task context change that committed,
+// followed by a failed read of the context after the commit. The error text
+// and every errors.Is or errors.As match are those of Err, so a caller
+// answers it as before (component-operator-notifications invariant 17).
+type TaskContextCommittedError struct {
+	Err error
+}
+
+func (e *TaskContextCommittedError) Error() string { return e.Err.Error() }
+func (e *TaskContextCommittedError) Unwrap() error { return e.Err }
+
 type TaskContextReferenceError struct {
 	Kind   string
 	ID     string

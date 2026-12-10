@@ -21,6 +21,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -747,5 +748,343 @@ func TestStoreBackedAssigneeStallFollowsTheClaimantInput(t *testing.T) {
 	}
 	if len(jobs.forTask("assigned")) != 0 {
 		t.Fatalf("a change of claimant availability notified")
+	}
+}
+
+// Commit-error markers of the dispatcher (component-operator-notifications
+// v4 invariant 17; plan v3 proposals B and D). An act that committed a write
+// and then failed returns its marker, whose text and errors.Is/As matches are
+// the underlying error's; an act that failed before any write returns the
+// plain error.
+
+var errAfterCommit = errors.New("injected failure after the commit")
+
+// commitFailureStore arms itself when the write named by armOn succeeds,
+// and then fails the call named by failOn. armed set from the start fails
+// failOn before any write.
+type commitFailureStore struct {
+	mergeIdentityStore
+	mu     sync.Mutex
+	armed  bool
+	armOn  string // "record", "spec", "transition", "bind"
+	failOn string // "ratings", "apply", "bind", "get"
+}
+
+func (s *commitFailureStore) arm(on string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.armOn == on {
+		s.armed = true
+	}
+}
+
+func (s *commitFailureStore) fails(call string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.armed && s.failOn == call
+}
+
+func (s *commitFailureStore) RecordTaskApproval(ctx context.Context, approval core.TaskApproval) (core.TaskApproval, bool, error) {
+	recorded, created, err := s.mergeIdentityStore.RecordTaskApproval(ctx, approval)
+	if err == nil && created {
+		s.arm("record")
+	}
+	return recorded, created, err
+}
+
+func (s *commitFailureStore) ListRiskRatingsForTasks(ctx context.Context, ids []string) (map[string][]core.RiskRating, error) {
+	if s.fails("ratings") {
+		return nil, errAfterCommit
+	}
+	return s.mergeIdentityStore.ListRiskRatingsForTasks(ctx, ids)
+}
+
+func (s *commitFailureStore) ApproveSpecVersion(ctx context.Context, taskID string, version int) error {
+	err := s.mergeIdentityStore.ApproveSpecVersion(ctx, taskID, version)
+	if err == nil {
+		s.arm("spec")
+	}
+	return err
+}
+
+func (s *commitFailureStore) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error) {
+	if s.fails("apply") {
+		return core.Task{}, errAfterCommit
+	}
+	task, err := s.mergeIdentityStore.ApplyTaskCommand(ctx, lease, id, command)
+	if err == nil {
+		s.arm("transition")
+	}
+	return task, err
+}
+
+func (s *commitFailureStore) BindTaskApproval(ctx context.Context, id, head string) error {
+	if s.fails("bind") {
+		return errAfterCommit
+	}
+	err := s.mergeIdentityStore.BindTaskApproval(ctx, id, head)
+	if err == nil {
+		s.arm("bind")
+	}
+	return err
+}
+
+func (s *commitFailureStore) GetTask(ctx context.Context, id string) (core.Task, error) {
+	if s.fails("get") {
+		return core.Task{}, errAfterCommit
+	}
+	return s.mergeIdentityStore.GetTask(ctx, id)
+}
+
+// failingOn installs a commitFailureStore as the dispatcher's store.
+func failingOn(d *Dispatcher, st store.Store, armOn, failOn string, armed bool) {
+	d.Store = &commitFailureStore{mergeIdentityStore: mergeIdentityStore{st}, armOn: armOn, failOn: failOn, armed: armed}
+}
+
+// requireMarker checks that err carries marker (a pointer to a pointer of a
+// marker type) exactly when committed, and that the marker keeps the
+// underlying error's text and match.
+func requireMarker(t *testing.T, label string, err error, marker any, committed bool, underlying error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: no error", label)
+	}
+	if got := errors.As(err, marker); got != committed {
+		t.Fatalf("%s: marker present = %v, want %v (err=%v)", label, got, committed, err)
+	}
+	if underlying != nil && !errors.Is(err, underlying) {
+		t.Fatalf("%s: the underlying error is not reachable through %T", label, err)
+	}
+}
+
+func approvalCountIn(t *testing.T, st store.Store, ctx context.Context, taskID string) int {
+	t.Helper()
+	approvals, err := st.ListTaskApprovals(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(approvals)
+}
+
+func eventsOf(t *testing.T, st store.Store, ctx context.Context, taskID, kind string) int {
+	t.Helper()
+	count, err := st.CountEvents(ctx, taskID, kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func TestApprovalRecordedErrorFollowsOnlyARecordedApproval(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		ctx, st, task, d, _ := riskGateFixture(t, "approval-marker", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 2})
+		failingOn(d, st, "record", "ratings", !committed)
+		_, err := d.RecordApproval(ctx, task, gateOperator, gateHead)
+		var recorded *ApprovalRecordedError
+		requireMarker(t, "record approval", err, &recorded, committed, errAfterCommit)
+		if err.Error() != errAfterCommit.Error() {
+			t.Fatalf("the marker changed the error text: %q", err.Error())
+		}
+		want := map[bool]int{true: 1, false: 0}[committed]
+		if approvalCountIn(t, st, ctx, task.ID) != want || eventsOf(t, st, ctx, task.ID, "risk.approval_recorded") != want {
+			t.Fatalf("committed=%v: approvals=%d events=%d, want %d", committed, approvalCountIn(t, st, ctx, task.ID), eventsOf(t, st, ctx, task.ID, "risk.approval_recorded"), want)
+		}
+	}
+}
+
+func TestMergeAttemptRecordedErrorAtTheGate(t *testing.T) {
+	// After a recorded approval whose evaluation failed.
+	for _, committed := range []bool{true, false} {
+		ctx, st, task, d, forge := riskGateFixture(t, "gate-approval-marker", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 2})
+		failingOn(d, st, "record", "ratings", false)
+		if !committed {
+			// The readiness read refuses before any approval is recorded.
+			forge.pr.Mergeable = "BLOCKED"
+		}
+		_, err := d.MergeAtGate(ctx, task, gateOperator)
+		var attempted *MergeAttemptRecordedError
+		var recorded *ApprovalRecordedError
+		requireMarker(t, "gate approval", err, &attempted, committed, nil)
+		if errors.As(err, &recorded) != committed || approvalCountIn(t, st, ctx, task.ID) != map[bool]int{true: 1, false: 0}[committed] || forge.merges != 0 {
+			t.Fatalf("committed=%v: approval marker or row wrong (err=%v)", committed, err)
+		}
+	}
+	// After merge.requested: refused, unconfirmed, and the precommit
+	// readiness refusal.
+	for _, c := range []struct {
+		label      string
+		answer     func(*github.PullRequest) error
+		mergeable  string
+		underlying error
+		committed  bool
+	}{
+		{"refused", func(*github.PullRequest) error {
+			return github.StatusError(405, errors.New("405 not mergeable"))
+		}, "MERGEABLE", ErrGateMergeRefused, true},
+		{"unconfirmed", func(*github.PullRequest) error { return nil }, "MERGEABLE", ErrGateMergeUnconfirmed, true},
+		{"not ready", nil, "BLOCKED", nil, false},
+	} {
+		ctx, st, task, d, forge := gateMergeFixture(t, "gate-request-marker")
+		forge.answer, forge.pr.Mergeable = c.answer, c.mergeable
+		_, err := d.MergeAtGate(ctx, task, gateOperator)
+		var attempted *MergeAttemptRecordedError
+		requireMarker(t, c.label, err, &attempted, c.committed, c.underlying)
+		requested := eventsOf(t, st, ctx, task.ID, "merge.requested")
+		failed := eventsOf(t, st, ctx, task.ID, "merge.failed")
+		if c.committed != (requested == 1 && failed == 1) {
+			t.Fatalf("%s: merge.requested=%d merge.failed=%d", c.label, requested, failed)
+		}
+	}
+}
+
+func TestMergeAttemptRecordedErrorOnTheApprovedTaskMerge(t *testing.T) {
+	// After merge.requested: the forge refuses; before it, the pull request
+	// is not open.
+	for _, committed := range []bool{true, false} {
+		ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+		d.Store = mergeIdentityStore{st}
+		state := map[bool]string{true: "open", false: "closed"}[committed]
+		d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+			return github.PullRequest{Number: 12, URL: "https://github.com/acme/app/pull/12", State: state, Mergeable: "MERGEABLE", BaseSHA: "base-sha", HeadSHA: "head-sha"}, nil
+		}
+		d.RequestMerge = func(context.Context, string, int) error {
+			return github.StatusError(405, errors.New("405 not mergeable"))
+		}
+		err := d.MergeApprovedTask(ctx, task, gateOperator)
+		var attempted *MergeAttemptRecordedError
+		requireMarker(t, "approved merge request", err, &attempted, committed, nil)
+		if (eventsOf(t, st, ctx, task.ID, "merge.requested") == 1) != committed {
+			t.Fatalf("committed=%v: merge.requested count wrong", committed)
+		}
+	}
+	// After a recorded approval whose evaluation failed.
+	ctx, st, task, d, _ := riskGateFixture(t, "approved-approval-marker", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 2})
+	if _, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskInterventionApproveReview}); err != nil {
+		t.Fatal(err)
+	}
+	task, _ = st.GetTask(ctx, task.ID)
+	failingOn(d, st, "record", "ratings", false)
+	err := d.MergeApprovedTask(ctx, task, gateOperator)
+	var attempted *MergeAttemptRecordedError
+	var recorded *ApprovalRecordedError
+	requireMarker(t, "approved merge approval", err, &attempted, true, errAfterCommit)
+	if !errors.As(err, &recorded) || approvalCountIn(t, st, ctx, task.ID) != 1 {
+		t.Fatalf("the recorded approval was not carried (err=%v)", err)
+	}
+}
+
+func TestConflictFixRecordedErrorFollowsTheBlockedEvent(t *testing.T) {
+	// The blocked event commits, then the pull request is not conflicting.
+	ctx, st, task, d := approvedMergeFixtureWithScope(t, "acme/app", config.RefreshReviewNone)
+	if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
+		t.Fatal(err)
+	}
+	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+		return github.PullRequest{Number: 12, State: "open", Mergeable: "MERGEABLE", HeadSHA: "new-head"}, nil
+	}
+	_, err := d.DispatchConflictFix(ctx, task)
+	var fixRecorded *ConflictFixRecordedError
+	requireMarker(t, "not conflicting", err, &fixRecorded, true, ErrPullRequestNotConflicting)
+	if eventsOf(t, st, ctx, task.ID, "merge.blocked") != 1 {
+		t.Fatal("the blocked event did not persist")
+	}
+	// The same episode already stands: this act appends nothing, so the
+	// same failure carries no marker.
+	_, err = d.DispatchConflictFix(ctx, task)
+	requireMarker(t, "standing episode", err, &fixRecorded, false, ErrPullRequestNotConflicting)
+
+	// The blocked event commits, then an interrupted review admits no order.
+	ctx, st, task, d = approvedMergeFixtureWithScope(t, "acme/app", config.RefreshReviewNone)
+	if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
+		t.Fatal(err)
+	}
+	job := core.Job{ID: task.ID + "-review-1-seat-1", TaskID: task.ID, Stage: core.StageReview, State: core.JobPending}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageReview, State: core.WorkOrderQueued, ReviewRound: 1, ReviewSeat: 1, RetrySuppressed: true, LastAttemptOutcome: core.WorkOrderOutcomeExpired, CreatedAt: time.Now().UTC()}
+	if err := storetest.For(st).CreateWorkOrder(ctx, interrupted); err != nil {
+		t.Fatal(err)
+	}
+	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+		return github.PullRequest{Number: 12, State: "open", Mergeable: "CONFLICTING", HeadSHA: "conflicting-head"}, nil
+	}
+	order, err := d.DispatchConflictFix(ctx, task)
+	requireMarker(t, "not dispatched", err, &fixRecorded, true, ErrConflictFixNotDispatched)
+	if order.ID != "" || err.Error() != ErrConflictFixNotDispatched.Error() || eventsOf(t, st, ctx, task.ID, "merge.blocked") != 1 {
+		t.Fatalf("not dispatched: order=%+v err=%q", order, err.Error())
+	}
+
+	// A failure before the blocked event carries no marker.
+	ctx, st, task, d = approvedMergeFixtureWithScope(t, "acme/app", config.RefreshReviewNone)
+	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+		return github.PullRequest{}, errAfterCommit
+	}
+	_, err = d.DispatchConflictFix(ctx, task)
+	requireMarker(t, "precommit", err, &fixRecorded, false, errAfterCommit)
+	if eventsOf(t, st, ctx, task.ID, "merge.blocked") != 0 {
+		t.Fatal("a precommit failure recorded a blocked event")
+	}
+}
+
+func TestInterventionCommittedErrorFollowsTheFirstWrite(t *testing.T) {
+	// The plan approval commits, then the plan transition fails.
+	for _, committed := range []bool{true, false} {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+		st := store.NewMemory()
+		task := core.Task{ID: "spec-marker", Workspace: "test", Repo: "app", State: core.TaskRunning, PolicyVersion: 1, CreatedAt: time.Now()}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		spec, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task.ID, Content: "## Approach\n\nDo it."})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := core.Job{ID: task.ID + "-spec-1", TaskID: task.ID, Stage: core.StageSpec, State: core.JobDone}
+		if err = st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		gate, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := New(st, &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app"}}}, nil)
+		if committed {
+			failingOn(d, st, "spec", "apply", false)
+		} else {
+			// The plan version read fails before the approval.
+			failingOn(d, st, "", "get", true)
+		}
+		err = d.HandleIntervention(ctx, gate.Task, job, core.Intervention{Action: core.InterventionApprove, ReasonCode: "approved"})
+		var interventionCommitted *InterventionCommittedError
+		requireMarker(t, "plan approval", err, &interventionCommitted, committed, errAfterCommit)
+		approved, _, _ := st.GetLatestSpecVersion(ctx, task.ID)
+		if approved.Approved != committed || approved.Version != spec.Version {
+			t.Fatalf("committed=%v: plan version approved=%v", committed, approved.Approved)
+		}
+	}
+	// The review approval at the merge gate: a failure after the transition,
+	// after the bound approval, and before any write.
+	for _, c := range []struct {
+		label, armOn, failOn string
+		armed, committed     bool
+		state                core.TaskState
+	}{
+		{"after the transition", "transition", "bind", false, true, core.TaskApproved},
+		{"after the bound approval", "bind", "get", false, true, core.TaskApproved},
+		{"before any write", "", "apply", true, false, core.TaskAwaiting},
+	} {
+		ctx, st, task, d, _ := gateMergeFixture(t, "approve-marker")
+		failingOn(d, st, c.armOn, c.failOn, c.armed)
+		err := d.HandleIntervention(ctx, task, core.Job{}, core.Intervention{TaskID: task.ID, Action: core.InterventionApprove, ReasonCode: "approved"})
+		var interventionCommitted *InterventionCommittedError
+		requireMarker(t, c.label, err, &interventionCommitted, c.committed, errAfterCommit)
+		if err.Error() != errAfterCommit.Error() {
+			t.Fatalf("%s: the marker changed the error text", c.label)
+		}
+		current, getErr := st.GetTask(ctx, task.ID)
+		if getErr != nil || current.State != c.state {
+			t.Fatalf("%s: task state = %s, want %s", c.label, current.State, c.state)
+		}
 	}
 }

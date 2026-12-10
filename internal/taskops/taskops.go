@@ -173,16 +173,35 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 	}
 	ctx, done := watch(ctx, taskID)
 	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
-	if err == nil {
-		// The assignment is committed. Its hook runs before the watch ends,
-		// so the assignee's subscription is recorded before notification
-		// routing evaluates this write (component-operator-notifications
-		// invariant 17; req-operator-notifications AC-5.3).
+	// The assignment is committed when the write succeeded, and when only
+	// the backend's read after the commit failed (CommittedAssignmentError).
+	// Its hook runs before the watch ends, so the assignee's subscription is
+	// recorded before notification routing evaluates this write
+	// (component-operator-notifications invariant 17; req-operator-
+	// notifications AC-5.3). A refusal or rollback runs no hook.
+	var committed *CommittedAssignmentError
+	switch {
+	case err == nil:
 		runAssignmentHook(ctx, task)
+	case errors.As(err, &committed):
+		runAssignmentHook(ctx, committed.Task)
 	}
 	done(err)
 	return task, err
 }
+
+// CommittedAssignmentError reports an assignment that committed, followed by
+// a failed read of the task after the commit. Task names the committed task,
+// its workspace, and its committed assignee. The error text and every
+// errors.Is or errors.As match are those of Err, so a caller answers it as
+// before.
+type CommittedAssignmentError struct {
+	Task core.Task
+	Err  error
+}
+
+func (e *CommittedAssignmentError) Error() string { return e.Err.Error() }
+func (e *CommittedAssignmentError) Unwrap() error { return e.Err }
 
 // AssignmentHook runs after an assignment commits, with the committed task,
 // and before the command's notification watch ends. It is advisory: it

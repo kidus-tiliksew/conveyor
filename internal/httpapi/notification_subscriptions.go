@@ -76,14 +76,19 @@ func (s *Server) subscribeCreated(ctx context.Context, workspaceID string, task 
 }
 
 // approvalCommitted reports whether an approval or merge act committed a
-// change: it succeeded, or it recorded the person's approval and answered
-// that the task is still short of its required approvals
-// (req-risk-based-review AC-8.7). A refusal that recorded nothing is not a
-// commit.
+// change: it succeeded; it recorded the person's approval and answered that
+// the task is still short of its required approvals (req-risk-based-review
+// AC-8.7); it recorded the approval and a later evaluation failed
+// (ApprovalRecordedError); or a merge act failed after its merge.requested
+// or recorded approval committed (MergeAttemptRecordedError). A refusal that
+// recorded nothing is not a commit (component-operator-notifications
+// invariant 17).
 func approvalCommitted(err error) bool {
 	if err == nil {
 		return true
 	}
 	var pending *dispatch.RiskApprovalPending
-	return errors.As(err, &pending) && pending.Recorded
+	var recorded *dispatch.ApprovalRecordedError
+	var attempted *dispatch.MergeAttemptRecordedError
+	return (errors.As(err, &pending) && pending.Recorded) || errors.As(err, &recorded) || errors.As(err, &attempted)
 }
