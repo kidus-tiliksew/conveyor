@@ -761,14 +761,186 @@ func planSorted(values []string) []string {
 	return sorted
 }
 
-// AC-3.1: a pending or changed item refuses the layer and posts nothing.
-func TestPlanPushRequiresCurrentApproval(t *testing.T) {
+// AC-3.1, DEC-162(4): requirements, decisions, System Design documents, and
+// tasks without an execution plan file push without a prior plan approve. A
+// stale approval of an ordinary item does not block it either.
+func TestPlanPushWithoutApproval(t *testing.T) {
 	f := newPlanFakeFactory(t)
 	root := newPlanFixture(t)
-	expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.1:", "pending approval")
+	if _, err := os.Stat(filepath.Join(root, planStateDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("fixture has a state directory before push: %v", err)
+	}
+	layers := []struct {
+		layer, posts string
+		items        []string
+	}{
+		{PlanLayerRequirements, "/v1/requirements", []string{"req-demo"}},
+		{PlanLayerDecisions, "/v1/decisions", []string{"draft:dec/use-cli"}},
+		{PlanLayerSystemDesigns, "/v1/system-designs", []string{"feature-demo"}},
+		{PlanLayerTasks, "/v1/tasks", []string{"draft:task/build", "draft:task/docs"}},
+	}
+	draftID := ""
+	for _, tc := range layers {
+		out := mustPushPlan(t, root, tc.layer)
+		for _, id := range tc.items {
+			expectPlanLine(t, out, "posted "+id+":")
+			if record := planPushRecord(t, root, id); record.Phase != PlanPushPosted || record.ServerID == "" {
+				t.Fatalf("%s: record after a direct push = %+v", id, record)
+			}
+		}
+		if posts := f.postsTo(tc.posts); len(posts) != len(tc.items) {
+			t.Fatalf("%s: %d post(s), want %d", tc.layer, len(posts), len(tc.items))
+		}
+		state, err := LoadPlanState(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Approvals) != 0 {
+			t.Fatalf("%s: push recorded approvals %v", tc.layer, state.Approvals)
+		}
+		if draftID == "" {
+			draftID = state.DraftID
+		}
+		if state.DraftID == "" || state.DraftID != draftID {
+			t.Fatalf("%s: draft_id %q, want the one saved by the first push %q", tc.layer, state.DraftID, draftID)
+		}
+		f.confirmAll()
+	}
+	for _, post := range f.postsTo("/v1/tasks") {
+		if !strings.HasPrefix(post.IntakeKey, "plan:"+draftID+":draft:task/") {
+			t.Fatalf("intake key %q does not use the saved draft_id %s", post.IntakeKey, draftID)
+		}
+	}
+
+	// An approval recorded before an ordinary item changed does not stop
+	// its push.
+	f = newPlanFakeFactory(t)
+	root = newPlanFixture(t)
 	approveAllPlanItems(t, root)
 	writePlanFile(t, root, "requirements/req-demo.md", strings.Replace(planFixtureRequirement, "keeps drafts local", "keeps every draft local", 1))
-	expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.1:", "changed since approval")
+	if out, err := runPlanCommand(t, "status", root); err != nil || !strings.Contains(out, "changed since approval") {
+		t.Fatalf("status after the change: %v\n%s", err, out)
+	}
+	out := mustPushPlan(t, root, PlanLayerRequirements)
+	expectPlanLine(t, out, "posted req-demo:", "req-demo v1 (pending)")
+	if posts := f.postsTo("/v1/requirements"); len(posts) != 1 || !strings.Contains(posts[0].Body["content"].(string), "keeps every draft local") {
+		t.Fatalf("requirement posts = %+v", posts)
+	}
+}
+
+// Invariant 29 of component-cli-onboarding: a real push saves a missing
+// draft_id once, before its first post and after every pre-check. A save
+// failure posts nothing. An existing draft_id is never replaced.
+func TestPlanPushDraftID(t *testing.T) {
+	t.Run("saved before the first post", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		root := newPlanFixture(t)
+		var atPost []string
+		f.refusePost = func(path string, body map[string]any) (planFakeRefusal, bool) {
+			state, err := LoadPlanState(root)
+			if err != nil {
+				t.Errorf("read state at post: %v", err)
+			}
+			atPost = append(atPost, state.DraftID)
+			return planFakeRefusal{}, false
+		}
+		mustPushPlan(t, root, PlanLayerRequirements)
+		saved := planDraftIDOf(t, root)
+		if len(atPost) != 1 || atPost[0] == "" || atPost[0] != saved {
+			t.Fatalf("draft_id at post = %q, saved %q", atPost, saved)
+		}
+		if saved == planDryRunDraftID {
+			t.Fatal("a real push saved the dry-run placeholder")
+		}
+	})
+
+	t.Run("refused pre-check writes nothing", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		root := newPlanFixture(t)
+		expectPlanRefusal(t, f, root, PlanLayerDecisions, "req-demo: AC-3.8:", "unpushed")
+		if _, err := os.Stat(filepath.Join(root, planStateDir)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a refused push created the state directory: %v", err)
+		}
+	})
+
+	t.Run("save failure posts nothing", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		root := newPlanFixture(t)
+		restore := failPlanStateSaveAt(t, 1)
+		out, err := pushPlan(t, root, PlanLayerRequirements)
+		if err == nil || !strings.Contains(err.Error(), "nothing posted because the draft_id was not saved") {
+			t.Fatalf("push with a failed draft_id save: %v\n%s", err, out)
+		}
+		if f.postCount() != 0 || strings.Contains(out, "posted") {
+			t.Fatalf("a failed draft_id save posted %d request(s)\n%s", f.postCount(), out)
+		}
+		if data := readPlanStateBytes(t, root); data != nil {
+			t.Fatalf("a failed draft_id save left state %s", data)
+		}
+		restore()
+		mustPushPlan(t, root, PlanLayerRequirements)
+		if planDraftIDOf(t, root) == "" || f.postCount() != 1 {
+			t.Fatalf("retry after the failed save: draft_id %q, %d post(s)", planDraftIDOf(t, root), f.postCount())
+		}
+	})
+
+	t.Run("existing draft_id kept", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		root := newPlanFixture(t)
+		const existing = "11111111-2222-4333-8444-555555555555"
+		if err := SavePlanState(root, PlanState{DraftID: existing}); err != nil {
+			t.Fatal(err)
+		}
+		pushPlanThrough(t, f, root, PlanLayerTasks)
+		mustPushPlan(t, root, PlanLayerTasks)
+		if got := planDraftIDOf(t, root); got != existing {
+			t.Fatalf("draft_id = %q, want %q", got, existing)
+		}
+		for _, post := range f.postsTo("/v1/tasks") {
+			if !strings.HasPrefix(post.IntakeKey, "plan:"+existing+":") {
+				t.Fatalf("intake key %q does not use the existing draft_id", post.IntakeKey)
+			}
+		}
+	})
+
+	t.Run("lost task answer recovers with the saved intake key", func(t *testing.T) {
+		f := newPlanFakeFactory(t)
+		root := newPlanFixture(t)
+		pushPlanThrough(t, f, root, PlanLayerTasks)
+		f.dropAnswer["/v1/tasks"] = true
+		out, err := pushPlan(t, root, PlanLayerTasks)
+		if err == nil || !strings.Contains(out, "draft:task/build: the post got no factory answer") {
+			t.Fatalf("push with a lost task answer: %v\n%s", err, out)
+		}
+		draftID := planDraftIDOf(t, root)
+		record := planPushRecord(t, root, "draft:task/build")
+		if record.Phase != PlanPushIntent || !strings.HasPrefix(record.IntakeKey, "plan:"+draftID+":draft:task/build:") {
+			t.Fatalf("intent after the lost answer = %+v, draft_id %s", record, draftID)
+		}
+		out = mustPushPlan(t, root, PlanLayerTasks)
+		expectPlanLine(t, out, "posted draft:task/build:", "task 261020-t001")
+		if len(f.tasks) != 2 {
+			t.Fatalf("retry created %d task(s), want build and docs once each", len(f.tasks))
+		}
+		posts := f.postsTo("/v1/tasks")
+		if posts[0].IntakeKey != posts[1].IntakeKey || planDraftIDOf(t, root) != draftID {
+			t.Fatalf("retry changed the intake key or draft_id: %q, %q", posts[0].IntakeKey, posts[1].IntakeKey)
+		}
+		out = mustPushPlan(t, root, PlanLayerTasks)
+		expectPlanLine(t, out, "draft:task/build: unchanged since push;", "261020-t001")
+		if len(f.tasks) != 2 {
+			t.Fatalf("unchanged rerun created a task: %d", len(f.tasks))
+		}
+	})
+}
+
+func planDraftIDOf(t *testing.T, root string) string {
+	t.Helper()
+	state, err := LoadPlanState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state.DraftID
 }
 
 // AC-3.8, AC-3.14: a pending or dismissed earlier-layer item refuses the
@@ -928,34 +1100,33 @@ func planRequirementWithSecond() string {
 	return "# Revised capability\n\nThe revised capability keeps drafts local.\n\n```conveyor:requirements\n- id: REQ-1\n  statement: The CLI shall check drafts.\n  acceptance_criteria:\n    - id: AC-1.1\n      statement: When AC-1.1 runs, the CLI shall pass.\n- id: REQ-2\n  statement: The CLI shall stay small.\n  acceptance_criteria:\n    - id: AC-2.1\n      statement: When it grows, the CLI shall refuse.\n```\n"
 }
 
-// AC-3.13, DEC-83(2), DEC-83(3): a changed item is refused while its
+// AC-3.13, DEC-162(2), DEC-162(3): a changed item is refused while its
 // proposal is pending, after it was confirmed, or after its task was
-// created; once its proposal is dismissed and the item is approved again,
-// it posts as a new proposal.
+// created; once its proposal is dismissed, the revised item posts as a new
+// proposal without a new plan approve.
 func TestPlanPushChangedItems(t *testing.T) {
 	change := strings.Replace(planFixtureRequirement, "keeps drafts local", "keeps every draft local", 1)
 
 	t.Run("pending and confirmed", func(t *testing.T) {
 		f := newPlanFakeFactory(t)
 		root := newPlanFixture(t)
-		approveAllPlanItems(t, root)
 		mustPushPlan(t, root, PlanLayerRequirements)
 		writePlanFile(t, root, "requirements/req-demo.md", change)
-		approveAllPlanItems(t, root)
 		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v1 is pending")
 		f.confirmAll()
 		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v1 was confirmed")
+		if posts := f.postsTo("/v1/requirements"); len(posts) != 1 {
+			t.Fatalf("requirement posts = %d, want the first push only", len(posts))
+		}
 	})
 
 	t.Run("task created", func(t *testing.T) {
 		f := newPlanFakeFactory(t)
 		root := newPlanFixture(t)
-		approveAllPlanItems(t, root)
 		pushPlanThrough(t, f, root, PlanLayerTasks)
 		mustPushPlan(t, root, PlanLayerTasks)
 		id := planPushRecord(t, root, "draft:task/build").ServerID
 		writePlanFile(t, root, "tasks/build.md", planFixtureBuildTask+"Also log the result.\n")
-		approveAllPlanItems(t, root)
 		expectPlanRefusal(t, f, root, PlanLayerTasks, "draft:task/build: AC-3.13:", "task "+id)
 	})
 
@@ -967,18 +1138,33 @@ func TestPlanPushChangedItems(t *testing.T) {
 		revise := "---\nmode: revise\nbase_version: 1\n---\n"
 		writePlanFile(t, root, "requirements/req-rev.md", revise+strings.Replace(v1, "keeps drafts", "keeps all drafts", 1))
 		writePlanFile(t, root, "requirements/req-rev.base.md", v1)
-		approveAllPlanItems(t, root)
 		mustPushPlan(t, root, PlanLayerRequirements)
 		f.dismissRequirement("req-rev", 2)
+		posts := f.postCount()
 		out := mustPushPlan(t, root, PlanLayerRequirements)
 		expectPlanLine(t, out, "req-rev: unchanged since push;", "req-rev v2 is dismissed")
+		if f.postCount() != posts {
+			t.Fatal("an unchanged rerun of a dismissed revision posted")
+		}
 		writePlanFile(t, root, "requirements/req-rev.md", revise+strings.Replace(v1, "keeps drafts", "keeps most drafts", 1))
-		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-rev: AC-3.1:", "changed since approval")
-		approveAllPlanItems(t, root)
 		out = mustPushPlan(t, root, PlanLayerRequirements)
 		expectPlanLine(t, out, "posted req-rev:", "req-rev v3 (pending)")
-		if record := planPushRecord(t, root, "req-rev"); record.Version != 3 || record.Phase != PlanPushPosted {
+		if posted := f.postsTo("/v1/requirements/req-rev/versions"); len(posted) != 2 {
+			t.Fatalf("revision posts = %d, want v2 and v3", len(posted))
+		}
+		f.mu.Lock()
+		versions := f.requirements["req-rev"].versions
+		f.mu.Unlock()
+		if len(versions) != 3 || !versions[0].Confirmed || !versions[1].Retired || versions[2].Confirmed || versions[2].Retired {
+			t.Fatalf("versions = %+v, want a confirmed v1 and a pending v3", versions)
+		}
+		if record := planPushRecord(t, root, "req-rev"); record.Version != 3 || record.Phase != PlanPushPosted || record.ServerID != "req-rev" {
 			t.Fatalf("record after re-push = %+v", record)
+		}
+		out = mustPushPlan(t, root, PlanLayerRequirements)
+		expectPlanLine(t, out, "req-rev: unchanged since push;", "req-rev v3 is pending")
+		if posted := f.postsTo("/v1/requirements/req-rev/versions"); len(posted) != 2 {
+			t.Fatalf("an unchanged rerun posted again: %d revision posts", len(posted))
 		}
 	})
 
@@ -989,7 +1175,6 @@ func TestPlanPushChangedItems(t *testing.T) {
 		revise := "---\nmode: revise\nbase_version: 1\n---\n"
 		writePlanFile(t, root, "system-designs/feature-rev.md", revise+strings.Replace(planDesignText, "The design text.", "The revised design text.", 1))
 		writePlanFile(t, root, "system-designs/feature-rev.base.md", planDesignText)
-		approveAllPlanItems(t, root)
 		mustPushPlan(t, root, PlanLayerSystemDesigns)
 		f.dismissDesign("feature-rev", 2)
 		f.mu.Lock()
@@ -1005,8 +1190,6 @@ func TestPlanPushChangedItems(t *testing.T) {
 			t.Fatal("an unchanged rerun of a dismissed revision posted")
 		}
 		writePlanFile(t, root, "system-designs/feature-rev.md", revise+strings.Replace(planDesignText, "The design text.", "The twice revised design text.", 1))
-		expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "feature-rev: AC-3.1:", "changed since approval")
-		approveAllPlanItems(t, root)
 		out = mustPushPlan(t, root, PlanLayerSystemDesigns)
 		expectPlanLine(t, out, "posted feature-rev:", "feature-rev v3 (pending)")
 		if posted := f.postsTo("/v1/system-designs/feature-rev/versions"); len(posted) != 2 {
@@ -1015,15 +1198,15 @@ func TestPlanPushChangedItems(t *testing.T) {
 		f.mu.Lock()
 		versions := f.designs["feature-rev"].versions
 		f.mu.Unlock()
-		if len(versions) != 3 || versions[2].Confirmed || versions[2].Dismissed {
-			t.Fatalf("versions = %+v, want a pending v3", versions)
+		if len(versions) != 3 || !versions[0].Confirmed || versions[2].Confirmed || versions[2].Dismissed {
+			t.Fatalf("versions = %+v, want a confirmed v1 and a pending v3", versions)
 		}
 		if record := planPushRecord(t, root, "feature-rev"); record.Phase != PlanPushPosted || record.ServerID != "feature-rev" || record.Version != 3 {
 			t.Fatalf("record after re-push = %+v", record)
 		}
 	})
 
-	// req-local-planning v6 AC-3.13, DEC-83(2): a created document whose only
+	// req-local-planning v8 AC-3.13, DEC-162(2): a created document whose only
 	// proposal was dismissed stays archived, so the revised item is refused
 	// with the remedy, and the renamed item posts.
 	dismissedCreations := []struct {
@@ -1049,11 +1232,9 @@ func TestPlanPushChangedItems(t *testing.T) {
 			layer := strings.Split(tc.rel, "/")[0]
 			itemID := strings.TrimSuffix(strings.Split(tc.rel, "/")[1], ".md")
 			writePlanFile(t, root, tc.rel, tc.first)
-			approveAllPlanItems(t, root)
 			mustPushPlan(t, root, layer)
 			tc.dismiss(f)
 			writePlanFile(t, root, tc.rel, tc.changed)
-			approveAllPlanItems(t, root)
 			out := expectPlanRefusal(t, f, root, layer, itemID+": AC-3.13:", "whose only proposal "+itemID+" v1 was dismissed", "archived "+itemID, "new document ID and title")
 			if lines := planLinesWith(strings.Split(strings.TrimSpace(out), "\n"), itemID+":"); len(lines) != 1 {
 				t.Fatalf("refusal lines = %q", lines)
@@ -1062,7 +1243,6 @@ func TestPlanPushChangedItems(t *testing.T) {
 				t.Fatal(err)
 			}
 			writePlanFile(t, root, tc.renamed, tc.again)
-			approveAllPlanItems(t, root)
 			renamed := strings.TrimSuffix(strings.Split(tc.renamed, "/")[1], ".md")
 			out = mustPushPlan(t, root, layer)
 			expectPlanLine(t, out, "posted "+renamed+":", renamed+" v1 (pending)")
@@ -1075,14 +1255,20 @@ func TestPlanPushChangedItems(t *testing.T) {
 	t.Run("dismissed decision", func(t *testing.T) {
 		f := newPlanFakeFactory(t)
 		root := newPlanFixture(t)
-		approveAllPlanItems(t, root)
 		pushPlanThrough(t, f, root, PlanLayerDecisions)
 		mustPushPlan(t, root, PlanLayerDecisions)
 		f.setDecisionStatus("DEC-1", core.DecisionDismissed)
-		writePlanFile(t, root, "decisions/use-cli.yaml", strings.Replace(planFixtureDecision, "Check drafts", "Check every draft", 1))
-		approveAllPlanItems(t, root)
 		out := mustPushPlan(t, root, PlanLayerDecisions)
+		expectPlanLine(t, out, "draft:dec/use-cli: unchanged since push;", "DEC-1 is dismissed")
+		writePlanFile(t, root, "decisions/use-cli.yaml", strings.Replace(planFixtureDecision, "Check drafts", "Check every draft", 1))
+		out = mustPushPlan(t, root, PlanLayerDecisions)
 		expectPlanLine(t, out, "posted draft:dec/use-cli:", "DEC-2 (pending)")
+		if posts := f.postsTo("/v1/decisions"); len(posts) != 2 || !strings.Contains(posts[1].Body["statement"].(string), "Check every draft") {
+			t.Fatalf("decision posts = %+v", posts)
+		}
+		if record := planPushRecord(t, root, "draft:dec/use-cli"); record.Phase != PlanPushPosted || record.ServerID != "DEC-2" {
+			t.Fatalf("record after re-push = %+v", record)
+		}
 	})
 }
 
@@ -1213,6 +1399,46 @@ func TestPlanPushDryRunParity(t *testing.T) {
 		t.Fatalf("recovery dry run: %v, posts %d→%d\n%s", dryErr, posts, f.postCount(), dryOut)
 	}
 	expectPlanLine(t, dryOut, "would recover req-demo:", "already holds it as req-demo v1")
+
+	// Invariant 29 of component-cli-onboarding: a dry run of a draft with no
+	// draft_id uses the placeholder in memory. It writes no state, so a
+	// later real push saves a real draft_id.
+	soloTask := "---\nrepo: conveyor\n---\nShip the solo change.\n"
+	for _, tc := range []struct {
+		name  string
+		state []byte
+	}{
+		{"no state file", nil},
+		{"empty draft_id", []byte("{\n  \"approvals\": {},\n  \"pushes\": {}\n}\n")},
+	} {
+		f = newPlanFakeFactory(t)
+		root = newPlanDraftDir(t)
+		writePlanFile(t, root, "tasks/solo.md", soloTask)
+		if tc.state != nil {
+			writePlanFile(t, root, filepath.Join(planStateDir, planStateFile), string(tc.state))
+		}
+		first, err := pushPlan(t, root, PlanLayerTasks, "--dry-run")
+		if err != nil {
+			t.Fatalf("%s: dry run: %v\n%s", tc.name, err, first)
+		}
+		second, err := pushPlan(t, root, PlanLayerTasks, "--dry-run")
+		if err != nil || second != first {
+			t.Fatalf("%s: a second dry run printed other payloads: %v\n%s\n%s", tc.name, err, first, second)
+		}
+		expectPlanLine(t, first, "idempotency_key: plan:"+planDryRunDraftID+":draft:task/solo:sha256:")
+		if f.postCount() != 0 || !bytes.Equal(readPlanStateBytes(t, root), tc.state) {
+			t.Fatalf("%s: dry run posted %d request(s) or changed state to %q", tc.name, f.postCount(), readPlanStateBytes(t, root))
+		}
+		if _, err := os.Stat(filepath.Join(root, planStateDir)); tc.state == nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: dry run created the state directory: %v", tc.name, err)
+		}
+		mustPushPlan(t, root, PlanLayerTasks)
+		saved := planDraftIDOf(t, root)
+		posts := f.postsTo("/v1/tasks")
+		if saved == "" || saved == planDryRunDraftID || len(posts) != 1 || !strings.HasPrefix(posts[0].IntakeKey, "plan:"+saved+":draft:task/solo:") {
+			t.Fatalf("%s: real push after the dry run: draft_id %q, posts %+v", tc.name, saved, posts)
+		}
+	}
 }
 
 // AC-3.7, AC-3.9, LP-5: a task posts as a multipart form with a task part,
@@ -1380,6 +1606,29 @@ func TestPlanPushLostAnswerAndIntentFailure(t *testing.T) {
 	out, err = pushPlan(t, root, PlanLayerDecisions)
 	if err == nil || !strings.Contains(err.Error(), "record intent") || f.postCount() != posts {
 		t.Fatalf("push with a failed intent write: %v, posts %d→%d\n%s", err, posts, f.postCount(), out)
+	}
+
+	// Without an approval, the first push saves the draft_id and then the
+	// intent. A failed intent write still posts nothing and keeps the saved
+	// draft_id, and the retry posts once with it.
+	f = newPlanFakeFactory(t)
+	root = newPlanFixture(t)
+	restore := failPlanStateSaveAt(t, 2)
+	out, err = pushPlan(t, root, PlanLayerRequirements)
+	if err == nil || !strings.Contains(err.Error(), "record intent") || f.postCount() != 0 {
+		t.Fatalf("first push with a failed intent write: %v, posts %d\n%s", err, f.postCount(), out)
+	}
+	restore()
+	draftID := planDraftIDOf(t, root)
+	if draftID == "" {
+		t.Fatal("the draft_id saved before the failed intent write is missing")
+	}
+	if _, ok := readPlanFixture(t, root).State.Pushes["req-demo"]; ok {
+		t.Fatal("a failed intent write left a push record")
+	}
+	mustPushPlan(t, root, PlanLayerRequirements)
+	if f.postCount() != 1 || planDraftIDOf(t, root) != draftID {
+		t.Fatalf("retry: posts %d, draft_id %q, want 1 and %q", f.postCount(), planDraftIDOf(t, root), draftID)
 	}
 }
 

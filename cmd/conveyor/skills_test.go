@@ -2503,3 +2503,102 @@ func TestWorkAndCoordinateSkillsShipRiskAgentRules(t *testing.T) {
 		}
 	}
 }
+
+// conveyorPlanDirectPushGuidance lists the conveyor-plan instructions for
+// direct push that every source and installed copy carries
+// (req-local-planning AC-4.2 to AC-4.4, AC-4.10; DEC-162(4);
+// component-cli-onboarding invariant 31). Each fragment is compared with
+// whitespace normalized.
+var conveyorPlanDirectPushGuidance = map[string][]string{
+	"SKILL.md": {
+		"Once the design decisions are settled and `conveyor plan check` passes, push each ready layer directly.",
+		"Do not stop for a local approval or a `--dry-run` go-ahead.",
+		"Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs `conveyor plan approve`.",
+		"Record that approval only from the operator's own approval, at the digest the operator was shown (DEC-162(4)).",
+		"Offer confirm or dismiss as message text, never through a question tool that blocks the turn.",
+	},
+	"conveyor-planning.md": {
+		"`conveyor plan approve` confirms nothing. Push needs it only for a task item with an execution plan file (DEC-162(4)).",
+		"Requirements, decisions, System Design documents, and task items without a plan file need no local approval. Do not ask for one.",
+		"Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs `conveyor plan approve` before push.",
+		"Show the full text of the plan file, its task item, and the digest from `conveyor plan status`.",
+		"Never preselect, rank, or recommend a reply.",
+		"run `conveyor plan push <draft-dir> --layer <layer>`. Do not stop for a separate `--dry-run` turn or a go-ahead (AC-4.4; DEC-162(4)).",
+		"You can add `--dry-run` to see each request, but do not wait for a reply after it.",
+		"Offer confirm or dismiss for each pushed proposal as message text. Never offer it through a question tool that blocks the turn",
+		"A proposal confirmed or dismissed outside the conversation, such as in the operator inbox, is decided.",
+		"Push the next ready layer directly, unless an open design question or an unapproved plan file remains (AC-4.10; DEC-162(4)). Do not ask for a go-ahead.",
+		"Push sends a revised item as a new proposal without a new `conveyor plan approve`.",
+	},
+}
+
+// conveyorPlanRetiredGuidance lists instructions of the retired general
+// approval and dry-run go-ahead pauses (DEC-83, superseded by DEC-162).
+var conveyorPlanRetiredGuidance = []string{
+	"approves item by item",
+	"only permits a push",
+	"before asking for approval",
+	"### Present and approve",
+	"Ask for approval of draft items",
+	"the whole draft in this conversation",
+	"Offer to push the layer only after the dry run succeeds",
+	"push it on the operator's go-ahead",
+	"approve changed items again",
+	"approves it again, which pushes a new proposal",
+	"offer to push the next layer",
+	"DEC-83",
+}
+
+// assertConveyorPlanDirectPush checks one copy of a conveyor-plan file.
+func assertConveyorPlanDirectPush(t *testing.T, label, name string, content []byte) {
+	t.Helper()
+	normalized := strings.Join(strings.Fields(string(content)), " ")
+	for _, fragment := range conveyorPlanDirectPushGuidance[name] {
+		if !strings.Contains(normalized, fragment) {
+			t.Errorf("%s %s missing %q", label, name, fragment)
+		}
+	}
+	for _, retired := range conveyorPlanRetiredGuidance {
+		if strings.Contains(normalized, retired) {
+			t.Errorf("%s %s still carries the retired instruction %q", label, name, retired)
+		}
+	}
+}
+
+// The conveyor-plan skill pushes ready layers directly, asks for approval
+// only of task execution plan files, offers proposal decisions as message
+// text, and waits for outside decisions, in the source, embedded, and
+// installed copies (req-local-planning AC-4.2 to AC-4.4, AC-4.10; DEC-162).
+func TestConveyorPlanSkillShipsDirectPush(t *testing.T) {
+	t.Parallel()
+	sources := map[string]string{
+		"SKILL.md":             filepath.Join("..", "..", ".claude", "skills", "conveyor-plan", "SKILL.md"),
+		"conveyor-planning.md": filepath.Join("..", "..", "docs", "playbooks", "conveyor-planning.md"),
+	}
+	for name, source := range sources {
+		content, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertConveyorPlanDirectPush(t, "source", name, content)
+		embedded, err := embeddedSkills.ReadFile("skills_assets/conveyor-plan/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertConveyorPlanDirectPush(t, "embedded", name, embedded)
+	}
+	base := t.TempDir()
+	destinations := skillDestinations(base, supportedSkillTools, false)
+	if _, _, err := installEmbeddedSkillsForDestinations(base, destinations, "v1", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, destination := range destinations {
+		for name := range sources {
+			content, err := os.ReadFile(filepath.Join(destination.root, "conveyor-plan", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertConveyorPlanDirectPush(t, "installed "+destination.tool.name, name, content)
+		}
+	}
+}
