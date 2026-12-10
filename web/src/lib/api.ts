@@ -4,6 +4,8 @@ import type {
   NotificationPreferences,
   NotificationPreferencesUpdate,
   NotificationWorkspace,
+  TaskSubscription,
+  TaskSubscriptionState,
 } from './notifications'
 import { describeStagePreferenceField, type StagePreferenceStages, type StagePreferences } from './stage-preferences'
 import type {
@@ -733,7 +735,7 @@ function isWholeNumber(value: unknown): value is number {
 }
 
 function isNotificationTaskScope(value: unknown) {
-  return value === 'all' || value === 'assigned_to_me'
+  return value === 'all' || value === 'subscribed'
 }
 
 function isNotificationCategories(value: unknown): value is NotificationCategories {
@@ -756,6 +758,88 @@ function isNotificationWorkspace(value: unknown): value is NotificationWorkspace
       typeof workspace.role === 'string' &&
       isNotificationCategories(workspace.effective_categories),
   )
+}
+
+/**
+ * A failed task subscription read or write. `status` is kept beside the
+ * message so the control can tell a refused answer from no answer. Status 0
+ * is a request with no HTTP answer or an answer this page cannot read.
+ */
+export class TaskSubscriptionError extends Error {
+  status: number
+
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+const taskSubscriptionReadFailure = 'Conveyor could not read your subscription. Try again.'
+const taskSubscriptionSaveFailure = 'Conveyor could not save your subscription. Try again.'
+
+function taskSubscriptionPath(taskId: string) {
+  return `/v1/tasks/${encodeURIComponent(taskId)}/subscription`
+}
+
+/**
+ * Read the caller's own subscription on one task (req-operator-notifications
+ * AC-4.3, AC-5.1). The read does not depend on outbound mail. The query's abort
+ * signal stops a read that the control no longer needs.
+ */
+export async function fetchTaskSubscription(
+  workspace: string,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskSubscription> {
+  let response: Response
+  try {
+    response = await fetch(workspaceURL(taskSubscriptionPath(taskId), workspace), { cache: 'no-store', signal })
+  } catch (cause) {
+    if (signal?.aborted) throw cause
+    throw new TaskSubscriptionError(taskSubscriptionReadFailure, 0)
+  }
+  if (!response.ok) throw new TaskSubscriptionError(taskSubscriptionReadFailure, response.status)
+  return readTaskSubscription(await response.json().catch(() => undefined), taskId, taskSubscriptionReadFailure)
+}
+
+/**
+ * Record the caller's explicit state on one task. The body is only
+ * `{"state": ...}`, and the answer is the same view the read returns
+ * (req-operator-notifications AC-4.3, AC-5.1).
+ */
+export async function setTaskSubscription(
+  workspace: string,
+  taskId: string,
+  state: TaskSubscriptionState,
+): Promise<TaskSubscription> {
+  let response: Response
+  try {
+    response = await fetch(workspaceURL(taskSubscriptionPath(taskId), workspace), {
+      method: 'PUT',
+      headers: mutationHeaders(),
+      body: JSON.stringify({ state }),
+    })
+  } catch {
+    throw new TaskSubscriptionError(taskSubscriptionSaveFailure, 0)
+  }
+  if (!response.ok) throw new TaskSubscriptionError(taskSubscriptionSaveFailure, response.status)
+  return readTaskSubscription(await response.json().catch(() => undefined), taskId, taskSubscriptionSaveFailure)
+}
+
+// The answer must be the whole view for the task asked about. Anything else
+// is an error, never a guessed state.
+function readTaskSubscription(body: unknown, taskId: string, failure: string): TaskSubscription {
+  const view = plainObject(body)
+  if (
+    !view ||
+    view.task_id !== taskId ||
+    (view.state !== null && view.state !== 'subscribed' && view.state !== 'unsubscribed') ||
+    !isNotificationTaskScope(view.effective_scope) ||
+    typeof view.subscribed !== 'boolean'
+  ) {
+    throw new TaskSubscriptionError(failure, 0)
+  }
+  return view as unknown as TaskSubscription
 }
 
 export async function signOutDashboardSession() {

@@ -34,6 +34,7 @@ import type { ActivityItem } from '../../lib/types'
 import { absoluteTime, cn } from '../../lib/utils'
 import { useBlueprints, useWorkspaceCapability, useWorkspaceMembers, useWorkspaceSelection } from '../app-shell'
 import { TaskLiveStatus } from '../feedback/live-status'
+import { TaskSubscriptionButton } from '../notifications/task-subscription-button'
 import { TaskReports } from '../reports/report-list'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -140,7 +141,7 @@ export function TaskIdentity({
     <div>
       {/* A fixed minimum height, so the title stays put between tasks that have
           the overflow menu and tasks that do not. */}
-      <div className="mb-3 flex min-h-8 items-start gap-1.5">
+      <div className="mb-3 flex min-h-8 flex-wrap items-start gap-1.5">
         <div className="flex min-h-8 min-w-0 flex-1 flex-wrap items-center gap-1.5">
           {/* Approved reads as good news even while it waits at the gate —
             amber stays reserved for states that are genuinely stuck. */}
@@ -181,6 +182,14 @@ export function TaskIdentity({
             : blockingIDs.size > 0 && <Badge variant="mono">Waiting on dependencies</Badge>}
           {item.task.class && <Badge>{sentenceCase(item.task.class)}</Badge>}
           <span className="min-w-0 font-mono text-[11px] text-faint [overflow-wrap:anywhere]">{item.task.id}</span>
+        </div>
+        {/* The caller's own subscription. Every member who can view the task
+            sees it, so it sits outside the gate capability check
+            (req-operator-notifications AC-4.3). From sm up it sits beside the
+            status group. Below sm it takes its own row under the status row
+            and above the title. */}
+        <div className="order-last flex min-h-8 basis-full items-center sm:order-none sm:basis-auto">
+          <TaskSubscriptionButton key={`${workspace}:${item.task.id}`} workspace={workspace} taskId={item.task.id} />
         </div>
         {/* Controls sit apart from the status chips, and never wrap under
             them: a destructive action does not belong in the row the eye reads

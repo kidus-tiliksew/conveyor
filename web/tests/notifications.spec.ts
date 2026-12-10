@@ -26,7 +26,7 @@ function projection(overrides: Projection = {}): Projection {
     saved: false,
     mail_configured: true,
     categories: roleDefaults,
-    default_task_scope: 'all',
+    default_task_scope: 'subscribed',
     digest: { cadence: 'daily', utc_hour: 9 },
     workspace_task_scopes: {},
     workspaces: [
@@ -154,7 +154,12 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
         await expect(field(page, 'Completions')).toHaveValue('off')
         await expect(field(page, 'Frequency')).toHaveValue('daily')
         await expect(field(page, 'Hour')).toHaveValue('9')
-        await expect(field(page, 'Default')).toHaveValue('all')
+        await expect(field(page, 'Default')).toHaveValue('subscribed')
+        await expect(field(page, 'Default').locator('option')).toHaveText(['All tasks', 'Subscribed tasks'])
+        await expect(page.getByText('Subscribed tasks sends updates only for tasks you subscribe to.')).toBeVisible()
+        await expect(
+          page.getByText('All tasks sends updates for every task in the workspace unless you unsubscribe from it.'),
+        ).toBeVisible()
         await expect(field(page, 'Alpha')).toHaveValue('')
         await expect(page.getByText('Conveyor does not send email on this server.')).toHaveCount(0)
         await expect(saveButton(page)).toBeDisabled()
@@ -164,9 +169,9 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
       name: 'saved',
       json: savedProjection(3, {
         categories: { ...roleDefaults, completions: 'digest' },
-        default_task_scope: 'assigned_to_me',
+        default_task_scope: 'all',
         digest: { cadence: 'hourly', utc_hour: 14 },
-        workspace_task_scopes: { beta: 'all' },
+        workspace_task_scopes: { beta: 'subscribed' },
         workspaces: [
           { id: 'alpha', name: 'Alpha', role: 'operator', effective_categories: roleDefaults },
           { id: 'beta', name: 'Beta', role: 'viewer', effective_categories: allOff },
@@ -180,9 +185,9 @@ test('shows saved, never saved, mail off, and no workspace states', async ({ pag
         await expect(field(page, 'Completions')).toHaveValue('digest')
         await expect(field(page, 'Frequency')).toHaveValue('hourly')
         await expect(field(page, 'Hour')).toHaveCount(0)
-        await expect(field(page, 'Default')).toHaveValue('assigned_to_me')
+        await expect(field(page, 'Default')).toHaveValue('all')
         await expect(field(page, 'Alpha')).toHaveValue('')
-        await expect(field(page, 'Beta')).toHaveValue('all')
+        await expect(field(page, 'Beta')).toHaveValue('subscribed')
         // No override for "constructor" reads as Use default, so an edit
         // back to it is no edit.
         await expect(field(page, 'Constructor')).toHaveValue('')
@@ -254,9 +259,9 @@ test('saves the whole set with the read version and keeps the draft through refu
   await field(page, 'Completions').selectOption('immediate')
   await field(page, 'Frequency').selectOption('hourly')
   await expect(field(page, 'Hour')).toHaveCount(0)
-  await field(page, 'Default').selectOption('assigned_to_me')
+  await field(page, 'Default').selectOption('all')
   await field(page, 'Alpha').selectOption('all')
-  await field(page, 'Beta').selectOption('assigned_to_me')
+  await field(page, 'Beta').selectOption('subscribed')
 
   // 422: the notice comes from the status, and Save waits for an edit.
   state.puts.push({
@@ -297,7 +302,7 @@ test('saves the whole set with the read version and keeps the draft through refu
     ],
   })
   await page.getByRole('button', { name: 'Read settings again' }).click()
-  await expect(field(page, 'Beta team')).toHaveValue('assigned_to_me')
+  await expect(field(page, 'Beta team')).toHaveValue('subscribed')
   await expect(field(page, 'Approvals')).toHaveValue('digest')
   await expect(saveButton(page)).toBeEnabled()
 
@@ -305,9 +310,9 @@ test('saves the whole set with the read version and keeps the draft through refu
   const held = gate()
   const savedOnce = savedProjection(1, {
     categories: { ...roleDefaults, approvals: 'digest', feedback: 'immediate', completions: 'immediate' },
-    default_task_scope: 'assigned_to_me',
+    default_task_scope: 'all',
     digest: { cadence: 'hourly', utc_hour: 9 },
-    workspace_task_scopes: { alpha: 'all', beta: 'assigned_to_me' },
+    workspace_task_scopes: { alpha: 'all', beta: 'subscribed' },
   })
   state.puts.push({ status: 200, json: savedOnce, wait: held.opened })
   await saveButton(page).click()
@@ -328,10 +333,10 @@ test('saves the whole set with the read version and keeps the draft through refu
       feedback: 'immediate',
       completions: 'immediate',
     },
-    default_task_scope: 'assigned_to_me',
+    default_task_scope: 'all',
     // An hourly digest still sends the stored hour.
     digest: { cadence: 'hourly', utc_hour: 9 },
-    workspace_task_scopes: { alpha: 'all', beta: 'assigned_to_me' },
+    workspace_task_scopes: { alpha: 'all', beta: 'subscribed' },
   })
   // Leaving Settings and returning while the save runs keeps it the only
   // save: the new card waits for it.
@@ -479,7 +484,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
 
   await field(page, 'Approvals').selectOption('digest')
   await field(page, 'Failures').selectOption('off')
-  await field(page, 'Beta').selectOption('assigned_to_me')
+  await field(page, 'Beta').selectOption('subscribed')
 
   // A save on version 3 waits while a background read publishes version 4.
   const heldSave = gate()
@@ -567,7 +572,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   expect(state.sent[1].headers()['if-match']).toBe('"5"')
   expect(state.sent[1].postDataJSON()).toEqual({
     categories: { approvals: 'digest', failures: 'off', proposals: 'off', feedback: 'digest', completions: 'off' },
-    default_task_scope: 'all',
+    default_task_scope: 'subscribed',
     digest: { cadence: 'daily', utc_hour: 17 },
     workspace_task_scopes: {},
   })
@@ -636,12 +641,12 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
       { id: 'alpha', name: 'Alpha', role: 'operator', effective_categories: roleDefaults },
       { id: 'beta', name: 'Beta', role: 'viewer', effective_categories: allOff },
     ],
-    workspace_task_scopes: { beta: 'assigned_to_me' },
+    workspace_task_scopes: { beta: 'subscribed' },
   }
   const servedBeforeFocus = state.served
   await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
   await expect.poll(() => state.served).toBeGreaterThan(servedBeforeFocus)
-  await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
+  await expect(field(page, 'Beta')).toHaveValue('subscribed')
   expect(await page.evaluate(() => Date.now())).toBe(frozenAt)
   // The direct read is a required reload, so Save waits for it.
   await expect(saveButton(page)).toBeDisabled()
@@ -649,7 +654,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   // Save becomes enabled only when the direct read has finished.
   await expect(saveButton(page)).toBeEnabled()
   await expect(page.getByText(readErrorText)).toHaveCount(0)
-  await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
+  await expect(field(page, 'Beta')).toHaveValue('subscribed')
   await page.clock.setSystemTime(frozenAt + 1000)
   state.current = savedProjection(2)
 
@@ -665,7 +670,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   ).toBeVisible()
   // The save kept Beta's override from the later publication.
   expect(state.sent).toHaveLength(3)
-  expect(state.sent[2].postDataJSON().workspace_task_scopes).toEqual({ beta: 'assigned_to_me' })
+  expect(state.sent[2].postDataJSON().workspace_task_scopes).toEqual({ beta: 'subscribed' })
   await page.getByRole('button', { name: 'Discard changes' }).click()
   await expect(page.getByRole('region', { name: 'Review your changes' })).toHaveCount(0)
   await expect(page.getByText(readErrorText)).toBeVisible()
@@ -741,7 +746,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   }
   await backgroundRead(page)
   await expect(field(page, 'Beta')).toHaveValue('')
-  await field(page, 'Beta').selectOption('assigned_to_me')
+  await field(page, 'Beta').selectOption('subscribed')
   await field(page, 'Completions').selectOption('off')
   state.puts.push({
     status: 422,
@@ -772,11 +777,11 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
       { id: 'alpha', name: 'Alpha', role: 'operator', effective_categories: roleDefaults },
       { id: 'beta', name: 'Beta', role: 'viewer', effective_categories: allOff },
     ],
-    workspace_task_scopes: { beta: 'assigned_to_me' },
+    workspace_task_scopes: { beta: 'subscribed' },
   }
   state.current = { ...savedAgain, ...withBeta }
   await backgroundRead(page)
-  await expect(field(page, 'Beta')).toHaveValue('assigned_to_me')
+  await expect(field(page, 'Beta')).toHaveValue('subscribed')
   const committed = { ...savedAgain, version: 10, categories: { ...savedAgain.categories, completions: 'off' } }
   const heldReply = gate()
   state.puts.push({ status: 200, json: { ...committed, ...withBeta }, wait: heldReply.opened })
@@ -785,7 +790,7 @@ test('keeps edits through a version conflict and saves the reviewed merge on pur
   await expect(page.getByRole('button', { name: 'Saving…' })).toBeDisabled()
   await expect.poll(() => state.sent.length).toBe(7)
   expect(state.sent[6].headers()['if-match']).toBe('"9"')
-  expect(state.sent[6].postDataJSON().workspace_task_scopes).toEqual({ beta: 'assigned_to_me' })
+  expect(state.sent[6].postDataJSON().workspace_task_scopes).toEqual({ beta: 'subscribed' })
   state.current = { ...committed, workspace_task_scopes: {} }
   const servedBeforeLoss = state.served
   await backgroundRead(page)

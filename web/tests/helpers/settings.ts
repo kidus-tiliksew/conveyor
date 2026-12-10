@@ -145,7 +145,7 @@ export async function mockSettingsPage(page: Page, { role = 'operator' }: { role
             feedback: 'digest',
             completions: 'off',
           },
-          default_task_scope: 'all',
+          default_task_scope: 'subscribed',
           digest: { cadence: 'daily', utc_hour: 9 },
           workspace_task_scopes: {},
           workspaces: [

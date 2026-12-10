@@ -79,7 +79,7 @@ const modeLabels: Record<NotificationMode, string> = { off: 'Off', immediate: 'I
 const cadenceLabels: Record<NotificationDigestCadence, string> = { hourly: 'Hourly', daily: 'Daily' }
 const scopeLabels: Record<NotificationTaskScope, string> = {
   all: 'All tasks',
-  assigned_to_me: 'Tasks assigned to me',
+  subscribed: 'Subscribed tasks',
 }
 const useDefault = 'Use default'
 const digestHours = Array.from({ length: maxDigestUTCHour + 1 }, (_, hour) => hour)
@@ -735,6 +735,12 @@ export function NotificationsCard() {
           <legend className="mb-1 text-sm font-semibold text-foreground">Task scope</legend>
           <p className="text-sm leading-6 text-muted">
             Task scope applies to approvals, failures, and completions. It does not apply to proposals or feedback.
+          </p>
+          <p className="text-sm leading-6 text-muted">
+            Subscribed tasks sends updates only for tasks you subscribe to.
+          </p>
+          <p className="text-sm leading-6 text-muted">
+            All tasks sends updates for every task in the workspace unless you unsubscribe from it.
           </p>
           {select(
             scopeKey,
