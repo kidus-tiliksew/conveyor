@@ -183,10 +183,18 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 	switch {
 	case err == nil:
 		runAssignmentHook(ctx, task)
+		done(nil)
 	case errors.As(err, &committed):
 		runAssignmentHook(ctx, committed.Task)
+		// The write is committed; only the read after it failed. The watch
+		// evaluates the committed write, after the subscription attempt, as
+		// for a success, and the caller still receives the read error
+		// (component-operator-notifications invariants 13 and 17).
+		done(nil)
+	default:
+		// A refusal or rollback: the watch evaluates nothing.
+		done(err)
 	}
-	done(err)
 	return task, err
 }
 

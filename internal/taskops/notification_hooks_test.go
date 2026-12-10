@@ -210,19 +210,22 @@ func (b *committedAssignmentBackend) SetTaskAssigneeCommand(_ context.Context, _
 }
 
 // A committed assignment whose read after the commit failed still runs the
-// assignment hook with the committed task before the watch ends, and returns
-// the read error through a transparent wrapper; a cleared assignment passes
-// no assignee; a refusal runs no hook (component-operator-notifications
-// invariant 17; req-operator-notifications AC-5.3; plan v3 proposal A).
+// assignment hook with the committed task, then ends the watch as a
+// committed write (nil), so the watch evaluates it; the caller still
+// receives the read error through a transparent wrapper. A cleared
+// assignment passes no assignee. A refusal runs no hook and ends the watch
+// with its own error (component-operator-notifications invariants 13 and 17;
+// req-operator-notifications AC-5.3; plan v3 proposal A; review round 2).
 func TestSetAssigneeHookRunsForACommitFollowedByAReadFailure(t *testing.T) {
 	for _, c := range []struct {
-		label   string
-		backend taskops.Backend
-		want    []string
+		label     string
+		backend   taskops.Backend
+		want      []string
+		committed bool
 	}{
-		{"committed assignee", &committedAssignmentBackend{assignee: "usr_2"}, []string{"watch", "hook t1 usr_2", "watch ended"}},
-		{"committed clear", &committedAssignmentBackend{}, []string{"watch", "hook t1 ", "watch ended"}},
-		{"refusal", &hookBackend{fail: errors.New("refused")}, []string{"watch", "watch ended"}},
+		{"committed assignee", &committedAssignmentBackend{assignee: "usr_2"}, []string{"watch", "hook t1 usr_2", "watch ended"}, true},
+		{"committed clear", &committedAssignmentBackend{}, []string{"watch", "hook t1 ", "watch ended"}, true},
+		{"refusal", &hookBackend{fail: errors.New("refused")}, []string{"watch", "watch ended"}, false},
 	} {
 		var order []string
 		var ended error
@@ -239,8 +242,12 @@ func TestSetAssigneeHookRunsForACommitFollowedByAReadFailure(t *testing.T) {
 		})
 		_, err := taskops.New(c.backend).SetAssignee(ctx, "t1", "usr_2")
 		taskops.InstallWatch(nil)
-		if !slices.Equal(order, c.want) || err == nil || ended != err {
-			t.Errorf("%s: order = %v, want %v, ending the watch with the write's own error", c.label, order, c.want)
+		wantEnded := err
+		if c.committed {
+			wantEnded = nil
+		}
+		if !slices.Equal(order, c.want) || err == nil || ended != wantEnded {
+			t.Errorf("%s: order = %v, want %v; watch ended with %v, want %v", c.label, order, c.want, ended, wantEnded)
 		}
 		var committed *taskops.CommittedAssignmentError
 		if errors.As(err, &committed) && (err.Error() != errAssignmentRead.Error() || !errors.Is(err, errAssignmentRead)) {

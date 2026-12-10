@@ -24,6 +24,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -1496,6 +1497,97 @@ func TestRecordedApprovalWithFailedEvaluationSubscribes(t *testing.T) {
 		}
 		if answers[true].Body.String() != answers[false].Body.String() {
 			t.Fatalf("mail=%v: the committed approval's answer %q differs from the plain failure's %q", mail, answers[true].Body, answers[false].Body)
+		}
+	}
+}
+
+// countingTasks counts the task state reads of the notification watch.
+type countingTasks struct {
+	mu    sync.Mutex
+	reads int
+	read  notifications.TaskStateReader
+}
+
+func (c *countingTasks) Read(ctx context.Context, taskID string, now time.Time) (notifications.TaskState, error) {
+	c.mu.Lock()
+	c.reads++
+	c.mu.Unlock()
+	return c.read(ctx, taskID, now)
+}
+
+func (c *countingTasks) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
+}
+
+// An assignment that opens a stall and whose read after the commit fails is
+// still evaluated by the daemon's installed watch (Router.WatchTasks) through
+// Plane.SetAssignee: the assignee's subscription is recorded first, then the
+// stall routes to the subscribed assignee, and the caller still receives the
+// read error's answer. With mail off the watch reads nothing. A failure
+// before the commit evaluates nothing (plan v3, "keep successful commit
+// records even if a later read or callback fails"; component-operator-
+// notifications invariants 13 and 17; review round 2).
+func TestCommittedAssignmentWithAFailedReadIsEvaluatedByTheWatch(t *testing.T) {
+	for _, mail := range []bool{true, false} {
+		answers := map[bool]*httptest.ResponseRecorder{}
+		for _, committed := range []bool{true, false} {
+			label := fmt.Sprintf("mail=%v, committed=%v", mail, committed)
+			var wrapped *commitErrorStore
+			h := newParticipationHarness(t, mail, func(st store.Store) store.Store {
+				wrapped = &commitErrorStore{crateBackend: st.(crateBackend)}
+				return wrapped
+			})
+			// An unassigned task with a queued implementation order that the
+			// live claimant "usr_op" can claim. Assigning it to "usr_peer",
+			// who is not a live claimant, opens a stall.
+			now := time.Now().UTC()
+			h.task("stall", nil)
+			orderID := "stall-implement-1"
+			requireOKHTTP(t, h.st.CreateJob(h.ctx, core.Job{ID: orderID, TaskID: "stall", Stage: core.StageImplement, State: core.JobPending}))
+			requireOKHTTP(t, storetest.For(h.st).CreateWorkOrder(h.ctx, core.WorkOrder{ID: orderID, TaskID: "stall", JobID: orderID, Stage: core.StageImplement,
+				State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour)}))
+			view := &nextaction.ClaimantView{UserIDs: []string{"usr_op"}}
+			tasks := &countingTasks{read: notifications.StoreTaskStatesWith(h.st, func(context.Context) store.NextActionOptions {
+				return store.NextActionOptions{LiveClaimants: view}
+			})}
+			h.server.Notifier.Tasks = tasks.Read
+			taskops.InstallWatch(h.server.Notifier.WatchTasks)
+			wrapped.mode = map[bool]string{true: "committed", false: "precommit"}[committed]
+			response := h.do(participantToken, http.MethodPut, "/v1/tasks/stall/assignee", `{"assignee_user_id":"usr_peer"}`)
+			taskops.InstallWatch(nil)
+			answers[committed] = response
+			if response.Code != http.StatusInternalServerError {
+				t.Fatalf("%s: status=%d body=%s, want the read error's 500", label, response.Code, response.Body)
+			}
+			stalled := 0
+			h.jobs.mu.Lock()
+			for _, job := range h.jobs.jobs {
+				if strings.Contains(job.key, ":task:stall:stalled:stall-"+orderID+"-event-") && strings.HasSuffix(job.key, ":usr_peer") {
+					stalled++
+				}
+			}
+			h.jobs.mu.Unlock()
+			switch {
+			case !committed:
+				// Only the stall comparison's read before the write runs.
+				if stalled != 0 || h.ensureCount("usr_peer") != 0 || (mail && tasks.count() != 1) || (!mail && tasks.count() != 0) {
+					t.Fatalf("%s: a failure before the commit was evaluated: emails=%d reads=%d", label, stalled, tasks.count())
+				}
+			case !mail:
+				if h.state("stall", "usr_peer") != store.TaskSubscriptionSubscribed || tasks.count() != 0 || h.jobs.count() != 0 ||
+					slices.ContainsFunc(h.log.snapshot(), func(op string) bool { return strings.HasPrefix(op, "list ") }) {
+					t.Fatalf("%s: mail off read or routed (reads=%d), or did not subscribe the assignee", label, tasks.count())
+				}
+			default:
+				if stalled != 1 || !h.ensuredBeforeListed("stall", "usr_peer") || tasks.count() != 2 {
+					t.Fatalf("%s: the committed assignment's stall was not routed after the subscription: emails=%d reads=%d ops=%v", label, stalled, tasks.count(), h.log.snapshot())
+				}
+			}
+		}
+		if answers[true].Body.String() != answers[false].Body.String() {
+			t.Fatalf("mail=%v: the committed answer %q differs from the plain error's %q", mail, answers[true].Body, answers[false].Body)
 		}
 	}
 }
