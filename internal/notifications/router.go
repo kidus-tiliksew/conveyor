@@ -74,7 +74,7 @@ func (s *Router) route(ctx context.Context, e Event, recipient store.Notificatio
 		return "", store.NotificationPreferences{}, false
 	}
 	// Task scope applies to task categories only (invariant 6; AC-3.2).
-	if taskScoped(e.Category) && EffectiveTaskScope(prefs, e.WorkspaceID) == ScopeAssignedToMe && e.TaskAssignee != recipient.UserID {
+	if taskScoped(e.Category) && EffectiveTaskScope(prefs, e.WorkspaceID) == ScopeSubscribed && e.TaskAssignee != recipient.UserID {
 		return "", store.NotificationPreferences{}, false
 	}
 	modes := EffectiveCategories(prefs,

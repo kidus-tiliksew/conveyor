@@ -39,8 +39,8 @@ const (
 	ModeImmediate = "immediate"
 	ModeDigest    = "digest"
 
-	ScopeAll          = "all"
-	ScopeAssignedToMe = "assigned_to_me"
+	ScopeAll        = "all"
+	ScopeSubscribed = "subscribed"
 
 	CadenceHourly = "hourly"
 	CadenceDaily  = "daily"
@@ -54,7 +54,7 @@ var Categories = []string{CategoryApprovals, CategoryFailures, CategoryProposals
 
 var (
 	modes    = []string{ModeOff, ModeImmediate, ModeDigest}
-	scopes   = []string{ScopeAll, ScopeAssignedToMe}
+	scopes   = []string{ScopeAll, ScopeSubscribed}
 	cadences = []string{CadenceHourly, CadenceDaily}
 	// topLevelFields is the whole replacement body. Every field is required
 	// (component-operator-notifications, Public surfaces).
@@ -110,20 +110,41 @@ func EffectiveCategories(prefs store.NotificationPreferences, operateGates, conf
 	return categories
 }
 
+// legacyScopeAssignedToMe is the retired task scope that subscribed
+// replaces. Migrations 192 and 0062 rewrite stored values. A read of a value
+// stored before them sees subscribed, and a write refuses it
+// (req-operator-notifications AC-1.1, AC-1.3; component-operator-notifications
+// invariant 2; DEC-163(2)).
+const legacyScopeAssignedToMe = "assigned_to_me"
+
+// readScope returns the task scope a read serves for a stored value. It maps
+// the retired assigned_to_me to subscribed in memory and writes nothing, so
+// every served view and effective scope holds only all or subscribed
+// (req-operator-notifications AC-1.1; component-operator-notifications
+// invariant 2).
+func readScope(scope string) string {
+	if scope == legacyScopeAssignedToMe {
+		return ScopeSubscribed
+	}
+	return scope
+}
+
 // EffectiveTaskScope returns the task scope that applies to a person in one
-// workspace: all before the first save, and otherwise the workspace's
-// override or the saved default (invariant 6).
+// workspace: subscribed before the first save or when no default is stored,
+// and otherwise the workspace's override or the saved default, with a stored
+// assigned_to_me read as subscribed (req-operator-notifications AC-1.2;
+// component-operator-notifications invariants 4 and 6; DEC-163(2)).
 func EffectiveTaskScope(prefs store.NotificationPreferences, workspaceID string) string {
 	if prefs.Version == 0 {
-		return ScopeAll
+		return ScopeSubscribed
 	}
 	if scope, ok := prefs.WorkspaceTaskScopes[workspaceID]; ok {
-		return scope
+		return readScope(scope)
 	}
 	if prefs.DefaultTaskScope == "" {
-		return ScopeAll
+		return ScopeSubscribed
 	}
-	return prefs.DefaultTaskScope
+	return readScope(prefs.DefaultTaskScope)
 }
 
 // ValidationError names the refused field of a replacement body
@@ -173,6 +194,50 @@ func ParseReplacement(body []byte) (store.NotificationPreferences, error) {
 		return store.NotificationPreferences{}, err
 	}
 	return prefs, nil
+}
+
+// taskSubscriptionStates are the two states a person can record on a task
+// (req-operator-notifications AC-5.1; component-operator-notifications
+// invariant 16).
+var taskSubscriptionStates = []string{store.TaskSubscriptionSubscribed, store.TaskSubscriptionUnsubscribed}
+
+// ParseTaskSubscriptionState decodes a task subscription PUT body under its
+// closed schema: one JSON object with exactly the field state, which is
+// subscribed or unsubscribed. It refuses an unknown or repeated key, a
+// missing or null state, a value of the wrong type, and any other value with
+// a *ValidationError (req-operator-notifications AC-5.1;
+// component-operator-notifications invariant 16).
+func ParseTaskSubscriptionState(body []byte) (string, error) {
+	object, err := closedObject("body", body, []string{"state"}, true)
+	if err != nil {
+		return "", err
+	}
+	return parseEnum("state", object["state"], taskSubscriptionStates)
+}
+
+// SubscriptionView is a person's subscription view of one task: the explicit
+// stored state, empty when the person holds no row, the person's effective
+// task scope in the task's workspace, and whether the person receives the
+// task's notifications under the two (component-operator-notifications,
+// Public surfaces).
+type SubscriptionView struct {
+	TaskID         string
+	State          string
+	EffectiveScope string
+	Subscribed     bool
+}
+
+// BuildSubscriptionView resolves the view: subscribed is true when the
+// stored state is subscribed, or when no state is stored and the effective
+// scope is all. An explicit unsubscribe is false under every scope
+// (component-operator-notifications, Public surfaces and invariant 6).
+func BuildSubscriptionView(taskID string, subscription store.TaskSubscription, held bool, prefs store.NotificationPreferences, workspaceID string) SubscriptionView {
+	view := SubscriptionView{TaskID: taskID, EffectiveScope: EffectiveTaskScope(prefs, workspaceID)}
+	if held {
+		view.State = subscription.State
+	}
+	view.Subscribed = view.State == store.TaskSubscriptionSubscribed || (view.State == "" && view.EffectiveScope == ScopeAll)
+	return view
 }
 
 func parseCategories(raw json.RawMessage) (map[string]string, error) {
@@ -506,7 +571,7 @@ func BuildView(prefs store.NotificationPreferences, access []WorkspaceAccess) Vi
 // because every override it saved passed the workspace check before the
 // write.
 func buildView(prefs store.NotificationPreferences, access []WorkspaceAccess, filterOverrides bool) View {
-	view := View{Preferences: store.CloneNotificationPreferences(prefs), Workspaces: make([]WorkspaceView, 0, len(access))}
+	view := View{Preferences: readPreferences(prefs), Workspaces: make([]WorkspaceView, 0, len(access))}
 	anyOperate, anyConfirm := false, false
 	for _, workspace := range access {
 		anyOperate = anyOperate || workspace.OperateGates
@@ -518,13 +583,13 @@ func buildView(prefs store.NotificationPreferences, access []WorkspaceAccess, fi
 	}
 	if prefs.Version == 0 {
 		view.Categories = DefaultCategories(anyOperate, anyConfirm)
-		view.DefaultTaskScope = ScopeAll
+		view.DefaultTaskScope = ScopeSubscribed
 		view.DigestCadence, view.DigestUTCHour = DefaultDigestSchedule()
 		view.TaskScopes = map[string]string{}
 		return view
 	}
 	view.Categories = EffectiveCategories(prefs, false, false)
-	view.DefaultTaskScope = prefs.DefaultTaskScope
+	view.DefaultTaskScope = view.Preferences.DefaultTaskScope
 	view.DigestCadence = prefs.DigestCadence
 	view.DigestUTCHour = prefs.DigestUTCHour
 	// The view returns overrides only for workspaces the person can view
@@ -536,12 +601,26 @@ func buildView(prefs store.NotificationPreferences, access []WorkspaceAccess, fi
 		viewable[workspace.ID] = true
 	}
 	view.TaskScopes = map[string]string{}
-	for workspaceID, scope := range prefs.WorkspaceTaskScopes {
+	for workspaceID, scope := range view.Preferences.WorkspaceTaskScopes {
 		if !filterOverrides || viewable[workspaceID] {
 			view.TaskScopes[workspaceID] = scope
 		}
 	}
 	return view
+}
+
+// readPreferences returns a copy of a stored set with every task scope read
+// through readScope. The stored set and its maps stay unchanged.
+func readPreferences(prefs store.NotificationPreferences) store.NotificationPreferences {
+	read := store.CloneNotificationPreferences(prefs)
+	if read.Version == 0 {
+		return read
+	}
+	read.DefaultTaskScope = readScope(read.DefaultTaskScope)
+	for workspaceID, scope := range read.WorkspaceTaskScopes {
+		read.WorkspaceTaskScopes[workspaceID] = readScope(scope)
+	}
+	return read
 }
 
 // UpdatedAt returns the saved set's update time in UTC, or nil before the

@@ -16,16 +16,22 @@ type notificationDigestSourceKey struct{ userID, sourceEventKey string }
 // notificationState holds the notification tables of the volatile backend.
 // Every read and write holds the memory mutex.
 type notificationState struct {
-	preferences map[string]NotificationPreferences
-	entries     map[string]NotificationDigestEntry
-	sources     map[notificationDigestSourceKey]string
+	preferences   map[string]NotificationPreferences
+	entries       map[string]NotificationDigestEntry
+	sources       map[notificationDigestSourceKey]string
+	subscriptions map[taskSubscriptionKey]TaskSubscription
 }
+
+// taskSubscriptionKey is the exact (workspace_id, task_id, user_id) key of
+// one task subscription (component-operator-notifications, Public surfaces).
+type taskSubscriptionKey struct{ workspaceID, taskID, userID string }
 
 func newNotificationState() notificationState {
 	return notificationState{
-		preferences: map[string]NotificationPreferences{},
-		entries:     map[string]NotificationDigestEntry{},
-		sources:     map[notificationDigestSourceKey]string{},
+		preferences:   map[string]NotificationPreferences{},
+		entries:       map[string]NotificationDigestEntry{},
+		sources:       map[notificationDigestSourceKey]string{},
+		subscriptions: map[taskSubscriptionKey]TaskSubscription{},
 	}
 }
 
@@ -159,6 +165,66 @@ func (m *volatileMemory) ListNotificationRecipients(_ context.Context, workspace
 	}
 	slices.SortFunc(recipients, func(a, b NotificationRecipient) int { return strings.Compare(a.UserID, b.UserID) })
 	return recipients, nil
+}
+
+// GetTaskSubscription implements NotificationStore. A person with no row
+// reads false and nothing is written.
+func (m *volatileMemory) GetTaskSubscription(_ context.Context, workspaceID, taskID, userID string) (TaskSubscription, bool, error) {
+	if err := RequireTaskSubscriptionKey(workspaceID, taskID, userID); err != nil {
+		return TaskSubscription{}, false, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	subscription, ok := m.notificationState.subscriptions[taskSubscriptionKey{workspaceID, taskID, userID}]
+	return subscription, ok, nil
+}
+
+// ListTaskSubscriptions implements NotificationStore: every explicit row of
+// one task, both states, ordered by user ID.
+func (m *volatileMemory) ListTaskSubscriptions(_ context.Context, workspaceID, taskID string) ([]TaskSubscription, error) {
+	if err := RequireTaskSubscriptionTaskKey(workspaceID, taskID); err != nil {
+		return nil, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var subscriptions []TaskSubscription
+	for key, subscription := range m.notificationState.subscriptions {
+		if key.workspaceID == workspaceID && key.taskID == taskID {
+			subscriptions = append(subscriptions, subscription)
+		}
+	}
+	slices.SortFunc(subscriptions, func(a, b TaskSubscription) int { return strings.Compare(a.UserID, b.UserID) })
+	return subscriptions, nil
+}
+
+// SetTaskSubscription implements NotificationStore. One mutex hold replaces
+// the row, so concurrent callers leave one row for the key.
+func (m *volatileMemory) SetTaskSubscription(_ context.Context, workspaceID, taskID, userID, state string, at time.Time) (TaskSubscription, error) {
+	subscription, err := PrepareTaskSubscription(workspaceID, taskID, userID, state, at)
+	if err != nil {
+		return TaskSubscription{}, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.notificationState.subscriptions[taskSubscriptionKey{workspaceID, taskID, userID}] = subscription
+	return subscription, nil
+}
+
+// EnsureTaskSubscription implements NotificationStore. One mutex hold
+// checks and writes, so the check and the write are one atomic step.
+func (m *volatileMemory) EnsureTaskSubscription(_ context.Context, workspaceID, taskID, userID string, overrideUnsubscribed bool, at time.Time) error {
+	subscription, err := PrepareTaskSubscription(workspaceID, taskID, userID, TaskSubscriptionSubscribed, at)
+	if err != nil {
+		return err
+	}
+	key := taskSubscriptionKey{workspaceID, taskID, userID}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current, exists := m.notificationState.subscriptions[key]
+	if !exists || (overrideUnsubscribed && current.State == TaskSubscriptionUnsubscribed) {
+		m.notificationState.subscriptions[key] = subscription
+	}
+	return nil
 }
 
 var _ NotificationStoreInspector = (*volatileMemory)(nil)

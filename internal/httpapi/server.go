@@ -587,6 +587,12 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/redispatch", s.redispatchTask)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Put("/tasks/{id}/hold", s.retiredTaskHold)
 			r.With(s.requireMutationCapability(core.CapabilitySetAssignee)).Put("/tasks/{id}/assignee", s.setTaskAssignee)
+			// A person's own subscription on a task: both acts need
+			// view_workspace, which this group requires, and the PUT carries
+			// the mutation proof (component-operator-notifications invariant
+			// 16; req-operator-notifications AC-5.1).
+			r.Get("/tasks/{id}/subscription", s.getTaskSubscription)
+			r.With(s.requireMutationCapability(core.CapabilityViewWorkspace)).Put("/tasks/{id}/subscription", s.putTaskSubscription)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/context", s.updateTaskContext)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/context/proposals/{kind}/{target_id}/confirm", s.confirmTaskContextProposal)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/tasks/{id}/context/proposals/{kind}/{target_id}/dismiss", s.dismissTaskContextProposal)

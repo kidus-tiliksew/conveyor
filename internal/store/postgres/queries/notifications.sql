@@ -1,5 +1,5 @@
 -- component-operator-notifications (Public surfaces, invariants 3, 8, 9,
--- and 14). Mirrored by hand in db/notifications.go: sqlc cannot parse
+-- 14, and 16). Mirrored by hand in db/notifications.go: sqlc cannot parse
 -- migration 035's template.
 
 -- name: GetNotificationPreferences :one
@@ -12,7 +12,7 @@ WHERE user_id = $1;
 -- first writers queue on one row lock. Every required column holds a valid
 -- placeholder. A rolled back write removes the reserved row again.
 INSERT INTO user_notification_preferences (user_id, version, categories_json, default_task_scope, digest_cadence, digest_utc_hour, workspace_task_scopes_json, updated_at)
-VALUES ($1, 0, '{}', 'all', 'daily', 9, '{}', $2)
+VALUES ($1, 0, '{}', 'subscribed', 'daily', 9, '{}', $2)
 ON CONFLICT (user_id) DO NOTHING;
 
 -- name: LockNotificationPreferences :one
@@ -63,3 +63,33 @@ SELECT EXISTS (SELECT 1 FROM user_notification_preferences WHERE user_id = $1);
 SELECT id, user_id, workspace_id, category, source_event_key, subject_type, subject_id, title, summary, target_path, created_at, deliver_after, delivered_at
 FROM notification_digest_entries
 WHERE user_id = $1 AND id = $2;
+
+-- name: GetTaskSubscription :one
+SELECT workspace_id, task_id, user_id, state, updated_at
+FROM task_subscriptions
+WHERE workspace_id = $1 AND task_id = $2 AND user_id = $3;
+
+-- name: ListTaskSubscriptions :many
+SELECT workspace_id, task_id, user_id, state, updated_at
+FROM task_subscriptions
+WHERE workspace_id = $1 AND task_id = $2
+ORDER BY user_id COLLATE "C";
+
+-- name: SetTaskSubscription :one
+-- One upsert records the explicit state, so concurrent writers leave one row.
+INSERT INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (workspace_id, task_id, user_id) DO UPDATE
+SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
+RETURNING workspace_id, task_id, user_id, state, updated_at;
+
+-- name: EnsureTaskSubscription :exec
+-- One upsert inserts subscribed when no row exists. It changes an existing
+-- row only when the override is on and the row is unsubscribed, so a
+-- subscribed row keeps its update time and an explicit unsubscribe stays
+-- without the override.
+INSERT INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at)
+VALUES ($1, $2, $3, 'subscribed', $4)
+ON CONFLICT (workspace_id, task_id, user_id) DO UPDATE
+SET state = 'subscribed', updated_at = EXCLUDED.updated_at
+WHERE $5::boolean AND task_subscriptions.state = 'unsubscribed';
