@@ -449,6 +449,8 @@ func (s *Server) setTaskCrate(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, err)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, changed, err := backend.JoinTaskCrate(r.Context(), chi.URLParam(r, "id"), *crateID)
 	// Only a committed write that changed the task's crate starts the
 	// background briefing, and it starts for the crate that write set: the
@@ -458,6 +460,12 @@ func (s *Server) setTaskCrate(w http.ResponseWriter, r *http.Request) {
 	// still reports the commit, so the start happens before the error answer;
 	// a same-crate retry could not start it later. A same-crate repeat starts
 	// nothing (component-crates invariant 36; req-crate-insights AC-5.2).
+	if changed || err == nil {
+		// Joining a crate is the person's participation in the task, also
+		// when only the read after the commit failed
+		// (req-operator-notifications AC-5.4).
+		s.participate(r.Context(), "", chi.URLParam(r, "id"))
+	}
 	if changed {
 		if destination, normalizeErr := store.NormalizeJoinCrateID(*crateID); normalizeErr == nil {
 			s.startCrateBriefingAfterJoin(r.Context(), destination)
@@ -477,11 +485,14 @@ func (s *Server) clearTaskCrate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, err := backend.ClearTaskCrate(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		writeCrateError(w, r, err)
 		return
 	}
+	s.participate(r.Context(), task.Workspace, chi.URLParam(r, "id"))
 	s.writeCrateTask(w, r, task)
 }
 

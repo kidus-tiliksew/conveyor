@@ -173,8 +173,49 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 	}
 	ctx, done := watch(ctx, taskID)
 	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
+	if err == nil {
+		// The assignment is committed. Its hook runs before the watch ends,
+		// so the assignee's subscription is recorded before notification
+		// routing evaluates this write (component-operator-notifications
+		// invariant 17; req-operator-notifications AC-5.3).
+		runAssignmentHook(ctx, task)
+	}
 	done(err)
 	return task, err
+}
+
+// AssignmentHook runs after an assignment commits, with the committed task,
+// and before the command's notification watch ends. It is advisory: it
+// returns nothing, and nothing it does reaches the assignment or its result.
+type AssignmentHook func(ctx context.Context, task core.Task)
+
+type assignmentHookKey struct{}
+
+// WithAssignmentHook returns ctx with hook as the assignment hook of every
+// SetAssignee call made with it. A nil hook leaves ctx unchanged.
+func WithAssignmentHook(ctx context.Context, hook AssignmentHook) context.Context {
+	if hook == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, assignmentHookKey{}, hook)
+}
+
+// HasAssignmentHook reports whether ctx holds an assignment hook.
+func HasAssignmentHook(ctx context.Context) bool {
+	_, ok := ctx.Value(assignmentHookKey{}).(AssignmentHook)
+	return ok
+}
+
+func runAssignmentHook(ctx context.Context, task core.Task) {
+	hook, ok := ctx.Value(assignmentHookKey{}).(AssignmentHook)
+	if !ok {
+		return
+	}
+	defer func() {
+		// A hook fault must never reach the committed assignment.
+		_ = recover()
+	}()
+	hook(ctx, task)
 }
 
 // ExecuteSetupChange admits one store-specific frozen-policy change to the

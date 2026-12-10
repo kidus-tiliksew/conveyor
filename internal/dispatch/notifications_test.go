@@ -28,7 +28,11 @@ import (
 )
 
 // notifyStore is a counting routing store: one operator, "op", in the
-// workspace "test". With no prefs set, "op" reads interimOperatorPrefs.
+// workspace "test". With no prefs set, "op" keeps the unsaved defaults: the
+// operator's role modes and the subscribed task scope. "op" holds a
+// subscribed row on every task, as the person who took part in each one,
+// unless states names the task: then "op" holds the row states gives, and an
+// empty state is no row.
 type notifyStore struct {
 	mu      sync.Mutex
 	calls   int
@@ -36,6 +40,7 @@ type notifyStore struct {
 	readErr error
 	entries []store.NotificationDigestEntry
 	prefs   store.NotificationPreferences
+	states  map[string]string
 	// held, when set, reports whether a task side-effect lock is held, and
 	// underLock counts the routing reads made while it is.
 	held      *atomic.Bool
@@ -51,40 +56,52 @@ func (n *notifyStore) hit() {
 	n.mu.Unlock()
 }
 
-// interimOperatorPrefs is the saved set "op" reads when a test sets no
-// prefs: the operator's role defaults with the all task scope.
-//
-// Temporary until the routing task 261210-9663d9 lands: the unsaved task
-// scope is subscribed (req-operator-notifications AC-1.2), and routing still
-// filters subscribed by the assignee, so an unsaved "op" would receive a task
-// category only for a task assigned to "op". The hooks under test open
-// occurrences on tasks of any assignee.
-var interimOperatorPrefs = store.NotificationPreferences{
-	Version: 1, Categories: notifications.DefaultCategories(true, true), DefaultTaskScope: notifications.ScopeAll,
-	DigestCadence: notifications.CadenceDaily, DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{},
-}
-
 func (n *notifyStore) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
 	n.hit()
-	if n.prefs.Version == 0 {
-		return interimOperatorPrefs, nil
-	}
 	return n.prefs, nil
 }
 
-// The four task subscription methods complete NotificationStore. Routing
-// reads none of them until the routing task 261210-9663d9 lands.
+// setState gives "op" the row state on one task; empty is no row.
+func (n *notifyStore) setState(taskID, state string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.states == nil {
+		n.states = map[string]string{}
+	}
+	n.states[taskID] = state
+}
+
+// Routing reads ListTaskSubscriptions; Get and Set fail if a test reaches
+// them.
 func (n *notifyStore) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
 	return store.TaskSubscription{}, false, errors.New("not used")
 }
-func (n *notifyStore) ListTaskSubscriptions(context.Context, string, string) ([]store.TaskSubscription, error) {
-	return nil, errors.New("not used")
+func (n *notifyStore) ListTaskSubscriptions(_ context.Context, workspaceID, taskID string) ([]store.TaskSubscription, error) {
+	n.hit()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	state, named := n.states[taskID]
+	if !named {
+		state = store.TaskSubscriptionSubscribed
+	}
+	if state == "" {
+		return nil, nil
+	}
+	return []store.TaskSubscription{{WorkspaceID: workspaceID, TaskID: taskID, UserID: "op", State: state}}, nil
 }
 func (n *notifyStore) SetTaskSubscription(context.Context, string, string, string, string, time.Time) (store.TaskSubscription, error) {
 	return store.TaskSubscription{}, errors.New("not used")
 }
-func (n *notifyStore) EnsureTaskSubscription(context.Context, string, string, string, bool, time.Time) error {
-	return errors.New("not used")
+func (n *notifyStore) EnsureTaskSubscription(_ context.Context, _, taskID, userID string, override bool, _ time.Time) error {
+	if userID != "op" {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if state, named := n.states[taskID]; named && (state == "" || (state == store.TaskSubscriptionUnsubscribed && override)) {
+		n.states[taskID] = store.TaskSubscriptionSubscribed
+	}
+	return nil
 }
 func (n *notifyStore) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
 	return store.NotificationPreferences{}, errors.New("not used")
@@ -184,6 +201,20 @@ func notificationService(st store.Store, routing *notifyStore, jobs *jobRecorder
 	}
 }
 
+// routingSubscriptions is the automatic subscription recorder on the
+// routing store.
+func routingSubscriptions(routing *notifyStore) notifications.Subscriptions {
+	return notifications.Subscriptions{Store: routing, Logf: func(string, ...any) {}}
+}
+
+// state reads "op"'s row state on one task, and whether the test named it.
+func (n *notifyStore) state(taskID string) (string, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	state, named := n.states[taskID]
+	return state, named
+}
+
 // installWatch installs the plane hook for one test. The test runs alone, as
 // no test here calls t.Parallel.
 func installWatch(t *testing.T, service *notifications.Router) {
@@ -253,6 +284,39 @@ func TestNotificationHookCheckHoldOpensOnce(t *testing.T) {
 	}
 	if len(jobs.forTask("held")) != 1 {
 		t.Fatalf("a hold that stayed open notified again")
+	}
+}
+
+// The same check hold routes by the task's subscriptions: under the all
+// scope a person with no row is notified, and a person who unsubscribed
+// from the task is not; under the subscribed scope a person with no row is
+// not notified (req-operator-notifications AC-3.2, AC-5.1;
+// component-operator-notifications invariant 6).
+func TestNotificationHookCheckHoldFollowsTheSubscriptionRows(t *testing.T) {
+	cases := []struct {
+		label string
+		scope string
+		state string
+		want  int
+	}{
+		{"all, no row", notifications.ScopeAll, "", 1},
+		{"all, unsubscribed", notifications.ScopeAll, store.TaskSubscriptionUnsubscribed, 0},
+		{"subscribed, no row", notifications.ScopeSubscribed, "", 0},
+		{"subscribed, unsubscribed", notifications.ScopeSubscribed, store.TaskSubscriptionUnsubscribed, 0},
+	}
+	for _, c := range cases {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+		st := store.NewMemory()
+		d := New(st, &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", GitHub: "acme/app"}}}, nil)
+		routing, jobs := &notifyStore{}, &jobRecorder{}
+		routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: c.scope}
+		routing.setState("held", c.state)
+		d.Notifications = notificationService(st, routing, jobs)
+		installWatch(t, d.Notifications)
+		approvedWithFailedCheck(t, d, st, ctx, "held")
+		if got := len(jobs.forTask("held")); got != c.want {
+			t.Errorf("%s: check hold emails = %d, want %d", c.label, got, c.want)
+		}
 	}
 }
 
@@ -457,23 +521,19 @@ func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
 	}
 }
 
-// A hold opens while the task is assigned to "op". Before the hook reads the
-// task, after the lock is released, an assignment to "other" commits. The
-// hook still applies the assignee as committed at the hold's own opening
-// event, so "op", who chose subscribed, is notified (review finding 2,
-// round 2; approved plan, item 4: "apply `assigned_to_me` only to task
-// categories, using the assignee on the triggering occurrence"). The
-// subscribed scope replaced assigned_to_me, and routing filters it by the
-// assignee until the routing task 261210-9663d9 lands.
-func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
+// A hold opens on a task "op" holds no subscription row on. Before the hook
+// reads the task, after the lock is released, "op" is assigned the task, and
+// the assignment subscribes "op". Routing reads the task's subscriptions
+// when it routes the occurrence, so "op", who chose subscribed, is
+// notified; a person with no row would not be (req-operator-notifications
+// AC-3.2, AC-5.3; component-operator-notifications invariant 6). The
+// assignee no longer decides the task scope by itself.
+func TestNotificationHookRoutesByTheSubscriptionsAtRouting(t *testing.T) {
 	ctx, st, task, d := approvedMergeFixture(t, "acme/app")
 	for _, user := range []string{"op", "other"} {
 		if err := store.SetMemoryWorkspaceMember(st, "test", user, true); err != nil {
 			t.Fatal("add member failed")
 		}
-	}
-	if _, err := taskops.New(st).SetAssignee(ctx, task.ID, "op"); err != nil {
-		t.Fatal("assign failed")
 	}
 	if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
 		t.Fatal("bind approval failed")
@@ -488,16 +548,18 @@ func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 	}
 	routing, jobs := &notifyStore{}, &jobRecorder{}
 	routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: notifications.ScopeSubscribed}
+	routing.setState(task.ID, "")
 	d.Notifications = notificationService(st, routing, jobs)
 	readTask := d.Notifications.Tasks
-	reassigned, reads := false, 0
+	assigned, reads := false, 0
 	d.Notifications.Tasks = func(ctx context.Context, taskID string, now time.Time) (notifications.TaskState, error) {
 		// The first read is the stall comparison's read before the lock;
 		// the second is the hook's read after the release.
 		reads++
-		if reads == 2 && !reassigned {
-			reassigned = true
-			if _, err := taskops.New(st).SetAssignee(ctx, taskID, "other"); err != nil {
+		if reads == 2 && !assigned {
+			assigned = true
+			assignCtx := taskops.WithAssignmentHook(ctx, routingSubscriptions(routing).AssignmentHook())
+			if _, err := taskops.New(st).SetAssignee(assignCtx, taskID, "op"); err != nil {
 				return notifications.TaskState{}, err
 			}
 		}
@@ -506,13 +568,12 @@ func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 	if err := d.ApplyDueCheckStatusDeadlines(ctx); err != nil {
 		t.Fatal("deadline pass failed")
 	}
-	current, err := st.GetTask(ctx, task.ID)
-	if err != nil || current.Assignee == nil || current.Assignee.UserID != "other" {
-		t.Fatal("the assignment between the commit and the read did not commit")
+	if state, _ := routing.state(task.ID); state != store.TaskSubscriptionSubscribed {
+		t.Fatal("the assignment between the commit and the read did not subscribe its assignee")
 	}
 	got := jobs.forTask(task.ID)
-	if !reassigned || len(got) != 1 || !strings.Contains(got[0].key, ":check_hold:event-") {
-		t.Fatalf("emails to the assignee at the opening = %d, want one check_hold", len(got))
+	if !assigned || len(got) != 1 || !strings.Contains(got[0].key, ":check_hold:event-") {
+		t.Fatalf("emails to the person subscribed at routing = %d, want one check_hold", len(got))
 	}
 }
 

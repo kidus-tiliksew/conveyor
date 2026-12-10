@@ -263,6 +263,15 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 	} else {
 		createErr = s.Store.CreateTaskWithDependenciesAndContext(createCtx, task, req.DependsOn, attached)
 	}
+	if createErr == nil {
+		// A fresh create subscribes the person who created the task before
+		// the watch routes the occurrence the create opened. An intake
+		// replay and a lost intake-key race committed no task and subscribe
+		// nobody; a system intake subscribes nobody (req-operator-
+		// notifications AC-5.2, AC-5.3; component-operator-notifications
+		// invariant 17).
+		s.subscribeCreated(ctx, workspace, task)
+	}
 	created(createErr)
 	if err := createErr; err != nil {
 		// A concurrent retry may win the unique intake-key race between the

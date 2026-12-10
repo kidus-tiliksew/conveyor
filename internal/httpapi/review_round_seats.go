@@ -32,11 +32,16 @@ func (s *Server) addReviewSeats(w http.ResponseWriter, r *http.Request) {
 		writeReviewSeatAdditionError(w, err)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := s.WorkOrders.AddReviewSeats(r.Context(), request)
 	if err != nil {
 		writeReviewSeatAdditionError(w, err)
 		return
 	}
+	// Adding review seats is the person's participation in the task
+	// (req-operator-notifications AC-5.4).
+	s.participate(r.Context(), "", request.TaskID)
 	writeJSON(w, http.StatusOK, result)
 }
 

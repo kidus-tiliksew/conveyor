@@ -159,3 +159,35 @@ func TestPlaneWithoutWatchRunsAsBefore(t *testing.T) {
 		t.Fatal("assignee failed with an empty watch")
 	}
 }
+
+// An assignment runs the context's assignment hook with the committed task
+// after the write commits and before the watch ends, so the assignee's
+// subscription is recorded before notification routing evaluates the write
+// (req-operator-notifications AC-5.3; component-operator-notifications
+// invariant 17). A failed assignment runs no hook, a hook's fault never
+// reaches the assignment, and an assignment with no hook runs as before.
+func TestSetAssigneeRunsTheAssignmentHookBeforeTheWatchEnds(t *testing.T) {
+	for _, fail := range []error{nil, errors.New("refused")} {
+		var order []string
+		taskops.InstallWatch(func(ctx context.Context, _ ...string) (context.Context, func(error)) {
+			order = append(order, "watch")
+			return ctx, func(error) { order = append(order, "watch ended") }
+		})
+		ctx := taskops.WithAssignmentHook(t.Context(), func(_ context.Context, task core.Task) {
+			order = append(order, "hook "+task.ID)
+			panic("hook fault")
+		})
+		if !taskops.HasAssignmentHook(ctx) || taskops.HasAssignmentHook(t.Context()) || taskops.WithAssignmentHook(t.Context(), nil) != t.Context() {
+			t.Fatal("the assignment hook was not carried by its context only")
+		}
+		_, err := taskops.New(&hookBackend{fail: fail}).SetAssignee(ctx, "t1", "usr_1")
+		taskops.InstallWatch(nil)
+		want := []string{"watch", "hook t1", "watch ended"}
+		if fail != nil {
+			want = []string{"watch", "watch ended"}
+		}
+		if !slices.Equal(order, want) || !errors.Is(err, fail) || (fail == nil) != (err == nil) {
+			t.Errorf("write error %v: order = %v, want %v, with the write's own result", fail, order, want)
+		}
+	}
+}

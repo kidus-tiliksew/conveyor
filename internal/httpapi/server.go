@@ -652,6 +652,8 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) redispatchTask(w http.ResponseWriter, r *http.Request) {
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	id := chi.URLParam(r, "id")
 	t, err := s.Store.GetTask(r.Context(), id)
 	if err != nil {
@@ -712,6 +714,10 @@ func (s *Server) redispatchTask(w http.ResponseWriter, r *http.Request) {
 			t.RecoveryStage = ""
 		}
 	}
+	// The redispatch committed: the person who took it is subscribed
+	// before routing and before dispatch wakes (req-operator-notifications
+	// AC-5.4).
+	s.participate(r.Context(), t.Workspace, id)
 	if s.OnCreate != nil {
 		s.OnCreate(r.Context(), id)
 	}
@@ -756,6 +762,12 @@ func (s *Server) setTaskAssignee(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
+	// The assignment hook that holdRouting installs subscribes the committed
+	// assignee, replacing an unsubscribed row, before the assignment's
+	// routing runs. Clearing or changing the assignee removes no earlier
+	// subscription (req-operator-notifications AC-5.3).
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, err := taskops.New(s.Store).SetAssignee(r.Context(), chi.URLParam(r, "id"), request.AssigneeUserID)
 	if err != nil {
 		writeClassifiedStoreError(w, r, err,
@@ -1104,6 +1116,8 @@ func (s *Server) addTaskDependency(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := s.Store.AddTaskDependency(r.Context(), store.DependencyAdditionRequest{
 		TaskID: chi.URLParam(r, "id"), DependsOnTaskID: request.DependsOnTaskID,
 		Reason: request.Reason, RequestID: request.RequestID,
@@ -1121,6 +1135,7 @@ func (s *Server) addTaskDependency(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	s.writeTaskJSON(w, r, http.StatusOK, result)
 }
 
@@ -1130,6 +1145,8 @@ func (s *Server) removeTaskDependency(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := s.Store.RemoveTaskDependency(r.Context(), store.DependencyRemovalRequest{
 		TaskID: chi.URLParam(r, "id"), DependsOnTaskID: chi.URLParam(r, "dependency_id"),
 		Reason: request.Reason, RequestID: request.RequestID,
@@ -1142,6 +1159,7 @@ func (s *Server) removeTaskDependency(w http.ResponseWriter, r *http.Request) {
 			refuseSentinel(store.ErrNotFound, http.StatusBadRequest, "task not found"))
 		return
 	}
+	s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	s.writeTaskJSON(w, r, http.StatusOK, result)
 }
 
@@ -1216,6 +1234,13 @@ func (s *Server) closeTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
+	// A gate review, answering an agent question included, is the person's
+	// participation in the task. Each branch that commits subscribes the
+	// person once, before the barrier releases the review's routing
+	// (req-operator-notifications AC-5.4; component-operator-notifications
+	// invariant 17).
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	id := chi.URLParam(r, "id")
 	task, err := s.Store.GetTask(r.Context(), id)
 	if err != nil {
@@ -1286,6 +1311,13 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 		TaskID: id, JobID: jobID, Action: request.Action,
 		ReasonCode: request.ReasonCode, Comment: request.Comment,
 	}
+	participated := false
+	participate := func() {
+		if !participated {
+			participated = true
+			s.participate(r.Context(), task.Workspace, id)
+		}
+	}
 	if request.Action != core.InterventionPull {
 		command := core.TaskInterventionApproveReview
 		switch request.Action {
@@ -1323,7 +1355,11 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "approval recording is not configured", http.StatusNotImplemented)
 			return
 		}
-		if _, err := s.OnRecordApproval(r.Context(), task, store.ActorFromContext(r.Context()), task.ReviewedHeadSHA); err != nil {
+		_, err := s.OnRecordApproval(r.Context(), task, store.ActorFromContext(r.Context()), task.ReviewedHeadSHA)
+		if approvalCommitted(err) {
+			participate()
+		}
+		if err != nil {
 			s.writeApprovalOutcome(w, r, task.ID, err)
 			return
 		}
@@ -1342,6 +1378,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		interventionRecorded = true
+		participate()
 	}
 	if s.OnIntervention != nil {
 		if err := s.OnIntervention(r.Context(), task, latestJob, intervention); err != nil {
@@ -1365,6 +1402,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		participate()
 	}
 	if !interventionRecorded {
 		if err := s.Store.CreateIntervention(r.Context(), intervention); err != nil {
@@ -1375,6 +1413,7 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 			writeStoreFailure(w, r, err)
 			return
 		}
+		participate()
 	}
 	if s.OnIntervention == nil && request.Action == core.InterventionRedirect && s.OnCreate != nil {
 		s.OnCreate(r.Context(), id)
@@ -1414,6 +1453,13 @@ func writeApproveWithoutReview(w http.ResponseWriter) {
 }
 
 func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
+	// The merge act is the person's participation in the task: a merge, or
+	// an approval it records short of the required count, subscribes the
+	// person before the barrier releases the merge's routing. A refusal that
+	// recorded nothing subscribes nobody (req-operator-notifications AC-5.4;
+	// component-operator-notifications invariant 17).
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	id := chi.URLParam(r, "id")
 	task, err := s.Store.GetTask(r.Context(), id)
 	if err != nil {
@@ -1437,7 +1483,11 @@ func (s *Server) mergeTask(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "merge requires an authenticated operator", http.StatusForbidden)
 		return
 	}
-	if err := s.OnMerge(r.Context(), task, actor); err != nil {
+	err = s.OnMerge(r.Context(), task, actor)
+	if approvalCommitted(err) {
+		s.participate(r.Context(), task.Workspace, id)
+	}
+	if err != nil {
 		// A person's merge of an enforcing task short of its approvals
 		// records the approval and lands nothing (req-risk-based-review
 		// AC-8.7).
@@ -1476,6 +1526,10 @@ func (s *Server) mergeTaskAtGate(w http.ResponseWriter, r *http.Request, task co
 		return
 	}
 	updated, err := s.OnGateMerge(r.Context(), task, actor)
+	if approvalCommitted(err) {
+		// mergeTask holds the routing barrier for this act.
+		s.participate(r.Context(), task.Workspace, task.ID)
+	}
 	var notReady *dispatch.ErrGateMergeNotReady
 	var pending *dispatch.RiskApprovalPending
 	switch {
@@ -1503,6 +1557,8 @@ func (s *Server) mergeTaskAtGate(w http.ResponseWriter, r *http.Request, task co
 }
 
 func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, err := s.Store.GetTask(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		writeTaskReadFailure(w, r, err)
@@ -1517,6 +1573,9 @@ func (s *Server) fixMergeConflict(w http.ResponseWriter, r *http.Request) {
 		writeMergeRouteError(w, r, err)
 		return
 	}
+	// Fixing a merge conflict is the person's participation in the task
+	// (req-operator-notifications AC-5.4).
+	s.participate(r.Context(), task.Workspace, task.ID)
 	writeJSON(w, http.StatusAccepted, order)
 }
 
