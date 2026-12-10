@@ -276,8 +276,21 @@ func TestPlanPushTaskPlans(t *testing.T) {
 	writePlanFile(t, root, "tasks/build.md", planTaskWith("plan_base_commit: "+planFixtureBaseCommit))
 	writePlanFile(t, root, "tasks/build.plan.md", planFixturePlan)
 	writePlanFile(t, root, "tasks/legacy.md", "---\nrepo: conveyor\nplan_approval: false\n---\nShip req-demo AC-1.1.\n")
-	approveAllPlanItems(t, root)
 	pushPlanThrough(t, f, root, PlanLayerTasks)
+
+	// Earlier layers pushed without an approval. A task with a plan file
+	// that has no approval refuses the whole tasks layer, and only that task
+	// is named (AC-3.1; DEC-162(4)).
+	out := expectPlanRefusal(t, f, root, PlanLayerTasks, "draft:task/build: AC-3.1:", "execution plan file", "pending approval", "approve draft:task/build@sha256:")
+	for _, ordinary := range []string{"draft:task/docs:", "draft:task/legacy:"} {
+		if lines := planLinesWith(strings.Split(out, "\n"), ordinary); len(lines) != 0 {
+			t.Fatalf("a task without a plan file was refused: %q", lines)
+		}
+	}
+	if posts := f.postsTo("/v1/tasks"); len(posts) != 0 {
+		t.Fatalf("a refused tasks layer posted %d task(s)", len(posts))
+	}
+	approveAllPlanItems(t, root)
 
 	// An approval made before the plan file changed no longer permits push.
 	writePlanFile(t, root, "tasks/build.plan.md", strings.Replace(planFixturePlan, "None.", "A slow check.", 1))
@@ -305,6 +318,9 @@ func TestPlanPushTaskPlans(t *testing.T) {
 	build := bodies["build"]
 	decision := planPushRecord(t, root, "draft:dec/use-cli").ServerID
 	wantPlan := strings.Replace(strings.TrimSpace(planFixturePlan), "draft:dec/use-cli", decision, 1)
+	if approved := readPlanFixture(t, root).State.Approvals["draft:task/build"]; planPushRecord(t, root, "draft:task/build").Digest != approved {
+		t.Fatalf("the planned task posted at digest %s, not its approved digest %s", planPushRecord(t, root, "draft:task/build").Digest, approved)
+	}
 	if build["plan"] != wantPlan || build["plan_base_commit"] != planFixtureBaseCommit || build["plan_approved"] != true {
 		t.Fatalf("planned task body = %#v", build)
 	}

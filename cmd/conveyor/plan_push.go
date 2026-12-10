@@ -1,12 +1,13 @@
 package main
 
 // `conveyor plan push` (feature-local-planning-drafts LP-5; req-local-planning
-// REQ-3 AC-3.1–AC-3.15; DEC-69, DEC-83). Push runs the offline check, then
+// REQ-3 AC-3.1–AC-3.15; DEC-69, DEC-162). Push runs the offline check, then
 // every read-only pre-check for one layer, and only then posts that layer's
-// items in dependency order as unconfirmed proposals and tasks. Each post is
-// bracketed by an intent record and a posted record so a rerun recovers an
-// interrupted post by reading factory state back. Push calls no confirm or
-// dismiss route (AC-3.4).
+// items in dependency order as unconfirmed proposals and tasks. Only a task
+// item with an execution plan file needs a prior `conveyor plan approve`
+// (DEC-162(4)). Each post is bracketed by an intent record and a posted record
+// so a rerun recovers an interrupted post by reading factory state back. Push
+// calls no confirm or dismiss route (AC-3.4).
 
 import (
 	"context"
@@ -108,6 +109,10 @@ func runPlanPush(ctx context.Context, dir string, opts planPushOptions, api *pla
 		return fmt.Errorf("plan push: plan check found %d failure(s); nothing posted", failures)
 	}
 	p := &planPusher{api: api, draft: draft, opts: opts, out: out, simulated: map[string]string{}}
+	newDraftID, err := p.assignDraftID()
+	if err != nil {
+		return fmt.Errorf("plan push: %w; nothing posted", err)
+	}
 	entries, err := p.prepare(ctx, rank)
 	if err != nil {
 		return fmt.Errorf("plan push: %w; nothing posted", err)
@@ -124,7 +129,43 @@ func runPlanPush(ctx context.Context, dir string, opts planPushOptions, api *pla
 		_, err := fmt.Fprintf(out, "plan push: the %s layer has no items\n", opts.Layer)
 		return err
 	}
+	if newDraftID && !opts.DryRun {
+		// Every pre-check passed, so the new draft_id is saved before the
+		// first post and every intake key derives from the saved value
+		// (component-cli-onboarding invariant 29).
+		if err := SavePlanState(draft.Root, draft.State); err != nil {
+			draft.State.DraftID = ""
+			return fmt.Errorf("plan push: record draft_id: %w; nothing posted", err)
+		}
+	}
 	return p.push(ctx, planPushOrder(entries, p.edges))
+}
+
+// planDryRunDraftID stands in for a missing draft_id during a dry run. It has
+// the length of a real draft_id, so the intake key length check gives the
+// same result. It is never written to state.
+const planDryRunDraftID = "00000000-0000-0000-0000-000000000000"
+
+// assignDraftID gives a draft without a draft_id one in memory before the
+// pre-checks, which stay read-only. A real push generates a new draft_id, and
+// runPlanPush saves it only after every pre-check passes. A dry run uses
+// planDryRunDraftID and writes nothing (component-cli-onboarding invariant
+// 29). It reports whether it assigned an ID. An existing draft_id is never
+// replaced.
+func (p *planPusher) assignDraftID() (bool, error) {
+	if p.draft.State.DraftID != "" {
+		return false, nil
+	}
+	if p.opts.DryRun {
+		p.draft.State.DraftID = planDryRunDraftID
+		return true, nil
+	}
+	id, err := newPlanDraftID()
+	if err != nil {
+		return false, err
+	}
+	p.draft.State.DraftID = id
+	return true, nil
 }
 
 // prepare applies every pre-check for the layer and classifies each item.
@@ -140,14 +181,19 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 			p.refuse(item.ID, "AC-3.1", "cannot compute a digest: %v", err)
 			continue
 		}
-		approved, ok := p.draft.State.Approvals[item.ID]
-		switch {
-		case !ok:
-			p.refuse(item.ID, "AC-3.1", "the item is pending approval; approve %s@%s first", item.ID, digest)
-			continue
-		case approved != digest:
-			p.refuse(item.ID, "AC-3.1", "the item changed since approval at %s; its current digest is %s", approved, digest)
-			continue
+		if item.Kind == PlanKindTask && item.Task.HasPlan {
+			// Push files the plan as approved, so only the operator's
+			// approval at this digest permits the post (AC-3.1, AC-4.7;
+			// DEC-162(4)). Every other item posts without an approval.
+			approved, ok := p.draft.State.Approvals[item.ID]
+			switch {
+			case !ok:
+				p.refuse(item.ID, "AC-3.1", "the task has an execution plan file and is pending approval; approve %s@%s first", item.ID, digest)
+				continue
+			case approved != digest:
+				p.refuse(item.ID, "AC-3.1", "the task has an execution plan file and changed since approval at %s; its current digest is %s", approved, digest)
+				continue
+			}
 		}
 		request, err := BuildPlanItemRequest(item)
 		if err != nil {
@@ -156,9 +202,6 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 		}
 		record, hasRecord := p.draft.State.Pushes[item.ID]
 		entries = append(entries, &planPushEntry{Item: item, Digest: digest, Request: request, Record: record, HasRecord: hasRecord})
-	}
-	if p.draft.State.DraftID == "" && len(entries) > 0 {
-		p.refuse(planDraftItemID, "AC-3.1", "the draft records no draft_id; approve its items with conveyor plan approve")
 	}
 	if err := p.checkEarlierLayers(ctx, rank); err != nil {
 		return nil, err
@@ -189,8 +232,8 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 	return entries, nil
 }
 
-// classify decides the action for one approved item from its push record
-// (AC-3.6, AC-3.13; DEC-83(1), DEC-83(2), DEC-83(3)).
+// classify decides the action for one item from its push record (AC-3.6,
+// AC-3.13; DEC-162(1), DEC-162(2), DEC-162(3)).
 func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 	item, record := entry.Item, entry.Record
 	switch {
@@ -219,12 +262,12 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 			}
 			if archived {
 				// The factory archived the created document with its only
-				// proposal, so it takes no new proposal (AC-3.13; DEC-83(2)).
+				// proposal, so it takes no new proposal (AC-3.13; DEC-162(2)).
 				p.refuse(item.ID, "AC-3.13", "the item creates %s %s, whose only proposal %s was dismissed, so the factory archived %s and it takes no new proposal; give the item a new document ID and title", planDocumentNoun(item.Kind), item.ID, state.Detail, item.ID)
 				return nil
 			}
 			// A dismissed proposal is replaced by a new intent and a new
-			// proposal once the changed item is approved again (DEC-83(2)).
+			// proposal without a new approval (AC-3.13; DEC-162(2)).
 			entry.Action = planActionPost
 		}
 	case record.Phase == PlanPushIntent:

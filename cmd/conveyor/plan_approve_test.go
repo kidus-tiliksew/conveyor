@@ -378,6 +378,35 @@ func TestPlanApprovePreservesPushRecords(t *testing.T) {
 	if !loaded.Pushes["req-demo"].IntentAt.Equal(intentAt) || loaded.Approvals["req-demo"] != digests["req-demo"] {
 		t.Fatalf("loaded = %+v", loaded)
 	}
+
+	// An approval after a direct push keeps the draft_id and the push
+	// records that the push saved (DEC-162(4)).
+	newPlanFakeFactory(t)
+	root = newPlanFixture(t)
+	if out, err := runPlanCommand(t, "push", root, "--layer", PlanLayerRequirements); err != nil {
+		t.Fatalf("direct push: %v\n%s", err, out)
+	}
+	pushed, err := LoadPlanState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pushed.DraftID == "" || pushed.Pushes["req-demo"].Phase != PlanPushPosted || len(pushed.Approvals) != 0 {
+		t.Fatalf("state after a direct push = %+v", pushed)
+	}
+	digests = planDigests(t, root)
+	if _, err := runPlanCommand(t, "approve", root, "draft:task/build@"+digests["draft:task/build"]); err != nil {
+		t.Fatal(err)
+	}
+	approved, err := LoadPlanState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approved.DraftID != pushed.DraftID || !reflect.DeepEqual(approved.Pushes, pushed.Pushes) {
+		t.Fatalf("approve changed the pushed state:\n%+v\n%+v", pushed, approved)
+	}
+	if !reflect.DeepEqual(approved.Approvals, map[string]string{"draft:task/build": digests["draft:task/build"]}) {
+		t.Fatalf("approvals = %v", approved.Approvals)
+	}
 }
 
 // AC-2.5: status prints ID, layer, current digest, state, and the pushed
