@@ -27,8 +27,11 @@ const taskSubscriptionsMigration = 192
 // and 16; DEC-163(1), (2), (5)):
 //
 //   - a default scope of assigned_to_me becomes subscribed, and so does each
-//     workspace override value of assigned_to_me, while workspace keys, all
-//     values, a key named assigned_to_me, versions, and update times stay;
+//     workspace override value that decodes to assigned_to_me, in compact or
+//     spaced JSON and with an escaped spelling, under a quoted or non-ASCII
+//     key too, while every key, a key named assigned_to_me, other values, a
+//     value with a trailing space, versions, and update times stay, and a
+//     set with nothing to rewrite keeps its stored text;
 //   - every task that is not merged or closed subscribes its current
 //     assignee and each human user:<id> creator once, and leaves out a
 //     missing user, a nonhuman actor, a terminal task, and a creation event
@@ -88,8 +91,11 @@ func TestTaskSubscriptionsMigrationIntegration(t *testing.T) {
 		bob   = "usr_subscriptions_bob"
 		carol = "usr_subscriptions_carol"
 		dave  = "usr_subscriptions_dave"
+		erin  = "usr_subscriptions_erin"
+		frank = "usr_subscriptions_frank"
+		gina  = "usr_subscriptions_gina"
 	)
-	for _, id := range []string{alice, bob, carol, dave} {
+	for _, id := range []string{alice, bob, carol, dave, erin, frank, gina} {
 		exec(`INSERT INTO users(id, email, display_name, status) VALUES ($1, $2, $1, 'active')`, id, id+"@example.test")
 	}
 	now := time.Now().UTC()
@@ -142,6 +148,13 @@ func TestTaskSubscriptionsMigrationIntegration(t *testing.T) {
 	savePrefs(alice, 4, "assigned_to_me", string(aliceOverrides))
 	savePrefs(bob, 2, "all", `{}`)
 	savePrefs(carol, 7, "all", string(carolOverrides))
+	// Stored spellings beyond compact encoding/json output (review round 1).
+	erinOverrides := `{"` + workspace + `": "assigned_to_me", "beta" : "all", "esc":"assigned_to_\u006de"}`
+	frankOverrides := `{"x\"y":"assigned_to_me","é":"assigned_to_me","assigned_to_me":"all","pad":"assigned_to_me ","n":1}`
+	ginaOverrides := `{ "pad" : "assigned_to_me " }`
+	savePrefs(erin, 3, "all", erinOverrides)
+	savePrefs(frank, 5, "subscribed", frankOverrides)
+	savePrefs(gina, 6, "all", ginaOverrides)
 
 	if err = migrateControlPlane(ctx, pool); err != nil {
 		t.Fatal(err)
@@ -164,6 +177,8 @@ func TestTaskSubscriptionsMigrationIntegration(t *testing.T) {
 		alice: {4, "subscribed", map[string]string{workspace: "subscribed", foreign: "all", "assigned_to_me": "all"}},
 		bob:   {2, "all", map[string]string{}},
 		carol: {7, "all", map[string]string{workspace: "subscribed"}},
+		erin:  {3, "all", map[string]string{workspace: "subscribed", "beta": "all", "esc": "subscribed"}},
+		gina:  {6, "all", map[string]string{"pad": "assigned_to_me "}},
 	}
 	checkPrefs := func(label string) {
 		t.Helper()
@@ -177,12 +192,30 @@ func TestTaskSubscriptionsMigrationIntegration(t *testing.T) {
 			}
 		}
 		// A set with nothing to rewrite keeps its stored text exactly.
-		var bobOverrides string
-		if err := pool.QueryRow(ctx, `SELECT workspace_task_scopes_json FROM user_notification_preferences WHERE user_id=$1`, bob).Scan(&bobOverrides); err != nil {
+		for userID, text := range map[string]string{bob: `{}`, gina: ginaOverrides} {
+			var stored string
+			if err := pool.QueryRow(ctx, `SELECT workspace_task_scopes_json FROM user_notification_preferences WHERE user_id=$1`, userID).Scan(&stored); err != nil {
+				t.Fatal(err)
+			}
+			if stored != text {
+				t.Fatalf("%s: %s overrides text = %q, want %q", label, userID, stored, text)
+			}
+		}
+		// The non-ASCII, quoted, and numeric fixture reads through JSON
+		// directly, since the store decodes overrides as text values only.
+		var frankStored string
+		var frankVersion int64
+		var frankUpdated time.Time
+		if err := pool.QueryRow(ctx, `SELECT workspace_task_scopes_json, version, updated_at FROM user_notification_preferences WHERE user_id=$1`, frank).Scan(&frankStored, &frankVersion, &frankUpdated); err != nil {
 			t.Fatal(err)
 		}
-		if bobOverrides != `{}` {
-			t.Fatalf("%s: bob's overrides text = %q, want {}", label, bobOverrides)
+		var frankGot map[string]any
+		if err := json.Unmarshal([]byte(frankStored), &frankGot); err != nil {
+			t.Fatalf("%s: frank's overrides are not JSON: %v", label, err)
+		}
+		frankWant := map[string]any{`x"y`: "subscribed", "é": "subscribed", "assigned_to_me": "all", "pad": "assigned_to_me ", "n": float64(1)}
+		if !maps.Equal(frankGot, frankWant) || frankVersion != 5 || !frankUpdated.Equal(updated) {
+			t.Fatalf("%s: frank's overrides = %v version=%d, want %v version 5 and the stored update time", label, frankGot, frankVersion, frankWant)
 		}
 	}
 	checkPrefs("upgrade")

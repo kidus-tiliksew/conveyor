@@ -9,14 +9,12 @@
 -- state to subscribed or unsubscribed.
 --
 -- The task scope assigned_to_me is replaced by subscribed. The default scope
--- that is exactly assigned_to_me becomes subscribed. Each workspace override
--- value that is exactly assigned_to_me becomes subscribed. The Go writer
--- stores the override column as compact JSON from encoding/json, so a
--- value-position token is the closing quote of its key, a colon, and the
--- quoted value. A key or a value can hold a quote only as an escaped quote,
--- so that token never matches inside a key or a value, and a key named
--- assigned_to_me is not changed. Neither rewrite changes a preference
--- version or update time.
+-- that is exactly assigned_to_me becomes subscribed here. The workspace
+-- override values are rewritten by the version 62 Go hook in migrate.go,
+-- which runs after these statements and before the ledger row. It decodes
+-- the JSON, so every spelling of the value and every key, non-ASCII keys
+-- included, is handled. Neither rewrite changes a preference version or
+-- update time.
 --
 -- The backfill subscribes, on every task that is not merged or closed, the
 -- task's current assignee and each human who created the task through a
@@ -41,10 +39,6 @@ CREATE ROWSTORE TABLE IF NOT EXISTS task_subscriptions (
 UPDATE user_notification_preferences
 SET default_task_scope = 'subscribed'
 WHERE default_task_scope = 'assigned_to_me';
-
-UPDATE user_notification_preferences
-SET workspace_task_scopes_json = REPLACE(workspace_task_scopes_json, '":"assigned_to_me"', '":"subscribed"')
-WHERE INSTR(workspace_task_scopes_json, '":"assigned_to_me"') > 0;
 
 INSERT IGNORE INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at)
 SELECT t.workspace_id, t.id, u.id, 'subscribed', CURRENT_TIMESTAMP(6)

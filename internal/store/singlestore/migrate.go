@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
@@ -313,6 +315,13 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 		}
 		if file.version == crateMemberKeyMigrationVersion {
 			if err := s.migrateCrateMemberKey(ctx); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
+		if file.version == taskSubscriptionsMigrationVersion {
+			// After every 0062 statement and before the ledger row, so a stop
+			// in between replays both the SQL and this hook.
+			if err := s.migrateTaskSubscriptionScopes(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
@@ -788,4 +797,165 @@ WHERE t.workspace_id=?`, ws, ws, ws, ws, ws); err != nil {
 		}
 	}
 	return nil
+}
+
+// taskSubscriptionsMigrationVersion is migration 0062, which adds
+// task_subscriptions and retires the assigned_to_me task scope.
+const taskSubscriptionsMigrationVersion = 62
+
+// retiredTaskScope is the task scope that subscribed replaces
+// (req-operator-notifications AC-1.1; DEC-163(2)).
+const retiredTaskScope = "assigned_to_me"
+
+// taskSubscriptionScopeRetries bounds how often the hook reads a preference
+// row again after another writer changed it between the read and the
+// conditional update.
+const taskSubscriptionScopeRetries = 5
+
+// taskSubscriptionScopeBeforeUpdate, when set, runs between the hook's read
+// of a preference row and its conditional update of that row. Only tests set
+// it, to change the row concurrently.
+var taskSubscriptionScopeBeforeUpdate func(ctx context.Context, userID string)
+
+// taskSubscriptionScopeRow is one user_notification_preferences row exactly
+// as stored, the fields the conditional update compares byte for byte.
+type taskSubscriptionScopeRow struct {
+	userID, categories, defaultScope, cadence, overrides string
+	version                                              int64
+	hour                                                 int
+	updatedAt                                            time.Time
+}
+
+const (
+	taskSubscriptionScopeColumns = `user_id, version, categories_json, default_task_scope, digest_cadence, digest_utc_hour, workspace_task_scopes_json, updated_at`
+	// taskSubscriptionScopeUpdate changes only workspace_task_scopes_json,
+	// and only while every other field and the original JSON are still the
+	// bytes the hook read. BINARY compares exactly, without the trailing
+	// space padding of the column collation.
+	taskSubscriptionScopeUpdate = `UPDATE user_notification_preferences SET workspace_task_scopes_json=? WHERE user_id=? AND version=? AND BINARY categories_json=BINARY ? AND BINARY default_task_scope=BINARY ? AND BINARY digest_cadence=BINARY ? AND digest_utc_hour=? AND BINARY workspace_task_scopes_json=BINARY ? AND updated_at=?`
+)
+
+// migrateTaskSubscriptionScopes rewrites every workspace task scope override
+// value that decodes to exactly assigned_to_me into subscribed
+// (req-operator-notifications AC-1.1; component-operator-notifications
+// invariant 2; DEC-163(2), (5)). The SingleStore JSON functions cannot do
+// this for every key: JSON_KEYS returns a non-ASCII key with each UTF-8 byte
+// as its own character, so a lookup with that key finds nothing. The hook
+// therefore decodes each row with encoding/json.
+//
+// Each changed row is written by one conditional update that also requires
+// the row to hold exactly the bytes the hook read, so a concurrent write is
+// never overwritten. A row that changed in between is read again and
+// rewritten from its new content. A row that keeps changing is an error, so
+// the ledger does not record version 62 and the next startup runs the SQL
+// and this hook again. Rows with no retired value are not written, and a
+// rerun finds nothing left to change. The version and update time stay.
+func (s *Store) migrateTaskSubscriptionScopes(ctx context.Context) error {
+	rows, err := s.readTaskSubscriptionScopeRows(ctx, "")
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if err := s.rewriteTaskSubscriptionScopeRow(ctx, row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rewriteTaskSubscriptionScopeRow rewrites one row, reading it again after a
+// conflict, at most taskSubscriptionScopeRetries times.
+func (s *Store) rewriteTaskSubscriptionScopeRow(ctx context.Context, row taskSubscriptionScopeRow) error {
+	for attempt := 0; ; attempt++ {
+		rewritten, changed, err := rewriteRetiredTaskScopes(row.overrides)
+		if err != nil {
+			return fmt.Errorf("rewrite the task scope overrides of user %s: %w", row.userID, err)
+		}
+		if !changed {
+			return nil
+		}
+		if taskSubscriptionScopeBeforeUpdate != nil {
+			taskSubscriptionScopeBeforeUpdate(ctx, row.userID)
+		}
+		result, err := s.db.ExecContext(ctx, taskSubscriptionScopeUpdate, rewritten, row.userID, row.version, row.categories, row.defaultScope, row.cadence, row.hour, row.overrides, row.updatedAt)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected == 1 {
+			return nil
+		}
+		if attempt+1 >= taskSubscriptionScopeRetries {
+			return fmt.Errorf("the task scope overrides of user %s changed during each of %d rewrites", row.userID, taskSubscriptionScopeRetries)
+		}
+		current, err := s.readTaskSubscriptionScopeRows(ctx, row.userID)
+		if err != nil {
+			return err
+		}
+		if len(current) == 0 {
+			return nil
+		}
+		row = current[0]
+	}
+}
+
+// readTaskSubscriptionScopeRows reads every preference row, or the one row of
+// userID when it is not empty, exactly as stored.
+func (s *Store) readTaskSubscriptionScopeRows(ctx context.Context, userID string) ([]taskSubscriptionScopeRow, error) {
+	query := `SELECT ` + taskSubscriptionScopeColumns + ` FROM user_notification_preferences`
+	var args []any
+	if userID != "" {
+		query += ` WHERE user_id=?`
+		args = append(args, userID)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []taskSubscriptionScopeRow
+	for rows.Next() {
+		var row taskSubscriptionScopeRow
+		if err := rows.Scan(&row.userID, &row.version, &row.categories, &row.defaultScope, &row.cadence, &row.hour, &row.overrides, &row.updatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// rewriteRetiredTaskScopes decodes a workspace task scope override object
+// and replaces each value that decodes to a string exactly equal to
+// assigned_to_me with subscribed, whatever its whitespace or escape
+// spelling. Every key, a key named assigned_to_me included, and every other
+// value stay as they are. changed is false when no value matched, and the
+// caller then leaves the stored text untouched.
+func rewriteRetiredTaskScopes(stored string) (string, bool, error) {
+	var overrides map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stored), &overrides); err != nil {
+		return "", false, errors.New("the stored value is not a JSON object")
+	}
+	changed := false
+	for key, raw := range overrides {
+		var value string
+		if json.Unmarshal(raw, &value) != nil || value != retiredTaskScope {
+			continue
+		}
+		overrides[key] = json.RawMessage(`"subscribed"`)
+		changed = true
+	}
+	if !changed {
+		return stored, false, nil
+	}
+	encoded, err := json.Marshal(overrides)
+	if err != nil {
+		return "", false, err
+	}
+	return string(encoded), true, nil
 }
