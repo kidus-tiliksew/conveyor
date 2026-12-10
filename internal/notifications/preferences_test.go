@@ -54,14 +54,17 @@ func TestNotificationParseReplacementTable(t *testing.T) {
 		{"the base body", nil, func(p store.NotificationPreferences) bool {
 			return p.DefaultTaskScope == "all" && p.DigestCadence == "daily" && p.DigestUTCHour == 9 && len(p.WorkspaceTaskScopes) == 0 && p.WorkspaceTaskScopes != nil
 		}},
-		{"assigned_to_me default scope", []edit{set("default_task_scope", "assigned_to_me")}, func(p store.NotificationPreferences) bool { return p.DefaultTaskScope == "assigned_to_me" }},
+		{"subscribed default scope", []edit{set("default_task_scope", "subscribed")}, func(p store.NotificationPreferences) bool { return p.DefaultTaskScope == "subscribed" }},
 		{"hourly cadence keeps its hour", []edit{setDigest("cadence", "hourly"), setDigest("utc_hour", 4)}, func(p store.NotificationPreferences) bool {
 			return p.DigestCadence == "hourly" && p.DigestUTCHour == 4
 		}},
 		{"hour 0", []edit{setDigest("utc_hour", 0)}, func(p store.NotificationPreferences) bool { return p.DigestUTCHour == 0 }},
 		{"hour 23", []edit{setDigest("utc_hour", 23)}, func(p store.NotificationPreferences) bool { return p.DigestUTCHour == 23 }},
-		{"both override scopes", []edit{set("workspace_task_scopes", map[string]any{"alpha": "assigned_to_me", "beta": "all"})}, func(p store.NotificationPreferences) bool {
-			return maps.Equal(p.WorkspaceTaskScopes, map[string]string{"alpha": "assigned_to_me", "beta": "all"})
+		{"both override scopes", []edit{set("workspace_task_scopes", map[string]any{"alpha": "subscribed", "beta": "all"})}, func(p store.NotificationPreferences) bool {
+			return maps.Equal(p.WorkspaceTaskScopes, map[string]string{"alpha": "subscribed", "beta": "all"})
+		}},
+		{"a workspace named like the retired scope", []edit{set("workspace_task_scopes", map[string]any{"assigned_to_me": "all"})}, func(p store.NotificationPreferences) bool {
+			return maps.Equal(p.WorkspaceTaskScopes, map[string]string{"assigned_to_me": "all"})
 		}},
 	}
 	for _, category := range Categories {
@@ -115,6 +118,11 @@ func TestNotificationParseReplacementTable(t *testing.T) {
 		{"missing category", []edit{func(b map[string]any) { delete(b["categories"].(map[string]any), "completions") }}, "categories.completions"},
 		{"categories as a list", []edit{set("categories", []any{"off"})}, "categories"},
 		{"unknown default scope", []edit{set("default_task_scope", "mine")}, "default_task_scope"},
+		// The retired scope is refused on every write (AC-1.1, AC-1.3;
+		// DEC-163(2)).
+		{"retired default scope", []edit{set("default_task_scope", "assigned_to_me")}, "default_task_scope"},
+		{"retired override scope", []edit{set("workspace_task_scopes", map[string]any{"alpha": "assigned_to_me"})}, "workspace_task_scopes.alpha"},
+		{"upper-case default scope", []edit{set("default_task_scope", "Subscribed")}, "default_task_scope"},
 		{"null default scope", []edit{set("default_task_scope", nil)}, "default_task_scope"},
 		{"missing default scope", []edit{drop("default_task_scope")}, "default_task_scope"},
 		{"missing categories", []edit{drop("categories")}, "categories"},
@@ -148,7 +156,7 @@ func TestNotificationParseReplacementTable(t *testing.T) {
 	}{
 		{"repeated top-level key", `{"categories":{"approvals":"off","failures":"off","proposals":"off","feedback":"off","completions":"off"},` + base[1:], "categories"},
 		{"repeated category", strings.Replace(base, `"approvals":"immediate"`, `"approvals":"immediate","approvals":"off"`, 1), "categories.approvals"},
-		{"repeated override", strings.Replace(base, `"workspace_task_scopes":{}`, `"workspace_task_scopes":{"alpha":"all","alpha":"assigned_to_me"}`, 1), "workspace_task_scopes.alpha"},
+		{"repeated override", strings.Replace(base, `"workspace_task_scopes":{}`, `"workspace_task_scopes":{"alpha":"all","alpha":"subscribed"}`, 1), "workspace_task_scopes.alpha"},
 		{"a list body", `[]`, "body"},
 		{"a text body", `"notifications"`, "body"},
 		{"a null body", `null`, "body"},
@@ -212,22 +220,34 @@ func TestNotificationDefaults(t *testing.T) {
 	}
 }
 
+// TestNotificationEffectiveTaskScope proves the unsaved default subscribed
+// (AC-1.2; DEC-163(2)) and the in-memory read of a stored assigned_to_me as
+// subscribed, as the default and as a workspace override, with the stored
+// set unchanged (AC-1.1; component-operator-notifications invariant 2).
 func TestNotificationEffectiveTaskScope(t *testing.T) {
-	saved := store.NotificationPreferences{Version: 1, DefaultTaskScope: "assigned_to_me", WorkspaceTaskScopes: map[string]string{"alpha": "all"}}
+	saved := store.NotificationPreferences{Version: 1, DefaultTaskScope: "all", WorkspaceTaskScopes: map[string]string{"alpha": "subscribed"}}
+	legacy := store.NotificationPreferences{Version: 3, DefaultTaskScope: "assigned_to_me", WorkspaceTaskScopes: map[string]string{"alpha": "assigned_to_me", "beta": "all"}}
 	cases := []struct {
 		label     string
 		prefs     store.NotificationPreferences
 		workspace string
 		want      string
 	}{
-		{"unsaved set", store.NotificationPreferences{DefaultTaskScope: "assigned_to_me", WorkspaceTaskScopes: map[string]string{"alpha": "assigned_to_me"}}, "alpha", "all"},
-		{"workspace override", saved, "alpha", "all"},
-		{"saved default", saved, "beta", "assigned_to_me"},
+		{"unsaved set", store.NotificationPreferences{DefaultTaskScope: "all", WorkspaceTaskScopes: map[string]string{"alpha": "all"}}, "alpha", "subscribed"},
+		{"saved set with no default", store.NotificationPreferences{Version: 1}, "alpha", "subscribed"},
+		{"workspace override", saved, "alpha", "subscribed"},
+		{"saved default", saved, "beta", "all"},
+		{"legacy workspace override", legacy, "alpha", "subscribed"},
+		{"legacy default", legacy, "gamma", "subscribed"},
+		{"all override over a legacy default", legacy, "beta", "all"},
 	}
 	for _, c := range cases {
 		if got := EffectiveTaskScope(c.prefs, c.workspace); got != c.want {
 			t.Errorf("%s: scope matches=%t", c.label, got == c.want)
 		}
+	}
+	if legacy.DefaultTaskScope != "assigned_to_me" || !maps.Equal(legacy.WorkspaceTaskScopes, map[string]string{"alpha": "assigned_to_me", "beta": "all"}) {
+		t.Error("the effective scope read changed the stored set")
 	}
 }
 
@@ -236,7 +256,7 @@ func TestNotificationBuildView(t *testing.T) {
 	// empty, not null.
 	empty := BuildView(store.NotificationPreferences{}, nil)
 	if !maps.Equal(empty.Categories, DefaultCategories(false, false)) || empty.Workspaces == nil || len(empty.Workspaces) != 0 || empty.TaskScopes == nil ||
-		empty.DefaultTaskScope != "all" || empty.DigestCadence != "daily" || empty.DigestUTCHour != 9 || empty.UpdatedAt() != nil {
+		empty.DefaultTaskScope != "subscribed" || empty.DigestCadence != "daily" || empty.DigestUTCHour != 9 || empty.UpdatedAt() != nil {
 		t.Fatal("no membership: the unsaved view differs")
 	}
 
@@ -263,11 +283,11 @@ func TestNotificationBuildView(t *testing.T) {
 	// overrides.
 	at := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
 	saved := store.NotificationPreferences{Version: 2, Categories: map[string]string{"approvals": "off", "failures": "digest", "proposals": "off", "feedback": "off", "completions": "immediate"},
-		DefaultTaskScope: "assigned_to_me", DigestCadence: "hourly", DigestUTCHour: 5, WorkspaceTaskScopes: map[string]string{"beta": "all", "removed": "assigned_to_me"}, UpdatedAt: &at}
+		DefaultTaskScope: "subscribed", DigestCadence: "hourly", DigestUTCHour: 5, WorkspaceTaskScopes: map[string]string{"beta": "all", "removed": "subscribed"}, UpdatedAt: &at}
 	view := BuildView(saved, access)
 	// The override of a workspace that is not in access stays out of the
 	// view.
-	if !maps.Equal(view.Categories, saved.Categories) || view.DefaultTaskScope != "assigned_to_me" || view.DigestCadence != "hourly" || view.DigestUTCHour != 5 ||
+	if !maps.Equal(view.Categories, saved.Categories) || view.DefaultTaskScope != "subscribed" || view.DigestCadence != "hourly" || view.DigestUTCHour != 5 ||
 		!maps.Equal(view.TaskScopes, map[string]string{"beta": "all"}) || len(saved.WorkspaceTaskScopes) != 2 || view.UpdatedAt() == nil || !view.UpdatedAt().Equal(at) {
 		t.Fatal("saved view differs from the saved set")
 	}
@@ -275,5 +295,31 @@ func TestNotificationBuildView(t *testing.T) {
 		if !maps.Equal(workspace.EffectiveCategories, saved.Categories) {
 			t.Errorf("saved view: workspace with operate=%t has other categories", workspace.OperateGates)
 		}
+	}
+}
+
+// TestNotificationBuildViewReadsLegacyScope proves that a set stored before
+// migrations 192 and 0062 serves subscribed for its assigned_to_me default
+// and workspace overrides, in the view's scope fields and its copy of the
+// set, while the stored set, its maps, version, and update time stay
+// unchanged (req-operator-notifications AC-1.1; component-operator-notifications
+// invariant 2).
+func TestNotificationBuildViewReadsLegacyScope(t *testing.T) {
+	at := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	legacy := store.NotificationPreferences{Version: 5, Categories: map[string]string{"approvals": "immediate", "failures": "off", "proposals": "off", "feedback": "off", "completions": "off"},
+		DefaultTaskScope: "assigned_to_me", DigestCadence: "daily", DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{"alpha": "assigned_to_me", "beta": "all"}, UpdatedAt: &at}
+	access := []WorkspaceAccess{{ID: "alpha", Name: "Alpha", Role: core.WorkspaceRoleOperator, OperateGates: true}, {ID: "beta", Name: "Beta", Role: core.WorkspaceRoleViewer}}
+	view := BuildView(legacy, access)
+	if view.DefaultTaskScope != "subscribed" || !maps.Equal(view.TaskScopes, map[string]string{"alpha": "subscribed", "beta": "all"}) {
+		t.Fatalf("legacy view: default subscribed=%t overrides read=%t", view.DefaultTaskScope == "subscribed", maps.Equal(view.TaskScopes, map[string]string{"alpha": "subscribed", "beta": "all"}))
+	}
+	if view.Preferences.DefaultTaskScope != "subscribed" || !maps.Equal(view.Preferences.WorkspaceTaskScopes, map[string]string{"alpha": "subscribed", "beta": "all"}) {
+		t.Fatal("legacy view: the copy of the set still holds the retired scope")
+	}
+	if view.Preferences.Version != 5 || view.UpdatedAt() == nil || !view.UpdatedAt().Equal(at) {
+		t.Fatal("legacy view: the version or update time differs")
+	}
+	if legacy.DefaultTaskScope != "assigned_to_me" || !maps.Equal(legacy.WorkspaceTaskScopes, map[string]string{"alpha": "assigned_to_me", "beta": "all"}) || legacy.Version != 5 || !legacy.UpdatedAt.Equal(at) {
+		t.Fatal("legacy view: building the view changed the stored set")
 	}
 }

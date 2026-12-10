@@ -60,6 +60,19 @@ const maxNotificationDigestEntryIDBytes = 64
 // ListNotificationRecipients lists a workspace's active members with user ID,
 // email, and role for notification routing only. It takes no requesting
 // person and serves no REST route (invariant 14).
+//
+// The four task subscription methods keep each person's explicit
+// subscription state on one task (component-operator-notifications, Public
+// surfaces: task_subscriptions; req-operator-notifications AC-5.1;
+// DEC-163(5)). GetTaskSubscription reports false, with no write, when the
+// person holds no row. ListTaskSubscriptions returns every explicit row of
+// one task, both states, ordered by user ID. SetTaskSubscription records an
+// explicit state, replacing an earlier one. EnsureTaskSubscription records
+// subscribed when the person holds no row. With overrideUnsubscribed true it
+// also turns an unsubscribed row into subscribed. With overrideUnsubscribed
+// false it leaves an unsubscribed row as it is. A subscribed row is never
+// changed, so its update time stays. Each Set and Ensure is one atomic
+// statement, so concurrent callers never make two rows for one key.
 type NotificationStore interface {
 	GetNotificationPreferences(ctx context.Context, userID string) (NotificationPreferences, error)
 	PutNotificationPreferences(ctx context.Context, userID string, expectedVersion int64, prefs NotificationPreferences) (NotificationPreferences, error)
@@ -67,6 +80,76 @@ type NotificationStore interface {
 	ListDueNotificationDigestEntries(ctx context.Context, userID string, now time.Time) ([]NotificationDigestEntry, error)
 	MarkNotificationDigestEntriesDelivered(ctx context.Context, userID string, entryIDs []string, deliveredAt time.Time) (markedIDs []string, err error)
 	ListNotificationRecipients(ctx context.Context, workspaceID string) ([]NotificationRecipient, error)
+	GetTaskSubscription(ctx context.Context, workspaceID, taskID, userID string) (TaskSubscription, bool, error)
+	ListTaskSubscriptions(ctx context.Context, workspaceID, taskID string) ([]TaskSubscription, error)
+	SetTaskSubscription(ctx context.Context, workspaceID, taskID, userID, state string, at time.Time) (TaskSubscription, error)
+	EnsureTaskSubscription(ctx context.Context, workspaceID, taskID, userID string, overrideUnsubscribed bool, at time.Time) error
+}
+
+// The two explicit task subscription states (component-operator-notifications,
+// Public surfaces; req-operator-notifications AC-5.1).
+const (
+	TaskSubscriptionSubscribed   = "subscribed"
+	TaskSubscriptionUnsubscribed = "unsubscribed"
+)
+
+// maxTaskSubscriptionKeyBytes bounds each key of a task subscription to
+// SingleStore's VARCHAR(255) key columns. Every backend applies it.
+const maxTaskSubscriptionKeyBytes = 255
+
+// TaskSubscription is one person's explicit subscription state on one task
+// (component-operator-notifications, Public surfaces).
+type TaskSubscription struct {
+	WorkspaceID string
+	TaskID      string
+	UserID      string
+	State       string
+	UpdatedAt   time.Time
+}
+
+// RequireTaskSubscriptionKey refuses a workspace, task, or user ID that no
+// stored row can hold the same way on every backend: a blank ID, an ID with
+// surrounding white space, which SingleStore's binary collation would match
+// with its trailing space removed, an ID with a NUL character, which
+// PostgreSQL text cannot hold, and an ID over the key length bound.
+func RequireTaskSubscriptionKey(workspaceID, taskID, userID string) error {
+	if err := RequireTaskSubscriptionTaskKey(workspaceID, taskID); err != nil {
+		return err
+	}
+	return requireTaskSubscriptionID("user", userID)
+}
+
+// RequireTaskSubscriptionTaskKey applies the rule of
+// RequireTaskSubscriptionKey to the workspace and task of a read that names
+// no person.
+func RequireTaskSubscriptionTaskKey(workspaceID, taskID string) error {
+	if err := requireTaskSubscriptionID("workspace", workspaceID); err != nil {
+		return err
+	}
+	return requireTaskSubscriptionID("task", taskID)
+}
+
+func requireTaskSubscriptionID(name, value string) error {
+	if value == "" || value != strings.TrimSpace(value) || strings.ContainsRune(value, 0) || len(value) > maxTaskSubscriptionKeyBytes {
+		return Refusef("a task subscription %s ID must be 1 to %d bytes with no surrounding space or NUL character", name, maxTaskSubscriptionKeyBytes)
+	}
+	return nil
+}
+
+// PrepareTaskSubscription checks a Set call and returns the row every
+// backend stores: the closed state and the time in UTC at microsecond
+// precision.
+func PrepareTaskSubscription(workspaceID, taskID, userID, state string, at time.Time) (TaskSubscription, error) {
+	if err := RequireTaskSubscriptionKey(workspaceID, taskID, userID); err != nil {
+		return TaskSubscription{}, err
+	}
+	if state != TaskSubscriptionSubscribed && state != TaskSubscriptionUnsubscribed {
+		return TaskSubscription{}, Refusef("a task subscription state must be subscribed or unsubscribed")
+	}
+	if at.IsZero() {
+		return TaskSubscription{}, Refusef("a task subscription requires its update time")
+	}
+	return TaskSubscription{WorkspaceID: workspaceID, TaskID: taskID, UserID: userID, State: state, UpdatedAt: NotificationTime(at)}, nil
 }
 
 // NotificationStoreInspector reads notification rows exactly as stored. It

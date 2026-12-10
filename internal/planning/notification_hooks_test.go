@@ -38,6 +38,21 @@ func (proposalRouting) MarkNotificationDigestEntriesDelivered(context.Context, s
 func (proposalRouting) ListNotificationRecipients(context.Context, string) ([]store.NotificationRecipient, error) {
 	return []store.NotificationRecipient{{UserID: "reviewer", Email: "reviewer@example.test", Role: core.WorkspaceRoleMaintainer}}, nil
 }
+
+// The four task subscription methods complete NotificationStore. Routing
+// reads none of them until the routing task 261210-9663d9 lands.
+func (proposalRouting) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
+	return store.TaskSubscription{}, false, nil
+}
+func (proposalRouting) ListTaskSubscriptions(context.Context, string, string) ([]store.TaskSubscription, error) {
+	return nil, nil
+}
+func (proposalRouting) SetTaskSubscription(_ context.Context, workspaceID, taskID, userID, state string, at time.Time) (store.TaskSubscription, error) {
+	return store.TaskSubscription{WorkspaceID: workspaceID, TaskID: taskID, UserID: userID, State: state, UpdatedAt: at}, nil
+}
+func (proposalRouting) EnsureTaskSubscription(context.Context, string, string, string, bool, time.Time) error {
+	return nil
+}
 func (proposalRouting) GetCallerIdentity(context.Context, string, string) (core.CallerIdentity, error) {
 	return core.CallerIdentity{ID: "reviewer", Role: core.WorkspaceRoleMaintainer}, nil
 }

@@ -41,6 +41,16 @@ type NotificationDigestEntry struct {
 	DeliveredAt    pgtype.Timestamptz `json:"delivered_at"`
 }
 
+// TaskSubscription is one task_subscriptions row (migration 192;
+// component-operator-notifications).
+type TaskSubscription struct {
+	WorkspaceID string             `json:"workspace_id"`
+	TaskID      string             `json:"task_id"`
+	UserID      string             `json:"user_id"`
+	State       string             `json:"state"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
 const getNotificationPreferences = `-- name: GetNotificationPreferences :one
 SELECT version, categories_json, default_task_scope, digest_cadence, digest_utc_hour, workspace_task_scopes_json, updated_at
 FROM user_notification_preferences
@@ -64,7 +74,7 @@ func (q *Queries) GetNotificationPreferences(ctx context.Context, userID string)
 
 const reserveNotificationPreferences = `-- name: ReserveNotificationPreferences :exec
 INSERT INTO user_notification_preferences (user_id, version, categories_json, default_task_scope, digest_cadence, digest_utc_hour, workspace_task_scopes_json, updated_at)
-VALUES ($1, 0, '{}', 'all', 'daily', 9, '{}', $2)
+VALUES ($1, 0, '{}', 'subscribed', 'daily', 9, '{}', $2)
 ON CONFLICT (user_id) DO NOTHING
 `
 
@@ -332,4 +342,129 @@ func (q *Queries) GetNotificationDigestEntry(ctx context.Context, arg GetNotific
 		&i.DeliveredAt,
 	)
 	return i, err
+}
+
+const getTaskSubscription = `-- name: GetTaskSubscription :one
+SELECT workspace_id, task_id, user_id, state, updated_at
+FROM task_subscriptions
+WHERE workspace_id = $1 AND task_id = $2 AND user_id = $3
+`
+
+type GetTaskSubscriptionParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	TaskID      string `json:"task_id"`
+	UserID      string `json:"user_id"`
+}
+
+func (q *Queries) GetTaskSubscription(ctx context.Context, arg GetTaskSubscriptionParams) (TaskSubscription, error) {
+	row := q.db.QueryRow(ctx, getTaskSubscription, arg.WorkspaceID, arg.TaskID, arg.UserID)
+	var i TaskSubscription
+	err := row.Scan(
+		&i.WorkspaceID,
+		&i.TaskID,
+		&i.UserID,
+		&i.State,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const listTaskSubscriptions = `-- name: ListTaskSubscriptions :many
+SELECT workspace_id, task_id, user_id, state, updated_at
+FROM task_subscriptions
+WHERE workspace_id = $1 AND task_id = $2
+ORDER BY user_id COLLATE "C"
+`
+
+type ListTaskSubscriptionsParams struct {
+	WorkspaceID string `json:"workspace_id"`
+	TaskID      string `json:"task_id"`
+}
+
+func (q *Queries) ListTaskSubscriptions(ctx context.Context, arg ListTaskSubscriptionsParams) ([]TaskSubscription, error) {
+	rows, err := q.db.Query(ctx, listTaskSubscriptions, arg.WorkspaceID, arg.TaskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TaskSubscription
+	for rows.Next() {
+		var i TaskSubscription
+		if err := rows.Scan(
+			&i.WorkspaceID,
+			&i.TaskID,
+			&i.UserID,
+			&i.State,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const setTaskSubscription = `-- name: SetTaskSubscription :one
+INSERT INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (workspace_id, task_id, user_id) DO UPDATE
+SET state = EXCLUDED.state, updated_at = EXCLUDED.updated_at
+RETURNING workspace_id, task_id, user_id, state, updated_at
+`
+
+type SetTaskSubscriptionParams struct {
+	WorkspaceID string             `json:"workspace_id"`
+	TaskID      string             `json:"task_id"`
+	UserID      string             `json:"user_id"`
+	State       string             `json:"state"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) SetTaskSubscription(ctx context.Context, arg SetTaskSubscriptionParams) (TaskSubscription, error) {
+	row := q.db.QueryRow(ctx, setTaskSubscription,
+		arg.WorkspaceID,
+		arg.TaskID,
+		arg.UserID,
+		arg.State,
+		arg.UpdatedAt,
+	)
+	var i TaskSubscription
+	err := row.Scan(
+		&i.WorkspaceID,
+		&i.TaskID,
+		&i.UserID,
+		&i.State,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const ensureTaskSubscription = `-- name: EnsureTaskSubscription :exec
+INSERT INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at)
+VALUES ($1, $2, $3, 'subscribed', $4)
+ON CONFLICT (workspace_id, task_id, user_id) DO UPDATE
+SET state = 'subscribed', updated_at = EXCLUDED.updated_at
+WHERE $5::boolean AND task_subscriptions.state = 'unsubscribed'
+`
+
+type EnsureTaskSubscriptionParams struct {
+	WorkspaceID          string             `json:"workspace_id"`
+	TaskID               string             `json:"task_id"`
+	UserID               string             `json:"user_id"`
+	UpdatedAt            pgtype.Timestamptz `json:"updated_at"`
+	OverrideUnsubscribed bool               `json:"override_unsubscribed"`
+}
+
+func (q *Queries) EnsureTaskSubscription(ctx context.Context, arg EnsureTaskSubscriptionParams) error {
+	_, err := q.db.Exec(ctx, ensureTaskSubscription,
+		arg.WorkspaceID,
+		arg.TaskID,
+		arg.UserID,
+		arg.UpdatedAt,
+		arg.OverrideUnsubscribed,
+	)
+	return err
 }

@@ -43,6 +43,21 @@ func (hookRouting) MarkNotificationDigestEntriesDelivered(context.Context, strin
 func (hookRouting) ListNotificationRecipients(context.Context, string) ([]store.NotificationRecipient, error) {
 	return []store.NotificationRecipient{{UserID: "op", Email: "op@example.test", Role: core.WorkspaceRoleOperator}}, nil
 }
+
+// The four task subscription methods complete NotificationStore. Routing
+// reads none of them until the routing task 261210-9663d9 lands.
+func (hookRouting) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
+	return store.TaskSubscription{}, false, nil
+}
+func (hookRouting) ListTaskSubscriptions(context.Context, string, string) ([]store.TaskSubscription, error) {
+	return nil, nil
+}
+func (hookRouting) SetTaskSubscription(_ context.Context, workspaceID, taskID, userID, state string, at time.Time) (store.TaskSubscription, error) {
+	return store.TaskSubscription{WorkspaceID: workspaceID, TaskID: taskID, UserID: userID, State: state, UpdatedAt: at}, nil
+}
+func (hookRouting) EnsureTaskSubscription(context.Context, string, string, string, bool, time.Time) error {
+	return nil
+}
 func (hookRouting) GetCallerIdentity(context.Context, string, string) (core.CallerIdentity, error) {
 	return core.CallerIdentity{ID: "op", Role: core.WorkspaceRoleOperator}, nil
 }
@@ -74,11 +89,26 @@ func (h *hookJobs) matching(part string) int {
 	return n
 }
 
+// savedAllRouting is hookRouting with a saved set for "op": the operator's
+// role defaults with the all task scope.
+//
+// Temporary until the routing task 261210-9663d9 lands: the unsaved task
+// scope is subscribed (req-operator-notifications AC-1.2), and routing still
+// filters subscribed by the assignee, so an unsaved "op" would receive a task
+// category only for a task assigned to "op". The tasks of these hook tests
+// have no assignee.
+type savedAllRouting struct{ hookRouting }
+
+func (savedAllRouting) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
+	return store.NotificationPreferences{Version: 1, Categories: notifications.DefaultCategories(true, true), DefaultTaskScope: notifications.ScopeAll,
+		DigestCadence: notifications.CadenceDaily, DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{}}, nil
+}
+
 func withNotifications(service *Service, st store.Store) *hookJobs {
 	jobs := &hookJobs{}
 	now := func() time.Time { return time.Now().UTC() }
 	service.Dispatcher = &dispatch.Dispatcher{Notifications: &notifications.Router{
-		Store: hookRouting{}, Identities: hookRouting{}, MailEnabled: true, Enqueue: jobs.enqueue,
+		Store: savedAllRouting{}, Identities: hookRouting{}, MailEnabled: true, Enqueue: jobs.enqueue,
 		Tasks: notifications.StoreTaskStates(st, nil), Now: now, Logf: func(string, ...any) {},
 	}}
 	return jobs

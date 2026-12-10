@@ -188,10 +188,18 @@ func TestNotificationHookDisabledMailReadsNothing(t *testing.T) {
 }
 
 // intakeRouting serves one operator, "op", who is not the intake's actor.
+// "op" saved the operator's role defaults with the all task scope.
+//
+// Temporary until the routing task 261210-9663d9 lands: the unsaved task
+// scope is subscribed (req-operator-notifications AC-1.2), and routing still
+// filters subscribed by the assignee, so an unsaved "op" would receive the
+// plan approval only for a task assigned to "op". The intake task has no
+// assignee.
 type intakeRouting struct{ store.NotificationStore }
 
 func (intakeRouting) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
-	return store.NotificationPreferences{}, nil
+	return store.NotificationPreferences{Version: 1, Categories: notifications.DefaultCategories(true, true), DefaultTaskScope: notifications.ScopeAll,
+		DigestCadence: notifications.CadenceDaily, DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{}}, nil
 }
 func (intakeRouting) ListNotificationRecipients(context.Context, string) ([]store.NotificationRecipient, error) {
 	return []store.NotificationRecipient{{UserID: "op", Email: "op@example.test", Role: core.WorkspaceRoleOperator}}, nil

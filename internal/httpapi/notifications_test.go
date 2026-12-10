@@ -1,8 +1,9 @@
 package httpapi
 
-// REST routes for notification preferences (req-operator-notifications
-// AC-1.1 to AC-1.4, AC-2.4; component-operator-notifications invariants 1 to
-// 4; DEC-105(1), (3)). Every failure message holds a fixed label, a status
+// REST routes for notification preferences and task subscriptions
+// (req-operator-notifications AC-1.1 to AC-1.4, AC-2.4, AC-5.1;
+// component-operator-notifications invariants 1 to 4 and 16; DEC-105(1),
+// (3); DEC-163(1), (2), (5)). Every failure message holds a fixed label, a status
 // code, a count, or a boolean. No message prints a body or an error text.
 
 import (
@@ -185,7 +186,7 @@ func notificationVersionText(v int64) string { return strconv.FormatInt(v, 10) }
 
 func notificationBody(overrides string) string {
 	return `{"categories":{"approvals":"digest","failures":"immediate","proposals":"off","feedback":"off","completions":"immediate"},` +
-		`"default_task_scope":"assigned_to_me","digest":{"cadence":"hourly","utc_hour":17},"workspace_task_scopes":` + overrides + `}`
+		`"default_task_scope":"subscribed","digest":{"cadence":"hourly","utc_hour":17},"workspace_task_scopes":` + overrides + `}`
 }
 
 var (
@@ -211,7 +212,7 @@ func TestNotificationRESTUnsavedDefaults(t *testing.T) {
 		t.Fatal("owner unsaved: workspace_task_scopes must be an empty object")
 	}
 	owner := h.decode("owner unsaved", raw)
-	if owner.Version != 0 || owner.Saved || owner.MailConfigured || owner.Categories != operatorDefaults || owner.DefaultTaskScope != "all" ||
+	if owner.Version != 0 || owner.Saved || owner.MailConfigured || owner.Categories != operatorDefaults || owner.DefaultTaskScope != "subscribed" ||
 		owner.Digest != (notificationDigestJSON{Cadence: "daily", UTCHour: 9}) || len(owner.Workspaces) != 2 {
 		t.Fatalf("owner unsaved: version=%d defaults=%t workspaces=%d", owner.Version, owner.Categories == operatorDefaults, len(owner.Workspaces))
 	}
@@ -279,7 +280,7 @@ func TestNotificationRESTMailConfigured(t *testing.T) {
 func TestNotificationRESTReplacement(t *testing.T) {
 	h := newNotificationHarness(t)
 	saved := h.decode("first save", h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all"}`)))
-	if saved.Version != 1 || !saved.Saved || saved.UpdatedAt == nil || saved.Categories != savedCategories || saved.DefaultTaskScope != "assigned_to_me" ||
+	if saved.Version != 1 || !saved.Saved || saved.UpdatedAt == nil || saved.Categories != savedCategories || saved.DefaultTaskScope != "subscribed" ||
 		saved.Digest != (notificationDigestJSON{Cadence: "hourly", UTCHour: 17}) || saved.WorkspaceTaskScopes["alpha"] != "all" || len(saved.WorkspaceTaskScopes) != 1 {
 		t.Fatalf("first save: version=%d saved=%t categories match=%t", saved.Version, saved.Saved, saved.Categories == savedCategories)
 	}
@@ -385,7 +386,11 @@ func TestNotificationRESTPreconditionsAndBodies(t *testing.T) {
 		{label: "malformed JSON", ifMatch: "4", body: `{"categories":`, status: http.StatusUnprocessableEntity, code: "validation_failed", field: "body"},
 		{label: "empty body", ifMatch: "4", body: ``, status: http.StatusUnprocessableEntity, code: "validation_failed", field: "body"},
 		{label: "trailing data", ifMatch: "4", body: valid + ` {}`, status: http.StatusUnprocessableEntity, code: "validation_failed", field: "body"},
-		{label: "repeated key", ifMatch: "4", body: strings.Replace(valid, `"default_task_scope":"assigned_to_me"`, `"default_task_scope":"all","default_task_scope":"assigned_to_me"`, 1), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "default_task_scope"},
+		{label: "repeated key", ifMatch: "4", body: strings.Replace(valid, `"default_task_scope":"subscribed"`, `"default_task_scope":"all","default_task_scope":"subscribed"`, 1), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "default_task_scope"},
+		// The retired scope is refused with no write (AC-1.1, AC-1.3;
+		// DEC-163(2)).
+		{label: "retired default scope", ifMatch: "4", body: strings.Replace(valid, `"default_task_scope":"subscribed"`, `"default_task_scope":"assigned_to_me"`, 1), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "default_task_scope"},
+		{label: "retired override scope", ifMatch: "4", body: notificationBody(`{"alpha":"assigned_to_me"}`), status: http.StatusUnprocessableEntity, code: "validation_failed", field: "workspace_task_scopes.alpha"},
 	}
 	for _, c := range cases {
 		header := map[string]string{"If-Match": c.ifMatch}
@@ -415,7 +420,7 @@ func TestNotificationRESTPreconditionsAndBodies(t *testing.T) {
 func TestNotificationRESTWorkspaceAccess(t *testing.T) {
 	h := newNotificationHarness(t)
 	for _, c := range []struct{ label, workspace string }{{"a workspace the owner is not bound to", "gamma"}, {"a workspace that does not exist", "nowhere"}} {
-		response := h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","`+c.workspace+`":"assigned_to_me"}`))
+		response := h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","`+c.workspace+`":"subscribed"}`))
 		body := requireNotificationError(t, c.label, response, http.StatusUnprocessableEntity, "validation_failed")
 		if refusedField(body) != "workspace_task_scopes."+c.workspace {
 			t.Fatalf("%s: the refusal names another field", c.label)
@@ -424,7 +429,7 @@ func TestNotificationRESTWorkspaceAccess(t *testing.T) {
 	if h.storedVersion(h.owner.ID) != 0 {
 		t.Fatal("a refused override wrote")
 	}
-	if saved := h.decode("member override", h.put(h.memberToken, "0", notificationBody(`{"gamma":"assigned_to_me"}`))); saved.WorkspaceTaskScopes["gamma"] != "assigned_to_me" {
+	if saved := h.decode("member override", h.put(h.memberToken, "0", notificationBody(`{"gamma":"subscribed"}`))); saved.WorkspaceTaskScopes["gamma"] != "subscribed" {
 		t.Fatal("member override: gamma override not saved")
 	}
 
@@ -551,9 +556,9 @@ func TestNotificationRESTReplyKeepsDirectlyCheckedOverride(t *testing.T) {
 			}
 		}
 
-		saved := h.decode(c.label, h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","gamma":"assigned_to_me"}`)))
-		if saved.Version != 1 || saved.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || saved.WorkspaceTaskScopes["alpha"] != "all" || len(saved.WorkspaceTaskScopes) != 2 {
-			t.Fatalf("%s: version=%d gamma override in reply=%t overrides=%d", c.label, saved.Version, saved.WorkspaceTaskScopes["gamma"] == "assigned_to_me", len(saved.WorkspaceTaskScopes))
+		saved := h.decode(c.label, h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"all","gamma":"subscribed"}`)))
+		if saved.Version != 1 || saved.WorkspaceTaskScopes["gamma"] != "subscribed" || saved.WorkspaceTaskScopes["alpha"] != "all" || len(saved.WorkspaceTaskScopes) != 2 {
+			t.Fatalf("%s: version=%d gamma override in reply=%t overrides=%d", c.label, saved.Version, saved.WorkspaceTaskScopes["gamma"] == "subscribed", len(saved.WorkspaceTaskScopes))
 		}
 		gammaEntry(c.label, saved)
 		if lists.Load() != 1 || h.storedVersion(h.owner.ID) != 1 {
@@ -574,8 +579,8 @@ func TestNotificationRESTReplyKeepsDirectlyCheckedOverride(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: read the stored set failed", c.label)
 		}
-		if again.Version != 2 || again.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || stored.WorkspaceTaskScopes["gamma"] != "assigned_to_me" || len(stored.WorkspaceTaskScopes) != 2 {
-			t.Fatalf("%s sent back: version=%d gamma kept in reply=%t stored=%t", c.label, again.Version, again.WorkspaceTaskScopes["gamma"] == "assigned_to_me", stored.WorkspaceTaskScopes["gamma"] == "assigned_to_me")
+		if again.Version != 2 || again.WorkspaceTaskScopes["gamma"] != "subscribed" || stored.WorkspaceTaskScopes["gamma"] != "subscribed" || len(stored.WorkspaceTaskScopes) != 2 {
+			t.Fatalf("%s sent back: version=%d gamma kept in reply=%t stored=%t", c.label, again.Version, again.WorkspaceTaskScopes["gamma"] == "subscribed", stored.WorkspaceTaskScopes["gamma"] == "subscribed")
 		}
 		gammaEntry(c.label+" sent back", again)
 	}
@@ -603,13 +608,13 @@ func (m nulRefusingMemberships) AuthorizeWorkspaceCapabilities(ctx context.Conte
 // the saved set keeps its version.
 func TestNotificationRESTNULOverrideKey(t *testing.T) {
 	h := newNotificationHarness(t)
-	if saved := h.decode("first save", h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"assigned_to_me"}`))); saved.Version != 1 {
+	if saved := h.decode("first save", h.put(notificationOwnerToken, "0", notificationBody(`{"alpha":"subscribed"}`))); saved.Version != 1 {
 		t.Fatalf("first save: version=%d", saved.Version)
 	}
 	var nulLookups atomic.Int64
 	h.server.Memberships = nulRefusingMemberships{MembershipStore: h.server.Memberships, nulLookups: &nulLookups}
 	for _, key := range []string{`alpha\u0000`, `\u0000`, `al\u0000pha`} {
-		response := h.put(notificationOwnerToken, "1", notificationBody(`{"alpha":"all","`+key+`":"assigned_to_me"}`))
+		response := h.put(notificationOwnerToken, "1", notificationBody(`{"alpha":"all","`+key+`":"subscribed"}`))
 		body := requireNotificationError(t, "NUL override key", response, http.StatusUnprocessableEntity, "validation_failed")
 		if field := refusedField(body); !strings.HasPrefix(field, "workspace_task_scopes.") || !strings.ContainsRune(field, 0) {
 			t.Fatal("NUL override key: the refusal names another field")
@@ -621,7 +626,7 @@ func TestNotificationRESTNULOverrideKey(t *testing.T) {
 	if got := h.storedVersion(h.owner.ID); got != 1 {
 		t.Fatalf("NUL override key: stored version=%d want 1", got)
 	}
-	if view := h.get(notificationOwnerToken); view.Version != 1 || view.WorkspaceTaskScopes["alpha"] != "assigned_to_me" || len(view.WorkspaceTaskScopes) != 1 {
+	if view := h.get(notificationOwnerToken); view.Version != 1 || view.WorkspaceTaskScopes["alpha"] != "subscribed" || len(view.WorkspaceTaskScopes) != 1 {
 		t.Fatalf("NUL override key: version=%d overrides=%d", view.Version, len(view.WorkspaceTaskScopes))
 	}
 }
@@ -684,6 +689,14 @@ func (failingNotifications) GetNotificationPreferences(context.Context, string) 
 
 func (failingNotifications) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
 	return store.NotificationPreferences{}, errors.New("pq: connection refused to secret-host")
+}
+
+func (failingNotifications) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
+	return store.TaskSubscription{}, false, errors.New("pq: connection refused to secret-host")
+}
+
+func (failingNotifications) SetTaskSubscription(context.Context, string, string, string, string, time.Time) (store.TaskSubscription, error) {
+	return store.TaskSubscription{}, errors.New("pq: connection refused to secret-host")
 }
 
 // failingMemberships fails the membership list, which must be a 500, never a
@@ -871,7 +884,7 @@ func TestNotificationRESTFailureLogRedactsCause(t *testing.T) {
 			cause: fmt.Sprintf("%s for user %s at %s: database operation failed", notificationReadCause, h.owner.ID, notificationRedactedAddress)},
 		{label: "read with a caller request ID", method: http.MethodGet, requestID: callerID, action: "read", outcome: "store_failure", fake: "store", answer: "internal server error\n",
 			cause: fmt.Sprintf("%s for user %s at %s: database operation failed", notificationReadCause, h.owner.ID, notificationRedactedAddress)},
-		{label: "replace with a caller request ID", method: http.MethodPut, body: notificationBody(`{"alpha":"all","beta":"assigned_to_me"}`), requestID: callerID,
+		{label: "replace with a caller request ID", method: http.MethodPut, body: notificationBody(`{"alpha":"all","beta":"subscribed"}`), requestID: callerID,
 			action: "replace", outcome: "store_failure", fake: "store", answer: "internal server error\n",
 			cause: fmt.Sprintf("%s for user %s, workspaces alpha,beta, at %s: database operation failed", notificationReplaceCause, h.owner.ID, notificationRedactedAddress)},
 		{label: "credential check with a caller request ID", method: http.MethodGet, requestID: callerID, action: "authenticate", outcome: "credential_verification_failed", fake: "credentials",
@@ -1163,7 +1176,7 @@ type notificationOutputCase struct {
 // the failing store: notifications, credentials, or none.
 var notificationOutputCases = []notificationOutputCase{
 	{label: "read success", method: http.MethodGet, body: `{"probe":"` + notificationOutputMarker + `"}`, status: http.StatusOK},
-	{label: "replace success", method: http.MethodPut, ifMatch: "0", body: notificationBody(`{"` + notificationOutputMarker + `":"assigned_to_me"}`), status: http.StatusOK},
+	{label: "replace success", method: http.MethodPut, ifMatch: "0", body: notificationBody(`{"` + notificationOutputMarker + `":"subscribed"}`), status: http.StatusOK},
 	{label: "replace without If-Match", method: http.MethodPut, body: notificationBody(`{"` + notificationOutputMarker + `":"all"}`), status: http.StatusPreconditionRequired},
 	{label: "replace over 64 KiB", method: http.MethodPut, ifMatch: "1", body: notificationBody(`{"`+notificationOutputMarker+`":"all"}`) + strings.Repeat(" "+notificationOutputMarker, 64<<10/len(notificationOutputMarker)), status: http.StatusRequestEntityTooLarge},
 	{label: "replace with an unknown field", method: http.MethodPut, ifMatch: "1", body: `{"` + notificationOutputMarker + `":1}`, status: http.StatusUnprocessableEntity},
@@ -1448,7 +1461,7 @@ func TestNotificationPanicClass(t *testing.T) {
 // test prints only labels, counts, status codes, and true/false values.
 func TestNotificationRESTRemovedWorkspaceOverride(t *testing.T) {
 	h := newNotificationHarness(t)
-	saved := h.decode("member save", h.put(h.memberToken, "0", notificationBody(`{"beta":"assigned_to_me","gamma":"all"}`)))
+	saved := h.decode("member save", h.put(h.memberToken, "0", notificationBody(`{"beta":"subscribed","gamma":"all"}`)))
 	if len(saved.WorkspaceTaskScopes) != 2 {
 		t.Fatalf("member save: overrides=%d", len(saved.WorkspaceTaskScopes))
 	}
@@ -1473,5 +1486,379 @@ func TestNotificationRESTRemovedWorkspaceOverride(t *testing.T) {
 	}
 	if _, kept := stored.WorkspaceTaskScopes["beta"]; resaved.Version != 2 || kept || len(stored.WorkspaceTaskScopes) != 1 {
 		t.Fatalf("save the view back: version=%d removed override kept=%t overrides=%d", resaved.Version, kept, len(stored.WorkspaceTaskScopes))
+	}
+}
+
+// TestNotificationRESTLegacyScopeRead covers AC-1.1 and invariant 2 for a
+// set stored before migrations 192 and 0062: the read serves subscribed for
+// the assigned_to_me default and workspace override, the effective scope of
+// a task subscription is subscribed, and neither read writes the stored set.
+func TestNotificationRESTLegacyScopeRead(t *testing.T) {
+	h := newNotificationHarness(t)
+	legacy := store.NotificationPreferences{Categories: map[string]string{"approvals": "digest", "failures": "immediate", "proposals": "off", "feedback": "off", "completions": "immediate"},
+		DefaultTaskScope: "assigned_to_me", DigestCadence: "hourly", DigestUTCHour: 17, WorkspaceTaskScopes: map[string]string{"alpha": "assigned_to_me", "beta": "all"}}
+	stored, err := h.st.PutNotificationPreferences(h.ownerCtx, h.owner.ID, 0, legacy)
+	if err != nil || stored.Version != 1 || stored.UpdatedAt == nil {
+		t.Fatal("seed the legacy set failed")
+	}
+	view := h.get(notificationOwnerToken)
+	if view.Version != 1 || view.DefaultTaskScope != "subscribed" || len(view.WorkspaceTaskScopes) != 2 || view.WorkspaceTaskScopes["alpha"] != "subscribed" || view.WorkspaceTaskScopes["beta"] != "all" {
+		t.Fatalf("legacy read: version=%d default subscribed=%t alpha subscribed=%t beta all=%t", view.Version, view.DefaultTaskScope == "subscribed", view.WorkspaceTaskScopes["alpha"] == "subscribed", view.WorkspaceTaskScopes["beta"] == "all")
+	}
+	alphaTask := h.task("alpha")
+	if sub := h.decodeSubscription("legacy effective scope in alpha", h.subscription(http.MethodGet, alphaTask, "alpha", notificationOwnerToken, "", nil)); sub.EffectiveScope != "subscribed" || sub.Subscribed {
+		t.Fatalf("legacy effective scope in alpha: scope subscribed=%t subscribed=%t", sub.EffectiveScope == "subscribed", sub.Subscribed)
+	}
+	betaTask := h.task("beta")
+	if sub := h.decodeSubscription("legacy effective scope in beta", h.subscription(http.MethodGet, betaTask, "beta", notificationOwnerToken, "", nil)); sub.EffectiveScope != "all" || !sub.Subscribed {
+		t.Fatalf("legacy effective scope in beta: scope all=%t subscribed=%t", sub.EffectiveScope == "all", sub.Subscribed)
+	}
+	after, err := h.st.GetNotificationPreferences(h.t.Context(), h.owner.ID)
+	if err != nil || after.Version != 1 || after.DefaultTaskScope != "assigned_to_me" || after.WorkspaceTaskScopes["alpha"] != "assigned_to_me" || !after.UpdatedAt.Equal(*stored.UpdatedAt) {
+		t.Fatal("a legacy read changed the stored set")
+	}
+}
+
+// task creates a task in workspace and returns its ID.
+func (h *notificationHarness) task(workspace string) string {
+	h.t.Helper()
+	id := core.NewTaskID()
+	ctx := store.WithWorkspace(store.WithActor(h.t.Context(), store.SystemActor()), workspace)
+	if err := h.st.CreateTask(ctx, core.Task{ID: id, Workspace: workspace, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, Title: "Subscription", State: core.TaskRunning, CreatedAt: time.Now().UTC()}); err != nil {
+		h.t.Fatal("create a task failed")
+	}
+	return id
+}
+
+// subscription calls the task subscription route of taskID in workspace.
+func (h *notificationHarness) subscription(method, taskID, workspace, token, body string, header map[string]string) *httptest.ResponseRecorder {
+	h.t.Helper()
+	path := "/v1/tasks/" + taskID + "/subscription"
+	if workspace != "" {
+		path += "?workspace_id=" + workspace
+	}
+	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	for key, value := range header {
+		if key == "Cookie" {
+			request.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: value})
+			continue
+		}
+		request.Header.Set(key, value)
+	}
+	response := httptest.NewRecorder()
+	h.server.Handler().ServeHTTP(response, request)
+	return response
+}
+
+func (h *notificationHarness) putSubscription(taskID, workspace, token, body string) *httptest.ResponseRecorder {
+	h.t.Helper()
+	return h.subscription(http.MethodPut, taskID, workspace, token, body, nil)
+}
+
+// decodeSubscription requires 200 with the exact subscription view: the four
+// fields, state null or one of the two states, and no-store caching.
+func (h *notificationHarness) decodeSubscription(label string, response *httptest.ResponseRecorder) taskSubscriptionJSON {
+	h.t.Helper()
+	if response.Code != http.StatusOK {
+		h.t.Fatalf("%s: status=%d, want 200", label, response.Code)
+	}
+	var shape map[string]json.RawMessage
+	if err := json.Unmarshal(response.Body.Bytes(), &shape); err != nil || len(shape) != 4 {
+		h.t.Fatalf("%s: the response is not the four-field subscription view (fields=%d)", label, len(shape))
+	}
+	for _, field := range []string{"task_id", "state", "effective_scope", "subscribed"} {
+		if _, ok := shape[field]; !ok {
+			h.t.Fatalf("%s: the view lacks %s", label, field)
+		}
+	}
+	var body taskSubscriptionJSON
+	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+		h.t.Fatalf("%s: the response is not the subscription view", label)
+	}
+	if body.State != nil && *body.State != "subscribed" && *body.State != "unsubscribed" {
+		h.t.Fatalf("%s: state is outside the closed set", label)
+	}
+	if body.EffectiveScope != "all" && body.EffectiveScope != "subscribed" {
+		h.t.Fatalf("%s: effective_scope is outside the closed set", label)
+	}
+	if response.Header().Get("Cache-Control") != "no-store" {
+		h.t.Fatalf("%s: the view is cacheable", label)
+	}
+	return body
+}
+
+// storedSubscription reads the caller's row directly, so a test can prove a
+// refused request wrote nothing.
+func (h *notificationHarness) storedSubscription(workspace, taskID, userID string) (store.TaskSubscription, bool) {
+	h.t.Helper()
+	row, held, err := h.st.GetTaskSubscription(h.t.Context(), workspace, taskID, userID)
+	if err != nil {
+		h.t.Fatal("read the stored subscription failed")
+	}
+	return row, held
+}
+
+func stateText(state *string) string {
+	if state == nil {
+		return "null"
+	}
+	return *state
+}
+
+// TestTaskSubscriptionRESTScopesAndStates covers AC-5.1, the Public surfaces
+// view, and invariant 16: each effective scope crossed with an absent,
+// subscribed, and unsubscribed row, a workspace override, and a PUT that
+// replaces the caller's own state and answers the GET view.
+func TestTaskSubscriptionRESTScopesAndStates(t *testing.T) {
+	h := newNotificationHarness(t)
+	absent, subscribed, unsubscribed := h.task("alpha"), h.task("alpha"), h.task("alpha")
+
+	// Before any save, the effective scope is subscribed and no row exists.
+	view := h.decodeSubscription("unsaved absent", h.subscription(http.MethodGet, absent, "alpha", notificationOwnerToken, "", nil))
+	if view.TaskID != absent || view.State != nil || view.EffectiveScope != "subscribed" || view.Subscribed {
+		t.Fatalf("unsaved absent: task matches=%t state=%s scope=%s subscribed=%t", view.TaskID == absent, stateText(view.State), view.EffectiveScope, view.Subscribed)
+	}
+	if raw := h.subscription(http.MethodGet, absent, "alpha", notificationOwnerToken, "", nil); !strings.Contains(raw.Body.String(), `"state":null`) {
+		t.Fatal("unsaved absent: state is not null")
+	}
+	for _, c := range []struct{ taskID, state string }{{subscribed, "subscribed"}, {unsubscribed, "unsubscribed"}} {
+		put := h.decodeSubscription("put "+c.state, h.putSubscription(c.taskID, "alpha", notificationOwnerToken, `{"state":"`+c.state+`"}`))
+		if put.TaskID != c.taskID || stateText(put.State) != c.state || put.EffectiveScope != "subscribed" || put.Subscribed != (c.state == "subscribed") {
+			t.Fatalf("put %s: the reply view differs", c.state)
+		}
+		if row, held := h.storedSubscription("alpha", c.taskID, h.owner.ID); !held || row.State != c.state {
+			t.Fatalf("put %s: stored held=%t", c.state, held)
+		}
+	}
+	if h.storedVersion(h.owner.ID) != 0 {
+		t.Fatal("a subscription write wrote a preference set")
+	}
+
+	// Each scope crossed with each row: subscribed is true for a subscribed
+	// row, or for no row under all.
+	cases := []struct {
+		label, scope, overrides string
+		taskID                  string
+		state                   string
+		want                    bool
+	}{
+		{"subscribed scope, absent", "subscribed", `{}`, absent, "null", false},
+		{"subscribed scope, subscribed", "subscribed", `{}`, subscribed, "subscribed", true},
+		{"subscribed scope, unsubscribed", "subscribed", `{}`, unsubscribed, "unsubscribed", false},
+		{"all scope, absent", "all", `{}`, absent, "null", true},
+		{"all scope, subscribed", "all", `{}`, subscribed, "subscribed", true},
+		{"all scope, unsubscribed", "all", `{}`, unsubscribed, "unsubscribed", false},
+		{"all override over a subscribed default, absent", "subscribed", `{"alpha":"all"}`, absent, "null", true},
+		{"subscribed override over an all default, absent", "all", `{"alpha":"subscribed"}`, absent, "null", false},
+	}
+	for _, c := range cases {
+		version := h.storedVersion(h.owner.ID)
+		body := strings.Replace(notificationBody(c.overrides), `"default_task_scope":"subscribed"`, `"default_task_scope":"`+c.scope+`"`, 1)
+		h.decode(c.label+" save", h.put(notificationOwnerToken, notificationVersionText(version), body))
+		wantScope := c.scope
+		if c.overrides != `{}` {
+			wantScope = map[string]string{`{"alpha":"all"}`: "all", `{"alpha":"subscribed"}`: "subscribed"}[c.overrides]
+		}
+		got := h.decodeSubscription(c.label, h.subscription(http.MethodGet, c.taskID, "alpha", notificationOwnerToken, "", nil))
+		if got.TaskID != c.taskID || stateText(got.State) != c.state || got.EffectiveScope != wantScope || got.Subscribed != c.want {
+			t.Errorf("%s: state=%s scope=%s subscribed=%t, want %s %s %t", c.label, stateText(got.State), got.EffectiveScope, got.Subscribed, c.state, wantScope, c.want)
+		}
+	}
+
+	// A PUT replaces the caller's state and answers the GET view.
+	replaced := h.decodeSubscription("replace", h.putSubscription(unsubscribed, "alpha", notificationOwnerToken, `{"state":"subscribed"}`))
+	again := h.decodeSubscription("read after replace", h.subscription(http.MethodGet, unsubscribed, "alpha", notificationOwnerToken, "", nil))
+	same := replaced.TaskID == again.TaskID && stateText(replaced.State) == stateText(again.State) && replaced.EffectiveScope == again.EffectiveScope && replaced.Subscribed == again.Subscribed
+	if stateText(replaced.State) != "subscribed" || !replaced.Subscribed || !same {
+		t.Fatalf("replace: reply state=%s, read matches reply=%t", stateText(replaced.State), same)
+	}
+}
+
+// TestTaskSubscriptionRESTIsolationAndAccess covers invariant 16 and
+// DEC-19: a person reads and writes only that person's own row, a task of
+// another workspace or no task answers 404 with no write, a person who
+// cannot view the workspace is refused, and a session PUT needs its
+// mutation proof.
+func TestTaskSubscriptionRESTIsolationAndAccess(t *testing.T) {
+	h := newNotificationHarness(t)
+	alphaTask, betaTask := h.task("alpha"), h.task("beta")
+	h.decodeSubscription("owner unsubscribes", h.putSubscription(alphaTask, "alpha", notificationOwnerToken, `{"state":"unsubscribed"}`))
+
+	// The member's row is the member's own: no selector in the query, a
+	// header, or the body reaches the owner's row.
+	member := h.decodeSubscription("member read", h.subscription(http.MethodGet, alphaTask, "alpha&user_id="+h.owner.ID, h.memberToken, "", map[string]string{"X-User-ID": h.owner.ID}))
+	if member.State != nil {
+		t.Fatal("member read: the owner's row leaked")
+	}
+	h.decodeSubscription("member subscribes", h.putSubscription(alphaTask, "alpha&user_id="+h.owner.ID, h.memberToken, `{"state":"subscribed"}`))
+	if row, held := h.storedSubscription("alpha", alphaTask, h.owner.ID); !held || row.State != "unsubscribed" {
+		t.Fatal("the member's write reached the owner's row")
+	}
+	if row, held := h.storedSubscription("alpha", alphaTask, h.member.ID); !held || row.State != "subscribed" {
+		t.Fatal("the member's write is not the member's row")
+	}
+	refused := requireNotificationError(t, "body user selector", h.putSubscription(alphaTask, "alpha", h.memberToken, `{"user_id":"`+h.owner.ID+`","state":"unsubscribed"}`), http.StatusUnprocessableEntity, "validation_failed")
+	if refusedField(refused) != "user_id" {
+		t.Fatal("body user selector: the refusal names another field")
+	}
+
+	// A task outside the resolved workspace, or no task, answers 404 with no
+	// write.
+	missing := core.NewTaskID()
+	for _, c := range []struct{ label, taskID, workspace string }{
+		{"a beta task under alpha", betaTask, "alpha"},
+		{"an alpha task under beta", alphaTask, "beta"},
+		{"no task", missing, "alpha"},
+	} {
+		if response := h.subscription(http.MethodGet, c.taskID, c.workspace, notificationOwnerToken, "", nil); response.Code != http.StatusNotFound {
+			t.Fatalf("%s GET: status=%d", c.label, response.Code)
+		}
+		if response := h.putSubscription(c.taskID, c.workspace, notificationOwnerToken, `{"state":"subscribed"}`); response.Code != http.StatusNotFound {
+			t.Fatalf("%s PUT: status=%d", c.label, response.Code)
+		}
+		if _, held := h.storedSubscription(c.workspace, c.taskID, h.owner.ID); held && c.taskID != alphaTask {
+			t.Fatalf("%s: a refused PUT wrote", c.label)
+		}
+	}
+	if row, held := h.storedSubscription("beta", alphaTask, h.owner.ID); held {
+		t.Fatalf("an alpha task under beta: a refused PUT wrote state %s", row.State)
+	}
+
+	// No credential is refused, and a person who cannot view the workspace
+	// reads and writes nothing there.
+	if response := h.subscription(http.MethodGet, alphaTask, "alpha", "", "", nil); response.Code != http.StatusUnauthorized {
+		t.Fatalf("no credential: status=%d", response.Code)
+	}
+	gammaTask := h.task("gamma")
+	for _, c := range []struct{ label, token, taskID, workspace, userID string }{
+		{"loner in alpha", h.lonerToken, alphaTask, "alpha", h.loner.ID},
+		{"owner in gamma", notificationOwnerToken, gammaTask, "gamma", h.owner.ID},
+	} {
+		if response := h.subscription(http.MethodGet, c.taskID, c.workspace, c.token, "", nil); response.Code == http.StatusOK {
+			t.Fatalf("%s GET: status=200", c.label)
+		}
+		if response := h.putSubscription(c.taskID, c.workspace, c.token, `{"state":"subscribed"}`); response.Code == http.StatusOK {
+			t.Fatalf("%s PUT: status=200", c.label)
+		}
+		if _, held := h.storedSubscription(c.workspace, c.taskID, c.userID); held {
+			t.Fatalf("%s: a refused PUT wrote", c.label)
+		}
+	}
+	// A viewer in gamma, the member, may subscribe there.
+	h.decodeSubscription("member in gamma", h.putSubscription(gammaTask, "gamma", h.memberToken, `{"state":"subscribed"}`))
+
+	// A dashboard session PUT needs the mutation proof. A session GET does
+	// not.
+	sessionTask := h.task("alpha")
+	put := func(header map[string]string) *httptest.ResponseRecorder {
+		header["Cookie"] = h.ownerSession
+		return h.subscription(http.MethodPut, sessionTask, "alpha", "", `{"state":"subscribed"}`, header)
+	}
+	if response := put(map[string]string{}); response.Code != http.StatusForbidden {
+		t.Fatalf("session without proof: status=%d", response.Code)
+	}
+	if response := put(map[string]string{"X-Conveyor-CSRF": "1", "Origin": "https://attacker.example"}); response.Code != http.StatusForbidden {
+		t.Fatalf("session from a foreign origin: status=%d", response.Code)
+	}
+	if _, held := h.storedSubscription("alpha", sessionTask, h.owner.ID); held {
+		t.Fatal("a refused session write wrote")
+	}
+	h.decodeSubscription("session put", put(map[string]string{"X-Conveyor-CSRF": "1", "Origin": notificationOrigin}))
+	if read := h.decodeSubscription("session read", h.subscription(http.MethodGet, sessionTask, "alpha", "", "", map[string]string{"Cookie": h.ownerSession})); stateText(read.State) != "subscribed" {
+		t.Fatalf("session read: state=%s", stateText(read.State))
+	}
+}
+
+// TestTaskSubscriptionRESTBodies covers invariant 16 and DEC-105(3): every
+// refused body answers 422 validation_failed naming the field, or 413 over
+// 64 KiB, and writes nothing.
+func TestTaskSubscriptionRESTBodies(t *testing.T) {
+	h := newNotificationHarness(t)
+	taskID := h.task("alpha")
+	cases := []struct {
+		label, body, field string
+		status             int
+		code               string
+	}{
+		{"unknown key", `{"state":"subscribed","muted":true}`, "muted", http.StatusUnprocessableEntity, "validation_failed"},
+		{"missing state", `{}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"null state", `{"state":null}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"unknown state", `{"state":"muted"}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"retired scope as a state", `{"state":"assigned_to_me"}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"upper-case state", `{"state":"Subscribed"}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"blank state", `{"state":""}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"numeric state", `{"state":1}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"boolean state", `{"state":true}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"repeated key", `{"state":"unsubscribed","state":"subscribed"}`, "state", http.StatusUnprocessableEntity, "validation_failed"},
+		{"a list body", `["subscribed"]`, "body", http.StatusUnprocessableEntity, "validation_failed"},
+		{"a text body", `"subscribed"`, "body", http.StatusUnprocessableEntity, "validation_failed"},
+		{"a null body", `null`, "body", http.StatusUnprocessableEntity, "validation_failed"},
+		{"an empty body", ``, "body", http.StatusUnprocessableEntity, "validation_failed"},
+		{"malformed JSON", `{"state":`, "body", http.StatusUnprocessableEntity, "validation_failed"},
+		{"trailing data", `{"state":"subscribed"} {}`, "body", http.StatusUnprocessableEntity, "validation_failed"},
+		{"body over 64 KiB", `{"state":"subscribed"` + strings.Repeat(" ", 64<<10) + `}`, "", http.StatusRequestEntityTooLarge, "body_too_large"},
+	}
+	for _, c := range cases {
+		body := requireNotificationError(t, c.label, h.putSubscription(taskID, "alpha", notificationOwnerToken, c.body), c.status, c.code)
+		if c.field != "" && refusedField(body) != c.field {
+			t.Fatalf("%s: the refusal names another field", c.label)
+		}
+		if _, held := h.storedSubscription("alpha", taskID, h.owner.ID); held {
+			t.Fatalf("%s: a refused PUT wrote", c.label)
+		}
+	}
+	// A body at the bound is accepted.
+	atBound := `{"state":"subscribed"`
+	atBound += strings.Repeat(" ", 64<<10-len(atBound)-1) + `}`
+	if got := h.decodeSubscription("body at 64 KiB", h.putSubscription(taskID, "alpha", notificationOwnerToken, atBound)); stateText(got.State) != "subscribed" {
+		t.Fatal("body at 64 KiB: not recorded")
+	}
+}
+
+// TestTaskSubscriptionRESTMailAndFailures covers AC-5.1, invariants 11 and
+// 16, and DEC-105(1): both routes answer the same with outbound mail off and
+// on and send no mail, a store failure answers a generic 500 with no cause,
+// and a server without the store answers 404.
+func TestTaskSubscriptionRESTMailAndFailures(t *testing.T) {
+	h := newNotificationHarness(t)
+	for _, mailOn := range []bool{false, true} {
+		h.server.MailSender = nil
+		if mailOn {
+			h.server.MailSender = h.mail
+		}
+		taskID := h.task("alpha")
+		if got := h.decodeSubscription(fmt.Sprintf("read with mail on=%t", mailOn), h.subscription(http.MethodGet, taskID, "alpha", notificationOwnerToken, "", nil)); got.State != nil || got.Subscribed {
+			t.Fatalf("read with mail on=%t: the view differs", mailOn)
+		}
+		for _, state := range []string{"unsubscribed", "subscribed"} {
+			got := h.decodeSubscription(fmt.Sprintf("put %s with mail on=%t", state, mailOn), h.putSubscription(taskID, "alpha", notificationOwnerToken, `{"state":"`+state+`"}`))
+			if stateText(got.State) != state || got.Subscribed != (state == "subscribed") {
+				t.Fatalf("put %s with mail on=%t: the view differs", state, mailOn)
+			}
+		}
+	}
+
+	taskID := h.task("alpha")
+	h.server.Notifications = failingNotifications{}
+	for _, response := range []*httptest.ResponseRecorder{
+		h.subscription(http.MethodGet, taskID, "alpha", notificationOwnerToken, "", nil),
+		h.putSubscription(taskID, "alpha", notificationOwnerToken, `{"state":"subscribed"}`),
+	} {
+		if response.Code != http.StatusInternalServerError || strings.Contains(response.Body.String(), "secret-host") {
+			t.Fatalf("store failure: status=%d, cause in the body=%t", response.Code, strings.Contains(response.Body.String(), "secret-host"))
+		}
+	}
+	h.server.Notifications = nil
+	for _, response := range []*httptest.ResponseRecorder{
+		h.subscription(http.MethodGet, taskID, "alpha", notificationOwnerToken, "", nil),
+		h.putSubscription(taskID, "alpha", notificationOwnerToken, `{"state":"subscribed"}`),
+	} {
+		if response.Code != http.StatusNotFound {
+			t.Fatalf("no store: status=%d", response.Code)
+		}
 	}
 }

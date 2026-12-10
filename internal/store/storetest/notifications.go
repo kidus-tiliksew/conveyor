@@ -3,6 +3,7 @@ package storetest
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -35,12 +36,19 @@ import (
 //     disjoint IDs, and delivered rows, other users' rows, and missing IDs
 //     are never marked;
 //   - the recipients read lists active members with user ID, email, and
-//     role, and leaves out deactivated accounts and removed members.
+//     role, and leaves out deactivated accounts and removed members;
+//   - task subscriptions read false with no write before a save, Set
+//     records and replaces either state with a normalized time, List reads
+//     both states of one task only, Ensure inserts subscribed, keeps or
+//     overrides an explicit unsubscribe by its flag, never changes a
+//     subscribed row, and concurrent Ensure and Set calls leave one row per
+//     key (req-operator-notifications AC-5.1; DEC-163(5); invariant 16).
 func RunNotificationConformance(t *testing.T, x Fixture) {
 	t.Helper()
 	t.Run("Preferences", func(t *testing.T) { runNotificationPreferences(t, x) })
 	t.Run("DigestEntries", func(t *testing.T) { runNotificationDigestEntries(t, x) })
 	t.Run("Recipients", func(t *testing.T) { runNotificationRecipients(t, x) })
+	t.Run("TaskSubscriptions", func(t *testing.T) { runNotificationTaskSubscriptions(t, x) })
 }
 
 func runNotifications(t *testing.T, x Fixture) { RunNotificationConformance(t, x) }
@@ -172,7 +180,7 @@ func runNotificationPreferences(t *testing.T, x Fixture) {
 	noRow("row after a refused first write")
 	unsaved("read after a refused first write", read("read after a refused first write", owner.ID))
 
-	first := notificationPreferenceSet("immediate", "assigned_to_me", 7, map[string]string{x.Workspace: "all"})
+	first := notificationPreferenceSet("immediate", "subscribed", 7, map[string]string{x.Workspace: "all"})
 	saved, err := st.PutNotificationPreferences(ctx, owner.ID, 0, first)
 	noNotificationError(t, "first save", err)
 	if saved.Version != 1 || saved.UpdatedAt == nil || !sameNotificationPreferences(saved, first) {
@@ -191,7 +199,7 @@ func runNotificationPreferences(t *testing.T, x Fixture) {
 
 	// A returned set shares no map with the stored one.
 	saved.Categories["approvals"] = "off"
-	saved.WorkspaceTaskScopes[x.Workspace] = "assigned_to_me"
+	saved.WorkspaceTaskScopes[x.Workspace] = "subscribed"
 	got.Categories["failures"] = "off"
 	if again := read("read after caller edits", owner.ID); !sameNotificationPreferences(again, first) {
 		t.Fatal("a caller's edit of a returned set reached the stored set")
@@ -224,7 +232,7 @@ func runNotificationPreferences(t *testing.T, x Fixture) {
 
 	// One person's set is invisible to and unchanged by another.
 	unsaved("other person before a save", read("other person before a save", other.ID))
-	otherSet := notificationPreferenceSet("off", "assigned_to_me", 0, nil)
+	otherSet := notificationPreferenceSet("off", "subscribed", 0, nil)
 	if otherSaved, err := st.PutNotificationPreferences(ctx, other.ID, 0, otherSet); err != nil || otherSaved.Version != 1 {
 		t.Fatalf("other person's first save: ok=%t version=%d", err == nil, otherSaved.Version)
 	}
@@ -684,4 +692,263 @@ func runNotificationRecipients(t *testing.T, x Fixture) {
 	if _, err := st.ListNotificationRecipients(ctx, ""); err == nil {
 		t.Fatal("recipients of a blank workspace: refused=false")
 	}
+}
+
+// taskSubscriptionTime is a time with nanoseconds outside UTC, so a backend
+// that stored it without normalizing would read back another value.
+func taskSubscriptionTime(offset time.Duration) time.Time {
+	return time.Date(2026, 12, 10, 12, 30, 15, 123456789, time.FixedZone("east", 3*60*60)).Add(offset)
+}
+
+func runNotificationTaskSubscriptions(t *testing.T, x Fixture) {
+	st := x.Backend
+	ctx, owner := notificationOwner(t, x)
+	member := notificationMember(t, x, ctx, "subscriptions-member@example.test", x.Workspace, core.WorkspaceRoleViewer)
+	foreign := notificationWorkspace(t, x, "subscriptions")
+	foreignCtx := store.WithWorkspace(store.WithActor(context.WithoutCancel(x.Context), store.SystemActor()), foreign)
+
+	get := func(label, workspaceID, taskID, userID string) (store.TaskSubscription, bool) {
+		t.Helper()
+		got, ok, err := st.GetTaskSubscription(ctx, workspaceID, taskID, userID)
+		noNotificationError(t, label, err)
+		return got, ok
+	}
+	list := func(label, workspaceID, taskID string) []store.TaskSubscription {
+		t.Helper()
+		got, err := st.ListTaskSubscriptions(ctx, workspaceID, taskID)
+		noNotificationError(t, label, err)
+		for i := 1; i < len(got); i++ {
+			if got[i-1].UserID >= got[i].UserID {
+				t.Fatalf("%s: rows not in strictly ascending user ID order", label)
+			}
+		}
+		return got
+	}
+	set := func(label, taskID, userID, state string, at time.Time) store.TaskSubscription {
+		t.Helper()
+		got, err := st.SetTaskSubscription(ctx, x.Workspace, taskID, userID, state, at)
+		noNotificationError(t, label, err)
+		return got
+	}
+	ensure := func(label, taskID, userID string, override bool, at time.Time) {
+		t.Helper()
+		noNotificationError(t, label, st.EnsureTaskSubscription(ctx, x.Workspace, taskID, userID, override, at))
+	}
+	want := func(label string, got store.TaskSubscription, ok bool, taskID, userID, state string, at time.Time) {
+		t.Helper()
+		if !ok || got.WorkspaceID != x.Workspace || got.TaskID != taskID || got.UserID != userID || got.State != state ||
+			!got.UpdatedAt.Equal(store.NotificationTime(at)) || got.UpdatedAt.Location() != time.UTC || got.UpdatedAt.Nanosecond()%1000 != 0 {
+			t.Fatalf("%s: held=%t keys match=%t state match=%t time match=%t", label, ok,
+				got.WorkspaceID == x.Workspace && got.TaskID == taskID && got.UserID == userID, got.State == state, got.UpdatedAt.Equal(store.NotificationTime(at)))
+		}
+	}
+	newTask := func() string {
+		t.Helper()
+		return createTask(t, st, x.Context, x.Workspace, core.TaskRunning, "")
+	}
+
+	t.Run("GetMissing", func(t *testing.T) {
+		taskID := newTask()
+		for range 2 {
+			if _, ok := get("missing row", x.Workspace, taskID, owner.ID); ok {
+				t.Fatal("missing row: held=true")
+			}
+		}
+		if rows := list("rows after reads", x.Workspace, taskID); len(rows) != 0 {
+			t.Fatalf("rows after reads: count=%d, want 0", len(rows))
+		}
+	})
+
+	t.Run("SetAndGet", func(t *testing.T) {
+		taskID := newTask()
+		first := taskSubscriptionTime(0)
+		saved := set("first set", taskID, owner.ID, store.TaskSubscriptionUnsubscribed, first)
+		want("first set reply", saved, true, taskID, owner.ID, store.TaskSubscriptionUnsubscribed, first)
+		got, ok := get("read after first set", x.Workspace, taskID, owner.ID)
+		want("read after first set", got, ok, taskID, owner.ID, store.TaskSubscriptionUnsubscribed, first)
+
+		second := taskSubscriptionTime(time.Minute)
+		saved = set("replacement", taskID, owner.ID, store.TaskSubscriptionSubscribed, second)
+		want("replacement reply", saved, true, taskID, owner.ID, store.TaskSubscriptionSubscribed, second)
+		got, ok = get("read after replacement", x.Workspace, taskID, owner.ID)
+		want("read after replacement", got, ok, taskID, owner.ID, store.TaskSubscriptionSubscribed, second)
+
+		// A refused write changes nothing.
+		for _, refused := range []struct{ label, workspaceID, taskID, userID, state string }{
+			{"unknown state", x.Workspace, taskID, owner.ID, "assigned_to_me"},
+			{"empty state", x.Workspace, taskID, owner.ID, ""},
+			{"blank workspace", "", taskID, owner.ID, store.TaskSubscriptionUnsubscribed},
+			{"blank task", x.Workspace, " ", owner.ID, store.TaskSubscriptionUnsubscribed},
+			{"padded user", x.Workspace, taskID, owner.ID + " ", store.TaskSubscriptionUnsubscribed},
+		} {
+			if _, err := st.SetTaskSubscription(ctx, refused.workspaceID, refused.taskID, refused.userID, refused.state, second.Add(time.Hour)); !errors.Is(err, store.ErrRefusal) {
+				t.Fatalf("%s: refused=%t", refused.label, errors.Is(err, store.ErrRefusal))
+			}
+		}
+		if _, err := st.SetTaskSubscription(ctx, x.Workspace, taskID, owner.ID, store.TaskSubscriptionUnsubscribed, time.Time{}); !errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("zero time: refused=%t", errors.Is(err, store.ErrRefusal))
+		}
+		if err := st.EnsureTaskSubscription(ctx, x.Workspace, taskID, "", true, second); !errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("ensure with a blank user: refused=%t", errors.Is(err, store.ErrRefusal))
+		}
+		if _, _, err := st.GetTaskSubscription(ctx, x.Workspace, taskID, ""); !errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("read with a blank user: refused=%t", errors.Is(err, store.ErrRefusal))
+		}
+		if _, err := st.ListTaskSubscriptions(ctx, x.Workspace, ""); !errors.Is(err, store.ErrRefusal) {
+			t.Fatalf("list with a blank task: refused=%t", errors.Is(err, store.ErrRefusal))
+		}
+		got, ok = get("read after refused writes", x.Workspace, taskID, owner.ID)
+		want("read after refused writes", got, ok, taskID, owner.ID, store.TaskSubscriptionSubscribed, second)
+		if rows := list("rows after refused writes", x.Workspace, taskID); len(rows) != 1 {
+			t.Fatalf("rows after refused writes: count=%d, want 1", len(rows))
+		}
+	})
+
+	t.Run("ListTask", func(t *testing.T) {
+		taskID := newTask()
+		otherTask := newTask()
+		foreignTask := core.NewTaskID()
+		if err := st.CreateTask(foreignCtx, core.Task{ID: foreignTask, Workspace: foreign, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + foreignTask, State: core.TaskRunning, CreatedAt: time.Now().UTC()}); err != nil {
+			t.Fatal("create the foreign task: unexpected error")
+		}
+		if rows := list("empty task", x.Workspace, taskID); len(rows) != 0 {
+			t.Fatalf("empty task: count=%d", len(rows))
+		}
+		at := taskSubscriptionTime(0)
+		set("owner unsubscribed", taskID, owner.ID, store.TaskSubscriptionUnsubscribed, at)
+		set("member subscribed", taskID, member.ID, store.TaskSubscriptionSubscribed, at)
+		set("other task", otherTask, owner.ID, store.TaskSubscriptionSubscribed, at)
+		if _, err := st.SetTaskSubscription(foreignCtx, foreign, foreignTask, owner.ID, store.TaskSubscriptionSubscribed, at); err != nil {
+			t.Fatal("foreign set: unexpected error")
+		}
+
+		rows := list("task rows", x.Workspace, taskID)
+		if len(rows) != 2 {
+			t.Fatalf("task rows: count=%d, want 2", len(rows))
+		}
+		states := map[string]string{}
+		for _, row := range rows {
+			if row.WorkspaceID != x.Workspace || row.TaskID != taskID {
+				t.Fatal("task rows: a row of another workspace or task is listed")
+			}
+			states[row.UserID] = row.State
+		}
+		if states[owner.ID] != store.TaskSubscriptionUnsubscribed || states[member.ID] != store.TaskSubscriptionSubscribed {
+			t.Fatalf("task rows: owner unsubscribed=%t member subscribed=%t", states[owner.ID] == store.TaskSubscriptionUnsubscribed, states[member.ID] == store.TaskSubscriptionSubscribed)
+		}
+		if other := list("other task rows", x.Workspace, otherTask); len(other) != 1 || other[0].UserID != owner.ID || other[0].State != store.TaskSubscriptionSubscribed {
+			t.Fatalf("other task rows: count=%d", len(other))
+		}
+		// The same task ID under another workspace, and a foreign task under
+		// this workspace, read nothing.
+		if crossed := list("task under the foreign workspace", foreign, taskID); len(crossed) != 0 {
+			t.Fatalf("task under the foreign workspace: count=%d", len(crossed))
+		}
+		if crossed := list("foreign task under this workspace", x.Workspace, foreignTask); len(crossed) != 0 {
+			t.Fatalf("foreign task under this workspace: count=%d", len(crossed))
+		}
+		if _, ok := get("owner on the foreign workspace key", foreign, taskID, owner.ID); ok {
+			t.Fatal("owner on the foreign workspace key: held=true")
+		}
+		foreignRows, err := st.ListTaskSubscriptions(foreignCtx, foreign, foreignTask)
+		noNotificationError(t, "foreign rows", err)
+		if len(foreignRows) != 1 || foreignRows[0].WorkspaceID != foreign || foreignRows[0].UserID != owner.ID {
+			t.Fatalf("foreign rows: count=%d", len(foreignRows))
+		}
+		// One person's row is not another's.
+		if got, ok := get("member row", x.Workspace, taskID, member.ID); !ok || got.State != store.TaskSubscriptionSubscribed {
+			t.Fatalf("member row: held=%t", ok)
+		}
+		if _, ok := get("member on the other task", x.Workspace, otherTask, member.ID); ok {
+			t.Fatal("member on the other task: held=true")
+		}
+	})
+
+	t.Run("EnsureAbsent", func(t *testing.T) {
+		for _, override := range []bool{false, true} {
+			taskID := newTask()
+			at := taskSubscriptionTime(0)
+			ensure("ensure on an absent row", taskID, owner.ID, override, at)
+			got, ok := get("read after ensure", x.Workspace, taskID, owner.ID)
+			want(fmt.Sprintf("ensure on an absent row (override=%t)", override), got, ok, taskID, owner.ID, store.TaskSubscriptionSubscribed, at)
+			if rows := list("rows after ensure", x.Workspace, taskID); len(rows) != 1 {
+				t.Fatalf("rows after ensure (override=%t): count=%d", override, len(rows))
+			}
+		}
+	})
+
+	t.Run("EnsurePreservesUnsubscribe", func(t *testing.T) {
+		taskID := newTask()
+		at := taskSubscriptionTime(0)
+		set("explicit unsubscribe", taskID, owner.ID, store.TaskSubscriptionUnsubscribed, at)
+		ensure("ensure without override", taskID, owner.ID, false, at.Add(time.Hour))
+		got, ok := get("read after ensure without override", x.Workspace, taskID, owner.ID)
+		want("ensure without override", got, ok, taskID, owner.ID, store.TaskSubscriptionUnsubscribed, at)
+	})
+
+	t.Run("EnsureOverridesUnsubscribe", func(t *testing.T) {
+		taskID := newTask()
+		at := taskSubscriptionTime(0)
+		set("explicit unsubscribe", taskID, owner.ID, store.TaskSubscriptionUnsubscribed, at)
+		later := at.Add(time.Hour)
+		ensure("ensure with override", taskID, owner.ID, true, later)
+		got, ok := get("read after ensure with override", x.Workspace, taskID, owner.ID)
+		want("ensure with override", got, ok, taskID, owner.ID, store.TaskSubscriptionSubscribed, later)
+	})
+
+	t.Run("EnsureSubscribedNoop", func(t *testing.T) {
+		taskID := newTask()
+		at := taskSubscriptionTime(0)
+		set("explicit subscribe", taskID, owner.ID, store.TaskSubscriptionSubscribed, at)
+		for _, override := range []bool{false, true} {
+			ensure("ensure on a subscribed row", taskID, owner.ID, override, at.Add(time.Hour))
+			got, ok := get("read after ensure on a subscribed row", x.Workspace, taskID, owner.ID)
+			want(fmt.Sprintf("ensure on a subscribed row (override=%t)", override), got, ok, taskID, owner.ID, store.TaskSubscriptionSubscribed, at)
+		}
+		if rows := list("rows after ensures", x.Workspace, taskID); len(rows) != 1 {
+			t.Fatalf("rows after ensures: count=%d", len(rows))
+		}
+	})
+
+	t.Run("ConcurrentEnsureAndSet", func(t *testing.T) {
+		taskID := newTask()
+		const writers = 8
+		var (
+			wg     sync.WaitGroup
+			mu     sync.Mutex
+			failed int
+		)
+		for i := range writers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				at := taskSubscriptionTime(time.Duration(i) * time.Second)
+				var err error
+				switch i % 3 {
+				case 0:
+					err = st.EnsureTaskSubscription(ctx, x.Workspace, taskID, owner.ID, false, at)
+				case 1:
+					err = st.EnsureTaskSubscription(ctx, x.Workspace, taskID, owner.ID, true, at)
+				default:
+					_, err = st.SetTaskSubscription(ctx, x.Workspace, taskID, owner.ID, store.TaskSubscriptionUnsubscribed, at)
+				}
+				if err != nil {
+					mu.Lock()
+					failed++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if failed != 0 {
+			t.Fatalf("concurrent writers: %d of %d failed", failed, writers)
+		}
+		rows := list("rows after concurrent writers", x.Workspace, taskID)
+		if len(rows) != 1 || rows[0].UserID != owner.ID {
+			t.Fatalf("rows after concurrent writers: count=%d, want 1", len(rows))
+		}
+		if rows[0].State != store.TaskSubscriptionSubscribed && rows[0].State != store.TaskSubscriptionUnsubscribed {
+			t.Fatal("rows after concurrent writers: the state is outside the closed set")
+		}
+	})
 }

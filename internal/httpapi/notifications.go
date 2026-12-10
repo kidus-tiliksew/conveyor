@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -143,6 +144,128 @@ func parseNotificationIfMatch(value string) (int64, error) {
 		return 0, malformed
 	}
 	return version, nil
+}
+
+// maxTaskSubscriptionBody bounds a task subscription PUT, as the preference
+// route does.
+const maxTaskSubscriptionBody = maxNotificationPreferenceBody
+
+// taskSubscriptionJSON is the GET and PUT /v1/tasks/{id}/subscription
+// response (component-operator-notifications, Public surfaces). state is
+// null when the caller holds no explicit row.
+type taskSubscriptionJSON struct {
+	TaskID         string  `json:"task_id"`
+	State          *string `json:"state"`
+	EffectiveScope string  `json:"effective_scope"`
+	Subscribed     bool    `json:"subscribed"`
+}
+
+// getTaskSubscription serves GET /v1/tasks/{id}/subscription in the
+// workspace class with view_workspace. It reads only the credential owner's
+// row for the task in the resolved workspace, and no path, query, or body
+// value names another person. It answers 404 for a task outside the
+// workspace and works whether or not outbound mail is configured
+// (req-operator-notifications AC-5.1; component-operator-notifications
+// invariants 11 and 16).
+func (s *Server) getTaskSubscription(w http.ResponseWriter, r *http.Request) {
+	if s.Notifications == nil {
+		http.Error(w, "Task subscriptions are not available on this server.", http.StatusNotFound)
+		return
+	}
+	taskID := chi.URLParam(r, "id")
+	workspaceID, ok := s.requireWorkspaceTask(w, r, taskID)
+	if !ok {
+		return
+	}
+	credential, _ := store.CredentialFromContext(r.Context())
+	subscription, held, err := s.Notifications.GetTaskSubscription(r.Context(), workspaceID, taskID, credential.OwnerUserID)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	s.writeTaskSubscription(w, r, workspaceID, taskID, credential.OwnerUserID, subscription, held)
+}
+
+// putTaskSubscription serves PUT /v1/tasks/{id}/subscription. It accepts a
+// dashboard session with its mutation proof, or a personal access token, of
+// a member with view_workspace. The body is the closed object
+// {"state": "subscribed" | "unsubscribed"}. A body over 64 KiB answers 413,
+// any other refused body answers 422 validation_failed, and a task outside
+// the workspace answers 404, each with no write. A success records the
+// caller's explicit state and answers the GET view
+// (req-operator-notifications AC-5.1; component-operator-notifications
+// invariants 11 and 16).
+func (s *Server) putTaskSubscription(w http.ResponseWriter, r *http.Request) {
+	if s.Notifications == nil {
+		http.Error(w, "Task subscriptions are not available on this server.", http.StatusNotFound)
+		return
+	}
+	var body json.RawMessage
+	err := decodeStrictBoundedJSON(w, r, maxTaskSubscriptionBody, &body)
+	if errors.Is(err, errBodyTooLarge) {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "body_too_large", "message": "The task subscription body must be 64 KiB or less."})
+		return
+	}
+	if err != nil {
+		writeNotificationValidation(w, &notifications.ValidationError{Field: "body", Message: "must be one JSON object"})
+		return
+	}
+	state, err := notifications.ParseTaskSubscriptionState(body)
+	var refused *notifications.ValidationError
+	if errors.As(err, &refused) {
+		writeNotificationValidation(w, refused)
+		return
+	}
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	taskID := chi.URLParam(r, "id")
+	workspaceID, ok := s.requireWorkspaceTask(w, r, taskID)
+	if !ok {
+		return
+	}
+	credential, _ := store.CredentialFromContext(r.Context())
+	subscription, err := s.Notifications.SetTaskSubscription(r.Context(), workspaceID, taskID, credential.OwnerUserID, state, time.Now())
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	s.writeTaskSubscription(w, r, workspaceID, taskID, credential.OwnerUserID, subscription, true)
+}
+
+// requireWorkspaceTask answers 404 unless taskID names a task of the
+// resolved workspace, and returns that workspace. The task's own workspace
+// is compared, so a task of another workspace is not found on every backend.
+func (s *Server) requireWorkspaceTask(w http.ResponseWriter, r *http.Request, taskID string) (string, bool) {
+	workspaceID, scoped := store.WorkspaceFromContext(r.Context())
+	task, err := s.Store.GetTask(r.Context(), taskID)
+	if err == nil && (!scoped || task.Workspace != workspaceID) {
+		err = store.ErrNotFound
+	}
+	if err != nil {
+		writeTaskReadFailure(w, r, err)
+		return "", false
+	}
+	return workspaceID, true
+}
+
+// writeTaskSubscription reads the caller's effective task scope and answers
+// 200 with the subscription view.
+func (s *Server) writeTaskSubscription(w http.ResponseWriter, r *http.Request, workspaceID, taskID, userID string, subscription store.TaskSubscription, held bool) {
+	prefs, err := s.Notifications.GetNotificationPreferences(r.Context(), userID)
+	if err != nil {
+		writeStoreFailure(w, r, err)
+		return
+	}
+	view := notifications.BuildSubscriptionView(taskID, subscription, held, prefs, workspaceID)
+	body := taskSubscriptionJSON{TaskID: view.TaskID, EffectiveScope: view.EffectiveScope, Subscribed: view.Subscribed}
+	if view.State != "" {
+		state := view.State
+		body.State = &state
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, body)
 }
 
 // notificationCategoriesJSON keeps the five categories in display order.

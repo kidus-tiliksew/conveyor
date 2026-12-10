@@ -28,7 +28,7 @@ import (
 )
 
 // notifyStore is a counting routing store: one operator, "op", in the
-// workspace "test", with no saved preferences.
+// workspace "test". With no prefs set, "op" reads interimOperatorPrefs.
 type notifyStore struct {
 	mu      sync.Mutex
 	calls   int
@@ -51,9 +51,40 @@ func (n *notifyStore) hit() {
 	n.mu.Unlock()
 }
 
+// interimOperatorPrefs is the saved set "op" reads when a test sets no
+// prefs: the operator's role defaults with the all task scope.
+//
+// Temporary until the routing task 261210-9663d9 lands: the unsaved task
+// scope is subscribed (req-operator-notifications AC-1.2), and routing still
+// filters subscribed by the assignee, so an unsaved "op" would receive a task
+// category only for a task assigned to "op". The hooks under test open
+// occurrences on tasks of any assignee.
+var interimOperatorPrefs = store.NotificationPreferences{
+	Version: 1, Categories: notifications.DefaultCategories(true, true), DefaultTaskScope: notifications.ScopeAll,
+	DigestCadence: notifications.CadenceDaily, DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{},
+}
+
 func (n *notifyStore) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
 	n.hit()
+	if n.prefs.Version == 0 {
+		return interimOperatorPrefs, nil
+	}
 	return n.prefs, nil
+}
+
+// The four task subscription methods complete NotificationStore. Routing
+// reads none of them until the routing task 261210-9663d9 lands.
+func (n *notifyStore) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
+	return store.TaskSubscription{}, false, errors.New("not used")
+}
+func (n *notifyStore) ListTaskSubscriptions(context.Context, string, string) ([]store.TaskSubscription, error) {
+	return nil, errors.New("not used")
+}
+func (n *notifyStore) SetTaskSubscription(context.Context, string, string, string, string, time.Time) (store.TaskSubscription, error) {
+	return store.TaskSubscription{}, errors.New("not used")
+}
+func (n *notifyStore) EnsureTaskSubscription(context.Context, string, string, string, bool, time.Time) error {
+	return errors.New("not used")
 }
 func (n *notifyStore) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
 	return store.NotificationPreferences{}, errors.New("not used")
@@ -429,9 +460,11 @@ func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
 // A hold opens while the task is assigned to "op". Before the hook reads the
 // task, after the lock is released, an assignment to "other" commits. The
 // hook still applies the assignee as committed at the hold's own opening
-// event, so "op", who chose assigned_to_me, is notified (review finding 2,
+// event, so "op", who chose subscribed, is notified (review finding 2,
 // round 2; approved plan, item 4: "apply `assigned_to_me` only to task
-// categories, using the assignee on the triggering occurrence").
+// categories, using the assignee on the triggering occurrence"). The
+// subscribed scope replaced assigned_to_me, and routing filters it by the
+// assignee until the routing task 261210-9663d9 lands.
 func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 	ctx, st, task, d := approvedMergeFixture(t, "acme/app")
 	for _, user := range []string{"op", "other"} {
@@ -454,7 +487,7 @@ func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 		return github.CheckStatus{Checks: []github.Check{{Name: "e2e", State: github.CheckFailed}}}, nil
 	}
 	routing, jobs := &notifyStore{}, &jobRecorder{}
-	routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: notifications.ScopeAssignedToMe}
+	routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: notifications.ScopeSubscribed}
 	d.Notifications = notificationService(st, routing, jobs)
 	readTask := d.Notifications.Tasks
 	reassigned, reads := false, 0

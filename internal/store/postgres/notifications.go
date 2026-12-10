@@ -170,6 +170,83 @@ func (s *Store) ListNotificationRecipients(ctx context.Context, workspaceID stri
 	return recipients, nil
 }
 
+// GetTaskSubscription implements store.NotificationStore. A person with no
+// row reads false and nothing is written.
+func (s *Store) GetTaskSubscription(ctx context.Context, workspaceID, taskID, userID string) (store.TaskSubscription, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "GetTaskSubscription")
+	if err := store.RequireTaskSubscriptionKey(workspaceID, taskID, userID); err != nil {
+		return store.TaskSubscription{}, false, err
+	}
+	row, err := s.queries.GetTaskSubscription(ctx, db.GetTaskSubscriptionParams{WorkspaceID: workspaceID, TaskID: taskID, UserID: userID})
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, pgx.ErrNoRows) {
+		return store.TaskSubscription{}, false, nil
+	}
+	if err != nil {
+		return store.TaskSubscription{}, false, translateBackendConflict(err)
+	}
+	return taskSubscriptionFromDB(row), true, nil
+}
+
+// ListTaskSubscriptions implements store.NotificationStore: every explicit
+// row of one task, both states, ordered by user ID.
+func (s *Store) ListTaskSubscriptions(ctx context.Context, workspaceID, taskID string) ([]store.TaskSubscription, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskSubscriptions")
+	if err := store.RequireTaskSubscriptionTaskKey(workspaceID, taskID); err != nil {
+		return nil, err
+	}
+	rows, err := s.queries.ListTaskSubscriptions(ctx, db.ListTaskSubscriptionsParams{WorkspaceID: workspaceID, TaskID: taskID})
+	if err != nil {
+		return nil, translateBackendConflict(err)
+	}
+	var subscriptions []store.TaskSubscription
+	for _, row := range rows {
+		subscriptions = append(subscriptions, taskSubscriptionFromDB(row))
+	}
+	return subscriptions, nil
+}
+
+// SetTaskSubscription implements store.NotificationStore with one upsert.
+func (s *Store) SetTaskSubscription(ctx context.Context, workspaceID, taskID, userID, state string, at time.Time) (store.TaskSubscription, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetTaskSubscription")
+	prepared, err := store.PrepareTaskSubscription(workspaceID, taskID, userID, state, at)
+	if err != nil {
+		return store.TaskSubscription{}, err
+	}
+	row, err := s.queries.SetTaskSubscription(ctx, db.SetTaskSubscriptionParams{
+		WorkspaceID: prepared.WorkspaceID, TaskID: prepared.TaskID, UserID: prepared.UserID,
+		State: prepared.State, UpdatedAt: timestamp(prepared.UpdatedAt),
+	})
+	if err != nil {
+		return store.TaskSubscription{}, translateBackendConflict(err)
+	}
+	return taskSubscriptionFromDB(row), nil
+}
+
+// EnsureTaskSubscription implements store.NotificationStore with one
+// conditional upsert, so the check of an existing row and the write are one
+// atomic statement.
+func (s *Store) EnsureTaskSubscription(ctx context.Context, workspaceID, taskID, userID string, overrideUnsubscribed bool, at time.Time) error {
+	ctx = dbmetrics.WithReadLabel(ctx, "EnsureTaskSubscription")
+	prepared, err := store.PrepareTaskSubscription(workspaceID, taskID, userID, store.TaskSubscriptionSubscribed, at)
+	if err != nil {
+		return err
+	}
+	if err := s.queries.EnsureTaskSubscription(ctx, db.EnsureTaskSubscriptionParams{
+		WorkspaceID: prepared.WorkspaceID, TaskID: prepared.TaskID, UserID: prepared.UserID,
+		UpdatedAt: timestamp(prepared.UpdatedAt), OverrideUnsubscribed: overrideUnsubscribed,
+	}); err != nil {
+		return translateBackendConflict(err)
+	}
+	return nil
+}
+
+func taskSubscriptionFromDB(row db.TaskSubscription) store.TaskSubscription {
+	return store.TaskSubscription{
+		WorkspaceID: row.WorkspaceID, TaskID: row.TaskID, UserID: row.UserID,
+		State: row.State, UpdatedAt: store.NotificationTime(row.UpdatedAt.Time),
+	}
+}
+
 func notificationPreferencesFromDB(row db.UserNotificationPreference) (store.NotificationPreferences, error) {
 	if row.Version == 0 {
 		return store.NotificationPreferences{}, nil

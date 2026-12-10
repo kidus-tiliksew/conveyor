@@ -127,6 +127,25 @@ func (f *fakeStore) ListNotificationRecipients(_ context.Context, workspaceID st
 	return out, nil
 }
 
+// The four task subscription methods complete NotificationStore. Routing in
+// this package reads none of them until the routing task 261210-9663d9
+// lands, so each one fails if a test reaches it.
+func (f *fakeStore) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
+	return store.TaskSubscription{}, false, errors.New("not used")
+}
+
+func (f *fakeStore) ListTaskSubscriptions(context.Context, string, string) ([]store.TaskSubscription, error) {
+	return nil, errors.New("not used")
+}
+
+func (f *fakeStore) SetTaskSubscription(context.Context, string, string, string, string, time.Time) (store.TaskSubscription, error) {
+	return store.TaskSubscription{}, errors.New("not used")
+}
+
+func (f *fakeStore) EnsureTaskSubscription(context.Context, string, string, string, bool, time.Time) error {
+	return errors.New("not used")
+}
+
 func (f *fakeStore) GetCallerIdentity(_ context.Context, userID, workspaceID string) (core.CallerIdentity, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -224,6 +243,18 @@ func taskApproval(workspace string) Event {
 		SubjectType: SubjectTask, SubjectID: "t1", Title: "Add a thing", Summary: "A plan waits for your approval.", TargetPath: TaskPath(workspace, "t1")}
 }
 
+// assignedTo returns e with user as the task's assignee.
+//
+// Temporary until the routing task 261210-9663d9 lands: the unsaved task
+// scope is subscribed (req-operator-notifications AC-1.2), and routing still
+// filters subscribed by the assignee, so an unsaved person receives a task
+// category only for a task assigned to that person. Tests of other rules use
+// it to keep the event in scope.
+func assignedTo(e Event, user string) Event {
+	e.TaskAssignee = user
+	return e
+}
+
 func savedPrefs(mode map[string]string, scope string, overrides map[string]string) store.NotificationPreferences {
 	return store.NotificationPreferences{Version: 1, Categories: mode, DefaultTaskScope: scope, DigestCadence: CadenceHourly, DigestUTCHour: 0, WorkspaceTaskScopes: overrides}
 }
@@ -244,7 +275,11 @@ func TestNotifyRoutingTable(t *testing.T) {
 		immediate int
 		digest    int
 	}{
-		{"unsaved operator gets an immediate approval", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return taskApproval("ws") }, 1, 0},
+		{"unsaved operator gets an immediate approval of an assigned task", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return assignedTo(taskApproval("ws"), "op") }, 1, 0},
+		// Temporary until the routing task 261210-9663d9 lands: the unsaved
+		// subscribed scope filters by the assignee.
+		{"unsaved operator gets no approval of a task of another person", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return assignedTo(taskApproval("ws"), "other") }, 0, 0},
+		{"unsaved operator gets no approval of an unassigned task", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return taskApproval("ws") }, 0, 0},
 		{"unsaved viewer gets nothing", func(st *fakeStore) { st.member("ws", "v", "v@example.test", core.WorkspaceRoleViewer) }, func() Event { return taskApproval("ws") }, 0, 0},
 		{"unsaved operator gets feedback in the digest", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
 			return FeedbackReportEvent("ws", "rpt-1", false)
@@ -268,21 +303,23 @@ func TestNotifyRoutingTable(t *testing.T) {
 			return e
 		}, 0, 0},
 		{"another actor does not suppress", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
-			e := taskApproval("ws")
+			e := assignedTo(taskApproval("ws"), "op")
 			e.ActorUserID = "someone-else"
 			return e
 		}, 1, 0},
-		{"assigned_to_me drops a task of another assignee", func(st *fakeStore) {
+		// Temporary until the routing task 261210-9663d9 lands: subscribed
+		// filters by the assignee.
+		{"subscribed drops a task of another assignee", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
-			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
 		}, func() Event {
 			e := taskApproval("ws")
 			e.TaskAssignee = "other"
 			return e
 		}, 0, 0},
-		{"assigned_to_me keeps the person's own task", func(st *fakeStore) {
+		{"subscribed keeps the person's own task", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
-			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
 		}, func() Event {
 			e := taskApproval("ws")
 			e.TaskAssignee = "op"
@@ -290,18 +327,18 @@ func TestNotifyRoutingTable(t *testing.T) {
 		}, 1, 0},
 		{"a workspace override to all beats the default scope", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
-			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, map[string]string{"ws": ScopeAll})
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, map[string]string{"ws": ScopeAll})
 		}, func() Event { return taskApproval("ws") }, 1, 0},
-		{"assigned_to_me never filters a proposal", func(st *fakeStore) {
+		{"subscribed never filters a proposal", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
-			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
 		}, func() Event {
 			e, _ := DecisionProposalEvent("ws", core.Decision{ID: "DEC-9", Status: core.DecisionProposed}, "")
 			return e
 		}, 1, 0},
-		{"assigned_to_me never filters feedback", func(st *fakeStore) {
+		{"subscribed never filters feedback", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
-			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
 		}, func() Event { return FeedbackReportEvent("ws", "rpt-2", true) }, 1, 0},
 		{"a deactivated account is not routed", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
@@ -358,7 +395,7 @@ func TestNotifyImmediateEmailJob(t *testing.T) {
 	st, q := newFakeStore(), &fakeQueue{}
 	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 	service, _ := newTestService(st, q)
-	event := taskApproval("ws")
+	event := assignedTo(taskApproval("ws"), "op")
 	service.Notify(t.Context(), event)
 	service.Notify(t.Context(), event)
 	jobs := q.ofKind("email_send")
@@ -418,6 +455,11 @@ func TestNotifyFailuresAreLoggedAndIsolated(t *testing.T) {
 	st, q := newFakeStore(), &fakeQueue{err: errors.New("queue down")}
 	st.member("ws", "a", "a@example.test", core.WorkspaceRoleOperator)
 	st.member("ws", "b", "b@example.test", core.WorkspaceRoleOperator)
+	// Both people save the all scope, so each one receives the unassigned
+	// task's approval (temporary until the routing task 261210-9663d9
+	// lands; see assignedTo).
+	st.prefs["a"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	st.prefs["b"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
 	service, logs := newTestService(st, q)
 	service.Notify(t.Context(), taskApproval("ws"))
 	if len(*logs) != 2 {

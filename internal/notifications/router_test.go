@@ -361,7 +361,9 @@ func TestWatchTasksActorAndAssignee(t *testing.T) {
 		t.Fatalf("the person who made the opening write was notified")
 	}
 	service, q, tasks = newWatchFixture(t)
-	service.Store.(*fakeStore).prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAssignedToMe, nil)
+	// Temporary until the routing task 261210-9663d9 lands: subscribed
+	// filters by the assignee.
+	service.Store.(*fakeStore).prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
 	after.Occurrence = "event-6"
 	tasks.after["t1"] = after
 	ctx, done = service.WatchTasks(t.Context(), "t1")
@@ -370,7 +372,7 @@ func TestWatchTasksActorAndAssignee(t *testing.T) {
 		core.Event{TaskID: "t1", ID: 7, Kind: "y", ActorID: "user:op", ActorRole: core.ActorHuman})
 	done(nil)
 	if len(q.jobs) != 1 {
-		t.Fatalf("the assignee with assigned_to_me was not notified of the task's own reason")
+		t.Fatalf("the assignee with subscribed was not notified of the task's own reason")
 	}
 }
 
@@ -393,6 +395,10 @@ func TestWatchTasksNestedWatchNotifiesOnce(t *testing.T) {
 func TestWatchTasksDependentsFromTheWriteResult(t *testing.T) {
 	service, q, tasks := newWatchFixture(t)
 	service.Store.(*fakeStore).member("ws", "other", "other@example.test", core.WorkspaceRoleOperator)
+	// "other" saves the all scope, so the unassigned dependent is in scope
+	// (temporary until the routing task 261210-9663d9 lands: the unsaved
+	// subscribed scope filters by the assignee until then).
+	service.Store.(*fakeStore).prefs["other"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
 	tasks.after["blocker"] = TaskState{Workspace: "ws", State: core.TaskClosed, Reason: "terminal"}
 	tasks.after["dep"] = TaskState{Workspace: "ws", State: core.TaskQueued, Reason: "dependency_unsatisfiable", Title: "Dependent", Occurrence: "event-21"}
 	tasks.after["unrelated"] = TaskState{Workspace: "ws", State: core.TaskQueued, Reason: "queued"}
@@ -706,8 +712,10 @@ func TestStalledStandsTable(t *testing.T) {
 // gap, as your decision. For a stall from repeated failed claims only, the
 // "assigned to me" filter uses the assignee read right after the failure is
 // saved."). A reassignment that lands between the failure write and that
-// read moves the notice to the new assignee for a person with
-// assigned_to_me, and a person with all is notified either way.
+// read moves the notice to the new assignee for a person with subscribed,
+// and a person with all is notified either way. The subscribed case is
+// temporary until the routing task 261210-9663d9 lands: subscribed filters by
+// the assignee until then.
 func TestClaimFailureStallAssigneeIsReadAfterTheFailure(t *testing.T) {
 	record := core.WorkOrderClaimFailure{WorkOrderID: "o1", FirstFailedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)}
 	occurrence := ClaimFailureOccurrence(record)
@@ -717,7 +725,7 @@ func TestClaimFailureStallAssigneeIsReadAfterTheFailure(t *testing.T) {
 		wantA bool
 		wantB bool
 	}{
-		{"assigned_to_me", ScopeAssignedToMe, false, true},
+		{"subscribed", ScopeSubscribed, false, true},
 		{"all", ScopeAll, true, true},
 	}
 	for _, c := range cases {

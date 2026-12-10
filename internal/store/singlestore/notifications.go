@@ -22,7 +22,7 @@ const (
 	// The row and its lock share one partition, so the next holder reads the
 	// previous holder's committed write. Every required column holds a valid
 	// placeholder. A rolled back write removes the row again.
-	notificationPreferenceReserve = `INSERT INTO user_notification_preferences (user_id, version, categories_json, default_task_scope, digest_cadence, digest_utc_hour, workspace_task_scopes_json, updated_at) VALUES (?, 0, '{}', 'all', 'daily', 9, '{}', ?) ON DUPLICATE KEY UPDATE user_id=user_id`
+	notificationPreferenceReserve = `INSERT INTO user_notification_preferences (user_id, version, categories_json, default_task_scope, digest_cadence, digest_utc_hour, workspace_task_scopes_json, updated_at) VALUES (?, 0, '{}', 'subscribed', 'daily', 9, '{}', ?) ON DUPLICATE KEY UPDATE user_id=user_id`
 	notificationPreferenceUpdate  = `UPDATE user_notification_preferences SET version=?, categories_json=?, default_task_scope=?, digest_cadence=?, digest_utc_hour=?, workspace_task_scopes_json=?, updated_at=? WHERE user_id=? AND version=?`
 
 	notificationDigestColumns = `id, user_id, workspace_id, category, source_event_key, subject_type, subject_id, title, summary, target_path, created_at, deliver_after, delivered_at`
@@ -43,6 +43,23 @@ const (
 	notificationDigestMark          = `UPDATE notification_digest_entries SET delivered_at=? WHERE user_id=? AND id=? AND delivered_at IS NULL`
 
 	notificationRecipients = `SELECT b.user_id, u.email, b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id WHERE b.workspace_id=? AND u.status='active' ORDER BY b.user_id`
+
+	// The task subscription statements name the workspace and task, so each
+	// runs on the task's partition (component-operator-notifications,
+	// Public surfaces: task_subscriptions).
+	taskSubscriptionColumns = `workspace_id, task_id, user_id, state, updated_at`
+	taskSubscriptionGet     = `SELECT ` + taskSubscriptionColumns + ` FROM task_subscriptions WHERE workspace_id=? AND task_id=? AND user_id=?`
+	taskSubscriptionList    = `SELECT ` + taskSubscriptionColumns + ` FROM task_subscriptions WHERE workspace_id=? AND task_id=? ORDER BY user_id`
+	// taskSubscriptionSet records the explicit state in one upsert.
+	taskSubscriptionSet = `INSERT INTO task_subscriptions (` + taskSubscriptionColumns + `) VALUES (?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE state=VALUES(state), updated_at=VALUES(updated_at)`
+	// taskSubscriptionEnsureKeep inserts subscribed when no row exists and
+	// leaves an existing row as it is.
+	taskSubscriptionEnsureKeep = `INSERT INTO task_subscriptions (` + taskSubscriptionColumns + `) VALUES (?, ?, ?, 'subscribed', ?) ON DUPLICATE KEY UPDATE user_id=user_id`
+	// taskSubscriptionEnsureOverride also turns an unsubscribed row into
+	// subscribed. The update time changes only for that row, and its
+	// assignment comes first, so it reads the state before the change
+	// whether the server applies assignments in order or all at once.
+	taskSubscriptionEnsureOverride = `INSERT INTO task_subscriptions (` + taskSubscriptionColumns + `) VALUES (?, ?, ?, 'subscribed', ?) ON DUPLICATE KEY UPDATE updated_at=IF(state='unsubscribed', VALUES(updated_at), updated_at), state='subscribed'`
 )
 
 // GetNotificationPreferences implements store.NotificationStore. No row, and
@@ -305,6 +322,92 @@ func (s *Store) ListNotificationRecipients(ctx context.Context, workspaceID stri
 	}
 	slices.SortStableFunc(recipients, func(a, b store.NotificationRecipient) int { return strings.Compare(a.UserID, b.UserID) })
 	return recipients, nil
+}
+
+// GetTaskSubscription implements store.NotificationStore. A person with no
+// row reads false and nothing is written.
+func (s *Store) GetTaskSubscription(ctx context.Context, workspaceID, taskID, userID string) (store.TaskSubscription, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "GetTaskSubscription")
+	if err := store.RequireTaskSubscriptionKey(workspaceID, taskID, userID); err != nil {
+		return store.TaskSubscription{}, false, err
+	}
+	subscription, err := scanTaskSubscription(backendRow(ctx, s.db, taskSubscriptionGet, workspaceID, taskID, userID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.TaskSubscription{}, false, nil
+	}
+	if err != nil {
+		return store.TaskSubscription{}, false, translateBackendConflict(err)
+	}
+	return subscription, true, nil
+}
+
+// ListTaskSubscriptions implements store.NotificationStore: every explicit
+// row of one task, both states, ordered by user ID.
+func (s *Store) ListTaskSubscriptions(ctx context.Context, workspaceID, taskID string) ([]store.TaskSubscription, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListTaskSubscriptions")
+	if err := store.RequireTaskSubscriptionTaskKey(workspaceID, taskID); err != nil {
+		return nil, err
+	}
+	rows, err := backendRows(ctx, s.db, taskSubscriptionList, workspaceID, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var subscriptions []store.TaskSubscription
+	for rows.Next() {
+		subscription, err := scanTaskSubscription(rows)
+		if err != nil {
+			return nil, err
+		}
+		subscriptions = append(subscriptions, subscription)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(subscriptions, func(a, b store.TaskSubscription) int { return strings.Compare(a.UserID, b.UserID) })
+	return subscriptions, nil
+}
+
+// SetTaskSubscription implements store.NotificationStore with one upsert on
+// the task's partition.
+func (s *Store) SetTaskSubscription(ctx context.Context, workspaceID, taskID, userID, state string, at time.Time) (store.TaskSubscription, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "SetTaskSubscription")
+	prepared, err := store.PrepareTaskSubscription(workspaceID, taskID, userID, state, at)
+	if err != nil {
+		return store.TaskSubscription{}, err
+	}
+	if _, err := backendExec(ctx, s.db, taskSubscriptionSet, prepared.WorkspaceID, prepared.TaskID, prepared.UserID, prepared.State, prepared.UpdatedAt); err != nil {
+		return store.TaskSubscription{}, err
+	}
+	return prepared, nil
+}
+
+// EnsureTaskSubscription implements store.NotificationStore with one
+// conditional upsert on the task's partition, so the check of an existing
+// row and the write are one atomic statement.
+func (s *Store) EnsureTaskSubscription(ctx context.Context, workspaceID, taskID, userID string, overrideUnsubscribed bool, at time.Time) error {
+	ctx = dbmetrics.WithReadLabel(ctx, "EnsureTaskSubscription")
+	prepared, err := store.PrepareTaskSubscription(workspaceID, taskID, userID, store.TaskSubscriptionSubscribed, at)
+	if err != nil {
+		return err
+	}
+	statement := taskSubscriptionEnsureKeep
+	if overrideUnsubscribed {
+		statement = taskSubscriptionEnsureOverride
+	}
+	if _, err := backendExec(ctx, s.db, statement, prepared.WorkspaceID, prepared.TaskID, prepared.UserID, prepared.UpdatedAt); err != nil {
+		return err
+	}
+	return nil
+}
+
+func scanTaskSubscription(row interface{ Scan(...any) error }) (store.TaskSubscription, error) {
+	var subscription store.TaskSubscription
+	if err := row.Scan(&subscription.WorkspaceID, &subscription.TaskID, &subscription.UserID, &subscription.State, &subscription.UpdatedAt); err != nil {
+		return store.TaskSubscription{}, err
+	}
+	subscription.UpdatedAt = store.NotificationTime(subscription.UpdatedAt)
+	return subscription, nil
 }
 
 // scanNotificationPreferences reads one row. No row, and the reserved
