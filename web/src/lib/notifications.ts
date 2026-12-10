@@ -5,7 +5,14 @@
 // carries no workspace. The requests live in api.ts with the rest of the
 // contract layer (component-web-dashboard invariant 9).
 
-export { fetchNotificationPreferences, NotificationPreferencesError, saveNotificationPreferences } from './api'
+export {
+  fetchNotificationPreferences,
+  fetchTaskSubscription,
+  NotificationPreferencesError,
+  saveNotificationPreferences,
+  setTaskSubscription,
+  TaskSubscriptionError,
+} from './api'
 
 export const notificationCategoryKeys = ['approvals', 'failures', 'proposals', 'feedback', 'completions'] as const
 export type NotificationCategory = (typeof notificationCategoryKeys)[number]
@@ -13,7 +20,7 @@ export type NotificationCategory = (typeof notificationCategoryKeys)[number]
 export const notificationModes = ['off', 'immediate', 'digest'] as const
 export type NotificationMode = (typeof notificationModes)[number]
 
-export const notificationTaskScopes = ['all', 'assigned_to_me'] as const
+export const notificationTaskScopes = ['all', 'subscribed'] as const
 export type NotificationTaskScope = (typeof notificationTaskScopes)[number]
 
 export const notificationDigestCadences = ['hourly', 'daily'] as const
@@ -65,4 +72,30 @@ export interface NotificationPreferencesUpdate {
 /** The person-scoped cache key: the set is the same in every workspace. */
 export function notificationPreferencesQueryKey() {
   return ['notification-preferences'] as const
+}
+
+/** The state a person can set on one task. */
+export type TaskSubscriptionState = 'subscribed' | 'unsubscribed'
+
+/**
+ * The GET and PUT /v1/tasks/{id}/subscription answer
+ * (req-operator-notifications AC-4.3, AC-5.1; component-operator-notifications,
+ * Public surfaces). `state` is null when the person holds no explicit row.
+ * `subscribed` is the server's answer: a null state under the `all` scope is
+ * subscribed, so the page never derives it from `state` alone.
+ */
+export interface TaskSubscription {
+  task_id: string
+  state: TaskSubscriptionState | null
+  effective_scope: NotificationTaskScope
+  subscribed: boolean
+}
+
+/**
+ * The cache key of one person's subscription on one task. It is separate
+ * from the person-scoped preferences key, and it carries the workspace and the
+ * task so a write never lands on another task's entry.
+ */
+export function taskSubscriptionQueryKey(workspace: string, taskId: string) {
+  return ['task-subscription', workspace, taskId] as const
 }

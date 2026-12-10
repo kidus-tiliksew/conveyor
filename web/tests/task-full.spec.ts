@@ -1,4 +1,6 @@
-import { expect, type Locator, type Page, type Route } from '@playwright/test'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { expect, type Locator, type Page, type Request, type Route } from '@playwright/test'
 import { buildTimeline, type TimelineEntry } from '../src/lib/activity'
 import type { ActivityItem, TaskReviewSeatMetadata, TaskSummaries, WorkOrder } from '../src/lib/types'
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
@@ -10,6 +12,8 @@ import {
   stalledRecoverEffect,
   startOverEffect,
 } from './helpers/next-action-stub'
+import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
+import { waitForSheetSettled } from './helpers/sheet'
 
 // Task detail opens on its Timeline tab; pin it so a persisted Flow choice
 // can never hide the activity these cases check (component-web-task-surfaces,
@@ -2036,6 +2040,82 @@ function blueprintProjection() {
   ]
 }
 
+// The task subscription view that GET and PUT /v1/tasks/{id}/subscription
+// answer (component-operator-notifications, Public surfaces). `subscribed`
+// follows the server's rule: an explicit state wins, and no row reads as
+// subscribed only under the `all` scope.
+type SubscriptionView = {
+  task_id: string
+  state: 'subscribed' | 'unsubscribed' | null
+  effective_scope: 'all' | 'subscribed'
+  subscribed: boolean
+}
+
+function subscriptionView(
+  taskId: string,
+  state: SubscriptionView['state'],
+  scope: SubscriptionView['effective_scope'],
+): SubscriptionView {
+  return {
+    task_id: taskId,
+    state,
+    effective_scope: scope,
+    subscribed: state === 'subscribed' || (state === null && scope === 'all'),
+  }
+}
+
+/** A reply held open until the test opens it, so in-flight states show without sleeps. */
+function heldReply() {
+  let open = () => {}
+  const opened = new Promise<void>((resolve) => {
+    open = resolve
+  })
+  return { opened, open }
+}
+
+type SubscriptionReply = { status: number; json?: unknown; wait?: Promise<void> }
+
+/**
+ * Serves the task subscription routes over the task mocks. A GET answers the
+ * next queued reply, else a 500 while `failReads` is set, else the task's
+ * stored view. A queued GET reply without a body answers the view stored when
+ * the read arrived, so a held read carries the state from before a write. A
+ * PUT answers the next queued reply and stores a 200 answer. Every request is
+ * recorded.
+ */
+async function serveTaskSubscriptions(page: Page, views: Record<string, SubscriptionView>) {
+  const state = {
+    views,
+    gets: [] as SubscriptionReply[],
+    puts: [] as SubscriptionReply[],
+    failReads: false,
+    reads: [] as Request[],
+    writes: [] as Request[],
+  }
+  await page.route('**/v1/tasks/*/subscription*', async (route) => {
+    const request = route.request()
+    const taskId = decodeURIComponent(new URL(request.url()).pathname.split('/')[3])
+    if (request.method() === 'GET') {
+      state.reads.push(request)
+      const reply = state.gets.shift()
+      const answer: SubscriptionReply = reply
+        ? { status: reply.status, json: reply.json ?? state.views[taskId] }
+        : state.failReads
+          ? { status: 500, json: { error: 'internal' } }
+          : { status: 200, json: state.views[taskId] }
+      await reply?.wait
+      // A read that the page cancelled cannot be fulfilled any more.
+      return route.fulfill(answer).catch(() => undefined)
+    }
+    state.writes.push(request)
+    const reply = state.puts.shift() ?? { status: 500, json: { error: 'unexpected' } }
+    await reply.wait
+    if (reply.status === 200) state.views[taskId] = reply.json as SubscriptionView
+    return route.fulfill({ status: reply.status, json: reply.json }).catch(() => undefined)
+  })
+  return state
+}
+
 async function mockTaskAPIs(page: Page) {
   await serveNextActionsFromActivity(page)
   detailRequestCounts.clear()
@@ -2090,6 +2170,11 @@ async function mockTaskAPIs(page: Page) {
       await route.fulfill({ status: 204 })
       return
     }
+    const subscriptionMatch = url.pathname.match(/^\/v1\/tasks\/([^/]+)\/subscription$/)
+    if (subscriptionMatch) {
+      await route.fulfill({ json: subscriptionView(decodeURIComponent(subscriptionMatch[1]), null, 'subscribed') })
+      return
+    }
     await route.fulfill({ json: [] })
   })
 }
@@ -2126,6 +2211,184 @@ test('task detail headers show the task name while routes and API lookup keep us
   await expect(sheetHeader).toContainText('Short task')
   await expect(sheetHeader).not.toContainText(sheetTaskID)
   expect(new URL(page.url()).pathname).toBe(`/w/demo/tasks/${sheetTaskID}`)
+
+  // Both headers carry the caller's subscription toggle
+  // (req-operator-notifications AC-4.3, AC-5.1). The caller is a view-only
+  // member on a server with mail off, so the control is behind no gate
+  // capability and reads no notification setting. The label shows only a
+  // state that the server confirmed. One row per state of the change table.
+  await installQueryClientProbe(page)
+  await page.route(
+    (url) => url.pathname === '/v1/me',
+    (route) => route.fulfill({ json: callerIdentity({ id: 'usr_viewer', role: 'viewer' }, route.request()) }),
+  )
+  let preferenceReads = 0
+  await page.route(
+    (url) => url.pathname === '/v1/me/notifications',
+    (route) => {
+      preferenceReads++
+      return route.fulfill({ status: 500, json: { error: 'unexpected' } })
+    },
+  )
+  const subscriptions = await serveTaskSubscriptions(page, {})
+  const sheet = page.getByRole('dialog', { name: 'Task detail' })
+  const toggle = (scope: Page | Locator, label: 'Subscribe' | 'Subscribed') =>
+    scope.getByRole('button', { name: label, exact: true })
+  const cachedSubscription = (taskId: string) =>
+    withQueryClient(
+      page,
+      (client, key) =>
+        client
+          .getQueryCache()
+          .getAll()
+          .find((query) => JSON.stringify(query.queryKey) === JSON.stringify(key))?.state.data,
+      ['task-subscription', 'demo', taskId],
+    )
+  // Moves the open sheet to another task in the same page, so the query
+  // cache and the old control's write stay alive.
+  const openInSheet = (taskId: string) =>
+    page.evaluate((path) => {
+      window.history.pushState(window.history.state, '', path)
+      window.dispatchEvent(new PopStateEvent('popstate', { state: window.history.state }))
+    }, `/w/demo/tasks/${taskId}`)
+  const rows = [
+    {
+      name: 'no row under all reads as subscribed, and a read during the write keeps the written state',
+      run: async () => {
+        subscriptions.views['sub-all'] = subscriptionView('sub-all', null, 'all')
+        await page.goto('/w/demo/tasks/sub-all/full')
+        const subscribed = toggle(page, 'Subscribed')
+        await expect(subscribed).toHaveAttribute('aria-pressed', 'true')
+        await expect(subscribed).toHaveAccessibleDescription('Unsubscribe from this task')
+        await expect(page.getByRole('button', { name: 'Task actions' })).toHaveCount(0)
+        const write = heldReply()
+        subscriptions.puts.push({
+          status: 200,
+          json: subscriptionView('sub-all', 'unsubscribed', 'all'),
+          wait: write.opened,
+        })
+        await subscribed.click()
+        // The write in flight keeps the confirmed label and blocks a second press.
+        await expect(subscribed).toBeDisabled()
+        await expect(subscribed).toHaveAttribute('aria-busy', 'true')
+        await expect(subscribed).toHaveAttribute('aria-pressed', 'true')
+        await expect.poll(() => subscriptions.writes.length).toBe(1)
+        const sent = new URL(subscriptions.writes[0].url())
+        expect(sent.pathname).toBe('/v1/tasks/sub-all/subscription')
+        expect(sent.searchParams.get('workspace_id')).toBe('demo')
+        expect(subscriptions.writes[0].headers()['x-conveyor-csrf']).toBe('1')
+        expect(subscriptions.writes[0].postDataJSON()).toEqual({ state: 'unsubscribed' })
+        // A read that starts during the write answers the earlier state and
+        // lands after the write: the written state stays.
+        const late = heldReply()
+        const reads = subscriptions.reads.length
+        subscriptions.gets.push({ status: 200, wait: late.opened })
+        const refetch = withQueryClient(
+          page,
+          (client, key) =>
+            (client as unknown as { refetchQueries(filter: { queryKey: unknown[] }): Promise<void> }).refetchQueries({
+              queryKey: key,
+            }),
+          ['task-subscription', 'demo', 'sub-all'],
+        )
+        await expect.poll(() => subscriptions.reads.length).toBe(reads + 1)
+        await expect(subscribed).toBeDisabled()
+        write.open()
+        await expect(toggle(page, 'Subscribe')).toHaveAttribute('aria-pressed', 'false')
+        late.open()
+        await refetch
+        await expect(toggle(page, 'Subscribe')).toBeEnabled()
+        await expect(toggle(page, 'Subscribed')).toHaveCount(0)
+        expect(subscriptions.writes).toHaveLength(1)
+      },
+    },
+    {
+      name: 'no row under subscribed reads as not subscribed, and Subscribe sends subscribed',
+      run: async () => {
+        subscriptions.views['sub-scoped'] = subscriptionView('sub-scoped', null, 'subscribed')
+        await page.goto('/w/demo/tasks/sub-scoped')
+        await expect(toggle(sheet, 'Subscribe')).toHaveAttribute('aria-pressed', 'false')
+        subscriptions.puts.push({ status: 200, json: subscriptionView('sub-scoped', 'subscribed', 'subscribed') })
+        await toggle(sheet, 'Subscribe').click()
+        await expect(toggle(sheet, 'Subscribed')).toHaveAttribute('aria-pressed', 'true')
+        expect(subscriptions.writes.at(-1)?.postDataJSON()).toEqual({ state: 'subscribed' })
+      },
+    },
+    {
+      name: 'a read in flight assumes no state, and a failed read offers only a new read',
+      run: async () => {
+        subscriptions.views['sub-read-fails'] = subscriptionView('sub-read-fails', 'unsubscribed', 'all')
+        const first = heldReply()
+        subscriptions.gets.push({ status: 500, json: { error: 'internal' }, wait: first.opened })
+        subscriptions.failReads = true
+        await page.goto('/w/demo/tasks/sub-read-fails')
+        const reading = sheet.getByRole('button', { name: 'Read subscription…' })
+        await expect(reading).toBeDisabled()
+        await expect(reading).not.toHaveAttribute('aria-pressed')
+        first.open()
+        await expect(sheet.getByRole('alert').filter({ hasText: 'Subscription unavailable' })).toBeVisible()
+        await expect(sheet.getByRole('button', { name: /^Subscribe/ })).toHaveCount(0)
+        subscriptions.failReads = false
+        await sheet.getByRole('button', { name: 'Try again', exact: true }).click()
+        await expect(toggle(sheet, 'Subscribe')).toHaveAttribute('aria-pressed', 'false')
+      },
+    },
+    {
+      name: 'a failed write keeps the confirmed state and a press retries the same target',
+      run: async () => {
+        subscriptions.views['sub-write-fails'] = subscriptionView('sub-write-fails', 'subscribed', 'subscribed')
+        await page.goto('/w/demo/tasks/sub-write-fails/full')
+        const writes = subscriptions.writes.length
+        subscriptions.puts.push({ status: 500, json: { error: 'internal' } })
+        await toggle(page, 'Subscribed').click()
+        const failure = page.getByRole('alert').filter({ hasText: 'Conveyor could not save your subscription.' })
+        await expect(failure).toHaveText('Conveyor could not save your subscription. Try again.')
+        await expect(toggle(page, 'Subscribed')).toHaveAttribute('aria-pressed', 'true')
+        await expect(toggle(page, 'Subscribed')).toBeEnabled()
+        subscriptions.puts.push({
+          status: 200,
+          json: subscriptionView('sub-write-fails', 'unsubscribed', 'subscribed'),
+        })
+        await toggle(page, 'Subscribed').click()
+        await expect(toggle(page, 'Subscribe')).toHaveAttribute('aria-pressed', 'false')
+        await expect(failure).toHaveCount(0)
+        expect(subscriptions.writes.slice(writes).map((request) => request.postDataJSON())).toEqual([
+          { state: 'unsubscribed' },
+          { state: 'unsubscribed' },
+        ])
+      },
+    },
+    {
+      name: 'a task change under the open sheet resets the control, and a late write lands on its own task',
+      run: async () => {
+        subscriptions.views['sub-first'] = subscriptionView('sub-first', null, 'all')
+        subscriptions.views['sub-second'] = subscriptionView('sub-second', 'subscribed', 'subscribed')
+        await page.goto('/w/demo/tasks/sub-first')
+        const write = heldReply()
+        subscriptions.puts.push({
+          status: 200,
+          json: subscriptionView('sub-first', 'unsubscribed', 'all'),
+          wait: write.opened,
+        })
+        await toggle(sheet, 'Subscribed').click()
+        await expect(toggle(sheet, 'Subscribed')).toBeDisabled()
+        await openInSheet('sub-second')
+        await expect(sheet.locator('[data-task-id-value]')).toHaveText('sub-second')
+        await expect(toggle(sheet, 'Subscribed')).toBeEnabled()
+        write.open()
+        await expect
+          .poll(() => cachedSubscription('sub-first'))
+          .toEqual(subscriptionView('sub-first', 'unsubscribed', 'all'))
+        await expect(toggle(sheet, 'Subscribed')).toHaveAttribute('aria-pressed', 'true')
+        expect(await cachedSubscription('sub-second')).toEqual(subscriptions.views['sub-second'])
+        await openInSheet('sub-first')
+        await expect(sheet.locator('[data-task-id-value]')).toHaveText('sub-first')
+        await expect(toggle(sheet, 'Subscribe')).toHaveAttribute('aria-pressed', 'false')
+      },
+    },
+  ]
+  for (const row of rows) await test.step(row.name, row.run)
+  expect(preferenceReads).toBe(0)
 })
 
 test('recovery authorization refusal renders the API message instead of its JSON envelope', async ({ page }) => {
@@ -4944,4 +5207,48 @@ test('task facts and review seats show the recorded risk tier', async ({ page })
     'title',
     'The verdict transaction gains a write on every store.',
   )
+})
+
+// The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory
+// outside the checkout to capture the subscription toggle in the full-page
+// and sheet headers at 375 and 1280 px, subscribed, not subscribed, and after
+// a failed read or write. CI leaves it unset, so the test skips.
+test('visual check: subscription toggle in both task headers', async ({ page }) => {
+  const outputDir = process.env.CONVEYOR_SCREENSHOT_DIR
+  test.skip(!outputDir, 'set CONVEYOR_SCREENSHOT_DIR to capture the visual check')
+  // Twelve page loads take longer than the default test deadline.
+  test.setTimeout(120_000)
+  mkdirSync(outputDir as string, { recursive: true })
+  const subscriptions = await serveTaskSubscriptions(page, {})
+  const shots = [
+    { name: 'full-subscribed', path: '/w/demo/tasks/shot-subscribed/full', state: 'subscribed' as const },
+    { name: 'full-not-subscribed', path: '/w/demo/tasks/shot-unsubscribed/full', state: 'unsubscribed' as const },
+    { name: 'full-write-error', path: '/w/demo/tasks/shot-write-error/full', state: 'subscribed' as const },
+    { name: 'sheet-subscribed', path: '/w/demo/tasks/shot-subscribed', state: 'subscribed' as const },
+    { name: 'sheet-not-subscribed', path: '/w/demo/tasks/shot-unsubscribed', state: 'unsubscribed' as const },
+    { name: 'sheet-read-error', path: '/w/demo/tasks/shot-read-error', state: null },
+  ]
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 720 })
+    for (const shot of shots) {
+      const taskId = shot.path.split('/')[4]
+      subscriptions.views[taskId] = subscriptionView(taskId, shot.state, 'subscribed')
+      subscriptions.failReads = shot.state === null
+      await page.goto(shot.path)
+      if (shot.state === null) {
+        await expect(page.getByRole('alert').filter({ hasText: 'Subscription unavailable' })).toBeVisible()
+      } else {
+        const label = shot.state === 'subscribed' ? 'Subscribed' : 'Subscribe'
+        await expect(page.getByRole('button', { name: label, exact: true })).toBeEnabled()
+      }
+      if (shot.name.endsWith('write-error')) {
+        subscriptions.puts.push({ status: 500, json: { error: 'internal' } })
+        await page.getByRole('button', { name: 'Subscribed', exact: true }).click()
+        await expect(page.getByRole('alert').filter({ hasText: 'could not save' })).toBeVisible()
+      }
+      const sheet = page.getByRole('dialog', { name: 'Task detail' })
+      if (shot.name.startsWith('sheet')) await waitForSheetSettled(sheet)
+      await page.screenshot({ path: join(outputDir as string, `task-subscription-${shot.name}-${width}.png`) })
+    }
+  }
 })
