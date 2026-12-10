@@ -328,41 +328,47 @@ dev: db-up
 .PHONY: test-integration-singlestore-ci test-singlestore-unit
 
 # The SingleStore gate is the union of its shards, each one go test command
-# built from the shard's packages, -run and -skip patterns, and timeout.
-# The three conformance shards select complementary subtests of
-# TestSingleStoreConformanceIntegration. conformance-1 and conformance-2 each
-# run one list of top-level suites. conformance-3 runs the conformance test
-# and skips the suites of both lists, so it runs every other suite. Each list
-# is defined once and used in its own shard's -run and in conformance-3's
-# -skip. The two packages shards run the same three store packages and skip
-# the conformance test. One list of test names is the -run of packages-1 and
-# part of the -skip of packages-2, so each test runs in exactly one of them.
-# Each list names tests in all three packages, because a shard fails when a
-# package runs no test. The commands shard keeps the command and daemon
-# cases. CI runs one shard per job through SINGLESTORE_INTEGRATION_SHARD. An
-# empty value runs every shard in order. No shard runs the VK-10 browser
-# scenario, so no shard builds the CLI or installs Chromium. RunAll registers
-# every suite in each conformance shard, so its registration audit runs in
-# all three. make singlestore-shard-union-check proves the union.
-SINGLESTORE_INTEGRATION_SHARDS = conformance-1 conformance-2 conformance-3 packages-1 packages-2 commands
+# built from the shard's packages, -run and -skip patterns, and timeout. The
+# four conformance shards select complementary subtests of
+# TestSingleStoreConformanceIntegration. conformance-1, conformance-2, and
+# conformance-4 each run one list of top-level suites. conformance-3 runs the
+# conformance test and skips the suites of the three lists, so it runs every
+# other suite, including a suite added later. Each list is defined once and
+# used in its own shard's -run and in conformance-3's -skip. The lists balance
+# the mean CI time of each suite. The first suite each shard runs also absorbs
+# the database migration of about 45 seconds, so keep ListPages, NextAction,
+# Blueprint, and ChangeNotices in separate shards when lists change. The two
+# packages shards run the same three store packages and skip the conformance
+# test. One list of test names is the -run of packages-1 and part of the -skip
+# of packages-2, so each test runs in exactly one of them. Each list names
+# tests in all three packages, because a shard fails when a package runs no
+# test. The commands shard keeps the command and daemon cases. CI runs one
+# shard per job through SINGLESTORE_INTEGRATION_SHARD. An empty value runs
+# every shard in order. No shard runs the VK-10 browser scenario, so no shard
+# builds the CLI or installs Chromium. RunAll registers every suite in each
+# conformance shard, so its registration audit runs in all four. make
+# singlestore-shard-union-check proves the union.
+SINGLESTORE_INTEGRATION_SHARDS = conformance-1 conformance-2 conformance-3 conformance-4 packages-1 packages-2 commands
 SINGLESTORE_CONFORMANCE_TEST = ^TestSingleStoreConformanceIntegration$$
 # Joins a list of names, written one or more per line, into one regular
 # expression alternation, such as A|B|C.
 singlestore_pattern_space := $(subst ,, )
 singlestore_pattern_list = $(subst $(singlestore_pattern_space),|,$(strip $(1)))
 SINGLESTORE_CONFORMANCE_SUITES_1 = $(call singlestore_pattern_list, \
-	AutomaticPublicationRecovery ChangeNotices CheckStatusDeadline \
-	EventRecency FeedbackStatus ListPages MonitorPullRequestEvents OAuth \
-	PlanningBundles RepositoryInstall RequirementInsight \
-	ReviewPolicyStatuses RiskRatings TaskDetailReads Verification)
+	AutomaticPublicationRecovery Blueprint ClaimFailureStall Crates \
+	DocumentationGate Feedback FeedbackReportActs Lineage Membership \
+	MonitorPullRequestEvents PlanningBundles PlanningReads ReconcileReads \
+	ReferenceDocuments ReviewFailFast TaskApprovals TaskStartOver)
 SINGLESTORE_CONFORMANCE_SUITES_2 = $(call singlestore_pattern_list, \
-	ActivityMarkerReviewRounds BoardConformance CommandRefusals \
-	ContextFreshness Crates DocumentationGate FeatureRetirement Feedback \
-	FeedbackReportActs FeedbackReportLinking FeedbackReports \
-	HeadRiskOrders InvitationSessions Monitor PlanningReads \
-	ProjectionReads RequirementDetailReads Requirements StagePreferences \
-	SystemDesignDrift TaskApprovals TaskStartOver WorkOrders \
+	ApprovalRefresh Environments EventRecency FeedbackReportFixCheck \
+	FeedbackReportLinking HeadRiskOrders InvitationSessions NextAction \
+	PlanRevision RequirementDetailReads Requirements RiskRatings \
+	StagePreferences SystemDesignDrift TaskOperationsPagination \
 	WorkspaceControl)
+SINGLESTORE_CONFORMANCE_SUITES_4 = $(call singlestore_pattern_list, \
+	ActivityMarkerReviewRounds CheckStatusDeadline ContextFreshness \
+	Decisions ListPages OAuth PlanRiskOrders RepositoryInstall \
+	RequirementInsight TaskDetailReads Verification)
 SINGLESTORE_INTEGRATION_PACKAGES_conformance-1 = ./internal/store/singlestore
 SINGLESTORE_INTEGRATION_RUN_conformance-1 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_1))$$
 SINGLESTORE_INTEGRATION_TIMEOUT_conformance-1 = 20m
@@ -371,8 +377,11 @@ SINGLESTORE_INTEGRATION_RUN_conformance-2 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(
 SINGLESTORE_INTEGRATION_TIMEOUT_conformance-2 = 20m
 SINGLESTORE_INTEGRATION_PACKAGES_conformance-3 = ./internal/store/singlestore
 SINGLESTORE_INTEGRATION_RUN_conformance-3 = $(SINGLESTORE_CONFORMANCE_TEST)
-SINGLESTORE_INTEGRATION_SKIP_conformance-3 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_1)|$(SINGLESTORE_CONFORMANCE_SUITES_2))$$
+SINGLESTORE_INTEGRATION_SKIP_conformance-3 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_1)|$(SINGLESTORE_CONFORMANCE_SUITES_2)|$(SINGLESTORE_CONFORMANCE_SUITES_4))$$
 SINGLESTORE_INTEGRATION_TIMEOUT_conformance-3 = 20m
+SINGLESTORE_INTEGRATION_PACKAGES_conformance-4 = ./internal/store/singlestore
+SINGLESTORE_INTEGRATION_RUN_conformance-4 = $(SINGLESTORE_CONFORMANCE_TEST)/^($(SINGLESTORE_CONFORMANCE_SUITES_4))$$
+SINGLESTORE_INTEGRATION_TIMEOUT_conformance-4 = 20m
 SINGLESTORE_PACKAGES_TESTS_1 = $(call singlestore_pattern_list, \
 	TestAutomaticMergeCheckStatusOutcomesSingleStoreIntegration \
 	TestAutomaticPublicationRecoverySingleStoreIntegration \
