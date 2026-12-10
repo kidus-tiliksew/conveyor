@@ -741,6 +741,7 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 		return core.Task{}, fmt.Errorf("task assignment requires a valid taskops lease")
 	}
 	assigneeUserID = strings.TrimSpace(assigneeUserID)
+	changed := false
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		var current pgtype.Text
 		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), id).Scan(&current); err != nil {
@@ -771,12 +772,32 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 		if assigneeUserID == "" {
 			kind = "task.assignee.cleared"
 		}
-		return insertEvent(ctx, q, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})})
+		if err := insertEvent(ctx, q, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})}); err != nil {
+			return err
+		}
+		changed = true
+		return nil
 	})
 	if err != nil {
 		return core.Task{}, err
 	}
-	return s.GetTask(ctx, id)
+	// The committed assignment is kept apart from the response read: a
+	// concurrent clear or reassignment can land before the read, and the
+	// read itself can fail. The command plane subscribes the committed
+	// assignee either way (component-operator-notifications invariant 17;
+	// req-operator-notifications AC-5.3).
+	committed := core.Task{ID: id, Workspace: workspace(ctx)}
+	if assigneeUserID != "" {
+		committed.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
+	}
+	if changed {
+		taskops.NoteCommittedAssignment(ctx, committed)
+	}
+	task, err := s.GetTask(ctx, id)
+	if err != nil && changed {
+		return core.Task{}, &taskops.CommittedAssignmentError{Task: committed, Err: err}
+	}
+	return task, err
 }
 
 func (s *Store) RequestChangesCommand(ctx context.Context, lease taskops.TaskLease, request taskops.RequestChanges) (core.Task, error) {
@@ -1377,7 +1398,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 		return store.DependencyAdditionResult{}, fmt.Errorf("%w: task cannot depend on itself", store.ErrTaskDependencyConflict)
 	}
 	actor := store.ActorFromContext(ctx)
-	added := false
+	added, replayed := false, false
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
 		if err := lockDependencyEdgesTx(ctx, tx, workspace(ctx)); err != nil {
 			return err
@@ -1393,7 +1414,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 			if prior != request || actorID != actor.ID || actorRole != string(actor.Role) {
 				return fmt.Errorf("%w: request_id %s was already used for different dependency addition inputs", store.ErrTaskDependencyConflict, request.RequestID)
 			}
-			added = priorAdded
+			added, replayed = priorAdded, true
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -1489,7 +1510,11 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 	}
 	task, err := s.GetTask(ctx, request.TaskID)
 	if err != nil {
-		return store.DependencyAdditionResult{}, err
+		// The addition is committed and only the response read failed:
+		// Added reports this call's committed edge with the read error
+		// (component-operator-notifications invariant 17). A replay
+		// committed nothing.
+		return store.DependencyAdditionResult{RequestID: request.RequestID, Added: added && !replayed}, err
 	}
 	return store.DependencyAdditionResult{Task: task, RequestID: request.RequestID, Added: added}, nil
 }
@@ -1562,7 +1587,10 @@ func (s *Store) RemoveTaskDependency(ctx context.Context, request store.Dependen
 	}
 	task, err := s.GetTask(ctx, request.TaskID)
 	if err != nil {
-		return store.DependencyRemovalResult{}, err
+		// The removal is committed and only the response read failed:
+		// Removed reports this call's committed removal with the read error
+		// (component-operator-notifications invariant 17).
+		return store.DependencyRemovalResult{RequestID: request.RequestID, Removed: removed}, err
 	}
 	return store.DependencyRemovalResult{Task: task, RequestID: request.RequestID, Removed: removed}, nil
 }

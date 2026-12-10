@@ -147,11 +147,17 @@ func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	order, err := s.WorkOrders.RecoverVerification(r.Context(), chi.URLParam(r, "id"), request.RequestID, request.Direction, request.Verification)
 	if err != nil {
 		writeOperationError(w, r, err, http.StatusConflict)
 		return
 	}
+	// Recovering a stalled order is the person's participation in the
+	// recovered order's task (req-operator-notifications AC-5.4;
+	// component-operator-notifications invariant 17).
+	s.participate(r.Context(), "", order.TaskID)
 	writeJSON(w, http.StatusOK, order)
 }
 
@@ -175,11 +181,16 @@ func (s *Server) retryReviewRound(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "review retry request_id and operator reason are required", http.StatusBadRequest)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := s.WorkOrders.RetryReviewRound(r.Context(), chi.URLParam(r, "id"), request.RequestID, request.Reason)
 	if err != nil {
 		writeOperationError(w, r, err, http.StatusConflict)
 		return
 	}
+	// Retrying a review round is the person's participation in the task
+	// (req-operator-notifications AC-5.4).
+	s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	writeJSON(w, http.StatusOK, result)
 }
 
@@ -202,11 +213,16 @@ func (s *Server) recoverInterruptedReviewRound(w http.ResponseWriter, r *http.Re
 		http.Error(w, "interrupted review recovery request_id is required", http.StatusBadRequest)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := s.WorkOrders.RecoverInterruptedReviewRound(r.Context(), chi.URLParam(r, "id"), request.RequestID)
 	if err != nil {
 		writeOperationError(w, r, err, http.StatusConflict)
 		return
 	}
+	// Recovering an interrupted review is the person's participation in
+	// the task (req-operator-notifications AC-5.4).
+	s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	writeJSON(w, http.StatusOK, result)
 }
 

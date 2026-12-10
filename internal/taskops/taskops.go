@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -172,9 +173,121 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 		return core.Task{}, fmt.Errorf("taskops backend does not support assignment")
 	}
 	ctx, done := watch(ctx, taskID)
+	note := &committedAssignmentNote{}
+	ctx = context.WithValue(ctx, committedAssignmentKey{}, note)
 	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
-	done(err)
+	// The assignment is committed when the write succeeded, and when only
+	// the backend's read after the commit failed (CommittedAssignmentError).
+	// Its hook runs before the watch ends, so the assignee's subscription is
+	// recorded before notification routing evaluates this write
+	// (component-operator-notifications invariant 17; req-operator-
+	// notifications AC-5.3). A refusal or rollback runs no hook.
+	var committed *CommittedAssignmentError
+	switch {
+	case err == nil:
+		// A backend that reads the task after its commit notes the
+		// committed assignment first (NoteCommittedAssignment): the hook
+		// uses that identity, so a concurrent clear or reassignment that
+		// lands before the read cannot hide the committed assignee. The
+		// caller still receives the task the backend returned.
+		hookTask := task
+		if committedTask, noted := note.get(); noted {
+			hookTask = committedTask
+		}
+		runAssignmentHook(ctx, hookTask)
+		done(nil)
+	case errors.As(err, &committed):
+		runAssignmentHook(ctx, committed.Task)
+		// The write is committed; only the read after it failed. The watch
+		// evaluates the committed write, after the subscription attempt, as
+		// for a success, and the caller still receives the read error
+		// (component-operator-notifications invariants 13 and 17).
+		done(nil)
+	default:
+		// A refusal or rollback: the watch evaluates nothing.
+		done(err)
+	}
 	return task, err
+}
+
+type committedAssignmentKey struct{}
+
+// committedAssignmentNote holds the assignment that one SetAssignee call's
+// write committed, as its backend notes it.
+type committedAssignmentNote struct {
+	mu    sync.Mutex
+	task  core.Task
+	noted bool
+}
+
+func (n *committedAssignmentNote) get() (core.Task, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.task, n.noted
+}
+
+// NoteCommittedAssignment records, for the SetAssignee call whose context
+// ctx is, the task identity and assignee its write committed. A backend
+// that reads the task after its transaction calls it right after the commit
+// of a changed assignment, so the assignment hook receives the committed
+// assignee rather than the later read (component-operator-notifications
+// invariant 17; req-operator-notifications AC-5.3). Outside a SetAssignee
+// call it does nothing.
+func NoteCommittedAssignment(ctx context.Context, task core.Task) {
+	note, ok := ctx.Value(committedAssignmentKey{}).(*committedAssignmentNote)
+	if !ok {
+		return
+	}
+	note.mu.Lock()
+	defer note.mu.Unlock()
+	note.task, note.noted = task, true
+}
+
+// CommittedAssignmentError reports an assignment that committed, followed by
+// a failed read of the task after the commit. Task names the committed task,
+// its workspace, and its committed assignee. The error text and every
+// errors.Is or errors.As match are those of Err, so a caller answers it as
+// before.
+type CommittedAssignmentError struct {
+	Task core.Task
+	Err  error
+}
+
+func (e *CommittedAssignmentError) Error() string { return e.Err.Error() }
+func (e *CommittedAssignmentError) Unwrap() error { return e.Err }
+
+// AssignmentHook runs after an assignment commits, with the committed task,
+// and before the command's notification watch ends. It is advisory: it
+// returns nothing, and nothing it does reaches the assignment or its result.
+type AssignmentHook func(ctx context.Context, task core.Task)
+
+type assignmentHookKey struct{}
+
+// WithAssignmentHook returns ctx with hook as the assignment hook of every
+// SetAssignee call made with it. A nil hook leaves ctx unchanged.
+func WithAssignmentHook(ctx context.Context, hook AssignmentHook) context.Context {
+	if hook == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, assignmentHookKey{}, hook)
+}
+
+// HasAssignmentHook reports whether ctx holds an assignment hook.
+func HasAssignmentHook(ctx context.Context) bool {
+	_, ok := ctx.Value(assignmentHookKey{}).(AssignmentHook)
+	return ok
+}
+
+func runAssignmentHook(ctx context.Context, task core.Task) {
+	hook, ok := ctx.Value(assignmentHookKey{}).(AssignmentHook)
+	if !ok {
+		return
+	}
+	defer func() {
+		// A hook fault must never reach the committed assignment.
+		_ = recover()
+	}()
+	hook(ctx, task)
 }
 
 // ExecuteSetupChange admits one store-specific frozen-policy change to the

@@ -17,11 +17,16 @@ func (s *Server) attachTaskBranch(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, err := s.Store.AttachTaskBranch(r.Context(), chi.URLParam(r, "id"), request.Branch)
 	if err != nil {
 		writeTaskBranchAttachError(w, r, err)
 		return
 	}
+	// Attaching a branch is the person's participation in the task
+	// (req-operator-notifications AC-5.4).
+	s.participate(r.Context(), task.Workspace, chi.URLParam(r, "id"))
 	s.writeTaskJSON(w, r, http.StatusOK, task)
 }
 

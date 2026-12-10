@@ -56,8 +56,10 @@ func knownCategory(category string) bool {
 // (component-operator-notifications invariants 4 to 7;
 // req-operator-notifications AC-3.1, AC-3.2, AC-3.3). The member list comes
 // from the requester-free recipients read (invariant 14), so the role is the
-// person's current role in the event's workspace.
-func (s *Router) route(ctx context.Context, e Event, recipient store.NotificationRecipient) (string, store.NotificationPreferences, bool) {
+// person's current role in the event's workspace. subscriptions maps each
+// person who holds an explicit subscription row on the event's task to the
+// row's state; Notify reads it once per task event.
+func (s *Router) route(ctx context.Context, e Event, recipient store.NotificationRecipient, subscriptions map[string]string) (string, store.NotificationPreferences, bool) {
 	if recipient.UserID == "" || recipient.Email == "" {
 		return "", store.NotificationPreferences{}, false
 	}
@@ -74,13 +76,27 @@ func (s *Router) route(ctx context.Context, e Event, recipient store.Notificatio
 		return "", store.NotificationPreferences{}, false
 	}
 	// Task scope applies to task categories only (invariant 6; AC-3.2).
-	if taskScoped(e.Category) && EffectiveTaskScope(prefs, e.WorkspaceID) == ScopeSubscribed && e.TaskAssignee != recipient.UserID {
+	if taskScoped(e.Category) && !inTaskScope(EffectiveTaskScope(prefs, e.WorkspaceID), subscriptions[recipient.UserID]) {
 		return "", store.NotificationPreferences{}, false
 	}
 	modes := EffectiveCategories(prefs,
 		core.RoleAllows(recipient.Role, core.CapabilityOperateGates),
 		core.RoleAllows(recipient.Role, core.CapabilityConfirmDocuments))
 	return modes[e.Category], prefs, true
+}
+
+// inTaskScope applies a person's effective task scope to the person's
+// explicit subscription state on the task, empty when the person holds no
+// row (req-operator-notifications AC-3.2, AC-5.1; component-operator-
+// notifications invariant 6; DEC-163(5)). Under all, every task is in scope
+// except one the person unsubscribed from. Under subscribed, only a task the
+// person is subscribed to is in scope. A scope that is not all reads as
+// subscribed, the narrower scope.
+func inTaskScope(scope, state string) bool {
+	if scope == ScopeAll {
+		return state != store.TaskSubscriptionUnsubscribed
+	}
+	return state == store.TaskSubscriptionSubscribed
 }
 
 // Task reasons of the category mapping (component-operator-notifications,
@@ -146,17 +162,15 @@ func reasonSummary(reason string) string {
 }
 
 // TaskState is what a task hook and digest pruning read about one task: its
-// workspace, title, state, assignee, primary next-action reason, the order
-// the next action names with its stall reason, and the identity of the live
+// workspace, title, state, primary next-action reason, the order the next
+// action names with its stall reason, and the identity of the live
 // occurrence of that reason (Occurrence; see LiveOccurrence). A merged task
-// carries the identity of its merge. When a task event opened the live
-// occurrence, Assignee is the assignee as committed at that event
-// (assigneeAt), not the assignee at the read.
+// carries the identity of its merge. Routing reads who follows the task from
+// its subscriptions when it routes the event, not from the task's assignee.
 type TaskState struct {
 	Workspace   string
 	Title       string
 	State       core.TaskState
-	Assignee    string
 	Reason      string
 	OrderID     string
 	StallReason string
@@ -169,10 +183,6 @@ type TaskState struct {
 	// while that recovery is still ahead. A stall that a write already stored
 	// is not by the clock.
 	StallByClock bool
-	// assigneeAt, when set, returns the assignee as committed at a task
-	// event, for an occurrence whose opening event the reader does not know
-	// (a stall, whose opening this write's events name).
-	assigneeAt func(eventID int64) string
 	// column, when set, returns the task's Board column from the task and
 	// next action this read holds (boardColumn). It reads the task's latest
 	// stage only when it is called and the rule needs it, so a read that
@@ -875,8 +885,10 @@ func (s *Router) HoldUntilUnlocked(ctx context.Context, taskIDs ...string) (cont
 		work := held.work
 		held.work, held.released = nil, true
 		held.mu.Unlock()
+		// A routing barrier around the lock's caller holds each step until
+		// the caller's automatic subscriptions are recorded (HoldRouting).
 		for _, run := range work {
-			run(unlocked)
+			runRouting(unlocked, run)
 		}
 	}
 }
@@ -976,9 +988,17 @@ func holdUntilUnlocked(ctx context.Context, work func(context.Context)) bool {
 // The same function also notifies each dependent whose live
 // dependency_unsatisfiable occurrence is a marker this write committed.
 //
-// With mail disabled, or no reader, it reads nothing (invariant 11).
+// With mail disabled, or no reader, it reads nothing (invariant 11). It
+// still gives the write's context the assignment hook of the router's store,
+// so an assignment records its assignee's subscription (AC-5.3).
+//
+// Under a routing barrier (HoldRouting) the after-write work of a
+// successful write waits for the barrier's release.
 func (s *Router) WatchTasks(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
 	noop := func(error) {}
+	// An assignment the write commits subscribes its assignee, with mail
+	// disabled too (withAssignmentSubscriptions).
+	ctx = s.withAssignmentSubscriptions(ctx)
 	if !s.enabled() || s.Tasks == nil {
 		return ctx, noop
 	}
@@ -1037,9 +1057,10 @@ func (s *Router) WatchTasks(ctx context.Context, taskIDs ...string) (context.Con
 			}
 		}
 		// Under a held side-effect lock, every read and queue append of the
-		// hook waits for the lock's release.
+		// hook waits for the lock's release. Under a routing barrier it
+		// waits for the barrier's release (HoldRouting).
 		if !holdUntilUnlocked(ctx, work) {
-			work(ctx)
+			runRouting(ctx, work)
 		}
 	}
 }
@@ -1120,9 +1141,6 @@ func (s *Router) afterStall(ctx context.Context, taskID string, after TaskState,
 		identity, actor = opening.occurrence, opening.actor
 	} else if opened, ok := stallOpening(collector, taskID, after.OrderID); ok {
 		identity, actor = StallOccurrence(after.OrderID, opened.ID), PersonActor(opened.ActorID, opened.Role)
-		if after.assigneeAt != nil {
-			after.Assignee = after.assigneeAt(opened.ID)
-		}
 	} else {
 		return
 	}
@@ -1292,17 +1310,16 @@ func (s *Router) afterDependencyOutcome(ctx context.Context, watched map[string]
 
 func (s *Router) taskEvent(taskID string, state TaskState, reason, category, occurrence, actor string) Event {
 	return Event{
-		WorkspaceID:  state.Workspace,
-		Key:          TaskEventKey(taskID, reason, occurrence),
-		ActorUserID:  actor,
-		Category:     category,
-		SubjectType:  SubjectTask,
-		SubjectID:    taskID,
-		TaskAssignee: state.Assignee,
-		Title:        state.Title,
-		Summary:      reasonSummary(reason),
-		TargetPath:   TaskPath(state.Workspace, taskID),
-		station:      state.station(),
+		WorkspaceID: state.Workspace,
+		Key:         TaskEventKey(taskID, reason, occurrence),
+		ActorUserID: actor,
+		Category:    category,
+		SubjectType: SubjectTask,
+		SubjectID:   taskID,
+		Title:       state.Title,
+		Summary:     reasonSummary(reason),
+		TargetPath:  TaskPath(state.Workspace, taskID),
+		station:     state.station(),
 	}
 }
 
@@ -1346,7 +1363,7 @@ func StoreTaskStates(st store.Store, trusted TrustedAuthors) TaskStateReader {
 // StoreTaskStatesWith reads a task, its primary next action at now
 // (component-next-action) with the given inputs, and the live occurrence of
 // its primary reason from its committed events. For a stall it reads the
-// order the task is stalled on, and the assignee as committed at any event.
+// order the task is stalled on.
 func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReader {
 	return func(ctx context.Context, taskID string, now time.Time) (TaskState, error) {
 		task, err := st.GetTask(ctx, taskID)
@@ -1366,9 +1383,6 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 		taskState, nextStage, kind, workspace := task.State, task.NextStage, action.Kind, task.Workspace
 		state.column = func(ctx context.Context) (BoardColumn, error) {
 			return boardColumn(taskState, nextStage, kind, latestStageReader(ctx, st, workspace, taskID))
-		}
-		if task.Assignee != nil {
-			state.Assignee = task.Assignee.UserID
 		}
 		if action.CurrentOrder != nil {
 			state.OrderID = action.CurrentOrder.ID
@@ -1391,80 +1405,11 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 				state.StallByClock = order.ClaimExpiryUnpersisted || order.State == core.WorkOrderClaimed || recoveryDue
 			}
 			state.Occurrence = liveStall(state.OrderID)
-			current := state.Assignee
-			state.assigneeAt = func(opening int64) string { return assigneeAt(events, opening, current) }
 			return state, nil
 		}
 		state.Occurrence = LiveOccurrence(reason, OccurrenceScope{OrderID: state.OrderID, CheckHead: store.CheckStatusHead(task)}, events)
-		if opening, ok := eventOccurrenceID(state.Occurrence); ok {
-			state.Assignee = assigneeAt(events, opening, state.Assignee)
-		}
 		return state, nil
 	}
-}
-
-// assigneeAt is the task's assignee as committed at the event that opened
-// an occurrence: the assignee of the task.created event, changed by each
-// task.assignee.set or task.assignee.cleared event up to and including the
-// opening event. An assignment committed after the opening, even before the
-// hook reads the task, does not change it (approved plan, item 4: "apply
-// `assigned_to_me` only to task categories, using the assignee on the
-// triggering occurrence"; review finding 2). A history with no task.created
-// event and no assignment before the opening keeps current, the task's
-// assignee at the read, unless a later assignment changed it; then the
-// assignee at the opening is unknown and none is used.
-//
-// "Up to" is the position in the store's order of events, by time and then
-// ID, as ListEvents returns them, not a comparison of numeric IDs: a backend
-// may give a later insert a lower ID (CodeRabbit thread on router.go:1261).
-func assigneeAt(events []core.Event, opening int64, current string) string {
-	sorted := inStoreOrder(events)
-	cut := -1
-	for i, event := range sorted {
-		if event.ID == opening {
-			cut = i
-			break
-		}
-	}
-	if cut < 0 {
-		// The opening event is not in the history read: nothing orders the
-		// assignment events against it.
-		return current
-	}
-	assignee, known, changedLater := "", false, false
-	for i, event := range sorted {
-		after := i > cut
-		switch event.Kind {
-		case "task.created":
-			var created struct {
-				Assignee *core.TaskAssignee `json:"assignee"`
-			}
-			if !after && json.Unmarshal(event.Payload, &created) == nil {
-				assignee, known = "", true
-				if created.Assignee != nil {
-					assignee = strings.TrimSpace(created.Assignee.UserID)
-				}
-			}
-		case "task.assignee.set", "task.assignee.cleared":
-			if after {
-				changedLater = true
-				continue
-			}
-			var change struct {
-				AssigneeUserID string `json:"assignee_user_id"`
-			}
-			if json.Unmarshal(event.Payload, &change) == nil {
-				assignee, known = strings.TrimSpace(change.AssigneeUserID), true
-			}
-		}
-	}
-	switch {
-	case known:
-		return assignee
-	case changedLater:
-		return ""
-	}
-	return current
 }
 
 // StoreTaskOccurrence reads a task's notified reason and live occurrence

@@ -123,6 +123,8 @@ func (s *Server) raiseTaskRiskTier(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "an authenticated person is required", http.StatusUnauthorized)
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, err := s.Store.GetTask(r.Context(), chi.URLParam(r, "id"))
 	if err != nil {
 		writeTaskReadFailure(w, r, err)
@@ -171,6 +173,10 @@ func (s *Server) raiseTaskRiskTier(w http.ResponseWriter, r *http.Request) {
 		writeStoreFailure(w, r, err)
 		return
 	}
+	// The raise committed and its lock is released: raising the tier is
+	// the person's participation in the task (req-operator-notifications
+	// AC-5.4).
+	s.participate(r.Context(), task.Workspace, task.ID)
 	if s.OnRiskTierRaised != nil {
 		// A raise changes what the head requires (req-risk-based-review
 		// AC-10.1).

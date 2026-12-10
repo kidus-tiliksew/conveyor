@@ -286,39 +286,6 @@ func TestForgeFailureOccurrenceFollowsTheStoreFold(t *testing.T) {
 	}
 }
 
-// The assignee comes from the committed events up to the event that opened
-// the occurrence, not from the task row the hook reads later (review
-// finding 2).
-func TestAssigneeAtTheOpeningEvent(t *testing.T) {
-	// timed sets an event's time on 2026-12-08, hour:minute UTC.
-	timed := func(e core.Event, hour, minute int) core.Event {
-		e.At = time.Date(2026, 12, 8, hour, minute, 0, 0, time.UTC)
-		return e
-	}
-	created := event(1, "task.created", "", map[string]any{"assignee": map[string]any{"user_id": "alice"}})
-	cases := []struct {
-		label   string
-		events  []core.Event
-		opening int64
-		current string
-		want    string
-	}{
-		{"the creation's assignee", []core.Event{created, event(5, "task.state_changed", "", nil)}, 5, "alice", "alice"},
-		{"an assignment after the opening is not used", []core.Event{created, event(5, "task.state_changed", "", nil), event(6, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"})}, 5, "bob", "alice"},
-		{"an assignment before the opening is used", []core.Event{created, event(3, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"}), event(5, "task.state_changed", "", nil)}, 5, "bob", "bob"},
-		{"a clear before the opening", []core.Event{created, event(3, "task.assignee.cleared", "", map[string]any{"assignee_user_id": ""}), event(5, "task.state_changed", "", nil)}, 5, "", ""},
-		{"no history keeps the read assignee", []core.Event{event(5, "task.state_changed", "", nil)}, 5, "carol", "carol"},
-		{"no history and a later assignment: unknown", []core.Event{event(5, "task.state_changed", "", nil), event(6, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"})}, 5, "bob", ""},
-		{"an assignment with a higher ID but an earlier time is before the opening", []core.Event{timed(created, 9, 0), timed(event(32, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"}), 9, 5), timed(event(31, "task.state_changed", "", nil), 9, 10)}, 31, "bob", "bob"},
-		{"an assignment with a lower ID but a later time is after the opening", []core.Event{timed(created, 9, 0), timed(event(30, "task.assignee.set", "", map[string]any{"assignee_user_id": "bob"}), 9, 15), timed(event(31, "task.state_changed", "", nil), 9, 10)}, 31, "bob", "alice"},
-	}
-	for _, c := range cases {
-		if got := assigneeAt(c.events, c.opening, c.current); got != c.want {
-			t.Errorf("%s: assignee = %q, want %q", c.label, got, c.want)
-		}
-	}
-}
-
 func TestWatchTasksCategoryMapping(t *testing.T) {
 	approvals := []string{"plan_approval", "plan_revision", "merge_approval", "merge_execution", "agent_question", "verification_disposition"}
 	failures := []string{"job_failure", "review_bounce_limit", "check_hold", "merge_conflict", "forge_failure", "stalled", "dependency_unsatisfiable", "parked", "dispatch_exhausted"}
@@ -349,10 +316,9 @@ func TestWatchTasksCategoryMapping(t *testing.T) {
 	}
 }
 
-func TestWatchTasksActorAndAssignee(t *testing.T) {
+func TestWatchTasksActorAndSubscription(t *testing.T) {
 	service, q, tasks := newWatchFixture(t)
 	after := live("plan_approval", "event-5")
-	after.Assignee = "op"
 	tasks.after["t1"] = after
 	ctx, done := service.WatchTasks(t.Context(), "t1")
 	write(ctx, core.Event{TaskID: "t1", ID: 5, Kind: "x", ActorID: "user:op", ActorRole: core.ActorHuman})
@@ -361,9 +327,9 @@ func TestWatchTasksActorAndAssignee(t *testing.T) {
 		t.Fatalf("the person who made the opening write was notified")
 	}
 	service, q, tasks = newWatchFixture(t)
-	// Temporary until the routing task 261210-9663d9 lands: subscribed
-	// filters by the assignee.
+	// "op" follows only subscribed tasks and subscribed to this one.
 	service.Store.(*fakeStore).prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
+	service.Store.(*fakeStore).subscribe("ws", "t1", "op", store.TaskSubscriptionSubscribed)
 	after.Occurrence = "event-6"
 	tasks.after["t1"] = after
 	ctx, done = service.WatchTasks(t.Context(), "t1")
@@ -372,7 +338,7 @@ func TestWatchTasksActorAndAssignee(t *testing.T) {
 		core.Event{TaskID: "t1", ID: 7, Kind: "y", ActorID: "user:op", ActorRole: core.ActorHuman})
 	done(nil)
 	if len(q.jobs) != 1 {
-		t.Fatalf("the assignee with subscribed was not notified of the task's own reason")
+		t.Fatalf("a person subscribed to the task was not notified of the task's own reason")
 	}
 }
 
@@ -395,10 +361,9 @@ func TestWatchTasksNestedWatchNotifiesOnce(t *testing.T) {
 func TestWatchTasksDependentsFromTheWriteResult(t *testing.T) {
 	service, q, tasks := newWatchFixture(t)
 	service.Store.(*fakeStore).member("ws", "other", "other@example.test", core.WorkspaceRoleOperator)
-	// "other" saves the all scope, so the unassigned dependent is in scope
-	// (temporary until the routing task 261210-9663d9 lands: the unsaved
-	// subscribed scope filters by the assignee until then).
-	service.Store.(*fakeStore).prefs["other"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	// "other" keeps the unsaved subscribed scope and subscribed to the
+	// dependent, so the dependent is in scope for "other".
+	service.Store.(*fakeStore).subscribe("ws", "dep", "other", store.TaskSubscriptionSubscribed)
 	tasks.after["blocker"] = TaskState{Workspace: "ws", State: core.TaskClosed, Reason: "terminal"}
 	tasks.after["dep"] = TaskState{Workspace: "ws", State: core.TaskQueued, Reason: "dependency_unsatisfiable", Title: "Dependent", Occurrence: "event-21"}
 	tasks.after["unrelated"] = TaskState{Workspace: "ws", State: core.TaskQueued, Reason: "queued"}
@@ -706,17 +671,12 @@ func TestStalledStandsTable(t *testing.T) {
 	}
 }
 
-// A stall from repeated failed claims has no event to read the assignee
-// from, so the "assigned to me" filter uses the assignee read right after the
-// failure is saved (operator decision of 2026-12-08 07:35:35Z: "Accept the
-// gap, as your decision. For a stall from repeated failed claims only, the
-// "assigned to me" filter uses the assignee read right after the failure is
-// saved."). A reassignment that lands between the failure write and that
-// read moves the notice to the new assignee for a person with subscribed,
-// and a person with all is notified either way. The subscribed case is
-// temporary until the routing task 261210-9663d9 lands: subscribed filters by
-// the assignee until then.
-func TestClaimFailureStallAssigneeIsReadAfterTheFailure(t *testing.T) {
+// A stall from repeated failed claims has no event to route from, so its
+// task scope uses the task's subscriptions as routing reads them, after the
+// failure is saved (component-operator-notifications invariant 6;
+// req-operator-notifications AC-3.2). Under subscribed only the person who
+// subscribed is notified; under all a person with no row is notified too.
+func TestClaimFailureStallRoutesByTheSubscriptionsAtRouting(t *testing.T) {
 	record := core.WorkOrderClaimFailure{WorkOrderID: "o1", FirstFailedAt: time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)}
 	occurrence := ClaimFailureOccurrence(record)
 	cases := []struct {
@@ -737,12 +697,11 @@ func TestClaimFailureStallAssigneeIsReadAfterTheFailure(t *testing.T) {
 		st.prefs["usr_a"] = savedPrefs(allModes(ModeImmediate), c.scope, nil)
 		st.prefs["usr_b"] = savedPrefs(allModes(ModeImmediate), c.scope, nil)
 		before := live("queued", "")
-		before.Assignee = "usr_a"
 		after := live("stalled", "")
 		after.OrderID, after.StallReason = "o1", "claim_failing"
-		// The reassignment from usr_a to usr_b landed after the failure was
-		// saved and before the hook's read.
-		after.Assignee = "usr_b"
+		// usr_b subscribed after the failure was saved and before the
+		// hook's read; usr_a holds no row.
+		st.subscribe("ws", "t1", "usr_b", store.TaskSubscriptionSubscribed)
 		tasks.before["t1"], tasks.after["t1"] = before, after
 		ctx, done := service.WatchTasks(t.Context(), "t1")
 		NoteOpening(ctx, "t1", occurrence)

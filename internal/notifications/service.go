@@ -28,9 +28,10 @@ import (
 // such as "task:<task>:<reason>:<event id>". It never holds a clock reading
 // or a request ID, so a hook that runs again for the same occurrence builds
 // the same key. ActorUserID is the recorded person who made the change, or
-// empty when a system actor, a link, or a provider made it. TaskAssignee is
-// the task's assignee at the occurrence, for task categories. TargetPath is
-// the subject's path relative to the public URL, built by trusted code.
+// empty when a system actor, a link, or a provider made it. For a task
+// category, SubjectID is the task, whose subscriptions routing reads.
+// TargetPath is the subject's path relative to the public URL, built by
+// trusted code.
 //
 // station, set only on a task event, returns the task's belt station from
 // the task state read that built the event (TaskState.station); an empty
@@ -38,17 +39,16 @@ import (
 // immediate email renders (component-operator-notifications invariants 11
 // and 15).
 type Event struct {
-	WorkspaceID  string
-	Key          string
-	ActorUserID  string
-	Category     string
-	SubjectType  string
-	SubjectID    string
-	TaskAssignee string
-	Title        string
-	Summary      string
-	TargetPath   string
-	station      func(ctx context.Context) (string, error)
+	WorkspaceID string
+	Key         string
+	ActorUserID string
+	Category    string
+	SubjectType string
+	SubjectID   string
+	Title       string
+	Summary     string
+	TargetPath  string
+	station     func(ctx context.Context) (string, error)
 }
 
 // Subject types that digest pruning reads (invariant 9).
@@ -168,9 +168,19 @@ func immediateKey(workspaceID, key, userID string) string {
 
 // Notify routes one committed event. It returns nothing: every failure is
 // logged and never reaches the write that committed the event (invariant 11;
-// AC-2.4).
+// AC-2.4). Under a routing barrier (HoldRouting) it routes when the barrier
+// is released.
+//
+// A task category event reads its task's subscriptions once, whatever the
+// number of recipients, and a failed read abandons the event: nobody is
+// notified of it, and the write that committed it is not affected
+// (component-operator-notifications invariants 6 and 11). A workspace
+// category event reads no subscription (req-operator-notifications AC-3.2).
 func (s *Router) Notify(ctx context.Context, e Event) {
 	if !s.enabled() {
+		return
+	}
+	if deferRouting(ctx, func() { s.Notify(context.WithoutCancel(ctx), e) }) {
 		return
 	}
 	defer func() {
@@ -191,12 +201,19 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 		s.logf("notification not routed: the recipient read failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
 		return
 	}
+	var subscriptions map[string]string
+	if taskScoped(e.Category) && len(recipients) > 0 {
+		if subscriptions, err = s.taskSubscriptions(ctx, e); err != nil {
+			s.logf("notification not routed: the task subscription read failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
+			return
+		}
+	}
 	workspaceName := e.WorkspaceID
 	now := s.now()
 	nameRead, stationRead := false, false
 	var eventBelt *belt
 	for _, recipient := range recipients {
-		mode, prefs, ok := s.route(ctx, e, recipient)
+		mode, prefs, ok := s.route(ctx, e, recipient, subscriptions)
 		if !ok || mode == ModeOff {
 			continue
 		}
@@ -220,6 +237,23 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 			s.recordDigest(ctx, e, recipient, prefs, now)
 		}
 	}
+}
+
+// taskSubscriptions reads the explicit subscription rows of a task event's
+// task and maps each person to the row's state. A row of another task or
+// workspace is never used.
+func (s *Router) taskSubscriptions(ctx context.Context, e Event) (map[string]string, error) {
+	rows, err := s.Store.ListTaskSubscriptions(ctx, e.WorkspaceID, e.SubjectID)
+	if err != nil {
+		return nil, err
+	}
+	states := make(map[string]string, len(rows))
+	for _, row := range rows {
+		if row.WorkspaceID == e.WorkspaceID && row.TaskID == e.SubjectID && row.UserID != "" {
+			states[row.UserID] = row.State
+		}
+	}
+	return states, nil
 }
 
 // eventBelt returns the belt of an immediate email, or nil when the event

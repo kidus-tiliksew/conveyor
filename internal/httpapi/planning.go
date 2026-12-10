@@ -139,6 +139,18 @@ func (s *Server) approvePlanningBundle(w http.ResponseWriter, r *http.Request) {
 		writePlanningBundleError(w, err)
 		return
 	}
+	if prior.Status == core.PlanningBundlePending && bundle.Status == core.PlanningBundleApproved {
+		// This approval created the member tasks: the approving person
+		// created each one and is subscribed to it before anything starts
+		// work on it. An approval of an already approved bundle created
+		// nothing and subscribes nobody (req-operator-notifications AC-5.2;
+		// component-operator-notifications invariant 17).
+		for _, member := range bundle.Tasks {
+			if member.CreatedTaskID != "" {
+				s.subscribeCreated(r.Context(), bundle.Workspace, core.Task{ID: member.CreatedTaskID})
+			}
+		}
+	}
 	notify := false
 	if prior.Status == core.PlanningBundlePending && bundle.Status == core.PlanningBundleApproved && s.OnCreate != nil {
 		key := bundle.Workspace + "\x00" + bundle.ID

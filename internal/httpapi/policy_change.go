@@ -62,6 +62,8 @@ func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nonblank reason and request_id are required"})
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := s.WorkOrders.ChangeTaskPolicy(r.Context(), chi.URLParam(r, "id"), input.Reason, input.RequestID, policy)
 	if err != nil {
 		if !isOperationRefusal(err) {
@@ -75,5 +77,8 @@ func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
+	// Changing the task's policy is the person's participation in the task
+	// (req-operator-notifications AC-5.4).
+	s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	s.writeTaskJSON(w, r, http.StatusOK, result)
 }

@@ -127,6 +127,8 @@ func (s *Server) recordTaskApproval(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, actor, ok := s.approvalTask(w, r)
 	if !ok {
 		return
@@ -136,6 +138,12 @@ func (s *Server) recordTaskApproval(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_, err := s.OnRecordApproval(r.Context(), task, actor, request.HeadSHA)
+	// A recorded approval, one that leaves the task short included, is the
+	// person's participation in the task (req-operator-notifications
+	// AC-5.4).
+	if approvalCommitted(err) {
+		s.participate(r.Context(), task.Workspace, task.ID)
+	}
 	s.writeApprovalOutcome(w, r, task.ID, err)
 }
 
@@ -148,6 +156,8 @@ func (s *Server) waiveTaskAuthorApproval(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	task, actor, ok := s.approvalTask(w, r)
 	if !ok {
 		return
@@ -156,7 +166,13 @@ func (s *Server) waiveTaskAuthorApproval(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "approval recording is not configured", http.StatusNotImplemented)
 		return
 	}
-	_, _, err := s.OnWaiveAuthorApproval(r.Context(), task, actor, request.HeadSHA, request.Reason)
+	_, created, err := s.OnWaiveAuthorApproval(r.Context(), task, actor, request.HeadSHA, request.Reason)
+	// A recorded waiver is the person's participation in the task, also
+	// when a later read of the act failed (req-operator-notifications
+	// AC-5.4).
+	if created || approvalCommitted(err) {
+		s.participate(r.Context(), task.Workspace, task.ID)
+	}
 	s.writeApprovalOutcome(w, r, task.ID, err)
 }
 

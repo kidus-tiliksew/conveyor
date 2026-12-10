@@ -21,6 +21,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -28,7 +29,11 @@ import (
 )
 
 // notifyStore is a counting routing store: one operator, "op", in the
-// workspace "test". With no prefs set, "op" reads interimOperatorPrefs.
+// workspace "test". With no prefs set, "op" keeps the unsaved defaults: the
+// operator's role modes and the subscribed task scope. "op" holds a
+// subscribed row on every task, as the person who took part in each one,
+// unless states names the task: then "op" holds the row states gives, and an
+// empty state is no row.
 type notifyStore struct {
 	mu      sync.Mutex
 	calls   int
@@ -36,6 +41,7 @@ type notifyStore struct {
 	readErr error
 	entries []store.NotificationDigestEntry
 	prefs   store.NotificationPreferences
+	states  map[string]string
 	// held, when set, reports whether a task side-effect lock is held, and
 	// underLock counts the routing reads made while it is.
 	held      *atomic.Bool
@@ -51,40 +57,52 @@ func (n *notifyStore) hit() {
 	n.mu.Unlock()
 }
 
-// interimOperatorPrefs is the saved set "op" reads when a test sets no
-// prefs: the operator's role defaults with the all task scope.
-//
-// Temporary until the routing task 261210-9663d9 lands: the unsaved task
-// scope is subscribed (req-operator-notifications AC-1.2), and routing still
-// filters subscribed by the assignee, so an unsaved "op" would receive a task
-// category only for a task assigned to "op". The hooks under test open
-// occurrences on tasks of any assignee.
-var interimOperatorPrefs = store.NotificationPreferences{
-	Version: 1, Categories: notifications.DefaultCategories(true, true), DefaultTaskScope: notifications.ScopeAll,
-	DigestCadence: notifications.CadenceDaily, DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{},
-}
-
 func (n *notifyStore) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
 	n.hit()
-	if n.prefs.Version == 0 {
-		return interimOperatorPrefs, nil
-	}
 	return n.prefs, nil
 }
 
-// The four task subscription methods complete NotificationStore. Routing
-// reads none of them until the routing task 261210-9663d9 lands.
+// setState gives "op" the row state on one task; empty is no row.
+func (n *notifyStore) setState(taskID, state string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.states == nil {
+		n.states = map[string]string{}
+	}
+	n.states[taskID] = state
+}
+
+// Routing reads ListTaskSubscriptions; Get and Set fail if a test reaches
+// them.
 func (n *notifyStore) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
 	return store.TaskSubscription{}, false, errors.New("not used")
 }
-func (n *notifyStore) ListTaskSubscriptions(context.Context, string, string) ([]store.TaskSubscription, error) {
-	return nil, errors.New("not used")
+func (n *notifyStore) ListTaskSubscriptions(_ context.Context, workspaceID, taskID string) ([]store.TaskSubscription, error) {
+	n.hit()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	state, named := n.states[taskID]
+	if !named {
+		state = store.TaskSubscriptionSubscribed
+	}
+	if state == "" {
+		return nil, nil
+	}
+	return []store.TaskSubscription{{WorkspaceID: workspaceID, TaskID: taskID, UserID: "op", State: state}}, nil
 }
 func (n *notifyStore) SetTaskSubscription(context.Context, string, string, string, string, time.Time) (store.TaskSubscription, error) {
 	return store.TaskSubscription{}, errors.New("not used")
 }
-func (n *notifyStore) EnsureTaskSubscription(context.Context, string, string, string, bool, time.Time) error {
-	return errors.New("not used")
+func (n *notifyStore) EnsureTaskSubscription(_ context.Context, _, taskID, userID string, override bool, _ time.Time) error {
+	if userID != "op" {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if state, named := n.states[taskID]; named && (state == "" || (state == store.TaskSubscriptionUnsubscribed && override)) {
+		n.states[taskID] = store.TaskSubscriptionSubscribed
+	}
+	return nil
 }
 func (n *notifyStore) PutNotificationPreferences(context.Context, string, int64, store.NotificationPreferences) (store.NotificationPreferences, error) {
 	return store.NotificationPreferences{}, errors.New("not used")
@@ -184,6 +202,20 @@ func notificationService(st store.Store, routing *notifyStore, jobs *jobRecorder
 	}
 }
 
+// routingSubscriptions is the automatic subscription recorder on the
+// routing store.
+func routingSubscriptions(routing *notifyStore) notifications.Subscriptions {
+	return notifications.Subscriptions{Store: routing, Logf: func(string, ...any) {}}
+}
+
+// state reads "op"'s row state on one task, and whether the test named it.
+func (n *notifyStore) state(taskID string) (string, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	state, named := n.states[taskID]
+	return state, named
+}
+
 // installWatch installs the plane hook for one test. The test runs alone, as
 // no test here calls t.Parallel.
 func installWatch(t *testing.T, service *notifications.Router) {
@@ -253,6 +285,39 @@ func TestNotificationHookCheckHoldOpensOnce(t *testing.T) {
 	}
 	if len(jobs.forTask("held")) != 1 {
 		t.Fatalf("a hold that stayed open notified again")
+	}
+}
+
+// The same check hold routes by the task's subscriptions: under the all
+// scope a person with no row is notified, and a person who unsubscribed
+// from the task is not; under the subscribed scope a person with no row is
+// not notified (req-operator-notifications AC-3.2, AC-5.1;
+// component-operator-notifications invariant 6).
+func TestNotificationHookCheckHoldFollowsTheSubscriptionRows(t *testing.T) {
+	cases := []struct {
+		label string
+		scope string
+		state string
+		want  int
+	}{
+		{"all, no row", notifications.ScopeAll, "", 1},
+		{"all, unsubscribed", notifications.ScopeAll, store.TaskSubscriptionUnsubscribed, 0},
+		{"subscribed, no row", notifications.ScopeSubscribed, "", 0},
+		{"subscribed, unsubscribed", notifications.ScopeSubscribed, store.TaskSubscriptionUnsubscribed, 0},
+	}
+	for _, c := range cases {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+		st := store.NewMemory()
+		d := New(st, &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", GitHub: "acme/app"}}}, nil)
+		routing, jobs := &notifyStore{}, &jobRecorder{}
+		routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: c.scope}
+		routing.setState("held", c.state)
+		d.Notifications = notificationService(st, routing, jobs)
+		installWatch(t, d.Notifications)
+		approvedWithFailedCheck(t, d, st, ctx, "held")
+		if got := len(jobs.forTask("held")); got != c.want {
+			t.Errorf("%s: check hold emails = %d, want %d", c.label, got, c.want)
+		}
 	}
 }
 
@@ -457,23 +522,19 @@ func TestNotificationHookDeadlineHoldRoutesAfterTheLock(t *testing.T) {
 	}
 }
 
-// A hold opens while the task is assigned to "op". Before the hook reads the
-// task, after the lock is released, an assignment to "other" commits. The
-// hook still applies the assignee as committed at the hold's own opening
-// event, so "op", who chose subscribed, is notified (review finding 2,
-// round 2; approved plan, item 4: "apply `assigned_to_me` only to task
-// categories, using the assignee on the triggering occurrence"). The
-// subscribed scope replaced assigned_to_me, and routing filters it by the
-// assignee until the routing task 261210-9663d9 lands.
-func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
+// A hold opens on a task "op" holds no subscription row on. Before the hook
+// reads the task, after the lock is released, "op" is assigned the task, and
+// the assignment subscribes "op". Routing reads the task's subscriptions
+// when it routes the occurrence, so "op", who chose subscribed, is
+// notified; a person with no row would not be (req-operator-notifications
+// AC-3.2, AC-5.3; component-operator-notifications invariant 6). The
+// assignee no longer decides the task scope by itself.
+func TestNotificationHookRoutesByTheSubscriptionsAtRouting(t *testing.T) {
 	ctx, st, task, d := approvedMergeFixture(t, "acme/app")
 	for _, user := range []string{"op", "other"} {
 		if err := store.SetMemoryWorkspaceMember(st, "test", user, true); err != nil {
 			t.Fatal("add member failed")
 		}
-	}
-	if _, err := taskops.New(st).SetAssignee(ctx, task.ID, "op"); err != nil {
-		t.Fatal("assign failed")
 	}
 	if err := st.BindTaskApproval(ctx, task.ID, "head"); err != nil {
 		t.Fatal("bind approval failed")
@@ -488,16 +549,18 @@ func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 	}
 	routing, jobs := &notifyStore{}, &jobRecorder{}
 	routing.prefs = store.NotificationPreferences{Version: 1, Categories: map[string]string{notifications.CategoryFailures: notifications.ModeImmediate}, DefaultTaskScope: notifications.ScopeSubscribed}
+	routing.setState(task.ID, "")
 	d.Notifications = notificationService(st, routing, jobs)
 	readTask := d.Notifications.Tasks
-	reassigned, reads := false, 0
+	assigned, reads := false, 0
 	d.Notifications.Tasks = func(ctx context.Context, taskID string, now time.Time) (notifications.TaskState, error) {
 		// The first read is the stall comparison's read before the lock;
 		// the second is the hook's read after the release.
 		reads++
-		if reads == 2 && !reassigned {
-			reassigned = true
-			if _, err := taskops.New(st).SetAssignee(ctx, taskID, "other"); err != nil {
+		if reads == 2 && !assigned {
+			assigned = true
+			assignCtx := taskops.WithAssignmentHook(ctx, routingSubscriptions(routing).AssignmentHook())
+			if _, err := taskops.New(st).SetAssignee(assignCtx, taskID, "op"); err != nil {
 				return notifications.TaskState{}, err
 			}
 		}
@@ -506,13 +569,12 @@ func TestNotificationHookUsesTheAssigneeOfTheOpeningWrite(t *testing.T) {
 	if err := d.ApplyDueCheckStatusDeadlines(ctx); err != nil {
 		t.Fatal("deadline pass failed")
 	}
-	current, err := st.GetTask(ctx, task.ID)
-	if err != nil || current.Assignee == nil || current.Assignee.UserID != "other" {
-		t.Fatal("the assignment between the commit and the read did not commit")
+	if state, _ := routing.state(task.ID); state != store.TaskSubscriptionSubscribed {
+		t.Fatal("the assignment between the commit and the read did not subscribe its assignee")
 	}
 	got := jobs.forTask(task.ID)
-	if !reassigned || len(got) != 1 || !strings.Contains(got[0].key, ":check_hold:event-") {
-		t.Fatalf("emails to the assignee at the opening = %d, want one check_hold", len(got))
+	if !assigned || len(got) != 1 || !strings.Contains(got[0].key, ":check_hold:event-") {
+		t.Fatalf("emails to the person subscribed at routing = %d, want one check_hold", len(got))
 	}
 }
 
@@ -686,5 +748,343 @@ func TestStoreBackedAssigneeStallFollowsTheClaimantInput(t *testing.T) {
 	}
 	if len(jobs.forTask("assigned")) != 0 {
 		t.Fatalf("a change of claimant availability notified")
+	}
+}
+
+// Commit-error markers of the dispatcher (component-operator-notifications
+// v4 invariant 17; plan v3 proposals B and D). An act that committed a write
+// and then failed returns its marker, whose text and errors.Is/As matches are
+// the underlying error's; an act that failed before any write returns the
+// plain error.
+
+var errAfterCommit = errors.New("injected failure after the commit")
+
+// commitFailureStore arms itself when the write named by armOn succeeds,
+// and then fails the call named by failOn. armed set from the start fails
+// failOn before any write.
+type commitFailureStore struct {
+	mergeIdentityStore
+	mu     sync.Mutex
+	armed  bool
+	armOn  string // "record", "spec", "transition", "bind"
+	failOn string // "ratings", "apply", "bind", "get"
+}
+
+func (s *commitFailureStore) arm(on string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.armOn == on {
+		s.armed = true
+	}
+}
+
+func (s *commitFailureStore) fails(call string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.armed && s.failOn == call
+}
+
+func (s *commitFailureStore) RecordTaskApproval(ctx context.Context, approval core.TaskApproval) (core.TaskApproval, bool, error) {
+	recorded, created, err := s.mergeIdentityStore.RecordTaskApproval(ctx, approval)
+	if err == nil && created {
+		s.arm("record")
+	}
+	return recorded, created, err
+}
+
+func (s *commitFailureStore) ListRiskRatingsForTasks(ctx context.Context, ids []string) (map[string][]core.RiskRating, error) {
+	if s.fails("ratings") {
+		return nil, errAfterCommit
+	}
+	return s.mergeIdentityStore.ListRiskRatingsForTasks(ctx, ids)
+}
+
+func (s *commitFailureStore) ApproveSpecVersion(ctx context.Context, taskID string, version int) error {
+	err := s.mergeIdentityStore.ApproveSpecVersion(ctx, taskID, version)
+	if err == nil {
+		s.arm("spec")
+	}
+	return err
+}
+
+func (s *commitFailureStore) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, id string, command taskops.Command) (core.Task, error) {
+	if s.fails("apply") {
+		return core.Task{}, errAfterCommit
+	}
+	task, err := s.mergeIdentityStore.ApplyTaskCommand(ctx, lease, id, command)
+	if err == nil {
+		s.arm("transition")
+	}
+	return task, err
+}
+
+func (s *commitFailureStore) BindTaskApproval(ctx context.Context, id, head string) error {
+	if s.fails("bind") {
+		return errAfterCommit
+	}
+	err := s.mergeIdentityStore.BindTaskApproval(ctx, id, head)
+	if err == nil {
+		s.arm("bind")
+	}
+	return err
+}
+
+func (s *commitFailureStore) GetTask(ctx context.Context, id string) (core.Task, error) {
+	if s.fails("get") {
+		return core.Task{}, errAfterCommit
+	}
+	return s.mergeIdentityStore.GetTask(ctx, id)
+}
+
+// failingOn installs a commitFailureStore as the dispatcher's store.
+func failingOn(d *Dispatcher, st store.Store, armOn, failOn string, armed bool) {
+	d.Store = &commitFailureStore{mergeIdentityStore: mergeIdentityStore{st}, armOn: armOn, failOn: failOn, armed: armed}
+}
+
+// requireMarker checks that err carries marker (a pointer to a pointer of a
+// marker type) exactly when committed, and that the marker keeps the
+// underlying error's text and match.
+func requireMarker(t *testing.T, label string, err error, marker any, committed bool, underlying error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("%s: no error", label)
+	}
+	if got := errors.As(err, marker); got != committed {
+		t.Fatalf("%s: marker present = %v, want %v (err=%v)", label, got, committed, err)
+	}
+	if underlying != nil && !errors.Is(err, underlying) {
+		t.Fatalf("%s: the underlying error is not reachable through %T", label, err)
+	}
+}
+
+func approvalCountIn(t *testing.T, st store.Store, ctx context.Context, taskID string) int {
+	t.Helper()
+	approvals, err := st.ListTaskApprovals(ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(approvals)
+}
+
+func eventsOf(t *testing.T, st store.Store, ctx context.Context, taskID, kind string) int {
+	t.Helper()
+	count, err := st.CountEvents(ctx, taskID, kind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return count
+}
+
+func TestApprovalRecordedErrorFollowsOnlyARecordedApproval(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		ctx, st, task, d, _ := riskGateFixture(t, "approval-marker", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 2})
+		failingOn(d, st, "record", "ratings", !committed)
+		_, err := d.RecordApproval(ctx, task, gateOperator, gateHead)
+		var recorded *ApprovalRecordedError
+		requireMarker(t, "record approval", err, &recorded, committed, errAfterCommit)
+		if err.Error() != errAfterCommit.Error() {
+			t.Fatalf("the marker changed the error text: %q", err.Error())
+		}
+		want := map[bool]int{true: 1, false: 0}[committed]
+		if approvalCountIn(t, st, ctx, task.ID) != want || eventsOf(t, st, ctx, task.ID, "risk.approval_recorded") != want {
+			t.Fatalf("committed=%v: approvals=%d events=%d, want %d", committed, approvalCountIn(t, st, ctx, task.ID), eventsOf(t, st, ctx, task.ID, "risk.approval_recorded"), want)
+		}
+	}
+}
+
+func TestMergeAttemptRecordedErrorAtTheGate(t *testing.T) {
+	// After a recorded approval whose evaluation failed.
+	for _, committed := range []bool{true, false} {
+		ctx, st, task, d, forge := riskGateFixture(t, "gate-approval-marker", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 2})
+		failingOn(d, st, "record", "ratings", false)
+		if !committed {
+			// The readiness read refuses before any approval is recorded.
+			forge.pr.Mergeable = "BLOCKED"
+		}
+		_, err := d.MergeAtGate(ctx, task, gateOperator)
+		var attempted *MergeAttemptRecordedError
+		var recorded *ApprovalRecordedError
+		requireMarker(t, "gate approval", err, &attempted, committed, nil)
+		if errors.As(err, &recorded) != committed || approvalCountIn(t, st, ctx, task.ID) != map[bool]int{true: 1, false: 0}[committed] || forge.merges != 0 {
+			t.Fatalf("committed=%v: approval marker or row wrong (err=%v)", committed, err)
+		}
+	}
+	// After merge.requested: refused, unconfirmed, and the precommit
+	// readiness refusal.
+	for _, c := range []struct {
+		label      string
+		answer     func(*github.PullRequest) error
+		mergeable  string
+		underlying error
+		committed  bool
+	}{
+		{"refused", func(*github.PullRequest) error {
+			return github.StatusError(405, errors.New("405 not mergeable"))
+		}, "MERGEABLE", ErrGateMergeRefused, true},
+		{"unconfirmed", func(*github.PullRequest) error { return nil }, "MERGEABLE", ErrGateMergeUnconfirmed, true},
+		{"not ready", nil, "BLOCKED", nil, false},
+	} {
+		ctx, st, task, d, forge := gateMergeFixture(t, "gate-request-marker")
+		forge.answer, forge.pr.Mergeable = c.answer, c.mergeable
+		_, err := d.MergeAtGate(ctx, task, gateOperator)
+		var attempted *MergeAttemptRecordedError
+		requireMarker(t, c.label, err, &attempted, c.committed, c.underlying)
+		requested := eventsOf(t, st, ctx, task.ID, "merge.requested")
+		failed := eventsOf(t, st, ctx, task.ID, "merge.failed")
+		if c.committed != (requested == 1 && failed == 1) {
+			t.Fatalf("%s: merge.requested=%d merge.failed=%d", c.label, requested, failed)
+		}
+	}
+}
+
+func TestMergeAttemptRecordedErrorOnTheApprovedTaskMerge(t *testing.T) {
+	// After merge.requested: the forge refuses; before it, the pull request
+	// is not open.
+	for _, committed := range []bool{true, false} {
+		ctx, st, task, d := approvedMergeFixture(t, "acme/app")
+		d.Store = mergeIdentityStore{st}
+		state := map[bool]string{true: "open", false: "closed"}[committed]
+		d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+			return github.PullRequest{Number: 12, URL: "https://github.com/acme/app/pull/12", State: state, Mergeable: "MERGEABLE", BaseSHA: "base-sha", HeadSHA: "head-sha"}, nil
+		}
+		d.RequestMerge = func(context.Context, string, int) error {
+			return github.StatusError(405, errors.New("405 not mergeable"))
+		}
+		err := d.MergeApprovedTask(ctx, task, gateOperator)
+		var attempted *MergeAttemptRecordedError
+		requireMarker(t, "approved merge request", err, &attempted, committed, nil)
+		if (eventsOf(t, st, ctx, task.ID, "merge.requested") == 1) != committed {
+			t.Fatalf("committed=%v: merge.requested count wrong", committed)
+		}
+	}
+	// After a recorded approval whose evaluation failed.
+	ctx, st, task, d, _ := riskGateFixture(t, "approved-approval-marker", riskMergeCase{riskpolicy.ModeEnforce, riskpolicy.TierMedium, 2})
+	if _, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskInterventionApproveReview}); err != nil {
+		t.Fatal(err)
+	}
+	task, _ = st.GetTask(ctx, task.ID)
+	failingOn(d, st, "record", "ratings", false)
+	err := d.MergeApprovedTask(ctx, task, gateOperator)
+	var attempted *MergeAttemptRecordedError
+	var recorded *ApprovalRecordedError
+	requireMarker(t, "approved merge approval", err, &attempted, true, errAfterCommit)
+	if !errors.As(err, &recorded) || approvalCountIn(t, st, ctx, task.ID) != 1 {
+		t.Fatalf("the recorded approval was not carried (err=%v)", err)
+	}
+}
+
+func TestConflictFixRecordedErrorFollowsTheBlockedEvent(t *testing.T) {
+	// The blocked event commits, then the pull request is not conflicting.
+	ctx, st, task, d := approvedMergeFixtureWithScope(t, "acme/app", config.RefreshReviewNone)
+	if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
+		t.Fatal(err)
+	}
+	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+		return github.PullRequest{Number: 12, State: "open", Mergeable: "MERGEABLE", HeadSHA: "new-head"}, nil
+	}
+	_, err := d.DispatchConflictFix(ctx, task)
+	var fixRecorded *ConflictFixRecordedError
+	requireMarker(t, "not conflicting", err, &fixRecorded, true, ErrPullRequestNotConflicting)
+	if eventsOf(t, st, ctx, task.ID, "merge.blocked") != 1 {
+		t.Fatal("the blocked event did not persist")
+	}
+	// The same episode already stands: this act appends nothing, so the
+	// same failure carries no marker.
+	_, err = d.DispatchConflictFix(ctx, task)
+	requireMarker(t, "standing episode", err, &fixRecorded, false, ErrPullRequestNotConflicting)
+
+	// The blocked event commits, then an interrupted review admits no order.
+	ctx, st, task, d = approvedMergeFixtureWithScope(t, "acme/app", config.RefreshReviewNone)
+	if err := st.BindTaskApproval(ctx, task.ID, "approved-head"); err != nil {
+		t.Fatal(err)
+	}
+	job := core.Job{ID: task.ID + "-review-1-seat-1", TaskID: task.ID, Stage: core.StageReview, State: core.JobPending}
+	if err := st.CreateJob(ctx, job); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageReview, State: core.WorkOrderQueued, ReviewRound: 1, ReviewSeat: 1, RetrySuppressed: true, LastAttemptOutcome: core.WorkOrderOutcomeExpired, CreatedAt: time.Now().UTC()}
+	if err := storetest.For(st).CreateWorkOrder(ctx, interrupted); err != nil {
+		t.Fatal(err)
+	}
+	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+		return github.PullRequest{Number: 12, State: "open", Mergeable: "CONFLICTING", HeadSHA: "conflicting-head"}, nil
+	}
+	order, err := d.DispatchConflictFix(ctx, task)
+	requireMarker(t, "not dispatched", err, &fixRecorded, true, ErrConflictFixNotDispatched)
+	if order.ID != "" || err.Error() != ErrConflictFixNotDispatched.Error() || eventsOf(t, st, ctx, task.ID, "merge.blocked") != 1 {
+		t.Fatalf("not dispatched: order=%+v err=%q", order, err.Error())
+	}
+
+	// A failure before the blocked event carries no marker.
+	ctx, st, task, d = approvedMergeFixtureWithScope(t, "acme/app", config.RefreshReviewNone)
+	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) {
+		return github.PullRequest{}, errAfterCommit
+	}
+	_, err = d.DispatchConflictFix(ctx, task)
+	requireMarker(t, "precommit", err, &fixRecorded, false, errAfterCommit)
+	if eventsOf(t, st, ctx, task.ID, "merge.blocked") != 0 {
+		t.Fatal("a precommit failure recorded a blocked event")
+	}
+}
+
+func TestInterventionCommittedErrorFollowsTheFirstWrite(t *testing.T) {
+	// The plan approval commits, then the plan transition fails.
+	for _, committed := range []bool{true, false} {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "test")
+		st := store.NewMemory()
+		task := core.Task{ID: "spec-marker", Workspace: "test", Repo: "app", State: core.TaskRunning, PolicyVersion: 1, CreatedAt: time.Now()}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		spec, err := st.CreateSpecVersion(ctx, core.SpecVersion{TaskID: task.ID, Content: "## Approach\n\nDo it."})
+		if err != nil {
+			t.Fatal(err)
+		}
+		job := core.Job{ID: task.ID + "-spec-1", TaskID: task.ID, Stage: core.StageSpec, State: core.JobDone}
+		if err = st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		gate, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := New(st, &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app"}}}, nil)
+		if committed {
+			failingOn(d, st, "spec", "apply", false)
+		} else {
+			// The plan version read fails before the approval.
+			failingOn(d, st, "", "get", true)
+		}
+		err = d.HandleIntervention(ctx, gate.Task, job, core.Intervention{Action: core.InterventionApprove, ReasonCode: "approved"})
+		var interventionCommitted *InterventionCommittedError
+		requireMarker(t, "plan approval", err, &interventionCommitted, committed, errAfterCommit)
+		approved, _, _ := st.GetLatestSpecVersion(ctx, task.ID)
+		if approved.Approved != committed || approved.Version != spec.Version {
+			t.Fatalf("committed=%v: plan version approved=%v", committed, approved.Approved)
+		}
+	}
+	// The review approval at the merge gate: a failure after the transition,
+	// after the bound approval, and before any write.
+	for _, c := range []struct {
+		label, armOn, failOn string
+		armed, committed     bool
+		state                core.TaskState
+	}{
+		{"after the transition", "transition", "bind", false, true, core.TaskApproved},
+		{"after the bound approval", "bind", "get", false, true, core.TaskApproved},
+		{"before any write", "", "apply", true, false, core.TaskAwaiting},
+	} {
+		ctx, st, task, d, _ := gateMergeFixture(t, "approve-marker")
+		failingOn(d, st, c.armOn, c.failOn, c.armed)
+		err := d.HandleIntervention(ctx, task, core.Job{}, core.Intervention{TaskID: task.ID, Action: core.InterventionApprove, ReasonCode: "approved"})
+		var interventionCommitted *InterventionCommittedError
+		requireMarker(t, c.label, err, &interventionCommitted, c.committed, errAfterCommit)
+		if err.Error() != errAfterCommit.Error() {
+			t.Fatalf("%s: the marker changed the error text", c.label)
+		}
+		current, getErr := st.GetTask(ctx, task.ID)
+		if getErr != nil || current.State != c.state {
+			t.Fatalf("%s: task state = %s, want %s", c.label, current.State, c.state)
+		}
 	}
 }

@@ -72,6 +72,8 @@ func (s *Server) attachTaskPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		request.BaseCommit = *input.BaseCommit
 	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := s.attachPlan(r.Context(), request)
 	if err != nil {
 		if !isOperationRefusal(err) {
@@ -88,6 +90,10 @@ func (s *Server) attachTaskPlan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
+	// The attach committed and its lock is released: attaching a plan is
+	// the person's participation in the task (req-operator-notifications
+	// AC-5.4).
+	s.participate(r.Context(), "", request.TaskID)
 	s.writeTaskJSON(w, r, http.StatusOK, result)
 }
 

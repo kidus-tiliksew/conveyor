@@ -189,6 +189,13 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 	// AC-1.3; DEC-124).
 	final, err := d.riskOperatorMergeLocked(ctx, current, actor, pr)
 	if err != nil {
+		// An approval recorded before the failure is a committed merge act
+		// (component-operator-notifications invariant 17). A pending result
+		// keeps its own Recorded flag.
+		var recorded *ApprovalRecordedError
+		if errors.As(err, &recorded) {
+			return core.Task{}, &MergeAttemptRecordedError{Err: err}
+		}
 		return core.Task{}, err
 	}
 	head := pr.HeadSHA
@@ -205,27 +212,35 @@ func (d *Dispatcher) mergeAtGateLocked(ctx context.Context, taskID string, actor
 	if err = d.Store.AppendEvent(ctx, core.Event{TaskID: current.ID, Kind: "merge.requested", Payload: core.JSONPayload(requestPayload)}); err != nil {
 		return core.Task{}, err
 	}
+	// merge.requested is committed: every later failure, merge.failed,
+	// refused, and unconfirmed outcomes included, carries the merge act's
+	// commit (MergeAttemptRecordedError; component-operator-notifications
+	// invariant 17).
 	// The forge merges only the reviewed head (DEC-64(5)).
 	mergeCtx := github.WithExpectedHead(github.WithMergeMessage(ctx, message), head)
 	if err = d.RequestMerge(mergeCtx, repo.GitHub, pr.Number); err != nil {
 		// Only a definitive refusal answers the request; a transport or 5xx
 		// failure may hide a landed merge, so the request stays pending (R2).
 		if github.MergeRefused(err) {
-			return core.Task{}, d.recordMergeFailureWithAuthor(ctx, current, "forge_merge_failed", fmt.Errorf("%w: pull request %s#%d: %w", ErrGateMergeRefused, repo.GitHub, pr.Number, err), author)
+			return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "forge_merge_failed", fmt.Errorf("%w: pull request %s#%d: %w", ErrGateMergeRefused, repo.GitHub, pr.Number, err), author)}
 		}
-		return core.Task{}, d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", fmt.Errorf("%w: pull request %s#%d: %w", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, err), author)
+		return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", fmt.Errorf("%w: pull request %s#%d: %w", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, err), author)}
 	}
 	confirmed, err := d.ViewPullRequest(ctx, repo.GitHub, current.Branch)
 	if err != nil {
-		return core.Task{}, d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", fmt.Errorf("%w: could not re-read pull request %s#%d: %w", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, err), author)
+		return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", fmt.Errorf("%w: could not re-read pull request %s#%d: %w", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, err), author)}
 	}
 	if !confirmed.Merged {
-		return core.Task{}, d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", fmt.Errorf("%w: pull request %s#%d is not merged", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number), author)
+		return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_unconfirmed", fmt.Errorf("%w: pull request %s#%d is not merged", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number), author)}
 	}
 	if confirmed.HeadSHA != head || confirmed.MergeCommitSHA == "" {
-		return core.Task{}, d.recordMergeFailureWithAuthor(ctx, current, "merge_verification_failed", fmt.Errorf("%w: pull request %s#%d merged at %q with merge commit %q, not reviewed head %s", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, confirmed.HeadSHA, confirmed.MergeCommitSHA, head), author)
+		return core.Task{}, &MergeAttemptRecordedError{Err: d.recordMergeFailureWithAuthor(ctx, current, "merge_verification_failed", fmt.Errorf("%w: pull request %s#%d merged at %q with merge commit %q, not reviewed head %s", ErrGateMergeUnconfirmed, repo.GitHub, pr.Number, confirmed.HeadSHA, confirmed.MergeCommitSHA, head), author)}
 	}
-	return d.completeGateMergeLocked(ctx, current, repo.GitHub, confirmed, author, final)
+	merged, err := d.completeGateMergeLocked(ctx, current, repo.GitHub, confirmed, author, final)
+	if err != nil {
+		return merged, &MergeAttemptRecordedError{Err: err}
+	}
+	return merged, nil
 }
 
 // reconcileGateMergedLocked runs the shared observed-merge reconcile for a

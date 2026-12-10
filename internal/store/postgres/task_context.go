@@ -212,7 +212,13 @@ func (s *Store) UpdateTaskContext(ctx context.Context, taskID string, change sto
 	if err != nil {
 		return core.TaskContext{}, fmt.Errorf("update task context: %w", err)
 	}
-	return store.TaskContextForTask(ctx, s, taskID)
+	updated, err := store.TaskContextForTask(ctx, s, taskID)
+	if err != nil {
+		// The change is committed and only the response read failed
+		// (component-operator-notifications invariant 17).
+		return core.TaskContext{}, &store.TaskContextCommittedError{Err: err}
+	}
+	return updated, nil
 }
 
 func (s *Store) AttachSourcedTaskContext(ctx context.Context, taskID string, attachments []store.SourcedTaskContextAttachment) ([]store.SourcedTaskContextAttachment, error) {

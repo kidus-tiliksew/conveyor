@@ -47,10 +47,22 @@ func (s *Server) restartTask(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_restart_request", "message": err.Error()})
 		return
 	}
+	// Routing of the start over waits until its subscriptions are recorded.
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
 	result, err := taskops.New(s.Store).StartOver(r.Context(), request)
 	if err != nil {
 		writeRestartError(w, r, err)
 		return
+	}
+	if result.Created {
+		// Starting over is the person's participation in the original task
+		// and creates the successor: the person is subscribed to both, and
+		// the successor's assignee to the successor. A replay created
+		// nothing and subscribes nobody (req-operator-notifications AC-5.2,
+		// AC-5.3, AC-5.4).
+		s.participate(r.Context(), result.Task.Workspace, request.TaskID)
+		s.subscribeCreated(r.Context(), result.Successor.Workspace, result.Successor)
 	}
 	if result.Created && s.OnCreate != nil {
 		s.OnCreate(r.Context(), result.Successor.ID)

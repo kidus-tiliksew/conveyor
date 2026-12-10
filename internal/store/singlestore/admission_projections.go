@@ -26,6 +26,7 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 		return core.Task{}, fmt.Errorf("task assignment requires a valid taskops lease")
 	}
 	assigneeUserID = strings.TrimSpace(assigneeUserID)
+	changed := false
 	err := s.taskTx(ctx, id, func(tx *sql.Tx) error {
 		t, err := getTaskRow(ctx, tx, id)
 		if err != nil {
@@ -59,12 +60,32 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 		if assigneeUserID == "" {
 			kind = "task.assignee.cleared"
 		}
-		return taskEvent(ctx, tx, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})})
+		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})}); err != nil {
+			return err
+		}
+		changed = true
+		return nil
 	})
 	if err != nil {
 		return core.Task{}, err
 	}
-	return s.GetTask(ctx, id)
+	// The committed assignment is kept apart from the response read: a
+	// concurrent clear or reassignment can land before the read, and the
+	// read itself can fail. The command plane subscribes the committed
+	// assignee either way (component-operator-notifications invariant 17;
+	// req-operator-notifications AC-5.3).
+	committed := core.Task{ID: id, Workspace: documentWorkspace(ctx)}
+	if assigneeUserID != "" {
+		committed.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
+	}
+	if changed {
+		taskops.NoteCommittedAssignment(ctx, committed)
+	}
+	task, err := s.GetTask(ctx, id)
+	if err != nil && changed {
+		return core.Task{}, &taskops.CommittedAssignmentError{Task: committed, Err: err}
+	}
+	return task, err
 }
 
 func (s *Store) AttachSubmissionGovernance(ctx context.Context, taskID, repository string, changedPaths []string, attribution store.SubmissionGovernanceAttribution) (core.SubmissionGovernanceResult, error) {

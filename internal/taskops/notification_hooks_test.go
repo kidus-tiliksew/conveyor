@@ -159,3 +159,158 @@ func TestPlaneWithoutWatchRunsAsBefore(t *testing.T) {
 		t.Fatal("assignee failed with an empty watch")
 	}
 }
+
+// An assignment runs the context's assignment hook with the committed task
+// after the write commits and before the watch ends, so the assignee's
+// subscription is recorded before notification routing evaluates the write
+// (req-operator-notifications AC-5.3; component-operator-notifications
+// invariant 17). A failed assignment runs no hook, a hook's fault never
+// reaches the assignment, and an assignment with no hook runs as before.
+func TestSetAssigneeRunsTheAssignmentHookBeforeTheWatchEnds(t *testing.T) {
+	for _, fail := range []error{nil, errors.New("refused")} {
+		var order []string
+		taskops.InstallWatch(func(ctx context.Context, _ ...string) (context.Context, func(error)) {
+			order = append(order, "watch")
+			return ctx, func(error) { order = append(order, "watch ended") }
+		})
+		ctx := taskops.WithAssignmentHook(t.Context(), func(_ context.Context, task core.Task) {
+			order = append(order, "hook "+task.ID)
+			panic("hook fault")
+		})
+		if !taskops.HasAssignmentHook(ctx) || taskops.HasAssignmentHook(t.Context()) || taskops.WithAssignmentHook(t.Context(), nil) != t.Context() {
+			t.Fatal("the assignment hook was not carried by its context only")
+		}
+		_, err := taskops.New(&hookBackend{fail: fail}).SetAssignee(ctx, "t1", "usr_1")
+		taskops.InstallWatch(nil)
+		want := []string{"watch", "hook t1", "watch ended"}
+		if fail != nil {
+			want = []string{"watch", "watch ended"}
+		}
+		if !slices.Equal(order, want) || !errors.Is(err, fail) || (fail == nil) != (err == nil) {
+			t.Errorf("write error %v: order = %v, want %v, with the write's own result", fail, order, want)
+		}
+	}
+}
+
+// committedAssignmentBackend commits the assignment and then fails its read
+// after the commit, as the durable backends report it.
+type committedAssignmentBackend struct {
+	hookBackend
+	assignee string
+}
+
+var errAssignmentRead = errors.New("read after commit failed")
+
+func (b *committedAssignmentBackend) SetTaskAssigneeCommand(_ context.Context, _ taskops.TaskLease, id, _ string) (core.Task, error) {
+	committed := core.Task{ID: id, Workspace: "ws"}
+	if b.assignee != "" {
+		committed.Assignee = &core.TaskAssignee{UserID: b.assignee}
+	}
+	return core.Task{}, &taskops.CommittedAssignmentError{Task: committed, Err: errAssignmentRead}
+}
+
+// A committed assignment whose read after the commit failed still runs the
+// assignment hook with the committed task, then ends the watch as a
+// committed write (nil), so the watch evaluates it; the caller still
+// receives the read error through a transparent wrapper. A cleared
+// assignment passes no assignee. A refusal runs no hook and ends the watch
+// with its own error (component-operator-notifications invariants 13 and 17;
+// req-operator-notifications AC-5.3; plan v3 proposal A; review round 2).
+func TestSetAssigneeHookRunsForACommitFollowedByAReadFailure(t *testing.T) {
+	for _, c := range []struct {
+		label     string
+		backend   taskops.Backend
+		want      []string
+		committed bool
+	}{
+		{"committed assignee", &committedAssignmentBackend{assignee: "usr_2"}, []string{"watch", "hook t1 usr_2", "watch ended"}, true},
+		{"committed clear", &committedAssignmentBackend{}, []string{"watch", "hook t1 ", "watch ended"}, true},
+		{"refusal", &hookBackend{fail: errors.New("refused")}, []string{"watch", "watch ended"}, false},
+	} {
+		var order []string
+		var ended error
+		taskops.InstallWatch(func(ctx context.Context, _ ...string) (context.Context, func(error)) {
+			order = append(order, "watch")
+			return ctx, func(err error) { order, ended = append(order, "watch ended"), err }
+		})
+		ctx := taskops.WithAssignmentHook(t.Context(), func(_ context.Context, task core.Task) {
+			assignee := ""
+			if task.Assignee != nil {
+				assignee = task.Assignee.UserID
+			}
+			order = append(order, "hook "+task.ID+" "+assignee)
+		})
+		_, err := taskops.New(c.backend).SetAssignee(ctx, "t1", "usr_2")
+		taskops.InstallWatch(nil)
+		wantEnded := err
+		if c.committed {
+			wantEnded = nil
+		}
+		if !slices.Equal(order, c.want) || err == nil || ended != wantEnded {
+			t.Errorf("%s: order = %v, want %v; watch ended with %v, want %v", c.label, order, c.want, ended, wantEnded)
+		}
+		var committed *taskops.CommittedAssignmentError
+		if errors.As(err, &committed) && (err.Error() != errAssignmentRead.Error() || !errors.Is(err, errAssignmentRead)) {
+			t.Errorf("%s: the wrapper changed the read error's text or match", c.label)
+		}
+	}
+}
+
+// interleavedAssignmentBackend commits an assignment of "usr_a", notes it as
+// the durable backends do right after their commit, and then answers the
+// task as a later read finds it: cleared or reassigned by a concurrent
+// request. With note false it notes nothing, as the memory backend, whose
+// answer is the committed task itself.
+type interleavedAssignmentBackend struct {
+	hookBackend
+	note     bool
+	snapshot string
+}
+
+func (b *interleavedAssignmentBackend) SetTaskAssigneeCommand(ctx context.Context, _ taskops.TaskLease, id, _ string) (core.Task, error) {
+	if b.note {
+		taskops.NoteCommittedAssignment(ctx, core.Task{ID: id, Workspace: "ws", Assignee: &core.TaskAssignee{UserID: "usr_a"}})
+	}
+	read := core.Task{ID: id, Workspace: "ws"}
+	if b.snapshot != "" {
+		read.Assignee = &core.TaskAssignee{UserID: b.snapshot}
+	}
+	return read, nil
+}
+
+// A successful assignment's hook receives the assignment the write
+// committed, not the read after it: a concurrent clear or reassignment that
+// lands before the read does not hide the committed assignee. The caller
+// still receives the task the backend read (review round 3, finding 1;
+// component-operator-notifications invariant 17).
+func TestSetAssigneeHookUsesTheCommittedAssignee(t *testing.T) {
+	for _, c := range []struct {
+		label    string
+		backend  *interleavedAssignmentBackend
+		wantHook string
+	}{
+		{"cleared before the read", &interleavedAssignmentBackend{note: true}, "usr_a"},
+		{"reassigned before the read", &interleavedAssignmentBackend{note: true, snapshot: "usr_b"}, "usr_a"},
+		{"no note: the answer is the committed task", &interleavedAssignmentBackend{snapshot: "usr_a"}, "usr_a"},
+	} {
+		var hooked []string
+		ctx := taskops.WithAssignmentHook(t.Context(), func(_ context.Context, task core.Task) {
+			if task.Assignee != nil {
+				hooked = append(hooked, task.Assignee.UserID)
+			}
+		})
+		task, err := taskops.New(c.backend).SetAssignee(ctx, "t1", "usr_a")
+		if err != nil || !slices.Equal(hooked, []string{c.wantHook}) {
+			t.Errorf("%s: hook assignees = %v, want [%s] (err=%v)", c.label, hooked, c.wantHook, err)
+		}
+		got := ""
+		if task.Assignee != nil {
+			got = task.Assignee.UserID
+		}
+		if got != c.backend.snapshot {
+			t.Errorf("%s: returned assignee %q, want the read's %q", c.label, got, c.backend.snapshot)
+		}
+	}
+	// NoteCommittedAssignment outside a SetAssignee call does nothing.
+	taskops.NoteCommittedAssignment(t.Context(), core.Task{ID: "t1"})
+}

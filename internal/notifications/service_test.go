@@ -27,23 +27,43 @@ type enqueued struct {
 	scheduledAt          time.Time
 }
 
-// fakeStore is a counting NotificationStore and IdentityReader.
+// fakeStore is a counting NotificationStore and IdentityReader. It keeps
+// task subscription rows by workspace, task, and user, counts subscription
+// list reads, and logs each subscription read and write in order (ops).
 type fakeStore struct {
-	mu          sync.Mutex
-	calls       int
-	prefs       map[string]store.NotificationPreferences
-	recipients  map[string][]store.NotificationRecipient
-	members     map[string]core.WorkspaceRole // workspace + "/" + user
-	inactive    map[string]bool
-	entries     []store.NotificationDigestEntry
-	identityErr error
-	listErr     error
-	markErr     error
-	insertErr   error
+	mu            sync.Mutex
+	calls         int
+	prefs         map[string]store.NotificationPreferences
+	recipients    map[string][]store.NotificationRecipient
+	members       map[string]core.WorkspaceRole // workspace + "/" + user
+	inactive      map[string]bool
+	entries       []store.NotificationDigestEntry
+	subscriptions map[string]string // workspace + "/" + task + "/" + user
+	subListCalls  int
+	ops           []string
+	identityErr   error
+	listErr       error
+	markErr       error
+	insertErr     error
+	subListErr    error
+	ensureErr     error
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{prefs: map[string]store.NotificationPreferences{}, recipients: map[string][]store.NotificationRecipient{}, members: map[string]core.WorkspaceRole{}, inactive: map[string]bool{}}
+	return &fakeStore{prefs: map[string]store.NotificationPreferences{}, recipients: map[string][]store.NotificationRecipient{}, members: map[string]core.WorkspaceRole{}, inactive: map[string]bool{}, subscriptions: map[string]string{}}
+}
+
+// subscribe stores an explicit subscription row.
+func (f *fakeStore) subscribe(workspace, task, user, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.subscriptions[workspace+"/"+task+"/"+user] = state
+}
+
+func (f *fakeStore) subscription(workspace, task, user string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.subscriptions[workspace+"/"+task+"/"+user]
 }
 
 func (f *fakeStore) member(workspace, user, email string, role core.WorkspaceRole) {
@@ -127,23 +147,53 @@ func (f *fakeStore) ListNotificationRecipients(_ context.Context, workspaceID st
 	return out, nil
 }
 
-// The four task subscription methods complete NotificationStore. Routing in
-// this package reads none of them until the routing task 261210-9663d9
-// lands, so each one fails if a test reaches it.
+// Routing reads only ListTaskSubscriptions; the automatic subscriptions
+// write only EnsureTaskSubscription. Get and Set fail if a test reaches them.
 func (f *fakeStore) GetTaskSubscription(context.Context, string, string, string) (store.TaskSubscription, bool, error) {
 	return store.TaskSubscription{}, false, errors.New("not used")
 }
 
-func (f *fakeStore) ListTaskSubscriptions(context.Context, string, string) ([]store.TaskSubscription, error) {
-	return nil, errors.New("not used")
+func (f *fakeStore) ListTaskSubscriptions(_ context.Context, workspaceID, taskID string) ([]store.TaskSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.subListCalls++
+	f.ops = append(f.ops, "list "+workspaceID+"/"+taskID)
+	if f.subListErr != nil {
+		return nil, f.subListErr
+	}
+	var out []store.TaskSubscription
+	for key, state := range f.subscriptions {
+		parts := strings.SplitN(key, "/", 3)
+		if parts[0] == workspaceID && parts[1] == taskID {
+			out = append(out, store.TaskSubscription{WorkspaceID: parts[0], TaskID: parts[1], UserID: parts[2], State: state})
+		}
+	}
+	slices.SortFunc(out, func(a, b store.TaskSubscription) int { return strings.Compare(a.UserID, b.UserID) })
+	return out, nil
 }
 
 func (f *fakeStore) SetTaskSubscription(context.Context, string, string, string, string, time.Time) (store.TaskSubscription, error) {
 	return store.TaskSubscription{}, errors.New("not used")
 }
 
-func (f *fakeStore) EnsureTaskSubscription(context.Context, string, string, string, bool, time.Time) error {
-	return errors.New("not used")
+func (f *fakeStore) EnsureTaskSubscription(_ context.Context, workspaceID, taskID, userID string, override bool, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ops = append(f.ops, fmt.Sprintf("ensure %s/%s/%s override=%t", workspaceID, taskID, userID, override))
+	if f.ensureErr != nil {
+		return f.ensureErr
+	}
+	key := workspaceID + "/" + taskID + "/" + userID
+	switch f.subscriptions[key] {
+	case "":
+		f.subscriptions[key] = store.TaskSubscriptionSubscribed
+	case store.TaskSubscriptionUnsubscribed:
+		if override {
+			f.subscriptions[key] = store.TaskSubscriptionSubscribed
+		}
+	}
+	return nil
 }
 
 func (f *fakeStore) GetCallerIdentity(_ context.Context, userID, workspaceID string) (core.CallerIdentity, error) {
@@ -243,18 +293,6 @@ func taskApproval(workspace string) Event {
 		SubjectType: SubjectTask, SubjectID: "t1", Title: "Add a thing", Summary: "A plan waits for your approval.", TargetPath: TaskPath(workspace, "t1")}
 }
 
-// assignedTo returns e with user as the task's assignee.
-//
-// Temporary until the routing task 261210-9663d9 lands: the unsaved task
-// scope is subscribed (req-operator-notifications AC-1.2), and routing still
-// filters subscribed by the assignee, so an unsaved person receives a task
-// category only for a task assigned to that person. Tests of other rules use
-// it to keep the event in scope.
-func assignedTo(e Event, user string) Event {
-	e.TaskAssignee = user
-	return e
-}
-
 func savedPrefs(mode map[string]string, scope string, overrides map[string]string) store.NotificationPreferences {
 	return store.NotificationPreferences{Version: 1, Categories: mode, DefaultTaskScope: scope, DigestCadence: CadenceHourly, DigestUTCHour: 0, WorkspaceTaskScopes: overrides}
 }
@@ -275,11 +313,15 @@ func TestNotifyRoutingTable(t *testing.T) {
 		immediate int
 		digest    int
 	}{
-		{"unsaved operator gets an immediate approval of an assigned task", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return assignedTo(taskApproval("ws"), "op") }, 1, 0},
-		// Temporary until the routing task 261210-9663d9 lands: the unsaved
-		// subscribed scope filters by the assignee.
-		{"unsaved operator gets no approval of a task of another person", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return assignedTo(taskApproval("ws"), "other") }, 0, 0},
-		{"unsaved operator gets no approval of an unassigned task", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return taskApproval("ws") }, 0, 0},
+		{"unsaved operator gets an immediate approval of a subscribed task", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.subscribe("ws", "t1", "op", store.TaskSubscriptionSubscribed)
+		}, func() Event { return taskApproval("ws") }, 1, 0},
+		{"unsaved operator gets no approval of a task another person subscribed to", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.subscribe("ws", "t1", "other", store.TaskSubscriptionSubscribed)
+		}, func() Event { return taskApproval("ws") }, 0, 0},
+		{"unsaved operator gets no approval of a task with no subscription row", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return taskApproval("ws") }, 0, 0},
 		{"unsaved viewer gets nothing", func(st *fakeStore) { st.member("ws", "v", "v@example.test", core.WorkspaceRoleViewer) }, func() Event { return taskApproval("ws") }, 0, 0},
 		{"unsaved operator gets feedback in the digest", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
 			return FeedbackReportEvent("ws", "rpt-1", false)
@@ -302,29 +344,32 @@ func TestNotifyRoutingTable(t *testing.T) {
 			e.ActorUserID = "op"
 			return e
 		}, 0, 0},
-		{"another actor does not suppress", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
-			e := assignedTo(taskApproval("ws"), "op")
+		{"the actor is suppressed on a task the actor subscribed to", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.subscribe("ws", "t1", "op", store.TaskSubscriptionSubscribed)
+		}, func() Event {
+			e := taskApproval("ws")
+			e.ActorUserID = "op"
+			return e
+		}, 0, 0},
+		{"another actor does not suppress", func(st *fakeStore) {
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.subscribe("ws", "t1", "op", store.TaskSubscriptionSubscribed)
+		}, func() Event {
+			e := taskApproval("ws")
 			e.ActorUserID = "someone-else"
 			return e
 		}, 1, 0},
-		// Temporary until the routing task 261210-9663d9 lands: subscribed
-		// filters by the assignee.
-		{"subscribed drops a task of another assignee", func(st *fakeStore) {
+		{"subscribed drops a task the person did not subscribe to", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
-		}, func() Event {
-			e := taskApproval("ws")
-			e.TaskAssignee = "other"
-			return e
-		}, 0, 0},
-		{"subscribed keeps the person's own task", func(st *fakeStore) {
+			st.subscribe("ws", "t1", "other", store.TaskSubscriptionSubscribed)
+		}, func() Event { return taskApproval("ws") }, 0, 0},
+		{"subscribed keeps a task the person subscribed to", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
-		}, func() Event {
-			e := taskApproval("ws")
-			e.TaskAssignee = "op"
-			return e
-		}, 1, 0},
+			st.subscribe("ws", "t1", "op", store.TaskSubscriptionSubscribed)
+		}, func() Event { return taskApproval("ws") }, 1, 0},
 		{"a workspace override to all beats the default scope", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, map[string]string{"ws": ScopeAll})
@@ -395,7 +440,8 @@ func TestNotifyImmediateEmailJob(t *testing.T) {
 	st, q := newFakeStore(), &fakeQueue{}
 	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 	service, _ := newTestService(st, q)
-	event := assignedTo(taskApproval("ws"), "op")
+	st.subscribe("ws", "t1", "op", store.TaskSubscriptionSubscribed)
+	event := taskApproval("ws")
 	service.Notify(t.Context(), event)
 	service.Notify(t.Context(), event)
 	jobs := q.ofKind("email_send")
@@ -455,11 +501,10 @@ func TestNotifyFailuresAreLoggedAndIsolated(t *testing.T) {
 	st, q := newFakeStore(), &fakeQueue{err: errors.New("queue down")}
 	st.member("ws", "a", "a@example.test", core.WorkspaceRoleOperator)
 	st.member("ws", "b", "b@example.test", core.WorkspaceRoleOperator)
-	// Both people save the all scope, so each one receives the unassigned
-	// task's approval (temporary until the routing task 261210-9663d9
-	// lands; see assignedTo).
-	st.prefs["a"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
-	st.prefs["b"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	// Both people subscribed to the task, so each one receives its
+	// approval under the unsaved subscribed scope.
+	st.subscribe("ws", "t1", "a", store.TaskSubscriptionSubscribed)
+	st.subscribe("ws", "t1", "b", store.TaskSubscriptionSubscribed)
 	service, logs := newTestService(st, q)
 	service.Notify(t.Context(), taskApproval("ws"))
 	if len(*logs) != 2 {
@@ -589,5 +634,156 @@ func TestNotifyStationReads(t *testing.T) {
 		if c.stationErr != nil && (len(logs) != 1 || strings.Contains(logs[0], "Secret task title")) {
 			t.Errorf("%s: log lines = %d, want one line without the title", c.label, len(logs))
 		}
+	}
+}
+
+// categoryEvent returns an event of category: a task event on t1 for a task
+// category, and a decision or feedback event for a workspace category.
+func categoryEvent(workspace, category string) Event {
+	switch category {
+	case CategoryProposals:
+		e, _ := DecisionProposalEvent(workspace, core.Decision{ID: "DEC-9", Status: core.DecisionProposed}, "")
+		return e
+	case CategoryFeedback:
+		return FeedbackReportEvent(workspace, "rpt-1", false)
+	}
+	e := taskApproval(workspace)
+	e.Category = category
+	e.Key = TaskEventKey("t1", category, "event-7")
+	return e
+}
+
+// The task subscription filter (req-operator-notifications AC-3.2, AC-5.1;
+// component-operator-notifications invariant 6; DEC-163(5)). For every
+// effective scope, every explicit state of the recipient's row, every
+// category, and both delivery modes, a task category is delivered only as
+// the scope and the row allow, and a workspace category is delivered
+// whatever the row says. The table gives eligibility through this filter
+// only.
+func TestNotifySubscriptionFilterTable(t *testing.T) {
+	rows := []struct {
+		scope, state string
+		task         bool
+	}{
+		{ScopeAll, store.TaskSubscriptionSubscribed, true},
+		{ScopeAll, store.TaskSubscriptionUnsubscribed, false},
+		{ScopeAll, "", true},
+		{ScopeSubscribed, store.TaskSubscriptionSubscribed, true},
+		{ScopeSubscribed, store.TaskSubscriptionUnsubscribed, false},
+		{ScopeSubscribed, "", false},
+	}
+	for _, row := range rows {
+		for _, category := range Categories {
+			for _, mode := range []string{ModeImmediate, ModeDigest} {
+				st, q := newFakeStore(), &fakeQueue{}
+				st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+				st.prefs["op"] = savedPrefs(allModes(mode), row.scope, nil)
+				if row.state != "" {
+					st.subscribe("ws", "t1", "op", row.state)
+				}
+				service, _ := newTestService(st, q)
+				service.Notify(t.Context(), categoryEvent("ws", category))
+				want := row.task || !taskScoped(category)
+				got := len(q.ofKind("email_send")) + len(st.entries)
+				if (got == 1) != want || got > 1 {
+					t.Errorf("scope %s, row %q, %s, %s: deliveries = %d, want delivered=%v", row.scope, row.state, category, mode, got, want)
+				}
+				wantReads := 0
+				if taskScoped(category) {
+					wantReads = 1
+				}
+				if st.subListCalls != wantReads {
+					t.Errorf("scope %s, %s: subscription reads = %d, want %d", row.scope, category, st.subListCalls, wantReads)
+				}
+			}
+		}
+	}
+}
+
+// The effective scope comes from a workspace override, then the saved
+// default, then the unsaved default subscribed (req-operator-notifications
+// AC-1.2, AC-3.2).
+func TestNotifySubscriptionScopeSources(t *testing.T) {
+	cases := []struct {
+		label  string
+		prefs  store.NotificationPreferences
+		state  string
+		wanted bool
+	}{
+		{"unsaved, no row", store.NotificationPreferences{}, "", false},
+		{"unsaved, subscribed", store.NotificationPreferences{}, store.TaskSubscriptionSubscribed, true},
+		{"saved all, no row", savedPrefs(allModes(ModeImmediate), ScopeAll, nil), "", true},
+		{"saved all, unsubscribed", savedPrefs(allModes(ModeImmediate), ScopeAll, nil), store.TaskSubscriptionUnsubscribed, false},
+		{"saved subscribed, override all, no row", savedPrefs(allModes(ModeImmediate), ScopeSubscribed, map[string]string{"ws": ScopeAll}), "", true},
+		{"saved all, override subscribed, no row", savedPrefs(allModes(ModeImmediate), ScopeAll, map[string]string{"ws": ScopeSubscribed}), "", false},
+		{"saved all, override subscribed, subscribed", savedPrefs(allModes(ModeImmediate), ScopeAll, map[string]string{"ws": ScopeSubscribed}), store.TaskSubscriptionSubscribed, true},
+		{"override for another workspace does not apply", savedPrefs(allModes(ModeImmediate), ScopeSubscribed, map[string]string{"other": ScopeAll}), "", false},
+	}
+	for _, c := range cases {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+		if c.prefs.Version != 0 {
+			st.prefs["op"] = c.prefs
+		}
+		if c.state != "" {
+			st.subscribe("ws", "t1", "op", c.state)
+		}
+		service, _ := newTestService(st, q)
+		service.Notify(t.Context(), taskApproval("ws"))
+		if got := len(q.ofKind("email_send")) == 1; got != c.wanted {
+			t.Errorf("%s: delivered = %v, want %v", c.label, got, c.wanted)
+		}
+	}
+}
+
+// A task event reads its task's subscriptions once, whatever the number of
+// recipients, and uses only the rows of that task in that workspace.
+func TestNotifyReadsTaskSubscriptionsOncePerEvent(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	for _, user := range []string{"a", "b", "c", "d"} {
+		st.member("ws", user, user+"@example.test", core.WorkspaceRoleOperator)
+	}
+	st.subscribe("ws", "t1", "a", store.TaskSubscriptionSubscribed)
+	// Rows of another task and of another workspace never count.
+	st.subscribe("ws", "t2", "b", store.TaskSubscriptionSubscribed)
+	st.subscribe("ws2", "t1", "c", store.TaskSubscriptionSubscribed)
+	service, _ := newTestService(st, q)
+	service.Notify(t.Context(), taskApproval("ws"))
+	if st.subListCalls != 1 {
+		t.Fatalf("subscription reads = %d for four recipients, want 1", st.subListCalls)
+	}
+	jobs := q.ofKind("email_send")
+	if len(jobs) != 1 || !strings.HasSuffix(jobs[0].key, ":a") {
+		t.Fatalf("emails = %d, want one to the person subscribed to this task in this workspace", len(jobs))
+	}
+	// A workspace with no recipients reads no subscription.
+	empty, q2 := newFakeStore(), &fakeQueue{}
+	service, _ = newTestService(empty, q2)
+	service.Notify(t.Context(), taskApproval("ws"))
+	if empty.subListCalls != 0 {
+		t.Fatalf("an event with no recipients read the task's subscriptions")
+	}
+}
+
+// A failed subscription read abandons the event: it is logged with no
+// address, nobody is notified, and nothing reaches the caller
+// (component-operator-notifications invariant 11). A workspace category
+// event does not read subscriptions, so the same failure does not stop it.
+func TestNotifySubscriptionReadFailureSkipsTheEvent(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+	st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	st.subListErr = errors.New("subscription read failed")
+	service, logs := newTestService(st, q)
+	service.Notify(t.Context(), taskApproval("ws"))
+	if len(q.jobs) != 0 || len(st.entries) != 0 {
+		t.Fatalf("an event whose subscription read failed notified someone")
+	}
+	if len(*logs) != 1 || !strings.Contains((*logs)[0], "task subscription read failed") || strings.Contains((*logs)[0], "op@example.test") {
+		t.Fatalf("the failed subscription read was not logged once without an address")
+	}
+	service.Notify(t.Context(), FeedbackReportEvent("ws", "rpt-3", false))
+	if len(q.ofKind("email_send")) != 1 {
+		t.Fatalf("a failed subscription read stopped a workspace category event")
 	}
 }

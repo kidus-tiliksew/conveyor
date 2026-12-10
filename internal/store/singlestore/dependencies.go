@@ -124,7 +124,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 		return store.DependencyAdditionResult{}, fmt.Errorf("%w: task cannot depend on itself", store.ErrTaskDependencyConflict)
 	}
 	actor := store.ActorFromContext(ctx)
-	added := false
+	added, replayed := false, false
 	err := s.taskTx(ctx, request.TaskID, func(tx *sql.Tx) error {
 		if err := lockDependencyEdgesTx(ctx, tx, documentWorkspace(ctx)); err != nil {
 			return err
@@ -140,7 +140,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 			if prior != request || actorID != actor.ID || actorRole != string(actor.Role) {
 				return fmt.Errorf("%w: request_id %s was already used for different dependency addition inputs", store.ErrTaskDependencyConflict, request.RequestID)
 			}
-			added = priorAdded
+			added, replayed = priorAdded, true
 			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -230,7 +230,11 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 	}
 	task, err := s.GetTask(ctx, request.TaskID)
 	if err != nil {
-		return store.DependencyAdditionResult{}, err
+		// The addition is committed and only the response read failed:
+		// Added reports this call's committed edge with the read error
+		// (component-operator-notifications invariant 17). A replay
+		// committed nothing.
+		return store.DependencyAdditionResult{RequestID: request.RequestID, Added: added && !replayed}, err
 	}
 	return store.DependencyAdditionResult{Task: task, RequestID: request.RequestID, Added: added}, nil
 }
@@ -302,7 +306,10 @@ func (s *Store) RemoveTaskDependency(ctx context.Context, request store.Dependen
 	}
 	task, err := s.GetTask(ctx, request.TaskID)
 	if err != nil {
-		return store.DependencyRemovalResult{}, err
+		// The removal is committed and only the response read failed:
+		// Removed reports this call's committed removal with the read error
+		// (component-operator-notifications invariant 17).
+		return store.DependencyRemovalResult{RequestID: request.RequestID, Removed: removed}, err
 	}
 	return store.DependencyRemovalResult{Task: task, RequestID: request.RequestID, Removed: removed}, nil
 }
