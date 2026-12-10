@@ -661,7 +661,7 @@ func (d *Dispatcher) DispatchConflictFix(ctx context.Context, task core.Task) (c
 	// refresh state before the durable command so watcher and queue paths share
 	// one serialized admission decision.
 	var result core.WorkOrder
-	blocked := false
+	committed := false
 	err = d.withTaskSideEffectLock(ctx, current.ID, func(lockedCtx context.Context) error {
 		var lockedErr error
 		current, lockedErr = d.Store.GetTask(lockedCtx, current.ID)
@@ -681,8 +681,10 @@ func (d *Dispatcher) DispatchConflictFix(ctx context.Context, task core.Task) (c
 		if lockedErr = d.recordMergeConflictBlocked(lockedCtx, current, approved, pr.HeadSHA, "merge-conflict"); lockedErr != nil {
 			return lockedErr
 		}
-		blocked = !(active && episode.ApprovedHead == approved && episode.NewHead == pr.HeadSHA)
-		result, lockedErr = d.dispatchConflictFixLocked(lockedCtx, current, pr, cfg, true, "")
+		committed = !(active && episode.ApprovedHead == approved && episode.NewHead == pr.HeadSHA)
+		// The delegated dispatch reports its own committed writes, such as
+		// the approval binding on a retry of a standing episode.
+		result, lockedErr = d.dispatchConflictFixLockedCommitting(lockedCtx, current, pr, cfg, true, "", &committed)
 		return lockedErr
 	})
 	// The operator route retries past the budget and the backoff, so only the
@@ -692,9 +694,10 @@ func (d *Dispatcher) DispatchConflictFix(ctx context.Context, task core.Task) (c
 	if err == nil && result.ID == "" {
 		result, err = core.WorkOrder{}, ErrConflictFixNotDispatched
 	}
-	if err != nil && blocked {
-		// The blocked event is committed: the failure carries the act's
-		// commit (component-operator-notifications invariant 17).
+	if err != nil && committed {
+		// The blocked event or a write of the delegated dispatch is
+		// committed: the failure carries the act's commit
+		// (component-operator-notifications invariant 17).
 		return result, &ConflictFixRecordedError{Err: err}
 	}
 	return result, err
@@ -726,6 +729,21 @@ func (e *ConflictFixRecordedError) Unwrap() error { return e.Err }
 // baselineHead is the pre-review path (feature-bounded-automatic-recovery
 // AR-4): the conflicting submitted head is the baseline and no approval is bound.
 func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core.Task, pr github.PullRequest, cfg *config.Config, operatorRetry bool, baselineHead string) (core.WorkOrder, error) {
+	return d.dispatchConflictFixLockedCommitting(ctx, current, pr, cfg, operatorRetry, baselineHead, nil)
+}
+
+// dispatchConflictFixLockedCommitting is dispatchConflictFixLocked that sets
+// *committed once any of its durable writes succeeds: the blocked event, a
+// recovery-blocked or dispatch-exhausted event, the approval binding, the
+// conflict-fix order, or the dispatch-failed record. A nil committed tracks
+// nothing. The operator route reads it to carry the act's commit through a
+// later failure (component-operator-notifications invariant 17).
+func (d *Dispatcher) dispatchConflictFixLockedCommitting(ctx context.Context, current core.Task, pr github.PullRequest, cfg *config.Config, operatorRetry bool, baselineHead string, committed *bool) (core.WorkOrder, error) {
+	wrote := func() {
+		if committed != nil {
+			*committed = true
+		}
+	}
 	active, ok, err := d.activeImplementationWorkOrder(ctx, current.ID, "merge-conflict")
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -751,6 +769,8 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 		if err = d.recordMergeConflictBlocked(ctx, current, approved, pr.HeadSHA, reasonCode); err != nil {
 			return core.WorkOrder{}, err
 		}
+		// No episode stood, so the blocked event was appended.
+		wrote()
 		episode = mergeConflictEpisode{ApprovedHead: approved, NewHead: pr.HeadSHA}
 	}
 	orders, err := d.taskOrders(ctx, current.ID)
@@ -768,6 +788,9 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 	if recovery := store.InterruptedReviewRecoveryNeeded(current, store.CurrentReviewOrders(orders, events), events); recovery != nil {
 		if !dispatchState.RecoveryBlocked {
 			err = d.Store.AppendEvent(ctx, core.Event{TaskID: current.ID, Kind: "merge.conflict_recovery_blocked", Payload: core.JSONPayload(map[string]any{"workspace": current.Workspace, "task_id": current.ID, "reason_code": "merge-conflict", "approved_head": episode.ApprovedHead, "new_head": episode.NewHead, "review_round": recovery.ReviewRound, "error": recovery.Reason})})
+			if err == nil {
+				wrote()
+			}
 		}
 		return core.WorkOrder{}, err
 	}
@@ -780,6 +803,7 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 		if err = d.appendWatched(ctx, core.Event{TaskID: current.ID, Kind: "merge.conflict_dispatch_exhausted", Payload: core.JSONPayload(payload)}); err != nil {
 			return core.WorkOrder{}, err
 		}
+		wrote()
 		dispatchState.Exhausted = true
 	}
 	// Automatic readiness and the merge act keep the episode budget. The
@@ -795,6 +819,7 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 		if err = d.Store.BindTaskApproval(ctx, current.ID, head); err != nil {
 			return core.WorkOrder{}, err
 		}
+		wrote()
 		current.ApprovedHeadSHA = head
 	}
 	systemCtx := store.WithActor(ctx, store.SystemActor("system"))
@@ -837,6 +862,9 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 	if errors.Is(err, store.ErrConflictReviewRecovery) {
 		if !dispatchState.RecoveryBlocked {
 			err = d.Store.AppendEvent(systemCtx, core.Event{TaskID: current.ID, Kind: "merge.conflict_recovery_blocked", Payload: core.JSONPayload(map[string]any{"workspace": current.Workspace, "task_id": current.ID, "reason_code": "merge-conflict", "approved_head": episode.ApprovedHead, "new_head": episode.NewHead, "error": err.Error()})})
+			if err == nil {
+				wrote()
+			}
 		}
 		return core.WorkOrder{}, err
 	}
@@ -851,6 +879,7 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 		if eventErr := d.Store.AppendEvent(systemCtx, core.Event{TaskID: current.ID, Kind: "merge.conflict_dispatch_failed", Payload: core.JSONPayload(payload)}); eventErr != nil {
 			return core.WorkOrder{}, fmt.Errorf("conflict dispatch failed: %v; record retry: %w", err, eventErr)
 		}
+		wrote()
 		if failures >= 3 && !dispatchState.Exhausted {
 			payload["retry_suppressed"] = true
 			if eventErr := d.appendWatched(systemCtx, core.Event{TaskID: current.ID, Kind: "merge.conflict_dispatch_exhausted", Payload: core.JSONPayload(payload)}); eventErr != nil {
@@ -860,6 +889,7 @@ func (d *Dispatcher) dispatchConflictFixLocked(ctx context.Context, current core
 		return core.WorkOrder{}, err
 	}
 	if result.Created {
+		wrote()
 		d.Enqueue(systemCtx, current.ID)
 	}
 	return result.WorkOrder, nil

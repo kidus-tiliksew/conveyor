@@ -781,16 +781,20 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 	if err != nil {
 		return core.Task{}, err
 	}
+	// The committed assignment is kept apart from the response read: a
+	// concurrent clear or reassignment can land before the read, and the
+	// read itself can fail. The command plane subscribes the committed
+	// assignee either way (component-operator-notifications invariant 17;
+	// req-operator-notifications AC-5.3).
+	committed := core.Task{ID: id, Workspace: workspace(ctx)}
+	if assigneeUserID != "" {
+		committed.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
+	}
+	if changed {
+		taskops.NoteCommittedAssignment(ctx, committed)
+	}
 	task, err := s.GetTask(ctx, id)
 	if err != nil && changed {
-		// The changed assignment is committed and only the response read
-		// failed: report the commit apart from that read, so the command
-		// plane still subscribes the assignee (component-operator-
-		// notifications invariant 17; req-operator-notifications AC-5.3).
-		committed := core.Task{ID: id, Workspace: workspace(ctx)}
-		if assigneeUserID != "" {
-			committed.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
-		}
 		return core.Task{}, &taskops.CommittedAssignmentError{Task: committed, Err: err}
 	}
 	return task, err

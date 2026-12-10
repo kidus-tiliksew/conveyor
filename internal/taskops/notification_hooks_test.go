@@ -255,3 +255,62 @@ func TestSetAssigneeHookRunsForACommitFollowedByAReadFailure(t *testing.T) {
 		}
 	}
 }
+
+// interleavedAssignmentBackend commits an assignment of "usr_a", notes it as
+// the durable backends do right after their commit, and then answers the
+// task as a later read finds it: cleared or reassigned by a concurrent
+// request. With note false it notes nothing, as the memory backend, whose
+// answer is the committed task itself.
+type interleavedAssignmentBackend struct {
+	hookBackend
+	note     bool
+	snapshot string
+}
+
+func (b *interleavedAssignmentBackend) SetTaskAssigneeCommand(ctx context.Context, _ taskops.TaskLease, id, _ string) (core.Task, error) {
+	if b.note {
+		taskops.NoteCommittedAssignment(ctx, core.Task{ID: id, Workspace: "ws", Assignee: &core.TaskAssignee{UserID: "usr_a"}})
+	}
+	read := core.Task{ID: id, Workspace: "ws"}
+	if b.snapshot != "" {
+		read.Assignee = &core.TaskAssignee{UserID: b.snapshot}
+	}
+	return read, nil
+}
+
+// A successful assignment's hook receives the assignment the write
+// committed, not the read after it: a concurrent clear or reassignment that
+// lands before the read does not hide the committed assignee. The caller
+// still receives the task the backend read (review round 3, finding 1;
+// component-operator-notifications invariant 17).
+func TestSetAssigneeHookUsesTheCommittedAssignee(t *testing.T) {
+	for _, c := range []struct {
+		label    string
+		backend  *interleavedAssignmentBackend
+		wantHook string
+	}{
+		{"cleared before the read", &interleavedAssignmentBackend{note: true}, "usr_a"},
+		{"reassigned before the read", &interleavedAssignmentBackend{note: true, snapshot: "usr_b"}, "usr_a"},
+		{"no note: the answer is the committed task", &interleavedAssignmentBackend{snapshot: "usr_a"}, "usr_a"},
+	} {
+		var hooked []string
+		ctx := taskops.WithAssignmentHook(t.Context(), func(_ context.Context, task core.Task) {
+			if task.Assignee != nil {
+				hooked = append(hooked, task.Assignee.UserID)
+			}
+		})
+		task, err := taskops.New(c.backend).SetAssignee(ctx, "t1", "usr_a")
+		if err != nil || !slices.Equal(hooked, []string{c.wantHook}) {
+			t.Errorf("%s: hook assignees = %v, want [%s] (err=%v)", c.label, hooked, c.wantHook, err)
+		}
+		got := ""
+		if task.Assignee != nil {
+			got = task.Assignee.UserID
+		}
+		if got != c.backend.snapshot {
+			t.Errorf("%s: returned assignee %q, want the read's %q", c.label, got, c.backend.snapshot)
+		}
+	}
+	// NoteCommittedAssignment outside a SetAssignee call does nothing.
+	taskops.NoteCommittedAssignment(t.Context(), core.Task{ID: "t1"})
+}

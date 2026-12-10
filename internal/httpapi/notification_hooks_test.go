@@ -1053,6 +1053,24 @@ func (s *commitErrorStore) committed(ctx context.Context, taskID string) {
 
 func (s *commitErrorStore) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
 	switch s.mode {
+	case "interleave-clear", "interleave-reassign":
+		// The assignment commits and is noted as the durable backends note
+		// it right after their commit. A concurrent request then clears or
+		// reassigns the task before this request's read.
+		task, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID)
+		if err != nil {
+			return task, err
+		}
+		taskops.NoteCommittedAssignment(ctx, core.Task{ID: id, Workspace: task.Workspace, Assignee: task.Assignee})
+		s.committed(ctx, id)
+		concurrent := ""
+		if s.mode == "interleave-reassign" {
+			concurrent = "usr_op"
+		}
+		if _, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, concurrent); err != nil {
+			return core.Task{}, err
+		}
+		return s.crateBackend.GetTask(ctx, id)
 	case "precommit":
 		return core.Task{}, errReadAfterCommit
 	case "committed":
@@ -1588,6 +1606,142 @@ func TestCommittedAssignmentWithAFailedReadIsEvaluatedByTheWatch(t *testing.T) {
 		}
 		if answers[true].Body.String() != answers[false].Body.String() {
 			t.Fatalf("mail=%v: the committed answer %q differs from the plain error's %q", mail, answers[true].Body, answers[false].Body)
+		}
+	}
+}
+
+// An assignment that commits, then is cleared or reassigned by a concurrent
+// request before this request's read, still subscribes the assignee it
+// committed, replacing that person's opt-out, before routing reads the
+// task. The answer is the task as the read found it (review round 3,
+// finding 1; component-operator-notifications invariant 17;
+// req-operator-notifications AC-5.3).
+func TestCommittedAssigneeIsSubscribedWhenAConcurrentWriteLandsFirst(t *testing.T) {
+	for _, mode := range []string{"interleave-clear", "interleave-reassign"} {
+		for _, mail := range []bool{true, false} {
+			label := fmt.Sprintf("%s, mail=%v", mode, mail)
+			var wrapped *commitErrorStore
+			h := newParticipationHarness(t, mail, func(st store.Store) store.Store {
+				wrapped = &commitErrorStore{crateBackend: st.(crateBackend)}
+				return wrapped
+			})
+			wrapped.route = h.routeNested
+			h.task("assign", nil)
+			h.setState("assign", "usr_peer", store.TaskSubscriptionUnsubscribed)
+			wrapped.mode = mode
+			response := h.do(participantToken, http.MethodPut, "/v1/tasks/assign/assignee", `{"assignee_user_id":"usr_peer"}`)
+			var answered core.Task
+			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &answered) != nil {
+				t.Fatalf("%s: status=%d body=%s", label, response.Code, response.Body)
+			}
+			wantAnswer := map[string]string{"interleave-clear": "", "interleave-reassign": "usr_op"}[mode]
+			gotAnswer := ""
+			if answered.Assignee != nil {
+				gotAnswer = answered.Assignee.UserID
+			}
+			if gotAnswer != wantAnswer {
+				t.Fatalf("%s: answered assignee %q, want the read's %q", label, gotAnswer, wantAnswer)
+			}
+			if h.state("assign", "usr_peer") != store.TaskSubscriptionSubscribed {
+				t.Fatalf("%s: the committed assignee was not subscribed over the opt-out", label)
+			}
+			if mail {
+				if !h.ensuredBeforeListed("assign", "usr_peer") || h.emailedTo("assign", "usr_peer") != 1 {
+					t.Fatalf("%s: routing read the task before the subscription: %v", label, h.log.snapshot())
+				}
+			} else if h.jobs.count() != 0 || slices.ContainsFunc(h.log.snapshot(), func(op string) bool { return strings.HasPrefix(op, "list ") }) {
+				t.Fatalf("%s: mail off routed or read subscriptions", label)
+			}
+		}
+	}
+}
+
+// conflictBindingStore is the dispatcher's store for a conflict fix on a
+// standing episode: once the approval binding commits it routes a nested
+// occurrence and fails the job list that follows. The precommit control
+// fails the same read with no binding before it.
+type conflictBindingStore struct {
+	store.Store
+	mu     sync.Mutex
+	armed  bool
+	always bool
+	route  func(ctx context.Context, taskID string)
+}
+
+func (s *conflictBindingStore) BindTaskApproval(ctx context.Context, id, head string) error {
+	if err := s.Store.BindTaskApproval(ctx, id, head); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.armed = true
+	s.mu.Unlock()
+	s.route(ctx, id)
+	return nil
+}
+
+func (s *conflictBindingStore) ListJobs(ctx context.Context, taskID string) ([]core.Job, error) {
+	s.mu.Lock()
+	failing := s.armed || s.always
+	s.mu.Unlock()
+	if failing {
+		return nil, errReadAfterCommit
+	}
+	return s.Store.ListJobs(ctx, taskID)
+}
+
+// The operator's conflict fix on a standing episode appends no blocked
+// event, binds the approved head, and then fails a later read: the real
+// dispatcher reports that commit, the binding stays, and the person is
+// subscribed before routing is released, with the same answer as the same
+// failure with no binding before it. With the head already bound, nothing
+// commits, so nothing is subscribed (review round 3, finding 2;
+// component-operator-notifications invariant 17).
+func TestConflictFixRetryOnAStandingEpisodeCarriesItsBinding(t *testing.T) {
+	for _, mail := range []bool{true, false} {
+		answers := map[bool]*httptest.ResponseRecorder{}
+		for _, binds := range []bool{true, false} {
+			label := fmt.Sprintf("mail=%v, binds=%v", mail, binds)
+			h := newParticipationHarness(t, mail)
+			h.task("conflict", func(task *core.Task) {
+				task.State, task.ReviewedHeadSHA = core.TaskApproved, "reviewed-head"
+				if !binds {
+					task.ApprovedHeadSHA = "reviewed-head"
+				}
+			})
+			// The episode already stands for these heads.
+			requireOKHTTP(t, h.st.AppendEvent(h.ctx, core.Event{TaskID: "conflict", Kind: "merge.blocked", Payload: core.JSONPayload(map[string]any{
+				"workspace": "alpha", "task_id": "conflict", "reason_code": "merge-conflict", "approved_head": "reviewed-head", "new_head": "conflicting-head"})}))
+			failures := &conflictBindingStore{Store: h.st, always: !binds, route: h.routeNested}
+			d := dispatch.New(failures, &config.Config{Workspace: "alpha", Repos: []config.Repo{{Name: "api", GitHub: "acme/api", Base: "main"}}}, nil)
+			d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) {
+				return githubtrigger.PullRequest{Number: 9, State: "open", Mergeable: "CONFLICTING", HeadSHA: "conflicting-head"}, nil
+			}
+			h.server.OnConflictFix = d.DispatchConflictFix
+			response := h.do(participantToken, http.MethodPost, "/v1/tasks/conflict/merge-conflict-fix", "")
+			answers[binds] = response
+			if response.Code != http.StatusInternalServerError {
+				t.Fatalf("%s: status=%d body=%s, want the read failure's 500", label, response.Code, response.Body)
+			}
+			task, err := h.st.GetTask(h.ctx, "conflict")
+			requireOKHTTP(t, err)
+			if task.ApprovedHeadSHA != "reviewed-head" || h.eventCount("conflict", "merge.blocked") != 1 {
+				t.Fatalf("%s: approved head %q, blocked events %d", label, task.ApprovedHeadSHA, h.eventCount("conflict", "merge.blocked"))
+			}
+			switch {
+			case !binds:
+				if h.ensureCount("usr_op") != 0 {
+					t.Fatalf("%s: a failure with no commit subscribed the person", label)
+				}
+			case h.state("conflict", "usr_op") != store.TaskSubscriptionSubscribed:
+				t.Fatalf("%s: the committed binding did not subscribe the person", label)
+			case mail && (!h.ensuredBeforeListed("conflict", "usr_op") || h.emailedTo("conflict", "usr_op") != 1):
+				t.Fatalf("%s: routing read the task before the subscription: %v", label, h.log.snapshot())
+			case !mail && (h.jobs.count() != 0 || slices.ContainsFunc(h.log.snapshot(), func(op string) bool { return strings.HasPrefix(op, "list ") })):
+				t.Fatalf("%s: mail off routed or read subscriptions", label)
+			}
+		}
+		if answers[true].Body.String() != answers[false].Body.String() {
+			t.Fatalf("mail=%v: the committed answer %q differs from the plain failure's %q", mail, answers[true].Body, answers[false].Body)
 		}
 	}
 }

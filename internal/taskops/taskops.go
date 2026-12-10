@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -172,6 +173,8 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 		return core.Task{}, fmt.Errorf("taskops backend does not support assignment")
 	}
 	ctx, done := watch(ctx, taskID)
+	note := &committedAssignmentNote{}
+	ctx = context.WithValue(ctx, committedAssignmentKey{}, note)
 	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
 	// The assignment is committed when the write succeeded, and when only
 	// the backend's read after the commit failed (CommittedAssignmentError).
@@ -182,7 +185,16 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 	var committed *CommittedAssignmentError
 	switch {
 	case err == nil:
-		runAssignmentHook(ctx, task)
+		// A backend that reads the task after its commit notes the
+		// committed assignment first (NoteCommittedAssignment): the hook
+		// uses that identity, so a concurrent clear or reassignment that
+		// lands before the read cannot hide the committed assignee. The
+		// caller still receives the task the backend returned.
+		hookTask := task
+		if committedTask, noted := note.get(); noted {
+			hookTask = committedTask
+		}
+		runAssignmentHook(ctx, hookTask)
 		done(nil)
 	case errors.As(err, &committed):
 		runAssignmentHook(ctx, committed.Task)
@@ -196,6 +208,39 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 		done(err)
 	}
 	return task, err
+}
+
+type committedAssignmentKey struct{}
+
+// committedAssignmentNote holds the assignment that one SetAssignee call's
+// write committed, as its backend notes it.
+type committedAssignmentNote struct {
+	mu    sync.Mutex
+	task  core.Task
+	noted bool
+}
+
+func (n *committedAssignmentNote) get() (core.Task, bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.task, n.noted
+}
+
+// NoteCommittedAssignment records, for the SetAssignee call whose context
+// ctx is, the task identity and assignee its write committed. A backend
+// that reads the task after its transaction calls it right after the commit
+// of a changed assignment, so the assignment hook receives the committed
+// assignee rather than the later read (component-operator-notifications
+// invariant 17; req-operator-notifications AC-5.3). Outside a SetAssignee
+// call it does nothing.
+func NoteCommittedAssignment(ctx context.Context, task core.Task) {
+	note, ok := ctx.Value(committedAssignmentKey{}).(*committedAssignmentNote)
+	if !ok {
+		return
+	}
+	note.mu.Lock()
+	defer note.mu.Unlock()
+	note.task, note.noted = task, true
 }
 
 // CommittedAssignmentError reports an assignment that committed, followed by
