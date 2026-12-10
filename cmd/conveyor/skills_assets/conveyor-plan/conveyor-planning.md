@@ -264,7 +264,7 @@ ID and version `conveyor plan status` shows in its `PUSHED` column (AC-4.5).
   dropping an item (AC-3.13, AC-3.14; DEC-162(2)).
 - Dismissing the only proposal of a created requirement or System Design
   document archives that document, and it keeps its ID and title slug. Push
-  refuses the revised item; give it a new document ID and title (DEC-162(2)).
+  refuses the revised item. Give it a new document ID and title (DEC-162(2)).
 - A changed item whose proposal is still pending is not pushed again until
   the operator decides that proposal (DEC-162(3)).
 

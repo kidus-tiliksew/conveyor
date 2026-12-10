@@ -868,7 +868,7 @@ func TestPlanPushDraftID(t *testing.T) {
 		root := newPlanFixture(t)
 		restore := failPlanStateSaveAt(t, 1)
 		out, err := pushPlan(t, root, PlanLayerRequirements)
-		if err == nil || !strings.Contains(err.Error(), "record draft_id") || !strings.Contains(err.Error(), "nothing posted") {
+		if err == nil || !strings.Contains(err.Error(), "nothing posted because the draft_id was not saved") {
 			t.Fatalf("push with a failed draft_id save: %v\n%s", err, out)
 		}
 		if f.postCount() != 0 || strings.Contains(out, "posted") {

@@ -111,7 +111,7 @@ func runPlanPush(ctx context.Context, dir string, opts planPushOptions, api *pla
 	p := &planPusher{api: api, draft: draft, opts: opts, out: out, simulated: map[string]string{}}
 	newDraftID, err := p.assignDraftID()
 	if err != nil {
-		return fmt.Errorf("plan push: %w; nothing posted", err)
+		return fmt.Errorf("plan push: nothing posted: %w", err)
 	}
 	entries, err := p.prepare(ctx, rank)
 	if err != nil {
@@ -135,7 +135,7 @@ func runPlanPush(ctx context.Context, dir string, opts planPushOptions, api *pla
 		// (component-cli-onboarding invariant 29).
 		if err := SavePlanState(draft.Root, draft.State); err != nil {
 			draft.State.DraftID = ""
-			return fmt.Errorf("plan push: record draft_id: %w; nothing posted", err)
+			return fmt.Errorf("plan push: nothing posted because the draft_id was not saved: %w", err)
 		}
 	}
 	return p.push(ctx, planPushOrder(entries, p.edges))
@@ -188,10 +188,10 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 			approved, ok := p.draft.State.Approvals[item.ID]
 			switch {
 			case !ok:
-				p.refuse(item.ID, "AC-3.1", "the task has an execution plan file and is pending approval; approve %s@%s first", item.ID, digest)
+				p.refuse(item.ID, "AC-3.1", "the task has an execution plan file and is pending approval, so approve %s@%s first", item.ID, digest)
 				continue
 			case approved != digest:
-				p.refuse(item.ID, "AC-3.1", "the task has an execution plan file and changed since approval at %s; its current digest is %s", approved, digest)
+				p.refuse(item.ID, "AC-3.1", "the task has an execution plan file and changed since approval at %s, and its current digest is %s", approved, digest)
 				continue
 			}
 		}
