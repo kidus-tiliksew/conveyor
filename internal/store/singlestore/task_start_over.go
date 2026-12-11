@@ -165,6 +165,24 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 				return err
 			}
 		}
+		// The start over's automatic subscriptions commit with the successor
+		// and its dispatch intent, so no worker can route an occurrence of
+		// the successor before they are visible (component-operator-
+		// notifications invariant 17; req-operator-notifications AC-5.2,
+		// AC-5.4). A replay returned above and records none. After a
+		// rejected subscription statement, the transaction survived only
+		// when its own start-over row is still there.
+		survived := func() (bool, error) {
+			var count int
+			err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_start_overs WHERE workspace_id=? AND task_id=? AND request_id=? AND successor_id=?`, ws, old.ID, r.RequestID, next.ID).Scan(&count)
+			return count == 1, err
+		}
+		if err := recordTaskSubscriptionsTx(ctx, tx, store.StartOverSubscriptions(ctx, old, next), next.CreatedAt, survived); err != nil {
+			return err
+		}
+		if err := store.TaskStartOverFault(ctx, store.TaskStartOverSubscribedStep); err != nil {
+			return err
+		}
 		old.State = core.TaskClosed
 		old.NextStage = ""
 		old.RecoveryStage = ""
@@ -173,6 +191,10 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 		result = core.TaskStartOverResult{Task: old, Successor: next, Created: true, DroppedContext: drops}
 		return nil
 	})
+	if err == nil && result.Created {
+		store.NoteMutationCommitted(ctx)
+		store.NoteSubscriptionsRecorded(ctx)
+	}
 	return result, err
 }
 

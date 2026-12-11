@@ -152,6 +152,9 @@ func (m *memory) transitionTaskContextProposal(ctx context.Context, taskID strin
 	}
 	proposal.State, proposal.DecisionEventID, proposal.DecidedBy, proposal.UpdatedAt = target, decisionEventID, actor.ID, now
 	m.taskContextProposals[key] = proposal
+	// The memory write is the commit. A repeated decision returned above
+	// and noted nothing (component-operator-notifications invariant 17).
+	NoteMutationCommitted(ctx)
 	return proposal, nil
 }
 

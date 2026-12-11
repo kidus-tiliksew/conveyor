@@ -54,6 +54,9 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 		return core.Task{}, fmt.Errorf("%w", store.ErrInvalidBranch)
 	}
 	var result core.Task
+	// changed is set only by the attempt that writes a new branch; a retried
+	// attempt starts over (component-operator-notifications invariant 17).
+	changed := false
 	err := s.WithTaskSideEffectLock(ctx, taskID, func(ctx context.Context) error {
 		// Keep the repository read on the task-lock session; a pool read would self-starve a one-connection pool (DEC-38; component-persistence).
 		var repo string
@@ -69,6 +72,7 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 		}
 		return s.WithTaskSideEffectLock(ctx, store.BranchCloseLockKey(repo, branch), func(ctx context.Context) error {
 			return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+				changed = false
 				var currentBranch, currentState, currentRepo, currentBase string
 				err := tx.QueryRow(ctx, `SELECT branch, state, repo_name, base_branch FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), taskID).Scan(&currentBranch, &currentState, &currentRepo, &currentBase)
 				if err != nil {
@@ -107,9 +111,18 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 					return err
 				}
 				result = taskFromDB(loaded)
-				return insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "task.branch_attached", Payload: core.JSONPayload(map[string]string{"previous": currentBranch, "branch": branch})})
+				if err := insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "task.branch_attached", Payload: core.JSONPayload(map[string]string{"previous": currentBranch, "branch": branch})}); err != nil {
+					return err
+				}
+				changed = true
+				return nil
 			})
 		})
 	})
+	if err == nil && changed {
+		// Attaching the branch the task already uses writes nothing and
+		// notes nothing.
+		store.NoteMutationCommitted(ctx)
+	}
 	return result, err
 }

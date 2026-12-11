@@ -50,17 +50,22 @@ func (s *Server) restartTask(w http.ResponseWriter, r *http.Request) {
 	// Routing of the start over waits until its subscriptions are recorded.
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	result, err := taskops.New(s.Store).StartOver(r.Context(), request)
+	startCtx, outcome := store.WithMutationOutcome(r.Context())
+	result, err := taskops.New(s.Store).StartOver(startCtx, request)
 	if err != nil {
 		writeRestartError(w, r, err)
 		return
 	}
-	if result.Created {
+	if result.Created && !outcome.SubscriptionsRecorded() {
 		// Starting over is the person's participation in the original task
 		// and creates the successor: the person is subscribed to both, and
-		// the successor's assignee to the successor. A replay created
-		// nothing and subscribes nobody (req-operator-notifications AC-5.2,
-		// AC-5.3, AC-5.4).
+		// the successor's assignee to the successor. A durable backend
+		// records these in the start over's own transaction, before a
+		// worker can claim the successor's dispatch, and reports that
+		// through the outcome; only a backend that keeps no subscriptions
+		// leaves them to this handler. A replay created nothing and
+		// subscribes nobody (req-operator-notifications AC-5.2, AC-5.3,
+		// AC-5.4; component-operator-notifications invariant 17).
 		s.participate(r.Context(), result.Task.Workspace, request.TaskID)
 		s.subscribeCreated(r.Context(), result.Successor.Workspace, result.Successor)
 	}

@@ -22,7 +22,11 @@ func (s *Store) UpdateTaskContext(ctx context.Context, taskID string, change sto
 	if err != nil {
 		return core.TaskContext{}, err
 	}
+	// wrote is set by the attempt that appends a context event; a retried
+	// attempt starts over (component-operator-notifications invariant 17).
+	wrote := false
 	err = s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		wrote = false
 		var state string
 		if err := documentRow(ctx, tx, `SELECT state FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), taskID).Scan(&state); err != nil {
 			return notFound(err, "task %s", taskID)
@@ -53,6 +57,7 @@ func (s *Store) UpdateTaskContext(ctx context.Context, taskID string, change sto
 		appendEvent := func(kind string, payload map[string]any) error {
 			event := core.Event{TaskID: taskID, Kind: kind, At: now, Payload: core.JSONPayload(payload)}
 			events = append(events, event)
+			wrote = true
 			return taskEvent(ctx, tx, event)
 		}
 		for _, id := range add.RequirementIDs {
@@ -86,13 +91,17 @@ func (s *Store) UpdateTaskContext(ctx context.Context, taskID string, change sto
 	if err != nil {
 		return core.TaskContext{}, fmt.Errorf("update task context: %w", err)
 	}
+	if wrote {
+		store.NoteMutationCommitted(ctx)
+	}
 	updated, err := store.TaskContextForTask(ctx, s, taskID)
-	if err != nil {
+	if err != nil && wrote {
 		// The change is committed and only the response read failed
-		// (component-operator-notifications invariant 17).
+		// (component-operator-notifications invariant 17). An empty change
+		// wrote nothing, so its failed read is a plain error.
 		return core.TaskContext{}, &store.TaskContextCommittedError{Err: err}
 	}
-	return updated, nil
+	return updated, err
 }
 
 func (s *Store) AttachSourcedTaskContext(ctx context.Context, taskID string, attachments []store.SourcedTaskContextAttachment) ([]store.SourcedTaskContextAttachment, error) {

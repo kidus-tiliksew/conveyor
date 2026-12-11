@@ -1118,14 +1118,18 @@ func (s *Server) addTaskDependency(w http.ResponseWriter, r *http.Request) {
 	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	result, err := s.Store.AddTaskDependency(r.Context(), store.DependencyAdditionRequest{
+	addCtx, outcome := store.WithMutationOutcome(r.Context())
+	result, err := s.Store.AddTaskDependency(addCtx, store.DependencyAdditionRequest{
 		TaskID: chi.URLParam(r, "id"), DependsOnTaskID: request.DependsOnTaskID,
 		Reason: request.Reason, RequestID: request.RequestID,
 	})
-	// Added with an error reports a committed edge whose response read
-	// failed; it subscribes the person as a success does
-	// (component-operator-notifications invariant 17).
-	if err == nil || result.Added {
+	// A request that commits its audit record is the person's dependency
+	// action on the task, whether or not the edge already existed and
+	// whether or not the response read after the commit failed. A
+	// request-id replay and a failure before the commit subscribe nobody
+	// (req-operator-notifications AC-5.4; component-operator-notifications
+	// invariant 17).
+	if outcome.Committed() {
 		s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	}
 	if err != nil {
@@ -1152,14 +1156,16 @@ func (s *Server) removeTaskDependency(w http.ResponseWriter, r *http.Request) {
 	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	result, err := s.Store.RemoveTaskDependency(r.Context(), store.DependencyRemovalRequest{
+	removeCtx, outcome := store.WithMutationOutcome(r.Context())
+	result, err := s.Store.RemoveTaskDependency(removeCtx, store.DependencyRemovalRequest{
 		TaskID: chi.URLParam(r, "id"), DependsOnTaskID: chi.URLParam(r, "dependency_id"),
 		Reason: request.Reason, RequestID: request.RequestID,
 	})
-	// Removed with an error reports a committed removal whose response read
-	// failed; it subscribes the person as a success does
+	// A committed removal subscribes the person, also when only the
+	// response read after the commit failed. A request-id replay and a
+	// failure before the commit subscribe nobody
 	// (component-operator-notifications invariant 17).
-	if err == nil || result.Removed {
+	if outcome.Committed() {
 		s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	}
 	if err != nil {

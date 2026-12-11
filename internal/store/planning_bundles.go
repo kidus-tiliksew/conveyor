@@ -415,6 +415,10 @@ func (m *memory) ApprovePlanningBundle(ctx context.Context, id string) (core.Pla
 	bundle.Status, bundle.DecidedAt, bundle.DecidedBy = core.PlanningBundleApproved, now, ActorFromContext(ctx).ID
 	m.planningBundles[key] = bundle
 	m.appendEventLocked(ctx, core.Event{Kind: PlanningBundleApproved, At: now, Payload: core.JSONPayload(map[string]any{"workspace_id": bundle.Workspace, "bundle_id": bundle.ID, "created_task_ids": createdBundleTaskIDs(bundle)})})
+	// This call changed the bundle from pending to approved under the memory
+	// lock. An already approved bundle returned above and noted nothing
+	// (component-operator-notifications invariant 17).
+	NoteMutationCommitted(ctx)
 	return bundle, nil
 }
 

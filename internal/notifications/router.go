@@ -20,14 +20,7 @@ import (
 // notifications invariants 5 and 14). A person's recorded actor is
 // "user:<id>" with the human role (store.UserActorID).
 func PersonActor(actorID string, role core.ActorRole) string {
-	if role != core.ActorHuman {
-		return ""
-	}
-	id, ok := strings.CutPrefix(strings.TrimSpace(actorID), "user:")
-	if !ok || id == "" || strings.ContainsAny(id, ": \t\r\n") {
-		return ""
-	}
-	return id
+	return store.PersonUserID(actorID, role)
 }
 
 // taskScoped reports whether a category follows the task scope filter

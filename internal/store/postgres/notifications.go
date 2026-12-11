@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"time"
 
@@ -304,4 +305,47 @@ func (s *Store) NotificationDigestEntry(ctx context.Context, userID, entryID str
 		return store.NotificationDigestEntry{}, false, translateBackendConflict(err)
 	}
 	return notificationDigestEntryFromDB(row), true, nil
+}
+
+// recordTaskSubscriptionsTx records the automatic task subscriptions of a
+// change inside that change's transaction, so they commit with it and are
+// visible no later than any work the change enqueues
+// (component-operator-notifications invariant 17). Each write is advisory
+// (invariant 11; DEC-163(4)). It runs under its own savepoint, so a failed
+// write rolls back that savepoint alone, is logged, and leaves the change
+// to commit. A failure to open, roll back, or release a savepoint means the
+// transaction itself failed, and that error is returned.
+func recordTaskSubscriptionsTx(ctx context.Context, tx pgx.Tx, writes []store.TaskSubscriptionWrite, at time.Time) error {
+	for _, write := range writes {
+		if err := recordTaskSubscriptionTx(ctx, tx, write, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recordTaskSubscriptionTx(ctx context.Context, tx pgx.Tx, write store.TaskSubscriptionWrite, at time.Time) error {
+	prepared, err := store.PrepareTaskSubscription(write.WorkspaceID, write.TaskID, write.UserID, store.TaskSubscriptionSubscribed, at)
+	if err == nil {
+		err = store.TaskStartOverFault(ctx, store.TaskStartOverSubscriptionStep)
+	}
+	if err != nil {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+		return nil
+	}
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	if err := db.New(sp).EnsureTaskSubscription(ctx, db.EnsureTaskSubscriptionParams{
+		WorkspaceID: prepared.WorkspaceID, TaskID: prepared.TaskID, UserID: prepared.UserID,
+		UpdatedAt: timestamp(prepared.UpdatedAt), OverrideUnsubscribed: write.Override,
+	}); err != nil {
+		if rollbackErr := sp.Rollback(ctx); rollbackErr != nil {
+			return rollbackErr
+		}
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+		return nil
+	}
+	return sp.Commit(ctx)
 }

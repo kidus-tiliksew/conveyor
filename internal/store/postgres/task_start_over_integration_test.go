@@ -136,3 +136,58 @@ func TestPostgresTaskStartOverUniqueConstraintNameIntegration(t *testing.T) {
 		t.Fatalf("constraint name=%s", name)
 	}
 }
+
+// A start over records its automatic subscriptions in its own transaction,
+// each under a savepoint (component-operator-notifications invariant 17).
+// The server rejects the participation write on the original task, as a
+// trigger raises it there. That write is logged, its savepoint rolls back,
+// and the successor's creator subscription that follows still commits with
+// the successor (invariant 11; DEC-163(4)).
+func TestTaskStartOverSubscriptionFailureIsIsolatedIntegration(t *testing.T) {
+	st := newIdentityIntegrationStore(t, 0)
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "restart-subscriptions")
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "restart-subscriptions", Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Restart", Email: "restart@example.test", DisplayName: "Restart"}, "restart-subscriptions-token"); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := st.VerifyPersonalAccessToken(ctx, "restart-subscriptions-token")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := core.Task{ID: core.NewTaskID(), Workspace: "restart-subscriptions", Title: "Subscriptions", Body: "Restart subscriptions", Repo: "conveyor", BaseBranch: "main", State: core.TaskRunning}
+	old.Branch = "conveyor/task-" + old.ID
+	if err := st.CreateTask(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	ddl := fmt.Sprintf(`CREATE FUNCTION subscription_failure() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.task_id = '%s' THEN RAISE EXCEPTION 'subscription injected failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER subscription_failure BEFORE INSERT ON task_subscriptions FOR EACH ROW EXECUTE FUNCTION subscription_failure()`, old.ID)
+	if _, err := st.pool.Exec(ctx, ddl); err != nil {
+		t.Fatal(err)
+	}
+	serverLog := &lockedBuffer{}
+	previousLog := log.Writer()
+	log.SetOutput(serverLog)
+	defer log.SetOutput(previousLog)
+	personCtx := store.WithActor(ctx, store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorHuman})
+	callCtx, outcome := store.WithMutationOutcome(personCtx)
+	result, err := taskops.New(st).StartOver(callCtx, core.TaskStartOverRequest{TaskID: old.ID, RequestID: "isolated", Reason: "retry"})
+	if err != nil || !result.Created || !outcome.Committed() || !outcome.SubscriptionsRecorded() {
+		t.Fatalf("start over err=%v created=%v committed=%v recorded=%v", err, result.Created, outcome.Committed(), outcome.SubscriptionsRecorded())
+	}
+	successor, err := st.GetTask(ctx, result.Successor.ID)
+	if err != nil || successor.State != core.TaskQueued || successor.Supersedes != old.ID {
+		t.Fatalf("successor=%+v err=%v", successor, err)
+	}
+	if _, found, err := st.GetTaskSubscription(ctx, old.Workspace, old.ID, owner.ID); err != nil || found {
+		t.Fatalf("the rejected participation write left a row: found=%v err=%v", found, err)
+	}
+	row, found, err := st.GetTaskSubscription(ctx, old.Workspace, successor.ID, owner.ID)
+	if err != nil || !found || row.State != store.TaskSubscriptionSubscribed {
+		t.Fatalf("successor subscription=%+v found=%v err=%v", row, found, err)
+	}
+	logged := serverLog.String()
+	if !strings.Contains(logged, "task subscription not recorded: the write failed. workspace=restart-subscriptions task="+old.ID) || strings.Contains(logged, "subscription injected failure") {
+		t.Fatalf("server log=%q", logged)
+	}
+}

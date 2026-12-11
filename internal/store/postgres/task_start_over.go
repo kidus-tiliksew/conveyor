@@ -179,6 +179,17 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 				return err
 			}
 		}
+		// The start over's automatic subscriptions commit with the successor
+		// and its dispatch intent, so no worker can route an occurrence of
+		// the successor before they are visible (component-operator-
+		// notifications invariant 17; req-operator-notifications AC-5.2,
+		// AC-5.4). A replay returned above and records none.
+		if err := recordTaskSubscriptionsTx(ctx, tx, store.StartOverSubscriptions(ctx, old, next), next.CreatedAt); err != nil {
+			return err
+		}
+		if err := store.TaskStartOverFault(ctx, store.TaskStartOverSubscribedStep); err != nil {
+			return err
+		}
 		old.State = core.TaskClosed
 		old.NextStage = ""
 		old.RecoveryStage = ""
@@ -187,6 +198,10 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 		result = core.TaskStartOverResult{Task: old, Successor: next, Created: true, DroppedContext: drops}
 		return nil
 	})
+	if err == nil && result.Created {
+		store.NoteMutationCommitted(ctx)
+		store.NoteSubscriptionsRecorded(ctx)
+	}
 	return result, err
 }
 

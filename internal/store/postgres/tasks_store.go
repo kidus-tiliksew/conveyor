@@ -1399,7 +1399,13 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 	}
 	actor := store.ActorFromContext(ctx)
 	added, replayed := false, false
+	// audited is set by the attempt that records this request's fresh audit
+	// row. That row is a committed operator dependency action on the task
+	// even when the edge already existed; a request-id replay writes nothing
+	// (component-operator-notifications invariant 17).
+	audited := false
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		audited = false
 		if err := lockDependencyEdgesTx(ctx, tx, workspace(ctx)); err != nil {
 			return err
 		}
@@ -1488,6 +1494,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 			request.Reason, actor.ID, actor.Role, added, now); err != nil {
 			return err
 		}
+		audited = true
 		if !added {
 			return nil
 		}
@@ -1507,6 +1514,9 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 	})
 	if err != nil {
 		return store.DependencyAdditionResult{}, err
+	}
+	if audited {
+		store.NoteMutationCommitted(ctx)
 	}
 	task, err := s.GetTask(ctx, request.TaskID)
 	if err != nil {
@@ -1531,6 +1541,7 @@ func (s *Store) RemoveTaskDependency(ctx context.Context, request store.Dependen
 	actor := store.ActorFromContext(ctx)
 	removed := false
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		removed = false
 		key := "conveyor:dependency-remove:" + workspace(ctx) + ":" + request.TaskID
 		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", key); err != nil {
 			return err
@@ -1584,6 +1595,11 @@ func (s *Store) RemoveTaskDependency(ctx context.Context, request store.Dependen
 	})
 	if err != nil {
 		return store.DependencyRemovalResult{}, err
+	}
+	if removed {
+		// A request-id replay wrote nothing and notes nothing
+		// (component-operator-notifications invariant 17).
+		store.NoteMutationCommitted(ctx)
 	}
 	task, err := s.GetTask(ctx, request.TaskID)
 	if err != nil {

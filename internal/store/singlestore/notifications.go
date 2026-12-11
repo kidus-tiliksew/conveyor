@@ -5,10 +5,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
@@ -482,4 +484,68 @@ func (s *Store) NotificationDigestEntry(ctx context.Context, userID, entryID str
 		entry.DeliveredAt = &at
 	}
 	return entry, true, nil
+}
+
+// subscriptionExecKey carries a test's replacement for the statement a
+// start over runs to record one automatic subscription. Only package tests
+// set it, to make the server reject that statement.
+type subscriptionExecKey struct{}
+
+type subscriptionExec func(ctx context.Context, tx *sql.Tx, statement string, args ...any) error
+
+func execSubscription(ctx context.Context, tx *sql.Tx, statement string, args ...any) error {
+	if exec, ok := ctx.Value(subscriptionExecKey{}).(subscriptionExec); ok {
+		return exec(ctx, tx, statement, args...)
+	}
+	_, err := tx.ExecContext(ctx, statement, args...)
+	return err
+}
+
+// recordTaskSubscriptionsTx records the automatic task subscriptions of a
+// change inside that change's transaction, so they commit with it and are
+// visible no later than any work the change enqueues
+// (component-operator-notifications invariant 17). Each write is advisory
+// (invariant 11; DEC-163(4)). SingleStore has no savepoint. A statement the
+// server rejects is rolled back alone and leaves the transaction open, as
+// advanceTaskEventCounter also relies on. The writer does not assume it:
+// after a rejected statement, survived must find the change's own earlier
+// write on the transaction's connection. When it does, the failure is
+// logged and the change commits. When it does not, or when the error is a
+// lock timeout, a deadlock, or a lost connection, the transaction failed,
+// and the original error is returned.
+func recordTaskSubscriptionsTx(ctx context.Context, tx *sql.Tx, writes []store.TaskSubscriptionWrite, at time.Time, survived func() (bool, error)) error {
+	for _, write := range writes {
+		if err := recordTaskSubscriptionTx(ctx, tx, write, at, survived); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recordTaskSubscriptionTx(ctx context.Context, tx *sql.Tx, write store.TaskSubscriptionWrite, at time.Time, survived func() (bool, error)) error {
+	prepared, err := store.PrepareTaskSubscription(write.WorkspaceID, write.TaskID, write.UserID, store.TaskSubscriptionSubscribed, at)
+	if err == nil {
+		err = store.TaskStartOverFault(ctx, store.TaskStartOverSubscriptionStep)
+	}
+	if err != nil {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+		return nil
+	}
+	statement := taskSubscriptionEnsureKeep
+	if write.Override {
+		statement = taskSubscriptionEnsureOverride
+	}
+	err = execSubscription(ctx, tx, statement, prepared.WorkspaceID, prepared.TaskID, prepared.UserID, prepared.UpdatedAt)
+	if err == nil {
+		return nil
+	}
+	var driverErr *mysql.MySQLError
+	if !errors.As(err, &driverErr) || driverErr.Number == 1205 || driverErr.Number == 1213 || driverErr.Number == 1857 {
+		return err
+	}
+	if ok, probeErr := survived(); probeErr != nil || !ok {
+		return err
+	}
+	log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+	return nil
 }

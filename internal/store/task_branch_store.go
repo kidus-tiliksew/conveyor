@@ -126,6 +126,9 @@ func (m *memory) AttachTaskBranch(ctx context.Context, taskID, branch string) (c
 			m.tasks[taskID] = t
 			m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "task.branch_attached", Payload: core.JSONPayload(map[string]string{"previous": previous, "branch": branch})})
 			result = t
+			// The memory write is the commit (component-operator-notifications
+			// invariant 17). The same branch wrote nothing above.
+			NoteMutationCommitted(ctx)
 			return nil
 		})
 	})

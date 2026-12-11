@@ -114,7 +114,12 @@ func (s *Store) DismissTaskContextProposal(ctx context.Context, taskID string, k
 
 func (s *Store) transitionTaskContextProposal(ctx context.Context, taskID string, kind core.TaskContextProposalTargetKind, targetID string, target core.TaskContextProposalState, legacyCompatibility bool) (core.TaskContextProposal, error) {
 	var proposal core.TaskContextProposal
+	// decided is set by the attempt that records this call's decision. A
+	// repeated decision returns the stored one and writes nothing
+	// (component-operator-notifications invariant 17).
+	decided := false
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		decided = false
 		var taskState string
 		if err := tx.QueryRow(ctx, `SELECT state FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), taskID).Scan(&taskState); err != nil {
 			return notFound(err, "task %s", taskID)
@@ -197,8 +202,12 @@ func (s *Store) transitionTaskContextProposal(ctx context.Context, taskID string
 			return err
 		}
 		proposal.State, proposal.DecisionEventID, proposal.DecidedBy, proposal.UpdatedAt = target, eventID, actor.ID, now
+		decided = true
 		return nil
 	})
+	if err == nil && decided {
+		store.NoteMutationCommitted(ctx)
+	}
 	return proposal, err
 }
 

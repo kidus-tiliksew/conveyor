@@ -253,7 +253,13 @@ func (s *Store) ListPlanningBundles(ctx context.Context) ([]core.PlanningBundle,
 func (s *Store) ApprovePlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApprovePlanningBundle")
 	var result core.PlanningBundle
+	// approved is set by the attempt that changes the bundle from pending to
+	// approved under the bundle row lock. A concurrent loser and a later
+	// replay read it approved and write nothing (component-operator-
+	// notifications invariant 17).
+	approved := false
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		approved = false
 		bundle, err := scanPlanningBundle(tx.QueryRow(ctx, planningBundleSelect+` WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), id))
 		if err != nil {
 			return notFound(err, "planning bundle %s", id)
@@ -359,8 +365,12 @@ func (s *Store) ApprovePlanningBundle(ctx context.Context, id string) (core.Plan
 		}
 		bundle.Status, bundle.DecidedBy, bundle.DecidedAt = core.PlanningBundleApproved, actor.ID, now
 		result = bundle
+		approved = true
 		return nil
 	})
+	if err == nil && approved {
+		store.NoteMutationCommitted(ctx)
+	}
 	return result, err
 }
 

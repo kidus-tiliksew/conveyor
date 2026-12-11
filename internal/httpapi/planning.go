@@ -134,16 +134,20 @@ func (s *Server) approvePlanningBundle(w http.ResponseWriter, r *http.Request) {
 		writePlanningBundleError(w, err)
 		return
 	}
-	bundle, err := s.Store.ApprovePlanningBundle(r.Context(), chi.URLParam(r, "id"))
+	approveCtx, outcome := store.WithMutationOutcome(r.Context())
+	bundle, err := s.Store.ApprovePlanningBundle(approveCtx, chi.URLParam(r, "id"))
 	if err != nil {
 		writePlanningBundleError(w, err)
 		return
 	}
-	if prior.Status == core.PlanningBundlePending && bundle.Status == core.PlanningBundleApproved {
-		// This approval created the member tasks: the approving person
-		// created each one and is subscribed to it before anything starts
-		// work on it. An approval of an already approved bundle created
-		// nothing and subscribes nobody (req-operator-notifications AC-5.2;
+	if outcome.Committed() {
+		// This call changed the bundle from pending to approved under the
+		// store's bundle lock and created the member tasks: the approving
+		// person created each one and is subscribed to it before the
+		// handler dispatches it. A concurrent approval that lost that race,
+		// and an approval of an already approved bundle, created nothing
+		// and subscribe nobody, even when they read the bundle pending
+		// first (req-operator-notifications AC-5.2;
 		// component-operator-notifications invariant 17).
 		for _, member := range bundle.Tasks {
 			if member.CreatedTaskID != "" {

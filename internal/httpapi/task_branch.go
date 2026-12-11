@@ -19,14 +19,19 @@ func (s *Server) attachTaskBranch(w http.ResponseWriter, r *http.Request) {
 	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	task, err := s.Store.AttachTaskBranch(r.Context(), chi.URLParam(r, "id"), request.Branch)
+	attachCtx, outcome := store.WithMutationOutcome(r.Context())
+	task, err := s.Store.AttachTaskBranch(attachCtx, chi.URLParam(r, "id"), request.Branch)
 	if err != nil {
 		writeTaskBranchAttachError(w, r, err)
 		return
 	}
-	// Attaching a branch is the person's participation in the task
-	// (req-operator-notifications AC-5.4).
-	s.participate(r.Context(), task.Workspace, chi.URLParam(r, "id"))
+	// Attaching a new branch is the person's participation in the task.
+	// Attaching the branch the task already uses commits nothing and
+	// subscribes nobody (req-operator-notifications AC-5.4;
+	// component-operator-notifications invariant 17).
+	if outcome.Committed() {
+		s.participate(r.Context(), task.Workspace, chi.URLParam(r, "id"))
+	}
 	s.writeTaskJSON(w, r, http.StatusOK, task)
 }
 
