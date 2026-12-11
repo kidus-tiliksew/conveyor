@@ -344,7 +344,12 @@ func TestTaskStartOverSkipsALockedExistingRowIntegration(t *testing.T) {
 
 // Participation found no row and is about to insert when another writer
 // commits the person's opt-out on that key. The insert leaves that row as it
-// is, and the start over commits (plan v2 step 5).
+// is (plan v2 step 5). During a start over this race cannot happen on
+// PostgreSQL: the other writer's foreign-key check needs a share lock on the
+// task row that the start over holds FOR UPDATE, so the writer either
+// commits first, and the unlocked read skips its row, or waits until the
+// start over commits. The writer's attempt therefore runs here in its own
+// transaction, which holds no task row lock.
 func TestTaskStartOverParticipationKeepsAConcurrentOptOutIntegration(t *testing.T) {
 	f := newPGStartOverFixture(t, "restart-race")
 	optedOut := false
@@ -353,19 +358,26 @@ func TestTaskStartOverParticipationKeepsAConcurrentOptOutIntegration(t *testing.
 			return nil
 		}
 		optedOut = true
-		// The first insert is the participation in the original task.
 		_, err := f.st.SetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person, store.TaskSubscriptionUnsubscribed, time.Now())
 		return err
 	})
-	result := f.startOver(t, ctx, "race")
+	tx, err := f.st.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := store.TaskSubscriptionWrite{WorkspaceID: f.ws, TaskID: f.old.ID, UserID: f.person}
+	if err := recordTaskSubscriptionsTx(ctx, tx, []store.TaskSubscriptionWrite{write}, time.Now()); err != nil {
+		_ = tx.Rollback(f.ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
 	if !optedOut {
 		t.Fatal("participation did not reach its insert")
 	}
 	if got := f.state(t, f.old.ID); got != store.TaskSubscriptionUnsubscribed {
 		t.Fatalf("the concurrent opt-out became %q", got)
-	}
-	if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionSubscribed {
-		t.Fatalf("successor subscription=%q", got)
 	}
 }
 
