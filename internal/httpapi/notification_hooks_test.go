@@ -547,6 +547,13 @@ func participationTriggers() []participationTrigger {
 			})
 			return task.ID, http.MethodPost, "/v1/tasks/plan/plan", mustJSONText(h.t, map[string]any{"plan": intakeTestPlan, "reason": "Use this plan.", "request_id": "plan-1"})
 		}, http.StatusOK, false},
+		{"add a dependency the task already has", func(h *participationHarness) (string, string, string, string) {
+			h.task("blocker", nil)
+			task := h.task("dependent", func(task *core.Task) { task.State = core.TaskQueued })
+			_, err := h.st.AddTaskDependency(h.ctx, store.DependencyAdditionRequest{TaskID: task.ID, DependsOnTaskID: "blocker", Reason: "Needs it.", RequestID: "dep-seed"})
+			requireOKHTTP(h.t, err)
+			return task.ID, http.MethodPost, "/v1/tasks/dependent/dependencies", `{"depends_on_task_id":"blocker","reason":"Needs it again.","request_id":"dep-audit"}`
+		}, http.StatusOK, false},
 		{"add a dependency", func(h *participationHarness) (string, string, string, string) {
 			h.task("blocker", nil)
 			task := h.task("dependent", func(task *core.Task) { task.State = core.TaskQueued })
@@ -1208,6 +1215,22 @@ func commitErrorTriggers() []commitErrorTrigger {
 			task, err := h.st.GetTask(h.ctx, taskID)
 			return err == nil && len(task.Dependencies) == 1
 		}},
+		{"addTaskDependency on an existing edge", func(h *participationHarness, _ bool) (string, string, string, string) {
+			// A fresh request on an edge that already exists commits its
+			// audit record only; that record is the person's committed
+			// dependency action (component-operator-notifications
+			// invariant 17).
+			h.task("blocker", nil)
+			h.task("dependent", func(task *core.Task) { task.State = core.TaskQueued })
+			_, err := h.st.AddTaskDependency(h.ctx, store.DependencyAdditionRequest{TaskID: "dependent", DependsOnTaskID: "blocker", Reason: "Needs it.", RequestID: "dep-seed"})
+			requireOKHTTP(h.t, err)
+			return "dependent", http.MethodPost, "/v1/tasks/dependent/dependencies", `{"depends_on_task_id":"blocker","reason":"Needs it again.","request_id":"dep-audit"}`
+		}, "usr_op", func(h *participationHarness, taskID string) bool {
+			// A recorded request ID refuses other inputs; an unrecorded one
+			// records them.
+			_, err := h.st.AddTaskDependency(h.ctx, store.DependencyAdditionRequest{TaskID: taskID, DependsOnTaskID: "blocker", Reason: "Other inputs.", RequestID: "dep-audit"})
+			return errors.Is(err, store.ErrTaskDependencyConflict)
+		}},
 		{"removeTaskDependency", func(h *participationHarness, _ bool) (string, string, string, string) {
 			h.task("blocker", nil)
 			h.task("dependent", func(task *core.Task) { task.State = core.TaskQueued })
@@ -1323,7 +1346,7 @@ func (h *participationHarness) ensureCount(userID string) int {
 // an error subscribes the person before routing reads the task's
 // subscriptions, keeps the write, and answers with the same status and body
 // as the same error before any write. A failure before the commit attempts
-// no subscription. With mail off nothing is routed or read.
+// no subscription for any person. With mail off nothing is routed or read.
 func TestCommitErrorsSubscribeBeforeRouting(t *testing.T) {
 	for _, trigger := range commitErrorTriggers() {
 		for _, mail := range []bool{true, false} {
@@ -1349,8 +1372,11 @@ func TestCommitErrorsSubscribeBeforeRouting(t *testing.T) {
 				ensured := h.ensureCount(trigger.subscriber)
 				switch {
 				case !committed:
-					if ensured != 0 {
-						t.Errorf("%s: a failure before the commit attempted a subscription", label)
+					// A failure before the commit attempts no subscription
+					// for anyone: not the subscriber the commit would have
+					// recorded, and not the acting person either.
+					if ensures := slices.DeleteFunc(h.log.snapshot(), func(op string) bool { return !strings.HasPrefix(op, "ensure ") }); len(ensures) != 0 {
+						t.Errorf("%s: a failure before the commit attempted subscriptions %v", label, ensures)
 					}
 				case h.state(taskID, trigger.subscriber) != store.TaskSubscriptionSubscribed || ensured == 0:
 					t.Errorf("%s: the committed write did not subscribe %s", label, trigger.subscriber)

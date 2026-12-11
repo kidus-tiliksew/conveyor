@@ -259,7 +259,13 @@ func (s *Store) ListPlanningBundles(ctx context.Context) ([]core.PlanningBundle,
 func (s *Store) ApprovePlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApprovePlanningBundle")
 	var result core.PlanningBundle
+	// approved is set by the attempt that changes the bundle from pending to
+	// approved under the bundle row lock. A concurrent loser and a later
+	// replay read it approved and write nothing (component-operator-
+	// notifications invariant 17).
+	approved := false
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
+		approved = false
 		bundle, err := scanPlanningBundle(documentRow(ctx, tx, planningBundleSelect+` WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), id))
 		if err != nil {
 			return notFound(err, "planning bundle %s", id)
@@ -362,8 +368,12 @@ func (s *Store) ApprovePlanningBundle(ctx context.Context, id string) (core.Plan
 		}
 		bundle.Status, bundle.DecidedBy, bundle.DecidedAt = core.PlanningBundleApproved, actor.ID, now
 		result = bundle
+		approved = true
 		return nil
 	})
+	if err == nil && approved {
+		store.NoteMutationCommitted(ctx)
+	}
 	return result, err
 }
 
@@ -477,7 +487,12 @@ func (s *Store) proposeTaskContext(ctx context.Context, input core.TaskContextPr
 
 func (s *Store) transitionTaskContextProposal(ctx context.Context, taskID string, kind core.TaskContextProposalTargetKind, targetID string, target core.TaskContextProposalState, legacyCompatibility bool) (core.TaskContextProposal, error) {
 	var proposal core.TaskContextProposal
+	// decided is set by the attempt that records this call's decision. A
+	// repeated decision returns the stored one and writes nothing
+	// (component-operator-notifications invariant 17).
+	decided := false
 	err := s.documentTx(ctx, func(tx *sql.Tx) error {
+		decided = false
 		var taskState string
 		if err := documentRow(ctx, tx, `SELECT state FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), taskID).Scan(&taskState); err != nil {
 			return notFound(err, "task %s", taskID)
@@ -556,8 +571,12 @@ func (s *Store) transitionTaskContextProposal(ctx context.Context, taskID string
 			return err
 		}
 		proposal.State, proposal.DecisionEventID, proposal.DecidedBy, proposal.UpdatedAt = target, eventID, actor.ID, now
+		decided = true
 		return nil
 	})
+	if err == nil && decided {
+		store.NoteMutationCommitted(ctx)
+	}
 	return proposal, err
 }
 

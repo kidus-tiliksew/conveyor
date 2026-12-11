@@ -579,6 +579,10 @@ func (m *memory) AddTaskDependency(ctx context.Context, request DependencyAdditi
 	if dependencies := m.dependencies[request.TaskID]; dependencies != nil {
 		if _, exists := dependencies[request.DependsOnTaskID]; exists {
 			m.dependencyAdditions[key] = memoryDependencyAddition{Request: request, Actor: actor}
+			// The fresh audit record is a committed operator dependency
+			// action on the task even though the edge already existed
+			// (component-operator-notifications invariant 17).
+			NoteMutationCommitted(ctx)
 			return DependencyAdditionResult{Task: m.hydrateTaskLocked(task), RequestID: request.RequestID}, nil
 		}
 	}
@@ -608,6 +612,7 @@ func (m *memory) AddTaskDependency(ctx context.Context, request DependencyAdditi
 		order.UpdatedAt = now
 		m.workOrders[id] = order
 	}
+	NoteMutationCommitted(ctx)
 	return DependencyAdditionResult{Task: m.hydrateTaskLocked(task), RequestID: request.RequestID, Added: true}, nil
 }
 
@@ -675,6 +680,7 @@ func (m *memory) RemoveTaskDependency(ctx context.Context, request DependencyRem
 		}),
 	})
 	m.resumeDependencyQueueClocksLocked(request.TaskID, now)
+	NoteMutationCommitted(ctx)
 	return DependencyRemovalResult{Task: m.hydrateTaskLocked(task), RequestID: request.RequestID, Removed: true}, nil
 }
 
@@ -946,7 +952,18 @@ func (m *memory) UpdateTaskContext(ctx context.Context, taskID string, change Ta
 		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: TaskContextDesignRemoved, At: now, Payload: core.JSONPayload(map[string]any{"id": id, "version": version})})
 	}
 	m.mu.Unlock()
-	return TaskContextForTask(ctx, m, taskID)
+	// An empty change appends no event, notes nothing, and is not a
+	// committed change when the read fails (component-operator-notifications
+	// invariant 17).
+	wrote := len(add.RequirementIDs)+len(remove.RequirementIDs)+len(add.DesignIDs)+len(remove.DesignIDs) > 0
+	if wrote {
+		NoteMutationCommitted(ctx)
+	}
+	updated, err := TaskContextForTask(ctx, m, taskID)
+	if err != nil && wrote {
+		return core.TaskContext{}, &TaskContextCommittedError{Err: err}
+	}
+	return updated, err
 }
 
 func (m *memory) AttachSourcedTaskContext(ctx context.Context, taskID string, attachments []SourcedTaskContextAttachment) ([]SourcedTaskContextAttachment, error) {

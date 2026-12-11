@@ -646,6 +646,9 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 		return core.Task{}, fmt.Errorf("%w", store.ErrInvalidBranch)
 	}
 	var result core.Task
+	// changed is set only by the attempt that writes a new branch; a retried
+	// attempt starts over (component-operator-notifications invariant 17).
+	changed := false
 	err := s.WithTaskSideEffectLock(ctx, taskID, func(ctx context.Context) error {
 		task, err := s.GetTask(ctx, taskID)
 		if err != nil {
@@ -655,6 +658,7 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 			return err
 		}
 		return s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+			changed = false
 			ws := documentWorkspace(ctx)
 			var err error
 			result, err = getTaskRow(ctx, tx, taskID)
@@ -695,9 +699,18 @@ func (s *Store) AttachTaskBranch(ctx context.Context, taskID, branch string) (co
 			}
 			previous := result.Branch
 			result.Branch = branch
-			return taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: "task.branch_attached", Payload: core.JSONPayload(map[string]string{"previous": previous, "branch": branch})})
+			if err := taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: "task.branch_attached", Payload: core.JSONPayload(map[string]string{"previous": previous, "branch": branch})}); err != nil {
+				return err
+			}
+			changed = true
+			return nil
 		})
 	})
+	if err == nil && changed {
+		// Attaching the branch the task already uses writes nothing and
+		// notes nothing.
+		store.NoteMutationCommitted(ctx)
+	}
 	return result, err
 }
 func (s *Store) UpdateTaskClassification(ctx context.Context, id, class string) error {

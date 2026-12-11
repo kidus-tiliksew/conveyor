@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -24,7 +26,7 @@ func (m *memory) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLea
 	if _, err := RequireActor(ctx); err != nil {
 		return core.TaskStartOverResult{}, err
 	}
-	return m.startOverTaskCommand(ctx, lease, r, TaskTitleSecrets{})
+	return m.startOverTaskCommand(ctx, lease, r, TaskTitleSecrets{}, nil)
 }
 
 // StartOverTaskCommand reads the stored secrets before the store lock, as
@@ -33,10 +35,36 @@ func (m *volatileMemory) StartOverTaskCommand(ctx context.Context, lease taskops
 	if _, err := RequireActor(ctx); err != nil {
 		return core.TaskStartOverResult{}, err
 	}
-	return m.memory.startOverTaskCommand(ctx, lease, r, ReadTaskTitleSecrets(ctx, m))
+	return m.memory.startOverTaskCommand(ctx, lease, r, ReadTaskTitleSecrets(ctx, m), m.recordTaskSubscriptionsLocked)
 }
 
-func (m *memory) startOverTaskCommand(ctx context.Context, lease taskops.TaskLease, r core.TaskStartOverRequest, secrets TaskTitleSecrets) (core.TaskStartOverResult, error) {
+// recordTaskSubscriptionsLocked records a start over's automatic
+// subscriptions under the memory mutex that publishes the successor, so they
+// are visible with it (component-operator-notifications invariant 17). A
+// failed write is logged and skipped (invariant 11; DEC-163(4)).
+func (m *volatileMemory) recordTaskSubscriptionsLocked(ctx context.Context, writes []TaskSubscriptionWrite, at time.Time) {
+	for _, write := range writes {
+		subscription, err := PrepareTaskSubscription(write.WorkspaceID, write.TaskID, write.UserID, TaskSubscriptionSubscribed, at)
+		if err == nil {
+			err = TaskStartOverFault(ctx, TaskStartOverSubscriptionStep)
+		}
+		if err != nil {
+			log.Printf(StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, err.Error())
+			continue
+		}
+		key := taskSubscriptionKey{write.WorkspaceID, write.TaskID, write.UserID}
+		current, exists := m.notificationState.subscriptions[key]
+		if !exists || (write.Override && current.State == TaskSubscriptionUnsubscribed) {
+			m.notificationState.subscriptions[key] = subscription
+		}
+	}
+}
+
+// startOverTaskCommand runs the start over under the memory mutex. A backend
+// that keeps task subscriptions passes subscribe, which records the
+// command's automatic subscriptions under the same mutex hold that publishes
+// the successor; the plain memory store passes nil and records none.
+func (m *memory) startOverTaskCommand(ctx context.Context, lease taskops.TaskLease, r core.TaskStartOverRequest, secrets TaskTitleSecrets, subscribe func(context.Context, []TaskSubscriptionWrite, time.Time)) (core.TaskStartOverResult, error) {
 	var result core.TaskStartOverResult
 	if !lease.ValidForCommand(r.TaskID, string(core.TaskStartOver)) {
 		return result, fmt.Errorf("task start over requires a valid taskops lease")
@@ -151,6 +179,11 @@ func (m *memory) startOverTaskCommand(ctx context.Context, lease taskops.TaskLea
 	m.nextEventID = staged.nextEventID
 	m.nextReviewID = staged.nextReviewID
 	m.taskActivity = staged.taskActivity
+	if subscribe != nil {
+		subscribe(ctx, StartOverSubscriptions(ctx, old, next), next.CreatedAt)
+		NoteSubscriptionsRecorded(ctx)
+	}
 	m.publishStaged(&staged)
+	NoteMutationCommitted(ctx)
 	return core.TaskStartOverResult{Task: old, Successor: next, Created: true, DroppedContext: drops}, nil
 }

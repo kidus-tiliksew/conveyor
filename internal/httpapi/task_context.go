@@ -17,12 +17,13 @@ func (s *Server) updateTaskContext(w http.ResponseWriter, r *http.Request) {
 	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	context, err := s.Store.UpdateTaskContext(r.Context(), chi.URLParam(r, "id"), request)
+	updateCtx, outcome := store.WithMutationOutcome(r.Context())
+	context, err := s.Store.UpdateTaskContext(updateCtx, chi.URLParam(r, "id"), request)
 	// Changing task context is the person's participation in the task, also
-	// when only the read after the commit failed (req-operator-notifications
-	// AC-5.4; component-operator-notifications invariant 17).
-	var contextCommitted *store.TaskContextCommittedError
-	if err == nil || errors.As(err, &contextCommitted) {
+	// when only the read after the commit failed. An empty change commits
+	// nothing and subscribes nobody (req-operator-notifications AC-5.4;
+	// component-operator-notifications invariant 17).
+	if outcome.Committed() {
 		s.participate(r.Context(), "", chi.URLParam(r, "id"))
 	}
 	if err != nil {
@@ -51,24 +52,34 @@ func (s *Server) updateTaskContext(w http.ResponseWriter, r *http.Request) {
 func (s *Server) confirmTaskContextProposal(w http.ResponseWriter, r *http.Request) {
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	proposal, err := s.Store.ConfirmTaskContextProposal(r.Context(), chi.URLParam(r, "id"), core.TaskContextProposalTargetKind(chi.URLParam(r, "kind")), chi.URLParam(r, "target_id"))
+	decideCtx, outcome := store.WithMutationOutcome(r.Context())
+	proposal, err := s.Store.ConfirmTaskContextProposal(decideCtx, chi.URLParam(r, "id"), core.TaskContextProposalTargetKind(chi.URLParam(r, "kind")), chi.URLParam(r, "target_id"))
 	if err != nil {
 		writeTaskContextProposalError(w, r, err)
 		return
 	}
-	s.participate(r.Context(), "", chi.URLParam(r, "id"))
+	// Repeating a decision already recorded commits nothing and subscribes
+	// nobody (component-operator-notifications invariant 17).
+	if outcome.Committed() {
+		s.participate(r.Context(), "", chi.URLParam(r, "id"))
+	}
 	writeJSON(w, http.StatusOK, proposal)
 }
 
 func (s *Server) dismissTaskContextProposal(w http.ResponseWriter, r *http.Request) {
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	proposal, err := s.Store.DismissTaskContextProposal(r.Context(), chi.URLParam(r, "id"), core.TaskContextProposalTargetKind(chi.URLParam(r, "kind")), chi.URLParam(r, "target_id"))
+	decideCtx, outcome := store.WithMutationOutcome(r.Context())
+	proposal, err := s.Store.DismissTaskContextProposal(decideCtx, chi.URLParam(r, "id"), core.TaskContextProposalTargetKind(chi.URLParam(r, "kind")), chi.URLParam(r, "target_id"))
 	if err != nil {
 		writeTaskContextProposalError(w, r, err)
 		return
 	}
-	s.participate(r.Context(), "", chi.URLParam(r, "id"))
+	// Repeating a decision already recorded commits nothing and subscribes
+	// nobody (component-operator-notifications invariant 17).
+	if outcome.Committed() {
+		s.participate(r.Context(), "", chi.URLParam(r, "id"))
+	}
 	writeJSON(w, http.StatusOK, proposal)
 }
 

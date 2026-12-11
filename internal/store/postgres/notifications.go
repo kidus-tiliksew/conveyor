@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"time"
 
@@ -304,4 +305,121 @@ func (s *Store) NotificationDigestEntry(ctx context.Context, userID, entryID str
 		return store.NotificationDigestEntry{}, false, translateBackendConflict(err)
 	}
 	return notificationDigestEntryFromDB(row), true, nil
+}
+
+// errSubscriptionTransactionLost marks a subscription write whose savepoint
+// could not be opened, rolled back, or released, so the transaction of the
+// change it belongs to may be gone. The caller rolls that transaction back
+// and runs the change again without subscriptions, so the subscription
+// failure never fails the change (component-operator-notifications
+// invariant 17; DEC-163(4)).
+var errSubscriptionTransactionLost = errors.New("a task subscription write ended its transaction")
+
+// subscriptionLockTimeout bounds every lock wait of one automatic
+// subscription attempt inside a change's transaction. It is set with SET
+// LOCAL inside the attempt's savepoint and restored before the savepoint is
+// released.
+const subscriptionLockTimeout = "2s"
+
+// recordTaskSubscriptionsTx records the automatic task subscriptions of a
+// change inside that change's transaction, so every attempt finishes or logs
+// its failure before the change and the work it enqueues become visible
+// (component-operator-notifications invariant 17). Each attempt is advisory
+// (invariant 11; DEC-163(4)) and runs under its own savepoint with a finite
+// lock_timeout.
+//
+// Participation and creation never change an existing row: the attempt reads
+// the key without a lock, skips an existing row, subscribed or unsubscribed,
+// and inserts only a missing row with ON CONFLICT DO NOTHING, so a row a
+// concurrent writer inserted first keeps its state. Assignment keeps its
+// override upsert. A failed attempt, a lock timeout included, rolls back its
+// savepoint alone, is logged, and leaves the change to commit. A savepoint
+// that cannot be opened, rolled back, or released means the transaction may
+// be gone: the writer logs it and returns errSubscriptionTransactionLost, and
+// the caller runs the change again without subscriptions.
+func recordTaskSubscriptionsTx(ctx context.Context, tx pgx.Tx, writes []store.TaskSubscriptionWrite, at time.Time) error {
+	for _, write := range writes {
+		if err := recordTaskSubscriptionTx(ctx, tx, write, at); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func recordTaskSubscriptionTx(ctx context.Context, tx pgx.Tx, write store.TaskSubscriptionWrite, at time.Time) error {
+	prepared, err := store.PrepareTaskSubscription(write.WorkspaceID, write.TaskID, write.UserID, store.TaskSubscriptionSubscribed, at)
+	if err == nil {
+		err = store.TaskStartOverFault(ctx, store.TaskStartOverSubscriptionStep)
+	}
+	if err != nil {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+		return nil
+	}
+	lost := func(err error) error {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+		return errSubscriptionTransactionLost
+	}
+	sp, err := tx.Begin(ctx)
+	if err != nil {
+		return lost(err)
+	}
+	var previousTimeout string
+	attemptErr := sp.QueryRow(ctx, `SELECT current_setting('lock_timeout')`).Scan(&previousTimeout)
+	if attemptErr == nil {
+		_, attemptErr = sp.Exec(ctx, `SET LOCAL lock_timeout = '`+subscriptionLockTimeout+`'`)
+	}
+	if attemptErr == nil {
+		attemptErr = writeTaskSubscriptionTx(ctx, sp, write, prepared)
+	}
+	if attemptErr == nil {
+		// The finite timeout covers this attempt only.
+		_, attemptErr = sp.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`, previousTimeout)
+	}
+	if attemptErr != nil {
+		if rollbackErr := sp.Rollback(ctx); rollbackErr != nil {
+			return lost(rollbackErr)
+		}
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(attemptErr).Error())
+		return nil
+	}
+	if err := sp.Commit(ctx); err != nil {
+		return lost(err)
+	}
+	return nil
+}
+
+// writeTaskSubscriptionTx runs one attempt inside its savepoint. Assignment
+// upserts with override. Participation and creation read the key without a
+// lock, leave an existing row as it is, and insert only a missing row.
+func writeTaskSubscriptionTx(ctx context.Context, sp pgx.Tx, write store.TaskSubscriptionWrite, prepared store.TaskSubscription) error {
+	if write.Override {
+		return db.New(sp).EnsureTaskSubscription(ctx, db.EnsureTaskSubscriptionParams{
+			WorkspaceID: prepared.WorkspaceID, TaskID: prepared.TaskID, UserID: prepared.UserID,
+			UpdatedAt: timestamp(prepared.UpdatedAt), OverrideUnsubscribed: true,
+		})
+	}
+	var state string
+	err := sp.QueryRow(ctx, `SELECT state FROM task_subscriptions WHERE workspace_id=$1 AND task_id=$2 AND user_id=$3`,
+		prepared.WorkspaceID, prepared.TaskID, prepared.UserID).Scan(&state)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	if err := store.TaskStartOverFault(ctx, store.TaskStartOverSubscriptionInsertStep); err != nil {
+		return err
+	}
+	_, err = sp.Exec(ctx, `INSERT INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at)
+VALUES ($1, $2, $3, 'subscribed', $4) ON CONFLICT (workspace_id, task_id, user_id) DO NOTHING`,
+		prepared.WorkspaceID, prepared.TaskID, prepared.UserID, timestamp(prepared.UpdatedAt))
+	return err
+}
+
+// logSkippedTaskSubscriptions logs each automatic subscription that a change
+// run again after errSubscriptionTransactionLost does not record.
+func logSkippedTaskSubscriptions(writes []store.TaskSubscriptionWrite) {
+	for _, write := range writes {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, errSubscriptionTransactionLost.Error())
+	}
 }
