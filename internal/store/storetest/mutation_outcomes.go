@@ -27,12 +27,12 @@ func runMutationOutcomes(t *testing.T, factory Factory) {
 	expect := func(t *testing.T, ctx context.Context, label string, want bool, run call) {
 		t.Helper()
 		callCtx, outcome := store.WithMutationOutcome(ctx)
-		err := run(callCtx)
-		if err != nil && want {
+		// A refusal case returns nil when it receives the refusal it expects.
+		if err := run(callCtx); err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
 		if outcome.Committed() != want {
-			t.Fatalf("%s: committed=%v, want %v (err=%v)", label, outcome.Committed(), want, err)
+			t.Fatalf("%s: committed=%v, want %v", label, outcome.Committed(), want)
 		}
 	}
 
@@ -379,13 +379,20 @@ func runStartOverSubscriptions(t *testing.T, factory Factory) {
 			}
 			return nil
 		})
-		done := make(chan core.TaskStartOverResult, 1)
+		var result core.TaskStartOverResult
+		var writerErr error
+		finished := make(chan struct{})
 		go func() {
-			result, err := taskops.New(x.Backend).StartOver(ctx, core.TaskStartOverRequest{TaskID: taskID, RequestID: "ordering", Reason: "retry"})
-			if err != nil {
-				t.Error(err)
-			}
-			done <- result
+			defer close(finished)
+			result, writerErr = taskops.New(x.Backend).StartOver(ctx, core.TaskStartOverRequest{TaskID: taskID, RequestID: "ordering", Reason: "retry"})
+		}()
+		// A failed observation still releases the writer and waits for it,
+		// so its transaction never outlives the test.
+		var release sync.Once
+		releaseWriter := func() { release.Do(func() { close(resume) }) }
+		defer func() {
+			releaseWriter()
+			<-finished
 		}()
 		observe := func(label string) {
 			t.Helper()
@@ -406,13 +413,12 @@ func runStartOverSubscriptions(t *testing.T, factory Factory) {
 			// The writer holds its transaction open: a separate reader sees
 			// either nothing or the successor with its subscription.
 			observe("open transaction")
-			close(resume)
-		case result := <-done:
+		case <-finished:
 			// A backend without the step published under one lock hold.
-			close(resume)
-			done <- result
 		}
-		result := <-done
+		releaseWriter()
+		<-finished
+		requireOK(t, writerErr)
 		observe("after commit")
 		if got := state(t, x, result.Successor.ID, person); got != store.TaskSubscriptionSubscribed {
 			t.Fatalf("successor subscription after commit=%q", got)
