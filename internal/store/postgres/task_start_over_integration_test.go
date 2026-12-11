@@ -256,23 +256,30 @@ func (f pgStartOverFixture) startOver(t *testing.T, ctx context.Context, request
 	return result
 }
 
-// The person has no row on the original task, and another transaction holds
-// an uncommitted insert of that key. The participation insert waits on it
-// only until the finite lock_timeout set inside its savepoint, fails with a
-// real lock timeout (55P03), rolls back that savepoint alone, and is logged.
-// The start over commits in the same attempt with the successor's creator
-// subscription (component-operator-notifications invariants 11 and 17;
-// DEC-163(4); plan v2 step 5).
+// The person has no row on the original task. Inside the participation
+// insert, a trigger waits for an advisory lock that another session holds.
+// The wait ends at the finite lock_timeout set inside the attempt's
+// savepoint with a real lock timeout (55P03). The savepoint rolls back alone
+// and the failure is logged. The start over commits in the same attempt with
+// the successor's creator subscription (component-operator-notifications
+// invariants 11 and 17; DEC-163(4); plan v2 step 5). Without that timeout the
+// wait would outlast the test's bound.
 func TestTaskStartOverSubscriptionLockTimeoutStillCommitsIntegration(t *testing.T) {
 	f := newPGStartOverFixture(t, "restart-lock")
-	holder, err := f.st.pool.Begin(f.ctx)
+	const lockKey = 274274
+	ddl := fmt.Sprintf(`CREATE FUNCTION subscription_lock_wait() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.task_id = '%s' THEN PERFORM pg_advisory_xact_lock(%d); END IF; RETURN NEW; END $$; CREATE TRIGGER subscription_lock_wait BEFORE INSERT ON task_subscriptions FOR EACH ROW EXECUTE FUNCTION subscription_lock_wait()`, f.old.ID, lockKey)
+	if _, err := f.st.pool.Exec(f.ctx, ddl); err != nil {
+		t.Fatal(err)
+	}
+	holder, err := f.st.pool.Acquire(f.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Rollback(context.Background()) //nolint:errcheck
-	if _, err := holder.Exec(f.ctx, `INSERT INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at) VALUES ($1, $2, $3, 'unsubscribed', now())`, f.ws, f.old.ID, f.person); err != nil {
+	defer holder.Release()
+	if _, err := holder.Exec(f.ctx, `SELECT pg_advisory_lock($1)`, lockKey); err != nil {
 		t.Fatal(err)
 	}
+	defer holder.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, lockKey) //nolint:errcheck
 	serverLog := &lockedBuffer{}
 	previousLog := log.Writer()
 	log.SetOutput(serverLog)
@@ -286,9 +293,6 @@ func TestTaskStartOverSubscriptionLockTimeoutStillCommitsIntegration(t *testing.
 	}
 	if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionSubscribed {
 		t.Fatalf("successor subscription=%q", got)
-	}
-	if err := holder.Rollback(f.ctx); err != nil {
-		t.Fatal(err)
 	}
 	if got := f.state(t, f.old.ID); got != "" {
 		t.Fatalf("the timed-out participation left %q", got)
