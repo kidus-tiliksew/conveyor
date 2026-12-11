@@ -568,3 +568,25 @@ func logSkippedTaskSubscriptions(writes []store.TaskSubscriptionWrite) {
 		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, errSubscriptionTransactionLost.Error())
 	}
 }
+
+// recordTaskSubscriptionAfterCommit records one automatic subscription of a
+// committed change in its own statement. A failure is logged and goes no
+// further (component-operator-notifications invariant 11; DEC-163(4)). The
+// change is committed, so the write keeps the caller's values but not its
+// cancellation.
+func (s *Store) recordTaskSubscriptionAfterCommit(ctx context.Context, write store.TaskSubscriptionWrite, at time.Time) {
+	prepared, err := store.PrepareTaskSubscription(write.WorkspaceID, write.TaskID, write.UserID, store.TaskSubscriptionSubscribed, at)
+	if err == nil {
+		err = store.TaskStartOverFault(ctx, store.TaskStartOverSubscriptionStep)
+	}
+	if err == nil {
+		statement := taskSubscriptionEnsureKeep
+		if write.Override {
+			statement = taskSubscriptionEnsureOverride
+		}
+		_, err = backendExec(context.WithoutCancel(ctx), s.db, statement, prepared.WorkspaceID, prepared.TaskID, prepared.UserID, prepared.UpdatedAt)
+	}
+	if err != nil {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+	}
+}

@@ -30,8 +30,11 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 	// attempt runs the start over in one transaction. With subscribe it
 	// records the automatic subscriptions in that transaction; lost reports
 	// that a subscription write may have ended it.
+	// afterCommit holds the person's participation in the original task,
+	// which the committing attempt records after its commit.
+	var afterCommit []store.TaskSubscriptionWrite
 	attempt := func(subscribe bool) (lost bool, err error) {
-		result = core.TaskStartOverResult{}
+		result, afterCommit = core.TaskStartOverResult{}, nil
 		err = s.withTx(ctx, func(tx *sql.Tx) error {
 			ws := documentWorkspace(ctx)
 			// Match dependency writers: task operation before the workspace graph lock.
@@ -170,11 +173,14 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 					return err
 				}
 			}
-			// The start over's automatic subscriptions commit with the successor
+			// The successor's automatic subscriptions commit with the successor
 			// and its dispatch intent, so no worker can route an occurrence of
 			// the successor before they are visible (component-operator-
 			// notifications invariant 17; req-operator-notifications AC-5.2,
-			// AC-5.4). A replay returned above and records none. After a
+			// AC-5.4). No other transaction can hold a successor's
+			// subscription row, because nothing outside this transaction knows
+			// the successor's ID, so these writes never wait on another
+			// writer's lock. A replay returned above and records none. After a
 			// rejected subscription statement, the transaction survived only
 			// when its own start-over row is still there.
 			survived := func() (bool, error) {
@@ -182,10 +188,17 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 				err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_start_overs WHERE workspace_id=? AND task_id=? AND request_id=? AND successor_id=?`, ws, old.ID, r.RequestID, next.ID).Scan(&count)
 				return count == 1, err
 			}
-			writes := store.StartOverSubscriptions(ctx, old, next)
+			var successorWrites []store.TaskSubscriptionWrite
+			for _, write := range store.StartOverSubscriptions(ctx, old, next) {
+				if write.TaskID == next.ID {
+					successorWrites = append(successorWrites, write)
+				} else {
+					afterCommit = append(afterCommit, write)
+				}
+			}
 			if !subscribe {
-				logSkippedTaskSubscriptions(writes)
-			} else if err := recordTaskSubscriptionsTx(ctx, tx, writes, next.CreatedAt, survived); err != nil {
+				logSkippedTaskSubscriptions(successorWrites)
+			} else if err := recordTaskSubscriptionsTx(ctx, tx, successorWrites, next.CreatedAt, survived); err != nil {
 				lost = errors.Is(err, errSubscriptionTransactionLost)
 				return err
 			}
@@ -213,6 +226,18 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 		_, err = attempt(false)
 	}
 	if err == nil && result.Created {
+		// Another transaction can hold the person's subscription row on the
+		// original task, and a SingleStore row-lock wait has no savepoint to
+		// fall back to. The participation is therefore recorded after the
+		// commit, before this call returns, so the request's routing hold
+		// still orders it before every occurrence the start over opened on
+		// the original task. A wait or a failure here can delay the answer,
+		// is logged, and never fails or rolls back the committed start over
+		// (component-operator-notifications invariants 11 and 17;
+		// DEC-163(4)).
+		for _, write := range afterCommit {
+			s.recordTaskSubscriptionAfterCommit(ctx, write, result.Successor.CreatedAt)
+		}
 		store.NoteMutationCommitted(ctx)
 		store.NoteSubscriptionsRecorded(ctx)
 	}
