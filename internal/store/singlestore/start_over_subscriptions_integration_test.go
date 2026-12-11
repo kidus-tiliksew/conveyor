@@ -178,100 +178,137 @@ func TestStartOverSubscriptionStatementFailureIsIsolatedIntegration(t *testing.T
 	}
 }
 
-// Another transaction holds the person's subscription row on the original
-// task for the whole start over, so the participation write waits on a real
-// row lock. The successor, its dispatch intent, and its creator
-// subscription commit while that write still waits: the lock neither fails
-// nor rolls back the start over. When the holder lets go, the start over
-// answers, the original task's row stays unsubscribed, and a replay records
-// nothing (component-operator-notifications invariants 11 and 17;
-// DEC-163(4)).
-func TestStartOverSubscriptionRowLockNeverFailsTheStartOverIntegration(t *testing.T) {
-	f := newStartOverFixture(t, "restart-lock")
-	holder, err := f.st.db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer holder.Rollback() //nolint:errcheck
-	var held string
-	if err := holder.QueryRowContext(t.Context(), `SELECT user_id FROM task_subscriptions WHERE workspace_id=? AND task_id=? AND user_id=? FOR UPDATE`, f.ws, f.old.ID, f.person).Scan(&held); err != nil {
-		t.Fatal(err)
-	}
-	request := core.TaskStartOverRequest{TaskID: f.old.ID, RequestID: "row-lock", Reason: "retry"}
-	callCtx, outcome := store.WithMutationOutcome(f.personCtx(f.ctx))
-	type answer struct {
-		result core.TaskStartOverResult
-		err    error
-	}
-	answered := make(chan answer, 1)
-	go func() {
-		result, err := taskops.New(f.st).StartOver(callCtx, request)
-		answered <- answer{result, err}
-	}()
-	// A reader with its own connection waits until the successor is
-	// committed. Its subscription is already there.
-	deadline := time.Now().Add(30 * time.Second)
-	var successorID string
-	for successorID == "" {
-		if time.Now().After(deadline) {
-			t.Fatal("the successor did not commit while the original task's subscription row was held")
-		}
-		tasks, err := f.st.ListTasks(f.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, task := range tasks {
-			if task.Supersedes == f.old.ID {
-				successorID = task.ID
+// Another transaction holds the person's existing subscription row on the
+// original task, subscribed or unsubscribed, for the whole start over.
+// Participation reads the key without a lock and skips an existing row, so
+// the start over neither waits for that lock nor changes the row: it answers
+// while the holder still holds it, inside the successor transaction. A
+// replay records nothing (component-operator-notifications invariants 11 and
+// 17; plan v2 step 5).
+func TestStartOverSkipsALockedExistingRowWithoutWaitingIntegration(t *testing.T) {
+	for _, existing := range []string{store.TaskSubscriptionUnsubscribed, store.TaskSubscriptionSubscribed} {
+		t.Run(existing, func(t *testing.T) {
+			f := newStartOverFixture(t, "restart-lock")
+			before, err := f.st.SetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person, existing, time.Now().Add(-time.Hour))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		if successorID == "" {
-			time.Sleep(20 * time.Millisecond)
-		}
-	}
-	if got := f.state(t, successorID); got != store.TaskSubscriptionSubscribed {
-		t.Fatalf("the successor committed without its subscription: %q", got)
-	}
-	f.requireOneSuccessor(t, successorID)
-	if err := holder.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	var got answer
-	select {
-	case got = <-answered:
-	case <-time.After(60 * time.Second):
-		t.Fatal("the start over did not answer after the holder let go")
-	}
-	if got.err != nil || !got.result.Created || got.result.Successor.ID != successorID || !outcome.Committed() || !outcome.SubscriptionsRecorded() {
-		t.Fatalf("start over=%+v err=%v committed=%v recorded=%v", got.result, got.err, outcome.Committed(), outcome.SubscriptionsRecorded())
-	}
-	if state := f.state(t, f.old.ID); state != store.TaskSubscriptionUnsubscribed {
-		t.Fatalf("original task subscription=%q", state)
-	}
-	if _, err := f.st.SetTaskSubscription(f.ctx, f.ws, successorID, f.person, store.TaskSubscriptionUnsubscribed, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	replayCtx, replayOutcome := store.WithMutationOutcome(f.personCtx(f.ctx))
-	replay, err := taskops.New(f.st).StartOver(replayCtx, request)
-	if err != nil || replay.Created || replay.Successor.ID != successorID || replayOutcome.Committed() {
-		t.Fatalf("replay=%+v committed=%v err=%v", replay, replayOutcome.Committed(), err)
-	}
-	if state := f.state(t, successorID); state != store.TaskSubscriptionUnsubscribed {
-		t.Fatalf("a replay changed the successor subscription to %q", state)
+			holder, err := f.st.db.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Rollback() //nolint:errcheck
+			var held string
+			if err := holder.QueryRowContext(t.Context(), `SELECT user_id FROM task_subscriptions WHERE workspace_id=? AND task_id=? AND user_id=? FOR UPDATE`, f.ws, f.old.ID, f.person).Scan(&held); err != nil {
+				t.Fatal(err)
+			}
+			request := core.TaskStartOverRequest{TaskID: f.old.ID, RequestID: "row-lock", Reason: "retry"}
+			// A wait on the held row would outlast this bound.
+			bounded, cancel := context.WithTimeout(f.personCtx(f.ctx), 20*time.Second)
+			defer cancel()
+			callCtx, outcome := store.WithMutationOutcome(bounded)
+			result, err := taskops.New(f.st).StartOver(callCtx, request)
+			if err != nil || !result.Created || !outcome.Committed() || !outcome.SubscriptionsRecorded() {
+				t.Fatalf("start over under a held row: err=%v created=%v committed=%v recorded=%v", err, result.Created, outcome.Committed(), outcome.SubscriptionsRecorded())
+			}
+			f.requireOneSuccessor(t, result.Successor.ID)
+			if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionSubscribed {
+				t.Fatalf("successor subscription=%q", got)
+			}
+			if err := holder.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			after, found, err := f.st.GetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person)
+			if err != nil || !found || after.State != before.State || !after.UpdatedAt.Equal(before.UpdatedAt) {
+				t.Fatalf("existing row changed: before=%+v after=%+v found=%v err=%v", before, after, found, err)
+			}
+			if _, err := f.st.SetTaskSubscription(f.ctx, f.ws, result.Successor.ID, f.person, store.TaskSubscriptionUnsubscribed, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			replayCtx, replayOutcome := store.WithMutationOutcome(f.personCtx(f.ctx))
+			replay, err := taskops.New(f.st).StartOver(replayCtx, request)
+			if err != nil || replay.Created || replay.Successor.ID != result.Successor.ID || replayOutcome.Committed() {
+				t.Fatalf("replay=%+v committed=%v err=%v", replay, replayOutcome.Committed(), err)
+			}
+			if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionUnsubscribed {
+				t.Fatalf("a replay changed the successor subscription to %q", got)
+			}
+		})
 	}
 }
 
-// A successor subscription write that fails with an error that can end the
-// transaction, here a lock timeout (1205), is never followed by more work
-// in that transaction. The store logs it, lets the attempt roll back, and
-// runs the start over once more without successor subscriptions. Exactly one
-// successor commits with its dispatch intent, no subscription appears on it
-// afterwards, and the participation in the original task is still recorded
-// (component-operator-notifications invariants 11 and 17; DEC-163(4)).
+// The person has no row on the original task, so participation reads the
+// key, finds nothing, and is about to insert. Before that insert, another
+// writer commits the person's opt-out on the same key. The insert leaves
+// that row as it is, and the start over commits (plan v2 step 5).
+func TestStartOverParticipationKeepsAConcurrentOptOutIntegration(t *testing.T) {
+	f := newStartOverFixture(t, "restart-race")
+	if _, err := f.st.db.ExecContext(f.ctx, `DELETE FROM task_subscriptions WHERE workspace_id=? AND task_id=?`, f.ws, f.old.ID); err != nil {
+		t.Fatal(err)
+	}
+	optedOut := false
+	ctx := store.WithTaskStartOverFault(f.personCtx(f.ctx), func(step string) error {
+		if step != store.TaskStartOverSubscriptionInsertStep || optedOut {
+			return nil
+		}
+		optedOut = true
+		// The first insert is the participation in the original task.
+		_, err := f.st.SetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person, store.TaskSubscriptionUnsubscribed, time.Now())
+		return err
+	})
+	callCtx, outcome := store.WithMutationOutcome(ctx)
+	result, err := taskops.New(f.st).StartOver(callCtx, core.TaskStartOverRequest{TaskID: f.old.ID, RequestID: "race", Reason: "retry"})
+	if err != nil || !result.Created || !outcome.Committed() || !optedOut {
+		t.Fatalf("start over err=%v created=%v committed=%v opted out=%v", err, result.Created, outcome.Committed(), optedOut)
+	}
+	if got := f.state(t, f.old.ID); got != store.TaskSubscriptionUnsubscribed {
+		t.Fatalf("the concurrent opt-out became %q", got)
+	}
+	if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionSubscribed {
+		t.Fatalf("successor subscription=%q", got)
+	}
+}
+
+// Assignment keeps its override: an assignment write turns an unsubscribed
+// row into subscribed, while a participation write on the same row leaves it
+// unsubscribed (req-operator-notifications AC-5.3, AC-5.4; plan v2 step 5).
+func TestStartOverAssignmentStillOverridesAnOptOutIntegration(t *testing.T) {
+	f := newStartOverFixture(t, "restart-assign")
+	write := store.TaskSubscriptionWrite{WorkspaceID: f.ws, TaskID: f.old.ID, UserID: f.person}
+	survived := func() (bool, error) { return true, nil }
+	for _, step := range []struct {
+		override bool
+		want     string
+	}{{false, store.TaskSubscriptionUnsubscribed}, {true, store.TaskSubscriptionSubscribed}} {
+		tx, err := f.st.db.BeginTx(f.ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write.Override = step.override
+		if err := recordTaskSubscriptionsTx(f.ctx, tx, []store.TaskSubscriptionWrite{write}, time.Now(), survived); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.state(t, f.old.ID); got != step.want {
+			t.Fatalf("override=%v: state=%q, want %q", step.override, got, step.want)
+		}
+	}
+}
+
+// A subscription write that fails with an error that can end the
+// transaction, here a lock timeout (1205) on the participation insert, is
+// never followed by more work in that transaction. The store logs it, lets
+// the attempt roll back, and runs the start over once more without
+// subscriptions, logging every skipped attempt before that run commits.
+// Exactly one successor commits with its dispatch intent, and no
+// subscription appears on either task (component-operator-notifications
+// invariants 11 and 17; DEC-163(4)).
 func TestStartOverSubscriptionTransactionLossRunsAgainWithoutSubscriptionsIntegration(t *testing.T) {
 	f := newStartOverFixture(t, "restart-retry")
-	// The person has no row on the original task, so the participation
-	// write after the commit records one.
+	// The person has no row on the original task, so participation inserts.
 	if _, err := f.st.db.ExecContext(f.ctx, `DELETE FROM task_subscriptions WHERE workspace_id=? AND task_id=?`, f.ws, f.old.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -287,17 +324,18 @@ func TestStartOverSubscriptionTransactionLossRunsAgainWithoutSubscriptionsIntegr
 		t.Fatalf("start over err=%v created=%v committed=%v recorded=%v", err, result.Created, outcome.Committed(), outcome.SubscriptionsRecorded())
 	}
 	if calls != 1 {
-		t.Fatalf("successor subscription writes=%d, want 1 before the run without subscriptions", calls)
+		t.Fatalf("subscription writes=%d, want 1 before the run without subscriptions", calls)
 	}
 	f.requireOneSuccessor(t, result.Successor.ID)
-	if got := f.state(t, result.Successor.ID); got != "" {
-		t.Fatalf("the run without subscriptions left %q on the successor", got)
-	}
-	if got := f.state(t, f.old.ID); got != store.TaskSubscriptionSubscribed {
-		t.Fatalf("original task participation=%q", got)
+	for _, taskID := range []string{f.old.ID, result.Successor.ID} {
+		if got := f.state(t, taskID); got != "" {
+			t.Fatalf("the run without subscriptions left %q on %s", got, taskID)
+		}
 	}
 	logged := serverLog.String()
-	if !strings.Contains(logged, "workspace="+f.ws+" task=") || !strings.Contains(logged, `error="a task subscription write ended its transaction"`) {
-		t.Fatalf("server log=%q", logged)
+	for _, taskID := range []string{f.old.ID, result.Successor.ID} {
+		if !strings.Contains(logged, "workspace="+f.ws+" task="+taskID+` error="a task subscription write ended its transaction"`) {
+			t.Fatalf("the skipped attempt on %s was not logged: %q", taskID, logged)
+		}
 	}
 }

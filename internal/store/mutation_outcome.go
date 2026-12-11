@@ -131,6 +131,12 @@ func StartOverSubscriptions(ctx context.Context, old, successor core.Task) []Tas
 // subscription, which the backend logs, and never the start over.
 const TaskStartOverSubscriptionStep = "subscription"
 
+// TaskStartOverSubscriptionInsertStep is the fault step at which a start
+// over has read a participation or creation key without a lock, found no
+// row, and is about to insert one. A fault there fails that one
+// subscription, which the backend logs. A fixture can also pause there.
+const TaskStartOverSubscriptionInsertStep = "subscription-insert"
+
 // TaskStartOverSubscribedStep is the fault step after the start over recorded
 // its subscriptions and before its transaction commits.
 const TaskStartOverSubscribedStep = "subscribed"

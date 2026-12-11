@@ -508,20 +508,33 @@ func execSubscription(ctx context.Context, tx *sql.Tx, statement string, args ..
 // (component-operator-notifications invariant 17; DEC-163(4)).
 var errSubscriptionTransactionLost = errors.New("a task subscription write ended its transaction")
 
+// taskSubscriptionRead reads one subscription key without a lock. A
+// SingleStore read never waits on a row lock.
+const taskSubscriptionRead = `SELECT state FROM task_subscriptions WHERE workspace_id=? AND task_id=? AND user_id=?`
+
 // recordTaskSubscriptionsTx records the automatic task subscriptions of a
-// change inside that change's transaction, so they commit with it and are
-// visible no later than any work the change enqueues
+// change inside that change's transaction, so every attempt finishes or logs
+// its failure before the change and the work it enqueues become visible
 // (component-operator-notifications invariant 17). Each write is advisory
-// (invariant 11; DEC-163(4)). SingleStore has no savepoint. A statement the
-// server rejects is rolled back alone and leaves the transaction open, as
-// advanceTaskEventCounter also relies on. The writer does not assume it:
-// after a rejected statement, survived must find the change's own earlier
-// write on the transaction's connection. When it does, the failure is
-// logged and the change commits. When it does not, or when the error is a
-// lock timeout, a deadlock, an aborted transaction, or a lost connection,
-// the transaction may be gone. The writer never goes on in it: it logs the
-// failure and returns errSubscriptionTransactionLost, and the caller runs
-// the change again without subscriptions.
+// (invariant 11; DEC-163(4)).
+//
+// Participation and creation never change an existing row: the writer reads
+// the key without a lock, skips an existing row, subscribed or unsubscribed,
+// and inserts only a missing row. That insert leaves a row a concurrent
+// writer inserted first as it is. Only an insert of a missing key can wait,
+// and only on another in-flight insert of that key, which has no hard limit
+// on SingleStore (accepted in plan v2). Assignment keeps its override upsert.
+//
+// SingleStore has no savepoint. A statement the server rejects is rolled
+// back alone and leaves the transaction open, as advanceTaskEventCounter also
+// relies on. The writer does not assume it: after a rejected statement,
+// survived must find the change's own earlier write on the transaction's
+// connection. When it does, the failure is logged and the change commits.
+// When it does not, or when the error is a lock timeout, a deadlock, an
+// aborted transaction, or a lost connection, the transaction may be gone.
+// The writer never goes on in it: it logs the failure and returns
+// errSubscriptionTransactionLost, and the caller runs the change again
+// without subscriptions.
 func recordTaskSubscriptionsTx(ctx context.Context, tx *sql.Tx, writes []store.TaskSubscriptionWrite, at time.Time, survived func() (bool, error)) error {
 	for _, write := range writes {
 		if err := recordTaskSubscriptionTx(ctx, tx, write, at, survived); err != nil {
@@ -540,14 +553,32 @@ func recordTaskSubscriptionTx(ctx context.Context, tx *sql.Tx, write store.TaskS
 		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
 		return nil
 	}
-	statement := taskSubscriptionEnsureKeep
-	if write.Override {
-		statement = taskSubscriptionEnsureOverride
+	statement := taskSubscriptionEnsureOverride
+	if !write.Override {
+		var state string
+		err = tx.QueryRowContext(ctx, taskSubscriptionRead, prepared.WorkspaceID, prepared.TaskID, prepared.UserID).Scan(&state)
+		switch {
+		case err == nil:
+			// An existing row stays exactly as it is.
+			return nil
+		case !errors.Is(err, sql.ErrNoRows):
+			return subscriptionFailure(write, err, survived)
+		}
+		if err = store.TaskStartOverFault(ctx, store.TaskStartOverSubscriptionInsertStep); err != nil {
+			log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+			return nil
+		}
+		statement = taskSubscriptionEnsureKeep
 	}
-	err = execSubscription(ctx, tx, statement, prepared.WorkspaceID, prepared.TaskID, prepared.UserID, prepared.UpdatedAt)
-	if err == nil {
-		return nil
+	if err = execSubscription(ctx, tx, statement, prepared.WorkspaceID, prepared.TaskID, prepared.UserID, prepared.UpdatedAt); err != nil {
+		return subscriptionFailure(write, err, survived)
 	}
+	return nil
+}
+
+// subscriptionFailure logs a failed subscription read or write and reports
+// errSubscriptionTransactionLost when the transaction may be gone.
+func subscriptionFailure(write store.TaskSubscriptionWrite, err error, survived func() (bool, error)) error {
 	lost := true
 	var driverErr *mysql.MySQLError
 	if errors.As(err, &driverErr) && driverErr.Number != 1205 && driverErr.Number != 1213 && driverErr.Number != 1857 {
@@ -566,27 +597,5 @@ func recordTaskSubscriptionTx(ctx context.Context, tx *sql.Tx, write store.TaskS
 func logSkippedTaskSubscriptions(writes []store.TaskSubscriptionWrite) {
 	for _, write := range writes {
 		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, errSubscriptionTransactionLost.Error())
-	}
-}
-
-// recordTaskSubscriptionAfterCommit records one automatic subscription of a
-// committed change in its own statement. A failure is logged and goes no
-// further (component-operator-notifications invariant 11; DEC-163(4)). The
-// change is committed, so the write keeps the caller's values but not its
-// cancellation.
-func (s *Store) recordTaskSubscriptionAfterCommit(ctx context.Context, write store.TaskSubscriptionWrite, at time.Time) {
-	prepared, err := store.PrepareTaskSubscription(write.WorkspaceID, write.TaskID, write.UserID, store.TaskSubscriptionSubscribed, at)
-	if err == nil {
-		err = store.TaskStartOverFault(ctx, store.TaskStartOverSubscriptionStep)
-	}
-	if err == nil {
-		statement := taskSubscriptionEnsureKeep
-		if write.Override {
-			statement = taskSubscriptionEnsureOverride
-		}
-		_, err = backendExec(context.WithoutCancel(ctx), s.db, statement, prepared.WorkspaceID, prepared.TaskID, prepared.UserID, prepared.UpdatedAt)
-	}
-	if err != nil {
-		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
 	}
 }

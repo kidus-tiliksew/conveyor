@@ -1,14 +1,18 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
@@ -424,4 +428,200 @@ func runStartOverSubscriptions(t *testing.T, factory Factory) {
 			t.Fatalf("successor subscription after commit=%q", got)
 		}
 	})
+
+	// Participation and creation leave every existing row exactly as it is:
+	// a subscribed row keeps its time, and an unsubscribed row keeps its state
+	// and time (plan v2 step 5).
+	t.Run("existing_rows", func(t *testing.T) {
+		x := factory.fresh(t, nil)
+		ctx, person := personCtx(t, x)
+		for _, existing := range []string{store.TaskSubscriptionSubscribed, store.TaskSubscriptionUnsubscribed} {
+			taskID := newTask(t, x)
+			before, err := x.Backend.SetTaskSubscription(x.Context, x.Workspace, taskID, person, existing, time.Now().Add(-time.Hour))
+			requireOK(t, err)
+			startOver(t, x, ctx, taskID, "existing-"+existing)
+			after, found, err := x.Backend.GetTaskSubscription(x.Context, x.Workspace, taskID, person)
+			requireOK(t, err)
+			if !found || after.State != before.State || !after.UpdatedAt.Equal(before.UpdatedAt) {
+				t.Fatalf("%s row changed: before=%+v after=%+v", existing, before, after)
+			}
+		}
+	})
+
+	// A worker with its own context and connection, outside every request
+	// routing hold, tries to dispatch the successor while the start over's
+	// participation attempt on the original task is still pending inside the
+	// successor transaction. The person holds no row and no opt-out on the
+	// original task. The worker finds nothing to dispatch and so evaluates
+	// nothing. Once the attempt is released and the start over commits, the
+	// worker evaluates an occurrence of each task and reads both rows, or,
+	// when the attempt failed, a failure the store already logged
+	// (component-operator-notifications invariant 17; review round 2).
+	for _, variant := range []struct {
+		name string
+		mail bool
+		fail bool
+	}{{"pending_participation_mail", true, false}, {"pending_participation_no_mail", false, false}, {"pending_participation_failure", true, true}} {
+		t.Run(variant.name, func(t *testing.T) {
+			x := factory.fresh(t, nil)
+			actorCtx, person := personCtx(t, x)
+			taskID := newTask(t, x)
+			if got := state(t, x, taskID, person); got != "" {
+				t.Fatalf("the original task starts with a row: %q", got)
+			}
+			serverLog := &lockedLog{}
+			previous := log.Writer()
+			log.SetOutput(serverLog)
+			defer log.SetOutput(previous)
+			reached, resume := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			ctx := store.WithTaskStartOverFault(actorCtx, func(step string) error {
+				if step != store.TaskStartOverSubscriptionInsertStep {
+					return nil
+				}
+				first := false
+				once.Do(func() { first = true })
+				if !first {
+					return nil
+				}
+				// The first insert is the participation in the original task.
+				close(reached)
+				<-resume
+				if variant.fail {
+					return errors.New("injected participation failure")
+				}
+				return nil
+			})
+			var result core.TaskStartOverResult
+			var writerErr error
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				result, writerErr = taskops.New(x.Backend).StartOver(ctx, core.TaskStartOverRequest{TaskID: taskID, RequestID: "pending", Reason: "retry"})
+			}()
+			var release sync.Once
+			releaseWriter := func() { release.Do(func() { close(resume) }) }
+			defer func() {
+				releaseWriter()
+				<-finished
+			}()
+
+			worker := store.WithWorkspace(store.WithActor(context.Background(), store.SystemActor("worker")), x.Workspace)
+			var mu sync.Mutex
+			var emailed []string
+			router := &notifications.Router{Store: x.Backend, Identities: x.Backend, MailEnabled: variant.mail,
+				Tasks: notifications.StoreTaskStates(x.Backend, nil), Now: func() time.Time { return time.Now().UTC() },
+				Enqueue: func(_ context.Context, _, _, key string, _ any, _ int, _, _ time.Time) (bool, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					emailed = append(emailed, key)
+					return true, nil
+				}}
+			// dispatch is the worker's attempt to claim the successor.
+			dispatch := func() (string, bool) {
+				tasks, err := x.Backend.ListTasks(worker)
+				requireOK(t, err)
+				for _, task := range tasks {
+					if task.Supersedes == taskID && task.State == core.TaskQueued {
+						return task.ID, true
+					}
+				}
+				return "", false
+			}
+			evaluated := map[string]bool{}
+			evaluate := func(subject string) {
+				router.Notify(worker, notifications.Event{WorkspaceID: x.Workspace, Key: notifications.TaskEventKey(subject, "plan_approval", "worker"),
+					Category: notifications.CategoryApprovals, SubjectType: notifications.SubjectTask, SubjectID: subject, Title: "Worker", Summary: "Worker",
+					TargetPath: notifications.TaskPath(x.Workspace, subject)})
+				evaluated[subject] = true
+			}
+			emailedAbout := func(subject string) bool {
+				mu.Lock()
+				defer mu.Unlock()
+				for _, key := range emailed {
+					if strings.Contains(key, ":task:"+subject+":") && strings.HasSuffix(key, ":"+person) {
+						return true
+					}
+				}
+				return false
+			}
+
+			paused := false
+			select {
+			case <-reached:
+				paused = true
+				// The participation attempt is pending inside the successor
+				// transaction. The worker's dispatch attempt finds no
+				// successor, so it has no occurrence to evaluate.
+				if successor, ok := dispatch(); ok {
+					t.Fatalf("the worker could dispatch successor %s while participation was pending", successor)
+				}
+				if got := state(t, x, taskID, person); got != "" {
+					t.Fatalf("participation became visible before the commit: %q", got)
+				}
+			case <-finished:
+				// A backend that records under one lock hold has no step to
+				// pause at; the checks after the commit still apply.
+			}
+			releaseWriter()
+			<-finished
+			requireOK(t, writerErr)
+			// The successor is committed, and every attempt finished or logged
+			// its failure before the worker could see it.
+			logged := serverLog.String()
+			successor, ok := dispatch()
+			if !ok || successor != result.Successor.ID {
+				t.Fatalf("the worker could not dispatch the committed successor: %q %v", successor, ok)
+			}
+			// Only a backend that paused at the insert step received the
+			// injected failure.
+			failed := variant.fail && paused
+			wantOriginal := store.TaskSubscriptionSubscribed
+			if failed {
+				wantOriginal = ""
+				if !strings.Contains(logged, "task subscription not recorded: the write failed. workspace="+x.Workspace+" task="+taskID) {
+					t.Fatalf("the participation failure was not logged before the worker dispatched: %q", logged)
+				}
+			}
+			if got := state(t, x, taskID, person); got != wantOriginal {
+				t.Fatalf("original task participation=%q, want %q", got, wantOriginal)
+			}
+			if got := state(t, x, successor, person); got != store.TaskSubscriptionSubscribed {
+				t.Fatalf("successor subscription=%q", got)
+			}
+			evaluate(successor)
+			evaluate(taskID)
+			if !evaluated[successor] || !evaluated[taskID] {
+				t.Fatal("the worker did not evaluate both occurrences")
+			}
+			if variant.mail {
+				if !emailedAbout(successor) {
+					t.Fatalf("the successor occurrence did not reach the subscribed creator: %v", emailed)
+				}
+				if emailedAbout(taskID) == failed {
+					t.Fatalf("original task occurrence emailed=%v with participation %q: %v", emailedAbout(taskID), wantOriginal, emailed)
+				}
+			} else if len(emailed) != 0 {
+				t.Fatalf("mail off enqueued %v", emailed)
+			}
+		})
+	}
+}
+
+// lockedLog is a log destination safe for concurrent writers.
+type lockedLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }

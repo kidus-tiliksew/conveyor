@@ -194,75 +194,205 @@ func TestTaskStartOverSubscriptionFailureIsIsolatedIntegration(t *testing.T) {
 	}
 }
 
-// A subscription write that waits on a row lock another transaction holds
-// fails with a real lock timeout (55P03). The failure stays inside that
-// write's savepoint: it is logged, the savepoint rolls back, and the start
-// over commits in the same attempt with the successor's creator
-// subscription. The original task's held row stays as it was
-// (component-operator-notifications invariants 11 and 17; DEC-163(4)).
-func TestTaskStartOverSubscriptionLockTimeoutStillCommitsIntegration(t *testing.T) {
+// pgStartOverFixture bootstraps a person and a running task in its own
+// schema and workspace.
+type pgStartOverFixture struct {
+	st     *Store
+	ctx    context.Context
+	ws     string
+	person string
+	old    core.Task
+}
+
+func newPGStartOverFixture(t *testing.T, ws string) pgStartOverFixture {
+	t.Helper()
 	st := newIdentityIntegrationStore(t, 0)
-	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "restart-lock")
-	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: "restart-lock", Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), ws)
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: ws, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Restart", Email: "restart@example.test", DisplayName: "Restart"}, "restart-lock-token"); err != nil {
+	if _, err := st.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Restart", Email: "restart@example.test", DisplayName: "Restart"}, ws+"-token"); err != nil {
 		t.Fatal(err)
 	}
-	owner, err := st.VerifyPersonalAccessToken(ctx, "restart-lock-token")
+	owner, err := st.VerifyPersonalAccessToken(ctx, ws+"-token")
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := core.Task{ID: core.NewTaskID(), Workspace: "restart-lock", Title: "Lock", Body: "Restart under a held subscription row", Repo: "conveyor", BaseBranch: "main", State: core.TaskRunning}
+	old := core.Task{ID: core.NewTaskID(), Workspace: ws, Title: "Restart", Body: "Restart subscriptions", Repo: "conveyor", BaseBranch: "main", State: core.TaskRunning}
 	old.Branch = "conveyor/task-" + old.ID
 	if err := st.CreateTask(ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.SetTaskSubscription(ctx, old.Workspace, old.ID, owner.ID, store.TaskSubscriptionUnsubscribed, time.Now()); err != nil {
+	return pgStartOverFixture{st: st, ctx: ctx, ws: ws, person: owner.ID, old: old}
+}
+
+func (f pgStartOverFixture) personCtx(ctx context.Context) context.Context {
+	return store.WithActor(ctx, store.Actor{ID: store.UserActorID(f.person), Role: core.ActorHuman})
+}
+
+func (f pgStartOverFixture) state(t *testing.T, taskID string) string {
+	t.Helper()
+	row, found, err := f.st.GetTaskSubscription(f.ctx, f.ws, taskID, f.person)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// The subscription write on the original task waits at most 200 ms for a
-	// row lock, in its own transaction only.
-	ddl := fmt.Sprintf(`CREATE FUNCTION subscription_lock_timeout() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.task_id = '%s' THEN PERFORM set_config('lock_timeout', '200ms', true); END IF; RETURN NEW; END $$; CREATE TRIGGER subscription_lock_timeout BEFORE INSERT ON task_subscriptions FOR EACH ROW EXECUTE FUNCTION subscription_lock_timeout()`, old.ID)
-	if _, err := st.pool.Exec(ctx, ddl); err != nil {
-		t.Fatal(err)
+	if !found {
+		return ""
 	}
-	holder, err := st.pool.Begin(ctx)
+	return row.State
+}
+
+func (f pgStartOverFixture) startOver(t *testing.T, ctx context.Context, requestID string) core.TaskStartOverResult {
+	t.Helper()
+	callCtx, outcome := store.WithMutationOutcome(f.personCtx(ctx))
+	result, err := taskops.New(f.st).StartOver(callCtx, core.TaskStartOverRequest{TaskID: f.old.ID, RequestID: requestID, Reason: "retry"})
+	if err != nil || !result.Created || !outcome.Committed() || !outcome.SubscriptionsRecorded() {
+		t.Fatalf("start over err=%v created=%v committed=%v recorded=%v", err, result.Created, outcome.Committed(), outcome.SubscriptionsRecorded())
+	}
+	successor, err := f.st.GetTask(f.ctx, result.Successor.ID)
+	if err != nil || successor.State != core.TaskQueued || successor.Supersedes != f.old.ID {
+		t.Fatalf("successor=%+v err=%v", successor, err)
+	}
+	return result
+}
+
+// The person has no row on the original task, and another transaction holds
+// an uncommitted insert of that key. The participation insert waits on it
+// only until the finite lock_timeout set inside its savepoint, fails with a
+// real lock timeout (55P03), rolls back that savepoint alone, and is logged.
+// The start over commits in the same attempt with the successor's creator
+// subscription (component-operator-notifications invariants 11 and 17;
+// DEC-163(4); plan v2 step 5).
+func TestTaskStartOverSubscriptionLockTimeoutStillCommitsIntegration(t *testing.T) {
+	f := newPGStartOverFixture(t, "restart-lock")
+	holder, err := f.st.pool.Begin(f.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer holder.Rollback(context.Background()) //nolint:errcheck
-	var held string
-	if err := holder.QueryRow(ctx, `SELECT user_id FROM task_subscriptions WHERE workspace_id=$1 AND task_id=$2 AND user_id=$3 FOR UPDATE`, old.Workspace, old.ID, owner.ID).Scan(&held); err != nil {
+	if _, err := holder.Exec(f.ctx, `INSERT INTO task_subscriptions (workspace_id, task_id, user_id, state, updated_at) VALUES ($1, $2, $3, 'unsubscribed', now())`, f.ws, f.old.ID, f.person); err != nil {
 		t.Fatal(err)
 	}
 	serverLog := &lockedBuffer{}
 	previousLog := log.Writer()
 	log.SetOutput(serverLog)
 	defer log.SetOutput(previousLog)
-	bounded, cancel := context.WithTimeout(ctx, 30*time.Second)
+	bounded, cancel := context.WithTimeout(f.ctx, 30*time.Second)
 	defer cancel()
-	personCtx := store.WithActor(bounded, store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorHuman})
-	callCtx, outcome := store.WithMutationOutcome(personCtx)
-	result, err := taskops.New(st).StartOver(callCtx, core.TaskStartOverRequest{TaskID: old.ID, RequestID: "lock-timeout", Reason: "retry"})
-	if err != nil || !result.Created || !outcome.Committed() || !outcome.SubscriptionsRecorded() {
-		t.Fatalf("start over err=%v created=%v committed=%v owned=%v", err, result.Created, outcome.Committed(), outcome.SubscriptionsRecorded())
+	result := f.startOver(t, bounded, "lock-timeout")
+	logged := serverLog.String()
+	if !strings.Contains(logged, "task subscription not recorded: the write failed. workspace=restart-lock task="+f.old.ID) || strings.Contains(logged, "ended its transaction") {
+		t.Fatalf("server log=%q", logged)
 	}
-	if err := holder.Rollback(ctx); err != nil {
+	if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionSubscribed {
+		t.Fatalf("successor subscription=%q", got)
+	}
+	if err := holder.Rollback(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	successor, err := st.GetTask(ctx, result.Successor.ID)
-	if err != nil || successor.State != core.TaskQueued || successor.Supersedes != old.ID {
-		t.Fatalf("successor=%+v err=%v", successor, err)
+	if got := f.state(t, f.old.ID); got != "" {
+		t.Fatalf("the timed-out participation left %q", got)
 	}
-	if row, found, err := st.GetTaskSubscription(ctx, old.Workspace, old.ID, owner.ID); err != nil || !found || row.State != store.TaskSubscriptionUnsubscribed {
-		t.Fatalf("original task subscription=%+v found=%v err=%v", row, found, err)
+}
+
+// Another transaction holds the person's existing row on the original task,
+// subscribed or unsubscribed. Participation reads the key without a lock and
+// skips the row, so it neither waits for the lock (no lock-timeout failure
+// is logged) nor changes the row (plan v2 step 5).
+func TestTaskStartOverSkipsALockedExistingRowIntegration(t *testing.T) {
+	for _, existing := range []string{store.TaskSubscriptionUnsubscribed, store.TaskSubscriptionSubscribed} {
+		t.Run(existing, func(t *testing.T) {
+			f := newPGStartOverFixture(t, "restart-held")
+			before, err := f.st.SetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person, existing, time.Now().Add(-time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			holder, err := f.st.pool.Begin(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer holder.Rollback(context.Background()) //nolint:errcheck
+			var held string
+			if err := holder.QueryRow(f.ctx, `SELECT user_id FROM task_subscriptions WHERE workspace_id=$1 AND task_id=$2 AND user_id=$3 FOR UPDATE`, f.ws, f.old.ID, f.person).Scan(&held); err != nil {
+				t.Fatal(err)
+			}
+			serverLog := &lockedBuffer{}
+			previousLog := log.Writer()
+			log.SetOutput(serverLog)
+			defer log.SetOutput(previousLog)
+			result := f.startOver(t, f.ctx, "held-"+existing)
+			if logged := serverLog.String(); strings.Contains(logged, "task subscription not recorded") {
+				t.Fatalf("participation waited on or failed at the held row: %q", logged)
+			}
+			if err := holder.Rollback(f.ctx); err != nil {
+				t.Fatal(err)
+			}
+			after, found, err := f.st.GetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person)
+			if err != nil || !found || after.State != before.State || !after.UpdatedAt.Equal(before.UpdatedAt) {
+				t.Fatalf("existing row changed: before=%+v after=%+v found=%v err=%v", before, after, found, err)
+			}
+			if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionSubscribed {
+				t.Fatalf("successor subscription=%q", got)
+			}
+		})
 	}
-	if row, found, err := st.GetTaskSubscription(ctx, old.Workspace, successor.ID, owner.ID); err != nil || !found || row.State != store.TaskSubscriptionSubscribed {
-		t.Fatalf("successor subscription=%+v found=%v err=%v", row, found, err)
+}
+
+// Participation found no row and is about to insert when another writer
+// commits the person's opt-out on that key. The insert leaves that row as it
+// is, and the start over commits (plan v2 step 5).
+func TestTaskStartOverParticipationKeepsAConcurrentOptOutIntegration(t *testing.T) {
+	f := newPGStartOverFixture(t, "restart-race")
+	optedOut := false
+	ctx := store.WithTaskStartOverFault(f.ctx, func(step string) error {
+		if step != store.TaskStartOverSubscriptionInsertStep || optedOut {
+			return nil
+		}
+		optedOut = true
+		// The first insert is the participation in the original task.
+		_, err := f.st.SetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person, store.TaskSubscriptionUnsubscribed, time.Now())
+		return err
+	})
+	result := f.startOver(t, ctx, "race")
+	if !optedOut {
+		t.Fatal("participation did not reach its insert")
 	}
-	logged := serverLog.String()
-	if !strings.Contains(logged, "task subscription not recorded: the write failed. workspace=restart-lock task="+old.ID) || strings.Contains(logged, "ended its transaction") {
-		t.Fatalf("server log=%q", logged)
+	if got := f.state(t, f.old.ID); got != store.TaskSubscriptionUnsubscribed {
+		t.Fatalf("the concurrent opt-out became %q", got)
+	}
+	if got := f.state(t, result.Successor.ID); got != store.TaskSubscriptionSubscribed {
+		t.Fatalf("successor subscription=%q", got)
+	}
+}
+
+// Assignment keeps its override inside the savepoint: an assignment write
+// turns an unsubscribed row into subscribed, while a participation write on
+// the same row leaves it unsubscribed (req-operator-notifications AC-5.3,
+// AC-5.4; plan v2 step 5).
+func TestTaskStartOverAssignmentStillOverridesAnOptOutIntegration(t *testing.T) {
+	f := newPGStartOverFixture(t, "restart-assign")
+	if _, err := f.st.SetTaskSubscription(f.ctx, f.ws, f.old.ID, f.person, store.TaskSubscriptionUnsubscribed, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	write := store.TaskSubscriptionWrite{WorkspaceID: f.ws, TaskID: f.old.ID, UserID: f.person}
+	for _, step := range []struct {
+		override bool
+		want     string
+	}{{false, store.TaskSubscriptionUnsubscribed}, {true, store.TaskSubscriptionSubscribed}} {
+		tx, err := f.st.pool.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write.Override = step.override
+		if err := recordTaskSubscriptionsTx(f.ctx, tx, []store.TaskSubscriptionWrite{write}, time.Now()); err != nil {
+			_ = tx.Rollback(f.ctx)
+			t.Fatal(err)
+		}
+		if err := tx.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.state(t, f.old.ID); got != step.want {
+			t.Fatalf("override=%v: state=%q, want %q", step.override, got, step.want)
+		}
 	}
 }
