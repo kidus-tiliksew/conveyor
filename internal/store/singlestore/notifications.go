@@ -501,6 +501,13 @@ func execSubscription(ctx context.Context, tx *sql.Tx, statement string, args ..
 	return err
 }
 
+// errSubscriptionTransactionLost marks a subscription write whose failure
+// may have ended the transaction of the change it belongs to. The caller
+// rolls that transaction back and runs the change again without
+// subscriptions, so the subscription failure never fails the change
+// (component-operator-notifications invariant 17; DEC-163(4)).
+var errSubscriptionTransactionLost = errors.New("a task subscription write ended its transaction")
+
 // recordTaskSubscriptionsTx records the automatic task subscriptions of a
 // change inside that change's transaction, so they commit with it and are
 // visible no later than any work the change enqueues
@@ -511,8 +518,10 @@ func execSubscription(ctx context.Context, tx *sql.Tx, statement string, args ..
 // after a rejected statement, survived must find the change's own earlier
 // write on the transaction's connection. When it does, the failure is
 // logged and the change commits. When it does not, or when the error is a
-// lock timeout, a deadlock, or a lost connection, the transaction failed,
-// and the original error is returned.
+// lock timeout, a deadlock, an aborted transaction, or a lost connection,
+// the transaction may be gone. The writer never goes on in it: it logs the
+// failure and returns errSubscriptionTransactionLost, and the caller runs
+// the change again without subscriptions.
 func recordTaskSubscriptionsTx(ctx context.Context, tx *sql.Tx, writes []store.TaskSubscriptionWrite, at time.Time, survived func() (bool, error)) error {
 	for _, write := range writes {
 		if err := recordTaskSubscriptionTx(ctx, tx, write, at, survived); err != nil {
@@ -539,13 +548,23 @@ func recordTaskSubscriptionTx(ctx context.Context, tx *sql.Tx, write store.TaskS
 	if err == nil {
 		return nil
 	}
+	lost := true
 	var driverErr *mysql.MySQLError
-	if !errors.As(err, &driverErr) || driverErr.Number == 1205 || driverErr.Number == 1213 || driverErr.Number == 1857 {
-		return err
-	}
-	if ok, probeErr := survived(); probeErr != nil || !ok {
-		return err
+	if errors.As(err, &driverErr) && driverErr.Number != 1205 && driverErr.Number != 1213 && driverErr.Number != 1857 {
+		ok, probeErr := survived()
+		lost = probeErr != nil || !ok
 	}
 	log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+	if lost {
+		return errSubscriptionTransactionLost
+	}
 	return nil
+}
+
+// logSkippedTaskSubscriptions logs each automatic subscription that a change
+// run again after errSubscriptionTransactionLost does not record.
+func logSkippedTaskSubscriptions(writes []store.TaskSubscriptionWrite) {
+	for _, write := range writes {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, errSubscriptionTransactionLost.Error())
+	}
 }

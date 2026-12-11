@@ -54,11 +54,13 @@ func NoteMutationCommitted(ctx context.Context) {
 	}
 }
 
-// NoteSubscriptionsRecorded records that the call's own transaction recorded
-// the automatic task subscriptions of its committed change, so the caller
-// records none (component-operator-notifications invariant 17). A backend
-// calls it after its commit returned. Without an outcome in ctx it does
-// nothing.
+// NoteSubscriptionsRecorded records that the call's backend owned the
+// automatic task subscriptions of its committed change: its own transaction
+// recorded each one, or logged it as not recorded when a subscription write
+// failed. The caller records none, because a write after the commit could
+// land after a worker routed the change (component-operator-notifications
+// invariant 17). A backend calls it after its commit returned. Without an
+// outcome in ctx it does nothing.
 func NoteSubscriptionsRecorded(ctx context.Context) {
 	if outcome := mutationOutcomeFrom(ctx); outcome != nil {
 		outcome.subscriptions.Store(true)
@@ -70,8 +72,9 @@ func (o *MutationOutcome) Committed() bool {
 	return o != nil && o.committed.Load()
 }
 
-// SubscriptionsRecorded reports whether the call's transaction recorded the
-// automatic task subscriptions of its committed change.
+// SubscriptionsRecorded reports whether the call's backend owned the
+// automatic task subscriptions of its committed change, as
+// NoteSubscriptionsRecorded describes.
 func (o *MutationOutcome) SubscriptionsRecorded() bool {
 	return o != nil && o.subscriptions.Load()
 }

@@ -307,14 +307,24 @@ func (s *Store) NotificationDigestEntry(ctx context.Context, userID, entryID str
 	return notificationDigestEntryFromDB(row), true, nil
 }
 
+// errSubscriptionTransactionLost marks a subscription write whose savepoint
+// could not be opened, rolled back, or released, so the transaction of the
+// change it belongs to may be gone. The caller rolls that transaction back
+// and runs the change again without subscriptions, so the subscription
+// failure never fails the change (component-operator-notifications
+// invariant 17; DEC-163(4)).
+var errSubscriptionTransactionLost = errors.New("a task subscription write ended its transaction")
+
 // recordTaskSubscriptionsTx records the automatic task subscriptions of a
 // change inside that change's transaction, so they commit with it and are
 // visible no later than any work the change enqueues
 // (component-operator-notifications invariant 17). Each write is advisory
 // (invariant 11; DEC-163(4)). It runs under its own savepoint, so a failed
-// write rolls back that savepoint alone, is logged, and leaves the change
-// to commit. A failure to open, roll back, or release a savepoint means the
-// transaction itself failed, and that error is returned.
+// write, a lock timeout or a deadlock included, rolls back that savepoint
+// alone, is logged, and leaves the change to commit. A failure to open, roll
+// back, or release a savepoint means the transaction itself may be gone:
+// the writer logs it and returns errSubscriptionTransactionLost, and the
+// caller runs the change again without subscriptions.
 func recordTaskSubscriptionsTx(ctx context.Context, tx pgx.Tx, writes []store.TaskSubscriptionWrite, at time.Time) error {
 	for _, write := range writes {
 		if err := recordTaskSubscriptionTx(ctx, tx, write, at); err != nil {
@@ -333,19 +343,34 @@ func recordTaskSubscriptionTx(ctx context.Context, tx pgx.Tx, write store.TaskSu
 		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
 		return nil
 	}
+	lost := func(err error) error {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
+		return errSubscriptionTransactionLost
+	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
-		return err
+		return lost(err)
 	}
 	if err := db.New(sp).EnsureTaskSubscription(ctx, db.EnsureTaskSubscriptionParams{
 		WorkspaceID: prepared.WorkspaceID, TaskID: prepared.TaskID, UserID: prepared.UserID,
 		UpdatedAt: timestamp(prepared.UpdatedAt), OverrideUnsubscribed: write.Override,
 	}); err != nil {
 		if rollbackErr := sp.Rollback(ctx); rollbackErr != nil {
-			return rollbackErr
+			return lost(rollbackErr)
 		}
 		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, translateBackendConflict(err).Error())
 		return nil
 	}
-	return sp.Commit(ctx)
+	if err := sp.Commit(ctx); err != nil {
+		return lost(err)
+	}
+	return nil
+}
+
+// logSkippedTaskSubscriptions logs each automatic subscription that a change
+// run again after errSubscriptionTransactionLost does not record.
+func logSkippedTaskSubscriptions(writes []store.TaskSubscriptionWrite) {
+	for _, write := range writes {
+		log.Printf(store.StartOverSubscriptionLog, write.WorkspaceID, write.TaskID, errSubscriptionTransactionLost.Error())
+	}
 }
