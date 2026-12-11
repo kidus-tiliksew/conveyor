@@ -108,7 +108,8 @@ func TestStartOverSubscriptionStatementFailureIsIsolatedIntegration(t *testing.T
 	if row, found, err := st.GetTaskSubscription(ctx, ws, successor.ID, owner.ID); err != nil || !found || row.State != store.TaskSubscriptionSubscribed {
 		t.Fatalf("successor subscription=%+v found=%v err=%v", row, found, err)
 	}
-	if logged := serverLog.String(); !strings.Contains(logged, "task subscription not recorded: the write failed. workspace="+ws+" task="+old.ID) || strings.Contains(logged, "Duplicate entry") {
+	// The log names the workspace and task and carries no row value.
+	if logged := serverLog.String(); !strings.Contains(logged, "task subscription not recorded: the write failed. workspace="+ws+" task="+old.ID) || strings.Contains(logged, owner.ID) {
 		t.Fatalf("server log=%q", logged)
 	}
 }
