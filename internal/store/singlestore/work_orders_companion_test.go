@@ -175,6 +175,8 @@ func companionScriptRows(query string) [][]driver.Value {
 		}}
 	case strings.Contains(query, "companion_active_handles"):
 		return [][]driver.Value{{companionFaultID, "agent-a"}}
+	case strings.Contains(query, "FROM users WHERE"), strings.Contains(query, "FROM workspace_role_bindings WHERE"):
+		return [][]driver.Value{{companionFaultOwner}}
 	case strings.Contains(query, "FROM users u"):
 		return [][]driver.Value{{"active", string(core.WorkspaceRoleOperator)}}
 	}
@@ -233,6 +235,10 @@ var companionCheckFaults = []companionFaultCase{
 	{read: "handles", match: "companion_active_handles", kind: companionQueryFault},
 	{read: "handles", match: "companion_active_handles", kind: companionScanFault},
 	{read: "handles", match: "companion_active_handles", kind: companionIterFault},
+	{read: "owner user lock", match: "FROM users WHERE", kind: companionQueryFault},
+	{read: "owner user lock", match: "FROM users WHERE", kind: companionScanFault},
+	{read: "owner binding lock", match: "FROM workspace_role_bindings WHERE", kind: companionQueryFault},
+	{read: "owner binding lock", match: "FROM workspace_role_bindings WHERE", kind: companionScanFault},
 	{read: "owner", match: "FROM users u", kind: companionQueryFault},
 	{read: "owner", match: "FROM users u", kind: companionScanFault},
 }

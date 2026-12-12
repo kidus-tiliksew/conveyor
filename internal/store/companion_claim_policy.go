@@ -20,6 +20,30 @@ import (
 // an assignment, or a configuration change that commits first is seen by the
 // claim, and one that commits later sees the claim.
 
+// CompanionHookOwnerRead names the point in a Companion claim or renewal
+// check right after the backend has read its connection owner's live
+// eligibility and before it decides. A conformance test pauses there to
+// commit an owner demotion between the read and the claim's commit.
+const CompanionHookOwnerRead = "companion_owner_read"
+
+type companionClaimTestHookKey struct{}
+
+// WithCompanionClaimTestHook installs a test hook that every backend's
+// Companion claim and renewal check runs at each named point.
+func WithCompanionClaimTestHook(ctx context.Context, hook func(stage string) error) context.Context {
+	return context.WithValue(ctx, companionClaimTestHookKey{}, hook)
+}
+
+// RunCompanionClaimTestHook runs the installed hook, if any; without one it
+// does nothing.
+func RunCompanionClaimTestHook(ctx context.Context, stage string) error {
+	hook, _ := ctx.Value(companionClaimTestHookKey{}).(func(string) error)
+	if hook == nil {
+		return nil
+	}
+	return hook(stage)
+}
+
 // ErrCompanionClaimRefused is the refusal of a Companion claim or renewal
 // that the connection's live state does not admit. It names no secret.
 var ErrCompanionClaimRefused = errors.New("companion claim refused")
@@ -140,8 +164,16 @@ func (m *volatileMemory) companionClaimStateLocked(workspaceID, companionID stri
 	}
 }
 
-func (m *volatileMemory) companionPolicyLocked(subject CompanionClaimSubject) error {
-	return CompanionClaimRefusal(m.companionClaimStateLocked(subject.WorkspaceID, subject.CompanionID), subject)
+// companionPolicyLocked returns the check a claim or renewal runs under the
+// memory mutex; the test hook runs after the owner read, still under it.
+func (m *volatileMemory) companionPolicyLocked(ctx context.Context) memoryCompanionPolicy {
+	return func(subject CompanionClaimSubject) error {
+		state := m.companionClaimStateLocked(subject.WorkspaceID, subject.CompanionID)
+		if err := RunCompanionClaimTestHook(ctx, CompanionHookOwnerRead); err != nil {
+			return err
+		}
+		return CompanionClaimRefusal(state, subject)
+	}
 }
 
 // ClaimWorkOrderCommand runs the memory claim with the volatile Companion
@@ -152,7 +184,7 @@ func (m *volatileMemory) ClaimWorkOrderCommand(ctx context.Context, lifecycleLea
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.claimWorkOrderLocked(ctx, lifecycleLease, id, claim, m.companionPolicyLocked)
+	return m.claimWorkOrderLocked(ctx, lifecycleLease, id, claim, m.companionPolicyLocked(ctx))
 }
 
 // RenewWorkerClaimCommand runs the memory renewal with the volatile
@@ -163,5 +195,5 @@ func (m *volatileMemory) RenewWorkerClaimCommand(ctx context.Context, taskLease 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.renewWorkerClaimLocked(ctx, taskLease, workOrderID, claim, lease, m.companionPolicyLocked)
+	return m.renewWorkerClaimLocked(ctx, taskLease, workOrderID, claim, lease, m.companionPolicyLocked(ctx))
 }

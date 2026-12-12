@@ -377,38 +377,89 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 	})
 
 	t.Run("ConcurrentOwnerDemotion", func(t *testing.T) {
-		// A claim beside a demotion of its connection's owner either lands
-		// before the demotion, so a renewal after it is refused, or is
-		// refused; neither write fails for another reason or deadlocks.
-		for attempt := range 3 {
-			ownerEmail := fmt.Sprintf("demoted-owner-%d@fixture-member.test", attempt)
-			owner, err := st.ProvisionIdentityUser(ctx, ownerEmail, "Demoted owner")
-			requireOK(t, err)
-			f.grant(t, f.Workspace, owner.ID, ownerEmail, core.WorkspaceRoleOperator)
-			connection, err := st.CreateCompanionConnection(f.as(owner.ID), f.Workspace, store.CompanionConnectionInput{Name: fmt.Sprintf("Demotion race %d", attempt), OwnerUserID: owner.ID, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
-			requireOK(t, err)
-			order := newAggregateOrder(t, f.Fixture)
-			grantCtx := store.WithCredential(store.WithWorkspace(f.Context, f.Workspace), core.AuthenticatedCredential{ID: "fixture-operator", OwnerUserID: f.operator, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
-			var claimed core.WorkOrder
-			var claimErr, demoteErr error
-			var wg sync.WaitGroup
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				claimed, claimErr = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
-			}()
-			go func() {
-				defer wg.Done()
-				_, demoteErr = st.GrantWorkspaceRole(grantCtx, ownerEmail, f.Workspace, core.WorkspaceRoleMaintainer)
-			}()
-			wg.Wait()
-			requireOK(t, demoteErr)
-			if claimErr != nil {
-				requireRefused(t, fmt.Sprintf("attempt %d: a claim beside an owner demotion", attempt), claimErr)
-				continue
+		// The claim pauses right after it has read its owner's live
+		// eligibility, and a demotion of that owner runs meanwhile. The
+		// demotion must not commit between that read and the claim's
+		// commit: either it waits for the claim, and the claim, admitted
+		// while its owner was an operator, is accepted, or it commits first
+		// and the claim is refused. A claim accepted after a demotion that
+		// committed during the pause fails the case (component-companions
+		// invariant 3; req-companion-connections AC-2.5).
+		ownerEmail := "demoted-owner@fixture-member.test"
+		owner, err := st.ProvisionIdentityUser(ctx, ownerEmail, "Demoted owner")
+		requireOK(t, err)
+		f.grant(t, f.Workspace, owner.ID, ownerEmail, core.WorkspaceRoleOperator)
+		connection, err := st.CreateCompanionConnection(f.as(owner.ID), f.Workspace, store.CompanionConnectionInput{Name: "Demotion race", OwnerUserID: owner.ID, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		requireOK(t, err)
+		order := newAggregateOrder(t, f.Fixture)
+		grantCtx := store.WithCredential(store.WithWorkspace(f.Context, f.Workspace), core.AuthenticatedCredential{ID: "fixture-operator", OwnerUserID: f.operator, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+		paused, resume := make(chan struct{}), make(chan struct{})
+		var pause sync.Once
+		claimCtx := store.WithCompanionClaimTestHook(ctx, func(stage string) error {
+			if stage == store.CompanionHookOwnerRead {
+				pause.Do(func() {
+					close(paused)
+					<-resume
+				})
 			}
-			_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
-			requireRefused(t, fmt.Sprintf("attempt %d: a renewal after the owner demotion", attempt), err)
+			return nil
+		})
+		type claimResult struct {
+			order core.WorkOrder
+			err   error
+		}
+		claimDone := make(chan claimResult, 1)
+		go func() {
+			claimed, err := ClaimWorkOrder(claimCtx, st, order.ID, companionClaim(connection, ""))
+			claimDone <- claimResult{claimed, err}
+		}()
+		select {
+		case <-paused:
+		case result := <-claimDone:
+			t.Fatalf("the claim finished without reading its owner: %+v %v", result.order, result.err)
+		case <-time.After(30 * time.Second):
+			t.Fatal("the claim never reached its owner read")
+		}
+		demoteDone := make(chan error, 1)
+		go func() {
+			_, err := st.GrantWorkspaceRole(grantCtx, ownerEmail, f.Workspace, core.WorkspaceRoleMaintainer)
+			demoteDone <- err
+		}()
+		demotedDuringPause := false
+		select {
+		case err := <-demoteDone:
+			requireOK(t, err)
+			demotedDuringPause = true
+		case <-time.After(500 * time.Millisecond):
+		}
+		close(resume)
+		var result claimResult
+		select {
+		case result = <-claimDone:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the paused claim did not finish")
+		}
+		if !demotedDuringPause {
+			select {
+			case err := <-demoteDone:
+				requireOK(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the demotion did not finish after the claim")
+			}
+		}
+		switch {
+		case demotedDuringPause && result.err == nil:
+			t.Fatal("an owner demotion committed after the claim read its owner, and the claim was still accepted")
+		case demotedDuringPause:
+			requireRefused(t, "a claim whose owner was demoted before it committed", result.err)
+		default:
+			requireOK(t, result.err)
+		}
+		// Separately: once the demotion has committed, a renewal of the
+		// accepted claim is refused.
+		if result.err == nil {
+			_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", result.order.SessionID, 2*time.Minute)
+			requireRefused(t, "a renewal after the owner demotion", err)
 		}
 	})
 

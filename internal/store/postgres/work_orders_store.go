@@ -2925,6 +2925,9 @@ func companionClaimCheckTx(ctx context.Context, tx pgx.Tx, subject store.Compani
 		if ownerErr != nil {
 			return ownerErr
 		}
+		if err := store.RunCompanionClaimTestHook(ctx, store.CompanionHookOwnerRead); err != nil {
+			return err
+		}
 		state = store.CompanionClaimState{Connection: summary, Found: true, OwnerEligible: eligible}
 	}
 	return store.CompanionClaimRefusal(state, subject)

@@ -2205,8 +2205,10 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 // or renewal transaction and decides it. It takes the workspace Companion
 // lock that revocation, rotation, roster writes, VerifyCompanionToken, and
 // ListCompanionWebhookTargets take, after the claim's own task and order
-// locks. No Companion path takes a task or order lock under the Companion
-// lock, so the order task, then Companion, has no inverse
+// locks, and then the owner's users and binding rows. No Companion path
+// takes a task or order lock under the Companion lock, and no membership or
+// identity write takes the task-operation or Companion lock, so the order
+// task, then Companion, then owner rows has no inverse
 // (component-companions invariants 2 and 3; component-work-orders, Claim
 // admission).
 func companionClaimCheckTx(ctx context.Context, tx *sql.Tx, subject store.CompanionClaimSubject) error {
@@ -2224,11 +2226,40 @@ func companionClaimCheckTx(ctx context.Context, tx *sql.Tx, subject store.Compan
 		if summaryErr != nil {
 			return summaryErr
 		}
+		// The owner's account and binding rows are locked before their
+		// state is read, so a demotion, role revocation, or deactivation
+		// commits before the read or waits for the claim or renewal.
+		if err := lockCompanionOwnerRowsTx(ctx, tx, subject.WorkspaceID, record.OwnerUserID); err != nil {
+			return err
+		}
 		eligible, ownerErr := companionOwnerEligibleTx(ctx, tx, subject.WorkspaceID, record.OwnerUserID)
 		if ownerErr != nil {
 			return ownerErr
 		}
+		if err := store.RunCompanionClaimTestHook(ctx, store.CompanionHookOwnerRead); err != nil {
+			return err
+		}
 		state = store.CompanionClaimState{Connection: summary, Found: true, OwnerEligible: eligible}
 	}
 	return store.CompanionClaimRefusal(state, subject)
+}
+
+// lockCompanionOwnerRowsTx locks the owner's users row and workspace role
+// binding row FOR UPDATE inside the claim or renewal transaction. A role
+// grant, a role revocation, and a deactivation write one of those rows, so
+// each commits before the owner read or waits until the claim or renewal
+// commits (component-companions invariant 3). A missing row locks nothing
+// and the owner read then refuses. The rows are taken last: after the
+// task-operation lock and the Companion workspace lock, and those writes
+// take neither of those locks, so no inverse order exists.
+func lockCompanionOwnerRowsTx(ctx context.Context, tx *sql.Tx, workspaceID, ownerUserID string) error {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	var held string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=? FOR UPDATE`, ownerUserID).Scan(&held); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM workspace_role_bindings WHERE workspace_id=? AND user_id=? FOR UPDATE`, workspaceID, ownerUserID).Scan(&held); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return nil
 }
