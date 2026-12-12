@@ -117,10 +117,10 @@ func recordCrateBranch(ctx context.Context, tx *sql.Tx, ws, crateID string, bran
 // claimCrateMembers takes the crate's member claim after the crate state
 // claim and waits until the last membership write under that claim is
 // visible on the task row: crate_id equals this crate for in, or is null or
-// another crate for out. A later leave overwrites the holder rather than
-// clearing it, so a join that is not yet visible is not forgotten
-// (component-persistence, SingleStore claimed records). An empty holder
-// means no membership write.
+// another crate for out. Every membership claim writer calls this before
+// overwriting the holder, so an earlier unseen write is discharged before its
+// witness is replaced (component-persistence, SingleStore claimed records). An
+// empty holder means no membership write.
 func claimCrateMembers(ctx context.Context, tx *sql.Tx, ws, crateID string) error {
 	holder, err := claimKey(ctx, tx, crateMemberClaimKey(ws, crateID))
 	if err != nil || holder == "" {
@@ -243,17 +243,18 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
 	}
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		if _, err := validateTaskContextTx(ctx, tx, ws, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
-			return err
-		}
 		crate.Branch = input.Branch
 		if input.Branch != nil || input.AutoBranch {
-			// The branch claim comes before the new crate's own state
-			// claim, which no other transaction can hold yet, so the
-			// order makes no cycle (component-crates invariant 43).
+			// The branch claim comes before requirement row locks (matching
+			// UpdateCrate) and before the new crate's own state claim,
+			// which no other transaction can hold yet, so the order makes
+			// no cycle (component-crates invariant 43).
 			if err := claimCrateBranches(ctx, tx, ws); err != nil {
 				return err
 			}
+		}
+		if _, err := validateTaskContextTx(ctx, tx, ws, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
+			return err
 		}
 		if input.AutoBranch && input.Branch == nil {
 			taken, err := crateBranchesTx(ctx, tx, ws)
@@ -330,11 +331,6 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 		if current.RequirementIDs, err = crateRequirementIDsTx(ctx, tx, ws, id); err != nil {
 			return err
 		}
-		if patch.RequirementIDs != nil {
-			if _, err := validateTaskContextTx(ctx, tx, ws, store.TaskContextInput{RequirementIDs: *patch.RequirementIDs}); err != nil {
-				return err
-			}
-		}
 		changesBranch := patch.BranchSet && !sameCrateBranch(current.Branch, patch.Branch)
 		if changesBranch {
 			// Every edit that changes the branch, a clear included, takes
@@ -347,14 +343,21 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 		}
 		now := time.Now()
 		next, kind, payload := store.ApplyCratePatch(current, patch, now)
-		if kind != "" {
-			if next.Branch != nil && !sameCrateBranch(current.Branch, next.Branch) {
-				retargets, err := s.retargetCrateMembersTx(ctx, tx, ws, id, current.Branch, *next.Branch, patch.RepoBases)
-				if err != nil {
-					return err
-				}
-				payload = store.AttachCrateRetargetedTasks(payload, retargets)
+		if changesBranch && next.Branch != nil {
+			// Lock member tasks before requirement rows, as UpdateTaskContext
+			// does (component-persistence invariant 7).
+			retargets, err := s.retargetCrateMembersTx(ctx, tx, ws, id, current.Branch, *next.Branch, patch.RepoBases)
+			if err != nil {
+				return err
 			}
+			payload = store.AttachCrateRetargetedTasks(payload, retargets)
+		}
+		if patch.RequirementIDs != nil {
+			if _, err := validateTaskContextTx(ctx, tx, ws, store.TaskContextInput{RequirementIDs: *patch.RequirementIDs}); err != nil {
+				return err
+			}
+		}
+		if kind != "" {
 			if _, err := tx.ExecContext(ctx, `UPDATE crates SET name=?, target_date=?, state=?, closed_at=?, branch=? WHERE workspace_id=? AND id=?`,
 				next.Name, nullableDate(next.TargetDate), string(next.State), nullableTime(next.ClosedAt), nullableDate(next.Branch), ws, id); err != nil {
 				return err
@@ -800,7 +803,7 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoB
 		}
 		slices.Sort(memberCrates)
 		for _, id := range memberCrates {
-			if _, err := claimKey(ctx, tx, crateMemberClaimKey(ws, id)); err != nil {
+			if err := claimCrateMembers(ctx, tx, ws, id); err != nil {
 				return err
 			}
 		}

@@ -218,16 +218,17 @@ func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 			writeCrateError(w, r, err)
 			return
 		}
-		if s.refuseCrateBaseBranch(w, r, patch.Branch) {
-			return
-		}
 		if patch.Branch != nil {
-			bases, basesErr := s.crateRepoBases(r.Context())
+			baseBranches, repoBases, basesErr := s.crateBranchBases(r.Context())
 			if basesErr != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
 				return
 			}
-			patch.RepoBases = bases
+			if err := store.CheckCrateBranchNotBase(patch.Branch, baseBranches); err != nil {
+				writeCrateError(w, r, err)
+				return
+			}
+			patch.RepoBases = repoBases
 		}
 	}
 	if ids, present, err := crateStringListField(fields, "requirement_ids"); err != nil {
@@ -467,7 +468,7 @@ func (s *Server) setTaskCrate(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, err)
 		return
 	}
-	bases, basesErr := s.crateRepoBases(r.Context())
+	_, bases, basesErr := s.crateBranchBases(r.Context())
 	if basesErr != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
 		return
@@ -587,47 +588,35 @@ func crateStringListField(fields map[string]json.RawMessage, name string) ([]str
 	return values, true, nil
 }
 
-func (s *Server) crateBaseBranches(ctx context.Context) ([]string, error) {
-	if s.ConfigProvider == nil {
-		return []string{"main"}, nil
-	}
-	cfg, err := s.ConfigProvider(ctx)
-	if err != nil {
-		return nil, err
-	}
-	bases := make([]string, 0, len(cfg.Repos))
-	for _, repo := range cfg.Repos {
-		bases = append(bases, repo.Base)
-	}
-	return bases, nil
-}
-
-// crateRepoBases maps each repository name to its configured base branch,
-// which crate branch edits and joins compare against. With no configuration
-// provider each name in s.Repos maps to main, matching the intake default at
-// task_intake.go:184. A config read failure is returned so the caller can
-// refuse with 503 before any write (req-crates AC-7.2; component-crates
-// invariant 40; DEC-155(7)).
-func (s *Server) crateRepoBases(ctx context.Context) (map[string]string, error) {
+// crateBranchBases reads the workspace configuration once and returns both
+// the repository base branch names (for branch refusal) and the per-repository
+// base map (for member retargeting and join). With no configuration provider,
+// base refusal still checks "main" and each name in s.Repos maps to "main",
+// matching the intake default at task_intake.go:184. A config read failure is
+// returned so the caller can refuse with 503 before any write (req-crates
+// AC-7.2; component-crates invariant 40; DEC-155(7)).
+func (s *Server) crateBranchBases(ctx context.Context) ([]string, map[string]string, error) {
 	if s.ConfigProvider == nil {
 		bases := make(map[string]string, len(s.Repos))
 		for _, name := range s.Repos {
 			bases[name] = "main"
 		}
-		return bases, nil
+		return []string{"main"}, bases, nil
 	}
 	cfg, err := s.ConfigProvider(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if cfg == nil {
-		return nil, errors.New("workspace configuration is unavailable")
+		return nil, nil, errors.New("workspace configuration is unavailable")
 	}
-	bases := make(map[string]string, len(cfg.Repos))
+	baseBranches := make([]string, 0, len(cfg.Repos))
+	repoBases := make(map[string]string, len(cfg.Repos))
 	for _, repo := range cfg.Repos {
-		bases[repo.Name] = repo.Base
+		baseBranches = append(baseBranches, repo.Base)
+		repoBases[repo.Name] = repo.Base
 	}
-	return bases, nil
+	return baseBranches, repoBases, nil
 }
 
 // crateAutoBranch reads the workspace configuration once for a create that
@@ -658,7 +647,7 @@ func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, b
 	if branch == nil {
 		return false
 	}
-	bases, err := s.crateBaseBranches(r.Context())
+	bases, _, err := s.crateBranchBases(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
 		return true

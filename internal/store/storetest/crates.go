@@ -1972,6 +1972,13 @@ func runCrateBaseRetargetEdit(t *testing.T, x Fixture) {
 	requireBase(t, x, closed.ID, "main")
 	requireBase(t, x, claimed.ID, "feature/other")
 	requireBase(t, x, withPR.ID, "feature/other")
+	for id, want := range map[string]string{onRepo.ID: "main", onPrevious.ID: "feature/wave", onOther.ID: ""} {
+		base, err := x.Backend.FirstCrateRetargetBase(x.Context, id)
+		requireOK(t, err)
+		if base != want {
+			t.Fatalf("original base before crate edit for %s = %q, want %q", id, base, want)
+		}
+	}
 
 	payload := lastCrateUpdated(t, x)
 	wantIDs := []string{claimed.ID, onPrevious.ID, onRepo.ID, withPR.ID}
@@ -2038,6 +2045,11 @@ func runCrateBaseRetargetJoin(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	if joined.BaseBranch != "feature/wave" || joined.TaskCrateID() != crate.ID {
 		t.Fatalf("joined repo-base task = %+v", joined)
+	}
+	base, err := x.Backend.FirstCrateRetargetBase(x.Context, onRepo.ID)
+	requireOK(t, err)
+	if base != "main" {
+		t.Fatalf("original base before join = %q, want main", base)
 	}
 	kept, err := x.Backend.SetTaskCrate(x.Context, onOther.ID, crate.ID, crateRepoBases())
 	requireOK(t, err)

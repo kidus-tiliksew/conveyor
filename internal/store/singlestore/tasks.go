@@ -139,14 +139,15 @@ func (s *Store) createTaskTx(ctx context.Context, tx *sql.Tx, t core.Task, ids [
 	// crate also takes, so a closed crate never gains a task
 	// (component-crates invariants 6 and 7; req-crates AC-2.1). Crate state,
 	// crate row, and member claim come before the parent row lock and the
-	// dependency-edges lock. The member claim records this task so a
-	// concurrent crate edit waits until the new member is visible
-	// (component-persistence, SingleStore claimed records).
+	// dependency-edges lock. Claiming the member key discharges any previous
+	// visibility witness before overwriting it with this task, so a concurrent
+	// crate edit sees every earlier member (component-persistence, SingleStore
+	// claimed records).
 	if crateID := t.TaskCrateID(); crateID != "" {
 		if _, err := lockJoinableCrateTx(ctx, tx, ws, crateID); err != nil {
 			return err
 		}
-		if _, err := claimKey(ctx, tx, crateMemberClaimKey(ws, crateID)); err != nil {
+		if err := claimCrateMembers(ctx, tx, ws, crateID); err != nil {
 			return err
 		}
 	}
