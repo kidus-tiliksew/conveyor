@@ -645,6 +645,8 @@ test('a new repository row offers an unchecked install opt-in that a save sends 
       await expect(page.getByText(/This page keeps your unsaved edits\./)).toBeVisible()
       await expect(row.getByLabel('Name', { exact: true })).toHaveValue(name)
       await expect(optIn).toBeChecked()
+      await expect(api.getByRole('link')).toHaveText(['task-api-1'])
+      await expect(api.getByText('merged', { exact: true })).toBeVisible()
       server.failReads = false
       await page.getByRole('button', { name: 'Try again' }).click()
       await expect(page.getByText(/This page keeps your unsaved edits\./)).toHaveCount(0)
@@ -760,6 +762,16 @@ test('repository install refusals, reads, and read-only rows keep the row and th
     await expect(row.getByRole('alert')).toHaveCount(0)
     await expect(row.getByRole('button', { name: /Install Conveyor|Retry install/ })).toHaveCount(0)
   }
+  // A refusal in another row leaves an open task's row as it is.
+  server.answers.push({
+    status: 404,
+    json: { error: 'repository_not_found', message: 'The repository is not registered in this workspace.' },
+  })
+  await docs.getByRole('button', { name: 'Install Conveyor' }).click()
+  await expect(docs.getByRole('alert')).toHaveText('The repository is not registered in this workspace.')
+  await expect(web.getByRole('link')).toHaveText(['task-web-open'])
+  await expect(web.getByText('queued', { exact: true })).toBeVisible()
+  await expect(web.getByRole('status')).toHaveText('An install task for this repository is open or merged.')
 
   // A read that starts while the request is in flight waits for it.
   let release = () => {}
