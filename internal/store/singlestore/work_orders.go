@@ -1200,7 +1200,13 @@ func updateRequiresClaim(next, current core.WorkOrderState) bool {
 	return current != next && (next == core.WorkOrderSubmitted || next == core.WorkOrderCompleted)
 }
 
-func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOrderClaim, task core.Task) error {
+func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOrderClaim, task core.Task, order core.WorkOrder) error {
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		// A Companion claim is decided from the connection, its owner, and
+		// the task's assignee read in this transaction, never from the
+		// owner's capabilities (component-companions invariants 2 and 3).
+		return companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(documentWorkspace(ctx), *claim, order, task.Assignee))
+	}
 	if claim.OwnerUserID == "" {
 		if c, ok := store.CredentialFromContext(ctx); ok {
 			claim.OwnerUserID = c.OwnerUserID
@@ -1308,7 +1314,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		if err != nil {
 			return err
 		}
-		if err = s.claimOwnerTx(ctx, tx, &claim, task); err != nil {
+		if err = s.claimOwnerTx(ctx, tx, &claim, task, o); err != nil {
 			return err
 		}
 		hash := ""
@@ -2193,4 +2199,67 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 		out = append(out, record)
 	}
 	return out, rows.Err()
+}
+
+// companionClaimCheckTx reads the live Companion claim state inside the claim
+// or renewal transaction and decides it. It takes the workspace Companion
+// lock that revocation, rotation, roster writes, VerifyCompanionToken, and
+// ListCompanionWebhookTargets take, after the claim's own task and order
+// locks, and then the owner's users and binding rows. No Companion path
+// takes a task or order lock under the Companion lock, and no membership or
+// identity write takes the task-operation or Companion lock, so the order
+// task, then Companion, then owner rows has no inverse
+// (component-companions invariants 2 and 3; component-work-orders, Claim
+// admission).
+func companionClaimCheckTx(ctx context.Context, tx *sql.Tx, subject store.CompanionClaimSubject) error {
+	if _, err := lockCompanionWorkspaceTx(ctx, tx, subject.WorkspaceID); err != nil {
+		return err
+	}
+	state := store.CompanionClaimState{}
+	record, err := lockedCompanionRecordTx(ctx, tx, subject.WorkspaceID, strings.TrimSpace(subject.CompanionID))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		return err
+	default:
+		summary, summaryErr := companionSummaryTx(ctx, tx, record)
+		if summaryErr != nil {
+			return summaryErr
+		}
+		// The owner's account and binding rows are locked before their
+		// state is read, so a demotion, role revocation, or deactivation
+		// commits before the read or waits for the claim or renewal.
+		if err := lockCompanionOwnerRowsTx(ctx, tx, subject.WorkspaceID, record.OwnerUserID); err != nil {
+			return err
+		}
+		eligible, ownerErr := companionOwnerEligibleTx(ctx, tx, subject.WorkspaceID, record.OwnerUserID)
+		if ownerErr != nil {
+			return ownerErr
+		}
+		if err := store.RunCompanionClaimTestHook(ctx, store.CompanionHookOwnerRead); err != nil {
+			return err
+		}
+		state = store.CompanionClaimState{Connection: summary, Found: true, OwnerEligible: eligible}
+	}
+	return store.CompanionClaimRefusal(state, subject)
+}
+
+// lockCompanionOwnerRowsTx locks the owner's users row and workspace role
+// binding row FOR UPDATE inside the claim or renewal transaction. A role
+// grant, a role revocation, and a deactivation write one of those rows, so
+// each commits before the owner read or waits until the claim or renewal
+// commits (component-companions invariant 3). A missing row locks nothing
+// and the owner read then refuses. The rows are taken last: after the
+// task-operation lock and the Companion workspace lock, and those writes
+// take neither of those locks, so no inverse order exists.
+func lockCompanionOwnerRowsTx(ctx context.Context, tx *sql.Tx, workspaceID, ownerUserID string) error {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	var held string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id=? FOR UPDATE`, ownerUserID).Scan(&held); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT user_id FROM workspace_role_bindings WHERE workspace_id=? AND user_id=? FOR UPDATE`, workspaceID, ownerUserID).Scan(&held); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return nil
 }

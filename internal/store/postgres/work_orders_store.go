@@ -1255,6 +1255,11 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		if err := lockCompanionOwnerRowsTx(ctx, tx, workspace(ctx), claim.OwnerUserID); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
 	// Session and client-token independence spans the implementation order and
 	// every seat in a review round. Serialize all claims for one task before
 	// locking an individual order so concurrent seats cannot both pass the
@@ -1338,17 +1343,26 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, activeErr
 		}
 	}
-	var assigneeUserID pgtype.Text
-	if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), order.TaskID).Scan(&assigneeUserID); err != nil {
-		return core.WorkOrder{}, err
-	}
-	if claim.OwnerUserID == "" {
-		if credential, ok := store.CredentialFromContext(ctx); ok {
-			claim.OwnerUserID = credential.OwnerUserID
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		// A Companion claim is decided from the connection, its owner, and
+		// the task's assignee read in this transaction, never from the
+		// owner's capabilities (component-companions invariants 2 and 3).
+		if err := companionClaimAdmissionTx(ctx, tx, workspace(ctx), claim, order); err != nil {
+			return core.WorkOrder{}, err
 		}
-	}
-	if assigneeUserID.Valid && assigneeUserID.String != claim.OwnerUserID {
-		return core.WorkOrder{}, fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", order.TaskID, assigneeUserID.String)
+	} else {
+		var assigneeUserID pgtype.Text
+		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), order.TaskID).Scan(&assigneeUserID); err != nil {
+			return core.WorkOrder{}, err
+		}
+		if claim.OwnerUserID == "" {
+			if credential, ok := store.CredentialFromContext(ctx); ok {
+				claim.OwnerUserID = credential.OwnerUserID
+			}
+		}
+		if assigneeUserID.Valid && assigneeUserID.String != claim.OwnerUserID {
+			return core.WorkOrder{}, fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", order.TaskID, assigneeUserID.String)
+		}
 	}
 	if order.Stage == core.StageReview {
 		accepted, acceptedErr := reviewSeatAcceptedTx(ctx, tx, workspace(ctx), order.TaskID, order.ID)
@@ -2866,4 +2880,80 @@ func approvePlanStateTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID st
 		return err
 	}
 	return insertEvent(ctx, q, *move)
+}
+
+// companionClaimAdmissionTx decides a Companion claim inside the claim
+// transaction. It locks the task row before it reads the assignee, so an
+// assignment (which locks the same row FOR UPDATE) commits either before the
+// read or after the claim. NO KEY UPDATE is the lock the claim's own
+// task-state update takes later, so the claim never upgrades a row lock. It
+// issues no write, and an error from any read returns before the claim
+// writes anything (component-companions invariants 2 and 3).
+func companionClaimAdmissionTx(ctx context.Context, tx pgx.Tx, workspaceID string, claim core.WorkOrderClaim, order core.WorkOrder) error {
+	var assigneeUserID pgtype.Text
+	if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`, workspaceID, order.TaskID).Scan(&assigneeUserID); err != nil {
+		return err
+	}
+	var assignee *core.TaskAssignee
+	if assigneeUserID.Valid {
+		assignee = &core.TaskAssignee{UserID: assigneeUserID.String}
+	}
+	return companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(workspaceID, claim, order, assignee))
+}
+
+// companionClaimCheckTx reads the live Companion claim state inside the claim
+// or renewal transaction and decides it. The connection row is locked, so a
+// revocation, rotation, or configuration change of the connection commits
+// either before this read or after the claim (component-companions
+// invariants 2 and 3; component-work-orders, Claim admission).
+func companionClaimCheckTx(ctx context.Context, tx pgx.Tx, subject store.CompanionClaimSubject) error {
+	state := store.CompanionClaimState{}
+	record, err := lockedCompanionRecordTx(ctx, tx, subject.WorkspaceID, strings.TrimSpace(subject.CompanionID))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		return err
+	default:
+		summary, summaryErr := companionSummaryTx(ctx, tx, record)
+		if summaryErr != nil {
+			return summaryErr
+		}
+		// The owner's rows were locked first in the transaction
+		// (lockCompanionOwnerRowsTx); an owner that differs from the trusted
+		// snapshot is refused by the policy whatever this read answers.
+		eligible, ownerErr := companionOwnerEligible(ctx, tx, subject.WorkspaceID, record.OwnerUserID)
+		if ownerErr != nil {
+			return ownerErr
+		}
+		if err := store.RunCompanionClaimTestHook(ctx, store.CompanionHookOwnerRead); err != nil {
+			return err
+		}
+		state = store.CompanionClaimState{Connection: summary, Found: true, OwnerEligible: eligible}
+	}
+	return store.CompanionClaimRefusal(state, subject)
+}
+
+// lockCompanionOwnerRowsTx locks the owner's account and workspace binding
+// rows FOR SHARE before any task or work-order lock, so a deactivation or
+// demotion commits either before the Companion check reads them or after
+// the claim or renewal. Those writes lock the same rows before any task row
+// (a role revocation clears the user's assignments after deleting the
+// binding), so taking the owner rows first keeps one lock order.
+//
+// The workspace row comes first, FOR KEY SHARE: a role revocation locks it
+// FOR UPDATE before the binding it deletes, and the claim's event inserts
+// take FOR KEY SHARE on it through their foreign key. Taking it first gives
+// claims, renewals, and revocations one order: workspace, owner rows, then
+// task and order locks. A deactivation and a role grant lock only the user
+// or binding row, so they wait for the claim or the claim waits for them.
+func lockCompanionOwnerRowsTx(ctx context.Context, tx pgx.Tx, workspaceID, ownerUserID string) error {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM workspaces WHERE id=$1 FOR KEY SHARE`, workspaceID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id=$1 FOR SHARE`, ownerUserID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `SELECT 1 FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2 FOR SHARE`, workspaceID, ownerUserID)
+	return err
 }

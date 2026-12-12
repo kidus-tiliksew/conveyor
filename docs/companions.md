@@ -1,0 +1,243 @@
+# Companion connections
+
+A Companion connection lets an external agent runtime (a companion) work in
+one workspace with a scoped bearer token. A workspace operator creates the
+connection, grants it a subset of three capabilities, and can rotate or
+revoke it at any time. The companion registers its agents, reads an events
+feed, and can receive signed webhooks. This page is the HTTP and webhook
+contract. The confirmed design is `component-companions` version 2, and the
+requirements are `req-companion-connections` and
+`req-security-boundaries` AC-1.7 and AC-2.9.
+
+## Credentials
+
+- A bearer token has the form `cv_cmp_<id>_<secret>`. The server stores only
+  a salted hash. Creation and token rotation return the token once.
+- A webhook signing secret is stored encrypted under the process key that
+  `CONVEYOR_GITHUB_APP_KEY_ENCRYPTION_KEY` supplies. The ciphertext is bound
+  to the workspace, the connection ID, and the signing purpose. Creation with
+  a webhook URL, the first URL on an update, and secret rotation return the
+  secret once. While the key is not configured, a request that would store a
+  secret is refused with 422 `validation_failed` on `webhook_url` (or
+  `webhook_secret` for rotation) and stores nothing.
+- No other read returns a token, a salt, a hash, ciphertext, or a secret.
+  Responses that carry a one-time secret send `Cache-Control: no-store`.
+
+Every request with a Companion token checks, on that request, that the
+connection is not revoked and that its owning operator is an active account
+that holds `operator` in the workspace. A failed check answers 401 and runs
+nothing. A connection may hold only `forum_participate`, `claim_work`, and
+`request_changes`. A Companion token is refused on every route except the
+three Companion routes below, including every operator, gate, task-creation,
+membership, and document-proposal route. An act a Companion token
+authenticates records a `companion` actor with `companion_id`,
+`owner_user_id`, and, when the connection registers it, `agent_handle`.
+
+## Claim rules
+
+Companion claims use `/mcp` once Companion sign-in exists there. The claim
+rules already hold at the service and in every store backend, under the
+same lock that accepts a claim or renews its lease:
+
+- The connection must hold `claim_work`.
+- The order's stage must be in `allowed_stages`. The name `plan` admits
+  orders whose stage is `spec`. An empty list admits no order.
+- The task must have no assignee. A task assigned to any user, the owning
+  operator included, is refused.
+- An `agent_handle` must be one the connection currently registers.
+- A renewal checks all of these again. A reclaim after release, expiry, or
+  retry, and every successor order, takes full fresh admission.
+
+A claim by a person stores no Companion attribution, and the person's work
+order serializes as before.
+
+## Request rules
+
+- Paths use `{id}` for the workspace and `{companionID}` for the connection.
+- Every JSON refusal these routes write is
+  `{"error":"<code>","message":"<sentence naming the problem>"}`. A client
+  branches on `error` only; `message` is a fixed sentence and never carries
+  a token, a secret, store error text, or SQL. A `validation_failed` body
+  also keeps
+  `"fields":[{"field":"<request field>","message":"<plain explanation>"}]`.
+  Refusals written by the existing workspace guards keep their own bodies;
+  the concealed-workspace answer is
+  `{"error":"workspace_not_found","message":"workspace not found"}`.
+- A store failure while a Companion bearer token is verified answers 500
+  with the plain text `credential verification failed`, as the existing
+  credential guards answer, and the redacted cause is logged with the
+  request ID. Every other backend failure is 500
+  `{"error":"internal_error","message":"An internal error occurred."}`.
+- An unknown request field is 422 `validation_failed` on the field
+  `request`; the answer never repeats the unknown name. Invalid JSON is 400
+  `invalid_request`.
+- Answers that carry a bearer token or a signing secret are never
+  compressed. A change reads the owner names and the roster its answer needs
+  before it writes. If that read fails, the request answers 500
+  `internal_error` and changes nothing, so no token or secret is minted and
+  lost; a success answer always holds the complete record.
+- Timestamps are RFC3339 UTC strings. An absent optional value is `null`.
+  Arrays are always arrays.
+- Limits: a name holds 1 to 120 characters after surrounding whitespace is
+  trimmed and is unique by exact comparison among all connections of the
+  workspace, revoked ones included. A webhook URL is HTTPS with no user
+  information and holds at most 2,048 characters. A roster holds at most 200
+  agents; a `display_name` holds 1 to 120 characters and a `role_summary` at
+  most 1,000. A character is one Unicode code point. Over a limit is 422
+  `validation_failed`, and nothing is stored.
+- A body that is not valid UTF-8, or a string with an unpaired surrogate
+  escape such as `\ud800`, is 422 `validation_failed` and stores nothing;
+  such text is never counted as replacement characters.
+- Body bound: every route that reads a body (create, update, both
+  rotations, revoke, and the roster) accepts at most 4 MiB (4,194,304
+  bytes). A larger body is 413
+  `{"error":"body_too_large","message":"The request body exceeds the size limit."}`
+  and stores
+  nothing. A declared `Content-Length` over the bound is refused before the
+  body is read. The field limits above are separate and still answer 422.
+
+## Records
+
+A connection record `C` holds exactly: `id`, `workspace_id`, `name`, `status`
+(`active` or `revoked`), `owner_user_id`, `owner_display_name`,
+`capabilities`, `allowed_stages`, `subscribed_event_types`, `webhook_url`
+(string or null), `webhook_configured`, `last_delivery_http_status`,
+`last_delivery_error_class`, `last_delivery_at`, `last_delivery_id`,
+`revoked_at`, `created_at`, `updated_at`, and `agents` (the connection's
+active agents).
+
+An agent record `A` holds exactly: `companion_id`, `companion_name`,
+`handle`, `display_name`, `role_summary`, and `is_admin`.
+
+An event record `E` holds exactly: `event_id`, `seq`, `event_type`,
+`workspace_id`, `occurred_at`, and `payload`. The payload holds only entity
+identifiers and routing metadata: `subforum_id`, `thread_id`, `comment_id`,
+`task_id`, `work_order_id`, `stage`, `mentioned_handles`, and `actor_type`.
+It never holds a thread body, a comment body, a document body, or a secret.
+The event types are `forum.thread_created`, `forum.comment_created`,
+`work_order.claimable`, and `gate.resolved`.
+
+## Routes
+
+Operator routes need a person's credential with `manage_workspace`. A person
+without it gets the concealed 404, and a Companion token gets 401.
+
+| Route | Request | Success |
+| --- | --- | --- |
+| `GET /v1/workspaces/{id}/companions` | optional shared `limit` and `offset` | 200 `{"companions":[C,...]}` |
+| `POST /v1/workspaces/{id}/companions` | `name` (required), `capabilities`, `allowed_stages`, `subscribed_event_types` (each default `[]`), `webhook_url` (default null) | 201 `{"companion":C,"bearer_token":"..."}`, plus `"webhook_secret"` when a URL is set |
+| `PATCH /v1/workspaces/{id}/companions/{companionID}` | any of `name`, `owner_user_id`, `capabilities`, `allowed_stages`, `subscribed_event_types`, `webhook_url`; `webhook_url: null` removes the URL and deletes the secret | 200 `{"companion":C}`, plus `"webhook_secret"` when the update adds the first URL |
+| `POST /v1/workspaces/{id}/companions/{companionID}/rotate-token` | empty or `{}` | 200 `{"companion":C,"bearer_token":"..."}` |
+| `POST /v1/workspaces/{id}/companions/{companionID}/rotate-webhook-secret` | empty or `{}` | 200 `{"companion":C,"webhook_secret":"..."}` |
+| `POST /v1/workspaces/{id}/companions/{companionID}/revoke` | empty or `{}` | 200 `{"companion":C}`; a repeat returns the same revoked state |
+
+Both list routes (`GET .../companions` and `GET .../companions/agents`) take
+the shared page parameters with no default page. Without `limit` the answer
+is the whole list and carries no paging header. With `limit` (1 to 200) and
+an optional `offset`, the answer is that slice, with `X-Conveyor-Total`,
+`X-Conveyor-Limit`, and `X-Conveyor-Offset`. A page parameter violation
+(`limit` out of range or repeated, or `offset` without `limit`) is 400 in the
+shared reader's plain-text form.
+
+The owner picker reads `GET /v1/workspaces/{workspace_id}/members` and keeps
+the members that hold `operator`. An update checks that the new owner is
+still an active operator of the workspace.
+
+Route-specific refusals: 409 `name_conflict`; 409 `companion_revoked` for an
+update or rotation of a revoked connection; 404 `companion_not_found`; 422
+`validation_failed` for a field outside the limits or the admitted sets, an
+empty update, an ineligible owner, a secret rotation without a URL, or a
+missing process key.
+
+Companion and member routes:
+
+| Route | Admits | Success |
+| --- | --- | --- |
+| `GET /v1/workspaces/{id}/companions/agents` | a person with `view_workspace`, or an active Companion token of the workspace; optional shared `limit` and `offset` | 200 `{"agents":[A,...]}`, revoked connections excluded |
+| `PUT /v1/workspaces/{id}/companions/self/roster` | the connection's own token only | 200 `{"agents":[A,...]}` |
+| `GET /v1/workspaces/{id}/companions/events?after=<cursor>&limit=<n>` | the connection's own token only | 200 `{"events":[E,...],"next_cursor":"<seq>"}` |
+
+A roster body is
+`{"agents":[{"handle":"...","display_name":"...","role_summary":"...","is_admin":false}]}`
+with all four entry fields required. A handle matches
+`^[a-z0-9][a-z0-9-]{0,39}$`. The whole roster is replaced atomically. A handle
+that another active connection holds, or a handle the request repeats, is 409
+`handle_conflict`, and the previous roster stays.
+
+The feed returns the connection's subscribed events strictly after `after`,
+in ascending `seq` order. An absent `after` starts at the beginning.
+`next_cursor` is the `seq` of the last event returned, or the request cursor
+for an empty page. `limit` defaults to 50 and is capped at 200. A malformed
+cursor, or one beyond the workspace's last event, is 400 `invalid_cursor`. A
+`limit` that is not a positive whole number is 422 `validation_failed`; a
+larger number is capped at 200. A query that does not decode is refused the
+same way, never read as a missing parameter. The feed is the cursor feed
+that the Companions design owns, not a shared-page list: it takes no
+`offset` and sets no paging header.
+
+Common refusals on these routes: 401 `unauthorized` for no credential, a
+refused token, or a credential the route does not admit; 400
+`workspace_conflict` when the `X-Workspace-ID` header, the `workspace_id`
+query, and the path name different workspaces, with the body
+`{"error":"workspace_conflict","message":"Workspace context conflicts."}`
+(for a person's credential, the existing workspace guard writes this
+refusal with its own message); 404 `workspace_not_found` when the token's workspace
+is not the path workspace; 413 `body_too_large` above the body bound; 500
+`credential verification failed` (plain text) when the token read fails, and
+500 `internal_error` for any other backend failure, with no partial data.
+
+## Webhooks
+
+When an event matches a connection's subscribed types and the connection has
+a webhook URL, Conveyor enqueues one durable `companion_webhook_delivery`
+job for that connection. The job is advisory: it never rolls back or blocks
+the write that caused the event. If the enqueue fails, the feed still holds
+the event.
+
+Each attempt sends:
+
+```
+POST <webhook_url>
+Content-Type: application/json
+X-Conveyor-Delivery: <delivery_id>
+X-Conveyor-Event: <event_type>
+X-Conveyor-Timestamp: <RFC3339 timestamp>
+X-Conveyor-Signature-256: sha256=<hex>
+```
+
+The body is the event record `E`. `<hex>` is the lowercase hexadecimal
+HMAC-SHA256, keyed with the signing secret, of the `X-Conveyor-Timestamp`
+value, one `.` byte, and the body bytes. Conveyor computes it once, when it
+enqueues the job. Every attempt sends the same body, timestamp, and
+signature, also after the secret rotates. `X-Conveyor-Delivery` is stable
+for one event and one connection, so a receiver can drop repeats.
+
+Delivery rules:
+
+- Only HTTPS. Conveyor checks every address it connects to and refuses
+  loopback, private, link-local, multicast, unspecified, and reserved IPv4
+  and IPv6 addresses. It dials only the checked address, uses no proxy, and
+  follows no redirect.
+- Before each attempt Conveyor reads the connection again. A revoked
+  connection, an owner who is no longer an active operator, or a connection
+  that no longer subscribes to the event drops the job without a send.
+- A non-2xx answer (a redirect included), a timeout, or a network error is
+  retried with backoff of 10 seconds doubling to 5 minutes, for at most 5
+  attempts in total. A refused address or URL is not retried.
+- Each attempt records the HTTP status (or none), an error class, the time,
+  and the delivery ID on the connection. The error classes are
+  `http_status`, `redirect`, `timeout`, `network`, `blocked_address`,
+  `blocked_url`, and `revoked`. No response body and no raw network error is
+  kept.
+
+## Wakeup events
+
+`work_order.claimable` is recorded once for each new stage order or review
+seat that is claimable when it is created, for each release that requeues an
+order as claimable, and for each order that a committed clock write makes
+claimable. `gate.resolved` is recorded when a committed command moves a task
+out of its open gate, by approval, rejection, redirect, cancellation, or a
+merge at the merge gate. The decision comes from the state change the
+command committed, which names the state it read under its own lock. The
+event ID names the source occurrence, so a repeated callback records nothing
+twice. A failed write records nothing. No timer runs while no job is pending.

@@ -1,0 +1,225 @@
+package workorder
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+)
+
+func companionAdmissionFixture(t *testing.T) (store.Backend, context.Context, store.IssuedCompanionConnection, string) {
+	t.Helper()
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	st.ConfigureGitHubAppKeyEncryptionKey(key)
+	system := store.WithActor(t.Context(), store.SystemActor())
+	if _, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(system, "alpha"), &config.Config{Workspace: "alpha", Repos: []config.Repo{{Name: "app", URL: "https://example.test/app", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.BootstrapIdentity(system, config.FirstOperatorIdentity{OrganizationName: "Admission", Email: "owner@example.test", DisplayName: "Owner"}, "admission-owner"); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := st.VerifyPersonalAccessToken(system, "admission-owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "owner", OwnerUserID: owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}), store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	operator, err := st.ProvisionIdentityUser(ownerCtx, "operator@example.test", "Operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GrantWorkspaceRole(ownerCtx, "operator@example.test", "alpha", core.WorkspaceRoleOperator); err != nil {
+		t.Fatal(err)
+	}
+	opCtx := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(operator.ID), Role: core.ActorUser}), "alpha")
+	issued, err := st.CreateCompanionConnection(opCtx, "alpha", store.CompanionConnectionInput{Name: "Claimer", OwnerUserID: operator.ID, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement", "plan"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ReplaceCompanionRoster(opCtx, "alpha", issued.ID, []store.CompanionAgentInput{{Handle: "builder", DisplayName: "Builder"}}); err != nil {
+		t.Fatal(err)
+	}
+	return st, opCtx, issued, operator.ID
+}
+
+// TestCompanionClaimAdmission proves the service boundary: a person's claim
+// keeps no Companion attribution whatever its caller set; a Companion claim
+// takes its identity from the trusted context actor, never from client
+// input; and the allowlist, assignment, handle, connection, and store
+// checks refuse before any side effect (req-companion-connections AC-2.3,
+// AC-2.4; component-companions invariants 2 and 5).
+func TestCompanionClaimAdmission(t *testing.T) {
+	st, opCtx, issued, operator := companionAdmissionFixture(t)
+	implement := core.WorkOrder{ID: "o-1", TaskID: "t-1", Stage: core.StageImplement}
+	unassigned := core.Task{ID: "t-1", Workspace: "alpha"}
+	companionCtx := func(handle string) context.Context {
+		return store.WithActor(opCtx, core.CompanionActor(issued.ID, operator, handle))
+	}
+
+	person := core.WorkOrderClaim{CompanionID: issued.ID, AgentHandle: "builder", OwnerUserID: operator}
+	if err := companionClaimAdmission(opCtx, st, &person, implement, unassigned); err != nil || person.CompanionID != "" || person.AgentHandle != "" || person.OwnerUserID != operator {
+		t.Fatalf("a person's claim = %+v err=%v", person, err)
+	}
+	forged := core.WorkOrderClaim{CompanionID: "cmp_000000000000000000000000", OwnerUserID: "usr_someone"}
+	if err := companionClaimAdmission(companionCtx("builder"), st, &forged, implement, unassigned); err != nil ||
+		forged.CompanionID != issued.ID || forged.OwnerUserID != operator || forged.AgentHandle != "builder" {
+		t.Fatalf("a Companion claim = %+v err=%v", forged, err)
+	}
+	spec := core.WorkOrder{ID: "o-2", TaskID: "t-1", Stage: core.StageSpec}
+	if err := companionClaimAdmission(companionCtx(""), st, &core.WorkOrderClaim{}, spec, unassigned); err != nil {
+		t.Fatalf("plan admits spec: %v", err)
+	}
+	for _, c := range []struct {
+		name  string
+		ctx   context.Context
+		st    store.Store
+		order core.WorkOrder
+		task  core.Task
+	}{
+		{"review outside the allowlist", companionCtx(""), st, core.WorkOrder{ID: "o-3", TaskID: "t-1", Stage: core.StageReview}, unassigned},
+		{"assigned to the owner", companionCtx(""), st, implement, core.Task{ID: "t-1", Workspace: "alpha", Assignee: &core.TaskAssignee{UserID: operator}}},
+		{"assigned to another user", companionCtx(""), st, implement, core.Task{ID: "t-1", Workspace: "alpha", Assignee: &core.TaskAssignee{UserID: "usr_other"}}},
+		{"unregistered handle", companionCtx("stranger"), st, implement, unassigned},
+		{"another workspace", companionCtx(""), st, implement, core.Task{ID: "t-1", Workspace: "beta"}},
+		{"store without Companion tables", companionCtx(""), store.NewMemory(), implement, unassigned},
+	} {
+		claim := core.WorkOrderClaim{}
+		if err := companionClaimAdmission(c.ctx, c.st, &claim, c.order, c.task); !errors.Is(err, store.ErrCompanionClaimRefused) {
+			t.Fatalf("%s: err=%v", c.name, err)
+		}
+	}
+	// An incomplete companion actor is never installed, so the claim stays
+	// a person's claim and carries no attribution.
+	incomplete := core.WorkOrderClaim{CompanionID: issued.ID}
+	if err := companionClaimAdmission(store.WithActor(opCtx, core.Actor{ID: "companion:x", Role: core.ActorCompanion}), st, &incomplete, implement, unassigned); err != nil || incomplete.CompanionID != "" {
+		t.Fatalf("an incomplete actor = %+v err=%v", incomplete, err)
+	}
+	if _, err := st.RevokeCompanionConnection(opCtx, "alpha", issued.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := companionClaimAdmission(companionCtx(""), st, &core.WorkOrderClaim{}, implement, unassigned); !errors.Is(err, store.ErrCompanionClaimRefused) {
+		t.Fatalf("a revoked connection err=%v", err)
+	}
+}
+
+// TestCompanionRenewalAdmission binds a renewal to the stored claim
+// identity: only the claiming Companion renews its lease, and a Companion
+// never renews a person's.
+func TestCompanionRenewalAdmission(t *testing.T) {
+	companionOrder := core.WorkOrder{ID: "o-1", CompanionID: "cmp_a", OwnerUserID: "usr_op"}
+	personOrder := core.WorkOrder{ID: "o-2"}
+	companionA := store.WithActor(t.Context(), core.CompanionActor("cmp_a", "usr_op", ""))
+	companionB := store.WithActor(t.Context(), core.CompanionActor("cmp_b", "usr_op", ""))
+	person := store.WithActor(t.Context(), store.Actor{ID: store.UserActorID("usr_op"), Role: core.ActorUser})
+	for _, c := range []struct {
+		name  string
+		ctx   context.Context
+		order core.WorkOrder
+		admit bool
+	}{
+		{"the claiming Companion", companionA, companionOrder, true},
+		{"another Companion", companionB, companionOrder, false},
+		{"a Companion on a person's order", companionA, personOrder, false},
+		{"a person on a Companion's order", person, companionOrder, false},
+		{"a person on a person's order", person, personOrder, true},
+	} {
+		err := companionRenewalAdmission(c.ctx, c.order)
+		if c.admit != (err == nil) || (err != nil && !errors.Is(err, store.ErrCompanionClaimRefused)) {
+			t.Fatalf("%s: err=%v", c.name, err)
+		}
+	}
+}
+
+// TestCompanionOrdersCommittedHook proves the release hook seam: a service
+// without a dispatcher or hooks does nothing, and with hooks it forwards the
+// released order.
+func TestCompanionOrdersCommittedHook(t *testing.T) {
+	(&Service{}).companionOrdersCommitted(t.Context(), "t-1", []string{"o-1"}, "attempt-1")
+	(&Service{Dispatcher: &dispatch.Dispatcher{}}).companionOrdersCommitted(t.Context(), "t-1", []string{"o-1"}, "attempt-1")
+	st, opCtx, issued, _ := companionAdmissionFixture(t)
+	if _, err := st.UpdateCompanionConnection(opCtx, "alpha", issued.ID, store.CompanionConnectionUpdate{SubscribedEventTypes: &[]string{store.CompanionEventWorkOrderClaimable}}); err != nil {
+		t.Fatal(err)
+	}
+	hooks := &companions.Hooks{Emitter: &companions.Emitter{Store: st}, Store: st}
+	service := &Service{Store: st, Dispatcher: &dispatch.Dispatcher{Companions: hooks}}
+	// No such task exists, so the hook reads nothing claimable and records
+	// nothing; the call returns without error or panic.
+	service.companionOrdersCommitted(opCtx, "t-missing", []string{"o-missing"}, "attempt-1")
+	page, err := st.ListCompanionEvents(opCtx, "alpha", issued.ID, "", 10)
+	if err != nil || len(page.Events) != 0 {
+		t.Fatalf("events = %+v err=%v", page.Events, err)
+	}
+	// A claimable order is forwarded through the seam: the subscribed
+	// Companion receives exactly its work_order.claimable event.
+	task := core.Task{ID: "t-released", Workspace: "alpha", Repo: "app", State: core.TaskRunning, CreatedAt: time.Now().UTC()}
+	if err := st.CreateTask(opCtx, task); err != nil {
+		t.Fatal(err)
+	}
+	job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+	if err := st.CreateJob(opCtx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(st).CreateWorkOrder(opCtx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: job.Stage}); err != nil {
+		t.Fatal(err)
+	}
+	service.companionOrdersCommitted(opCtx, task.ID, []string{job.ID}, "attempt-1")
+	page, err = st.ListCompanionEvents(opCtx, "alpha", issued.ID, "", 10)
+	if err != nil || len(page.Events) != 1 {
+		t.Fatalf("events after a claimable release = %+v err=%v", page.Events, err)
+	}
+	event := page.Events[0]
+	if event.EventType != store.CompanionEventWorkOrderClaimable || event.EventID != companions.ClaimableEventID(job.ID, "attempt-1") || event.Payload.WorkOrderID != job.ID || event.Payload.TaskID != task.ID {
+		t.Fatalf("forwarded event = %+v", event)
+	}
+}
+
+// admissionFailingStore fails the named Companion read of claim admission.
+type admissionFailingStore struct {
+	store.Backend
+	fail string
+}
+
+var errAdmissionRead = errors.New("admission read failed")
+
+func (s *admissionFailingStore) GetCompanionConnection(ctx context.Context, workspaceID, companionID string) (store.CompanionConnection, error) {
+	if s.fail == "connection" {
+		return store.CompanionConnection{}, errAdmissionRead
+	}
+	return s.Backend.GetCompanionConnection(ctx, workspaceID, companionID)
+}
+
+func (s *admissionFailingStore) GetCompanionAgent(ctx context.Context, workspaceID, companionID, handle string) (store.CompanionAgent, error) {
+	if s.fail == "agent" {
+		return store.CompanionAgent{}, errAdmissionRead
+	}
+	return s.Backend.GetCompanionAgent(ctx, workspaceID, companionID, handle)
+}
+
+// TestCompanionClaimAdmissionReadErrors injects a backend error into each
+// read of claim admission: the error is returned, not a refusal, and the
+// claim is not admitted.
+func TestCompanionClaimAdmissionReadErrors(t *testing.T) {
+	st, opCtx, issued, operator := companionAdmissionFixture(t)
+	order := core.WorkOrder{ID: "o-1", TaskID: "t-1", Stage: core.StageImplement}
+	task := core.Task{ID: "t-1", Workspace: "alpha"}
+	for fail, handle := range map[string]string{"connection": "", "agent": "builder"} {
+		ctx := store.WithActor(opCtx, core.CompanionActor(issued.ID, operator, handle))
+		claim := core.WorkOrderClaim{}
+		err := companionClaimAdmission(ctx, &admissionFailingStore{Backend: st, fail: fail}, &claim, order, task)
+		if !errors.Is(err, errAdmissionRead) || errors.Is(err, store.ErrCompanionClaimRefused) {
+			t.Fatalf("a failed %s read err=%v", fail, err)
+		}
+	}
+}

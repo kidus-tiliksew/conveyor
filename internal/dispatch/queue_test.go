@@ -630,3 +630,34 @@ func TestBackgroundEventActorsAreExplicit(t *testing.T) {
 		t.Fatalf("bare context gained an actor: %+v", actor)
 	}
 }
+
+// TestCompanionWebhookDeliveryRegistration proves the companion_webhook_delivery
+// registration: bounded exponential retry between at most five attempts, no
+// discard handler, and a handler that completes the job unsent when no
+// deliverer is configured (component-companions, State and failure;
+// req-companion-connections AC-4.2).
+func TestCompanionWebhookDeliveryRegistration(t *testing.T) {
+	d := New(store.NewMemory(), &config.Config{}, nil)
+	var found *queue.Registration
+	registrations := d.Registrations(&ShutdownMarker{})
+	for i := range registrations {
+		if registrations[i].Kind == (queue.CompanionWebhookDeliveryArgs{}).Kind() {
+			found = &registrations[i]
+		}
+	}
+	if found == nil || found.RetryDelay == nil || found.Discarded != nil || found.HideKeyInLogs {
+		t.Fatalf("registration = %+v", found)
+	}
+	for attempt, want := range map[int]time.Duration{1: 10 * time.Second, 2: 20 * time.Second, 3: 40 * time.Second, 30: 5 * time.Minute} {
+		if got := found.RetryDelay(attempt); got != want {
+			t.Fatalf("retry delay after attempt %d = %s, want %s", attempt, got, want)
+		}
+	}
+	args, err := json.Marshal(queue.CompanionWebhookDeliveryArgs{WorkspaceID: "test", CompanionID: "cmp_0123456789abcdef01234567", DeliveryID: "dlv_1", Body: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := found.Handle(t.Context(), queue.Job{WorkspaceID: "test", Kind: found.Kind, Attempt: 1, MaxAttempts: queue.CompanionWebhookMaxAttempts, Args: args}); err != nil {
+		t.Fatalf("a job without a deliverer err=%v", err)
+	}
+}
