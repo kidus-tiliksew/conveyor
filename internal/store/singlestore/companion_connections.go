@@ -157,6 +157,18 @@ func (s *Store) companionOwnedRecords(ctx context.Context, query string, args ..
 	if err != nil {
 		return nil, err
 	}
+	return collectCompanionOwnedRecords(rows)
+}
+
+func companionOwnedRecordsTx(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]companionOwnedRecord, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return collectCompanionOwnedRecords(rows)
+}
+
+func collectCompanionOwnedRecords(rows companionRows) ([]companionOwnedRecord, error) {
 	defer rows.Close()
 	records := []companionOwnedRecord{}
 	for rows.Next() {
@@ -607,24 +619,46 @@ func (s *Store) VerifyCompanionToken(ctx context.Context, token string) (store.C
 	if !ok {
 		return store.CompanionConnection{}, store.ErrCompanionUnauthorized
 	}
-	// The connection and its owner's state come from one statement, so the
-	// revocation and owner checks see one snapshot.
-	records, err := s.companionOwnedRecords(ctx, companionOwnerSelect+` WHERE c.id=? LIMIT 2`, companionID)
+	// The first read only locates the connection's workspace. The checks
+	// then run under that workspace's Companion lock, which revocation and
+	// roster writes also take, so the revocation state, the owner check, and
+	// the handles describe one state (SingleStore READ COMMITTED gives no
+	// statement snapshot).
+	located, err := s.companionOwnedRecords(ctx, companionOwnerSelect+` WHERE c.id=? LIMIT 2`, companionID)
 	if err != nil {
 		return store.CompanionConnection{}, err
 	}
-	if len(records) != 1 {
+	if len(located) != 1 || !store.VerifyCompanionTokenHash(located[0].TokenSalt, located[0].TokenHash, token) {
 		return store.CompanionConnection{}, store.ErrCompanionUnauthorized
 	}
-	record := records[0]
-	if !store.VerifyCompanionTokenHash(record.TokenSalt, record.TokenHash, token) || !record.Active() || !record.ownerEligible {
-		return store.CompanionConnection{}, store.ErrCompanionUnauthorized
-	}
-	handles, err := s.companionHandles(ctx, record.WorkspaceID, record.ID)
+	workspaceID := located[0].WorkspaceID
+	var summary store.CompanionConnection
+	err = s.companionTx(ctx, workspaceID, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := lockCompanionWorkspaceTx(ctx, tx, workspaceID); err != nil {
+			return err
+		}
+		records, err := companionOwnedRecordsTx(ctx, tx, companionOwnerSelect+` WHERE c.workspace_id=? AND c.id=?`, workspaceID, companionID)
+		if err != nil {
+			return err
+		}
+		if len(records) != 1 {
+			return store.ErrCompanionUnauthorized
+		}
+		record := records[0]
+		if !store.VerifyCompanionTokenHash(record.TokenSalt, record.TokenHash, token) || !record.Active() || !record.ownerEligible {
+			return store.ErrCompanionUnauthorized
+		}
+		handles, err := companionHandlesTx(ctx, tx, workspaceID, companionID)
+		if err != nil {
+			return err
+		}
+		summary = companionSummary(record.CompanionConnectionRecord, handles)
+		return nil
+	})
 	if err != nil {
 		return store.CompanionConnection{}, err
 	}
-	return companionSummary(record.CompanionConnectionRecord, handles), nil
+	return summary, nil
 }
 
 // ListCompanionWebhookTargets implements store.CompanionStore.
@@ -637,20 +671,36 @@ func (s *Store) ListCompanionWebhookTargets(ctx context.Context, workspaceID, ev
 	if !store.IsCompanionEventType(eventType) {
 		return nil, fmt.Errorf("%w: event_type is not a companion event type", store.ErrCompanionValidation)
 	}
-	// Each connection and its owner's state come from one statement.
-	records, err := s.companionOwnedRecords(ctx, companionOwnerSelect+` WHERE c.workspace_id=? ORDER BY c.created_at, c.id`, workspaceID)
-	if err != nil {
-		return nil, err
-	}
-	handles, err := s.companionHandles(ctx, workspaceID, "")
-	if err != nil {
-		return nil, err
-	}
+	// The selection runs under the workspace's Companion lock, which
+	// revocation and roster writes also take, so no candidate's revocation
+	// state and owner state come from different moments.
 	out := []store.CompanionConnection{}
-	for _, record := range records {
-		if record.ownerEligible && store.CompanionWebhookTarget(record.CompanionConnection, eventType) {
-			out = append(out, companionSummary(record.CompanionConnectionRecord, handles))
+	err = s.companionTx(ctx, workspaceID, func(ctx context.Context, tx *sql.Tx) error {
+		if _, err := lockCompanionWorkspaceTx(ctx, tx, workspaceID); err != nil {
+			return err
 		}
+		records, err := companionOwnedRecordsTx(ctx, tx, companionOwnerSelect+` WHERE c.workspace_id=? ORDER BY c.created_at, c.id`, workspaceID)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, companionHandlesSQL, workspaceID)
+		if err != nil {
+			return err
+		}
+		handles, err := collectCompanionHandles(rows)
+		if err != nil {
+			return err
+		}
+		out = []store.CompanionConnection{}
+		for _, record := range records {
+			if record.ownerEligible && store.CompanionWebhookTarget(record.CompanionConnection, eventType) {
+				out = append(out, companionSummary(record.CompanionConnectionRecord, handles))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
