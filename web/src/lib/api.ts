@@ -31,6 +31,8 @@ import type {
   PlanningSession,
   PlanningSessionGoal,
   RepositoryDrift,
+  RepositoryInstallResult,
+  RepositoryInstallTask,
   RequirementDerivation,
   RequirementVersion,
   RequirementView,
@@ -2185,7 +2187,9 @@ export function fetchWorkspaceConfig(workspace: string) {
         ...result,
         document: {
           ...result.document,
-          repos: result.document.repos ?? [],
+          // install_conveyor is a write-time opt-in, so a read never seeds a
+          // draft with it (req-repository-onboarding AC-3.1, AC-3.2).
+          repos: (result.document.repos ?? []).map(({ install_conveyor: _optIn, ...repo }) => repo),
           monitor: result.document.monitor ?? {
             enabled: false,
             repositories: [],
@@ -2234,6 +2238,59 @@ export async function updateWorkspaceConfig(workspace: string, document: Workspa
     throw new ConfigValidationError(body?.message ?? body?.fields?.[0]?.message ?? response.statusText, body?.fields)
   }
   return response.json() as Promise<WorkspaceConfigReceipt>
+}
+
+// A refused repository install. `installTask` is set only for 409
+// repository_install_exists, which names the open or merged task that blocks
+// another one (req-repository-onboarding AC-3.3). Every other refusal keeps its
+// status, code, and decoded message.
+export class RepositoryInstallError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code: string,
+    readonly installTask?: RepositoryInstallTask,
+  ) {
+    super(message)
+    this.name = 'RepositoryInstallError'
+  }
+}
+
+function installTaskFrom(value: unknown): RepositoryInstallTask | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const { id, state } = value as { id?: unknown; state?: unknown }
+  return typeof id === 'string' && id && typeof state === 'string' && state ? { id, state } : undefined
+}
+
+// Files one install task for a saved repository. The server takes the
+// repository, its base, and the actor from the saved configuration and the
+// session, so the request has no body (req-repository-onboarding AC-3.3;
+// component-web-dashboard invariant 32).
+export async function installWorkspaceRepository(
+  workspace: string,
+  repoName: string,
+): Promise<RepositoryInstallResult> {
+  const response = await fetch(
+    workspaceURL(`/v1/workspace/repositories/${encodeURIComponent(repoName)}/install`, workspace),
+    { method: 'POST', headers: mutationHeaders() },
+  )
+  const text = await response.text()
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    parsed = undefined
+  }
+  const body = parsed && typeof parsed === 'object' ? (parsed as { error?: unknown; install_task?: unknown }) : {}
+  if (!response.ok) {
+    const code = typeof body.error === 'string' ? body.error : ''
+    const installTask = code === 'repository_install_exists' ? installTaskFrom(body.install_task) : undefined
+    throw new RepositoryInstallError(apiErrorMessage(text, response.statusText), response.status, code, installTask)
+  }
+  const installTask = installTaskFrom(body.install_task)
+  if (!installTask)
+    throw new RepositoryInstallError('The install answer named no install task.', response.status, 'invalid_response')
+  return { install_task: installTask }
 }
 
 function mutationHeaders(_legacyToken?: string) {
