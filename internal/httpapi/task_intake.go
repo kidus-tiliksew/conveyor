@@ -126,7 +126,7 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 		if existing, found, err := s.Store.GetTaskByIntakeKey(ctx, intakeKey); err != nil {
 			return taskCreateResult{}, err
 		} else if found {
-			active, intake, record, contextErr := s.taskContextsForRetry(ctx, existing.ID)
+			active, intake, record, contextErr := s.taskContextsForRetry(ctx, existing.ID, originalReq.BaseBranch)
 			if contextErr != nil {
 				return taskCreateResult{}, contextErr
 			}
@@ -280,7 +280,7 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 			if existing, found, getErr := s.Store.GetTaskByIntakeKey(ctx, intakeKey); getErr != nil {
 				return taskCreateResult{}, getErr
 			} else if found {
-				active, intake, record, contextErr := s.taskContextsForRetry(ctx, existing.ID)
+				active, intake, record, contextErr := s.taskContextsForRetry(ctx, existing.ID, originalReq.BaseBranch)
 				if contextErr != nil {
 					return taskCreateResult{}, contextErr
 				}
@@ -375,8 +375,7 @@ func resolvedIntakePolicy(req createTaskReq, plan store.PlanStateRequest, curren
 	return store.ResolveIntakePlanState(plan, workspaceDefault), mergeApproval
 }
 
-// taskIntakeRecord holds the plan values a task was created with: the plan
-// state task.created recorded and plan version 1 when intake filed one.
+// taskIntakeRecord holds the original filing values, not later task edits.
 type taskIntakeRecord struct {
 	PlanState   core.PlanState
 	PlanVersion *core.SpecVersion
@@ -384,14 +383,19 @@ type taskIntakeRecord struct {
 	// task.created, never from the task's current membership, so a later
 	// move does not change what a retry compares (component-crates
 	// invariant 7).
-	CrateID string
+	CrateID    string
+	BaseBranch string
 }
 
 // sameIntakeRequest decides whether a keyed retry repeats the original
 // request. It never compares hold: a retry of a task stored with hold before
 // the retirement returns that original task (DEC-125(3); component-http-api).
 func sameIntakeRequest(task core.Task, req createTaskReq, intake store.TaskContextInput, record taskIntakeRecord) bool {
-	if task.Body != req.Body || task.Repo != req.Repo || task.Source != req.Source || (req.BaseBranch != "" && task.BaseBranch != req.BaseBranch) {
+	base := record.BaseBranch
+	if base == "" {
+		base = task.BaseBranch
+	}
+	if task.Body != req.Body || task.Repo != req.Repo || task.Source != req.Source || (req.BaseBranch != "" && base != req.BaseBranch) {
 		return false
 	}
 	actual := make([]string, 0, len(task.Dependencies))
@@ -440,7 +444,7 @@ func intakeTaskContext(input store.TaskContextInput) core.TaskContext {
 	return result
 }
 
-func (s *Server) taskContextsForRetry(ctx context.Context, taskID string) (core.TaskContext, store.TaskContextInput, taskIntakeRecord, error) {
+func (s *Server) taskContextsForRetry(ctx context.Context, taskID, requestedBase string) (core.TaskContext, store.TaskContextInput, taskIntakeRecord, error) {
 	events, err := s.Store.ListCompactEvents(ctx, taskID)
 	if err != nil {
 		return core.TaskContext{}, store.TaskContextInput{}, taskIntakeRecord{}, err
@@ -460,7 +464,15 @@ func (s *Server) taskContextsForRetry(ctx context.Context, taskID string) (core.
 		// An older payload carries no plan state; its spec_approval is the
 		// intake decision the plan state replaces (component-task-lifecycle
 		// invariant 22).
-		record := taskIntakeRecord{PlanState: created.PlanState, CrateID: created.CrateID}
+		record := taskIntakeRecord{PlanState: created.PlanState, CrateID: created.CrateID, BaseBranch: created.BaseBranch}
+		if requestedBase != "" && record.BaseBranch == "" {
+			// Before task.created included the base, only a crate adoption
+			// could change it. Its first before-value is the filing base.
+			record.BaseBranch, err = s.Store.FirstCrateRetargetBase(ctx, taskID)
+			if err != nil {
+				return core.TaskContext{}, store.TaskContextInput{}, taskIntakeRecord{}, err
+			}
+		}
 		if record.PlanState == "" {
 			record.PlanState = store.PlanStateFromSpecApproval(created.SpecApproval)
 		}

@@ -135,6 +135,22 @@ func (s *Store) createTaskTx(ctx context.Context, tx *sql.Tx, t core.Task, ids [
 	if err := workspaceRowExists(ctx, tx, ws); err != nil {
 		return err
 	}
+	// The named crate's state is read under its claim row, which closing the
+	// crate also takes, so a closed crate never gains a task
+	// (component-crates invariants 6 and 7; req-crates AC-2.1). Crate state,
+	// crate row, and member claim come before the parent row lock and the
+	// dependency-edges lock. Claiming the member key discharges any previous
+	// visibility witness before overwriting it with this task, so a concurrent
+	// crate edit sees every earlier member (component-persistence, SingleStore
+	// claimed records).
+	if crateID := t.TaskCrateID(); crateID != "" {
+		if _, err := lockJoinableCrateTx(ctx, tx, ws, crateID); err != nil {
+			return err
+		}
+		if err := claimCrateMembers(ctx, tx, ws, crateID); err != nil {
+			return err
+		}
+	}
 	if t.ParentTaskID != "" {
 		if err := documentParent(ctx, tx, "tasks", t.ParentTaskID); err != nil {
 			return err
@@ -171,16 +187,13 @@ func (s *Store) createTaskTx(ctx context.Context, tx *sql.Tx, t core.Task, ids [
 	if pinned != nil {
 		designVersions = pinned
 	}
-	// The named crate's state is read under its claim row, which closing the
-	// crate also takes, so a closed crate never gains a task
-	// (component-crates invariants 6 and 7; req-crates AC-2.1).
-	if crateID := t.TaskCrateID(); crateID != "" {
-		if err := lockJoinableCrateTx(ctx, tx, ws, crateID); err != nil {
-			return err
-		}
-	}
 	if err = insertTaskRow(ctx, tx, t); err != nil {
 		return err
+	}
+	if crateID := t.TaskCrateID(); crateID != "" {
+		if err := recordCrateMember(ctx, tx, ws, crateID, t.ID, crateMemberJoined); err != nil {
+			return err
+		}
 	}
 	if err := store.ValidateRepositoryInstallTask(t); err != nil {
 		return err

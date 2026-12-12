@@ -90,6 +90,23 @@ func (m *memory) UpdateCrate(ctx context.Context, id string, patch CratePatch) (
 	now := time.Now()
 	next, kind, payload := ApplyCratePatch(cloneCrate(current), patch, now)
 	if kind != "" {
+		if next.Branch != nil && !sameOptionalString(current.Branch, next.Branch) {
+			var retargets []CrateRetargetedTask
+			for _, member := range m.crateMembersLocked(next) {
+				adopted, ok := CrateBaseRetarget(member, current.Branch, *next.Branch, patch.RepoBases, false)
+				if !ok {
+					continue
+				}
+				previous := member.BaseBranch
+				member.BaseBranch = adopted
+				m.tasks[member.ID] = member
+				retargets = append(retargets, CrateRetargetedTask{TaskID: member.ID, PreviousBaseBranch: previous, BaseBranch: adopted})
+			}
+			slices.SortFunc(retargets, func(a, b CrateRetargetedTask) int {
+				return strings.Compare(a.TaskID, b.TaskID)
+			})
+			payload = AttachCrateRetargetedTasks(payload, retargets)
+		}
 		m.crates[key] = cloneCrate(next)
 		m.appendEventLocked(ctx, core.Event{Kind: kind, At: CrateTime(now), Payload: payload})
 		if kind == CrateClosedEvent {
@@ -313,7 +330,7 @@ func (m *memory) ListCrateActivity(ctx context.Context, id string, query CrateAc
 
 // SetTaskCrate implements CrateStore. A join of the crate the task already
 // holds changes nothing and records nothing.
-func (m *memory) SetTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, error) {
+func (m *memory) SetTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, err
 	}
@@ -321,13 +338,13 @@ func (m *memory) SetTaskCrate(ctx context.Context, taskID, crateID string) (core
 	if err != nil {
 		return core.Task{}, err
 	}
-	task, _, err := m.moveTaskCrate(ctx, taskID, crateID)
+	task, _, err := m.moveTaskCrate(ctx, taskID, crateID, repoBases)
 	return task, err
 }
 
 // JoinTaskCrate implements CrateStore. changed is decided under the store
 // mutex that holds the write.
-func (m *memory) JoinTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
+func (m *memory) JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, false, err
 	}
@@ -335,7 +352,7 @@ func (m *memory) JoinTaskCrate(ctx context.Context, taskID, crateID string) (cor
 	if err != nil {
 		return core.Task{}, false, err
 	}
-	return m.moveTaskCrate(ctx, taskID, crateID)
+	return m.moveTaskCrate(ctx, taskID, crateID, repoBases)
 }
 
 // ClearTaskCrate implements CrateStore. A task in no crate stays in none and
@@ -344,15 +361,15 @@ func (m *memory) ClearTaskCrate(ctx context.Context, taskID string) (core.Task, 
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, err
 	}
-	task, _, err := m.moveTaskCrate(ctx, taskID, "")
+	task, _, err := m.moveTaskCrate(ctx, taskID, "", nil)
 	return task, err
 }
 
-// moveTaskCrate changes only the task's crate and appends one task event
-// with the actor, the crate joined, and the crate left (component-crates
-// invariants 1 and 8; req-crates AC-2.2, AC-2.3, AC-4.1).
+// moveTaskCrate changes the task's crate and, when invariant 40 applies,
+// its base_branch, then appends one task event (component-crates invariants
+// 1, 8, and 40; req-crates AC-2.2, AC-2.3, AC-4.1, AC-7.2; DEC-155(7)).
 // changed reports whether the task's crate changed.
-func (m *memory) moveTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
+func (m *memory) moveTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, false, err
 	}
@@ -371,13 +388,22 @@ func (m *memory) moveTaskCrate(ctx context.Context, taskID, crateID string) (cor
 	left := task.TaskCrateID()
 	changed := left != crateID
 	if changed {
+		payload := TaskCrateMovePayload{TaskID: taskID, CrateID: crateID, LeftCrateID: left}
 		if crateID == "" {
 			task.Crate = nil
 		} else {
 			task.Crate = &core.TaskCrate{ID: crateID}
+			crate := m.crates[memoryScopedKey{workspace: task.Workspace, id: crateID}]
+			if crate.Branch != nil {
+				if next, ok := CrateBaseRetarget(task, nil, *crate.Branch, repoBases, true); ok {
+					payload.PreviousBaseBranch = task.BaseBranch
+					payload.BaseBranch = next
+					task.BaseBranch = next
+				}
+			}
 		}
 		m.tasks[taskID] = task
-		m.appendEventLocked(ctx, TaskCrateMoveEvent(taskID, crateID, left, CrateTime(time.Now())))
+		m.appendEventLocked(ctx, TaskCrateMoveEventPayload(payload, CrateTime(time.Now())))
 	}
 	if lifecycle, exists := m.github[task.ID]; exists {
 		copy := lifecycle

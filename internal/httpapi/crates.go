@@ -218,8 +218,17 @@ func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 			writeCrateError(w, r, err)
 			return
 		}
-		if s.refuseCrateBaseBranch(w, r, patch.Branch) {
-			return
+		if patch.Branch != nil {
+			baseBranches, repoBases, basesErr := s.crateBranchBases(r.Context())
+			if basesErr != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+				return
+			}
+			if err := store.CheckCrateBranchNotBase(patch.Branch, baseBranches); err != nil {
+				writeCrateError(w, r, err)
+				return
+			}
+			patch.RepoBases = repoBases
 		}
 	}
 	if ids, present, err := crateStringListField(fields, "requirement_ids"); err != nil {
@@ -459,9 +468,14 @@ func (s *Server) setTaskCrate(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, err)
 		return
 	}
+	_, bases, basesErr := s.crateBranchBases(r.Context())
+	if basesErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+		return
+	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	task, changed, err := backend.JoinTaskCrate(r.Context(), chi.URLParam(r, "id"), *crateID)
+	task, changed, err := backend.JoinTaskCrate(r.Context(), chi.URLParam(r, "id"), *crateID, bases)
 	// Only a committed write that changed the task's crate starts the
 	// background briefing, and it starts for the crate that write set: the
 	// normalized request destination, which changed proves was written. The
@@ -574,19 +588,35 @@ func crateStringListField(fields map[string]json.RawMessage, name string) ([]str
 	return values, true, nil
 }
 
-func (s *Server) crateBaseBranches(ctx context.Context) ([]string, error) {
+// crateBranchBases reads the workspace configuration once and returns both
+// the repository base branch names (for branch refusal) and the per-repository
+// base map (for member retargeting and join). With no configuration provider,
+// base refusal still checks "main" and each name in s.Repos maps to "main",
+// matching the intake default at task_intake.go:184. A config read failure is
+// returned so the caller can refuse with 503 before any write (req-crates
+// AC-7.2; component-crates invariant 40; DEC-155(7)).
+func (s *Server) crateBranchBases(ctx context.Context) ([]string, map[string]string, error) {
 	if s.ConfigProvider == nil {
-		return []string{"main"}, nil
+		bases := make(map[string]string, len(s.Repos))
+		for _, name := range s.Repos {
+			bases[name] = "main"
+		}
+		return []string{"main"}, bases, nil
 	}
 	cfg, err := s.ConfigProvider(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	bases := make([]string, 0, len(cfg.Repos))
+	if cfg == nil {
+		return nil, nil, errors.New("workspace configuration is unavailable")
+	}
+	baseBranches := make([]string, 0, len(cfg.Repos))
+	repoBases := make(map[string]string, len(cfg.Repos))
 	for _, repo := range cfg.Repos {
-		bases = append(bases, repo.Base)
+		baseBranches = append(baseBranches, repo.Base)
+		repoBases[repo.Name] = repo.Base
 	}
-	return bases, nil
+	return baseBranches, repoBases, nil
 }
 
 // crateAutoBranch reads the workspace configuration once for a create that
@@ -617,7 +647,7 @@ func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, b
 	if branch == nil {
 		return false
 	}
-	bases, err := s.crateBaseBranches(r.Context())
+	bases, _, err := s.crateBranchBases(r.Context())
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
 		return true
@@ -630,7 +660,9 @@ func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, b
 }
 
 // writeCrateError maps the crate refusals to the codes component-crates
-// lists. Any other failure answers 500 through writeStoreFailure (DEC-105).
+// lists. store.ErrRetryable answers 503 retryable with Retry-After, the
+// same as writeReplyLinkError (component-persistence invariant 8). Any
+// other failure answers 500 through writeStoreFailure (DEC-105).
 func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 	var field *store.CrateFieldError
 	var notFound *store.CrateNotFoundError
@@ -638,6 +670,9 @@ func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 	var reference *store.TaskContextReferenceError
 	var archived *store.RequirementArchivedError
 	switch {
+	case errors.Is(err, store.ErrRetryable):
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": storeRetryableMessage})
 	case errors.As(err, &field):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_crate", "field": field.Field, "message": field.Message})
 	case errors.As(err, &reference):
