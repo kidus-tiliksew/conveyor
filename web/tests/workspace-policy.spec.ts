@@ -57,11 +57,36 @@ async function mockAPIs(page: Page, reject = false, served: typeof document = do
   return Object.assign(() => submitted, { workerRequests: () => workerRequests })
 }
 
+// The page opens on General, so a test of a Policy control opens that tab
+// first, including after each reload.
+async function openPolicyTab(page: Page) {
+  const policy = page.getByRole('tab', { name: 'Policy' })
+  await policy.click()
+  await expect(policy).toHaveAttribute('aria-selected', 'true')
+}
+
+// component-web-dashboard, Workspace page: the selected tab is page state.
+// Every navigation opens on General, whatever `tab` query value the address
+// carries, and choosing another tab never writes the address.
+test('the workspace page opens on General for every address and never writes the tab', async ({ page }) => {
+  await mockAPIs(page)
+  for (const address of ['/w/demo/workspace', '/w/demo/workspace?tab=workers', '/w/demo/workspace?tab=policy']) {
+    await page.goto(address)
+    await expect(page.getByRole('tab', { name: 'General' })).toHaveAttribute('aria-selected', 'true')
+    await expect(page.getByRole('tab', { name: 'Policy' })).toHaveAttribute('aria-selected', 'false')
+    const search = new URL(address, 'http://localhost').search
+    expect(new URL(page.url()).search).toBe(search)
+    await openPolicyTab(page)
+    expect(new URL(page.url()).search).toBe(search)
+  }
+})
+
 test('workspace edits policy only and sends no retired execution detail', async ({ page }) => {
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
 
   await expect(page.getByRole('tab', { name: 'Policy' })).toBeVisible()
+  await openPolicyTab(page)
   await expect(page.getByRole('tab', { name: /Harness|Execution/ })).toHaveCount(0)
   await expect(page.getByText('Pipeline policy')).toBeVisible()
   await expect(page.getByLabel('Review seats')).toHaveValue('2')
@@ -83,6 +108,7 @@ test('workspace edits policy only and sends no retired execution detail', async 
 test('distinct seat models is off by default and submits when enabled', async ({ page }) => {
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
 
   const distinct = page.getByRole('switch', { name: 'Distinct seat models' })
   await expect(distinct).not.toBeChecked()
@@ -105,6 +131,7 @@ test('the default plan state select shows the served value and saves only defaul
     execution: { ...document.execution, default_plan_state: 'not_required' },
   })
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
 
   await expect(page.getByRole('switch', { name: 'Plan approval' })).toHaveCount(0)
   await expect(page.getByText('Pause for plan approval')).toHaveCount(0)
@@ -127,6 +154,7 @@ test('a save after an unrelated edit keeps the served default plan state and sen
 }) => {
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
   await expect(page.getByRole('combobox', { name: 'Default plan state' })).toHaveValue('needed')
   await page.getByLabel('Review seats').fill('3')
   await page.getByRole('button', { name: 'Save changes' }).click()
@@ -139,6 +167,7 @@ test('a save after an unrelated edit keeps the served default plan state and sen
 test('workspace surfaces named policy rejections verbatim', async ({ page }) => {
   await mockAPIs(page, true)
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
   await page.getByLabel('Review stage timeout').fill('0s')
   await page.getByRole('button', { name: 'Save changes' }).click()
   await expect(page.getByText('stage_timeouts.review: stage_timeouts.review must be positive')).toBeVisible()
@@ -183,6 +212,7 @@ async function mockReviewScopeAPIs(
 test('changed review scope settings save and read back after a reload', async ({ page }) => {
   const saved = await mockReviewScopeAPIs(page, document)
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
 
   await page.getByRole('combobox', { name: 'Later review rounds' }).selectOption('delta')
   await page.getByRole('combobox', { name: 'Refresh review' }).selectOption('full')
@@ -192,6 +222,7 @@ test('changed review scope settings save and read back after a reload', async ({
   expect(saved()[0]).toMatchObject({ later_round_review: 'delta', refresh_review: 'full' })
 
   await page.reload()
+  await openPolicyTab(page)
   await expect(page.getByRole('combobox', { name: 'Later review rounds' })).toHaveValue('delta')
   await expect(page.getByRole('combobox', { name: 'Refresh review' })).toHaveValue('full')
   await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
@@ -205,6 +236,7 @@ const servedInterval = { ...document, execution: { ...document.execution, progre
 test('the progress report interval shows the served value and saves under its key', async ({ page }) => {
   const saved = await mockReviewScopeAPIs(page, servedInterval)
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
 
   const interval = page.getByRole('textbox', { name: 'Progress report interval' })
   await expect(interval).toHaveValue('10m')
@@ -220,6 +252,7 @@ test('the progress report interval shows the served value and saves under its ke
   })
 
   await page.reload()
+  await openPolicyTab(page)
   await expect(page.getByRole('textbox', { name: 'Progress report interval' })).toHaveValue('5m')
 
   await page.getByRole('textbox', { name: 'Progress report interval' }).fill('0')
@@ -235,6 +268,7 @@ test('a refused progress report interval shows as a field error on the Policy ta
     message,
   })
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
 
   const interval = page.getByRole('textbox', { name: 'Progress report interval' })
   await interval.fill('2h')
@@ -251,6 +285,7 @@ test('a refused progress report interval shows as a field error on the Policy ta
 test('turning the risk policy on saves the chosen mode and every edited tier value', async ({ page }) => {
   const submitted = await mockAPIs(page)
   await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
   const mode = page.getByLabel('Risk mode')
   await expect(mode).toHaveValue('off')
   await mode.selectOption('enforce')
@@ -342,8 +377,8 @@ test('the General tab saves auto_crate_branch, shows its refusal, and the summar
 })
 
 // The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory
-// outside the checkout to save the General tab with the Crates card at 375 px
-// and at a desktop width.
+// outside the checkout to save the page as it opens on General, and the
+// General tab with the Crates card, at 375 px and at a desktop width.
 test('workspace General tab screenshots', async ({ page }) => {
   const shots = process.env.CONVEYOR_SCREENSHOT_DIR
   test.skip(!shots, 'CONVEYOR_SCREENSHOT_DIR is not set')
@@ -351,7 +386,9 @@ test('workspace General tab screenshots', async ({ page }) => {
   for (const width of [375, 1280]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/w/demo/workspace')
-    await page.getByRole('tab', { name: /General/ }).click()
+    await expect(page.getByRole('tab', { name: 'General' })).toHaveAttribute('aria-selected', 'true')
+    await page.evaluate(() => document.fonts.ready)
+    await page.screenshot({ path: `${shots}/workspace-opens-general-${width}.png` })
     // The card's last line, so the whole Crates card is in view.
     await page.getByText('Existing crates keep their branch.').scrollIntoViewIfNeeded()
     await page.evaluate(() => document.fonts.ready)

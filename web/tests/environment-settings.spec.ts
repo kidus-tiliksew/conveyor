@@ -21,9 +21,11 @@ const configDocument = {
   stage_timeouts: { spec: '30m', implement: '4h', review: '1h' },
   review: { seats: [{}] },
   execution: { default_plan_state: 'needed', merge_approval: true },
+  // Each repository carries the url that WorkspaceConfigRepo requires, so the
+  // General tab, where the Workspace page opens, renders it.
   repos: [
-    { name: 'conveyor', github: 'acme/conveyor', base: 'main' },
-    { name: 'web-app', github: 'acme/web-app', base: 'main' },
+    { name: 'conveyor', url: 'https://github.com/acme/conveyor.git', github: 'acme/conveyor', base: 'main' },
+    { name: 'web-app', url: 'https://github.com/acme/web-app.git', github: 'acme/web-app', base: 'main' },
   ],
   monitor: { enabled: false, repositories: [], poll_interval: '1m', startup_window: '24h' },
 }
