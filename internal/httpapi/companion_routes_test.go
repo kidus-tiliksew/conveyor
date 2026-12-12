@@ -366,6 +366,11 @@ func TestCompanionInvalidUTF8RefusedBeforeDecoding(t *testing.T) {
 		{http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"ok","webhook_url":"https://hooks.example.test/\ud800"}`, "webhook_url"},
 		{http.MethodPatch, "/v1/workspaces/alpha/companions/" + id, "{\"name\":\"\xc3\x28\"}", "request"},
 		{http.MethodPatch, "/v1/workspaces/alpha/companions/" + id, `{"name":"\udc00"}`, "name"},
+		// An escaped backslash before "ufffd" is text, not an escape, so
+		// it cannot mask the lone surrogate after it.
+		{http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"\\ufffd\ud800"}`, "name"},
+		{http.MethodPatch, "/v1/workspaces/alpha/companions/" + id, `{"name":"\\ufffd\ud800"}`, "name"},
+		{http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"high then text \ud83dx"}`, "name"},
 	} {
 		response := h.do(h.operator(), c.method, c.path, c.body)
 		if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), `"validation_failed"`) || !strings.Contains(response.Body.String(), `"field":"`+c.field+`"`) {
@@ -383,6 +388,7 @@ func TestCompanionInvalidUTF8RefusedBeforeDecoding(t *testing.T) {
 		"{\"agents\":[{\"handle\":\"bad\",\"display_name\":\"Bad\",\"role_summary\":\"\xfe\xff\",\"is_admin\":false}]}",
 		`{"agents":[{"handle":"bad","display_name":"\ud83d","role_summary":"","is_admin":false}]}`,
 		`{"agents":[{"handle":"bad","display_name":"Bad","role_summary":"\udfff","is_admin":false}]}`,
+		`{"agents":[{"handle":"bad","display_name":"\\ufffd\ud800","role_summary":"","is_admin":false}]}`,
 	} {
 		h.wantError(http.StatusUnprocessableEntity, "validation_failed", token, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", body)
 	}
@@ -394,5 +400,37 @@ func TestCompanionInvalidUTF8RefusedBeforeDecoding(t *testing.T) {
 	// client sends itself all pass.
 	h.create(`{"name":"` + strings.Repeat("界", 120) + `"}`)
 	h.create(`{"name":"emoji 😀 and �"}`)
+	h.create(`{"name":"escaped \ud83d\ude00 pair, escaped \ufffd, and text \\ufffd"}`)
 	h.want(http.StatusOK, token, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", `{"agents":[{"handle":"wide","display_name":"`+strings.Repeat("é", 120)+`","role_summary":"`+strings.Repeat("界", 1000)+`","is_admin":false}]}`)
+}
+
+// TestPairedEscapes covers the escape rule on raw JSON values: a lone or
+// reversed surrogate escape is refused, wherever it sits, and an escaped
+// backslash never starts an escape.
+func TestPairedEscapes(t *testing.T) {
+	for _, c := range []struct {
+		raw  string
+		want bool
+	}{
+		{`"plain"`, true},
+		{`"\ufffd"`, true},
+		{"\"\uFFFD\"", true},
+		{`"\ud83d\ude00"`, true},
+		{`"\uD83D\uDE00"`, true},
+		{`"\\ufffd"`, true},
+		{`"\\ud800"`, true},
+		{`"\\\\\ud83d\ude00"`, true},
+		{`["a","\u00e9"]`, true},
+		{`"\ud800"`, false},
+		{`"\udfff"`, false},
+		{`"\\ufffd\ud800"`, false},
+		{`"\ud83dx"`, false},
+		{`"\ud83d\u0041"`, false},
+		{`"\ude00\ud83d"`, false},
+		{`["ok","\udc00"]`, false},
+	} {
+		if got := pairedEscapes(json.RawMessage(c.raw)); got != c.want {
+			t.Errorf("pairedEscapes(%s) = %v, want %v", c.raw, got, c.want)
+		}
+	}
 }

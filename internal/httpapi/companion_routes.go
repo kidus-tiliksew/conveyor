@@ -102,17 +102,67 @@ func isJSONNull(raw json.RawMessage) bool { return string(bytes.TrimSpace(raw)) 
 // invalidTextMessage explains a refusal of text that is not valid UTF-8.
 const invalidTextMessage = "the text must be valid UTF-8 without unpaired surrogate escapes"
 
-// replacedText reports whether decoding raw substituted U+FFFD for text the
-// client did not send as U+FFFD: an unpaired surrogate escape such as
-// \ud800, which encoding/json decodes to U+FFFD. A U+FFFD the client sent,
-// literally or as the escape \ufffd, is kept.
-func replacedText(raw json.RawMessage, decoded ...string) bool {
-	got := 0
-	for _, value := range decoded {
-		got += strings.Count(value, "\uFFFD")
+// pairedEscapes reports whether every \u escape in the raw JSON value names
+// a Unicode scalar value: a high-surrogate escape must be followed at once
+// by a low-surrogate escape, and a low-surrogate escape must not stand
+// alone. Every other escape is skipped whole, so an escaped backslash never
+// starts an escape. JSON decoding would replace an unpaired surrogate with
+// U+FFFD; this check refuses it instead of counting replacement characters
+// (approved plan, Validation and encryption: "Reject invalid UTF-8 rather
+// than count replacement characters"). Literal and escaped U+FFFD stay
+// valid.
+func pairedEscapes(raw json.RawMessage) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		code, ok := escapeCode(raw, i)
+		if !ok {
+			return false
+		}
+		i += 5
+		switch {
+		case code >= 0xDC00 && code <= 0xDFFF:
+			return false
+		case code >= 0xD800 && code <= 0xDBFF:
+			low, ok := escapeCode(raw, i+1)
+			if !ok || low < 0xDC00 || low > 0xDFFF {
+				return false
+			}
+			i += 6
+		}
 	}
-	sent := strings.Count(string(raw), "\uFFFD") + strings.Count(strings.ToLower(string(raw)), `\ufffd`)
-	return got > sent
+	return true
+}
+
+// escapeCode reads the \uXXXX escape that starts at raw[at].
+func escapeCode(raw []byte, at int) (rune, bool) {
+	if at+6 > len(raw) || raw[at] != '\\' || raw[at+1] != 'u' {
+		return 0, false
+	}
+	var code rune
+	for _, c := range raw[at+2 : at+6] {
+		var digit byte
+		switch {
+		case c >= '0' && c <= '9':
+			digit = c - '0'
+		case c >= 'a' && c <= 'f':
+			digit = c - 'a' + 10
+		case c >= 'A' && c <= 'F':
+			digit = c - 'A' + 10
+		default:
+			return 0, false
+		}
+		code = code<<4 | rune(digit)
+	}
+	return code, true
 }
 
 func companionString(object map[string]json.RawMessage, field string) (string, bool, error) {
@@ -124,7 +174,7 @@ func companionString(object map[string]json.RawMessage, field string) (string, b
 	if isJSONNull(raw) || json.Unmarshal(raw, &value) != nil {
 		return "", true, &companions.FieldError{Field: field, Message: "the field must be a string"}
 	}
-	if replacedText(raw, value) {
+	if !pairedEscapes(raw) {
 		return "", true, &companions.FieldError{Field: field, Message: invalidTextMessage}
 	}
 	return value, true, nil
@@ -139,7 +189,7 @@ func companionStrings(object map[string]json.RawMessage, field string) ([]string
 	if isJSONNull(raw) || json.Unmarshal(raw, &values) != nil {
 		return nil, true, &companions.FieldError{Field: field, Message: "the field must be an array of strings"}
 	}
-	if replacedText(raw, values...) {
+	if !pairedEscapes(raw) {
 		return nil, true, &companions.FieldError{Field: field, Message: invalidTextMessage}
 	}
 	if values == nil {
@@ -161,7 +211,7 @@ func companionWebhookURL(object map[string]json.RawMessage) (string, bool, error
 	if json.Unmarshal(raw, &value) != nil {
 		return "", true, &companions.FieldError{Field: "webhook_url", Message: "the field must be a string or null"}
 	}
-	if replacedText(raw, value) {
+	if !pairedEscapes(raw) {
 		return "", true, &companions.FieldError{Field: "webhook_url", Message: invalidTextMessage}
 	}
 	return value, true, nil
