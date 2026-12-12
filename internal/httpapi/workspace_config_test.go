@@ -650,6 +650,114 @@ func TestWorkspaceConfigAutoCrateBranchRoundTripAndRefusal(t *testing.T) {
 	}
 }
 
+// PUT /v1/workspace/config checks auto_crate_branch in every key spelling
+// encoding/json accepts, for both the document wrapper and the member, and in
+// every repeat of the key. Any null or non-boolean value answers 422
+// validation_failed naming auto_crate_branch and saves nothing. An
+// alternate-cased true is taken as the decoder takes it (req-crates AC-7.5;
+// component-runtime).
+func TestWorkspaceConfigAutoCrateBranchKeySpellings(t *testing.T) {
+	base, err := json.Marshal(contextualWorkspaceDocument())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(base, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "auto_crate_branch")
+	stripped, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	documentWith := func(members string) string {
+		return strings.TrimSuffix(string(stripped), "}") + "," + members + "}"
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"uppercase null", `{"document":` + documentWith(`"AUTO_CRATE_BRANCH":null`) + `}`, http.StatusUnprocessableEntity},
+		{"mixed-case string", `{"document":` + documentWith(`"Auto_Crate_Branch":"yes"`) + `}`, http.StatusUnprocessableEntity},
+		{"uppercase number", `{"document":` + documentWith(`"AUTO_CRATE_BRANCH":1`) + `}`, http.StatusUnprocessableEntity},
+		{"Document wrapper with null", `{"Document":` + documentWith(`"auto_crate_branch":null`) + `}`, http.StatusUnprocessableEntity},
+		{"canonical true repeated with uppercase null", `{"document":` + documentWith(`"auto_crate_branch":true,"AUTO_CRATE_BRANCH":null`) + `}`, http.StatusUnprocessableEntity},
+		{"uppercase true", `{"document":` + documentWith(`"AUTO_CRATE_BRANCH":true`) + `}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &fakeWorkspaceConfigStore{record: config.VersionedDocument{Document: contextualWorkspaceDocument(), Version: 1}}
+			s := NewServer(store.NewMemory())
+			s.BearerToken = "token"
+			s.Deployment = &config.Config{Workspace: "demo", Database: config.Database{Backend: "memory"}}
+			s.ConfigStore = backend
+			request := httptest.NewRequest(http.MethodPut, "/v1/workspace/config", strings.NewReader(tc.body))
+			request.Header.Set("Authorization", "Bearer token")
+			request.Header.Set("If-Match", "1")
+			result := httptest.NewRecorder()
+			s.Handler().ServeHTTP(result, request)
+			if tc.want == http.StatusOK {
+				if result.Code != http.StatusOK || backend.updates != 1 || !backend.record.Document.AutoCrateBranch {
+					t.Fatalf("status=%d updates=%d stored=%v body=%s", result.Code, backend.updates, backend.record.Document.AutoCrateBranch, result.Body)
+				}
+				return
+			}
+			if result.Code != tc.want || backend.updates != 0 || backend.record.Version != 1 || backend.record.Document.AutoCrateBranch ||
+				!strings.Contains(result.Body.String(), `"error":"validation_failed"`) || !strings.Contains(result.Body.String(), `"field":"auto_crate_branch"`) {
+				t.Fatalf("status=%d updates=%d version=%d body=%s", result.Code, backend.updates, backend.record.Version, result.Body)
+			}
+		})
+	}
+}
+
+// POST /v1/workspaces checks auto_crate_branch in every key spelling and
+// repeat that encoding/json accepts. Any null or non-boolean value answers
+// 422 validation_failed naming auto_crate_branch and creates no workspace. An
+// alternate-cased true is stored as true (req-crates AC-7.5;
+// component-runtime invariant 18).
+func TestCreateWorkspaceAutoCrateBranchKeySpellings(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"uppercase null", `{"id":"engineering","name":"Engineering","document":{"AUTO_CRATE_BRANCH":null}}`, http.StatusUnprocessableEntity},
+		{"mixed-case string", `{"id":"engineering","name":"Engineering","document":{"Auto_Crate_Branch":"yes"}}`, http.StatusUnprocessableEntity},
+		{"uppercase number", `{"id":"engineering","name":"Engineering","document":{"AUTO_CRATE_BRANCH":1}}`, http.StatusUnprocessableEntity},
+		{"Document wrapper with null", `{"id":"engineering","name":"Engineering","Document":{"auto_crate_branch":null}}`, http.StatusUnprocessableEntity},
+		{"canonical true repeated with uppercase null", `{"id":"engineering","name":"Engineering","document":{"auto_crate_branch":true,"AUTO_CRATE_BRANCH":null}}`, http.StatusUnprocessableEntity},
+		{"uppercase true", `{"id":"engineering","name":"Engineering","document":{"AUTO_CRATE_BRANCH":true}}`, http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control := &fakeWorkspaceControl{}
+			create := NewServer(store.NewMemory())
+			create.Workspaces, create.Deployment, create.BearerToken = control, legacyExecutorDeployment(), "token"
+			create.Memberships = localOperatorInstanceAdmin()
+			request := httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(tc.body))
+			request.Header.Set("Authorization", "Bearer token")
+			result := httptest.NewRecorder()
+			create.Handler().ServeHTTP(result, request)
+			if tc.want == http.StatusCreated {
+				if result.Code != http.StatusCreated || control.created == nil || !control.created.AutoCrateBranch {
+					t.Fatalf("status=%d created=%v body=%s", result.Code, control.created != nil, result.Body)
+				}
+				return
+			}
+			var refusal struct {
+				Error  string             `json:"error"`
+				Fields []configFieldError `json:"fields"`
+			}
+			if err := json.Unmarshal(result.Body.Bytes(), &refusal); err != nil {
+				t.Fatalf("decode refusal %s: %v", result.Body, err)
+			}
+			if result.Code != tc.want || control.created != nil || len(control.items) != 0 || refusal.Error != "validation_failed" ||
+				len(refusal.Fields) != 1 || refusal.Fields[0].Field != "auto_crate_branch" {
+				t.Fatalf("status=%d created=%v refusal=%+v", result.Code, control.created != nil, refusal)
+			}
+		})
+	}
+}
+
 // POST /v1/workspaces takes auto_crate_branch like every other workspace
 // document member except issue_publication. It copies true or false into the
 // created configuration, keeps an omitted key false, and refuses a string, a
