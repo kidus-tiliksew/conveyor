@@ -69,6 +69,7 @@ const TAB_SLICES: Record<Exclude<TabId, 'members' | 'environments'>, (document: 
     document.repos,
     document.monitor,
     document.issue_publication?.enabled ?? false,
+    document.auto_crate_branch ?? false,
   ],
   policy: (document) => {
     const { verify_stage: _verify, ...execution } = document.execution
@@ -86,7 +87,7 @@ const TAB_SLICES: Record<Exclude<TabId, 'members' | 'environments'>, (document: 
 }
 
 function tabForField(field: string): TabId {
-  if (/^(work_order_queue_timeout|repos|monitor|issue_publication)/.test(field)) return 'general'
+  if (/^(work_order_queue_timeout|repos|monitor|issue_publication|auto_crate_branch)/.test(field)) return 'general'
   if (/^execution\.verify_stage/.test(field)) return 'verification'
   return 'policy'
 }
@@ -559,6 +560,31 @@ function GeneralTab({
             Publish GitHub issues for approved plans. Only plans approved after this is turned on get an issue. Turning
             it off creates no further issues and leaves published ones unchanged.
           </p>
+        </CardContent>
+      </Card>
+      {/* Off by default (req-crates AC-7.7; component-web-dashboard
+          invariant 33; DEC-164). */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Crates</CardTitle>
+          <Switch
+            aria-label="Auto-generate crate branch"
+            checked={draft.auto_crate_branch ?? false}
+            onChange={(enabled) => update({ auto_crate_branch: enabled })}
+          />
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <p className="text-xs leading-5 text-muted">
+            New crates without a branch get a crate/* branch. You can change or clear it. Existing crates keep their
+            branch.
+          </p>
+          {errors
+            .filter((error) => error.field === 'auto_crate_branch' || error.field.startsWith('auto_crate_branch.'))
+            .map((error) => (
+              <p key={error.field} role="alert" className="text-xs text-failure">
+                {error.message}
+              </p>
+            ))}
         </CardContent>
       </Card>
     </div>
@@ -1068,6 +1094,12 @@ function ReadOnly({
           {configuration && (
             <p className="mt-2 text-sm text-muted">
               Risk mode: <span className="font-medium text-foreground">{configuration.risk_policy?.mode ?? 'off'}</span>
+            </p>
+          )}
+          {configuration && (
+            <p className="mt-2 text-sm text-muted">
+              Automatic crate branches:{' '}
+              <span className="font-medium text-foreground">{configuration.auto_crate_branch ? 'on' : 'off'}</span>
             </p>
           )}
         </CardContent>

@@ -1660,6 +1660,9 @@ export interface WorkspaceConfigDocument {
   // Off unless set; Conveyor deletes a task branch on GitHub after its merge
   // when true (req-crates AC-8.1; DEC-155(8)).
   delete_merged_task_branch?: boolean
+  // Off unless set; a new crate created without a branch gets a generated
+  // crate/* branch when true (req-crates AC-7.5, AC-7.7; DEC-164).
+  auto_crate_branch?: boolean
   // Absent when the workspace has no risk policy; absent reads as off.
   risk_policy?: RiskPolicySettings
 }
