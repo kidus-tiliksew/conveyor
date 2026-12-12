@@ -107,7 +107,7 @@ func TestCrateMigrationIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	joined, err := st.SetTaskCrate(ctx, legacyID, crate.ID)
+	joined, err := st.SetTaskCrate(ctx, legacyID, crate.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

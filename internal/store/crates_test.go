@@ -2,8 +2,11 @@ package store
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 // The generated crate branch follows the slug rule of component-crates
@@ -93,6 +96,67 @@ func TestResolveAutoCrateBranchValidatesTheResult(t *testing.T) {
 		var field *CrateFieldError
 		if !errors.As(err, &field) || field.Field != "branch" {
 			t.Fatalf("err = %v, want a branch field error", err)
+		}
+	}
+}
+
+func TestCrateBaseRetarget(t *testing.T) {
+	previous := "feature/wave"
+	repoBases := map[string]string{"conveyor": "main"}
+	open := core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "main", State: core.TaskQueued}
+	for _, test := range []struct {
+		name      string
+		task      core.Task
+		previous  *string
+		newBranch string
+		bases     map[string]string
+		onJoin    bool
+		want      string
+		ok        bool
+	}{
+		{name: "edit repo base", task: open, previous: &previous, newBranch: "feature/other", bases: repoBases, want: "feature/other", ok: true},
+		{name: "edit previous crate branch", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "feature/wave", State: core.TaskQueued}, previous: &previous, newBranch: "feature/other", bases: repoBases, want: "feature/other", ok: true},
+		{name: "edit other base", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "develop", State: core.TaskQueued}, previous: &previous, newBranch: "feature/other", bases: repoBases},
+		{name: "edit merged", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "main", State: core.TaskMerged}, previous: &previous, newBranch: "feature/other", bases: repoBases},
+		{name: "edit closed", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "main", State: core.TaskClosed}, previous: &previous, newBranch: "feature/other", bases: repoBases},
+		{name: "join repo base", task: open, previous: &previous, newBranch: "feature/wave", bases: repoBases, onJoin: true, want: "feature/wave", ok: true},
+		{name: "join previous crate branch", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "feature/wave", State: core.TaskQueued}, previous: &previous, newBranch: "feature/other", bases: repoBases, onJoin: true},
+		{name: "join other base", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "develop", State: core.TaskQueued}, previous: &previous, newBranch: "feature/wave", bases: repoBases, onJoin: true},
+		{name: "missing repo edit previous", task: core.Task{ID: "t1", Repo: "other", BaseBranch: "feature/wave", State: core.TaskQueued}, previous: &previous, newBranch: "feature/other", bases: repoBases, want: "feature/other", ok: true},
+		{name: "missing repo join", task: core.Task{ID: "t1", Repo: "other", BaseBranch: "main", State: core.TaskQueued}, previous: &previous, newBranch: "feature/wave", bases: repoBases, onJoin: true},
+		{name: "nil bases edit previous", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "feature/wave", State: core.TaskQueued}, previous: &previous, newBranch: "feature/other", want: "feature/other", ok: true},
+		{name: "empty new branch", task: open, previous: &previous, bases: repoBases},
+		{name: "already on new branch", task: core.Task{ID: "t1", Repo: "conveyor", BaseBranch: "feature/other", State: core.TaskQueued}, previous: &previous, newBranch: "feature/other", bases: repoBases},
+	} {
+		got, ok := CrateBaseRetarget(test.task, test.previous, test.newBranch, test.bases, test.onJoin)
+		if got != test.want || ok != test.ok {
+			t.Errorf("%s: got (%q, %t), want (%q, %t)", test.name, got, ok, test.want, test.ok)
+		}
+	}
+}
+
+func TestChildFirstOrder(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		ids      []string
+		parentOf map[string]string
+		want     []string
+	}{
+		{name: "empty"},
+		{name: "no parents sorts by id", ids: []string{"b", "a"}, parentOf: map[string]string{}, want: []string{"a", "b"}},
+		{name: "child before parent even when parent id is smaller", ids: []string{"child", "parent"}, parentOf: map[string]string{"child": "parent"}, want: []string{"child", "parent"}},
+		{name: "deeper child first", ids: []string{"parent", "child", "grand"}, parentOf: map[string]string{"child": "parent", "grand": "child"}, want: []string{"grand", "child", "parent"}},
+		{name: "ancestor outside ids still counts", ids: []string{"uncle", "child"}, parentOf: map[string]string{"child": "mid", "mid": "root", "uncle": "root"}, want: []string{"child", "uncle"}},
+		{name: "equal depth sorts by id", ids: []string{"b", "a"}, parentOf: map[string]string{"a": "root", "b": "root"}, want: []string{"a", "b"}},
+		{name: "cycle does not loop", ids: []string{"a"}, parentOf: map[string]string{"a": "a"}, want: []string{"a"}},
+		{name: "nil parent map sorts by id", ids: []string{"b", "a"}, want: []string{"a", "b"}},
+	} {
+		got := ChildFirstOrder(test.ids, test.parentOf)
+		if !slices.Equal(got, test.want) {
+			t.Errorf("%s: got %v, want %v", test.name, got, test.want)
+		}
+		if len(test.ids) > 0 && slices.Equal(got, test.ids) && !slices.Equal(test.ids, test.want) {
+			t.Errorf("%s: reordered in place", test.name)
 		}
 	}
 }

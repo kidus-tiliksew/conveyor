@@ -1360,7 +1360,7 @@ func runFeedbackReadCrateConcurrent(t *testing.T, x Fixture) {
 	counts := []feedbackReadState{{ids: []string{}, total: 2}, {ids: []string{}, total: 1}}
 	readUntilFinal(t, func() error {
 		for range 20 {
-			if _, err := x.Backend.SetTaskCrate(x.Context, member.ID, crate.ID); err != nil {
+			if _, err := x.Backend.SetTaskCrate(x.Context, member.ID, crate.ID, nil); err != nil {
 				return err
 			}
 			if _, err := x.Backend.ClearTaskCrate(x.Context, member.ID); err != nil {
@@ -1762,10 +1762,10 @@ func runFeedbackReadTaskCrateConcurrent(t *testing.T, x Fixture) {
 	pages := []feedbackReadState{{ids: []string{report.ID}, total: 1, detail: crateB.ID + " Bravo"}, {ids: []string{}, total: 0}}
 	readUntilFinal(t, func() error {
 		for range 20 {
-			if _, err := x.Backend.SetTaskCrate(x.Context, member.ID, crateC.ID); err != nil {
+			if _, err := x.Backend.SetTaskCrate(x.Context, member.ID, crateC.ID, nil); err != nil {
 				return err
 			}
-			if _, err := x.Backend.SetTaskCrate(x.Context, member.ID, crateB.ID); err != nil {
+			if _, err := x.Backend.SetTaskCrate(x.Context, member.ID, crateB.ID, nil); err != nil {
 				return err
 			}
 		}

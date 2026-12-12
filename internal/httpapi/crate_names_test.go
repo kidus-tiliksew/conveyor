@@ -728,7 +728,7 @@ func TestCrateNamedOnReviewRequestChangesAndFollowUp(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.(store.CrateStore).SetTaskCrate(ctx, first.Task.ID, crate.ID); err != nil {
+		if _, err := st.(store.CrateStore).SetTaskCrate(ctx, first.Task.ID, crate.ID, nil); err != nil {
 			t.Fatal(err)
 		}
 		retried := post()

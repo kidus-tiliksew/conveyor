@@ -483,7 +483,7 @@ func runCrateJoinReportsChange(t *testing.T, x Fixture) {
 		{"same crate with spaces", "  " + first.ID + " ", false, 1},
 		{"move", second.ID, true, 2},
 	} {
-		joined, changed, err := x.Backend.JoinTaskCrate(x.Context, task.ID, step.crateID)
+		joined, changed, err := x.Backend.JoinTaskCrate(x.Context, task.ID, step.crateID, nil)
 		requireOK(t, err)
 		if changed != step.changed || joined.TaskCrateID() != strings.TrimSpace(step.crateID) {
 			t.Fatalf("%s: changed=%t crate=%q, want changed=%t", step.label, changed, joined.TaskCrateID(), step.changed)
@@ -492,15 +492,15 @@ func runCrateJoinReportsChange(t *testing.T, x Fixture) {
 			t.Fatalf("%s: membership events=%d, want %d", step.label, got, step.moves)
 		}
 	}
-	if _, changed, err := x.Backend.JoinTaskCrate(x.Context, task.ID, shut.ID); err == nil || changed {
+	if _, changed, err := x.Backend.JoinTaskCrate(x.Context, task.ID, shut.ID, nil); err == nil || changed {
 		t.Fatalf("closed crate join changed=%t err=%v, want a refusal", changed, err)
 	}
-	if _, changed, err := x.Backend.JoinTaskCrate(x.Context, "missing-task", first.ID); !errors.Is(err, store.ErrNotFound) || changed {
+	if _, changed, err := x.Backend.JoinTaskCrate(x.Context, "missing-task", first.ID, nil); !errors.Is(err, store.ErrNotFound) || changed {
 		t.Fatalf("missing task join changed=%t err=%v", changed, err)
 	}
 	_, err = x.Backend.ClearTaskCrate(x.Context, task.ID)
 	requireOK(t, err)
-	if _, changed, err := x.Backend.JoinTaskCrate(x.Context, task.ID, first.ID); err != nil || !changed {
+	if _, changed, err := x.Backend.JoinTaskCrate(x.Context, task.ID, first.ID, nil); err != nil || !changed {
 		t.Fatalf("rejoin after leaving changed=%t err=%v", changed, err)
 	}
 }

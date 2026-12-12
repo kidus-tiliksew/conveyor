@@ -4,15 +4,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
 )
 
 type taskContextReadErrorStore struct{ store.Store }
+
+type countingRoundTripper struct {
+	n atomic.Int32
+}
+
+func (c *countingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	c.n.Add(1)
+	return nil, errors.New("github must not be called")
+}
 
 func (s taskContextReadErrorStore) ListCompactEvents(context.Context, string) ([]core.Event, error) {
 	return nil, fmt.Errorf("context read unavailable")
@@ -178,35 +191,49 @@ func TestTaskIntakeUsesRepoBaseWhenCrateHasNoBranch(t *testing.T) {
 	}
 }
 
-func TestTaskIntakeKeepsBaseAfterLaterCrateBranchEdit(t *testing.T) {
-	st := store.NewMemory()
-	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-	crates := st.(store.CrateStore)
-	crate, err := crates.CreateCrate(ctx, store.CrateInput{Name: "Wave", Branch: crateText("feature/wave")})
-	if err != nil {
-		t.Fatal(err)
+// A crate branch edit compares each member with its own repository's
+// configured base (api on main, ui on trunk) and makes no GitHub request
+// (req-crates AC-7.2; component-crates invariant 40; DEC-155(7)).
+func TestCrateBranchEditRetargetsMember(t *testing.T) {
+	f := newCrateFixture(t)
+	f.server.Repos = []string{"api", "ui"}
+	transport := &countingRoundTripper{}
+	f.server.GitHubApps = githubtrigger.NewAppClient(&http.Client{Transport: transport}, "https://github.invalid")
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Wave", "branch": "feature/wave"})
+	member := func(repo, base string) core.Task {
+		task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: repo, Title: "Retarget member", Body: "Retarget member.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), PlanState: core.PlanNotRequired, BaseBranch: base}
+		task.Branch = "conveyor/task-" + task.ID
+		task.Crate = &core.TaskCrate{ID: crate.ID}
+		if err := f.store.CreateTask(f.ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		return task
 	}
-	server := NewServer(st)
-	server.Workspace, server.Repos = "demo", []string{"api"}
-	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Frozen base", nil }
-	req := createTaskReq{Body: "frozen crate base", Repo: "api", CrateID: crate.ID}
-	result, err := server.createTaskRecord(ctx, req, "", "mcp")
-	if err != nil {
-		t.Fatal(err)
+	apiOnBase := member("api", "main")
+	uiOnBase := member("ui", "trunk")
+	uiOnMain := member("ui", "main")
+	status, raw := f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+crate.ID, map[string]any{"branch": "feature/other"})
+	if status != http.StatusOK {
+		t.Fatalf("patch status=%d body=%s", status, raw)
 	}
-	if _, err := crates.UpdateCrate(ctx, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("feature/other")}); err != nil {
-		t.Fatal(err)
+	for _, want := range []struct {
+		task core.Task
+		base string
+	}{{apiOnBase, "feature/other"}, {uiOnBase, "feature/other"}, {uiOnMain, "main"}} {
+		got, err := f.store.GetTask(f.ctx, want.task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.BaseBranch != want.base {
+			t.Fatalf("%s member on %q: base branch after crate edit = %q, want %q", want.task.Repo, want.task.BaseBranch, got.BaseBranch, want.base)
+		}
 	}
-	task, err := st.GetTask(ctx, result.Task.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if task.BaseBranch != "feature/wave" {
-		t.Fatalf("base branch after crate edit = %q", task.BaseBranch)
+	if transport.n.Load() != 0 {
+		t.Fatalf("github transport calls=%d, want 0", transport.n.Load())
 	}
 }
 
-func TestTaskIntakeRetryKeepsOriginalBaseAfterCrateBranchChange(t *testing.T) {
+func TestTaskIntakeRetryReturnsRetargetedBaseAfterCrateBranchChange(t *testing.T) {
 	st := store.NewMemory()
 	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
 	crates := st.(store.CrateStore)
@@ -225,11 +252,14 @@ func TestTaskIntakeRetryKeepsOriginalBaseAfterCrateBranchChange(t *testing.T) {
 	if _, err := crates.UpdateCrate(ctx, crate.ID, store.CratePatch{BranchSet: true, Branch: crateText("feature/other")}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := crates.UpdateCrate(ctx, crate.ID, store.CratePatch{BranchSet: true, Branch: nil}); err != nil {
+		t.Fatal(err)
+	}
 	retry, err := server.createTaskRecord(ctx, req, "crate-base-key", "mcp")
 	if err != nil || retry.Created || retry.Task.ID != first.Task.ID {
 		t.Fatalf("retry=%+v err=%v", retry, err)
 	}
-	if retry.Task.BaseBranch != "feature/wave" {
+	if retry.Task.BaseBranch != "feature/other" {
 		t.Fatalf("retry base branch = %q", retry.Task.BaseBranch)
 	}
 }

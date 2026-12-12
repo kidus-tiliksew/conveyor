@@ -32,6 +32,13 @@ func runCrates(t *testing.T, factory Factory) {
 	t.Run("CrateAutoBranchConcurrentSameName", func(t *testing.T) { runCrateAutoBranchRace(t, factory.fresh(t, nil)) })
 	t.Run("CrateAutoBranchAfterBranchWrites", func(t *testing.T) { runCrateAutoBranchAfterWrites(t, factory.fresh(t, nil)) })
 	t.Run("CrateMembership", func(t *testing.T) { runCrateMembership(t, factory.fresh(t, nil)) })
+	t.Run("CrateBaseRetargetEdit", func(t *testing.T) { runCrateBaseRetargetEdit(t, factory.fresh(t, nil)) })
+	t.Run("CrateBaseRetargetJoin", func(t *testing.T) { runCrateBaseRetargetJoin(t, factory.fresh(t, nil)) })
+	t.Run("CrateBaseRetargetRace", func(t *testing.T) { runCrateBaseRetargetRace(t, factory.fresh(t, nil)) })
+	t.Run("CrateBaseRetargetMoveRace", func(t *testing.T) { runCrateBaseRetargetMoveRace(t, factory.fresh(t, nil)) })
+	t.Run("CrateBaseRetargetCrossMoveRace", func(t *testing.T) { runCrateBaseRetargetCrossMoveRace(t, factory.fresh(t, nil)) })
+	t.Run("CrateBaseRetargetChildCreateRace", func(t *testing.T) { runCrateBaseRetargetChildCreateRace(t, factory.fresh(t, nil)) })
+	t.Run("CrateBaseRetargetLeaveRace", func(t *testing.T) { runCrateBaseRetargetLeaveRace(t, factory.fresh(t, nil)) })
 	t.Run("CrateClosedRefusesJoinAndIntake", func(t *testing.T) { runCrateClosed(t, factory.fresh(t, nil)) })
 	t.Run("CrateCloseRacesJoins", func(t *testing.T) { runCrateCloseRace(t, factory.fresh(t, nil)) })
 	t.Run("CrateCountsAndShipped", func(t *testing.T) { runCrateCounts(t, factory.fresh(t, nil)) })
@@ -73,6 +80,18 @@ func crateTask(t *testing.T, x Fixture, state core.TaskState, crateID string) co
 	t.Helper()
 	id := fixtureTaskID()
 	task := core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: "Crate member " + strings.ToUpper(string(state)) + " " + id, Body: "Crate member.", State: state, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	task.Branch = "conveyor/task-" + task.ID
+	if crateID != "" {
+		task.Crate = &core.TaskCrate{ID: crateID}
+	}
+	requireOK(t, x.Backend.CreateTask(x.Context, task))
+	return task
+}
+
+func crateMember(t *testing.T, x Fixture, state core.TaskState, crateID, base string) core.Task {
+	t.Helper()
+	id := fixtureTaskID()
+	task := core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: "Crate member " + id, Body: "Crate member.", State: state, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), BaseBranch: base}
 	task.Branch = "conveyor/task-" + task.ID
 	if crateID != "" {
 		task.Crate = &core.TaskCrate{ID: crateID}
@@ -666,18 +685,18 @@ func runCrateMembership(t *testing.T, x Fixture) {
 	contextBefore, err := store.TaskContextForTask(x.Context, x.Backend, task.ID)
 	requireOK(t, err)
 
-	joined, err := x.Backend.SetTaskCrate(x.Context, task.ID, first.ID)
+	joined, err := x.Backend.SetTaskCrate(x.Context, task.ID, first.ID, nil)
 	requireOK(t, err)
 	if joined.TaskCrateID() != first.ID {
 		t.Fatalf("joined crate = %v", joined.Crate)
 	}
-	moved, err := x.Backend.SetTaskCrate(x.Context, task.ID, second.ID)
+	moved, err := x.Backend.SetTaskCrate(x.Context, task.ID, second.ID, nil)
 	requireOK(t, err)
 	if moved.TaskCrateID() != second.ID {
 		t.Fatalf("moved crate = %v", moved.Crate)
 	}
 	// Joining the crate the task holds changes nothing and records nothing.
-	if _, err := x.Backend.SetTaskCrate(x.Context, task.ID, second.ID); err != nil {
+	if _, err := x.Backend.SetTaskCrate(x.Context, task.ID, second.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	firstRecord, err := x.Backend.GetCrate(x.Context, first.ID)
@@ -730,14 +749,14 @@ func runCrateMembership(t *testing.T, x Fixture) {
 	if !jsonEqual(t, contextAfter, contextBefore) {
 		t.Fatalf("membership changed context: before %+v after %+v", contextBefore, contextAfter)
 	}
-	if _, err := x.Backend.SetTaskCrate(x.Context, "missing-task", first.ID); !errors.Is(err, store.ErrNotFound) {
+	if _, err := x.Backend.SetTaskCrate(x.Context, "missing-task", first.ID, nil); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("join of a missing task err = %v", err)
 	}
 	eventsBefore := len(events)
-	if _, err := x.Backend.SetTaskCrate(x.Context, task.ID, "crate-000000-000000"); !notFoundRefusal(err) {
+	if _, err := x.Backend.SetTaskCrate(x.Context, task.ID, "crate-000000-000000", nil); !notFoundRefusal(err) {
 		t.Fatalf("join of a missing crate err = %v", err)
 	}
-	if _, err := x.Backend.SetTaskCrate(x.Context, task.ID, "   "); !fieldRefusal("crate_id")(err) {
+	if _, err := x.Backend.SetTaskCrate(x.Context, task.ID, "   ", nil); !fieldRefusal("crate_id")(err) {
 		t.Fatalf("join of a blank crate err = %v", err)
 	}
 	if events, err := x.Backend.ListEvents(x.Context, task.ID); err != nil || len(events) != eventsBefore {
@@ -756,7 +775,7 @@ func runCrateClosed(t *testing.T, x Fixture) {
 	_, err = x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{State: &closedState})
 	requireOK(t, err)
 	eventsBefore := taskEventKinds(t, x, outsider.ID)
-	if _, err := x.Backend.SetTaskCrate(x.Context, outsider.ID, crate.ID); !closedRefusal(err) {
+	if _, err := x.Backend.SetTaskCrate(x.Context, outsider.ID, crate.ID, nil); !closedRefusal(err) {
 		t.Fatalf("join of a closed crate err = %v", err)
 	}
 	if after := taskEventKinds(t, x, outsider.ID); !slices.Equal(after, eventsBefore) {
@@ -834,7 +853,7 @@ func runCrateCloseRace(t *testing.T, x Fixture) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			_, joinErrs[i] = x.Backend.SetTaskCrate(x.Context, tasks[i].ID, crate.ID)
+			_, joinErrs[i] = x.Backend.SetTaskCrate(x.Context, tasks[i].ID, crate.ID, nil)
 		}(i)
 		go func(i int) {
 			defer wg.Done()
@@ -886,7 +905,7 @@ func runCrateCloseRace(t *testing.T, x Fixture) {
 		}
 	}
 	late := crateTask(t, x, core.TaskQueued, "")
-	if _, err := x.Backend.SetTaskCrate(x.Context, late.ID, crate.ID); !closedRefusal(err) {
+	if _, err := x.Backend.SetTaskCrate(x.Context, late.ID, crate.ID, nil); !closedRefusal(err) {
 		t.Fatalf("join after the close err = %v", err)
 	}
 }
@@ -1021,7 +1040,7 @@ func runCrateActivity(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	created := crateTask(t, x, core.TaskQueued, crate.ID)
 	joined := crateTask(t, x, core.TaskQueued, "")
-	_, err = x.Backend.SetTaskCrate(x.Context, joined.ID, crate.ID)
+	_, err = x.Backend.SetTaskCrate(x.Context, joined.ID, crate.ID, nil)
 	requireOK(t, err)
 	former := crateTask(t, x, core.TaskQueued, crate.ID)
 	_, err = x.Backend.ClearTaskCrate(x.Context, former.ID)
@@ -1513,7 +1532,7 @@ func runCrateInsightInputs(t *testing.T, x Fixture) {
 	requireOK(t, CreateWorkOrder(x.Context, x.Backend, review))
 	appendAt(joined, core.EventTaskPlanStateChanged, base.Add(90*time.Minute), map[string]any{"marker": "plan", "to": "awaiting_approval", "cause": "plan_submitted"}, "")
 	appendAt(joined, "work_order.claimed", base.Add(100*time.Minute), map[string]any{"id": review.ID}, review.JobID)
-	_, err = x.Backend.SetTaskCrate(x.Context, joined.ID, crate.ID)
+	_, err = x.Backend.SetTaskCrate(x.Context, joined.ID, crate.ID, nil)
 	requireOK(t, err)
 
 	// The merged and closed members, and one member with the same creation
@@ -1870,5 +1889,423 @@ func runCrateInsightInputsMemberLeaves(t *testing.T, x Fixture, productionCapabl
 	// dependency as a task outside the crate.
 	if got := after.Members[0].Dependencies; !slices.Equal(got, wantDependencies[stayer.ID]) {
 		t.Fatalf("stayer dependencies after the move %+v, want %+v", got, wantDependencies[stayer.ID])
+	}
+}
+
+func crateRepoBases() map[string]string {
+	return map[string]string{"conveyor": "main"}
+}
+
+func updateCrateRetrying(ctx context.Context, b store.Backend, id string, patch store.CratePatch) (store.Crate, error) {
+	deadline := time.Now().Add(2 * time.Second)
+	var last error
+	for time.Now().Before(deadline) {
+		crate, err := b.UpdateCrate(ctx, id, patch)
+		if !errors.Is(err, store.ErrRetryable) {
+			return crate, err
+		}
+		last = err
+		select {
+		case <-ctx.Done():
+			return store.Crate{}, ctx.Err()
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	return store.Crate{}, last
+}
+
+func lastCrateEvent(t *testing.T, x Fixture, kind string) store.CrateEventPayload {
+	t.Helper()
+	events := crateEvents(t, x)
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind == kind {
+			return decodeCratePayload(t, events[i])
+		}
+	}
+	t.Fatalf("no %s event", kind)
+	return store.CrateEventPayload{}
+}
+
+func lastCrateUpdated(t *testing.T, x Fixture) store.CrateEventPayload {
+	t.Helper()
+	return lastCrateEvent(t, x, store.CrateUpdatedEvent)
+}
+
+func requireBase(t *testing.T, x Fixture, taskID, want string) {
+	t.Helper()
+	task, err := x.Backend.GetTask(x.Context, taskID)
+	requireOK(t, err)
+	if task.BaseBranch != want {
+		t.Fatalf("task %s base_branch=%q, want %q", taskID, task.BaseBranch, want)
+	}
+}
+
+func runCrateBaseRetargetEdit(t *testing.T, x Fixture) {
+	wave := crateText("feature/wave")
+	other := crateText("feature/other")
+	crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Retarget edit", Branch: wave})
+	requireOK(t, err)
+	onRepo := crateMember(t, x, core.TaskQueued, crate.ID, "main")
+	onPrevious := crateMember(t, x, core.TaskQueued, crate.ID, "feature/wave")
+	onOther := crateMember(t, x, core.TaskQueued, crate.ID, "develop")
+	merged := crateMember(t, x, core.TaskMerged, crate.ID, "main")
+	closed := crateMember(t, x, core.TaskClosed, crate.ID, "main")
+	claimed := crateMember(t, x, core.TaskRunning, crate.ID, "main")
+	now := time.Now().UTC()
+	job := core.Job{ID: claimed.ID + "-implement-1", TaskID: claimed.ID, Stage: core.StageImplement, State: core.JobPending}
+	_, err = CreateStageWorkOrder(x.Context, x.Backend, job, core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: claimed.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now})
+	requireOK(t, err)
+	_, err = ClaimWorkOrder(x.Context, x.Backend, job.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: "crate-retarget", ClientToken: "crate-retarget", Lease: time.Hour, ExecutionTimeout: time.Hour})
+	requireOK(t, err)
+	withPR := crateMember(t, x, core.TaskQueued, crate.ID, "main")
+	requireOK(t, x.Backend.AppendEvent(x.Context, core.Event{TaskID: withPR.ID, Kind: "pull_request.opened", ActorRole: core.ActorSystem, At: now, Payload: core.JSONPayload(map[string]any{"number": 12})}))
+
+	updated, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: other, RepoBases: crateRepoBases()})
+	requireOK(t, err)
+	if updated.Branch == nil || *updated.Branch != "feature/other" {
+		t.Fatalf("crate branch = %v", updated.Branch)
+	}
+	requireBase(t, x, onRepo.ID, "feature/other")
+	requireBase(t, x, onPrevious.ID, "feature/other")
+	requireBase(t, x, onOther.ID, "develop")
+	requireBase(t, x, merged.ID, "main")
+	requireBase(t, x, closed.ID, "main")
+	requireBase(t, x, claimed.ID, "feature/other")
+	requireBase(t, x, withPR.ID, "feature/other")
+
+	payload := lastCrateUpdated(t, x)
+	wantIDs := []string{claimed.ID, onPrevious.ID, onRepo.ID, withPR.ID}
+	slices.Sort(wantIDs)
+	if len(payload.RetargetedTasks) != len(wantIDs) {
+		t.Fatalf("retargeted_tasks=%d, want %d: %+v", len(payload.RetargetedTasks), len(wantIDs), payload.RetargetedTasks)
+	}
+	wantPrev := map[string]string{onRepo.ID: "main", onPrevious.ID: "feature/wave", claimed.ID: "main", withPR.ID: "main"}
+	for i, got := range payload.RetargetedTasks {
+		if got.TaskID != wantIDs[i] || got.BaseBranch != "feature/other" {
+			t.Fatalf("retargeted_tasks[%d]=%+v, want task %s on feature/other", i, got, wantIDs[i])
+		}
+		if got.PreviousBaseBranch != wantPrev[got.TaskID] {
+			t.Fatalf("retargeted_tasks[%d] previous_base_branch=%q, want %q", i, got.PreviousBaseBranch, wantPrev[got.TaskID])
+		}
+		if i > 0 && got.TaskID <= payload.RetargetedTasks[i-1].TaskID {
+			t.Fatalf("retargeted_tasks not ordered by task id: %+v", payload.RetargetedTasks)
+		}
+	}
+
+	before := len(crateEvents(t, x))
+	same, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: other, RepoBases: crateRepoBases()})
+	requireOK(t, err)
+	if same.Branch == nil || *same.Branch != "feature/other" {
+		t.Fatalf("unchanged branch write = %v", same.Branch)
+	}
+	if after := len(crateEvents(t, x)); after != before {
+		t.Fatalf("same-branch patch wrote %d events, want none", after-before)
+	}
+	requireBase(t, x, onOther.ID, "develop")
+
+	cleared, err := x.Backend.UpdateCrate(x.Context, crate.ID, store.CratePatch{BranchSet: true, Branch: nil, RepoBases: crateRepoBases()})
+	requireOK(t, err)
+	if cleared.Branch != nil {
+		t.Fatalf("cleared branch = %v", cleared.Branch)
+	}
+	requireBase(t, x, onRepo.ID, "feature/other")
+	requireBase(t, x, onOther.ID, "develop")
+	if len(lastCrateUpdated(t, x).RetargetedTasks) != 0 {
+		t.Fatalf("clear of branch retargeted members: %+v", lastCrateUpdated(t, x).RetargetedTasks)
+	}
+
+	closeCrate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Retarget close", Branch: wave})
+	requireOK(t, err)
+	closeMember := crateMember(t, x, core.TaskQueued, closeCrate.ID, "main")
+	closedState := store.CrateClosed
+	_, err = x.Backend.UpdateCrate(x.Context, closeCrate.ID, store.CratePatch{BranchSet: true, Branch: other, State: &closedState, RepoBases: crateRepoBases()})
+	requireOK(t, err)
+	requireBase(t, x, closeMember.ID, "feature/other")
+	closedPayload := lastCrateEvent(t, x, store.CrateClosedEvent)
+	if len(closedPayload.RetargetedTasks) != 1 || closedPayload.RetargetedTasks[0].TaskID != closeMember.ID || closedPayload.RetargetedTasks[0].PreviousBaseBranch != "main" || closedPayload.RetargetedTasks[0].BaseBranch != "feature/other" {
+		t.Fatalf("crate.closed retargeted_tasks=%+v", closedPayload.RetargetedTasks)
+	}
+}
+
+func runCrateBaseRetargetJoin(t *testing.T, x Fixture) {
+	wave := crateText("feature/wave")
+	crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Retarget join", Branch: wave})
+	requireOK(t, err)
+	onRepo := crateMember(t, x, core.TaskQueued, "", "main")
+	onOther := crateMember(t, x, core.TaskQueued, "", "develop")
+
+	joined, err := x.Backend.SetTaskCrate(x.Context, onRepo.ID, crate.ID, crateRepoBases())
+	requireOK(t, err)
+	if joined.BaseBranch != "feature/wave" || joined.TaskCrateID() != crate.ID {
+		t.Fatalf("joined repo-base task = %+v", joined)
+	}
+	kept, err := x.Backend.SetTaskCrate(x.Context, onOther.ID, crate.ID, crateRepoBases())
+	requireOK(t, err)
+	if kept.BaseBranch != "develop" {
+		t.Fatalf("explicit other base became %q", kept.BaseBranch)
+	}
+
+	events, err := x.Backend.ListEvents(x.Context, onRepo.ID)
+	requireOK(t, err)
+	var move store.TaskCrateMovePayload
+	found := false
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind != store.TaskCrateSetEvent {
+			continue
+		}
+		requireOK(t, jsonUnmarshal(events[i].Payload, &move))
+		found = true
+		break
+	}
+	if !found || move.PreviousBaseBranch != "main" || move.BaseBranch != "feature/wave" || move.CrateID != crate.ID {
+		t.Fatalf("crate_set payload = %+v found=%t", move, found)
+	}
+	var keptMove store.TaskCrateMovePayload
+	keptEvents, err := x.Backend.ListEvents(x.Context, onOther.ID)
+	requireOK(t, err)
+	for i := len(keptEvents) - 1; i >= 0; i-- {
+		if keptEvents[i].Kind != store.TaskCrateSetEvent {
+			continue
+		}
+		requireOK(t, jsonUnmarshal(keptEvents[i].Payload, &keptMove))
+		break
+	}
+	if keptMove.PreviousBaseBranch != "" || keptMove.BaseBranch != "" {
+		t.Fatalf("kept-base crate_set payload named a retarget: %+v", keptMove)
+	}
+
+	beforeKinds := taskEventKinds(t, x, onRepo.ID)
+	again, changed, err := x.Backend.JoinTaskCrate(x.Context, onRepo.ID, crate.ID, crateRepoBases())
+	requireOK(t, err)
+	if changed || again.BaseBranch != "feature/wave" {
+		t.Fatalf("same-crate join changed=%t base=%q", changed, again.BaseBranch)
+	}
+	if got := taskEventKinds(t, x, onRepo.ID); !slices.Equal(got, beforeKinds) {
+		t.Fatalf("same-crate join wrote events: before %v after %v", beforeKinds, got)
+	}
+
+	left, err := x.Backend.ClearTaskCrate(x.Context, onRepo.ID)
+	requireOK(t, err)
+	if left.BaseBranch != "feature/wave" || left.TaskCrateID() != "" {
+		t.Fatalf("leave changed base: %+v", left)
+	}
+
+	mergedJoin := crateMember(t, x, core.TaskMerged, "", "main")
+	mergedKept, err := x.Backend.SetTaskCrate(x.Context, mergedJoin.ID, crate.ID, crateRepoBases())
+	requireOK(t, err)
+	if mergedKept.BaseBranch != "main" || mergedKept.TaskCrateID() != crate.ID {
+		t.Fatalf("merged join retargeted: %+v", mergedKept)
+	}
+}
+
+func runCrateBaseRetargetRace(t *testing.T, x Fixture) {
+	wave := crateText("feature/wave")
+	other := crateText("feature/other")
+	crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Retarget race", Branch: wave})
+	requireOK(t, err)
+	task := crateMember(t, x, core.TaskQueued, "", "main")
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var joinErr, editErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, joinErr = x.Backend.SetTaskCrate(x.Context, task.ID, crate.ID, crateRepoBases())
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, editErr = updateCrateRetrying(x.Context, x.Backend, crate.ID, store.CratePatch{BranchSet: true, Branch: other, RepoBases: crateRepoBases()})
+	}()
+	close(start)
+	wg.Wait()
+	if joinErr != nil {
+		t.Fatalf("join: %v", joinErr)
+	}
+	if editErr != nil {
+		t.Fatalf("edit: %v", editErr)
+	}
+	got, err := x.Backend.GetTask(x.Context, task.ID)
+	requireOK(t, err)
+	if got.TaskCrateID() != crate.ID {
+		t.Fatalf("raced task crate=%q", got.TaskCrateID())
+	}
+	if got.BaseBranch != "feature/other" {
+		t.Fatalf("raced base_branch=%q, want feature/other", got.BaseBranch)
+	}
+}
+
+func runCrateBaseRetargetMoveRace(t *testing.T, x Fixture) {
+	other := crateText("feature/other")
+	for i := range 10 {
+		wave := crateText("feature/wave")
+		from, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: fmt.Sprintf("Move from %d", i)})
+		requireOK(t, err)
+		to, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: fmt.Sprintf("Move to %d", i), Branch: wave})
+		requireOK(t, err)
+		task := crateMember(t, x, core.TaskQueued, from.ID, "main")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var joinErr, editErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, joinErr = x.Backend.SetTaskCrate(x.Context, task.ID, to.ID, crateRepoBases())
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, editErr = updateCrateRetrying(x.Context, x.Backend, to.ID, store.CratePatch{BranchSet: true, Branch: other, RepoBases: crateRepoBases()})
+		}()
+		close(start)
+		wg.Wait()
+		if joinErr != nil {
+			t.Fatalf("round %d join: %v", i, joinErr)
+		}
+		if editErr != nil {
+			t.Fatalf("round %d edit: %v", i, editErr)
+		}
+		got, err := x.Backend.GetTask(x.Context, task.ID)
+		requireOK(t, err)
+		if got.TaskCrateID() != to.ID {
+			t.Fatalf("round %d crate=%q, want %s", i, got.TaskCrateID(), to.ID)
+		}
+		if got.BaseBranch != "feature/other" {
+			t.Fatalf("round %d base_branch=%q, want feature/other", i, got.BaseBranch)
+		}
+	}
+}
+
+func runCrateBaseRetargetCrossMoveRace(t *testing.T, x Fixture) {
+	alpha := crateText("feature/alpha")
+	beta := crateText("feature/beta")
+	for i := range 10 {
+		from, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: fmt.Sprintf("Cross A %d", i), Branch: alpha})
+		requireOK(t, err)
+		to, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: fmt.Sprintf("Cross B %d", i), Branch: beta})
+		requireOK(t, err)
+		xTask := crateMember(t, x, core.TaskQueued, from.ID, "main")
+		yTask := crateMember(t, x, core.TaskQueued, to.ID, "main")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var xErr, yErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, xErr = x.Backend.SetTaskCrate(x.Context, xTask.ID, to.ID, crateRepoBases())
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, yErr = x.Backend.SetTaskCrate(x.Context, yTask.ID, from.ID, crateRepoBases())
+		}()
+		close(start)
+		wg.Wait()
+		if xErr != nil {
+			t.Fatalf("round %d X A->B: %v", i, xErr)
+		}
+		if yErr != nil {
+			t.Fatalf("round %d Y B->A: %v", i, yErr)
+		}
+		gotX, err := x.Backend.GetTask(x.Context, xTask.ID)
+		requireOK(t, err)
+		gotY, err := x.Backend.GetTask(x.Context, yTask.ID)
+		requireOK(t, err)
+		if gotX.TaskCrateID() != to.ID || gotX.BaseBranch != "feature/beta" {
+			t.Fatalf("round %d X crate=%q base=%q, want %s feature/beta", i, gotX.TaskCrateID(), gotX.BaseBranch, to.ID)
+		}
+		if gotY.TaskCrateID() != from.ID || gotY.BaseBranch != "feature/alpha" {
+			t.Fatalf("round %d Y crate=%q base=%q, want %s feature/alpha", i, gotY.TaskCrateID(), gotY.BaseBranch, from.ID)
+		}
+	}
+}
+
+func runCrateBaseRetargetChildCreateRace(t *testing.T, x Fixture) {
+	other := crateText("feature/other")
+	for i := range 10 {
+		wave := crateText("feature/wave")
+		crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: fmt.Sprintf("Child create %d", i), Branch: wave})
+		requireOK(t, err)
+		parent := crateMember(t, x, core.TaskQueued, crate.ID, "main")
+		id := fixtureTaskID()
+		child := core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: "Crate child " + id, Body: "Crate child.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), BaseBranch: "main", ParentTaskID: parent.ID}
+		child.Branch = "conveyor/task-" + child.ID
+		child.Crate = &core.TaskCrate{ID: crate.ID}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var createErr, editErr error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			createErr = x.Backend.CreateTask(x.Context, child)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, editErr = updateCrateRetrying(x.Context, x.Backend, crate.ID, store.CratePatch{BranchSet: true, Branch: other, RepoBases: crateRepoBases()})
+		}()
+		close(start)
+		wg.Wait()
+		if createErr != nil {
+			t.Fatalf("round %d create: %v", i, createErr)
+		}
+		if editErr != nil {
+			t.Fatalf("round %d edit: %v", i, editErr)
+		}
+		got, err := x.Backend.GetTask(x.Context, child.ID)
+		requireOK(t, err)
+		if got.TaskCrateID() != crate.ID {
+			t.Fatalf("round %d child crate=%q, want %s", i, got.TaskCrateID(), crate.ID)
+		}
+	}
+}
+
+func runCrateBaseRetargetLeaveRace(t *testing.T, x Fixture) {
+	wave := crateText("feature/wave")
+	other := crateText("feature/other")
+	crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Leave race", Branch: wave})
+	requireOK(t, err)
+	task := crateMember(t, x, core.TaskQueued, crate.ID, "main")
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var leaveErr, editErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, leaveErr = x.Backend.ClearTaskCrate(x.Context, task.ID)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, editErr = updateCrateRetrying(x.Context, x.Backend, crate.ID, store.CratePatch{BranchSet: true, Branch: other, RepoBases: crateRepoBases()})
+	}()
+	close(start)
+	wg.Wait()
+	if leaveErr != nil {
+		t.Fatalf("leave: %v", leaveErr)
+	}
+	if editErr != nil {
+		t.Fatalf("edit: %v", editErr)
+	}
+	got, err := x.Backend.GetTask(x.Context, task.ID)
+	requireOK(t, err)
+	if got.TaskCrateID() != "" {
+		t.Fatalf("left task crate=%q", got.TaskCrateID())
+	}
+	switch got.BaseBranch {
+	case "main":
+		for _, retarget := range lastCrateUpdated(t, x).RetargetedTasks {
+			if retarget.TaskID == task.ID {
+				t.Fatalf("left first but task is in retargeted_tasks: %+v", lastCrateUpdated(t, x).RetargetedTasks)
+			}
+		}
+	case "feature/other":
+	default:
+		t.Fatalf("leave-race base_branch=%q, want main or feature/other", got.BaseBranch)
 	}
 }

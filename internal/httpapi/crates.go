@@ -221,6 +221,14 @@ func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 		if s.refuseCrateBaseBranch(w, r, patch.Branch) {
 			return
 		}
+		if patch.Branch != nil {
+			bases, basesErr := s.crateRepoBases(r.Context())
+			if basesErr != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+				return
+			}
+			patch.RepoBases = bases
+		}
 	}
 	if ids, present, err := crateStringListField(fields, "requirement_ids"); err != nil {
 		writeCrateError(w, r, err)
@@ -459,9 +467,14 @@ func (s *Server) setTaskCrate(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, err)
 		return
 	}
+	bases, basesErr := s.crateRepoBases(r.Context())
+	if basesErr != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+		return
+	}
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	task, changed, err := backend.JoinTaskCrate(r.Context(), chi.URLParam(r, "id"), *crateID)
+	task, changed, err := backend.JoinTaskCrate(r.Context(), chi.URLParam(r, "id"), *crateID, bases)
 	// Only a committed write that changed the task's crate starts the
 	// background briefing, and it starts for the crate that write set: the
 	// normalized request destination, which changed proves was written. The
@@ -589,6 +602,34 @@ func (s *Server) crateBaseBranches(ctx context.Context) ([]string, error) {
 	return bases, nil
 }
 
+// crateRepoBases maps each repository name to its configured base branch,
+// which crate branch edits and joins compare against. With no configuration
+// provider each name in s.Repos maps to main, matching the intake default at
+// task_intake.go:184. A config read failure is returned so the caller can
+// refuse with 503 before any write (req-crates AC-7.2; component-crates
+// invariant 40; DEC-155(7)).
+func (s *Server) crateRepoBases(ctx context.Context) (map[string]string, error) {
+	if s.ConfigProvider == nil {
+		bases := make(map[string]string, len(s.Repos))
+		for _, name := range s.Repos {
+			bases[name] = "main"
+		}
+		return bases, nil
+	}
+	cfg, err := s.ConfigProvider(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if cfg == nil {
+		return nil, errors.New("workspace configuration is unavailable")
+	}
+	bases := make(map[string]string, len(cfg.Repos))
+	for _, repo := range cfg.Repos {
+		bases[repo.Name] = repo.Base
+	}
+	return bases, nil
+}
+
 // crateAutoBranch reads the workspace configuration once for a create that
 // omits branch. It reports whether auto_crate_branch is on and, when it is,
 // every configured repository base branch. With no configuration provider the
@@ -630,7 +671,9 @@ func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, b
 }
 
 // writeCrateError maps the crate refusals to the codes component-crates
-// lists. Any other failure answers 500 through writeStoreFailure (DEC-105).
+// lists. store.ErrRetryable answers 503 retryable with Retry-After, the
+// same as writeReplyLinkError (component-persistence invariant 8). Any
+// other failure answers 500 through writeStoreFailure (DEC-105).
 func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 	var field *store.CrateFieldError
 	var notFound *store.CrateNotFoundError
@@ -638,6 +681,9 @@ func writeCrateError(w http.ResponseWriter, r *http.Request, err error) {
 	var reference *store.TaskContextReferenceError
 	var archived *store.RequirementArchivedError
 	switch {
+	case errors.Is(err, store.ErrRetryable):
+		w.Header().Set("Retry-After", "1")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "retryable", "message": storeRetryableMessage})
 	case errors.As(err, &field):
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_crate", "field": field.Field, "message": field.Message})
 	case errors.As(err, &reference):

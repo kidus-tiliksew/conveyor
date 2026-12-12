@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,6 +30,19 @@ const crateColumns = `id,name,DATE_FORMAT(target_date,'%Y-%m-%d'),branch,state,c
 func crateStateKey(workspaceID, crateID string) string {
 	return "crate-state:" + workspaceID + ":" + crateID
 }
+
+// crateMemberClaimKey names the claim row whose holder is the last membership
+// write of this crate. The holder is taskID:in for a join or intake, or
+// taskID:out for a leave or move-away. A task ID holds no colon
+// (component-persistence, SingleStore claimed records).
+func crateMemberClaimKey(workspaceID, crateID string) string {
+	return "crate-members:" + workspaceID + ":" + crateID
+}
+
+const (
+	crateMemberJoined = "in"
+	crateMemberLeft   = "out"
+)
 
 // crateBranchClaimKey names the claim row that serializes every crate branch
 // write of one workspace. Its holder names the crate and branch digest of the
@@ -98,6 +112,53 @@ func claimCrateBranches(ctx context.Context, tx *sql.Tx, ws string) error {
 // with the release. A crate ID holds no colon.
 func recordCrateBranch(ctx context.Context, tx *sql.Tx, ws, crateID string, branch *string) error {
 	return setClaim(ctx, tx, crateBranchClaimKey(ws), crateID+":"+crateBranchDigest(branch))
+}
+
+// claimCrateMembers takes the crate's member claim after the crate state
+// claim and waits until the last membership write under that claim is
+// visible on the task row: crate_id equals this crate for in, or is null or
+// another crate for out. A later leave overwrites the holder rather than
+// clearing it, so a join that is not yet visible is not forgotten
+// (component-persistence, SingleStore claimed records). An empty holder
+// means no membership write.
+func claimCrateMembers(ctx context.Context, tx *sql.Tx, ws, crateID string) error {
+	holder, err := claimKey(ctx, tx, crateMemberClaimKey(ws, crateID))
+	if err != nil || holder == "" {
+		return err
+	}
+	taskID, direction, ok := strings.Cut(holder, ":")
+	if !ok || taskID == "" || (direction != crateMemberJoined && direction != crateMemberLeft) {
+		return fmt.Errorf("crate member claim holder %q names no crate member write", holder)
+	}
+	wantIn := direction == crateMemberJoined
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) {
+		var got sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT crate_id FROM tasks WHERE workspace_id=? AND id=?`, ws, taskID).Scan(&got)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		inCrate := got.Valid && got.String == crateID
+		if wantIn {
+			return inCrate, nil
+		}
+		return !inCrate, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return fmt.Errorf("%w: crate %s member %s is not visible", store.ErrRetryable, crateID, holder)
+	}
+	return nil
+}
+
+// recordCrateMember names the last membership write of this crate on the
+// claim claimCrateMembers took, so the name commits with the release.
+func recordCrateMember(ctx context.Context, tx *sql.Tx, ws, crateID, taskID, direction string) error {
+	return setClaim(ctx, tx, crateMemberClaimKey(ws, crateID), taskID+":"+direction)
 }
 
 // sameCrateBranch reports whether two optional branches are equal.
@@ -287,6 +348,13 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 		now := time.Now()
 		next, kind, payload := store.ApplyCratePatch(current, patch, now)
 		if kind != "" {
+			if next.Branch != nil && !sameCrateBranch(current.Branch, next.Branch) {
+				retargets, err := s.retargetCrateMembersTx(ctx, tx, ws, id, current.Branch, *next.Branch, patch.RepoBases)
+				if err != nil {
+					return err
+				}
+				payload = store.AttachCrateRetargetedTasks(payload, retargets)
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE crates SET name=?, target_date=?, state=?, closed_at=?, branch=? WHERE workspace_id=? AND id=?`,
 				next.Name, nullableDate(next.TargetDate), string(next.State), nullableTime(next.ClosedAt), nullableDate(next.Branch), ws, id); err != nil {
 				return err
@@ -657,31 +725,31 @@ LIMIT ?`, args...)
 }
 
 // SetTaskCrate implements store.CrateStore.
-func (s *Store) SetTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, error) {
+func (s *Store) SetTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "SetTaskCrate")
 	crateID, err := store.NormalizeJoinCrateID(crateID)
 	if err != nil {
 		return core.Task{}, err
 	}
-	task, _, err := s.moveTaskCrate(ctx, taskID, crateID)
+	task, _, err := s.moveTaskCrate(ctx, taskID, crateID, repoBases)
 	return task, err
 }
 
 // JoinTaskCrate implements store.CrateStore. changed is true only when the
 // committed transaction wrote the task's crate.
-func (s *Store) JoinTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
+func (s *Store) JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "JoinTaskCrate")
 	crateID, err := store.NormalizeJoinCrateID(crateID)
 	if err != nil {
 		return core.Task{}, false, err
 	}
-	return s.moveTaskCrate(ctx, taskID, crateID)
+	return s.moveTaskCrate(ctx, taskID, crateID, repoBases)
 }
 
 // ClearTaskCrate implements store.CrateStore.
 func (s *Store) ClearTaskCrate(ctx context.Context, taskID string) (core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ClearTaskCrate")
-	task, changed, err := s.moveTaskCrate(ctx, taskID, "")
+	task, changed, err := s.moveTaskCrate(ctx, taskID, "", nil)
 	if err != nil && changed {
 		// The removal is committed and only the response read failed
 		// (component-operator-notifications invariant 17).
@@ -690,14 +758,17 @@ func (s *Store) ClearTaskCrate(ctx context.Context, taskID string) (core.Task, e
 	return task, err
 }
 
-// moveTaskCrate changes only tasks.crate_id under the task's command lock and
-// appends one task event with the actor, the crate joined, and the crate
-// left. A move to the crate the task already holds records nothing
-// (component-crates invariants 1, 2, and 8; req-crates AC-2.2, AC-2.3,
-// AC-4.1).
+// moveTaskCrate changes tasks.crate_id and, when invariant 40 applies,
+// base_branch, then appends one task event (component-crates invariants 1, 2,
+// 8, and 40; req-crates AC-2.2, AC-2.3, AC-4.1, AC-7.2; DEC-155(7)).
+// Lock order is destination crate state claim, then source and destination
+// member claims in crate-ID order when they differ, then the task
+// operation lock, so crossing moves cannot deadlock and a concurrent crate
+// edit that claims the crate then members cannot deadlock with a join
+// (component-persistence, SingleStore claimed records).
 // changed is set inside the transaction function and read only after the
 // transaction commits, so a retried or rolled-back attempt never reports it.
-func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
+func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
 	if _, err := store.RequireActor(ctx); err != nil {
 		return core.Task{}, false, err
 	}
@@ -706,25 +777,71 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string) (core
 		return core.Task{}, false, err
 	}
 	changed := false
-	err = s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
 		changed = false
-		var current sql.NullString
-		if err := tx.QueryRowContext(ctx, `SELECT crate_id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&current); err != nil {
+		var peeked sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT crate_id FROM tasks WHERE workspace_id=? AND id=?`, ws, taskID).Scan(&peeked); err != nil {
 			return notFound(err, "task %s", taskID)
 		}
+		var crateBranch *string
 		if crateID != "" {
-			if err := lockJoinableCrateTx(ctx, tx, ws, crateID); err != nil {
+			branch, err := lockJoinableCrateTx(ctx, tx, ws, crateID)
+			if err != nil {
 				return err
 			}
+			crateBranch = branch
+		}
+		var memberCrates []string
+		if crateID != "" {
+			memberCrates = append(memberCrates, crateID)
+		}
+		if peeked.String != "" && peeked.String != crateID {
+			memberCrates = append(memberCrates, peeked.String)
+		}
+		slices.Sort(memberCrates)
+		for _, id := range memberCrates {
+			if _, err := claimKey(ctx, tx, crateMemberClaimKey(ws, id)); err != nil {
+				return err
+			}
+		}
+		if err := s.lockTaskOperation(ctx, tx, ws, taskID); err != nil {
+			return err
+		}
+		var current sql.NullString
+		var repo, state, baseBranch string
+		if err := tx.QueryRowContext(ctx, `SELECT crate_id, repo_name, state, base_branch FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, taskID).Scan(&current, &repo, &state, &baseBranch); err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		if current.String != peeked.String {
+			return fmt.Errorf("%w: task %s crate membership changed", store.ErrRetryable, taskID)
 		}
 		if current.String == crateID {
 			return nil
 		}
-		if err := taskWrite(ctx, tx, taskID, map[string]any{"crate_id": nullString(crateID)}); err != nil {
+		payload := store.TaskCrateMovePayload{TaskID: taskID, CrateID: crateID, LeftCrateID: current.String}
+		values := map[string]any{"crate_id": nullString(crateID)}
+		if crateID != "" && crateBranch != nil {
+			if next, ok := store.CrateBaseRetarget(core.Task{ID: taskID, Repo: repo, State: core.TaskState(state), BaseBranch: baseBranch}, nil, *crateBranch, repoBases, true); ok {
+				payload.PreviousBaseBranch = baseBranch
+				payload.BaseBranch = next
+				values["base_branch"] = next
+			}
+		}
+		if err := taskWrite(ctx, tx, taskID, values); err != nil {
 			return err
 		}
-		if err := taskEvent(ctx, tx, store.TaskCrateMoveEvent(taskID, crateID, current.String, store.CrateTime(time.Now()))); err != nil {
+		if err := taskEvent(ctx, tx, store.TaskCrateMoveEventPayload(payload, store.CrateTime(time.Now()))); err != nil {
 			return err
+		}
+		if crateID != "" {
+			if err := recordCrateMember(ctx, tx, ws, crateID, taskID, crateMemberJoined); err != nil {
+				return err
+			}
+		}
+		if peeked.String != "" && peeked.String != crateID {
+			if err := recordCrateMember(ctx, tx, ws, peeked.String, taskID, crateMemberLeft); err != nil {
+				return err
+			}
 		}
 		changed = true
 		return nil
@@ -732,6 +849,7 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string) (core
 	if err != nil {
 		return core.Task{}, false, err
 	}
+	noteTaskTxCommit(ctx)
 	// The commit result stays apart from the response read: a failed read
 	// still reports a committed change, so the caller can start the briefing
 	// for the crate this write set (component-crates invariant 36).
@@ -742,32 +860,160 @@ func (s *Store) moveTaskCrate(ctx context.Context, taskID, crateID string) (core
 	return task, changed, nil
 }
 
-// lockJoinableCrateTx takes the crate's state claim and refuses a crate that
-// is missing, in another workspace, or closed (component-crates invariants
-// 3, 6, and 7). The claim's holder is the committed state. A claim row that
-// no crate write has set yet falls back to the crate row.
-func lockJoinableCrateTx(ctx context.Context, tx *sql.Tx, ws, crateID string) error {
+// lockJoinableCrateTx takes the crate's state claim and then reads the crate
+// row FOR UPDATE so the branch is the value a just-committed edit wrote on
+// that partition. The claim's holder is the committed state. Intake ignores
+// the returned branch (component-persistence; component-crates invariants
+// 3, 6, and 7).
+func lockJoinableCrateTx(ctx context.Context, tx *sql.Tx, ws, crateID string) (*string, error) {
 	holder, err := claimKey(ctx, tx, crateStateKey(ws, crateID))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var state string
-	err = tx.QueryRowContext(ctx, `SELECT state FROM crates WHERE workspace_id=? AND id=?`, ws, crateID).Scan(&state)
+	var branch sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT state, branch FROM crates WHERE workspace_id=? AND id=? FOR UPDATE`, ws, crateID).Scan(&state, &branch)
 	if errors.Is(err, sql.ErrNoRows) {
 		if holder == "" {
-			return &store.CrateNotFoundError{ID: crateID}
+			return nil, &store.CrateNotFoundError{ID: crateID}
 		}
 		state = holder
 	} else if err != nil {
-		return err
+		return nil, err
 	}
 	if holder == string(store.CrateOpen) || holder == string(store.CrateClosed) {
 		state = holder
 	}
 	if store.CrateState(state) != store.CrateOpen {
-		return &store.CrateClosedError{ID: crateID}
+		return nil, &store.CrateClosedError{ID: crateID}
 	}
-	return nil
+	if !branch.Valid {
+		return nil, nil
+	}
+	value := branch.String
+	return &value, nil
+}
+
+// retargetCrateMembersTx claims the member key, waits for the last join to
+// be visible, then takes member operation locks child-before-parent and
+// writes adopted bases through taskWrite (req-crates AC-7.2;
+// component-crates invariants 1 and 40; DEC-155(7); component-persistence,
+// SingleStore claimed records).
+func (s *Store) retargetCrateMembersTx(ctx context.Context, tx *sql.Tx, ws, crateID string, previous *string, newBranch string, repoBases map[string]string) ([]store.CrateRetargetedTask, error) {
+	if err := claimCrateMembers(ctx, tx, ws, crateID); err != nil {
+		return nil, err
+	}
+	ids, parentOf, err := crateMemberParentsTx(ctx, tx, ws, crateID)
+	if err != nil {
+		return nil, err
+	}
+	order := store.ChildFirstOrder(ids, parentOf)
+	for _, id := range order {
+		if err := s.lockTaskOperation(ctx, tx, ws, id); err != nil {
+			return nil, err
+		}
+	}
+	var retargets []store.CrateRetargetedTask
+	for _, id := range order {
+		var member core.Task
+		var state string
+		var memberCrate sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT id, repo_name, state, base_branch, crate_id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, id).Scan(&member.ID, &member.Repo, &state, &member.BaseBranch, &memberCrate); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, err
+		}
+		if !memberCrate.Valid || memberCrate.String != crateID || state == string(core.TaskMerged) || state == string(core.TaskClosed) {
+			continue
+		}
+		member.State = core.TaskState(state)
+		next, ok := store.CrateBaseRetarget(member, previous, newBranch, repoBases, false)
+		if !ok {
+			continue
+		}
+		if err := taskWrite(ctx, tx, id, map[string]any{"base_branch": next}); err != nil {
+			return nil, err
+		}
+		retargets = append(retargets, store.CrateRetargetedTask{TaskID: member.ID, PreviousBaseBranch: member.BaseBranch, BaseBranch: next})
+	}
+	slices.SortFunc(retargets, func(a, b store.CrateRetargetedTask) int {
+		return strings.Compare(a.TaskID, b.TaskID)
+	})
+	return retargets, nil
+}
+
+func crateMemberParentsTx(ctx context.Context, tx *sql.Tx, ws, crateID string) ([]string, map[string]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, COALESCE(parent_task_id, '') FROM tasks WHERE workspace_id=? AND crate_id=? AND state NOT IN ('merged','closed')`, ws, crateID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	parentOf := map[string]string{}
+	for rows.Next() {
+		var id, parent string
+		if err := rows.Scan(&id, &parent); err != nil {
+			return nil, nil, err
+		}
+		ids = append(ids, id)
+		parentOf[id] = parent
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	rows.Close()
+	if err := loadTaskAncestorsTx(ctx, tx, ws, parentOf); err != nil {
+		return nil, nil, err
+	}
+	return ids, parentOf, nil
+}
+
+func loadTaskAncestorsTx(ctx context.Context, tx *sql.Tx, ws string, parentOf map[string]string) error {
+	for {
+		var missing []string
+		seen := map[string]struct{}{}
+		for _, parent := range parentOf {
+			if parent == "" {
+				continue
+			}
+			if _, ok := parentOf[parent]; ok {
+				continue
+			}
+			if _, dup := seen[parent]; dup {
+				continue
+			}
+			seen[parent] = struct{}{}
+			missing = append(missing, parent)
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT id, COALESCE(parent_task_id, '') FROM tasks WHERE workspace_id=? AND id IN (`+taskMapMarks(len(missing))+`)`, append([]any{ws}, taskMapArgs(missing)...)...)
+		if err != nil {
+			return err
+		}
+		found := map[string]struct{}{}
+		for rows.Next() {
+			var id, parent string
+			if err := rows.Scan(&id, &parent); err != nil {
+				rows.Close()
+				return err
+			}
+			parentOf[id] = parent
+			found[id] = struct{}{}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		for _, id := range missing {
+			if _, ok := found[id]; !ok {
+				parentOf[id] = ""
+			}
+		}
+	}
 }
 
 func crateRequirementIDsTx(ctx context.Context, tx *sql.Tx, ws, crateID string) ([]string, error) {
