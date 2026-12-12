@@ -376,9 +376,379 @@ test('the General tab saves auto_crate_branch, shows its refusal, and the summar
   await expect(page.getByRole('alert')).toHaveText(message)
 })
 
+type InstallTask = { id: string; state: string }
+type ServedRepo = { name: string; url: string; base: string; install_task?: InstallTask }
+
+// A stateful server for the Repositories card, with the answers that
+// internal/httpapi/repository_install.go gives. A read attaches each
+// repository's latest install task and waits while `heldRead` is set. A save files a task only for an entry that
+// sends install_conveyor true. The install route records the encoded path,
+// waits while `held` is set, answers from `answers` first, and otherwise files
+// a queued task and answers 201 {install_task}.
+async function mockRepositoryAPIs(page: Page, repos: ServedRepo[], role = 'operator', served = document) {
+  const server = {
+    document: { ...served, repos: repos.map(({ install_task: _task, ...repo }) => repo) } as Record<string, unknown> & {
+      repos: ServedRepo[]
+    },
+    tasks: new Map(repos.flatMap((repo) => (repo.install_task ? [[repo.name, repo.install_task] as const] : []))),
+    version: 1,
+    reads: 0,
+    failReads: false,
+    saves: [] as Array<{ repos: Array<Record<string, unknown>> } & Record<string, unknown>>,
+    installs: [] as string[],
+    answers: [] as Array<{ status: number; json: Record<string, unknown> }>,
+    held: undefined as Promise<void> | undefined,
+    heldRead: undefined as Promise<void> | undefined,
+    filed: 0,
+  }
+  const projected = () => ({
+    ...server.document,
+    repos: server.document.repos.map((repo) =>
+      server.tasks.has(repo.name) ? { ...repo, install_task: server.tasks.get(repo.name) } : repo,
+    ),
+  })
+  await page.addInitScript(() => {
+    localStorage.setItem('conveyor-workspace', 'demo')
+  })
+  await page.route('**/v1/**', async (route: Route) => {
+    const path = new URL(route.request().url()).pathname
+    const method = route.request().method()
+    if (path === '/v1/workspaces') return route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] })
+    if (path === '/v1/me') return route.fulfill({ json: callerIdentity({ id: `usr_${role}`, role }, route.request()) })
+    if (path === '/v1/workspace/config') {
+      if (method === 'PUT') {
+        const body = route.request().postDataJSON() as { document: (typeof server.saves)[number] }
+        server.saves.push(body.document)
+        for (const repo of body.document.repos)
+          if (repo.install_conveyor === true && !server.tasks.has(String(repo.name)))
+            server.tasks.set(String(repo.name), { id: `task-${repo.name}-opt-in`, state: 'queued' })
+        server.document = {
+          ...body.document,
+          repos: body.document.repos.map(
+            ({ install_conveyor: _optIn, install_task: _task, ...repo }) => repo as unknown as ServedRepo,
+          ),
+        }
+        server.version++
+        return route.fulfill({ json: { document: projected(), version: server.version, event_id: 42 } })
+      }
+      server.reads++
+      if (server.failReads) return route.fulfill({ status: 500, body: 'internal server error' })
+      // The answer is the state when the read arrived, even when it is held.
+      const answer = { document: projected(), version: server.version }
+      if (server.heldRead) await server.heldRead
+      return route.fulfill({ json: answer })
+    }
+    const install = /^\/v1\/workspace\/repositories\/(.+)\/install$/.exec(path)
+    if (install && method === 'POST') {
+      server.installs.push(install[1])
+      if (server.held) await server.held
+      const answer = server.answers.shift()
+      if (answer) return route.fulfill(answer)
+      const task = { id: `task-filed-${++server.filed}`, state: 'queued' }
+      server.tasks.set(decodeURIComponent(install[1]), task)
+      return route.fulfill({ status: 201, json: { install_task: task } })
+    }
+    if (path === '/v1/workspace')
+      return route.fulfill({ json: { workspace: 'demo', max_bounces: 3, database: 'postgres', repos: [] } })
+    return route.fulfill({ json: [] })
+  })
+  return server
+}
+
+async function openGeneralTab(page: Page) {
+  const general = page.getByRole('tab', { name: /General/ })
+  await general.click()
+  await expect(general).toHaveAttribute('aria-selected', 'true')
+}
+
+const repositoryRow = (page: Page, index: number) => page.getByTestId('repository-row').nth(index)
+const repo = (name: string, install_task?: InstallTask): ServedRepo => ({
+  name,
+  url: `https://github.com/acme/${name.replace(' ', '-')}`,
+  base: 'main',
+  ...(install_task ? { install_task } : {}),
+})
+
+// req-repository-onboarding AC-3.2, AC-3.3, AC-3.4, AC-3.7;
+// component-web-dashboard invariant 32: a saved row has no install switch. An
+// open or merged task shows only its link and state, a closed task adds Retry
+// install, and no task offers Install Conveyor. A row's own unsaved edits
+// disable its action. A press files the task through the encoded route, and the
+// row takes the returned task with no configuration read and no lost edit.
+test('saved repository rows show their install task and file one from the row', async ({ page }) => {
+  const server = await mockRepositoryAPIs(page, [
+    repo('api', { id: 'task-api-1', state: 'queued' }),
+    repo('docs', { id: 'task-docs-1', state: 'merged' }),
+    repo('web app'),
+    repo('cli', { id: 'task-cli-1', state: 'closed' }),
+  ])
+  await page.goto('/w/demo/workspace')
+  await openGeneralTab(page)
+  for (const { index, task, action } of [
+    { index: 0, task: ['task-api-1', 'queued'], action: '' },
+    { index: 1, task: ['task-docs-1', 'merged'], action: '' },
+    { index: 2, task: undefined, action: 'Install Conveyor' },
+    { index: 3, task: ['task-cli-1', 'closed'], action: 'Retry install' },
+  ]) {
+    const row = repositoryRow(page, index)
+    await expect(row.getByRole('switch')).toHaveCount(0)
+    await expect(row.getByRole('checkbox')).toHaveCount(0)
+    await expect(row.getByRole('link')).toHaveText(task ? [task[0]] : [])
+    if (task) await expect(row.getByText(task[1], { exact: true })).toBeVisible()
+    for (const name of ['Install Conveyor', 'Retry install'])
+      await expect(row.getByRole('button', { name })).toHaveCount(name === action ? 1 : 0)
+    if (action)
+      await expect(row.getByRole('button', { name: action })).toHaveAccessibleDescription(
+        "File a task to add agent instructions and Conveyor's skills as a pull request.",
+      )
+  }
+
+  // Unsaved edits on this tab and on another tab.
+  await page.getByLabel('Work-order queue timeout').fill('12h')
+  await openPolicyTab(page)
+  await page.getByLabel('Review seats').fill('3')
+  await openGeneralTab(page)
+
+  // A row's own name, URL, or base edit disables its action until it is saved.
+  const webApp = repositoryRow(page, 2)
+  const cli = repositoryRow(page, 3)
+  for (const { row, field, edited, saved, action } of [
+    { row: webApp, field: 'Name', edited: 'web-app', saved: 'web app', action: 'Install Conveyor' },
+    {
+      row: cli,
+      field: 'URL',
+      edited: 'https://github.com/acme/tool',
+      saved: 'https://github.com/acme/cli',
+      action: 'Retry install',
+    },
+    { row: cli, field: 'Base', edited: 'develop', saved: 'main', action: 'Retry install' },
+  ]) {
+    await row.getByLabel(field).fill(edited)
+    await expect(row.getByRole('button', { name: action })).toBeDisabled()
+    await expect(row.getByText("Save this repository's changes before you install Conveyor.")).toBeVisible()
+    await row.getByLabel(field).fill(saved)
+    await expect(row.getByRole('button', { name: action })).toBeEnabled()
+  }
+
+  const reads = server.reads
+  await webApp.getByRole('button', { name: 'Install Conveyor' }).click()
+  await expect(webApp.getByRole('link', { name: 'task-filed-1' })).toBeVisible()
+  await expect(webApp.getByText('queued', { exact: true })).toBeVisible()
+  await expect(webApp.getByRole('button')).toHaveCount(1)
+  await cli.getByRole('button', { name: 'Retry install' }).click()
+  await expect(cli.getByRole('link')).toHaveText(['task-filed-2'])
+  await expect(cli.getByRole('button', { name: 'Retry install' })).toHaveCount(0)
+  expect(server.installs).toEqual(['web%20app', 'cli'])
+  expect(server.reads).toBe(reads)
+  await expect(page.getByLabel('Work-order queue timeout')).toHaveValue('12h')
+  await expect(page.getByText('· General, Policy')).toBeVisible()
+
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
+  expect(server.saves).toHaveLength(1)
+  expect(server.saves[0]).toMatchObject({ work_order_queue_timeout: '12h', review: { seats: [{}, {}, {}] } })
+  for (const entry of server.saves[0].repos) {
+    expect(entry).not.toHaveProperty('install_task')
+    expect(entry).not.toHaveProperty('install_conveyor')
+  }
+  await expect(webApp.getByRole('link')).toHaveText(['task-filed-1'])
+
+  await page.reload()
+  await openGeneralTab(page)
+  await expect(repositoryRow(page, 2).getByRole('link')).toHaveText(['task-filed-1'])
+  await expect(repositoryRow(page, 3).getByRole('link')).toHaveText(['task-filed-2'])
+})
+
+// req-repository-onboarding AC-3.1, AC-3.2: an added row offers an unchecked
+// opt-in. A save sends install_conveyor true only for a checked added row, and
+// the saved row then shows no opt-in.
+test('a new repository row offers an unchecked install opt-in that a save sends once', async ({ page }) => {
+  const server = await mockRepositoryAPIs(page, [repo('api', { id: 'task-api-1', state: 'queued' })])
+  await page.goto('/w/demo/workspace')
+  await openGeneralTab(page)
+  for (const [index, { name, checked }] of [
+    { name: 'tools', checked: false },
+    { name: 'site', checked: true },
+  ].entries()) {
+    await page.getByRole('button', { name: 'Add repository' }).click()
+    const row = repositoryRow(page, index + 1)
+    const optIn = row.getByRole('checkbox', { name: 'Install Conveyor' })
+    await expect(optIn).not.toBeChecked()
+    await expect(optIn).toHaveAccessibleDescription(
+      "File a task to add agent instructions and Conveyor's skills as a pull request.",
+    )
+    await expect(row.getByRole('button', { name: /Install Conveyor|Retry install/ })).toHaveCount(0)
+    await row.getByLabel('Name').fill(name)
+    await row.getByLabel('URL').fill(`https://github.com/acme/${name}`)
+    if (checked) await optIn.check()
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
+
+    const sent = server.saves.at(-1)!.repos
+    expect(sent).toHaveLength(index + 2)
+    expect(sent.at(-1)).toEqual({
+      name,
+      url: `https://github.com/acme/${name}`,
+      base: 'main',
+      ...(checked ? { install_conveyor: true } : {}),
+    })
+    for (const entry of sent.slice(0, -1)) {
+      expect(entry).not.toHaveProperty('install_conveyor')
+      expect(entry).not.toHaveProperty('install_task')
+    }
+    await expect(row.getByRole('checkbox')).toHaveCount(0)
+    await expect(row.getByRole('link')).toHaveText(checked ? [`task-${name}-opt-in`] : [])
+    await expect(row.getByRole('button', { name: 'Install Conveyor' })).toHaveCount(checked ? 0 : 1)
+  }
+})
+
+// req-repository-onboarding AC-3.3, AC-3.4, AC-3.7; component-web-dashboard
+// invariant 32: a refusal stays in its row, a 409 shows the task that exists,
+// a configuration read waits for an install request in flight, a press
+// cancels a read already in flight, a read that
+// changes only install tasks keeps every edit, a failed read keeps the page,
+// a read that changes the configuration replaces the draft, and a member who
+// cannot manage the workspace sees task links with no control.
+test('repository install refusals, reads, and read-only rows keep the row and the draft right', async ({ page }) => {
+  await page.clock.install()
+  const server = await mockRepositoryAPIs(page, [
+    repo('web'),
+    repo('cli', { id: 'task-cli-1', state: 'closed' }),
+    repo('docs'),
+  ])
+  const readAgain = async () => {
+    await page.clock.fastForward('00:06')
+    await page.evaluate(() => window.document.dispatchEvent(new Event('visibilitychange', { bubbles: true })))
+  }
+  const unsaved = page.getByText('· Policy')
+  await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
+  await page.getByLabel('Review seats').fill('3')
+  await openGeneralTab(page)
+  const web = repositoryRow(page, 0)
+  const cli = repositoryRow(page, 1)
+
+  for (const { status, json, message } of [
+    {
+      status: 404,
+      json: { error: 'repository_not_found', message: 'The repository is not registered in this workspace.' },
+      message: 'The repository is not registered in this workspace.',
+    },
+    {
+      status: 422,
+      json: { error: 'validation_failed', fields: [{ field: 'name', message: 'repository install key is too long' }] },
+      message: 'repository install key is too long',
+    },
+  ]) {
+    server.answers.push({ status, json })
+    await cli.getByRole('button', { name: 'Retry install' }).click()
+    await expect(cli.getByRole('alert')).toHaveText(message)
+    await expect(cli.getByRole('button', { name: 'Retry install' })).toBeEnabled()
+    await expect(cli.getByRole('link')).toHaveText(['task-cli-1'])
+    await expect(unsaved).toBeVisible()
+  }
+
+  const open = { id: 'task-web-open', state: 'queued' }
+  server.tasks.set('web', open)
+  server.answers.push({
+    status: 409,
+    json: {
+      error: 'repository_install_exists',
+      message: 'An install task for this repository is open or merged.',
+      install_task: open,
+    },
+  })
+  await web.getByRole('button', { name: 'Install Conveyor' }).click()
+  await expect(web.getByRole('link')).toHaveText(['task-web-open'])
+  await expect(web.getByRole('status')).toHaveText('An install task for this repository is open or merged.')
+  await expect(web.getByRole('button', { name: 'Install Conveyor' })).toHaveCount(0)
+
+  // A read that starts while the request is in flight waits for it.
+  let release = () => {}
+  server.held = new Promise((resolve) => {
+    release = resolve
+  })
+  await cli.getByRole('button', { name: 'Retry install' }).click()
+  await expect(cli.getByRole('button', { name: 'Retry install' })).toBeDisabled()
+  await expect(cli.getByText('Conveyor is filing the install task.')).toBeVisible()
+  await expect(cli.getByLabel('Name')).toBeDisabled()
+  await expect(cli.getByRole('button', { name: 'Remove repository cli' })).toBeDisabled()
+  await expect(web.getByLabel('Name')).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Save changes' })).toBeDisabled()
+  const reads = server.reads
+  await readAgain()
+  await page.waitForTimeout(500)
+  expect(server.reads).toBe(reads)
+  release()
+  server.held = undefined
+  await expect(cli.getByRole('link')).toHaveText(['task-filed-1'])
+  await expect.poll(() => server.reads).toBe(reads + 1)
+  await expect(cli.getByRole('link')).toHaveText(['task-filed-1'])
+  await expect(page.getByRole('button', { name: 'Save changes' })).toBeEnabled()
+  await expect(unsaved).toBeVisible()
+
+  // A read that changes only an install task keeps every edit.
+  server.tasks.set('cli', { id: 'task-filed-1', state: 'merged' })
+  await readAgain()
+  await expect(cli.getByText('merged', { exact: true })).toBeVisible()
+  await expect(unsaved).toBeVisible()
+
+  // A press cancels a read already in flight, so its older answer cannot
+  // remove the task the press filed.
+  const docs = repositoryRow(page, 2)
+  let releaseRead = () => {}
+  server.heldRead = new Promise((resolve) => {
+    releaseRead = resolve
+  })
+  const readsBeforeHeld = server.reads
+  await readAgain()
+  await expect.poll(() => server.reads).toBe(readsBeforeHeld + 1)
+  await docs.getByRole('button', { name: 'Install Conveyor' }).click()
+  await expect(docs.getByRole('link')).toHaveText(['task-filed-2'])
+  releaseRead()
+  server.heldRead = undefined
+  await page.waitForTimeout(500)
+  await expect(docs.getByRole('link')).toHaveText(['task-filed-2'])
+  await expect(unsaved).toBeVisible()
+
+  // A failed read keeps the last configuration, the links, and the edits.
+  server.failReads = true
+  await readAgain()
+  await expect(page.getByText('Conveyor could not read the configuration again.', { exact: false })).toBeVisible()
+  await expect(web.getByRole('link')).toHaveText(['task-web-open'])
+  await expect(unsaved).toBeVisible()
+  server.failReads = false
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.getByText('Conveyor could not read the configuration again.', { exact: false })).toHaveCount(0)
+  await expect(unsaved).toBeVisible()
+
+  // A read that changes the configuration replaces the draft, as before.
+  server.document.work_order_queue_timeout = '12h'
+  await readAgain()
+  await expect(page.getByLabel('Work-order queue timeout')).toHaveValue('12h')
+  await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
+
+  await page.unrouteAll({ behavior: 'wait' })
+  await mockRepositoryAPIs(
+    page,
+    [repo('web', open), repo('cli', { id: 'task-cli-1', state: 'closed' }), repo('docs')],
+    'viewer',
+  )
+  await page.goto('/w/demo/workspace')
+  const list = page.getByRole('list', { name: 'Repositories' })
+  await expect(list.getByRole('listitem')).toHaveText([
+    /^web\s*Install task\s*task-web-open\s*queued$/,
+    /^cli.*closed$/,
+    'docs',
+  ])
+  await expect(page.getByRole('button', { name: /Install Conveyor|Retry install/ })).toHaveCount(0)
+  await expect(page.getByRole('checkbox')).toHaveCount(0)
+})
+
 // The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory
-// outside the checkout to save the page as it opens on General, and the
-// General tab with the Crates card, at 375 px and at a desktop width.
+// outside the checkout to save the page as it opens on General, the General
+// tab with the Crates card, and the Repositories card, at 375 px and at a
+// desktop width.
 test('workspace General tab screenshots', async ({ page }) => {
   const shots = process.env.CONVEYOR_SCREENSHOT_DIR
   test.skip(!shots, 'CONVEYOR_SCREENSHOT_DIR is not set')
@@ -393,5 +763,27 @@ test('workspace General tab screenshots', async ({ page }) => {
     await page.getByText('Existing crates keep their branch.').scrollIntoViewIfNeeded()
     await page.evaluate(() => document.fonts.ready)
     await page.screenshot({ path: `${shots}/workspace-general-crates-${width}.png` })
+  }
+
+  // The Repositories card with an open, a no-task, a closed, and a new row.
+  await page.unrouteAll({ behavior: 'wait' })
+  await mockRepositoryAPIs(page, [
+    repo('api', { id: 'task-api-1', state: 'queued' }),
+    repo('web app'),
+    repo('cli', { id: 'task-cli-1', state: 'closed' }),
+  ])
+  // The viewport holds the whole General tab, so the card is drawn in full and
+  // the save bar sits below the content instead of over the new row.
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: width === 375 ? 3600 : 2000 })
+    await page.goto('/w/demo/workspace')
+    await openGeneralTab(page)
+    await page.getByRole('button', { name: 'Add repository' }).click()
+    const card = page
+      .getByRole('heading', { name: 'Repositories', exact: true })
+      .locator('xpath=ancestor::div[contains(concat(" ", normalize-space(@class), " "), " rounded-lg ")][1]')
+    await card.scrollIntoViewIfNeeded()
+    await page.evaluate(() => document.fonts.ready)
+    await card.screenshot({ path: `${shots}/workspace-repositories-${width}.png` })
   }
 })
