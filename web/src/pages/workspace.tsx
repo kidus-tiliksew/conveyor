@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { CheckCircle2, Plus, Save, Trash2 } from 'lucide-react'
-import { useEffect, useId, useMemo, useState } from 'react'
+import { type ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   useCanCreateWorkspaces,
   useWorkspace,
@@ -20,13 +20,20 @@ import { Field } from '../components/workspace/field'
 import { MembersSection } from '../components/workspace/members-section'
 import { VerificationKits } from '../components/workspace/verification-kits'
 import { VerificationSettings } from '../components/workspace/verification-settings'
-import { ConfigValidationError, fetchWorkspaceConfig, updateWorkspaceConfig } from '../lib/api'
+import {
+  ConfigValidationError,
+  fetchWorkspaceConfig,
+  installWorkspaceRepository,
+  RepositoryInstallError,
+  updateWorkspaceConfig,
+} from '../lib/api'
 import { planStateLabels } from '../lib/contracts'
 import { githubSlug } from '../lib/repository'
 import type {
   ConfigWarning,
   ExecutionPolicy,
   LaterRoundReview,
+  RepositoryInstallTask,
   RiskMode,
   RiskTier,
   RiskTierTable,
@@ -60,7 +67,7 @@ const TABS: Array<{ id: TabId; label: string }> = [
 const TAB_SLICES: Record<Exclude<TabId, 'members' | 'environments'>, (document: WorkspaceConfigDocument) => unknown> = {
   general: (document) => [
     document.work_order_queue_timeout,
-    document.repos,
+    withoutInstallMetadata(document.repos),
     document.monitor,
     document.issue_publication?.enabled ?? false,
     document.auto_crate_branch ?? false,
@@ -80,6 +87,82 @@ const TAB_SLICES: Record<Exclude<TabId, 'members' | 'environments'>, (document: 
   verification: (document) => [document.execution.verify_stage ?? false],
 }
 
+// A draft repository row's identity, kept at the same index as the draft's
+// repos. `saved` is the row as the configuration read served it, or null for a
+// row added on this page. A rename keeps the row saved, and an install result
+// reaches a row by its saved name, never by its index or its editable name
+// (req-repository-onboarding AC-3.4; component-web-dashboard invariant 32).
+interface RepoRow {
+  key: number
+  saved: { name: string; url: string; base: string } | null
+}
+
+interface Draft {
+  document: WorkspaceConfigDocument
+  rows: RepoRow[]
+}
+
+type WorkspaceConfigRead = Awaited<ReturnType<typeof fetchWorkspaceConfig>>
+
+// What one saved row's install action shows after its last press.
+interface InstallState {
+  pending?: boolean
+  notice?: string
+  error?: string
+}
+
+let nextRowKey = 0
+
+function draftFrom(document: WorkspaceConfigDocument): Draft {
+  const copy = structuredClone(document)
+  copy.repos = copy.repos ?? []
+  return {
+    document: copy,
+    rows: copy.repos.map((repo) => ({ key: nextRowKey++, saved: { name: repo.name, url: repo.url, base: repo.base } })),
+  }
+}
+
+// The install opt-in and the install task are not configuration: neither
+// marks a tab dirty or tells one configuration read from another.
+function withoutInstallMetadata(repos: WorkspaceConfigRepo[] | null | undefined) {
+  return (repos ?? []).map(({ install_task: _task, install_conveyor: _optIn, ...repo }) => repo)
+}
+
+function configurationOf(document: WorkspaceConfigDocument) {
+  return JSON.stringify({ ...document, repos: withoutInstallMetadata(document.repos) })
+}
+
+// Merges install tasks into the saved draft rows they name, by each row's saved
+// name, and keeps every other draft edit. A row added on this page never takes
+// a task, even when its name matches.
+function withInstallTasks(draft: Draft, repos: Array<Pick<WorkspaceConfigRepo, 'name' | 'install_task'>>): Draft {
+  const tasks = new Map(repos.map((repo) => [repo.name, repo.install_task]))
+  let changed = false
+  const next = draft.document.repos.map((repo, index) => {
+    const saved = draft.rows[index]?.saved
+    if (!saved || !tasks.has(saved.name)) return repo
+    const task = tasks.get(saved.name)
+    if (repo.install_task?.id === task?.id && repo.install_task?.state === task?.state) return repo
+    changed = true
+    const { install_task: _previous, ...entry } = repo
+    return task ? { ...entry, install_task: task } : entry
+  })
+  return changed ? { ...draft, document: { ...draft.document, repos: next } } : draft
+}
+
+// The save payload: no row carries its install task, and only a checked row
+// added on this page sends install_conveyor true (req-repository-onboarding
+// AC-3.1, AC-3.2).
+function writeDocument({ document, rows }: Draft): WorkspaceConfigDocument {
+  return withoutLegacyPlanKey({
+    ...document,
+    repos: document.repos.map((repo, index) => {
+      const { install_task: _task, install_conveyor: optIn, ...entry } = repo
+      return rows[index]?.saved === null && optIn === true ? { ...entry, install_conveyor: true } : entry
+    }),
+  })
+}
+
 function tabForField(field: string): TabId {
   if (/^(work_order_queue_timeout|repos|monitor|issue_publication|auto_crate_branch)/.test(field)) return 'general'
   if (/^execution\.verify_stage/.test(field)) return 'verification'
@@ -94,30 +177,120 @@ export function WorkspacePage() {
   const queryClient = useQueryClient()
   const { workspace } = useWorkspaceSelection()
   const { data: snapshot } = useWorkspace()
+  // Install requests in flight. A configuration read waits for all of them,
+  // so a read that starts during a request cannot serve the state from before
+  // the task was filed.
+  const installsInFlight = useRef(new Set<Promise<void>>())
   const query = useQuery({
     queryKey: ['workspace-config', workspace],
-    queryFn: () => fetchWorkspaceConfig(workspace),
+    queryFn: async () => {
+      while (installsInFlight.current.size > 0) await Promise.allSettled([...installsInFlight.current])
+      return fetchWorkspaceConfig(workspace)
+    },
     enabled: Boolean(workspace),
   })
   const [tab, setTab] = useState<TabId>('general')
   const tabsId = useId()
-  const [draft, setDraftState] = useState<WorkspaceConfigDocument | null>(null)
+  const [edit, setEdit] = useState<Draft | null>(null)
+  const draft = edit?.document ?? null
   const [saved, setSaved] = useState('')
+  const [installs, setInstalls] = useState<Record<string, InstallState>>({})
+  // One generation per saved repository name. A workspace change starts a new
+  // map, so a result for the old workspace or an older press changes nothing.
+  const installGenerations = useRef(new Map<string, number>())
+  const previousRead = useRef<{ workspace: string; data: WorkspaceConfigRead } | null>(null)
   useEffect(() => {
-    setDraftState(query.data ? structuredClone(query.data.document) : null)
+    const before = previousRead.current
+    const data = query.data
+    previousRead.current = data ? { workspace, data } : null
+    if (!data) {
+      setEdit(null)
+      return
+    }
+    // A read that differs from the previous one only in install tasks merges
+    // them into the draft and keeps every edit. Any other read replaces the
+    // draft, as it always has.
+    if (before?.workspace === workspace && configurationOf(before.data.document) === configurationOf(data.document)) {
+      setEdit((current) => current && withInstallTasks(current, data.document.repos))
+      return
+    }
+    setEdit(draftFrom(data.document))
   }, [query.data, workspace])
+  useEffect(() => {
+    installGenerations.current = new Map()
+    setInstalls({})
+  }, [workspace])
   const save = useMutation({
-    mutationFn: () => updateWorkspaceConfig(workspace, withoutLegacyPlanKey(draft!), query.data!.version),
+    mutationFn: () => updateWorkspaceConfig(workspace, writeDocument(edit!), query.data!.version),
     onSuccess: (receipt) => {
       queryClient.setQueryData(['workspace-config', workspace], receipt)
       void queryClient.invalidateQueries({ queryKey: ['workspace', workspace] })
-      setDraftState(structuredClone(receipt.document))
+      setEdit(draftFrom(receipt.document))
       setSaved(`Recorded config.updated event ${receipt.event_id} · version ${receipt.version}`)
     },
   })
+  const installPending = Object.values(installs).some((state) => state.pending)
+
+  // Files one install task for the saved repository `name`. The returned task,
+  // or the existing one a 409 names, goes into the cache and the draft without
+  // a configuration read, because filing a task does not change the
+  // configuration (req-repository-onboarding AC-3.3, AC-3.4, AC-3.7;
+  // component-web-dashboard invariant 32).
+  const install = async (name: string) => {
+    const generations = installGenerations.current
+    const generation = (generations.get(name) ?? 0) + 1
+    generations.set(name, generation)
+    setInstalls((current) => ({ ...current, [name]: { pending: true } }))
+    let release = () => {}
+    const request = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    installsInFlight.current.add(request)
+    try {
+      await queryClient.cancelQueries({ queryKey: ['workspace-config', workspace] })
+      let task: RepositoryInstallTask | undefined
+      let outcome: InstallState = {}
+      try {
+        task = (await installWorkspaceRepository(workspace, name)).install_task
+      } catch (error) {
+        if (error instanceof RepositoryInstallError && error.installTask) {
+          task = error.installTask
+          outcome = { notice: error.message }
+        } else {
+          outcome = { error: error instanceof Error ? error.message : String(error) }
+        }
+      }
+      if (installGenerations.current !== generations || generations.get(name) !== generation) return
+      if (task) {
+        const patch = [{ name, install_task: task }]
+        queryClient.setQueryData<WorkspaceConfigRead>(['workspace-config', workspace], (current) =>
+          current
+            ? {
+                ...current,
+                document: {
+                  ...current.document,
+                  repos: current.document.repos.map((repo) =>
+                    repo.name === name ? { ...repo, install_task: task } : repo,
+                  ),
+                },
+              }
+            : current,
+        )
+        setEdit((current) => current && withInstallTasks(current, patch))
+      }
+      setInstalls((current) => ({ ...current, [name]: outcome }))
+    } finally {
+      installsInFlight.current.delete(request)
+      release()
+    }
+  }
 
   const setDraft = (value: WorkspaceConfigDocument) => {
-    setDraftState(value)
+    setEdit((current) => current && { ...current, document: value })
+    setSaved('')
+  }
+  const setRepos = (repos: WorkspaceConfigRepo[], rows: RepoRow[]) => {
+    setEdit((current) => current && { document: { ...current.document, repos }, rows })
     setSaved('')
   }
   const serverDocument = query.data?.document
@@ -201,6 +374,20 @@ export function WorkspacePage() {
                     draft={draft}
                     setDraft={setDraft}
                     errors={save.error instanceof ConfigValidationError ? save.error.fields : []}
+                    repositories={
+                      <RepositoriesCard
+                        workspace={workspace}
+                        repos={draft.repos}
+                        rows={edit!.rows}
+                        setRepos={setRepos}
+                        errors={save.error instanceof ConfigValidationError ? save.error.fields : []}
+                        installs={installs}
+                        installBlocked={save.isPending}
+                        onInstall={(name) => void install(name)}
+                        refreshFailed={query.isRefetchError}
+                        onRefresh={() => void query.refetch()}
+                      />
+                    }
                   />
                 )}
                 {tab === 'policy' && (
@@ -268,14 +455,14 @@ export function WorkspacePage() {
                             size="sm"
                             variant="ghost"
                             onClick={() => {
-                              setDraftState(structuredClone(serverDocument!))
+                              setEdit(draftFrom(serverDocument!))
                               save.reset()
                               setSaved('')
                             }}
                           >
                             Discard
                           </Button>
-                          <Button size="sm" disabled={save.isPending} onClick={() => save.mutate()}>
+                          <Button size="sm" disabled={save.isPending || installPending} onClick={() => save.mutate()}>
                             <Save />
                             Save changes
                           </Button>
@@ -291,7 +478,12 @@ export function WorkspacePage() {
             // gets the read-only summary. The member list belongs beside it: every
             // member may see who else is here, without the management controls.
             <>
-              <ReadOnly snapshot={snapshot} configuration={query.data?.document} />
+              <ReadOnly
+                snapshot={snapshot}
+                configuration={query.data?.document}
+                refreshFailed={query.isRefetchError}
+                onRefresh={() => void query.refetch()}
+              />
               {workspace && (
                 <div className="mt-4">
                   <VerificationKits key={workspace} workspace={workspace} />
@@ -334,18 +526,14 @@ function GeneralTab({
   draft,
   setDraft,
   errors,
+  repositories,
 }: {
   errors: Array<{ field: string; message: string }>
   draft: WorkspaceConfigDocument
   setDraft: (value: WorkspaceConfigDocument) => void
+  repositories: ReactNode
 }) {
-  const { workspace } = useWorkspaceSelection()
   const update = (change: Partial<WorkspaceConfigDocument>) => setDraft({ ...draft, ...change })
-  const updateRepo = (index: number, change: Partial<WorkspaceConfigRepo>) => {
-    const repos = [...draft.repos]
-    repos[index] = { ...repos[index], ...change }
-    update({ repos })
-  }
   return (
     <div className="space-y-4">
       <Card>
@@ -366,95 +554,7 @@ function GeneralTab({
           </Field>
         </CardContent>
       </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle>Repositories</CardTitle>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() =>
-              update({ repos: [...draft.repos, { name: '', url: '', base: 'main', install_conveyor: true }] })
-            }
-          >
-            <Plus />
-            Add repository
-          </Button>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <p className="text-xs text-muted">
-            Install Conveyor files a task to add agent instructions and Conveyor's skills, delivered as a pull request.
-          </p>
-          {draft.repos.map((repo, index) => (
-            <div
-              key={index}
-              data-testid="repository-row"
-              className="grid items-start gap-3 border-t border-border py-3 first:border-t-0 first:pt-0 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_6.5rem_auto]"
-            >
-              <Field label="Name">
-                <Input value={repo.name} onChange={(event) => updateRepo(index, { name: event.target.value })} />
-              </Field>
-              <Field label="URL">
-                <Input
-                  aria-label="URL"
-                  value={repo.url}
-                  onChange={(event) => updateRepo(index, { url: event.target.value, github: undefined })}
-                />
-                {githubSlug(repo.url) && (
-                  <span className="mt-1 block truncate text-xs text-faint">
-                    GitHub slug: {repo.github ?? githubSlug(repo.url)}
-                  </span>
-                )}
-              </Field>
-              <Field label="Base">
-                <Input value={repo.base} onChange={(event) => updateRepo(index, { base: event.target.value })} />
-              </Field>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="self-end hover:text-failure"
-                aria-label={`Remove repository ${repo.name || index + 1}`}
-                onClick={() => update({ repos: draft.repos.filter((_, i) => i !== index) })}
-              >
-                <Trash2 />
-              </Button>
-              <div className="space-y-1 md:col-span-4">
-                <div className="flex items-center gap-2">
-                  <Switch
-                    aria-label="Install Conveyor"
-                    checked={repo.install_conveyor ?? true}
-                    onChange={(checked) => updateRepo(index, { install_conveyor: checked })}
-                  />
-                  <span className="text-sm font-medium">Install Conveyor</span>
-                </div>
-                {repo.install_task && (
-                  <div
-                    className="flex flex-wrap items-center gap-2 border-l border-border pl-2 text-xs"
-                    title={`Install task ${repo.install_task.id}: ${repo.install_task.state}`}
-                  >
-                    <span className="text-muted">Install task</span>
-                    <Link
-                      to="/w/$workspaceId/tasks/$taskId"
-                      params={{ workspaceId: workspace, taskId: repo.install_task.id }}
-                      className="font-mono text-primary hover:underline"
-                    >
-                      {repo.install_task.id}
-                    </Link>
-                    <Badge>{repo.install_task.state}</Badge>
-                  </div>
-                )}
-              </div>
-              {errors
-                .filter((error) => error.field === `repos[${index}]` || error.field.startsWith(`repos[${index}].`))
-                .map((error) => (
-                  <p key={error.field} role="alert" className="text-xs text-failure md:col-span-4">
-                    {error.message}
-                  </p>
-                ))}
-            </div>
-          ))}
-          {draft.repos.length === 0 && <p className="text-sm text-faint">No repositories yet.</p>}
-        </CardContent>
-      </Card>
+      {repositories}
       <Card>
         <CardHeader>
           <CardTitle>Repository monitor</CardTitle>
@@ -580,6 +680,269 @@ function GeneralTab({
             ))}
         </CardContent>
       </Card>
+    </div>
+  )
+}
+
+const installHint = "File a task to add agent instructions and Conveyor's skills as a pull request."
+
+// The Repositories card of the General tab. A row added on this page offers an
+// unchecked opt-in. A saved row offers no persistent switch: it shows its
+// latest install task and, when it has none or that task is closed, a one-shot
+// install action (req-repository-onboarding AC-3.2, AC-3.4, AC-3.7;
+// component-web-dashboard invariant 32).
+function RepositoriesCard({
+  workspace,
+  repos,
+  rows,
+  setRepos,
+  errors,
+  installs,
+  installBlocked,
+  onInstall,
+  refreshFailed,
+  onRefresh,
+}: {
+  workspace: string
+  repos: WorkspaceConfigRepo[]
+  rows: RepoRow[]
+  setRepos: (repos: WorkspaceConfigRepo[], rows: RepoRow[]) => void
+  errors: Array<{ field: string; message: string }>
+  installs: Record<string, InstallState>
+  installBlocked: boolean
+  onInstall: (name: string) => void
+  refreshFailed: boolean
+  onRefresh: () => void
+}) {
+  const updateRepo = (index: number, change: Partial<WorkspaceConfigRepo>) => {
+    const next = [...repos]
+    next[index] = { ...next[index], ...change }
+    setRepos(next, rows)
+  }
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Repositories</CardTitle>
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={() =>
+            setRepos(
+              [...repos, { name: '', url: '', base: 'main', install_conveyor: false }],
+              [...rows, { key: nextRowKey++, saved: null }],
+            )
+          }
+        >
+          <Plus />
+          Add repository
+        </Button>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {refreshFailed && (
+          <RefreshFailed
+            message="Conveyor could not read the configuration again. This page keeps your unsaved edits."
+            onRefresh={onRefresh}
+          />
+        )}
+        {repos.map((repo, index) => {
+          const row = rows[index]
+          const saved = row?.saved ?? null
+          const state = saved ? installs[saved.name] : undefined
+          const locked = Boolean(state?.pending)
+          return (
+            <div
+              key={row?.key ?? `index-${index}`}
+              data-testid="repository-row"
+              className="grid items-start gap-3 border-t border-border py-3 first:border-t-0 first:pt-0 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_6.5rem_auto]"
+            >
+              <Field label="Name">
+                <Input
+                  value={repo.name}
+                  disabled={locked}
+                  onChange={(event) => updateRepo(index, { name: event.target.value })}
+                />
+              </Field>
+              <Field label="URL">
+                <Input
+                  aria-label="URL"
+                  value={repo.url}
+                  disabled={locked}
+                  onChange={(event) => updateRepo(index, { url: event.target.value, github: undefined })}
+                />
+                {githubSlug(repo.url) && (
+                  <span className="mt-1 block truncate text-xs text-faint">
+                    GitHub slug: {repo.github ?? githubSlug(repo.url)}
+                  </span>
+                )}
+              </Field>
+              <Field label="Base">
+                <Input
+                  value={repo.base}
+                  disabled={locked}
+                  onChange={(event) => updateRepo(index, { base: event.target.value })}
+                />
+              </Field>
+              <Button
+                size="icon"
+                variant="ghost"
+                className="self-end hover:text-failure"
+                aria-label={`Remove repository ${repo.name || index + 1}`}
+                disabled={locked}
+                onClick={() =>
+                  setRepos(
+                    repos.filter((_, i) => i !== index),
+                    rows.filter((_, i) => i !== index),
+                  )
+                }
+              >
+                <Trash2 />
+              </Button>
+              <div className="space-y-1 md:col-span-4">
+                {saved ? (
+                  <SavedRepositoryInstall
+                    workspace={workspace}
+                    task={repo.install_task}
+                    edited={repo.name !== saved.name || repo.url !== saved.url || repo.base !== saved.base}
+                    state={state}
+                    blocked={installBlocked}
+                    onInstall={() => onInstall(saved.name)}
+                  />
+                ) : (
+                  <NewRepositoryInstall
+                    checked={repo.install_conveyor === true}
+                    onChange={(checked) => updateRepo(index, { install_conveyor: checked })}
+                  />
+                )}
+              </div>
+              {errors
+                .filter((error) => error.field === `repos[${index}]` || error.field.startsWith(`repos[${index}].`))
+                .map((error) => (
+                  <p key={error.field} role="alert" className="text-xs text-failure md:col-span-4">
+                    {error.message}
+                  </p>
+                ))}
+            </div>
+          )
+        })}
+        {repos.length === 0 && <p className="text-sm text-faint">No repositories yet.</p>}
+      </CardContent>
+    </Card>
+  )
+}
+
+// Unchecked until the person checks it. A save sends it once, for this row
+// only (req-repository-onboarding AC-3.1, AC-3.2).
+function NewRepositoryInstall({ checked, onChange }: { checked: boolean; onChange: (checked: boolean) => void }) {
+  const hintId = useId()
+  return (
+    <div>
+      <label className="flex items-center gap-2 text-sm font-medium">
+        <input
+          type="checkbox"
+          checked={checked}
+          aria-describedby={hintId}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+        Install Conveyor
+      </label>
+      <p id={hintId} className="pl-6 text-xs text-muted">
+        {installHint}
+      </p>
+    </div>
+  )
+}
+
+// An open or merged task shows only its link and state. A closed task adds
+// "Retry install", and no task shows "Install Conveyor". Unsaved name, URL, or
+// base edits disable the action until the row is saved
+// (req-repository-onboarding AC-3.4, AC-3.7).
+function SavedRepositoryInstall({
+  workspace,
+  task,
+  edited,
+  state,
+  blocked,
+  onInstall,
+}: {
+  workspace: string
+  task?: RepositoryInstallTask
+  edited: boolean
+  state?: InstallState
+  blocked: boolean
+  onInstall: () => void
+}) {
+  const hintId = useId()
+  const offered = !task || task.state === 'closed'
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2">
+        {task && <InstallTaskLink workspace={workspace} task={task} />}
+        {offered && (
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-describedby={hintId}
+            disabled={edited || blocked || Boolean(state?.pending)}
+            onClick={onInstall}
+          >
+            {task ? 'Retry install' : 'Install Conveyor'}
+          </Button>
+        )}
+      </div>
+      {offered && (
+        <p id={hintId} className="text-xs text-muted">
+          {edited ? "Save this repository's changes before you install Conveyor." : installHint}
+        </p>
+      )}
+      {state?.pending && (
+        <p role="status" className="text-xs text-muted">
+          Conveyor is filing the install task.
+        </p>
+      )}
+      {state?.notice && (
+        <p role="status" className="text-xs text-muted">
+          {state.notice}
+        </p>
+      )}
+      {state?.error && (
+        <p role="alert" className="text-xs text-failure">
+          {state.error}
+        </p>
+      )}
+    </>
+  )
+}
+
+function InstallTaskLink({ workspace, task }: { workspace: string; task: RepositoryInstallTask }) {
+  return (
+    <span
+      className="flex flex-wrap items-center gap-2 border-l border-border pl-2 text-xs"
+      title={`Install task ${task.id}: ${task.state}`}
+    >
+      <span className="text-muted">Install task</span>
+      <Link
+        to="/w/$workspaceId/tasks/$taskId"
+        params={{ workspaceId: workspace, taskId: task.id }}
+        className="font-mono text-primary hover:underline"
+      >
+        {task.id}
+      </Link>
+      <Badge>{task.state}</Badge>
+    </span>
+  )
+}
+
+// A failed background read keeps the last configuration and every draft edit.
+function RefreshFailed({ message, onRefresh }: { message: string; onRefresh: () => void }) {
+  return (
+    <div
+      role="status"
+      className="flex flex-wrap items-center gap-2 rounded-md border border-attention/30 bg-attention-soft p-2 text-xs text-attention"
+    >
+      <span>{message}</span>
+      <Button size="sm" variant="ghost" onClick={onRefresh}>
+        Try again
+      </Button>
     </div>
   )
 }
@@ -1055,10 +1418,15 @@ function RiskPolicyCard({
 function ReadOnly({
   snapshot,
   configuration,
+  refreshFailed,
+  onRefresh,
 }: {
   snapshot: NonNullable<ReturnType<typeof useWorkspace>['data']>
   configuration?: WorkspaceConfigDocument
+  refreshFailed: boolean
+  onRefresh: () => void
 }) {
+  const { workspace } = useWorkspaceSelection()
   return (
     <div className="mt-6 space-y-4">
       <Card>
@@ -1094,6 +1462,26 @@ function ReadOnly({
               Automatic crate branches:{' '}
               <span className="font-medium text-foreground">{configuration.auto_crate_branch ? 'on' : 'off'}</span>
             </p>
+          )}
+          {/* Every member sees each repository's install task, with no install
+              control (req-repository-onboarding AC-3.7). */}
+          {refreshFailed && (
+            <div className="mt-2">
+              <RefreshFailed
+                message="Conveyor could not read the configuration again. This page shows the last configuration it read."
+                onRefresh={onRefresh}
+              />
+            </div>
+          )}
+          {(configuration?.repos ?? []).length > 0 && (
+            <ul className="mt-3 space-y-2" aria-label="Repositories">
+              {(configuration?.repos ?? []).map((repo) => (
+                <li key={repo.name} className="flex flex-wrap items-center gap-2 text-sm">
+                  <span className="font-mono">{repo.name}</span>
+                  {repo.install_task && <InstallTaskLink workspace={workspace} task={repo.install_task} />}
+                </li>
+              ))}
+            </ul>
           )}
         </CardContent>
       </Card>

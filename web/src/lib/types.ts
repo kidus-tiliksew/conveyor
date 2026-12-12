@@ -1291,8 +1291,13 @@ export interface ReviewVerdictDiagnostic {
 // Unauthenticated display snapshot (GET /v1/workspace). The authenticated
 // config document below is the mutable Postgres-backed source of truth.
 export interface WorkspaceRepo {
-  install_conveyor?: boolean | null
-  install_task?: { id: string; state: string }
+  // A write-time opt-in only: a configuration save that sets it on a new
+  // repository files one install task. No read carries it, so a page never
+  // takes its absence as a value (req-repository-onboarding AC-3.1, AC-3.2;
+  // DEC-168).
+  install_conveyor?: boolean
+  // The latest install task, read-only and never part of a save.
+  install_task?: RepositoryInstallTask
   name: string
   url: string
   github?: string
@@ -1476,6 +1481,17 @@ export interface WorkspaceGitHubAppManifest {
 }
 
 export type WorkspaceConfigRepo = WorkspaceRepo
+
+export interface RepositoryInstallTask {
+  id: string
+  state: string
+}
+
+// POST /v1/workspace/repositories/{name}/install answers 201 with the task it
+// filed (req-repository-onboarding AC-3.3).
+export interface RepositoryInstallResult {
+  install_task: RepositoryInstallTask
+}
 
 export type WorkspaceReviewSeat = Record<string, never>
 
