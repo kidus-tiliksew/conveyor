@@ -2921,8 +2921,18 @@ func companionClaimCheckTx(ctx context.Context, tx pgx.Tx, subject store.Compani
 // the claim or renewal. Those writes lock the same rows before any task row
 // (a role revocation clears the user's assignments after deleting the
 // binding), so taking the owner rows first keeps one lock order.
+//
+// The workspace row comes first, FOR KEY SHARE: a role revocation locks it
+// FOR UPDATE before the binding it deletes, and the claim's event inserts
+// take FOR KEY SHARE on it through their foreign key. Taking it first gives
+// claims, renewals, and revocations one order: workspace, owner rows, then
+// task and order locks. A deactivation and a role grant lock only the user
+// or binding row, so they wait for the claim or the claim waits for them.
 func lockCompanionOwnerRowsTx(ctx context.Context, tx pgx.Tx, workspaceID, ownerUserID string) error {
 	ownerUserID = strings.TrimSpace(ownerUserID)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM workspaces WHERE id=$1 FOR KEY SHARE`, workspaceID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id=$1 FOR SHARE`, ownerUserID); err != nil {
 		return err
 	}

@@ -362,3 +362,29 @@ func TestIdleRuntimeRunsNoQuery(t *testing.T) {
 		t.Fatalf("an idle Companion runtime ran %d store calls", calls)
 	}
 }
+
+// TestDeliveryTargetReadFailureRetries injects a backend error into the
+// deliverer's read of the current targets: the job fails for a retry, nothing
+// is sent, and no delivery status is recorded.
+func TestDeliveryTargetReadFailureRetries(t *testing.T) {
+	f := newFixture(t)
+	r := newReceiver(t)
+	connection := f.create(t, "Target read", store.CompanionConnectionInput{SubscribedEventTypes: []string{store.CompanionEventGateResolved}, WebhookURL: r.server.URL})
+	q := &recordingQueue{}
+	(&Emitter{Store: f.st, Enqueue: q.enqueue}).Emit(f.opCtx, "alpha", store.CompanionEventInput{EventID: "gate.resolved:task-r:1", EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-r"}})
+	jobs := q.all()
+	if len(jobs) != 1 {
+		t.Fatalf("jobs = %d", len(jobs))
+	}
+	d := testDeliverer(f, r)
+	d.Store = &failingStore{CompanionStore: f.st, fail: "targets"}
+	if err := d.Work(t.Context(), jobOf(t, jobs[0], 1)); err == nil {
+		t.Fatal("a failed target read completed the job")
+	}
+	if len(r.requests()) != 0 {
+		t.Fatal("a failed target read sent a request")
+	}
+	if current, err := f.st.GetCompanionConnection(f.opCtx, "alpha", connection.ID); err != nil || current.LastDelivery != nil {
+		t.Fatalf("a failed target read recorded %+v err=%v", current.LastDelivery, err)
+	}
+}

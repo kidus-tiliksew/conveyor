@@ -77,6 +77,9 @@ order serializes as before.
   agents; a `display_name` holds 1 to 120 characters and a `role_summary` at
   most 1,000. A character is one Unicode code point. Over a limit is 422
   `validation_failed`, and nothing is stored.
+- A body that is not valid UTF-8, or a string with an unpaired surrogate
+  escape such as `\ud800`, is 422 `validation_failed` and stores nothing;
+  such text is never counted as replacement characters.
 
 ## Records
 
@@ -148,9 +151,12 @@ larger number is capped at 200. A query that does not decode is refused the
 same way, never read as a missing parameter.
 
 Common refusals on these routes: 401 `unauthorized` for no credential, a
-refused token, or a credential the route does not admit; 404
-`workspace_not_found` when the token's workspace is not the path workspace;
-500 `internal_error` for a backend failure, with no partial data.
+refused token, or a credential the route does not admit; 400
+`workspace_conflict` when the `X-Workspace-ID` header, the `workspace_id`
+query, and the path name different workspaces, with the body every
+workspace route writes (`{"error":"workspace_conflict","message":"..."}`);
+404 `workspace_not_found` when the token's workspace is not the path
+workspace; 500 `internal_error` for a backend failure, with no partial data.
 
 ## Webhooks
 

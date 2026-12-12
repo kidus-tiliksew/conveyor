@@ -66,6 +66,17 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 		// order takes the ordinary path, whose terminal acknowledgement below
 		// needs no live eligibility.
 		order, err = s.renewCompanionClaimTx(ctx, current, claim, lease)
+		for attempt := 0; errors.Is(err, errCompanionOwnerMoved) && attempt < 2; attempt++ {
+			// A reclaim moved the order to another owner snapshot between
+			// the read and the owner locks: lock the new owner's rows.
+			if current, err = s.GetWorkOrderWithoutSnapshots(ctx, workOrderID); err != nil {
+				break
+			}
+			order, err = s.renewCompanionClaimTx(ctx, current, claim, lease)
+		}
+		if errors.Is(err, errCompanionOwnerMoved) {
+			err = store.ErrRetryable
+		}
 	} else {
 		row := s.boundary.QueryRow(ctx, `UPDATE work_orders SET lease_expires_at=CASE WHEN execution_deadline IS NULL THEN $1 ELSE LEAST($1,execution_deadline) END,updated_at=$2 WHERE workspace_id=$3 AND id=$4 AND worker_id=$5 AND claimant_id=$6 AND session_id=$7 AND state='claimed' AND lease_expires_at>$2 AND (execution_deadline IS NULL OR execution_deadline>$2) AND companion_id IS NULL RETURNING `+activityWorkOrderColumns, expires, now, workspace(ctx), workOrderID, claim.WorkerID, claim.ClaimantID, claim.SessionID)
 		order, err = scanWorkOrder(row)
@@ -490,6 +501,10 @@ func postgresRetryDelay(release core.WorkOrderRelease, retry int) time.Duration 
 	return delay
 }
 
+// errCompanionOwnerMoved reports that the order's owner snapshot changed
+// after the renewal locked the previous owner's rows.
+var errCompanionOwnerMoved = errors.New("companion order owner changed before the renewal's owner locks")
+
 // renewCompanionClaimTx renews a lease that a Companion claim holds. It
 // locks the owner rows, then the work-order row, then the task row (release
 // takes the order before the task), and judges the locked order: one that
@@ -503,12 +518,25 @@ func (s *Store) renewCompanionClaimTx(ctx context.Context, current core.WorkOrde
 		if err := lockCompanionOwnerRowsTx(ctx, tx, workspace(ctx), current.OwnerUserID); err != nil {
 			return err
 		}
+		// The task-operation lock before the order row: cancellation takes it
+		// before the task and its orders, so renewal and cancellation
+		// serialize on it instead of waiting on each other's rows. Release
+		// keeps its order-then-task sequence below it.
+		if err := lockTaskOperationTx(ctx, tx, workspace(ctx), current.TaskID); err != nil {
+			return err
+		}
 		locked, err := scanWorkOrder(tx.QueryRow(ctx, `SELECT `+activityWorkOrderColumns+` FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), current.ID))
 		if err != nil {
 			return err
 		}
 		if locked.State != core.WorkOrderClaimed || locked.CompanionID == "" || locked.CompanionID != current.CompanionID || locked.SessionID != claim.SessionID {
 			return pgx.ErrNoRows
+		}
+		if locked.OwnerUserID != current.OwnerUserID {
+			// The owner rows locked above are the snapshot's; the order now
+			// names another owner, so this attempt locked the wrong rows. The
+			// caller rereads the order and tries again.
+			return errCompanionOwnerMoved
 		}
 		var assigneeUserID pgtype.Text
 		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspace(ctx), locked.TaskID).Scan(&assigneeUserID); err != nil {

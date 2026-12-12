@@ -210,7 +210,11 @@ func (h *Hooks) afterGate(ctx context.Context, before core.Task, committed []sto
 	}
 	for _, change := range changes {
 		transition, ok := transitions[change.ID]
-		if !ok || transition.From != core.TaskAwaiting {
+		// A move out of awaiting_human closes the gate. A move that stays in
+		// it, such as the bounce limit's awaiting_human to awaiting_human,
+		// leaves the gate open and records nothing (approved plan: "no event
+		// for a move that leaves the gate open").
+		if !ok || transition.From != core.TaskAwaiting || transition.To == core.TaskAwaiting {
 			continue
 		}
 		workspace := before.Workspace

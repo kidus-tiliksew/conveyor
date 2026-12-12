@@ -38,7 +38,10 @@ func companionFromContext(ctx context.Context) (store.CompanionConnection, bool)
 func companionBearer(r *http.Request) (string, bool) {
 	// The authentication scheme is case-insensitive (RFC 9110 section
 	// 11.1); the token bytes are kept as sent.
+	// One or more spaces separate the scheme from the token (RFC 6750
+	// section 2.1); the token bytes are kept as sent.
 	scheme, provided, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	provided = strings.TrimLeft(provided, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") || !companions.IsToken(provided) {
 		return "", false
 	}
@@ -77,7 +80,17 @@ func (s *Server) authenticateCompanion(w http.ResponseWriter, r *http.Request, t
 		writeCompanionInternal(w, r, "authentication", err)
 		return r, false
 	}
-	if workspaceID := strings.TrimSpace(chi.URLParam(r, "workspace_id")); workspaceID == "" || workspaceID != connection.WorkspaceID {
+	pathID := strings.TrimSpace(chi.URLParam(r, "workspace_id"))
+	// Workspace sources must agree, as on every route that resolves a
+	// workspace (component-http-api invariant 10): a query and header that
+	// disagree, or either disagreeing with the path, answer 400
+	// workspace_conflict with resolveWorkspaceContext's body. The check
+	// admits nothing: the token still authorizes only its own workspace,
+	// which must be the path's.
+	if !companionWorkspaceSourcesAgree(w, r, pathID) {
+		return r, false
+	}
+	if pathID == "" || pathID != connection.WorkspaceID {
 		writeWorkspaceNotFound(w)
 		return r, false
 	}
@@ -121,4 +134,21 @@ func (s *Server) requireCompanionOrMember(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, authenticated)
 	})
+}
+
+// companionWorkspaceSourcesAgree applies the workspace source rule of
+// resolveWorkspaceContext to a Companion request and writes the same 400
+// workspace_conflict answers. It reports whether the sources agree.
+func companionWorkspaceSourcesAgree(w http.ResponseWriter, r *http.Request, pathID string) bool {
+	queryID := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
+	headerID := strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
+	if queryID != "" && headerID != "" && queryID != headerID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workspace_conflict", "message": "workspace query and header disagree"})
+		return false
+	}
+	if pathID != "" && ((queryID != "" && queryID != pathID) || (headerID != "" && headerID != pathID)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workspace_conflict", "message": "path workspace conflicts with supplied context"})
+		return false
+	}
+	return true
 }

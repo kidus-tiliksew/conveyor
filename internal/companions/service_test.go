@@ -61,6 +61,27 @@ func (s *failingStore) GetCompanionAgent(ctx context.Context, workspaceID, compa
 	return s.CompanionStore.GetCompanionAgent(ctx, workspaceID, companionID, handle)
 }
 
+func (s *failingStore) ListCompanionWebhookTargets(ctx context.Context, workspaceID, eventType string) ([]store.CompanionConnection, error) {
+	if s.fail == "targets" {
+		return nil, errBackend
+	}
+	return s.CompanionStore.ListCompanionWebhookTargets(ctx, workspaceID, eventType)
+}
+
+func (s *failingStore) GetCompanionWebhookSecretForUse(ctx context.Context, workspaceID, companionID string) (string, error) {
+	if s.fail == "secret" {
+		return "", errBackend
+	}
+	return s.CompanionStore.GetCompanionWebhookSecretForUse(ctx, workspaceID, companionID)
+}
+
+func (s *failingStore) AppendCompanionEvent(ctx context.Context, workspaceID string, event store.CompanionEventInput) (store.CompanionEvent, error) {
+	if s.fail == "append" {
+		return store.CompanionEvent{}, errBackend
+	}
+	return s.CompanionStore.AppendCompanionEvent(ctx, workspaceID, event)
+}
+
 type failingMembers struct{}
 
 func (failingMembers) ListWorkspaceMembers(context.Context, string, string) ([]core.WorkspaceMembership, error) {

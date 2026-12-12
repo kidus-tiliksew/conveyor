@@ -166,6 +166,9 @@ func TestWatchGateAndClock(t *testing.T) {
 	// A write that moves no state, or opens a gate, records nothing.
 	write(PointGate, gateTask, gateTask, nil, []core.Event{{TaskID: "task-g", ID: 42, Kind: "task.note"}}, nil)
 	write(PointGate, running, gateTask, nil, []core.Event{stateChange(43, core.TaskRunning, core.TaskAwaiting, core.ActorSystem)}, nil)
+	// A move that stays in awaiting_human (the bounce limit) leaves the gate
+	// open and records nothing.
+	write(PointGate, gateTask, gateTask, nil, []core.Event{stateChange(46, core.TaskAwaiting, core.TaskAwaiting, core.ActorSystem)}, nil)
 	// The approval closes the gate.
 	write(PointGate, gateTask, approved, nil, []core.Event{stateChange(44, core.TaskAwaiting, core.TaskQueued, core.ActorUser)}, nil)
 	// An unlisted point records nothing.
@@ -336,5 +339,40 @@ func TestCancelThroughPlaneRecordsGateResolved(t *testing.T) {
 	feedEvents := feed(t, f, connection.ID)
 	if source == 0 || len(feedEvents) != 1 || feedEvents[0].EventID != GateResolvedEventID("gated", source) || feedEvents[0].Payload.TaskID != "gated" {
 		t.Fatalf("gate events = %+v, want one for state change %d", feedEvents, source)
+	}
+}
+
+// TestWatchReadFailuresRecordNothing injects a backend error into the reads
+// of the clock point (the stored orders before the write and the projected
+// orders after it) and into the gate point's workspace read after a failed
+// pre-read: each records nothing and raises nothing into the write.
+func TestWatchReadFailuresRecordNothing(t *testing.T) {
+	f, scripted, hooks, connection := hookFixture(t)
+	clockTask := core.Task{ID: "task-c", Workspace: "alpha", State: core.TaskRunning}
+	due := queuedOrder("o-due", "task-c", core.StageImplement)
+	backoff := due
+	backoff.NextRetryAt = time.Now().Add(time.Hour)
+	// A failed read before the write: the watch installs nothing.
+	scripted.task, scripted.orders, scripted.readErr = clockTask, []core.WorkOrder{backoff}, errors.New("order read failed")
+	ctx, done := hooks.Watch(f.opCtx, PointClock, "task-c")
+	store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: "task-c", ID: 91, JobID: "o-due", Kind: "work_order.retry_due"})
+	scripted.readErr, scripted.orders = nil, []core.WorkOrder{due}
+	done(nil)
+	// A failed read after the write: nothing is recorded.
+	scripted.orders = []core.WorkOrder{backoff}
+	ctx, done = hooks.Watch(f.opCtx, PointClock, "task-c")
+	store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: "task-c", ID: 92, JobID: "o-due", Kind: "work_order.retry_due"})
+	scripted.orders, scripted.readErr = []core.WorkOrder{due}, errors.New("order read failed")
+	done(nil)
+	// The gate point after a failed pre-read reads the workspace after the
+	// write; that read failing records nothing.
+	scripted.readErr = errors.New("task read failed")
+	ctx, done = hooks.Watch(f.opCtx, PointGate, "task-g")
+	closing := stateChange(93, core.TaskAwaiting, core.TaskQueued, core.ActorUser)
+	store.NoteCommittedTaskEvent(ctx, closing)
+	scripted.events = append(scripted.events, closing)
+	done(nil)
+	if events := feed(t, f, connection.ID); len(events) != 0 {
+		t.Fatalf("failed reads recorded %+v", events)
 	}
 }

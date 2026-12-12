@@ -160,3 +160,42 @@ func TestCompanionOrdersCommittedHook(t *testing.T) {
 		t.Fatalf("events = %+v err=%v", page.Events, err)
 	}
 }
+
+// admissionFailingStore fails the named Companion read of claim admission.
+type admissionFailingStore struct {
+	store.Backend
+	fail string
+}
+
+var errAdmissionRead = errors.New("admission read failed")
+
+func (s *admissionFailingStore) GetCompanionConnection(ctx context.Context, workspaceID, companionID string) (store.CompanionConnection, error) {
+	if s.fail == "connection" {
+		return store.CompanionConnection{}, errAdmissionRead
+	}
+	return s.Backend.GetCompanionConnection(ctx, workspaceID, companionID)
+}
+
+func (s *admissionFailingStore) GetCompanionAgent(ctx context.Context, workspaceID, companionID, handle string) (store.CompanionAgent, error) {
+	if s.fail == "agent" {
+		return store.CompanionAgent{}, errAdmissionRead
+	}
+	return s.Backend.GetCompanionAgent(ctx, workspaceID, companionID, handle)
+}
+
+// TestCompanionClaimAdmissionReadErrors injects a backend error into each
+// read of claim admission: the error is returned, not a refusal, and the
+// claim is not admitted.
+func TestCompanionClaimAdmissionReadErrors(t *testing.T) {
+	st, opCtx, issued, operator := companionAdmissionFixture(t)
+	order := core.WorkOrder{ID: "o-1", TaskID: "t-1", Stage: core.StageImplement}
+	task := core.Task{ID: "t-1", Workspace: "alpha"}
+	for fail, handle := range map[string]string{"connection": "", "agent": "builder"} {
+		ctx := store.WithActor(opCtx, core.CompanionActor(issued.ID, operator, handle))
+		claim := core.WorkOrderClaim{}
+		err := companionClaimAdmission(ctx, &admissionFailingStore{Backend: st, fail: fail}, &claim, order, task)
+		if !errors.Is(err, errAdmissionRead) || errors.Is(err, store.ErrCompanionClaimRefused) {
+			t.Fatalf("a failed %s read err=%v", fail, err)
+		}
+	}
+}

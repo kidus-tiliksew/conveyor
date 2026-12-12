@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
@@ -48,6 +49,12 @@ func readCompanionObject(w http.ResponseWriter, r *http.Request) (map[string]jso
 			return nil, &companions.FieldError{Field: "request", Message: "the request body is too large"}
 		}
 		return nil, errCompanionInvalidJSON
+	}
+	// Invalid UTF-8 is refused before JSON decoding, which would replace
+	// each invalid byte with U+FFFD and count it as a character (approved
+	// plan, Validation and encryption). The refusal writes nothing.
+	if !utf8.Valid(raw) {
+		return nil, &companions.FieldError{Field: "request", Message: invalidTextMessage}
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return map[string]json.RawMessage{}, nil
@@ -92,6 +99,22 @@ func carriesCompanionSecret(code int, _ http.Header, v any) bool {
 
 func isJSONNull(raw json.RawMessage) bool { return string(bytes.TrimSpace(raw)) == "null" }
 
+// invalidTextMessage explains a refusal of text that is not valid UTF-8.
+const invalidTextMessage = "the text must be valid UTF-8 without unpaired surrogate escapes"
+
+// replacedText reports whether decoding raw substituted U+FFFD for text the
+// client did not send as U+FFFD: an unpaired surrogate escape such as
+// \ud800, which encoding/json decodes to U+FFFD. A U+FFFD the client sent,
+// literally or as the escape \ufffd, is kept.
+func replacedText(raw json.RawMessage, decoded ...string) bool {
+	got := 0
+	for _, value := range decoded {
+		got += strings.Count(value, "\uFFFD")
+	}
+	sent := strings.Count(string(raw), "\uFFFD") + strings.Count(strings.ToLower(string(raw)), `\ufffd`)
+	return got > sent
+}
+
 func companionString(object map[string]json.RawMessage, field string) (string, bool, error) {
 	raw, ok := object[field]
 	if !ok {
@@ -100,6 +123,9 @@ func companionString(object map[string]json.RawMessage, field string) (string, b
 	var value string
 	if isJSONNull(raw) || json.Unmarshal(raw, &value) != nil {
 		return "", true, &companions.FieldError{Field: field, Message: "the field must be a string"}
+	}
+	if replacedText(raw, value) {
+		return "", true, &companions.FieldError{Field: field, Message: invalidTextMessage}
 	}
 	return value, true, nil
 }
@@ -112,6 +138,9 @@ func companionStrings(object map[string]json.RawMessage, field string) ([]string
 	var values []string
 	if isJSONNull(raw) || json.Unmarshal(raw, &values) != nil {
 		return nil, true, &companions.FieldError{Field: field, Message: "the field must be an array of strings"}
+	}
+	if replacedText(raw, values...) {
+		return nil, true, &companions.FieldError{Field: field, Message: invalidTextMessage}
 	}
 	if values == nil {
 		values = []string{}
@@ -131,6 +160,9 @@ func companionWebhookURL(object map[string]json.RawMessage) (string, bool, error
 	var value string
 	if json.Unmarshal(raw, &value) != nil {
 		return "", true, &companions.FieldError{Field: "webhook_url", Message: "the field must be a string or null"}
+	}
+	if replacedText(raw, value) {
+		return "", true, &companions.FieldError{Field: "webhook_url", Message: invalidTextMessage}
 	}
 	return value, true, nil
 }

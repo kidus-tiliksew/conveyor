@@ -344,3 +344,55 @@ func TestCompanionSecretAnswersStayUncompressed(t *testing.T) {
 		}
 	}
 }
+
+// TestCompanionInvalidUTF8RefusedBeforeDecoding sends raw invalid UTF-8
+// bytes and unpaired surrogate escapes, which encoding/json would replace
+// with U+FFFD, to the create, PATCH, and roster routes. Each is 422
+// validation_failed and writes nothing, and valid multi-byte text at the
+// code-point limits still passes (approved plan, Validation and encryption:
+// "Reject invalid UTF-8 rather than count replacement characters").
+func TestCompanionInvalidUTF8RefusedBeforeDecoding(t *testing.T) {
+	h := newCompanionHarness(t)
+	record, token := h.create(`{"name":"Valid"}`)
+	id := record["id"].(string)
+	before, err := h.st.ListCompanionConnections(h.ctx, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ method, path, body, field string }{
+		{http.MethodPost, "/v1/workspaces/alpha/companions", "{\"name\":\"bad\xffname\"}", "request"},
+		{http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"lone \ud800 surrogate"}`, "name"},
+		{http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"ok","capabilities":["\udfff"]}`, "capabilities"},
+		{http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"ok","webhook_url":"https://hooks.example.test/\ud800"}`, "webhook_url"},
+		{http.MethodPatch, "/v1/workspaces/alpha/companions/" + id, "{\"name\":\"\xc3\x28\"}", "request"},
+		{http.MethodPatch, "/v1/workspaces/alpha/companions/" + id, `{"name":"\udc00"}`, "name"},
+	} {
+		response := h.do(h.operator(), c.method, c.path, c.body)
+		if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), `"validation_failed"`) || !strings.Contains(response.Body.String(), `"field":"`+c.field+`"`) {
+			t.Fatalf("%s %q status=%d body=%s", c.method, c.body, response.Code, response.Body)
+		}
+	}
+	after, err := h.st.ListCompanionConnections(h.ctx, "alpha")
+	if err != nil || len(after) != len(before) || after[0].Name != "Valid" || after[0].UpdatedAt != before[0].UpdatedAt {
+		t.Fatalf("a refused request wrote: before=%+v after=%+v err=%v", before, after, err)
+	}
+	// Roster entries are refused the same way and keep the stored roster.
+	h.want(http.StatusOK, token, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", `{"agents":[{"handle":"kept","display_name":"Kept","role_summary":"","is_admin":false}]}`)
+	for _, body := range []string{
+		"{\"agents\":[{\"handle\":\"bad\",\"display_name\":\"\xff\",\"role_summary\":\"\",\"is_admin\":false}]}",
+		"{\"agents\":[{\"handle\":\"bad\",\"display_name\":\"Bad\",\"role_summary\":\"\xfe\xff\",\"is_admin\":false}]}",
+		`{"agents":[{"handle":"bad","display_name":"\ud83d","role_summary":"","is_admin":false}]}`,
+		`{"agents":[{"handle":"bad","display_name":"Bad","role_summary":"\udfff","is_admin":false}]}`,
+	} {
+		h.wantError(http.StatusUnprocessableEntity, "validation_failed", token, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", body)
+	}
+	agents, err := h.st.ListCompanionAgents(h.ctx, "alpha")
+	if err != nil || len(agents) != 1 || agents[0].Handle != "kept" {
+		t.Fatalf("a refused roster wrote: %+v err=%v", agents, err)
+	}
+	// Valid multi-byte text, a paired surrogate escape, and a U+FFFD the
+	// client sends itself all pass.
+	h.create(`{"name":"` + strings.Repeat("界", 120) + `"}`)
+	h.create(`{"name":"emoji 😀 and �"}`)
+	h.want(http.StatusOK, token, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", `{"agents":[{"handle":"wide","display_name":"`+strings.Repeat("é", 120)+`","role_summary":"`+strings.Repeat("界", 1000)+`","is_admin":false}]}`)
+}
