@@ -35,6 +35,9 @@ func scanCompanionEvent(row interface{ Scan(...any) error }) (store.CompanionEve
 // cursor is used (req-companion-connections AC-4.1, AC-4.3).
 func (s *Store) AppendCompanionEvent(ctx context.Context, workspaceID string, input store.CompanionEventInput) (store.CompanionEvent, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "AppendCompanionEvent")
+	if _, err := store.RequireActor(ctx); err != nil {
+		return store.CompanionEvent{}, err
+	}
 	workspaceID, err := store.NormalizeCompanionWorkspace(workspaceID)
 	if err != nil {
 		return store.CompanionEvent{}, err
@@ -74,8 +77,11 @@ func (s *Store) AppendCompanionEvent(ctx context.Context, workspaceID string, in
 	return recorded, nil
 }
 
-// ListCompanionEvents implements store.CompanionStore. The page is bounded
-// by the high-water mark read in the same transaction.
+// ListCompanionEvents implements store.CompanionStore. The high-water mark is
+// read first and bounds the page, and the connection's subscription is read
+// after it. Every returned event committed before that subscription read, so
+// a subscription change never makes the cursor pass an event of a newly
+// subscribed type.
 func (s *Store) ListCompanionEvents(ctx context.Context, workspaceID, companionID, after string, limit int) (store.CompanionEventPage, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListCompanionEvents")
 	workspaceID, companionID, err := store.NormalizeCompanionTarget(workspaceID, companionID)
@@ -85,6 +91,10 @@ func (s *Store) ListCompanionEvents(ctx context.Context, workspaceID, companionI
 	limit = store.CompanionEventLimit(limit)
 	var page store.CompanionEventPage
 	err = s.companionTx(ctx, workspaceID, func(ctx context.Context, tx *sql.Tx) error {
+		var highWater int64
+		if err := tx.QueryRowContext(ctx, `SELECT event_seq FROM companion_workspace_state WHERE workspace_id=?`, workspaceID).Scan(&highWater); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
 		record, err := scanCompanionRecord(tx.QueryRowContext(ctx, `SELECT `+companionConnectionColumns+` FROM companion_connections WHERE workspace_id=? AND id=?`, workspaceID, companionID))
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: companion connection", store.ErrNotFound)
@@ -94,10 +104,6 @@ func (s *Store) ListCompanionEvents(ctx context.Context, workspaceID, companionI
 		}
 		if !record.Active() {
 			return store.ErrCompanionUnauthorized
-		}
-		var highWater int64
-		if err := tx.QueryRowContext(ctx, `SELECT event_seq FROM companion_workspace_state WHERE workspace_id=?`, workspaceID).Scan(&highWater); err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
 		}
 		cursor, err := store.ParseCompanionCursor(after, highWater)
 		if err != nil {

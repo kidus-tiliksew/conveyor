@@ -298,6 +298,7 @@ type CompanionStore interface {
 	// GetCompanionAgent reads one handle of an active connection.
 	GetCompanionAgent(ctx context.Context, workspaceID, companionID, handle string) (CompanionAgent, error)
 	// AppendCompanionEvent records an event under the next workspace cursor.
+	// It requires a complete context actor, as every mutation does.
 	AppendCompanionEvent(ctx context.Context, workspaceID string, event CompanionEventInput) (CompanionEvent, error)
 	// ListCompanionEvents reads the connection's subscribed events strictly
 	// after the cursor, in ascending order (req-companion-connections
@@ -311,7 +312,9 @@ type CompanionStore interface {
 	// returns the secret.
 	GetCompanionWebhookSecretForUse(ctx context.Context, workspaceID, companionID string) (string, error)
 	// RecordCompanionWebhookDelivery records the last delivery summary on
-	// the connection and changes nothing else.
+	// the connection and changes nothing else. A summary older than the
+	// stored one changes nothing, so a delayed result never replaces a newer
+	// one.
 	RecordCompanionWebhookDelivery(ctx context.Context, workspaceID, companionID string, status CompanionDeliveryStatus) error
 }
 
@@ -347,8 +350,11 @@ func NewCompanionEventID() (string, error) {
 	return "evt_" + suffix, nil
 }
 
+// companionRunes counts the code points of a user value. Invalid UTF-8 and
+// NUL, which a PostgreSQL text column cannot hold, are refused on every
+// backend alike.
 func companionRunes(value string) (int, bool) {
-	if !utf8.ValidString(value) {
+	if !utf8.ValidString(value) || strings.ContainsRune(value, 0) {
 		return 0, false
 	}
 	return utf8.RuneCountInString(value), true
@@ -360,7 +366,7 @@ func NormalizeCompanionName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	count, ok := companionRunes(name)
 	if !ok {
-		return "", companionInvalid("name must be valid UTF-8")
+		return "", companionInvalid("name must be valid UTF-8 without NUL")
 	}
 	if count < 1 || count > CompanionNameMaxRunes {
 		return "", companionInvalid("name must hold 1 to %d characters", CompanionNameMaxRunes)
@@ -817,6 +823,12 @@ func CompanionEventPageOf(events []CompanionEvent, cursor int64) CompanionEventP
 	return CompanionEventPage{Events: events, NextCursor: strconv.FormatInt(next, 10)}
 }
 
+// CompanionDeliveryNewer reports whether status may replace stored: no
+// summary is stored yet, or status is not older than it.
+func CompanionDeliveryNewer(stored *CompanionDeliveryStatus, status CompanionDeliveryStatus) bool {
+	return stored == nil || !status.At.Before(stored.At)
+}
+
 // CompanionWebhookTarget reports whether connection receives eventType: it
 // is active, has a webhook URL, and subscribes to the type. The caller also
 // checks the live owner.
@@ -826,6 +838,9 @@ func CompanionWebhookTarget(connection CompanionConnection, eventType string) bo
 
 // CompanionEventAudit is the IDs-only payload of every Companion audit event.
 type CompanionEventAudit struct {
+	// WorkspaceID scopes the task-less event to its workspace in every
+	// ledger, the volatile one included.
+	WorkspaceID   string   `json:"workspace_id"`
 	CompanionID   string   `json:"companion_id"`
 	OwnerUserID   string   `json:"owner_user_id,omitempty"`
 	ChangedFields []string `json:"changed_fields,omitempty"`
@@ -835,7 +850,8 @@ type CompanionEventAudit struct {
 // CompanionAuditEvent builds one task-less workspace audit event. Its payload
 // holds no secret, salt, hash, or ciphertext (component-companions, Public
 // surfaces).
-func CompanionAuditEvent(kind string, at time.Time, audit CompanionEventAudit) core.Event {
+func CompanionAuditEvent(kind, workspaceID string, at time.Time, audit CompanionEventAudit) core.Event {
+	audit.WorkspaceID = workspaceID
 	if audit.Handles != nil {
 		audit.Handles = slices.Clone(audit.Handles)
 	}

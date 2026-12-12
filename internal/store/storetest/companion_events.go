@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,7 +28,7 @@ func runCompanionConcurrentEventAppendAndRead(t *testing.T, f companionFixture) 
 			defer wg.Done()
 			for i := range perWriter {
 				eventType := allCompanionEventTypes[(w+i)%len(allCompanionEventTypes)]
-				if _, err := st.AppendCompanionEvent(f.Context, f.Workspace, store.CompanionEventInput{EventType: eventType, Payload: store.CompanionEventPayload{TaskID: fmt.Sprintf("task-%d-%d", w, i)}}); err != nil {
+				if _, err := st.AppendCompanionEvent(f.ctx, f.Workspace, store.CompanionEventInput{EventType: eventType, Payload: store.CompanionEventPayload{TaskID: fmt.Sprintf("task-%d-%d", w, i)}}); err != nil {
 					errs <- err
 					return
 				}
@@ -83,27 +84,31 @@ func runCompanionConcurrentEventAppendAndRead(t *testing.T, f companionFixture) 
 		t.Fatalf("the full page holds %d events, next %q", len(page.Events), page.NextCursor)
 	}
 	// A repeated event_id returns the stored event and allocates nothing.
-	first, err := st.AppendCompanionEvent(f.Context, f.Workspace, store.CompanionEventInput{EventID: "evt_retry", EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-retry"}})
+	first, err := st.AppendCompanionEvent(f.ctx, f.Workspace, store.CompanionEventInput{EventID: "evt_retry", EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-retry"}})
 	requireOK(t, err)
-	retried, err := st.AppendCompanionEvent(f.Context, f.Workspace, store.CompanionEventInput{EventID: "evt_retry", EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-retry"}})
+	retried, err := st.AppendCompanionEvent(f.ctx, f.Workspace, store.CompanionEventInput{EventID: "evt_retry", EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-retry"}})
 	requireOK(t, err)
 	if first.Seq != int64(total+1) || retried.Seq != first.Seq || retried.EventID != "evt_retry" || retried.Payload.TaskID != "task-retry" {
 		t.Fatalf("first = %+v, retried = %+v", first, retried)
 	}
-	next, err := st.AppendCompanionEvent(f.Context, f.Workspace, store.CompanionEventInput{EventType: store.CompanionEventGateResolved})
+	next, err := st.AppendCompanionEvent(f.ctx, f.Workspace, store.CompanionEventInput{EventType: store.CompanionEventGateResolved})
 	requireOK(t, err)
 	if next.Seq != first.Seq+1 {
 		t.Fatalf("the event after a retry took cursor %d, want %d", next.Seq, first.Seq+1)
 	}
 	// Each workspace counts its own cursor.
 	other := f.otherWorkspace(t, "events")
-	otherEvent, err := st.AppendCompanionEvent(f.Context, other, store.CompanionEventInput{EventID: "evt_retry", EventType: store.CompanionEventGateResolved})
+	otherEvent, err := st.AppendCompanionEvent(f.ctx, other, store.CompanionEventInput{EventID: "evt_retry", EventType: store.CompanionEventGateResolved})
 	requireOK(t, err)
 	if otherEvent.Seq != 1 || otherEvent.WorkspaceID != other {
 		t.Fatalf("another workspace's first event = %+v", otherEvent)
 	}
-	if _, err := st.AppendCompanionEvent(f.Context, f.Workspace, store.CompanionEventInput{EventType: "task.created"}); !errors.Is(err, store.ErrCompanionValidation) {
+	if _, err := st.AppendCompanionEvent(f.ctx, f.Workspace, store.CompanionEventInput{EventType: "task.created"}); !errors.Is(err, store.ErrCompanionValidation) {
 		t.Fatalf("an unknown event type err=%v", err)
+	}
+	// An append, like every mutation, needs a complete actor.
+	if _, err := st.AppendCompanionEvent(store.WithWorkspace(context.Background(), f.Workspace), f.Workspace, store.CompanionEventInput{EventType: store.CompanionEventGateResolved}); !errors.Is(err, store.ErrMissingActor) {
+		t.Fatalf("an actorless append err=%v", err)
 	}
 }
 
@@ -129,7 +134,7 @@ func runCompanionCursorFilteringAndBounds(t *testing.T, f companionFixture) {
 			eventType = store.CompanionEventGateResolved
 			payload = store.CompanionEventPayload{TaskID: fmt.Sprintf("task-%d", i), WorkOrderID: fmt.Sprintf("task-%d-implement-1", i), Stage: "implement", ActorType: "user"}
 		}
-		event, err := st.AppendCompanionEvent(f.Context, f.Workspace, store.CompanionEventInput{EventType: eventType, OccurredAt: occurred, Payload: payload})
+		event, err := st.AppendCompanionEvent(f.ctx, f.Workspace, store.CompanionEventInput{EventType: eventType, OccurredAt: occurred, Payload: payload})
 		requireOK(t, err)
 		if eventType == store.CompanionEventGateResolved {
 			gateSeqs = append(gateSeqs, event.Seq)
@@ -189,7 +194,7 @@ func runCompanionCursorFilteringAndBounds(t *testing.T, f companionFixture) {
 	}
 	// The default page holds 50 events and the cap is 200.
 	for i := range store.CompanionEventMaxLimit + 5 {
-		_, err := st.AppendCompanionEvent(f.Context, f.Workspace, store.CompanionEventInput{EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: fmt.Sprintf("bulk-%d", i)}})
+		_, err := st.AppendCompanionEvent(f.ctx, f.Workspace, store.CompanionEventInput{EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: fmt.Sprintf("bulk-%d", i)}})
 		requireOK(t, err)
 	}
 	page, err = st.ListCompanionEvents(f.Context, f.Workspace, gates.ID, "", 0)

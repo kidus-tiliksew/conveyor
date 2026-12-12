@@ -34,6 +34,7 @@ func TestCompanionInputBounds(t *testing.T) {
 		{"blank", "   ", "", false},
 		{"empty", "", "", false},
 		{"invalid UTF-8", "a\xffb", "", false},
+		{"NUL", "Review\x00bot", "", false},
 		{"case kept", "Name", "Name", true},
 	} {
 		got, err := NormalizeCompanionName(c.input)
@@ -98,6 +99,8 @@ func TestCompanionInputBounds(t *testing.T) {
 		{"summary 1000 multibyte", agent("a", "A", strings.Repeat(multibyte, 1000)), true},
 		{"summary 1001", agent("a", "A", strings.Repeat("s", 1001)), false},
 		{"summary invalid UTF-8", agent("a", "A", "\xff"), false},
+		{"display NUL", agent("a", "A\x00B", ""), false},
+		{"summary NUL", agent("a", "A", "A\x00B"), false},
 	} {
 		if _, err := NormalizeCompanionRoster([]CompanionAgentInput{c.agent}); c.ok != (err == nil) {
 			t.Fatalf("%s: roster err=%v, want ok=%v", c.name, err, c.ok)

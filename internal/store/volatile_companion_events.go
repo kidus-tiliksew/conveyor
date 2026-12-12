@@ -10,7 +10,10 @@ import (
 // the next workspace cursor and publishes the event in one hold, so no reader
 // sees a later cursor before an earlier one. A repeated event_id returns the
 // stored event and allocates nothing (req-companion-connections AC-4.1).
-func (m *volatileMemory) AppendCompanionEvent(_ context.Context, workspaceID string, event CompanionEventInput) (CompanionEvent, error) {
+func (m *volatileMemory) AppendCompanionEvent(ctx context.Context, workspaceID string, event CompanionEventInput) (CompanionEvent, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return CompanionEvent{}, err
+	}
 	workspaceID, err := NormalizeCompanionWorkspace(workspaceID)
 	if err != nil {
 		return CompanionEvent{}, err

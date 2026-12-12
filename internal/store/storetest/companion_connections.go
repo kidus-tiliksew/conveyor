@@ -227,7 +227,10 @@ func runCompanionCRUDAndValidation(t *testing.T, f companionFixture) {
 	}
 	list, err := st.ListCompanionConnections(f.Context, f.Workspace)
 	requireOK(t, err)
-	if len(list) != 2 || list[0].ID != issued.ID || list[1].ID != second.ID {
+	// The list orders by creation time, then ID.
+	want := []store.CompanionConnection{issued.CompanionConnection, second.CompanionConnection}
+	store.SortCompanionConnections(want)
+	if len(list) != 2 || list[0].ID != want[0].ID || list[1].ID != want[1].ID {
 		t.Fatalf("list = %+v", list)
 	}
 
@@ -245,6 +248,7 @@ func runCompanionCRUDAndValidation(t *testing.T, f companionFixture) {
 		"http URL":            {Name: "x7", WebhookURL: "http://hooks.example.test/a"},
 		"long URL":            {Name: "x8", WebhookURL: "https://hooks.example.test/" + strings.Repeat("a", 2049)},
 		"invalid UTF-8":       {Name: "x9\xff"},
+		"NUL in the name":     {Name: "Review\x00bot"},
 	}
 	for what, input := range refusals {
 		input.OwnerUserID = f.operator
@@ -324,8 +328,28 @@ func runCompanionNameUnique(t *testing.T, f companionFixture) {
 	}
 	// Another workspace may use the name.
 	other := f.otherWorkspace(t, "names")
-	if _, err := st.CreateCompanionConnection(f.ctx, other, store.CompanionConnectionInput{Name: "Bot", OwnerUserID: f.operator}); err != nil {
+	elsewhere, err := st.CreateCompanionConnection(f.ctx, other, store.CompanionConnectionInput{Name: "Bot", OwnerUserID: f.operator})
+	if err != nil {
 		t.Fatalf("another workspace cannot use the name: %v", err)
+	}
+	// Each workspace's audit events stay in that workspace.
+	for _, c := range []struct {
+		workspace, holds, lacks string
+	}{{f.Workspace, first.ID, elsewhere.ID}, {other, elsewhere.ID, first.ID}} {
+		events, err := f.WorkspaceEvents(store.WithWorkspace(f.Context, c.workspace), "companion.")
+		requireOK(t, err)
+		holds := false
+		for _, event := range events {
+			var audit store.CompanionEventAudit
+			requireOK(t, json.Unmarshal(event.Payload, &audit))
+			if audit.WorkspaceID != c.workspace || audit.CompanionID == c.lacks {
+				t.Fatalf("workspace %s reads audit %+v", c.workspace, audit)
+			}
+			holds = holds || audit.CompanionID == c.holds
+		}
+		if !holds {
+			t.Fatalf("workspace %s lacks its own audit", c.workspace)
+		}
 	}
 	list, err := st.ListCompanionConnections(f.Context, f.Workspace)
 	requireOK(t, err)
@@ -560,6 +584,16 @@ func runCompanionSecretIsolationAndDelivery(t *testing.T, f companionFixture) {
 	}
 	if err := st.RecordCompanionWebhookDelivery(f.Context, f.Workspace, issued.ID, store.CompanionDeliveryStatus{ErrorClass: "dial tcp: refused", At: at, DeliveryID: "dlv_3"}); !errors.Is(err, store.ErrCompanionValidation) {
 		t.Fatalf("raw error text err=%v", err)
+	}
+	// A delayed, older result never replaces the newer one.
+	requireOK(t, st.RecordCompanionWebhookDelivery(f.Context, f.Workspace, issued.ID, store.CompanionDeliveryStatus{HTTPStatus: 503, ErrorClass: "http_status", At: at.Add(-time.Second), DeliveryID: "dlv_old"}))
+	got, err = st.GetCompanionConnection(f.Context, f.Workspace, issued.ID)
+	requireOK(t, err)
+	if got.LastDelivery == nil || got.LastDelivery.DeliveryID != "dlv_2" {
+		t.Fatalf("an older delivery replaced the newer one: %+v", got.LastDelivery)
+	}
+	if err := st.RecordCompanionWebhookDelivery(f.Context, f.Workspace, "cmp_ffffffffffffffffffffffff", store.CompanionDeliveryStatus{HTTPStatus: 204, At: at, DeliveryID: "dlv_4"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("an unknown connection's delivery err=%v", err)
 	}
 	if kinds := companionAuditKinds(f.audits(t, issued.ID)); len(kinds) != 2 {
 		t.Fatalf("a delivery record appended audit: %v", kinds)

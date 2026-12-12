@@ -56,8 +56,10 @@ func runCompanionHandleConflictKeepsRoster(t *testing.T, f companionFixture) {
 		t.Fatalf("a refused sync appended audit: %v", after)
 	}
 	// An invalid roster changes nothing either.
-	if _, err := st.ReplaceCompanionRoster(f.ctx, f.Workspace, second.ID, []store.CompanionAgentInput{companionAgent("Bad Handle")}); !errors.Is(err, store.ErrCompanionValidation) {
-		t.Fatalf("an invalid handle err=%v", err)
+	for _, invalid := range []store.CompanionAgentInput{companionAgent("Bad Handle"), {Handle: "nul-name", DisplayName: "A\x00B"}, {Handle: "nul-role", DisplayName: "A", RoleSummary: "A\x00B"}} {
+		if _, err := st.ReplaceCompanionRoster(f.ctx, f.Workspace, second.ID, []store.CompanionAgentInput{invalid}); !errors.Is(err, store.ErrCompanionValidation) {
+			t.Fatalf("an invalid roster entry %q err=%v", invalid.Handle, err)
+		}
 	}
 	f.requireRoster(t, second.ID, "beta")
 	// A connection may replace its own handles, and an empty roster clears it.

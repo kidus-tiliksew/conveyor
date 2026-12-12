@@ -72,7 +72,7 @@ func (m *volatileMemory) companionRecordLocked(workspaceID, companionID string) 
 }
 
 func (m *volatileMemory) appendCompanionAuditLocked(ctx context.Context, workspaceID string, event CompanionEventAudit, kind string, at time.Time) {
-	m.appendEventLocked(WithWorkspace(ctx, workspaceID), CompanionAuditEvent(kind, at, event))
+	m.appendEventLocked(WithWorkspace(ctx, workspaceID), CompanionAuditEvent(kind, workspaceID, at, event))
 }
 
 // CreateCompanionConnection implements CompanionStore.
@@ -361,6 +361,9 @@ func (m *volatileMemory) RecordCompanionWebhookDelivery(_ context.Context, works
 	record, err := m.companionRecordLocked(workspaceID, companionID)
 	if err != nil {
 		return err
+	}
+	if !CompanionDeliveryNewer(record.LastDelivery, status) {
+		return nil
 	}
 	record.LastDelivery = &status
 	m.companions.connections[memoryScopedKey{workspace: workspaceID, id: record.ID}] = cloneCompanionRecord(record)
