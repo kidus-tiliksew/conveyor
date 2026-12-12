@@ -8,6 +8,9 @@ import {
   useWorkspaceCapability,
   useWorkspaceSelection,
 } from '../components/app-shell'
+import { CompanionsCard, useCompanionsController } from '../components/companions/companions-card'
+import { CompanionActDialogs } from '../components/companions/connection-actions'
+import { CompanionSecretDialog } from '../components/companions/secret-dialog'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
@@ -177,6 +180,11 @@ export function WorkspacePage() {
   const queryClient = useQueryClient()
   const { workspace } = useWorkspaceSelection()
   const { data: snapshot } = useWorkspace()
+  // The Companions controller lives at page level, outside the
+  // capability-gated settings, so a tab switch, a configuration read, or a
+  // lost capability never drops a one-time secret already on the screen
+  // (component-companions v2; req-companion-connections AC-5.2).
+  const companions = useCompanionsController({ workspace, canManage: canManageWorkspace })
   // Install requests in flight. A configuration read waits for all of them,
   // so a read that starts during a request cannot serve the state from before
   // the task was filed.
@@ -370,25 +378,30 @@ export function WorkspacePage() {
 
               <div {...tabPanelProps(tabsId, tab)} className="pt-5">
                 {tab === 'general' && (
-                  <GeneralTab
-                    draft={draft}
-                    setDraft={setDraft}
-                    errors={save.error instanceof ConfigValidationError ? save.error.fields : []}
-                    repositories={
-                      <RepositoriesCard
-                        workspace={workspace}
-                        repos={draft.repos}
-                        rows={edit!.rows}
-                        setRepos={setRepos}
-                        errors={save.error instanceof ConfigValidationError ? save.error.fields : []}
-                        installs={installs}
-                        installBlocked={save.isPending}
-                        onInstall={(name) => void install(name)}
-                        refreshFailed={query.isRefetchError}
-                        onRefresh={() => void query.refetch()}
-                      />
-                    }
-                  />
+                  <div className="space-y-4">
+                    <GeneralTab
+                      draft={draft}
+                      setDraft={setDraft}
+                      errors={save.error instanceof ConfigValidationError ? save.error.fields : []}
+                      repositories={
+                        <RepositoriesCard
+                          workspace={workspace}
+                          repos={draft.repos}
+                          rows={edit!.rows}
+                          setRepos={setRepos}
+                          errors={save.error instanceof ConfigValidationError ? save.error.fields : []}
+                          installs={installs}
+                          installBlocked={save.isPending}
+                          onInstall={(name) => void install(name)}
+                          refreshFailed={query.isRefetchError}
+                          onRefresh={() => void query.refetch()}
+                        />
+                      }
+                    />
+                    {/* Companion connections are their own records, not part of the
+                      configuration draft, so the card has no save or dirty state. */}
+                    <CompanionsCard controller={companions} />
+                  </div>
                 )}
                 {tab === 'policy' && (
                   <PolicyTab
@@ -504,6 +517,8 @@ export function WorkspacePage() {
           ) : null}
         </div>
       </div>
+      <CompanionActDialogs controller={companions} />
+      <CompanionSecretDialog controller={companions} />
     </div>
   )
 }
