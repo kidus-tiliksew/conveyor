@@ -43,9 +43,13 @@ func (s *Store) GetWorkspace(ctx context.Context, id string) (core.Workspace, er
 	}
 	return w, translateBackendConflict(err)
 }
+
+// upsertRepos keeps the retained install_conveyor column and always writes
+// false: the install opt-in is a write-time request, never stored state
+// (req-repository-onboarding AC-3.1; component-http-api invariant 31).
 func upsertRepos(ctx context.Context, tx *sql.Tx, ws string, repos []config.Repo) error {
 	for _, r := range repos {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO repos(workspace_id,name,url,github_slug,default_base,install_conveyor) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE url=VALUES(url),github_slug=VALUES(github_slug),default_base=VALUES(default_base),install_conveyor=VALUES(install_conveyor)`, ws, r.Name, r.URL, r.GitHub, r.Base, r.InstallEnabled()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repos(workspace_id,name,url,github_slug,default_base,install_conveyor) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE url=VALUES(url),github_slug=VALUES(github_slug),default_base=VALUES(default_base),install_conveyor=VALUES(install_conveyor)`, ws, r.Name, r.URL, r.GitHub, r.Base, false); err != nil {
 			return err
 		}
 	}

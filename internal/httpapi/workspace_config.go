@@ -57,9 +57,11 @@ func (s *Server) getWorkspaceConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		record.Document = normalized.PolicyDocument()
 	}
-	if record.Document.Repos == nil {
-		record.Document.Repos = []config.Repo{}
-	}
+	// The install opt-in is never read back, even from a legacy stored
+	// document or a read that skips normalization (component-http-api
+	// invariant 31). The copy leaves the store's value unchanged.
+	record.Document.Repos = append([]config.Repo{}, record.Document.Repos...)
+	config.StoredRepositoryDefaults(record.Document.Repos)
 	if err := s.attachRepositoryInstallTasks(r.Context(), record.Document.Repos); err != nil {
 		log.Printf("get repository install tasks: %v", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -146,7 +148,7 @@ type configFieldError struct {
 }
 
 func (s *Server) putWorkspaceConfig(w http.ResponseWriter, r *http.Request) {
-	err := s.Store.WithTaskSideEffectLock(r.Context(), "repository-registration", func(ctx context.Context) error {
+	err := s.Store.WithTaskSideEffectLock(r.Context(), repositoryInstallLockKey, func(ctx context.Context) error {
 		s.putWorkspaceConfigLocked(w, r.WithContext(ctx))
 		return nil
 	})
@@ -204,6 +206,13 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 		writeValidationError(w, "review", errors.New("review.seats must contain at least one seat"))
 		return
 	}
+	// The install opt-in is read from the typed request, so it follows the
+	// decoder's case folding and repeated-key order exactly as persistence
+	// does. Only this request's explicit true files a task, never a saved
+	// value (req-repository-onboarding AC-3.1; component-http-api invariants
+	// 31 and 33).
+	workspace, _ := store.WorkspaceFromContext(r.Context())
+	optedIn := map[string]bool{}
 	for i := range request.Document.Repos {
 		repo := &request.Document.Repos[i]
 		derived := gitx.GitHubSlug(repo.URL)
@@ -212,12 +221,19 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 			return
 		}
 		repo.GitHub = derived
-		repo.InstallConveyor = config.InstallSwitch(repo.InstallEnabled())
-		workspace, _ := store.WorkspaceFromContext(r.Context())
-		if repo.InstallEnabled() && len(store.RepositoryInstallKey(workspace, repo.Name, 1)) > 200 {
-			writeValidationError(w, fmt.Sprintf("repos[%d].name", i), fmt.Errorf("repository install idempotency key exceeds the intake limit of 200 characters"))
-			return
+		if repo.InstallEnabled() && !optedIn[repo.Name] {
+			attempt, err := s.inspectRepositoryInstall(r.Context(), repo.Name)
+			if err != nil {
+				writeStoreFailure(w, r, err)
+				return
+			}
+			if attempt.blocking == nil && !repositoryInstallKeyFits(workspace, repo.Name, attempt.next) {
+				writeValidationError(w, fmt.Sprintf("repos[%d].name", i), errors.New(repositoryInstallKeyTooLong))
+				return
+			}
+			optedIn[repo.Name] = true
 		}
+		repo.InstallConveyor = nil
 		repo.InstallTask = nil
 	}
 	data, err := yaml.Marshal(request.Document)
@@ -256,11 +272,19 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
-	if err := s.fileRepositoryInstallTasks(r.Context(), next.Repos); err != nil {
+	var install []config.Repo
+	for _, repo := range next.Repos {
+		if optedIn[repo.Name] {
+			install = append(install, repo)
+		}
+	}
+	if err := s.fileRepositoryInstallTasks(r.Context(), install); err != nil {
 		log.Printf("file repository install task: %v", err)
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "repository_install_pending", "message": "configuration saved; install task filing failed; reload and save the configuration to retry", "version": receipt.Version})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "repository_install_pending", "message": repositoryInstallPendingMessage, "version": receipt.Version})
 		return
 	}
+	receipt.Document.Repos = append([]config.Repo{}, receipt.Document.Repos...)
+	config.StoredRepositoryDefaults(receipt.Document.Repos)
 	if err := s.attachRepositoryInstallTasks(r.Context(), receipt.Document.Repos); err != nil {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return

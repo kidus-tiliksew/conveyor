@@ -597,21 +597,34 @@ repositories by round-tripping the workspace configuration:
 conveyor --server <server-url> --workspace <workspace-id> config export > workspace.yaml
 ```
 
-Add an entry under `repos:` with `name`, `url`, and `base`, and keep
-`install_conveyor` true or absent. Then replace the configuration; the
-import refuses unknown keys and a concurrent change:
+Add an entry under `repos:` with `name`, `url`, and `base`. To file an
+install task for the new repository, also set `install_conveyor: true` on
+that entry. This key is a request for one save only. Conveyor does not keep
+it, and `config export` does not show it. Then replace the configuration.
+The import refuses unknown keys and a concurrent change:
 
 ```sh
 conveyor --server <server-url> --workspace <workspace-id> config import workspace.yaml
 rm workspace.yaml
 ```
 
-Leave repository preparation to the factory (DEC-40). Registering a
-repository with the Install Conveyor switch on files one install task, whose
+Leave repository preparation to the factory (DEC-168). An install task adds
+agent instructions and the factory's skills to the repository. Its
 implementing agent runs `conveyor repo init` in a task worktree and delivers
-a pull request. Never run `conveyor repo init` in a checkout of the base
-branch, and never commit Conveyor guidance or skills onto a base branch
-yourself (AC-3.5). Find the install task with
+a pull request. Conveyor files one install task in two cases:
+
+- A save sets `install_conveyor: true` on the repository's entry.
+- A person uses the Install Conveyor action on a saved repository in the
+  workspace settings. The action is
+  `POST /v1/workspace/repositories/<name>/install`.
+
+A save without `install_conveyor: true` files no install task. Workspace
+creation also files none, so use the Install Conveyor action after you
+create a workspace. Conveyor files no second install task while one is open
+or merged. After an install task closes, the same action files a new one.
+Never run `conveyor repo init` in a checkout of the base branch, and never
+commit Conveyor guidance or skills onto a base branch yourself (AC-3.5).
+Find the install task with
 `conveyor --server <server-url> --workspace <workspace-id> task list` and
 run it like any task in section 9; its plan and merge gates stay with the
 person. The person also installs the workspace GitHub App on each new
