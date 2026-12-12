@@ -48,11 +48,29 @@ func companionBearer(r *http.Request) (string, bool) {
 	return provided, true
 }
 
+// companionRefusalMessages holds the fixed sentence each JSON refusal of the
+// Companion routes carries beside its code (approved plan v5, Wire
+// contract; component-http-api invariant 15). A client branches on error
+// only. No message carries a token, a secret, store error text, or SQL.
+var companionRefusalMessages = map[string]string{
+	"unauthorized":        "The credential is missing, not valid, or not admitted on this route.",
+	"invalid_request":     "The request body is not one JSON object.",
+	"invalid_cursor":      "The cursor is not valid for this feed.",
+	"companion_not_found": "The companion connection was not found.",
+	"companion_revoked":   "The companion connection is revoked.",
+	"name_conflict":       "Another companion connection in this workspace has this name.",
+	"handle_conflict":     "Another active companion agent in this workspace has this handle.",
+	"body_too_large":      "The request body exceeds the size limit.",
+	"internal_error":      "An internal error occurred.",
+	"validation_failed":   "A request field is not valid.",
+	"workspace_conflict":  "Workspace context conflicts.",
+}
+
 func writeCompanionError(w http.ResponseWriter, status int, code string) {
 	if status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 	}
-	writeJSON(w, status, map[string]string{"error": code})
+	writeJSON(w, status, map[string]string{"error": code, "message": companionRefusalMessages[code]})
 }
 
 // writeCompanionInternal logs a backend failure redacted with the request ID
@@ -77,7 +95,12 @@ func (s *Server) authenticateCompanion(w http.ResponseWriter, r *http.Request, t
 		return r, false
 	}
 	if err != nil {
-		writeCompanionInternal(w, r, "authentication", err)
+		// A store failure while the token is verified answers as the
+		// existing credential guards do: the redacted cause is logged with
+		// the request ID, and the answer is the plain-text 500 (approved plan
+		// v5; component-http-api invariant 4).
+		logCredentialVerificationFailure(r, err)
+		http.Error(w, "credential verification failed", http.StatusInternalServerError)
 		return r, false
 	}
 	pathID := strings.TrimSpace(chi.URLParam(r, "workspace_id"))
@@ -143,11 +166,11 @@ func companionWorkspaceSourcesAgree(w http.ResponseWriter, r *http.Request, path
 	queryID := strings.TrimSpace(r.URL.Query().Get("workspace_id"))
 	headerID := strings.TrimSpace(r.Header.Get("X-Workspace-ID"))
 	if queryID != "" && headerID != "" && queryID != headerID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workspace_conflict", "message": "workspace query and header disagree"})
+		writeCompanionError(w, http.StatusBadRequest, "workspace_conflict")
 		return false
 	}
 	if pathID != "" && ((queryID != "" && queryID != pathID) || (headerID != "" && headerID != pathID)) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "workspace_conflict", "message": "path workspace conflicts with supplied context"})
+		writeCompanionError(w, http.StatusBadRequest, "workspace_conflict")
 		return false
 	}
 	return true

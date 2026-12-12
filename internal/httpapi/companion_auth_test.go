@@ -71,7 +71,7 @@ func TestCompanionAuthFailsClosed(t *testing.T) {
 // TestCompanionWorkspaceSourcesMustAgree applies component-http-api
 // invariant 10 to the three Companion-authenticated routes: a header and
 // path, a query and path, or a header and query that disagree answer 400
-// workspace_conflict with the existing body and write nothing; agreeing
+// workspace_conflict with the plan v5 body and write nothing; agreeing
 // sources answer as before, and the token still authorizes only the path's
 // workspace. Several spaces after the Bearer scheme are accepted.
 func TestCompanionWorkspaceSourcesMustAgree(t *testing.T) {
@@ -97,9 +97,9 @@ func TestCompanionWorkspaceSourcesMustAgree(t *testing.T) {
 		for _, c := range []struct {
 			name, query, header, message string
 		}{
-			{"header and path", "", "beta", "path workspace conflicts with supplied context"},
-			{"query and path", "workspace_id=beta", "", "path workspace conflicts with supplied context"},
-			{"header and query", "workspace_id=alpha", "beta", "workspace query and header disagree"},
+			{"header and path", "", "beta", "Workspace context conflicts."},
+			{"query and path", "workspace_id=beta", "", "Workspace context conflicts."},
+			{"header and query", "workspace_id=alpha", "beta", "Workspace context conflicts."},
 		} {
 			path := route.path
 			if c.query != "" {
@@ -149,8 +149,10 @@ func (verifyFailingStore) VerifyCompanionToken(context.Context, string) (store.C
 }
 
 // TestCompanionAuthenticationReadError injects a backend error into the
-// token verification read: the request answers the generic 500
-// internal_error, runs no handler, and carries no error text.
+// token verification read: the request answers the plain-text 500
+// "credential verification failed" that the existing credential guards
+// write, runs no handler, and carries no error text (approved plan v5;
+// component-http-api invariant 4).
 func TestCompanionAuthenticationReadError(t *testing.T) {
 	h := newCompanionHarness(t)
 	_, token := h.create(`{"name":"Verify"}`)
@@ -167,7 +169,7 @@ func TestCompanionAuthenticationReadError(t *testing.T) {
 		request.Header.Set("Authorization", "Bearer "+token)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
-		if response.Code != http.StatusInternalServerError || strings.TrimSpace(response.Body.String()) != `{"error":"internal_error"}` {
+		if response.Code != http.StatusInternalServerError || response.Body.String() != "credential verification failed\n" || !strings.HasPrefix(response.Header().Get("Content-Type"), "text/plain") || strings.Contains(response.Body.String(), "verify read failed") {
 			t.Fatalf("%s %s status=%d body=%s", route.method, route.path, response.Code, response.Body)
 		}
 	}

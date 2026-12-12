@@ -54,12 +54,20 @@ order serializes as before.
 ## Request rules
 
 - Paths use `{id}` for the workspace and `{companionID}` for the connection.
-- Every error body written by these routes is `{"error":"<code>"}`. A
-  `validation_failed` body adds
+- Every JSON refusal these routes write is
+  `{"error":"<code>","message":"<sentence naming the problem>"}`. A client
+  branches on `error` only; `message` is a fixed sentence and never carries
+  a token, a secret, store error text, or SQL. A `validation_failed` body
+  also keeps
   `"fields":[{"field":"<request field>","message":"<plain explanation>"}]`.
   Refusals written by the existing workspace guards keep their own bodies;
   the concealed-workspace answer is
   `{"error":"workspace_not_found","message":"workspace not found"}`.
+- A store failure while a Companion bearer token is verified answers 500
+  with the plain text `credential verification failed`, as the existing
+  credential guards answer, and the redacted cause is logged with the
+  request ID. Every other backend failure is 500
+  `{"error":"internal_error","message":"An internal error occurred."}`.
 - An unknown request field is 422 `validation_failed` on the field
   `request`; the answer never repeats the unknown name. Invalid JSON is 400
   `invalid_request`.
@@ -82,7 +90,9 @@ order serializes as before.
   such text is never counted as replacement characters.
 - Body bound: every route that reads a body (create, update, both
   rotations, revoke, and the roster) accepts at most 4 MiB (4,194,304
-  bytes). A larger body is 413 `{"error":"body_too_large"}` and stores
+  bytes). A larger body is 413
+  `{"error":"body_too_large","message":"The request body exceeds the size limit."}`
+  and stores
   nothing. A declared `Content-Length` over the bound is refused before the
   body is read. The field limits above are separate and still answer 422.
 
@@ -114,12 +124,20 @@ without it gets the concealed 404, and a Companion token gets 401.
 
 | Route | Request | Success |
 | --- | --- | --- |
-| `GET /v1/workspaces/{id}/companions` | none | 200 `{"companions":[C,...]}` |
+| `GET /v1/workspaces/{id}/companions` | optional shared `limit` and `offset` | 200 `{"companions":[C,...]}` |
 | `POST /v1/workspaces/{id}/companions` | `name` (required), `capabilities`, `allowed_stages`, `subscribed_event_types` (each default `[]`), `webhook_url` (default null) | 201 `{"companion":C,"bearer_token":"..."}`, plus `"webhook_secret"` when a URL is set |
 | `PATCH /v1/workspaces/{id}/companions/{companionID}` | any of `name`, `owner_user_id`, `capabilities`, `allowed_stages`, `subscribed_event_types`, `webhook_url`; `webhook_url: null` removes the URL and deletes the secret | 200 `{"companion":C}`, plus `"webhook_secret"` when the update adds the first URL |
 | `POST /v1/workspaces/{id}/companions/{companionID}/rotate-token` | empty or `{}` | 200 `{"companion":C,"bearer_token":"..."}` |
 | `POST /v1/workspaces/{id}/companions/{companionID}/rotate-webhook-secret` | empty or `{}` | 200 `{"companion":C,"webhook_secret":"..."}` |
 | `POST /v1/workspaces/{id}/companions/{companionID}/revoke` | empty or `{}` | 200 `{"companion":C}`; a repeat returns the same revoked state |
+
+Both list routes (`GET .../companions` and `GET .../companions/agents`) take
+the shared page parameters with no default page. Without `limit` the answer
+is the whole list and carries no paging header. With `limit` (1 to 200) and
+an optional `offset`, the answer is that slice, with `X-Conveyor-Total`,
+`X-Conveyor-Limit`, and `X-Conveyor-Offset`. A page parameter violation
+(`limit` out of range or repeated, or `offset` without `limit`) is 400 in the
+shared reader's plain-text form.
 
 The owner picker reads `GET /v1/workspaces/{workspace_id}/members` and keeps
 the members that hold `operator`. An update checks that the new owner is
@@ -135,7 +153,7 @@ Companion and member routes:
 
 | Route | Admits | Success |
 | --- | --- | --- |
-| `GET /v1/workspaces/{id}/companions/agents` | a person with `view_workspace`, or an active Companion token of the workspace | 200 `{"agents":[A,...]}`, revoked connections excluded |
+| `GET /v1/workspaces/{id}/companions/agents` | a person with `view_workspace`, or an active Companion token of the workspace; optional shared `limit` and `offset` | 200 `{"agents":[A,...]}`, revoked connections excluded |
 | `PUT /v1/workspaces/{id}/companions/self/roster` | the connection's own token only | 200 `{"agents":[A,...]}` |
 | `GET /v1/workspaces/{id}/companions/events?after=<cursor>&limit=<n>` | the connection's own token only | 200 `{"events":[E,...],"next_cursor":"<seq>"}` |
 
@@ -153,15 +171,20 @@ for an empty page. `limit` defaults to 50 and is capped at 200. A malformed
 cursor, or one beyond the workspace's last event, is 400 `invalid_cursor`. A
 `limit` that is not a positive whole number is 422 `validation_failed`; a
 larger number is capped at 200. A query that does not decode is refused the
-same way, never read as a missing parameter.
+same way, never read as a missing parameter. The feed is the cursor feed
+that the Companions design owns, not a shared-page list: it takes no
+`offset` and sets no paging header.
 
 Common refusals on these routes: 401 `unauthorized` for no credential, a
 refused token, or a credential the route does not admit; 400
 `workspace_conflict` when the `X-Workspace-ID` header, the `workspace_id`
-query, and the path name different workspaces, with the body every
-workspace route writes (`{"error":"workspace_conflict","message":"..."}`);
-404 `workspace_not_found` when the token's workspace is not the path
-workspace; 500 `internal_error` for a backend failure, with no partial data.
+query, and the path name different workspaces, with the body
+`{"error":"workspace_conflict","message":"Workspace context conflicts."}`
+(for a person's credential, the existing workspace guard writes this
+refusal with its own message); 404 `workspace_not_found` when the token's workspace
+is not the path workspace; 413 `body_too_large` above the body bound; 500
+`credential verification failed` (plain text) when the token read fails, and
+500 `internal_error` for any other backend failure, with no partial data.
 
 ## Webhooks
 

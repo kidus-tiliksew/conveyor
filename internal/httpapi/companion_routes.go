@@ -18,10 +18,12 @@ import (
 // Companion REST routes (component-companions v2, Public surfaces;
 // req-companion-connections AC-1.1 to AC-1.4, AC-2.1, AC-3.1 to AC-3.3,
 // AC-4.3). Every body these handlers write follows the approved plan's Wire
-// contract: errors are {"error":"<code>"}, a validation refusal adds
-// "fields", and no answer holds a submitted token, a signing secret,
-// ciphertext, a raw network error, or a request body. Refusals that the
-// existing human guards write keep their own bodies.
+// contract: a JSON refusal is {"error":"<code>","message":"<sentence>"}, a
+// validation refusal adds "fields", and no answer holds a submitted token, a
+// signing secret, ciphertext, a raw network error, or a request body. A
+// store failure while a Companion token is verified answers the plain-text
+// 500 of the credential guards. Refusals that the existing human guards
+// write keep their own bodies.
 
 // companionBodyLimit bounds one request body. A 200-agent roster at the
 // field limits fits inside it. A larger body answers 413 body_too_large and
@@ -37,7 +39,7 @@ type companionFieldMessage struct {
 }
 
 func writeCompanionValidation(w http.ResponseWriter, field, message string) {
-	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation_failed", "fields": []companionFieldMessage{{Field: field, Message: message}}})
+	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "validation_failed", "message": companionRefusalMessages["validation_failed"], "fields": []companionFieldMessage{{Field: field, Message: message}}})
 }
 
 // readCompanionObject reads a body that is empty or one JSON object and
@@ -290,13 +292,35 @@ func (s *Server) listCompanions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Connections are configuration entities, like memberships, grants,
+	// and environments, so the list takes the shared page parameters with
+	// no default page (approved plan v5; component-http-api invariant 19).
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	operator, workspaceID := companionOperator(r)
 	connections, err := service.List(r.Context(), operator, workspaceID)
 	if err != nil {
 		writeCompanionFailure(w, r, "list", err)
 		return
 	}
+	connections, total := companionListPage(page, connections)
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, map[string]any{"companions": connections})
+}
+
+// companionListPage returns the page of items that page names and the
+// total. Without limit it is the whole list, as the OAuth grant and
+// environment lists answer.
+func companionListPage[T any](page listPage, items []T) ([]T, int) {
+	total := len(items)
+	if page.Paged {
+		start := min(page.Offset, total)
+		end := min(start+page.Limit, total)
+		items = items[start:end]
+	}
+	return items, total
 }
 
 // createCompanion is POST /v1/workspaces/{workspace_id}/companions. The
@@ -483,11 +507,17 @@ func (s *Server) listCompanionAgents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
 	workspaceID, _ := store.WorkspaceFromContext(r.Context())
 	agents, err := service.Agents(r.Context(), workspaceID)
 	if err != nil {
 		writeCompanionFailure(w, r, "agents read", err)
 		return
 	}
+	agents, total := companionListPage(page, agents)
+	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, map[string]any{"agents": agents})
 }

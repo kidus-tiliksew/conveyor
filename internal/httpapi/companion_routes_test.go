@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -472,7 +474,7 @@ func TestCompanionOversizedBodyAnswers413(t *testing.T) {
 			request.Header.Set("Authorization", "Bearer "+c.token)
 			response := httptest.NewRecorder()
 			h.handler.ServeHTTP(response, request)
-			if response.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(response.Body.String()) != `{"error":"body_too_large"}` {
+			if response.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(response.Body.String()) != `{"error":"body_too_large","message":"The request body exceeds the size limit."}` {
 				t.Fatalf("%s (chunked=%v): status=%d body=%.200s, want 413 body_too_large", c.name, chunked, response.Code, response.Body)
 			}
 		}
@@ -494,4 +496,132 @@ func TestCompanionOversizedBodyAnswers413(t *testing.T) {
 	h.want(http.StatusOK, token, http.MethodGet, base+"/agents", "")
 	// An ordinary field-limit violation keeps its 422 answer.
 	h.wantError(http.StatusUnprocessableEntity, "validation_failed", h.operator(), http.MethodPost, base, `{"name":"`+strings.Repeat("a", 121)+`"}`)
+}
+
+// listFailingStore fails the connection list read with a backend error.
+type listFailingStore struct {
+	store.CompanionStore
+}
+
+func (listFailingStore) ListCompanionConnections(context.Context, string) ([]store.CompanionConnection, error) {
+	return nil, errors.New("list read failed")
+}
+
+// TestCompanionRefusalsCarryMessage drives every JSON refusal the new
+// handlers write and checks the plan v5 body: exactly error and its fixed
+// message, plus fields for validation_failed, with no token or store error
+// text (component-http-api invariant 15).
+func TestCompanionRefusalsCarryMessage(t *testing.T) {
+	h := newCompanionHarness(t)
+	record, token := h.create(`{"name":"Messages"}`)
+	id := record["id"].(string)
+	revoked, _ := h.create(`{"name":"Revoked"}`)
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+revoked["id"].(string)+"/revoke", "")
+	_, other := h.create(`{"name":"Other"}`)
+	roster := "/v1/workspaces/alpha/companions/self/roster"
+	h.want(http.StatusOK, other, http.MethodPut, roster, `{"agents":[{"handle":"taken","display_name":"Taken","role_summary":"","is_admin":false}]}`)
+	failing := NewServer(h.st)
+	failing.Workspaces, failing.ConfigStore = h.st, h.st
+	failing.Companions = &companions.Service{Store: listFailingStore{CompanionStore: h.st}, Members: failing.Memberships}
+	base := "/v1/workspaces/alpha/companions"
+	for _, c := range []struct {
+		code, token, method, path, body string
+		header                          map[string]string
+		handler                         http.Handler
+		status                          int
+	}{
+		{code: "unauthorized", method: http.MethodPut, path: roster, body: `{"agents":[]}`, status: http.StatusUnauthorized},
+		{code: "invalid_request", token: h.operator(), method: http.MethodPost, path: base, body: `{"name":`, status: http.StatusBadRequest},
+		{code: "invalid_cursor", token: token, method: http.MethodGet, path: base + "/events?after=not-a-cursor", status: http.StatusBadRequest},
+		{code: "companion_not_found", token: h.operator(), method: http.MethodPost, path: base + "/cmp_000000000000000000000000/revoke", status: http.StatusNotFound},
+		{code: "companion_revoked", token: h.operator(), method: http.MethodPost, path: base + "/" + revoked["id"].(string) + "/rotate-token", status: http.StatusConflict},
+		{code: "name_conflict", token: h.operator(), method: http.MethodPost, path: base, body: `{"name":"Messages"}`, status: http.StatusConflict},
+		{code: "handle_conflict", token: token, method: http.MethodPut, path: roster, body: `{"agents":[{"handle":"taken","display_name":"T","role_summary":"","is_admin":false}]}`, status: http.StatusConflict},
+		{code: "validation_failed", token: h.operator(), method: http.MethodPatch, path: base + "/" + id, body: `{"name":"` + strings.Repeat("a", 121) + `"}`, status: http.StatusUnprocessableEntity},
+		{code: "workspace_conflict", token: token, method: http.MethodGet, path: base + "/events", header: map[string]string{"X-Workspace-ID": "beta"}, status: http.StatusBadRequest},
+		{code: "body_too_large", token: h.operator(), method: http.MethodPost, path: base, body: `{"name":"` + strings.Repeat("a", companionBodyLimit) + `"}`, status: http.StatusRequestEntityTooLarge},
+		{code: "internal_error", token: h.operator(), method: http.MethodGet, path: base, handler: failing.Handler(), status: http.StatusInternalServerError},
+	} {
+		request := httptest.NewRequest(c.method, c.path, strings.NewReader(c.body))
+		if c.token != "" {
+			request.Header.Set("Authorization", "Bearer "+c.token)
+		}
+		for key, value := range c.header {
+			request.Header.Set(key, value)
+		}
+		handler := h.handler
+		if c.handler != nil {
+			handler = c.handler
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		var body map[string]any
+		if response.Code != c.status || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+			t.Fatalf("%s: status=%d body=%.300s, want %d", c.code, response.Code, response.Body, c.status)
+		}
+		keys := []string{"error", "message"}
+		if c.code == "validation_failed" {
+			keys = append(keys, "fields")
+		}
+		requireKeys(t, c.code, body, keys...)
+		message, _ := body["message"].(string)
+		if body["error"] != c.code || message == "" || message != companionRefusalMessages[c.code] {
+			t.Fatalf("%s: body=%v, want the fixed message %q", c.code, body, companionRefusalMessages[c.code])
+		}
+		for _, secret := range []string{token, other, "list read failed"} {
+			if strings.Contains(response.Body.String(), secret) {
+				t.Fatalf("%s: the body carries a token or store error text: %s", c.code, response.Body)
+			}
+		}
+	}
+}
+
+// TestCompanionListRoutesPage covers the two list routes under the shared
+// page parameters with no default page: without limit the whole list and no
+// paging header, with limit and offset that slice and the three headers,
+// and a page parameter violation 400 in the shared reader's plain-text
+// shape (approved plan v5; component-http-api invariant 19).
+func TestCompanionListRoutesPage(t *testing.T) {
+	h := newCompanionHarness(t)
+	_, first := h.create(`{"name":"First"}`)
+	_, second := h.create(`{"name":"Second"}`)
+	_, third := h.create(`{"name":"Third"}`)
+	roster := "/v1/workspaces/alpha/companions/self/roster"
+	for handle, token := range map[string]string{"one": first, "two": second, "three": third} {
+		h.want(http.StatusOK, token, http.MethodPut, roster, `{"agents":[{"handle":"`+handle+`","display_name":"A","role_summary":"","is_admin":false}]}`)
+	}
+	headers := []string{"X-Conveyor-Total", "X-Conveyor-Limit", "X-Conveyor-Offset"}
+	for _, route := range []struct{ name, token, path, key string }{
+		{"connections", h.operator(), "/v1/workspaces/alpha/companions", "companions"},
+		{"agents (person)", h.operator(), "/v1/workspaces/alpha/companions/agents", "agents"},
+		{"agents (companion)", first, "/v1/workspaces/alpha/companions/agents", "agents"},
+	} {
+		whole := h.do(route.token, http.MethodGet, route.path, "")
+		var all map[string][]map[string]any
+		if whole.Code != http.StatusOK || json.Unmarshal(whole.Body.Bytes(), &all) != nil || len(all[route.key]) != 3 {
+			t.Fatalf("%s without limit: status=%d body=%s", route.name, whole.Code, whole.Body)
+		}
+		for _, header := range headers {
+			if whole.Header().Get(header) != "" {
+				t.Fatalf("%s without limit set %s", route.name, header)
+			}
+		}
+		paged := h.do(route.token, http.MethodGet, route.path+"?limit=1&offset=1", "")
+		var slice map[string][]map[string]any
+		if paged.Code != http.StatusOK || json.Unmarshal(paged.Body.Bytes(), &slice) != nil || len(slice[route.key]) != 1 {
+			t.Fatalf("%s with limit and offset: status=%d body=%s", route.name, paged.Code, paged.Body)
+		}
+		if got, want := slice[route.key][0], all[route.key][1]; got["handle"] != want["handle"] || got["id"] != want["id"] {
+			t.Fatalf("%s page = %v, want the second item %v", route.name, got, want)
+		}
+		if paged.Header().Get("X-Conveyor-Total") != "3" || paged.Header().Get("X-Conveyor-Limit") != "1" || paged.Header().Get("X-Conveyor-Offset") != "1" {
+			t.Fatalf("%s paging headers = %v", route.name, paged.Header())
+		}
+		for _, query := range []string{"limit=0", "limit=201", "limit=x", "offset=1", "limit=1&limit=2"} {
+			refused := h.do(route.token, http.MethodGet, route.path+"?"+query, "")
+			if refused.Code != http.StatusBadRequest || !strings.HasPrefix(refused.Header().Get("Content-Type"), "text/plain") {
+				t.Fatalf("%s ?%s: status=%d body=%s, want the shared 400", route.name, query, refused.Code, refused.Body)
+			}
+		}
+	}
 }
