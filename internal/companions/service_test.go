@@ -273,3 +273,22 @@ func TestServiceKeepsSecretsWhenAnswerReadFails(t *testing.T) {
 		t.Fatalf("an update without a secret err=%v", err)
 	}
 }
+
+// TestServiceKeepsSecretsWhenAgentReadFails proves the same for a failed
+// agent read on a connection with a registered roster: the secret is
+// returned and the failure is not reported as an error.
+func TestServiceKeepsSecretsWhenAgentReadFails(t *testing.T) {
+	f := newFixture(t)
+	issued := f.create(t, "Rostered", store.CompanionConnectionInput{})
+	if _, err := f.st.ReplaceCompanionRoster(f.opCtx, "alpha", issued.ID, []store.CompanionAgentInput{{Handle: "kept", DisplayName: "Kept"}}); err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: &failingStore{CompanionStore: f.st, fail: "agents"}, Members: f.st}
+	rotated, err := service.RotateToken(f.opCtx, f.operator, "alpha", issued.ID)
+	if err != nil || rotated.BearerToken == "" || rotated.Connection.ID != issued.ID {
+		t.Fatalf("rotation with a failed agent read = %+v err=%v", rotated, err)
+	}
+	if _, err := Authenticate(f.opCtx, f.st, rotated.BearerToken); err != nil {
+		t.Fatalf("the returned token is refused: %v", err)
+	}
+}

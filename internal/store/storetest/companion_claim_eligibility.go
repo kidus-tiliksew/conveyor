@@ -193,6 +193,43 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 		requirePersonClaimJSON(t, "a person's renewal", renewed)
 	})
 
+	t.Run("RenewalBesideRoleRevocation", func(t *testing.T) {
+		// A renewal of a claim whose task is then assigned to the owner runs
+		// beside a revocation of the owner's role, which clears that
+		// assignment. Each ends with its own answer; neither fails for a
+		// lock cycle.
+		for attempt := range 3 {
+			ownerEmail := fmt.Sprintf("race-owner-%d@fixture-member.test", attempt)
+			owner, err := st.ProvisionIdentityUser(ctx, ownerEmail, "Race owner")
+			requireOK(t, err)
+			f.grant(t, f.Workspace, owner.ID, ownerEmail, core.WorkspaceRoleOperator)
+			ownerCtx := f.as(owner.ID)
+			connection, err := st.CreateCompanionConnection(ownerCtx, f.Workspace, store.CompanionConnectionInput{Name: fmt.Sprintf("Role race %d", attempt), OwnerUserID: owner.ID, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+			requireOK(t, err)
+			order := newAggregateOrder(t, f.Fixture)
+			claimed, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+			requireOK(t, err)
+			_, err = taskops.New(st).SetAssignee(f.ctx, order.TaskID, owner.ID)
+			requireOK(t, err)
+			var renewErr, revokeErr error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, renewErr = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+			}()
+			go func() {
+				defer wg.Done()
+				revokeErr = st.RevokeWorkspaceRole(store.WithWorkspace(f.ctx, f.Workspace), owner.ID, f.Workspace)
+			}()
+			wg.Wait()
+			requireOK(t, revokeErr)
+			if !errors.Is(renewErr, store.ErrCompanionClaimRefused) {
+				t.Fatalf("a renewal beside a role revocation err=%v", renewErr)
+			}
+		}
+	})
+
 	t.Run("ConcurrentRevocation", func(t *testing.T) {
 		// A claim beside a revocation either lands before it or is
 		// refused; neither write fails for another reason or deadlocks.

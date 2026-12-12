@@ -1255,6 +1255,11 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		if err := lockCompanionOwnerRowsTx(ctx, tx, workspace(ctx), claim.OwnerUserID); err != nil {
+			return core.WorkOrder{}, err
+		}
+	}
 	// Session and client-token independence spans the implementation order and
 	// every seat in a review round. Serialize all claims for one task before
 	// locking an individual order so concurrent seats cannot both pass the
@@ -2898,15 +2903,9 @@ func companionClaimCheckTx(ctx context.Context, tx pgx.Tx, subject store.Compani
 		if summaryErr != nil {
 			return summaryErr
 		}
-		// Lock the owner's account and binding rows, so a deactivation or
-		// demotion commits either before this read or after the claim. No
-		// such write takes a task or work-order lock, so no lock cycle opens.
-		if _, lockErr := tx.Exec(ctx, `SELECT 1 FROM users WHERE id=$1 FOR SHARE`, record.OwnerUserID); lockErr != nil {
-			return lockErr
-		}
-		if _, lockErr := tx.Exec(ctx, `SELECT 1 FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2 FOR SHARE`, subject.WorkspaceID, record.OwnerUserID); lockErr != nil {
-			return lockErr
-		}
+		// The owner's rows were locked first in the transaction
+		// (lockCompanionOwnerRowsTx); an owner that differs from the trusted
+		// snapshot is refused by the policy whatever this read answers.
 		eligible, ownerErr := companionOwnerEligible(ctx, tx, subject.WorkspaceID, record.OwnerUserID)
 		if ownerErr != nil {
 			return ownerErr
@@ -2914,4 +2913,19 @@ func companionClaimCheckTx(ctx context.Context, tx pgx.Tx, subject store.Compani
 		state = store.CompanionClaimState{Connection: summary, Found: true, OwnerEligible: eligible}
 	}
 	return store.CompanionClaimRefusal(state, subject)
+}
+
+// lockCompanionOwnerRowsTx locks the owner's account and workspace binding
+// rows FOR SHARE before any task or work-order lock, so a deactivation or
+// demotion commits either before the Companion check reads them or after
+// the claim or renewal. Those writes lock the same rows before any task row
+// (a role revocation clears the user's assignments after deleting the
+// binding), so taking the owner rows first keeps one lock order.
+func lockCompanionOwnerRowsTx(ctx context.Context, tx pgx.Tx, workspaceID, ownerUserID string) error {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id=$1 FOR SHARE`, ownerUserID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `SELECT 1 FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2 FOR SHARE`, workspaceID, ownerUserID)
+	return err
 }

@@ -30,7 +30,7 @@ func rosterHandles(t *testing.T, agents []any) []string {
 func TestCompanionRosterAndAgents(t *testing.T) {
 	h := newCompanionHarness(t)
 	first, firstToken := h.create(`{"name":"First"}`)
-	_, secondToken := h.create(`{"name":"Second"}`)
+	second, secondToken := h.create(`{"name":"Second"}`)
 	roster := `{"agents":[{"handle":"zeta","display_name":"Zeta","role_summary":"Reviews","is_admin":false},{"handle":"alpha-1","display_name":"Alpha","role_summary":"","is_admin":true}]}`
 	got := h.want(http.StatusOK, firstToken, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", roster)
 	requireKeys(t, "roster envelope", got, "agents")
@@ -95,7 +95,12 @@ func TestCompanionRosterAndAgents(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, connection := range listed["companions"] {
-		seen[connection["name"].(string)] = true
+		seen[connection["id"].(string)] = true
+		if connection["name"] == "Second" {
+			if agents := connection["agents"].([]any); len(agents) != 1 || agents[0].(map[string]any)["handle"] != "beta" {
+				t.Fatalf("an active connection's agents = %v", agents)
+			}
+		}
 		if connection["name"] == "First" && len(connection["agents"].([]any)) != 0 {
 			t.Fatalf("a revoked connection lists agents: %v", connection)
 		}
@@ -103,7 +108,7 @@ func TestCompanionRosterAndAgents(t *testing.T) {
 			t.Fatalf("an active connection's agents = %v", connection["agents"])
 		}
 	}
-	if !seen["First"] || !seen["Second"] {
+	if !seen[first["id"].(string)] || !seen[second["id"].(string)] {
 		t.Fatalf("the list dropped a connection: %v", seen)
 	}
 	// A roster over 200 agents is refused before it is stored; a lowercase

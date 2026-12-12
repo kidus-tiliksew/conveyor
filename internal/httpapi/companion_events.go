@@ -30,7 +30,7 @@ func (s *Server) listCompanionEvents(w http.ResponseWriter, r *http.Request) {
 	// parameters: a lost cursor would replay the feed from its start.
 	query, queryErr := url.ParseQuery(r.URL.RawQuery)
 	if queryErr != nil {
-		if _, err := url.QueryUnescape(rawQueryValue(r.URL.RawQuery, "after")); err != nil {
+		if companionCursorUndecodable(r.URL.RawQuery) {
 			writeCompanionError(w, http.StatusBadRequest, "invalid_cursor")
 			return
 		}
@@ -84,13 +84,23 @@ func companionLimit(values []string) (int, bool) {
 	return min(parsed, store.CompanionEventMaxLimit), true
 }
 
-// rawQueryValue returns the raw, still escaped value of the first name=
-// pair of a query.
-func rawQueryValue(rawQuery, name string) string {
+// companionCursorUndecodable reports whether any pair of the query could
+// carry the cursor and does not decode: a key that decodes to after with a
+// value that does not, or a key that does not decode at all. Every pair is
+// read, repeated and encoded keys included.
+func companionCursorUndecodable(rawQuery string) bool {
 	for _, pair := range strings.Split(rawQuery, "&") {
-		if key, value, _ := strings.Cut(pair, "="); key == name {
-			return value
+		if pair == "" {
+			continue
+		}
+		rawKey, rawValue, _ := strings.Cut(pair, "=")
+		key, keyErr := url.QueryUnescape(rawKey)
+		if keyErr != nil {
+			return true
+		}
+		if _, valueErr := url.QueryUnescape(rawValue); key == "after" && valueErr != nil {
+			return true
 		}
 	}
-	return ""
+	return false
 }

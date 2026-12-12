@@ -70,6 +70,9 @@ func TestCompanionEventsFeed(t *testing.T) {
 	for _, cursor := range []string{"abc", "-1", "01", "1.5", "99999", "%zz"} {
 		h.wantError(http.StatusBadRequest, "invalid_cursor", token, http.MethodGet, "/v1/workspaces/alpha/companions/events?after="+cursor, "")
 	}
+	for _, query := range []string{"after=1&after=%zz", "%61fter=%zz", "limit=5&after=%zz"} {
+		h.wantError(http.StatusBadRequest, "invalid_cursor", token, http.MethodGet, "/v1/workspaces/alpha/companions/events?"+query, "")
+	}
 	for _, limit := range []string{"0", "-3", "ten", "1.0", "", "%zz", "007"} {
 		h.wantError(http.StatusUnprocessableEntity, "validation_failed", token, http.MethodGet, "/v1/workspaces/alpha/companions/events?limit="+limit, "")
 	}
