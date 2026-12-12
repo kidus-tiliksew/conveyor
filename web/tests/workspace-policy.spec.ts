@@ -352,7 +352,8 @@ test('workspace General tab screenshots', async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/w/demo/workspace')
     await page.getByRole('tab', { name: /General/ }).click()
-    await page.getByRole('switch', { name: 'Auto-generate crate branch' }).scrollIntoViewIfNeeded()
+    // The card's last line, so the whole Crates card is in view.
+    await page.getByText('Existing crates keep their branch.').scrollIntoViewIfNeeded()
     await page.evaluate(() => document.fonts.ready)
     await page.screenshot({ path: `${shots}/workspace-general-crates-${width}.png` })
   }
