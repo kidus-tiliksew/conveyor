@@ -184,7 +184,7 @@ func seedCrateIntegrationWorkspace(t *testing.T, st *Store, prefix string) (cont
 	base := store.WithWorkspace(store.WithActor(t.Context(), store.Actor{ID: "operator", Role: core.ActorHuman}), ws)
 	ctx, cancel := context.WithTimeout(base, 30*time.Second)
 	t.Cleanup(cancel)
-	if _, err := st.CreateWorkspace(ctx, ws, "Crate integration", &config.Config{
+	if _, err := st.CreateWorkspace(ctx, ws, ws, &config.Config{
 		Workspace: ws,
 		Repos:     []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}},
 	}); err != nil {
