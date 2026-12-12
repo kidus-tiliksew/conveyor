@@ -2,6 +2,7 @@ package companions
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 	"time"
 
@@ -120,7 +121,12 @@ func (h *Hooks) Watch(ctx context.Context, point, taskID string) (context.Contex
 	defer cancelBefore()
 	before, err := h.Store.GetTask(beforeCtx, taskID)
 	if err != nil {
-		return ctx, noop
+		if point == PointClock {
+			return ctx, noop
+		}
+		// The gate decision needs no pre-read; the record then names no
+		// stage, and afterGate reads the workspace after the write.
+		before = core.Task{ID: taskID}
 	}
 	claimableBefore := map[string]bool{}
 	if point == PointClock {
@@ -135,10 +141,11 @@ func (h *Hooks) Watch(ctx context.Context, point, taskID string) (context.Contex
 		for _, order := range orders {
 			claimableBefore[order.ID] = Claimable(order, now)
 		}
-	} else if before.State != core.TaskAwaiting {
-		// No gate is open, so this write closes none.
-		return ctx, noop
 	}
+	// The gate point decides nothing from this read: a gate can open
+	// between it and the command's lock. The committed transition decides
+	// (afterGate); this read only names the gate's stage when it saw the
+	// gate open.
 	watched, collector := store.WithOccurrenceCollector(ctx)
 	return watched, func(writeErr error) {
 		if writeErr != nil {
@@ -164,21 +171,105 @@ func (h *Hooks) Watch(ctx context.Context, point, taskID string) (context.Contex
 	}
 }
 
+// TaskStateChangedEvent is the lifecycle event every backend commits with a
+// task state move. Its payload names the state the command read under its
+// own lock ("from") and the state it wrote ("to").
+const TaskStateChangedEvent = "task.state_changed"
+
+// gateTransitionWindow bounds the newest-first read of a task's state-change
+// events that finds the ones this write committed.
+const gateTransitionWindow = 50
+
+type taskTransition struct {
+	From core.TaskState `json:"from"`
+	To   core.TaskState `json:"to"`
+}
+
+// afterGate records gate.resolved when this write committed a state change
+// out of awaiting_human. The decision comes from the committed transition:
+// its "from" state is the state the command read inside its own lock, so a
+// gate that opened after the watch's pre-read and before the command's lock
+// is still seen as closed by the command (component-companions invariant 7;
+// approved plan, emission row for Plane.Cancel). The event ID names that
+// committed lifecycle event, so a repeated callback records nothing twice.
 func (h *Hooks) afterGate(ctx context.Context, before core.Task, committed []store.CommittedTaskEvent) {
-	after, err := h.Store.GetTask(ctx, before.ID)
+	var changes []store.CommittedTaskEvent
+	for _, event := range committed {
+		if event.Kind == TaskStateChangedEvent {
+			changes = append(changes, event)
+		}
+	}
+	if len(changes) == 0 {
+		// A write that moved no state closes no gate.
+		return
+	}
+	transitions, err := h.committedTransitions(ctx, before.ID, changes)
 	if err != nil {
-		h.Emitter.logf("companion gate event not recorded: workspace=%s task=%s error_class=%s", before.Workspace, before.ID, errorClass(err))
+		h.Emitter.logf("companion gate event not recorded: task=%s error_class=%s", before.ID, errorClass(err))
 		return
 	}
-	if after.State == core.TaskAwaiting && after.NextStage == before.NextStage {
+	for _, change := range changes {
+		transition, ok := transitions[change.ID]
+		if !ok || transition.From != core.TaskAwaiting {
+			continue
+		}
+		workspace := before.Workspace
+		if workspace == "" {
+			task, err := h.Store.GetTask(ctx, before.ID)
+			if err != nil {
+				h.Emitter.logf("companion gate event not recorded: task=%s error_class=%s", before.ID, errorClass(err))
+				return
+			}
+			workspace = task.Workspace
+		}
+		payload := store.CompanionEventPayload{TaskID: before.ID, ActorType: string(change.Role)}
+		// The stage is named only when the pre-read saw this gate open;
+		// otherwise it is left out rather than guessed.
+		if before.State == core.TaskAwaiting && core.ValidWorkOrderStage(before.NextStage) {
+			payload.Stage = string(before.NextStage)
+		}
+		h.Emitter.Emit(ctx, workspace, store.CompanionEventInput{EventID: GateResolvedEventID(before.ID, change.ID), EventType: store.CompanionEventGateResolved, Payload: payload})
 		return
 	}
-	source := committed[len(committed)-1]
-	payload := store.CompanionEventPayload{TaskID: before.ID, ActorType: string(source.Role)}
-	if core.ValidWorkOrderStage(before.NextStage) {
-		payload.Stage = string(before.NextStage)
+}
+
+// committedTransitions reads the payloads of the state-change events this
+// write committed. It reads the task's newest state-change events and, when
+// a later write pushed one of them out of that window, every event of the
+// task. A read, scan, or decode error is returned and nothing is recorded.
+func (h *Hooks) committedTransitions(ctx context.Context, taskID string, changes []store.CommittedTaskEvent) (map[int64]taskTransition, error) {
+	want := make(map[int64]bool, len(changes))
+	for _, change := range changes {
+		want[change.ID] = true
 	}
-	h.Emitter.Emit(ctx, before.Workspace, store.CompanionEventInput{EventID: GateResolvedEventID(before.ID, source.ID), EventType: store.CompanionEventGateResolved, Payload: payload})
+	window, err := h.Store.ReadTaskEventWindow(ctx, store.TaskEventWindowQuery{TaskID: taskID, Kind: TaskStateChangedEvent, Descending: true, Limit: gateTransitionWindow, MaxBytes: store.TaskEventWindowMaxBytes})
+	if err != nil {
+		return nil, err
+	}
+	events := window.Events
+	found := 0
+	for _, event := range events {
+		if want[event.ID] {
+			found++
+		}
+	}
+	if found < len(want) {
+		if events, err = h.Store.ListEvents(ctx, taskID); err != nil {
+			return nil, err
+		}
+	}
+	transitions := make(map[int64]taskTransition, len(want))
+	for _, event := range events {
+		if !want[event.ID] || event.Kind != TaskStateChangedEvent {
+			continue
+		}
+		var transition taskTransition
+		if err := json.Unmarshal(event.Payload, &transition); err != nil {
+			return nil, err
+		}
+		transitions[event.ID] = transition
+	}
+	return transitions, nil
 }
 
 func (h *Hooks) afterClock(ctx context.Context, task core.Task, committed []store.CommittedTaskEvent, claimableBefore map[string]bool) {

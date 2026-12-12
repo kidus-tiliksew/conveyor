@@ -64,9 +64,10 @@ order serializes as before.
   `request`; the answer never repeats the unknown name. Invalid JSON is 400
   `invalid_request`.
 - Answers that carry a bearer token or a signing secret are never
-  compressed. If a follow-up read fails after such a write commits, the
-  answer still returns the secret, with an empty `owner_display_name` and no
-  `agents`.
+  compressed. A change reads the owner names and the roster its answer needs
+  before it writes. If that read fails, the request answers 500
+  `internal_error` and changes nothing, so no token or secret is minted and
+  lost; a success answer always holds the complete record.
 - Timestamps are RFC3339 UTC strings. An absent optional value is `null`.
   Arrays are always arrays.
 - Limits: a name holds 1 to 120 characters after surrounding whitespace is
@@ -202,6 +203,7 @@ seat that is claimable when it is created, for each release that requeues an
 order as claimable, and for each order that a committed clock write makes
 claimable. `gate.resolved` is recorded when a committed command moves a task
 out of its open gate, by approval, rejection, redirect, cancellation, or a
-merge at the merge gate. The event ID names the source occurrence, so a
-repeated callback records nothing twice. A failed write records nothing. No
-timer runs while no job is pending.
+merge at the merge gate. The decision comes from the state change the
+command committed, which names the state it read under its own lock. The
+event ID names the source occurrence, so a repeated callback records nothing
+twice. A failed write records nothing. No timer runs while no job is pending.

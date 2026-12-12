@@ -9,16 +9,45 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 // scriptedStore answers the task and order reads the hooks make from
 // scripted values, so each case sets the state before and after a write.
 type scriptedStore struct {
 	store.Backend
-	task    core.Task
-	orders  []core.WorkOrder
-	stored  []core.WorkOrder
-	readErr error
+	task   core.Task
+	orders []core.WorkOrder
+	stored []core.WorkOrder
+	// events are the task's stored events, which the gate point reads
+	// after the write; eventErr fails that read.
+	events   []core.Event
+	eventErr error
+	readErr  error
+}
+
+// ReadTaskEventWindow answers the newest events of the query's kind, at
+// most Limit, in ascending order.
+func (s *scriptedStore) ReadTaskEventWindow(_ context.Context, query store.TaskEventWindowQuery) (store.TaskEventWindow, error) {
+	var matched []core.Event
+	for _, event := range s.events {
+		if query.Kind == "" || event.Kind == query.Kind {
+			matched = append(matched, event)
+		}
+	}
+	if query.Limit > 0 && len(matched) > query.Limit {
+		matched = matched[len(matched)-query.Limit:]
+	}
+	return store.TaskEventWindow{Events: matched}, s.eventErr
+}
+
+func (s *scriptedStore) ListEvents(context.Context, string) ([]core.Event, error) {
+	return append([]core.Event(nil), s.events...), s.eventErr
+}
+
+// stateChange is a committed task.state_changed event.
+func stateChange(id int64, from, to core.TaskState, role core.ActorRole) core.Event {
+	return core.Event{TaskID: "task-g", ID: id, Kind: TaskStateChangedEvent, ActorRole: role, Payload: core.JSONPayload(map[string]any{"from": from, "to": to, "command": "fixture"})}
 }
 
 // ListTaskWorkOrdersStored answers the persisted states: stored when set,
@@ -120,6 +149,7 @@ func TestWatchGateAndClock(t *testing.T) {
 		ctx, done := hooks.Watch(f.opCtx, point, before.ID)
 		for _, event := range committed {
 			store.NoteCommittedTaskEvent(ctx, event)
+			scripted.events = append(scripted.events, event)
 		}
 		scripted.task = after
 		if ordersAfter != nil {
@@ -129,16 +159,17 @@ func TestWatchGateAndClock(t *testing.T) {
 	}
 	approved := gateTask
 	approved.State = core.TaskQueued
+	running := gateTask
+	running.State = core.TaskRunning
 	// A failed write records nothing.
-	write(PointGate, gateTask, approved, nil, []core.Event{{TaskID: "task-g", ID: 41, Kind: "task.state_changed"}}, errors.New("rolled back"))
-	// A write that leaves the gate open records nothing.
+	write(PointGate, gateTask, approved, nil, []core.Event{stateChange(41, core.TaskAwaiting, core.TaskQueued, core.ActorUser)}, errors.New("rolled back"))
+	// A write that moves no state, or opens a gate, records nothing.
 	write(PointGate, gateTask, gateTask, nil, []core.Event{{TaskID: "task-g", ID: 42, Kind: "task.note"}}, nil)
-	// A task with no open gate records nothing.
-	write(PointGate, approved, approved, nil, []core.Event{{TaskID: "task-g", ID: 43, Kind: "task.state_changed"}}, nil)
+	write(PointGate, running, gateTask, nil, []core.Event{stateChange(43, core.TaskRunning, core.TaskAwaiting, core.ActorSystem)}, nil)
 	// The approval closes the gate.
-	write(PointGate, gateTask, approved, nil, []core.Event{{TaskID: "task-g", ID: 44, Kind: "task.state_changed", ActorRole: core.ActorUser}}, nil)
+	write(PointGate, gateTask, approved, nil, []core.Event{stateChange(44, core.TaskAwaiting, core.TaskQueued, core.ActorUser)}, nil)
 	// An unlisted point records nothing.
-	write("assignment", gateTask, approved, nil, []core.Event{{TaskID: "task-g", ID: 45, Kind: "task.state_changed"}}, nil)
+	write("assignment", gateTask, approved, nil, []core.Event{stateChange(45, core.TaskAwaiting, core.TaskQueued, core.ActorUser)}, nil)
 	events := feed(t, f, connection.ID)
 	if len(events) != 1 || events[0].EventID != GateResolvedEventID("task-g", 44) || events[0].EventType != store.CompanionEventGateResolved ||
 		events[0].Payload.TaskID != "task-g" || events[0].Payload.ActorType != string(core.ActorUser) || events[0].Payload.Stage != "implement" {
@@ -179,5 +210,131 @@ func TestWatchGateAndClock(t *testing.T) {
 	write(PointClock, clockTask, clockTask, []core.WorkOrder{due, untouchedNow}, []core.Event{{TaskID: "task-c", ID: 51, JobID: "o-retry", Kind: "work_order.retry_due"}}, nil)
 	if got := len(feed(t, f, connection.ID)); got != 3 {
 		t.Fatalf("a repeated source recorded %d events in total", got)
+	}
+}
+
+// TestWatchGateCancelRacesGateOpening is the controlled interleaving of the
+// review finding. The cancel's watch reads the task as running; a plan
+// submission then opens the gate and commits first; the cancel takes the
+// lock, reads awaiting_human, and commits the move out of it. The watch
+// records gate.resolved from that committed transition, named by the
+// cancel's own event and without a guessed stage. Each step runs in a fixed
+// order, so the test has no timing race.
+func TestWatchGateCancelRacesGateOpening(t *testing.T) {
+	f, scripted, hooks, connection := hookFixture(t)
+	scripted.task = core.Task{ID: "task-g", Workspace: "alpha", State: core.TaskRunning, NextStage: core.StageSpec}
+	// 1. The cancel's watch starts and reads running.
+	ctx, done := hooks.Watch(f.opCtx, PointGate, "task-g")
+	// 2. The plan submission opens the gate in its own write, outside the
+	// cancel's watch.
+	scripted.events = append(scripted.events, stateChange(70, core.TaskRunning, core.TaskAwaiting, core.ActorAgent))
+	scripted.task.State = core.TaskAwaiting
+	// 3. The cancel commits the move out of the open gate.
+	cancel := stateChange(71, core.TaskAwaiting, core.TaskClosed, core.ActorUser)
+	store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: "task-g", ID: 72, Kind: "task.cancelled", ActorRole: core.ActorUser})
+	store.NoteCommittedTaskEvent(ctx, cancel)
+	scripted.events = append(scripted.events, cancel)
+	scripted.task.State = core.TaskClosed
+	// 4. The write returns.
+	done(nil)
+	events := feed(t, f, connection.ID)
+	if len(events) != 1 || events[0].EventID != GateResolvedEventID("task-g", 71) || events[0].Payload.TaskID != "task-g" ||
+		events[0].Payload.ActorType != string(core.ActorUser) || events[0].Payload.Stage != "" {
+		t.Fatalf("a cancel that closed a gate opened after its pre-read recorded %+v", events)
+	}
+	// The same callback again records nothing new.
+	ctx, done = hooks.Watch(f.opCtx, PointGate, "task-g")
+	store.NoteCommittedTaskEvent(ctx, cancel)
+	done(nil)
+	if got := len(feed(t, f, connection.ID)); got != 1 {
+		t.Fatalf("a repeated source recorded %d events", got)
+	}
+}
+
+// TestWatchGateTransitionReads proves the committed-transition read: a
+// transition pushed out of the newest-first window by later writes is still
+// found through the full read, and a failed read records nothing.
+func TestWatchGateTransitionReads(t *testing.T) {
+	f, scripted, hooks, connection := hookFixture(t)
+	scripted.task = core.Task{ID: "task-g", Workspace: "alpha", State: core.TaskAwaiting, NextStage: core.StageImplement}
+	ctx, done := hooks.Watch(f.opCtx, PointGate, "task-g")
+	closing := stateChange(80, core.TaskAwaiting, core.TaskQueued, core.ActorUser)
+	store.NoteCommittedTaskEvent(ctx, closing)
+	scripted.events = append(scripted.events, closing)
+	for i := range gateTransitionWindow + 5 {
+		scripted.events = append(scripted.events, stateChange(int64(100+i), core.TaskQueued, core.TaskRunning, core.ActorSystem))
+	}
+	done(nil)
+	events := feed(t, f, connection.ID)
+	if len(events) != 1 || events[0].EventID != GateResolvedEventID("task-g", 80) || events[0].Payload.Stage != "implement" {
+		t.Fatalf("a transition outside the window recorded %+v", events)
+	}
+	scripted.eventErr = errors.New("event read failed")
+	ctx, done = hooks.Watch(f.opCtx, PointGate, "task-g")
+	failing := stateChange(90, core.TaskAwaiting, core.TaskQueued, core.ActorUser)
+	store.NoteCommittedTaskEvent(ctx, failing)
+	scripted.events = append(scripted.events, failing)
+	done(nil)
+	if got := len(feed(t, f, connection.ID)); got != 1 {
+		t.Fatalf("a failed transition read recorded an event: %d", got)
+	}
+}
+
+// stalePreRead answers the watch's pre-read with the state a task had before
+// a concurrent write opened its gate; every other read is the real backend.
+type stalePreRead struct {
+	store.Backend
+	stale map[string]core.TaskState
+}
+
+func (s *stalePreRead) GetTask(ctx context.Context, id string) (core.Task, error) {
+	task, err := s.Backend.GetTask(ctx, id)
+	if state, ok := s.stale[id]; ok && err == nil {
+		delete(s.stale, id)
+		task.State = state
+	}
+	return task, err
+}
+
+// TestCancelThroughPlaneRecordsGateResolved runs Plane.Cancel on the
+// volatile backend with the Companion watch installed. The watch's pre-read
+// answers running, as it does when a plan submission opens the gate after
+// that read; the cancellation commits the move out of awaiting_human, and
+// gate.resolved is recorded under the cancellation's committed state-change
+// event. Cancelling a task with no open gate records nothing.
+func TestCancelThroughPlaneRecordsGateResolved(t *testing.T) {
+	f := newFixture(t)
+	connection := f.create(t, "Gates", store.CompanionConnectionInput{SubscribedEventTypes: []string{store.CompanionEventGateResolved}})
+	newTask := func(id string, state core.TaskState) {
+		t.Helper()
+		task := core.Task{ID: id, Workspace: "alpha", Repo: "app", Title: id, Body: "fixture", BaseBranch: "main", Branch: "conveyor/task-" + id, State: state, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+		if err := f.st.CreateTask(f.opCtx, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	newTask("gated", core.TaskAwaiting)
+	newTask("ungated", core.TaskRunning)
+	reads := &stalePreRead{Backend: f.st, stale: map[string]core.TaskState{"gated": core.TaskRunning}}
+	hooks := &Hooks{Emitter: &Emitter{Store: f.st}, Store: reads}
+	taskops.InstallCompanionWatch(hooks.Watch)
+	t.Cleanup(func() { taskops.InstallCompanionWatch(nil) })
+	for _, id := range []string{"gated", "ungated"} {
+		if _, err := taskops.New(f.st).Cancel(f.opCtx, core.Intervention{TaskID: id, Action: core.InterventionCancel, ReasonCode: "obsolete"}); err != nil {
+			t.Fatalf("cancel %s: %v", id, err)
+		}
+	}
+	events, err := f.st.ListEvents(f.opCtx, "gated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var source int64
+	for _, event := range events {
+		if event.Kind == TaskStateChangedEvent {
+			source = event.ID
+		}
+	}
+	feedEvents := feed(t, f, connection.ID)
+	if source == 0 || len(feedEvents) != 1 || feedEvents[0].EventID != GateResolvedEventID("gated", source) || feedEvents[0].Payload.TaskID != "gated" {
+		t.Fatalf("gate events = %+v, want one for state change %d", feedEvents, source)
 	}
 }

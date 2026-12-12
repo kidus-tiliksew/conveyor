@@ -3,7 +3,6 @@ package companions
 import (
 	"context"
 	"errors"
-	"log"
 	"slices"
 	"strings"
 	"time"
@@ -209,17 +208,41 @@ func (s *Service) List(ctx context.Context, requesterUserID, workspaceID string)
 	return out, nil
 }
 
-// describe builds the C record of one connection.
-func (s *Service) describe(ctx context.Context, requesterUserID string, connection store.CompanionConnection) (Connection, error) {
-	names, err := s.ownerNames(ctx, requesterUserID, connection.WorkspaceID)
+// projection is what an answer needs beyond the store's write result: the
+// workspace's owner display names and its active roster. A mutation reads it
+// before its write (preflight), so every answer is built without a read after
+// the write: a failed read refuses the request before anything is written or
+// minted, and an issued token or signing secret is never lost to a later
+// read. The writes these answers follow change neither member names nor the
+// roster, so the preflight and the committed record describe one state.
+type projection struct {
+	names  map[string]string
+	agents map[string][]Agent
+}
+
+// project reads the projection. A query, scan, or iteration error is
+// returned with no partial projection.
+func (s *Service) project(ctx context.Context, requesterUserID, workspaceID string) (projection, error) {
+	names, err := s.ownerNames(ctx, requesterUserID, workspaceID)
 	if err != nil {
-		return Connection{}, err
+		return projection{}, err
 	}
-	agents, err := s.agentsByConnection(ctx, connection.WorkspaceID)
+	agents, err := s.agentsByConnection(ctx, workspaceID)
 	if err != nil {
-		return Connection{}, err
+		return projection{}, err
 	}
-	return connectionOf(connection, names[connection.OwnerUserID], agents[connection.ID]), nil
+	return projection{names: names, agents: agents}, nil
+}
+
+// record builds the complete C record of a committed connection.
+func (p projection) record(connection store.CompanionConnection) Connection {
+	return connectionOf(connection, p.names[connection.OwnerUserID], p.agents[connection.ID])
+}
+
+// issued builds the answer of a committed write from its result and the
+// preflight projection; it reads nothing.
+func (p projection) issued(issued store.IssuedCompanionConnection) Issued {
+	return Issued{Connection: p.record(issued.CompanionConnection), BearerToken: issued.BearerToken, WebhookSecret: issued.WebhookSecret}
 }
 
 // CreateInput is a validated create request.
@@ -299,6 +322,10 @@ func (s *Service) Create(ctx context.Context, operatorUserID, workspaceID string
 	if err := validateFields(&input.Name, &input.Capabilities, &input.AllowedStages, &input.SubscribedEventTypes, &input.WebhookURL); err != nil {
 		return Issued{}, err
 	}
+	answer, err := s.project(ctx, operatorUserID, workspaceID)
+	if err != nil {
+		return Issued{}, err
+	}
 	issued, err := s.Store.CreateCompanionConnection(ctx, workspaceID, store.CompanionConnectionInput{
 		Name: input.Name, OwnerUserID: operatorUserID, Capabilities: capabilitiesOf(input.Capabilities),
 		AllowedStages: input.AllowedStages, SubscribedEventTypes: input.SubscribedEventTypes, WebhookURL: input.WebhookURL,
@@ -306,25 +333,7 @@ func (s *Service) Create(ctx context.Context, operatorUserID, workspaceID string
 	if err != nil {
 		return Issued{}, storeError(err, "webhook_url")
 	}
-	return s.issued(ctx, operatorUserID, issued)
-}
-
-// issued builds the answer of a committed write. When the write minted a
-// one-time secret, a failed follow-up read of owner names or agents must not
-// discard it: the answer then carries the committed record with an empty
-// owner_display_name and no agents, and the failure goes to the log. A
-// write that minted no secret propagates the read error; repeating it is
-// safe.
-func (s *Service) issued(ctx context.Context, requesterUserID string, issued store.IssuedCompanionConnection) (Issued, error) {
-	connection, err := s.describe(ctx, requesterUserID, issued.CompanionConnection)
-	if err != nil {
-		if issued.BearerToken == "" && issued.WebhookSecret == "" {
-			return Issued{}, err
-		}
-		log.Printf("companion answer read failed after a committed write: workspace=%s companion_id=%s error_class=%s", issued.WorkspaceID, issued.ID, errorClass(err))
-		connection = connectionOf(issued.CompanionConnection, "", nil)
-	}
-	return Issued{Connection: connection, BearerToken: issued.BearerToken, WebhookSecret: issued.WebhookSecret}, nil
+	return answer.issued(issued), nil
 }
 
 // UpdateInput is a partial update; a nil field keeps its value. A
@@ -384,6 +393,18 @@ func (s *Service) Update(ctx context.Context, operatorUserID, workspaceID, compa
 	if err := s.requireActive(ctx, workspaceID, companionID); err != nil {
 		return Issued{}, err
 	}
+	answer, err := s.project(ctx, operatorUserID, workspaceID)
+	if err != nil {
+		return Issued{}, err
+	}
+	if input.OwnerUserID != nil && s.Members != nil {
+		// An eligible owner is an active operator, so a member of the
+		// workspace the preflight listed; anyone else is refused before the
+		// write, and the answer always names the owner it stores.
+		if _, member := answer.names[strings.TrimSpace(*input.OwnerUserID)]; !member {
+			return Issued{}, &FieldError{Field: "owner_user_id", Message: "owner_user_id must name an active operator of the workspace"}
+		}
+	}
 	update := store.CompanionConnectionUpdate{Name: input.Name, OwnerUserID: input.OwnerUserID, AllowedStages: input.AllowedStages, SubscribedEventTypes: input.SubscribedEventTypes, WebhookURL: input.WebhookURL}
 	if input.Capabilities != nil {
 		capabilities := capabilitiesOf(*input.Capabilities)
@@ -394,7 +415,7 @@ func (s *Service) Update(ctx context.Context, operatorUserID, workspaceID, compa
 		return Issued{}, storeError(s.revokedRefusal(ctx, workspaceID, companionID, err), "webhook_url")
 	}
 	issued.BearerToken = ""
-	return s.issued(ctx, operatorUserID, issued)
+	return answer.issued(issued), nil
 }
 
 // RotateToken replaces the bearer token; the previous one is refused at once.
@@ -402,18 +423,26 @@ func (s *Service) RotateToken(ctx context.Context, operatorUserID, workspaceID, 
 	if err := s.requireActive(ctx, workspaceID, companionID); err != nil {
 		return Issued{}, err
 	}
+	answer, err := s.project(ctx, operatorUserID, workspaceID)
+	if err != nil {
+		return Issued{}, err
+	}
 	issued, err := s.Store.RotateCompanionToken(ctx, workspaceID, companionID)
 	if err != nil {
 		return Issued{}, storeError(s.revokedRefusal(ctx, workspaceID, companionID, err), "webhook_secret")
 	}
 	issued.WebhookSecret = ""
-	return s.issued(ctx, operatorUserID, issued)
+	return answer.issued(issued), nil
 }
 
 // RotateWebhookSecret replaces the signing secret. A connection without a
 // URL, or a process without the key, is refused on webhook_secret.
 func (s *Service) RotateWebhookSecret(ctx context.Context, operatorUserID, workspaceID, companionID string) (Issued, error) {
 	if err := s.requireActive(ctx, workspaceID, companionID); err != nil {
+		return Issued{}, err
+	}
+	answer, err := s.project(ctx, operatorUserID, workspaceID)
+	if err != nil {
 		return Issued{}, err
 	}
 	issued, err := s.Store.RotateCompanionWebhookSecret(ctx, workspaceID, companionID)
@@ -427,17 +456,21 @@ func (s *Service) RotateWebhookSecret(ctx context.Context, operatorUserID, works
 		}
 	}
 	issued.BearerToken = ""
-	return s.issued(ctx, operatorUserID, issued)
+	return answer.issued(issued), nil
 }
 
 // Revoke revokes the connection. A repeat returns the same revoked state and
 // appends no audit.
 func (s *Service) Revoke(ctx context.Context, operatorUserID, workspaceID, companionID string) (Connection, error) {
+	answer, err := s.project(ctx, operatorUserID, workspaceID)
+	if err != nil {
+		return Connection{}, err
+	}
 	connection, err := s.Store.RevokeCompanionConnection(ctx, workspaceID, companionID)
 	if err != nil {
 		return Connection{}, storeError(err, "request")
 	}
-	return s.describe(ctx, operatorUserID, connection)
+	return answer.record(connection), nil
 }
 
 // Agents lists the active roster entries of the workspace.

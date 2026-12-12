@@ -3,6 +3,7 @@ package companions
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -254,41 +255,109 @@ func TestServiceReadsPropagateErrors(t *testing.T) {
 	}
 }
 
-// TestServiceKeepsSecretsWhenAnswerReadFails proves that a committed write
-// that minted a one-time secret still returns it when the follow-up owner
-// read fails, and that a write without a secret propagates the failure.
-func TestServiceKeepsSecretsWhenAnswerReadFails(t *testing.T) {
+// TestServiceAnswerReadFailuresLoseNothing proves the approved error and
+// no-partial-result rule for the answer reads on every mutation, without
+// losing an issued credential. A failed owner read and a failed roster read
+// each refuse the request before its write: the error is returned, no record
+// is returned, and nothing is minted or changed, so the bearer token and the
+// signing secret the operator already holds keep working.
+func TestServiceAnswerReadFailuresLoseNothing(t *testing.T) {
 	f := newFixture(t)
-	service := &Service{Store: f.st, Members: failingMembers{}}
-	issued, err := service.Create(f.opCtx, f.operator, "alpha", CreateInput{Name: "Kept", WebhookURL: "https://hooks.example.test/k"})
-	if err != nil || issued.BearerToken == "" || issued.WebhookSecret == "" || issued.Connection.ID == "" || issued.Connection.Agents == nil {
-		t.Fatalf("create = %+v err=%v", issued, err)
+	issued := f.create(t, "Held", store.CompanionConnectionInput{WebhookURL: "https://hooks.example.test/held"})
+	if _, err := f.st.ReplaceCompanionRoster(f.opCtx, "alpha", issued.ID, []store.CompanionAgentInput{{Handle: "kept", DisplayName: "Kept", RoleSummary: "Reviews"}}); err != nil {
+		t.Fatal(err)
 	}
-	rotated, err := service.RotateToken(f.opCtx, f.operator, "alpha", issued.Connection.ID)
-	if err != nil || rotated.BearerToken == "" {
-		t.Fatalf("rotation = %+v err=%v", rotated, err)
+	bare := f.create(t, "Bare", store.CompanionConnectionInput{})
+	for _, failing := range []struct {
+		name    string
+		service *Service
+	}{
+		{"owner read", &Service{Store: f.st, Members: failingMembers{}}},
+		{"roster read", &Service{Store: &failingStore{CompanionStore: f.st, fail: "agents"}, Members: f.st}},
+	} {
+		service := failing.service
+		url := "https://hooks.example.test/bare"
+		name := "Renamed"
+		for what, call := range map[string]func() (any, error){
+			"create": func() (any, error) {
+				return service.Create(f.opCtx, f.operator, "alpha", CreateInput{Name: "Never stored"})
+			},
+			"token rotation":  func() (any, error) { return service.RotateToken(f.opCtx, f.operator, "alpha", issued.ID) },
+			"secret rotation": func() (any, error) { return service.RotateWebhookSecret(f.opCtx, f.operator, "alpha", issued.ID) },
+			"first webhook URL": func() (any, error) {
+				return service.Update(f.opCtx, f.operator, "alpha", bare.ID, UpdateInput{WebhookURL: &url})
+			},
+			"update": func() (any, error) {
+				return service.Update(f.opCtx, f.operator, "alpha", issued.ID, UpdateInput{Name: &name})
+			},
+			"revocation": func() (any, error) { return service.Revoke(f.opCtx, f.operator, "alpha", issued.ID) },
+		} {
+			answer, err := call()
+			if !errors.Is(err, errBackend) {
+				t.Fatalf("%s with a failed %s err=%v", what, failing.name, err)
+			}
+			switch got := answer.(type) {
+			case Issued:
+				if got.BearerToken != "" || got.WebhookSecret != "" || got.Connection.ID != "" {
+					t.Fatalf("%s with a failed %s answered %+v", what, failing.name, got)
+				}
+			case Connection:
+				if got.ID != "" {
+					t.Fatalf("%s with a failed %s answered %+v", what, failing.name, got)
+				}
+			}
+		}
 	}
-	name := "Renamed"
-	if _, err := service.Update(f.opCtx, f.operator, "alpha", issued.Connection.ID, UpdateInput{Name: &name}); !errors.Is(err, errBackend) {
-		t.Fatalf("an update without a secret err=%v", err)
+	// Nothing changed: the held token and secret still work, the roster and
+	// name stay, the bare connection has no URL, and no connection was added.
+	if _, err := Authenticate(f.opCtx, f.st, issued.BearerToken); err != nil {
+		t.Fatalf("the held token is refused: %v", err)
+	}
+	if secret, err := f.st.GetCompanionWebhookSecretForUse(f.opCtx, "alpha", issued.ID); err != nil || secret != issued.WebhookSecret {
+		t.Fatalf("the held signing secret changed: err=%v", err)
+	}
+	held, err := f.st.GetCompanionConnection(f.opCtx, "alpha", issued.ID)
+	if err != nil || !held.Active() || held.Name != "Held" || len(held.RosterHandles) != 1 {
+		t.Fatalf("held = %+v err=%v", held, err)
+	}
+	if current, err := f.st.GetCompanionConnection(f.opCtx, "alpha", bare.ID); err != nil || current.WebhookConfigured {
+		t.Fatalf("bare = %+v err=%v", current, err)
+	}
+	if listed, err := f.st.ListCompanionConnections(f.opCtx, "alpha"); err != nil || len(listed) != 2 {
+		t.Fatalf("connections = %d err=%v", len(listed), err)
 	}
 }
 
-// TestServiceKeepsSecretsWhenAgentReadFails proves the same for a failed
-// agent read on a connection with a registered roster: the secret is
-// returned and the failure is not reported as an error.
-func TestServiceKeepsSecretsWhenAgentReadFails(t *testing.T) {
+// TestServiceIssuedAnswersCarryCompleteRecord proves the success side: a
+// token rotation, a secret rotation, and a PATCH that adds the first URL
+// return the one-time secret with the complete record, the owner's display
+// name and every registered agent included, and a new owner outside the
+// workspace is refused before the write.
+func TestServiceIssuedAnswersCarryCompleteRecord(t *testing.T) {
 	f := newFixture(t)
-	issued := f.create(t, "Rostered", store.CompanionConnectionInput{})
-	if _, err := f.st.ReplaceCompanionRoster(f.opCtx, "alpha", issued.ID, []store.CompanionAgentInput{{Handle: "kept", DisplayName: "Kept"}}); err != nil {
+	service := &Service{Store: f.st, Members: f.st}
+	issued := f.create(t, "Complete", store.CompanionConnectionInput{WebhookURL: "https://hooks.example.test/c"})
+	if _, err := f.st.ReplaceCompanionRoster(f.opCtx, "alpha", issued.ID, []store.CompanionAgentInput{{Handle: "kept", DisplayName: "Kept", RoleSummary: "Reviews", IsAdmin: true}}); err != nil {
 		t.Fatal(err)
 	}
-	service := &Service{Store: &failingStore{CompanionStore: f.st, fail: "agents"}, Members: f.st}
-	rotated, err := service.RotateToken(f.opCtx, f.operator, "alpha", issued.ID)
-	if err != nil || rotated.BearerToken == "" || rotated.Connection.ID != issued.ID {
-		t.Fatalf("rotation with a failed agent read = %+v err=%v", rotated, err)
+	bare := f.create(t, "Bare", store.CompanionConnectionInput{})
+	url := "https://hooks.example.test/b"
+	want := []Agent{{CompanionID: issued.ID, CompanionName: "Complete", Handle: "kept", DisplayName: "Kept", RoleSummary: "Reviews", IsAdmin: true}}
+	token, err := service.RotateToken(f.opCtx, f.operator, "alpha", issued.ID)
+	if err != nil || token.BearerToken == "" || token.Connection.OwnerDisplayName != "Display operator@example.test" || !reflect.DeepEqual(token.Connection.Agents, want) {
+		t.Fatalf("token rotation = %+v err=%v", token, err)
 	}
-	if _, err := Authenticate(f.opCtx, f.st, rotated.BearerToken); err != nil {
-		t.Fatalf("the returned token is refused: %v", err)
+	secret, err := service.RotateWebhookSecret(f.opCtx, f.operator, "alpha", issued.ID)
+	if err != nil || secret.WebhookSecret == "" || !reflect.DeepEqual(secret.Connection.Agents, want) {
+		t.Fatalf("secret rotation = %+v err=%v", secret, err)
+	}
+	added, err := service.Update(f.opCtx, f.operator, "alpha", bare.ID, UpdateInput{WebhookURL: &url})
+	if err != nil || added.WebhookSecret == "" || added.Connection.OwnerDisplayName == "" || added.Connection.Agents == nil {
+		t.Fatalf("first URL = %+v err=%v", added, err)
+	}
+	stranger := "usr_not_a_member"
+	var field *FieldError
+	if _, err := service.Update(f.opCtx, f.operator, "alpha", issued.ID, UpdateInput{OwnerUserID: &stranger}); !errors.As(err, &field) || field.Field != "owner_user_id" {
+		t.Fatalf("a non-member owner err=%v", err)
 	}
 }
