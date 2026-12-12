@@ -150,6 +150,7 @@ async function mockReviewScopeAPIs(
   page: Page,
   served: Record<string, unknown>,
   refusal?: { field: string; message: string },
+  role = 'operator',
 ) {
   const saved: Array<Record<string, unknown>> = []
   let current = served
@@ -160,8 +161,7 @@ async function mockReviewScopeAPIs(
   await page.route('**/v1/**', async (route: Route) => {
     const path = new URL(route.request().url()).pathname
     if (path === '/v1/workspaces') return route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] })
-    if (path === '/v1/me')
-      return route.fulfill({ json: callerIdentity({ id: 'usr_operator', role: 'operator' }, route.request()) })
+    if (path === '/v1/me') return route.fulfill({ json: callerIdentity({ id: `usr_${role}`, role }, route.request()) })
     if (path === '/v1/workspace/config') {
       if (route.request().method() === 'PUT') {
         const body = route.request().postDataJSON() as { document: Record<string, unknown> }
@@ -288,4 +288,73 @@ test('the General tab saves issue publication as issue_publication.enabled', asy
 
   await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
   expect(submitted()?.document).toMatchObject({ issue_publication: { enabled: true } })
+})
+
+// req-crates AC-7.7; component-web-dashboard invariants 31 and 33: the
+// General tab binds auto_crate_branch as an off-by-default switch, a save
+// reads back after a reload, a refusal of the field shows on General, and
+// the read-only summary states whether automatic crate branches are on.
+test('the General tab saves auto_crate_branch, shows its refusal, and the summary states it', async ({ page }) => {
+  const toggle = page.getByRole('switch', { name: 'Auto-generate crate branch' })
+  const general = page.getByRole('tab', { name: /General/ })
+  for (const { served, on } of [
+    { served: document, on: false },
+    { served: { ...document, auto_crate_branch: false }, on: false },
+    { served: { ...document, auto_crate_branch: true }, on: true },
+  ]) {
+    await page.unrouteAll({ behavior: 'wait' })
+    const saved = await mockReviewScopeAPIs(page, served)
+    await page.goto('/w/demo/workspace')
+    await general.click()
+    await expect(toggle).toBeChecked({ checked: on })
+    await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
+    await toggle.click()
+    await expect(page.getByText('Unsaved changes', { exact: true })).toBeVisible()
+    await page.getByRole('button', { name: 'Save changes' }).click()
+    await expect(page.getByText(/Recorded config.updated event 42/)).toBeVisible()
+    expect(saved()).toHaveLength(1)
+    expect(saved()[0].auto_crate_branch).toBe(!on)
+    await page.reload()
+    await general.click()
+    await expect(toggle).toBeChecked({ checked: !on })
+
+    await page.unrouteAll({ behavior: 'wait' })
+    await mockReviewScopeAPIs(page, served, undefined, 'viewer')
+    await page.goto('/w/demo/workspace')
+    await expect(page.getByText('Automatic crate branches:')).toHaveText(
+      `Automatic crate branches: ${on ? 'on' : 'off'}`,
+    )
+    await expect(toggle).toHaveCount(0)
+  }
+
+  const message = 'auto_crate_branch must be true or false'
+  await page.unrouteAll({ behavior: 'wait' })
+  await mockReviewScopeAPIs(page, document, { field: 'auto_crate_branch', message })
+  await page.goto('/w/demo/workspace')
+  await general.click()
+  await toggle.click()
+  await page.getByRole('tab', { name: /Policy/ }).click()
+  await page.getByRole('button', { name: 'Save changes' }).click()
+  await expect(general.getByTitle('Validation errors')).toBeVisible()
+  await expect(page.getByRole('tab', { name: /Policy/ }).getByTitle('Validation errors')).toHaveCount(0)
+  await general.click()
+  await expect(page.getByRole('alert')).toHaveText(message)
+})
+
+// The visual check (AGENTS.md): set CONVEYOR_SCREENSHOT_DIR to a directory
+// outside the checkout to save the General tab with the Crates card at 375 px
+// and at a desktop width.
+test('workspace General tab screenshots', async ({ page }) => {
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  test.skip(!shots, 'CONVEYOR_SCREENSHOT_DIR is not set')
+  await mockReviewScopeAPIs(page, { ...document, auto_crate_branch: true })
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/w/demo/workspace')
+    await page.getByRole('tab', { name: /General/ }).click()
+    // The card's last line, so the whole Crates card is in view.
+    await page.getByText('Existing crates keep their branch.').scrollIntoViewIfNeeded()
+    await page.evaluate(() => document.fonts.ready)
+    await page.screenshot({ path: `${shots}/workspace-general-crates-${width}.png` })
+  }
 })

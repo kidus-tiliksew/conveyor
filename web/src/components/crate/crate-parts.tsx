@@ -4,7 +4,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { CalendarDays, GitBranch, X } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import { type CrateInput, createCrate, fetchRequirements, updateCrate } from '../../lib/api'
+import { type CrateInput, createCrate, fetchRequirements, fetchWorkspaceConfig, updateCrate } from '../../lib/api'
+import { autoCrateBranch } from '../../lib/crate-branch'
 import type { Crate, CrateRequirement } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useWorkspaceSelection } from '../app-shell'
@@ -36,6 +37,16 @@ export function targetDateHint(crate: Pick<Crate, 'target_date' | 'state' | 'shi
   if (days > 0) return { text: `${days} ${days === 1 ? 'day' : 'days'} left`, late: false }
   return { text: `${-days} ${days === -1 ? 'day' : 'days'} late`, late: true }
 }
+
+const optionalBranchHint =
+  'Optional. Member task pull requests target this branch instead of the repository base branch.'
+
+// How the Branch field of the crate form behaves. `pending`, `failed`, and
+// `off` keep the plain optional field. `auto`, `override`, and `cleared`
+// exist only in create mode while the workspace's auto_crate_branch is on.
+// `edit` is the edit form (req-crates AC-7.6, AC-7.7; component-crates
+// invariant 43).
+type BranchMode = 'pending' | 'failed' | 'off' | 'auto' | 'override' | 'cleared' | 'edit'
 
 export function TargetDate({ crate, className }: { crate: Crate; className?: string }) {
   if (!crate.target_date) return <span className={cn('text-faint', className)}>No target date</span>
@@ -95,7 +106,12 @@ export function CrateFormDialog({
     return () => cancelAnimationFrame(frame)
   }, [focus])
   const [targetDate, setTargetDate] = useState(crate?.target_date ?? '')
+  // The Branch text the person typed, kept apart from the generated preview.
   const [branch, setBranch] = useState(crate?.branch ?? '')
+  // Whether the person edited Branch, an emptied field included. A late
+  // configuration read never replaces that intent. Restore-auto sets it
+  // back. A new dialog mount starts untouched.
+  const [branchEdited, setBranchEdited] = useState(false)
   const [requirementIds, setRequirementIds] = useState<string[]>(declared?.map((item) => item.id) ?? [])
   const requirements = useQuery({
     queryKey: ['requirements', workspace],
@@ -103,15 +119,50 @@ export function CrateFormDialog({
     enabled: Boolean(workspace),
     staleTime: 60_000,
   })
+  // Only the create form reads the workspace configuration
+  // (component-web-dashboard invariant 31).
+  const config = useQuery({
+    queryKey: ['workspace-config', workspace],
+    queryFn: () => fetchWorkspaceConfig(workspace),
+    enabled: Boolean(workspace) && !crate,
+    staleTime: 60_000,
+  })
+  const typed = branch.trim()
+  // Once a read has served auto_crate_branch on, a failed background refetch
+  // keeps that data (TanStack Query sets isError beside it), so Auto,
+  // Override, and Cleared keep their mode, and a Clear still sends null. Only
+  // a failure with no served "on" uses the failed mode (req-crates AC-7.6,
+  // AC-7.7; component-crates invariant 43; plan v3).
+  const autoOn = config.data?.document.auto_crate_branch === true
+  const mode: BranchMode = crate
+    ? 'edit'
+    : autoOn
+      ? !branchEdited
+        ? 'auto'
+        : typed
+          ? 'override'
+          : 'cleared'
+      : config.isError
+        ? 'failed'
+        : config.isPending
+          ? 'pending'
+          : 'off'
+  const enabled = mode === 'auto' || mode === 'override' || mode === 'cleared'
+  const preview = autoCrateBranch(name)
   const save = useMutation({
     mutationFn: () => {
       const input: CrateInput = { name: name.trim(), target_date: targetDate || null, requirement_ids: requirementIds }
-      const nextBranch = branch.trim()
       const previousBranch = crate?.branch ?? ''
-      if (crate) {
-        if (nextBranch !== previousBranch) input.branch = nextBranch || null
-      } else if (nextBranch) {
-        input.branch = nextBranch
+      if (mode === 'edit') {
+        if (typed !== previousBranch) input.branch = typed || null
+      } else if (mode === 'cleared') {
+        // The creator's explicit clear: a crate with no branch.
+        input.branch = null
+      } else if (mode !== 'auto' && typed) {
+        // Auto sends no branch, so the server's collision suffix and ID
+        // fallback decide the final name. Pending, failed, and off send the
+        // typed text and never null (req-crates AC-7.5; DEC-164(2)).
+        input.branch = typed
       }
       return crate ? updateCrate(workspace, crate.id, input) : createCrate(workspace, input)
     },
@@ -184,21 +235,67 @@ export function CrateFormDialog({
           </div>
           <div>
             <span className="mb-1 block text-xs font-medium text-muted">Branch</span>
-            <div className="relative min-w-0 sm:max-w-56">
-              <GitBranch
-                aria-hidden
-                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint"
-              />
-              <Input
-                aria-label="Branch"
-                value={branch}
-                placeholder="release"
-                onChange={(event) => setBranch(event.target.value)}
-                className="pl-8 font-mono"
-              />
+            {/* On a phone the Clear and generated-branch buttons wrap under the field. */}
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <div className="relative w-full min-w-0 sm:w-auto sm:max-w-80 sm:flex-1">
+                <GitBranch
+                  aria-hidden
+                  className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-faint"
+                />
+                <Input
+                  aria-label="Branch"
+                  value={mode === 'auto' ? preview : mode === 'cleared' ? '' : branch}
+                  placeholder={mode === 'auto' ? 'crate/<auto>' : mode === 'cleared' ? 'No branch' : 'release'}
+                  onChange={(event) => {
+                    const value = event.target.value
+                    setBranchEdited(true)
+                    // While auto is on, whitespace alone is a clear.
+                    setBranch(enabled && !value.trim() ? '' : value)
+                  }}
+                  className="pl-8 font-mono"
+                />
+              </div>
+              {enabled && (
+                <>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={mode === 'cleared'}
+                    onClick={() => {
+                      setBranchEdited(true)
+                      setBranch('')
+                    }}
+                  >
+                    Clear
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={mode === 'auto'}
+                    onClick={() => {
+                      setBranchEdited(false)
+                      setBranch('')
+                    }}
+                  >
+                    Use generated branch
+                  </Button>
+                </>
+              )}
             </div>
-            <span className="mt-1 block text-xs text-faint">
-              Optional. Member task pull requests target this branch instead of the repository base branch.
+            <span data-branch-hint className="mt-1 block text-xs text-faint">
+              {mode === 'auto'
+                ? 'The server chooses the final branch. You can change or clear it.'
+                : mode === 'override'
+                  ? 'Member task pull requests target this branch instead of the repository base branch.'
+                  : mode === 'cleared'
+                    ? 'Member task pull requests target the repository base branch.'
+                    : mode === 'pending'
+                      ? `${optionalBranchHint} Workspace configuration is not available yet.`
+                      : mode === 'failed'
+                        ? `${optionalBranchHint} Workspace configuration is unavailable.`
+                        : optionalBranchHint}
             </span>
           </div>
           <TaskContextPicker

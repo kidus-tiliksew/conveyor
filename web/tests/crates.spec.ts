@@ -609,7 +609,10 @@ type BriefingReply = { status: number; json?: unknown; body?: string; contentTyp
 // served open crates list; without it the fake server serves `openCrates`.
 // `closedList` does the same for the closed list and `closedCrates`.
 // A served row that states no `briefing` carries one generated as the list
-// is read.
+// is read. `autoCrateBranch` is the served workspace configuration's
+// auto_crate_branch, left out when undefined. The configuration read waits
+// for `configHold` and answers 500 while `configFail` is set; both are read
+// per request.
 async function serveCrates(
   page: Page,
   options: {
@@ -629,6 +632,9 @@ async function serveCrates(
     // The workspace change stream answers with one activity frame once this
     // settles; without it the stream read gets the catch-all answer.
     changes?: Promise<void>
+    autoCrateBranch?: boolean
+    configHold?: Promise<void>
+    configFail?: boolean
   } = {},
 ) {
   const role = options.role ?? 'operator'
@@ -653,6 +659,7 @@ async function serveCrates(
   const crateCreates: Record<string, unknown>[] = []
   const patched: Record<string, unknown>[] = []
   const independentReads: string[] = []
+  const configReads: string[] = []
   await page.addInitScript(() => {
     localStorage.setItem('conveyor-workspace', 'demo')
   })
@@ -679,6 +686,13 @@ async function serveCrates(
           repos: [{ name: 'conveyor', base: 'main' }],
         },
       })
+    if (path === '/v1/workspace/config' && method === 'GET') {
+      configReads.push(path)
+      await options.configHold
+      if (options.configFail) return route.fulfill({ status: 500, json: { error: 'internal error' } })
+      const setting = options.autoCrateBranch === undefined ? {} : { auto_crate_branch: options.autoCrateBranch }
+      return route.fulfill({ json: { document: { workspace: 'demo', repos: [], ...setting }, version: 1 } })
+    }
     if (path === '/v1/crates' && method === 'GET') {
       const state = url.searchParams.get('state') ?? 'open'
       listRequests.push(state)
@@ -863,6 +877,7 @@ async function serveCrates(
     crateCreates,
     patched,
     independentReads,
+    configReads,
     insightRequests,
     briefingGets,
     briefingPosts,
@@ -988,11 +1003,12 @@ test('Independent tab shows a failed read with retry and an empty list, and refr
 
 // Screenshots for the pull request: set CONVEYOR_SCREENSHOT_DIR to a
 // directory outside the checkout. The Independent view, the crate header
-// with a branch, and the crate form with the Branch field, at 375 px and at
-// a desktop width (req-crates AC-7.4, AC-9.2).
+// with a branch, the crate form with the Branch field, and the New crate
+// form with auto_crate_branch on in its Auto, Override, and Cleared modes, at
+// 375 px and at a desktop width (req-crates AC-7.4, AC-7.7, AC-9.2).
 test('crates branch and Independent screenshots', async ({ page }, testInfo) => {
   test.skip(!process.env.CONVEYOR_SCREENSHOT_DIR, 'CONVEYOR_SCREENSHOT_DIR is not set')
-  await serveCrates(page, { independentTotal: 150 })
+  await serveCrates(page, { independentTotal: 150, autoCrateBranch: true })
   for (const width of [375, 1280]) {
     await page.setViewportSize({ width, height: 900 })
     await page.goto('/w/demo/crates?show=independent')
@@ -1009,7 +1025,274 @@ test('crates branch and Independent screenshots', async ({ page }, testInfo) => 
       page.getByRole('dialog', { name: 'Edit crate' }).getByRole('textbox', { name: 'Branch' }),
     ).toBeVisible()
     await shootSweep(page, testInfo, `crate-form-branch-${width}.png`)
+    await page.goto('/w/demo/crates')
+    await page.getByRole('button', { name: 'New crate' }).click()
+    const create = page.getByRole('dialog', { name: 'New crate' })
+    // The dialog and its scrim fade in; each capture waits for the end. A
+    // cancelled transition counts as ended.
+    const settled = () =>
+      create.evaluate((dialog) =>
+        Promise.all(
+          (dialog.parentElement ?? dialog)
+            .getAnimations({ subtree: true })
+            .filter((animation) => animation.effect?.getTiming().iterations !== Infinity)
+            .map((animation) => animation.finished.catch(() => undefined)),
+        ),
+      )
+    await create.getByRole('textbox', { name: 'Crate name' }).fill('Billing v2')
+    await expect(create.getByRole('textbox', { name: 'Branch' })).toHaveValue('crate/billing-v2')
+    await settled()
+    await shootSweep(page, testInfo, `crate-new-auto-${width}.png`)
+    await create.getByRole('textbox', { name: 'Branch' }).fill('release/custom')
+    await settled()
+    await shootSweep(page, testInfo, `crate-new-override-${width}.png`)
+    await create.getByRole('button', { name: 'Clear', exact: true }).click()
+    await expect(create.getByRole('textbox', { name: 'Branch' })).toHaveValue('')
+    await settled()
+    await shootSweep(page, testInfo, `crate-new-cleared-${width}.png`)
   }
+})
+
+// req-crates AC-7.6, AC-7.7; component-crates invariant 43: with
+// auto_crate_branch on, the New crate dialog previews the generated branch
+// from the name and omits branch, sends an override as typed and trimmed,
+// and sends null after a clear. A pending, failed, or off configuration keeps
+// the plain optional field and never sends null, and the edit form is
+// unchanged. The slug table is the server's in internal/store/crates_test.go,
+// less the collision suffix and ID fallback cases.
+test('the New crate dialog previews, overrides, and clears the generated crate branch', async ({ page }) => {
+  test.setTimeout(120_000)
+  const options: NonNullable<Parameters<typeof serveCrates>[1]> = { autoCrateBranch: true }
+  const { crateCreates, patched, configReads } = await serveCrates(page, options)
+  const dialog = page.getByRole('dialog', { name: 'New crate' })
+  const nameBox = dialog.getByRole('textbox', { name: 'Crate name' })
+  const branchBox = dialog.getByRole('textbox', { name: 'Branch' })
+  const hint = dialog.locator('[data-branch-hint]')
+  const clear = dialog.getByRole('button', { name: 'Clear', exact: true })
+  const restore = dialog.getByRole('button', { name: 'Use generated branch' })
+  const optional = 'Optional. Member task pull requests target this branch instead of the repository base branch.'
+  const hints = {
+    auto: 'The server chooses the final branch. You can change or clear it.',
+    override: 'Member task pull requests target this branch instead of the repository base branch.',
+    cleared: 'Member task pull requests target the repository base branch.',
+    pending: `${optional} Workspace configuration is not available yet.`,
+    failed: `${optional} Workspace configuration is unavailable.`,
+    off: optional,
+  }
+  const open = async () => {
+    await page.goto('/w/demo/crates')
+    await page.getByRole('button', { name: 'New crate' }).click()
+    await expect(dialog).toBeVisible()
+  }
+  // Submits and returns the request body, or confirms that no request left.
+  const submit = async () => {
+    const before = crateCreates.length
+    await dialog.getByRole('button', { name: 'Create crate' }).click()
+    await expect.poll(() => crateCreates.length).toBe(before + 1)
+    return crateCreates[before]
+  }
+  const refused = async () => {
+    const before = crateCreates.length
+    await nameBox.fill('')
+    await expect(dialog.getByRole('button', { name: 'Create crate' })).toBeDisabled()
+    await nameBox.press('Enter')
+    expect(crateCreates.length).toBe(before)
+  }
+
+  // Auto: the live preview follows the name.
+  await open()
+  await expect(hint).toHaveText(hints.auto)
+  await expect(branchBox).toHaveValue('')
+  await expect(branchBox).toHaveAttribute('placeholder', 'crate/<auto>')
+  await expect(restore).toBeDisabled()
+  for (const [name, branch] of [
+    ['Billing v2', 'crate/billing-v2'],
+    ['Spring release', 'crate/spring-release'],
+    ['  Spring release  ', 'crate/spring-release'],
+    ['Billing V2 Q3', 'crate/billing-v2-q3'],
+    ['Billing -- v2!!! (Q3)', 'crate/billing-v2-q3'],
+    ['--[Wave]--', 'crate/wave'],
+    ['feature/wave.2', 'crate/feature-wave-2'],
+    ['snake_case_name', 'crate/snake-case-name'],
+    ['Café Ünïon', 'crate/caf-n-on'],
+    ['a'.repeat(60), `crate/${'a'.repeat(60)}`],
+    ['ab'.repeat(40), `crate/${'ab'.repeat(30)}`],
+    [`${'a'.repeat(59)} bcd`, `crate/${'a'.repeat(59)}`],
+    ['', ''],
+    ['   ', ''],
+    ['!!! ???', ''],
+    ['日本語', ''],
+  ]) {
+    await nameBox.fill(name)
+    await expect(branchBox, name).toHaveValue(branch)
+    await expect(hint).toHaveText(hints.auto)
+  }
+  await nameBox.fill('Billing v2')
+  await refused()
+  await expect(hint).toHaveText(hints.auto)
+  await nameBox.fill('Billing v2')
+  await expect(branchBox).toHaveValue('crate/billing-v2')
+  const auto = await submit()
+  expect(auto.name).toBe('Billing v2')
+  expect(Object.hasOwn(auto, 'branch')).toBe(false)
+
+  // Override: typed text stays when the name changes, and a refused submit
+  // keeps it. Restore-auto returns to the preview of the current name.
+  await open()
+  await nameBox.fill('Billing v2')
+  await branchBox.fill('  release/custom  ')
+  await expect(hint).toHaveText(hints.override)
+  await nameBox.fill('Billing v3')
+  await expect(branchBox).toHaveValue('  release/custom  ')
+  await refused()
+  await expect(branchBox).toHaveValue('  release/custom  ')
+  await nameBox.fill('Billing v3')
+  await restore.click()
+  await expect(branchBox).toHaveValue('crate/billing-v3')
+  await expect(hint).toHaveText(hints.auto)
+  await branchBox.fill('release/custom')
+  expect((await submit()).branch).toBe('release/custom')
+
+  // Cleared: Clear from Auto and from Override, and an emptied field, send
+  // null. Name edits and a refused submit keep the field empty.
+  for (const clearFrom of ['auto', 'override', 'emptied']) {
+    await open()
+    await nameBox.fill('Billing v2')
+    if (clearFrom === 'override') await branchBox.fill('release/custom')
+    if (clearFrom === 'emptied') await branchBox.fill('')
+    else await clear.click()
+    await expect(branchBox, clearFrom).toHaveValue('')
+    await expect(hint).toHaveText(hints.cleared)
+    await expect(clear).toBeDisabled()
+    await expect(restore).toBeEnabled()
+    await nameBox.fill('Billing v4')
+    await expect(branchBox).toHaveValue('')
+    await refused()
+    await nameBox.fill('Billing v4')
+    await expect(hint).toHaveText(hints.cleared)
+    expect((await submit()).branch, clearFrom).toBeNull()
+  }
+  await open()
+  await nameBox.fill('Billing v2')
+  await clear.click()
+  await restore.click()
+  await expect(branchBox).toHaveValue('crate/billing-v2')
+  expect(Object.hasOwn(await submit(), 'branch')).toBe(false)
+
+  // A closed dialog opens again in Auto with no name.
+  await open()
+  await nameBox.fill('Billing v2')
+  await branchBox.fill('release/custom')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('button', { name: 'New crate' }).click()
+  await expect(nameBox).toHaveValue('')
+  await expect(branchBox).toHaveValue('')
+  await expect(hint).toHaveText(hints.auto)
+
+  // A late configuration: Name-only intent becomes Auto, typed text becomes
+  // Override, an emptied field becomes Cleared, and off keeps the text.
+  for (const { intent, on, value, mode } of [
+    { intent: 'name', on: true, value: 'crate/billing-v2', mode: 'auto' },
+    { intent: 'text', on: true, value: 'release/x', mode: 'override' },
+    { intent: 'empty', on: true, value: '', mode: 'cleared' },
+    { intent: 'text', on: false, value: 'release/x', mode: 'off' },
+  ] as const) {
+    const hold = Promise.withResolvers<void>()
+    options.configHold = hold.promise
+    options.autoCrateBranch = on
+    await open()
+    await expect(hint).toHaveText(hints.pending)
+    await expect(clear).toHaveCount(0)
+    await expect(restore).toHaveCount(0)
+    await nameBox.fill('Billing v2')
+    await expect(branchBox).toHaveValue('')
+    if (intent !== 'name') await branchBox.fill('release/x')
+    if (intent === 'empty') await branchBox.fill('')
+    hold.resolve()
+    await expect(hint, `${intent} ${on}`).toHaveText(hints[mode])
+    await expect(branchBox).toHaveValue(value)
+  }
+  options.configHold = undefined
+
+  // Pending, failed, and off configurations omit an empty branch and send
+  // typed text trimmed. None of them sends null or a preview.
+  for (const mode of ['pending', 'failed', 'off'] as const) {
+    for (const typed of ['', '  release/x  ']) {
+      const hold = Promise.withResolvers<void>()
+      options.configHold = mode === 'pending' ? hold.promise : undefined
+      options.configFail = mode === 'failed'
+      options.autoCrateBranch = mode !== 'off'
+      await open()
+      await nameBox.fill('Billing v2')
+      await branchBox.fill(typed)
+      await expect(hint, mode).toHaveText(hints[mode])
+      await expect(branchBox).toHaveValue(typed)
+      await expect(clear).toHaveCount(0)
+      await nameBox.fill('Billing v5')
+      await expect(branchBox).toHaveValue(typed)
+      const body = await submit()
+      if (typed) expect(body.branch, mode).toBe('release/x')
+      else expect(Object.hasOwn(body, 'branch'), mode).toBe(false)
+      hold.resolve()
+    }
+  }
+  options.configFail = false
+
+  // Plan v3: once a read served auto_crate_branch on, a failed background
+  // refetch keeps Cleared and Override, so a Clear still sends null and an
+  // override its trimmed text. The clock moves past the 60 s staleTime, and a
+  // visibility change starts the refetch, which fails with its one retry.
+  options.autoCrateBranch = true
+  for (const { act, hintText, expected } of [
+    { act: 'clear', hintText: hints.cleared, expected: null },
+    { act: 'override', hintText: hints.override, expected: 'release/custom' },
+  ] as const) {
+    options.configFail = false
+    await open()
+    await nameBox.fill('Billing v2')
+    await expect(branchBox).toHaveValue('crate/billing-v2')
+    if (act === 'clear') await clear.click()
+    else await branchBox.fill('  release/custom  ')
+    await expect(hint).toHaveText(hintText)
+    const reads = configReads.length
+    options.configFail = true
+    await page.clock.setFixedTime((await page.evaluate(() => Date.now())) + 120_000)
+    await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+    await expect.poll(() => configReads.length, act).toBe(reads + 2)
+    // Let the failed result render before the checks.
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          let frames = 5
+          const step = () => (--frames ? requestAnimationFrame(step) : resolve())
+          requestAnimationFrame(step)
+        }),
+    )
+    await expect(hint, act).toHaveText(hintText)
+    expect((await submit()).branch, act).toBe(expected)
+  }
+  options.configFail = false
+
+  // The edit form reads no configuration and sends branch only when changed.
+  const reads = configReads.length
+  for (const [value, expected] of [
+    ['release', undefined],
+    ['', null],
+  ] as const) {
+    await page.goto('/w/demo/crates/crate-billing')
+    await page.getByRole('button', { name: 'Crate actions' }).click()
+    await page.getByRole('menuitem', { name: 'Edit crate' }).click()
+    const edit = page.getByRole('dialog', { name: 'Edit crate' })
+    await expect(edit.getByRole('button', { name: 'Use generated branch' })).toHaveCount(0)
+    await expect(edit.locator('[data-branch-hint]')).toHaveText(optional)
+    await edit.getByRole('textbox', { name: 'Branch' }).fill(value)
+    const before = patched.length
+    await edit.getByRole('button', { name: 'Save changes' }).click()
+    await expect.poll(() => patched.length).toBe(before + 1)
+    if (expected === undefined) expect(Object.hasOwn(patched[before], 'branch')).toBe(false)
+    else expect(patched[before].branch).toBeNull()
+  }
+  expect(configReads.length).toBe(reads)
 })
 
 // AC-5.2 to AC-5.5 on one open crate with tasks.
