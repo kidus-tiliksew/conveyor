@@ -263,6 +263,60 @@ func runReconcileReads(t *testing.T, x Fixture) {
 			t.Fatalf("turn-off receipt sections=%v", off.Sections)
 		}
 	})
+
+	t.Run("AutoCrateBranchSettingRoundTrips", func(t *testing.T) {
+		// Every backend stores the opt-in, reads it back into the runtime
+		// config, names its own section in the update receipt only when
+		// the value changes, and leaves existing crates unchanged
+		// (req-crates AC-7.5, AC-7.6; DEC-164(1); component-runtime).
+		update := func(enabled bool) config.UpdateReceipt {
+			t.Helper()
+			current, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			next, err := st.RuntimeConfig(ctx, x.Config)
+			requireOK(t, err)
+			next.AutoCrateBranch = enabled
+			receipt, err := st.UpdateWorkspaceConfig(ctx, current.Version, next)
+			requireOK(t, err)
+			return receipt
+		}
+		stored := func() bool {
+			t.Helper()
+			saved, err := st.WorkspaceConfig(ctx)
+			requireOK(t, err)
+			composed, err := st.RuntimeConfig(ctx, x.Config)
+			requireOK(t, err)
+			if saved.Document.AutoCrateBranch != composed.AutoCrateBranch {
+				t.Fatalf("stored %v differs from runtime %v", saved.Document.AutoCrateBranch, composed.AutoCrateBranch)
+			}
+			return saved.Document.AutoCrateBranch
+		}
+		if stored() {
+			t.Fatal("fresh workspace auto_crate_branch=true, want false")
+		}
+		branchless, err := st.CreateCrate(ctx, store.CrateInput{Name: "Settings branchless"})
+		requireOK(t, err)
+		on := update(true)
+		if !stored() || !slices.Contains(on.Sections, "auto_crate_branch") || !on.Document.AutoCrateBranch {
+			t.Fatalf("turn-on receipt sections=%v document=%v", on.Sections, on.Document.AutoCrateBranch)
+		}
+		if slices.Contains(on.Sections, "delete_merged_task_branch") {
+			t.Fatalf("turn-on receipt named the other branch setting: %v", on.Sections)
+		}
+		if kept := update(true); slices.Contains(kept.Sections, "auto_crate_branch") {
+			t.Fatalf("unchanged save named sections %v", kept.Sections)
+		}
+		if after, err := st.GetCrate(ctx, branchless.ID); err != nil || after.Branch != nil {
+			t.Fatalf("turn-on changed an existing crate: branch=%v err=%v", after.Branch, err)
+		}
+		off := update(false)
+		if stored() || !slices.Contains(off.Sections, "auto_crate_branch") {
+			t.Fatalf("turn-off receipt sections=%v", off.Sections)
+		}
+		if after, err := st.GetCrate(ctx, branchless.ID); err != nil || after.Branch != nil {
+			t.Fatalf("turn-off changed an existing crate: branch=%v err=%v", after.Branch, err)
+		}
+	})
 }
 
 // runReleasedVerificationClaimDue releases a verify order whose attempt is

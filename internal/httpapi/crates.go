@@ -152,7 +152,8 @@ func (s *Server) createCrate(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, err)
 		return
 	}
-	if input.Branch, _, err = crateStringField(fields, "branch", true); err != nil {
+	var branchPresent bool
+	if input.Branch, branchPresent, err = crateStringField(fields, "branch", true); err != nil {
 		writeCrateError(w, r, err)
 		return
 	}
@@ -168,6 +169,15 @@ func (s *Server) createCrate(w http.ResponseWriter, r *http.Request) {
 		return
 	} else if present {
 		input.RequirementIDs = ids
+	}
+	if !branchPresent {
+		// Only an omitted branch can take a generated one. An explicit
+		// null opts this crate out, and an explicit string stays as
+		// validated above (req-crates AC-7.5, AC-7.6; component-crates
+		// invariant 43; DEC-164(2), (3)).
+		if input.AutoBranch, input.BaseBranches, ok = s.crateAutoBranch(w, r); !ok {
+			return
+		}
 	}
 	crate, err := backend.CreateCrate(r.Context(), input)
 	if err != nil {
@@ -577,6 +587,30 @@ func (s *Server) crateBaseBranches(ctx context.Context) ([]string, error) {
 		bases = append(bases, repo.Base)
 	}
 	return bases, nil
+}
+
+// crateAutoBranch reads the workspace configuration once for a create that
+// omits branch. It reports whether auto_crate_branch is on and, when it is,
+// every configured repository base branch. With no configuration provider the
+// setting is off. A failed read answers 503 unavailable, so a create never
+// guesses the setting (req-crates AC-7.5; DEC-164(1)).
+func (s *Server) crateAutoBranch(w http.ResponseWriter, r *http.Request) (bool, []string, bool) {
+	if s.ConfigProvider == nil {
+		return false, nil, true
+	}
+	cfg, err := s.ConfigProvider(r.Context())
+	if err != nil || cfg == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "unavailable", "message": "workspace configuration is unavailable"})
+		return false, nil, false
+	}
+	if !cfg.AutoCrateBranch {
+		return false, nil, true
+	}
+	bases := make([]string, 0, len(cfg.Repos))
+	for _, repo := range cfg.Repos {
+		bases = append(bases, repo.Base)
+	}
+	return true, bases, true
 }
 
 func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, branch *string) bool {

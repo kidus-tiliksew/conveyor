@@ -531,6 +531,9 @@ func configDiff(before, after config.WorkspaceDocument) []string {
 	if before.DeleteMergedTaskBranch != after.DeleteMergedTaskBranch {
 		sections = append(sections, "delete_merged_task_branch")
 	}
+	if before.AutoCrateBranch != after.AutoCrateBranch {
+		sections = append(sections, "auto_crate_branch")
+	}
 	if !reflect.DeepEqual(before.Review, after.Review) {
 		sections = append(sections, "review")
 	}

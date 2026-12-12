@@ -43,6 +43,7 @@ type createWorkspaceDocument struct {
 	Review                    *config.ReviewPanel     `json:"review,omitempty"`
 	Execution                 *config.ExecutionPolicy `json:"execution,omitempty"`
 	Monitor                   *config.MonitorConfig   `json:"monitor,omitempty"`
+	AutoCrateBranch           *bool                   `json:"auto_crate_branch,omitempty"`
 }
 
 // canCreateWorkspaces is the single workspace-creation policy. It admits
@@ -338,6 +339,14 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeValidationError(w, field, fmt.Errorf("%s is retired execution detail and must not be supplied", field))
 		return
 	}
+	// auto_crate_branch must be true or false wherever the decoder would
+	// read it, in every key spelling and repeat, before any decode or
+	// persistence, so a null can never become omission (req-crates AC-7.5;
+	// component-runtime invariant 18).
+	if invalidAutoCrateBranchIn(body) {
+		writeValidationError(w, "auto_crate_branch", errors.New("auto_crate_branch must be true or false"))
+		return
+	}
 	var request createWorkspaceRequest
 	decoder := json.NewDecoder(bytes.NewReader(body))
 	decoder.DisallowUnknownFields()
@@ -401,6 +410,9 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		if partial.Monitor != nil {
 			document.Monitor = *partial.Monitor
+		}
+		if partial.AutoCrateBranch != nil {
+			document.AutoCrateBranch = *partial.AutoCrateBranch
 		}
 	}
 	data, marshalErr := yaml.Marshal(document)

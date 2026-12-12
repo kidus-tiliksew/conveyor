@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -583,6 +584,243 @@ func TestWorkspaceConfigDeleteMergedTaskBranchRoundTripAndRefusal(t *testing.T) 
 	}
 	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"delete_merged_task_branch":true`) {
 		t.Fatalf("GET after save status=%d body=%s", read.Code, read.Body)
+	}
+}
+
+// The workspace configuration states auto_crate_branch as false when the
+// workspace never set it, saves and reads back true and false, and refuses a
+// string, number, or null with 422 validation_failed naming the field. A
+// parse error that names the key during workspace creation names it too
+// (req-crates AC-7.5; DEC-164(1); component-runtime).
+func TestWorkspaceConfigAutoCrateBranchRoundTripAndRefusal(t *testing.T) {
+	document := contextualWorkspaceDocument()
+	backend := &fakeWorkspaceConfigStore{record: config.VersionedDocument{Document: document, Version: 1}}
+	s := NewServer(store.NewMemory())
+	s.BearerToken = "token"
+	s.Deployment = &config.Config{Workspace: "demo", Database: config.Database{Backend: "memory"}}
+	s.ConfigStore = backend
+	h := s.Handler()
+	call := func(method, body string, version int64) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/v1/workspace/config", strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer token")
+		request.Header.Set("If-Match", fmt.Sprint(version))
+		result := httptest.NewRecorder()
+		h.ServeHTTP(result, request)
+		return result
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"auto_crate_branch":false`) {
+		t.Fatalf("default GET status=%d body=%s", read.Code, read.Body)
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withValue := func(value any) string {
+		var fields map[string]any
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["auto_crate_branch"] = value
+		body, err := json.Marshal(map[string]any{"document": fields})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	for _, value := range []any{"true", 1, nil, map[string]any{"enabled": true}} {
+		result := call(http.MethodPut, withValue(value), 1)
+		if result.Code != http.StatusUnprocessableEntity || backend.updates != 0 || !strings.Contains(result.Body.String(), `"error":"validation_failed"`) || !strings.Contains(result.Body.String(), `"field":"auto_crate_branch"`) {
+			t.Fatalf("%#v: status=%d updates=%d body=%s", value, result.Code, backend.updates, result.Body)
+		}
+	}
+	if result := call(http.MethodPut, withValue(true), 1); result.Code != http.StatusOK || !backend.record.Document.AutoCrateBranch {
+		t.Fatalf("save status=%d document=%+v body=%s", result.Code, backend.record.Document, result.Body)
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"auto_crate_branch":true`) {
+		t.Fatalf("GET after save status=%d body=%s", read.Code, read.Body)
+	}
+	if result := call(http.MethodPut, withValue(false), backend.record.Version); result.Code != http.StatusOK || backend.record.Document.AutoCrateBranch {
+		t.Fatalf("turn-off status=%d document=%+v body=%s", result.Code, backend.record.Document, result.Body)
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"auto_crate_branch":false`) {
+		t.Fatalf("GET after turn-off status=%d body=%s", read.Code, read.Body)
+	}
+	if field := validationField(errors.New(`parse workspace creation: auto_crate_branch must be a boolean`)); field != "auto_crate_branch" {
+		t.Fatalf("validation field=%q, want auto_crate_branch", field)
+	}
+}
+
+// PUT /v1/workspace/config checks auto_crate_branch in every key spelling
+// encoding/json accepts, for both the document wrapper and the member, and in
+// every repeat of the key. Any null or non-boolean value answers 422
+// validation_failed naming auto_crate_branch and saves nothing. An
+// alternate-cased true is taken as the decoder takes it (req-crates AC-7.5;
+// component-runtime).
+func TestWorkspaceConfigAutoCrateBranchKeySpellings(t *testing.T) {
+	base, err := json.Marshal(contextualWorkspaceDocument())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(base, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "auto_crate_branch")
+	stripped, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	documentWith := func(members string) string {
+		return strings.TrimSuffix(string(stripped), "}") + "," + members + "}"
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"uppercase null", `{"document":` + documentWith(`"AUTO_CRATE_BRANCH":null`) + `}`, http.StatusUnprocessableEntity},
+		{"mixed-case string", `{"document":` + documentWith(`"Auto_Crate_Branch":"yes"`) + `}`, http.StatusUnprocessableEntity},
+		{"uppercase number", `{"document":` + documentWith(`"AUTO_CRATE_BRANCH":1`) + `}`, http.StatusUnprocessableEntity},
+		{"Document wrapper with null", `{"Document":` + documentWith(`"auto_crate_branch":null`) + `}`, http.StatusUnprocessableEntity},
+		{"canonical true repeated with uppercase null", `{"document":` + documentWith(`"auto_crate_branch":true,"AUTO_CRATE_BRANCH":null`) + `}`, http.StatusUnprocessableEntity},
+		{"uppercase true", `{"document":` + documentWith(`"AUTO_CRATE_BRANCH":true`) + `}`, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := &fakeWorkspaceConfigStore{record: config.VersionedDocument{Document: contextualWorkspaceDocument(), Version: 1}}
+			s := NewServer(store.NewMemory())
+			s.BearerToken = "token"
+			s.Deployment = &config.Config{Workspace: "demo", Database: config.Database{Backend: "memory"}}
+			s.ConfigStore = backend
+			request := httptest.NewRequest(http.MethodPut, "/v1/workspace/config", strings.NewReader(tc.body))
+			request.Header.Set("Authorization", "Bearer token")
+			request.Header.Set("If-Match", "1")
+			result := httptest.NewRecorder()
+			s.Handler().ServeHTTP(result, request)
+			if tc.want == http.StatusOK {
+				if result.Code != http.StatusOK || backend.updates != 1 || !backend.record.Document.AutoCrateBranch {
+					t.Fatalf("status=%d updates=%d stored=%v body=%s", result.Code, backend.updates, backend.record.Document.AutoCrateBranch, result.Body)
+				}
+				return
+			}
+			if result.Code != tc.want || backend.updates != 0 || backend.record.Version != 1 || backend.record.Document.AutoCrateBranch ||
+				!strings.Contains(result.Body.String(), `"error":"validation_failed"`) || !strings.Contains(result.Body.String(), `"field":"auto_crate_branch"`) {
+				t.Fatalf("status=%d updates=%d version=%d body=%s", result.Code, backend.updates, backend.record.Version, result.Body)
+			}
+		})
+	}
+}
+
+// POST /v1/workspaces checks auto_crate_branch in every key spelling and
+// repeat that encoding/json accepts. Any null or non-boolean value answers
+// 422 validation_failed naming auto_crate_branch and creates no workspace. An
+// alternate-cased true is stored as true (req-crates AC-7.5;
+// component-runtime invariant 18).
+func TestCreateWorkspaceAutoCrateBranchKeySpellings(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want int
+	}{
+		{"uppercase null", `{"id":"engineering","name":"Engineering","document":{"AUTO_CRATE_BRANCH":null}}`, http.StatusUnprocessableEntity},
+		{"mixed-case string", `{"id":"engineering","name":"Engineering","document":{"Auto_Crate_Branch":"yes"}}`, http.StatusUnprocessableEntity},
+		{"uppercase number", `{"id":"engineering","name":"Engineering","document":{"AUTO_CRATE_BRANCH":1}}`, http.StatusUnprocessableEntity},
+		{"Document wrapper with null", `{"id":"engineering","name":"Engineering","Document":{"auto_crate_branch":null}}`, http.StatusUnprocessableEntity},
+		{"canonical true repeated with uppercase null", `{"id":"engineering","name":"Engineering","document":{"auto_crate_branch":true,"AUTO_CRATE_BRANCH":null}}`, http.StatusUnprocessableEntity},
+		{"uppercase true", `{"id":"engineering","name":"Engineering","document":{"AUTO_CRATE_BRANCH":true}}`, http.StatusCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control := &fakeWorkspaceControl{}
+			create := NewServer(store.NewMemory())
+			create.Workspaces, create.Deployment, create.BearerToken = control, legacyExecutorDeployment(), "token"
+			create.Memberships = localOperatorInstanceAdmin()
+			request := httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(tc.body))
+			request.Header.Set("Authorization", "Bearer token")
+			result := httptest.NewRecorder()
+			create.Handler().ServeHTTP(result, request)
+			if tc.want == http.StatusCreated {
+				if result.Code != http.StatusCreated || control.created == nil || !control.created.AutoCrateBranch {
+					t.Fatalf("status=%d created=%v body=%s", result.Code, control.created != nil, result.Body)
+				}
+				return
+			}
+			var refusal struct {
+				Error  string             `json:"error"`
+				Fields []configFieldError `json:"fields"`
+			}
+			if err := json.Unmarshal(result.Body.Bytes(), &refusal); err != nil {
+				t.Fatalf("decode refusal %s: %v", result.Body, err)
+			}
+			if result.Code != tc.want || control.created != nil || len(control.items) != 0 || refusal.Error != "validation_failed" ||
+				len(refusal.Fields) != 1 || refusal.Fields[0].Field != "auto_crate_branch" {
+				t.Fatalf("status=%d created=%v refusal=%+v", result.Code, control.created != nil, refusal)
+			}
+		})
+	}
+}
+
+// POST /v1/workspaces takes auto_crate_branch like every other workspace
+// document member except issue_publication. It copies true or false into the
+// created configuration, keeps an omitted key false, and refuses a string, a
+// number, null, or an object with 422 validation_failed naming
+// auto_crate_branch before anything is persisted (req-crates AC-7.5;
+// DEC-164(1); component-runtime invariant 18).
+func TestCreateWorkspaceAutoCrateBranch(t *testing.T) {
+	post := func(t *testing.T, document string) (*httptest.ResponseRecorder, *fakeWorkspaceControl) {
+		t.Helper()
+		control := &fakeWorkspaceControl{}
+		create := NewServer(store.NewMemory())
+		create.Workspaces, create.Deployment, create.BearerToken = control, legacyExecutorDeployment(), "token"
+		create.Memberships = localOperatorInstanceAdmin()
+		body := `{"id":"engineering","name":"Engineering"`
+		if document != "" {
+			body += `,"document":` + document
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(body+"}"))
+		request.Header.Set("Authorization", "Bearer token")
+		result := httptest.NewRecorder()
+		create.Handler().ServeHTTP(result, request)
+		return result, control
+	}
+	for _, tc := range []struct {
+		name     string
+		document string
+		want     bool
+	}{
+		{"true", `{"auto_crate_branch":true}`, true},
+		{"false", `{"auto_crate_branch":false}`, false},
+		{"omitted key", `{"max_bounces":3}`, false},
+		{"omitted document", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, control := post(t, tc.document)
+			if result.Code != http.StatusCreated || control.created == nil {
+				t.Fatalf("status=%d created=%v body=%s", result.Code, control.created != nil, result.Body)
+			}
+			if control.created.AutoCrateBranch != tc.want || control.created.PolicyDocument().AutoCrateBranch != tc.want {
+				t.Fatalf("created auto_crate_branch=%v, want %v", control.created.AutoCrateBranch, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, document string }{
+		{"string", `{"auto_crate_branch":"true"}`},
+		{"number", `{"auto_crate_branch":1}`},
+		{"null", `{"auto_crate_branch":null}`},
+		{"object", `{"auto_crate_branch":{"enabled":true}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, control := post(t, tc.document)
+			var refusal struct {
+				Error  string             `json:"error"`
+				Fields []configFieldError `json:"fields"`
+			}
+			if err := json.Unmarshal(result.Body.Bytes(), &refusal); err != nil {
+				t.Fatalf("decode refusal %s: %v", result.Body, err)
+			}
+			if result.Code != http.StatusUnprocessableEntity || control.created != nil || refusal.Error != "validation_failed" ||
+				len(refusal.Fields) != 1 || refusal.Fields[0].Field != "auto_crate_branch" {
+				t.Fatalf("status=%d created=%v refusal=%+v", result.Code, control.created != nil, refusal)
+			}
+		})
 	}
 }
 

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -179,12 +180,19 @@ func (s *Server) putWorkspaceConfigLocked(w http.ResponseWriter, r *http.Request
 		writeValidationError(w, field, fmt.Errorf("%s is retired execution detail and must not be supplied", field))
 		return
 	}
+	// JSON decoding leaves a bool unchanged for null, so a null
+	// auto_crate_branch is refused here as non-boolean, in every key
+	// spelling the decoder accepts (req-crates AC-7.5; component-runtime).
+	if invalidAutoCrateBranchIn(body) {
+		writeValidationError(w, "auto_crate_branch", errors.New("auto_crate_branch must be true or false"))
+		return
+	}
 	var request workspaceConfigRequest
 	decoder := json.NewDecoder(strings.NewReader(string(body)))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		field := "document"
-		for _, named := range []string{"risk_policy", "delete_merged_task_branch"} {
+		for _, named := range []string{"risk_policy", "delete_merged_task_branch", "auto_crate_branch"} {
 			if strings.Contains(err.Error(), named) {
 				field = named
 			}
@@ -305,6 +313,58 @@ func parseIfMatch(value string) (int64, error) {
 	return version, nil
 }
 
+// invalidAutoCrateBranchIn reports whether a request body holds an
+// auto_crate_branch value that is null or not a boolean in any member that
+// encoding/json would decode into the document's AutoCrateBranch field. The
+// decoder matches field names case-insensitively and takes every repeated
+// key, so the check visits every member of the body whose key folds to
+// "document" and, inside each, every member whose key folds to
+// "auto_crate_branch". strings.EqualFold folds these two ASCII names as the
+// decoder does. A body that is not an object is left to the decoder
+// (req-crates AC-7.5; component-runtime).
+func invalidAutoCrateBranchIn(body []byte) bool {
+	invalid := false
+	eachJSONMember(body, func(key string, document json.RawMessage) {
+		if !strings.EqualFold(key, "document") {
+			return
+		}
+		eachJSONMember(document, func(key string, value json.RawMessage) {
+			if strings.EqualFold(key, "auto_crate_branch") {
+				trimmed := string(bytes.TrimSpace(value))
+				if trimmed != "true" && trimmed != "false" {
+					invalid = true
+				}
+			}
+		})
+	})
+	return invalid
+}
+
+// eachJSONMember calls fn for every member of a JSON object in order,
+// repeated keys included. It stops at the first syntax error and visits
+// nothing for a value that is not an object.
+func eachJSONMember(raw []byte, fn func(key string, value json.RawMessage)) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := decoder.Token(); err != nil || token != json.Delim('{') {
+		return
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return
+		}
+		key, ok := token.(string)
+		if !ok {
+			return
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return
+		}
+		fn(key, value)
+	}
+}
+
 func writeValidationError(w http.ResponseWriter, field string, err error) {
 	writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 		"error":  "validation_failed",
@@ -316,7 +376,7 @@ func validationField(err error) string {
 	message := err.Error()
 	// execution.progress_report_interval comes before "repo", which its own
 	// name contains (req-delegated-execution AC-6.2).
-	for _, field := range []string{"delete_merged_task_branch", "later_round_review", "refresh_review", "risk_policy", "execution.default_plan_state", "execution.progress_report_interval", "recovery.automatic_recoveries", "recovery.window", "recovery", "execution_settings.control_plane.triage.effort", "execution_settings.spec.effort", "execution_settings.implementation.effort", "default_setup", "setups", "max_bounces", "work_order_queue_timeout", "execution_settings", "routing", "harnesses", "review", "repo", "workspace"} {
+	for _, field := range []string{"delete_merged_task_branch", "auto_crate_branch", "later_round_review", "refresh_review", "risk_policy", "execution.default_plan_state", "execution.progress_report_interval", "recovery.automatic_recoveries", "recovery.window", "recovery", "execution_settings.control_plane.triage.effort", "execution_settings.spec.effort", "execution_settings.implementation.effort", "default_setup", "setups", "max_bounces", "work_order_queue_timeout", "execution_settings", "routing", "harnesses", "review", "repo", "workspace"} {
 		if strings.Contains(message, field) {
 			if field == "repo" {
 				return "repos"

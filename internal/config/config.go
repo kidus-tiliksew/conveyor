@@ -984,6 +984,11 @@ type WorkspaceDocument struct {
 	// branches and crate branches are never deleted; an absent key means
 	// false (req-crates AC-8.1, AC-8.2; DEC-155(8)).
 	DeleteMergedTaskBranch bool `yaml:"delete_merged_task_branch,omitempty" json:"delete_merged_task_branch"`
+	// AutoCrateBranch opts the workspace into generating a crate/<slug>
+	// branch for a new crate whose creation request omits branch. An absent
+	// key means false, and a change alters no existing crate (req-crates
+	// AC-7.5, AC-7.6; DEC-164(1)).
+	AutoCrateBranch bool `yaml:"auto_crate_branch,omitempty" json:"auto_crate_branch"`
 	// StageTimeouts is pipeline policy. Execution details are client-local;
 	// legacy fields above remain decode-only upgrade inputs and are stripped
 	// from the workspace API and canonical persisted document.
@@ -1020,8 +1025,9 @@ func (d WorkspaceDocument) MarshalJSON() ([]byte, error) {
 		Monitor                   MonitorConfig        `json:"monitor"`
 		IssuePublication          IssuePublication     `json:"issue_publication"`
 		DeleteMergedTaskBranch    bool                 `json:"delete_merged_task_branch"`
+		AutoCrateBranch           bool                 `json:"auto_crate_branch"`
 		RiskPolicy                *riskpolicy.Settings `json:"risk_policy,omitempty"`
-	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.RiskPolicy})
+	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.AutoCrateBranch, d.RiskPolicy})
 }
 
 var ErrVersionConflict = errors.New("workspace config version conflict")
@@ -1074,6 +1080,9 @@ type Config struct {
 	// DeleteMergedTaskBranch is the workspace opt-in for post-merge task
 	// branch deletion (req-crates AC-8.1; DEC-155(8)).
 	DeleteMergedTaskBranch bool `yaml:"delete_merged_task_branch,omitempty"`
+	// AutoCrateBranch is the workspace opt-in for generated crate branches
+	// (req-crates AC-7.5; DEC-164(1)).
+	AutoCrateBranch bool `yaml:"auto_crate_branch,omitempty"`
 	// RiskPolicy is the validated workspace risk policy, stated with its full
 	// table, or nil when the workspace has none (req-risk-based-review REQ-1).
 	RiskPolicy *riskpolicy.Settings `yaml:"risk_policy,omitempty"`
@@ -1119,6 +1128,7 @@ func ParseWorkspaceDocument(data []byte, deployment *Config, source string) (*Co
 	next.Monitor = document.Monitor
 	next.IssuePublication = document.IssuePublication
 	next.DeleteMergedTaskBranch = document.DeleteMergedTaskBranch
+	next.AutoCrateBranch = document.AutoCrateBranch
 	riskPolicy, err := normalizeRiskPolicy(document.RiskPolicy)
 	if err != nil {
 		return nil, err
@@ -1841,6 +1851,7 @@ func (c *Config) WorkspaceDocument() WorkspaceDocument {
 		Monitor:                   c.Monitor,
 		IssuePublication:          c.IssuePublication,
 		DeleteMergedTaskBranch:    c.DeleteMergedTaskBranch,
+		AutoCrateBranch:           c.AutoCrateBranch,
 		PlanningModels:            append([]string(nil), c.PlanningModels...),
 		RiskPolicy:                c.RiskPolicy.Clone(),
 	}

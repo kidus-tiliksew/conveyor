@@ -97,6 +97,13 @@ type CrateInput struct {
 	TargetDate     *string
 	Branch         *string
 	RequirementIDs []string
+	// AutoBranch asks CreateCrate to generate the crate's branch when Branch
+	// is nil. BaseBranches lists the configured repository base branches a
+	// generated branch must not match. An explicit Branch wins over
+	// AutoBranch, and AutoBranch false keeps the earlier behavior
+	// (req-crates AC-7.5, AC-7.6; component-crates invariant 43; DEC-164(2)).
+	AutoBranch   bool
+	BaseBranches []string
 }
 
 // CratePatch is an edit request. A nil member leaves that field unchanged.
@@ -358,6 +365,86 @@ func NormalizeCrateBranch(value *string) (*string, error) {
 		return nil, &CrateFieldError{Field: "branch", Message: err.Error()}
 	}
 	return &name, nil
+}
+
+// AutoCrateBranchPrefix starts every generated crate branch (req-crates
+// AC-7.5; DEC-164(2)).
+const AutoCrateBranchPrefix = "crate/"
+
+// maxAutoCrateBranchSlug caps the slug before any collision suffix.
+const maxAutoCrateBranchSlug = 60
+
+// AutoCrateBranchSlug derives the slug of a generated crate branch from a
+// crate name. It trims the name, lowercases ASCII letters, keeps a-z and
+// 0-9, collapses each run of other characters to one hyphen, trims outer
+// hyphens, caps the slug at 60 characters, and trims any trailing hyphen the
+// cap leaves. The result can be empty (req-crates AC-7.5; component-crates
+// invariant 43; DEC-164(2)).
+func AutoCrateBranchSlug(name string) string {
+	var slug strings.Builder
+	pendingHyphen := false
+	for _, r := range strings.TrimSpace(name) {
+		if r >= 'A' && r <= 'Z' {
+			r += 'a' - 'A'
+		}
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			if pendingHyphen && slug.Len() > 0 {
+				slug.WriteByte('-')
+			}
+			pendingHyphen = false
+			slug.WriteRune(r)
+			continue
+		}
+		pendingHyphen = true
+	}
+	out := slug.String()
+	if len(out) > maxAutoCrateBranchSlug {
+		out = out[:maxAutoCrateBranchSlug]
+	}
+	return strings.TrimRight(out, "-")
+}
+
+// AutoCrateBranchBase is the first generated branch candidate for a crate:
+// crate/<slug>, or crate/<id-suffix> with the leading crate- removed from
+// the crate ID when the slug is empty (req-crates AC-7.5; DEC-164(2)).
+func AutoCrateBranchBase(name, crateID string) string {
+	slug := AutoCrateBranchSlug(name)
+	if slug == "" {
+		slug = strings.TrimPrefix(crateID, "crate-")
+	}
+	return AutoCrateBranchPrefix + slug
+}
+
+// AutoCrateBranchCandidate is the attempt-th candidate: the base for attempt
+// 1, then base-2, base-3, and so on. Suffixes never accumulate.
+func AutoCrateBranchCandidate(base string, attempt int) string {
+	if attempt <= 1 {
+		return base
+	}
+	return base + "-" + strconv.Itoa(attempt)
+}
+
+// ResolveAutoCrateBranch returns the first candidate that no taken branch
+// and no base branch matches, normalized under NormalizeCrateBranch. taken
+// holds every non-null branch of the workspace's open and closed crates,
+// read by the caller under the workspace crate-branch lock (req-crates
+// AC-7.5; component-crates invariant 43; DEC-164(2)).
+func ResolveAutoCrateBranch(name, crateID string, taken, baseBranches []string) (*string, error) {
+	used := make(map[string]struct{}, len(taken)+len(baseBranches))
+	for _, branch := range taken {
+		used[branch] = struct{}{}
+	}
+	for _, branch := range baseBranches {
+		used[branch] = struct{}{}
+	}
+	base := AutoCrateBranchBase(name, crateID)
+	for attempt := 1; ; attempt++ {
+		candidate := AutoCrateBranchCandidate(base, attempt)
+		if _, exists := used[candidate]; exists {
+			continue
+		}
+		return NormalizeCrateBranch(&candidate)
+	}
 }
 
 // CheckCrateBranchNotBase refuses a non-nil branch that equals any listed

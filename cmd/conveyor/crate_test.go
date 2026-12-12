@@ -103,6 +103,7 @@ func TestCrateCommandsCallTheirRoutes(t *testing.T) {
 		{"create", []string{"create", "--name", "Spring release", "--target-date", "2026-12-01", "--requirement", "req-a", "--requirement", "req-b"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Spring release","requirement_ids":["req-a","req-b"],"target_date":"2026-12-01"}`, []string{"Created crate crate-261118-abcdef."}},
 		{"create with name only", []string{"create", "--name", "Plain"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Plain"}`, []string{"Created crate"}},
 		{"create with branch", []string{"create", "--name", "Spring release", "--branch", "feature/wave"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Spring release","branch":"feature/wave"}`, []string{"Created crate"}},
+		{"create with no branch", []string{"create", "--name", "Spring release", "--no-branch"}, crateRowBody, http.MethodPost, "/v1/crates", "", `{"name":"Spring release","branch":null}`, []string{"Created crate"}},
 		{"edit name", []string{"edit", "crate-261118-abcdef", "--name", "Summer"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"name":"Summer"}`, []string{"Changed crate crate-261118-abcdef."}},
 		{"edit date and list", []string{"edit", "crate-261118-abcdef", "--target-date", "2027-01-15", "--requirement", "req-c"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"requirement_ids":["req-c"],"target_date":"2027-01-15"}`, []string{"Changed crate"}},
 		{"edit branch", []string{"edit", "crate-261118-abcdef", "--branch", "feature/wave"}, crateRowBody, http.MethodPatch, "/v1/crates/crate-261118-abcdef", "", `{"branch":"feature/wave"}`, []string{"Changed crate"}},
@@ -159,6 +160,21 @@ func TestCrateCommandsCallTheirRoutes(t *testing.T) {
 				t.Fatalf("--json output = %q, want %q", jsonOut, tc.reply+"\n")
 			}
 		})
+	}
+}
+
+// TestCrateCreateRejectsBranchAndNoBranchTogether: --branch and --no-branch
+// are exclusive, and the refusal sends no request (component-crates
+// invariant 43; req-crates AC-7.6).
+func TestCrateCreateRejectsBranchAndNoBranchTogether(t *testing.T) {
+	server := newCrateTestServer(t)
+	if _, err := server.run(t, "create", "--name", "Spring release", "--branch", "feature/wave", "--no-branch"); err == nil || !strings.Contains(err.Error(), "no-branch") {
+		t.Fatalf("err = %v, want exclusive flags error", err)
+	}
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	if len(server.calls) != 0 {
+		t.Fatalf("calls = %+v, want none", server.calls)
 	}
 }
 

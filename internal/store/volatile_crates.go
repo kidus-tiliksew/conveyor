@@ -36,6 +36,21 @@ func (m *memory) CreateCrate(ctx context.Context, input CrateInput) (Crate, erro
 		ID: NewCrateID(), Workspace: workspace, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: CrateOpen,
 		CreatedBy: actor.ID, CreatedAt: CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
 	}
+	if input.AutoBranch && input.Branch == nil {
+		// The store mutex is the workspace crate-branch lock here: the
+		// collision read and the insert below hold it together, so two
+		// creations never take the same generated branch (req-crates
+		// AC-7.5; component-crates invariant 43).
+		var taken []string
+		for scoped, existing := range m.crates {
+			if scoped.workspace == workspace && existing.Branch != nil {
+				taken = append(taken, *existing.Branch)
+			}
+		}
+		if crate.Branch, err = ResolveAutoCrateBranch(crate.Name, crate.ID, taken, input.BaseBranches); err != nil {
+			return Crate{}, err
+		}
+	}
 	if m.crates == nil {
 		m.crates = map[memoryScopedKey]Crate{}
 	}
