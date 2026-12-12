@@ -10,7 +10,7 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { expect, type Page, type Request, type Route, test } from '@playwright/test'
-import type { EnvironmentKey, EnvironmentRow, EnvironmentSuggestion } from '../src/lib/types'
+import type { EnvironmentKey, EnvironmentRow, EnvironmentSuggestion, WorkspaceMembership } from '../src/lib/types'
 import { callerIdentity } from './helpers/caller-identity'
 import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
 
@@ -30,11 +30,12 @@ const configDocument = {
   monitor: { enabled: false, repositories: [], poll_interval: '1m', startup_window: '24h' },
 }
 
+// A key's creator is the actor the server stores: `user:` and the user ID.
 function key(id: string, label: string, overrides: Partial<EnvironmentKey> = {}): EnvironmentKey {
   return {
     id,
     label,
-    created_by: 'usr_operator',
+    created_by: 'user:usr_ZqPIAs6aG8-operator',
     created_at: '2026-11-20T09:00:00Z',
     last_used_at: null,
     ...overrides,
@@ -82,6 +83,7 @@ const staging = () =>
     tracked_branches: { conveyor: 'develop', 'web-app': 'develop' },
     github_environments: ['staging', 'preview'],
     timing_window_minutes: 30,
+    keys: [key('envkey-preview', 'preview watcher', { created_by: 'user:usr_Kq81mailonly' })],
     listening: false,
     last_signal_at: '2026-11-25T18:00:00Z',
   })
@@ -95,7 +97,35 @@ const unstated = () => {
   return row
 }
 
-const legacy = () => environment('env-legacy', 'legacy', { archived: true, github_environments: ['old-prod'] })
+// The archived key's creator is no longer a workspace member.
+const legacy = () =>
+  environment('env-legacy', 'legacy', {
+    archived: true,
+    github_environments: ['old-prod'],
+    keys: [key('envkey-legacy', 'old watcher', { created_by: 'user:usr_Xw42former' })],
+  })
+
+// The members read answers a JSON array of memberships, as
+// fetchWorkspaceMembers reads it. One member has a display name, and one has
+// only an email.
+const members: WorkspaceMembership[] = [
+  {
+    workspace_id: 'demo',
+    user_id: 'usr_ZqPIAs6aG8-operator',
+    display_name: 'Ada Lovelace',
+    email: 'ada@example.com',
+    role: 'operator',
+    created_at: '2026-10-01T09:00:00Z',
+  },
+  {
+    workspace_id: 'demo',
+    user_id: 'usr_Kq81mailonly',
+    display_name: '',
+    email: 'grace@example.com',
+    role: 'operator',
+    created_at: '2026-10-02T09:00:00Z',
+  },
+]
 
 const canary: EnvironmentSuggestion = {
   github_environment: 'canary',
@@ -123,6 +153,9 @@ async function mockServer(page: Page, options: ServerOptions = {}) {
     gets: [] as string[],
     writes: [] as Array<{ method: string; path: string; body: unknown }>,
     reply: undefined as ((request: Request) => Promise<Reply> | Reply) | undefined,
+    // Answers the members read in place of the default, so a spec can hold or
+    // fail it.
+    membersReply: undefined as (() => Promise<Reply> | Reply) | undefined,
     failActive: false,
     // A total that overstates the served rows, to break the paging.
     suggestionTotal: undefined as number | undefined,
@@ -146,6 +179,10 @@ async function mockServer(page: Page, options: ServerOptions = {}) {
       })
     if (path === '/v1/workspace/config') return route.fulfill({ json: { document: configDocument, version: 1 } })
     if (path === '/v1/workspaces/demo/verification-kits') return route.fulfill({ json: { repositories: [] } })
+    if (path === '/v1/workspaces/demo/members' && method === 'GET') {
+      const reply = await state.membersReply?.()
+      return route.fulfill(reply ?? { json: members })
+    }
     if (path.startsWith('/v1/environments') && method !== 'GET') {
       const body = request.postData() ? request.postDataJSON() : undefined
       state.writes.push({ method, path, body })
@@ -231,8 +268,25 @@ async function openEnvironmentsTab(page: Page) {
 
 const card = (page: Page, id: string) => page.locator(`[data-environment="${id}"]`)
 
+// No key row shows a stored `user:` actor or a raw user ID.
+async function expectNoRawCreator(page: Page) {
+  for (const row of await page.locator('[data-environment-key]').all()) {
+    await expect(row).not.toContainText('user:')
+    await expect(row).not.toContainText('usr_')
+  }
+}
+
 test('a viewer reads each environment with its keys and listening state, without controls', async ({ page }) => {
   const state = await mockServer(page, { role: 'viewer' })
+  // The members read waits, so the key rows render before any name arrives.
+  let releaseMembers: () => void = () => {}
+  const membersHeld = new Promise<void>((resolve) => {
+    releaseMembers = resolve
+  })
+  state.membersReply = async () => {
+    await membersHeld
+    return undefined
+  }
   await page.goto('/w/demo/workspace')
 
   // The read-only view has no tab strip, and the panel sits in it.
@@ -248,7 +302,16 @@ test('a viewer reads each environment with its keys and listening state, without
   await expect(prod.locator('[data-newest-unresolved]')).toContainText('Reason: no tag matches the version rule')
   const prodKey = prod.locator('[data-environment-key="envkey-prod"]')
   await expect(prodKey).toContainText('prod watcher')
-  await expect(prodKey).toContainText('Created by usr_operator')
+  // Until the members read answers, a person shows as "an operator".
+  await expect(prodKey).toContainText('Created by an operator')
+  await expectNoRawCreator(page)
+  releaseMembers()
+  // The member's display name, and the email of a member with none.
+  await expect(prodKey).toContainText('Created by Ada Lovelace')
+  await expect(card(page, 'env-staging').locator('[data-environment-key="envkey-preview"]')).toContainText(
+    'Created by grace@example.com',
+  )
+  await expectNoRawCreator(page)
   await expect(prodKey).toContainText('Last used')
   await expect(prodKey.locator('time').first()).toHaveAttribute('datetime', '2026-11-20T09:00:00Z')
 
@@ -280,6 +343,9 @@ test('a viewer reads each environment with its keys and listening state, without
   await expect(archived.locator('[data-environment="env-legacy"]')).toContainText('Archived')
   await expect(archived.getByRole('button', { name: /Restore/ })).toHaveCount(0)
   expect(state.gets.filter((path) => path.includes('archived=true'))).toHaveLength(1)
+  // A creator who is no longer a member shows as "an operator".
+  await expect(archived.locator('[data-environment-key="envkey-legacy"]')).toContainText('Created by an operator')
+  await expectNoRawCreator(page)
 })
 
 test('a manager creates an environment with one branch field for each repository', async ({ page }) => {
@@ -504,6 +570,14 @@ test('a key answer that arrives after the dialog closes shows nothing', async ({
 test('revoking a key asks for confirmation that names its label', async ({ page }) => {
   const state = await mockServer(page)
   await openEnvironmentsTab(page)
+  // A manager sees each key's creator by name.
+  await expect(card(page, 'env-production').locator('[data-environment-key="envkey-prod"]')).toContainText(
+    'Created by Ada Lovelace',
+  )
+  await expect(card(page, 'env-staging').locator('[data-environment-key="envkey-preview"]')).toContainText(
+    'Created by grace@example.com',
+  )
+  await expectNoRawCreator(page)
   await card(page, 'env-production').getByRole('button', { name: 'Revoke key prod watcher' }).click()
   const dialog = page.getByRole('dialog', { name: 'Revoke key prod watcher' })
   await expect(dialog.getByRole('heading')).toHaveText('Revoke the key “prod watcher”?')
@@ -653,7 +727,14 @@ test('a suggestions read whose pages stop before the total says so and shows no 
 test('a failed timed read keeps the environment rows on screen and says the read failed', async ({ page }) => {
   await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
   const state = await mockServer(page)
+  // A failed members read leaves the list usable and shows no raw creator.
+  state.membersReply = () => ({ status: 500, json: { error: 'internal', message: 'The store failed.' } })
   await openEnvironmentsTab(page)
+  await expect(card(page, 'env-production').locator('[data-environment-key="envkey-prod"]')).toContainText(
+    'Created by an operator',
+  )
+  await expectNoRawCreator(page)
+  await expect(card(page, 'env-staging').getByRole('button', { name: 'Edit staging' })).toBeEnabled()
   await page.clock.runFor(1_000)
   const base = activeReads(state)
   state.failActive = true
@@ -685,7 +766,12 @@ test('accepting a suggestion saves only when the form is sent', async ({ page })
 
 test('a workspace with no environment says what an environment is for and reads on no timer', async ({ page }) => {
   await page.clock.install({ time: new Date('2026-11-26T10:00:00Z') })
-  const state = await mockServer(page, { active: [], archived: [], suggestions: [] })
+  // Only an archived environment holds a key, created by a current member.
+  const retired = environment('env-retired', 'retired', {
+    archived: true,
+    keys: [key('envkey-retired', 'retired watcher')],
+  })
+  const state = await mockServer(page, { active: [], archived: [retired], suggestions: [] })
   await page.goto('/w/demo/workspace')
   await page.getByRole('tab', { name: 'Environments' }).click()
   const empty = page.locator('[data-environments-empty]')
@@ -694,6 +780,10 @@ test('a workspace with no environment says what an environment is for and reads 
   const reads = activeReads(state)
   await page.clock.runFor(130_000)
   expect(activeReads(state)).toBe(reads)
+  // Shown archived keys name their creator with no active key in the list.
+  await page.getByRole('button', { name: 'Show archived environments' }).click()
+  await expect(page.locator('[data-environment-key="envkey-retired"]')).toContainText('Created by Ada Lovelace')
+  await expectNoRawCreator(page)
 })
 
 test('the list reads again every 60 seconds while its tab is open and stops when the tab closes', async ({ page }) => {
@@ -758,6 +848,12 @@ test.describe('visual check', () => {
       await page.getByRole('button', { name: 'Show archived environments' }).click()
       await expect(page.locator('[data-environment="env-legacy"]')).toBeVisible()
       await capture(page, 'environments-tab-archived', width)
+      // Each key row names its creator: a display name, an email, and a
+      // former member as "an operator".
+      await expect(card(page, 'env-production')).toContainText('Created by Ada Lovelace')
+      await capture(page, 'environment-card-manager', width, card(page, 'env-production'))
+      await capture(page, 'environment-card-email', width, card(page, 'env-staging'))
+      await capture(page, 'environment-card-archived', width, card(page, 'env-legacy'))
 
       await page.getByRole('button', { name: 'Add environment' }).click()
       const form = page.getByRole('form', { name: 'Add environment' })
@@ -797,6 +893,8 @@ test.describe('visual check', () => {
       await page.goto('/w/demo/workspace')
       await expect(page.locator('[data-environment="env-production"]')).toBeVisible()
       await capture(page, 'environments-viewer', width)
+      await expect(card(page, 'env-production')).toContainText('Created by Ada Lovelace')
+      await capture(page, 'environment-card-viewer', width, card(page, 'env-production'))
     })
 
     test(`empty environments tab at ${width} px`, async ({ page }) => {
