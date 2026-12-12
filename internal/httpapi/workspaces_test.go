@@ -351,3 +351,73 @@ func createWorkspaceAcceptsPolicyOnlyDocuments(t *testing.T) {
 func localOperatorInstanceAdmin() *membershipFixture {
 	return &membershipFixture{instanceAdmins: map[string]bool{"local-operator": true}}
 }
+
+// Workspace creation strips and ignores install_conveyor from the request's
+// repositories and from inherited deployment repositories. Old exports that
+// carry true are accepted, nothing stores or reads back the flag, and
+// creation files no install task: an operator files the install with the
+// install action after creation (req-repository-onboarding AC-3.1;
+// component-http-api invariant 31).
+func TestCreateWorkspaceIgnoresInstallOptIn(t *testing.T) {
+	for name, body := range map[string]string{
+		"true":      `{"id":"engineering","name":"Engineering","document":{"repos":[{"name":"app","url":"https://github.com/owner/app","base":"trunk","install_conveyor":true}]}}`,
+		"false":     `{"id":"engineering","name":"Engineering","document":{"repos":[{"name":"app","url":"https://github.com/owner/app","base":"trunk","install_conveyor":false}]}}`,
+		"null":      `{"id":"engineering","name":"Engineering","document":{"repos":[{"name":"app","url":"https://github.com/owner/app","base":"trunk","install_conveyor":null}]}}`,
+		"inherited": `{"id":"engineering","name":"Engineering"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := store.NewVolatileBackend()
+			srv := NewServer(st)
+			deployment := legacyExecutorDeployment()
+			deployment.Repos = []config.Repo{{Name: "app", URL: "https://github.com/owner/app", Base: "trunk", InstallConveyor: config.InstallSwitch(true)}}
+			t.Cleanup(st.Close)
+			// The static bearer token stands in for the instance owner.
+			srv.Credentials = nil
+			srv.Workspaces, srv.Deployment, srv.BearerToken = st, deployment, "token"
+			srv.Memberships = localOperatorInstanceAdmin()
+			srv.ConfigStore = st
+			srv.GenerateTaskTitle = func(context.Context, core.Task) (string, error) {
+				t.Fatal("creation filed a task")
+				return "", nil
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/workspaces", bytes.NewBufferString(body))
+			req.Header.Set("Authorization", "Bearer token")
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			if w.Code != http.StatusCreated || bytes.Contains(w.Body.Bytes(), []byte("install_conveyor")) {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+			ctx := store.WithActor(store.WithWorkspace(t.Context(), "engineering"), store.SystemActor())
+			stored, err := st.WorkspaceConfig(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(stored.Document.Repos) != 1 || stored.Document.Repos[0].Name != "app" || stored.Document.Repos[0].InstallConveyor != nil {
+				t.Fatalf("stored repositories = %+v", stored.Document.Repos)
+			}
+			runtime, err := st.RuntimeConfig(ctx, deployment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(runtime.Repos) != 1 || runtime.Repos[0].InstallConveyor != nil {
+				t.Fatalf("runtime repositories = %+v", runtime.Repos)
+			}
+			read := httptest.NewRecorder()
+			srv.getWorkspaceConfig(read, httptest.NewRequest(http.MethodGet, "/v1/workspace/config", nil).WithContext(ctx))
+			if read.Code != http.StatusOK || bytes.Contains(read.Body.Bytes(), []byte("install_conveyor")) || bytes.Contains(read.Body.Bytes(), []byte("install_task")) {
+				t.Fatalf("read=%d %s", read.Code, read.Body.String())
+			}
+			attempts, err := st.ListRepositoryInstallTasks(ctx, "app")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tasks, err := st.ListTasks(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(attempts) != 0 || len(tasks) != 0 {
+				t.Fatalf("creation filed attempts=%+v tasks=%+v", attempts, tasks)
+			}
+		})
+	}
+}

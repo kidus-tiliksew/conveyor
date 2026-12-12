@@ -397,10 +397,13 @@ func (s *Store) CreateWorkspace(ctx context.Context, id, name string, cfg *confi
 	return created, err
 }
 
+// upsertRepo keeps the retained install_conveyor column and always writes
+// false: the install opt-in is a write-time request, never stored state
+// (req-repository-onboarding AC-3.1; component-http-api invariant 31).
 func upsertRepo(ctx context.Context, q *db.Queries, workspace string, repo config.Repo) error {
 	return q.UpsertRepo(ctx, db.UpsertRepoParams{
 		WorkspaceID: workspace, Name: repo.Name, Url: repo.URL,
-		GithubSlug: repo.GitHub, DefaultBase: repo.Base, InstallConveyor: repo.InstallEnabled(),
+		GithubSlug: repo.GitHub, DefaultBase: repo.Base, InstallConveyor: false,
 	})
 }
 

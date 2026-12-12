@@ -2,13 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"gopkg.in/yaml.v3"
 )
 
@@ -146,5 +152,144 @@ func assertContextualCLIConfig(t *testing.T, document config.WorkspaceDocument, 
 	}
 	if document.Routing.Stages["implement"].TimeoutText != "2h" || document.Routing.Stages["review"].TimeoutText != "1h" {
 		t.Fatalf("%s lost compatibility routing: %+v", step, document.Routing.Stages)
+	}
+}
+
+// cliInstallConfigStore holds one workspace's configuration for the real
+// HTTP server and records what each update asked it to store.
+type cliInstallConfigStore struct {
+	mu      sync.Mutex
+	record  config.VersionedDocument
+	updates []*config.Config
+}
+
+func (s *cliInstallConfigStore) WorkspaceConfig(context.Context) (config.VersionedDocument, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.record, nil
+}
+
+func (s *cliInstallConfigStore) UpdateWorkspaceConfig(_ context.Context, expected int64, next *config.Config) (config.UpdateReceipt, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if expected != s.record.Version {
+		return config.UpdateReceipt{}, config.ErrVersionConflict
+	}
+	s.updates = append(s.updates, next)
+	s.record = config.VersionedDocument{Document: next.PolicyDocument(), Version: expected + 1}
+	return config.UpdateReceipt{VersionedDocument: s.record, EventID: 12}, nil
+}
+
+// config export never writes install_conveyor, even for a stored document
+// that an earlier release wrote with true. config import sends an explicit
+// true unchanged, and the server files the install task, stores no flag, and
+// files nothing for an entry without it (req-repository-onboarding AC-3.1;
+// component-http-api invariant 31).
+func TestConfigExportImportInstallOptInEndToEnd(t *testing.T) {
+	st := store.NewMemory()
+	backend := &cliInstallConfigStore{record: config.VersionedDocument{Version: 5, Document: config.WorkspaceDocument{
+		Workspace: "demo", MaxBounces: 2, WorkOrderQueueTimeoutText: "24h",
+		StageTimeouts: map[string]string{"spec": "30m", "implement": "2h", "review": "1h"},
+		Review:        config.ReviewPanel{Seats: []config.ReviewSeat{{}}},
+		Execution:     config.ExecutionPolicy{DefaultMode: "manual", DefaultPlanState: "needed", MergeApproval: true, ImplementConcurrency: 1, ReviewConcurrency: 1},
+		Repos:         []config.Repo{{Name: "legacy", URL: "https://github.com/owner/legacy", GitHub: "owner/legacy", Base: "main", InstallConveyor: config.InstallSwitch(true)}},
+	}}}
+	server := httpapi.NewServer(st)
+	server.Workspace, server.BearerToken = "demo", "secret-token"
+	server.Deployment = &config.Config{Workspace: "demo", Database: config.Database{Backend: "memory"}}
+	server.ConfigStore = backend
+	server.ConfigProvider = func(context.Context) (*config.Config, error) {
+		document := backend.record.Document
+		return &config.Config{Workspace: "demo", Repos: document.Repos, Execution: document.Execution}, nil
+	}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Install Conveyor", nil }
+	handler := server.Handler()
+	var putBodies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			putBodies = append(putBodies, string(body))
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	isolateConveyorEnv(t)
+	t.Setenv("CONVEYOR_ADDR", srv.URL)
+	t.Setenv("CONVEYOR_API_TOKEN", "secret-token")
+	previousWorkspace := workspaceFlag
+	workspaceFlag = "demo"
+	defer func() { workspaceFlag = previousWorkspace }()
+
+	var exported bytes.Buffer
+	export := configCmd()
+	export.SetArgs([]string{"export"})
+	export.SetOut(&exported)
+	if err := export.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(exported.String(), "install_conveyor") || !strings.Contains(exported.String(), "name: legacy") {
+		t.Fatalf("export:\n%s", exported.String())
+	}
+	var document config.WorkspaceDocument
+	decoder := yaml.NewDecoder(strings.NewReader(exported.String()))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&document); err != nil {
+		t.Fatal(err)
+	}
+	document.Repos = append(document.Repos, config.Repo{Name: "fresh", URL: "https://github.com/owner/fresh", Base: "trunk", InstallConveyor: config.InstallSwitch(true)})
+	data, err := yaml.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(data), "install_conveyor: true") != 1 {
+		t.Fatalf("import fixture:\n%s", data)
+	}
+
+	var output bytes.Buffer
+	importCommand := configCmd()
+	importCommand.SetArgs([]string{"import", "-"})
+	importCommand.SetIn(bytes.NewReader(data))
+	importCommand.SetOut(&output)
+	if err := importCommand.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "updated workspace config v5 -> v6 (event 12)") {
+		t.Fatalf("import output = %q", output.String())
+	}
+	if len(putBodies) != 1 || strings.Count(putBodies[0], `"install_conveyor":true`) != 1 {
+		t.Fatalf("import request bodies = %q", putBodies)
+	}
+	if len(backend.updates) != 1 {
+		t.Fatalf("updates = %d", len(backend.updates))
+	}
+	for _, repo := range backend.updates[0].Repos {
+		if repo.InstallConveyor != nil {
+			t.Fatalf("store received an install opt-in: %+v", repo)
+		}
+	}
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	for repo, want := range map[string]int{"fresh": 1, "legacy": 0} {
+		attempts, err := st.ListRepositoryInstallTasks(ctx, repo)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(attempts) != want {
+			t.Fatalf("%s attempts = %+v, want %d", repo, attempts, want)
+		}
+	}
+
+	exported.Reset()
+	export = configCmd()
+	export.SetArgs([]string{"export"})
+	export.SetOut(&exported)
+	if err := export.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(exported.String(), "install_conveyor") || !strings.Contains(exported.String(), "name: fresh") {
+		t.Fatalf("second export:\n%s", exported.String())
 	}
 }

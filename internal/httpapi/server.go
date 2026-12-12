@@ -545,6 +545,9 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/lifecycle-diagram", s.getLifecycleDiagram)
 			r.Get("/workspace/config", s.getWorkspaceConfig)
 			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Put("/workspace/config", s.putWorkspaceConfig)
+			// The explicit install action shares the configuration write's
+			// capability and lock (component-http-api invariants 33 and 34).
+			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/workspace/repositories/{name}/install", s.installWorkspaceRepository)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/tasks", s.createTask)
 			// Crates: reads need view_workspace, which this group requires, and
 			// every mutation needs create_tasks (component-crates invariant 3).

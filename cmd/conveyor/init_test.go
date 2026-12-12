@@ -64,6 +64,11 @@ func TestDefaultInitConfigValidatesWithoutHandEditing(t *testing.T) {
 	if loaded.PackDir != "" || loaded.Repos[0].Checkout != "" || loaded.Repos[0].GitHub != "example/app" || loaded.Repos[0].Base != "main" {
 		t.Fatalf("generated paths and identity=%+v pack=%q", loaded.Repos[0], loaded.PackDir)
 	}
+	// The install opt-in is a write-time request, so init writes none
+	// (req-repository-onboarding AC-3.1; DEC-168(1)).
+	if strings.Contains(string(data), "install_conveyor") || loaded.Repos[0].InstallConveyor != nil {
+		t.Fatalf("generated config carries install_conveyor:\n%s", data)
+	}
 	if _, err = pack.Load(loaded.PackDir); err != nil {
 		t.Fatalf("load embedded pack for generated config: %v", err)
 	}
@@ -169,7 +174,7 @@ func legacyExecutorInitConfig(t *testing.T, databaseURL string, answers initAnsw
 		ExecutionSettings:         &settings,
 		Review:                    review,
 		Execution:                 config.ExecutionPolicy{DefaultPlanState: "needed", MergeApproval: true, ImplementConcurrency: 1, ReviewConcurrency: 1, FirstActivityTimeoutText: config.DefaultFirstActivityTimeoutText},
-		Repos:                     []config.Repo{{Name: answers.RepositoryName, URL: answers.RepositoryURL, GitHub: initGitHubSlug(answers.RepositoryURL), Base: answers.BaseBranch, InstallConveyor: config.InstallSwitch(true)}},
+		Repos:                     []config.Repo{{Name: answers.RepositoryName, URL: answers.RepositoryURL, GitHub: initGitHubSlug(answers.RepositoryURL), Base: answers.BaseBranch}},
 		Monitor:                   config.MonitorConfig{PollIntervalText: "1m", StartupWindowText: "24h"},
 	})
 	if err != nil {

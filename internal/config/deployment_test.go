@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -906,6 +907,46 @@ func exampleWithoutFirstActivityTimeout(t *testing.T, example []byte) []byte {
 		delete(execution, "first_activity_timeout")
 	}
 	data, err := yaml.Marshal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+// A deployment file written before the write-time opt-in still decodes with
+// install_conveyor. The value is no install trigger, and the server's
+// persistence boundary strips it before storage (req-repository-onboarding
+// AC-3.1; component-http-api invariant 31).
+func TestDeploymentLegacyInstallConveyorDecodesAndIsNotPersisted(t *testing.T) {
+	legacy := string(legacyInitShapedDeployment(t))
+	if !strings.Contains(legacy, "install_conveyor: true") {
+		t.Fatalf("legacy fixture carries no install_conveyor:\n%s", legacy)
+	}
+	for _, value := range []string{"true", "false"} {
+		data := strings.ReplaceAll(legacy, "install_conveyor: true", "install_conveyor: "+value)
+		cfg, err := LoadDeployment(writeDeploymentFixture(t, []byte(data)), nil)
+		if err != nil {
+			t.Fatalf("legacy install_conveyor %s: %v", value, err)
+		}
+		if len(cfg.Repos) != 1 || cfg.Repos[0].Name != "conveyor" {
+			t.Fatalf("repositories = %+v", cfg.Repos)
+		}
+		stored, err := MarshalPolicyDocument(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(stored), "install_conveyor") {
+			t.Fatalf("persisted document carries install_conveyor %s:\n%s", value, stored)
+		}
+		if strings.Contains(string(mustMarshalJSON(t, cfg.PolicyDocument())), "install_conveyor") {
+			t.Fatalf("policy projection emits install_conveyor %s", value)
+		}
+	}
+}
+
+func mustMarshalJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
 	if err != nil {
 		t.Fatal(err)
 	}
