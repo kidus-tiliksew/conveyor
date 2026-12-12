@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -583,6 +584,69 @@ func TestWorkspaceConfigDeleteMergedTaskBranchRoundTripAndRefusal(t *testing.T) 
 	}
 	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"delete_merged_task_branch":true`) {
 		t.Fatalf("GET after save status=%d body=%s", read.Code, read.Body)
+	}
+}
+
+// The workspace configuration states auto_crate_branch as false when the
+// workspace never set it, saves and reads back true and false, and refuses a
+// string, number, or null with 422 validation_failed naming the field. A
+// parse error that names the key during workspace creation names it too
+// (req-crates AC-7.5; DEC-164(1); component-runtime).
+func TestWorkspaceConfigAutoCrateBranchRoundTripAndRefusal(t *testing.T) {
+	document := contextualWorkspaceDocument()
+	backend := &fakeWorkspaceConfigStore{record: config.VersionedDocument{Document: document, Version: 1}}
+	s := NewServer(store.NewMemory())
+	s.BearerToken = "token"
+	s.Deployment = &config.Config{Workspace: "demo", Database: config.Database{Backend: "memory"}}
+	s.ConfigStore = backend
+	h := s.Handler()
+	call := func(method, body string, version int64) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/v1/workspace/config", strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer token")
+		request.Header.Set("If-Match", fmt.Sprint(version))
+		result := httptest.NewRecorder()
+		h.ServeHTTP(result, request)
+		return result
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"auto_crate_branch":false`) {
+		t.Fatalf("default GET status=%d body=%s", read.Code, read.Body)
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withValue := func(value any) string {
+		var fields map[string]any
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["auto_crate_branch"] = value
+		body, err := json.Marshal(map[string]any{"document": fields})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	for _, value := range []any{"true", 1, nil, map[string]any{"enabled": true}} {
+		result := call(http.MethodPut, withValue(value), 1)
+		if result.Code != http.StatusUnprocessableEntity || backend.updates != 0 || !strings.Contains(result.Body.String(), `"error":"validation_failed"`) || !strings.Contains(result.Body.String(), `"field":"auto_crate_branch"`) {
+			t.Fatalf("%#v: status=%d updates=%d body=%s", value, result.Code, backend.updates, result.Body)
+		}
+	}
+	if result := call(http.MethodPut, withValue(true), 1); result.Code != http.StatusOK || !backend.record.Document.AutoCrateBranch {
+		t.Fatalf("save status=%d document=%+v body=%s", result.Code, backend.record.Document, result.Body)
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"auto_crate_branch":true`) {
+		t.Fatalf("GET after save status=%d body=%s", read.Code, read.Body)
+	}
+	if result := call(http.MethodPut, withValue(false), backend.record.Version); result.Code != http.StatusOK || backend.record.Document.AutoCrateBranch {
+		t.Fatalf("turn-off status=%d document=%+v body=%s", result.Code, backend.record.Document, result.Body)
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"auto_crate_branch":false`) {
+		t.Fatalf("GET after turn-off status=%d body=%s", read.Code, read.Body)
+	}
+	if field := validationField(errors.New(`parse workspace creation: auto_crate_branch must be a boolean`)); field != "auto_crate_branch" {
+		t.Fatalf("validation field=%q, want auto_crate_branch", field)
 	}
 }
 

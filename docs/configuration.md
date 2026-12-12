@@ -539,6 +539,35 @@ base branch or any open or closed crate's branch.
 [GitHub lifecycle coordination](github-lifecycle.md#merge-from-conveyor-or-github)
 describes the deletion and its events.
 
+`auto_crate_branch` decides whether Conveyor makes a branch for a new crate.
+It is `false` when the document never set it, and every read states it as
+`false` or `true`. A save with any value that is not `true` or `false` is
+refused with 422 `validation_failed`, and the refusal names
+`auto_crate_branch`. A change is recorded as the `auto_crate_branch` section
+of `config.updated`.
+
+When the setting is on and a `POST /v1/crates` request omits `branch`, the
+server sets the crate branch to `crate/<slug>`. The slug comes from the
+trimmed crate name:
+
+- Uppercase ASCII letters become lowercase.
+- The letters `a` to `z` and the digits `0` to `9` stay.
+- Each run of other characters becomes one hyphen.
+- Hyphens at the start and the end are removed.
+- The slug is cut to 60 characters, and a hyphen at the new end is removed.
+
+When the slug is empty, the server uses the crate ID without its leading
+`crate-`. When the branch of an open or closed crate in the workspace, or the
+base branch of a configured repository, already has the name, the server adds
+`-2`, then `-3`, and so on, until the name is free.
+
+An explicit `branch` string in the request sets that branch instead. An
+explicit `"branch": null` makes a crate with no branch. In the CLI,
+`conveyor crate create --branch <name>` sets a branch, and
+`conveyor crate create --no-branch` makes a crate with no branch.
+`PATCH /v1/crates/{id}` never makes a branch. A change to the setting changes
+no existing crate.
+
 `execution.progress_report_interval` sets how often an agent session that
 holds a claim reports progress. The value is duration text. It is `10m` when
 the document never set it, including a document with no `execution` block.

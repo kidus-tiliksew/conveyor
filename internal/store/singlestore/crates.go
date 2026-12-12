@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -25,6 +26,74 @@ const crateColumns = `id,name,DATE_FORMAT(target_date,'%Y-%m-%d'),branch,state,c
 // invariant 6).
 func crateStateKey(workspaceID, crateID string) string {
 	return "crate-state:" + workspaceID + ":" + crateID
+}
+
+// crateBranchClaimKey names the claim row that serializes every crate branch
+// allocation of one workspace. Its holder names the crate and branch of the
+// last write under the claim (component-crates invariant 43; DEC-164(2)).
+func crateBranchClaimKey(workspaceID string) string {
+	return "crate-branch:" + workspaceID
+}
+
+// claimCrateBranches takes the workspace crate-branch claim and waits until
+// the crate row the last holder wrote is visible to this transaction, so a
+// following collision read sees that branch and not an older snapshot. A
+// commit that spans partitions can release the claim row before its crate
+// row is visible (component-persistence, SingleStore claimed records). A row
+// whose branch an unclaimed edit cleared since then also counts as visible.
+func claimCrateBranches(ctx context.Context, tx *sql.Tx, ws string) error {
+	holder, err := claimKey(ctx, tx, crateBranchClaimKey(ws))
+	if err != nil || holder == "" {
+		return err
+	}
+	crateID, branch, ok := strings.Cut(holder, ":")
+	if !ok || crateID == "" || branch == "" {
+		return fmt.Errorf("crate branch claim holder %q names no crate branch", holder)
+	}
+	visible, err := awaitClaimedVisibility(ctx, func() (bool, error) {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM crates WHERE workspace_id=? AND id=? AND (branch=? OR branch IS NULL)`, ws, crateID, branch).Scan(&count); err != nil {
+			return false, err
+		}
+		return count > 0, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return fmt.Errorf("%w: crate %s branch %s is not visible", store.ErrRetryable, crateID, branch)
+	}
+	return nil
+}
+
+// recordCrateBranch names the crate and branch this transaction wrote on the
+// claim claimCrateBranches took, so the name commits with the release. A
+// crate ID holds no colon.
+func recordCrateBranch(ctx context.Context, tx *sql.Tx, ws, crateID, branch string) error {
+	return setClaim(ctx, tx, crateBranchClaimKey(ws), crateID+":"+branch)
+}
+
+// crateBranchesTx reads the non-null branch of every open and closed crate
+// of the workspace. A query, scan, or iteration failure fails the read, so a
+// failed read never counts as no collision.
+func crateBranchesTx(ctx context.Context, tx *sql.Tx, ws string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT branch FROM crates WHERE workspace_id=? AND branch IS NOT NULL`, ws)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var branches []string
+	for rows.Next() {
+		var branch string
+		if err := rows.Scan(&branch); err != nil {
+			return nil, err
+		}
+		branches = append(branches, branch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return branches, nil
 }
 
 func scanCrate(row interface{ Scan(...any) error }, workspaceID string) (store.Crate, error) {
@@ -81,6 +150,24 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		if _, err := validateTaskContextTx(ctx, tx, ws, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
 			return err
 		}
+		crate.Branch = input.Branch
+		if input.Branch != nil || input.AutoBranch {
+			// The branch claim comes before the new crate's own state
+			// claim, which no other transaction can hold yet, so the
+			// order makes no cycle (component-crates invariant 43).
+			if err := claimCrateBranches(ctx, tx, ws); err != nil {
+				return err
+			}
+		}
+		if input.AutoBranch && input.Branch == nil {
+			taken, err := crateBranchesTx(ctx, tx, ws)
+			if err != nil {
+				return err
+			}
+			if crate.Branch, err = store.ResolveAutoCrateBranch(crate.Name, crate.ID, taken, input.BaseBranches); err != nil {
+				return err
+			}
+		}
 		key := crateStateKey(ws, crate.ID)
 		if _, err := claimKey(ctx, tx, key); err != nil {
 			return err
@@ -94,6 +181,11 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		}
 		if err := setClaim(ctx, tx, key, string(store.CrateOpen)); err != nil {
 			return err
+		}
+		if crate.Branch != nil {
+			if err := recordCrateBranch(ctx, tx, ws, crate.ID, *crate.Branch); err != nil {
+				return err
+			}
 		}
 		return insertWorkspaceEvent(ctx, tx, core.Event{Kind: store.CrateCreatedEvent, At: crate.CreatedAt, Payload: store.CrateCreatedPayload(crate)})
 	})
@@ -147,6 +239,15 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 				return err
 			}
 		}
+		setsBranch := patch.BranchSet && patch.Branch != nil && (current.Branch == nil || *current.Branch != *patch.Branch)
+		if setsBranch {
+			// An edit that sets a new branch takes the workspace branch
+			// claim after the crate's state claim and row lock, the order
+			// every edit uses (component-crates invariant 43).
+			if err := claimCrateBranches(ctx, tx, ws); err != nil {
+				return err
+			}
+		}
 		now := time.Now()
 		next, kind, payload := store.ApplyCratePatch(current, patch, now)
 		if kind != "" {
@@ -161,6 +262,11 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 			}
 			if err := setClaim(ctx, tx, key, string(next.State)); err != nil {
 				return err
+			}
+			if setsBranch && next.Branch != nil {
+				if err := recordCrateBranch(ctx, tx, ws, id, *next.Branch); err != nil {
+					return err
+				}
 			}
 			if err := insertWorkspaceEvent(ctx, tx, core.Event{Kind: kind, At: store.CrateTime(now), Payload: payload}); err != nil {
 				return err

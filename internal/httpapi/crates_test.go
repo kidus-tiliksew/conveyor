@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/crateinsight"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
@@ -280,9 +281,141 @@ func TestCrateBranchField(t *testing.T) {
 	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), "workspace configuration is unavailable") {
 		t.Fatalf("config error status=%d body=%s", status, raw)
 	}
+	// An omitted branch reads auto_crate_branch, so a configuration failure
+	// refuses it. An explicit null reads no configuration (req-crates
+	// AC-7.5, AC-7.6; component-crates invariant 43).
 	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "No branch"})
-	if status != http.StatusCreated {
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
 		t.Fatalf("create without branch during config error status=%d body=%s", status, raw)
+	}
+	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", `{"name":"No branch","branch":null}`)
+	if status != http.StatusCreated || !strings.Contains(string(raw), `"branch":null`) {
+		t.Fatalf("create with null branch during config error status=%d body=%s", status, raw)
+	}
+}
+
+// POST /v1/crates generates crate/<slug> only for an omitted branch while
+// auto_crate_branch is on. It takes -2 past an existing crate branch and any
+// configured repository base branch, keeps an explicit string, creates no
+// branch for an explicit null, refuses an empty string, and answers 503 when
+// the configuration read fails. PATCH never generates a branch, and turning
+// the setting on or off changes no existing crate (req-crates AC-7.5,
+// AC-7.6; component-crates invariant 43; DEC-164).
+func TestCrateAutoBranch(t *testing.T) {
+	f := newCrateFixture(t)
+	setAuto := func(enabled bool) {
+		f.cfgMu.Lock()
+		defer f.cfgMu.Unlock()
+		copied := *f.cfg
+		copied.AutoCrateBranch = enabled
+		copied.Repos = []config.Repo{{Name: "api", Base: "main"}, {Name: "ui", Base: "trunk"}, {Name: "docs", Base: "crate/base-wave"}}
+		f.cfg = &copied
+	}
+	create := func(body any, want int) store.Crate {
+		t.Helper()
+		status, raw := f.do(t, f.editor, http.MethodPost, "/v1/crates", body)
+		if status != want {
+			t.Fatalf("create %v status=%d want %d body=%s", body, status, want, raw)
+		}
+		var crate store.Crate
+		if status == http.StatusCreated {
+			if err := json.Unmarshal(raw, &crate); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return crate
+	}
+	branchOf := func(crate store.Crate) string {
+		if crate.Branch == nil {
+			return "<null>"
+		}
+		return *crate.Branch
+	}
+	stored := func(id string) string {
+		t.Helper()
+		record, err := f.store.(store.CrateStore).GetCrate(f.ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return branchOf(record.Crate)
+	}
+	crateCount := func() int {
+		t.Helper()
+		crates, err := f.store.(store.CrateStore).ListCrates(f.ctx, store.CrateListQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(crates)
+	}
+
+	off := create(map[string]any{"name": "Off wave"}, http.StatusCreated)
+	if off.Branch != nil {
+		t.Fatalf("auto_crate_branch off generated %v", off.Branch)
+	}
+	setAuto(true)
+	if got := stored(off.ID); got != "<null>" {
+		t.Fatalf("turning the setting on changed an existing crate to %s", got)
+	}
+	for _, test := range []struct {
+		name string
+		body any
+		want string
+	}{
+		{"omitted branch", map[string]any{"name": "Billing V2"}, "crate/billing-v2"},
+		{"collision", map[string]any{"name": "billing v2"}, "crate/billing-v2-2"},
+		{"repository base", map[string]any{"name": "Base wave"}, "crate/base-wave-2"},
+		{"explicit string", map[string]any{"name": "Billing V2", "branch": "custom"}, "custom"},
+		{"explicit null", `{"name":"Billing V2","branch":null}`, "<null>"},
+	} {
+		crate := create(test.body, http.StatusCreated)
+		if got := branchOf(crate); got != test.want {
+			t.Fatalf("%s: branch=%s want %s", test.name, got, test.want)
+		}
+		if got := stored(crate.ID); got != test.want {
+			t.Fatalf("%s: stored branch=%s want %s", test.name, got, test.want)
+		}
+	}
+	before := crateCount()
+	status, raw := f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "Empty", "branch": ""})
+	if status != http.StatusBadRequest || !strings.Contains(string(raw), `"error":"invalid_crate"`) || !strings.Contains(string(raw), `"field":"branch"`) {
+		t.Fatalf("empty branch status=%d body=%s", status, raw)
+	}
+	f.setConfigError(errors.New("boom"))
+	status, raw = f.do(t, f.editor, http.MethodPost, "/v1/crates", map[string]any{"name": "Blocked"})
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
+		t.Fatalf("config error status=%d body=%s", status, raw)
+	}
+	f.setConfigError(nil)
+	if after := crateCount(); after != before {
+		t.Fatalf("refused creates recorded crates: %d, want %d", after, before)
+	}
+
+	// PATCH never generates a branch, for an omitted or a null branch.
+	for _, body := range []string{`{"name":"Off wave kept"}`, `{"branch":null}`} {
+		status, raw = f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+off.ID, body)
+		if status != http.StatusOK || !strings.Contains(string(raw), `"branch":null`) {
+			t.Fatalf("patch %s status=%d body=%s", body, status, raw)
+		}
+	}
+	setAuto(false)
+	if got := stored(off.ID); got != "<null>" {
+		t.Fatalf("turning the setting off changed a branchless crate to %s", got)
+	}
+	var billing store.Crate
+	crates, err := f.store.(store.CrateStore).ListCrates(f.ctx, store.CrateListQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, crate := range crates {
+		if crate.Branch != nil && *crate.Branch == "crate/billing-v2" {
+			billing = crate
+		}
+	}
+	if billing.ID == "" {
+		t.Fatal("turning the setting off removed a generated branch")
+	}
+	if plain := create(map[string]any{"name": "Billing V2"}, http.StatusCreated); plain.Branch != nil {
+		t.Fatalf("auto_crate_branch off generated %v", plain.Branch)
 	}
 }
 

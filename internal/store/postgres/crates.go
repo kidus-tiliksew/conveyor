@@ -72,6 +72,24 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		if _, err := validateTaskContextTx(ctx, tx, workspaceID, store.TaskContextInput{RequirementIDs: input.RequirementIDs}); err != nil {
 			return err
 		}
+		crate.Branch = input.Branch
+		if input.Branch != nil || input.AutoBranch {
+			if err := lockCrateBranches(ctx, tx, workspaceID); err != nil {
+				return err
+			}
+		}
+		if input.AutoBranch && input.Branch == nil {
+			// The collision read runs after the lock as a new READ
+			// COMMITTED statement, so it sees every branch a competitor
+			// committed (req-crates AC-7.5; component-crates invariant 43).
+			taken, err := crateBranchesTx(ctx, tx, workspaceID)
+			if err != nil {
+				return err
+			}
+			if crate.Branch, err = store.ResolveAutoCrateBranch(crate.Name, crate.ID, taken, input.BaseBranches); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.Exec(ctx, `INSERT INTO crates (workspace_id, id, name, target_date, state, created_by, created_at, branch)
 VALUES ($1, $2, $3, $4::text::date, 'open', $5, $6, $7)`, workspaceID, crate.ID, crate.Name, crate.TargetDate, crate.CreatedBy, crate.CreatedAt, crate.Branch); err != nil {
 			return err
@@ -90,6 +108,37 @@ VALUES ($1, $2, $3, $4::text::date, 'open', $5, $6, $7)`, workspaceID, crate.ID,
 	}
 	store.ApplyCrateCounts(&crate, nil)
 	return crate, nil
+}
+
+// lockCrateBranches takes the transaction advisory lock that serializes
+// every crate branch allocation of one workspace (component-crates invariant
+// 43; DEC-164(2)).
+func lockCrateBranches(ctx context.Context, tx pgx.Tx, workspaceID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended('conveyor:crate-branch:' || $1, 0))`, workspaceID)
+	return err
+}
+
+// crateBranchesTx reads the non-null branch of every open and closed crate
+// of the workspace. A query, scan, or iteration failure fails the read, so a
+// failed read never counts as no collision.
+func crateBranchesTx(ctx context.Context, tx pgx.Tx, workspaceID string) ([]string, error) {
+	rows, err := tx.Query(ctx, `SELECT branch FROM crates WHERE workspace_id=$1 AND branch IS NOT NULL`, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var branches []string
+	for rows.Next() {
+		var branch string
+		if err := rows.Scan(&branch); err != nil {
+			return nil, err
+		}
+		branches = append(branches, branch)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return branches, nil
 }
 
 // UpdateCrate implements store.CrateStore. The crate row lock serializes the
@@ -120,6 +169,15 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 		}
 		if patch.RequirementIDs != nil {
 			if _, err := validateTaskContextTx(ctx, tx, workspaceID, store.TaskContextInput{RequirementIDs: *patch.RequirementIDs}); err != nil {
+				return err
+			}
+		}
+		if patch.BranchSet && patch.Branch != nil && (current.Branch == nil || *current.Branch != *patch.Branch) {
+			// An edit that sets a new branch takes the workspace branch
+			// lock after the crate row lock, the same order every edit
+			// uses, so it serializes with generated branch allocation
+			// (component-crates invariant 43).
+			if err := lockCrateBranches(ctx, tx, workspaceID); err != nil {
 				return err
 			}
 		}

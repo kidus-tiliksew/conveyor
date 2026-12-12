@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -27,6 +28,8 @@ func runCrates(t *testing.T, factory Factory) {
 	t.Run("CrateRefusalsRecordNothing", func(t *testing.T) { runCrateRefusals(t, factory.fresh(t, nil)) })
 	t.Run("CrateEditsRecordOldAndNew", func(t *testing.T) { runCrateEdits(t, factory.fresh(t, nil)) })
 	t.Run("CrateBranch", func(t *testing.T) { runCrateBranch(t, factory.fresh(t, nil)) })
+	t.Run("CrateAutoBranch", func(t *testing.T) { runCrateAutoBranch(t, factory.fresh(t, nil)) })
+	t.Run("CrateAutoBranchConcurrentSameName", func(t *testing.T) { runCrateAutoBranchRace(t, factory.fresh(t, nil)) })
 	t.Run("CrateMembership", func(t *testing.T) { runCrateMembership(t, factory.fresh(t, nil)) })
 	t.Run("CrateClosedRefusesJoinAndIntake", func(t *testing.T) { runCrateClosed(t, factory.fresh(t, nil)) })
 	t.Run("CrateCloseRacesJoins", func(t *testing.T) { runCrateCloseRace(t, factory.fresh(t, nil)) })
@@ -304,6 +307,161 @@ func runCrateEdits(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	if len(active.Requirements) != 1 || active.Requirements[0].ID != first {
 		t.Fatalf("member context = %+v, want only %s", active.Requirements, first)
+	}
+}
+
+// runCrateAutoBranch holds every backend to component-crates invariant 43:
+// a generated branch follows the slug rule, takes -2, -3, and so on past any
+// open or closed crate branch of the workspace and any listed base branch,
+// ignores other workspaces, is recorded in crate.created, and never replaces
+// an explicit branch (req-crates AC-7.5, AC-7.6; DEC-164(2), (3)).
+func runCrateAutoBranch(t *testing.T, x Fixture) {
+	create := func(ctx context.Context, input store.CrateInput) store.Crate {
+		t.Helper()
+		crate, err := x.Backend.CreateCrate(ctx, input)
+		requireOK(t, err)
+		return crate
+	}
+	auto := func(name string, bases ...string) store.Crate {
+		t.Helper()
+		return create(x.Context, store.CrateInput{Name: name, AutoBranch: true, BaseBranches: bases})
+	}
+	want := func(crate store.Crate, branch string) {
+		t.Helper()
+		if crate.Branch == nil || *crate.Branch != branch {
+			t.Fatalf("crate %q branch = %v, want %s", crate.Name, crate.Branch, branch)
+		}
+		read, err := x.Backend.GetCrate(x.Context, crate.ID)
+		requireOK(t, err)
+		if read.Branch == nil || *read.Branch != branch {
+			t.Fatalf("stored crate %q branch = %v, want %s", crate.Name, read.Branch, branch)
+		}
+		for _, event := range crateEvents(t, x) {
+			if event.Kind != store.CrateCreatedEvent {
+				continue
+			}
+			payload := decodeCratePayload(t, event)
+			if payload.CrateID != crate.ID {
+				continue
+			}
+			if payload.Changes["branch"].Old != nil || payload.Changes["branch"].New != branch {
+				t.Fatalf("crate.created branch for %q = %+v, want %s", crate.Name, payload.Changes["branch"], branch)
+			}
+			return
+		}
+		t.Fatalf("no crate.created event for %s", crate.ID)
+	}
+
+	// Slug rule: trimmed, lowercased, other runs collapsed to one hyphen,
+	// outer hyphens trimmed.
+	want(auto("  Billing V2: Q3!  "), "crate/billing-v2-q3")
+	// Suffixes are -2, then -3, never cumulative.
+	want(auto("Billing v2 -- Q3"), "crate/billing-v2-q3-2")
+	want(auto("billing_v2_q3"), "crate/billing-v2-q3-3")
+
+	// A closed crate's branch still forces a suffix.
+	closedState := store.CrateClosed
+	closed := auto("Closed wave")
+	want(closed, "crate/closed-wave")
+	_, err := x.Backend.UpdateCrate(x.Context, closed.ID, store.CratePatch{State: &closedState})
+	requireOK(t, err)
+	want(auto("Closed wave"), "crate/closed-wave-2")
+
+	// A listed repository base branch forces a suffix.
+	want(auto("Release", "main", "crate/release", "crate/release-2"), "crate/release-3")
+
+	// The 60-character cap applies before the suffix, and a hyphen the cap
+	// leaves at the end is trimmed.
+	long := strings.Repeat("a", 59) + " bcd"
+	want(auto(long), "crate/"+strings.Repeat("a", 59))
+	want(auto(long), "crate/"+strings.Repeat("a", 59)+"-2")
+	want(auto(strings.Repeat("ab", 40)), "crate/"+strings.Repeat("ab", 30))
+
+	// No ASCII letter or digit falls back to the crate ID without crate-.
+	fallback := auto("日本語 !!!")
+	want(fallback, "crate/"+strings.TrimPrefix(fallback.ID, "crate-"))
+	// Non-ASCII letters collapse with the punctuation around them.
+	want(auto("Café Ünïon"), "crate/caf-n-on")
+
+	// An explicit branch wins over generation and may repeat a branch.
+	want(create(x.Context, store.CrateInput{Name: "Billing v2 Q3", Branch: crateText("feature/explicit"), AutoBranch: true}), "feature/explicit")
+	want(create(x.Context, store.CrateInput{Name: "Billing v2 Q3", Branch: crateText("crate/billing-v2-q3"), AutoBranch: true}), "crate/billing-v2-q3")
+	want(auto("Billing V2 Q3"), "crate/billing-v2-q3-4")
+	// An explicit branch set by an edit counts too.
+	edited := create(x.Context, store.CrateInput{Name: "Edited"})
+	_, err = x.Backend.UpdateCrate(x.Context, edited.ID, store.CratePatch{BranchSet: true, Branch: crateText("crate/edited")})
+	requireOK(t, err)
+	want(auto("Edited"), "crate/edited-2")
+
+	// AutoBranch false keeps the earlier behavior: no branch.
+	if plain := create(x.Context, store.CrateInput{Name: "Billing V2 Q3"}); plain.Branch != nil {
+		t.Fatalf("crate without AutoBranch got branch %v", plain.Branch)
+	}
+
+	// Another workspace's crate branch forces no suffix here.
+	other := x.Workspace + "-auto-branch-other"
+	systemCtx := store.WithActor(store.WithWorkspace(context.Background(), other), store.SystemActor())
+	if _, err := x.Backend.CreateWorkspace(systemCtx, other, "Auto branch other", &config.Config{Workspace: other}); err != nil {
+		t.Fatal(err)
+	}
+	foreign := create(store.WithWorkspace(x.Context, other), store.CrateInput{Name: "Isolated", AutoBranch: true})
+	if foreign.Branch == nil || *foreign.Branch != "crate/isolated" {
+		t.Fatalf("other workspace crate branch = %v", foreign.Branch)
+	}
+	want(auto("Isolated"), "crate/isolated")
+}
+
+// runCrateAutoBranchRace starts several creations of one name at once. The
+// workspace crate-branch lock makes each collision read see every committed
+// branch, so every crate gets a distinct generated branch on every backend
+// (component-crates invariant 43; DEC-164(2)).
+func runCrateAutoBranchRace(t *testing.T, x Fixture) {
+	const creators = 6
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	crates := make([]store.Crate, creators)
+	errs := make([]error, creators)
+	for i := range creators {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			crates[i], errs[i] = x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Same wave", AutoBranch: true, BaseBranches: []string{"main"}})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	got := make([]string, 0, creators)
+	for i := range creators {
+		requireOK(t, errs[i])
+		if crates[i].Branch == nil {
+			t.Fatalf("racing creation %d got no branch", i)
+		}
+		got = append(got, *crates[i].Branch)
+	}
+	slices.Sort(got)
+	wantBranches := []string{"crate/same-wave"}
+	for n := 2; n <= creators; n++ {
+		wantBranches = append(wantBranches, fmt.Sprintf("crate/same-wave-%d", n))
+	}
+	slices.Sort(wantBranches)
+	if !slices.Equal(got, wantBranches) {
+		t.Fatalf("racing branches = %v, want %v", got, wantBranches)
+	}
+	listed, err := x.Backend.ListCrates(x.Context, store.CrateListQuery{})
+	requireOK(t, err)
+	stored := map[string]string{}
+	for _, crate := range listed {
+		if crate.Branch == nil {
+			t.Fatalf("listed crate %s has no branch", crate.ID)
+		}
+		if previous, dup := stored[*crate.Branch]; dup {
+			t.Fatalf("crates %s and %s share branch %s", previous, crate.ID, *crate.Branch)
+		}
+		stored[*crate.Branch] = crate.ID
+	}
+	if len(stored) != creators {
+		t.Fatalf("stored %d crates with branches, want %d", len(stored), creators)
 	}
 }
 

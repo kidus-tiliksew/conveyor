@@ -102,10 +102,15 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 
 	var name, targetDate, branch string
 	var requirements []string
+	var noBranch bool
 	create := &cobra.Command{Use: "create", Short: "Create an open crate", Args: cobra.NoArgs,
+		Long: "Create an open crate. --branch sets the crate branch. --no-branch creates the crate with no branch. Do not set both flags. When you set neither flag and the workspace setting auto_crate_branch is on, the server makes a crate/<name> branch.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			fields := map[string]any{"name": name}
-			crateEditFields(cmd, fields, targetDate, requirements, branch, false)
+			// Neither flag omits branch, so the server applies
+			// auto_crate_branch. --no-branch sends null (req-crates AC-7.6;
+			// component-crates invariant 43).
+			crateEditFields(cmd, fields, targetDate, requirements, branch, noBranch)
 			body, err := crateRequest(connect(), http.MethodPost, "/v1/crates", fields)
 			if err != nil {
 				return err
@@ -116,7 +121,9 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 	create.Flags().StringVar(&name, "name", "", "crate name, 1 to 120 characters")
 	create.Flags().StringVar(&targetDate, "target-date", "", "target date, written YYYY-MM-DD")
 	create.Flags().StringVar(&branch, "branch", "", "crate branch")
+	create.Flags().BoolVar(&noBranch, "no-branch", false, "create the crate with no branch")
 	create.Flags().StringArrayVar(&requirements, "requirement", nil, "confirmed requirement ID that the crate declares (repeat for each ID)")
+	create.MarkFlagsMutuallyExclusive("branch", "no-branch")
 
 	var editName, editTargetDate, editBranch string
 	var editRequirements []string
@@ -183,8 +190,9 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 }
 
 // crateEditFields adds the target date, branch, and declared requirements
-// when their flags are present. An empty target date sends null, --clear-branch
-// sends a null branch, and empty requirement values send an empty list.
+// when their flags are present. An empty target date sends null,
+// --clear-branch or --no-branch sends a null branch, and empty requirement
+// values send an empty list.
 func crateEditFields(cmd *cobra.Command, fields map[string]any, targetDate string, requirements []string, branch string, clearBranch bool) {
 	if cmd.Flags().Changed("target-date") {
 		if strings.TrimSpace(targetDate) == "" {

@@ -1140,6 +1140,59 @@ func TestWorkOrderQueueTimeoutDefaultsAndRejectsInvalidDuration(t *testing.T) {
 	}
 }
 
+// auto_crate_branch reads false when the stored document omits it, emits
+// false explicitly in the policy projection, and survives the policy
+// document, YAML, and parse conversions when true (req-crates AC-7.5;
+// DEC-164(1); component-runtime).
+func TestAutoCrateBranchDefaultsFalseAndRoundTrips(t *testing.T) {
+	deployment := validConfig()
+	data, err := yaml.Marshal(deployment.PolicyDocument())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "auto_crate_branch") {
+		t.Fatalf("false setting written to YAML:\n%s", data)
+	}
+	parsed, err := ParseWorkspaceDocument(data, deployment, "absent key")
+	if err != nil || parsed.AutoCrateBranch {
+		t.Fatalf("absent key parsed=%v err=%v", parsed != nil && parsed.AutoCrateBranch, err)
+	}
+	encoded, err := json.Marshal(parsed.PolicyDocument())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"auto_crate_branch":false`) {
+		t.Fatalf("policy JSON omits the false setting: %s", encoded)
+	}
+	document := parsed.PolicyDocument()
+	document.AutoCrateBranch = true
+	data, err = yaml.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enabled, err := ParseWorkspaceDocument(data, deployment, "enabled")
+	if err != nil || !enabled.AutoCrateBranch || !enabled.PolicyDocument().AutoCrateBranch {
+		t.Fatalf("enabled parse err=%v config=%v", err, enabled != nil && enabled.AutoCrateBranch)
+	}
+	if deployment.AutoCrateBranch {
+		t.Fatal("parsing changed the deployment configuration")
+	}
+	encoded, err = json.Marshal(enabled.PolicyDocument())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"auto_crate_branch":true`) {
+		t.Fatalf("policy JSON omits the true setting: %s", encoded)
+	}
+	var decoded WorkspaceDocument
+	if err := json.Unmarshal(encoded, &decoded); err != nil || !decoded.AutoCrateBranch {
+		t.Fatalf("JSON decode err=%v value=%v", err, decoded.AutoCrateBranch)
+	}
+	if _, err := ParseWorkspaceDocument([]byte("auto_crate_branch: sometimes\n"), deployment, "malformed"); err == nil {
+		t.Fatal("non-boolean auto_crate_branch parsed")
+	}
+}
+
 func TestWorkspaceParsingDoesNotMutateDeploymentConfig(t *testing.T) {
 	seed, err := normalizeDeployment(validConfig(), "deployment seed")
 	if err != nil {
