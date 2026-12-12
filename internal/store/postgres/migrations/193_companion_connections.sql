@@ -94,6 +94,54 @@ ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS companion_id text NULL;
 ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS owner_user_id text NULL REFERENCES users(id) ON DELETE SET NULL;
 ALTER TABLE work_orders ADD COLUMN IF NOT EXISTS agent_handle text NULL;
 
+-- Migration 190 generated the activity capture function of work_orders from
+-- the columns that existed then. This regenerates that one function the same
+-- way, so the three claim attribution columns are covered like every other
+-- work_orders column except the two authority snapshots. The triggers keep
+-- naming the function, and the generator is unchanged for every other table.
+DO $generate$
+DECLARE
+    projection text;
+    changed text;
+    capture text;
+BEGIN
+    SELECT string_agg('"' || replace(a.attname, '"', '""') || '"', ', ' ORDER BY a.attnum)
+    INTO projection
+    FROM pg_attribute a
+    WHERE a.attrelid = to_regclass('work_orders')
+      AND a.attnum > 0
+      AND NOT a.attisdropped
+      AND a.attname <> ALL (ARRAY['served_requirement_snapshot', 'governance_snapshot']::text[]);
+    IF projection IS NULL THEN
+        RAISE EXCEPTION 'activity revisions: covered table work_orders has no covered column';
+    END IF;
+    changed := format('((SELECT %1$s FROM o EXCEPT ALL SELECT %1$s FROM n) UNION ALL (SELECT %1$s FROM n EXCEPT ALL SELECT %1$s FROM o))', projection);
+    capture := 'INSERT INTO workspace_activity_revision_pending AS p (txid, counter_key, revision, event_count, event_max_id) '
+        || 'SELECT pg_current_xact_id(), k.counter_key, 1, 0, 0 FROM (SELECT DISTINCT r.workspace_id FROM %s r) AS k(counter_key) '
+        || 'ON CONFLICT (txid, counter_key) DO UPDATE SET revision = 1';
+    EXECUTE format($fn$
+CREATE OR REPLACE FUNCTION %1$I() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $body$
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        %2$s;
+    ELSIF TG_OP = 'DELETE' THEN
+        %3$s;
+    ELSE
+        %5$s
+        %4$s;
+    END IF;
+    RETURN NULL;
+END
+$body$$fn$,
+        'conveyor_activity_capture_work_orders',
+        format(capture, 'n'),
+        format(capture, 'o'),
+        format(capture, changed),
+        '');
+END
+$generate$;
+
 -- Each Companion connection write appends one task-less workspace audit
 -- event (component-companions, Public surfaces). This keeps every kind that
 -- migration 186 admits, keeps its task and job rules, and adds the six
