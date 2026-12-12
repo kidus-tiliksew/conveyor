@@ -395,6 +395,12 @@ const (
 	ActorHuman  ActorRole = "human"
 	ActorAgent  ActorRole = "agent"
 	ActorRunner ActorRole = "runner"
+	// ActorCompanion is the typed actor of an act a Companion connection
+	// credential authenticates. It names the connection and its owning
+	// operator and is never recorded as a human user
+	// (req-accounts-and-membership AC-3.5; component-companions invariant 5;
+	// DEC-165(10)).
+	ActorCompanion ActorRole = "companion"
 
 	// User and worker are the credential-derived actor classes. The persisted
 	// role labels remain compatible with append-only historical events.
@@ -683,24 +689,31 @@ type RateLimitStatus struct {
 // nil when it declared none; only the submission path writes it
 // (feature-review-seat-minimum RS-2, RS-4).
 type WorkOrder struct {
-	VerificationContextID            string               `json:"verification_context_id,omitempty"`
-	ID                               string               `json:"id"`
-	TaskID                           string               `json:"task_id"`
-	JobID                            string               `json:"job_id"`
-	Stage                            Stage                `json:"stage"`
-	State                            WorkOrderState       `json:"state"`
-	Claimable                        bool                 `json:"claimable"`
-	ClaimRefusalReason               string               `json:"claim_refusal_reason,omitempty"`
-	RecoveryRefusal                  string               `json:"recovery_refusal,omitempty"`
-	BlockingTaskIDs                  []string             `json:"blocking_task_ids,omitempty"`
-	Assignee                         *TaskAssignee        `json:"assignee,omitempty"`
-	UnsatisfiableTaskIDs             []string             `json:"unsatisfiable_task_ids,omitempty"`
-	ClaimantID                       string               `json:"claimed_by,omitempty"`
-	SessionID                        string               `json:"session_id,omitempty"`
-	AttemptID                        string               `json:"attempt_id,omitempty"`
-	ClientTokenHash                  string               `json:"-"`
-	Agent                            string               `json:"agent,omitempty"`
-	Model                            string               `json:"model,omitempty"`
+	VerificationContextID string         `json:"verification_context_id,omitempty"`
+	ID                    string         `json:"id"`
+	TaskID                string         `json:"task_id"`
+	JobID                 string         `json:"job_id"`
+	Stage                 Stage          `json:"stage"`
+	State                 WorkOrderState `json:"state"`
+	Claimable             bool           `json:"claimable"`
+	ClaimRefusalReason    string         `json:"claim_refusal_reason,omitempty"`
+	RecoveryRefusal       string         `json:"recovery_refusal,omitempty"`
+	BlockingTaskIDs       []string       `json:"blocking_task_ids,omitempty"`
+	Assignee              *TaskAssignee  `json:"assignee,omitempty"`
+	UnsatisfiableTaskIDs  []string       `json:"unsatisfiable_task_ids,omitempty"`
+	ClaimantID            string         `json:"claimed_by,omitempty"`
+	SessionID             string         `json:"session_id,omitempty"`
+	AttemptID             string         `json:"attempt_id,omitempty"`
+	ClientTokenHash       string         `json:"-"`
+	Agent                 string         `json:"agent,omitempty"`
+	Model                 string         `json:"model,omitempty"`
+	// CompanionID, OwnerUserID, and AgentHandle are the claim attribution of
+	// the current claim when a Companion connection made it. A claim by a
+	// person leaves all three empty, so its order serializes exactly as
+	// before they existed (component-companions; component-work-orders).
+	CompanionID                      string               `json:"companion_id,omitempty"`
+	OwnerUserID                      string               `json:"owner_user_id,omitempty"`
+	AgentHandle                      string               `json:"agent_handle,omitempty"`
 	WorkerID                         string               `json:"worker_id,omitempty"`
 	ReviewRound                      int                  `json:"review_round,omitempty"`
 	ReviewSeat                       int                  `json:"review_seat,omitempty"`
@@ -856,8 +869,15 @@ type WorkOrderClaim struct {
 	Lease            time.Duration
 	ExecutionTimeout time.Duration
 	OwnerUserID      string
-	Requirements     []ServedRequirementContext
-	Governance       *GovernanceSnapshot
+	// CompanionID and AgentHandle are set only for a claim that a Companion
+	// connection credential authenticates. With CompanionID set, OwnerUserID
+	// is the connection's owning operator. A claim by a person leaves both
+	// empty, and its stored claim attribution stays empty
+	// (component-companions; component-work-orders).
+	CompanionID  string
+	AgentHandle  string
+	Requirements []ServedRequirementContext
+	Governance   *GovernanceSnapshot
 }
 
 // WorkOrderClaimIdentity names the authenticated owner of one active claim.

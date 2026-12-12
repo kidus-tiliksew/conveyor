@@ -171,7 +171,8 @@ last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_messa
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
 redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, usage_reported, self_reported,
-rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats`
+rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats,
+companion_id, owner_user_id, agent_handle`
 
 func servedRequirementSnapshotJSON(snapshot []core.ServedRequirementContext) any {
 	if snapshot == nil {
@@ -1514,13 +1515,18 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 		repin = store.VerifyClaimRepinsAuthority(order, verificationRows(records))
 	}
 	store.PinClaimGovernance(&order, claim.Governance, repin)
+	// Only a Companion claim stores the claim attribution; a claim by a
+	// person stores NULL in all three columns, also when OwnerUserID names
+	// that person (component-companions; component-work-orders).
+	companionID, companionOwner, companionHandle := store.CompanionClaimAttribution(claim)
 	digest, persistErr := persistGovernanceSnapshot(ctx, tx, workspace(ctx), order.GovernanceSnapshot)
 	if persistErr != nil {
 		return core.WorkOrder{}, persistErr
 	}
-	row := tx.QueryRow(ctx, "UPDATE work_orders SET state='claimed', claimant_id=$1, session_id=$2, attempt_id=$3, client_token_hash=$4, agent=$5, model=$6, worker_id=$7, lease_expires_at=$8, execution_started_at=$9, execution_deadline=$10, model_enforcement=$11, updated_at=$12, served_requirement_snapshot=CASE WHEN $17 AND $13::jsonb IS NOT NULL THEN $13::jsonb ELSE COALESCE(served_requirement_snapshot,$13::jsonb) END, governance_snapshot_digest=COALESCE($14, governance_snapshot_digest) WHERE workspace_id=$15 AND id=$16 RETURNING "+workOrderColumns,
+	row := tx.QueryRow(ctx, "UPDATE work_orders SET state='claimed', claimant_id=$1, session_id=$2, attempt_id=$3, client_token_hash=$4, agent=$5, model=$6, worker_id=$7, lease_expires_at=$8, execution_started_at=$9, execution_deadline=$10, model_enforcement=$11, updated_at=$12, served_requirement_snapshot=CASE WHEN $17 AND $13::jsonb IS NOT NULL THEN $13::jsonb ELSE COALESCE(served_requirement_snapshot,$13::jsonb) END, governance_snapshot_digest=COALESCE($14, governance_snapshot_digest), companion_id=NULLIF($18,''), owner_user_id=NULLIF($19,''), agent_handle=NULLIF($20,'') WHERE workspace_id=$15 AND id=$16 RETURNING "+workOrderColumns,
 		claim.ClaimantID, claim.SessionID, attemptID, hash, claim.Agent, claim.Model, "", expires,
-		executionStarted, nullableTimeValue(executionDeadline), order.ModelEnforcement, now, servedRequirementSnapshotJSON(claim.Requirements), digest, workspace(ctx), id, repin)
+		executionStarted, nullableTimeValue(executionDeadline), order.ModelEnforcement, now, servedRequirementSnapshotJSON(claim.Requirements), digest, workspace(ctx), id, repin,
+		companionID, companionOwner, companionHandle)
 	order, err = scanWorkOrder(row)
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -2656,6 +2662,9 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 	var stage, state string
 	var harnessConfig, checkpoint, rateLimit, servedRequirementSnapshot, governanceSnapshot []byte
 	var digest *string
+	// The claim attribution is NULL for every claim by a person and for every
+	// row written before it existed (component-companions).
+	var companionID, ownerUserID, agentHandle pgtype.Text
 	var lease, queueEntered, queueDeadline, queueBlockedAt, executionStarted, executionDeadline, lastFailureAt, nextRetryAt, recoveryWindow, nextAutomaticRecovery, baseConflictChecked, rateLimitObservedAt pgtype.Timestamptz
 	err := row.Scan(&order.ID, &order.TaskID, &order.JobID, &stage, &state, &order.ClaimantID,
 		&order.SessionID, &order.AttemptID, &order.ClientTokenHash, &order.Agent, &order.Model, &order.WorkerID, &lease,
@@ -2667,7 +2676,8 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 		&order.AutomaticRecoveryCount, &recoveryWindow, &nextAutomaticRecovery, &baseConflictChecked,
 		&order.RedispatchCount, &order.OperatorDirection, &checkpoint, &order.Progress, &order.CostUSD, &order.TokensIn,
 		&order.TokensOut, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
-		&order.DeclaredReviewSeats)
+		&order.DeclaredReviewSeats, &companionID, &ownerUserID, &agentHandle)
+	order.CompanionID, order.OwnerUserID, order.AgentHandle = companionID.String, ownerUserID.String, agentHandle.String
 
 	order.Stage, order.State = core.Stage(stage), core.WorkOrderState(state)
 	if len(checkpoint) > 0 && string(checkpoint) != "{}" {

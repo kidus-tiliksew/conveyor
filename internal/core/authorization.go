@@ -46,6 +46,12 @@ const (
 	// dismissing normative documents operator-only (req-accounts-and-membership
 	// AC-2.6, AC-2.7).
 	CapabilityManageReferenceDocuments Capability = "manage_reference_documents"
+	// ForumParticipate creates Forum threads and comments; executors and
+	// higher hold it. ForumModerate resolves, archives, reopens, and links
+	// threads, toggles humans_only, and graduates threads to tasks;
+	// maintainers and higher hold it (req-accounts-and-membership AC-2.8).
+	CapabilityForumParticipate Capability = "forum_participate"
+	CapabilityForumModerate    Capability = "forum_moderate"
 )
 
 // roleCapabilities is the single role-to-capability decision table (REQ-8,
@@ -55,15 +61,17 @@ var roleCapabilities = map[WorkspaceRole]map[Capability]bool{
 		CapabilityViewWorkspace: true,
 	},
 	WorkspaceRoleExecutor: {
-		CapabilityViewWorkspace:  true,
-		CapabilityClaimWork:      true,
-		CapabilityRequestChanges: true,
+		CapabilityViewWorkspace:    true,
+		CapabilityClaimWork:        true,
+		CapabilityRequestChanges:   true,
+		CapabilityForumParticipate: true,
 	},
 	WorkspaceRoleContributor: {
 		CapabilityViewWorkspace:    true,
 		CapabilityClaimWork:        true,
 		CapabilityRequestChanges:   true,
 		CapabilityProposeDocuments: true,
+		CapabilityForumParticipate: true,
 	},
 	WorkspaceRoleMaintainer: {
 		CapabilityViewWorkspace:            true,
@@ -75,6 +83,8 @@ var roleCapabilities = map[WorkspaceRole]map[Capability]bool{
 		CapabilityOperateGates:             true,
 		CapabilityRecoverWork:              true,
 		CapabilityManageReferenceDocuments: true,
+		CapabilityForumParticipate:         true,
+		CapabilityForumModerate:            true,
 	},
 	WorkspaceRoleOperator: {
 		CapabilityViewWorkspace:            true,
@@ -89,7 +99,55 @@ var roleCapabilities = map[WorkspaceRole]map[Capability]bool{
 		CapabilityRecoverWork:              true,
 		CapabilityManageReferenceDocuments: true,
 		CapabilityManageWorkspace:          true,
+		CapabilityForumParticipate:         true,
+		CapabilityForumModerate:            true,
 	},
+}
+
+// companionCapabilities is the hard non-operator ceiling of a Companion
+// connection: it may hold only a subset of these capabilities
+// (req-companion-connections AC-2.1; component-companions invariant 1;
+// DEC-165(9)).
+var companionCapabilities = []Capability{CapabilityForumParticipate, CapabilityClaimWork, CapabilityRequestChanges}
+
+// companionStages are the stage names a Companion connection's
+// allowed_stages may name. The name plan selects work orders whose stage is
+// spec (req-companion-connections AC-2.3; component-companions invariant 2).
+var companionStages = []string{"plan", "implement", "verify", "review", "risk"}
+
+// CompanionCapabilities returns the admitted Companion capability set in a
+// fresh slice, so a caller cannot widen the ceiling through it.
+func CompanionCapabilities() []Capability {
+	return append([]Capability(nil), companionCapabilities...)
+}
+
+// IsCompanionCapability reports whether capability is inside the Companion
+// ceiling. An unknown capability is outside it.
+func IsCompanionCapability(capability Capability) bool {
+	for _, admitted := range companionCapabilities {
+		if capability == admitted {
+			return true
+		}
+	}
+	return false
+}
+
+// CompanionStages returns the admitted Companion stage names in a fresh
+// slice. An omitted or empty allowed_stages list admits no claim
+// (component-companions invariant 2).
+func CompanionStages() []string {
+	return append([]string(nil), companionStages...)
+}
+
+// IsCompanionStage reports whether stage is an admitted Companion stage name.
+// The comparison is exact: the factory stage name spec is not one.
+func IsCompanionStage(stage string) bool {
+	for _, admitted := range companionStages {
+		if stage == admitted {
+			return true
+		}
+	}
+	return false
 }
 
 func RoleAllows(role WorkspaceRole, capability Capability) bool {

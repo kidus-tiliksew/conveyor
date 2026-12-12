@@ -14,16 +14,47 @@ const SystemActorID = "conveyor"
 // (req-accounts-and-membership REQ-3); no writer substitutes a default.
 var ErrMissingActor = errors.New("event actor is required")
 
-// Actor is the typed identity recorded on every event: a user, agent, worker,
-// or system actor (req-accounts-and-membership REQ-3).
+// CompanionActorIDPrefix opens the ID of every companion actor:
+// companion:<companion id>.
+const CompanionActorIDPrefix = "companion:"
+
+// Actor is the typed identity recorded on every event: a user, agent,
+// worker, companion, or system actor (req-accounts-and-membership REQ-3).
+// Only a companion actor carries CompanionID, OwnerUserID, and AgentHandle
+// (req-accounts-and-membership AC-3.5).
 type Actor struct {
-	ID   string
-	Role ActorRole
+	ID          string
+	Role        ActorRole
+	CompanionID string `json:"companion_id,omitempty"`
+	OwnerUserID string `json:"owner_user_id,omitempty"`
+	AgentHandle string `json:"agent_handle,omitempty"`
 }
 
-// Complete reports whether the actor names both an identity and a role.
+// Complete reports whether the actor names both an identity and a role. A
+// companion actor must also name its companion and its owning operator.
 func (a Actor) Complete() bool {
-	return strings.TrimSpace(a.ID) != "" && strings.TrimSpace(string(a.Role)) != ""
+	if strings.TrimSpace(a.ID) == "" || strings.TrimSpace(string(a.Role)) == "" {
+		return false
+	}
+	if a.Role == ActorCompanion {
+		return strings.TrimSpace(a.CompanionID) != "" && strings.TrimSpace(a.OwnerUserID) != ""
+	}
+	return true
+}
+
+// CompanionActor returns the typed companion actor of a Companion connection
+// credential: the connection's ID, its owning operator's user ID, and an
+// optional agent handle. The constructor checks no roster: the caller must
+// pass a handle only after it verified that this connection currently
+// registers it (component-companions invariant 5). Blank IDs yield an
+// incomplete actor, which every event writer refuses.
+func CompanionActor(companionID, ownerUserID, agentHandle string) Actor {
+	companionID = strings.TrimSpace(companionID)
+	actor := Actor{Role: ActorCompanion, CompanionID: companionID, OwnerUserID: strings.TrimSpace(ownerUserID), AgentHandle: strings.TrimSpace(agentHandle)}
+	if companionID != "" {
+		actor.ID = CompanionActorIDPrefix + companionID
+	}
+	return actor
 }
 
 // SystemActor returns an explicit system actor. Without an argument it is the
