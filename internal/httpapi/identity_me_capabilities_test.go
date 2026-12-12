@@ -69,6 +69,8 @@ var governedCapabilities = []core.Capability{
 	core.CapabilityRecoverWork,
 	core.CapabilityManageWorkspace,
 	core.CapabilityManageReferenceDocuments,
+	core.CapabilityForumParticipate,
+	core.CapabilityForumModerate,
 }
 
 type callerIdentityProjectionBody struct {

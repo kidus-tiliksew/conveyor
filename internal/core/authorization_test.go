@@ -140,6 +140,9 @@ func TestAgentCapabilityCeilingMatchesContributorPlusCreateTasks(t *testing.T) {
 		CapabilityRequestChanges:   true,
 		CapabilityProposeDocuments: true,
 		CapabilityCreateTasks:      true,
+		// Contributors inherit forum_participate from executors
+		// (req-accounts-and-membership AC-2.8).
+		CapabilityForumParticipate: true,
 	}
 	if len(got) != len(want) {
 		t.Fatalf("agent ceiling=%v, want %v", got, want)
@@ -149,7 +152,7 @@ func TestAgentCapabilityCeilingMatchesContributorPlusCreateTasks(t *testing.T) {
 			t.Fatalf("agent ceiling=%v lacks %q", got, capability)
 		}
 	}
-	for _, capability := range []Capability{CapabilityConfirmDocuments, CapabilityManageMembership, CapabilitySetAssignee, CapabilityOperateGates, CapabilityRecoverWork, CapabilityManageWorkspace, CapabilityManageReferenceDocuments} {
+	for _, capability := range []Capability{CapabilityConfirmDocuments, CapabilityManageMembership, CapabilitySetAssignee, CapabilityOperateGates, CapabilityRecoverWork, CapabilityManageWorkspace, CapabilityManageReferenceDocuments, CapabilityForumModerate} {
 		if !known[capability] || ceiling(capability) {
 			t.Fatalf("capability %q known=%v inside agent ceiling=%v", capability, known[capability], ceiling(capability))
 		}
@@ -261,6 +264,77 @@ func TestWorkspaceRolesDerivesStrictChain(t *testing.T) {
 	for range 10 {
 		if got := workspaceRoleChain(tied); !slices.Equal(got, []WorkspaceRole{"alpha", "zeta"}) {
 			t.Fatalf("tied chain=%v", got)
+		}
+	}
+}
+
+// TestRoleForumCapabilityMatrix pins the Forum grants: executors and higher
+// participate, maintainers and higher moderate, and a viewer holds neither
+// (req-accounts-and-membership AC-2.8).
+func TestRoleForumCapabilityMatrix(t *testing.T) {
+	type grant struct{ participate, moderate bool }
+	want := map[WorkspaceRole]grant{
+		WorkspaceRoleViewer:      {false, false},
+		WorkspaceRoleExecutor:    {true, false},
+		WorkspaceRoleContributor: {true, false},
+		WorkspaceRoleMaintainer:  {true, true},
+		WorkspaceRoleOperator:    {true, true},
+	}
+	for role, expected := range want {
+		got := grant{RoleAllows(role, CapabilityForumParticipate), RoleAllows(role, CapabilityForumModerate)}
+		if got != expected {
+			t.Fatalf("role %q forum grants = %+v, want %+v", role, got, expected)
+		}
+	}
+	if CapabilityForumParticipate != "forum_participate" || CapabilityForumModerate != "forum_moderate" {
+		t.Fatalf("forum wire names = %q, %q", CapabilityForumParticipate, CapabilityForumModerate)
+	}
+	if RoleAllows(WorkspaceRole("unknown"), CapabilityForumParticipate) {
+		t.Fatal("unknown role holds forum_participate")
+	}
+}
+
+// TestCompanionCapabilityAndStageHelpers pins the Companion ceiling and the
+// admitted stage names, and proves each helper returns a fresh slice and
+// refuses unknown values (req-companion-connections AC-2.1, AC-2.3;
+// component-companions invariants 1 and 2).
+func TestCompanionCapabilityAndStageHelpers(t *testing.T) {
+	wantCapabilities := []Capability{CapabilityForumParticipate, CapabilityClaimWork, CapabilityRequestChanges}
+	got := CompanionCapabilities()
+	if !slices.Equal(got, wantCapabilities) {
+		t.Fatalf("companion capabilities = %v, want %v", got, wantCapabilities)
+	}
+	got[0] = CapabilityManageWorkspace
+	if again := CompanionCapabilities(); !slices.Equal(again, wantCapabilities) {
+		t.Fatalf("companion capabilities after mutation = %v", again)
+	}
+	for _, capability := range wantCapabilities {
+		if !IsCompanionCapability(capability) {
+			t.Fatalf("%q is outside the companion ceiling", capability)
+		}
+	}
+	for _, capability := range []Capability{CapabilityViewWorkspace, CapabilityProposeDocuments, CapabilityConfirmDocuments, CapabilityManageMembership, CapabilityCreateTasks, CapabilitySetAssignee, CapabilityOperateGates, CapabilityRecoverWork, CapabilityManageWorkspace, CapabilityManageReferenceDocuments, CapabilityForumModerate, "", "Claim_Work", "unknown"} {
+		if IsCompanionCapability(capability) {
+			t.Fatalf("%q is inside the companion ceiling", capability)
+		}
+	}
+	wantStages := []string{"plan", "implement", "verify", "review", "risk"}
+	stages := CompanionStages()
+	if !slices.Equal(stages, wantStages) {
+		t.Fatalf("companion stages = %v, want %v", stages, wantStages)
+	}
+	stages[0] = "spec"
+	if again := CompanionStages(); !slices.Equal(again, wantStages) {
+		t.Fatalf("companion stages after mutation = %v", again)
+	}
+	for _, stage := range wantStages {
+		if !IsCompanionStage(stage) {
+			t.Fatalf("%q is not an admitted stage", stage)
+		}
+	}
+	for _, stage := range []string{"spec", "", "Plan", " plan", "merge", "triage"} {
+		if IsCompanionStage(stage) {
+			t.Fatalf("%q is an admitted stage", stage)
 		}
 	}
 }

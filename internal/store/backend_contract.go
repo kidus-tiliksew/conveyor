@@ -39,6 +39,7 @@ type Backend interface {
 	ReportStore
 	ReplyLinkStore
 	OAuthStore
+	CompanionStore
 	Close()
 	ConfigureGitHubAppKeyEncryptionKey([]byte)
 	BootstrapIdentity(context.Context, config.FirstOperatorIdentity, string) (bool, error)

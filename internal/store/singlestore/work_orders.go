@@ -31,7 +31,8 @@ last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_messa
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
 redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, usage_reported, self_reported,
-rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats`
+rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats,
+companion_id, owner_user_id, agent_handle`
 
 func servedRequirementSnapshotJSON(snapshot []core.ServedRequirementContext) any {
 	if snapshot == nil {
@@ -69,6 +70,9 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 	var stage, state string
 	var harnessConfig, checkpoint, rateLimit, servedRequirementSnapshot, governanceSnapshot []byte
 	var digest sql.NullString
+	// The claim attribution is NULL for every claim by a person and for every
+	// row written before it existed (component-companions).
+	var companionID, ownerUserID, agentHandle sql.NullString
 	var lease, queueEntered, queueDeadline, queueBlockedAt, executionStarted, executionDeadline, lastFailureAt, nextRetryAt, recoveryWindow, nextAutomaticRecovery, baseConflictChecked, rateLimitObservedAt sql.NullTime
 	err := row.Scan(&order.ID, &order.TaskID, &order.JobID, &stage, &state, &order.ClaimantID,
 		&order.SessionID, &order.AttemptID, &order.ClientTokenHash, &order.Agent, &order.Model, &order.WorkerID, &lease,
@@ -80,7 +84,8 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 		&order.AutomaticRecoveryCount, &recoveryWindow, &nextAutomaticRecovery, &baseConflictChecked,
 		&order.RedispatchCount, &order.OperatorDirection, &checkpoint, &order.Progress, &order.CostUSD, &order.TokensIn,
 		&order.TokensOut, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
-		&order.DeclaredReviewSeats)
+		&order.DeclaredReviewSeats, &companionID, &ownerUserID, &agentHandle)
+	order.CompanionID, order.OwnerUserID, order.AgentHandle = companionID.String, ownerUserID.String, agentHandle.String
 
 	order.Stage, order.State = core.Stage(stage), core.WorkOrderState(state)
 	if len(checkpoint) > 0 && string(checkpoint) != "{}" {
@@ -194,6 +199,9 @@ func orderValues(o core.WorkOrder) map[string]any {
 		"stage":                                o.Stage,
 		"state":                                o.State,
 		"claimant_id":                          o.ClaimantID,
+		"companion_id":                         nullableText(o.CompanionID),
+		"owner_user_id":                        nullableText(o.OwnerUserID),
+		"agent_handle":                         nullableText(o.AgentHandle),
 		"session_id":                           o.SessionID,
 		"attempt_id":                           o.AttemptID,
 		"client_token_hash":                    o.ClientTokenHash,
@@ -1423,6 +1431,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		o.ClientTokenHash = hash
 		o.Agent = claim.Agent
 		o.Model = claim.Model
+		// Only a Companion claim sets the claim attribution; a claim by a
+		// person clears it (component-companions; component-work-orders).
+		store.ApplyCompanionClaimAttribution(&o, claim)
 		o.WorkerID = ""
 		o.LeaseExpiresAt = now.Add(duration)
 		o.UpdatedAt = now

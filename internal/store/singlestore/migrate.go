@@ -325,6 +325,14 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == companionMigrationVersion {
+			// After every 0063 statement and before the ledger row: the
+			// nullable claim attribution columns of a Companion claim, each
+			// added only when missing (component-companions).
+			if err := s.addNullableColumns(ctx, companionClaimColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if _, err = s.db.ExecContext(ctx, `INSERT INTO conveyor_singlestore_migrations(version,name,checksum) VALUES (?,?,?)`, file.version, file.name, file.checksum); err != nil {
 			return err
 		}

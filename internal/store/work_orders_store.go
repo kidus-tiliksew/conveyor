@@ -2120,6 +2120,9 @@ func (m *memory) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease tasko
 	}
 	order.State, order.ClaimantID, order.SessionID, order.AttemptID = next, claim.ClaimantID, claim.SessionID, core.NewWorkOrderAttemptID()
 	order.Agent, order.Model, order.WorkerID, order.LeaseExpiresAt, order.UpdatedAt = claim.Agent, claim.Model, "", now.Add(lease), now
+	// Only a Companion claim sets the claim attribution; a claim by a person
+	// clears it (component-companions; component-work-orders).
+	ApplyCompanionClaimAttribution(&order, claim)
 	if claim.ClientToken != "" {
 		order.ClientTokenHash = tokenHash(claim.ClientToken)
 	}

@@ -287,6 +287,7 @@ func RunAll(t *testing.T, factory Factory) {
 	run("Crates", func(t *testing.T) { runCrates(t, factory) })
 	run("Environments", func(t *testing.T) { runEnvironments(t, factory) })
 	run("ReplyLinks", func(t *testing.T) { runReplyLinks(t, factory) })
+	run("Companions", func(t *testing.T) { runCompanions(t, factory) })
 	run("Feedback", func(t *testing.T) { runFeedback(t, factory) })
 	run("FeedbackStatus", func(t *testing.T) { runFeedbackStatus(t, factory) })
 	run("FeedbackReports", func(t *testing.T) { runFeedbackReports(t, factory) })
