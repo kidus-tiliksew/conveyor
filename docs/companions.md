@@ -186,6 +186,31 @@ is not the path workspace; 413 `body_too_large` above the body bound; 500
 `credential verification failed` (plain text) when the token read fails, and
 500 `internal_error` for any other backend failure, with no partial data.
 
+## Dashboard
+
+The General tab of the Workspace page holds the Companions card. Only a
+person whose workspace capability list holds `manage_workspace` sees it, and
+the dashboard reads no Companion route for anyone else. The server checks
+every request again.
+
+- The card lists each connection with its status, owner, capabilities,
+  allowed stages, events, webhook address, last delivery, and active agent
+  handles. A revoked connection stays in the list without controls.
+- Add connection, Edit, Rotate token, Rotate webhook secret, and Revoke use
+  the routes above. Edit sends only the fields that changed. An empty
+  webhook address sends `webhook_url: null` and removes the address and its
+  secret.
+- A bearer token or a webhook signing secret shows one time only, in a
+  dialog with a Copy button for each value. Done, Escape, or a click outside
+  the dialog erases the values. The dashboard keeps them in no query cache,
+  browser storage, address, or log, and cannot show them again.
+- If the dialog shows a value and the person loses `manage_workspace`, the
+  card and its controls go away. The dialog stays until the person closes
+  it. A route change asks first, because it erases the values.
+- When a request gets no answer, the dashboard does not send it again. A
+  token or secret that did not arrive cannot be recovered: rotate it to get
+  a new one.
+
 ## Webhooks
 
 When an event matches a connection's subscribed types and the connection has

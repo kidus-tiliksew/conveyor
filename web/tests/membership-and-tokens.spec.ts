@@ -192,6 +192,9 @@ async function mockWorkspace(page: Page, role: 'operator' | 'member' | 'viewer',
       state.invitations = state.invitations.filter((invitation) => invitation.email !== email)
       return route.fulfill({ status: 204, body: '' })
     }
+    // The operator's General tab reads the Companion connections and roster.
+    if (path === '/v1/workspaces/demo/companions') return route.fulfill({ json: { companions: [] } })
+    if (path === '/v1/workspaces/demo/companions/agents') return route.fulfill({ json: { agents: [] } })
     return route.fulfill({ json: [] })
   })
 }

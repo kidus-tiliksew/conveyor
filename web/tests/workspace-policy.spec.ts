@@ -52,6 +52,9 @@ async function mockAPIs(page: Page, reject = false, served: typeof document = do
     }
     if (path === '/v1/workspace')
       return route.fulfill({ json: { workspace: 'demo', max_bounces: 3, database: 'postgres', repos: [] } })
+    // The operator's General tab reads the Companion connections and roster.
+    if (path === '/v1/workspaces/demo/companions') return route.fulfill({ json: { companions: [] } })
+    if (path === '/v1/workspaces/demo/companions/agents') return route.fulfill({ json: { agents: [] } })
     return route.fulfill({ json: [] })
   })
   return Object.assign(() => submitted, { workerRequests: () => workerRequests })
@@ -204,6 +207,9 @@ async function mockReviewScopeAPIs(
     }
     if (path === '/v1/workspace')
       return route.fulfill({ json: { workspace: 'demo', max_bounces: 3, database: 'postgres', repos: [] } })
+    // The operator's General tab reads the Companion connections and roster.
+    if (path === '/v1/workspaces/demo/companions') return route.fulfill({ json: { companions: [] } })
+    if (path === '/v1/workspaces/demo/companions/agents') return route.fulfill({ json: { agents: [] } })
     return route.fulfill({ json: [] })
   })
   return () => saved
@@ -450,6 +456,9 @@ async function mockRepositoryAPIs(page: Page, repos: ServedRepo[], role = 'opera
     }
     if (path === '/v1/workspace')
       return route.fulfill({ json: { workspace: 'demo', max_bounces: 3, database: 'postgres', repos: [] } })
+    // The operator's General tab reads the Companion connections and roster.
+    if (path === '/v1/workspaces/demo/companions') return route.fulfill({ json: { companions: [] } })
+    if (path === '/v1/workspaces/demo/companions/agents') return route.fulfill({ json: { agents: [] } })
     return route.fulfill({ json: [] })
   })
   return server

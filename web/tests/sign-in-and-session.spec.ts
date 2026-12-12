@@ -170,6 +170,9 @@ test('an invitation opens a scoped session, guides first token setup, and signs 
         ),
       })
     }
+    // The operator's General tab reads the Companion connections and roster.
+    if (path === '/v1/workspaces/demo/companions') return route.fulfill({ json: { companions: [] } })
+    if (path === '/v1/workspaces/demo/companions/agents') return route.fulfill({ json: { agents: [] } })
     return route.fulfill({ json: [] })
   })
 
