@@ -1498,3 +1498,124 @@ func TestCrateInsightRouteFailsWhole(t *testing.T) {
 		})
 	}
 }
+
+func TestCrateBranchEditUnavailableWhenConfigFails(t *testing.T) {
+	f := newCrateFixture(t)
+	f.server.Repos = []string{"api"}
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Wave", "branch": "feature/wave"})
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "api", Title: "Config fail", Body: "Config fail.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), PlanState: core.PlanNotRequired, BaseBranch: "main"}
+	task.Branch = "conveyor/task-" + task.ID
+	task.Crate = &core.TaskCrate{ID: crate.ID}
+	if err := f.store.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	f.setConfigError(errors.New("config store down"))
+	status, raw := f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+crate.ID, map[string]any{"branch": "feature/other"})
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
+		t.Fatalf("patch status=%d body=%s", status, raw)
+	}
+	got, err := f.store.GetTask(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BaseBranch != "main" {
+		t.Fatalf("base branch after failed config = %q", got.BaseBranch)
+	}
+}
+
+func TestTaskCrateJoinRetargetsMember(t *testing.T) {
+	f := newCrateFixture(t)
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Wave", "branch": "feature/wave"})
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "ui", Title: "Join retarget", Body: "Join retarget.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), PlanState: core.PlanNotRequired, BaseBranch: "trunk"}
+	task.Branch = "conveyor/task-" + task.ID
+	if err := f.store.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	status, raw := f.do(t, f.editor, http.MethodPut, "/v1/tasks/"+task.ID+"/crate", map[string]any{"crate_id": crate.ID})
+	if status != http.StatusOK {
+		t.Fatalf("join status=%d body=%s", status, raw)
+	}
+	got, err := f.store.GetTask(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BaseBranch != "feature/wave" || got.TaskCrateID() != crate.ID {
+		t.Fatalf("joined ui task = base %q crate %q", got.BaseBranch, got.TaskCrateID())
+	}
+}
+
+func TestTaskCrateJoinUnavailableWhenConfigFails(t *testing.T) {
+	f := newCrateFixture(t)
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Wave", "branch": "feature/wave"})
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "ui", Title: "Join config fail", Body: "Join config fail.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), PlanState: core.PlanNotRequired, BaseBranch: "trunk"}
+	task.Branch = "conveyor/task-" + task.ID
+	if err := f.store.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	f.setConfigError(errors.New("config store down"))
+	status, raw := f.do(t, f.editor, http.MethodPut, "/v1/tasks/"+task.ID+"/crate", map[string]any{"crate_id": crate.ID})
+	if status != http.StatusServiceUnavailable || !strings.Contains(string(raw), `"error":"unavailable"`) {
+		t.Fatalf("join status=%d body=%s", status, raw)
+	}
+	got, err := f.store.GetTask(f.ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.BaseBranch != "trunk" || got.TaskCrateID() != "" {
+		t.Fatalf("task after failed config = base %q crate %q", got.BaseBranch, got.TaskCrateID())
+	}
+}
+
+// crateRetryableStore answers crate writes with store.ErrRetryable so the
+// crate routes can prove the 503 mapping.
+type crateRetryableStore struct {
+	crateBackend
+}
+
+func (s crateRetryableStore) UpdateCrate(ctx context.Context, id string, patch store.CratePatch) (store.Crate, error) {
+	return store.Crate{}, store.ErrRetryable
+}
+
+func (s crateRetryableStore) JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
+	return core.Task{}, false, store.ErrRetryable
+}
+
+// TestCrateRoutesRetryable: PATCH crate and PUT task crate map
+// store.ErrRetryable to 503 retryable with Retry-After 1.
+func TestCrateRoutesRetryable(t *testing.T) {
+	f := newCrateFixture(t)
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Retry"})
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "ui", Title: "Retry join", Body: "Retry join.", State: core.TaskQueued, NextStage: core.StageImplement, CreatedAt: time.Now().UTC(), PlanState: core.PlanNotRequired, BaseBranch: "trunk"}
+	task.Branch = "conveyor/task-" + task.ID
+	if err := f.store.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	f.server.Store = crateRetryableStore{crateBackend: f.store.(crateBackend)}
+	want := map[string]string{"error": "retryable", "message": storeRetryableMessage}
+	for _, tc := range []struct {
+		name, method, path string
+		body               any
+	}{
+		{"PATCH crate", http.MethodPatch, "/v1/crates/" + crate.ID, map[string]any{"name": "Retry two"}},
+		{"PUT task crate", http.MethodPut, "/v1/tasks/" + task.ID + "/crate", map[string]any{"crate_id": crate.ID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(tc.method, tc.path+"?workspace_id=alpha", bytes.NewReader(raw))
+			request.Header.Set("Authorization", "Bearer "+f.editor)
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			f.handler.ServeHTTP(response, request)
+			var body map[string]string
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
+				t.Fatalf("decode: %v body=%s", err, response.Body.Bytes())
+			}
+			if response.Code != http.StatusServiceUnavailable || response.Header().Get("Retry-After") != "1" || !maps.Equal(body, want) {
+				t.Fatalf("status=%d Retry-After=%q body=%s", response.Code, response.Header().Get("Retry-After"), response.Body.Bytes())
+			}
+		})
+	}
+}

@@ -289,7 +289,7 @@ func TestWorkOrderCrateContextReadsCurrentRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	joining := f.member("crate-joining", "", f.base.Add(time.Minute), core.TaskRunning, core.StageImplement)
-	if _, err := f.st.SetTaskCrate(f.ctx, joining.ID, f.crate.ID); err != nil {
+	if _, err := f.st.SetTaskCrate(f.ctx, joining.ID, f.crate.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	result, _ = f.read()

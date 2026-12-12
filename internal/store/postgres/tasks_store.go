@@ -62,6 +62,15 @@ func (s *Store) createTaskTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task
 			return err
 		}
 	}
+	// The named crate is read FOR SHARE before the dependency-edges lock
+	// and any existing-task lock, so a concurrent close waits or is seen
+	// and a closed crate never gains a task (component-crates invariants 6
+	// and 7; req-crates AC-2.1).
+	if crateID := task.TaskCrateID(); crateID != "" {
+		if _, err := lockJoinableCrateTx(ctx, tx, task.Workspace, crateID); err != nil {
+			return err
+		}
+	}
 	if len(dependencyIDs) > 0 {
 		if err := lockDependencyEdgesTx(ctx, tx, task.Workspace); err != nil {
 			return err
@@ -96,14 +105,6 @@ func (s *Store) createTaskTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task
 	designVersions := versions.Designs
 	if pinned != nil {
 		designVersions = pinned
-	}
-	// The named crate is read FOR SHARE in the creating transaction, so a
-	// concurrent close waits or is seen, and a closed crate never gains a
-	// task (component-crates invariants 6 and 7; req-crates AC-2.1).
-	if crateID := task.TaskCrateID(); crateID != "" {
-		if err := lockJoinableCrateTx(ctx, tx, task.Workspace, crateID); err != nil {
-			return err
-		}
 	}
 	if occupant, err := occupyingOpenTaskID(ctx, tx, task.Repo, task.Branch, task.ID); err != nil {
 		return err

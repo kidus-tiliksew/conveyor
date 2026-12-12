@@ -178,6 +178,9 @@ type TaskStore interface {
 	// Reads and waits).
 	ListTasksForRecovery(ctx context.Context, taskIDs []string) (map[string]core.Task, error)
 	GetTaskByIntakeKey(ctx context.Context, key string) (core.Task, bool, error)
+	// FirstCrateRetargetBase recovers the original base for creation events
+	// that predate base_branch. An empty result means no adoption.
+	FirstCrateRetargetBase(ctx context.Context, taskID string) (string, error)
 	ListRepositoryInstallTasks(context.Context, string) ([]core.RepositoryInstallTask, error)
 	ListTasks(ctx context.Context) ([]core.Task, error)
 	// ListTasksFiltered is ListTasks narrowed by the shared surface predicate,

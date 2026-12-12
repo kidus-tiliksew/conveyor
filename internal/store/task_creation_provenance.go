@@ -37,6 +37,7 @@ type TaskCreatedEvent struct {
 	// CrateID is the crate the creation request named, the immutable intake
 	// value an idempotent retry compares (component-crates invariants 7 and 8).
 	CrateID           string `json:"crate_id,omitempty"`
+	BaseBranch        string `json:"base_branch,omitempty"`
 	ParentTaskID      string `json:"parent_task_id,omitempty"`
 	OriginSpecVersion int    `json:"origin_spec_version,omitempty"`
 	Context           struct {
@@ -69,6 +70,7 @@ func TaskCreatedPayload(ctx context.Context, task core.Task) json.RawMessage {
 		payload.Assignee = &core.TaskAssignee{UserID: task.Assignee.UserID}
 	}
 	payload.CrateID = task.TaskCrateID()
+	payload.BaseBranch = task.BaseBranch
 	if len(task.Context.Requirements) > 0 {
 		payload.Context.Requirements = make([]taskCreatedReference, len(task.Context.Requirements))
 		for i, reference := range task.Context.Requirements {

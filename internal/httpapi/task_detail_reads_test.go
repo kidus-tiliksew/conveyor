@@ -464,6 +464,11 @@ func (c *taskDetailCountingStore) GetTask(a0 context.Context, a1 string) (core.T
 	return c.Store.GetTask(a0, a1)
 }
 
+func (c *taskDetailCountingStore) FirstCrateRetargetBase(ctx context.Context, taskID string) (string, error) {
+	c.count("FirstCrateRetargetBase")
+	return c.Store.FirstCrateRetargetBase(ctx, taskID)
+}
+
 func (c *taskDetailCountingStore) GetTaskByIntakeKey(a0 context.Context, a1 string) (core.Task, bool, error) {
 	c.count("GetTaskByIntakeKey")
 	return c.Store.GetTaskByIntakeKey(a0, a1)

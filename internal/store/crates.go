@@ -117,6 +117,10 @@ type CratePatch struct {
 	Branch         *string
 	RequirementIDs *[]string
 	State          *CrateState
+	// RepoBases maps repository name to the configured base branch at the
+	// time of the edit. UpdateCrate uses it when a patch writes a non-null
+	// branch (req-crates AC-7.2; component-crates invariant 40; DEC-155(7)).
+	RepoBases map[string]string
 }
 
 // CrateListQuery selects crates by state: open, closed, or every state when
@@ -153,7 +157,8 @@ const MaxCrateActivityLimit = 200
 // validation and its one audit event, so a refused request records nothing.
 // A crate of another workspace answers CrateNotFoundError. SetTaskCrate and
 // task intake serialize with closing a crate, so a closed crate never gains a
-// task (component-crates invariants 3 to 8).
+// task (component-crates invariants 3 to 8). Invariant 1 lets a membership
+// act change base_branch when invariant 40 applies.
 type CrateStore interface {
 	CreateCrate(ctx context.Context, input CrateInput) (Crate, error)
 	UpdateCrate(ctx context.Context, id string, patch CratePatch) (Crate, error)
@@ -204,7 +209,10 @@ type CrateStore interface {
 	// and 17, Public surfaces; req-crates AC-5.1; DEC-144(2)).
 	ListCratesWithBriefings(ctx context.Context, query CrateListQuery) ([]CrateListRow, error)
 	// SetTaskCrate makes the task a member of the open crate crateID only.
-	SetTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, error)
+	// repoBases maps repository name to the configured base branch at the
+	// time of the join (req-crates AC-7.2; component-crates invariant 40;
+	// DEC-155(7)).
+	SetTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, error)
 	// JoinTaskCrate is SetTaskCrate that also reports whether the committed
 	// write changed the task's crate. True means that write set the task's
 	// crate to the normalized crateID. The returned task is read after the
@@ -215,7 +223,7 @@ type CrateStore interface {
 	// write itself, under the transaction or the store mutex that holds it,
 	// so the post-commit briefing start of component-crates invariant 36
 	// never reads it from a separate read.
-	JoinTaskCrate(ctx context.Context, taskID, crateID string) (task core.Task, changed bool, err error)
+	JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (task core.Task, changed bool, err error)
 	// ClearTaskCrate makes the task a member of no crate.
 	ClearTaskCrate(ctx context.Context, taskID string) (core.Task, error)
 	// GetCrateBriefing returns the crate's stored briefing in the bound
@@ -545,6 +553,22 @@ type CrateEventPayload struct {
 	WorkspaceID string                 `json:"workspace_id"`
 	CrateID     string                 `json:"crate_id"`
 	Changes     map[string]CrateChange `json:"changes"`
+	// RetargetedTasks is the members whose base_branch a branch-changing
+	// edit adopted, ordered by task ID, omitted when empty. A patch that
+	// changes branch together with state still carries them: the event
+	// kind is crate.closed or crate.reopened and the payload type stays
+	// CrateEventPayload (req-crates AC-7.2; component-crates invariant 40;
+	// DEC-155(7)).
+	RetargetedTasks []CrateRetargetedTask `json:"retargeted_tasks,omitempty"`
+}
+
+// CrateRetargetedTask is one member whose base_branch a crate branch edit
+// adopted. The list lives on crate.updated, crate.closed, or crate.reopened
+// (req-crates AC-7.2; component-crates invariant 40; DEC-155(7)).
+type CrateRetargetedTask struct {
+	TaskID             string `json:"task_id"`
+	PreviousBaseBranch string `json:"previous_base_branch"`
+	BaseBranch         string `json:"base_branch"`
 }
 
 // CrateCreatedPayload records every field of a new crate as a change from
@@ -618,23 +642,113 @@ func nonNilStrings(values []string) []string {
 // TaskCrateMovePayload is the payload of task.crate_set and
 // task.crate_cleared: the crate the task joined and the crate it left, each
 // empty when there is none (component-crates invariant 8; req-crates AC-2.2,
-// AC-2.3).
+// AC-2.3). previous_base_branch and base_branch are set only when a join
+// retargets the task (req-crates AC-7.2; component-crates invariant 40;
+// DEC-155(7)).
 type TaskCrateMovePayload struct {
-	TaskID      string `json:"task_id"`
-	CrateID     string `json:"crate_id,omitempty"`
-	LeftCrateID string `json:"left_crate_id,omitempty"`
+	TaskID             string `json:"task_id"`
+	CrateID            string `json:"crate_id,omitempty"`
+	LeftCrateID        string `json:"left_crate_id,omitempty"`
+	PreviousBaseBranch string `json:"previous_base_branch,omitempty"`
+	BaseBranch         string `json:"base_branch,omitempty"`
 }
 
 // TaskCrateMoveEvent returns the membership event for a move from left to
 // joined. An empty joined is a removal. The caller records nothing when
 // joined equals left.
 func TaskCrateMoveEvent(taskID, joined, left string, at time.Time) core.Event {
+	return TaskCrateMoveEventPayload(TaskCrateMovePayload{TaskID: taskID, CrateID: joined, LeftCrateID: left}, at)
+}
+
+// TaskCrateMoveEventPayload records a membership move, including a join
+// retarget when PreviousBaseBranch and BaseBranch are set.
+func TaskCrateMoveEventPayload(payload TaskCrateMovePayload, at time.Time) core.Event {
 	kind := TaskCrateSetEvent
-	if joined == "" {
+	if payload.CrateID == "" {
 		kind = TaskCrateClearedEvent
 	}
-	return core.Event{TaskID: taskID, Kind: kind, At: at,
-		Payload: core.JSONPayload(TaskCrateMovePayload{TaskID: taskID, CrateID: joined, LeftCrateID: left})}
+	return core.Event{TaskID: payload.TaskID, Kind: kind, At: at, Payload: core.JSONPayload(payload)}
+}
+
+// CrateBaseRetarget reports whether an open member's base_branch should
+// move to newBranch (req-crates AC-7.2; component-crates invariants 1 and 40;
+// DEC-155(7)). A repository missing from repoBases matches the previous
+// crate branch only, and only on a crate edit.
+func CrateBaseRetarget(task core.Task, previousCrateBranch *string, newBranch string, repoBases map[string]string, onJoin bool) (string, bool) {
+	if newBranch == "" || task.State == core.TaskMerged || task.State == core.TaskClosed {
+		return "", false
+	}
+	matchesRepo := false
+	if repoBases != nil {
+		if base, ok := repoBases[task.Repo]; ok && task.BaseBranch == base {
+			matchesRepo = true
+		}
+	}
+	matchesPrevious := !onJoin && previousCrateBranch != nil && task.BaseBranch == *previousCrateBranch
+	if !matchesRepo && !matchesPrevious {
+		return "", false
+	}
+	if task.BaseBranch == newBranch {
+		return "", false
+	}
+	return newBranch, true
+}
+
+// AttachCrateRetargetedTasks adds adopted members to a crate event payload.
+// An empty list leaves the payload unchanged. The event kind may be
+// crate.updated, crate.closed, or crate.reopened.
+func AttachCrateRetargetedTasks(payload json.RawMessage, tasks []CrateRetargetedTask) json.RawMessage {
+	if len(tasks) == 0 {
+		return payload
+	}
+	var event CrateEventPayload
+	if err := json.Unmarshal(payload, &event); err != nil {
+		return payload
+	}
+	event.RetargetedTasks = tasks
+	return core.JSONPayload(event)
+}
+
+// ChildFirstOrder returns ids ordered by ancestor depth descending, then id.
+// Depth is the number of parent_task_id hops to the root, walking ancestors
+// even when they are not in ids, so a parent and child in one crate lock
+// child-before-parent. Terminal child commands lock the child then the
+// blueprint parent; locking members by task ID can deadlock with that pair
+// (req-crates AC-7.2; component-crates invariants 1 and 40; DEC-155(7)).
+func ChildFirstOrder(ids []string, parentOf map[string]string) []string {
+	depth := make(map[string]int, len(ids)+len(parentOf))
+	var depthOf func(id string, stack map[string]struct{}) int
+	depthOf = func(id string, stack map[string]struct{}) int {
+		if d, ok := depth[id]; ok {
+			return d
+		}
+		parent := ""
+		if parentOf != nil {
+			parent = parentOf[id]
+		}
+		if parent == "" {
+			depth[id] = 0
+			return 0
+		}
+		if _, loop := stack[id]; loop {
+			depth[id] = 0
+			return 0
+		}
+		stack[id] = struct{}{}
+		d := depthOf(parent, stack) + 1
+		delete(stack, id)
+		depth[id] = d
+		return d
+	}
+	out := append([]string(nil), ids...)
+	slices.SortFunc(out, func(a, b string) int {
+		da, db := depthOf(a, map[string]struct{}{}), depthOf(b, map[string]struct{}{})
+		if da != db {
+			return db - da
+		}
+		return strings.Compare(a, b)
+	})
+	return out
 }
 
 // CrateMember is the state of one member task, the input of the counts.

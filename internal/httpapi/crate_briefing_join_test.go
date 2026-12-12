@@ -546,7 +546,7 @@ type crateJoinFailingStore struct {
 	err error
 }
 
-func (s *crateJoinFailingStore) JoinTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
+func (s *crateJoinFailingStore) JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
 	return core.Task{}, false, s.err
 }
 
@@ -626,12 +626,12 @@ type crateJoinLaterMoveStore struct {
 	later    string
 }
 
-func (s *crateJoinLaterMoveStore) JoinTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
-	_, changed, err := s.crateBackend.JoinTaskCrate(ctx, taskID, crateID)
+func (s *crateJoinLaterMoveStore) JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
+	_, changed, err := s.crateBackend.JoinTaskCrate(ctx, taskID, crateID, repoBases)
 	if err != nil {
 		return core.Task{}, false, err
 	}
-	if _, _, err := s.crateBackend.JoinTaskCrate(s.laterCtx, taskID, s.later); err != nil {
+	if _, _, err := s.crateBackend.JoinTaskCrate(s.laterCtx, taskID, s.later, repoBases); err != nil {
 		return core.Task{}, false, err
 	}
 	task, err := s.crateBackend.GetTask(ctx, taskID)
@@ -682,8 +682,8 @@ type crateJoinReadFailsStore struct {
 	readErr error
 }
 
-func (s *crateJoinReadFailsStore) JoinTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
-	_, changed, err := s.crateBackend.JoinTaskCrate(ctx, taskID, crateID)
+func (s *crateJoinReadFailsStore) JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
+	_, changed, err := s.crateBackend.JoinTaskCrate(ctx, taskID, crateID, repoBases)
 	if err != nil {
 		return core.Task{}, false, err
 	}
@@ -743,8 +743,8 @@ type crateJoinCancelledStore struct {
 	cancelRequest context.CancelFunc
 }
 
-func (s *crateJoinCancelledStore) JoinTaskCrate(ctx context.Context, taskID, crateID string) (core.Task, bool, error) {
-	_, changed, err := s.crateBackend.JoinTaskCrate(ctx, taskID, crateID)
+func (s *crateJoinCancelledStore) JoinTaskCrate(ctx context.Context, taskID, crateID string, repoBases map[string]string) (core.Task, bool, error) {
+	_, changed, err := s.crateBackend.JoinTaskCrate(ctx, taskID, crateID, repoBases)
 	if err != nil {
 		return core.Task{}, false, err
 	}
