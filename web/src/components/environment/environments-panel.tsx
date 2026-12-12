@@ -9,8 +9,15 @@ import {
 } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
 import { environmentSuggestionsQueryKey, environmentsQueryKey } from '../../lib/query-keys'
-import type { EnvironmentKey, EnvironmentRecord, EnvironmentRow, EnvironmentSuggestion } from '../../lib/types'
-import { absoluteTime, relativeTime } from '../../lib/utils'
+import type {
+  EnvironmentKey,
+  EnvironmentRecord,
+  EnvironmentRow,
+  EnvironmentSuggestion,
+  WorkspaceMembership,
+} from '../../lib/types'
+import { absoluteTime, actorName, relativeTime } from '../../lib/utils'
+import { workspaceMembersQueryOptions } from '../app-shell'
 import { liveStatusInterval } from '../feedback/live-status'
 import { WatcherState } from '../feedback/watcher-state'
 import { withQuerySignal } from '../task/use-task-detail'
@@ -76,6 +83,16 @@ export function EnvironmentsPanel({
     queryFn: (context) => withQuerySignal(context, (signal) => fetchEnvironmentSuggestions(workspace, signal)),
     enabled: Boolean(workspace) && canManage,
     retry: false,
+  })
+  // Names each key's creator (req-environments AC-1.8, AC-2.1;
+  // component-environments invariant 18). The read runs only when a listed
+  // environment holds a key, for managers and viewers alike. It shares the
+  // workspace member cache. Until it succeeds, actorName shows a person as
+  // "an operator", never as a raw user ID.
+  const hasKeys = (rows: EnvironmentRow[] | undefined) => rows?.some((row) => (row.keys ?? []).length > 0) ?? false
+  const members = useQuery({
+    ...workspaceMembersQueryOptions(workspace),
+    enabled: Boolean(workspace) && (hasKeys(active.data) || (showArchived && hasKeys(archived.data))),
   })
   // Reading the update time re-renders the panel after each successful timed
   // read, so its relative times stay current even when the answer is
@@ -152,6 +169,7 @@ export function EnvironmentsPanel({
           key={environment.id}
           environment={environment}
           canManage={canManage}
+          members={members.data}
           onEdit={() => setForm({ mode: 'edit', environment })}
           onArchive={() => setArchived.mutate({ environment, archived: true })}
           onIssueKey={() => setKeyDialog({ kind: 'issue', environment })}
@@ -202,6 +220,7 @@ export function EnvironmentsPanel({
               key={environment.id}
               environment={environment}
               canManage={canManage}
+              members={members.data}
               onRestore={() => setArchived.mutate({ environment, archived: false })}
               pending={setArchived.isPending && setArchived.variables?.environment.id === environment.id}
               error={archiveError(environment)}
@@ -254,6 +273,7 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 function EnvironmentCard({
   environment,
   canManage,
+  members,
   onEdit,
   onArchive,
   onRestore,
@@ -264,6 +284,7 @@ function EnvironmentCard({
 }: {
   environment: EnvironmentRow
   canManage: boolean
+  members: WorkspaceMembership[] | undefined
   onEdit?: () => void
   onArchive?: () => void
   onRestore?: () => void
@@ -416,7 +437,7 @@ function EnvironmentCard({
                 >
                   <span className="min-w-0 truncate font-medium">{key.label}</span>
                   <span className="text-xs text-muted">
-                    Created by {key.created_by} <ServedTime value={key.created_at} />
+                    Created by {actorName(key.created_by, members)} <ServedTime value={key.created_at} />
                   </span>
                   <span className="text-xs text-muted">
                     {key.last_used_at ? (
