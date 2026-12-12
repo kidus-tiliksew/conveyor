@@ -1238,6 +1238,41 @@ test('the New crate dialog previews, overrides, and clears the generated crate b
   }
   options.configFail = false
 
+  // Plan v3: once a read served auto_crate_branch on, a failed background
+  // refetch keeps Cleared and Override, so a Clear still sends null and an
+  // override its trimmed text. The clock moves past the 60 s staleTime, and a
+  // visibility change starts the refetch, which fails with its one retry.
+  options.autoCrateBranch = true
+  for (const { act, hintText, expected } of [
+    { act: 'clear', hintText: hints.cleared, expected: null },
+    { act: 'override', hintText: hints.override, expected: 'release/custom' },
+  ] as const) {
+    options.configFail = false
+    await open()
+    await nameBox.fill('Billing v2')
+    await expect(branchBox).toHaveValue('crate/billing-v2')
+    if (act === 'clear') await clear.click()
+    else await branchBox.fill('  release/custom  ')
+    await expect(hint).toHaveText(hintText)
+    const reads = configReads.length
+    options.configFail = true
+    await page.clock.setFixedTime((await page.evaluate(() => Date.now())) + 120_000)
+    await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+    await expect.poll(() => configReads.length, act).toBe(reads + 2)
+    // Let the failed result render before the checks.
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          let frames = 5
+          const step = () => (--frames ? requestAnimationFrame(step) : resolve())
+          requestAnimationFrame(step)
+        }),
+    )
+    await expect(hint, act).toHaveText(hintText)
+    expect((await submit()).branch, act).toBe(expected)
+  }
+  options.configFail = false
+
   // The edit form reads no configuration and sends branch only when changed.
   const reads = configReads.length
   for (const [value, expected] of [

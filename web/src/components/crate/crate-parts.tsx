@@ -128,19 +128,25 @@ export function CrateFormDialog({
     staleTime: 60_000,
   })
   const typed = branch.trim()
+  // Once a read has served auto_crate_branch on, a failed background refetch
+  // keeps that data (TanStack Query sets isError beside it), so Auto,
+  // Override, and Cleared keep their mode, and a Clear still sends null. Only
+  // a failure with no served "on" uses the failed mode (req-crates AC-7.6,
+  // AC-7.7; component-crates invariant 43; plan v3).
+  const autoOn = config.data?.document.auto_crate_branch === true
   const mode: BranchMode = crate
     ? 'edit'
-    : config.isError
-      ? 'failed'
-      : config.isPending
-        ? 'pending'
-        : !config.data.document.auto_crate_branch
-          ? 'off'
-          : !branchEdited
-            ? 'auto'
-            : typed
-              ? 'override'
-              : 'cleared'
+    : autoOn
+      ? !branchEdited
+        ? 'auto'
+        : typed
+          ? 'override'
+          : 'cleared'
+      : config.isError
+        ? 'failed'
+        : config.isPending
+          ? 'pending'
+          : 'off'
   const enabled = mode === 'auto' || mode === 'override' || mode === 'cleared'
   const preview = autoCrateBranch(name)
   const save = useMutation({
