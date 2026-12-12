@@ -34,6 +34,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
@@ -248,6 +249,11 @@ type Server struct {
 	oauthLimiter      *oauthAttemptLimiter
 	oauthCleanupMu    sync.Mutex
 	oauthCleanupAt    time.Time
+	// CompanionStore and Companions serve the Companion routes and the
+	// Companion bearer path. Nil for a store that keeps no Companion
+	// connections; the routes then answer 404 (component-companions).
+	CompanionStore store.CompanionStore
+	Companions     *companions.Service
 }
 
 type CredentialVerifier interface {
@@ -294,6 +300,10 @@ func NewServer(s store.Store) *Server {
 	}
 	if oauth, ok := s.(store.OAuthStore); ok {
 		server.OAuth = oauth
+	}
+	if companionStore, ok := s.(store.CompanionStore); ok {
+		server.CompanionStore = companionStore
+		server.Companions = &companions.Service{Store: companionStore, Members: server.Memberships}
 	}
 	server.TrustedProxies = trustedProxiesFromEnvironment()
 	if source, ok := s.(interface{ Changes() *changes.Hub }); ok {
@@ -443,6 +453,20 @@ func (s *Server) Handler() http.Handler {
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageMembership)).Delete("/workspaces/{workspace_id}/invitations/{email}", s.revokeWorkspaceInvitation)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageMembership)).Post("/workspaces/{workspace_id}/invitations/{email}/resend", s.resendWorkspaceInvitation)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageMembership)).Delete("/workspaces/{workspace_id}/members/{user_id}", s.revokeWorkspaceMembership)
+		// Companion connections (component-companions v2, Public surfaces).
+		// The operator routes take a person's manage_workspace through the
+		// unchanged human guards, which refuse every Companion token. Only
+		// the agents read, the roster sync, and the events feed admit a
+		// Companion bearer token, each through its own path.
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Get("/workspaces/{workspace_id}/companions", s.listCompanions)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions", s.createCompanion)
+		r.With(s.requireCompanionOrMember).Get("/workspaces/{workspace_id}/companions/agents", s.listCompanionAgents)
+		r.With(s.requireCompanion).Put("/workspaces/{workspace_id}/companions/self/roster", s.replaceCompanionRoster)
+		r.With(s.requireCompanion).Get("/workspaces/{workspace_id}/companions/events", s.listCompanionEvents)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Patch("/workspaces/{workspace_id}/companions/{companionID}", s.updateCompanion)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions/{companionID}/rotate-token", s.rotateCompanionToken)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions/{companionID}/rotate-webhook-secret", s.rotateCompanionWebhookSecret)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions/{companionID}/revoke", s.revokeCompanion)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace))
 			r.Get("/activity", s.listActivity)
@@ -3417,6 +3441,12 @@ var apiCodingRules = map[string]apiCodingRule{
 	"POST /v1/sign-in/password":                                     {freshSecret: setsSessionCookie},
 	"GET /v1/workspaces/{workspace_id}/github-app":                  {freshSecret: carriesInstallationURL},
 	"POST /v1/oauth/authorize":                                      {freshSecret: carriesAuthorizationCode},
+	// Companion answers that issue a bearer token or a signing secret
+	// (component-companions invariant 4).
+	"POST /v1/workspaces/{workspace_id}/companions":                                     {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/companions/{companionID}/rotate-token":          {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/companions/{companionID}/rotate-webhook-secret": {freshSecret: successAnswer},
+	"PATCH /v1/workspaces/{workspace_id}/companions/{companionID}":                      {freshSecret: carriesCompanionSecret},
 }
 
 func successAnswer(code int, _ http.Header, _ any) bool {

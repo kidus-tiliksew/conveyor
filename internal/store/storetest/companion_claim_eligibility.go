@@ -1,0 +1,541 @@
+package storetest
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+)
+
+// runCompanionClaimEligibilitySuite runs the Companion claim rules on a fresh
+// Companion fixture of every backend that keeps identities and memberships.
+func runCompanionClaimEligibilitySuite(t *testing.T, factory Factory) {
+	if !factory.Capabilities.Identity || !factory.Capabilities.Membership {
+		t.Skip("factory does not report this capability")
+	}
+	runCompanionClaimEligibility(t, newCompanionFixture(t, factory))
+}
+
+// runCompanionClaimEligibility proves the locked Companion claim rules on
+// every backend: the stage allowlist with plan admitting spec, an empty
+// allowlist admitting nothing, refusal of every assigned task including one
+// assigned to the owning operator, the claim_work capability, a registered
+// handle, a live connection and owner, the same checks on renewal and on a
+// reclaim after release, race-safe refusal beside a concurrent revocation,
+// and an unchanged claim by a person (req-companion-connections AC-2.3,
+// AC-2.4, AC-2.5; component-companions v2 invariants 2 and 3).
+func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
+	st, ctx := f.Backend, f.Context
+	session := 0
+	companionClaim := func(connection store.IssuedCompanionConnection, handle string) core.WorkOrderClaim {
+		session++
+		id := fmt.Sprintf("companion-eligibility-%d", session)
+		return core.WorkOrderClaim{ClaimantID: "worker", SessionID: id, ClientToken: id + "-token", Lease: time.Minute, ExecutionTimeout: time.Hour,
+			CompanionID: connection.ID, OwnerUserID: connection.OwnerUserID, AgentHandle: handle}
+	}
+	requireRefused := func(t *testing.T, what string, err error) {
+		t.Helper()
+		if !errors.Is(err, store.ErrCompanionClaimRefused) {
+			t.Fatalf("%s: err=%v, want ErrCompanionClaimRefused", what, err)
+		}
+	}
+	requireQueued := func(t *testing.T, what, id string) {
+		t.Helper()
+		order, err := st.GetWorkOrder(ctx, id)
+		requireOK(t, err)
+		if order.State != core.WorkOrderQueued || order.CompanionID != "" || order.SessionID != "" {
+			t.Fatalf("%s: a refused claim wrote the order: state=%s companion=%q session=%q", what, order.State, order.CompanionID, order.SessionID)
+		}
+	}
+	releaseAndRecover := func(t *testing.T, claimed core.WorkOrder, request string) {
+		t.Helper()
+		_, err := ReleaseWorkerClaim(ctx, st, claimed.ID, "worker", core.WorkOrderRelease{SessionID: claimed.SessionID, Reason: "fixture released", Outcome: core.WorkOrderOutcomeReleased})
+		requireOK(t, err)
+		_, err = RecoverWorkOrder(ctx, st, claimed.ID, request, time.Hour)
+		requireOK(t, err)
+	}
+
+	t.Run("Stages", func(t *testing.T) {
+		for _, c := range []struct {
+			name    string
+			allowed []string
+			stage   core.Stage
+			admit   bool
+		}{
+			{"plan admits spec", []string{"plan"}, core.StageSpec, true},
+			{"implement admits implement", []string{"implement"}, core.StageImplement, true},
+			{"empty admits nothing", nil, core.StageImplement, false},
+			{"implement does not admit spec", []string{"implement"}, core.StageSpec, false},
+			{"plan does not admit implement", []string{"plan", "verify", "review", "risk"}, core.StageImplement, false},
+		} {
+			connection := f.create(t, "Stages "+c.name, store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: c.allowed})
+			order := newAggregateOrder(t, f.Fixture, c.stage)
+			claimed, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+			if !c.admit {
+				requireRefused(t, c.name, err)
+				requireQueued(t, c.name, order.ID)
+				continue
+			}
+			requireOK(t, err)
+			if claimed.CompanionID != connection.ID || claimed.OwnerUserID != f.operator {
+				t.Fatalf("%s: attribution = %q %q", c.name, claimed.CompanionID, claimed.OwnerUserID)
+			}
+		}
+	})
+
+	t.Run("CapabilityHandleAndIdentity", func(t *testing.T) {
+		without := f.create(t, "No claim_work", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityForumParticipate}, AllowedStages: []string{"implement"}})
+		order := newAggregateOrder(t, f.Fixture)
+		_, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(without, ""))
+		requireRefused(t, "a connection without claim_work", err)
+
+		connection := f.create(t, "Handles", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		_, err = st.ReplaceCompanionRoster(f.ctx, f.Workspace, connection.ID, []store.CompanionAgentInput{companionAgent("eligible-bot")})
+		requireOK(t, err)
+		_, err = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, "unknown-bot"))
+		requireRefused(t, "an unregistered handle", err)
+		other := companionClaim(connection, "")
+		other.OwnerUserID = f.member(t, f.Workspace, "impostor", core.WorkspaceRoleOperator)
+		_, err = ClaimWorkOrder(ctx, st, order.ID, other)
+		requireRefused(t, "an owner snapshot that is not the connection's owner", err)
+		missing := companionClaim(connection, "")
+		missing.CompanionID = "cmp_000000000000000000000000"
+		_, err = ClaimWorkOrder(ctx, st, order.ID, missing)
+		requireRefused(t, "an unknown connection", err)
+		requireQueued(t, "refused identities", order.ID)
+
+		claimed, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, "eligible-bot"))
+		requireOK(t, err)
+		if claimed.AgentHandle != "eligible-bot" {
+			t.Fatalf("handle = %q", claimed.AgentHandle)
+		}
+	})
+
+	t.Run("Assignment", func(t *testing.T) {
+		connection := f.create(t, "Assignment", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		order := newAggregateOrder(t, f.Fixture)
+		otherUser := f.member(t, f.Workspace, "assignee", core.WorkspaceRoleExecutor)
+		for _, assignee := range []string{f.operator, otherUser} {
+			_, err := taskops.New(st).SetAssignee(f.ctx, order.TaskID, assignee)
+			requireOK(t, err)
+			_, err = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+			requireRefused(t, "a task assigned to "+assignee, err)
+			requireQueued(t, "an assigned task", order.ID)
+		}
+		// The person the task is assigned to still claims it as before.
+		person := core.WorkOrderClaim{ClaimantID: "worker", SessionID: "assignee-person", ClientToken: "assignee-person-token", Lease: time.Minute, ExecutionTimeout: time.Hour, OwnerUserID: otherUser}
+		claimed, err := ClaimWorkOrder(ctx, st, order.ID, person)
+		requireOK(t, err)
+		requirePersonClaimJSON(t, "the assignee's claim", claimed)
+		releaseAndRecover(t, claimed, "recover-assignee-person")
+		_, err = taskops.New(st).SetAssignee(f.ctx, order.TaskID, "")
+		requireOK(t, err)
+		_, err = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+		requireOK(t, err)
+	})
+
+	t.Run("RevocationOwnerRenewAndReclaim", func(t *testing.T) {
+		connection := f.create(t, "Lifecycle", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		order := newAggregateOrder(t, f.Fixture)
+		claimed, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+		requireOK(t, err)
+		// A renewal rechecks the live owner: a demoted owner's claim keeps
+		// its lease no longer.
+		_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+		requireOK(t, err)
+		ownerEmail := f.email(t, f.operator)
+		f.grant(t, f.Workspace, f.operator, ownerEmail, core.WorkspaceRoleMaintainer)
+		_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+		requireRefused(t, "a renewal under a demoted owner", err)
+		f.grant(t, f.Workspace, f.operator, ownerEmail, core.WorkspaceRoleOperator)
+		_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+		requireOK(t, err)
+		// A renewal rechecks the stage allowlist.
+		stages := []string{"plan"}
+		_, err = st.UpdateCompanionConnection(f.ctx, f.Workspace, connection.ID, store.CompanionConnectionUpdate{AllowedStages: &stages})
+		requireOK(t, err)
+		_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+		requireRefused(t, "a renewal outside the new allowlist", err)
+		// A reclaim after release takes full fresh admission.
+		releaseAndRecover(t, claimed, "recover-lifecycle-1")
+		_, err = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+		requireRefused(t, "a reclaim outside the new allowlist", err)
+		stages = []string{"implement"}
+		_, err = st.UpdateCompanionConnection(f.ctx, f.Workspace, connection.ID, store.CompanionConnectionUpdate{AllowedStages: &stages})
+		requireOK(t, err)
+		f.grant(t, f.Workspace, f.operator, ownerEmail, core.WorkspaceRoleMaintainer)
+		_, err = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+		requireRefused(t, "a claim under a demoted owner", err)
+		f.grant(t, f.Workspace, f.operator, ownerEmail, core.WorkspaceRoleOperator)
+		reclaimed, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+		requireOK(t, err)
+		// A revoked connection is refused on renewal and on every claim.
+		_, err = st.RevokeCompanionConnection(f.ctx, f.Workspace, connection.ID)
+		requireOK(t, err)
+		_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", reclaimed.SessionID, 2*time.Minute)
+		requireRefused(t, "a renewal of a revoked connection", err)
+		releaseAndRecover(t, reclaimed, "recover-lifecycle-2")
+		_, err = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+		requireRefused(t, "a claim of a revoked connection", err)
+		// A person's reclaim of the same order is unchanged and clears the
+		// attribution.
+		person := core.WorkOrderClaim{ClaimantID: "worker", SessionID: "lifecycle-person", ClientToken: "lifecycle-person-token", Lease: time.Minute, ExecutionTimeout: time.Hour, OwnerUserID: f.operator}
+		personClaimed, err := ClaimWorkOrder(ctx, st, order.ID, person)
+		requireOK(t, err)
+		requirePersonClaimJSON(t, "a person's reclaim after a Companion claim", personClaimed)
+		renewed, err := RenewWorkerClaim(ctx, st, order.ID, "worker", personClaimed.SessionID, 2*time.Minute)
+		requireOK(t, err)
+		requirePersonClaimJSON(t, "a person's renewal", renewed)
+	})
+
+	t.Run("RenewalBesideRoleRevocation", func(t *testing.T) {
+		// A renewal of a claim whose task is then assigned to the owner runs
+		// beside a revocation of the owner's role, which clears that
+		// assignment. Each ends with its own answer; neither fails for a
+		// lock cycle.
+		for attempt := range 3 {
+			ownerEmail := fmt.Sprintf("race-owner-%d@fixture-member.test", attempt)
+			owner, err := st.ProvisionIdentityUser(ctx, ownerEmail, "Race owner")
+			requireOK(t, err)
+			f.grant(t, f.Workspace, owner.ID, ownerEmail, core.WorkspaceRoleOperator)
+			ownerCtx := f.as(owner.ID)
+			connection, err := st.CreateCompanionConnection(ownerCtx, f.Workspace, store.CompanionConnectionInput{Name: fmt.Sprintf("Role race %d", attempt), OwnerUserID: owner.ID, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+			requireOK(t, err)
+			order := newAggregateOrder(t, f.Fixture)
+			claimed, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+			requireOK(t, err)
+			_, err = taskops.New(st).SetAssignee(f.ctx, order.TaskID, owner.ID)
+			requireOK(t, err)
+			var renewErr, revokeErr error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, renewErr = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+			}()
+			go func() {
+				defer wg.Done()
+				revokeErr = st.RevokeWorkspaceRole(store.WithWorkspace(f.ctx, f.Workspace), owner.ID, f.Workspace)
+			}()
+			wg.Wait()
+			requireOK(t, revokeErr)
+			if !errors.Is(renewErr, store.ErrCompanionClaimRefused) {
+				t.Fatalf("a renewal beside a role revocation err=%v", renewErr)
+			}
+		}
+	})
+
+	// stageOrder makes one claimable order of stage on a fresh task: spec,
+	// implement, and verify stage orders; a review seat of a created round;
+	// and a risk order of a task whose policy records risk.
+	stageOrder := func(t *testing.T, stage core.Stage) core.WorkOrder {
+		t.Helper()
+		switch stage {
+		case core.StageReview:
+			task := newAggregateTask(t, f.Fixture, core.StageReview)
+			jobs, orders := reviewRound(task.ID, 1)
+			requireOK(t, CreateReviewRound(ctx, st, task.ID, jobs, orders))
+			order, err := st.GetWorkOrder(ctx, orders[0].ID)
+			requireOK(t, err)
+			return order
+		case core.StageRisk:
+			return companionRiskOrder(t, f.Fixture, newCompanionRiskTask(t, f.Fixture))
+		}
+		return newAggregateOrder(t, f.Fixture, stage)
+	}
+	allStages := []core.Stage{core.StageSpec, core.StageImplement, core.StageVerify, core.StageReview, core.StageRisk}
+
+	t.Run("StageMatrix", func(t *testing.T) {
+		// Every admitted stage is claimable with an allowlist that names
+		// only it, and every stage is refused by an allowlist that names
+		// every other stage (component-companions invariant 2).
+		for index, stage := range allStages {
+			name := store.CompanionStageName(stage)
+			var others []string
+			for _, other := range allStages {
+				if other != stage {
+					others = append(others, store.CompanionStageName(other))
+				}
+			}
+			only := f.create(t, fmt.Sprintf("Only %s %d", name, index), store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{name}})
+			admitted := stageOrder(t, stage)
+			claimed, err := ClaimWorkOrder(ctx, st, admitted.ID, companionClaim(only, ""))
+			if err != nil {
+				t.Fatalf("%s with allowlist [%s]: %v", stage, name, err)
+			}
+			if claimed.CompanionID != only.ID || claimed.Stage != stage {
+				t.Fatalf("%s claim = %q %s", stage, claimed.CompanionID, claimed.Stage)
+			}
+			rest := f.create(t, fmt.Sprintf("All but %s %d", name, index), store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: others})
+			denied := stageOrder(t, stage)
+			_, err = ClaimWorkOrder(ctx, st, denied.ID, companionClaim(rest, ""))
+			requireRefused(t, string(stage)+" outside "+fmt.Sprint(others), err)
+			requireQueued(t, string(stage)+" refused", denied.ID)
+		}
+	})
+
+	t.Run("SuccessorOrders", func(t *testing.T) {
+		// A successor order of the same task takes full fresh admission
+		// against its own stage, and the review and risk independence rules
+		// still refuse the session that claimed the implementation.
+		implementOnly := f.create(t, "Successor implement", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		order := newAggregateOrder(t, f.Fixture)
+		implementClaim := companionClaim(implementOnly, "")
+		_, err := ClaimWorkOrder(ctx, st, order.ID, implementClaim)
+		requireOK(t, err)
+		jobs, seats := reviewRound(order.TaskID, 1)
+		requireOK(t, CreateReviewRound(ctx, st, order.TaskID, jobs, seats))
+		_, err = ClaimWorkOrder(ctx, st, seats[0].ID, companionClaim(implementOnly, ""))
+		requireRefused(t, "a review successor outside the allowlist", err)
+		both := []string{"implement", "review"}
+		_, err = st.UpdateCompanionConnection(f.ctx, f.Workspace, implementOnly.ID, store.CompanionConnectionUpdate{AllowedStages: &both})
+		requireOK(t, err)
+		same := implementClaim
+		if _, err = ClaimWorkOrder(ctx, st, seats[0].ID, same); err == nil || errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "self-review forbidden") {
+			t.Fatalf("the implementing session's review claim err=%v, want the self-review refusal", err)
+		}
+		reviewed, err := ClaimWorkOrder(ctx, st, seats[0].ID, companionClaim(implementOnly, ""))
+		requireOK(t, err)
+		if reviewed.CompanionID != implementOnly.ID || reviewed.Stage != core.StageReview {
+			t.Fatalf("review successor = %q %s", reviewed.CompanionID, reviewed.Stage)
+		}
+
+		// A risk successor: the implementing session is refused by risk
+		// independence, a fresh session by an allowlist without risk, and a
+		// fresh session of a connection that allows risk is admitted.
+		riskTask := newCompanionRiskTask(t, f.Fixture)
+		riskImplement := newCompanionRiskImplementOrder(t, f.Fixture, riskTask)
+		riskClaim := companionClaim(implementOnly, "")
+		_, err = ClaimWorkOrder(ctx, st, riskImplement.ID, riskClaim)
+		requireOK(t, err)
+		risk := companionRiskOrder(t, f.Fixture, riskTask)
+		_, err = ClaimWorkOrder(ctx, st, risk.ID, companionClaim(implementOnly, ""))
+		requireRefused(t, "a risk successor outside the allowlist", err)
+		withRisk := []string{"implement", "review", "risk"}
+		_, err = st.UpdateCompanionConnection(f.ctx, f.Workspace, implementOnly.ID, store.CompanionConnectionUpdate{AllowedStages: &withRisk})
+		requireOK(t, err)
+		if _, err = ClaimWorkOrder(ctx, st, risk.ID, riskClaim); !errors.Is(err, store.ErrRiskOrderNotIndependent) {
+			t.Fatalf("the implementing session's risk claim err=%v, want ErrRiskOrderNotIndependent", err)
+		}
+		rated, err := ClaimWorkOrder(ctx, st, risk.ID, companionClaim(implementOnly, ""))
+		requireOK(t, err)
+		if rated.CompanionID != implementOnly.ID || rated.Stage != core.StageRisk {
+			t.Fatalf("risk successor = %q %s", rated.CompanionID, rated.Stage)
+		}
+	})
+
+	t.Run("ConcurrentAssignment", func(t *testing.T) {
+		// A claim beside an assignment of its task either commits before the
+		// assignment, so a renewal after it is refused, or is refused; it
+		// never commits after an assignment it did not see.
+		connection := f.create(t, "Assignment race", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		for attempt := range 4 {
+			order := newAggregateOrder(t, f.Fixture)
+			var claimed core.WorkOrder
+			var claimErr, assignErr error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				claimed, claimErr = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+			}()
+			go func() {
+				defer wg.Done()
+				_, assignErr = taskops.New(st).SetAssignee(f.ctx, order.TaskID, f.operator)
+			}()
+			wg.Wait()
+			requireOK(t, assignErr)
+			if claimErr != nil {
+				requireRefused(t, fmt.Sprintf("attempt %d: a claim beside an assignment", attempt), claimErr)
+				continue
+			}
+			events, err := st.ListEvents(ctx, order.TaskID)
+			requireOK(t, err)
+			claimAt, assignAt := -1, -1
+			for i, event := range events {
+				switch {
+				case event.Kind == "work_order.claimed" && event.JobID == order.JobID && claimAt < 0:
+					claimAt = i
+				case event.Kind == "task.assignee.set" && assignAt < 0:
+					assignAt = i
+				}
+			}
+			if claimAt < 0 || assignAt < 0 || claimAt > assignAt {
+				t.Fatalf("attempt %d: an accepted claim (event %d) did not precede the assignment (event %d)", attempt, claimAt, assignAt)
+			}
+			_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+			requireRefused(t, fmt.Sprintf("attempt %d: a renewal after the assignment", attempt), err)
+		}
+	})
+
+	t.Run("ConcurrentOwnerDemotion", func(t *testing.T) {
+		// The claim pauses right after it has read its owner's live
+		// eligibility, and a demotion of that owner runs meanwhile. The
+		// demotion must not commit between that read and the claim's
+		// commit: either it waits for the claim, and the claim, admitted
+		// while its owner was an operator, is accepted, or it commits first
+		// and the claim is refused. A claim accepted after a demotion that
+		// committed during the pause fails the case (component-companions
+		// invariant 3; req-companion-connections AC-2.5).
+		ownerEmail := "demoted-owner@fixture-member.test"
+		owner, err := st.ProvisionIdentityUser(ctx, ownerEmail, "Demoted owner")
+		requireOK(t, err)
+		f.grant(t, f.Workspace, owner.ID, ownerEmail, core.WorkspaceRoleOperator)
+		connection, err := st.CreateCompanionConnection(f.as(owner.ID), f.Workspace, store.CompanionConnectionInput{Name: "Demotion race", OwnerUserID: owner.ID, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+		requireOK(t, err)
+		order := newAggregateOrder(t, f.Fixture)
+		grantCtx := store.WithCredential(store.WithWorkspace(f.Context, f.Workspace), core.AuthenticatedCredential{ID: "fixture-operator", OwnerUserID: f.operator, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+		paused, resume := make(chan struct{}), make(chan struct{})
+		var pause sync.Once
+		claimCtx := store.WithCompanionClaimTestHook(ctx, func(stage string) error {
+			if stage == store.CompanionHookOwnerRead {
+				pause.Do(func() {
+					close(paused)
+					<-resume
+				})
+			}
+			return nil
+		})
+		type claimResult struct {
+			order core.WorkOrder
+			err   error
+		}
+		claimDone := make(chan claimResult, 1)
+		go func() {
+			claimed, err := ClaimWorkOrder(claimCtx, st, order.ID, companionClaim(connection, ""))
+			claimDone <- claimResult{claimed, err}
+		}()
+		select {
+		case <-paused:
+		case result := <-claimDone:
+			t.Fatalf("the claim finished without reading its owner: %+v %v", result.order, result.err)
+		case <-time.After(30 * time.Second):
+			t.Fatal("the claim never reached its owner read")
+		}
+		demoteDone := make(chan error, 1)
+		go func() {
+			_, err := st.GrantWorkspaceRole(grantCtx, ownerEmail, f.Workspace, core.WorkspaceRoleMaintainer)
+			demoteDone <- err
+		}()
+		demotedDuringPause := false
+		select {
+		case err := <-demoteDone:
+			requireOK(t, err)
+			demotedDuringPause = true
+		case <-time.After(500 * time.Millisecond):
+		}
+		close(resume)
+		var result claimResult
+		select {
+		case result = <-claimDone:
+		case <-time.After(30 * time.Second):
+			t.Fatal("the paused claim did not finish")
+		}
+		if !demotedDuringPause {
+			select {
+			case err := <-demoteDone:
+				requireOK(t, err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the demotion did not finish after the claim")
+			}
+		}
+		switch {
+		case demotedDuringPause && result.err == nil:
+			t.Fatal("an owner demotion committed after the claim read its owner, and the claim was still accepted")
+		case demotedDuringPause:
+			requireRefused(t, "a claim whose owner was demoted before it committed", result.err)
+		default:
+			requireOK(t, result.err)
+		}
+		// Separately: once the demotion has committed, a renewal of the
+		// accepted claim is refused.
+		if result.err == nil {
+			_, err = RenewWorkerClaim(ctx, st, order.ID, "worker", result.order.SessionID, 2*time.Minute)
+			requireRefused(t, "a renewal after the owner demotion", err)
+		}
+	})
+
+	t.Run("ConcurrentRevocation", func(t *testing.T) {
+		// A claim beside a revocation either lands before it or is
+		// refused; neither write fails for another reason or deadlocks.
+		for attempt := range 4 {
+			connection := f.create(t, fmt.Sprintf("Race %d", attempt), store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+			order := newAggregateOrder(t, f.Fixture)
+			var claimErr, revokeErr error
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, claimErr = ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
+			}()
+			go func() {
+				defer wg.Done()
+				_, revokeErr = st.RevokeCompanionConnection(f.ctx, f.Workspace, connection.ID)
+			}()
+			wg.Wait()
+			requireOK(t, revokeErr)
+			if claimErr != nil && !errors.Is(claimErr, store.ErrCompanionClaimRefused) {
+				t.Fatalf("a claim beside a revocation err=%v", claimErr)
+			}
+			// A fresh, otherwise claimable order is refused for the revoked
+			// connection, whatever the concurrent claim did.
+			fresh := newAggregateOrder(t, f.Fixture)
+			_, err := ClaimWorkOrder(ctx, st, fresh.ID, companionClaim(connection, ""))
+			requireRefused(t, fmt.Sprintf("attempt %d: a claim after the revocation", attempt), err)
+			requireQueued(t, "a refused claim after the revocation", fresh.ID)
+		}
+	})
+}
+
+// newCompanionRiskTask files a running implement task whose frozen policy
+// records risk, so the store creates risk orders for it.
+func newCompanionRiskTask(t *testing.T, x Fixture) core.Task {
+	t.Helper()
+	record := riskpolicy.Policy{Mode: riskpolicy.ModeRecord, Tiers: riskpolicy.DefaultTable()}
+	id := fixtureTaskID()
+	task := core.Task{ID: id, Workspace: x.Workspace, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id,
+		State: core.TaskRunning, NextStage: core.StageImplement, PolicyVersion: 1, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	task.SetupContract = config.PolicyContract{MaxBounces: 3, Risk: &record,
+		StageTimeouts: config.PolicyStageTimeouts{Spec: "30m", Implement: "4h", Verify: "1h", Review: "1h"}}
+	requireOK(t, x.Backend.CreateTask(x.Context, task))
+	return task
+}
+
+// newCompanionRiskImplementOrder creates the risk task's implement order.
+func newCompanionRiskImplementOrder(t *testing.T, x Fixture, task core.Task) core.WorkOrder {
+	t.Helper()
+	id := core.NewTaskID()
+	requireOK(t, x.Backend.CreateJob(x.Context, core.Job{ID: id, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}))
+	now := time.Now().UTC()
+	order := core.WorkOrder{ID: id, TaskID: task.ID, JobID: id, Stage: core.StageImplement, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}
+	requireOK(t, CreateWorkOrder(x.Context, x.Backend, order))
+	return order
+}
+
+// companionRiskOrder creates a head risk order on a task whose policy
+// records risk.
+func companionRiskOrder(t *testing.T, x Fixture, task core.Task) core.WorkOrder {
+	t.Helper()
+	type created struct {
+		order core.WorkOrder
+		made  bool
+	}
+	out, err := taskops.ExecuteWorkOrder(x.Context, x.Backend, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (created, error) {
+		order, made, err := x.Backend.CreateRiskOrderCommand(x.Context, lease, store.RiskOrderCreateRequest{TaskID: task.ID,
+			Subject: core.RiskOrderSubject{HeadSHA: "head-" + task.ID, BaseSHA: "base-" + task.ID}, ChangedPaths: []string{"a.go"}})
+		return created{order, made}, err
+	})
+	requireOK(t, err)
+	if !out.made {
+		t.Fatalf("risk order for %s was not created", task.ID)
+	}
+	return out.order
+}

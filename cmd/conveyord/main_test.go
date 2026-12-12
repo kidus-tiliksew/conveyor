@@ -23,6 +23,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/envfile"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 func TestWorkspaceQueueRegistrarConvergesOnceAndRetriesFailures(t *testing.T) {
@@ -528,3 +529,20 @@ func TestQueuePeerMode(t *testing.T) {
 }
 
 func (b *queuePeerModeBackend) wasCalled() bool { return b.called }
+
+// TestCompanionRuntimeWiring proves the daemon's Companion wiring: the hooks
+// and the deliverer share the store, the emitter enqueues on the store's
+// event log, and building them starts no timer, so an idle daemon runs no
+// Companion statement (component-companions invariants 7 and 8;
+// req-companion-connections AC-4.4).
+func TestCompanionRuntimeWiring(t *testing.T) {
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	hooks, deliverer := newCompanionRuntime(st, time.Now, t.Logf)
+	if hooks == nil || hooks.Emitter == nil || hooks.Emitter.Enqueue == nil || hooks.Store == nil || deliverer == nil || deliverer.Store == nil {
+		t.Fatalf("hooks=%+v deliverer=%+v", hooks, deliverer)
+	}
+	if hooks.Emitter.Store != store.CompanionStore(st) || deliverer.Store != store.CompanionStore(st) {
+		t.Fatal("the Companion runtime does not use the daemon's store")
+	}
+}

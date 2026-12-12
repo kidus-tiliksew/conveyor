@@ -37,6 +37,19 @@ func cancelledSessionMatches(ctx context.Context, tx *sql.Tx, ws, task, job, ses
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM events_columnstore WHERE workspace_id=? AND event_shard_key=? AND task_id=event_shard_key AND job_id=? AND kind='work_order.cancelled' AND JSON_EXTRACT_STRING(payload_json,'session_id')=?)`, ws, task, job, session).Scan(&match)
 	return match, err
 }
+
+// companionRenewalCheckTx admits a Companion claim's renewal again inside the
+// renewal transaction: it reads the order's task for its assignee and decides
+// the stored claim attribution. It writes no lease, and an error from any
+// read returns before the renewal's lease update.
+func companionRenewalCheckTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder) error {
+	task, err := getTaskRow(ctx, tx, o.TaskID)
+	if err != nil {
+		return err
+	}
+	return companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(documentWorkspace(ctx), o, task.Assignee))
+}
+
 func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskLease, id string, c core.WorkOrderClaimIdentity, duration time.Duration) (core.WorkOrder, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RenewWorkerClaimCommand")
 	var result core.WorkOrder
@@ -52,6 +65,20 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 		}
 		now := time.Now().UTC()
 		if claimAlive(o, c, now) {
+			if o.CompanionID != "" {
+				// A Companion claim's lease is extended only after the stored
+				// claim attribution is admitted again in this transaction
+				// (component-companions invariants 2 and 3).
+				if err := companionRenewalCheckTx(ctx, tx, o); err != nil {
+					return err
+				}
+				// The Companion lock can wait, so the lease is judged again
+				// at the time the checks finished.
+				now = time.Now().UTC()
+				if !claimAlive(o, c, now) {
+					return store.ErrWorkOrderClaimLost
+				}
+			}
 			expires := now.Add(duration).Truncate(time.Microsecond)
 			if !o.ExecutionDeadline.IsZero() && expires.After(o.ExecutionDeadline) {
 				expires = o.ExecutionDeadline

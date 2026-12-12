@@ -401,6 +401,14 @@ func (m *memory) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.renewWorkerClaimLocked(ctx, taskLease, workOrderID, claim, lease, refuseMemoryCompanionClaim)
+}
+
+// renewWorkerClaimLocked is the memory renewal under m.mu. A lease that a
+// Companion claim holds is extended only after companion admits the stored
+// claim attribution again under the same hold (component-companions
+// invariants 2 and 3).
+func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.TaskLease, workOrderID string, claim core.WorkOrderClaimIdentity, lease time.Duration, companion memoryCompanionPolicy) (core.WorkOrder, error) {
 	order, ok := m.workOrders[workOrderID]
 	now := time.Now().UTC()
 	if ok && !taskLease.ValidForCommand(order.TaskID, string(core.WorkOrderCmdRenew)) {
@@ -440,6 +448,12 @@ func (m *memory) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.
 	}
 	if _, err := core.TransitionWorkOrder(order.State, core.WorkOrderCmdRenew); err != nil {
 		return core.WorkOrder{}, err
+	}
+	if order.CompanionID != "" {
+		task := m.tasks[order.TaskID]
+		if err := companion(CompanionRenewalSubject(task.Workspace, order, task.Assignee)); err != nil {
+			return core.WorkOrder{}, err
+		}
 	}
 	expires := now.Add(lease)
 	if !order.ExecutionDeadline.IsZero() && expires.After(order.ExecutionDeadline) {
@@ -1986,6 +2000,14 @@ func (m *memory) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease tasko
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.claimWorkOrderLocked(ctx, lifecycleLease, id, claim, refuseMemoryCompanionClaim)
+}
+
+// claimWorkOrderLocked is the memory claim under m.mu. A Companion claim
+// (claim.CompanionID set) runs companion under the same hold before any
+// write, in place of the person's assignee comparison
+// (component-companions invariant 2).
+func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskops.TaskLease, id string, claim core.WorkOrderClaim, companion memoryCompanionPolicy) (core.WorkOrder, error) {
 	order, ok := m.workOrders[id]
 	if !ok {
 		return core.WorkOrder{}, fmt.Errorf("work order %s: %w", id, ErrNotFound)
@@ -1993,7 +2015,12 @@ func (m *memory) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease tasko
 	if !lifecycleLease.ValidForCommand(order.TaskID, string(core.WorkOrderCmdClaim)) {
 		return core.WorkOrder{}, fmt.Errorf("work-order claim requires a valid taskops lease")
 	}
-	if task := m.tasks[order.TaskID]; task.Assignee != nil && task.Assignee.UserID != claim.OwnerUserID {
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		task := m.tasks[order.TaskID]
+		if err := companion(CompanionClaimSubjectFor(task.Workspace, claim, order, task.Assignee)); err != nil {
+			return core.WorkOrder{}, err
+		}
+	} else if task := m.tasks[order.TaskID]; task.Assignee != nil && task.Assignee.UserID != claim.OwnerUserID {
 		return core.WorkOrder{}, fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", order.TaskID, task.Assignee.UserID)
 	}
 	if !core.ValidWorkOrderStage(order.Stage) {

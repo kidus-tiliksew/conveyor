@@ -429,6 +429,12 @@ func (s *Service) claim(ctx context.Context, id string, claim core.WorkOrderClai
 			return core.WorkOrder{}, err
 		}
 	}
+	// A Companion claim is admitted from the trusted context actor before any
+	// side effect; a person's claim keeps no Companion attribution
+	// (component-companions invariants 2 and 5).
+	if err = companionClaimAdmission(ctx, s.Store, &claim, order, task); err != nil {
+		return core.WorkOrder{}, err
+	}
 	cfg, err := s.config(ctx)
 	if err != nil {
 		return core.WorkOrder{}, err

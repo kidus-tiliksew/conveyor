@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/corpus"
@@ -100,9 +101,15 @@ type Dispatcher struct {
 	// scheduled digests (component-operator-notifications). Nil routes
 	// nothing, and every hook call is then a no-op.
 	Notifications *notifications.Router
-	Now           func() time.Time
-	memoryQueue   chan queuedTask
-	durableQueue  bool
+	// Companions records work_order.claimable after a stage order or review
+	// round commits, and CompanionWebhooks runs companion_webhook_delivery
+	// jobs (component-companions invariants 7 and 8). Nil records and
+	// delivers nothing.
+	Companions        *companions.Hooks
+	CompanionWebhooks *companions.Deliverer
+	Now               func() time.Time
+	memoryQueue       chan queuedTask
+	durableQueue      bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -642,6 +649,13 @@ func (d *Dispatcher) createReviewRound(ctx context.Context, cfg *config.Config, 
 		}
 		return err
 	}
+	// Each new seat order that is claimable records work_order.claimable once
+	// (component-companions invariant 7).
+	seatIDs := make([]string, 0, len(orders))
+	for _, order := range orders {
+		seatIDs = append(seatIDs, order.ID)
+	}
+	d.Companions.OrdersCommitted(ctx, task.ID, seatIDs, companions.SourceCreated)
 	if task.ApprovalStale {
 		if err = d.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, Kind: "review.refresh_round_created", Payload: core.JSONPayload(map[string]any{"workspace": task.Workspace, "task_id": task.ID, "reason_code": "approval-stale", "review_round": round, "review_scope": task.RefreshReviewScope, "approved_head": task.RefreshBaselineSHA, "new_head": task.RefreshHeadSHA})}); err != nil {
 			return err
@@ -786,6 +800,10 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 	if !created {
 		return nil
 	}
+	// A new claimable stage order records work_order.claimable once; an
+	// idempotent repeat created nothing and records nothing
+	// (component-companions invariant 7).
+	d.Companions.OrdersCommitted(ctx, task.ID, []string{order.ID}, companions.SourceCreated)
 	payload := map[string]any{
 		"stage": task.NextStage, "execution": "mcp", "timeout": route.TimeoutText,
 	}

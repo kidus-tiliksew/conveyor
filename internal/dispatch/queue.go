@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
@@ -262,7 +263,26 @@ func (d *Dispatcher) Registrations(shutdown *ShutdownMarker) []queue.Registratio
 			Kind:   queue.NotificationDigestArgs{}.Kind(),
 			Handle: (&notificationDigestWorker{dispatcher: d}).Work,
 		},
+		{
+			// One signed Companion webhook delivery, at most five
+			// attempts with bounded exponential backoff
+			// (component-companions, State and failure). The delivery ID
+			// key holds no secret.
+			Kind:       queue.CompanionWebhookDeliveryArgs{}.Kind(),
+			Handle:     d.companionWebhookWork,
+			RetryDelay: companions.RetryDelay,
+		},
 	}
+}
+
+// companionWebhookWork runs one companion_webhook_delivery job. Without a
+// configured deliverer the job completes unsent.
+func (d *Dispatcher) companionWebhookWork(ctx context.Context, job queue.Job) error {
+	if d.CompanionWebhooks == nil {
+		log.Printf("companion webhook not sent: no deliverer is configured, so the job completes. workspace=%s", job.WorkspaceID)
+		return nil
+	}
+	return d.CompanionWebhooks.Work(ctx, job)
 }
 
 // notificationDigestWorker runs one scheduled notification_digest job. The
