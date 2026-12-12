@@ -650,6 +650,72 @@ func TestWorkspaceConfigAutoCrateBranchRoundTripAndRefusal(t *testing.T) {
 	}
 }
 
+// POST /v1/workspaces takes auto_crate_branch like every other workspace
+// document member except issue_publication. It copies true or false into the
+// created configuration, keeps an omitted key false, and refuses a string, a
+// number, null, or an object with 422 validation_failed naming
+// auto_crate_branch before anything is persisted (req-crates AC-7.5;
+// DEC-164(1); component-runtime invariant 18).
+func TestCreateWorkspaceAutoCrateBranch(t *testing.T) {
+	post := func(t *testing.T, document string) (*httptest.ResponseRecorder, *fakeWorkspaceControl) {
+		t.Helper()
+		control := &fakeWorkspaceControl{}
+		create := NewServer(store.NewMemory())
+		create.Workspaces, create.Deployment, create.BearerToken = control, legacyExecutorDeployment(), "token"
+		create.Memberships = localOperatorInstanceAdmin()
+		body := `{"id":"engineering","name":"Engineering"`
+		if document != "" {
+			body += `,"document":` + document
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/workspaces", strings.NewReader(body+"}"))
+		request.Header.Set("Authorization", "Bearer token")
+		result := httptest.NewRecorder()
+		create.Handler().ServeHTTP(result, request)
+		return result, control
+	}
+	for _, tc := range []struct {
+		name     string
+		document string
+		want     bool
+	}{
+		{"true", `{"auto_crate_branch":true}`, true},
+		{"false", `{"auto_crate_branch":false}`, false},
+		{"omitted key", `{"max_bounces":3}`, false},
+		{"omitted document", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, control := post(t, tc.document)
+			if result.Code != http.StatusCreated || control.created == nil {
+				t.Fatalf("status=%d created=%v body=%s", result.Code, control.created != nil, result.Body)
+			}
+			if control.created.AutoCrateBranch != tc.want || control.created.PolicyDocument().AutoCrateBranch != tc.want {
+				t.Fatalf("created auto_crate_branch=%v, want %v", control.created.AutoCrateBranch, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, document string }{
+		{"string", `{"auto_crate_branch":"true"}`},
+		{"number", `{"auto_crate_branch":1}`},
+		{"null", `{"auto_crate_branch":null}`},
+		{"object", `{"auto_crate_branch":{"enabled":true}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, control := post(t, tc.document)
+			var refusal struct {
+				Error  string             `json:"error"`
+				Fields []configFieldError `json:"fields"`
+			}
+			if err := json.Unmarshal(result.Body.Bytes(), &refusal); err != nil {
+				t.Fatalf("decode refusal %s: %v", result.Body, err)
+			}
+			if result.Code != http.StatusUnprocessableEntity || control.created != nil || refusal.Error != "validation_failed" ||
+				len(refusal.Fields) != 1 || refusal.Fields[0].Field != "auto_crate_branch" {
+				t.Fatalf("status=%d created=%v refusal=%+v", result.Code, control.created != nil, refusal)
+			}
+		})
+	}
+}
+
 // The workspace configuration serves the progress report interval, 10m when a
 // workspace never set it, saves 5m and 0, and refuses any other value with 422
 // validation_failed naming the field and holding no value

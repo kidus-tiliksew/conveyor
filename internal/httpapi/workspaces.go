@@ -43,6 +43,7 @@ type createWorkspaceDocument struct {
 	Review                    *config.ReviewPanel     `json:"review,omitempty"`
 	Execution                 *config.ExecutionPolicy `json:"execution,omitempty"`
 	Monitor                   *config.MonitorConfig   `json:"monitor,omitempty"`
+	AutoCrateBranch           *bool                   `json:"auto_crate_branch,omitempty"`
 }
 
 // canCreateWorkspaces is the single workspace-creation policy. It admits
@@ -361,6 +362,19 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	document := base.PolicyDocument()
 	document.Workspace = request.ID
 	if len(request.Document) != 0 && string(request.Document) != "null" {
+		// auto_crate_branch must be true or false when present. The raw
+		// check runs before the partial decode, so a null can never become
+		// omission (req-crates AC-7.5; component-runtime invariant 18).
+		var members map[string]json.RawMessage
+		if json.Unmarshal(request.Document, &members) == nil {
+			if value, present := members["auto_crate_branch"]; present {
+				var enabled bool
+				if trimmed := bytes.TrimSpace(value); bytes.Equal(trimmed, []byte("null")) || json.Unmarshal(trimmed, &enabled) != nil {
+					writeValidationError(w, "auto_crate_branch", errors.New("auto_crate_branch must be true or false"))
+					return
+				}
+			}
+		}
 		var partial createWorkspaceDocument
 		partialDecoder := json.NewDecoder(bytes.NewReader(request.Document))
 		partialDecoder.DisallowUnknownFields()
@@ -401,6 +415,9 @@ func (s *Server) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		}
 		if partial.Monitor != nil {
 			document.Monitor = *partial.Monitor
+		}
+		if partial.AutoCrateBranch != nil {
+			document.AutoCrateBranch = *partial.AutoCrateBranch
 		}
 	}
 	data, marshalErr := yaml.Marshal(document)

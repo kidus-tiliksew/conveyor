@@ -30,6 +30,7 @@ func runCrates(t *testing.T, factory Factory) {
 	t.Run("CrateBranch", func(t *testing.T) { runCrateBranch(t, factory.fresh(t, nil)) })
 	t.Run("CrateAutoBranch", func(t *testing.T) { runCrateAutoBranch(t, factory.fresh(t, nil)) })
 	t.Run("CrateAutoBranchConcurrentSameName", func(t *testing.T) { runCrateAutoBranchRace(t, factory.fresh(t, nil)) })
+	t.Run("CrateAutoBranchAfterBranchWrites", func(t *testing.T) { runCrateAutoBranchAfterWrites(t, factory.fresh(t, nil)) })
 	t.Run("CrateMembership", func(t *testing.T) { runCrateMembership(t, factory.fresh(t, nil)) })
 	t.Run("CrateClosedRefusesJoinAndIntake", func(t *testing.T) { runCrateClosed(t, factory.fresh(t, nil)) })
 	t.Run("CrateCloseRacesJoins", func(t *testing.T) { runCrateCloseRace(t, factory.fresh(t, nil)) })
@@ -409,6 +410,74 @@ func runCrateAutoBranch(t *testing.T, x Fixture) {
 		t.Fatalf("other workspace crate branch = %v", foreign.Branch)
 	}
 	want(auto("Isolated"), "crate/isolated")
+}
+
+// runCrateAutoBranchAfterWrites holds every backend to the branch writes the
+// generated branch must see. An edit from no branch to a branch makes a later
+// generated branch of the same name take a suffix. A clear frees the name
+// again. An explicit branch longer than 235 characters is created, changed,
+// and cleared without error, and later generated branches still resolve. On
+// SingleStore each of these writes is the last write the crate-branch claim
+// names (component-crates invariant 43; DEC-164(2)).
+func runCrateAutoBranchAfterWrites(t *testing.T, x Fixture) {
+	auto := func(name string) string {
+		t.Helper()
+		crate, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: name, AutoBranch: true})
+		requireOK(t, err)
+		if crate.Branch == nil {
+			t.Fatalf("generated crate %q has no branch", name)
+		}
+		return *crate.Branch
+	}
+	patch := func(id string, branch *string) store.Crate {
+		t.Helper()
+		crate, err := x.Backend.UpdateCrate(x.Context, id, store.CratePatch{BranchSet: true, Branch: branch})
+		requireOK(t, err)
+		return crate
+	}
+
+	edited, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Later"})
+	requireOK(t, err)
+	if set := patch(edited.ID, crateText("crate/later")); set.Branch == nil || *set.Branch != "crate/later" {
+		t.Fatalf("edit set branch %v", set.Branch)
+	}
+	if got := auto("Later"); got != "crate/later-2" {
+		t.Fatalf("generated branch after an edit set crate/later = %s, want crate/later-2", got)
+	}
+	if cleared := patch(edited.ID, nil); cleared.Branch != nil {
+		t.Fatalf("clear left branch %v", cleared.Branch)
+	}
+	if got := auto("Later"); got != "crate/later" {
+		t.Fatalf("generated branch after the clear = %s, want crate/later", got)
+	}
+
+	longFirst := "feature/" + strings.Repeat("x", 240)
+	longSecond := "feature/" + strings.Repeat("y", 250)
+	long, err := x.Backend.CreateCrate(x.Context, store.CrateInput{Name: "Long branch", Branch: crateText(longFirst)})
+	requireOK(t, err)
+	if long.Branch == nil || *long.Branch != longFirst {
+		t.Fatalf("long branch create = %v", long.Branch)
+	}
+	if got := auto("After long"); got != "crate/after-long" {
+		t.Fatalf("generated branch after a long create = %s", got)
+	}
+	if changed := patch(long.ID, crateText(longSecond)); changed.Branch == nil || *changed.Branch != longSecond {
+		t.Fatalf("long branch edit = %v", changed.Branch)
+	}
+	if got := auto("After long"); got != "crate/after-long-2" {
+		t.Fatalf("generated branch after a long edit = %s", got)
+	}
+	read, err := x.Backend.GetCrate(x.Context, long.ID)
+	requireOK(t, err)
+	if read.Branch == nil || *read.Branch != longSecond {
+		t.Fatalf("stored long branch = %v", read.Branch)
+	}
+	if cleared := patch(long.ID, nil); cleared.Branch != nil {
+		t.Fatalf("long branch clear left %v", cleared.Branch)
+	}
+	if got := auto("Long branch"); got != "crate/long-branch" {
+		t.Fatalf("generated branch after the long clear = %s", got)
+	}
 }
 
 // runCrateAutoBranchRace starts several creations of one name at once. The
