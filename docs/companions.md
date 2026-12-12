@@ -80,6 +80,11 @@ order serializes as before.
 - A body that is not valid UTF-8, or a string with an unpaired surrogate
   escape such as `\ud800`, is 422 `validation_failed` and stores nothing;
   such text is never counted as replacement characters.
+- Body bound: every route that reads a body (create, update, both
+  rotations, revoke, and the roster) accepts at most 4 MiB (4,194,304
+  bytes). A larger body is 413 `{"error":"body_too_large"}` and stores
+  nothing. A declared `Content-Length` over the bound is refused before the
+  body is read. The field limits above are separate and still answer 422.
 
 ## Records
 

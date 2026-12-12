@@ -434,3 +434,64 @@ func TestPairedEscapes(t *testing.T) {
 		}
 	}
 }
+
+// TestCompanionOversizedBodyAnswers413 sends a body one byte over the 4 MiB
+// bound to every body-reading Companion route, with a declared length and
+// with an unknown (chunked) length. Each answers 413 body_too_large, as the
+// shared bounded read decides, and writes nothing; an ordinary field-limit
+// violation still answers 422 (component-http-api invariant 17;
+// component-companions invariant 9).
+func TestCompanionOversizedBodyAnswers413(t *testing.T) {
+	h := newCompanionHarness(t)
+	record, token := h.create(`{"name":"Bounded","webhook_url":"https://hooks.example.test/bounded"}`)
+	id := record["id"].(string)
+	roster := "/v1/workspaces/alpha/companions/self/roster"
+	h.want(http.StatusOK, token, http.MethodPut, roster, `{"agents":[{"handle":"kept","display_name":"Kept","role_summary":"","is_admin":false}]}`)
+	before, err := h.st.ListCompanionConnections(h.ctx, "alpha")
+	if err != nil {
+		t.Fatal(err)
+	}
+	over := `{"name":"` + strings.Repeat("a", companionBodyLimit-len(`{"name":""}`)+1) + `"}`
+	if len(over) != companionBodyLimit+1 {
+		t.Fatalf("oversized body is %d bytes, want %d", len(over), companionBodyLimit+1)
+	}
+	base := "/v1/workspaces/alpha/companions"
+	for _, c := range []struct{ name, token, method, path string }{
+		{"create", h.operator(), http.MethodPost, base},
+		{"update", h.operator(), http.MethodPatch, base + "/" + id},
+		{"rotate token", h.operator(), http.MethodPost, base + "/" + id + "/rotate-token"},
+		{"rotate webhook secret", h.operator(), http.MethodPost, base + "/" + id + "/rotate-webhook-secret"},
+		{"revoke", h.operator(), http.MethodPost, base + "/" + id + "/revoke"},
+		{"roster", token, http.MethodPut, roster},
+	} {
+		for _, chunked := range []bool{false, true} {
+			request := httptest.NewRequest(c.method, c.path, strings.NewReader(over))
+			if chunked {
+				request.ContentLength = -1
+			}
+			request.Header.Set("Authorization", "Bearer "+c.token)
+			response := httptest.NewRecorder()
+			h.handler.ServeHTTP(response, request)
+			if response.Code != http.StatusRequestEntityTooLarge || strings.TrimSpace(response.Body.String()) != `{"error":"body_too_large"}` {
+				t.Fatalf("%s (chunked=%v): status=%d body=%.200s, want 413 body_too_large", c.name, chunked, response.Code, response.Body)
+			}
+		}
+	}
+	after, err := h.st.ListCompanionConnections(h.ctx, "alpha")
+	if err != nil || len(after) != len(before) {
+		t.Fatalf("connections after oversized bodies = %d err=%v, want %d", len(after), err, len(before))
+	}
+	for i := range before {
+		if after[i].ID != before[i].ID || after[i].Name != before[i].Name || after[i].UpdatedAt != before[i].UpdatedAt || !after[i].Active() {
+			t.Fatalf("an oversized body wrote: before=%+v after=%+v", before[i], after[i])
+		}
+	}
+	agents, err := h.st.ListCompanionAgents(h.ctx, "alpha")
+	if err != nil || len(agents) != 1 || agents[0].Handle != "kept" {
+		t.Fatalf("an oversized roster wrote: %+v err=%v", agents, err)
+	}
+	// The original token still works, so no rotation or revocation ran.
+	h.want(http.StatusOK, token, http.MethodGet, base+"/agents", "")
+	// An ordinary field-limit violation keeps its 422 answer.
+	h.wantError(http.StatusUnprocessableEntity, "validation_failed", h.operator(), http.MethodPost, base, `{"name":"`+strings.Repeat("a", 121)+`"}`)
+}

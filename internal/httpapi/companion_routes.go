@@ -24,7 +24,8 @@ import (
 // existing human guards write keep their own bodies.
 
 // companionBodyLimit bounds one request body. A 200-agent roster at the
-// field limits fits inside it.
+// field limits fits inside it. A larger body answers 413 body_too_large and
+// stores nothing (component-http-api invariant 17).
 const companionBodyLimit = 4 << 20
 
 // errCompanionInvalidJSON is a body that is not one JSON object.
@@ -42,12 +43,14 @@ func writeCompanionValidation(w http.ResponseWriter, field, message string) {
 // readCompanionObject reads a body that is empty or one JSON object and
 // returns its members. An empty body is an empty object.
 func readCompanionObject(w http.ResponseWriter, r *http.Request) (map[string]json.RawMessage, error) {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, companionBodyLimit))
+	// The shared bounded read refuses a declared Content-Length over the
+	// bound before reading, and any longer body once it passes the bound,
+	// with errBodyTooLarge; writeCompanionFailure answers it with 413.
+	raw, err := readBoundedBody(w, r, companionBodyLimit)
+	if errors.Is(err, errBodyTooLarge) {
+		return nil, err
+	}
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			return nil, &companions.FieldError{Field: "request", Message: "the request body is too large"}
-		}
 		return nil, errCompanionInvalidJSON
 	}
 	// Invalid UTF-8 is refused before JSON decoding, which would replace
@@ -222,6 +225,8 @@ func companionWebhookURL(object map[string]json.RawMessage) (string, bool, error
 func writeCompanionFailure(w http.ResponseWriter, r *http.Request, what string, err error) {
 	var field *companions.FieldError
 	switch {
+	case errors.Is(err, errBodyTooLarge):
+		writeCompanionError(w, http.StatusRequestEntityTooLarge, "body_too_large")
 	case errors.Is(err, errCompanionInvalidJSON):
 		writeCompanionError(w, http.StatusBadRequest, "invalid_request")
 	case errors.As(err, &field):
