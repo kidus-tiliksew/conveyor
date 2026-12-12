@@ -200,7 +200,6 @@ func TestEmitSignsOnceAndDeliversSavedBytes(t *testing.T) {
 	}
 }
 
-
 // TestDeliveryFailures walks the approved plan's webhook failure table in
 // one test: non-2xx, redirect, timeout, network error, blocked address,
 // revoked connection, and invalid job data.

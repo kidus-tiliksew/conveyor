@@ -127,7 +127,10 @@ func TestServiceLifecycle(t *testing.T) {
 	}
 	name := "Renamed"
 	for what, call := range map[string]func() error{
-		"update":          func() error { _, err := service.Update(f.opCtx, f.operator, "alpha", c.ID, UpdateInput{Name: &name}); return err },
+		"update": func() error {
+			_, err := service.Update(f.opCtx, f.operator, "alpha", c.ID, UpdateInput{Name: &name})
+			return err
+		},
 		"token rotation":  func() error { _, err := service.RotateToken(f.opCtx, f.operator, "alpha", c.ID); return err },
 		"secret rotation": func() error { _, err := service.RotateWebhookSecret(f.opCtx, f.operator, "alpha", c.ID); return err },
 	} {
@@ -250,4 +253,3 @@ func TestServiceReadsPropagateErrors(t *testing.T) {
 		}
 	}
 }
-
