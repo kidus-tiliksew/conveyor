@@ -1343,31 +1343,18 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, activeErr
 		}
 	}
-	// A Companion claim locks the task row before it reads the assignee, so
-	// an assignment (which locks the same row FOR UPDATE) commits either
-	// before the read or after the claim. NO KEY UPDATE is the lock the
-	// claim's own task-state update takes later, so the claim never upgrades
-	// a row lock. A person's claim reads the assignee as before.
-	assigneeQuery := `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2`
-	if strings.TrimSpace(claim.CompanionID) != "" {
-		assigneeQuery += ` FOR NO KEY UPDATE`
-	}
-	var assigneeUserID pgtype.Text
-	if err := tx.QueryRow(ctx, assigneeQuery, workspace(ctx), order.TaskID).Scan(&assigneeUserID); err != nil {
-		return core.WorkOrder{}, err
-	}
 	if strings.TrimSpace(claim.CompanionID) != "" {
 		// A Companion claim is decided from the connection, its owner, and
 		// the task's assignee read in this transaction, never from the
 		// owner's capabilities (component-companions invariants 2 and 3).
-		var assignee *core.TaskAssignee
-		if assigneeUserID.Valid {
-			assignee = &core.TaskAssignee{UserID: assigneeUserID.String}
-		}
-		if err := companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(workspace(ctx), claim, order, assignee)); err != nil {
+		if err := companionClaimAdmissionTx(ctx, tx, workspace(ctx), claim, order); err != nil {
 			return core.WorkOrder{}, err
 		}
 	} else {
+		var assigneeUserID pgtype.Text
+		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), order.TaskID).Scan(&assigneeUserID); err != nil {
+			return core.WorkOrder{}, err
+		}
 		if claim.OwnerUserID == "" {
 			if credential, ok := store.CredentialFromContext(ctx); ok {
 				claim.OwnerUserID = credential.OwnerUserID
@@ -2893,6 +2880,25 @@ func approvePlanStateTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID st
 		return err
 	}
 	return insertEvent(ctx, q, *move)
+}
+
+// companionClaimAdmissionTx decides a Companion claim inside the claim
+// transaction. It locks the task row before it reads the assignee, so an
+// assignment (which locks the same row FOR UPDATE) commits either before the
+// read or after the claim. NO KEY UPDATE is the lock the claim's own
+// task-state update takes later, so the claim never upgrades a row lock. It
+// issues no write, and an error from any read returns before the claim
+// writes anything (component-companions invariants 2 and 3).
+func companionClaimAdmissionTx(ctx context.Context, tx pgx.Tx, workspaceID string, claim core.WorkOrderClaim, order core.WorkOrder) error {
+	var assigneeUserID pgtype.Text
+	if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`, workspaceID, order.TaskID).Scan(&assigneeUserID); err != nil {
+		return err
+	}
+	var assignee *core.TaskAssignee
+	if assigneeUserID.Valid {
+		assignee = &core.TaskAssignee{UserID: assigneeUserID.String}
+	}
+	return companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(workspaceID, claim, order, assignee))
 }
 
 // companionClaimCheckTx reads the live Companion claim state inside the claim
