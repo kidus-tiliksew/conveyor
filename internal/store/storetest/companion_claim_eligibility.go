@@ -3,6 +3,7 @@ package storetest
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -298,7 +299,7 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 		_, err = st.UpdateCompanionConnection(f.ctx, f.Workspace, implementOnly.ID, store.CompanionConnectionUpdate{AllowedStages: &both})
 		requireOK(t, err)
 		same := implementClaim
-		if _, err = ClaimWorkOrder(ctx, st, seats[0].ID, same); err == nil || errors.Is(err, store.ErrCompanionClaimRefused) {
+		if _, err = ClaimWorkOrder(ctx, st, seats[0].ID, same); err == nil || errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "self-review forbidden") {
 			t.Fatalf("the implementing session's review claim err=%v, want the self-review refusal", err)
 		}
 		reviewed, err := ClaimWorkOrder(ctx, st, seats[0].ID, companionClaim(implementOnly, ""))
@@ -433,10 +434,12 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 			if claimErr != nil && !errors.Is(claimErr, store.ErrCompanionClaimRefused) {
 				t.Fatalf("a claim beside a revocation err=%v", claimErr)
 			}
-			_, err := ClaimWorkOrder(ctx, st, order.ID, companionClaim(connection, ""))
-			if err == nil {
-				t.Fatal("a claim after the revocation was accepted")
-			}
+			// A fresh, otherwise claimable order is refused for the revoked
+			// connection, whatever the concurrent claim did.
+			fresh := newAggregateOrder(t, f.Fixture)
+			_, err := ClaimWorkOrder(ctx, st, fresh.ID, companionClaim(connection, ""))
+			requireRefused(t, fmt.Sprintf("attempt %d: a claim after the revocation", attempt), err)
+			requireQueued(t, "a refused claim after the revocation", fresh.ID)
 		}
 	})
 }
