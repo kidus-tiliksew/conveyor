@@ -23,6 +23,10 @@ var companionAdmittedRoutes = []string{
 // reply links, and the dashboard.
 var companionPublicRoutes = regexp.MustCompile(`^[A-Z]+ (/v1/version|/v1/github/webhook/\{workspace\}|/v1/sign-in/[a-z]+|/v1/reply/[a-z]+|/\.well-known/.*|/oauth/(register|token|revoke)|/|/\*|/assets/\*|/oauth/authorize|/healthz)$`)
 
+// companionRefusalExceptions are guarded routes whose guard refuses a
+// Companion token with a code other than 401 before any handler runs.
+var companionRefusalExceptions = map[string]bool{}
+
 // TestCompanionCapabilityCeilingAcrossRoutes walks every mounted route with
 // an active Companion token whose stored capabilities hold the whole
 // ceiling. Only the three Companion routes succeed; every other guarded
@@ -58,8 +62,11 @@ func TestCompanionCapabilityCeilingAcrossRoutes(t *testing.T) {
 			return "x"
 		})
 		path = strings.ReplaceAll(path, "*", "x")
+		// Every guard refuses the token as an unknown credential, so the
+		// answer is 401; a 404 could also mean the handler ran and found
+		// no row, so it does not count as a refusal.
 		response := h.do(token, method, path, `{}`)
-		if response.Code < 400 || response.Code == http.StatusInternalServerError {
+		if response.Code != http.StatusUnauthorized && !companionRefusalExceptions[route] {
 			t.Fatalf("a Companion token on %s answered %d: %s", route, response.Code, response.Body)
 		}
 		checked++

@@ -75,7 +75,8 @@ func (h *Hooks) OrdersCommitted(ctx context.Context, taskID string, orderIDs []s
 	if !h.enabled() || source == "" {
 		return
 	}
-	ctx = context.WithoutCancel(ctx)
+	ctx, cancel := AdvisoryContext(ctx)
+	defer cancel()
 	task, err := h.Store.GetTask(ctx, taskID)
 	if err != nil {
 		h.Emitter.logf("companion claimable not recorded: task=%s error_class=%s", taskID, errorClass(err))
@@ -115,14 +116,18 @@ func (h *Hooks) Watch(ctx context.Context, point, taskID string) (context.Contex
 	if !h.enabled() || taskID == "" || (point != PointGate && point != PointClock) {
 		return ctx, noop
 	}
-	read := context.WithoutCancel(ctx)
-	before, err := h.Store.GetTask(read, taskID)
+	beforeCtx, cancelBefore := AdvisoryContext(ctx)
+	defer cancelBefore()
+	before, err := h.Store.GetTask(beforeCtx, taskID)
 	if err != nil {
 		return ctx, noop
 	}
 	claimableBefore := map[string]bool{}
 	if point == PointClock {
-		orders, err := h.Store.ListTaskWorkOrders(read, taskID)
+		// The stored states, not the clock projection: a lapsed lease that
+		// a read already projects as queued becomes claimable only when the
+		// clock write persists it.
+		orders, err := h.Store.ListTaskWorkOrdersStored(beforeCtx, taskID)
 		if err != nil {
 			return ctx, noop
 		}
@@ -139,6 +144,8 @@ func (h *Hooks) Watch(ctx context.Context, point, taskID string) (context.Contex
 		if writeErr != nil {
 			return
 		}
+		read, cancel := AdvisoryContext(ctx)
+		defer cancel()
 		var committed []store.CommittedTaskEvent
 		for _, event := range collector.Events() {
 			if event.TaskID == taskID {

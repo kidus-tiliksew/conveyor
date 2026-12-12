@@ -64,6 +64,8 @@ func readCompanionObject(w http.ResponseWriter, r *http.Request) (map[string]jso
 }
 
 // requireCompanionFields refuses a member outside allowed.
+// The refusal names the fixed field "request", never the submitted member
+// name, so a value sent as a name is never echoed.
 func requireCompanionFields(object map[string]json.RawMessage, allowed ...string) error {
 	for name := range object {
 		known := false
@@ -71,10 +73,21 @@ func requireCompanionFields(object map[string]json.RawMessage, allowed ...string
 			known = known || candidate == name
 		}
 		if !known {
-			return &companions.FieldError{Field: name, Message: "the field is not part of this request"}
+			return &companions.FieldError{Field: "request", Message: "the request holds a field that is not part of it"}
 		}
 	}
 	return nil
+}
+
+// carriesCompanionSecret reports whether a PATCH answer returns a newly
+// minted signing secret, so it stays out of response compression.
+func carriesCompanionSecret(code int, _ http.Header, v any) bool {
+	body, ok := v.(map[string]any)
+	if !ok || code < 200 || code > 299 {
+		return false
+	}
+	_, secret := body["webhook_secret"]
+	return secret
 }
 
 func isJSONNull(raw json.RawMessage) bool { return string(bytes.TrimSpace(raw)) == "null" }

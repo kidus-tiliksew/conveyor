@@ -88,6 +88,17 @@ func WireEventOf(event store.CompanionEvent) WireEvent {
 	return WireEvent{EventID: event.EventID, Seq: event.Seq, EventType: event.EventType, WorkspaceID: event.WorkspaceID, OccurredAt: event.OccurredAt.UTC().Format(time.RFC3339Nano), Payload: payload}
 }
 
+// AdvisoryBudget bounds the post-commit work of one emission: the reads,
+// the event append, and the enqueues. It is independent of the triggering
+// request's cancellation.
+const AdvisoryBudget = 30 * time.Second
+
+// AdvisoryContext detaches ctx from its caller's cancellation and bounds it
+// by AdvisoryBudget.
+func AdvisoryContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), AdvisoryBudget)
+}
+
 // Emit records one wakeup event and enqueues its deliveries. A repeated
 // EventID is the same source occurrence: the store returns the stored event,
 // and Emit enqueues nothing again. It reports whether it recorded a new
@@ -96,7 +107,9 @@ func (e *Emitter) Emit(ctx context.Context, workspaceID string, input store.Comp
 	if e == nil || e.Store == nil || workspaceID == "" {
 		return false
 	}
-	ctx = store.WithWorkspace(store.WithActor(context.WithoutCancel(ctx), store.SystemActor(EventActor)), workspaceID)
+	ctx, cancel := AdvisoryContext(ctx)
+	defer cancel()
+	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor(EventActor)), workspaceID)
 	at := store.CompanionTime(e.now())
 	input.OccurredAt = at
 	event, err := e.Store.AppendCompanionEvent(ctx, workspaceID, input)

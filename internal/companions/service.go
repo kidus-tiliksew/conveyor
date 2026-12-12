@@ -3,6 +3,7 @@ package companions
 import (
 	"context"
 	"errors"
+	"log"
 	"slices"
 	"strings"
 	"time"
@@ -149,8 +150,11 @@ func connectionOf(connection store.CompanionConnection, ownerName string, agents
 		out.Status, out.RevokedAt = "revoked", &at
 		return out
 	}
-	if agents != nil {
-		out.Agents = agents
+	// Each nested agent carries the enclosing record's name, so one answer
+	// never shows two names for one connection.
+	for _, agent := range agents {
+		agent.CompanionName = connection.Name
+		out.Agents = append(out.Agents, agent)
 	}
 	return out
 }
@@ -305,10 +309,20 @@ func (s *Service) Create(ctx context.Context, operatorUserID, workspaceID string
 	return s.issued(ctx, operatorUserID, issued)
 }
 
+// issued builds the answer of a committed write. When the write minted a
+// one-time secret, a failed follow-up read of owner names or agents must not
+// discard it: the answer then carries the committed record with an empty
+// owner_display_name and no agents, and the failure goes to the log. A
+// write that minted no secret propagates the read error; repeating it is
+// safe.
 func (s *Service) issued(ctx context.Context, requesterUserID string, issued store.IssuedCompanionConnection) (Issued, error) {
 	connection, err := s.describe(ctx, requesterUserID, issued.CompanionConnection)
 	if err != nil {
-		return Issued{}, err
+		if issued.BearerToken == "" && issued.WebhookSecret == "" {
+			return Issued{}, err
+		}
+		log.Printf("companion answer read failed after a committed write: workspace=%s companion_id=%s error_class=%s", issued.WorkspaceID, issued.ID, errorClass(err))
+		connection = connectionOf(issued.CompanionConnection, "", nil)
 	}
 	return Issued{Connection: connection, BearerToken: issued.BearerToken, WebhookSecret: issued.WebhookSecret}, nil
 }

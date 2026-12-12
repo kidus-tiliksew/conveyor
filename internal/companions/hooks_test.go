@@ -17,7 +17,17 @@ type scriptedStore struct {
 	store.Backend
 	task    core.Task
 	orders  []core.WorkOrder
+	stored  []core.WorkOrder
 	readErr error
+}
+
+// ListTaskWorkOrdersStored answers the persisted states: stored when set,
+// otherwise the same orders the projected read answers.
+func (s *scriptedStore) ListTaskWorkOrdersStored(context.Context, string) ([]core.WorkOrder, error) {
+	if s.stored != nil {
+		return append([]core.WorkOrder(nil), s.stored...), s.readErr
+	}
+	return append([]core.WorkOrder(nil), s.orders...), s.readErr
 }
 
 func (s *scriptedStore) GetTask(context.Context, string) (core.Task, error) { return s.task, s.readErr }
@@ -150,10 +160,24 @@ func TestWatchGateAndClock(t *testing.T) {
 	if len(events) != 2 || events[1].EventID != ClaimableEventID("o-retry", "51") {
 		t.Fatalf("clock events = %+v", events)
 	}
+	// A lapsed lease that the projected read already shows as queued, with
+	// its execution deadline still ahead, becomes claimable when the clock
+	// write persists the expiry: the before read takes the stored state.
+	lapsed := queuedOrder("o-lapsed", "task-c", core.StageImplement)
+	lapsed.State, lapsed.LeaseExpiresAt, lapsed.ExecutionDeadline = core.WorkOrderClaimed, time.Now().Add(-time.Minute), time.Now().Add(time.Hour)
+	projected := queuedOrder("o-lapsed", "task-c", core.StageImplement)
+	scripted.stored = []core.WorkOrder{lapsed}
+	scripted.orders = []core.WorkOrder{projected}
+	write(PointClock, clockTask, clockTask, []core.WorkOrder{projected}, []core.Event{{TaskID: "task-c", ID: 61, JobID: "o-lapsed", Kind: "work_order.expired"}}, nil)
+	scripted.stored = nil
+	events = feed(t, f, connection.ID)
+	if len(events) != 3 || events[2].EventID != ClaimableEventID("o-lapsed", "61") {
+		t.Fatalf("an expired lease recorded %+v", events)
+	}
 	// The same committed source again records nothing new.
 	scripted.orders = []core.WorkOrder{backoff, untouched}
 	write(PointClock, clockTask, clockTask, []core.WorkOrder{due, untouchedNow}, []core.Event{{TaskID: "task-c", ID: 51, JobID: "o-retry", Kind: "work_order.retry_due"}}, nil)
-	if got := len(feed(t, f, connection.ID)); got != 2 {
+	if got := len(feed(t, f, connection.ID)); got != 3 {
 		t.Fatalf("a repeated source recorded %d events in total", got)
 	}
 }

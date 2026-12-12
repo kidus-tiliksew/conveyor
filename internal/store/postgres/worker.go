@@ -59,10 +59,12 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	now := time.Now().UTC()
 	expires := now.Add(lease)
 	var order core.WorkOrder
-	if current.CompanionID != "" {
+	if current.CompanionID != "" && current.State == core.WorkOrderClaimed {
 		// A Companion claim's lease is extended only after the stored claim
 		// attribution is admitted again in the same transaction
-		// (component-companions invariants 2 and 3).
+		// (component-companions invariants 2 and 3). A submitted or completed
+		// order takes the ordinary path, whose terminal acknowledgement below
+		// needs no live eligibility.
 		order, err = s.renewCompanionClaimTx(ctx, current, claim, expires, now)
 	} else {
 		row := s.boundary.QueryRow(ctx, `UPDATE work_orders SET lease_expires_at=CASE WHEN execution_deadline IS NULL THEN $1 ELSE LEAST($1,execution_deadline) END,updated_at=$2 WHERE workspace_id=$3 AND id=$4 AND worker_id=$5 AND claimant_id=$6 AND session_id=$7 AND state='claimed' AND lease_expires_at>$2 AND (execution_deadline IS NULL OR execution_deadline>$2) AND companion_id IS NULL RETURNING `+activityWorkOrderColumns, expires, now, workspace(ctx), workOrderID, claim.WorkerID, claim.ClaimantID, claim.SessionID)
@@ -495,6 +497,12 @@ func postgresRetryDelay(release core.WorkOrderRelease, retry int) time.Duration 
 func (s *Store) renewCompanionClaimTx(ctx context.Context, current core.WorkOrder, claim core.WorkOrderClaimIdentity, expires, now time.Time) (core.WorkOrder, error) {
 	var order core.WorkOrder
 	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		// The order row first, then the task row, in the order release
+		// takes them, so the two cannot wait on each other.
+		var locked string
+		if err := tx.QueryRow(ctx, `SELECT id FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), current.ID).Scan(&locked); err != nil {
+			return err
+		}
 		var assigneeUserID pgtype.Text
 		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspace(ctx), current.TaskID).Scan(&assigneeUserID); err != nil {
 			return err
@@ -506,6 +514,9 @@ func (s *Store) renewCompanionClaimTx(ctx context.Context, current core.WorkOrde
 		if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(workspace(ctx), current, assignee)); err != nil {
 			return err
 		}
+		// The checks can wait on locks, so the lease is judged at the time
+		// they finished: an expired lease or a passed deadline matches no row.
+		now = time.Now().UTC()
 		row := tx.QueryRow(ctx, `UPDATE work_orders SET lease_expires_at=CASE WHEN execution_deadline IS NULL THEN $1 ELSE LEAST($1,execution_deadline) END,updated_at=$2 WHERE workspace_id=$3 AND id=$4 AND worker_id=$5 AND claimant_id=$6 AND session_id=$7 AND state='claimed' AND lease_expires_at>$2 AND (execution_deadline IS NULL OR execution_deadline>$2) AND companion_id=$8 RETURNING `+activityWorkOrderColumns, expires, now, workspace(ctx), current.ID, claim.WorkerID, claim.ClaimantID, claim.SessionID, current.CompanionID)
 		var scanErr error
 		order, scanErr = scanWorkOrder(row)

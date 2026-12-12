@@ -2898,6 +2898,15 @@ func companionClaimCheckTx(ctx context.Context, tx pgx.Tx, subject store.Compani
 		if summaryErr != nil {
 			return summaryErr
 		}
+		// Lock the owner's account and binding rows, so a deactivation or
+		// demotion commits either before this read or after the claim. No
+		// such write takes a task or work-order lock, so no lock cycle opens.
+		if _, lockErr := tx.Exec(ctx, `SELECT 1 FROM users WHERE id=$1 FOR SHARE`, record.OwnerUserID); lockErr != nil {
+			return lockErr
+		}
+		if _, lockErr := tx.Exec(ctx, `SELECT 1 FROM workspace_role_bindings WHERE workspace_id=$1 AND user_id=$2 FOR SHARE`, subject.WorkspaceID, record.OwnerUserID); lockErr != nil {
+			return lockErr
+		}
 		eligible, ownerErr := companionOwnerEligible(ctx, tx, subject.WorkspaceID, record.OwnerUserID)
 		if ownerErr != nil {
 			return ownerErr

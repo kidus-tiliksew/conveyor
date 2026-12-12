@@ -269,7 +269,7 @@ func TestCompanionRequestValidation(t *testing.T) {
 		{`{`, "invalid_request", "", http.StatusBadRequest},
 		{`[]`, "invalid_request", "", http.StatusBadRequest},
 		{`{"name":"A"} {}`, "invalid_request", "", http.StatusBadRequest},
-		{`{"name":"A","extra":true}`, "validation_failed", "extra", http.StatusUnprocessableEntity},
+		{`{"name":"A","cv_cmp_secret_name":true}`, "validation_failed", "request", http.StatusUnprocessableEntity},
 		{`{}`, "validation_failed", "name", http.StatusUnprocessableEntity},
 		{`{"name":5}`, "validation_failed", "name", http.StatusUnprocessableEntity},
 		{`{"name":"A","capabilities":["operate_gates"]}`, "validation_failed", "capabilities", http.StatusUnprocessableEntity},
@@ -311,5 +311,36 @@ func TestCompanionRequestValidation(t *testing.T) {
 	id := listed[0].ID
 	for _, body := range []string{`{}`, `{"capabilities":null}`, `{"token_hash":"x"}`, `{"name":null}`} {
 		h.wantError(http.StatusUnprocessableEntity, "validation_failed", h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+id, body)
+	}
+}
+
+// TestCompanionSecretAnswersStayUncompressed proves that every answer that
+// issues a bearer token or a signing secret stays out of response
+// compression, also when the client accepts gzip, while an ordinary answer
+// keeps it negotiable.
+func TestCompanionSecretAnswersStayUncompressed(t *testing.T) {
+	h := newCompanionHarness(t)
+	gzipDo := func(method, path, body string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer "+h.operator())
+		request.Header.Set("Accept-Encoding", "gzip")
+		response := httptest.NewRecorder()
+		h.handler.ServeHTTP(response, request)
+		return response
+	}
+	created := gzipDo(http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"`+strings.Repeat("Padded name ", 9)+`"}`)
+	var body map[string]any
+	if created.Code != http.StatusCreated || created.Header().Get("Content-Encoding") != "" || json.Unmarshal(created.Body.Bytes(), &body) != nil {
+		t.Fatalf("create status=%d encoding=%q", created.Code, created.Header().Get("Content-Encoding"))
+	}
+	id := body["companion"].(map[string]any)["id"].(string)
+	for _, c := range []struct{ method, path, body string }{
+		{http.MethodPost, "/v1/workspaces/alpha/companions/" + id + "/rotate-token", ""},
+		{http.MethodPatch, "/v1/workspaces/alpha/companions/" + id, `{"webhook_url":"https://hooks.example.test/` + strings.Repeat("p", 900) + `"}`},
+		{http.MethodPost, "/v1/workspaces/alpha/companions/" + id + "/rotate-webhook-secret", ""},
+	} {
+		if response := gzipDo(c.method, c.path, c.body); response.Code != http.StatusOK || response.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("%s %s status=%d encoding=%q", c.method, c.path, response.Code, response.Header().Get("Content-Encoding"))
+		}
 	}
 }

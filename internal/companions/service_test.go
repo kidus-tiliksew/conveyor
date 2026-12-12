@@ -253,3 +253,23 @@ func TestServiceReadsPropagateErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestServiceKeepsSecretsWhenAnswerReadFails proves that a committed write
+// that minted a one-time secret still returns it when the follow-up owner
+// read fails, and that a write without a secret propagates the failure.
+func TestServiceKeepsSecretsWhenAnswerReadFails(t *testing.T) {
+	f := newFixture(t)
+	service := &Service{Store: f.st, Members: failingMembers{}}
+	issued, err := service.Create(f.opCtx, f.operator, "alpha", CreateInput{Name: "Kept", WebhookURL: "https://hooks.example.test/k"})
+	if err != nil || issued.BearerToken == "" || issued.WebhookSecret == "" || issued.Connection.ID == "" || issued.Connection.Agents == nil {
+		t.Fatalf("create = %+v err=%v", issued, err)
+	}
+	rotated, err := service.RotateToken(f.opCtx, f.operator, "alpha", issued.Connection.ID)
+	if err != nil || rotated.BearerToken == "" {
+		t.Fatalf("rotation = %+v err=%v", rotated, err)
+	}
+	name := "Renamed"
+	if _, err := service.Update(f.opCtx, f.operator, "alpha", issued.Connection.ID, UpdateInput{Name: &name}); !errors.Is(err, errBackend) {
+		t.Fatalf("an update without a secret err=%v", err)
+	}
+}

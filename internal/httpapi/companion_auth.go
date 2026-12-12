@@ -36,8 +36,10 @@ func companionFromContext(ctx context.Context) (store.CompanionConnection, bool)
 // companionBearer returns the presented bearer value when it has the
 // Companion token form.
 func companionBearer(r *http.Request) (string, bool) {
-	provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || !companions.IsToken(provided) {
+	// The authentication scheme is case-insensitive (RFC 9110 section
+	// 11.1); the token bytes are kept as sent.
+	scheme, provided, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+	if !ok || !strings.EqualFold(scheme, "Bearer") || !companions.IsToken(provided) {
 		return "", false
 	}
 	return provided, true

@@ -3,7 +3,9 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -91,12 +93,36 @@ func TestCompanionRosterAndAgents(t *testing.T) {
 	if err := json.Unmarshal(h.do(h.operator(), http.MethodGet, "/v1/workspaces/alpha/companions", "").Body.Bytes(), &listed); err != nil {
 		t.Fatal(err)
 	}
+	seen := map[string]bool{}
 	for _, connection := range listed["companions"] {
+		seen[connection["name"].(string)] = true
 		if connection["name"] == "First" && len(connection["agents"].([]any)) != 0 {
 			t.Fatalf("a revoked connection lists agents: %v", connection)
 		}
 		if connection["name"] == "Second" && len(connection["agents"].([]any)) != 1 {
 			t.Fatalf("an active connection's agents = %v", connection["agents"])
 		}
+	}
+	if !seen["First"] || !seen["Second"] {
+		t.Fatalf("the list dropped a connection: %v", seen)
+	}
+	// A roster over 200 agents is refused before it is stored; a lowercase
+	// Bearer scheme is accepted.
+	var over strings.Builder
+	over.WriteString(`{"agents":[`)
+	for i := range 201 {
+		if i > 0 {
+			over.WriteString(",")
+		}
+		over.WriteString(`{"handle":"h` + strconv.Itoa(i) + `","display_name":"H","role_summary":"","is_admin":false}`)
+	}
+	over.WriteString(`]}`)
+	h.wantError(http.StatusUnprocessableEntity, "validation_failed", secondToken, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", over.String())
+	request := httptest.NewRequest(http.MethodGet, "/v1/workspaces/alpha/companions/agents", nil)
+	request.Header.Set("Authorization", "bearer "+secondToken)
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"beta"`) {
+		t.Fatalf("a lowercase scheme status=%d body=%s", response.Code, response.Body)
 	}
 }

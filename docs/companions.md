@@ -60,8 +60,13 @@ order serializes as before.
   Refusals written by the existing workspace guards keep their own bodies;
   the concealed-workspace answer is
   `{"error":"workspace_not_found","message":"workspace not found"}`.
-- An unknown request field is 422 `validation_failed`. Invalid JSON is 400
+- An unknown request field is 422 `validation_failed` on the field
+  `request`; the answer never repeats the unknown name. Invalid JSON is 400
   `invalid_request`.
+- Answers that carry a bearer token or a signing secret are never
+  compressed. If a follow-up read fails after such a write commits, the
+  answer still returns the secret, with an empty `owner_display_name` and no
+  `agents`.
 - Timestamps are RFC3339 UTC strings. An absent optional value is `null`.
   Arrays are always arrays.
 - Limits: a name holds 1 to 120 characters after surrounding whitespace is
@@ -137,7 +142,9 @@ in ascending `seq` order. An absent `after` starts at the beginning.
 `next_cursor` is the `seq` of the last event returned, or the request cursor
 for an empty page. `limit` defaults to 50 and is capped at 200. A malformed
 cursor, or one beyond the workspace's last event, is 400 `invalid_cursor`. A
-`limit` that is not a positive whole number is 422 `validation_failed`.
+`limit` that is not a positive whole number is 422 `validation_failed`; a
+larger number is capped at 200. A query that does not decode is refused the
+same way, never read as a missing parameter.
 
 Common refusals on these routes: 401 `unauthorized` for no credential, a
 refused token, or a credential the route does not admit; 404

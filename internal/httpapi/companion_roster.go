@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 
@@ -51,12 +52,9 @@ func readCompanionRoster(w http.ResponseWriter, r *http.Request) ([]store.Compan
 	if !ok {
 		return nil, &companions.FieldError{Field: "agents", Message: "agents is required"}
 	}
-	var entries []map[string]json.RawMessage
-	if isJSONNull(raw) || json.Unmarshal(raw, &entries) != nil {
-		return nil, &companions.FieldError{Field: "agents", Message: "agents must be an array of objects"}
-	}
-	if len(entries) > store.CompanionRosterMaxAgents {
-		return nil, &companions.FieldError{Field: "agents", Message: "a roster holds at most 200 agents"}
+	entries, err := readCompanionRosterEntries(raw)
+	if err != nil {
+		return nil, err
 	}
 	agents := make([]store.CompanionAgentInput, 0, len(entries))
 	for _, entry := range entries {
@@ -90,4 +88,31 @@ func readCompanionRoster(w http.ResponseWriter, r *http.Request) ([]store.Compan
 		agents = append(agents, agent)
 	}
 	return agents, nil
+}
+
+// readCompanionRosterEntries decodes the agents array one element at a
+// time and refuses the 201st element before it decodes it, so an oversized
+// roster costs no map per element.
+func readCompanionRosterEntries(raw json.RawMessage) ([]map[string]json.RawMessage, error) {
+	notArray := &companions.FieldError{Field: "agents", Message: "agents must be an array of objects"}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	token, err := decoder.Token()
+	if delim, ok := token.(json.Delim); err != nil || !ok || delim != '[' {
+		return nil, notArray
+	}
+	entries := []map[string]json.RawMessage{}
+	for decoder.More() {
+		if len(entries) == store.CompanionRosterMaxAgents {
+			return nil, &companions.FieldError{Field: "agents", Message: "a roster holds at most 200 agents"}
+		}
+		var entry map[string]json.RawMessage
+		if err := decoder.Decode(&entry); err != nil {
+			return nil, notArray
+		}
+		entries = append(entries, entry)
+	}
+	if _, err := decoder.Token(); err != nil {
+		return nil, notArray
+	}
+	return entries, nil
 }

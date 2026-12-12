@@ -63,6 +63,12 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 				if err = companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(documentWorkspace(ctx), o, task.Assignee)); err != nil {
 					return err
 				}
+				// The Companion lock can wait, so the lease is judged again
+				// at the time the checks finished.
+				now = time.Now().UTC()
+				if !claimAlive(o, c, now) {
+					return store.ErrWorkOrderClaimLost
+				}
 			}
 			expires := now.Add(duration).Truncate(time.Microsecond)
 			if !o.ExecutionDeadline.IsZero() && expires.After(o.ExecutionDeadline) {

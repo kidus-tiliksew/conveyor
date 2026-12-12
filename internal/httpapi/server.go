@@ -3441,6 +3441,12 @@ var apiCodingRules = map[string]apiCodingRule{
 	"POST /v1/sign-in/password":                                     {freshSecret: setsSessionCookie},
 	"GET /v1/workspaces/{workspace_id}/github-app":                  {freshSecret: carriesInstallationURL},
 	"POST /v1/oauth/authorize":                                      {freshSecret: carriesAuthorizationCode},
+	// Companion answers that issue a bearer token or a signing secret
+	// (component-companions invariant 4).
+	"POST /v1/workspaces/{workspace_id}/companions":                                     {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/companions/{companionID}/rotate-token":          {freshSecret: successAnswer},
+	"POST /v1/workspaces/{workspace_id}/companions/{companionID}/rotate-webhook-secret": {freshSecret: successAnswer},
+	"PATCH /v1/workspaces/{workspace_id}/companions/{companionID}":                      {freshSecret: carriesCompanionSecret},
 }
 
 func successAnswer(code int, _ http.Header, _ any) bool {
