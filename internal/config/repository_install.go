@@ -3,15 +3,16 @@ package config
 // InstallSwitch supplies an explicit repository installation choice.
 func InstallSwitch(enabled bool) *bool { return &enabled }
 
-// InstallEnabled defaults new registration writes to on (req-repository-onboarding AC-3.1).
-func (r Repo) InstallEnabled() bool { return r.InstallConveyor == nil || *r.InstallConveyor }
+// InstallEnabled reports the write-time opt-in. An omitted or null value
+// requests no install task (req-repository-onboarding AC-3.1; DEC-168(1)).
+func (r Repo) InstallEnabled() bool { return r.InstallConveyor != nil && *r.InstallConveyor }
 
-// StoredRepositoryDefaults keeps legacy configuration reads off. A new write
-// must resolve its default before persisting the document.
+// StoredRepositoryDefaults clears every repository's install opt-in in
+// place. The opt-in is never persisted or read back, so a legacy stored true
+// or false is dropped on every stored decode (component-http-api invariant
+// 31).
 func StoredRepositoryDefaults(repos []Repo) {
 	for i := range repos {
-		if repos[i].InstallConveyor == nil {
-			repos[i].InstallConveyor = InstallSwitch(false)
-		}
+		repos[i].InstallConveyor = nil
 	}
 }

@@ -28,7 +28,7 @@ func contextualWorkspaceDocument() config.WorkspaceDocument {
 		StageTimeouts: map[string]string{"spec": "30m", "implement": "2h", "review": "1h"},
 		Review:        config.ReviewPanel{Seats: []config.ReviewSeat{{}, {}}},
 		Execution:     config.ExecutionPolicy{DefaultMode: "manual", DefaultPlanState: "needed", MergeApproval: true, ImplementConcurrency: 1, ReviewConcurrency: 2},
-		Repos:         []config.Repo{{Name: "conveyor", URL: "https://example.com/conveyor", Base: "main", InstallConveyor: config.InstallSwitch(false)}},
+		Repos:         []config.Repo{{Name: "conveyor", URL: "https://example.com/conveyor", Base: "main"}},
 	}
 }
 
@@ -212,7 +212,7 @@ func TestWorkspaceConfigPUTRefusalNamesFieldAndHoldsNoValue(t *testing.T) {
 		document := contextualWorkspaceDocument()
 		document.Repos = nil
 		for _, name := range names {
-			document.Repos = append(document.Repos, config.Repo{Name: name, URL: "https://example.com/fixture", Base: "main", InstallConveyor: config.InstallSwitch(false)})
+			document.Repos = append(document.Repos, config.Repo{Name: name, URL: "https://example.com/fixture", Base: "main"})
 		}
 		return document
 	}
@@ -883,6 +883,39 @@ func TestWorkspaceConfigProgressReportIntervalRoundTripAndRefusal(t *testing.T) 
 		version++
 		if got := read(); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"progress_report_interval":"`+value+`"`) {
 			t.Fatalf("%q: GET status=%d body=%s", value, got.Code, got.Body)
+		}
+	}
+}
+
+// A configuration read never emits install_conveyor, even when the stored
+// document an earlier release wrote carries a legacy true and the read skips
+// normalization, and it still attaches the latest install task
+// (component-http-api invariant 31; req-repository-onboarding AC-3.7).
+func TestWorkspaceConfigReadOmitsLegacyInstallOptIn(t *testing.T) {
+	for _, deployment := range []*config.Config{nil, {Workspace: "demo", Database: config.Database{Backend: "memory"}}} {
+		document := contextualWorkspaceDocument()
+		document.Repos = []config.Repo{
+			{Name: "conveyor", URL: "https://example.com/conveyor", Base: "main", InstallConveyor: config.InstallSwitch(true)},
+			{Name: "second", URL: "https://example.com/second", Base: "main", InstallConveyor: config.InstallSwitch(false)},
+		}
+		backend := &fakeWorkspaceConfigStore{record: config.VersionedDocument{Document: document, Version: 4}}
+		server := NewServer(store.NewMemory())
+		server.Deployment, server.ConfigStore = deployment, backend
+		ctx := store.WithActor(store.WithWorkspace(t.Context(), "demo"), store.SystemActor())
+		task := core.Task{ID: "install-1", Workspace: "demo", Repo: "conveyor", Source: core.RepositoryRegistrationSource, RepositoryInstallAttempt: 1, IntakeKey: store.RepositoryInstallKey("demo", "conveyor", 1), Title: "Install Conveyor", Branch: "conveyor/task-install-1", BaseBranch: "main", State: core.TaskQueued}
+		if err := server.Store.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		server.getWorkspaceConfig(w, httptest.NewRequest(http.MethodGet, "/v1/workspace/config", nil).WithContext(ctx))
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "install_conveyor") {
+			t.Fatalf("deployment=%v read=%d %s", deployment != nil, w.Code, w.Body)
+		}
+		if !strings.Contains(w.Body.String(), `"install_task":{"id":"install-1","state":"queued"}`) || w.Header().Get("ETag") != `"4"` {
+			t.Fatalf("deployment=%v read lost the install task or version: %s", deployment != nil, w.Body)
+		}
+		if backend.record.Document.Repos[0].InstallConveyor == nil || !*backend.record.Document.Repos[0].InstallConveyor {
+			t.Fatal("the read changed the stored value")
 		}
 	}
 }

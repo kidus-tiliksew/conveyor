@@ -30,7 +30,10 @@ type InstallTask struct {
 }
 
 type Repo struct {
-	InstallConveyor *bool        `yaml:"install_conveyor" json:"install_conveyor"`
+	// InstallConveyor is a write-time opt-in on a registration write. It is
+	// never persisted or emitted on a read; legacy stored values still decode
+	// (req-repository-onboarding AC-3.1; component-http-api invariant 31).
+	InstallConveyor *bool        `yaml:"install_conveyor,omitempty" json:"install_conveyor,omitempty"`
 	InstallTask     *InstallTask `yaml:"-" json:"install_task,omitempty"`
 	Name            string       `yaml:"name" json:"name"`
 	URL             string       `yaml:"url" json:"url"`
@@ -1877,6 +1880,10 @@ func (c *Config) WorkspaceDocument() WorkspaceDocument {
 // data (req-execution-configuration REQ-7/REQ-8; DEC-56).
 func (c *Config) PolicyDocument() WorkspaceDocument {
 	document := c.WorkspaceDocument()
+	// WorkspaceDocument copies the repositories, so clearing the install
+	// opt-in here leaves the source configuration unchanged.
+	document.Repos = append([]Repo(nil), document.Repos...)
+	StoredRepositoryDefaults(document.Repos)
 	document.ExecutionSettings = nil
 	document.Routing = Routing{}
 	document.PlanningModels = nil
@@ -2049,10 +2056,6 @@ func MarshalWorkspaceDocument(c *Config) ([]byte, error) {
 // workspace marshal remains available to client-local execution setup files.
 func MarshalPolicyDocument(c *Config) ([]byte, error) {
 	document := c.PolicyDocument()
-	document.Repos = append([]Repo(nil), document.Repos...)
-	for i := range document.Repos {
-		document.Repos[i].InstallConveyor = InstallSwitch(document.Repos[i].InstallEnabled())
-	}
 	data, err := yaml.Marshal(document)
 	if err != nil {
 		return nil, fmt.Errorf("marshal workspace policy: %w", err)
