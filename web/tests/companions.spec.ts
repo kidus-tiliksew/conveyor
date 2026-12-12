@@ -90,6 +90,7 @@ interface Server {
   role: string
   capabilities?: string[]
   identityFails: boolean
+  membersFail?: boolean
   requests: Recorded[]
   unexpected: string[]
   identityReads: number
@@ -159,6 +160,8 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
         ),
       })
     }
+    if (method === 'GET' && path === `/v1/workspaces/${workspace}/members` && server.membersFail)
+      return route.fulfill({ status: 500, body: 'internal server error' })
     if (method === 'GET' && path in shell) return route.fulfill({ json: shell[path] })
     if (path.startsWith(companionsPath)) {
       const override = await server.reply?.(recorded)
@@ -485,7 +488,9 @@ test('edits fields and the owner and sends only the changed fields', async ({ pa
     webhook_url: 'https://hooks.example.test/a',
     webhook_configured: true,
   })
-  const server = await mockServer(page, { connections: [plain, hooked] })
+  // A stored name that String.prototype.trim would change (U+FEFF).
+  const bom = connection('cmp_bom', '\uFEFFBom bot')
+  const server = await mockServer(page, { connections: [plain, hooked, bom] })
   await openWorkspace(page)
   const form = page.getByRole('form', { name: /^Edit / })
 
@@ -508,16 +513,19 @@ test('edits fields and the owner and sends only the changed fields', async ({ pa
   await expect(form.locator('[data-field-error]')).toHaveText('Remove the user name and password from the address.')
   await form.getByLabel('Name').fill('Hooked bot')
   await form.getByLabel('Webhook address').fill('')
+  // The server decides whether a name is taken: the list can be out of date.
+  server.reply = (request) =>
+    request.method === 'PATCH' ? { status: 409, json: { error: 'name_conflict', message: 'x' } } : undefined
   await form.getByRole('button', { name: 'Save changes' }).click()
   await expect(form.locator('[data-field-error]')).toContainText('Another connection in this workspace has this name.')
-  expect(companionRequests(server, 'PATCH')).toEqual([])
+  expect(companionRequests(server, 'PATCH').map((request) => request.body)).toEqual([{ name: 'Hooked bot' }])
+  server.reply = undefined
   await form.getByRole('button', { name: 'Cancel' }).click()
 
   const cases = [
     {
       name: 'first webhook address adds a one-time secret',
       id: 'cmp_plain',
-      label: 'Plain bot',
       edit: async () => {
         await form.getByLabel('Name').fill('Plain bot 2')
         await form.getByRole('checkbox', { name: /Request changes/ }).check()
@@ -536,7 +544,6 @@ test('edits fields and the owner and sends only the changed fields', async ({ pa
     {
       name: 'a new address keeps the secret',
       id: 'cmp_hooked',
-      label: 'Hooked bot',
       edit: () => form.getByLabel('Webhook address').fill('https://hooks.example.test/b'),
       payload: { webhook_url: 'https://hooks.example.test/b' },
       secret: false,
@@ -545,16 +552,37 @@ test('edits fields and the owner and sends only the changed fields', async ({ pa
     {
       name: 'an empty address removes it',
       id: 'cmp_hooked',
-      label: 'Hooked bot',
       edit: () => form.getByLabel('Webhook address').fill(''),
       payload: { webhook_url: null },
       secret: false,
       after: 'Not set',
     },
+    {
+      name: 'an untouched name is not sent',
+      id: 'cmp_bom',
+      edit: () => form.getByRole('checkbox', { name: /Claim work orders/ }).check(),
+      payload: { capabilities: ['forum_participate', 'claim_work'] },
+      secret: false,
+      after: 'claim_work',
+    },
+    {
+      name: 'a pending owner that the operator read no longer confirms goes back',
+      id: 'cmp_bom',
+      edit: async () => {
+        await form.getByLabel('Owner').selectOption('usr_second')
+        server.membersFail = true
+        await invalidate(page, ['workspace-members', workspace])
+        await expect(form.locator('[data-owner-picker-failed]')).toContainText('The owner stays Ada Operator.')
+        await form.getByRole('checkbox', { name: /Claim work orders/ }).uncheck()
+      },
+      payload: { capabilities: ['forum_participate'] },
+      secret: false,
+      after: 'Owner: Ada Operator',
+    },
   ]
   for (const entry of cases) {
     await row(page, entry.id)
-      .getByRole('button', { name: `Edit ${entry.label}` })
+      .getByRole('button', { name: /^Edit / })
       .click()
     await entry.edit()
     await form.getByRole('button', { name: 'Save changes' }).click()
@@ -750,6 +778,18 @@ test('tells an empty list, a failed read, a failed roster, and an old list apart
   server.reply = undefined
   await card(page).getByRole('button', { name: 'Refresh companion connections' }).click()
   await expect(card(page).getByRole('alert')).toHaveCount(0)
+
+  // A failed roster refresh keeps the last roster that a read returned, with
+  // its own warning, not the older roster in the list record.
+  server.agents = [agent(bot, 'fresh')]
+  await card(page).getByRole('button', { name: 'Refresh companion connections' }).click()
+  await expect(row(page, 'cmp_bot').locator('[data-companion-agents]')).toHaveText('@fresh')
+  server.reply = (request) =>
+    request.method === 'GET' && request.path === `${companionsPath}/agents` ? { status: 500, body: 'x' } : undefined
+  await card(page).getByRole('button', { name: 'Refresh companion connections' }).click()
+  await expect(page.locator('[data-roster-warning]')).toBeVisible()
+  await expect(row(page, 'cmp_bot').locator('[data-companion-agents]')).toHaveText('@fresh')
+  server.reply = undefined
   expect(server.unexpected).toEqual([])
 })
 
@@ -947,6 +987,24 @@ test('shows each refusal and each unanswered request in place and keeps the draf
     await expect(card(page)).toHaveCount(0)
     await expect.poll(() => server.identityReads).toBeGreaterThan(reads)
   }
+
+  // A refused list read hides the card once. When the capability goes and
+  // comes back, the old refusal in the cache does not hide it again.
+  server.reply = undefined
+  await page.goto('/w/demo/workspace')
+  await expect(row(page, 'cmp_bot')).toBeVisible()
+  server.reply = (request) =>
+    request.method === 'GET' && request.path === companionsPath ? { status: 401, body: 'unauthorized' } : undefined
+  await card(page).getByRole('button', { name: 'Refresh companion connections' }).click()
+  await expect(card(page)).toHaveCount(0)
+  server.role = 'viewer'
+  await invalidate(page, ['caller-identity', workspace])
+  await expect(page.getByRole('tab', { name: 'General' })).toHaveCount(0)
+  server.role = 'operator'
+  server.reply = undefined
+  await invalidate(page, ['caller-identity', workspace])
+  await expect(row(page, 'cmp_bot')).toBeVisible()
+  await expect(card(page).getByRole('alert')).toHaveCount(0)
   expect(server.unexpected).toEqual([])
 })
 
@@ -963,7 +1021,9 @@ test('keeps a shown secret through list reads and never shows it after Done, Esc
   ]
   for (const entry of dismissals) {
     await row(page, 'cmp_bot').getByRole('button', { name: 'Rotate token of Bot' }).click()
+    const answered = page.waitForResponse((response) => response.url().endsWith('/rotate-token'))
     await page.getByRole('dialog').getByRole('button', { name: 'Rotate token' }).click()
+    await answered
     const value = server.issued.at(-1) as string
     const shown = secretDialog(page).locator('[data-secret-value="Bearer token"]')
     await expect(shown).toHaveText(value)
@@ -1045,6 +1105,8 @@ test('a route change asks first, and a lost capability keeps only the secret alr
   await leave.getByRole('button', { name: 'Leave and erase the values' }).click()
   await expect(page).toHaveURL(/from=start/)
   await expect(secretDialog(page)).toHaveCount(0)
+  // The page scroll lock ends with the dialog.
+  expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden')
 
   // A route change during a request waits for the answer, then asks.
   await page.getByRole('link', { name: 'Workspace' }).click()
@@ -1069,9 +1131,10 @@ test('a route change asks first, and a lost capability keeps only the secret alr
   await expect(page.getByRole('dialog').getByRole('button', { name: 'Rotating' })).toBeVisible()
   await expect(leave).toHaveCount(0)
   release()
-  await expect(secretDialog(page)).toBeVisible()
+  await expect(leave).toBeVisible()
   await leave.getByRole('button', { name: 'Leave and erase the values' }).click()
   await expect(page).toHaveURL(/from=start/)
+  expect(await page.evaluate(() => document.body.style.overflow)).not.toBe('hidden')
   server.reply = undefined
 
   // For every origin, a lost capability or a failed identity read hides the
@@ -1179,7 +1242,9 @@ test('the built dashboard renders the card and creates a connection', { tag: '@b
   await expect(row(page, 'cmp_bot')).toContainText('Bot')
   await page.getByRole('button', { name: 'Add connection' }).click()
   await page.getByLabel('Name').fill('Built bot')
+  const answered = page.waitForResponse((response) => response.request().method() === 'POST')
   await page.getByRole('form').getByRole('button', { name: 'Add connection' }).click()
+  await answered
   await expect(secretDialog(page).locator('[data-secret-value="Bearer token"]')).toHaveText(
     server.issued.at(-1) as string,
   )
@@ -1208,6 +1273,7 @@ test.describe('visual check', () => {
   }
 
   test('companions card, dialogs, refusals, and secret display', async ({ page }) => {
+    test.setTimeout(180_000)
     const bot = connection('cmp_bot', 'Release bot', {
       capabilities: ['forum_participate', 'claim_work'],
       allowed_stages: ['implement', 'review'],
@@ -1234,7 +1300,13 @@ test.describe('visual check', () => {
       [1280, 800],
     ]) {
       await page.setViewportSize({ width, height })
-      await page.goto('/w/demo/workspace')
+      // An entry before the page, so a step back is a route change.
+      await page.goto('/w/demo/workspace?from=visual')
+      await expect(card(page)).toBeVisible()
+      const menu = page.getByRole('button', { name: 'Open navigation' })
+      if (await menu.isVisible()) await menu.click()
+      await page.getByRole('link', { name: 'Workspace' }).click()
+      await expect(page).toHaveURL(/\/w\/demo\/workspace$/)
       await expect(card(page)).toBeVisible()
       if (height !== 480) {
         await card(page)
@@ -1281,6 +1353,11 @@ test.describe('visual check', () => {
       await page.getByRole('form').getByRole('button', { name: 'Add connection' }).click()
       await expect(secretDialog(page)).toBeVisible()
       await capture(page, 'secret-create', width, height)
+      await page.evaluate(() => history.back())
+      const leave = page.getByRole('dialog', { name: 'Leave this page' })
+      await expect(leave).toBeVisible()
+      await capture(page, 'secret-leave', width, height)
+      await leave.getByRole('button', { name: 'Stay on this page' }).click()
       await secretDialog(page).getByRole('button', { name: 'Done' }).click()
     }
     expect(server.unexpected).toEqual([])

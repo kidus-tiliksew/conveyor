@@ -59,47 +59,62 @@ function SecretValue({ label, value }: { label: string; value: string }) {
   )
 }
 
-function SecretDialog({ secret, onDone }: { secret: SecretState; onDone: () => void }) {
+// One dialog holds both views: the values and, on a route change, the
+// leave question. One dialog owns the page scroll lock, so the lock ends
+// when the values are erased and the navigation goes on.
+function SecretDialog({
+  secret,
+  leaving,
+  onDone,
+  onStay,
+}: {
+  secret: SecretState
+  leaving: boolean
+  onDone: () => void
+  onStay: () => void
+}) {
   return (
-    // Escape and a click outside the panel are an explicit dismissal.
-    <Dialog label={`One-time values of ${secret.name}`} onClose={onDone} className="w-[calc(100vw-2rem)] max-w-lg">
-      <div className="space-y-4 p-4" data-secret-dialog={secret.origin}>
-        <h2 className="break-words text-base font-medium text-foreground">
-          Copy the values for <span className="break-all">{secret.name}</span>
-        </h2>
-        <p className="text-sm text-muted">
-          {originText[secret.origin]} Conveyor shows these values one time only. After you close this dialog, you cannot
-          see them again. To get a new value, rotate it.
-        </p>
-        {secret.values.bearer_token && <SecretValue label="Bearer token" value={secret.values.bearer_token} />}
-        {secret.values.webhook_secret && (
-          <SecretValue label="Webhook signing secret" value={secret.values.webhook_secret} />
-        )}
-        <div className="flex justify-end">
-          <Button onClick={onDone}>Done</Button>
+    // Escape and a click outside the panel are an explicit dismissal. On the
+    // leave question they mean Stay.
+    <Dialog
+      label={leaving ? 'Leave this page' : `One-time values of ${secret.name}`}
+      onClose={leaving ? onStay : onDone}
+      className="w-[calc(100vw-2rem)] max-w-lg"
+    >
+      {leaving ? (
+        <div className="space-y-3 p-4" data-secret-leave>
+          <h2 className="text-base font-medium text-foreground">Leave this page?</h2>
+          <p className="text-sm text-muted">
+            The one-time values are still on the screen. If you leave, Conveyor erases them and cannot show them again.
+          </p>
+          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+            <Button variant="ghost" onClick={onStay}>
+              Stay on this page
+            </Button>
+            {/* Leave erases the values. The page then lets the navigation go on. */}
+            <Button variant="danger" onClick={onDone}>
+              Leave and erase the values
+            </Button>
+          </div>
         </div>
-      </div>
-    </Dialog>
-  )
-}
-
-function LeaveDialog({ onStay, onLeave }: { onStay: () => void; onLeave: () => void }) {
-  return (
-    <Dialog label="Leave this page" onClose={onStay} className="w-[calc(100vw-2rem)] max-w-md">
-      <div className="space-y-3 p-4">
-        <h2 className="text-base font-medium text-foreground">Leave this page?</h2>
-        <p className="text-sm text-muted">
-          The one-time values are still on the screen. If you leave, Conveyor erases them and cannot show them again.
-        </p>
-        <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-          <Button variant="ghost" onClick={onStay}>
-            Stay on this page
-          </Button>
-          <Button variant="danger" onClick={onLeave}>
-            Leave and erase the values
-          </Button>
+      ) : (
+        <div className="space-y-4 p-4" data-secret-dialog={secret.origin}>
+          <h2 className="break-words text-base font-medium text-foreground">
+            Copy the values for <span className="break-all">{secret.name}</span>
+          </h2>
+          <p className="text-sm text-muted">
+            {originText[secret.origin]} Conveyor shows these values one time only. After you close this dialog, you
+            cannot see them again. To get a new value, rotate it.
+          </p>
+          {secret.values.bearer_token && <SecretValue label="Bearer token" value={secret.values.bearer_token} />}
+          {secret.values.webhook_secret && (
+            <SecretValue label="Webhook signing secret" value={secret.values.webhook_secret} />
+          )}
+          <div className="flex justify-end">
+            <Button onClick={onDone}>Done</Button>
+          </div>
         </div>
-      </div>
+      )}
     </Dialog>
   )
 }
@@ -123,14 +138,13 @@ export function CompanionSecretDialog({ controller }: { controller: CompanionsCo
   useEffect(() => {
     if (blocked && !busy && !secret) blocker.proceed?.()
   }, [blocked, busy, secret, blocker])
+  if (!secret) return null
   return (
-    <>
-      {secret && <SecretDialog secret={secret} onDone={controller.dismissSecret} />}
-      {blocked && !busy && secret && (
-        // Leave erases the values. The effect above then lets the
-        // navigation continue.
-        <LeaveDialog onStay={() => blocker.reset?.()} onLeave={controller.dismissSecret} />
-      )}
-    </>
+    <SecretDialog
+      secret={secret}
+      leaving={blocked && !busy}
+      onDone={controller.dismissSecret}
+      onStay={() => blocker.reset?.()}
+    />
   )
 }

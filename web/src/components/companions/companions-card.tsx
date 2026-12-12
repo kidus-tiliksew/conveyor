@@ -17,6 +17,7 @@ import {
   revokeCompanion,
   rotateCompanionToken,
   rotateCompanionWebhookSecret,
+  trimCompanionName,
   updateCompanion,
 } from '../../lib/companions'
 import { callerIdentityQueryOptions } from '../app-shell'
@@ -117,25 +118,25 @@ const signingKeyMissingOnRotate =
   'This server cannot make a webhook signing secret, because webhook signing is not set up. Nothing changed.'
 const requestRefused = 'Conveyor refused the request. Check the fields and try again. Nothing was saved.'
 
-// The uncertain-outcome text for each act. Conveyor never sends the act again
-// by itself, and a secret that did not arrive cannot be shown later.
+// The uncertain-outcome text for each act: what possibly happened, and how
+// to get a value that did not arrive. Conveyor never sends the act again by
+// itself, and a secret that did not arrive cannot be shown later.
 const uncertainOutcome: Record<DialogState['kind'], string> = {
   create:
-    'Conveyor did not get an answer, so the connection was possibly made. Conveyor did not try again. If the new connection shows in the list, rotate its token to get one that you can copy.',
-  edit: 'Conveyor did not get an answer, so the changes were possibly saved. Conveyor did not try again. If you added a webhook address, rotate the webhook secret to get one that you can copy.',
+    'the connection was possibly made. Conveyor did not try again. If the new connection shows in the list, rotate its token to get one that you can copy.',
+  edit: 'the changes were possibly saved. Conveyor did not try again. If you added a webhook address, rotate the webhook secret to get one that you can copy.',
   'rotate-token':
-    'Conveyor did not get an answer, so the token possibly changed. Conveyor did not try again. Rotate the token again to get one that you can copy.',
+    'the token possibly changed. Conveyor did not try again. Rotate the token again to get one that you can copy.',
   'rotate-webhook':
-    'Conveyor did not get an answer, so the webhook secret possibly changed. Conveyor did not try again. Rotate it again to get one that you can copy.',
-  revoke:
-    'Conveyor did not get an answer, so the connection was possibly revoked. Conveyor did not try again. The list shows what Conveyor has now.',
+    'the webhook secret possibly changed. Conveyor did not try again. Rotate it again to get one that you can copy.',
+  revoke: 'the connection was possibly revoked. Conveyor did not try again. The list shows what Conveyor has now.',
 }
 
 function failureFor(kind: DialogState['kind'], error: unknown): DialogFailure {
   if (!(error instanceof CompanionRequestError)) return { message: generalFailure }
   switch (error.kind) {
     case 'network':
-      return { message: uncertainOutcome[kind], uncertain: true }
+      return { message: `Conveyor did not get an answer, so ${uncertainOutcome[kind]}`, uncertain: true }
     case 'name_conflict':
       return {
         fields: {
@@ -174,8 +175,12 @@ function failureFor(kind: DialogState['kind'], error: unknown): DialogFailure {
 // An unchanged field is omitted, so the server keeps it.
 export function updateOf(base: CompanionConnection, draft: ConnectionDraft): CompanionUpdateInput {
   const update: CompanionUpdateInput = {}
-  const name = draft.name.trim()
-  if (name !== base.name) update.name = name
+  // An untouched name is never sent, so a name that the server stored with
+  // characters the client trims differently stays as it is.
+  if (draft.name !== base.name) {
+    const name = trimCompanionName(draft.name)
+    if (name !== base.name) update.name = name
+  }
   const sameSet = (left: string[], right: string[]) =>
     left.length === right.length && left.every((value) => right.includes(value))
   if (!sameSet(draft.capabilities, base.capabilities)) update.capabilities = draft.capabilities
@@ -193,7 +198,7 @@ export function updateOf(base: CompanionConnection, draft: ConnectionDraft): Com
 export function createOf(draft: ConnectionDraft): CompanionCreateInput {
   const url = draft.webhook_url.trim()
   return {
-    name: draft.name.trim(),
+    name: trimCompanionName(draft.name),
     capabilities: draft.capabilities,
     allowed_stages: draft.allowed_stages,
     subscribed_event_types: draft.subscribed_event_types,
@@ -257,13 +262,20 @@ export function useCompanionsController({ workspace, canManage }: { workspace: s
   }, [workspace])
 
   // A read that the server refuses for authorization applies the same rule
-  // as an act that it refuses.
-  const readRefused = [list.error, agents.error].some(
-    (error) => error instanceof CompanionRequestError && error.kind === 'authorization',
-  )
+  // as an act that it refuses. Each refusal applies once: a query that is
+  // enabled again keeps its old error until its new read settles, and that
+  // old error must not hide the card again.
+  const handledRefusals = useRef(new WeakSet<object>())
   useEffect(() => {
-    if (readRefused && allowed) refuse()
-  }, [readRefused, allowed, refuse])
+    if (!allowed) return
+    for (const error of [list.error, agents.error]) {
+      if (!(error instanceof CompanionRequestError) || error.kind !== 'authorization') continue
+      if (handledRefusals.current.has(error)) continue
+      handledRefusals.current.add(error)
+      refuse()
+      return
+    }
+  }, [list.error, agents.error, allowed, refuse])
 
   const refresh = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: companionsQueryKey(workspaceRef.current) })
@@ -561,7 +573,9 @@ export function CompanionsCard({ controller }: { controller: CompanionsControlle
   }, [agents.data])
   if (!controller.allowed) return null
   const rosterOf = (connection: CompanionConnection) =>
-    agents.isSuccess ? (rosters.get(connection.id) ?? []) : connection.agents
+    // The last roster read that succeeded stays in use after a failed
+    // refresh. The roster in the list record serves only until one succeeds.
+    agents.data ? (rosters.get(connection.id) ?? []) : connection.agents
   const busy = list.isFetching || agents.isFetching
   return (
     <Card data-companions-card>
@@ -634,7 +648,7 @@ export function CompanionsCard({ controller }: { controller: CompanionsControlle
                     key={connection.id}
                     connection={connection}
                     roster={rosterOf(connection)}
-                    rosterFailed={rosterFailed}
+                    rosterFailed={rosterFailed && !agents.data}
                     controller={controller}
                   />
                 ))}

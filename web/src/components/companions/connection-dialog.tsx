@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { type FormEvent, useId } from 'react'
+import { type FormEvent, useEffect, useId } from 'react'
 import {
   type CompanionConnection,
   companionCapabilities,
@@ -44,15 +44,13 @@ const eventLabels: Record<string, string> = {
 }
 
 // The client checks run before a request. The server checks every field again.
-function clientProblems(draft: ConnectionDraft, others: CompanionConnection[]): Record<string, string> | null {
+function clientProblems(draft: ConnectionDraft): Record<string, string> | null {
   const fields: Record<string, string> = {}
   const name = companionNameProblem(draft.name)
   if (name === 'empty') fields.name = 'Enter a name.'
   if (name === 'long') fields.name = 'Use at most 120 characters in the name.'
-  // Names compare exactly, revoked connections included.
-  if (!name && others.some((other) => other.name === draft.name.trim()))
-    fields.name =
-      'Another connection in this workspace has this name. Revoked connections keep their names. Choose another name.'
+  // Name uniqueness is the server's check: a list read can be out of date,
+  // so the server's 409 name_conflict decides and shows on this field.
   const url = companionWebhookURLProblem(draft.webhook_url.trim())
   if (url === 'long') fields.webhook_url = 'Use at most 2,048 characters in the webhook address.'
   if (url === 'not_https') fields.webhook_url = 'Use an address that starts with https://.'
@@ -142,6 +140,15 @@ function OwnerPicker({
 }) {
   const id = useId()
   const members = useQuery(workspaceMembersQueryOptions(workspace))
+  // A pending owner choice that the operator list no longer confirms, after
+  // a failed or a changed read, goes back to the current owner. The form
+  // then shows the owner that a save keeps, and never an invented choice.
+  const confirmed =
+    members.isSuccess && members.data.some((member) => member.role === 'operator' && member.user_id === value)
+  useEffect(() => {
+    if (members.isPending || value === current.owner_user_id || confirmed) return
+    onChange(current.owner_user_id)
+  }, [members.isPending, value, current.owner_user_id, confirmed, onChange])
   if (members.isPending) return <p className="text-sm text-muted">Conveyor is reading the workspace operators.</p>
   if (members.isError)
     return (
@@ -200,7 +207,6 @@ export function ConnectionDialog({
   const changedMeanwhile =
     editing && latest !== undefined && !revokedMeanwhile && latest.updated_at !== state.base.updated_at
   const failure: DialogFailure | null = state.failure
-  const others = controller.connections.filter((other) => !editing || other.id !== state.id)
   const setDraft = (draft: ConnectionDraft) =>
     controller.setDialog({ ...state, draft, failure: state.failure ? { ...state.failure, fields: {} } : null })
   const errorId = (field: string) => `${ids}-${field}-error`
@@ -210,7 +216,7 @@ export function ConnectionDialog({
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (state.busy || revokedMeanwhile || changedMeanwhile) return
-    const problems = clientProblems(state.draft, others)
+    const problems = clientProblems(state.draft)
     if (problems) {
       controller.setDialog({ ...state, failure: { fields: problems } })
       return

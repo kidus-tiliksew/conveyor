@@ -152,6 +152,9 @@ async function send(url: string, init: RequestInit): Promise<unknown> {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
     throw new CompanionRequestError('network', 0)
   }
+  // HTTP 401 is an authorization refusal whatever its body, so the status
+  // decides before the body is read.
+  if (response.status === 401) throw new CompanionRequestError('authorization', 401)
   let text: string
   try {
     text = await response.text()
@@ -162,12 +165,11 @@ async function send(url: string, init: RequestInit): Promise<unknown> {
   try {
     return JSON.parse(text) as unknown
   } catch {
-    throw new CompanionRequestError('general', response.status)
+    throw unreadable(response.status)
   }
 }
 
 function refusal(status: number, text: string): CompanionRequestError {
-  if (status === 401) return new CompanionRequestError('authorization', status)
   let body: unknown
   try {
     body = JSON.parse(text)
@@ -299,8 +301,9 @@ function readConnection(value: unknown): CompanionConnection | null {
   }
 }
 
-function unreadable(): CompanionRequestError {
-  return new CompanionRequestError('general', 200)
+// A success status with a body the card cannot read is a general failure.
+function unreadable(status = 200): CompanionRequestError {
+  return new CompanionRequestError('general', status)
 }
 
 // One answer of an act: the record, and only the secrets that answer is
@@ -391,9 +394,16 @@ export function codePointLength(value: string) {
 export const companionNameLimit = 120
 export const companionWebhookURLLimit = 2048
 
+// Trims surrounding white space as the server does (Go's strings.TrimSpace
+// trims the Unicode White_Space characters). String.prototype.trim also
+// removes U+FEFF, which the server keeps.
+export function trimCompanionName(name: string) {
+  return name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')
+}
+
 // The client checks of a draft name; the server checks again.
 export function companionNameProblem(name: string): 'empty' | 'long' | null {
-  const trimmed = name.trim()
+  const trimmed = trimCompanionName(name)
   if (trimmed === '') return 'empty'
   if (codePointLength(trimmed) > companionNameLimit) return 'long'
   return null
