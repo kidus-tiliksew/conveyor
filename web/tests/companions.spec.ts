@@ -988,23 +988,49 @@ test('shows each refusal and each unanswered request in place and keeps the draf
     await expect.poll(() => server.identityReads).toBeGreaterThan(reads)
   }
 
-  // A refused list read hides the card once. When the capability goes and
-  // comes back, the old refusal in the cache does not hide it again.
+  // A refused read hides the card once. When the capability goes and comes
+  // back, the old refusals in the cache do not hide it again.
   server.reply = undefined
   await page.goto('/w/demo/workspace')
   await expect(row(page, 'cmp_bot')).toBeVisible()
-  server.reply = (request) =>
-    request.method === 'GET' && request.path === companionsPath ? { status: 401, body: 'unauthorized' } : undefined
+  // Both reads are refused: the roster read first, then the list read after
+  // the card is hidden. Each cached refusal applies once.
+  let rosterRefused: () => void = () => {}
+  const rosterAnswered = new Promise<void>((resolve) => {
+    rosterRefused = resolve
+  })
+  server.reply = async (request) => {
+    if (request.method !== 'GET') return undefined
+    if (request.path === `${companionsPath}/agents`) {
+      rosterRefused()
+      return { status: 401, body: 'unauthorized' }
+    }
+    if (request.path !== companionsPath) return undefined
+    await rosterAnswered
+    await expect(card(page)).toHaveCount(0)
+    return { status: 401, body: 'unauthorized' }
+  }
+  const listRefused = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === companionsPath && response.status() === 401,
+  )
   await card(page).getByRole('button', { name: 'Refresh companion connections' }).click()
+  await listRefused
   await expect(card(page)).toHaveCount(0)
   server.role = 'viewer'
   await invalidate(page, ['caller-identity', workspace])
   await expect(page.getByRole('tab', { name: 'General' })).toHaveCount(0)
   server.role = 'operator'
   server.reply = undefined
+  // The card stays after its new reads succeed, not only for one render.
+  const relisted = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === companionsPath && response.status() === 200,
+  )
   await invalidate(page, ['caller-identity', workspace])
+  await relisted
   await expect(row(page, 'cmp_bot')).toBeVisible()
   await expect(card(page).getByRole('alert')).toHaveCount(0)
+  await page.waitForLoadState('networkidle')
+  await expect(row(page, 'cmp_bot')).toBeVisible()
   expect(server.unexpected).toEqual([])
 })
 

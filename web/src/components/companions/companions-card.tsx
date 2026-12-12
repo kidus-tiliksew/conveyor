@@ -267,14 +267,16 @@ export function useCompanionsController({ workspace, canManage }: { workspace: s
   // old error must not hide the card again.
   const handledRefusals = useRef(new WeakSet<object>())
   useEffect(() => {
-    if (!allowed) return
+    // Every refusal is marked, also one that arrives while the card is
+    // hidden, so no cached refusal of an earlier read hides it later.
+    let fresh = false
     for (const error of [list.error, agents.error]) {
       if (!(error instanceof CompanionRequestError) || error.kind !== 'authorization') continue
       if (handledRefusals.current.has(error)) continue
       handledRefusals.current.add(error)
-      refuse()
-      return
+      fresh = fresh || allowed
     }
+    if (fresh) refuse()
   }, [list.error, agents.error, allowed, refuse])
 
   const refresh = useCallback(() => {
