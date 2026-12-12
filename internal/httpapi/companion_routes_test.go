@@ -625,3 +625,60 @@ func TestCompanionListRoutesPage(t *testing.T) {
 		}
 	}
 }
+
+// TestCompanionRoutesUseSharedAdmission checks the admission rules the
+// Companion routes take from the shared guards (component-http-api
+// invariants 4, 7, 8, and 9): a session needs its proof on a mutation, a
+// Bearer header is judged alone and never falls back to the session cookie,
+// a refused bearer carries the Bearer challenge, and the refusal order is
+// credential, session proof, workspace. No refused request writes.
+func TestCompanionRoutesUseSharedAdmission(t *testing.T) {
+	h := newCompanionHarness(t)
+	system := store.WithActor(t.Context(), store.SystemActor())
+	link, err := h.st.IssueSignInLink(system, "operator@example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, _, err := h.st.RedeemSignInLink(system, link.Value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := "/v1/workspaces/alpha/companions"
+	cookie := func(r *http.Request) { r.AddCookie(&http.Cookie{Name: dashboardSessionCookie, Value: session.Value}) }
+	proof := func(r *http.Request) {
+		r.Header.Set("X-Conveyor-CSRF", "1")
+		r.Header.Set("Origin", oauthTestIssuer)
+	}
+	for _, c := range []struct {
+		name, method, path, body string
+		prepare                  []func(*http.Request)
+		status                   int
+		challenge                bool
+	}{
+		{"session without proof", http.MethodPost, base, `{"name":"No proof"}`, []func(*http.Request){cookie}, http.StatusForbidden, false},
+		{"session proof before workspace", http.MethodPost, "/v1/workspaces/beta/companions", `{"name":"Beta"}`, []func(*http.Request){cookie}, http.StatusForbidden, false},
+		{"no credential before workspace", http.MethodPost, "/v1/workspaces/beta/companions", `{"name":"Beta"}`, nil, http.StatusUnauthorized, true},
+		{"bad person bearer beside a session", http.MethodPost, base, `{"name":"Fallback"}`, []func(*http.Request){cookie, proof, func(r *http.Request) { r.Header.Set("Authorization", "Bearer not-a-token") }}, http.StatusUnauthorized, true},
+		{"bad person bearer on agents beside a session", http.MethodGet, base + "/agents", "", []func(*http.Request){cookie, func(r *http.Request) { r.Header.Set("Authorization", "Bearer not-a-token") }}, http.StatusUnauthorized, true},
+		{"bad companion bearer on agents beside a session", http.MethodGet, base + "/agents", "", []func(*http.Request){cookie, func(r *http.Request) { r.Header.Set("Authorization", "Bearer cv_cmp_unknown_secret") }}, http.StatusUnauthorized, true},
+		{"bad companion bearer on roster beside a session", http.MethodPut, base + "/self/roster", `{"agents":[]}`, []func(*http.Request){cookie, proof, func(r *http.Request) { r.Header.Set("Authorization", "Bearer cv_cmp_unknown_secret") }}, http.StatusUnauthorized, true},
+		{"session with proof", http.MethodPost, base, `{"name":"By session"}`, []func(*http.Request){cookie, proof}, http.StatusCreated, false},
+	} {
+		request := httptest.NewRequest(c.method, c.path, strings.NewReader(c.body))
+		for _, prepare := range c.prepare {
+			prepare(request)
+		}
+		response := httptest.NewRecorder()
+		h.handler.ServeHTTP(response, request)
+		if response.Code != c.status {
+			t.Fatalf("%s: status=%d body=%s, want %d", c.name, response.Code, response.Body, c.status)
+		}
+		if c.challenge && response.Header().Get("WWW-Authenticate") != "Bearer" {
+			t.Fatalf("%s: WWW-Authenticate=%q, want Bearer", c.name, response.Header().Get("WWW-Authenticate"))
+		}
+	}
+	connections, err := h.st.ListCompanionConnections(h.ctx, "alpha")
+	if err != nil || len(connections) != 1 || connections[0].Name != "By session" {
+		t.Fatalf("connections = %+v err=%v, want only the admitted session's", connections, err)
+	}
+}
