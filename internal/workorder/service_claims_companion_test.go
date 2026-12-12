@@ -5,12 +5,14 @@ import (
 	"crypto/rand"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
 
 func companionAdmissionFixture(t *testing.T) (store.Backend, context.Context, store.IssuedCompanionConnection, string) {
@@ -158,6 +160,28 @@ func TestCompanionOrdersCommittedHook(t *testing.T) {
 	page, err := st.ListCompanionEvents(opCtx, "alpha", issued.ID, "", 10)
 	if err != nil || len(page.Events) != 0 {
 		t.Fatalf("events = %+v err=%v", page.Events, err)
+	}
+	// A claimable order is forwarded through the seam: the subscribed
+	// Companion receives exactly its work_order.claimable event.
+	task := core.Task{ID: "t-released", Workspace: "alpha", Repo: "app", State: core.TaskRunning, CreatedAt: time.Now().UTC()}
+	if err := st.CreateTask(opCtx, task); err != nil {
+		t.Fatal(err)
+	}
+	job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+	if err := st.CreateJob(opCtx, job); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(st).CreateWorkOrder(opCtx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: job.Stage}); err != nil {
+		t.Fatal(err)
+	}
+	service.companionOrdersCommitted(opCtx, task.ID, []string{job.ID}, "attempt-1")
+	page, err = st.ListCompanionEvents(opCtx, "alpha", issued.ID, "", 10)
+	if err != nil || len(page.Events) != 1 {
+		t.Fatalf("events after a claimable release = %+v err=%v", page.Events, err)
+	}
+	event := page.Events[0]
+	if event.EventType != store.CompanionEventWorkOrderClaimable || event.EventID != companions.ClaimableEventID(job.ID, "attempt-1") || event.Payload.WorkOrderID != job.ID || event.Payload.TaskID != task.ID {
+		t.Fatalf("forwarded event = %+v", event)
 	}
 }
 

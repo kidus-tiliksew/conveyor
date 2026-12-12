@@ -24,6 +24,10 @@ type scriptedStore struct {
 	events   []core.Event
 	eventErr error
 	readErr  error
+	// storedErr and listErr fail only the stored-order read and only the
+	// projected-order read; storedReads and listReads count those reads.
+	storedErr, listErr     error
+	storedReads, listReads int
 }
 
 // ReadTaskEventWindow answers the newest events of the query's kind, at
@@ -53,6 +57,10 @@ func stateChange(id int64, from, to core.TaskState, role core.ActorRole) core.Ev
 // ListTaskWorkOrdersStored answers the persisted states: stored when set,
 // otherwise the same orders the projected read answers.
 func (s *scriptedStore) ListTaskWorkOrdersStored(context.Context, string) ([]core.WorkOrder, error) {
+	s.storedReads++
+	if s.storedErr != nil {
+		return nil, s.storedErr
+	}
 	if s.stored != nil {
 		return append([]core.WorkOrder(nil), s.stored...), s.readErr
 	}
@@ -69,6 +77,10 @@ func (s *scriptedStore) GetWorkOrder(_ context.Context, id string) (core.WorkOrd
 	return core.WorkOrder{}, store.ErrNotFound
 }
 func (s *scriptedStore) ListTaskWorkOrders(context.Context, string) ([]core.WorkOrder, error) {
+	s.listReads++
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
 	return append([]core.WorkOrder(nil), s.orders...), s.readErr
 }
 
@@ -352,18 +364,34 @@ func TestWatchReadFailuresRecordNothing(t *testing.T) {
 	due := queuedOrder("o-due", "task-c", core.StageImplement)
 	backoff := due
 	backoff.NextRetryAt = time.Now().Add(time.Hour)
-	// A failed read before the write: the watch installs nothing.
-	scripted.task, scripted.orders, scripted.readErr = clockTask, []core.WorkOrder{backoff}, errors.New("order read failed")
+	// A failed task read before the write: the watch installs nothing.
+	scripted.task, scripted.orders, scripted.readErr = clockTask, []core.WorkOrder{backoff}, errors.New("task read failed")
 	ctx, done := hooks.Watch(f.opCtx, PointClock, "task-c")
-	store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: "task-c", ID: 91, JobID: "o-due", Kind: "work_order.retry_due"})
+	store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: "task-c", ID: 90, JobID: "o-due", Kind: "work_order.retry_due"})
 	scripted.readErr, scripted.orders = nil, []core.WorkOrder{due}
 	done(nil)
-	// A failed read after the write: nothing is recorded.
+	// A failed stored-order read before the write, with the task read
+	// succeeding: the watch reaches that read and installs nothing.
+	scripted.orders, scripted.storedErr = []core.WorkOrder{backoff}, errors.New("stored order read failed")
+	reads := scripted.storedReads
+	ctx, done = hooks.Watch(f.opCtx, PointClock, "task-c")
+	store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: "task-c", ID: 91, JobID: "o-due", Kind: "work_order.retry_due"})
+	scripted.storedErr, scripted.orders = nil, []core.WorkOrder{due}
+	done(nil)
+	if scripted.storedReads != reads+1 {
+		t.Fatalf("the stored-order read ran %d times, want once", scripted.storedReads-reads)
+	}
+	// A failed projected-order read after the write: nothing is recorded.
 	scripted.orders = []core.WorkOrder{backoff}
+	reads = scripted.listReads
 	ctx, done = hooks.Watch(f.opCtx, PointClock, "task-c")
 	store.NoteCommittedTaskEvent(ctx, core.Event{TaskID: "task-c", ID: 92, JobID: "o-due", Kind: "work_order.retry_due"})
-	scripted.orders, scripted.readErr = []core.WorkOrder{due}, errors.New("order read failed")
+	scripted.orders, scripted.listErr = []core.WorkOrder{due}, errors.New("order read failed")
 	done(nil)
+	scripted.listErr = nil
+	if scripted.listReads != reads+1 {
+		t.Fatalf("the projected-order read ran %d times, want once", scripted.listReads-reads)
+	}
 	// The gate point after a failed pre-read reads the workspace after the
 	// write; that read failing records nothing.
 	scripted.readErr = errors.New("task read failed")

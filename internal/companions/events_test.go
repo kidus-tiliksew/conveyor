@@ -2,6 +2,7 @@ package companions
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -16,7 +17,7 @@ func TestEmitAdvisoryFailures(t *testing.T) {
 	connection := f.create(t, "Feed", store.CompanionConnectionInput{SubscribedEventTypes: []string{store.CompanionEventGateResolved}, WebhookURL: r.server.URL})
 	var lines []string
 	q := &recordingQueue{fail: errors.New("queue unavailable at https://secret.example/path")}
-	emitter := &Emitter{Store: f.st, Enqueue: q.enqueue, Logf: func(format string, args ...any) { lines = append(lines, format) }}
+	emitter := &Emitter{Store: f.st, Enqueue: q.enqueue, Logf: func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }}
 	if !emitter.Emit(f.opCtx, "alpha", store.CompanionEventInput{EventID: "gate.resolved:task-2:9", EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-2"}}) {
 		t.Fatal("the event was not recorded")
 	}
@@ -43,7 +44,7 @@ func TestEmitReadFailuresEnqueueNothing(t *testing.T) {
 	for index, fail := range []string{"append", "targets", "secret"} {
 		q := &recordingQueue{}
 		var lines []string
-		emitter := &Emitter{Store: &failingStore{CompanionStore: f.st, fail: fail}, Enqueue: q.enqueue, Logf: func(format string, args ...any) { lines = append(lines, format) }}
+		emitter := &Emitter{Store: &failingStore{CompanionStore: f.st, fail: fail}, Enqueue: q.enqueue, Logf: func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }}
 		recorded := emitter.Emit(f.opCtx, "alpha", store.CompanionEventInput{EventID: "gate.resolved:task-f:" + strings.Repeat("9", index+1), EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "task-f"}})
 		if len(q.all()) != 0 || len(lines) == 0 {
 			t.Fatalf("%s failure enqueued %d jobs and logged %d lines", fail, len(q.all()), len(lines))
