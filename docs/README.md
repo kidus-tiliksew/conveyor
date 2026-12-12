@@ -31,6 +31,7 @@ hold no setup procedure (DEC-93).
 
 ## Operations
 
+- [Releasing and deploying](releasing.md): tag a release and watch the live servers roll forward
 - [GitHub lifecycle](github-lifecycle.md): how issues, PRs, and review statuses are projected onto GitHub
 - [SingleStore operations](singlestore.md): running the factory on SingleStore instead of PostgreSQL
 - [The log core](log-core.md): the event log and the durable queue that runs on it
