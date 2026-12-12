@@ -630,8 +630,9 @@ func TestCompanionListRoutesPage(t *testing.T) {
 // Companion routes take from the shared guards (component-http-api
 // invariants 4, 7, 8, and 9): a session needs its proof on a mutation, a
 // Bearer header is judged alone and never falls back to the session cookie,
-// a refused bearer carries the Bearer challenge, and the refusal order is
-// credential, session proof, workspace. No refused request writes.
+// a refused bearer carries the Bearer challenge, the refusal order is
+// credential, session proof, workspace, and another workspace's connection
+// answers as a missing one (invariant 13). No refused request writes.
 func TestCompanionRoutesUseSharedAdmission(t *testing.T) {
 	h := newCompanionHarness(t)
 	system := store.WithActor(t.Context(), store.SystemActor())
@@ -680,5 +681,22 @@ func TestCompanionRoutesUseSharedAdmission(t *testing.T) {
 	connections, err := h.st.ListCompanionConnections(h.ctx, "alpha")
 	if err != nil || len(connections) != 1 || connections[0].Name != "By session" {
 		t.Fatalf("connections = %+v err=%v, want only the admitted session's", connections, err)
+	}
+	// Another workspace's connection answers exactly as a missing one of
+	// this workspace (invariant 13), and stays unchanged.
+	foreign := h.want(http.StatusCreated, h.foreign, http.MethodPost, "/v1/workspaces/beta/companions", `{"name":"Beta owned"}`)
+	foreignID := foreign["companion"].(map[string]any)["id"].(string)
+	for _, act := range []struct{ method, suffix, body string }{
+		{http.MethodPatch, "", `{"name":"Taken over"}`},
+		{http.MethodPost, "/rotate-token", ""},
+		{http.MethodPost, "/rotate-webhook-secret", ""},
+		{http.MethodPost, "/revoke", ""},
+	} {
+		h.wantError(http.StatusNotFound, "companion_not_found", h.operator(), act.method, base+"/"+foreignID+act.suffix, act.body)
+		h.wantError(http.StatusNotFound, "companion_not_found", h.operator(), act.method, base+"/cmp_000000000000000000000000"+act.suffix, act.body)
+	}
+	betaConnections, err := h.st.ListCompanionConnections(store.WithWorkspace(system, "beta"), "beta")
+	if err != nil || len(betaConnections) != 1 || betaConnections[0].Name != "Beta owned" || !betaConnections[0].Active() {
+		t.Fatalf("beta connections = %+v err=%v", betaConnections, err)
 	}
 }
