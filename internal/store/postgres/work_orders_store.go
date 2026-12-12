@@ -1342,13 +1342,26 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 	if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), order.TaskID).Scan(&assigneeUserID); err != nil {
 		return core.WorkOrder{}, err
 	}
-	if claim.OwnerUserID == "" {
-		if credential, ok := store.CredentialFromContext(ctx); ok {
-			claim.OwnerUserID = credential.OwnerUserID
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		// A Companion claim is decided from the connection, its owner, and
+		// the task's assignee read in this transaction, never from the
+		// owner's capabilities (component-companions invariants 2 and 3).
+		var assignee *core.TaskAssignee
+		if assigneeUserID.Valid {
+			assignee = &core.TaskAssignee{UserID: assigneeUserID.String}
 		}
-	}
-	if assigneeUserID.Valid && assigneeUserID.String != claim.OwnerUserID {
-		return core.WorkOrder{}, fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", order.TaskID, assigneeUserID.String)
+		if err := companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(workspace(ctx), claim, order, assignee)); err != nil {
+			return core.WorkOrder{}, err
+		}
+	} else {
+		if claim.OwnerUserID == "" {
+			if credential, ok := store.CredentialFromContext(ctx); ok {
+				claim.OwnerUserID = credential.OwnerUserID
+			}
+		}
+		if assigneeUserID.Valid && assigneeUserID.String != claim.OwnerUserID {
+			return core.WorkOrder{}, fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", order.TaskID, assigneeUserID.String)
+		}
 	}
 	if order.Stage == core.StageReview {
 		accepted, acceptedErr := reviewSeatAcceptedTx(ctx, tx, workspace(ctx), order.TaskID, order.ID)
@@ -2866,4 +2879,30 @@ func approvePlanStateTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID st
 		return err
 	}
 	return insertEvent(ctx, q, *move)
+}
+
+// companionClaimCheckTx reads the live Companion claim state inside the claim
+// or renewal transaction and decides it. The connection row is locked, so a
+// revocation, rotation, or configuration change of the connection commits
+// either before this read or after the claim (component-companions
+// invariants 2 and 3; component-work-orders, Claim admission).
+func companionClaimCheckTx(ctx context.Context, tx pgx.Tx, subject store.CompanionClaimSubject) error {
+	state := store.CompanionClaimState{}
+	record, err := lockedCompanionRecordTx(ctx, tx, subject.WorkspaceID, strings.TrimSpace(subject.CompanionID))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		return err
+	default:
+		summary, summaryErr := companionSummaryTx(ctx, tx, record)
+		if summaryErr != nil {
+			return summaryErr
+		}
+		eligible, ownerErr := companionOwnerEligible(ctx, tx, subject.WorkspaceID, record.OwnerUserID)
+		if ownerErr != nil {
+			return ownerErr
+		}
+		state = store.CompanionClaimState{Connection: summary, Found: true, OwnerEligible: eligible}
+	}
+	return store.CompanionClaimRefusal(state, subject)
 }

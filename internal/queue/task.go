@@ -143,6 +143,38 @@ func (NotificationDigestArgs) Kind() string { return "notification_digest" }
 // UniqueKey is <user_id>:<window_key>.
 func (a NotificationDigestArgs) UniqueKey() string { return a.UserID + ":" + a.WindowKey }
 
+// CompanionWebhookMaxAttempts bounds a companion_webhook_delivery job to
+// five total executions, the first included (component-companions, State
+// and failure).
+const CompanionWebhookMaxAttempts = 5
+
+// CompanionWebhookDeliveryArgs is one signed outbound webhook delivery of a
+// Companion wakeup event to one connection (req-companion-connections
+// AC-4.2; component-companions, Public surfaces). The producer builds Body,
+// Timestamp, and Signature once, when it enqueues the job, so every attempt
+// sends the same bytes, also after the connection's signing secret rotates.
+// Body holds the IDs-only event JSON. No field holds a secret: Signature is
+// sha256=<lowercase hex HMAC-SHA256> of Timestamp, one '.' byte, and Body.
+// DeliveryID is the job key, so a repeated enqueue of the same event for the
+// same connection collapses into the active job. The handler takes the
+// workspace from the runtime envelope and refuses arguments that name
+// another workspace.
+type CompanionWebhookDeliveryArgs struct {
+	WorkspaceID string          `json:"workspace_id"`
+	CompanionID string          `json:"companion_id"`
+	DeliveryID  string          `json:"delivery_id"`
+	EventID     string          `json:"event_id"`
+	EventType   string          `json:"event_type"`
+	Timestamp   string          `json:"timestamp"`
+	Signature   string          `json:"signature"`
+	Body        json.RawMessage `json:"body"`
+}
+
+func (CompanionWebhookDeliveryArgs) Kind() string { return "companion_webhook_delivery" }
+
+// UniqueKey is the delivery ID: one active job per delivery.
+func (a CompanionWebhookDeliveryArgs) UniqueKey() string { return a.DeliveryID }
+
 type OrderClockArgs struct {
 	WorkspaceID string `json:"workspace_id"`
 }
@@ -160,6 +192,7 @@ func Identity(kind string, args []byte) (workspace, key string, ok bool) {
 		IdempotencyKey    string `json:"idempotency_key"`
 		UserID            string `json:"user_id"`
 		WindowKey         string `json:"window_key"`
+		DeliveryID        string `json:"delivery_id"`
 	}
 	if err := json.Unmarshal(args, &decoded); err != nil {
 		return "", "", false
@@ -174,6 +207,8 @@ func Identity(kind string, args []byte) (workspace, key string, ok bool) {
 		return decoded.WorkspaceID, key, decoded.TaskID != "" && decoded.HeadSHA != ""
 	case EmailSendArgs{}.Kind():
 		return decoded.WorkspaceID, decoded.IdempotencyKey, decoded.IdempotencyKey != ""
+	case CompanionWebhookDeliveryArgs{}.Kind():
+		return decoded.WorkspaceID, decoded.DeliveryID, decoded.DeliveryID != ""
 	case NotificationDigestArgs{}.Kind():
 		key := NotificationDigestArgs{UserID: decoded.UserID, WindowKey: decoded.WindowKey}.UniqueKey()
 		return decoded.WorkspaceID, key, decoded.UserID != "" && decoded.WindowKey != ""

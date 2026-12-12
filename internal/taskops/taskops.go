@@ -348,9 +348,11 @@ func (p *Plane) Cancel(ctx context.Context, intervention core.Intervention) (cor
 	if intervention.TaskID == "" {
 		return core.Task{}, fmt.Errorf("taskops task id is required")
 	}
+	ctx, companionDone := companionWatch(ctx, CompanionPointGate, intervention.TaskID)
 	ctx, done := watch(ctx, intervention.TaskID)
 	task, err := p.backend.CancelTaskCommand(ctx, TaskLease{taskID: intervention.TaskID, seal: &leaseSeal{}}, intervention)
 	done(err)
+	companionDone(err)
 	return task, err
 }
 
@@ -370,9 +372,11 @@ func (p *Plane) MergeAtGateWithApproval(ctx context.Context, intervention core.I
 	if intervention.TaskID == "" || confirmed.TaskID != intervention.TaskID {
 		return core.Task{}, fmt.Errorf("taskops gate merge requires one task id")
 	}
+	ctx, companionDone := companionWatch(ctx, CompanionPointGate, intervention.TaskID)
 	ctx, done := watch(ctx, intervention.TaskID)
 	task, err := p.backend.MergeTaskAtGateCommand(ctx, TaskLease{taskID: intervention.TaskID, command: string(core.TaskInterventionMerge), seal: &leaseSeal{}}, intervention, approvedHead, confirmed, final)
 	done(err)
+	companionDone(err)
 	return task, err
 }
 
@@ -413,9 +417,11 @@ func (p *Plane) TickOrderClock(ctx context.Context, now time.Time) (int, error) 
 			errs = append(errs, ctxErr)
 			break
 		}
-		watched, done := watch(ctx, taskID)
+		watched, companionDone := companionWatch(ctx, CompanionPointClock, taskID)
+		watched, done := watch(watched, taskID)
 		count, applyErr := p.backend.ApplyWorkOrderClock(watched, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, now)
 		done(applyErr)
+		companionDone(applyErr)
 		if applyErr != nil {
 			errs = append(errs, fmt.Errorf("task %s: %w", taskID, applyErr))
 			continue
@@ -449,6 +455,47 @@ func InstallWatch(watch Watch) {
 }
 
 func noWatch(error) {}
+
+// CompanionWatch is the post-commit Companion wakeup seam of the command
+// plane (component-companions invariants 7 and 8; req-companion-connections
+// AC-4.1). The plane calls it only at its listed commit points: point
+// "gate" for Perform, Cancel, and MergeAtGateWithApproval, and point
+// "clock" for each task TickOrderClock writes. It returns the context for
+// the write and a function the plane calls with the write's result after
+// the write returns, outside the backend's transaction. It never changes the
+// write or its result.
+type CompanionWatch func(ctx context.Context, point, taskID string) (context.Context, func(error))
+
+// Companion watch points.
+const (
+	CompanionPointGate  = "gate"
+	CompanionPointClock = "clock"
+)
+
+var installedCompanionWatch atomic.Pointer[CompanionWatch]
+
+// InstallCompanionWatch installs the plane's Companion hook beside the
+// notification Watch. Nil removes it.
+func InstallCompanionWatch(watch CompanionWatch) {
+	if watch == nil {
+		installedCompanionWatch.Store(nil)
+		return
+	}
+	installedCompanionWatch.Store(&watch)
+}
+
+// companionWatch starts the installed Companion hook for one write.
+func companionWatch(ctx context.Context, point, taskID string) (context.Context, func(error)) {
+	installed := installedCompanionWatch.Load()
+	if installed == nil {
+		return ctx, noWatch
+	}
+	watched, done := (*installed)(ctx, point, taskID)
+	if watched == nil || done == nil {
+		return ctx, noWatch
+	}
+	return watched, done
+}
 
 // watch starts the installed hook for one write.
 func watch(ctx context.Context, taskIDs ...string) (context.Context, func(error)) {
@@ -484,9 +531,11 @@ func (p *Plane) Perform(ctx context.Context, taskID string, cmd Command) (Outcom
 		return Outcome{}, fmt.Errorf("task start over requires Plane.StartOver and its operator input")
 	}
 
+	ctx, companionDone := companionWatch(ctx, CompanionPointGate, taskID)
 	ctx, done := watch(ctx, taskID)
 	task, err := p.backend.ApplyTaskCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, cmd)
 	done(err)
+	companionDone(err)
 	if err != nil {
 		return Outcome{}, err
 	}

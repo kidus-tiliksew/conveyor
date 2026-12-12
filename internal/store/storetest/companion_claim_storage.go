@@ -75,6 +75,10 @@ func requireClaimAttribution(t *testing.T, what string, reads map[string]core.Wo
 func runCompanionClaimAttributionRoundTrip(t *testing.T, f companionFixture) {
 	st, ctx := f.Backend, f.Context
 	connection := f.create(t, "Claimer", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+	// The locked claim check admits only a handle the connection registers
+	// (component-companions invariant 5).
+	_, err := st.ReplaceCompanionRoster(f.ctx, f.Workspace, connection.ID, []store.CompanionAgentInput{companionAgent("reviewer")})
+	requireOK(t, err)
 	order := newAggregateOrder(t, f.Fixture)
 	// A row no claim ever touched reads empty attribution.
 	requireClaimAttribution(t, "an unclaimed order", companionOrderReads(t, f, order), "", "", "")

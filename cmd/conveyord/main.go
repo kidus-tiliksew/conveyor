@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/envfile"
@@ -235,6 +236,14 @@ func main() {
 	d.Notifications = notifier
 	d.CheckEmailRecipient = notifier.CheckRecipient
 	taskops.InstallWatch(notifier.WatchTasks)
+	// Companion wakeup events record after their writes commit, beside the
+	// notification watch, and their signed deliveries run as durable
+	// companion_webhook_delivery jobs. Neither adds a timer, so an idle
+	// daemon runs no Companion statement (component-companions invariants
+	// 7 and 8; req-companion-connections AC-4.4).
+	companionHooks, companionDeliverer := newCompanionRuntime(st, time.Now, log.Printf)
+	d.Companions, d.CompanionWebhooks = companionHooks, companionDeliverer
+	taskops.InstallCompanionWatch(companionHooks.Watch)
 	var queueRuntime shutdownQueue
 	var addWorkspaceQueue func(string, *config.Config) error
 	var workspaceQueues *dispatch.WorkspaceQueueRegistrar
@@ -606,6 +615,13 @@ func workspaceMonitorGitHubRunner(ctx context.Context, st githubtrigger.AppStore
 		return nil, err
 	}
 	return githubtrigger.RESTRunner(token, githubtrigger.AppIdentity(workspace)), nil
+}
+
+// newCompanionRuntime wires the Companion event emitter, its post-commit
+// hooks, and its webhook deliverer to the store and its event log.
+func newCompanionRuntime(st store.Backend, now func() time.Time, logf func(string, ...any)) (*companions.Hooks, *companions.Deliverer) {
+	emitter := &companions.Emitter{Store: st, Enqueue: companions.LogEnqueuer(st.Log(), now), Now: now, Logf: logf}
+	return &companions.Hooks{Emitter: emitter, Store: st, Now: now}, &companions.Deliverer{Store: st, Now: now, Logf: logf}
 }
 
 // newNotificationService wires the notification service to the store, the

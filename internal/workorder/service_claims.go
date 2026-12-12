@@ -40,6 +40,9 @@ func (s *Service) RenewClaimWithLease(ctx context.Context, claim core.WorkOrderC
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
+	if err = companionRenewalAdmission(ctx, order); err != nil {
+		return core.WorkOrder{}, err
+	}
 	renewed, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdRenew, func(taskLease taskops.TaskLease) (core.WorkOrder, error) {
 		return s.Store.RenewWorkerClaimCommand(ctx, taskLease, id, claim, lease)
 	})
@@ -117,6 +120,15 @@ func (s *Service) ReleaseClaim(ctx context.Context, claim core.WorkOrderClaimIde
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
+	// A release that requeues the order as claimable records
+	// work_order.claimable once per released attempt; a held or checkpoint
+	// release stays unclaimable and records nothing (component-companions
+	// invariant 7).
+	source := order.LastAttemptID
+	if source == "" {
+		source = current.AttemptID
+	}
+	s.companionOrdersCommitted(ctx, current.TaskID, []string{id}, source)
 	return order, nil
 }
 

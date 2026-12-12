@@ -52,6 +52,18 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 		}
 		now := time.Now().UTC()
 		if claimAlive(o, c, now) {
+			if o.CompanionID != "" {
+				// A Companion claim's lease is extended only after the stored
+				// claim attribution is admitted again in this transaction
+				// (component-companions invariants 2 and 3).
+				task, err := getTaskRow(ctx, tx, o.TaskID)
+				if err != nil {
+					return err
+				}
+				if err = companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(documentWorkspace(ctx), o, task.Assignee)); err != nil {
+					return err
+				}
+			}
 			expires := now.Add(duration).Truncate(time.Microsecond)
 			if !o.ExecutionDeadline.IsZero() && expires.After(o.ExecutionDeadline) {
 				expires = o.ExecutionDeadline

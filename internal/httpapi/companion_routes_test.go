@@ -1,0 +1,315 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// companionHarness drives the Companion routes through the full handler
+// over the volatile backend with real tokens and role bindings
+// (component-companions, Verification).
+type companionHarness struct {
+	t       *testing.T
+	st      store.Backend
+	handler http.Handler
+	ctx     context.Context
+	opCtx   context.Context
+	tokens  map[core.WorkspaceRole]string
+	users   map[core.WorkspaceRole]string
+	foreign string
+	ownerTx context.Context
+}
+
+func newCompanionHarness(t *testing.T) *companionHarness {
+	t.Helper()
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	st.ConfigureGitHubAppKeyEncryptionKey(key)
+	system := store.WithActor(t.Context(), store.SystemActor())
+	for _, workspace := range []string{"alpha", "beta"} {
+		if _, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(system, workspace), &config.Config{Workspace: workspace, Repos: []config.Repo{{Name: "app", URL: "https://example.test/app", Base: "main"}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const ownerPAT = "companion-owner-token"
+	if _, err := st.BootstrapIdentity(system, config.FirstOperatorIdentity{OrganizationName: "Companions", Email: "owner@example.test", DisplayName: "Owner"}, ownerPAT); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := st.VerifyPersonalAccessToken(system, ownerPAT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerCtx := store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "owner", OwnerUserID: owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator}),
+		store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	h := &companionHarness{t: t, st: st, ctx: store.WithWorkspace(system, "alpha"), tokens: map[core.WorkspaceRole]string{}, users: map[core.WorkspaceRole]string{}, ownerTx: ownerCtx}
+	member := func(email, workspace string, role core.WorkspaceRole) (string, string) {
+		t.Helper()
+		user, err := st.ProvisionIdentityUser(ownerCtx, email, "Name "+string(role))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.GrantWorkspaceRole(ownerCtx, email, workspace, role); err != nil {
+			t.Fatal(err)
+		}
+		token, err := st.IssueOwnPersonalAccessToken(store.WithActor(t.Context(), store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, "companion test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user.ID, token.Value
+	}
+	for _, role := range []core.WorkspaceRole{core.WorkspaceRoleViewer, core.WorkspaceRoleMaintainer, core.WorkspaceRoleOperator} {
+		h.users[role], h.tokens[role] = member(string(role)+"@example.test", "alpha", role)
+	}
+	_, h.foreign = member("foreign@example.test", "beta", core.WorkspaceRoleOperator)
+	h.opCtx = store.WithWorkspace(store.WithActor(store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "op", OwnerUserID: h.users[core.WorkspaceRoleOperator], Kind: core.CredentialUser}), store.Actor{ID: store.UserActorID(h.users[core.WorkspaceRoleOperator]), Role: core.ActorUser}), "alpha")
+	server := NewServer(st)
+	server.Workspaces, server.ConfigStore = st, st
+	server.InvitationDelivery.PublicURL = oauthTestIssuer
+	h.handler = server.Handler()
+	return h
+}
+
+func (h *companionHarness) operator() string { return h.tokens[core.WorkspaceRoleOperator] }
+
+func (h *companionHarness) do(token, method, path, body string) *httptest.ResponseRecorder {
+	h.t.Helper()
+	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	response := httptest.NewRecorder()
+	h.handler.ServeHTTP(response, request)
+	return response
+}
+
+func (h *companionHarness) want(status int, token, method, path, body string) map[string]any {
+	h.t.Helper()
+	response := h.do(token, method, path, body)
+	if response.Code != status {
+		h.t.Fatalf("%s %s status=%d body=%s, want %d", method, path, response.Code, response.Body, status)
+	}
+	var decoded map[string]any
+	if strings.HasPrefix(response.Header().Get("Content-Type"), "application/json") {
+		if err := json.Unmarshal(response.Body.Bytes(), &decoded); err != nil {
+			h.t.Fatalf("%s %s body=%s: %v", method, path, response.Body, err)
+		}
+	}
+	return decoded
+}
+
+func (h *companionHarness) wantError(status int, code, token, method, path, body string) {
+	h.t.Helper()
+	got := h.want(status, token, method, path, body)
+	if got["error"] != code {
+		h.t.Fatalf("%s %s error=%v, want %s", method, path, got, code)
+	}
+}
+
+// create makes a connection through the route and returns its record and
+// bearer token.
+func (h *companionHarness) create(body string) (map[string]any, string) {
+	h.t.Helper()
+	got := h.want(http.StatusCreated, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", body)
+	token, _ := got["bearer_token"].(string)
+	return got["companion"].(map[string]any), token
+}
+
+func requireKeys(t *testing.T, what string, object map[string]any, keys ...string) {
+	t.Helper()
+	got := make([]string, 0, len(object))
+	for key := range object {
+		got = append(got, key)
+	}
+	slices.Sort(got)
+	want := slices.Clone(keys)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("%s keys = %v, want %v", what, got, want)
+	}
+}
+
+var connectionKeys = []string{"id", "workspace_id", "name", "status", "owner_user_id", "owner_display_name", "capabilities", "allowed_stages", "subscribed_event_types",
+	"webhook_url", "webhook_configured", "last_delivery_http_status", "last_delivery_error_class", "last_delivery_at", "last_delivery_id", "revoked_at", "created_at", "updated_at", "agents"}
+
+// TestCompanionOperatorRoutes proves the operator surface and its Wire
+// contract: exact envelopes and record keys, one-time secrets under
+// no-store, the URL secret lifecycle, rotation that refuses the old token at
+// once, revocation that is repeatable and refuses the token, the refusal
+// codes, and that a non-operator and a Companion token are refused
+// (req-companion-connections AC-1.1 to AC-1.4).
+func TestCompanionOperatorRoutes(t *testing.T) {
+	h := newCompanionHarness(t)
+	response := h.do(h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Reviewer","capabilities":["claim_work","forum_participate"],"allowed_stages":["review","plan"]}`)
+	if response.Code != http.StatusCreated || response.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("create status=%d cache=%q body=%s", response.Code, response.Header().Get("Cache-Control"), response.Body)
+	}
+	var created map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	requireKeys(t, "create envelope", created, "companion", "bearer_token")
+	record := created["companion"].(map[string]any)
+	requireKeys(t, "connection", record, connectionKeys...)
+	token := created["bearer_token"].(string)
+	id := record["id"].(string)
+	if !strings.HasPrefix(token, "cv_cmp_"+id+"_") || record["status"] != "active" || record["owner_user_id"] != h.users[core.WorkspaceRoleOperator] ||
+		record["owner_display_name"] != "Name operator" || record["webhook_url"] != nil || record["webhook_configured"] != false || record["revoked_at"] != nil {
+		t.Fatalf("created = %v", created)
+	}
+	if got := record["allowed_stages"].([]any); len(got) != 2 || got[0] != "plan" || got[1] != "review" {
+		t.Fatalf("allowed_stages = %v", got)
+	}
+	// A webhook URL returns its signing secret once.
+	withURL := h.want(http.StatusCreated, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Hooked","webhook_url":"https://hooks.example.test/x","subscribed_event_types":["gate.resolved"]}`)
+	requireKeys(t, "create with URL", withURL, "companion", "bearer_token", "webhook_secret")
+	hookedID := withURL["companion"].(map[string]any)["id"].(string)
+
+	// List serves no secret.
+	list := h.do(h.operator(), http.MethodGet, "/v1/workspaces/alpha/companions", "")
+	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), token) || strings.Contains(list.Body.String(), withURL["webhook_secret"].(string)) ||
+		strings.Contains(list.Body.String(), "token_hash") || strings.Contains(list.Body.String(), "ciphertext") {
+		t.Fatalf("list status=%d body=%s", list.Code, list.Body)
+	}
+	var listed map[string][]map[string]any
+	if err := json.Unmarshal(list.Body.Bytes(), &listed); err != nil || len(listed["companions"]) != 2 {
+		t.Fatalf("listed = %v err=%v", listed, err)
+	}
+	requireKeys(t, "listed connection", listed["companions"][0], connectionKeys...)
+
+	// PATCH: adding a URL mints a secret, removing it deletes it.
+	added := h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+id, `{"webhook_url":"https://hooks.example.test/r"}`)
+	requireKeys(t, "URL add", added, "companion", "webhook_secret")
+	removed := h.want(http.StatusOK, h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+id, `{"webhook_url":null,"name":"Reviewer two"}`)
+	requireKeys(t, "URL removal", removed, "companion")
+	if c := removed["companion"].(map[string]any); c["webhook_configured"] != false || c["name"] != "Reviewer two" {
+		t.Fatalf("removed = %v", c)
+	}
+	h.wantError(http.StatusConflict, "name_conflict", h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+id, `{"name":"Hooked"}`)
+	h.wantError(http.StatusUnprocessableEntity, "validation_failed", h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+id, `{"owner_user_id":"`+h.users[core.WorkspaceRoleMaintainer]+`"}`)
+	// The feed admits only a Companion token: a person's is 401.
+	h.wantError(http.StatusUnauthorized, "unauthorized", h.operator(), http.MethodGet, "/v1/workspaces/alpha/companions/events", "")
+	h.want(http.StatusOK, token, http.MethodGet, "/v1/workspaces/alpha/companions/events", "")
+
+	// Token rotation refuses the previous token at once.
+	rotated := h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+id+"/rotate-token", "")
+	requireKeys(t, "token rotation", rotated, "companion", "bearer_token")
+	h.wantError(http.StatusUnauthorized, "unauthorized", token, http.MethodGet, "/v1/workspaces/alpha/companions/events", "")
+	newToken := rotated["bearer_token"].(string)
+	h.want(http.StatusOK, newToken, http.MethodGet, "/v1/workspaces/alpha/companions/events", "")
+	secret := h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+hookedID+"/rotate-webhook-secret", "{}")
+	requireKeys(t, "secret rotation", secret, "companion", "webhook_secret")
+	h.wantError(http.StatusUnprocessableEntity, "validation_failed", h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+id+"/rotate-webhook-secret", "")
+	h.wantError(http.StatusUnprocessableEntity, "validation_failed", h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+id+"/rotate-token", `{"extra":1}`)
+
+	// Revocation refuses the token, is repeatable, and blocks later changes.
+	revoked := h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+id+"/revoke", "")
+	requireKeys(t, "revocation", revoked, "companion")
+	again := h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+id+"/revoke", "")
+	if revoked["companion"].(map[string]any)["revoked_at"] != again["companion"].(map[string]any)["revoked_at"] || again["companion"].(map[string]any)["status"] != "revoked" {
+		t.Fatalf("repeat revoke = %v", again)
+	}
+	h.wantError(http.StatusUnauthorized, "unauthorized", newToken, http.MethodGet, "/v1/workspaces/alpha/companions/events", "")
+	for _, path := range []string{"", "/rotate-token", "/rotate-webhook-secret"} {
+		method := http.MethodPost
+		body := ""
+		if path == "" {
+			method, body = http.MethodPatch, `{"name":"Again"}`
+		}
+		h.wantError(http.StatusConflict, "companion_revoked", h.operator(), method, "/v1/workspaces/alpha/companions/"+id+path, body)
+	}
+	h.wantError(http.StatusNotFound, "companion_not_found", h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/cmp_000000000000000000000000/revoke", "")
+
+	// A maintainer and a foreign operator are refused with the concealed
+	// workspace answer; a Companion token is refused with 401.
+	for _, refused := range []string{h.tokens[core.WorkspaceRoleMaintainer], h.tokens[core.WorkspaceRoleViewer], h.foreign} {
+		got := h.do(refused, http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Nope"}`)
+		if got.Code != http.StatusNotFound || !strings.Contains(got.Body.String(), "workspace_not_found") {
+			t.Fatalf("a non-operator create status=%d body=%s", got.Code, got.Body)
+		}
+	}
+	_, live := h.create(`{"name":"Live","capabilities":["claim_work"]}`)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/workspaces/alpha/companions"}, {http.MethodPost, "/v1/workspaces/alpha/companions"},
+		{http.MethodPatch, "/v1/workspaces/alpha/companions/" + hookedID}, {http.MethodPost, "/v1/workspaces/alpha/companions/" + hookedID + "/rotate-token"},
+		{http.MethodPost, "/v1/workspaces/alpha/companions/" + hookedID + "/rotate-webhook-secret"}, {http.MethodPost, "/v1/workspaces/alpha/companions/" + hookedID + "/revoke"},
+	} {
+		if got := h.do(live, route.method, route.path, `{"name":"Companion"}`); got.Code != http.StatusUnauthorized {
+			t.Fatalf("a Companion token on %s %s status=%d", route.method, route.path, got.Code)
+		}
+	}
+	if connection, err := h.st.GetCompanionConnection(h.ctx, "alpha", hookedID); err != nil || !connection.Active() || connection.Name != "Hooked" {
+		t.Fatalf("a refused Companion request changed the connection: %+v err=%v", connection, err)
+	}
+}
+
+// TestCompanionRequestValidation walks the request rules in one table:
+// invalid JSON is 400 invalid_request, an unknown field and every invalid
+// field is 422 validation_failed with fields, and nothing is stored
+// (req-companion-connections AC-2.1; component-companions invariant 9).
+func TestCompanionRequestValidation(t *testing.T) {
+	h := newCompanionHarness(t)
+	for _, c := range []struct {
+		body, code, field string
+		status            int
+	}{
+		{`{`, "invalid_request", "", http.StatusBadRequest},
+		{`[]`, "invalid_request", "", http.StatusBadRequest},
+		{`{"name":"A"} {}`, "invalid_request", "", http.StatusBadRequest},
+		{`{"name":"A","extra":true}`, "validation_failed", "extra", http.StatusUnprocessableEntity},
+		{`{}`, "validation_failed", "name", http.StatusUnprocessableEntity},
+		{`{"name":5}`, "validation_failed", "name", http.StatusUnprocessableEntity},
+		{`{"name":"A","capabilities":["operate_gates"]}`, "validation_failed", "capabilities", http.StatusUnprocessableEntity},
+		{`{"name":"A","capabilities":["propose_documents"]}`, "validation_failed", "capabilities", http.StatusUnprocessableEntity},
+		{`{"name":"A","allowed_stages":["merge"]}`, "validation_failed", "allowed_stages", http.StatusUnprocessableEntity},
+		{`{"name":"A","subscribed_event_types":["x"]}`, "validation_failed", "subscribed_event_types", http.StatusUnprocessableEntity},
+		{`{"name":"A","webhook_url":"http://hooks.example.test"}`, "validation_failed", "webhook_url", http.StatusUnprocessableEntity},
+		{`{"name":"` + strings.Repeat("é", 121) + `"}`, "validation_failed", "name", http.StatusUnprocessableEntity},
+	} {
+		response := h.do(h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", c.body)
+		var got struct {
+			Error  string                  `json:"error"`
+			Fields []companionFieldMessage `json:"fields"`
+		}
+		if response.Code != c.status || json.Unmarshal(response.Body.Bytes(), &got) != nil || got.Error != c.code {
+			t.Fatalf("%s: status=%d body=%s", c.body, response.Code, response.Body)
+		}
+		if c.field != "" && (len(got.Fields) != 1 || got.Fields[0].Field != c.field || got.Fields[0].Message == "") {
+			t.Fatalf("%s: fields=%+v", c.body, got.Fields)
+		}
+		if c.field == "" && got.Fields != nil {
+			t.Fatalf("%s: a non-validation refusal carries fields", c.body)
+		}
+	}
+	h.create(`{"name":"` + strings.Repeat("é", 120) + `"}`)
+	h.wantError(http.StatusConflict, "name_conflict", h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"`+strings.Repeat("é", 120)+`"}`)
+	// Without the process key a URL is refused on webhook_url, with the
+	// plain message, and nothing is stored.
+	h.st.ConfigureGitHubAppKeyEncryptionKey(nil)
+	response := h.do(h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions", `{"name":"Keyless","webhook_url":"https://hooks.example.test"}`)
+	if response.Code != http.StatusUnprocessableEntity || !strings.Contains(response.Body.String(), `"field":"webhook_url"`) || !strings.Contains(response.Body.String(), "webhook signing encryption is not configured") {
+		t.Fatalf("a missing key status=%d body=%s", response.Code, response.Body)
+	}
+	listed, err := h.st.ListCompanionConnections(h.ctx, "alpha")
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("refused requests stored %d connections err=%v", len(listed), err)
+	}
+	// PATCH rules: an empty update, a null list, and an unknown field.
+	id := listed[0].ID
+	for _, body := range []string{`{}`, `{"capabilities":null}`, `{"token_hash":"x"}`, `{"name":null}`} {
+		h.wantError(http.StatusUnprocessableEntity, "validation_failed", h.operator(), http.MethodPatch, "/v1/workspaces/alpha/companions/"+id, body)
+	}
+}

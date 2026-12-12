@@ -1200,7 +1200,13 @@ func updateRequiresClaim(next, current core.WorkOrderState) bool {
 	return current != next && (next == core.WorkOrderSubmitted || next == core.WorkOrderCompleted)
 }
 
-func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOrderClaim, task core.Task) error {
+func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOrderClaim, task core.Task, order core.WorkOrder) error {
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		// A Companion claim is decided from the connection, its owner, and
+		// the task's assignee read in this transaction, never from the
+		// owner's capabilities (component-companions invariants 2 and 3).
+		return companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(documentWorkspace(ctx), *claim, order, task.Assignee))
+	}
 	if claim.OwnerUserID == "" {
 		if c, ok := store.CredentialFromContext(ctx); ok {
 			claim.OwnerUserID = c.OwnerUserID
@@ -1308,7 +1314,7 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		if err != nil {
 			return err
 		}
-		if err = s.claimOwnerTx(ctx, tx, &claim, task); err != nil {
+		if err = s.claimOwnerTx(ctx, tx, &claim, task, o); err != nil {
 			return err
 		}
 		hash := ""
@@ -2193,4 +2199,36 @@ func (s *Store) ListWorkOrderClaimFailures(ctx context.Context, workOrderIDs []s
 		out = append(out, record)
 	}
 	return out, rows.Err()
+}
+
+// companionClaimCheckTx reads the live Companion claim state inside the claim
+// or renewal transaction and decides it. It takes the workspace Companion
+// lock that revocation, rotation, roster writes, VerifyCompanionToken, and
+// ListCompanionWebhookTargets take, after the claim's own task and order
+// locks. No Companion path takes a task or order lock under the Companion
+// lock, so the order task, then Companion, has no inverse
+// (component-companions invariants 2 and 3; component-work-orders, Claim
+// admission).
+func companionClaimCheckTx(ctx context.Context, tx *sql.Tx, subject store.CompanionClaimSubject) error {
+	if _, err := lockCompanionWorkspaceTx(ctx, tx, subject.WorkspaceID); err != nil {
+		return err
+	}
+	state := store.CompanionClaimState{}
+	record, err := lockedCompanionRecordTx(ctx, tx, subject.WorkspaceID, strings.TrimSpace(subject.CompanionID))
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+	case err != nil:
+		return err
+	default:
+		summary, summaryErr := companionSummaryTx(ctx, tx, record)
+		if summaryErr != nil {
+			return summaryErr
+		}
+		eligible, ownerErr := companionOwnerEligibleTx(ctx, tx, subject.WorkspaceID, record.OwnerUserID)
+		if ownerErr != nil {
+			return ownerErr
+		}
+		state = store.CompanionClaimState{Connection: summary, Found: true, OwnerEligible: eligible}
+	}
+	return store.CompanionClaimRefusal(state, subject)
 }

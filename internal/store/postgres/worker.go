@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -57,8 +58,16 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	}
 	now := time.Now().UTC()
 	expires := now.Add(lease)
-	row := s.boundary.QueryRow(ctx, `UPDATE work_orders SET lease_expires_at=CASE WHEN execution_deadline IS NULL THEN $1 ELSE LEAST($1,execution_deadline) END,updated_at=$2 WHERE workspace_id=$3 AND id=$4 AND worker_id=$5 AND claimant_id=$6 AND session_id=$7 AND state='claimed' AND lease_expires_at>$2 AND (execution_deadline IS NULL OR execution_deadline>$2) RETURNING `+activityWorkOrderColumns, expires, now, workspace(ctx), workOrderID, claim.WorkerID, claim.ClaimantID, claim.SessionID)
-	order, err := scanWorkOrder(row)
+	var order core.WorkOrder
+	if current.CompanionID != "" {
+		// A Companion claim's lease is extended only after the stored claim
+		// attribution is admitted again in the same transaction
+		// (component-companions invariants 2 and 3).
+		order, err = s.renewCompanionClaimTx(ctx, current, claim, expires, now)
+	} else {
+		row := s.boundary.QueryRow(ctx, `UPDATE work_orders SET lease_expires_at=CASE WHEN execution_deadline IS NULL THEN $1 ELSE LEAST($1,execution_deadline) END,updated_at=$2 WHERE workspace_id=$3 AND id=$4 AND worker_id=$5 AND claimant_id=$6 AND session_id=$7 AND state='claimed' AND lease_expires_at>$2 AND (execution_deadline IS NULL OR execution_deadline>$2) AND companion_id IS NULL RETURNING `+activityWorkOrderColumns, expires, now, workspace(ctx), workOrderID, claim.WorkerID, claim.ClaimantID, claim.SessionID)
+		order, err = scanWorkOrder(row)
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		current, getErr := s.GetWorkOrderWithoutSnapshots(ctx, workOrderID)
 		if getErr == nil && current.State == core.WorkOrderCancelled {
@@ -477,4 +486,30 @@ func postgresRetryDelay(release core.WorkOrderRelease, retry int) time.Duration 
 		}
 	}
 	return delay
+}
+
+// renewCompanionClaimTx renews a lease that a Companion claim holds. The
+// eligibility check and the lease update run in one transaction; a refused
+// check changes nothing. A row that no longer matches the claim answers
+// pgx.ErrNoRows, which the caller resolves as for any renewal.
+func (s *Store) renewCompanionClaimTx(ctx context.Context, current core.WorkOrder, claim core.WorkOrderClaimIdentity, expires, now time.Time) (core.WorkOrder, error) {
+	var order core.WorkOrder
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		var assigneeUserID pgtype.Text
+		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspace(ctx), current.TaskID).Scan(&assigneeUserID); err != nil {
+			return err
+		}
+		var assignee *core.TaskAssignee
+		if assigneeUserID.Valid {
+			assignee = &core.TaskAssignee{UserID: assigneeUserID.String}
+		}
+		if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(workspace(ctx), current, assignee)); err != nil {
+			return err
+		}
+		row := tx.QueryRow(ctx, `UPDATE work_orders SET lease_expires_at=CASE WHEN execution_deadline IS NULL THEN $1 ELSE LEAST($1,execution_deadline) END,updated_at=$2 WHERE workspace_id=$3 AND id=$4 AND worker_id=$5 AND claimant_id=$6 AND session_id=$7 AND state='claimed' AND lease_expires_at>$2 AND (execution_deadline IS NULL OR execution_deadline>$2) AND companion_id=$8 RETURNING `+activityWorkOrderColumns, expires, now, workspace(ctx), current.ID, claim.WorkerID, claim.ClaimantID, claim.SessionID, current.CompanionID)
+		var scanErr error
+		order, scanErr = scanWorkOrder(row)
+		return scanErr
+	})
+	return order, err
 }
