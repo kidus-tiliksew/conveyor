@@ -544,6 +544,10 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
         // (plan "Subscription state": reconcile by GET after an uncertain
         // result; disable until a confirmed value exists).
         if (refusal.uncertain) {
+          // The change may have happened, so every read sent before now is
+          // older than it ("Discard older reads across a PUT"); only the check
+          // below, or a later read, can confirm the state.
+          shownSeq.current = Math.max(shownSeq.current, nextForumSequence())
           setState(undefined)
           reconcileRef.current()
         }

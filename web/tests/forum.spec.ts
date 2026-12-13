@@ -1366,6 +1366,53 @@ test('the subscription label follows only reads sent after the last confirmed ch
       },
     },
     {
+      name: 'a detail read sent while the change is out answers after the change answer is lost; only the check confirms',
+      run: async () => {
+        const put = deferred()
+        const detail = deferred()
+        const check = deferred()
+        let detailHeld = false
+        let checked = false
+        server.reply = async (request) => {
+          if (request.method === 'PUT') {
+            await put.gate
+            server.threads[0].subscription = 'subscribed'
+            return { abort: true }
+          }
+          if (request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+            if (!detailHeld) {
+              detailHeld = true
+              const snapshot = forumAnswer(server, request)
+              await detail.gate
+              return snapshot
+            }
+            // Until the check answers, no other detail read can confirm.
+            if (!checked) return { status: 500, json: { error: 'internal_error' } }
+          }
+          if (request.method === 'GET' && request.path.endsWith('/subscription')) {
+            const snapshot = forumAnswer(server, request)
+            await check.gate
+            return snapshot
+          }
+          return undefined
+        }
+        await label('Subscribe').click()
+        await changes.activity()
+        await expect.poll(() => detailHeld).toBe(true)
+        put.release()
+        await expect(page.getByRole('button', { name: 'Subscription', exact: true })).toBeDisabled()
+        await expect.poll(() => forumRequests(server, 'GET', '/threads/t1/subscription').length).toBe(1)
+        // The older read says unsubscribed; it must not re-enable the action.
+        detail.release()
+        await page.waitForTimeout(400)
+        await expect(page.getByRole('button', { name: 'Subscription', exact: true })).toBeDisabled()
+        checked = true
+        check.release()
+        await expect(label('Unsubscribe')).toBeEnabled()
+        expect(forumRequests(server, 'PUT', '/threads/t1/subscription')).toHaveLength(1)
+      },
+    },
+    {
       name: 'the change is refused and the confirmed label stays',
       run: async () => {
         server.reply = (request) =>
