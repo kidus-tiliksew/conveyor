@@ -26,6 +26,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/envfile"
+	"github.com/kidus-tiliksew/conveyor/internal/forum"
 	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
 	"github.com/kidus-tiliksew/conveyor/internal/inprocess"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
@@ -387,6 +388,7 @@ func main() {
 	d.WorkspaceGitHubApps = st
 	workOrders.RedactionSecrets = st
 	srv.WorkOrders = workOrders
+	configureForum(srv.Forum, st, companionHooks.Emitter, log.Printf)
 	srv.Planning = &planning.Service{
 		Store: st, Agent: agent, ConfigProvider: workOrders.ConfigProvider,
 		Prompt: planningRole, Notifier: notifier,
@@ -615,6 +617,25 @@ func workspaceMonitorGitHubRunner(ctx context.Context, st githubtrigger.AppStore
 		return nil, err
 	}
 	return githubtrigger.RESTRunner(token, githubtrigger.AppIdentity(workspace)), nil
+}
+
+// configureForum completes the Forum service that httpapi.NewServer built
+// over the backend: live authorization, the work-order reads of a claim
+// post, the stored redaction secrets, and the Companion emitter that records
+// forum.thread_created and forum.comment_created after a post commits. It
+// adds no job and no timer, and it leaves AfterForumPost unset, so a post
+// routes no notification (component-forum, State and failure;
+// component-companions invariants 7 and 8).
+func configureForum(service *forum.Service, st store.Backend, emitter forum.Emitter, logf func(string, ...any)) {
+	if service == nil {
+		return
+	}
+	service.Authorizer = st
+	service.Companions = st
+	service.WorkOrders = st
+	service.Secrets = st
+	service.Emitter = emitter
+	service.Logf = logf
 }
 
 // newCompanionRuntime wires the Companion event emitter, its post-commit

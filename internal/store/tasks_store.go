@@ -1104,10 +1104,18 @@ func (m *memory) ListTasksForRecovery(ctx context.Context, taskIDs []string) (ma
 	return out, nil
 }
 
-func (m *memory) GetTaskByIntakeKey(_ context.Context, key string) (core.Task, bool, error) {
+// GetTaskByIntakeKey finds the task that holds an intake key. A key is unique
+// per workspace (CreateTask), so a context that names a workspace reads only
+// that workspace's tasks, as the PostgreSQL and SingleStore readers do; an
+// unscoped read keeps matching any workspace.
+func (m *memory) GetTaskByIntakeKey(ctx context.Context, key string) (core.Task, bool, error) {
+	selected, scoped := WorkspaceFromContext(ctx)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, task := range m.tasks {
+		if scoped && selected != "" && task.Workspace != selected {
+			continue
+		}
 		if key != "" && task.IntakeKey == key {
 			if lifecycle, exists := m.github[task.ID]; exists {
 				copy := lifecycle

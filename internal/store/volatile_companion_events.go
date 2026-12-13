@@ -36,7 +36,7 @@ func (m *volatileMemory) AppendCompanionEvent(ctx context.Context, workspaceID s
 }
 
 func cloneCompanionEvent(event CompanionEvent) CompanionEvent {
-	event.Payload.MentionedHandles = slices.Clone(event.Payload.MentionedHandles)
+	event.Payload = CloneCompanionEventPayload(event.Payload)
 	return event
 }
 

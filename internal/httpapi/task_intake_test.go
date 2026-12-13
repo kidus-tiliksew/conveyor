@@ -375,3 +375,47 @@ func TestTaskIntakeMissingCrateRefusesBeforeTitle(t *testing.T) {
 		t.Fatalf("err=%v titles=%d", err, titles)
 	}
 }
+
+// TestTaskIntakeExactKeyAndKeyConflictMarker proves the two intake changes
+// a Forum graduation relies on: only a request that asks for the exact key
+// keeps surrounding spaces, so every other caller still trims; only the 409
+// of a key that holds another input is marked as a key conflict, and its
+// answer is unchanged; and a keyed lookup reads only the request's
+// workspace (component-forum invariants 9 and 13; component-task-lifecycle
+// invariant 17).
+func TestTaskIntakeExactKeyAndKeyConflictMarker(t *testing.T) {
+	st := store.NewMemory()
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	server := NewServer(st)
+	server.Workspace, server.Repos = "demo", []string{"api"}
+	server.GenerateTaskTitle = func(context.Context, core.Task) (string, error) { return "Keyed", nil }
+	trimmed, err := server.createTaskRecord(ctx, createTaskReq{Body: "trimmed", Repo: "api"}, "  key  ", "mcp")
+	if err != nil || trimmed.Task.IntakeKey != "key" {
+		t.Fatalf("trimmed = %+v err=%v", trimmed.Task, err)
+	}
+	exactly := intakeOptions{exactKey: true}
+	exact, err := server.createTaskRecordWithOptions(ctx, createTaskReq{Body: "exact", Repo: "api"}, "  key  ", "forum", core.TaskQueued, exactly)
+	if err != nil || !exact.Created || exact.Task.IntakeKey != "  key  " || exact.Task.ID == trimmed.Task.ID {
+		t.Fatalf("exact = %+v err=%v", exact.Task, err)
+	}
+	replay, err := server.createTaskRecordWithOptions(ctx, createTaskReq{Body: "exact", Repo: "api"}, "  key  ", "forum", core.TaskQueued, exactly)
+	if err != nil || replay.Created || replay.Task.ID != exact.Task.ID {
+		t.Fatalf("replay = %+v err=%v", replay, err)
+	}
+	_, err = server.createTaskRecordWithOptions(ctx, createTaskReq{Body: "changed", Repo: "api"}, "  key  ", "forum", core.TaskQueued, exactly)
+	var typed *taskCreateError
+	if !errors.As(err, &typed) || typed.Status != http.StatusConflict || !typed.keyConflict || typed.Code != "" || typed.Message != "idempotency_key is already used by a different task" {
+		t.Fatalf("conflict = %#v", err)
+	}
+	_, err = server.createTaskRecordWithOptions(ctx, createTaskReq{Body: "x", Repo: "nowhere"}, "other", "forum", core.TaskQueued, exactly)
+	if !errors.As(err, &typed) || typed.keyConflict || typed.Status != http.StatusBadRequest {
+		t.Fatalf("unknown repo = %#v", err)
+	}
+	// A keyed lookup is scoped to the context workspace.
+	if _, found, err := st.GetTaskByIntakeKey(store.WithWorkspace(ctx, "elsewhere"), "key"); err != nil || found {
+		t.Fatalf("foreign lookup found=%v err=%v", found, err)
+	}
+	if task, found, err := st.GetTaskByIntakeKey(ctx, "key"); err != nil || !found || task.ID != trimmed.Task.ID {
+		t.Fatalf("own lookup = %+v found=%v err=%v", task, found, err)
+	}
+}
