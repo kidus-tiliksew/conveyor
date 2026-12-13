@@ -105,6 +105,12 @@ func (s *Store) CreateForumSubforum(ctx context.Context, input store.ForumSubfor
 		return store.ForumSubforum{}, err
 	}
 	err = s.forumTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// Sub-forum creates of one workspace serialize on this lock, so the
+		// slug check sees every committed slug and the unique key is only a
+		// backstop.
+		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", "conveyor:forum-subforum-slug:"+workspaceID); err != nil {
+			return err
+		}
 		var taken bool
 		if err := tx.QueryRow(ctx, db.ForumSlugTaken, workspaceID, subforum.Slug).Scan(&taken); err != nil {
 			return err
