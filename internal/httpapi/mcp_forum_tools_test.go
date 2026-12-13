@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/forum"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -601,5 +602,77 @@ func TestMCPForumInternalFailure(t *testing.T) {
 	}
 	if _, err := h.server.callMCPTool(httptest.NewRequest(http.MethodPost, "/mcp", nil), mcpForumCreateThread, map[string]any{}); err == nil || !strings.Contains(err.Error(), "requires an operator-scoped user credential") {
 		t.Fatalf("no credential = %v", err)
+	}
+}
+
+// failingEmitter records nothing and reports failure.
+type failingEmitter struct{}
+
+func (failingEmitter) Emit(context.Context, string, store.CompanionEventInput) bool { return false }
+
+// TestMCPForumTreesPagesAndAfterCommit proves a reply tree at the depth
+// bound, one under, and one over; a resolved thread taking a comment; a
+// later page checking access again, so a member removed between pages is
+// refused; and a create that stays successful when the wakeup and the
+// after-post hook fail after the commit (component-mcp-protocol v48
+// invariant 44; component-forum invariants 3, 11, and 15; req-forum
+// AC-3.2).
+func TestMCPForumTreesPagesAndAfterCommit(t *testing.T) {
+	h := newForumHarness(t)
+	executor := h.tokens[core.WorkspaceRoleExecutor]
+	thread := h.thread(executor, "Deep", "Body")
+	threadID := thread["id"].(string)
+	reply := func(parent any) (mcpAnswer, map[string]any) {
+		args := map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "Level"}
+		if parent != nil {
+			args["parent_comment_id"] = parent
+		}
+		answer := h.mcpCall(executor, mcpForumCreateComment, args)
+		var created map[string]any
+		_ = json.Unmarshal([]byte(answer.text), &created)
+		return answer, created
+	}
+	var parent any
+	for depth := 1; depth <= store.ForumMaxCommentDepth; depth++ {
+		answer, created := reply(parent)
+		if answer.isError {
+			t.Fatalf("depth %d refused: %s", depth, answer.text)
+		}
+		parent = created["id"]
+	}
+	if answer, _ := reply(parent); !answer.isError || !strings.HasPrefix(answer.text, "validation_failed:") {
+		t.Fatalf("depth %d = %q", store.ForumMaxCommentDepth+1, answer.text)
+	}
+	// The whole chain pages back with every parent intact.
+	page := h.mcpOK(executor, mcpForumGetThread, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "limit": 100})
+	items := page["items"].([]any)
+	if len(items) != store.ForumMaxCommentDepth || items[0].(map[string]any)["parent_comment_id"] != nil {
+		t.Fatalf("chain = %d items", len(items))
+	}
+	for index := 1; index < len(items); index++ {
+		if items[index].(map[string]any)["parent_comment_id"] != items[index-1].(map[string]any)["id"] {
+			t.Fatalf("item %d lost its parent", index)
+		}
+	}
+
+	// A resolved thread still takes a comment.
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, forumBase+"/threads/"+threadID, `{"state":"resolved"}`)
+	h.mcpOK(h.companion, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "After resolve"})
+
+	// Each page checks access again: a member removed after the first
+	// page is refused on the next.
+	userID, token := h.member("pager@example.test", "Pager", "alpha", core.WorkspaceRoleViewer)
+	first := h.mcpOK(token, mcpForumGetThread, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "limit": 10})
+	next := first["next_offset"].(float64)
+	h.want(http.StatusNoContent, h.operator(), http.MethodDelete, "/v1/workspaces/alpha/members/"+userID, "")
+	h.mcpRefused(token, mcpForumGetThread, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "limit": 10, "offset": next}, "workspace_not_found")
+
+	// A failed wakeup and a failed after-post hook leave the post stored
+	// and the create successful.
+	h.server.Forum.Emitter = failingEmitter{}
+	h.server.Forum.AfterForumPost = func(context.Context, forum.CommittedPost) { panic("hook failed") }
+	created := h.mcpOK(executor, mcpForumCreateThread, map[string]any{"workspace_id": "alpha", "subforum_id": "default-general", "title": "After commit", "body": "Stored"})
+	if got := h.mcpOK(executor, mcpForumGetThread, map[string]any{"workspace_id": "alpha", "thread_id": created["id"]}); got["thread"].(map[string]any)["title"] != "After commit" {
+		t.Fatalf("stored thread = %v", got["thread"])
 	}
 }
