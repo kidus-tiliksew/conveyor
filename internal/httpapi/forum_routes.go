@@ -169,7 +169,7 @@ func (s *Server) updateForumSubforum(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) archiveForumSubforum(w http.ResponseWriter, r *http.Request) {
 	workspaceID, principal, ok := forumCallerOrFail(w, r)
-	if !ok {
+	if !ok || !discardForumBody(w, r) {
 		return
 	}
 	archived, err := s.Forum.ArchiveSubforum(r.Context(), workspaceID, principal, chi.URLParam(r, "subforumID"))
@@ -369,7 +369,7 @@ func (s *Server) createForumComment(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) markForumThreadRead(w http.ResponseWriter, r *http.Request) {
 	workspaceID, principal, ok := forumCallerOrFail(w, r)
-	if !ok {
+	if !ok || !discardForumBody(w, r) {
 		return
 	}
 	cursor, err := s.Forum.MarkRead(r.Context(), workspaceID, principal, chi.URLParam(r, "threadID"))
@@ -422,7 +422,7 @@ func (s *Server) addForumThreadLink(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) removeForumThreadLink(w http.ResponseWriter, r *http.Request) {
 	workspaceID, principal, ok := forumCallerOrFail(w, r)
-	if !ok {
+	if !ok || !discardForumBody(w, r) {
 		return
 	}
 	if err := s.Forum.RemoveLink(r.Context(), workspaceID, principal, chi.URLParam(r, "threadID"), chi.URLParam(r, "linkID")); err != nil {
@@ -464,7 +464,7 @@ func (s *Server) graduateForumThread(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) exportForumThread(w http.ResponseWriter, r *http.Request) {
 	workspaceID, principal, ok := forumCallerOrFail(w, r)
-	if !ok {
+	if !ok || !discardForumBody(w, r) {
 		return
 	}
 	markdown, err := s.Forum.ExportPlanning(r.Context(), workspaceID, principal, chi.URLParam(r, "threadID"))

@@ -18,6 +18,26 @@ import (
 // bytes (component-forum invariant 13).
 const RenderLimit = 256 * 1024
 
+// renderBodyLimit bounds the thread body inside a render. A submitted body
+// holds at most 32 KiB, but redaction placeholders can make the stored body
+// longer, so a stored body past this bound is cut with a marker and the
+// render still fits (component-forum invariants 6 and 13).
+const renderBodyLimit = RenderLimit / 2
+
+// renderBody returns the thread body for a render: the stored body, or its
+// first renderBodyLimit bytes cut at a character boundary and a sentence
+// that says it was cut.
+func renderBody(body string) string {
+	if len(body) <= renderBodyLimit {
+		return body
+	}
+	cut := renderBodyLimit
+	for cut > 0 && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	return body[:cut] + fmt.Sprintf("\n[The thread body was cut here: it holds %d bytes, and a render shows the first %d.]", len(body), cut)
+}
+
 // commentReadPage is the page size of the bounded comment reads of a render.
 const commentReadPage = 100
 
@@ -105,12 +125,14 @@ func (s *Service) Graduate(ctx context.Context, workspaceID string, principal Pr
 	if detail.Thread.State == store.ForumThreadArchived {
 		return GraduationResult{}, refusal(http.StatusConflict, CodeThreadArchived)
 	}
-	existing, err := s.Store.GetForumGraduatedLink(scoped, threadID, key)
-	switch {
-	case err == nil:
-		return GraduationResult{TaskID: existing.TargetRef, Created: false, Thread: detail.Thread, Links: detail.Links}, nil
-	case !errors.Is(err, store.ErrNotFound):
-		return GraduationResult{}, storeError(err, "idempotency_key")
+	// The replay check reads the links of the same observation it returns,
+	// so a graduation another request commits meanwhile never yields a task
+	// without its link; a concurrent miss goes on to intake and the locked
+	// record call.
+	for _, link := range detail.Links {
+		if link.Relation == store.ForumRelationGraduatedTask && link.IdempotencyKey == key {
+			return GraduationResult{TaskID: link.TargetRef, Created: false, Thread: detail.Thread, Links: detail.Links}, nil
+		}
 	}
 	if len(detail.Links) >= store.ForumMaxThreadLinks {
 		return GraduationResult{}, invalid("links", fmt.Sprintf("a thread holds at most %d links", store.ForumMaxThreadLinks))
@@ -165,7 +187,7 @@ func (s *Service) ExportPlanning(ctx context.Context, workspaceID string, princi
 	header.WriteString(untrustedNotice(detail.Thread.ID))
 	content := strings.Builder{}
 	fmt.Fprintf(&content, "Thread: %s\nSub-forum: %s (%s)\nState: %s\nTitle: %s\nAuthor: %s\nCreated: %s\n\n%s\n", detail.Thread.ID, subforum.Name, subforum.Slug, detail.Thread.State,
-		detail.Thread.Title, authorLabel(detail.Thread.Author, true), stamp(detail.Thread.CreatedAt), detail.Thread.Body)
+		detail.Thread.Title, authorLabel(detail.Thread.Author, true), stamp(detail.Thread.CreatedAt), renderBody(detail.Thread.Body))
 	links := strings.Builder{}
 	if len(detail.Links) > 0 {
 		links.WriteString("\nLinks:\n")
@@ -185,7 +207,7 @@ func (s *Service) renderGraduation(ctx context.Context, thread store.ForumThread
 	header.WriteString(untrustedNotice(thread.ID))
 	content := strings.Builder{}
 	fmt.Fprintf(&content, "Thread: %s\nSub-forum: %s\nTitle: %s\nAuthor: %s\nCreated: %s\n\n%s\n", thread.ID, thread.SubforumID, thread.Title,
-		authorLabel(thread.Author, false), stamp(thread.CreatedAt), thread.Body)
+		authorLabel(thread.Author, false), stamp(thread.CreatedAt), renderBody(thread.Body))
 	return s.renderFramed(ctx, thread.ID, header.String(), content.String(), "", false)
 }
 

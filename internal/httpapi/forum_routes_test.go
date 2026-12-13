@@ -697,6 +697,21 @@ func TestForumThreadsCommentsAndReadMarks(t *testing.T) {
 	if got := h.do(executor, http.MethodPost, forumBase+"/threads/"+secondID+"/comments", `{"body":"`+strings.Repeat("x", 256*1024)+`"}`); got.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized body = %d %s", got.Code, got.Body)
 	}
+	// A route that reads no body still refuses one over 256 KiB with 413
+	// and ignores a smaller one.
+	link := h.want(http.StatusCreated, h.operator(), http.MethodPost, forumBase+"/threads/"+secondID+"/links", `{"target_kind":"repo_path","target_ref":"app:bodyless"}`)
+	oversized := strings.Repeat("x", 256*1024+1)
+	for _, route := range []struct{ method, path string }{
+		{http.MethodPost, forumBase + "/subforums/default-product/archive"},
+		{http.MethodPost, forumBase + "/threads/" + secondID + "/read"},
+		{http.MethodDelete, forumBase + "/threads/" + secondID + "/links/" + link["id"].(string)},
+		{http.MethodPost, forumBase + "/threads/" + secondID + "/export-planning"},
+	} {
+		h.wantError(http.StatusRequestEntityTooLarge, "body_too_large", h.operator(), route.method, route.path, oversized)
+		if got := h.do(h.operator(), route.method, route.path, "ignored"); got.Code >= 400 {
+			t.Fatalf("%s %s with a small body = %d %s", route.method, route.path, got.Code, got.Body)
+		}
+	}
 }
 
 // viewerOr returns the token of role.

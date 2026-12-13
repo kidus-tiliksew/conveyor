@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -225,5 +226,41 @@ func TestRenderFraming(t *testing.T) {
 	}
 	if strings.Index(first, body) < strings.Index(first, "`````text\n") || strings.LastIndex(first, "`````") < strings.Index(first, body) {
 		t.Fatalf("the body is outside the fence:\n%s", first)
+	}
+}
+
+// TestRenderCutsAnExpandedBody proves that a stored thread body that
+// redaction made longer than half the render bound is cut at a character
+// boundary with a sentence that says so, and that graduation and export
+// still fit in 256 KiB with the fence intact (component-forum invariants 6
+// and 13).
+func TestRenderCutsAnExpandedBody(t *testing.T) {
+	if got := renderBody("short"); got != "short" {
+		t.Fatalf("short body = %q", got)
+	}
+	long := strings.Repeat("é", renderBodyLimit) // two bytes each
+	cut := renderBody(long)
+	if !strings.Contains(cut, "[The thread body was cut here") || !utf8.ValidString(cut) || len(cut) > renderBodyLimit+200 {
+		t.Fatalf("cut body is %d bytes", len(cut))
+	}
+	service, st := newTestService(t)
+	ctx := scope(t.Context(), "alpha", Person("executor"), "")
+	// The store takes redacted text without a second cap, so a stored body
+	// can pass the submitted bound.
+	stored := strings.Repeat("[REDACTED:exact]", 20000)
+	result, err := st.CreateForumThread(ctx, store.ForumThreadInput{SubforumID: "default-general", Title: "Expanded", Body: stored}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, render := range map[string]func() (string, error){
+		"graduation": func() (string, error) { return service.renderGraduation(ctx, result.Thread) },
+		"export": func() (string, error) {
+			return service.ExportPlanning(t.Context(), "alpha", Person("moderator"), result.Thread.ID)
+		},
+	} {
+		text, err := render()
+		if err != nil || len(text) > RenderLimit || !strings.Contains(text, "[The thread body was cut here") || !strings.HasSuffix(strings.TrimSpace(text), "```") {
+			t.Fatalf("%s = %d bytes err=%v", name, len(text), err)
+		}
 	}
 }
