@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -64,7 +65,12 @@ func runForumSearch(t *testing.T, f forumFixture) {
 			t.Fatalf("q %q selected %v (total %d), want %v", c.q, got, page.Total, want)
 		}
 	}
-	for name, q := range map[string]string{"long": string(make([]rune, 201)), "invalid UTF-8": "\xff"} {
+	// The bound counts characters: 200 multibyte characters pass, 201
+	// printable ones do not.
+	if _, err := st.ListForumThreads(ctx, store.ForumThreadQuery{Q: strings.Repeat("\u00e9", 200)}); err != nil {
+		t.Fatalf("a 200-character q: %v", err)
+	}
+	for name, q := range map[string]string{"long": strings.Repeat("q", 201), "invalid UTF-8": "\xff"} {
 		_, err := st.ListForumThreads(ctx, store.ForumThreadQuery{Q: q})
 		requireForumErr(t, name, err, store.ErrForumValidation)
 	}
@@ -119,7 +125,7 @@ func runForumPages(t *testing.T, f forumFixture) {
 	}
 	page, err := st.ListForumThreads(ctx, store.ForumThreadQuery{Page: &store.PageQuery{Limit: 2, Offset: 2}})
 	requireOK(t, err)
-	if page.Total != 5 || len(page.Threads) != 2 || page.Threads[0].ID != all.Threads[2].ID {
+	if page.Total != 5 || len(page.Threads) != 2 || page.Threads[0].ID != all.Threads[2].ID || page.Threads[1].ID != all.Threads[3].ID {
 		t.Fatalf("page = %+v", page)
 	}
 	past, err := st.ListForumThreads(ctx, store.ForumThreadQuery{Page: &store.PageQuery{Limit: 2, Offset: 50}})
@@ -132,7 +138,7 @@ func runForumPages(t *testing.T, f forumFixture) {
 		"limit 201":      {Page: &store.PageQuery{Limit: 201}},
 		"negative":       {Page: &store.PageQuery{Limit: 1, Offset: -1}},
 		"bad state":      {State: "closed"},
-		"long sub-forum": {SubforumID: string(make([]byte, 129))},
+		"long sub-forum": {SubforumID: strings.Repeat("x", 129)},
 	} {
 		_, err := st.ListForumThreads(ctx, query)
 		requireForumErr(t, name, err, store.ErrForumValidation)

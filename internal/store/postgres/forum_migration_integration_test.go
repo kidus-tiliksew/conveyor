@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -42,6 +43,18 @@ func TestForumMigrationIntegration(t *testing.T) {
 	if _, err = admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
 		t.Fatal(err)
 	}
+	// Registered before any pool, so it runs after every pool closed.
+	t.Cleanup(func() {
+		cleanup, err := pgxpool.New(context.Background(), databaseURL)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer cleanup.Close()
+		if _, err := cleanup.Exec(context.Background(), "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	})
 	openPool := func(params map[string]string) *pgxpool.Pool {
 		t.Helper()
 		poolConfig, err := pgxpool.ParseConfig(databaseURL)
@@ -87,6 +100,7 @@ func TestForumMigrationIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer holder.Rollback(context.Background()) //nolint:errcheck // a no-op after commit
 	if _, err = holder.Exec(ctx, `INSERT INTO workspaces SELECT (jsonb_populate_record(NULL::workspaces, to_jsonb(w) || jsonb_build_object('id', $2::text, 'name', $2::text))).* FROM workspaces w WHERE w.id=$1`, first, late); err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +186,7 @@ func TestForumMigrationIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer replay.Rollback(context.Background()) //nolint:errcheck // a no-op after commit
 	if _, err = replay.Exec(ctx, string(raw)); err != nil {
 		t.Fatal(err)
 	}
@@ -209,6 +224,7 @@ func TestForumMigrationIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer tx.Rollback(context.Background()) //nolint:errcheck // a no-op after commit
 	if _, err = tx.Exec(ctx, `INSERT INTO workspaces SELECT (jsonb_populate_record(NULL::workspaces, to_jsonb(w) || jsonb_build_object('id', $2::text, 'name', $2::text))).* FROM workspaces w WHERE w.id=$1`, first, rolledBack); err != nil {
 		t.Fatal(err)
 	}

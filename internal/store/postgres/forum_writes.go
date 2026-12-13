@@ -31,10 +31,19 @@ var _ store.ForumStore = (*Store)(nil)
 
 const forumTxAttempts = 3
 
+// forumTx sets READ COMMITTED as the transaction's first statement, so a
+// count after a row lock reads every post committed before the lock was
+// granted whatever default_transaction_isolation the server sets.
 func (s *Store) forumTx(ctx context.Context, fn func(pgx.Tx, *db.Queries) error) error {
 	var err error
 	for range forumTxAttempts {
-		if err = s.inTx(ctx, fn); !errors.Is(err, store.ErrRetryable) {
+		err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+			if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+				return err
+			}
+			return fn(tx, q)
+		})
+		if !errors.Is(err, store.ErrRetryable) {
 			return err
 		}
 	}

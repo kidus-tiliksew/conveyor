@@ -1015,7 +1015,16 @@ func runForumWorkspaceScope(t *testing.T, f forumFixture) {
 	_, err = st.RecordForumGraduation(elsewhere, elsewhereThread.Thread.ID, store.ForumGraduationInput{IdempotencyKey: "scope", TaskID: task.ID})
 	requireForumErr(t, "a graduation to a task of another workspace", err, store.ErrForumValidation)
 	f.requireForumAuditCount(t, "the other workspace after refusals", other, before)
-	count, err := st.CountForumClaimPosts(elsewhere, order.ID)
+	// One claim-originated post in the source workspace is the control.
+	f.comment(t, f.person, here.Thread.ID, "", "control")
+	_, err = st.CreateForumComment(f.person, store.ForumCommentInput{ThreadID: here.Thread.ID, Body: "claimed", Claim: &store.ForumClaim{WorkOrderID: order.ID, SessionID: "scope-claim"}}, nil)
+	requireOK(t, err)
+	count, err := st.CountForumClaimPosts(f.person, order.ID)
+	requireOK(t, err)
+	if count != 1 {
+		t.Fatalf("the source workspace counts %d claim posts, want 1", count)
+	}
+	count, err = st.CountForumClaimPosts(elsewhere, order.ID)
 	requireOK(t, err)
 	if count != 0 {
 		t.Fatalf("another workspace counts %d claim posts", count)
@@ -1038,7 +1047,7 @@ func runForumWorkspaceScope(t *testing.T, f forumFixture) {
 	// The source workspace is unchanged.
 	detail, err := st.GetForumThread(f.person, here.Thread.ID)
 	requireOK(t, err)
-	if detail.Thread.CommentCount != 1 || len(detail.Links) != 2 || detail.Thread.State != store.ForumThreadOpen {
+	if detail.Thread.CommentCount != 3 || len(detail.Links) != 3 || detail.Thread.State != store.ForumThreadOpen {
 		t.Fatalf("the source thread changed: %+v", detail)
 	}
 }
@@ -1095,6 +1104,12 @@ func runForumNonAuthority(t *testing.T, f forumFixture) {
 		if event.TaskID != "" || event.JobID != "" {
 			t.Fatalf("Forum audit %s is task-bound", event.Kind)
 		}
+	}
+	// The claimed order is unchanged by the posts and the graduation.
+	reread, err := st.GetWorkOrder(f.Context, order.ID)
+	requireOK(t, err)
+	if reread.State != order.State || reread.SessionID != order.SessionID || reread.ClaimantID != order.ClaimantID || reread.CompanionID != order.CompanionID {
+		t.Fatalf("Forum writes changed the claimed order: %+v", reread)
 	}
 	// No Forum record becomes a pending proposal.
 	proposals, err := st.ListTaskContextProposals(f.Context, order.TaskID, "")

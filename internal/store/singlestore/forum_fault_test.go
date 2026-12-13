@@ -63,7 +63,15 @@ func TestForumWriteFaultsRollBackIntegration(t *testing.T) {
 			Scan(&threads, &comments, &links, &marks, &events, &hostComments); err != nil {
 			t.Fatal(err)
 		}
-		return fmt.Sprintf("threads=%d comments=%d links=%d marks=%d events=%d host_comments=%d", threads, comments, links, marks, events, hostComments)
+		var mark, lastActivity time.Time
+		if err := st.db.QueryRowContext(system, `SELECT last_read_at FROM forum_read_cursors WHERE workspace_id=? AND thread_id=? AND user_id=?`, workspace, host.Thread.ID, user.ID).Scan(&mark); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.db.QueryRowContext(system, `SELECT last_activity_at FROM forum_threads WHERE workspace_id=? AND id=?`, workspace, host.Thread.ID).Scan(&lastActivity); err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("threads=%d comments=%d links=%d marks=%d events=%d host_comments=%d host_mark=%s host_activity=%s", threads, comments, links, marks, events, hostComments,
+			mark.UTC().Format(time.RFC3339Nano), lastActivity.UTC().Format(time.RFC3339Nano))
 	}
 	rename := func(t *testing.T, from, to string) {
 		t.Helper()

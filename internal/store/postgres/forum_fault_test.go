@@ -53,16 +53,20 @@ func TestForumWriteFaultsRollBackIntegration(t *testing.T) {
 	counts := func() string {
 		t.Helper()
 		var threads, comments, links, marks, events, activity int
+		var mark, lastActivity string
 		if err := st.pool.QueryRow(t.Context(), `SELECT
 			(SELECT count(*) FROM forum_threads WHERE workspace_id=$1),
 			(SELECT count(*) FROM forum_comments WHERE workspace_id=$1),
 			(SELECT count(*) FROM forum_thread_links WHERE workspace_id=$1),
 			(SELECT count(*) FROM forum_read_cursors WHERE workspace_id=$1),
 			(SELECT count(*) FROM events WHERE workspace_id=$1 AND kind LIKE 'forum.%'),
-			(SELECT comment_count FROM forum_threads WHERE workspace_id=$1 AND id=$2)`, workspace, host.Thread.ID).Scan(&threads, &comments, &links, &marks, &events, &activity); err != nil {
+			(SELECT comment_count FROM forum_threads WHERE workspace_id=$1 AND id=$2),
+			(SELECT coalesce(max(last_read_at)::text, '') FROM forum_read_cursors WHERE workspace_id=$1 AND thread_id=$2 AND user_id=$3),
+			(SELECT last_activity_at::text FROM forum_threads WHERE workspace_id=$1 AND id=$2)`, workspace, host.Thread.ID, user.ID).
+			Scan(&threads, &comments, &links, &marks, &events, &activity, &mark, &lastActivity); err != nil {
 			t.Fatal(err)
 		}
-		return fmt.Sprintf("threads=%d comments=%d links=%d marks=%d events=%d host_comments=%d", threads, comments, links, marks, events, activity)
+		return fmt.Sprintf("threads=%d comments=%d links=%d marks=%d events=%d host_comments=%d host_mark=%s host_activity=%s", threads, comments, links, marks, events, activity, mark, lastActivity)
 	}
 	if _, err := st.pool.Exec(t.Context(), `CREATE OR REPLACE FUNCTION forum_injected_fault() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE EXCEPTION 'injected forum fault'; END $$`); err != nil {
@@ -146,6 +150,13 @@ BEGIN RAISE EXCEPTION 'injected forum fault'; END $$`); err != nil {
 	}
 	if count != 0 {
 		t.Fatalf("a rolled-back claim post was counted: %d", count)
+	}
+	// The same claimed write commits once the fault is gone.
+	if _, err := st.CreateForumComment(person, store.ForumCommentInput{ThreadID: host.Thread.ID, Body: "claimed", Claim: claim}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if count, err = st.CountForumClaimPosts(person, order); err != nil || count != 1 {
+		t.Fatalf("after the retry: count %d, err %v", count, err)
 	}
 }
 
