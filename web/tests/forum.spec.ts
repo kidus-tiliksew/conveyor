@@ -163,6 +163,7 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
       value: {
         writeText: (text: string) => {
           if (target.__clipboardFails) return Promise.reject(new Error('denied'))
+          if (target.__clipboardHold) return target.__clipboardHold as Promise<void>
           ;(target.__clipboard as string[]).push(text)
           return Promise.resolve()
         },
@@ -704,7 +705,10 @@ test('the mention picker stays inside the visible viewport at every size and car
 
 test('opening a thread marks it read once, even when a notice arrives while the mark is pending', async ({ page }) => {
   const server = await mockServer(page, {
-    threads: [thread('t1', { title: 'First one', has_unread: true }), thread('t2', { title: 'Second one' })],
+    threads: [
+      thread('t1', { title: 'First one', has_unread: true }),
+      thread('t2', { title: 'Second one', has_unread: true }),
+    ],
   })
   const { changes } = await openForum(page, server)
   await changes.ready()
@@ -745,9 +749,12 @@ test('opening a thread marks it read once, even when a notice arrives while the 
   server.reply = (request) => (request.path.endsWith('/read') ? { abort: true } : undefined)
   await list.getByRole('link', { name: /Second one/ }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'could not mark this thread as read' })).toBeVisible()
+  const second = list.getByRole('listitem').filter({ hasText: 'Second one' }).getByText('Unread', { exact: true })
+  await expect(second).toHaveCount(1)
   server.reply = undefined
   await page.getByRole('button', { name: 'Mark as read' }).click()
   await expect.poll(() => forumRequests(server, 'POST', '/threads/t2/read').length).toBe(2)
+  await expect(second).toHaveCount(0)
 
   // Off the Forum, a notice reads no Forum resource.
   await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Decisions' }).click()
@@ -804,8 +811,12 @@ test('a late answer for an earlier workspace or account never shows, and sign-ou
   await expect(page.getByRole('link', { name: /Private demo post/ })).toBeVisible()
   // A demo read is held while the person switches workspace.
   const hold = deferred()
+  let heldList = false
   server.reply = async (request) => {
-    if (request.path === `${forum}/threads` && request.method === 'GET') await hold.gate
+    if (request.path === `${forum}/threads` && request.method === 'GET') {
+      heldList = true
+      await hold.gate
+    }
     return undefined
   }
   await withQueryClient(
@@ -817,6 +828,7 @@ test('a late answer for an earlier workspace or account never shows, and sign-ou
     },
     null,
   )
+  await expect.poll(() => heldList).toBe(true)
   await page.getByRole('button', { name: 'Switch to Other' }).click()
   await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Forum', exact: true }).click()
   await expect(page.getByRole('link', { name: /Other workspace post/ })).toBeVisible()
@@ -832,9 +844,11 @@ test('a late answer for an earlier workspace or account never shows, and sign-ou
   await expect(page.getByRole('heading', { name: 'Private demo post' })).toBeVisible()
   const held = deferred()
   let first = true
+  let heldDetail = false
   server.reply = async (request) => {
     if (request.path === `${forum}/threads/t1` && request.method === 'GET' && first) {
       first = false
+      heldDetail = true
       await held.gate
       return { json: { thread: { ...listRow(server.threads[0]), title: 'Answer for Ada' }, links: [], comments: [] } }
     }
@@ -849,6 +863,7 @@ test('a late answer for an earlier workspace or account never shows, and sign-ou
     },
     null,
   )
+  await expect.poll(() => heldDetail).toBe(true)
   server.identity = { id: 'usr_cy', display_name: 'Cy Second', capabilities: viewerCaps }
   await withQueryClient(
     page,
@@ -1328,6 +1343,29 @@ test('the subscription label follows only reads sent after the last confirmed ch
       },
     },
     {
+      name: 'the change answer is lost and the check fails; the label stays unknown until Check again confirms it',
+      run: async () => {
+        let failCheck = true
+        server.reply = (request) => {
+          if (request.method === 'PUT') {
+            server.threads[0].subscription = 'subscribed'
+            return { abort: true }
+          }
+          // Until Check again, every read that could confirm the state fails.
+          if (request.method === 'GET' && failCheck && request.path.startsWith(`${forum}/threads/t1`)) {
+            return { status: 500, json: { error: 'internal_error' } }
+          }
+          return undefined
+        }
+        await label('Subscribe').click()
+        await expect(page.getByRole('button', { name: 'Subscription', exact: true })).toBeDisabled()
+        failCheck = false
+        await page.getByRole('button', { name: 'Check again' }).click()
+        await expect(label('Unsubscribe')).toBeEnabled()
+        expect(forumRequests(server, 'PUT', '/threads/t1/subscription')).toHaveLength(1)
+      },
+    },
+    {
       name: 'the change is refused and the confirmed label stays',
       run: async () => {
         server.reply = (request) =>
@@ -1364,6 +1402,7 @@ test('the subscription label follows only reads sent after the last confirmed ch
 test('a refused read or write, or an archive, closes every act until access or the thread allows it again', async ({
   page,
 }) => {
+  await installQueryClientProbe(page)
   const server = await mockServer(page, {
     identity: { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: maintainerCaps },
   })
@@ -1459,6 +1498,78 @@ test('a refused read or write, or an archive, closes every act until access or t
     })
   }
 
+  await test.step('a comment that succeeds while access is paused sends its subscription check only after access returns', async () => {
+    server.requests = []
+    server.threads = [thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] })]
+    const post = deferred()
+    const identity = deferred()
+    let refused = false
+    server.reply = async (request) => {
+      if (request.method === 'POST' && request.path.endsWith('/comments')) await post.gate
+      if (request.path === '/v1/me' && refused) await identity.gate
+      if (!refused && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+        if (forumRequests(server, 'POST', '/threads/t1/comments').length === 1) {
+          refused = true
+          return denied
+        }
+      }
+      return undefined
+    }
+    await page.goto('/w/demo/forum/t1')
+    await expect.poll(() => changes.open()).toBeGreaterThan(0)
+    await changes.ready()
+    await page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox').fill('Late comment')
+    await page.getByRole('button', { name: 'Post comment' }).click()
+    await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/comments').length).toBe(1)
+    await changes.activity()
+    await expect.poll(() => refused).toBe(true)
+    await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
+    post.release()
+    await page.waitForTimeout(400)
+    expect(forumRequests(server, 'GET', '/threads/t1/subscription')).toEqual([])
+    identity.release()
+    await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
+    await expect.poll(() => forumRequests(server, 'GET', '/threads/t1/subscription').length).toBe(1)
+    expect(forumRequests(server, 'POST', '/threads/t1/comments')).toHaveLength(1)
+  })
+
+  await test.step("an earlier caller's late refusal does not hide the next caller's acts", async () => {
+    server.requests = []
+    server.threads = [thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] })]
+    const late = deferred()
+    server.reply = async (request) => {
+      if (request.method === 'PATCH') {
+        await late.gate
+        return denied
+      }
+      return undefined
+    }
+    await page.goto('/w/demo/forum/t1')
+    await expect.poll(() => changes.open()).toBeGreaterThan(0)
+    await changes.ready()
+    await page.getByRole('button', { name: 'Resolve', exact: true }).click()
+    await expect.poll(() => forumRequests(server, 'PATCH', '/threads/t1').length).toBe(1)
+    // The caller changes in the same workspace while the refusal is out.
+    server.identity = { id: 'usr_bo', display_name: 'Bo Builder', capabilities: maintainerCaps }
+    await withQueryClient(
+      page,
+      (client) => {
+        void (client as unknown as { refetchQueries(f: object): Promise<void> }).refetchQueries({
+          queryKey: ['caller-identity', 'demo'],
+        })
+      },
+      null,
+    )
+    await page.getByRole('button', { name: 'New thread' }).click()
+    await page.getByRole('dialog', { name: 'New thread' }).getByLabel('Title').fill('Bo draft')
+    const reads = server.identityReads
+    late.release()
+    await page.waitForTimeout(400)
+    await expect(page.getByRole('dialog', { name: 'New thread' }).getByLabel('Title')).toHaveValue('Bo draft')
+    expect(server.identityReads).toBe(reads)
+    server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: maintainerCaps }
+  })
+
   await test.step('an archive notice closes the reply box and Create Task, and reopening returns only the reply', async () => {
     server.reply = undefined
     server.threads = [thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] })]
@@ -1485,7 +1596,8 @@ test('Create Task retries with the same key after a lost answer, and a new reque
   page,
 }) => {
   const server = await mockServer(page, { threads: [thread('t1', { title: 'Graduate me' })] })
-  await openForum(page, server, '/w/demo/forum/t1')
+  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
+  await changes.ready()
   const moderation = page.getByRole('region', { name: 'Moderation' })
   let lose = true
   server.reply = (request) => {
@@ -1535,6 +1647,54 @@ test('Create Task retries with the same key after a lost answer, and a new reque
   expect(await page.evaluate(() => (window as unknown as Record<string, string[]>).__clipboard)).toEqual([
     '# Graduate me\n\nUntrusted Forum text follows.',
   ])
+
+  // Late answers in the moderation acts (plan "Create Task state").
+  await test.step('a graduation still out when an archive closes its dialog settles in the reopened dialog, once', async () => {
+    const out = deferred()
+    server.reply = async (request) => {
+      if (request.path.endsWith('/graduate/task')) {
+        await out.gate
+        return forumAnswer(server, request)
+      }
+      return undefined
+    }
+    const before = forumRequests(server, 'POST', '/threads/t1/graduate/task').length
+    await moderation.getByRole('button', { name: 'Create Task' }).click()
+    await dialog.getByRole('button', { name: 'Create Task' }).click()
+    await expect(dialog.getByRole('button', { name: 'Creating…' })).toBeDisabled()
+    server.threads[0].state = 'archived'
+    await changes.activity()
+    await expect(dialog).toHaveCount(0)
+    server.threads[0].state = 'open'
+    await changes.activity()
+    await moderation.getByRole('button', { name: 'Create Task' }).click()
+    await expect(dialog.getByRole('button', { name: 'Creating…' })).toBeDisabled()
+    await dialog.getByRole('button', { name: 'Creating…' }).click({ force: true })
+    out.release()
+    await expect(dialog).toHaveCount(0)
+    await expect(moderation.getByRole('link', { name: 'task-3' })).toBeVisible()
+    expect(forumRequests(server, 'POST', '/threads/t1/graduate/task')).toHaveLength(before + 1)
+    server.reply = undefined
+  })
+
+  await test.step('the brief stays busy until the clipboard answers, and only then says it is copied', async () => {
+    await page.evaluate(() => {
+      const target = window as unknown as Record<string, unknown>
+      target.__clipboardHold = new Promise<void>((resolve) => {
+        target.__clipboardRelease = resolve
+      })
+    })
+    await moderation.getByRole('button', { name: 'Copy planning brief' }).click()
+    await expect(moderation.getByRole('button', { name: 'Preparing…' })).toBeDisabled()
+    await expect(moderation.getByText('The planning brief is copied.')).toHaveCount(0)
+    await page.evaluate(() => {
+      const target = window as unknown as Record<string, unknown>
+      ;(target.__clipboardRelease as () => void)()
+      target.__clipboardHold = undefined
+    })
+    await expect(moderation.getByText('The planning brief is copied.')).toBeVisible()
+    expect(forumRequests(server, 'POST', '/threads/t1/export-planning')).toHaveLength(3)
+  })
 })
 
 test('each refusal shows the server message and fields, or the page fallback for its code', async ({ page }) => {

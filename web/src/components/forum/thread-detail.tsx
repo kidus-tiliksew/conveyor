@@ -437,6 +437,8 @@ type SubscriptionView = {
   reconcile: () => void
   // False while the caller's access is refused or being checked again.
   usable: boolean
+  // The last check of an unknown state failed.
+  checkFailed: boolean
 }
 
 // Your own subscription on the thread (req-forum AC-6.4; component-operator-
@@ -470,20 +472,36 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
   useEffect(() => {
     if (fromDetail) adoptRef.current(fromDetail, detailSeq)
   }, [fromDetail, detailSeq])
+  // Access at the latest render, read when a check is due: a check asked for
+  // while access is paused waits until access returns.
+  const viewRef = useRef(access.view)
+  viewRef.current = access.view
+  const checkDue = useRef(false)
+  const [checkFailed, setCheckFailed] = useState(false)
   const reconcile = () => {
-    if (!access.view) return
+    if (!viewRef.current) {
+      checkDue.current = true
+      return
+    }
+    checkDue.current = false
+    setCheckFailed(false)
     const readSeq = nextForumSequence()
     fetchForumSubscription(scope.workspace, threadId).then(
       (next) => {
         if (isCurrentForumScope(queryClient, scope)) adoptRef.current(next, readSeq)
       },
-      // A failed check changes nothing; an access refusal reaches the page's
-      // access handler through the transport.
-      () => undefined,
+      // A failed check offers Check again; an access refusal also reaches the
+      // page's access handler through the transport.
+      () => {
+        if (isCurrentForumScope(queryClient, scope)) setCheckFailed(true)
+      },
     )
   }
   const reconcileRef = useRef(reconcile)
   reconcileRef.current = reconcile
+  useEffect(() => {
+    if (access.view && checkDue.current) reconcileRef.current()
+  }, [access.view])
   const detailLoaded = detailSeq > 0
   useEffect(() => {
     // A detail answer without a state is not a confirmed value: read it.
@@ -522,11 +540,25 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
         const refusal = forumRefusal(error, { write: true, fallback: 'Choose Subscribe or Unsubscribe.' })
         setProblem(refusal.message)
         setPending(false)
-        if (refusal.uncertain) reconcile()
+        // No answer: the stored state is unknown until a check confirms it
+        // (plan "Subscription state": reconcile by GET after an uncertain
+        // result; disable until a confirmed value exists).
+        if (refusal.uncertain) {
+          setState(undefined)
+          reconcileRef.current()
+        }
       },
     )
   }
-  return { state, pending, problem, toggle, reconcile, usable: access.view } satisfies SubscriptionView
+  return {
+    state,
+    pending,
+    problem,
+    toggle,
+    reconcile: () => reconcileRef.current(),
+    usable: access.view,
+    checkFailed,
+  } satisfies SubscriptionView
 }
 
 function SubscriptionToggle({ subscription }: { subscription: SubscriptionView }) {
@@ -546,6 +578,14 @@ function SubscriptionToggle({ subscription }: { subscription: SubscriptionView }
       {subscription.problem && (
         <span role="alert" className="text-xs text-failure">
           {subscription.problem}
+        </span>
+      )}
+      {subscription.state === undefined && subscription.checkFailed && subscription.usable && (
+        <span role="alert" className="inline-flex flex-wrap items-center gap-2 text-xs text-muted">
+          Conveyor could not read your subscription.
+          <Button variant="ghost" size="sm" onClick={subscription.reconcile}>
+            Check again
+          </Button>
         </span>
       )}
     </span>

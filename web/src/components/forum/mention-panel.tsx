@@ -269,7 +269,9 @@ export function MentionTextarea({
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (open) {
+    // A hidden list (no room for even its frame) takes no keys: Enter and Tab
+    // keep their normal meaning (plan "Containment invariant").
+    if (open && placement) {
       if (event.key === 'ArrowDown') {
         event.preventDefault()
         setActive((activeIndex + 1) % options.length)

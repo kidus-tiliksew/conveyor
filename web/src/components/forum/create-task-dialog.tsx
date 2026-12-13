@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { type FormEvent, useRef, useState } from 'react'
+import { type FormEvent, useState, useSyncExternalStore } from 'react'
 import {
   type ForumRefusal,
   type ForumScope,
@@ -21,69 +21,99 @@ import { Field, RefusalNote } from './composer'
 // It stays in page memory until it succeeds, so Retry after an uncertain
 // answer sends the same key and finishes the same task; it is never stored
 // in the browser (component-forum invariant 13; DEC-170(5)).
-type Attempt = { key: string; repo: string }
+//
+// The attempt, its send lock, its last refusal, and its result live in this
+// store, above the dialog (plan "Create Task state"). A dialog that closes
+// while the request is out (archive, lost access, another thread) and opens
+// again shows the same attempt still out; only that attempt's answer settles
+// it, and an answer for an earlier key never touches a newer attempt.
+type Attempt = { key: string; repo: string; pending: boolean; refusal?: ForumRefusal; taskId?: string }
 const attempts = new Map<string, Attempt>()
+const attemptListeners = new Set<() => void>()
 
 function attemptKey(scope: ForumScope, threadId: string) {
   return JSON.stringify([scope.workspace, scope.callerId, threadId])
 }
 
+function writeAttempt(key: string, next: Attempt | undefined) {
+  if (next) attempts.set(key, next)
+  else attempts.delete(key)
+  for (const listener of attemptListeners) listener()
+}
+
+// Changes an attempt only while it is still the one with that idempotency key.
+function settleAttempt(key: string, idempotencyKey: string, next: Attempt | undefined) {
+  if (attempts.get(key)?.key === idempotencyKey) writeAttempt(key, next)
+}
+
+function subscribeAttempts(listener: () => void) {
+  attemptListeners.add(listener)
+  return () => {
+    attemptListeners.delete(listener)
+  }
+}
+
+export function useGraduationAttempt(scope: ForumScope, threadId: string) {
+  const key = attemptKey(scope, threadId)
+  const attempt = useSyncExternalStore(subscribeAttempts, () => attempts.get(key))
+  return {
+    attempt,
+    // Forgets a finished attempt once its task is shown.
+    clearFinished: (idempotencyKey: string) => {
+      if (attempts.get(key)?.taskId) settleAttempt(key, idempotencyKey, undefined)
+    },
+  }
+}
+
 const linkFailure = 'Check for an existing task. Retry this request to finish the link.'
 
 // Create Task: graduates the thread through normal task intake, with this
-// workspace's task defaults. Only this explicit act starts intake.
+// workspace's task defaults. Only this explicit act starts intake. The
+// moderation bar shows the created task and closes this dialog when the
+// attempt it shows succeeds.
 export function CreateTaskDialog({
   thread,
   links,
   onClose,
-  onCreated,
 }: {
   thread: ForumThread
   links: ForumLink[]
   onClose: () => void
-  onCreated: (taskId: string) => void
 }) {
   const access = useForumAccess()
   const queryClient = useQueryClient()
   const workspace = useWorkspace()
   const repos = (workspace.data?.repos ?? []).map((repo) => repo.name)
-  const retained = attempts.get(attemptKey(access.scope, thread.id))
-  const [repo, setRepo] = useState(retained?.repo ?? repos[0] ?? '')
-  const [attempt, setAttempt] = useState<Attempt | undefined>(retained)
-  const [busy, setBusy] = useState(false)
-  const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
-  const inFlight = useRef(false)
+  const key = attemptKey(access.scope, thread.id)
+  const { attempt } = useGraduationAttempt(access.scope, thread.id)
+  const [repo, setRepo] = useState(attempt?.repo ?? repos[0] ?? '')
+  const busy = attempt?.pending === true
   const chosenRepo = attempt?.repo ?? (repo || repos[0] || '')
   const earlier = links.filter((link) => link.relation === 'graduated_task')
 
   const send = async () => {
-    // Checked at the moment of sending: an archived thread or a lost act sends nothing.
-    if (inFlight.current || !chosenRepo || !access.graduate || thread.state === 'archived') return
+    // Checked at the moment of sending: an archived thread, a lost act, or an
+    // attempt already out sends nothing.
+    const held = attempts.get(key)
+    if (held?.pending || !chosenRepo || !access.graduate || thread.state === 'archived') return
     // One key per attempt, not per network request.
-    const current = attempt ?? { key: crypto.randomUUID(), repo: chosenRepo }
-    attempts.set(attemptKey(access.scope, thread.id), current)
-    setAttempt(current)
-    inFlight.current = true
-    setBusy(true)
-    setRefusal(undefined)
+    const current: Attempt =
+      held && !held.taskId ? held : { key: crypto.randomUUID(), repo: chosenRepo, pending: false }
+    writeAttempt(key, { ...current, pending: true, refusal: undefined })
     try {
       const result = await graduateForumThread(access.scope.workspace, thread.id, {
         repo: current.repo,
         idempotency_key: current.key,
       })
-      attempts.delete(attemptKey(access.scope, thread.id))
+      settleAttempt(key, current.key, { ...current, pending: false, taskId: result.task_id })
       if (!isCurrentForumScope(queryClient, access.scope)) return
       void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, thread.id) })
       void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
-      onCreated(result.task_id)
     } catch (error) {
-      if (!isCurrentForumScope(queryClient, access.scope)) return
       const next = forumRefusal(error, { write: true })
       // No answer, or a store failure after intake: the task may exist.
-      setRefusal(next.uncertain || next.status >= 500 ? { ...next, message: linkFailure } : next)
-    } finally {
-      inFlight.current = false
-      setBusy(false)
+      const refusal = next.uncertain || next.status >= 500 ? { ...next, message: linkFailure } : next
+      settleAttempt(key, current.key, { ...current, pending: false, refusal })
     }
   }
   const submit = (event: FormEvent) => {
@@ -91,9 +121,7 @@ export function CreateTaskDialog({
     void send()
   }
   const startOver = () => {
-    attempts.delete(attemptKey(access.scope, thread.id))
-    setAttempt(undefined)
-    setRefusal(undefined)
+    if (!busy) writeAttempt(key, undefined)
   }
   // Closing waits for an answer, so a commit is never abandoned.
   const close = () => {
@@ -136,7 +164,7 @@ export function CreateTaskDialog({
             )
           }
         </Field>
-        <RefusalNote refusal={refusal} />
+        <RefusalNote refusal={attempt?.refusal} />
         <div className="flex flex-wrap justify-end gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={close}>
             Cancel

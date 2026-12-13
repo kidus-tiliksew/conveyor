@@ -22,7 +22,7 @@ import { Button } from '../ui/button'
 import { Input, Select, Textarea } from '../ui/input'
 import { Switch } from '../ui/switch'
 import { Field, RefusalNote } from './composer'
-import { CreateTaskDialog } from './create-task-dialog'
+import { CreateTaskDialog, useGraduationAttempt } from './create-task-dialog'
 
 // One moderation act at a time per control: it locks while in flight, shows
 // the server's reason where it was taken, and on success reads the thread and
@@ -33,7 +33,8 @@ function useAct() {
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
-  const run = async <T,>(act: () => Promise<T>, threadId: string, done?: (value: T) => void) => {
+  // The act stays busy until done settles too, such as a clipboard write.
+  const run = async <T,>(act: () => Promise<T>, threadId: string, done?: (value: T) => void | Promise<void>) => {
     if (inFlight.current) return
     inFlight.current = true
     setBusy(true)
@@ -41,7 +42,7 @@ function useAct() {
     try {
       const value = await act()
       if (!isCurrentForumScope(queryClient, access.scope)) return
-      done?.(value)
+      await done?.(value)
       void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
       void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
     } catch (error) {
@@ -101,6 +102,18 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
   // act, and stays closed until someone opens it again (plan "Create Task
   // state", capability-loss).
   const canGraduate = access.graduate && !archived
+  // A finished graduation shows its task and closes the dialog that shows
+  // that attempt, even when its answer arrives after the dialog closed.
+  const graduation = useGraduationAttempt(scope, thread.id)
+  const finishedTask = graduation.attempt?.taskId
+  const finishedKey = graduation.attempt?.key
+  const clearFinished = graduation.clearFinished
+  useEffect(() => {
+    if (!finishedTask || !finishedKey) return
+    setCreatedTask(finishedTask)
+    setGraduating(false)
+    clearFinished(finishedKey)
+  }, [finishedTask, finishedKey, clearFinished])
   useEffect(() => {
     if (!canGraduate) setGraduating(false)
   }, [canGraduate])
@@ -123,13 +136,18 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
     void brief.run(
       () => exportForumPlanningBrief(scope.workspace, thread.id),
       thread.id,
-      (markdown) => {
+      async (markdown) => {
         setBriefText(markdown)
         setBriefNote('')
-        navigator.clipboard.writeText(markdown).then(
-          () => setBriefNote('The planning brief is copied.'),
-          () => setBriefNote('Copy the brief from the box.'),
-        )
+        // Never claim a copy before the clipboard confirms it; a missing or
+        // refused clipboard leaves the brief to copy from the box.
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error('no clipboard')
+          await navigator.clipboard.writeText(markdown)
+          setBriefNote('The planning brief is copied.')
+        } catch {
+          setBriefNote('Copy the brief from the box.')
+        }
       },
     )
   return (
@@ -255,15 +273,7 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
         </Field>
       )}
       {graduating && canGraduate && (
-        <CreateTaskDialog
-          thread={thread}
-          links={links}
-          onClose={() => setGraduating(false)}
-          onCreated={(taskId) => {
-            setGraduating(false)
-            setCreatedTask(taskId)
-          }}
-        />
+        <CreateTaskDialog thread={thread} links={links} onClose={() => setGraduating(false)} />
       )}
     </section>
   )

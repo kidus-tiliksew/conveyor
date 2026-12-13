@@ -169,7 +169,7 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
   identityAt.current = identity.dataUpdatedAt
   useEffect(
     () =>
-      onForumAccessRefusal(scope.workspace, () => {
+      onForumAccessRefusal(scope, () => {
         if (!isCurrentForumScope(queryClient, scope)) return
         setRefusedAt(identityAt.current)
         void queryClient.refetchQueries({ queryKey: callerIdentityQueryOptions(scope.workspace).queryKey, exact: true })

@@ -165,20 +165,26 @@ export function mergeById<T extends { id: string }>(pages: T[][]): T[] {
 // handler, which hides every act and reads the caller's identity again before
 // it offers an act again (component-web-dashboard invariant 11; plan
 // "capability-loss"). The page registers the handler for its workspace.
-const accessRefusalListeners = new Map<string, () => void>()
+const accessRefusalListeners = new Map<string, { token: string; notify: () => void }>()
 
-export function onForumAccessRefusal(workspace: string, listener: () => void) {
-  accessRefusalListeners.set(workspace, listener)
+export function onForumAccessRefusal(scope: ForumScope, notify: () => void) {
+  const entry = { token: scopeToken(scope), notify }
+  accessRefusalListeners.set(scope.workspace, entry)
   return () => {
-    if (accessRefusalListeners.get(workspace) === listener) accessRefusalListeners.delete(workspace)
+    if (accessRefusalListeners.get(scope.workspace) === entry) accessRefusalListeners.delete(scope.workspace)
   }
 }
 
 async function call<T>(workspace: string, input: Parameters<typeof forumRequest>[0]) {
+  // The caller scope that sent the request. A refusal reaches the handler
+  // only while that same caller and workspace are shown, so a late refusal
+  // for an earlier caller never hides the next caller's acts.
+  const sentBy = accessRefusalListeners.get(workspace)?.token
   try {
     return await forumRequest<T>(input)
   } catch (error) {
-    if (isAccessRefusal(error)) accessRefusalListeners.get(workspace)?.()
+    const current = accessRefusalListeners.get(workspace)
+    if (isAccessRefusal(error) && current && sentBy !== undefined && current.token === sentBy) current.notify()
     throw error
   }
 }
