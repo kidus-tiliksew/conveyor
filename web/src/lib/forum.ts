@@ -119,9 +119,22 @@ export async function scoped<T>(queryClient: QueryClient, scope: ForumScope, req
 // a failed save). It reads every shown query under the keys again and is true
 // only when each one answered after the read started. A write keeps its lock
 // and its draft until this is true, and offers Refresh to read again.
+// A read that replaces this one, such as a notice's follow-up or another
+// refresh, is awaited without being cancelled, so only a read that fails
+// leaves the act locked with Refresh.
 export async function readAgainAfterLostAnswer(queryClient: QueryClient, keys: QueryKey[]) {
   const started = Date.now()
   await Promise.all(keys.map((queryKey) => queryClient.refetchQueries({ queryKey, type: 'active' })))
+  const fetching = {
+    type: 'active' as const,
+    predicate: (query: { state: { fetchStatus: string } }) => query.state.fetchStatus === 'fetching',
+  }
+  for (let round = 0; round < 3; round++) {
+    if (!keys.some((queryKey) => queryClient.getQueryCache().findAll({ queryKey, ...fetching }).length > 0)) break
+    await Promise.all(
+      keys.map((queryKey) => queryClient.refetchQueries({ queryKey, ...fetching }, { cancelRefetch: false })),
+    )
+  }
   return keys.every((queryKey) => {
     const queries = queryClient.getQueryCache().findAll({ queryKey, type: 'active' })
     return (
@@ -638,7 +651,9 @@ export type MentionOption =
 
 // Picker options for a typed query, people first. A person is inserted as
 // `@<user ID>` and an agent as `@<handle>`, never by display name or email.
-export function mentionOptions(query: string, members: ForumMember[], agents: ForumAgent[], limit = 50) {
+// Every match is offered: the 50-mention limit is per post (component-forum
+// invariant 9), not per directory, and the picker list scrolls.
+export function mentionOptions(query: string, members: ForumMember[], agents: ForumAgent[]) {
   const needle = query.toLowerCase()
   const matches = (...values: string[]) => !needle || values.some((value) => value.toLowerCase().includes(needle))
   const people: MentionOption[] = members
@@ -657,7 +672,7 @@ export function mentionOptions(query: string, members: ForumMember[], agents: Fo
       label: `@${agent.handle}`,
       detail: [agent.display_name, agent.companion_name].filter(Boolean).join(' · '),
     }))
-  return [...people, ...agentOptions].slice(0, limit)
+  return [...people, ...agentOptions]
 }
 
 // Replaces only the token at the caret with the chosen mention and a space.

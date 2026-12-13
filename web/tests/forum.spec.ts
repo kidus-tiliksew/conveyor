@@ -458,7 +458,7 @@ test('the rail lists sub-forums in order and each filter reads the list again fr
     threads: many,
     subforums: [...seeded(), subforum('sf_design', 'design', 'Design reviews')],
   })
-  await openForum(page, server)
+  const { changes } = await openForum(page, server)
   const rail = page.getByRole('navigation', { name: 'Sub-forums' })
   await expect(rail.getByRole('link')).toHaveText([
     'All sub-forums',
@@ -489,6 +489,37 @@ test('the rail lists sub-forums in order and each filter reads the list again fr
   await page.goto('/w/demo/forum?subforum=gone')
   await expect(page).not.toHaveURL(/subforum=/)
   await expect(rail.getByRole('link', { name: 'All sub-forums' })).toHaveAttribute('aria-current', 'page')
+
+  // Show more never cancels a notice's refresh of the first page: it waits
+  // while that refresh is out, the new first row shows, and only then does
+  // the next page load. No second notice comes.
+  await page.goto('/w/demo/forum')
+  await expect.poll(() => changes.open()).toBeGreaterThan(0)
+  await changes.ready()
+  await expect(threads.getByRole('listitem')).toHaveCount(50)
+  const refresh = deferred()
+  let held = false
+  server.reply = async (request) => {
+    if (
+      !held &&
+      request.method === 'GET' &&
+      request.path === `${forum}/threads` &&
+      request.search.get('offset') === '0'
+    ) {
+      held = true
+      await refresh.gate
+    }
+    return undefined
+  }
+  server.threads.unshift(thread('tnew', { title: 'Newest thread' }))
+  await changes.activity()
+  await expect.poll(() => held).toBe(true)
+  await expect(page.getByRole('button', { name: 'Show more threads' })).toBeDisabled()
+  refresh.release()
+  await expect(threads.getByRole('link', { name: /Newest thread/ })).toBeVisible()
+  await page.getByRole('button', { name: 'Show more threads' }).click()
+  await expect(threads.getByRole('listitem')).toHaveCount(61)
+  server.reply = undefined
 })
 
 test('the comment tree nests replies, tells members from agents, stops at 32 levels, and loads the next page', async ({
@@ -511,7 +542,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
       }),
     ],
   })
-  await openForum(page, server, '/w/demo/forum/t1')
+  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
   const header = page.getByRole('article')
   await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('Agent')
   await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('@reviewer')
@@ -605,6 +636,43 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
       server.reply = undefined
     })
   }
+
+  // Show more comments never cancels a notice's refresh of the first page:
+  // the thread was archived elsewhere and the refresh is held, so the button
+  // waits; the first page then shows the archive and only then does the next
+  // page load. No second notice comes.
+  server.reply = undefined
+  server.threads = [thread('t1', { title: 'Paged', comment_count: 250, comments: many })]
+  await page.goto('/w/demo/forum/t1')
+  await expect.poll(() => changes.open()).toBeGreaterThan(0)
+  await changes.ready()
+  await expect(tree.locator('#comment-p99')).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Add a comment' })).toBeVisible()
+  const refresh = deferred()
+  let held = false
+  server.reply = async (request) => {
+    if (
+      !held &&
+      request.method === 'GET' &&
+      request.path === `${forum}/threads/t1` &&
+      request.search.get('offset') === '0'
+    ) {
+      held = true
+      await refresh.gate
+    }
+    return undefined
+  }
+  server.threads[0].state = 'archived'
+  await changes.activity()
+  await expect.poll(() => held).toBe(true)
+  await expect(page.getByRole('button', { name: 'Show more comments' })).toBeDisabled()
+  refresh.release()
+  await expect(page.getByText('This thread is archived. Reopen it to add comments.')).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Add a comment' })).toHaveCount(0)
+  await expect(tree.locator('#comment-p100')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Show more comments' }).click()
+  await expect(tree.locator('#comment-p199')).toBeVisible()
+  server.reply = undefined
 })
 
 test('a reply goes to its branch once, keeps its draft through a notice, and counts bytes', async ({ page }) => {
@@ -686,6 +754,27 @@ test('the mention picker lists people and agents, works by keyboard, and inserts
   // An email-like token opens no picker.
   await box.pressSequentially('mail a@b')
   await expect(listbox).toHaveCount(0)
+  // Every match is offered, not only the first 50 (the 50-mention limit is per
+  // post): behind 50 matching members, the agent with the exact handle is
+  // reached by keyboard and inserted as its handle.
+  server.members = Array.from({ length: 50 }, (_, index) => ({
+    user_id: `usr_m${String(index).padStart(2, '0')}`,
+    display_name: `Member ${index}`,
+  }))
+  server.agents = [
+    ...server.agents,
+    { companion_id: 'cmp_1', companion_name: 'Review crew', handle: 'usr', display_name: 'Usher' },
+  ]
+  await page.reload()
+  await box.click()
+  await box.pressSequentially('@usr')
+  await expect(listbox.getByRole('option')).toHaveCount(51)
+  await page.keyboard.press('ArrowUp')
+  const chosen = listbox.getByRole('option', { selected: true })
+  await expect(chosen).toHaveAccessibleName(/^Agent @usr,/)
+  await expect(chosen).toBeInViewport()
+  await page.keyboard.press('Enter')
+  await expect(box).toHaveValue('@usr ')
 })
 
 test('the mention picker stays inside the visible viewport at every size and caret position', async ({ page }) => {
@@ -1111,7 +1200,7 @@ test('a moderator changes state and the people-only setting, and manages links w
       }),
     ],
   })
-  await openForum(page, server, '/w/demo/forum/t1')
+  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
   const links = page.getByRole('region', { name: 'Links' })
   await expect(links.getByRole('link', { name: 'T-9' })).toHaveAttribute('href', '/w/demo/tasks/T-9')
   await expect(links.getByRole('link', { name: 'req-forum' })).toHaveAttribute(
@@ -1181,6 +1270,36 @@ test('a moderator changes state and the people-only setting, and manages links w
   await moderation.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(moderation.getByRole('button', { name: 'Reopen' })).toBeEnabled()
   expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(4)
+  // A notice that arrives while the re-read is out reads the thread once more
+  // after it; the lock waits for that read instead of reporting a failure.
+  await expect.poll(() => changes.open()).toBeGreaterThan(0)
+  await changes.ready()
+  await page.waitForTimeout(300)
+  const second = deferred()
+  let secondLost = false
+  let heldOnce = false
+  server.reply = async (request) => {
+    if (request.method === 'PATCH') {
+      secondLost = true
+      server.threads[0].state = 'open'
+      return { abort: true }
+    }
+    if (secondLost && !heldOnce && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+      heldOnce = true
+      await second.gate
+    }
+    return undefined
+  }
+  await moderation.getByRole('button', { name: 'Reopen' }).click()
+  await expect.poll(() => heldOnce).toBe(true)
+  const beforeNotice = forumRequests(server, 'GET', '/threads/t1').length
+  await changes.activity()
+  await page.waitForTimeout(300)
+  second.release()
+  await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(beforeNotice)
+  await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeEnabled()
+  await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
+  expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(5)
   server.reply = undefined
 })
 

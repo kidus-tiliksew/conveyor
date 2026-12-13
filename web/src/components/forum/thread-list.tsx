@@ -260,8 +260,12 @@ export function ThreadList({
                   variant="secondary"
                   size="sm"
                   className="w-full"
-                  disabled={threads.isFetchingNextPage}
-                  onClick={() => void threads.fetchNextPage()}
+                  // Never while any read of the list is out: a next page asked
+                  // for during a refresh would cancel it and append to the old
+                  // pages (Thread list state: refetch current filters on a
+                  // notice; component-web-dashboard invariants 16 and 17).
+                  disabled={threads.isFetching}
+                  onClick={() => void threads.fetchNextPage({ cancelRefetch: false })}
                 >
                   {threads.isFetchingNextPage ? 'Loading…' : 'Show more threads'}
                 </Button>

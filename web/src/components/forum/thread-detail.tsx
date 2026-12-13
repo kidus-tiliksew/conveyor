@@ -369,8 +369,10 @@ export function ThreadDetail({
           <Button
             variant="secondary"
             size="sm"
-            disabled={detail.isFetchingNextPage}
-            onClick={() => void detail.fetchNextPage()}
+            // Never while any read of the thread is out, so a next page never
+            // cancels a refresh of the pages already shown.
+            disabled={detail.isFetching}
+            onClick={() => void detail.fetchNextPage({ cancelRefetch: false })}
           >
             {detail.isFetchingNextPage ? 'Loading…' : 'Show more comments'}
           </Button>
