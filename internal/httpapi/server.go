@@ -184,6 +184,10 @@ type Server struct {
 	// Notifications is the backend's notification preference store
 	// (component-operator-notifications).
 	Notifications store.NotificationStore
+	// ForumSubscriptions is the backend's Forum thread subscription store.
+	// The Forum subscription routes and the thread detail read reach it
+	// (component-operator-notifications v5, Public surfaces).
+	ForumSubscriptions store.ForumSubscriptionStore
 	// Notifier routes committed workspace events to people after the write
 	// returns (component-operator-notifications invariants 13 and 14). Nil
 	// routes nothing.
@@ -289,6 +293,9 @@ func NewServer(s store.Store) *Server {
 	}
 	if notifications, ok := s.(store.NotificationStore); ok {
 		server.Notifications = notifications
+	}
+	if subscriptions, ok := s.(store.ForumSubscriptionStore); ok {
+		server.ForumSubscriptions = subscriptions
 	}
 	if tokens, ok := s.(store.PersonalAccessTokenStore); ok {
 		server.PersonalTokens = tokens
@@ -477,6 +484,13 @@ func (s *Server) Handler() http.Handler {
 		// other Forum route takes a person's capability through the human
 		// guards, which refuse a Companion token (forum_auth.go).
 		s.mountForumRoutes(r)
+		// A person's own subscription on a Forum thread: both acts admit a
+		// person's credential only, with view_workspace, and the PUT
+		// carries the session's mutation proof
+		// (component-operator-notifications v5, Public surfaces and
+		// invariant 18; req-operator-notifications AC-6.1).
+		r.With(s.forumMember()...).Get("/workspaces/{workspace_id}/forum/threads/{threadID}/subscription", s.getForumThreadSubscription)
+		r.With(s.forumMember()...).Put("/workspaces/{workspace_id}/forum/threads/{threadID}/subscription", s.putForumThreadSubscription)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace))
 			r.Get("/activity", s.listActivity)

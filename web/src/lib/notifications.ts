@@ -14,7 +14,19 @@ export {
   TaskSubscriptionError,
 } from './api'
 
-export const notificationCategoryKeys = ['approvals', 'failures', 'proposals', 'feedback', 'completions'] as const
+/**
+ * The six categories in display order, Forum last
+ * (component-operator-notifications, Public surfaces). The types and the
+ * runtime check of every answer share this one list.
+ */
+export const notificationCategoryKeys = [
+  'approvals',
+  'failures',
+  'proposals',
+  'feedback',
+  'completions',
+  'forum',
+] as const
 export type NotificationCategory = (typeof notificationCategoryKeys)[number]
 
 export const notificationModes = ['off', 'immediate', 'digest'] as const

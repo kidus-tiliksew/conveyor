@@ -1,11 +1,13 @@
 import { onlineManager } from '@tanstack/react-query'
-import type {
-  NotificationCategories,
-  NotificationPreferences,
-  NotificationPreferencesUpdate,
-  NotificationWorkspace,
-  TaskSubscription,
-  TaskSubscriptionState,
+import {
+  type NotificationCategories,
+  type NotificationPreferences,
+  type NotificationPreferencesUpdate,
+  type NotificationWorkspace,
+  notificationCategoryKeys,
+  notificationModes,
+  type TaskSubscription,
+  type TaskSubscriptionState,
 } from './notifications'
 import { describeStagePreferenceField, type StagePreferenceStages, type StagePreferences } from './stage-preferences'
 import type {
@@ -744,8 +746,8 @@ function isNotificationCategories(value: unknown): value is NotificationCategori
   const categories = plainObject(value)
   return Boolean(
     categories &&
-      ['approvals', 'failures', 'proposals', 'feedback', 'completions'].every((key) =>
-        ['off', 'immediate', 'digest'].includes(categories[key] as string),
+      notificationCategoryKeys.every((key) =>
+        (notificationModes as readonly string[]).includes(categories[key] as string),
       ),
   )
 }

@@ -19,9 +19,10 @@ import (
 // invariant 3).
 var ErrVersionConflict = errors.New("notification preferences version conflict")
 
-// NotificationCategories lists the five notification categories in the order
-// every surface shows them (req-operator-notifications AC-1.1; DEC-159(1)).
-var NotificationCategories = []string{"approvals", "failures", "proposals", "feedback", "completions"}
+// NotificationCategories lists the six notification categories in the order
+// every surface shows them, Forum last (req-operator-notifications AC-1.1;
+// component-operator-notifications v5, Public surfaces; DEC-171(1)).
+var NotificationCategories = []string{"approvals", "failures", "proposals", "feedback", "completions", "forum"}
 
 // MaxNotificationSourceEventKeyBytes bounds a digest entry's source event key.
 // SingleStore keeps the key in a VARCHAR(512) column of its unique key, and
@@ -338,7 +339,7 @@ func PrepareNotificationDigestEntry(entry NotificationDigestEntry) (Notification
 		return NotificationDigestEntry{}, Refusef("a digest entry requires a workspace")
 	}
 	if !slices.Contains(NotificationCategories, entry.Category) {
-		return NotificationDigestEntry{}, Refusef("a digest entry category must be one of approvals, failures, proposals, feedback, or completions")
+		return NotificationDigestEntry{}, Refusef("a digest entry category must be one of approvals, failures, proposals, feedback, completions, or forum")
 	}
 	key := entry.SourceEventKey
 	if key == "" || key != strings.TrimSpace(key) || len(key) > MaxNotificationSourceEventKeyBytes || strings.ContainsFunc(key, unicode.IsControl) {

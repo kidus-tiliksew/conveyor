@@ -92,10 +92,12 @@ func TestCompanionCapabilityCeilingAcrossRoutes(t *testing.T) {
 }
 
 // TestCompanionForumRouteCeiling proves that a Companion token reaches
-// exactly three Forum GETs and two Forum POSTs: every other mounted Forum
-// route refuses it with 401 before any handler runs, so a Companion never
-// moderates, links, graduates a thread into a task, reads the member list,
-// or moves a read mark (component-forum, Public surfaces; DEC-165(9)).
+// exactly three Forum GETs and two Forum POSTs of the 17 mounted Forum
+// routes: every other mounted Forum route refuses it with 401 before any
+// handler runs, so a Companion never moderates, links, graduates a thread
+// into a task, reads the member list, moves a read mark, or reads or sets a
+// person's thread subscription (component-forum, Public surfaces;
+// component-operator-notifications v5, Public surfaces; DEC-165(9)).
 func TestCompanionForumRouteCeiling(t *testing.T) {
 	h := newCompanionHarness(t)
 	_, token := h.create(`{"name":"Forum ceiling","capabilities":["forum_participate","claim_work","request_changes"]}`)
@@ -130,7 +132,7 @@ func TestCompanionForumRouteCeiling(t *testing.T) {
 			t.Fatalf("a Companion token on %s answered %d: %s", route, response.Code, response.Body)
 		}
 	}
-	if admitted != 5 || gets != 3 || posts != 2 || len(forumRoutes) != 15 {
+	if admitted != 5 || gets != 3 || posts != 2 || len(forumRoutes) != 17 {
 		t.Fatalf("admitted=%d gets=%d posts=%d of %d Forum routes", admitted, gets, posts, len(forumRoutes))
 	}
 }

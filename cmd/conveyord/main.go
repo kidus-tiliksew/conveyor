@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -389,6 +390,7 @@ func main() {
 	workOrders.RedactionSecrets = st
 	srv.WorkOrders = workOrders
 	configureForum(srv.Forum, st, companionHooks.Emitter, log.Printf)
+	installForumNotifications(srv.Forum, notifier)
 	srv.Planning = &planning.Service{
 		Store: st, Agent: agent, ConfigProvider: workOrders.ConfigProvider,
 		Prompt: planningRole, Notifier: notifier,
@@ -623,8 +625,8 @@ func workspaceMonitorGitHubRunner(ctx context.Context, st githubtrigger.AppStore
 // over the backend: live authorization, the work-order reads of a claim
 // post, the stored redaction secrets, and the Companion emitter that records
 // forum.thread_created and forum.comment_created after a post commits. It
-// adds no job and no timer, and it leaves AfterForumPost unset, so a post
-// routes no notification (component-forum, State and failure;
+// adds no job and no timer, and it leaves AfterForumPost to
+// installForumNotifications (component-forum, State and failure;
 // component-companions invariants 7 and 8).
 func configureForum(service *forum.Service, st store.Backend, emitter forum.Emitter, logf func(string, ...any)) {
 	if service == nil {
@@ -636,6 +638,32 @@ func configureForum(service *forum.Service, st store.Backend, emitter forum.Emit
 	service.Secrets = st
 	service.Emitter = emitter
 	service.Logf = logf
+}
+
+// installForumNotifications installs the operator notification hook on the
+// Forum service: after each fresh post commits, the router records the
+// automatic thread subscriptions, with mail disabled too, and routes the
+// post under the forum category (component-operator-notifications v5
+// invariants 11, 18, and 19; req-operator-notifications AC-6.1, AC-6.2).
+// The hook is separate from the Companion wakeup and adds no job, timer, or
+// poll of its own.
+func installForumNotifications(service *forum.Service, router *notifications.Router) {
+	if service == nil || router == nil {
+		return
+	}
+	service.AfterForumPost = forumNotificationHook(router)
+}
+
+// forumNotificationHook copies the Forum service's committed post into the
+// router's own value, so the notification package imports no Forum code.
+func forumNotificationHook(router *notifications.Router) func(context.Context, forum.CommittedPost) {
+	return func(ctx context.Context, post forum.CommittedPost) {
+		router.AfterForumPost(ctx, notifications.ForumPost{
+			Kind: post.Kind, WorkspaceID: post.WorkspaceID, ThreadID: post.ThreadID, CommentID: post.CommentID,
+			ThreadTitle: post.ThreadTitle, Actor: post.Actor, Author: post.Author,
+			MentionedUserIDs: slices.Clone(post.MentionedUserIDs),
+		})
+	}
 }
 
 // newCompanionRuntime wires the Companion event emitter, its post-commit
@@ -651,7 +679,7 @@ func newNotificationService(st store.Backend, mailEnabled bool, publicURL string
 	now := func() time.Time { return time.Now().UTC() }
 	tasks := notifications.StoreTaskStates(st, trusted)
 	return &notifications.Router{
-		Store: st, Identities: st, MailEnabled: mailEnabled, PublicURL: publicURL,
+		Store: st, ForumSubscriptions: st, Identities: st, MailEnabled: mailEnabled, PublicURL: publicURL,
 		Enqueue: func(ctx context.Context, workspace, kind, key string, args any, maxAttempts int, at, scheduledAt time.Time) (bool, error) {
 			return logqueue.EnqueueAt(ctx, st.Log(), workspace, kind, key, args, maxAttempts, at, scheduledAt)
 		},

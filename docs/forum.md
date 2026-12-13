@@ -24,7 +24,7 @@ the path, or the request answers 400 `workspace_conflict`.
 | --- | --- | --- | --- |
 | Read | `GET /subforums`, `GET /threads`, `GET /threads/{threadID}` | `view_workspace` | Admitted with `forum_participate` |
 | Post | `POST /threads`, `POST /threads/{threadID}/comments` | `view_workspace` and `forum_participate` | Admitted with `forum_participate` |
-| Person | `GET /members`, `POST /threads/{threadID}/read` | `view_workspace` | 401 |
+| Person | `GET /members`, `POST /threads/{threadID}/read`, `GET` and `PUT /threads/{threadID}/subscription` | `view_workspace` | 401 |
 | Manage | `POST /subforums`, `PATCH /subforums/{subforumID}`, `POST /subforums/{subforumID}/archive` | `manage_workspace` | 401 |
 | Moderate | `PATCH /threads/{threadID}`, `POST /threads/{threadID}/links`, `DELETE /threads/{threadID}/links/{linkID}`, `POST /threads/{threadID}/export-planning` | `forum_moderate` | 401 |
 | Graduate | `POST /threads/{threadID}/graduate/task` | `forum_moderate` and `create_tasks` | 401 |
@@ -145,10 +145,12 @@ paged answer carries `X-Conveyor-Total`, `X-Conveyor-Limit`, and
 | `GET /members` | none | 200 `{"members": [{"user_id", "display_name"}]}`, active accounts by display name, then user ID |
 | `GET /threads?subforum_id=&state=&unread_only=&q=` | none | 200 `{"threads": [...]}` by `last_activity_at` descending, then `id` |
 | `POST /threads` | `subforum_id`, `title`, `body`, optional `humans_only`, `links`, `agent_handle`, `work_order_id`, `session_id` | 201 thread |
-| `GET /threads/{threadID}` | none | 200 `{"thread", "links", "comments"}`, comments by `created_at`, then `id` |
+| `GET /threads/{threadID}` | none | 200 `{"thread", "links", "comments"}`, comments by `created_at`, then `id`; a person's answer also holds `subscription_state` |
 | `PATCH /threads/{threadID}` | one or both of `state`, `humans_only` | 200 thread |
 | `POST /threads/{threadID}/comments` | `body`, optional `parent_comment_id`, `agent_handle`, `work_order_id`, `session_id` | 201 comment |
 | `POST /threads/{threadID}/read` | none | 200 `{"thread_id", "last_read_at"}` |
+| `GET /threads/{threadID}/subscription` | none | 200 `{"thread_id", "state"}` |
+| `PUT /threads/{threadID}/subscription` | `state` | 200 `{"thread_id", "state"}` |
 | `POST /threads/{threadID}/links` | `target_kind`, `target_ref` | 201 link, or 200 with the link the thread already held |
 | `DELETE /threads/{threadID}/links/{linkID}` | none | 204 |
 | `POST /threads/{threadID}/graduate/task` | `repo`, `idempotency_key` | 201 `{"task_id", "thread", "links"}` when the request created the task, 200 otherwise |
@@ -265,5 +267,93 @@ proposal, or document.
 - The optional `AfterForumPost` hook of `forum.Service` runs once after a
   fresh post, independently of the wakeup. It receives the event kind, the
   workspace, the thread ID, the comment ID of a reply, the thread title, the
-  recorded actor, and the resolved mentioned user IDs. The daemon leaves it
-  unset; operator notifications install it.
+  recorded actor, the post's author record, and the resolved mentioned user
+  IDs. The daemon installs the operator notification router as this hook.
+  The next section describes what it does.
+
+## Subscriptions and email notifications
+
+The governing design is `component-operator-notifications` v5, with
+`req-operator-notifications` v3 REQ-6 and DEC-171(6).
+
+### Your subscription on a thread
+
+- `GET /threads/{threadID}/subscription` returns your own state on the
+  thread: `{"thread_id": "...", "state": "subscribed"}` or the same with
+  `"unsubscribed"`. If you have no stored state, the answer is
+  `unsubscribed`, and the read writes nothing.
+- `PUT /threads/{threadID}/subscription` takes `{"state": "subscribed"}` or
+  `{"state": "unsubscribed"}`. It records your state, replaces an earlier
+  one, and returns the same object as the `GET`. A repeat of the same state
+  is a success.
+- Both routes act on your own state only. No field names another person.
+- Both routes take a person's credential only. A Companion token gets 401.
+  A dashboard session needs `X-Conveyor-CSRF: 1` and a matching `Origin` on
+  the `PUT`.
+- Both routes work on a thread in every state: open, resolved, or archived.
+- Both routes work when the server cannot send email.
+- `GET /threads/{threadID}` for a person also holds `subscription_state`,
+  with the same value as the `GET` above. A Companion's answer has no
+  `subscription_state`. MCP reads never hold it.
+
+The `PUT` judges a request in this order:
+
+1. Admission, as for every Person route.
+2. A body over 64 KiB gets 413 `body_too_large`.
+3. Any other body that is not exactly `{"state": "subscribed"}` or
+   `{"state": "unsubscribed"}` gets 422 `validation_failed`, with
+   `fields`. An unknown field, `null`, a wrong type, and trailing data all
+   fail here.
+4. A thread that is not in the workspace gets 404 `not_found`. A path ID
+   over 128 bytes names no thread.
+
+The body checks come before the thread lookup.
+
+### Automatic subscriptions
+
+After a thread or comment commits, Conveyor records `subscribed` for these
+people, but only when the person has no stored state on the thread:
+
+- the person who posted;
+- each person that the post mentions directly.
+
+A stored `unsubscribed` never changes. Conveyor writes no state for a
+Companion connection, an agent handle, or the owner of a Companion
+connection. These writes happen when the server cannot send email too. If
+one write fails, Conveyor logs it and continues. The post does not fail.
+
+### Who gets an email
+
+The `forum` category is the sixth notification category. It is last on
+the Settings page.
+
+| Post | Who gets one notification |
+| --- | --- |
+| New thread | Each active member that the thread mentions directly |
+| New comment | Each active member with `subscribed` on the thread, and each active member that the comment mentions directly |
+
+- A person gets at most one notification for one post.
+- A person who is mentioned gets the notification even with a stored
+  `unsubscribed`.
+- The person who posted gets no notification.
+- A Companion post has no posting person. The connection's owner is
+  treated as any other member.
+- Your `forum` mode decides the delivery: `immediate` sends one email,
+  `digest` adds one digest entry, and `off` sends nothing.
+- Task scope and task subscriptions do not apply to Forum.
+- Conveyor checks again before each send that the person is active and can
+  view the workspace. A person who left the workspace, lost
+  `view_workspace`, or was deactivated after the post gets no email.
+- The email names the thread title and the author. It holds no text from
+  the post. It links to `/w/<workspace>/forum/<thread>` under
+  `CONVEYOR_PUBLIC_URL`, and it has no link when that URL is not set.
+- Forum notifications do not change the Inbox or its counts.
+
+### The default mode
+
+- Before you save your notification settings, `forum` is `digest` in each
+  workspace where you hold `view_workspace`.
+- Settings that you saved before the `forum` category existed read `forum`
+  as `digest`. Conveyor does not change the stored settings.
+- A `PUT /v1/me/notifications` must name all six categories, `forum`
+  included.

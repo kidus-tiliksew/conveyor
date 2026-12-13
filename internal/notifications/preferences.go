@@ -22,13 +22,16 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-// The five categories in display order (req-operator-notifications AC-1.1).
+// The six categories in display order, Forum last
+// (req-operator-notifications AC-1.1; component-operator-notifications v5,
+// Public surfaces; DEC-171(1)).
 const (
 	CategoryApprovals   = "approvals"
 	CategoryFailures    = "failures"
 	CategoryProposals   = "proposals"
 	CategoryFeedback    = "feedback"
 	CategoryCompletions = "completions"
+	CategoryForum       = "forum"
 )
 
 // Delivery modes, task scopes, and digest cadences
@@ -50,7 +53,7 @@ const (
 )
 
 // Categories lists the category keys in display order.
-var Categories = []string{CategoryApprovals, CategoryFailures, CategoryProposals, CategoryFeedback, CategoryCompletions}
+var Categories = []string{CategoryApprovals, CategoryFailures, CategoryProposals, CategoryFeedback, CategoryCompletions, CategoryForum}
 
 var (
 	modes    = []string{ModeOff, ModeImmediate, ModeDigest}
@@ -72,10 +75,11 @@ func DefaultDigestSchedule() (cadence string, utcHour int) {
 
 // DefaultCategories returns the role-aware category modes for one set of
 // capabilities: approvals and failures immediate and feedback digest with
-// operate_gates, proposals digest with confirm_documents, and everything else
-// off (req-operator-notifications AC-1.2; component-operator-notifications
-// invariant 4). It returns a fresh map.
-func DefaultCategories(operateGates, confirmDocuments bool) map[string]string {
+// operate_gates, proposals digest with confirm_documents, forum digest with
+// view_workspace, and everything else off (req-operator-notifications
+// AC-1.2; component-operator-notifications v5 invariant 4; DEC-171(2)). It
+// returns a fresh map.
+func DefaultCategories(operateGates, confirmDocuments, viewWorkspace bool) map[string]string {
 	categories := map[string]string{}
 	for _, category := range Categories {
 		categories[category] = ModeOff
@@ -88,22 +92,31 @@ func DefaultCategories(operateGates, confirmDocuments bool) map[string]string {
 	if confirmDocuments {
 		categories[CategoryProposals] = ModeDigest
 	}
+	if viewWorkspace {
+		categories[CategoryForum] = ModeDigest
+	}
 	return categories
 }
 
 // EffectiveCategories returns the category modes that apply to a person in
 // one workspace where the person holds the named capabilities. Before the
 // first save, version 0, they are the role-aware defaults. After it, the
-// saved modes apply in every workspace (invariant 4). It returns a fresh map.
-func EffectiveCategories(prefs store.NotificationPreferences, operateGates, confirmDocuments bool) map[string]string {
+// saved modes apply in every workspace (invariant 4). A saved set that
+// holds no forum key, because it was saved before the forum category
+// existed, reads forum as digest; any other missing key reads off. The read
+// changes no stored set (invariant 4; DEC-171(2)). It returns a fresh map.
+func EffectiveCategories(prefs store.NotificationPreferences, operateGates, confirmDocuments, viewWorkspace bool) map[string]string {
 	if prefs.Version == 0 {
-		return DefaultCategories(operateGates, confirmDocuments)
+		return DefaultCategories(operateGates, confirmDocuments, viewWorkspace)
 	}
 	categories := make(map[string]string, len(Categories))
 	for _, category := range Categories {
 		mode, ok := prefs.Categories[category]
 		if !ok {
 			mode = ModeOff
+			if category == CategoryForum {
+				mode = ModeDigest
+			}
 		}
 		categories[category] = mode
 	}
@@ -162,7 +175,7 @@ func invalid(field, format string, args ...any) error {
 
 // ParseReplacement decodes a whole replacement body under the closed schema.
 // The body is one JSON object with exactly the four fields, categories with
-// exactly the five categories, and digest with both cadence and utc_hour.
+// exactly the six categories, and digest with both cadence and utc_hour.
 // It refuses an unknown or repeated key, a missing field, a null, a value of
 // the wrong type, and a value outside its set (req-operator-notifications
 // AC-1.1, AC-1.3; component-operator-notifications invariant 2). An empty
@@ -573,22 +586,26 @@ func BuildView(prefs store.NotificationPreferences, access []WorkspaceAccess) Vi
 func buildView(prefs store.NotificationPreferences, access []WorkspaceAccess, filterOverrides bool) View {
 	view := View{Preferences: readPreferences(prefs), Workspaces: make([]WorkspaceView, 0, len(access))}
 	anyOperate, anyConfirm := false, false
+	// Every workspace in access is one the person can view now, so each
+	// holds view_workspace, and the global forum default applies when the
+	// person can view at least one (invariant 4).
+	anyView := len(access) > 0
 	for _, workspace := range access {
 		anyOperate = anyOperate || workspace.OperateGates
 		anyConfirm = anyConfirm || workspace.ConfirmDocuments
 		view.Workspaces = append(view.Workspaces, WorkspaceView{
 			WorkspaceAccess:     workspace,
-			EffectiveCategories: EffectiveCategories(prefs, workspace.OperateGates, workspace.ConfirmDocuments),
+			EffectiveCategories: EffectiveCategories(prefs, workspace.OperateGates, workspace.ConfirmDocuments, true),
 		})
 	}
 	if prefs.Version == 0 {
-		view.Categories = DefaultCategories(anyOperate, anyConfirm)
+		view.Categories = DefaultCategories(anyOperate, anyConfirm, anyView)
 		view.DefaultTaskScope = ScopeSubscribed
 		view.DigestCadence, view.DigestUTCHour = DefaultDigestSchedule()
 		view.TaskScopes = map[string]string{}
 		return view
 	}
-	view.Categories = EffectiveCategories(prefs, false, false)
+	view.Categories = EffectiveCategories(prefs, false, false, false)
 	view.DefaultTaskScope = view.Preferences.DefaultTaskScope
 	view.DigestCadence = prefs.DigestCadence
 	view.DigestUTCHour = prefs.DigestUTCHour

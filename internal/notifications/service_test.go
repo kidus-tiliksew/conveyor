@@ -47,10 +47,77 @@ type fakeStore struct {
 	insertErr     error
 	subListErr    error
 	ensureErr     error
+	// Forum thread subscriptions: rows by workspace, thread, and user, the
+	// subscriber read count, and the injected failures.
+	forumSubs        map[string]string // workspace + "/" + thread + "/" + user
+	forumListCalls   int
+	forumListErr     error
+	forumEnsureErr   map[string]error // by user
+	forumEnsureCalls []string
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{prefs: map[string]store.NotificationPreferences{}, recipients: map[string][]store.NotificationRecipient{}, members: map[string]core.WorkspaceRole{}, inactive: map[string]bool{}, subscriptions: map[string]string{}}
+	return &fakeStore{prefs: map[string]store.NotificationPreferences{}, recipients: map[string][]store.NotificationRecipient{}, members: map[string]core.WorkspaceRole{}, inactive: map[string]bool{}, subscriptions: map[string]string{},
+		forumSubs: map[string]string{}, forumEnsureErr: map[string]error{}}
+}
+
+// forumSubscribe stores an explicit Forum thread subscription row.
+func (f *fakeStore) forumSubscribe(workspace, thread, user, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forumSubs[workspace+"/"+thread+"/"+user] = state
+}
+
+func (f *fakeStore) forumSubscription(workspace, thread, user string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forumSubs[workspace+"/"+thread+"/"+user]
+}
+
+// Routing reads only ListForumThreadSubscriptions; the automatic
+// subscriptions write only EnsureForumThreadSubscription. Get and Set fail
+// if a test reaches them.
+func (f *fakeStore) GetForumThreadSubscription(context.Context, string, string, string) (store.ForumThreadSubscription, bool, error) {
+	return store.ForumThreadSubscription{}, false, errors.New("not used")
+}
+
+func (f *fakeStore) SetForumThreadSubscription(context.Context, string, string, string, string, time.Time) (store.ForumThreadSubscription, error) {
+	return store.ForumThreadSubscription{}, errors.New("not used")
+}
+
+func (f *fakeStore) ListForumThreadSubscriptions(_ context.Context, workspaceID, threadID string) ([]store.ForumThreadSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.forumListCalls++
+	f.ops = append(f.ops, "forum list "+workspaceID+"/"+threadID)
+	if f.forumListErr != nil {
+		return nil, f.forumListErr
+	}
+	var out []store.ForumThreadSubscription
+	for key, state := range f.forumSubs {
+		parts := strings.SplitN(key, "/", 3)
+		if parts[0] == workspaceID && parts[1] == threadID {
+			out = append(out, store.ForumThreadSubscription{WorkspaceID: parts[0], ThreadID: parts[1], UserID: parts[2], State: state})
+		}
+	}
+	slices.SortFunc(out, func(a, b store.ForumThreadSubscription) int { return strings.Compare(a.UserID, b.UserID) })
+	return out, nil
+}
+
+func (f *fakeStore) EnsureForumThreadSubscription(_ context.Context, workspaceID, threadID, userID string, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ops = append(f.ops, "forum ensure "+workspaceID+"/"+threadID+"/"+userID)
+	f.forumEnsureCalls = append(f.forumEnsureCalls, userID)
+	if err := f.forumEnsureErr[userID]; err != nil {
+		return err
+	}
+	key := workspaceID + "/" + threadID + "/" + userID
+	if f.forumSubs[key] == "" {
+		f.forumSubs[key] = store.ForumSubscriptionSubscribed
+	}
+	return nil
 }
 
 // subscribe stores an explicit subscription row.
@@ -277,7 +344,7 @@ func newTestService(st *fakeStore, q *fakeQueue) (*Router, *[]string) {
 	var mu sync.Mutex
 	clock := testNow
 	return &Router{
-		Store: st, Identities: st, MailEnabled: true, PublicURL: "https://conveyor.example.test/",
+		Store: st, ForumSubscriptions: st, Identities: st, MailEnabled: true, PublicURL: "https://conveyor.example.test/",
 		Enqueue: q.enqueue,
 		Now:     func() time.Time { return clock },
 		Logf: func(format string, args ...any) {
@@ -638,7 +705,9 @@ func TestNotifyStationReads(t *testing.T) {
 }
 
 // categoryEvent returns an event of category: a task event on t1 for a task
-// category, and a decision or feedback event for a workspace category.
+// category, a decision or feedback event for a workspace category, and a
+// real Forum comment event for forum that mentions op, with op in its
+// audience, which reads no task subscription.
 func categoryEvent(workspace, category string) Event {
 	switch category {
 	case CategoryProposals:
@@ -646,6 +715,14 @@ func categoryEvent(workspace, category string) Event {
 		return e
 	case CategoryFeedback:
 		return FeedbackReportEvent(workspace, "rpt-1", false)
+	case CategoryForum:
+		e, _ := forumPostEvent(ForumPost{Kind: store.ForumPostComment, WorkspaceID: workspace, ThreadID: "fth-1", CommentID: "fcm-1", ThreadTitle: "Release plan",
+			Actor: core.Actor{ID: store.UserActorID("author"), Role: core.ActorUser}, Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "author", DisplayName: "Ada"},
+			MentionedUserIDs: []string{"op"}})
+		// The comment mentions op, so op is in the audience AfterForumPost
+		// builds (invariant 19). A Forum event without one is refused.
+		e.audience = map[string]bool{"op": true}
+		return e
 	}
 	e := taskApproval(workspace)
 	e.Category = category
@@ -785,5 +862,48 @@ func TestNotifySubscriptionReadFailureSkipsTheEvent(t *testing.T) {
 	service.Notify(t.Context(), FeedbackReportEvent("ws", "rpt-3", false))
 	if len(q.ofKind("email_send")) != 1 {
 		t.Fatalf("a failed subscription read stopped a workspace category event")
+	}
+}
+
+// TestNotifyRefusesForumEventWithoutAudience proves that a Forum event with
+// no audience fails closed before any store read, whatever its entry and
+// whatever the recipient's mode and task scope: no recipient or preference
+// read, no email job, and no digest entry (component-operator-notifications
+// v5 invariant 19; req-operator-notifications AC-3.2, AC-6.2). The member
+// below is neither mentioned nor subscribed, and holds forum in every mode.
+func TestNotifyRefusesForumEventWithoutAudience(t *testing.T) {
+	post := ForumPost{Kind: store.ForumPostComment, WorkspaceID: "ws", ThreadID: "fth-1", CommentID: "fcm-1", ThreadTitle: "Release plan",
+		Actor: core.Actor{ID: store.UserActorID("author"), Role: core.ActorUser}, Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "author", DisplayName: "Ada"}}
+	for _, audience := range []map[string]bool{nil, {}} {
+		for _, mode := range []string{ModeImmediate, ModeDigest} {
+			for _, scope := range []string{ScopeAll, ScopeSubscribed} {
+				for _, entry := range []string{"Notify", "deliver"} {
+					label := fmt.Sprintf("audience %d, %s, scope %s, %s", len(audience), mode, scope, entry)
+					st, q := newFakeStore(), &fakeQueue{}
+					st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+					st.prefs["op"] = savedPrefs(allModes(mode), scope, nil)
+					service, logs := newTestService(st, q)
+					e, ok := forumPostEvent(post)
+					if !ok {
+						t.Fatalf("%s: the Forum event did not build", label)
+					}
+					e.audience = audience
+					if entry == "Notify" {
+						service.Notify(t.Context(), e)
+					} else {
+						service.deliver(t.Context(), e)
+					}
+					if st.count() != 0 || st.forumListCalls != 0 || st.subListCalls != 0 {
+						t.Errorf("%s: store reads = %d, want 0", label, st.count())
+					}
+					if len(q.jobs) != 0 || len(st.entries) != 0 {
+						t.Errorf("%s: jobs = %d, digest entries = %d, want none", label, len(q.jobs), len(st.entries))
+					}
+					if len(*logs) != 1 {
+						t.Errorf("%s: log lines = %d, want 1", label, len(*logs))
+					}
+				}
+			}
+		}
 	}
 }
