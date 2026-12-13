@@ -1,6 +1,6 @@
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
-import type { CompanionsController, ConfirmKind, DialogState } from './companions-card'
+import type { CompanionsController, ConfirmKind, DialogState, MintedValues, ResultDialogState } from './companions-card'
 import { ConnectionDialog } from './connection-dialog'
 
 const confirmText: Record<ConfirmKind, { title: string; body: string; action: string; busy: string }> = {
@@ -22,6 +22,36 @@ const confirmText: Record<ConfirmKind, { title: string; body: string; action: st
     action: 'Revoke',
     busy: 'Revoking',
   },
+}
+
+// The fixed text of a change whose success answer the card cannot read
+// (plain-English profile, DEC-126). It never repeats the server's text.
+const resultMade = 'Conveyor made the change. The dashboard cannot read the answer.'
+const resultLost: Record<MintedValues, string | null> = {
+  none: null,
+  token: 'The dashboard did not show the bearer token. Rotate the token to get a new one.',
+  webhook: 'The dashboard did not show the webhook signing secret. Rotate the webhook secret to get a new one.',
+  both: 'The dashboard did not show the bearer token or the webhook signing secret. Rotate the token to get a new token. Rotate the webhook secret to get a new secret.',
+}
+
+// The result of an act that Conveyor completed but whose answer the card
+// cannot read. A value that the act minted did not reach the screen, so the
+// text says how to get a new one (req-companion-connections AC-1.1, AC-1.3,
+// AC-5.2).
+function ResultDialog({ controller, state }: { controller: CompanionsController; state: ResultDialogState }) {
+  const lost = resultLost[state.minted]
+  return (
+    <Dialog label="Change complete" onClose={controller.close} className="w-[calc(100vw-2rem)] max-w-md">
+      <div className="space-y-3 p-4" data-unreadable-result={state.minted}>
+        <h2 className="text-base font-medium text-foreground">Change complete</h2>
+        <p className="text-sm text-muted">{resultMade}</p>
+        {lost && <p className="text-sm text-muted">{lost}</p>}
+        <div className="flex justify-end">
+          <Button onClick={controller.close}>Close</Button>
+        </div>
+      </div>
+    </Dialog>
+  )
 }
 
 // A confirmation for a rotation or a revocation. It names the connection,
@@ -94,6 +124,7 @@ function ConfirmActionDialog({
 export function CompanionActDialogs({ controller }: { controller: CompanionsController }) {
   const { dialog } = controller
   if (!controller.allowed || !dialog) return null
+  if (dialog.kind === 'result') return <ResultDialog controller={controller} state={dialog} />
   if (dialog.kind === 'create' || dialog.kind === 'edit')
     return <ConnectionDialog controller={controller} state={dialog} />
   return <ConfirmActionDialog controller={controller} state={dialog} />

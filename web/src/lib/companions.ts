@@ -84,8 +84,9 @@ export interface CompanionFieldRefusal {
 // How the card answers a failed request (approved plan, State-by-change
 // table). `authorization` is HTTP 401, whatever the body, and 404
 // workspace_not_found. `network` is a request with no answer, so its outcome
-// is unknown. `general` is an unknown code, another 5xx, or a body the card
-// cannot read.
+// is unknown. `unreadable` is a success status whose body the card cannot
+// read: the server made the change, so it is not a refusal. `general` is an
+// unknown code, another 5xx, or a refusal body the card cannot read.
 export type CompanionFailureKind =
   | 'authorization'
   | 'validation'
@@ -93,6 +94,7 @@ export type CompanionFailureKind =
   | 'revoked'
   | 'not_found'
   | 'network'
+  | 'unreadable'
   | 'general'
 
 export class CompanionRequestError extends Error {
@@ -301,9 +303,11 @@ function readConnection(value: unknown): CompanionConnection | null {
   }
 }
 
-// A success status with a body the card cannot read is a general failure.
+// A success status with a body the card cannot read. For an act, the change
+// was made and its answer is lost (req-companion-connections AC-1.1, AC-1.3).
+// A list or roster read shows it as a failed read.
 function unreadable(status = 200): CompanionRequestError {
-  return new CompanionRequestError('general', status)
+  return new CompanionRequestError('unreadable', status)
 }
 
 // One answer of an act: the record, and only the secrets that answer is
@@ -357,10 +361,15 @@ export async function updateCompanion(
   workspace: string,
   companionID: string,
   input: CompanionUpdateInput,
+  options: { firstWebhookAddress?: boolean } = {},
 ): Promise<CompanionIssued> {
   const body = await send(connectionPath(workspace, companionID), { method: 'PATCH', body: JSON.stringify(input) })
-  // Only an update that sets the first URL returns a secret.
-  return readIssued(body, { webhook: typeof input.webhook_url === 'string' ? 'maybe' : undefined })
+  // Only an update that sets the first URL returns a secret. The caller knows
+  // from the record it edited whether the URL is the first one, so a missing
+  // secret on that update makes the answer unreadable. A replaced URL keeps
+  // its secret, and the answer can omit it.
+  const webhook = options.firstWebhookAddress ? 'always' : typeof input.webhook_url === 'string' ? 'maybe' : undefined
+  return readIssued(body, { webhook })
 }
 
 export async function rotateCompanionToken(workspace: string, companionID: string): Promise<CompanionIssued> {

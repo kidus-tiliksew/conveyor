@@ -98,6 +98,10 @@ interface Server {
   // server's own answer.
   reply?: (request: Recorded) => Reply | undefined | Promise<Reply | undefined>
   issued: string[]
+  // Lists a second workspace, Other. The mock answers every request in that
+  // workspace with HTTP 500 and records it here.
+  otherWorkspace?: boolean
+  foreign: string[]
 }
 
 function companionRequests(server: Server, method?: string) {
@@ -119,6 +123,7 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
     unexpected: [],
     identityReads: 0,
     issued: [],
+    foreign: [],
     ...options,
   }
   await page.addInitScript(() => {
@@ -159,6 +164,19 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
           request,
         ),
       })
+    }
+    if (method === 'GET' && path === '/v1/workspaces')
+      return route.fulfill({
+        json: [{ id: workspace, name: 'Demo' }, ...(server.otherWorkspace ? [{ id: 'other', name: 'Other' }] : [])],
+      })
+    if (
+      server.otherWorkspace &&
+      (url.searchParams.get('workspace_id') === 'other' ||
+        request.headers()['x-workspace-id'] === 'other' ||
+        path.startsWith('/v1/workspaces/other'))
+    ) {
+      server.foreign.push(`${method} ${path}`)
+      return route.fulfill({ status: 500, json: { error: 'internal_error', message: 'An internal error occurred.' } })
     }
     if (method === 'GET' && path === `/v1/workspaces/${workspace}/members` && server.membersFail)
       return route.fulfill({ status: 500, body: 'internal server error' })
@@ -793,7 +811,8 @@ test('tells an empty list, a failed read, a failed roster, and an old list apart
   expect(server.unexpected).toEqual([])
 })
 
-test('shows each refusal and each unanswered request in place and keeps the draft', async ({ page }) => {
+test('distinguishes refusals, unanswered requests and unreadable success', async ({ page }) => {
+  test.setTimeout(180_000)
   const bot = connection('cmp_bot', 'Bot', { webhook_url: 'https://hooks.example.test/a', webhook_configured: true })
   const server = await mockServer(page, { connections: [bot] })
   const generalText = 'Conveyor could not complete the request. Try again.'
@@ -875,12 +894,6 @@ test('shows each refusal and each unanswered request in place and keeps the draf
       message: new RegExp(generalText),
     },
     {
-      name: 'unreadable success',
-      act: 'create',
-      reply: { status: 201, json: { companion: {} } },
-      message: new RegExp(generalText),
-    },
-    {
       name: 'no answer on create',
       act: 'create',
       reply: { abort: true },
@@ -945,6 +958,207 @@ test('shows each refusal and each unanswered request in place and keeps the draf
     await dialog.getByRole('button', { name: 'Cancel' }).click()
     await expect(page.getByRole('dialog'), entry.name).toHaveCount(0)
   }
+
+  // A success answer that the card cannot read is not a refusal. The mock
+  // makes the change first, then sends the bad answer. The card shows fixed
+  // text, keeps no form, reads the list and the roster again, and never sends
+  // the act again or shows a value or server text.
+  const made = 'Conveyor made the change. The dashboard cannot read the answer.'
+  const lostToken = 'The dashboard did not show the bearer token. Rotate the token to get a new one.'
+  const lostWebhook =
+    'The dashboard did not show the webhook signing secret. Rotate the webhook secret to get a new one.'
+  const lostBoth =
+    'The dashboard did not show the bearer token or the webhook signing secret. Rotate the token to get a new token. Rotate the webhook secret to get a new secret.'
+  const sentinel = 'server sentence for unreadable'
+  const notJSON: Reply = { status: 200, body: `{not json ${sentinel}` }
+  type Applied = { status: number; json: Record<string, unknown> }
+  const unreadableRows: Array<{
+    name: string
+    act: Act
+    target?: string
+    url?: string
+    // Turns the answer of the applied change into the answer the card gets.
+    answer: (applied: Applied) => Reply
+    text: string[]
+    listed?: () => Promise<void>
+  }> = [
+    {
+      name: 'create without an address, body not JSON',
+      act: 'create',
+      url: '',
+      answer: (applied) => ({ ...notJSON, status: applied.status }),
+      text: [made, lostToken],
+      listed: () => expect(row(page, 'cmp_3')).toContainText('Unread bot'),
+    },
+    {
+      name: 'create with an address, the webhook secret missing',
+      act: 'create',
+      url: 'https://hooks.example.test/new',
+      answer: ({ status, json }) => ({
+        status,
+        json: { companion: json.companion, bearer_token: json.bearer_token, message: sentinel },
+      }),
+      text: [made, lostBoth],
+      listed: () => expect(row(page, 'cmp_3').locator('[data-companion-webhook]')).toHaveText(/\/new$/),
+    },
+    {
+      name: 'edit that adds the first address, the secret missing',
+      act: 'edit',
+      target: 'cmp_plain',
+      url: 'https://hooks.example.test/first',
+      answer: ({ status, json }) => ({ status, json: { companion: json.companion, message: sentinel } }),
+      text: [made, lostWebhook],
+      listed: () => expect(row(page, 'cmp_plain').locator('[data-companion-webhook]')).toHaveText(/\/first$/),
+    },
+    {
+      name: 'edit that replaces the address, record malformed',
+      act: 'edit',
+      target: 'cmp_bot',
+      url: 'https://hooks.example.test/replaced',
+      answer: ({ status }) => ({ status, json: { companion: { id: 'cmp_bot', name: 7 }, message: sentinel } }),
+      text: [made],
+      listed: () => expect(row(page, 'cmp_bot').locator('[data-companion-webhook]')).toHaveText(/\/replaced$/),
+    },
+    {
+      name: 'token rotation, token empty',
+      act: 'rotate-token',
+      answer: ({ status, json }) => ({
+        status,
+        json: { companion: json.companion, bearer_token: '', message: sentinel },
+      }),
+      text: [made, lostToken],
+    },
+    {
+      name: 'webhook secret rotation, body not JSON',
+      act: 'rotate-webhook',
+      answer: ({ status }) => ({ ...notJSON, status }),
+      text: [made, lostWebhook],
+    },
+    {
+      name: 'revocation, record missing',
+      act: 'revoke',
+      answer: ({ status }) => ({ status, json: { message: sentinel } }),
+      text: [made],
+      listed: () => expect(row(page, 'cmp_bot').locator('[data-companion-status]')).toHaveText('Revoked'),
+    },
+  ]
+  const logs: string[] = []
+  page.on('console', (message) => logs.push(message.text()))
+  const writes = () => server.requests.filter((request) => request.method !== 'GET').length
+  const gets = (path: string) =>
+    server.requests.filter((request) => request.method === 'GET' && request.path === path).length
+  const resetServer = () => {
+    const bot2 = connection('cmp_bot', 'Bot', { webhook_url: 'https://hooks.example.test/a', webhook_configured: true })
+    server.connections = [bot2, connection('cmp_plain', 'Plain bot')]
+    server.agents = [agent(bot2, 'helper')]
+    server.reply = undefined
+  }
+  // The change is made, then the bad answer goes back.
+  const applyThen = (entry: (typeof unreadableRows)[number]) => (request: Recorded) => {
+    if (request.method === 'GET') return undefined
+    const applied = companionAnswer(server, request.method, request.path, request.body)
+    if (!applied) return undefined
+    return entry.answer({ status: applied.status ?? 200, json: applied.json as Record<string, unknown> })
+  }
+  for (const viewport of [
+    { width: 375, height: 800 },
+    { width: 1280, height: 800 },
+  ]) {
+    await page.setViewportSize(viewport)
+    for (const entry of unreadableRows) {
+      const name = `${entry.name} at ${viewport.width}x${viewport.height}`
+      resetServer()
+      await openWorkspace(page)
+      await expect(row(page, 'cmp_bot').locator('[data-companion-agents]')).toHaveText('@helper')
+      await page.waitForLoadState('networkidle')
+      const acts = writes()
+      const listReads = gets(companionsPath)
+      const rosterReads = gets(`${companionsPath}/agents`)
+      server.reply = applyThen(entry)
+      if (entry.act === 'create') {
+        await page.getByRole('button', { name: 'Add connection' }).click()
+        await page.getByLabel('Name').fill('Unread bot')
+        await page.getByLabel('Webhook address').fill(entry.url ?? '')
+      } else if (entry.act === 'edit') {
+        const target = server.connections.find((item) => item.id === entry.target) as CompanionConnection
+        await row(page, target.id)
+          .getByRole('button', { name: `Edit ${target.name}` })
+          .click()
+        await page.getByLabel('Webhook address').fill(entry.url ?? '')
+      }
+      const dialog = entry.act === 'create' || entry.act === 'edit' ? page.getByRole('form') : await open(entry.act)
+      await send(entry.act, dialog)
+      const result = page.getByRole('dialog', { name: 'Change complete' })
+      await expect(result, name).toBeVisible()
+      await expect(result.locator('[data-unreadable-result]'), name).toBeVisible()
+      await expect(result.getByRole('heading'), name).toHaveText('Change complete')
+      await expect(result.locator('p'), name).toHaveText(entry.text)
+      await expect(result.getByRole('button'), name).toHaveText(['Close'])
+      // The result takes the place of the act: no form, no other dialog.
+      await expect(page.getByRole('dialog'), name).toHaveCount(1)
+      await expect(page.getByRole('form'), name).toHaveCount(0)
+      await expect(secretDialog(page), name).toHaveCount(0)
+      await expect(page.locator('body'), name).not.toContainText(sentinel)
+      // Both the list and the roster are read again.
+      await expect.poll(() => gets(companionsPath), name).toBeGreaterThan(listReads)
+      await expect.poll(() => gets(`${companionsPath}/agents`), name).toBeGreaterThan(rosterReads)
+      if (entry.listed) await entry.listed()
+      // The new list, a revoked record included, leaves the result open.
+      await expect(result.locator('p'), name).toHaveText(entry.text)
+      await result.getByRole('button', { name: 'Close' }).click()
+      await expect(page.getByRole('dialog'), name).toHaveCount(0)
+      await page.waitForLoadState('networkidle')
+      // One write, never a second one.
+      expect(writes(), name).toBe(acts + 1)
+      await expectNoSecretKept(page, server)
+      for (const value of [...server.issued, sentinel])
+        expect(
+          logs.some((line) => line.includes(value)),
+          name,
+        ).toBe(false)
+    }
+
+    // An unreadable answer that arrives after a switch to another workspace
+    // opens no dialog there. Forward is the switch: the route change waits
+    // for the answer, and the answer belongs to the workspace left behind.
+    const name = `workspace switch at ${viewport.width}x${viewport.height}`
+    resetServer()
+    server.otherWorkspace = true
+    await openWorkspace(page)
+    const menu = page.getByRole('button', { name: 'Open navigation' })
+    if (await menu.isVisible()) await menu.click()
+    await page.getByRole('button', { name: 'Switch to Other' }).click()
+    await expect(page).toHaveURL(/\/w\/other/)
+    await page.evaluate(() => history.back())
+    await expect(page).toHaveURL(/\/w\/demo\/workspace$/)
+    await expect(row(page, 'cmp_bot')).toBeVisible()
+    await page.waitForLoadState('networkidle')
+    const acts = writes()
+    let release: () => void = () => {}
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    server.reply = async (request) => {
+      if (request.method === 'GET') return undefined
+      await held
+      return notJSON
+    }
+    const confirm = await open('rotate-token')
+    await send('rotate-token', confirm)
+    await expect(confirm.getByRole('button', { name: 'Rotating' }), name).toBeDisabled()
+    await page.evaluate(() => history.forward())
+    release()
+    await expect(page, name).toHaveURL(/\/w\/other/)
+    await page.waitForLoadState('networkidle')
+    await expect(page.getByRole('dialog'), name).toHaveCount(0)
+    await expect(page.locator('[data-unreadable-result]'), name).toHaveCount(0)
+    expect(writes(), name).toBe(acts + 1)
+    server.otherWorkspace = false
+    server.foreign = []
+  }
+  resetServer()
+  await page.setViewportSize({ width: 1280, height: 720 })
+  await openWorkspace(page)
 
   // The client counts code points: 120 emoji (240 UTF-16 units) pass, 121 fail.
   const emoji = '\u{1F680}'
@@ -1034,18 +1248,47 @@ test('shows each refusal and each unanswered request in place and keeps the draf
   expect(server.unexpected).toEqual([])
 })
 
-test('keeps a shown secret through list reads and never shows it after Done, Escape, or a click outside', async ({
-  page,
-}) => {
-  const bot = connection('cmp_bot', 'Bot', { webhook_url: 'https://hooks.example.test/a', webhook_configured: true })
-  const server = await mockServer(page, { connections: [bot] })
-  await openWorkspace(page)
-  const dismissals: Array<{ name: string; dismiss: () => Promise<void> }> = [
-    { name: 'Done', dismiss: () => secretDialog(page).getByRole('button', { name: 'Done' }).click() },
-    { name: 'Escape', dismiss: () => page.keyboard.press('Escape') },
-    { name: 'click outside', dismiss: () => page.mouse.click(5, 5) },
-  ]
-  for (const entry of dismissals) {
+test('keeps one-time values through Escape and outside clicks until Done', async ({ page }) => {
+  test.setTimeout(90_000)
+  const server = await mockServer(page)
+  const inDialog = () =>
+    secretDialog(page).evaluate((node) =>
+      (node.closest('[role="dialog"]') as HTMLElement).contains(document.activeElement),
+    )
+  // Escape and a click outside the panel leave the same value, its Copy
+  // control, and keyboard focus inside the dialog.
+  const expectKept = async (name: string, value: string) => {
+    const shown = secretDialog(page).locator('[data-secret-value="Bearer token"]')
+    await expect(shown, name).toHaveText(value)
+    // Focus is checked at once, before a Tab could hide a lost focus.
+    expect(await inDialog(), name).toBe(true)
+    for (let step = 0; step < 6; step++) await page.keyboard.press('Tab')
+    expect(await inDialog(), `${name}, Tab`).toBe(true)
+    for (let step = 0; step < 6; step++) await page.keyboard.press('Shift+Tab')
+    expect(await inDialog(), `${name}, Shift+Tab`).toBe(true)
+    await secretDialog(page).getByRole('button', { name: 'Copy bearer token' }).click()
+    expect(await page.evaluate(() => navigator.clipboard.readText()), name).toBe(value)
+    await page.evaluate(() => navigator.clipboard.writeText(''))
+  }
+  for (const viewport of [
+    { width: 375, height: 800 },
+    { width: 1280, height: 800 },
+  ]) {
+    const size = `${viewport.width}x${viewport.height}`
+    server.connections = [
+      connection('cmp_bot', 'Bot', { webhook_url: 'https://hooks.example.test/a', webhook_configured: true }),
+    ]
+    server.reply = undefined
+    await page.setViewportSize(viewport)
+    // An entry before the page, so a step back is a route change.
+    await page.goto('/w/demo/workspace?from=start')
+    await expect(card(page)).toBeVisible()
+    const menu = page.getByRole('button', { name: 'Open navigation' })
+    if (await menu.isVisible()) await menu.click()
+    await page.getByRole('link', { name: 'Workspace' }).click()
+    await expect(page).toHaveURL(/\/w\/demo\/workspace$/)
+    await expect(card(page)).toBeVisible()
+
     await row(page, 'cmp_bot').getByRole('button', { name: 'Rotate token of Bot' }).click()
     const answered = page.waitForResponse((response) => response.url().endsWith('/rotate-token'))
     await page.getByRole('dialog').getByRole('button', { name: 'Rotate token' }).click()
@@ -1057,19 +1300,40 @@ test('keeps a shown secret through list reads and never shows it after Done, Esc
     const reads = companionRequests(server, 'GET').length
     await invalidate(page, ['companions', workspace])
     await expect.poll(() => companionRequests(server, 'GET').length).toBeGreaterThan(reads)
-    await expect(shown, entry.name).toHaveText(value)
+    await expect(shown, size).toHaveText(value)
     server.reply = (request) =>
       request.method === 'GET' ? { status: 500, json: { error: 'internal_error' } } : undefined
     await invalidate(page, ['companions', workspace])
     await expect(card(page).getByRole('alert').first()).toBeVisible()
-    await expect(shown, entry.name).toHaveText(value)
+    await expect(shown, size).toHaveText(value)
     server.reply = undefined
 
-    await entry.dismiss()
-    await expect(secretDialog(page), entry.name).toHaveCount(0)
+    // While the values show, Escape and a click outside change nothing.
+    await page.keyboard.press('Escape')
+    await expectKept(`Escape at ${size}`, value)
+    await page.mouse.click(5, 5)
+    await expectKept(`click outside at ${size}`, value)
+
+    // On the leave question, Escape and a click outside mean Stay.
+    const leave = page.getByRole('dialog', { name: 'Leave this page' })
+    for (const [name, stay] of [
+      ['Escape on the leave question', () => page.keyboard.press('Escape')],
+      ['click outside on the leave question', () => page.mouse.click(5, 5)],
+    ] as Array<[string, () => Promise<void>]>) {
+      await page.evaluate(() => history.back())
+      await expect(leave, name).toBeVisible()
+      await stay()
+      await expect(leave, name).toHaveCount(0)
+      await expect(page, name).toHaveURL(/\/w\/demo\/workspace$/)
+      await expectKept(`${name} at ${size}`, value)
+    }
+
+    // Done erases the values, and a later read does not bring them back.
+    await secretDialog(page).getByRole('button', { name: 'Done' }).click()
+    await expect(secretDialog(page), size).toHaveCount(0)
     await invalidate(page, ['companions', workspace])
     await expect(card(page).getByRole('alert')).toHaveCount(0)
-    await expect(secretDialog(page), entry.name).toHaveCount(0)
+    await expect(secretDialog(page), size).toHaveCount(0)
     await expectNoSecretKept(page, server)
   }
   expect(server.unexpected).toEqual([])
@@ -1298,7 +1562,7 @@ test.describe('visual check', () => {
     await page.screenshot({ path: join(dir, `companions-${name}-${width}x${height}.png`), fullPage: height !== 480 })
   }
 
-  test('companions card, dialogs, refusals, and secret display', async ({ page }) => {
+  test('companions card, dialogs, refusals, secret display, and unreadable result', async ({ page }) => {
     test.setTimeout(180_000)
     const bot = connection('cmp_bot', 'Release bot', {
       capabilities: ['forum_participate', 'claim_work'],
@@ -1379,12 +1643,34 @@ test.describe('visual check', () => {
       await page.getByRole('form').getByRole('button', { name: 'Add connection' }).click()
       await expect(secretDialog(page)).toBeVisible()
       await capture(page, 'secret-create', width, height)
+      // Escape and a click outside keep the values and the focus.
+      await page.keyboard.press('Escape')
+      await page.mouse.click(5, 5)
+      await expect(secretDialog(page)).toBeVisible()
+      await expectReachable(page, secretDialog(page), secretDialog(page).getByRole('button', { name: 'Done' }))
+      await capture(page, 'secret-kept', width, height)
       await page.evaluate(() => history.back())
       const leave = page.getByRole('dialog', { name: 'Leave this page' })
       await expect(leave).toBeVisible()
       await capture(page, 'secret-leave', width, height)
       await leave.getByRole('button', { name: 'Stay on this page' }).click()
       await secretDialog(page).getByRole('button', { name: 'Done' }).click()
+      // Conveyor makes the connection, and the card cannot read the answer.
+      server.reply = (request) => {
+        if (request.method === 'GET') return undefined
+        const applied = companionAnswer(server, request.method, request.path, request.body)
+        return applied ? { status: applied.status ?? 200, body: '{not json' } : undefined
+      }
+      await page.getByRole('button', { name: 'Add connection' }).click()
+      await page.getByLabel('Name').fill(`Lost bot ${width}x${height}`)
+      await page.getByLabel('Webhook address').fill('https://hooks.example.test/lost')
+      await page.getByRole('form').getByRole('button', { name: 'Add connection' }).click()
+      const result = page.getByRole('dialog', { name: 'Change complete' })
+      await expect(result).toBeVisible()
+      await expectReachable(page, result, result.getByRole('button', { name: 'Close' }))
+      await capture(page, 'unreadable-result', width, height)
+      server.reply = undefined
+      await result.getByRole('button', { name: 'Close' }).click()
     }
     expect(server.unexpected).toEqual([])
   })

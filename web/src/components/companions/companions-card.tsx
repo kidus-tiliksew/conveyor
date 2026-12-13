@@ -52,7 +52,9 @@ export interface DialogFailure {
 
 export type ConfirmKind = 'rotate-token' | 'rotate-webhook' | 'revoke'
 
-export type DialogState =
+// The dialog of one act: its form or confirmation, its request state, and
+// its failure.
+export type ActDialogState =
   | { kind: 'create'; draft: ConnectionDraft; busy: boolean; failure: DialogFailure | null; wait: boolean }
   | {
       kind: 'edit'
@@ -64,6 +66,25 @@ export type DialogState =
       wait: boolean
     }
   | { kind: ConfirmKind; id: string; name: string; busy: boolean; failure: DialogFailure | null; wait: boolean }
+
+// The one-time values that an act mints: none, the bearer token, the webhook
+// signing secret, or both.
+export type MintedValues = 'none' | 'token' | 'webhook' | 'both'
+
+// The result of an act whose success answer the card cannot read. The server
+// made the change, so the card shows fixed text and never sends the act
+// again. It holds no draft, no answer, and no value.
+export interface ResultDialogState {
+  kind: 'result'
+  minted: MintedValues
+}
+
+export type DialogState = ActDialogState | ResultDialogState
+
+// Whether the open dialog waits for the answer of its act.
+export function dialogBusy(dialog: DialogState | null) {
+  return dialog !== null && dialog.kind !== 'result' && dialog.busy
+}
 
 export type SecretOrigin = 'create' | 'token' | 'webhook' | 'edit'
 
@@ -121,7 +142,7 @@ const requestRefused = 'Conveyor refused the request. Check the fields and try a
 // The uncertain-outcome text for each act: what possibly happened, and how
 // to get a value that did not arrive. Conveyor never sends the act again by
 // itself, and a secret that did not arrive cannot be shown later.
-const uncertainOutcome: Record<DialogState['kind'], string> = {
+const uncertainOutcome: Record<ActDialogState['kind'], string> = {
   create:
     'the connection was possibly made. Conveyor did not try again. If the new connection shows in the list, rotate its token to get one that you can copy.',
   edit: 'the changes were possibly saved. Conveyor did not try again. If you added a webhook address, rotate the webhook secret to get one that you can copy.',
@@ -132,7 +153,7 @@ const uncertainOutcome: Record<DialogState['kind'], string> = {
   revoke: 'the connection was possibly revoked. Conveyor did not try again. The list shows what Conveyor has now.',
 }
 
-function failureFor(kind: DialogState['kind'], error: unknown): DialogFailure {
+function failureFor(kind: ActDialogState['kind'], error: unknown): DialogFailure {
   if (!(error instanceof CompanionRequestError)) return { message: generalFailure }
   switch (error.kind) {
     case 'network':
@@ -297,16 +318,17 @@ export function useCompanionsController({ workspace, canManage }: { workspace: s
     [queryClient],
   )
 
-  const open = (next: DialogState) => {
+  const open = (next: ActDialogState) => {
     if (!allowed || secret) return
     setDialog(next)
   }
 
   const run = async (
-    state: DialogState,
+    state: ActDialogState,
     act: () => Promise<CompanionIssued>,
     origin: SecretOrigin | null,
     name: string,
+    minted: MintedValues,
   ) => {
     if (!allowed || secret) return
     const started = generation.current
@@ -320,6 +342,15 @@ export function useCompanionsController({ workspace, canManage }: { workspace: s
       if (!current()) return
       if (error instanceof CompanionRequestError && error.kind === 'authorization') {
         refuse()
+        return
+      }
+      // A success answer that the card cannot read: the change was made.
+      // The card reads the list and the roster again, shows fixed text in
+      // place of the act, and keeps no draft. It never sends the act again
+      // and never stores a record or a value from this answer.
+      if (error instanceof CompanionRequestError && error.kind === 'unreadable') {
+        refresh()
+        setDialog({ kind: 'result', minted })
         return
       }
       setDialog({ ...state, busy: false, wait: false, failure: failureFor(state.kind, error) })
@@ -373,32 +404,47 @@ export function useCompanionsController({ workspace, canManage }: { workspace: s
     // Closes the open dialog. A dialog that waits for an answer stays open
     // and says why.
     close: () => {
-      setDialog((current) => (current?.busy ? { ...current, wait: true } : null))
+      setDialog((current) => (current && current.kind !== 'result' && current.busy ? { ...current, wait: true } : null))
     },
-    submit: (state: DialogState, payload?: CompanionCreateInput | CompanionUpdateInput) => {
+    // The values each act mints are known before the request, from the
+    // submitted input and the record the dialog opened with.
+    submit: (state: ActDialogState, payload?: CompanionCreateInput | CompanionUpdateInput) => {
       const ws = workspaceRef.current
       switch (state.kind) {
         case 'create': {
           const input = payload as CompanionCreateInput
-          return run(state, () => createCompanion(ws, input), 'create', input.name)
-        }
-        case 'edit':
           return run(
             state,
-            () => updateCompanion(ws, state.id, payload as CompanionUpdateInput),
+            () => createCompanion(ws, input),
+            'create',
+            input.name,
+            input.webhook_url ? 'both' : 'token',
+          )
+        }
+        case 'edit': {
+          const input = payload as CompanionUpdateInput
+          // A record with no address plus a new address is the first address.
+          const firstWebhookAddress =
+            state.base.webhook_url === null && typeof input.webhook_url === 'string' && input.webhook_url !== ''
+          return run(
+            state,
+            () => updateCompanion(ws, state.id, input, { firstWebhookAddress }),
             'edit',
             state.base.name,
+            firstWebhookAddress ? 'webhook' : 'none',
           )
+        }
         case 'rotate-token':
-          return run(state, () => rotateCompanionToken(ws, state.id), 'token', state.name)
+          return run(state, () => rotateCompanionToken(ws, state.id), 'token', state.name, 'token')
         case 'rotate-webhook':
-          return run(state, () => rotateCompanionWebhookSecret(ws, state.id), 'webhook', state.name)
+          return run(state, () => rotateCompanionWebhookSecret(ws, state.id), 'webhook', state.name, 'webhook')
         case 'revoke':
           return run(
             state,
             async () => ({ companion: await revokeCompanion(ws, state.id), secrets: {} }),
             null,
             state.name,
+            'none',
           )
       }
     },
