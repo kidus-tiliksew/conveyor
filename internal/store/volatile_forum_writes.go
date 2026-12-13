@@ -58,18 +58,6 @@ func (m *volatileMemory) seedForumSubforumsLocked(workspaceID string, now time.T
 	}
 }
 
-func (m *volatileMemory) forumWriteScope(ctx context.Context) (string, core.Actor, error) {
-	actor, err := RequireActor(ctx)
-	if err != nil {
-		return "", core.Actor{}, err
-	}
-	workspaceID, err := ForumWorkspace(ctx)
-	if err != nil {
-		return "", core.Actor{}, err
-	}
-	return workspaceID, actor, nil
-}
-
 func (m *volatileMemory) forumAuditLocked(ctx context.Context, workspaceID, kind string, actor core.Actor, at time.Time, audit ForumEventAudit) {
 	m.workspaceEventLocked(ctx, workspaceID, ForumAuditEvent(kind, workspaceID, actor, at, audit))
 }
@@ -85,7 +73,11 @@ func (m *volatileMemory) forumSlugTakenLocked(workspaceID, slug string) bool {
 
 // CreateForumSubforum implements ForumStore.
 func (m *volatileMemory) CreateForumSubforum(ctx context.Context, input ForumSubforumInput) (ForumSubforum, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumSubforum{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumSubforum{}, err
 	}
@@ -105,7 +97,11 @@ func (m *volatileMemory) CreateForumSubforum(ctx context.Context, input ForumSub
 
 // UpdateForumSubforum implements ForumStore.
 func (m *volatileMemory) UpdateForumSubforum(ctx context.Context, subforumID string, patch ForumSubforumPatch) (ForumSubforum, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumSubforum{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumSubforum{}, err
 	}
@@ -133,7 +129,11 @@ func (m *volatileMemory) UpdateForumSubforum(ctx context.Context, subforumID str
 
 // ArchiveForumSubforum implements ForumStore.
 func (m *volatileMemory) ArchiveForumSubforum(ctx context.Context, subforumID string) (ForumSubforum, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumSubforum{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumSubforum{}, err
 	}
@@ -254,7 +254,11 @@ func (m *volatileMemory) advanceForumCursorLocked(workspaceID, threadID, userID 
 
 // CreateForumThread implements ForumStore.
 func (m *volatileMemory) CreateForumThread(ctx context.Context, input ForumThreadInput, check ForumPostCheck) (ForumPostResult, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumPostResult{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumPostResult{}, err
 	}
@@ -356,7 +360,11 @@ func forumReplyDepth(parentID, threadID string, lookup func(string) (ForumCommen
 
 // CreateForumComment implements ForumStore.
 func (m *volatileMemory) CreateForumComment(ctx context.Context, input ForumCommentInput, check ForumPostCheck) (ForumPostResult, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumPostResult{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumPostResult{}, err
 	}
@@ -447,7 +455,11 @@ func (m *volatileMemory) CreateForumComment(ctx context.Context, input ForumComm
 
 // UpdateForumThread implements ForumStore.
 func (m *volatileMemory) UpdateForumThread(ctx context.Context, threadID string, patch ForumThreadPatch) (ForumThread, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumThread{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumThread{}, err
 	}
@@ -474,7 +486,11 @@ func (m *volatileMemory) UpdateForumThread(ctx context.Context, threadID string,
 
 // AddForumThreadLink implements ForumStore.
 func (m *volatileMemory) AddForumThreadLink(ctx context.Context, threadID string, input ForumLinkInput) (ForumThreadLink, bool, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumThreadLink{}, false, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumThreadLink{}, false, err
 	}
@@ -515,7 +531,11 @@ func (m *volatileMemory) AddForumThreadLink(ctx context.Context, threadID string
 
 // RemoveForumThreadLink implements ForumStore.
 func (m *volatileMemory) RemoveForumThreadLink(ctx context.Context, threadID, linkID string) error {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return err
 	}
@@ -546,7 +566,11 @@ func (m *volatileMemory) RemoveForumThreadLink(ctx context.Context, threadID, li
 
 // RecordForumGraduation implements ForumStore.
 func (m *volatileMemory) RecordForumGraduation(ctx context.Context, threadID string, input ForumGraduationInput) (ForumGraduationResult, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumGraduationResult{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumGraduationResult{}, err
 	}
@@ -598,7 +622,11 @@ func (m *volatileMemory) RecordForumGraduation(ctx context.Context, threadID str
 
 // AdvanceForumReadCursor implements ForumStore.
 func (m *volatileMemory) AdvanceForumReadCursor(ctx context.Context, threadID string) (ForumReadCursor, error) {
-	workspaceID, actor, err := m.forumWriteScope(ctx)
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return ForumReadCursor{}, err
+	}
+	workspaceID, err := ForumWorkspace(ctx)
 	if err != nil {
 		return ForumReadCursor{}, err
 	}

@@ -130,8 +130,7 @@ func (s *Store) CreateForumSubforum(ctx context.Context, input store.ForumSubfor
 	return subforum, nil
 }
 
-func (s *Store) changeForumSubforum(ctx context.Context, label, subforumID string, change func(store.ForumSubforum) (store.ForumSubforum, string, []string, error)) (store.ForumSubforum, error) {
-	ctx = dbmetrics.WithReadLabel(ctx, label)
+func (s *Store) changeForumSubforum(ctx context.Context, subforumID string, change func(store.ForumSubforum) (store.ForumSubforum, string, []string, error)) (store.ForumSubforum, error) {
 	workspaceID, actor, err := forumWriteScope(ctx)
 	if err != nil {
 		return store.ForumSubforum{}, err
@@ -170,7 +169,8 @@ func (s *Store) changeForumSubforum(ctx context.Context, label, subforumID strin
 
 // UpdateForumSubforum implements store.ForumStore.
 func (s *Store) UpdateForumSubforum(ctx context.Context, subforumID string, patch store.ForumSubforumPatch) (store.ForumSubforum, error) {
-	return s.changeForumSubforum(ctx, "UpdateForumSubforum", subforumID, func(current store.ForumSubforum) (store.ForumSubforum, string, []string, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "UpdateForumSubforum")
+	return s.changeForumSubforum(ctx, subforumID, func(current store.ForumSubforum) (store.ForumSubforum, string, []string, error) {
 		next, changed, err := store.ApplyForumSubforumPatch(current, patch, time.Now())
 		if err != nil || len(changed) == 0 {
 			return current, "", nil, err
@@ -181,7 +181,8 @@ func (s *Store) UpdateForumSubforum(ctx context.Context, subforumID string, patc
 
 // ArchiveForumSubforum implements store.ForumStore.
 func (s *Store) ArchiveForumSubforum(ctx context.Context, subforumID string) (store.ForumSubforum, error) {
-	return s.changeForumSubforum(ctx, "ArchiveForumSubforum", subforumID, func(current store.ForumSubforum) (store.ForumSubforum, string, []string, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ArchiveForumSubforum")
+	return s.changeForumSubforum(ctx, subforumID, func(current store.ForumSubforum) (store.ForumSubforum, string, []string, error) {
 		if current.Archived() {
 			return current, "", nil, nil
 		}
