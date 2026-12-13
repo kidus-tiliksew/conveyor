@@ -1,0 +1,219 @@
+import { useQueryClient } from '@tanstack/react-query'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
+import {
+  archiveForumSubforum,
+  codePoints,
+  createForumSubforum,
+  type ForumRefusal,
+  forumBounds,
+  forumRefusal,
+  isCurrentForumScope,
+  updateForumSubforum,
+} from '../../lib/forum'
+import type { ForumSubforum } from '../../lib/types'
+import { useForumAccess } from '../../pages/forum'
+import { Button } from '../ui/button'
+import { Dialog } from '../ui/dialog'
+import { Input, Textarea } from '../ui/input'
+import { Field, RefusalNote } from './composer'
+
+export type SubforumDialogMode =
+  | { kind: 'create' }
+  | { kind: 'edit'; subforum: ForumSubforum }
+  | { kind: 'archive'; subforum: ForumSubforum }
+
+// Operator settings for sub-forums (req-forum AC-6.3; component-forum
+// invariant 2 and 11): add one, edit its name, description, people-only
+// setting, and agent round limit, or archive it. The address (slug) is set
+// once. Threads keep their own setting when a sub-forum default changes.
+export function SubforumDialog({
+  mode,
+  onClose,
+  onDone,
+}: {
+  mode: SubforumDialogMode
+  onClose: () => void
+  onDone: () => void
+}) {
+  const access = useForumAccess()
+  const queryClient = useQueryClient()
+  const original = mode.kind === 'create' ? undefined : mode.subforum
+  const [slug, setSlug] = useState('')
+  const [name, setName] = useState(original?.name ?? '')
+  const [description, setDescription] = useState(original?.description ?? '')
+  const [humansOnly, setHumansOnly] = useState(original?.humans_only ?? false)
+  const [rounds, setRounds] = useState(String(original?.max_agent_rounds ?? 3))
+  const [busy, setBusy] = useState(false)
+  const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
+  const inFlight = useRef(false)
+
+  const roundsValue = /^\d{1,3}$/.test(rounds) ? Number(rounds) : Number.NaN
+  const problems = {
+    slug:
+      mode.kind === 'create' && !forumBounds.slug.test(slug)
+        ? 'Use 1 to 40 lowercase letters, digits, or hyphens. Start with a letter or digit.'
+        : '',
+    name:
+      codePoints(name.trim()) < 1 || codePoints(name.trim()) > forumBounds.subforumName
+        ? `Use 1 to ${forumBounds.subforumName} characters.`
+        : '',
+    description:
+      codePoints(description) > forumBounds.subforumDescription
+        ? `Use at most ${forumBounds.subforumDescription} characters.`
+        : '',
+    rounds:
+      Number.isInteger(roundsValue) && roundsValue >= 0 && roundsValue <= forumBounds.maxAgentRounds
+        ? ''
+        : `Use a whole number from 0 to ${forumBounds.maxAgentRounds}.`,
+  }
+  const changes: Record<string, unknown> = {}
+  if (original) {
+    if (name.trim() !== original.name) changes.name = name.trim()
+    if (description !== original.description) changes.description = description
+    if (humansOnly !== original.humans_only) changes.humans_only = humansOnly
+    if (roundsValue !== original.max_agent_rounds) changes.max_agent_rounds = roundsValue
+  }
+  const invalid =
+    mode.kind !== 'archive' &&
+    (Boolean(problems.slug || problems.name || problems.description || problems.rounds) ||
+      (mode.kind === 'edit' && Object.keys(changes).length === 0))
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault()
+    if (inFlight.current || invalid) return
+    inFlight.current = true
+    setBusy(true)
+    setRefusal(undefined)
+    try {
+      if (mode.kind === 'create') {
+        await createForumSubforum(access.scope.workspace, {
+          slug,
+          name: name.trim(),
+          description,
+          humans_only: humansOnly,
+          max_agent_rounds: roundsValue,
+        })
+      } else if (mode.kind === 'edit') {
+        await updateForumSubforum(access.scope.workspace, mode.subforum.id, changes)
+      } else {
+        await archiveForumSubforum(access.scope.workspace, mode.subforum.id)
+      }
+      if (!isCurrentForumScope(queryClient, access.scope)) return
+      onDone()
+    } catch (error) {
+      if (!isCurrentForumScope(queryClient, access.scope)) return
+      access.refused(error)
+      setRefusal(forumRefusal(error, { write: true }))
+    } finally {
+      inFlight.current = false
+      setBusy(false)
+    }
+  }
+  const close = () => {
+    if (!busy) onClose()
+  }
+  // Settings leave with the operator's access: the dialog closes and keeps
+  // nothing it was editing.
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+  useEffect(() => {
+    if (!access.manage) onCloseRef.current()
+  }, [access.manage])
+  if (!access.manage) return null
+  const title =
+    mode.kind === 'create'
+      ? 'Add sub-forum'
+      : mode.kind === 'edit'
+        ? `Edit ${mode.subforum.name}`
+        : `Archive ${mode.subforum.name}`
+  return (
+    <Dialog label={title} onClose={close}>
+      <form onSubmit={submit} className="space-y-3 p-5">
+        <h2 className="text-base font-semibold [overflow-wrap:anywhere]">{title}</h2>
+        {mode.kind === 'archive' ? (
+          <p className="text-sm text-muted">
+            The sub-forum leaves the list and takes no new threads. Its threads stay readable under All sub-forums and
+            by their links.
+          </p>
+        ) : (
+          <>
+            {mode.kind === 'create' && (
+              <Field label="Address">
+                {(id) => (
+                  <>
+                    <Input
+                      id={id}
+                      value={slug}
+                      readOnly={busy}
+                      onChange={(event) => setSlug(event.target.value)}
+                      placeholder="design-reviews"
+                    />
+                    <span className="block text-xs text-faint">You cannot change the address later.</span>
+                    {slug && problems.slug && <span className="block text-xs text-failure">{problems.slug}</span>}
+                  </>
+                )}
+              </Field>
+            )}
+            <Field label="Name">
+              {(id) => (
+                <>
+                  <Input id={id} value={name} readOnly={busy} onChange={(event) => setName(event.target.value)} />
+                  {problems.name && name && <span className="block text-xs text-failure">{problems.name}</span>}
+                </>
+              )}
+            </Field>
+            <Field label="Description">
+              {(id) => (
+                <>
+                  <Textarea
+                    id={id}
+                    value={description}
+                    readOnly={busy}
+                    onChange={(event) => setDescription(event.target.value)}
+                  />
+                  {problems.description && <span className="block text-xs text-failure">{problems.description}</span>}
+                </>
+              )}
+            </Field>
+            <label className="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={humansOnly}
+                disabled={busy}
+                onChange={(event) => setHumansOnly(event.target.checked)}
+              />
+              Only people can post in new threads
+            </label>
+            <Field label="Agent rounds for each thread">
+              {(id) => (
+                <>
+                  <Input
+                    id={id}
+                    inputMode="numeric"
+                    value={rounds}
+                    readOnly={busy}
+                    onChange={(event) => setRounds(event.target.value)}
+                    className="w-24"
+                  />
+                  <span className="block text-xs text-faint">
+                    Companions read this number. Conveyor does not count rounds.
+                  </span>
+                  {problems.rounds && <span className="block text-xs text-failure">{problems.rounds}</span>}
+                </>
+              )}
+            </Field>
+          </>
+        )}
+        <RefusalNote refusal={refusal} />
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="ghost" disabled={busy} onClick={close}>
+            Cancel
+          </Button>
+          <Button type="submit" variant={mode.kind === 'archive' ? 'danger' : 'default'} disabled={busy || invalid}>
+            {busy ? 'Saving…' : mode.kind === 'create' ? 'Add sub-forum' : mode.kind === 'edit' ? 'Save' : 'Archive'}
+          </Button>
+        </div>
+      </form>
+    </Dialog>
+  )
+}

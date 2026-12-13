@@ -9,6 +9,7 @@ import {
   LogOut,
   type LucideIcon,
   Menu,
+  MessagesSquare,
   Package,
   Plus,
   Scale,
@@ -301,6 +302,12 @@ function isCratesPath(pathname: string) {
   return path === '/crates' || path.startsWith('/crates/')
 }
 
+// The two Forum routes, the only place Forum reads refresh from the stream.
+function isForumPath(pathname: string) {
+  const path = workspacePagePath(pathname)
+  return path === '/forum' || path.startsWith('/forum/')
+}
+
 // The Board's current activity page, read from the Query cache without
 // mounting an activity observer or sending a request (component-web-dashboard,
 // Server-state discipline). The Kanban view is the only activity observer, so
@@ -492,6 +499,11 @@ function WorkspaceProvider({
   useEffect(() => {
     onCratesRef.current = onCrates
   }, [onCrates])
+  const onForum = useRouterState({ select: (state) => isForumPath(state.location.pathname) })
+  const onForumRef = useRef(onForum)
+  useEffect(() => {
+    onForumRef.current = onForum
+  }, [onForum])
   const switchWorkspace = useCallback(
     (id: string) => void navigate({ to: '/w/$workspaceId/', params: { workspaceId: id } }),
     [navigate],
@@ -577,6 +589,7 @@ function WorkspaceProvider({
       refreshActivity: (cold) => void refreshActivity(cold, true),
       blueprintsActive: () => onBlueprintsRef.current,
       cratesActive: () => onCratesRef.current,
+      forumActive: () => onForumRef.current,
     })
     return () => {
       disposed = true
@@ -746,6 +759,10 @@ function NavSidebar({ className }: { className?: string }) {
         {/* Directly after System Design (req-document-operating-surfaces
             AC-4.2). It carries no badge: Inbox is the only badged entry. */}
         <NavItem to="/w/$workspaceId/decisions" icon={Scale} label="Decisions" />
+        {/* After Decisions and before Monitor. It carries no badge or count,
+            even when a mention arrives: Inbox stays the only badged entry
+            (req-forum AC-6.1; req-document-operating-surfaces AC-4.3). */}
+        <NavItem to="/w/$workspaceId/forum" icon={MessagesSquare} label="Forum" />
         {/* Exactly the accepted operating surfaces, and no others
             (req-document-operating-surfaces REQ-4, AC-4.1). Planning and
             Blueprint history are parked, not retired: their routes stay
@@ -799,6 +816,7 @@ type NavTarget =
   | '/w/$workspaceId/requirements'
   | '/w/$workspaceId/system-design'
   | '/w/$workspaceId/decisions'
+  | '/w/$workspaceId/forum'
   | '/w/$workspaceId/monitor'
   | '/w/$workspaceId/settings'
 

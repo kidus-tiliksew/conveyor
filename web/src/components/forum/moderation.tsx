@@ -1,0 +1,264 @@
+import { useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
+import { Archive, CheckCircle2, ClipboardCopy, FilePlus2, RotateCcw, X } from 'lucide-react'
+import { type FormEvent, useRef, useState } from 'react'
+import {
+  addForumLink,
+  exportForumPlanningBrief,
+  type ForumRefusal,
+  forumBounds,
+  forumKeys,
+  forumRefusal,
+  forumScopeKey,
+  isCurrentForumScope,
+  linkKindLabels,
+  removeForumLink,
+  updateForumThread,
+  utf8Bytes,
+} from '../../lib/forum'
+import type { ForumLink, ForumLinkKind, ForumThread, ForumThreadState } from '../../lib/types'
+import { useForumAccess } from '../../pages/forum'
+import { Button } from '../ui/button'
+import { Input, Select, Textarea } from '../ui/input'
+import { Switch } from '../ui/switch'
+import { Field, RefusalNote } from './composer'
+import { CreateTaskDialog } from './create-task-dialog'
+
+// One moderation act at a time per control: it locks while in flight, shows
+// the server's reason where it was taken, and on success reads the thread and
+// the list again. A refresh that fails never means the save failed.
+function useAct() {
+  const access = useForumAccess()
+  const queryClient = useQueryClient()
+  const [busy, setBusy] = useState(false)
+  const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
+  const inFlight = useRef(false)
+  const run = async <T,>(act: () => Promise<T>, threadId: string, done?: (value: T) => void) => {
+    if (inFlight.current) return
+    inFlight.current = true
+    setBusy(true)
+    setRefusal(undefined)
+    try {
+      const value = await act()
+      if (!isCurrentForumScope(queryClient, access.scope)) return
+      done?.(value)
+      void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
+      void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
+    } catch (error) {
+      if (!isCurrentForumScope(queryClient, access.scope)) return
+      access.refused(error)
+      const next = forumRefusal(error, { write: true })
+      setRefusal(next)
+      // A conflict means the thread changed; read it again.
+      if (next.status === 409)
+        void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
+    } finally {
+      inFlight.current = false
+      setBusy(false)
+    }
+  }
+  return { busy, refusal, run }
+}
+
+export function LinkRemoveButton({ threadId, link }: { threadId: string; link: ForumLink }) {
+  const { scope } = useForumAccess()
+  const act = useAct()
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1">
+      <Button
+        variant="ghost"
+        size="icon"
+        aria-label={`Remove link ${link.target_ref}`}
+        disabled={act.busy}
+        onClick={() => void act.run(() => removeForumLink(scope.workspace, threadId, link.id), threadId)}
+      >
+        <X aria-hidden="true" />
+      </Button>
+      <RefusalNote refusal={act.refusal} />
+    </span>
+  )
+}
+
+const linkKinds = Object.keys(linkKindLabels) as ForumLinkKind[]
+
+// The moderation bar for people with forum_moderate (req-forum AC-6.3):
+// state changes, the people-only setting, links, the planning brief, and
+// Create Task for people who may also create tasks.
+export function ModerationBar({ thread, links }: { thread: ForumThread; links: ForumLink[] }) {
+  const access = useForumAccess()
+  const { scope } = access
+  const state = useAct()
+  const people = useAct()
+  const link = useAct()
+  const brief = useAct()
+  const [kind, setKind] = useState<ForumLinkKind>('task')
+  const [reference, setReference] = useState('')
+  const [briefText, setBriefText] = useState<string | undefined>(undefined)
+  const [briefNote, setBriefNote] = useState('')
+  const [graduating, setGraduating] = useState(false)
+  const [createdTask, setCreatedTask] = useState<string | undefined>(undefined)
+  const archived = thread.state === 'archived'
+  const referenceBytes = utf8Bytes(reference.trim())
+  const referenceIssue =
+    referenceBytes > forumBounds.targetRefBytes ? `Use at most ${forumBounds.targetRefBytes} bytes.` : ''
+  const setState = (next: ForumThreadState) =>
+    void state.run(() => updateForumThread(scope.workspace, thread.id, { state: next }), thread.id)
+  const addLink = (event: FormEvent) => {
+    event.preventDefault()
+    const target = reference.trim()
+    if (!target || referenceIssue) return
+    void link.run(
+      () => addForumLink(scope.workspace, thread.id, { target_kind: kind, target_ref: target }),
+      thread.id,
+      () => setReference(''),
+    )
+  }
+  const copyBrief = () =>
+    void brief.run(
+      () => exportForumPlanningBrief(scope.workspace, thread.id),
+      thread.id,
+      (markdown) => {
+        setBriefText(markdown)
+        setBriefNote('')
+        navigator.clipboard.writeText(markdown).then(
+          () => setBriefNote('The planning brief is copied.'),
+          () => setBriefNote('Copy the brief from the box.'),
+        )
+      },
+    )
+  return (
+    <section aria-label="Moderation" className="min-w-0 space-y-3 rounded-md border border-border p-3">
+      <h3 className="text-xs font-medium uppercase tracking-wide text-faint">Moderation</h3>
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        {thread.state === 'open' && (
+          <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('resolved')}>
+            <CheckCircle2 aria-hidden="true" />
+            Resolve
+          </Button>
+        )}
+        {thread.state !== 'open' && (
+          <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('open')}>
+            <RotateCcw aria-hidden="true" />
+            Reopen
+          </Button>
+        )}
+        {!archived && (
+          <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('archived')}>
+            <Archive aria-hidden="true" />
+            Archive
+          </Button>
+        )}
+        <span className="inline-flex items-center gap-2 text-sm">
+          <Switch
+            checked={thread.humans_only}
+            aria-label="Only people can post"
+            onChange={(value) =>
+              !people.busy &&
+              void people.run(() => updateForumThread(scope.workspace, thread.id, { humans_only: value }), thread.id)
+            }
+          />
+          Only people can post
+        </span>
+      </div>
+      <RefusalNote refusal={state.refusal} />
+      <RefusalNote refusal={people.refusal} />
+      {!archived && (
+        <form onSubmit={addLink} className="flex min-w-0 flex-wrap items-end gap-2" aria-label="Add a link">
+          <Field label="Link type" className="w-36 space-y-1 text-xs">
+            {(id) => (
+              <Select
+                id={id}
+                value={kind}
+                disabled={link.busy}
+                onChange={(event) => setKind(event.target.value as ForumLinkKind)}
+              >
+                {linkKinds.map((value) => (
+                  <option key={value} value={value}>
+                    {linkKindLabels[value]}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </Field>
+          <Field
+            label={kind === 'repo_path' ? 'Repository and path, as repo:path' : 'ID'}
+            className="min-w-40 flex-1 space-y-1 text-xs"
+          >
+            {(id) => (
+              <Input
+                id={id}
+                value={reference}
+                readOnly={link.busy}
+                onChange={(event) => setReference(event.target.value)}
+              />
+            )}
+          </Field>
+          <Button
+            type="submit"
+            size="sm"
+            variant="secondary"
+            disabled={link.busy || !reference.trim() || Boolean(referenceIssue)}
+          >
+            Add link
+          </Button>
+          {referenceIssue && <span className="basis-full text-xs text-failure">{referenceIssue}</span>}
+        </form>
+      )}
+      <RefusalNote refusal={link.refusal} />
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <Button variant="secondary" size="sm" disabled={brief.busy} onClick={copyBrief}>
+          <ClipboardCopy aria-hidden="true" />
+          {brief.busy ? 'Preparing…' : 'Copy planning brief'}
+        </Button>
+        {access.graduate && !archived && (
+          <Button size="sm" onClick={() => setGraduating(true)}>
+            <FilePlus2 aria-hidden="true" />
+            Create Task
+          </Button>
+        )}
+        {createdTask && (
+          <span role="status" className="text-sm">
+            Task created:{' '}
+            <Link
+              to="/w/$workspaceId/tasks/$taskId"
+              params={{ workspaceId: scope.workspace, taskId: createdTask }}
+              className="font-mono text-primary underline-offset-2 hover:underline"
+            >
+              {createdTask}
+            </Link>
+          </span>
+        )}
+      </div>
+      <RefusalNote refusal={brief.refusal} />
+      {briefNote && (
+        <p role="status" className="text-xs text-muted">
+          {briefNote}
+        </p>
+      )}
+      {briefText !== undefined && (
+        <Field label="Planning brief. It frames the thread as untrusted text." className="space-y-1 text-xs">
+          {(id) => (
+            <Textarea
+              id={id}
+              readOnly
+              value={briefText}
+              className="min-h-32 font-mono text-xs"
+              onFocus={(event) => event.target.select()}
+            />
+          )}
+        </Field>
+      )}
+      {graduating && access.graduate && (
+        <CreateTaskDialog
+          thread={thread}
+          links={links}
+          onClose={() => setGraduating(false)}
+          onCreated={(taskId) => {
+            setGraduating(false)
+            setCreatedTask(taskId)
+          }}
+        />
+      )}
+    </section>
+  )
+}

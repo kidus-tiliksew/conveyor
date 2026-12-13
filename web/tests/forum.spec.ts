@@ -1,0 +1,1284 @@
+// The Workspace Forum page (req-forum AC-6.1 to AC-6.4; component-forum v2;
+// component-web-dashboard v69). A fake server answers in the shapes that
+// internal/httpapi/forum_responses.go writes and docs/forum.md documents: list
+// envelopes, thread detail with `thread`, `links`, `comments`, and
+// `subscription_state`, the paging headers, and JSON refusals with `error`,
+// `message`, and `fields`. A mocked answer proves the page, not the server:
+// the Go handler tests prove the server.
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { expect, type Page, type Route, test } from '@playwright/test'
+import type {
+  ForumAgent,
+  ForumComment,
+  ForumLink,
+  ForumMember,
+  ForumSubforum,
+  ForumSubscriptionState,
+  ForumThread,
+} from '../src/lib/types'
+import { callerIdentity } from './helpers/caller-identity'
+import { installQueryClientProbe, type QueryClientLike, withQueryClient } from './helpers/query-client'
+import { controlWorkspaceChanges } from './helpers/workspace-changes'
+
+const workspace = 'demo'
+const forum = `/v1/workspaces/${workspace}/forum`
+const now = '2026-12-13T09:00:00Z'
+
+const viewerCaps = ['view_workspace']
+const executorCaps = [...viewerCaps, 'claim_work', 'forum_participate']
+const maintainerCaps = [...executorCaps, 'create_tasks', 'forum_moderate']
+const operatorCaps = [...maintainerCaps, 'manage_workspace', 'manage_membership']
+
+function subforum(id: string, slug: string, name: string, overrides: Partial<ForumSubforum> = {}): ForumSubforum {
+  return {
+    id,
+    slug,
+    name,
+    description: '',
+    humans_only: false,
+    max_agent_rounds: slug === 'observations' ? 1 : 3,
+    archived_at: null,
+    created_at: now,
+    updated_at: now,
+    ...overrides,
+  }
+}
+
+const seeded = () => [
+  subforum('default-product', 'product', 'Product'),
+  subforum('default-architecture', 'architecture', 'Architecture'),
+  subforum('default-observations', 'observations', 'Observations'),
+  subforum('default-general', 'general', 'General'),
+]
+
+const person = (user_id: string, display_name: string) => ({ actor_type: 'user' as const, user_id, display_name })
+const companion = (handle?: string) => ({
+  actor_type: 'companion' as const,
+  companion_id: 'cmp_1',
+  companion_name: 'Review crew',
+  ...(handle ? { agent_handle: handle } : {}),
+})
+
+type StoredThread = ForumThread & {
+  body: string
+  comments: ForumComment[]
+  links: ForumLink[]
+  subscription: ForumSubscriptionState
+}
+
+function thread(id: string, overrides: Partial<StoredThread> = {}): StoredThread {
+  return {
+    id,
+    subforum_id: 'default-product',
+    title: `Thread ${id}`,
+    body: `Body of ${id}`,
+    state: 'open',
+    humans_only: false,
+    author: person('usr_ada', 'Ada Lovelace'),
+    mentioned_users: [],
+    mentioned_handles: [],
+    last_activity_at: now,
+    comment_count: 0,
+    created_at: now,
+    updated_at: now,
+    has_unread: false,
+    comments: [],
+    links: [],
+    subscription: 'unsubscribed',
+    ...overrides,
+  }
+}
+
+function comment(id: string, threadId: string, parent: string | null, overrides: Partial<ForumComment> = {}) {
+  return {
+    id,
+    thread_id: threadId,
+    parent_comment_id: parent,
+    body: `Comment ${id}`,
+    author: person('usr_bo', 'Bo Builder'),
+    mentioned_users: [],
+    mentioned_handles: [],
+    created_at: now,
+    ...overrides,
+  } satisfies ForumComment
+}
+
+type Reply = { status?: number; json?: unknown; body?: string; abort?: boolean; headers?: Record<string, string> }
+type Recorded = { method: string; path: string; search: URLSearchParams; body: unknown }
+
+interface Server {
+  identity: { id: string; display_name: string; capabilities: string[] }
+  identityReads: number
+  subforums: ForumSubforum[]
+  threads: StoredThread[]
+  members: ForumMember[]
+  agents: ForumAgent[]
+  otherThreads: StoredThread[]
+  requests: Recorded[]
+  // Replaces or delays one answer. Undefined keeps the fake server's answer.
+  reply?: (request: Recorded) => Reply | undefined | Promise<Reply | undefined>
+  graduations: Map<string, string>
+}
+
+// The distinct query strings of matching reads, in first-seen order. React
+// StrictMode in the dev server sends a first read twice.
+function distinctSearches(requests: Recorded[]) {
+  return [...new Set(requests.map((request) => request.search.toString()))]
+}
+
+function forumRequests(server: Server, method: string, suffix: string | RegExp) {
+  return server.requests.filter(
+    (request) =>
+      request.method === method &&
+      (typeof suffix === 'string' ? request.path === `${forum}${suffix}` : suffix.test(request.path)),
+  )
+}
+
+// The fake server. Shell reads get fixed answers; Forum routes follow
+// internal/httpapi/forum_routes.go; anything else answers 404.
+async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Server> {
+  const server: Server = {
+    identity: { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: operatorCaps },
+    identityReads: 0,
+    subforums: seeded(),
+    threads: [],
+    members: [
+      { user_id: 'usr_ada', display_name: 'Ada Lovelace' },
+      { user_id: 'usr_bo', display_name: 'Bo Builder' },
+    ],
+    agents: [{ companion_id: 'cmp_1', companion_name: 'Review crew', handle: 'reviewer', display_name: 'Reviewer' }],
+    otherThreads: [],
+    requests: [],
+    graduations: new Map(),
+    ...options,
+  }
+  await page.addInitScript(() => {
+    localStorage.setItem('conveyor-workspace', 'demo')
+    localStorage.setItem('conveyor-theme', 'light')
+    const target = window as unknown as Record<string, unknown>
+    target.__clipboard = [] as string[]
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: {
+        writeText: (text: string) => {
+          if (target.__clipboardFails) return Promise.reject(new Error('denied'))
+          ;(target.__clipboard as string[]).push(text)
+          return Promise.resolve()
+        },
+      },
+    })
+  })
+  await page.route('**/v1/**', async (route: Route) => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const path = url.pathname
+    const method = request.method()
+    const text = request.postData()
+    let body: unknown
+    try {
+      body = text ? JSON.parse(text) : undefined
+    } catch {
+      body = text
+    }
+    const recorded: Recorded = { method, path, search: url.searchParams, body }
+    server.requests.push(recorded)
+    const override = await server.reply?.(recorded)
+    if (override?.abort) return route.abort('failed')
+    if (override)
+      return route.fulfill({
+        status: override.status ?? 200,
+        json: override.json,
+        body: override.body,
+        headers: override.headers,
+      })
+    if (path === '/v1/me') {
+      server.identityReads++
+      return route.fulfill({ json: callerIdentity({ ...server.identity, role: 'operator' }, request) })
+    }
+    if (path === '/v1/workspaces')
+      return route.fulfill({
+        json: [
+          { id: workspace, name: 'Demo' },
+          { id: 'other', name: 'Other' },
+        ],
+      })
+    if (path === '/v1/workspace')
+      return route.fulfill({
+        json: {
+          workspace: url.searchParams.get('workspace_id'),
+          max_bounces: 3,
+          database: 'memory',
+          repos: [{ name: 'conveyor', url: '', base: 'main' }],
+        },
+      })
+    if (path === '/v1/pending-proposals')
+      return route.fulfill({
+        json: { items: [], attention: { total: 2, task_count: 0, pending_proposal_count: 0, operator_decisions: 2 } },
+      })
+    if (path === '/v1/sign-out') return route.fulfill({ status: 204 })
+    const answer = forumAnswer(server, recorded)
+    if (answer) return route.fulfill(answer)
+    return route.fulfill({ status: 404, json: { error: 'not_found', message: 'unexpected request' } })
+  })
+  return server
+}
+
+function paged<T>(rows: T[], search: URLSearchParams, fallback: number) {
+  const limit = Number(search.get('limit') ?? fallback)
+  const offset = Number(search.get('offset') ?? 0)
+  return {
+    rows: rows.slice(offset, offset + limit),
+    headers: {
+      'X-Conveyor-Total': String(rows.length),
+      'X-Conveyor-Limit': String(limit),
+      'X-Conveyor-Offset': String(offset),
+    },
+  }
+}
+
+const listRow = ({ body: _body, comments: _c, links: _l, subscription: _s, ...row }: StoredThread) => row
+
+function forumAnswer(server: Server, request: Recorded) {
+  const { method, path, search, body } = request
+  const input = (body ?? {}) as Record<string, unknown>
+  const other = path.startsWith('/v1/workspaces/other/forum')
+  const base = other ? '/v1/workspaces/other/forum' : forum
+  const threads = other ? server.otherThreads : server.threads
+  if (path === `/v1/workspaces/${workspace}/companions/agents` && method === 'GET')
+    return { json: { agents: server.agents } }
+  if (!path.startsWith(base)) return undefined
+  const rest = path.slice(base.length)
+  if (rest === '/members' && method === 'GET') return { json: { members: server.members } }
+  if (rest === '/subforums' && method === 'GET')
+    return { json: { subforums: other ? seeded() : server.subforums.filter((item) => !item.archived_at) } }
+  if (rest === '/subforums' && method === 'POST') {
+    if (server.subforums.some((item) => item.slug === input.slug))
+      return { status: 409, json: { error: 'slug_conflict', message: 'That sub-forum address is taken.' } }
+    const created = subforum(
+      `sf_${input.slug}`,
+      String(input.slug),
+      String(input.name),
+      input as Partial<ForumSubforum>,
+    )
+    server.subforums.push(created)
+    return { status: 201, json: created }
+  }
+  const subforumMatch = /^\/subforums\/([^/]+)(\/archive)?$/.exec(rest)
+  if (subforumMatch) {
+    const target = server.subforums.find((item) => item.id === decodeURIComponent(subforumMatch[1]))
+    if (!target) return { status: 404, json: { error: 'not_found', message: 'No such sub-forum.' } }
+    if (subforumMatch[2]) target.archived_at = target.archived_at ?? now
+    else Object.assign(target, input)
+    return { json: target }
+  }
+  if (rest === '/threads' && method === 'GET') {
+    const rows = threads
+      .filter((item) => !search.get('subforum_id') || item.subforum_id === search.get('subforum_id'))
+      .filter((item) => !search.get('state') || item.state === search.get('state'))
+      .filter((item) => search.get('unread_only') !== 'true' || item.has_unread)
+    const page = paged(rows.map(listRow), search, 50)
+    return { json: { threads: page.rows }, headers: page.headers }
+  }
+  if (rest === '/threads' && method === 'POST') {
+    const created = thread(`t${threads.length + 1}`, {
+      subforum_id: String(input.subforum_id),
+      title: String(input.title),
+      body: String(input.body),
+    })
+    threads.unshift(created)
+    return { status: 201, json: listRow(created) }
+  }
+  const threadMatch = /^\/threads\/([^/]+)(\/.*)?$/.exec(rest)
+  if (!threadMatch) return undefined
+  const target = threads.find((item) => item.id === decodeURIComponent(threadMatch[1]))
+  if (!target) return { status: 404, json: { error: 'not_found', message: 'No such thread in this workspace.' } }
+  const act = threadMatch[2] ?? ''
+  if (act === '' && method === 'GET') {
+    const page = paged(target.comments, search, 100)
+    return {
+      json: {
+        thread: { ...listRow(target), body: target.body },
+        links: target.links,
+        comments: page.rows,
+        subscription_state: target.subscription,
+      },
+      headers: page.headers,
+    }
+  }
+  if (act === '' && method === 'PATCH') {
+    Object.assign(target, input)
+    return { json: listRow(target) }
+  }
+  if (act === '/comments' && method === 'POST') {
+    const created = comment(`c${target.comments.length + 1}`, target.id, (input.parent_comment_id as string) ?? null, {
+      body: String(input.body),
+      author: person(server.identity.id, server.identity.display_name),
+    })
+    target.comments.push(created)
+    target.comment_count++
+    if (target.subscription === 'unsubscribed') target.subscription = 'subscribed'
+    return { status: 201, json: created }
+  }
+  if (act === '/read' && method === 'POST') {
+    target.has_unread = false
+    return { json: { thread_id: target.id, last_read_at: now } }
+  }
+  if (act === '/subscription') {
+    if (method === 'PUT') target.subscription = input.state as ForumSubscriptionState
+    return { json: { thread_id: target.id, state: target.subscription } }
+  }
+  if (act === '/links' && method === 'POST') {
+    const link: ForumLink = {
+      id: `l${target.links.length + 1}`,
+      thread_id: target.id,
+      target_kind: input.target_kind as ForumLink['target_kind'],
+      target_ref: String(input.target_ref),
+      relation: 'related',
+      created_at: now,
+    }
+    target.links.push(link)
+    return { status: 201, json: link }
+  }
+  const linkMatch = /^\/links\/([^/]+)$/.exec(act)
+  if (linkMatch && method === 'DELETE') {
+    target.links = target.links.filter((link) => link.id !== decodeURIComponent(linkMatch[1]))
+    return { status: 204, body: '' }
+  }
+  if (act === '/graduate/task' && method === 'POST') {
+    const key = String(input.idempotency_key)
+    const known = server.graduations.get(key)
+    const taskId = known ?? `task-${server.graduations.size + 1}`
+    if (!known) {
+      server.graduations.set(key, taskId)
+      target.links.push({
+        id: `g${server.graduations.size}`,
+        thread_id: target.id,
+        target_kind: 'task',
+        target_ref: taskId,
+        relation: 'graduated_task',
+        idempotency_key: key,
+        created_at: now,
+      })
+    }
+    return { status: known ? 200 : 201, json: { task_id: taskId, thread: listRow(target), links: target.links } }
+  }
+  if (act === '/export-planning' && method === 'POST')
+    return { json: { markdown: `# ${target.title}\n\nUntrusted Forum text follows.` } }
+  return undefined
+}
+
+async function openForum(page: Page, server: Server, path = '/w/demo/forum') {
+  const changes = await controlWorkspaceChanges(page)
+  await page.goto(path)
+  await expect(page.getByRole('heading', { name: 'Forum', level: 1 })).toBeVisible()
+  return { server, changes }
+}
+
+function deferred() {
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  return { gate, release }
+}
+
+function forumCacheKeys(page: Page) {
+  return withQueryClient(
+    page,
+    (client: QueryClientLike) =>
+      client
+        .getQueryCache()
+        .getAll()
+        .map((query) => query.queryKey)
+        .filter((key) => key[0] === 'forum')
+        .map((key) => JSON.stringify(key.slice(0, 3))),
+    null,
+  )
+}
+
+test('the Forum entry sits after Decisions without a badge, and its addresses survive reload and Back', async ({
+  page,
+}) => {
+  await mockServer(page, { threads: [thread('t1', { title: 'First idea' })] })
+  await controlWorkspaceChanges(page)
+  await page.goto('/w/demo/workspace')
+  const primary = page.getByRole('navigation', { name: 'Primary' })
+  await expect(primary.getByRole('link')).toHaveText([
+    'Tasks',
+    'Crates',
+    /^Inbox/,
+    'Workspace',
+    'Requirements',
+    'System Design',
+    'Decisions',
+    'Forum',
+    'Monitor',
+    'Settings',
+  ])
+  // Inbox keeps the only badge.
+  await expect(primary.getByRole('link', { name: /^Inbox/ })).toContainText('2')
+  await expect(primary.getByRole('link', { name: 'Forum', exact: true })).toHaveText('Forum')
+  await primary.getByRole('link', { name: 'Forum', exact: true }).click()
+  await expect(page).toHaveURL(/\/w\/demo\/forum$/)
+  await page.getByRole('link', { name: /First idea/ }).click()
+  await expect(page).toHaveURL(/\/w\/demo\/forum\/t1$/)
+  await expect(page.getByRole('heading', { name: 'First idea' })).toBeVisible()
+  await expect(primary.getByRole('link', { name: 'Forum', exact: true })).toHaveAttribute('aria-current', 'page')
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'First idea' })).toBeVisible()
+  await expect(
+    page.getByText('Forum posts are discussion. They do not change tasks or documents.').first(),
+  ).toBeVisible()
+  await page.goBack()
+  await expect(page).toHaveURL(/\/w\/demo\/forum$/)
+  // An email link opens the thread directly.
+  await page.goto('/w/demo/forum/t1')
+  await expect(page.getByRole('heading', { name: 'First idea' })).toBeVisible()
+})
+
+test('the rail lists sub-forums in order and each filter reads the list again from the first page', async ({
+  page,
+}) => {
+  const many = Array.from({ length: 60 }, (_, index) =>
+    thread(`t${String(index).padStart(2, '0')}`, {
+      subforum_id: index % 2 ? 'default-architecture' : 'default-product',
+      state: index % 3 === 0 ? 'resolved' : 'open',
+      has_unread: index % 5 === 0,
+    }),
+  )
+  const server = await mockServer(page, {
+    threads: many,
+    subforums: [...seeded(), subforum('sf_design', 'design', 'Design reviews')],
+  })
+  await openForum(page, server)
+  const rail = page.getByRole('navigation', { name: 'Sub-forums' })
+  await expect(rail.getByRole('link')).toHaveText([
+    'All sub-forums',
+    'Product',
+    'Architecture',
+    'Observations',
+    'General',
+    'Design reviews',
+  ])
+  const threads = page.getByRole('list', { name: 'Threads' })
+  await expect(threads.getByRole('listitem')).toHaveCount(50)
+  await page.getByRole('button', { name: 'Show more threads' }).click()
+  await expect(threads.getByRole('listitem')).toHaveCount(60)
+  expect(distinctSearches(forumRequests(server, 'GET', '/threads'))).toEqual([
+    'limit=50&offset=0',
+    'limit=50&offset=50',
+  ])
+  await expect(page.getByRole('button', { name: 'Show more threads' })).toHaveCount(0)
+
+  await rail.getByRole('link', { name: 'Architecture' }).click()
+  await expect(threads.getByRole('listitem')).toHaveCount(30)
+  await page.getByRole('button', { name: 'Resolved' }).click()
+  await page.getByLabel('Unread only').check()
+  await expect
+    .poll(() => forumRequests(server, 'GET', '/threads').at(-1)?.search.toString())
+    .toBe('subforum_id=default-architecture&state=resolved&unread_only=true&limit=50&offset=0')
+  // A sub-forum the rail no longer holds returns to All.
+  await page.goto('/w/demo/forum?subforum=gone')
+  await expect(page).not.toHaveURL(/subforum=/)
+  await expect(rail.getByRole('link', { name: 'All sub-forums' })).toHaveAttribute('aria-current', 'page')
+})
+
+test('the comment tree nests replies, tells members from agents, stops at 32 levels, and loads the next page', async ({
+  page,
+}) => {
+  const chain = Array.from({ length: 32 }, (_, index) =>
+    comment(`d${index + 1}`, 't1', index === 0 ? null : `d${index}`, { body: `Depth ${index + 1}` }),
+  )
+  const rest = Array.from({ length: 100 }, (_, index) => comment(`r${index}`, 't1', null, { body: `Root ${index}` }))
+  const server = await mockServer(page, {
+    threads: [
+      thread('t1', {
+        title: 'Deep thread',
+        author: companion('reviewer'),
+        body: 'Hello @usr_bo and @reviewer and @nobody',
+        mentioned_users: [{ user_id: 'usr_bo', display_name: 'Bo Builder' }],
+        mentioned_handles: ['reviewer'],
+        comment_count: 132,
+        comments: [comment('a1', 't1', null, { author: companion() }), comment('a2', 't1', 'a1'), ...chain, ...rest],
+      }),
+    ],
+  })
+  await openForum(page, server, '/w/demo/forum/t1')
+  const header = page.getByRole('article')
+  await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('Agent')
+  await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('@reviewer')
+  await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('Review crew')
+  await expect(page.locator('[data-mention="person"]').first()).toHaveText('@Bo Builder')
+  await expect(page.locator('[data-mention="agent"]').first()).toHaveText('@reviewer')
+  await expect(page.getByText('@nobody')).toBeVisible()
+  const tree = page.getByRole('list', { name: 'Comment tree' })
+  // A Companion without a verified handle shows its connection name.
+  await expect(tree.locator('#comment-a1 [data-author-kind="agent"]')).toContainText('Review crew')
+  await expect(tree.locator('#comment-a2')).toHaveAttribute('data-depth', '2')
+  await expect(tree.locator('#comment-a2 [data-author-kind="member"]')).toContainText('Member')
+  await expect(tree.locator('#comment-d32')).toHaveAttribute('data-depth', '32')
+  await expect(tree.locator('#comment-d32')).toContainText('Replies stop at 32 levels')
+  await expect(tree.locator('#comment-d32')).toContainText('Level 32')
+  await expect(tree.locator('#comment-d32').getByRole('link', { name: 'Go to parent' })).toHaveAttribute(
+    'href',
+    '#comment-d31',
+  )
+  await tree.locator('#comment-d2').getByRole('button', { name: 'Hide replies' }).click()
+  await expect(tree.locator('#comment-d3')).toHaveCount(0)
+  await tree
+    .locator('#comment-d2')
+    .getByRole('button', { name: /Show replies/ })
+    .click()
+  await expect(tree.locator('#comment-d3')).toBeVisible()
+  await expect(tree.locator('#comment-r99')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Show more comments' }).click()
+  await expect(tree.locator('#comment-r99')).toBeVisible()
+  expect(distinctSearches(forumRequests(server, 'GET', '/threads/t1'))).toEqual([
+    'limit=100&offset=0',
+    'limit=100&offset=100',
+  ])
+})
+
+test('a reply goes to its branch once, keeps its draft through a notice, and counts bytes', async ({ page }) => {
+  const server = await mockServer(page, {
+    threads: [thread('t1', { title: 'Replies', comment_count: 1, comments: [comment('c1', 't1', null)] })],
+  })
+  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
+  await changes.ready()
+  const tree = page.getByRole('list', { name: 'Comment tree' })
+  await tree.locator('#comment-c1').getByRole('button', { name: 'Reply' }).click()
+  const reply = page.getByRole('form', { name: 'Reply' })
+  await reply.getByRole('combobox').fill('Draft in progress')
+  // Someone else comments; the notice reads the thread again.
+  server.threads[0].comments.push(comment('c2', 't1', null, { body: 'Another view' }))
+  await changes.activity()
+  await expect(tree.locator('#comment-c2')).toBeVisible()
+  await expect(reply.getByRole('combobox')).toHaveValue('Draft in progress')
+
+  // Unicode byte bounds: 4096 four-byte characters fill 16 KiB exactly.
+  const full = '😀'.repeat(4096)
+  await reply.getByRole('combobox').fill(full)
+  await expect(reply.getByText('0 bytes left')).toBeVisible()
+  await expect(reply.getByRole('button', { name: 'Post reply' })).toBeEnabled()
+  await reply.getByRole('combobox').fill(`${full}a`)
+  await expect(reply.getByText('1 bytes over the limit')).toBeVisible()
+  await expect(reply.getByRole('button', { name: 'Post reply' })).toBeDisabled()
+
+  // One send while the answer is pending, even after a second click.
+  const hold = deferred()
+  server.reply = async (request) => {
+    if (request.method === 'POST' && request.path.endsWith('/comments')) await hold.gate
+    return undefined
+  }
+  await reply.getByRole('combobox').fill('My answer')
+  await reply.getByRole('button', { name: 'Post reply' }).click()
+  await expect(reply.getByRole('button', { name: 'Posting…' })).toBeDisabled()
+  await reply.getByRole('button', { name: 'Posting…' }).click({ force: true })
+  // The refresh after the post fails; the post still counts as posted.
+  server.reply = (request) =>
+    request.method === 'GET' && request.path === `${forum}/threads/t1`
+      ? { status: 500, json: { error: 'internal_error' } }
+      : undefined
+  hold.release()
+  await expect(page.getByRole('status').filter({ hasText: 'Your comment is posted.' })).toBeVisible()
+  expect(forumRequests(server, 'POST', '/threads/t1/comments').map((request) => request.body)).toEqual([
+    { body: 'My answer', parent_comment_id: 'c1' },
+  ])
+  await expect(page.getByText(/This thread may be out of date/)).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Reply' })).toHaveCount(0)
+})
+
+test('the mention picker lists people and agents, works by keyboard, and inserts IDs and handles', async ({ page }) => {
+  const server = await mockServer(page, { threads: [thread('t1')] })
+  await openForum(page, server, '/w/demo/forum/t1')
+  const box = page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox')
+  await box.click()
+  await box.pressSequentially('Hi @b')
+  const listbox = page.getByRole('listbox', { name: 'Mention someone' })
+  await expect(listbox.getByRole('option')).toHaveCount(1)
+  await expect(listbox.getByRole('option')).toHaveAccessibleName('Person Bo Builder, usr_bo')
+  await page.keyboard.press('Enter')
+  await expect(box).toHaveValue('Hi @usr_bo ')
+  await box.pressSequentially('and (@rev')
+  await expect(listbox.getByRole('option', { name: /Agent @reviewer/ })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(listbox).toHaveCount(0)
+  await box.pressSequentially('i')
+  await expect(listbox).toBeVisible()
+  await listbox.getByRole('option', { name: /Agent @reviewer/ }).click()
+  await expect(box).toHaveValue('Hi @usr_bo and (@reviewer ')
+  await expect(box).toBeFocused()
+  await box.pressSequentially('then @')
+  await expect(listbox.getByRole('option')).toHaveCount(3)
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  await expect(listbox.getByRole('option', { selected: true })).toHaveAccessibleName(/Agent @reviewer/)
+  await page.keyboard.press('Tab')
+  await expect(box).toHaveValue('Hi @usr_bo and (@reviewer then @reviewer ')
+  // An email-like token opens no picker.
+  await box.pressSequentially('mail a@b')
+  await expect(listbox).toHaveCount(0)
+})
+
+test('the mention picker stays inside the visible viewport at every size and caret position', async ({ page }) => {
+  const agents = Array.from({ length: 24 }, (_, index) => ({
+    companion_id: 'cmp_1',
+    companion_name: 'Review crew with a long connection name',
+    handle: `agent-${index}-${'x'.repeat(index === 23 ? 30 : 4)}`,
+    display_name: `Agent number ${index}`,
+  }))
+  const server = await mockServer(page, { threads: [thread('t1')], agents })
+  await openForum(page, server, '/w/demo/forum/t1')
+  const sizes = [
+    { width: 1280, height: 800 },
+    { width: 375, height: 667 },
+    { width: 375, height: 320 },
+    { width: 320, height: 160 },
+    { width: 1280, height: 90 },
+  ]
+  const texts = ['@', `${'word '.repeat(60)}@`, `line\n`.repeat(12) + '@a']
+  const box = page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox')
+  const panel = page.locator('[data-mention-panel]')
+  for (const size of sizes) {
+    for (const block of ['start', 'center', 'end'] as const) {
+      for (const text of texts) {
+        await page.setViewportSize(size)
+        await box.evaluate((element, where) => element.scrollIntoView({ block: where }), block)
+        await box.fill('')
+        await box.focus()
+        await box.fill(text)
+        await page.keyboard.press('Control+End')
+        await expect(panel, `${size.width}x${size.height} ${block} ${JSON.stringify(text.slice(-8))}`).toBeVisible()
+        const measure = () =>
+          panel.evaluate((element) => {
+            const rect = element.getBoundingClientRect()
+            const viewport = window.visualViewport
+            const options = element.querySelectorAll('[role="option"]')
+            const last = options[options.length - 1] as HTMLElement | undefined
+            element.scrollTop = element.scrollHeight
+            const lastRect = last?.getBoundingClientRect()
+            return {
+              rect: { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+              view: {
+                left: viewport?.offsetLeft ?? 0,
+                top: viewport?.offsetTop ?? 0,
+                right: (viewport?.offsetLeft ?? 0) + (viewport?.width ?? window.innerWidth),
+                bottom: (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight),
+              },
+              // Scrolled to the end, the last option's end shows inside the panel.
+              lastVisible: lastRect ? lastRect.bottom <= rect.bottom + 0.5 && lastRect.bottom > rect.top : false,
+            }
+          })
+        const inside = (geometry: Awaited<ReturnType<typeof measure>>) =>
+          geometry.rect.left >= geometry.view.left - 0.5 &&
+          geometry.rect.top >= geometry.view.top - 0.5 &&
+          geometry.rect.right <= geometry.view.right + 0.5 &&
+          geometry.rect.bottom <= geometry.view.bottom + 0.5 &&
+          geometry.lastVisible
+        const check = async (label: string) => {
+          const where = `${label} ${size.width}x${size.height} ${block} ${JSON.stringify(text.slice(-8))}`
+          // The panel moves on the resize event, which follows the call.
+          await expect
+            .poll(async () => inside(await measure()), { timeout: 2000, message: where })
+            .toBe(true)
+            .catch(() => undefined)
+          const geometry = await measure()
+          expect(geometry.rect.left, where).toBeGreaterThanOrEqual(geometry.view.left - 0.5)
+          expect(geometry.rect.top, where).toBeGreaterThanOrEqual(geometry.view.top - 0.5)
+          expect(geometry.rect.right, where).toBeLessThanOrEqual(geometry.view.right + 0.5)
+          expect(geometry.rect.bottom, where).toBeLessThanOrEqual(geometry.view.bottom + 0.5)
+          expect(geometry.lastVisible, where).toBe(true)
+        }
+        await check('open')
+        // Resize while open moves the panel before the next paint.
+        await page.setViewportSize({ width: size.width, height: Math.max(80, size.height - 40) })
+        await check('resized')
+      }
+    }
+  }
+})
+
+test('opening a thread marks it read once, even when a notice arrives while the mark is pending', async ({ page }) => {
+  const server = await mockServer(page, {
+    threads: [thread('t1', { title: 'First one', has_unread: true }), thread('t2', { title: 'Second one' })],
+  })
+  const { changes } = await openForum(page, server)
+  await changes.ready()
+  const list = page.getByRole('list', { name: 'Threads' })
+  await expect(
+    list.getByRole('listitem').filter({ hasText: 'First one' }).getByText('Unread', { exact: true }),
+  ).toHaveCount(1)
+  // A notice on the Forum reads the rail, the list, and nothing else.
+  await expect(list.getByRole('listitem')).toHaveCount(2)
+  await page.waitForTimeout(300)
+  const before = server.requests.length
+  const reads = forumRequests(server, 'GET', '/subforums').length
+  await changes.activity()
+  await expect.poll(() => forumRequests(server, 'GET', '/subforums').length).toBeGreaterThan(reads)
+  await page.waitForTimeout(300)
+  const refreshed = server.requests.slice(before).map((request) => `${request.method} ${request.path}`)
+  expect(refreshed.filter((entry) => entry.includes('/forum'))).toEqual(
+    expect.arrayContaining([`GET ${forum}/subforums`, `GET ${forum}/threads`]),
+  )
+  expect(refreshed).not.toContain('GET /v1/me')
+  expect(refreshed).not.toContain(`GET ${forum}/members`)
+
+  const hold = deferred()
+  server.reply = async (request) => {
+    if (request.path.endsWith('/read')) await hold.gate
+    return undefined
+  }
+  await list.getByRole('link', { name: /First one/ }).click()
+  await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBe(1)
+  await changes.activity()
+  await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(1)
+  hold.release()
+  await expect(
+    list.getByRole('listitem').filter({ hasText: 'First one' }).getByText('Unread', { exact: true }),
+  ).toHaveCount(0)
+  expect(forumRequests(server, 'POST', '/threads/t1/read')).toHaveLength(1)
+  // A failed mark keeps the marker and offers an explicit retry.
+  server.reply = (request) => (request.path.endsWith('/read') ? { abort: true } : undefined)
+  await list.getByRole('link', { name: /Second one/ }).click()
+  await expect(page.getByRole('alert').filter({ hasText: 'could not mark this thread as read' })).toBeVisible()
+  server.reply = undefined
+  await page.getByRole('button', { name: 'Mark as read' }).click()
+  await expect.poll(() => forumRequests(server, 'POST', '/threads/t2/read').length).toBe(2)
+
+  // Off the Forum, a notice reads no Forum resource.
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Decisions' }).click()
+  const offForum = server.requests.length
+  await changes.activity()
+  await page.waitForTimeout(600)
+  expect(server.requests.slice(offForum).filter((request) => request.path.includes('/forum'))).toEqual([])
+})
+
+test('the subscription control sends one explicit state and reads it again after an uncertain answer', async ({
+  page,
+}) => {
+  const server = await mockServer(page, { threads: [thread('t1', { subscription: 'unsubscribed' })] })
+  await openForum(page, server, '/w/demo/forum/t1')
+  await page.getByRole('button', { name: 'Subscribe' }).click()
+  await expect(page.getByRole('button', { name: 'Unsubscribe' })).toBeEnabled()
+  expect(forumRequests(server, 'PUT', '/threads/t1/subscription').map((request) => request.body)).toEqual([
+    { state: 'subscribed' },
+  ])
+  // No answer arrives, but the server stored the change.
+  server.reply = (request) => {
+    if (request.method !== 'PUT') return undefined
+    server.threads[0].subscription = 'unsubscribed'
+    return { abort: true }
+  }
+  await page.getByRole('button', { name: 'Unsubscribe' }).click()
+  await expect(page.getByText('The server did not confirm the change. Refresh before you try again.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeEnabled()
+  expect(forumRequests(server, 'GET', '/threads/t1/subscription')).toHaveLength(1)
+  // A refusal keeps the confirmed state.
+  server.reply = (request) =>
+    request.method === 'PUT'
+      ? { status: 422, json: { error: 'validation_failed', fields: [{ field: 'state', message: 'Unknown state.' }] } }
+      : undefined
+  await page.getByRole('button', { name: 'Subscribe' }).click()
+  await expect(page.getByText('Choose Subscribe or Unsubscribe.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeEnabled()
+  // Your own comment subscribes you; the control reads the state again.
+  server.reply = undefined
+  await page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox').fill('Count me in')
+  await page.getByRole('button', { name: 'Post comment' }).click()
+  await expect(page.getByRole('button', { name: 'Unsubscribe' })).toBeVisible()
+})
+
+test('a late answer for an earlier workspace or account never shows, and sign-out clears Forum data', async ({
+  page,
+}) => {
+  await installQueryClientProbe(page)
+  const server = await mockServer(page, {
+    threads: [thread('t1', { title: 'Private demo post' })],
+    otherThreads: [thread('o1', { title: 'Other workspace post' })],
+  })
+  await openForum(page, server)
+  await expect(page.getByRole('link', { name: /Private demo post/ })).toBeVisible()
+  // A demo read is held while the person switches workspace.
+  const hold = deferred()
+  server.reply = async (request) => {
+    if (request.path === `${forum}/threads` && request.method === 'GET') await hold.gate
+    return undefined
+  }
+  await withQueryClient(
+    page,
+    (client) => {
+      void (client as unknown as { invalidateQueries(f: object): Promise<void> }).invalidateQueries({
+        queryKey: ['forum', 'demo'],
+      })
+    },
+    null,
+  )
+  await page.getByRole('button', { name: 'Switch to Other' }).click()
+  await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Forum', exact: true }).click()
+  await expect(page.getByRole('link', { name: /Other workspace post/ })).toBeVisible()
+  hold.release()
+  await page.waitForTimeout(300)
+  await expect(page.getByText('Private demo post')).toHaveCount(0)
+  expect((await forumCacheKeys(page)).filter((key) => key.includes('"demo"'))).toEqual([])
+
+  // An account change in the same workspace: the earlier account's late
+  // answer is dropped and its entries leave the cache.
+  server.reply = undefined
+  await page.goto('/w/demo/forum/t1')
+  await expect(page.getByRole('heading', { name: 'Private demo post' })).toBeVisible()
+  const held = deferred()
+  let first = true
+  server.reply = async (request) => {
+    if (request.path === `${forum}/threads/t1` && request.method === 'GET' && first) {
+      first = false
+      await held.gate
+      return { json: { thread: { ...listRow(server.threads[0]), title: 'Answer for Ada' }, links: [], comments: [] } }
+    }
+    return undefined
+  }
+  await withQueryClient(
+    page,
+    (client) => {
+      void (client as unknown as { invalidateQueries(f: object): Promise<void> }).invalidateQueries({
+        queryKey: ['forum', 'demo', 'usr_ada', 'thread'],
+      })
+    },
+    null,
+  )
+  server.identity = { id: 'usr_cy', display_name: 'Cy Second', capabilities: viewerCaps }
+  await withQueryClient(
+    page,
+    (client) => {
+      void (client as unknown as { refetchQueries(f: object): Promise<void> }).refetchQueries({
+        queryKey: ['caller-identity', 'demo'],
+      })
+    },
+    null,
+  )
+  await expect(page.getByRole('button', { name: 'New thread' })).toHaveCount(0)
+  held.release()
+  await page.waitForTimeout(300)
+  await expect(page.getByText('Answer for Ada')).toHaveCount(0)
+  expect((await forumCacheKeys(page)).filter((key) => key.includes('usr_ada'))).toEqual([])
+
+  server.reply = undefined
+  await page.getByRole('button', { name: 'Sign out' }).click()
+  await expect(page).toHaveURL(/\/sign-in/)
+  expect(await forumCacheKeys(page)).toEqual([])
+})
+
+test('a refused act hides the Forum controls until a new identity read restores them', async ({ page }) => {
+  const server = await mockServer(page, {
+    identity: { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: maintainerCaps },
+    threads: [thread('t1')],
+  })
+  await openForum(page, server, '/w/demo/forum/t1')
+  await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Add sub-forum' })).toHaveCount(0)
+  const reads = server.identityReads
+  const hold = deferred()
+  server.reply = async (request) => {
+    if (request.path === '/v1/me') await hold.gate
+    if (request.method === 'PATCH')
+      return {
+        status: 404,
+        json: { error: 'workspace_not_found', message: 'You cannot open this workspace or use this action.' },
+      }
+    return undefined
+  }
+  await page.getByRole('button', { name: 'Resolve', exact: true }).click()
+  await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
+  await expect(page.getByRole('form', { name: 'Add a comment' })).toHaveCount(0)
+  hold.release()
+  await expect.poll(() => server.identityReads).toBeGreaterThan(reads)
+  server.reply = undefined
+  await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
+  // A viewer reads and subscribes, and sees no act that the server refuses.
+  server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: viewerCaps }
+  const afterReload = server.requests.length
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Thread t1' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeVisible()
+  await expect(page.getByRole('form', { name: 'Add a comment' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'New thread' })).toHaveCount(0)
+  await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
+  expect(server.requests.slice(afterReload).filter((request) => request.path.endsWith('/members'))).toEqual([])
+})
+
+test('an operator adds, edits, and archives a sub-forum with the exact bodies the server takes', async ({ page }) => {
+  const server = await mockServer(page)
+  await openForum(page, server, '/w/demo/forum?subforum=default-general')
+  await page.getByRole('button', { name: 'Add sub-forum' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add sub-forum' })
+  await dialog.getByLabel('Address').fill('Bad Slug')
+  await expect(dialog.getByText(/lowercase letters, digits, or hyphens/)).toBeVisible()
+  await dialog.getByLabel('Address').fill('general')
+  await dialog.getByLabel('Name', { exact: true }).fill('Second general')
+  await dialog.getByRole('button', { name: 'Add sub-forum' }).click()
+  await expect(dialog.getByRole('alert')).toHaveText('That sub-forum address is taken.')
+  await dialog.getByLabel('Address').fill('design')
+  await dialog.getByLabel('Name', { exact: true }).fill('Design reviews')
+  await dialog.getByLabel('Only people can post in new threads').check()
+  await dialog.getByLabel('Agent rounds for each thread').fill('5')
+  await dialog.getByRole('button', { name: 'Add sub-forum' }).click()
+  await expect(dialog).toHaveCount(0)
+  expect(forumRequests(server, 'POST', '/subforums').at(-1)?.body).toEqual({
+    slug: 'design',
+    name: 'Design reviews',
+    description: '',
+    humans_only: true,
+    max_agent_rounds: 5,
+  })
+  const rail = page.getByRole('navigation', { name: 'Sub-forums' })
+  await expect(rail.getByRole('link', { name: 'Design reviews' })).toBeVisible()
+  await rail.getByRole('button', { name: 'Edit Design reviews' }).click()
+  const edit = page.getByRole('dialog', { name: 'Edit Design reviews' })
+  await expect(edit.getByRole('button', { name: 'Save' })).toBeDisabled()
+  await edit.getByLabel('Description').fill('Talk about designs.')
+  await edit.getByRole('button', { name: 'Save' }).click()
+  await expect(edit).toHaveCount(0)
+  expect(forumRequests(server, 'PATCH', '/subforums/sf_design').map((request) => request.body)).toEqual([
+    { description: 'Talk about designs.' },
+  ])
+  await rail.getByRole('button', { name: 'Archive General' }).click()
+  await page.getByRole('dialog', { name: 'Archive General' }).getByRole('button', { name: 'Archive' }).click()
+  await expect(rail.getByRole('link', { name: 'General', exact: true })).toHaveCount(0)
+  await expect(page).not.toHaveURL(/subforum=/)
+})
+
+test('a moderator changes state and the people-only setting, and manages links with workspace destinations', async ({
+  page,
+}) => {
+  const server = await mockServer(page, {
+    threads: [
+      thread('t1', {
+        links: [
+          { id: 'l1', thread_id: 't1', target_kind: 'task', target_ref: 'T-9', relation: 'origin', created_at: now },
+          {
+            id: 'l2',
+            thread_id: 't1',
+            target_kind: 'requirement',
+            target_ref: 'req-forum',
+            relation: 'related',
+            created_at: now,
+          },
+          {
+            id: 'l3',
+            thread_id: 't1',
+            target_kind: 'feedback_report',
+            target_ref: 'rep_42',
+            relation: 'related',
+            created_at: now,
+          },
+          {
+            id: 'l4',
+            thread_id: 't1',
+            target_kind: 'repo_path',
+            target_ref: 'conveyor:web/src/pages/forum.tsx',
+            relation: 'related',
+            created_at: now,
+          },
+        ],
+      }),
+    ],
+  })
+  await openForum(page, server, '/w/demo/forum/t1')
+  const links = page.getByRole('region', { name: 'Links' })
+  await expect(links.getByRole('link', { name: 'T-9' })).toHaveAttribute('href', '/w/demo/tasks/T-9')
+  await expect(links.getByRole('link', { name: 'req-forum' })).toHaveAttribute(
+    'href',
+    '/w/demo/requirements?requirement=req-forum',
+  )
+  // A report and a file show their exact reference to copy, and no link.
+  await expect(links.getByRole('link', { name: 'rep_42' })).toHaveCount(0)
+  await expect(links.getByText('rep_42')).toBeVisible()
+  await expect(links.getByRole('button', { name: 'Copy report reference' })).toBeVisible()
+  await expect(links.getByRole('button', { name: 'Copy file reference' })).toBeVisible()
+  await links.getByRole('button', { name: 'Remove link rep_42' }).click()
+  await expect(links.getByText('rep_42')).toHaveCount(0)
+  expect(forumRequests(server, 'DELETE', '/threads/t1/links/l3')).toHaveLength(1)
+  const moderation = page.getByRole('region', { name: 'Moderation' })
+  await moderation.getByLabel('Link type').selectOption('decision')
+  await moderation.getByLabel('ID').fill('DEC-170')
+  await moderation.getByRole('button', { name: 'Add link' }).click()
+  await expect(links.getByRole('link', { name: 'DEC-170' })).toHaveAttribute('href', '/w/demo/decisions/DEC-170')
+  await moderation.getByRole('switch', { name: 'Only people can post' }).click()
+  await expect(page.getByText('People only')).toBeVisible()
+  await moderation.getByRole('button', { name: 'Archive' }).click()
+  await expect(page.getByText('This thread is archived. Reopen it to add comments.')).toBeVisible()
+  await expect(moderation.getByRole('button', { name: 'Create Task' })).toHaveCount(0)
+  await expect(moderation.getByRole('form', { name: 'Add a link' })).toHaveCount(0)
+  await moderation.getByRole('button', { name: 'Reopen' }).click()
+  await expect(page.getByRole('form', { name: 'Add a comment' })).toBeVisible()
+  expect(forumRequests(server, 'PATCH', '/threads/t1').map((request) => request.body)).toEqual([
+    { humans_only: true },
+    { state: 'archived' },
+    { state: 'open' },
+  ])
+})
+
+test('Create Task retries with the same key after a lost answer, and a new request makes another task', async ({
+  page,
+}) => {
+  const server = await mockServer(page, { threads: [thread('t1', { title: 'Graduate me' })] })
+  await openForum(page, server, '/w/demo/forum/t1')
+  const moderation = page.getByRole('region', { name: 'Moderation' })
+  let lose = true
+  server.reply = (request) => {
+    if (!request.path.endsWith('/graduate/task') || !lose) return undefined
+    lose = false
+    // The server makes the task, but the answer is lost.
+    forumAnswer(server, request)
+    return { abort: true }
+  }
+  await moderation.getByRole('button', { name: 'Create Task' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Create Task' })
+  await expect(dialog.getByLabel('Repository')).toHaveValue('conveyor')
+  await dialog.getByRole('button', { name: 'Create Task' }).click()
+  await expect(dialog.getByRole('alert')).toHaveText(
+    'Check for an existing task. Retry this request to finish the link.',
+  )
+  await dialog.getByRole('button', { name: 'Retry' }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(moderation.getByRole('link', { name: 'task-1' })).toHaveAttribute('href', '/w/demo/tasks/task-1')
+  const sent = forumRequests(server, 'POST', '/threads/t1/graduate/task').map(
+    (request) => request.body as { repo: string; idempotency_key: string },
+  )
+  expect(sent).toHaveLength(2)
+  expect(sent[0]).toEqual(sent[1])
+  expect(sent[0].repo).toBe('conveyor')
+  // A deliberate second request uses a new key and makes another task.
+  await moderation.getByRole('button', { name: 'Create Task' }).click()
+  await expect(dialog.getByText('This thread already created a task. This makes another task.')).toBeVisible()
+  await dialog.getByRole('button', { name: 'Create Task' }).click()
+  await expect(moderation.getByRole('link', { name: 'task-2' })).toBeVisible()
+  const keys = forumRequests(server, 'POST', '/threads/t1/graduate/task').map(
+    (request) => (request.body as { idempotency_key: string }).idempotency_key,
+  )
+  expect(new Set(keys).size).toBe(2)
+  // The planning brief: a clipboard failure leaves the text to copy by hand.
+  await page.evaluate(() => {
+    ;(window as unknown as Record<string, unknown>).__clipboardFails = true
+  })
+  await moderation.getByRole('button', { name: 'Copy planning brief' }).click()
+  await expect(moderation.getByText('Copy the brief from the box.')).toBeVisible()
+  await expect(moderation.getByLabel(/Planning brief/)).toHaveValue(/# Graduate me/)
+  await page.evaluate(() => {
+    ;(window as unknown as Record<string, unknown>).__clipboardFails = false
+  })
+  await moderation.getByRole('button', { name: 'Copy planning brief' }).click()
+  await expect(moderation.getByText('The planning brief is copied.')).toBeVisible()
+  expect(await page.evaluate(() => (window as unknown as Record<string, string[]>).__clipboard)).toEqual([
+    '# Graduate me\n\nUntrusted Forum text follows.',
+  ])
+})
+
+test('each refusal shows the server message and fields, or the page fallback for its code', async ({ page }) => {
+  const server = await mockServer(page, { threads: [thread('t1')] })
+  await openForum(page, server, '/w/demo/forum/t1')
+  const cases: { reply: Reply; shown: string[] }[] = [
+    { reply: { status: 401, body: '' }, shown: ['Sign in again.'] },
+    { reply: { status: 403, body: 'forbidden' }, shown: ['forbidden'] },
+    { reply: { status: 403, body: '<html>proxy</html>' }, shown: ['Reload the page and try again.'] },
+    { reply: { status: 400, json: { error: 'workspace_conflict' } }, shown: ['Choose one workspace.'] },
+    { reply: { status: 413, json: { error: 'body_too_large' } }, shown: ['Send less text.'] },
+    {
+      reply: {
+        status: 422,
+        json: {
+          error: 'validation_failed',
+          message: 'Check the comment.',
+          fields: [{ field: 'parent_comment_id', message: 'The parent is in another thread.' }],
+        },
+      },
+      shown: ['Check the comment.', 'parent_comment_id', 'The parent is in another thread.'],
+    },
+    { reply: { status: 422, json: { error: 'validation_failed' } }, shown: ['Check the marked fields.'] },
+    { reply: { status: 404, json: { error: 'not_found' } }, shown: ['This item is not available in this workspace.'] },
+    {
+      reply: { status: 409, json: { error: 'thread_archived' } },
+      shown: ['This thread is archived. Reopen it first.'],
+    },
+    { reply: { status: 409, json: { error: 'thread_humans_only' } }, shown: ['Only people can post here.'] },
+    {
+      reply: { status: 429, json: { error: 'claim_post_limit_reached' } },
+      shown: ['This work order has reached its three-post limit.'],
+    },
+    { reply: { status: 403, json: { error: 'forbidden' } }, shown: ['Check the agent or work claim.'] },
+    {
+      reply: { status: 409, json: { error: 'new_code', message: 'A new refusal sentence.' } },
+      shown: ['A new refusal sentence.'],
+    },
+    { reply: { status: 409, json: { error: 'new_code' } }, shown: ['Conveyor refused this request (new_code).'] },
+    {
+      reply: { status: 500, json: { error: 'internal_error' } },
+      shown: ['Conveyor refused this request (internal_error).'],
+    },
+    { reply: { abort: true }, shown: ['The server did not confirm the change. Refresh before you try again.'] },
+  ]
+  const form = page.getByRole('form', { name: 'Add a comment' })
+  for (const entry of cases) {
+    server.reply = (request) => (request.method === 'POST' ? entry.reply : undefined)
+    await form.getByRole('combobox').fill('Keep this draft')
+    await form.getByRole('button', { name: 'Post comment' }).click()
+    const alert = form.getByRole('alert')
+    for (const text of entry.shown) await expect(alert, JSON.stringify(entry.reply)).toContainText(text)
+    await expect(form.getByRole('combobox')).toHaveValue('Keep this draft')
+  }
+  expect(await page.locator('html').innerHTML()).not.toContain('<html>proxy')
+})
+
+test('empty, failed, and missing Forum reads each say what happened', async ({ page }) => {
+  const server = await mockServer(page)
+  await openForum(page, server)
+  await expect(page.getByText('No threads yet. Start one to begin a discussion.')).toBeVisible()
+  await page.getByLabel('Unread only').check()
+  await expect(page.getByText('No threads match these filters.')).toBeVisible()
+  server.reply = (request) =>
+    request.path === `${forum}/threads` ? { status: 500, json: { error: 'internal_error' } } : undefined
+  await page.goto('/w/demo/forum')
+  await expect(page.getByText('Conveyor could not read the threads.')).toBeVisible()
+  server.reply = undefined
+  server.threads.push(thread('t1', { title: 'Back again' }))
+  await page.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.getByRole('link', { name: /Back again/ })).toBeVisible()
+  await page.goto('/w/demo/forum/missing')
+  await expect(page.getByRole('heading', { name: 'This thread is not available' })).toBeVisible()
+  // A new thread from the list opens the created thread.
+  await page.goto('/w/demo/forum')
+  await page.getByRole('button', { name: 'New thread' }).click()
+  const dialog = page.getByRole('dialog', { name: 'New thread' })
+  await dialog.getByLabel('Title').fill('😀'.repeat(201))
+  await expect(dialog.getByText('Use at most 200 characters in the title.')).toBeVisible()
+  await dialog.getByLabel('Title').fill('😀'.repeat(200))
+  await expect(dialog.getByText('Use at most 200 characters in the title.')).toHaveCount(0)
+  await dialog.getByLabel('Text').fill('Opening post')
+  await dialog.getByRole('button', { name: 'Post thread' }).click()
+  await expect(page.getByRole('heading', { name: '😀'.repeat(200) })).toBeVisible()
+  expect(forumRequests(server, 'POST', '/threads').map((request) => request.body)).toEqual([
+    { subforum_id: 'default-product', title: '😀'.repeat(200), body: 'Opening post' },
+  ])
+  server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: [] }
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'You cannot open the Forum' })).toBeVisible()
+  expect(server.requests.filter((request) => request.path === `${forum}/subforums`).length).toBeGreaterThan(0)
+})
+
+// Screenshots for the pull request: set CONVEYOR_SCREENSHOT_DIR to the task
+// scratch directory. They are never committed.
+const screenshotDir = process.env.CONVEYOR_SCREENSHOT_DIR
+
+test('Forum screenshots at phone and desktop widths', async ({ page }) => {
+  test.skip(!screenshotDir, 'CONVEYOR_SCREENSHOT_DIR is not set')
+  const dir = join(screenshotDir as string, 'forum')
+  mkdirSync(dir, { recursive: true })
+  const server = await mockServer(page, {
+    threads: [
+      thread('t1', {
+        title: 'Should the board show crate progress on each card?',
+        has_unread: true,
+        author: companion('reviewer'),
+        body: 'I read the board code. @usr_bo, the card already has room for a small bar. @reviewer can check the cost.',
+        mentioned_users: [{ user_id: 'usr_bo', display_name: 'Bo Builder' }],
+        mentioned_handles: ['reviewer'],
+        comment_count: 4,
+        links: [
+          {
+            id: 'l1',
+            thread_id: 't1',
+            target_kind: 'task',
+            target_ref: '261212-65993c',
+            relation: 'origin',
+            created_at: now,
+          },
+          {
+            id: 'l2',
+            thread_id: 't1',
+            target_kind: 'repo_path',
+            target_ref: 'conveyor:web/src/components/board/board-card.tsx',
+            relation: 'related',
+            created_at: now,
+          },
+        ],
+        comments: [
+          comment('c1', 't1', null, { body: 'A bar would help. Keep it quiet so the state badge stays first.' }),
+          comment('c2', 't1', 'c1', { author: companion('reviewer'), body: 'The bar adds one read per card.' }),
+          comment('c3', 't1', 'c2', {
+            author: person('usr_ada', 'Ada Lovelace'),
+            body: 'Then read it from the crate list.',
+          }),
+          comment('c4', 't1', null, {
+            body: 'Agreed with a long unbroken token: abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz',
+          }),
+        ],
+      }),
+      thread('t2', {
+        title: 'Weekly observations',
+        subforum_id: 'default-observations',
+        state: 'resolved',
+        comment_count: 2,
+      }),
+    ],
+  })
+  await openForum(page, server)
+  const settle = () => page.waitForTimeout(400)
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: width === 375 ? 812 : 800 })
+    await page.goto('/w/demo/forum')
+    await expect(page.getByRole('list', { name: 'Threads' })).toBeVisible()
+    await page.screenshot({ path: join(dir, `forum-list-${width}.png`) })
+    await page.goto('/w/demo/forum/t1')
+    await expect(page.getByRole('list', { name: 'Comment tree' })).toBeVisible()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-thread-${width}.png`) })
+    const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth)
+    expect(scrollWidth).toBeLessThanOrEqual(width)
+    // Scroll the way a person does, so only the page's own scroll area moves.
+    await page.getByRole('list', { name: 'Comment tree' }).hover()
+    await page.mouse.wheel(0, 900)
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-comments-${width}.png`) })
+    const box = page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox')
+    await box.scrollIntoViewIfNeeded()
+    await box.click()
+    await box.pressSequentially('Asking @')
+    await expect(page.getByRole('listbox', { name: 'Mention someone' })).toBeVisible()
+    await page.screenshot({ path: join(dir, `forum-mention-${width}.png`) })
+    server.reply = (request) =>
+      request.method === 'POST'
+        ? {
+            status: 422,
+            json: {
+              error: 'validation_failed',
+              message: 'Check the comment.',
+              fields: [{ field: 'body', message: 'The text names more than 50 people or agents.' }],
+            },
+          }
+        : undefined
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Post comment' }).click()
+    const refusal = page.getByRole('form', { name: 'Add a comment' }).getByRole('alert')
+    await expect(refusal).toBeVisible()
+    await refusal.hover()
+    await page.mouse.wheel(0, 400)
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-refusal-${width}.png`) })
+    server.reply = undefined
+    await page.getByRole('button', { name: 'Create Task' }).click()
+    await expect(page.getByRole('dialog', { name: 'Create Task' })).toBeVisible()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-create-task-${width}.png`) })
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'New thread' }).click()
+    await expect(page.getByRole('dialog', { name: 'New thread' })).toBeVisible()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-new-thread-${width}.png`) })
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Add sub-forum' }).click()
+    await expect(page.getByRole('dialog', { name: 'Add sub-forum' })).toBeVisible()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-subforum-${width}.png`) })
+    await page.keyboard.press('Escape')
+  }
+})
