@@ -78,7 +78,6 @@ export function CreateTaskDialog({
       onCreated(result.task_id)
     } catch (error) {
       if (!isCurrentForumScope(queryClient, access.scope)) return
-      access.refused(error)
       const next = forumRefusal(error, { write: true })
       // No answer, or a store failure after intake: the task may exist.
       setRefusal(next.uncertain || next.status >= 500 ? { ...next, message: linkFailure } : next)

@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, MessagesSquare, Plus, Settings2 } from 'lucide-react'
-import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { callerIdentityQueryOptions, useWorkspaceSelection } from '../components/app-shell'
 import { NewThreadDialog } from '../components/forum/composer'
 import { SubforumDialog, type SubforumDialogMode } from '../components/forum/subforum-dialog'
@@ -20,7 +20,7 @@ import {
   fetchForumThreads,
   forumKeys,
   forumScopeKey,
-  isAccessRefusal,
+  onForumAccessRefusal,
   isCurrentForumScope,
   nextPageOffset,
   scoped,
@@ -69,8 +69,6 @@ type ForumAccess = {
   moderate: boolean
   graduate: boolean
   manage: boolean
-  // Records an access refusal and reads the caller's identity again.
-  refused: (error: unknown) => void
 }
 
 const ForumAccessContext = createContext<ForumAccess | null>(null)
@@ -162,13 +160,21 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
   const usable = identity.status === 'success' && identity.data.id === scope.callerId && fresh
   const capabilities = usable ? (identity.data.capabilities ?? []) : []
   const has = (capability: WorkspaceCapability) => capabilities.includes(capability)
-  const refused = useCallback(
-    (error: unknown) => {
-      if (!isAccessRefusal(error)) return
-      setRefusedAt(identity.dataUpdatedAt || Date.now())
-      void queryClient.refetchQueries({ queryKey: callerIdentityQueryOptions(scope.workspace).queryKey, exact: true })
-    },
-    [identity.dataUpdatedAt, queryClient, scope.workspace],
+  // The one access handler: every Forum read and write that the server
+  // refuses with workspace_not_found reaches it through lib/forum.ts. It hides
+  // every act at once and starts a new identity read; refetchQueries cancels
+  // an identity read already in flight, so acts return only on an answer to a
+  // read sent after the refusal.
+  const identityAt = useRef(identity.dataUpdatedAt)
+  identityAt.current = identity.dataUpdatedAt
+  useEffect(
+    () =>
+      onForumAccessRefusal(scope.workspace, () => {
+        if (!isCurrentForumScope(queryClient, scope)) return
+        setRefusedAt(identityAt.current)
+        void queryClient.refetchQueries({ queryKey: callerIdentityQueryOptions(scope.workspace).queryKey, exact: true })
+      }),
+    [queryClient, scope],
   )
   return {
     scope,
@@ -177,7 +183,6 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
     moderate: has('view_workspace') && has('forum_moderate'),
     graduate: has('view_workspace') && has('forum_moderate') && has('create_tasks'),
     manage: has('view_workspace') && has('manage_workspace'),
-    refused,
   }
 }
 

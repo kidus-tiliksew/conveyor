@@ -158,10 +158,45 @@ export function mergeById<T extends { id: string }>(pages: T[][]): T[] {
   return order.map((id) => rows.get(id) as T)
 }
 
+// --- Transport -------------------------------------------------------------
+
+// One place sees every Forum read and write answer. An access refusal
+// (workspace_not_found) from any of them reaches the Forum page's one access
+// handler, which hides every act and reads the caller's identity again before
+// it offers an act again (component-web-dashboard invariant 11; plan
+// "capability-loss"). The page registers the handler for its workspace.
+const accessRefusalListeners = new Map<string, () => void>()
+
+export function onForumAccessRefusal(workspace: string, listener: () => void) {
+  accessRefusalListeners.set(workspace, listener)
+  return () => {
+    if (accessRefusalListeners.get(workspace) === listener) accessRefusalListeners.delete(workspace)
+  }
+}
+
+async function call<T>(workspace: string, input: Parameters<typeof forumRequest>[0]) {
+  try {
+    return await forumRequest<T>(input)
+  } catch (error) {
+    if (isAccessRefusal(error)) accessRefusalListeners.get(workspace)?.()
+    throw error
+  }
+}
+
+// A sequence number taken when a request starts or a write completes. A read
+// whose number is lower than the last completed write started before that
+// write finished, so its answer can be older than the write.
+let forumSequence = 0
+
+export function nextForumSequence() {
+  forumSequence += 1
+  return forumSequence
+}
+
 // --- Reads -----------------------------------------------------------------
 
 export async function fetchForumSubforums(workspace: string, signal?: AbortSignal) {
-  const answer = await forumRequest<{ subforums?: ForumSubforum[] }>({
+  const answer = await call<{ subforums?: ForumSubforum[] }>(workspace, {
     method: 'GET',
     path: `${forumPath(workspace)}/subforums`,
     signal,
@@ -183,7 +218,7 @@ export async function fetchForumThreads(
   if (filters.unreadOnly) params.set('unread_only', 'true')
   params.set('limit', String(threadPageSize))
   params.set('offset', String(offset))
-  const answer = await forumRequest<{ threads?: ForumThread[] }>({
+  const answer = await call<{ threads?: ForumThread[] }>(workspace, {
     method: 'GET',
     path: `${forumPath(workspace)}/threads?${params.toString()}`,
     signal,
@@ -191,9 +226,9 @@ export async function fetchForumThreads(
   return { threads: arrayOf(answer.data?.threads), page: readPageInfo(answer.headers), offset }
 }
 
-// requestedAt is the browser time when the read was sent, so a read that
-// started before a write cannot replace that write's confirmed answer.
-type ForumThreadDetailPage = ForumThreadDetail & { page?: ForumPageInfo; offset: number; requestedAt: number }
+// requestSeq is the sequence number taken when the read was sent, so a read
+// that started before a write completed cannot replace that write's answer.
+type ForumThreadDetailPage = ForumThreadDetail & { page?: ForumPageInfo; offset: number; requestSeq: number }
 
 export async function fetchForumThread(
   workspace: string,
@@ -202,8 +237,8 @@ export async function fetchForumThread(
   signal?: AbortSignal,
 ): Promise<ForumThreadDetailPage> {
   const params = new URLSearchParams({ limit: String(commentPageSize), offset: String(offset) })
-  const requestedAt = Date.now()
-  const answer = await forumRequest<ForumThreadDetail>({
+  const requestSeq = nextForumSequence()
+  const answer = await call<ForumThreadDetail>(workspace, {
     method: 'GET',
     path: `${threadPath(workspace, threadId)}?${params.toString()}`,
     signal,
@@ -219,12 +254,12 @@ export async function fetchForumThread(
     subscription_state: subscriptionStateOf(detail.subscription_state),
     page: readPageInfo(answer.headers),
     offset,
-    requestedAt,
+    requestSeq,
   }
 }
 
 export async function fetchForumMembers(workspace: string, signal?: AbortSignal) {
-  const answer = await forumRequest<{ members?: ForumMember[] }>({
+  const answer = await call<{ members?: ForumMember[] }>(workspace, {
     method: 'GET',
     path: `${forumPath(workspace)}/members`,
     signal,
@@ -233,7 +268,7 @@ export async function fetchForumMembers(workspace: string, signal?: AbortSignal)
 }
 
 export async function fetchForumAgents(workspace: string, signal?: AbortSignal) {
-  const answer = await forumRequest<{ agents?: ForumAgent[] }>({
+  const answer = await call<{ agents?: ForumAgent[] }>(workspace, {
     method: 'GET',
     path: `${workspacePath(workspace)}/companions/agents`,
     signal,
@@ -242,7 +277,7 @@ export async function fetchForumAgents(workspace: string, signal?: AbortSignal) 
 }
 
 export async function fetchForumSubscription(workspace: string, threadId: string, signal?: AbortSignal) {
-  const answer = await forumRequest<ForumSubscription>({
+  const answer = await call<ForumSubscription>(workspace, {
     method: 'GET',
     path: `${threadPath(workspace, threadId)}/subscription`,
     signal,
@@ -261,8 +296,9 @@ type SubforumInput = {
 }
 
 export async function createForumSubforum(workspace: string, input: SubforumInput) {
-  return (await forumRequest<ForumSubforum>({ method: 'POST', path: `${forumPath(workspace)}/subforums`, body: input }))
-    .data
+  return (
+    await call<ForumSubforum>(workspace, { method: 'POST', path: `${forumPath(workspace)}/subforums`, body: input })
+  ).data
 }
 
 export async function updateForumSubforum(
@@ -271,20 +307,21 @@ export async function updateForumSubforum(
   changes: Partial<Omit<SubforumInput, 'slug'>>,
 ) {
   return (
-    await forumRequest<ForumSubforum>({ method: 'PATCH', path: subforumPath(workspace, subforumId), body: changes })
+    await call<ForumSubforum>(workspace, { method: 'PATCH', path: subforumPath(workspace, subforumId), body: changes })
   ).data
 }
 
 export async function archiveForumSubforum(workspace: string, subforumId: string) {
-  return (await forumRequest<ForumSubforum>({ method: 'POST', path: `${subforumPath(workspace, subforumId)}/archive` }))
-    .data
+  return (
+    await call<ForumSubforum>(workspace, { method: 'POST', path: `${subforumPath(workspace, subforumId)}/archive` })
+  ).data
 }
 
 export async function createForumThread(
   workspace: string,
   input: { subforum_id: string; title: string; body: string; humans_only?: boolean },
 ) {
-  return (await forumRequest<ForumThread>({ method: 'POST', path: `${forumPath(workspace)}/threads`, body: input }))
+  return (await call<ForumThread>(workspace, { method: 'POST', path: `${forumPath(workspace)}/threads`, body: input }))
     .data
 }
 
@@ -293,7 +330,7 @@ export async function updateForumThread(
   threadId: string,
   changes: { state?: ForumThreadState; humans_only?: boolean },
 ) {
-  return (await forumRequest<ForumThread>({ method: 'PATCH', path: threadPath(workspace, threadId), body: changes }))
+  return (await call<ForumThread>(workspace, { method: 'PATCH', path: threadPath(workspace, threadId), body: changes }))
     .data
 }
 
@@ -303,7 +340,7 @@ export async function postForumComment(
   input: { body: string; parent_comment_id?: string },
 ) {
   return (
-    await forumRequest<ForumComment>({
+    await call<ForumComment>(workspace, {
       method: 'POST',
       path: `${threadPath(workspace, threadId)}/comments`,
       body: input,
@@ -312,7 +349,8 @@ export async function postForumComment(
 }
 
 export async function markForumThreadRead(workspace: string, threadId: string) {
-  return (await forumRequest<ForumReadMark>({ method: 'POST', path: `${threadPath(workspace, threadId)}/read` })).data
+  return (await call<ForumReadMark>(workspace, { method: 'POST', path: `${threadPath(workspace, threadId)}/read` }))
+    .data
 }
 
 export async function addForumLink(
@@ -321,12 +359,12 @@ export async function addForumLink(
   input: { target_kind: ForumLinkKind; target_ref: string },
 ) {
   return (
-    await forumRequest<ForumLink>({ method: 'POST', path: `${threadPath(workspace, threadId)}/links`, body: input })
+    await call<ForumLink>(workspace, { method: 'POST', path: `${threadPath(workspace, threadId)}/links`, body: input })
   ).data
 }
 
 export async function removeForumLink(workspace: string, threadId: string, linkId: string) {
-  await forumRequest<void>({
+  await call<void>(workspace, {
     method: 'DELETE',
     path: `${threadPath(workspace, threadId)}/links/${segment(linkId)}`,
     noContent: true,
@@ -338,7 +376,7 @@ export async function graduateForumThread(
   threadId: string,
   input: { repo: string; idempotency_key: string },
 ) {
-  const answer = await forumRequest<ForumGraduation>({
+  const answer = await call<ForumGraduation>(workspace, {
     method: 'POST',
     path: `${threadPath(workspace, threadId)}/graduate/task`,
     body: input,
@@ -350,7 +388,7 @@ export async function graduateForumThread(
 }
 
 export async function exportForumPlanningBrief(workspace: string, threadId: string) {
-  const answer = await forumRequest<{ markdown?: string }>({
+  const answer = await call<{ markdown?: string }>(workspace, {
     method: 'POST',
     path: `${threadPath(workspace, threadId)}/export-planning`,
   })
@@ -359,7 +397,7 @@ export async function exportForumPlanningBrief(workspace: string, threadId: stri
 }
 
 export async function setForumSubscription(workspace: string, threadId: string, state: ForumSubscriptionState) {
-  const answer = await forumRequest<ForumSubscription>({
+  const answer = await call<ForumSubscription>(workspace, {
     method: 'PUT',
     path: `${threadPath(workspace, threadId)}/subscription`,
     body: { state },

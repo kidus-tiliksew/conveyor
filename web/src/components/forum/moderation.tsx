@@ -46,7 +46,6 @@ function useAct() {
       void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
     } catch (error) {
       if (!isCurrentForumScope(queryClient, access.scope)) return
-      access.refused(error)
       const next = forumRefusal(error, { write: true })
       setRefusal(next)
       // A conflict means the thread changed; read it again.

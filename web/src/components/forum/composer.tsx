@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query'
-import { type FormEvent, type ReactNode, useId, useRef, useState } from 'react'
+import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   bodyProblem,
   createForumThread,
@@ -69,10 +69,11 @@ function ByteBudget({ text, maxBytes }: { text: string; maxBytes: number }) {
   )
 }
 
-// One reply or comment box. The draft is the caller's state, so a refetch or
-// a moved box keeps it; nothing stores it in the browser. A send freezes the
-// box until the answer arrives, and a refusal returns the text unchanged with
-// the reason (plan "Composer state").
+// One reply or comment box. Its draft, send lock, and last refusal belong to
+// the thread view (thread-detail.tsx useDrafts), so a box that unmounts and
+// mounts again shows the same text and lock; nothing stores a draft in the
+// browser. While a send is out the box is frozen, and a refusal returns the
+// text unchanged with the reason (plan "Composer state").
 export function Composer({
   label,
   maxBytes,
@@ -80,6 +81,8 @@ export function Composer({
   submitLabel,
   value,
   onChange,
+  busy,
+  refusal,
   onSubmit,
   onCancel,
   autoFocus,
@@ -91,37 +94,25 @@ export function Composer({
   submitLabel: string
   value: string
   onChange: (next: string) => void
-  onSubmit: (body: string) => Promise<unknown>
+  busy: boolean
+  refusal?: ForumRefusal
+  onSubmit: () => void
   onCancel?: () => void
   autoFocus?: boolean
   // Why the box cannot send now, such as a reply whose parent left.
   blocked?: string
 }) {
   const access = useForumAccess()
-  const queryClient = useQueryClient()
   const id = useId()
-  const [busy, setBusy] = useState(false)
-  const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
-  const inFlight = useRef(false)
   const problem = value ? bodyProblem(value, maxBytes) : ''
-  const submit = async (event: FormEvent) => {
+  useEffect(() => {
+    if (refusal) document.getElementById(id)?.focus()
+  }, [refusal, id])
+  const submit = (event: FormEvent) => {
     event.preventDefault()
     // The act is checked against the caller's access at the moment of sending.
-    if (inFlight.current || blocked || !access.participate || bodyProblem(value, maxBytes)) return
-    inFlight.current = true
-    setBusy(true)
-    setRefusal(undefined)
-    try {
-      await onSubmit(value)
-    } catch (error) {
-      if (!isCurrentForumScope(queryClient, access.scope)) return
-      access.refused(error)
-      setRefusal(forumRefusal(error, { write: true }))
-      document.getElementById(id)?.focus()
-    } finally {
-      inFlight.current = false
-      setBusy(false)
-    }
+    if (busy || blocked || !access.participate || bodyProblem(value, maxBytes)) return
+    onSubmit()
   }
   return (
     <form onSubmit={submit} className="min-w-0 space-y-2" aria-label={label}>
@@ -145,7 +136,7 @@ export function Composer({
         {problem && value.trim() && <span className="text-failure">{problem}</span>}
         <span className="ml-auto flex flex-wrap gap-2">
           {onCancel && (
-            <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={onCancel}>
+            <Button type="button" variant="ghost" size="sm" onClick={onCancel}>
               Cancel
             </Button>
           )}
@@ -208,7 +199,6 @@ export function NewThreadDialog({
       onCreated(thread)
     } catch (error) {
       if (!isCurrentForumScope(queryClient, access.scope)) return
-      access.refused(error)
       const next = forumRefusal(error, { write: true })
       setRefusal(next)
       // A sub-forum that left the rail since it loaded: read the rail again.

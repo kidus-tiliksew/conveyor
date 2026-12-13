@@ -102,7 +102,6 @@ export function SubforumDialog({
       onDone()
     } catch (error) {
       if (!isCurrentForumScope(queryClient, access.scope)) return
-      access.refused(error)
       setRefusal(forumRefusal(error, { write: true }))
     } finally {
       inFlight.current = false
