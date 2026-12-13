@@ -195,34 +195,13 @@ func forumValidation(field, message string) *forum.Error {
 // unknown field answers 422 (component-forum invariant 9).
 type forumBody map[string]json.RawMessage
 
-// forumBodyTooLarge is the 413 refusal of a body over the Forum bound.
-func forumBodyTooLarge() *forum.Error {
-	return &forum.Error{Status: http.StatusRequestEntityTooLarge, Code: "body_too_large", Message: "The request body exceeds the size limit."}
-}
-
-// discardForumBody applies the 256 KiB body bound to a route that reads no
-// body: a larger body answers 413, and any bytes within the bound are read
-// and ignored (component-forum invariant 9). ok is false after it answered.
-func discardForumBody(w http.ResponseWriter, r *http.Request) bool {
-	_, err := readBoundedBody(w, r, forumBodyLimit)
-	if errors.Is(err, errBodyTooLarge) {
-		writeForumError(w, r, forumBodyTooLarge())
-		return false
-	}
-	if err != nil {
-		writeForumError(w, r, forumValidation("body", "the request body could not be read"))
-		return false
-	}
-	return true
-}
-
 // readForumBody reads at most 256 KiB and decodes one JSON object. A larger
 // body answers 413 before any field is judged; anything that is not one
 // object answers 422.
 func readForumBody(w http.ResponseWriter, r *http.Request, allowed ...string) (forumBody, error) {
 	raw, err := readBoundedBody(w, r, forumBodyLimit)
 	if errors.Is(err, errBodyTooLarge) {
-		return nil, forumBodyTooLarge()
+		return nil, &forum.Error{Status: http.StatusRequestEntityTooLarge, Code: "body_too_large", Message: "The request body exceeds the size limit."}
 	}
 	if err != nil {
 		return nil, forumValidation("body", "the request body could not be read")

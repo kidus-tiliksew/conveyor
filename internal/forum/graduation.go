@@ -18,24 +18,22 @@ import (
 // bytes (component-forum invariant 13).
 const RenderLimit = 256 * 1024
 
-// renderBodyLimit bounds the thread body inside a render. A submitted body
-// holds at most 32 KiB, but redaction placeholders can make the stored body
-// longer, so a stored body past this bound is cut with a marker and the
-// render still fits (component-forum invariants 6 and 13).
-const renderBodyLimit = RenderLimit / 2
+// bodyCutNoteMax bounds the sentence that ends a cut thread body.
+const bodyCutNoteMax = 128
 
-// renderBody returns the thread body for a render: the stored body, or its
-// first renderBodyLimit bytes cut at a character boundary and a sentence
-// that says it was cut.
-func renderBody(body string) string {
-	if len(body) <= renderBodyLimit {
-		return body
-	}
-	cut := renderBodyLimit
-	for cut > 0 && !utf8.RuneStart(body[cut]) {
+// bodyCutNote is the sentence that ends a thread body a render cut.
+func bodyCutNote(stored, shown int) string {
+	return fmt.Sprintf("\n[The thread body was cut here: it holds %d bytes, and this text shows the first %d.]", stored, shown)
+}
+
+// cutBody returns the first limit bytes of body, cut at a character
+// boundary, and the cut sentence.
+func cutBody(body string, limit int) string {
+	cut := min(max(limit, 0), len(body))
+	for cut > 0 && cut < len(body) && !utf8.RuneStart(body[cut]) {
 		cut--
 	}
-	return body[:cut] + fmt.Sprintf("\n[The thread body was cut here: it holds %d bytes, and a render shows the first %d.]", len(body), cut)
+	return body[:cut] + bodyCutNote(len(body), cut)
 }
 
 // commentReadPage is the page size of the bounded comment reads of a render.
@@ -186,8 +184,8 @@ func (s *Service) ExportPlanning(ctx context.Context, workspaceID string, princi
 	fmt.Fprintf(&header, "# Planning brief from Forum thread %s\n\n", detail.Thread.ID)
 	header.WriteString(untrustedNotice(detail.Thread.ID))
 	content := strings.Builder{}
-	fmt.Fprintf(&content, "Thread: %s\nSub-forum: %s (%s)\nState: %s\nTitle: %s\nAuthor: %s\nCreated: %s\n\n%s\n", detail.Thread.ID, subforum.Name, subforum.Slug, detail.Thread.State,
-		detail.Thread.Title, authorLabel(detail.Thread.Author, true), stamp(detail.Thread.CreatedAt), renderBody(detail.Thread.Body))
+	fmt.Fprintf(&content, "Thread: %s\nSub-forum: %s (%s)\nState: %s\nTitle: %s\nAuthor: %s\nCreated: %s\n\n", detail.Thread.ID, subforum.Name, subforum.Slug, detail.Thread.State,
+		detail.Thread.Title, authorLabel(detail.Thread.Author, true), stamp(detail.Thread.CreatedAt))
 	links := strings.Builder{}
 	if len(detail.Links) > 0 {
 		links.WriteString("\nLinks:\n")
@@ -195,7 +193,7 @@ func (s *Service) ExportPlanning(ctx context.Context, workspaceID string, princi
 			fmt.Fprintf(&links, "- %s %s (%s)\n", link.TargetKind, link.TargetRef, link.Relation)
 		}
 	}
-	return s.renderFramed(scoped, detail.Thread.ID, header.String(), content.String(), links.String(), true)
+	return s.renderFramed(scoped, detail.Thread.ID, header.String(), content.String(), detail.Thread.Body, links.String(), true)
 }
 
 // renderGraduation renders a graduation task body. It names authors by
@@ -206,9 +204,9 @@ func (s *Service) renderGraduation(ctx context.Context, thread store.ForumThread
 	fmt.Fprintf(&header, "This task was graduated from Workspace Forum thread %s.\n\n", thread.ID)
 	header.WriteString(untrustedNotice(thread.ID))
 	content := strings.Builder{}
-	fmt.Fprintf(&content, "Thread: %s\nSub-forum: %s\nTitle: %s\nAuthor: %s\nCreated: %s\n\n%s\n", thread.ID, thread.SubforumID, thread.Title,
-		authorLabel(thread.Author, false), stamp(thread.CreatedAt), renderBody(thread.Body))
-	return s.renderFramed(ctx, thread.ID, header.String(), content.String(), "", false)
+	fmt.Fprintf(&content, "Thread: %s\nSub-forum: %s\nTitle: %s\nAuthor: %s\nCreated: %s\n\n", thread.ID, thread.SubforumID, thread.Title,
+		authorLabel(thread.Author, false), stamp(thread.CreatedAt))
+	return s.renderFramed(ctx, thread.ID, header.String(), content.String(), thread.Body, "", false)
 }
 
 func untrustedNotice(threadID string) string {
@@ -258,16 +256,19 @@ func omittedNote(count int) string {
 	return fmt.Sprintf("\n%d later comments were left out because the text reached its size limit.\n", count)
 }
 
-// renderFramed assembles header, the fenced untrusted content with as many
-// whole comments in creation order as fit, the trailing text, and the
-// omitted-comment count, in at most RenderLimit bytes. The fence is longer
-// than every backtick run inside it, so no Forum text can close it
-// (req-security-boundaries AC-4.2). Comments are read in bounded pages and
-// reading stops at the first comment that does not fit.
-func (s *Service) renderFramed(ctx context.Context, threadID, header, content, trailer string, named bool) (string, error) {
+// renderFramed assembles header, the fenced untrusted content (the fixed
+// thread fields, the thread body, as many whole comments in creation order as
+// fit, and the trailing text), and the omitted-comment count, in at most
+// RenderLimit bytes. The framing, the fixed fields, and the trailer are
+// budgeted first. The whole body is kept whenever it fits; only a stored body
+// that redaction made too long for the bound is cut, at a character boundary
+// and with a sentence that says so. The fence is longer than every backtick
+// run inside it, so no Forum text can close it (req-security-boundaries
+// AC-4.2). Comments are read in bounded pages and reading stops at the first
+// comment that does not fit.
+func (s *Service) renderFramed(ctx context.Context, threadID, header, fields, body, trailer string, named bool) (string, error) {
 	var parts []string
-	run := longestBacktickRun(content + trailer)
-	size := func(extra string, run int) int {
+	size := func(content, extra string, run int) int {
 		fence := max(3, run+1)
 		total := len(header) + 2*fence + len("text\n") + 2 + len(content) + len(trailer) + omittedNoteMax
 		for _, part := range parts {
@@ -275,8 +276,19 @@ func (s *Service) renderFramed(ctx context.Context, threadID, header, content, t
 		}
 		return total + len(extra)
 	}
-	if size("", run) > RenderLimit {
-		return "", errors.New("forum render exceeds its bound without comments")
+	content := fields + body + "\n"
+	run := longestBacktickRun(content + trailer)
+	if size(content, "", run) > RenderLimit {
+		// The fence is judged on the whole body, an upper bound for any cut.
+		room := RenderLimit - size(fields+"\n", "", run) - bodyCutNoteMax
+		if room <= 0 {
+			return "", errors.New("forum render exceeds its bound without the thread body")
+		}
+		content = fields + cutBody(body, room) + "\n"
+		run = longestBacktickRun(content + trailer)
+		if size(content, "", run) > RenderLimit {
+			return "", errors.New("forum render exceeds its bound after the thread body was cut")
+		}
 	}
 	included, total, full := 0, 0, false
 	for offset := 0; !full; offset += commentReadPage {
@@ -288,7 +300,7 @@ func (s *Service) renderFramed(ctx context.Context, threadID, header, content, t
 		for _, comment := range page.Comments {
 			block := commentBlock(comment, named)
 			next := max(run, longestBacktickRun(block))
-			if size(block, next) > RenderLimit {
+			if size(content, block, next) > RenderLimit {
 				full = true
 				break
 			}

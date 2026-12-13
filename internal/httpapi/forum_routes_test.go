@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,11 +15,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/forum"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"sync/atomic"
 )
 
 // forumHarness drives the Forum routes through the full handler over the
@@ -697,21 +700,60 @@ func TestForumThreadsCommentsAndReadMarks(t *testing.T) {
 	if got := h.do(executor, http.MethodPost, forumBase+"/threads/"+secondID+"/comments", `{"body":"`+strings.Repeat("x", 256*1024)+`"}`); got.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("oversized body = %d %s", got.Code, got.Body)
 	}
-	// A route that reads no body still refuses one over 256 KiB with 413
-	// and ignores a smaller one.
+	// A route that reads no body consumes none (component-forum, Public
+	// surfaces; approved refusal table: admission, then the path row): an
+	// oversized body never turns into a 413, a missing row still answers 404,
+	// and the handler never reads the body.
 	link := h.want(http.StatusCreated, h.operator(), http.MethodPost, forumBase+"/threads/"+secondID+"/links", `{"target_kind":"repo_path","target_ref":"app:bodyless"}`)
-	oversized := strings.Repeat("x", 256*1024+1)
-	for _, route := range []struct{ method, path string }{
-		{http.MethodPost, forumBase + "/subforums/default-product/archive"},
-		{http.MethodPost, forumBase + "/threads/" + secondID + "/read"},
-		{http.MethodDelete, forumBase + "/threads/" + secondID + "/links/" + link["id"].(string)},
-		{http.MethodPost, forumBase + "/threads/" + secondID + "/export-planning"},
+	for _, route := range []struct {
+		method, path string
+		status       int
+		code         string
+	}{
+		{http.MethodPost, forumBase + "/subforums/missing/archive", http.StatusNotFound, "not_found"},
+		{http.MethodPost, forumBase + "/threads/missing/read", http.StatusNotFound, "not_found"},
+		{http.MethodDelete, forumBase + "/threads/missing/links/" + link["id"].(string), http.StatusNotFound, "not_found"},
+		{http.MethodDelete, forumBase + "/threads/" + secondID + "/links/missing", http.StatusNotFound, "not_found"},
+		{http.MethodPost, forumBase + "/threads/missing/export-planning", http.StatusNotFound, "not_found"},
+		{http.MethodPost, forumBase + "/subforums/default-product/archive", http.StatusOK, ""},
+		{http.MethodPost, forumBase + "/threads/" + secondID + "/read", http.StatusOK, ""},
+		{http.MethodPost, forumBase + "/threads/" + secondID + "/export-planning", http.StatusOK, ""},
+		{http.MethodDelete, forumBase + "/threads/" + secondID + "/links/" + link["id"].(string), http.StatusNoContent, ""},
 	} {
-		h.wantError(http.StatusRequestEntityTooLarge, "body_too_large", h.operator(), route.method, route.path, oversized)
-		if got := h.do(h.operator(), route.method, route.path, "ignored"); got.Code >= 400 {
-			t.Fatalf("%s %s with a small body = %d %s", route.method, route.path, got.Code, got.Body)
+		body := &unreadBody{remaining: 256*1024 + 1}
+		request := httptest.NewRequest(route.method, route.path, body)
+		request.Header.Set("Authorization", "Bearer "+h.operator())
+		response := httptest.NewRecorder()
+		h.handler.ServeHTTP(response, request)
+		var decoded map[string]any
+		_ = json.Unmarshal(response.Body.Bytes(), &decoded)
+		if response.Code != route.status || (route.code != "" && decoded["error"] != route.code) {
+			t.Fatalf("%s %s with an oversized body = %d %s, want %d %s", route.method, route.path, response.Code, response.Body, route.status, route.code)
+		}
+		if body.read {
+			t.Fatalf("%s %s read its body", route.method, route.path)
 		}
 	}
+}
+
+// unreadBody is a request body of remaining bytes that records whether
+// anything read it.
+type unreadBody struct {
+	remaining int
+	read      bool
+}
+
+func (b *unreadBody) Read(p []byte) (int, error) {
+	b.read = true
+	if b.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.remaining)
+	for index := range n {
+		p[index] = 'x'
+	}
+	b.remaining -= n
+	return n, nil
 }
 
 // viewerOr returns the token of role.
@@ -923,4 +965,203 @@ func forumJSON(t *testing.T, value any) string {
 		t.Fatal(err)
 	}
 	return string(encoded)
+}
+
+// failingForumSecrets is a stored-secret source whose read fails.
+type failingForumSecrets struct{ calls atomic.Int32 }
+
+func (s *failingForumSecrets) ListGitHubAppKeysForRedaction(context.Context) ([]string, error) {
+	s.calls.Add(1)
+	return nil, errors.New("key table unavailable: secret-host:5432")
+}
+
+// TestForumRedactionFailureWritesNothing proves done criterion 1's
+// redaction failure: when the stored-secret source cannot be read, a thread
+// or comment answers the generic 500 with no store text, and no post, audit,
+// notice, wakeup, or after-post call exists (component-forum invariant 6;
+// req-security-boundaries REQ-3; DEC-105(1)).
+func TestForumRedactionFailureWritesNothing(t *testing.T) {
+	h := newForumHarness(t)
+	thread := h.thread(h.operator(), "Before", "Body")
+	threadID := thread["id"].(string)
+	eventsBefore, wakeupsBefore, postsBefore := len(h.forumEvents("alpha")), len(h.wakeups()), len(h.committedPosts())
+	secrets := &failingForumSecrets{}
+	h.server.Forum.Secrets = secrets
+	notices := h.server.Changes.Subscribe("alpha", changes.Workspace)
+	defer notices.Close()
+	for _, request := range []struct{ path, body string }{
+		{forumBase + "/threads", `{"subforum_id":"default-general","title":"Never stored","body":"Never stored body"}`},
+		{forumBase + "/threads/" + threadID + "/comments", `{"body":"Never stored reply"}`},
+	} {
+		got := h.wantError(http.StatusInternalServerError, "internal_error", h.tokens[core.WorkspaceRoleExecutor], http.MethodPost, request.path, request.body)
+		if strings.Contains(fmt.Sprint(got), "secret-host") || strings.Contains(fmt.Sprint(got), "key table") {
+			t.Fatalf("the refusal carries store text: %v", got)
+		}
+	}
+	if secrets.calls.Load() < 2 {
+		t.Fatalf("the secret source was read %d times", secrets.calls.Load())
+	}
+	select {
+	case notice := <-notices.C():
+		t.Fatalf("a failed post raised a notice: %+v", notice)
+	case <-time.After(100 * time.Millisecond):
+	}
+	h.server.Forum.Secrets = nil
+	list := h.want(http.StatusOK, h.operator(), http.MethodGet, forumBase+"/threads?q=Never", "")
+	detail := h.want(http.StatusOK, h.operator(), http.MethodGet, forumBase+"/threads/"+threadID, "")
+	if len(list["threads"].([]any)) != 0 || len(detail["comments"].([]any)) != 0 || len(h.forumEvents("alpha")) != eventsBefore ||
+		len(h.wakeups()) != wakeupsBefore || len(h.committedPosts()) != postsBefore {
+		t.Fatalf("a failed post left a write: threads=%v comments=%v", list, detail["comments"])
+	}
+}
+
+// TestForumRosterRaceReclaimAndNotices proves the rest of done criterion 3
+// at the REST boundary: posts that race a roster replacement are each
+// attributed to a handle the connection held when the post committed or are
+// refused with 403; the bound of three posts survives a release and reclaim
+// of the same order under a new session; and each committed Forum write
+// raises one notice for its own workspace only after its commit, while a
+// refused write raises none (component-forum invariants 4, 5, and 15;
+// req-forum AC-3.3, AC-3.4).
+func TestForumRosterRaceReclaimAndNotices(t *testing.T) {
+	h := newForumHarness(t)
+	thread := h.thread(h.operator(), "Race", "Body")
+	threadID := thread["id"].(string)
+
+	// Roster race: replacements flip between holding scout and not.
+	var wg sync.WaitGroup
+	results := make(chan *forumResponse, 40)
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for index := 0; ; index++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			handle := "scout"
+			if index%2 == 1 {
+				handle = "scout-off"
+			}
+			if got := h.call(h.companion, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", `{"agents":[{"handle":"`+handle+`","display_name":"Scout","role_summary":"","is_admin":false}]}`); got.code != http.StatusOK {
+				t.Errorf("roster replacement = %d %s", got.code, got.raw)
+				return
+			}
+		}
+	}()
+	var posters sync.WaitGroup
+	for range 40 {
+		posters.Add(1)
+		go func() {
+			defer posters.Done()
+			results <- h.call(h.companion, http.MethodPost, forumBase+"/threads/"+threadID+"/comments", `{"body":"raced","agent_handle":"scout"}`)
+		}()
+	}
+	posters.Wait()
+	close(stop)
+	wg.Wait()
+	close(results)
+	stored := 0
+	for got := range results {
+		switch got.code {
+		case http.StatusCreated:
+			stored++
+			if author := got.body["author"].(map[string]any); author["agent_handle"] != "scout" || author["companion_id"] != h.companionID {
+				t.Fatalf("a raced post = %v", got.body)
+			}
+		case http.StatusForbidden:
+			if got.body["error"] != "forbidden" {
+				t.Fatalf("a raced refusal = %s", got.raw)
+			}
+		default:
+			t.Fatalf("a raced post = %d %s", got.code, got.raw)
+		}
+	}
+	detail := h.want(http.StatusOK, h.operator(), http.MethodGet, forumBase+"/threads/"+threadID+"?limit=200", "")
+	if len(detail["comments"].([]any)) != stored {
+		t.Fatalf("stored %d comments, %d answered 201", len(detail["comments"].([]any)), stored)
+	}
+	h.want(http.StatusOK, h.companion, http.MethodPut, "/v1/workspaces/alpha/companions/self/roster", `{"agents":[{"handle":"scout-off","display_name":"Scout","role_summary":"","is_admin":false}]}`)
+	h.wantError(http.StatusForbidden, "forbidden", h.companion, http.MethodPost, forumBase+"/threads/"+threadID+"/comments", `{"body":"stale","agent_handle":"scout"}`)
+
+	// The bound survives a release and a reclaim under a new session.
+	executor := h.users[core.WorkspaceRoleExecutor]
+	order := h.claim(executor, "", "first-session")
+	post := func(session string) *forumResponse {
+		return h.call(h.tokens[core.WorkspaceRoleExecutor], http.MethodPost, forumBase+"/threads/"+threadID+"/comments", `{"body":"claimed","work_order_id":"`+order.ID+`","session_id":"`+session+`"}`)
+	}
+	for range 2 {
+		if got := post("first-session"); got.code != http.StatusCreated {
+			t.Fatalf("claimed post = %d %s", got.code, got.raw)
+		}
+	}
+	ctx := store.WithWorkspace(h.system, "alpha")
+	if _, err := storetest.ReleaseWorkerClaim(ctx, h.st, order.ID, "worker", core.WorkOrderRelease{SessionID: "first-session", Reason: "fixture released", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+		t.Fatal(err)
+	}
+	if got := post("first-session"); got.code != http.StatusForbidden {
+		t.Fatalf("a released claim = %d %s", got.code, got.raw)
+	}
+	adapter := storetest.For(h.st)
+	if _, err := adapter.RecoverWorkOrder(ctx, order.ID, "forum-reclaim", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(executor), OwnerUserID: executor, SessionID: "second-session", ClientToken: "second-token", Lease: time.Hour, ExecutionTimeout: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
+	if got := post("second-session"); got.code != http.StatusCreated {
+		t.Fatalf("the third post after reclaim = %d %s", got.code, got.raw)
+	}
+	if got := post("second-session"); got.code != http.StatusTooManyRequests || got.body["error"] != "claim_post_limit_reached" {
+		t.Fatalf("the fourth post after reclaim = %d %s", got.code, got.raw)
+	}
+
+	// Notices: one per committed write, for its own workspace, after commit.
+	alpha := h.server.Changes.Subscribe("alpha", changes.Workspace)
+	defer alpha.Close()
+	beta := h.server.Changes.Subscribe("beta", changes.Workspace)
+	defer beta.Close()
+	drain := func(sub *changes.Subscription) bool {
+		select {
+		case <-sub.C():
+			return true
+		case <-time.After(100 * time.Millisecond):
+			return false
+		}
+	}
+	drain(alpha)
+	for _, write := range []struct {
+		method, path, body string
+		check              func()
+	}{
+		{http.MethodPost, forumBase + "/threads", `{"subforum_id":"default-general","title":"Noticed","body":"Body"}`, func() {
+			if len(h.want(http.StatusOK, h.operator(), http.MethodGet, forumBase+"/threads?q=Noticed", "")["threads"].([]any)) != 1 {
+				t.Fatal("the notice came before the thread was readable")
+			}
+		}},
+		{http.MethodPost, forumBase + "/threads/" + threadID + "/comments", `{"body":"Noticed reply"}`, nil},
+		{http.MethodPatch, forumBase + "/threads/" + threadID, `{"state":"resolved"}`, nil},
+		{http.MethodPost, forumBase + "/threads/" + threadID + "/links", `{"target_kind":"repo_path","target_ref":"app:noticed"}`, nil},
+		{http.MethodPatch, forumBase + "/subforums/default-general", `{"description":"noticed"}`, nil},
+	} {
+		h.do(h.operator(), write.method, write.path, write.body)
+		if !drain(alpha) {
+			t.Fatalf("%s %s raised no alpha notice", write.method, write.path)
+		}
+		if write.check != nil {
+			write.check()
+		}
+		if drain(beta) {
+			t.Fatalf("%s %s raised a beta notice", write.method, write.path)
+		}
+	}
+	// Refused writes and read marks raise none.
+	h.wantError(http.StatusForbidden, "forbidden", h.companion, http.MethodPost, forumBase+"/threads/"+threadID+"/comments", `{"body":"x","agent_handle":"ghost"}`)
+	h.want(http.StatusOK, h.operator(), http.MethodPost, forumBase+"/threads/"+threadID+"/read", "")
+	h.want(http.StatusOK, h.operator(), http.MethodPatch, forumBase+"/subforums/default-general", `{"description":"noticed"}`)
+	if drain(alpha) {
+		t.Fatal("a refused write, a read mark, or an unchanged PATCH raised a notice")
+	}
 }

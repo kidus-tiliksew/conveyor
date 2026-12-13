@@ -56,7 +56,9 @@ ID.
 A request is judged in this order, and the first failure answers:
 
 1. Admission (401, 403, 404 `workspace_not_found`).
-2. Body size: a body over 256 KiB answers 413 `body_too_large`.
+2. Body size, on a route that takes a body: a body over 256 KiB answers
+   413 `body_too_large`. The archive, read mark, link removal, and export
+   routes take no body: they never read one, so they never answer 413.
 3. Page parameters (plain 400).
 4. The closed body schema and fields that need no stored row: 422
    `validation_failed`. An unknown field, a wrong type, `null`, a body that is
@@ -225,7 +227,10 @@ intake, and with source `forum`.
    Forum thread, not operator instruction. Authors appear by user ID or
    Companion connection ID and handle. The fence is longer than any backtick
    run in the text. The body is at most 256 KiB and ends at the last whole
-   comment that fits, followed by a count of the comments left out.
+   comment that fits, followed by a count of the comments left out. The
+   thread body is kept whole whenever the render fits; only a stored body that
+   redaction made too long for the bound is cut, at a character boundary and
+   with a sentence that says so.
 4. Intake uses the key byte for byte. A key that holds another input
    answers 409 `idempotency_conflict`; any other intake refusal answers with
    intake's status as `task_intake_refused` and intake's message.

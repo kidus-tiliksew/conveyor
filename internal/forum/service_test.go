@@ -229,38 +229,58 @@ func TestRenderFraming(t *testing.T) {
 	}
 }
 
-// TestRenderCutsAnExpandedBody proves that a stored thread body that
-// redaction made longer than half the render bound is cut at a character
-// boundary with a sentence that says so, and that graduation and export
-// still fit in 256 KiB with the fence intact (component-forum invariants 6
-// and 13).
-func TestRenderCutsAnExpandedBody(t *testing.T) {
-	if got := renderBody("short"); got != "short" {
-		t.Fatalf("short body = %q", got)
-	}
-	long := strings.Repeat("é", renderBodyLimit) // two bytes each
-	cut := renderBody(long)
-	if !strings.Contains(cut, "[The thread body was cut here") || !utf8.ValidString(cut) || len(cut) > renderBodyLimit+200 {
-		t.Fatalf("cut body is %d bytes", len(cut))
+// TestRenderKeepsTheBodyUnlessItOverflows proves the render bound on a
+// stored thread body that redaction made longer than the submitted 32 KiB: a
+// body that fits with the framing, fields, and links is kept whole, its tail
+// included, in both graduation and export; only a body that cannot fit is cut,
+// at a character boundary and with a sentence that says so, and the render
+// still fits in 256 KiB with its fence intact (component-forum invariants 6
+// and 13; req-forum AC-4.2, AC-4.3).
+func TestRenderKeepsTheBodyUnlessItOverflows(t *testing.T) {
+	cut := cutBody(strings.Repeat("é", 10), 5)
+	if !strings.HasPrefix(cut, "éé[") && !strings.HasPrefix(cut, "éé\n[") || !utf8.ValidString(cut) || !strings.Contains(cut, "holds 20 bytes") {
+		t.Fatalf("cutBody = %q", cut)
 	}
 	service, st := newTestService(t)
 	ctx := scope(t.Context(), "alpha", Person("executor"), "")
 	// The store takes redacted text without a second cap, so a stored body
 	// can pass the submitted bound.
-	stored := strings.Repeat("[REDACTED:exact]", 20000)
-	result, err := st.CreateForumThread(ctx, store.ForumThreadInput{SubforumID: "default-general", Title: "Expanded", Body: stored}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, render := range map[string]func() (string, error){
-		"graduation": func() (string, error) { return service.renderGraduation(ctx, result.Thread) },
-		"export": func() (string, error) {
-			return service.ExportPlanning(t.Context(), "alpha", Person("moderator"), result.Thread.ID)
-		},
+	for _, c := range []struct {
+		name string
+		size int
+		kept bool
+	}{
+		{"144 KiB", 144 * 1024, true},
+		{"200 KiB", 200 * 1024, true},
+		{"over the bound", 300 * 1024, false},
 	} {
-		text, err := render()
-		if err != nil || len(text) > RenderLimit || !strings.Contains(text, "[The thread body was cut here") || !strings.HasSuffix(strings.TrimSpace(text), "```") {
-			t.Fatalf("%s = %d bytes err=%v", name, len(text), err)
+		tail := "DISTINCTIVE-TAIL-" + strings.ReplaceAll(c.name, " ", "-")
+		stored := strings.Repeat("[REDACTED:exact]", (c.size-len(tail))/16) + tail
+		result, err := st.CreateForumThread(ctx, store.ForumThreadInput{SubforumID: "default-general", Title: c.name, Body: stored,
+			Links: []store.ForumLinkInput{{TargetKind: store.ForumLinkRepoPath, TargetRef: "app:docs/" + strings.ReplaceAll(c.name, " ", "-")}}}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, render := range map[string]func() (string, error){
+			"graduation": func() (string, error) { return service.renderGraduation(ctx, result.Thread) },
+			"export": func() (string, error) {
+				return service.ExportPlanning(t.Context(), "alpha", Person("moderator"), result.Thread.ID)
+			},
+		} {
+			text, err := render()
+			if err != nil || len(text) > RenderLimit || !strings.HasSuffix(strings.TrimSpace(text), "```") {
+				t.Fatalf("%s %s = %d bytes err=%v", c.name, name, len(text), err)
+			}
+			cutNote := strings.Contains(text, "[The thread body was cut here")
+			if c.kept && (cutNote || !strings.Contains(text, tail)) {
+				t.Fatalf("%s %s lost the body's end (cut=%v)", c.name, name, cutNote)
+			}
+			if !c.kept && (!cutNote || strings.Contains(text, tail)) {
+				t.Fatalf("%s %s was not cut", c.name, name)
+			}
+			if name == "export" && !strings.Contains(text, "app:docs/") {
+				t.Fatalf("%s export lost its links", c.name)
+			}
 		}
 	}
 }
