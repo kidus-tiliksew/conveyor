@@ -620,3 +620,35 @@ func TestMCPPersonClaimToolsUnchanged(t *testing.T) {
 func withCompanionConnection(ctx context.Context, connection store.CompanionConnection) context.Context {
 	return context.WithValue(ctx, companionConnectionKey{}, connection)
 }
+
+// TestMCPCompanionRefreshContext proves that refresh_work_order_context
+// serves a Companion's own live claim, and refuses the owning person and
+// another connection of the same owner on that claim, with the same
+// session (component-mcp-protocol v48 invariants 8 and 43).
+func TestMCPCompanionRefreshContext(t *testing.T) {
+	h := newMCPForumHarness(t)
+	_, second := h.createCompanion(h.operator(), "alpha", `{"name":"Refresh second","capabilities":["claim_work"],"allowed_stages":["implement"]}`)
+	queued := h.queuedOrder(core.StageImplement, "")
+	h.mcpOK(h.companion, "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": queued.ID, "session_id": "refresh-session", "client_token": "refresh-secret",
+		"agent": "scout", "model": "scout-model", "lease_seconds": 600})
+	args := map[string]any{"workspace_id": "alpha", "work_order_id": queued.ID, "session_id": "refresh-session"}
+	refreshed := h.mcpOK(h.companion, "refresh_work_order_context", args)
+	if refreshed["observation_id"] == nil && refreshed["selection_revision"] == nil {
+		t.Fatalf("refresh result = %v", refreshed)
+	}
+	before := h.order(queued.ID)
+	for name, token := range map[string]string{"the owning person": h.operator(), "another connection of the same owner": second} {
+		answer := h.mcpCall(token, "refresh_work_order_context", args)
+		if !answer.isError || !strings.Contains(answer.text, store.ErrWorkOrderClaimUnauthorized.Error()) {
+			t.Fatalf("%s: isError=%v text=%q", name, answer.isError, answer.text)
+		}
+	}
+	if after := h.order(queued.ID); after.SessionID != before.SessionID || after.CompanionID != before.CompanionID || !after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) {
+		t.Fatalf("a refused refresh changed the claim")
+	}
+	// A person's own claim still refreshes.
+	personOrder := h.queuedOrder(core.StageImplement, "")
+	h.mcpOK(h.operator(), "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": personOrder.ID, "session_id": "person-refresh", "client_token": "person-refresh-secret", "agent": "person", "model": "person-model"})
+	h.mcpOK(h.operator(), "refresh_work_order_context", map[string]any{"workspace_id": "alpha", "work_order_id": personOrder.ID, "session_id": "person-refresh"})
+	h.mcpRefused(h.companion, "refresh_work_order_context", map[string]any{"workspace_id": "alpha", "work_order_id": personOrder.ID, "session_id": "person-refresh"}, store.ErrWorkOrderClaimUnauthorized.Error())
+}

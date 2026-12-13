@@ -11,6 +11,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 )
@@ -220,6 +221,103 @@ func TestCompanionClaimAdmissionReadErrors(t *testing.T) {
 		err := companionClaimAdmission(ctx, &admissionFailingStore{Backend: st, fail: fail}, &claim, order, task)
 		if !errors.Is(err, errAdmissionRead) || errors.Is(err, store.ErrCompanionClaimRefused) {
 			t.Fatalf("a failed %s read err=%v", fail, err)
+		}
+	}
+}
+
+// submittedView serves one order as submitted, so a test can read the
+// submitted-order observation path without the submission flow.
+type submittedView struct {
+	store.Backend
+	id string
+}
+
+func (s submittedView) GetWorkOrder(ctx context.Context, id string) (core.WorkOrder, error) {
+	order, err := s.Backend.GetWorkOrder(ctx, id)
+	if err == nil && id == s.id {
+		order.State = core.WorkOrderSubmitted
+	}
+	return order, err
+}
+
+// TestGetBindsTheObservedClaimToItsCaller proves that get_work_order's
+// service read judges the caller against the order it builds the contract
+// from (component-mcp-protocol v48 invariant 8). After the claim is
+// replaced by another connection of the same owner with the same session,
+// the first connection gets no contract and renews nothing. A submitted
+// order is observable only by the connection that holds it.
+func TestGetBindsTheObservedClaimToItsCaller(t *testing.T) {
+	st, opCtx, first, operator := companionAdmissionFixture(t)
+	second, err := st.CreateCompanionConnection(opCtx, "alpha", store.CompanionConnectionInput{Name: "Second", OwnerUserID: operator, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCtx := store.WithActor(opCtx, core.CompanionActor(first.ID, operator, ""))
+	secondCtx := store.WithActor(opCtx, core.CompanionActor(second.ID, operator, ""))
+	system := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha")
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "app", Title: "Bound", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	task.Branch = "conveyor/task-" + task.ID
+	if err := st.CreateTask(system, task); err != nil {
+		t.Fatal(err)
+	}
+	jobID := task.ID + "-implement-1"
+	if err := st.CreateJob(system, core.Job{ID: jobID, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	adapter := storetest.For(st)
+	if err := adapter.CreateWorkOrder(system, core.WorkOrder{ID: jobID, JobID: jobID, TaskID: task.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+		t.Fatal(err)
+	}
+	claim := func(connection store.IssuedCompanionConnection) core.WorkOrder {
+		t.Helper()
+		order, err := adapter.ClaimWorkOrder(system, jobID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(operator), OwnerUserID: operator, CompanionID: connection.ID,
+			SessionID: "shared-session", ClientToken: "shared-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return order
+	}
+	p, err := pack.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: st, Pack: p}
+
+	claimed := claim(first)
+	if _, err := service.Get(firstCtx, jobID, "shared-session"); err != nil {
+		t.Fatalf("the holding connection's read: %v", err)
+	}
+	// The first claim is released and the order is claimed again by the
+	// second connection with the same owner and session.
+	if _, err := storetest.ReleaseWorkerClaim(firstCtx, st, jobID, "", core.WorkOrderRelease{SessionID: claimed.SessionID, Reason: "replaced", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := storetest.RecoverWorkOrder(system, st, jobID, "recover-bound", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	replacement := claim(second)
+	if _, err := service.Get(firstCtx, jobID, "shared-session"); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+		t.Fatalf("the first connection's read of the replacement: err=%v, want ErrWorkOrderClaimUnauthorized", err)
+	}
+	if _, err := service.Get(opCtx, jobID, "shared-session"); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+		t.Fatalf("the owner's read of the replacement: err=%v, want ErrWorkOrderClaimUnauthorized", err)
+	}
+	after, err := st.GetWorkOrder(system, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.CompanionID != second.ID || !after.LeaseExpiresAt.Equal(replacement.LeaseExpiresAt) || after.AttemptID != replacement.AttemptID {
+		t.Fatalf("a refused read renewed or changed the replacement: before=%v after=%v companion=%q", replacement.LeaseExpiresAt, after.LeaseExpiresAt, after.CompanionID)
+	}
+
+	// A submitted order is observable only by the connection that holds it.
+	submitted := &Service{Store: submittedView{Backend: st, id: jobID}, Pack: p}
+	if _, err := submitted.ObservableOrder(secondCtx, jobID, "shared-session"); err != nil {
+		t.Fatalf("the holding connection's observation of its submitted order: %v", err)
+	}
+	for name, ctx := range map[string]context.Context{"another connection": firstCtx, "the owner": opCtx} {
+		if _, err := submitted.ObservableOrder(ctx, jobID, "shared-session"); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+			t.Fatalf("%s observing a submitted Companion order: err=%v", name, err)
 		}
 	}
 }

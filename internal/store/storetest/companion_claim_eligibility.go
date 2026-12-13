@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -493,6 +494,108 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 			requireQueued(t, "a refused claim after the revocation", fresh.ID)
 		}
 	})
+
+	t.Run("CallerBinding", func(t *testing.T) {
+		runCompanionClaimCallerBinding(t, f)
+	})
+}
+
+// runCompanionClaimCallerBinding proves that renewal, release, and plan
+// revision judge the caller against the order the command reads under its
+// lock or transaction (component-mcp-protocol v48 invariant 8). Each call
+// keeps the order's session and run:<owner> claimant, as a claim replaced
+// between the service's admission and the store command would. Another
+// connection of the same owner, a person on a Companion's claim, and a
+// Companion on a person's claim are each refused, and the claim, its lease,
+// and its task stay unchanged. The claim's own holder still renews it.
+func runCompanionClaimCallerBinding(t *testing.T, f companionFixture) {
+	st, base := f.Backend, f.Context
+	owner := f.operator
+	claimant := core.TaskRunClaimantID(owner)
+	input := store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}}
+	first := f.create(t, "Binding first", input)
+	second := f.create(t, "Binding second", input)
+	firstActor := store.WithActor(base, core.CompanionActor(first.ID, owner, ""))
+	secondActor := store.WithActor(base, core.CompanionActor(second.ID, owner, ""))
+	person := f.as(owner)
+
+	companionOrder := newAggregateOrder(t, f.Fixture)
+	companionClaim, err := ClaimWorkOrder(base, st, companionOrder.ID, core.WorkOrderClaim{ClaimantID: claimant, SessionID: "binding-shared", ClientToken: "binding-companion-token",
+		Lease: time.Hour, ExecutionTimeout: time.Hour, CompanionID: first.ID, OwnerUserID: owner})
+	requireOK(t, err)
+	if companionClaim.CompanionID != first.ID || companionClaim.ClaimantID != claimant {
+		t.Fatalf("companion claim attribution = %q %q", companionClaim.CompanionID, companionClaim.ClaimantID)
+	}
+	personOrder := newAggregateOrder(t, f.Fixture)
+	personClaim, err := ClaimWorkOrder(base, st, personOrder.ID, core.WorkOrderClaim{ClaimantID: claimant, SessionID: "binding-person", ClientToken: "binding-person-token",
+		Lease: time.Hour, ExecutionTimeout: time.Hour, OwnerUserID: owner})
+	requireOK(t, err)
+	if personClaim.CompanionID != "" {
+		t.Fatalf("person claim attribution = %q", personClaim.CompanionID)
+	}
+
+	renew := func(ctx context.Context, order core.WorkOrder) error {
+		_, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdRenew, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			return st.RenewWorkerClaimCommand(ctx, lease, order.ID, core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID}, 2*time.Hour)
+		})
+		return err
+	}
+	release := func(ctx context.Context, order core.WorkOrder) error {
+		_, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdRelease, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			return st.ReleaseWorkerClaimCommand(ctx, lease, order.ID, core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID},
+				core.WorkOrderRelease{SessionID: order.SessionID, Reason: "binding release", Outcome: core.WorkOrderOutcomeReleased, Cause: core.WorkOrderReleaseCauseOperatorAction})
+		})
+		return err
+	}
+	revise := func(ctx context.Context, order core.WorkOrder) error {
+		_, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdRequestPlanRevision, func(lease taskops.TaskLease) (store.PlanRevisionRequestResult, error) {
+			return st.RequestPlanRevisionCommand(ctx, lease, order.ID, core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID}, "The plan names a file that does not exist.")
+		})
+		return err
+	}
+	unchanged := func(t *testing.T, label string, before core.WorkOrder) {
+		t.Helper()
+		after, err := st.GetWorkOrder(base, before.ID)
+		requireOK(t, err)
+		if after.State != core.WorkOrderClaimed || after.SessionID != before.SessionID || after.ClaimantID != before.ClaimantID || after.CompanionID != before.CompanionID ||
+			after.AttemptID != before.AttemptID || !after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) {
+			t.Fatalf("%s changed the claim: before=%s/%s/%s/%v after=%s/%s/%s/%v", label, before.State, before.SessionID, before.CompanionID, before.LeaseExpiresAt,
+				after.State, after.SessionID, after.CompanionID, after.LeaseExpiresAt)
+		}
+		task, err := st.GetTask(base, before.TaskID)
+		requireOK(t, err)
+		if task.State == core.TaskAwaiting {
+			t.Fatalf("%s started a plan revision", label)
+		}
+	}
+	for _, command := range []struct {
+		name string
+		run  func(context.Context, core.WorkOrder) error
+	}{{"renewal", renew}, {"release", release}, {"plan revision", revise}} {
+		for _, c := range []struct {
+			name  string
+			ctx   context.Context
+			order core.WorkOrder
+		}{
+			{"another connection of the same owner", secondActor, companionClaim},
+			{"a person on a Companion's claim", person, companionClaim},
+			{"a Companion on a person's claim", firstActor, personClaim},
+		} {
+			before, err := st.GetWorkOrder(base, c.order.ID)
+			requireOK(t, err)
+			if err := command.run(c.ctx, c.order); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+				t.Fatalf("%s by %s: err=%v, want ErrWorkOrderClaimUnauthorized", command.name, c.name, err)
+			}
+			unchanged(t, command.name+" by "+c.name, before)
+		}
+	}
+	// Each claim's own holder still renews it.
+	if err := renew(firstActor, companionClaim); err != nil {
+		t.Fatalf("the Companion renewing its own claim: %v", err)
+	}
+	if err := renew(person, personClaim); err != nil {
+		t.Fatalf("the person renewing their own claim: %v", err)
+	}
 }
 
 // newCompanionRiskTask files a running implement task whose frozen policy

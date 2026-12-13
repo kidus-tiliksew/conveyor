@@ -476,9 +476,9 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 	case "get_task_status":
 		return s.mcpTaskStatus(ctx, stringArg("task_id"))
 	case "get_work_order":
-		if err := s.requireMCPClaimAttribution(ctx, stringArg("work_order_id")); err != nil {
-			return nil, err
-		}
+		// The service judges the caller against the same order read it builds
+		// and renews the contract from (component-mcp-protocol v48 invariant
+		// 8), so this adapter adds no read of its own.
 		contract, err := s.WorkOrders.Get(ctx, stringArg("work_order_id"), session)
 		if err != nil {
 			return nil, err

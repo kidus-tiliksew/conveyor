@@ -676,3 +676,44 @@ func TestMCPForumTreesPagesAndAfterCommit(t *testing.T) {
 		t.Fatalf("stored thread = %v", got["thread"])
 	}
 }
+
+// staleCountForumStore answers a thread list whose count still names rows
+// that its fetch no longer returns, as a thread that leaves the open filter
+// between PostgreSQL's count and fetch does.
+type staleCountForumStore struct{ store.ForumStore }
+
+func (staleCountForumStore) ListForumThreads(_ context.Context, query store.ForumThreadQuery) (store.ForumThreadPage, error) {
+	return store.ForumThreadPage{Threads: []store.ForumThread{}, Total: query.Page.Offset + 3}, nil
+}
+
+// TestMCPForumStaleCountEndsTheRead proves that an empty fetch ends the
+// read: a page with no item carries no next_offset even when the count
+// names more rows, and a fetched item that cannot fit still fails with no
+// partial result (component-mcp-protocol v48 invariant 44; req-forum
+// AC-5.1).
+func TestMCPForumStaleCountEndsTheRead(t *testing.T) {
+	h := newForumHarness(t)
+	h.server.Forum.Store = staleCountForumStore{ForumStore: h.server.Forum.Store}
+	for _, offset := range []int{0, 5} {
+		page := h.mcpOK(h.companion, mcpForumListThreads, map[string]any{"workspace_id": "alpha", "state": "open", "offset": offset})
+		if len(page["items"].([]any)) != 0 || page["total"].(float64) != float64(offset+3) {
+			t.Fatalf("offset %d page = %v", offset, page)
+		}
+		if _, ok := page["next_offset"]; ok {
+			t.Fatalf("offset %d: an empty fetch carried next_offset: %v", offset, page)
+		}
+	}
+	// The budget rule is unchanged: an empty fetch past a stale count has
+	// no next_offset, and a fetched item that cannot fit fails.
+	empty := mcpForumListPage{Limit: 25, Offset: 4, Total: 9, Evidence: "e"}
+	if err := boundMCPForumPage(nil, 4, 9, 1<<16, func(kept []json.RawMessage, next *int) { empty.Items, empty.NextOffset = kept, next },
+		func() ([]byte, error) { return json.Marshal(empty) }); err != nil || empty.NextOffset != nil {
+		t.Fatalf("empty page next_offset=%v err=%v", empty.NextOffset, err)
+	}
+	big := mcpForumListPage{Limit: 25, Offset: 0, Total: 2, Evidence: "e"}
+	item := json.RawMessage(`"` + strings.Repeat("x", 200) + `"`)
+	if err := boundMCPForumPage([]json.RawMessage{item}, 0, 2, 100, func(kept []json.RawMessage, next *int) { big.Items, big.NextOffset = kept, next },
+		func() ([]byte, error) { return json.Marshal(big) }); err == nil || !strings.Contains(err.Error(), "output budget") {
+		t.Fatalf("an item that cannot fit = %v", err)
+	}
+}

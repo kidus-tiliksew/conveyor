@@ -129,6 +129,30 @@ func CompanionClaimRefusal(state CompanionClaimState, subject CompanionClaimSubj
 	return nil
 }
 
+// ClaimCallerRefusal binds a claim command to its caller under the lock or
+// transaction that runs the command (component-mcp-protocol v48 invariant
+// 8). A Companion actor reaches only an order whose stored Companion
+// attribution names its own connection and whose claimant is its owner's
+// run:<owner>. A person never reaches an order that stores a Companion
+// attribution. So a person cannot use a Companion's claim, a Companion cannot
+// use a person's claim, and one connection cannot use another's, the same
+// owner's and session included. Other actors, such as the system, are not
+// claim holders and pass unchanged.
+func ClaimCallerRefusal(ctx context.Context, order core.WorkOrder) error {
+	actor := ActorFromContext(ctx)
+	switch actor.Role {
+	case core.ActorCompanion:
+		if order.CompanionID == "" || order.CompanionID != actor.CompanionID || order.ClaimantID != core.TaskRunClaimantID(actor.OwnerUserID) {
+			return ErrWorkOrderClaimUnauthorized
+		}
+	case core.ActorUser:
+		if order.CompanionID != "" {
+			return ErrWorkOrderClaimUnauthorized
+		}
+	}
+	return nil
+}
+
 // CompanionRenewalSubject builds the subject of a renewal from the stored
 // claim attribution, never from caller input.
 func CompanionRenewalSubject(workspaceID string, order core.WorkOrder, assignee *core.TaskAssignee) CompanionClaimSubject {

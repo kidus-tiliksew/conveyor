@@ -58,6 +58,13 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	}
 	now := time.Now().UTC()
 	expires := now.Add(lease)
+	// A Companion caller never renews an order that stores no Companion
+	// attribution, so it never takes the companion_id IS NULL path below; a
+	// Companion claim is judged against its caller in the locked path
+	// (component-mcp-protocol v48 invariant 8).
+	if store.ActorFromContext(ctx).Role == core.ActorCompanion && current.CompanionID == "" {
+		return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized
+	}
 	var order core.WorkOrder
 	if current.CompanionID != "" && current.State == core.WorkOrderClaimed {
 		// A Companion claim's lease is extended only after the stored claim
@@ -94,6 +101,9 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 			}
 		}
 		if getErr == nil && current.WorkerID == claim.WorkerID && current.ClaimantID == claim.ClaimantID && current.SessionID == claim.SessionID && (current.State == core.WorkOrderSubmitted || current.State == core.WorkOrderCompleted) {
+			if refusal := store.ClaimCallerRefusal(ctx, current); refusal != nil {
+				return core.WorkOrder{}, refusal
+			}
 			return s.GetWorkOrder(ctx, workOrderID)
 		}
 		if getErr == nil && current.State == core.WorkOrderQueued && current.WorkerID == "" && current.ClaimantID == "" && current.SessionID == "" &&
@@ -198,6 +208,11 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 	}
 	if current.WorkerID != claim.WorkerID || current.ClaimantID != claim.ClaimantID {
 		return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized
+	}
+	// The caller is judged against the row locked FOR UPDATE above
+	// (component-mcp-protocol v48 invariant 8).
+	if err := store.ClaimCallerRefusal(ctx, current); err != nil {
+		return core.WorkOrder{}, err
 	}
 	queueTimeout := current.QueueDeadline.Sub(current.QueueEnteredAt)
 	if queueTimeout <= 0 {
@@ -340,6 +355,11 @@ func (s *Store) RequestPlanRevisionCommand(ctx context.Context, taskLease taskop
 	}
 	if current.WorkerID != claim.WorkerID || current.ClaimantID != claim.ClaimantID {
 		return store.PlanRevisionRequestResult{}, store.ErrWorkOrderClaimUnauthorized
+	}
+	// The caller is judged against the locked row (component-mcp-protocol
+	// v48 invariant 8).
+	if err := store.ClaimCallerRefusal(ctx, current); err != nil {
+		return store.PlanRevisionRequestResult{}, err
 	}
 	if current.Stage != core.StageImplement {
 		return store.PlanRevisionRequestResult{}, fmt.Errorf("request_plan_revision requires an implement-stage work order")
@@ -543,6 +563,12 @@ func renewCompanionClaimInTx(ctx context.Context, tx pgx.Tx, current core.WorkOr
 	}
 	if locked.State != core.WorkOrderClaimed || locked.CompanionID == "" || locked.CompanionID != current.CompanionID || locked.SessionID != claim.SessionID {
 		return core.WorkOrder{}, pgx.ErrNoRows
+	}
+	// The caller is judged against the locked row, not the earlier read, so
+	// another connection of the same owner, or a person, never renews this
+	// claim (component-mcp-protocol v48 invariant 8).
+	if err := store.ClaimCallerRefusal(ctx, locked); err != nil {
+		return core.WorkOrder{}, err
 	}
 	if locked.OwnerUserID != current.OwnerUserID {
 		// The owner rows locked above are the snapshot's; the order now

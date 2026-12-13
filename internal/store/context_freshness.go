@@ -30,10 +30,19 @@ func ValidateContextClaim(ctx context.Context, task core.Task, order core.WorkOr
 	if order.WorkerID != "" {
 		return ErrWorkOrderClaimUnauthorized
 	}
+	// A person's claim and a Companion connection's claim stay separate: a
+	// person never holds an order that stores a Companion attribution, and a
+	// Companion holds only an order that names its own connection and its
+	// owner's run:<owner> claimant (component-mcp-protocol v48 invariants 8
+	// and 43).
 	actor := ActorFromContext(ctx)
 	switch actor.Role {
 	case core.ActorUser:
-		if order.ClaimantID == core.TaskRunClaimantID(strings.TrimPrefix(actor.ID, "user:")) {
+		if order.CompanionID == "" && order.ClaimantID == core.TaskRunClaimantID(strings.TrimPrefix(actor.ID, "user:")) {
+			return nil
+		}
+	case core.ActorCompanion:
+		if actor.Complete() && order.CompanionID != "" && order.CompanionID == actor.CompanionID && order.ClaimantID == core.TaskRunClaimantID(actor.OwnerUserID) {
 			return nil
 		}
 	}

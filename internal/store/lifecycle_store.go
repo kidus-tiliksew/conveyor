@@ -101,6 +101,11 @@ func (m *memory) RequestPlanRevisionCommand(ctx context.Context, taskLease tasko
 	if order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID {
 		return PlanRevisionRequestResult{}, ErrWorkOrderClaimUnauthorized
 	}
+	// The caller is judged against the order read under m.mu
+	// (component-mcp-protocol v48 invariant 8).
+	if err := ClaimCallerRefusal(ctx, order); err != nil {
+		return PlanRevisionRequestResult{}, err
+	}
 	if order.Stage != core.StageImplement {
 		return PlanRevisionRequestResult{}, fmt.Errorf("request_plan_revision requires an implement-stage work order")
 	}

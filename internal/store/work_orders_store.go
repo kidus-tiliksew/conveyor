@@ -440,6 +440,12 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 	if !ok || order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID || order.SessionID == "" || order.SessionID != claim.SessionID {
 		return core.WorkOrder{}, ErrWorkOrderClaimLost
 	}
+	// The caller is judged against the order read under m.mu, so a claim
+	// that another caller holds with the same session is never renewed
+	// (component-mcp-protocol v48 invariant 8).
+	if err := ClaimCallerRefusal(ctx, order); err != nil {
+		return core.WorkOrder{}, err
+	}
 	if order.State == core.WorkOrderSubmitted || order.State == core.WorkOrderCompleted {
 		return order, nil
 	}
@@ -498,6 +504,11 @@ func (m *memory) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskop
 	}
 	if order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID {
 		return core.WorkOrder{}, ErrWorkOrderClaimUnauthorized
+	}
+	// The caller is judged against the order read under m.mu
+	// (component-mcp-protocol v48 invariant 8).
+	if err := ClaimCallerRefusal(ctx, order); err != nil {
+		return core.WorkOrder{}, err
 	}
 	queueTimeout := order.QueueDeadline.Sub(order.QueueEnteredAt)
 	if queueTimeout <= 0 {

@@ -1986,6 +1986,11 @@ func (s *Service) authorizedSession(ctx context.Context, id, session string, all
 		if session == "" || order.SessionID != session {
 			return core.WorkOrder{}, store.Refusef("work order %s belongs to another session", id)
 		}
+		// The caller is judged against this read, the one the contract is
+		// built from (component-mcp-protocol v48 invariant 8).
+		if err := store.ClaimCallerRefusal(ctx, order); err != nil {
+			return core.WorkOrder{}, err
+		}
 		return order, nil
 	}
 	if order.State != core.WorkOrderClaimed {
@@ -1993,6 +1998,13 @@ func (s *Service) authorizedSession(ctx context.Context, id, session string, all
 	}
 	if session == "" || order.SessionID != session {
 		return core.WorkOrder{}, store.Refusef("work order %s is claimed by another session", id)
+	}
+	// The caller is judged against this read, the one the contract is built
+	// from and renewed, so a person never uses a Companion's claim, a
+	// Companion never uses a person's, and one connection never uses
+	// another's (component-mcp-protocol v48 invariant 8).
+	if err := store.ClaimCallerRefusal(ctx, order); err != nil {
+		return core.WorkOrder{}, err
 	}
 	if !order.LeaseExpiresAt.After(time.Now()) {
 		return core.WorkOrder{}, store.Refusef("work order lease expired")

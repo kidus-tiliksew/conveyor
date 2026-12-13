@@ -65,6 +65,11 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 		}
 		now := time.Now().UTC()
 		if claimAlive(o, c, now) {
+			// The caller is judged against the order read in this
+			// transaction (component-mcp-protocol v48 invariant 8).
+			if err := store.ClaimCallerRefusal(ctx, o); err != nil {
+				return err
+			}
 			if o.CompanionID != "" {
 				// A Companion claim's lease is extended only after the stored
 				// claim attribution is admitted again in this transaction
@@ -101,6 +106,9 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskL
 			}
 		}
 		if claimMatches(o, c) && (o.State == core.WorkOrderSubmitted || o.State == core.WorkOrderCompleted) {
+			if err := store.ClaimCallerRefusal(ctx, o); err != nil {
+				return err
+			}
 			full, err := getOrderRow(ctx, tx, id)
 			if err != nil {
 				return err
@@ -187,6 +195,11 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 		}
 		if current.WorkerID != claim.WorkerID || current.ClaimantID != claim.ClaimantID {
 			return store.ErrWorkOrderClaimUnauthorized
+		}
+		// The caller is judged against the order read in this transaction
+		// (component-mcp-protocol v48 invariant 8).
+		if err := store.ClaimCallerRefusal(ctx, current); err != nil {
+			return err
 		}
 		queueTimeout := current.QueueDeadline.Sub(current.QueueEnteredAt)
 		if queueTimeout <= 0 {

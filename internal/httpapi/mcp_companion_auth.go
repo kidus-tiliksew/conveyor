@@ -203,21 +203,3 @@ func mcpClaimAttributionMatches(ctx context.Context, order core.WorkOrder) bool 
 	}
 	return order.CompanionID == ""
 }
-
-// requireMCPClaimAttribution refuses a lifecycle call whose named order
-// stores a Companion attribution that is not the caller's
-// (mcpClaimAttributionMatches). A missing order is left to the work-order
-// service, which owns that refusal.
-func (s *Server) requireMCPClaimAttribution(ctx context.Context, workOrderID string) error {
-	order, err := s.Store.GetWorkOrderWithoutSnapshots(ctx, workOrderID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if !mcpClaimAttributionMatches(ctx, order) {
-		return store.ErrWorkOrderClaimUnauthorized
-	}
-	return nil
-}

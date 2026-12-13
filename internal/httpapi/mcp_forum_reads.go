@@ -69,7 +69,11 @@ func boundMCPForumPage(items []json.RawMessage, offset, total, bound int, setIte
 	}
 	for ; ; fit-- {
 		var next *int
-		if offset+fit < total {
+		// A page continues only after an item it holds. An empty fetch ends
+		// the read even when a separate count still names more rows, as a
+		// row can leave the filter between the count and the fetch
+		// (component-mcp-protocol v48 invariant 44).
+		if fit > 0 && offset+fit < total {
 			value := offset + fit
 			next = &value
 		}
