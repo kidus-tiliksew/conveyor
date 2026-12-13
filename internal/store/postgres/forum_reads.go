@@ -348,7 +348,10 @@ func (s *Store) ListForumThreads(ctx context.Context, query store.ForumThreadQue
 	}
 	limit, offset := forumPageArgs(query.Page)
 	args = append(args, limit, offset)
-	rows, err := s.boundary.Query(ctx, `SELECT `+db.ForumThreadColumns+`, rc.last_read_at`+from+
+	// A list row carries no body (component-forum, Public surfaces), so the
+	// projection reads none; the search predicate still reads t.body.
+	listColumns := strings.Replace(db.ForumThreadColumns, "t.body", "''::text", 1)
+	rows, err := s.boundary.Query(ctx, `SELECT `+listColumns+`, rc.last_read_at`+from+
 		fmt.Sprintf(` ORDER BY t.last_activity_at DESC, t.id COLLATE "C" LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
 	if err != nil {
 		return store.ForumThreadPage{}, err

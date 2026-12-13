@@ -346,7 +346,10 @@ func (s *Store) ListForumThreads(ctx context.Context, query store.ForumThreadQue
 		return store.ForumThreadPage{}, err
 	}
 	clause, pageArgs := forumPageClause(query.Page)
-	rows, err := backendRows(ctx, s.db, `SELECT `+forumThreadColumns+`, rc.last_read_at`+from+` ORDER BY t.last_activity_at DESC, t.id`+clause, append(args, pageArgs...)...)
+	// A list row carries no body (component-forum, Public surfaces), so the
+	// projection reads none; the search predicate still reads t.body.
+	listColumns := strings.Replace(forumThreadColumns, "t.body", "''", 1)
+	rows, err := backendRows(ctx, s.db, `SELECT `+listColumns+`, rc.last_read_at`+from+` ORDER BY t.last_activity_at DESC, t.id`+clause, append(args, pageArgs...)...)
 	if err != nil {
 		return store.ForumThreadPage{}, err
 	}
