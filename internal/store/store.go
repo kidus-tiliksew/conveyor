@@ -1086,6 +1086,40 @@ func ClaimBindingFromContext(ctx context.Context) (ClaimBinding, bool) {
 	return binding, ok
 }
 
+type claimCommandBindingKey struct{}
+
+// WithClaimCommandBinding binds only the claim commands made with the
+// returned context, never its data writes: a claim command on the bound
+// order (ClaimCommandRefusal) judges the caller with the binding, while an
+// AppendEvent, UpdateJob, CreateArtifact, UpsertTranscript, or order update
+// made with the same context follows its unbound path. The review verdict
+// uses it, because the decision reaches the store through dispatch together
+// with independent factory actions (enqueue, policy status, automatic
+// merge) that take no caller binding (component-mcp-protocol v48
+// invariant 8).
+func WithClaimCommandBinding(ctx context.Context, binding ClaimBinding) context.Context {
+	return context.WithValue(ctx, claimCommandBindingKey{}, binding)
+}
+
+// ClaimCommandRefusal is the one check every claim command (renewal and its
+// acknowledgement, release, plan revision, submission, verdict, and risk
+// rating) runs on the order it locked, before any of its branches,
+// replays and acknowledgements included (component-mcp-protocol v48
+// invariant 8). With a claim binding (WithClaimBinding, or
+// WithClaimCommandBinding for that order) it is ClaimBindingRefusal, which
+// compares the bound session, the bound credential-derived run:<owner>
+// claimant, and the calling connection with the locked row. A command with
+// no binding keeps its old check, ClaimCallerRefusal, exactly.
+func ClaimCommandRefusal(ctx context.Context, current core.WorkOrder) error {
+	if binding, bound := ClaimBindingFromContext(ctx); bound {
+		return ClaimBindingRefusal(ctx, binding, current)
+	}
+	if binding, bound := ctx.Value(claimCommandBindingKey{}).(ClaimBinding); bound && binding.WorkOrderID == current.ID {
+		return ClaimBindingRefusal(ctx, binding, current)
+	}
+	return ClaimCallerRefusal(ctx, current)
+}
+
 // ClaimBindingRefusal is the shared store check of a bound claim act: the
 // order read under the backend's lock must be the bound order with the
 // bound session and claimant, and the caller in ctx must satisfy its claim

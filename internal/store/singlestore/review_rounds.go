@@ -369,7 +369,7 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 			// order read under the task lock: a session and a live lease do
 			// not establish claim attribution (component-mcp-protocol v48
 			// invariant 8).
-			if err := store.ClaimCallerRefusal(ctx, order); err != nil {
+			if err := store.ClaimCommandRefusal(ctx, order); err != nil {
 				return err
 			}
 		}

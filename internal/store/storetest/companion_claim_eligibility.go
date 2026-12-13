@@ -511,6 +511,138 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 	t.Run("BoundRenewalAcknowledgement", func(t *testing.T) {
 		runBoundRenewalAcknowledgement(t, f, BoundRenewalAcknowledgementOptions{})
 	})
+	t.Run("BoundVerdictCallers", func(t *testing.T) {
+		runBoundVerdictCallers(t, f)
+	})
+}
+
+// verdictParty is a caller or holder of a review seat: its actor context,
+// the owner whose run:<owner> is its claimant, and its Companion
+// connection, if any.
+type verdictParty struct {
+	ctx        context.Context
+	owner      string
+	connection *store.IssuedCompanionConnection
+}
+
+// runBoundVerdictCallers proves that the review verdict command judges a
+// bound caller on the review seat it locks, before both its acceptance and
+// its accepted replay (component-mcp-protocol v48 invariant 8). Each case
+// admits the caller's claim, then releases, recovers, and reclaims the seat
+// for another holder under the same session: two personal owners, a person
+// on a Companion's claim, a Companion on a person's claim, and another
+// connection of the same owner. The caller's delayed decision, with the
+// claim binding or with the command-only binding the service passes, is
+// refused and writes no verdict, seat change, or aggregate; the holder's
+// decision is accepted; after it the caller's replay is refused and the
+// holder's replay succeeds, both with no new writes.
+func runBoundVerdictCallers(t *testing.T, f companionFixture) {
+	st, base := f.Backend, f.Context
+	owner := f.operator
+	other := f.member(t, f.Workspace, "verdict-second-owner", core.WorkspaceRoleOperator)
+	input := store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{store.CompanionStageName(core.StageReview)}}
+	first := f.create(t, "Verdict first", input)
+	second := f.create(t, "Verdict second", input)
+	ownerPerson := verdictParty{f.as(owner), owner, nil}
+	otherPerson := verdictParty{f.as(other), other, nil}
+	firstConnection := verdictParty{store.WithActor(base, core.CompanionActor(first.ID, owner, "")), owner, &first}
+	secondConnection := verdictParty{store.WithActor(base, core.CompanionActor(second.ID, owner, "")), owner, &second}
+	sequence := 0
+	claim := func(t *testing.T, id string, p verdictParty, session string) core.WorkOrder {
+		t.Helper()
+		sequence++
+		request := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(p.owner), OwnerUserID: p.owner, SessionID: session,
+			ClientToken: fmt.Sprintf("verdict-token-%d", sequence), Lease: time.Hour, ExecutionTimeout: time.Hour}
+		if p.connection != nil {
+			request.CompanionID = p.connection.ID
+		}
+		claimed, err := ClaimWorkOrder(base, st, id, request)
+		requireOK(t, err)
+		return claimed
+	}
+	decide := func(p verdictParty, order core.WorkOrder, commandOnly bool) error {
+		binding := store.ClaimBinding{WorkOrderID: order.ID, SessionID: order.SessionID, ClaimantID: core.TaskRunClaimantID(p.owner)}
+		bound := store.WithClaimBinding(p.ctx, binding)
+		if commandOnly {
+			bound = store.WithClaimCommandBinding(p.ctx, binding)
+		}
+		return taskops.New(st).AcceptReviewDecision(bound, core.ReviewDecision{TaskID: order.TaskID, JobID: order.JobID, ReviewWorkOrderID: order.ID,
+			ReviewRound: order.ReviewRound, ReviewSeat: order.ReviewSeat, ClaimSession: order.SessionID, Verdict: "approve", ReasonCode: "verified",
+			Summary: "bound verdict fixture", PolicyVersion: 1, MaxBounces: 5})
+	}
+	seatOf := func(t *testing.T, id string) core.WorkOrder {
+		t.Helper()
+		order, err := st.GetWorkOrder(base, id)
+		requireOK(t, err)
+		return order
+	}
+	sameSeat := func(t *testing.T, label string, before core.WorkOrder) {
+		t.Helper()
+		after := seatOf(t, before.ID)
+		if after.State != before.State || after.SessionID != before.SessionID || after.ClaimantID != before.ClaimantID || after.CompanionID != before.CompanionID ||
+			after.AttemptID != before.AttemptID || !after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) {
+			t.Fatalf("%s changed the seat:\nbefore=%+v\nafter=%+v", label, before, after)
+		}
+	}
+	for _, c := range []struct {
+		name           string
+		caller, holder verdictParty
+	}{
+		{"two personal owners with the same session", ownerPerson, otherPerson},
+		{"a person on a Companion's claim", ownerPerson, firstConnection},
+		{"a Companion on a person's claim", firstConnection, ownerPerson},
+		{"another connection of the same owner", firstConnection, secondConnection},
+	} {
+		for _, commandOnly := range []bool{false, true} {
+			name := c.name + " (claim binding)"
+			if commandOnly {
+				name = c.name + " (command binding)"
+			}
+			t.Run(name, func(t *testing.T) {
+				task := newAggregateTask(t, f.Fixture, core.StageReview)
+				jobs, orders := reviewRound(task.ID, 1)
+				requireOK(t, CreateReviewRound(base, st, task.ID, jobs, orders))
+				admitted := claim(t, orders[0].ID, c.caller, "verdict-shared")
+				_, err := ReleaseWorkerClaim(base, st, admitted.ID, "worker", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "verdict seat released", Outcome: core.WorkOrderOutcomeReleased})
+				requireOK(t, err)
+				_, err = RecoverWorkOrder(base, st, admitted.ID, "verdict-recover-"+admitted.ID, time.Hour)
+				requireOK(t, err)
+				held := claim(t, admitted.ID, c.holder, "verdict-shared")
+				if held.SessionID != admitted.SessionID {
+					t.Fatalf("replacement session = %s, want %s", held.SessionID, admitted.SessionID)
+				}
+
+				// The caller's delayed decision is refused and writes nothing.
+				eventsBefore, jobsBefore, artifactsBefore := companionActEffects(t, f.Fixture, task.ID)
+				if err := decide(c.caller, admitted, commandOnly); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+					t.Fatalf("the delayed decision: err=%v, want ErrWorkOrderClaimUnauthorized", err)
+				}
+				if events, jobs, artifacts := companionActEffects(t, f.Fixture, task.ID); events != eventsBefore || jobs != jobsBefore || artifacts != artifactsBefore {
+					t.Fatalf("the delayed decision wrote: events %d→%d, jobs %q→%q, artifacts %q→%q", eventsBefore, events, jobsBefore, jobs, artifactsBefore, artifacts)
+				}
+				sameSeat(t, "the delayed decision", held)
+
+				// The current holder's decision is accepted.
+				requireOK(t, decide(c.holder, held, commandOnly))
+				accepted := seatOf(t, held.ID)
+				if accepted.State != core.WorkOrderCompleted || accepted.ClaimantID != held.ClaimantID || accepted.CompanionID != held.CompanionID {
+					t.Fatalf("the holder's decision left the seat %s/%s/%q", accepted.State, accepted.ClaimantID, accepted.CompanionID)
+				}
+
+				// After acceptance the caller's replay is refused, and the
+				// holder's replay succeeds; neither writes.
+				eventsBefore, jobsBefore, artifactsBefore = companionActEffects(t, f.Fixture, task.ID)
+				if err := decide(c.caller, admitted, commandOnly); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+					t.Fatalf("the caller's replay after acceptance: err=%v, want ErrWorkOrderClaimUnauthorized", err)
+				}
+				requireOK(t, decide(c.holder, held, commandOnly))
+				if events, jobs, artifacts := companionActEffects(t, f.Fixture, task.ID); events != eventsBefore || jobs != jobsBefore || artifacts != artifactsBefore {
+					t.Fatalf("the replays wrote: events %d→%d, jobs %q→%q, artifacts %q→%q", eventsBefore, events, jobsBefore, jobs, artifactsBefore, artifacts)
+				}
+				sameSeat(t, "the replays", accepted)
+			})
+		}
+	}
 }
 
 // RunBoundRenewalAcknowledgement runs the bound renewal acknowledgement

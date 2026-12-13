@@ -443,7 +443,7 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 	// The caller is judged against the order read under m.mu, so a claim
 	// that another caller holds with the same session is never renewed
 	// (component-mcp-protocol v48 invariant 8).
-	if err := ClaimCallerRefusal(ctx, order); err != nil {
+	if err := ClaimCommandRefusal(ctx, order); err != nil {
 		return core.WorkOrder{}, err
 	}
 	if order.State == core.WorkOrderSubmitted || order.State == core.WorkOrderCompleted {
@@ -507,7 +507,7 @@ func (m *memory) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskop
 	}
 	// The caller is judged against the order read under m.mu
 	// (component-mcp-protocol v48 invariant 8).
-	if err := ClaimCallerRefusal(ctx, order); err != nil {
+	if err := ClaimCommandRefusal(ctx, order); err != nil {
 		return core.WorkOrder{}, err
 	}
 	queueTimeout := order.QueueDeadline.Sub(order.QueueEnteredAt)
@@ -804,7 +804,7 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 		// The verdict, and its replay, are judged against the review order
 		// read under the mutex: a session and a live lease do not establish
 		// claim attribution (component-mcp-protocol v48 invariant 8).
-		if err := ClaimCallerRefusal(ctx, order); err != nil {
+		if err := ClaimCommandRefusal(ctx, order); err != nil {
 			return err
 		}
 		if order.State != core.WorkOrderCompleted {

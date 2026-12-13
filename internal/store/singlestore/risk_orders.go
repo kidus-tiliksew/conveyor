@@ -120,7 +120,7 @@ func (s *Store) CompleteRiskOrderCommand(ctx context.Context, lease taskops.Task
 		// The rating, and its replay, are judged against the risk order read
 		// under the task lock: a session and a claimant do not establish
 		// claim attribution (component-mcp-protocol v48 invariant 8).
-		if err := store.ClaimCallerRefusal(ctx, order); err != nil {
+		if err := store.ClaimCommandRefusal(ctx, order); err != nil {
 			return err
 		}
 		rating, created, err := store.PrepareRiskOrderCompletion(task, ratings, risk, request, now)

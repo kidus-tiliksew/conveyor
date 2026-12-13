@@ -2335,7 +2335,7 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 			// The verdict, and its replay, are judged against the review
 			// order locked here: a session and a live lease do not establish
 			// claim attribution (component-mcp-protocol v48 invariant 8).
-			if err := store.ClaimCallerRefusal(ctx, order); err != nil {
+			if err := store.ClaimCommandRefusal(ctx, order); err != nil {
 				return err
 			}
 		}

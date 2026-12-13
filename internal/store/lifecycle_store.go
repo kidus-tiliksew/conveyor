@@ -103,7 +103,7 @@ func (m *memory) RequestPlanRevisionCommand(ctx context.Context, taskLease tasko
 	}
 	// The caller is judged against the order read under m.mu
 	// (component-mcp-protocol v48 invariant 8).
-	if err := ClaimCallerRefusal(ctx, order); err != nil {
+	if err := ClaimCommandRefusal(ctx, order); err != nil {
 		return PlanRevisionRequestResult{}, err
 	}
 	if order.Stage != core.StageImplement {

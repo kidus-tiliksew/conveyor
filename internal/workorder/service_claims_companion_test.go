@@ -955,3 +955,115 @@ func TestUploadTranscriptReturnsTaskLookupFailure(t *testing.T) {
 		t.Fatalf("the failed upload stored a transcript pointer: %+v", transcript)
 	}
 }
+
+// pauseAfterVerdictRefresh runs pause once, right after submit_review_verdict
+// records its context refresh: after the verdict's admission and before its
+// decision reaches the store.
+type pauseAfterVerdictRefresh struct {
+	store.Backend
+	once  sync.Once
+	pause func()
+}
+
+func (s *pauseAfterVerdictRefresh) RecordInProcessContextObservation(ctx context.Context, lease taskops.TaskLease, o core.ContextObservation) (core.ContextObservation, error) {
+	return s.Backend.(store.ContextObservationStore).RecordInProcessContextObservation(ctx, lease, o)
+}
+
+func (s *pauseAfterVerdictRefresh) RecordContextObservation(ctx context.Context, lease taskops.TaskLease, o core.ContextObservation) (core.ContextObservation, error) {
+	receipt, err := s.Backend.(store.ContextObservationStore).RecordContextObservation(ctx, lease, o)
+	if o.Kind == "context.verdict_refresh_observed" {
+		s.once.Do(s.pause)
+	}
+	return receipt, err
+}
+
+// TestLateVerdictAcrossPersonalClaimants proves the seventh review's fix
+// (component-mcp-protocol v48 invariant 8): a person's submit_review_verdict
+// is admitted and pauses after its context refresh, while the seat is
+// released, recovered, and claimed by a different person under the same
+// session. The paused verdict is refused and records no verdict, seat change,
+// or aggregate; the current holder's verdict is then accepted.
+func TestLateVerdictAcrossPersonalClaimants(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	first, second := f.person(f.operator), f.person(otherOwner)
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "app", Title: "Late verdict", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageReview, CreatedAt: time.Now().UTC()}
+	task.Branch = "conveyor/task-" + task.ID
+	if err := f.st.CreateTask(f.system, task); err != nil {
+		t.Fatal(err)
+	}
+	f.jobID = task.ID + "-review-1-seat-1"
+	if err := f.st.CreateJob(f.system, core.Job{ID: f.jobID, TaskID: task.ID, Stage: core.StageReview, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(f.st).CreateWorkOrder(f.system, core.WorkOrder{ID: f.jobID, JobID: f.jobID, TaskID: task.ID, Stage: core.StageReview, State: core.WorkOrderQueued, ReviewRound: 1, ReviewSeat: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// A review seat is claimed with pinned served requirements and
+	// governance, as the service claims it.
+	claimSeat := func(t *testing.T, owner, token string) core.WorkOrder {
+		t.Helper()
+		order, err := storetest.For(f.st).ClaimWorkOrder(f.system, f.jobID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(owner), OwnerUserID: owner,
+			SessionID: f.session, ClientToken: token, Lease: time.Hour, ExecutionTimeout: time.Hour,
+			Requirements: []core.ServedRequirementContext{}, Governance: &core.GovernanceSnapshot{}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return order
+	}
+	admitted := claimSeat(t, f.operator, "verdict-first-token")
+	designApplicable, decisionCitable := false, false
+	review := pipeline.Review{
+		Verdict: "approve", ReasonCode: "approved", Summary: "late verdict fixture",
+		RequirementCitations: &core.RequirementCitationAssessment{CitedIDs: []string{}, UnknownIDs: []string{}, UnservedIDs: []string{}, Conflicts: []string{}},
+		DoneCriteriaCoverage: &core.DoneCriteriaAssessment{Applicable: false, Summary: "no criteria", Satisfied: []string{}, Unsatisfied: []string{}, Unverified: []string{}, Conflicts: []string{}},
+		GovernanceAssessment: &core.GovernanceAssessment{DesignApplicable: &designApplicable, DecisionCitable: &decisionCitable, CitedIDs: []string{}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{}},
+	}
+	decisions := func(t *testing.T) int {
+		t.Helper()
+		events, err := f.st.ListEvents(f.system, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, event := range events {
+			if event.Kind == "review.completed" || event.Kind == "review.round_completed" {
+				count++
+			}
+		}
+		return count
+	}
+	var replacement core.WorkOrder
+	paused := &pauseAfterVerdictRefresh{Backend: f.st, pause: func() {
+		if _, err := storetest.ReleaseWorkerClaim(f.system, f.st, f.jobID, "", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "replaced", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := storetest.RecoverWorkOrder(f.system, f.st, f.jobID, "recover-verdict-"+f.jobID, time.Hour); err != nil {
+			t.Error(err)
+			return
+		}
+		replacement = claimSeat(t, otherOwner, "verdict-second-token")
+	}}
+	if _, err := f.service(paused).SubmitVerdict(first, f.jobID, f.session, review); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+		t.Fatalf("the paused verdict: err=%v, want ErrWorkOrderClaimUnauthorized", err)
+	}
+	if replacement.ID == "" {
+		t.Fatal("the seat was not reclaimed")
+	}
+	if count := decisions(t); count != 0 {
+		t.Fatalf("the paused verdict recorded %d review results", count)
+	}
+	seat, err := f.st.GetWorkOrder(f.system, f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if seat.State != core.WorkOrderClaimed || seat.ClaimantID != replacement.ClaimantID || seat.AttemptID != replacement.AttemptID || !seat.LeaseExpiresAt.Equal(replacement.LeaseExpiresAt) {
+		t.Fatalf("the paused verdict changed the seat:\nwant=%+v\ngot=%+v", replacement, seat)
+	}
+	if _, err := f.service(f.st).SubmitVerdict(second, f.jobID, f.session, review); err != nil {
+		t.Fatalf("the current holder's verdict: %v", err)
+	}
+	if count := decisions(t); count == 0 {
+		t.Fatal("the current holder's verdict recorded no review result")
+	}
+}

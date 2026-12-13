@@ -1767,7 +1767,7 @@ func (s *Store) RequestPlanRevisionCommand(ctx context.Context, lease taskops.Ta
 		}
 		// The caller is judged against the order read in this transaction
 		// (component-mcp-protocol v48 invariant 8).
-		if err := store.ClaimCallerRefusal(ctx, o); err != nil {
+		if err := store.ClaimCommandRefusal(ctx, o); err != nil {
 			return err
 		}
 		if o.Stage != core.StageImplement {

@@ -108,7 +108,7 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 			}
 		}
 		if getErr == nil && current.WorkerID == claim.WorkerID && current.ClaimantID == claim.ClaimantID && current.SessionID == claim.SessionID && (current.State == core.WorkOrderSubmitted || current.State == core.WorkOrderCompleted) {
-			if refusal := store.ClaimCallerRefusal(ctx, current); refusal != nil {
+			if refusal := store.ClaimCommandRefusal(ctx, current); refusal != nil {
 				return core.WorkOrder{}, refusal
 			}
 			if bound {
@@ -173,7 +173,7 @@ func (s *Store) boundRenewalAcknowledgement(ctx context.Context, workOrderID str
 			(order.State != core.WorkOrderSubmitted && order.State != core.WorkOrderCompleted) {
 			return store.ErrWorkOrderClaimLost
 		}
-		return store.ClaimCallerRefusal(ctx, order)
+		return store.ClaimCommandRefusal(ctx, order)
 	}
 	var full core.WorkOrder
 	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
@@ -268,7 +268,7 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 	}
 	// The caller is judged against the row locked FOR UPDATE above
 	// (component-mcp-protocol v48 invariant 8).
-	if err := store.ClaimCallerRefusal(ctx, current); err != nil {
+	if err := store.ClaimCommandRefusal(ctx, current); err != nil {
 		return core.WorkOrder{}, err
 	}
 	queueTimeout := current.QueueDeadline.Sub(current.QueueEnteredAt)
@@ -415,7 +415,7 @@ func (s *Store) RequestPlanRevisionCommand(ctx context.Context, taskLease taskop
 	}
 	// The caller is judged against the locked row (component-mcp-protocol
 	// v48 invariant 8).
-	if err := store.ClaimCallerRefusal(ctx, current); err != nil {
+	if err := store.ClaimCommandRefusal(ctx, current); err != nil {
 		return store.PlanRevisionRequestResult{}, err
 	}
 	if current.Stage != core.StageImplement {
@@ -624,7 +624,7 @@ func renewCompanionClaimInTx(ctx context.Context, tx pgx.Tx, current core.WorkOr
 	// The caller is judged against the locked row, not the earlier read, so
 	// another connection of the same owner, or a person, never renews this
 	// claim (component-mcp-protocol v48 invariant 8).
-	if err := store.ClaimCallerRefusal(ctx, locked); err != nil {
+	if err := store.ClaimCommandRefusal(ctx, locked); err != nil {
 		return core.WorkOrder{}, err
 	}
 	if locked.OwnerUserID != current.OwnerUserID {

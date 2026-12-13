@@ -2192,7 +2192,7 @@ func (s *Service) latestReviewResult(ctx context.Context, taskID string, after t
 }
 
 func (s *Service) SubmitVerdict(ctx context.Context, id, session string, review pipeline.Review) (map[string]any, error) {
-	order, err := s.authorized(ctx, id, session)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimClaimed)
 	if err != nil {
 		return nil, err
 	}
@@ -2250,7 +2250,17 @@ func (s *Service) SubmitVerdict(ctx context.Context, id, session string, review 
 		return nil, fmt.Errorf("review job unavailable")
 	}
 	freshness := s.refreshContext(ctx, order, "", "context.verdict_refresh_observed")
-	if err = s.Dispatcher.ApplyExternalReviewPinned(ctx, task, job, validated, order.ID, session, order.Model, order.ServedRequirementSnapshot, order.GovernanceSnapshot, true); err != nil {
+	// The decision command judges the caller's credential-derived claimant,
+	// session, and connection on the review order it locks, before its
+	// acceptance and its replay (component-mcp-protocol v48 invariant 8).
+	// The binding reaches only the claim command: the enqueue, policy status,
+	// and automatic merge that follow the decision are independent factory
+	// actions and stay unbound.
+	decisionCtx := ctx
+	if binding, ok := store.ClaimBindingFromContext(bound); ok {
+		decisionCtx = store.WithClaimCommandBinding(ctx, binding)
+	}
+	if err = s.Dispatcher.ApplyExternalReviewPinned(decisionCtx, task, job, validated, order.ID, session, order.Model, order.ServedRequirementSnapshot, order.GovernanceSnapshot, true); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"context_freshness": freshness, "verdict": validated.Verdict, "task_id": task.ID, "review_round": order.ReviewRound, "review_seat": order.ReviewSeat, "model_enforcement": order.ModelEnforcement}
