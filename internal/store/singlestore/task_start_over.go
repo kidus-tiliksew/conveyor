@@ -41,6 +41,12 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 			if err := lockDependencyEdgesTx(ctx, tx, ws); err != nil {
 				return err
 			}
+			// The terminal claim comes after the graph lock and before the
+			// old row lock. A replay is answered before the holder is read.
+			holder, err := taskTerminalHolder(ctx, tx, r.TaskID)
+			if err != nil {
+				return err
+			}
 			var locked string
 			if err := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, ws, r.TaskID).Scan(&locked); err != nil {
 				return notFound(err, "task %s", r.TaskID)
@@ -69,7 +75,11 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 			if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if core.TaskTerminal(old.State) {
+			terminal, err := parseTaskTerminal(r.TaskID, holder)
+			if err != nil {
+				return err
+			}
+			if terminal != "" || core.TaskTerminal(old.State) {
 				return store.ErrTaskTerminal
 			}
 			if _, err := core.TransitionTask(old.State, core.TaskStartOver); err != nil {
@@ -137,7 +147,7 @@ func (s *Store) StartOverTaskCommand(ctx context.Context, lease taskops.TaskLeas
 				return err
 			}
 			intervention := core.Intervention{TaskID: old.ID, Action: core.InterventionCancel, ReasonCode: r.Reason, Comment: r.Note, At: next.CreatedAt}
-			if err := s.cancelTaskTx(ctx, tx, normalizeIntervention(ctx, intervention)); err != nil {
+			if err := s.cancelTaskTx(ctx, tx, normalizeIntervention(ctx, intervention), true); err != nil {
 				return err
 			}
 			if err := store.TaskStartOverFault(ctx, "successor"); err != nil {
