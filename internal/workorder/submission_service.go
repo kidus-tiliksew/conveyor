@@ -68,24 +68,38 @@ func (s *Service) SubmitForReviewWithReviewSeats(ctx context.Context, id, sessio
 // admitSubmission is the submit-specific admission path. A submitted order is
 // admitted only for its own session at its recorded head; changed heads and
 // foreign sessions are refused, and every non-submitted order goes through the
-// ordinary claimed-session check.
+// ordinary claimed-session check. Both calls, before and inside the task
+// lock, read through claimBoundOrder, and the submitted branch judges the
+// caller on that row before any head comparison, so a replay answers only
+// the holder that submitted (component-mcp-protocol v48 invariant 8).
 func (s *Service) admitSubmission(ctx context.Context, id, session, headSHA string) (core.WorkOrder, bool, error) {
-	current, err := s.Store.GetWorkOrder(ctx, id)
+	order, _, err := s.claimBoundOrder(ctx, id, session, claimSubmission(headSHA))
 	if err != nil {
 		return core.WorkOrder{}, false, err
 	}
-	if current.State == core.WorkOrderSubmitted && current.Stage == core.StageImplement {
+	return order, order.State == core.WorkOrderSubmitted && order.Stage == core.StageImplement, nil
+}
+
+// claimSubmission admits a submitted implement order for its own session and
+// caller at its recorded head as a replay, and every other order as a
+// claimed one.
+func claimSubmission(headSHA string) claimMode {
+	return claimMode{check: func(ctx context.Context, current core.WorkOrder, id, session string) error {
+		if current.State != core.WorkOrderSubmitted || current.Stage != core.StageImplement {
+			return authorizedSession(ctx, current, id, session, false)
+		}
 		if session == "" || current.SessionID != session {
-			return core.WorkOrder{}, false, store.Refusef("work order %s belongs to another session", id)
+			return store.Refusef("work order %s belongs to another session", id)
+		}
+		if err := store.ClaimCallerRefusal(ctx, current); err != nil {
+			return err
 		}
 		head := strings.TrimSpace(headSHA)
 		if head == "" || current.HeadSHA == "" || head != current.HeadSHA {
-			return core.WorkOrder{}, false, store.Refusef("work order %s is not claimed: it was already submitted at head %q; only that head replays the handoff", id, current.HeadSHA)
+			return store.Refusef("work order %s is not claimed: it was already submitted at head %q; only that head replays the handoff", id, current.HeadSHA)
 		}
-		return current, true, nil
-	}
-	order, err := s.authorized(ctx, id, session)
-	return order, false, err
+		return nil
+	}}
 }
 
 func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSHA string, reviewSeats *int, dispositions []core.SubmissionGovernanceDisposition) (map[string]any, error) {

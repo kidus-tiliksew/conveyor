@@ -1528,6 +1528,11 @@ func (m *memory) UpdateJob(ctx context.Context, j core.Job) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// A bound claim act updates only the job of the order it was judged for
+	// (component-mcp-protocol v48 invariant 8).
+	if err := m.claimBindingRefusalLocked(ctx, j.TaskID, j.ID); err != nil {
+		return err
+	}
 	jobs := m.jobs[j.TaskID]
 	for i := range jobs {
 		if jobs[i].ID == j.ID {

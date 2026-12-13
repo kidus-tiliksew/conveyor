@@ -125,32 +125,11 @@ func (s *Service) riskMaterialForOrder(ctx context.Context, order core.WorkOrder
 func (s *Service) SubmitRiskRating(ctx context.Context, claim core.WorkOrderClaimIdentity, id, tier, reason string) (map[string]any, error) {
 	// Admission reads only stage, state, claim identity and the lease, so it
 	// selects the snapshot-free order (component-work-orders invariant 23).
-	order, err := s.Store.GetWorkOrderWithoutSnapshots(ctx, id)
+	// It is the shared claim read; the store judges the caller again on the
+	// row it completes or replays (component-mcp-protocol v48 invariant 8).
+	order, _, err := s.claimBoundOrder(ctx, id, claim.SessionID, claimRiskRating(claim))
 	if err != nil {
 		return nil, err
-	}
-	if order.Stage != core.StageRisk {
-		return nil, fmt.Errorf("%w: %s", store.ErrNotRiskOrder, id)
-	}
-	// The refusals keep the wording every claim-bound submission uses
-	// (component-work-orders). A completed order goes on to the store, which
-	// returns the recorded rating only to the session that completed it.
-	switch order.State {
-	case core.WorkOrderTimedOut:
-		return nil, store.ErrWorkOrderTimedOut
-	case core.WorkOrderStale:
-		return nil, store.ErrWorkOrderStale
-	case core.WorkOrderCancelled:
-		return nil, store.ErrWorkOrderCancelled
-	case core.WorkOrderClaimed, core.WorkOrderCompleted:
-	default:
-		return nil, store.Refusef("work order %s is not claimed", id)
-	}
-	if strings.TrimSpace(claim.SessionID) == "" || order.SessionID != claim.SessionID {
-		return nil, store.Refusef("work order %s is claimed by another session", id)
-	}
-	if order.State == core.WorkOrderClaimed && !order.LeaseExpiresAt.After(time.Now()) {
-		return nil, store.Refusef("work order lease expired")
 	}
 	rating, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitRiskRating, func(lease taskops.TaskLease) (core.RiskRating, error) {
 		return s.Store.CompleteRiskOrderCommand(ctx, lease, store.RiskOrderCompleteRequest{WorkOrderID: id, Claim: claim, Tier: riskpolicy.Tier(tier), Reason: reason})
@@ -193,4 +172,34 @@ func (s *Service) projectRiskSubjects(ctx context.Context, orders []core.WorkOrd
 		}
 	}
 	return nil
+}
+
+// claimRiskRating is the risk rating's shared read. The refusals keep the
+// wording every claim-bound submission uses (component-work-orders). A
+// completed order goes on to the store, which returns the recorded rating
+// only to the session that completed it.
+func claimRiskRating(claim core.WorkOrderClaimIdentity) claimMode {
+	return claimMode{snapshotFree: true, claimant: claim.ClaimantID, check: func(_ context.Context, order core.WorkOrder, id, session string) error {
+		if order.Stage != core.StageRisk {
+			return fmt.Errorf("%w: %s", store.ErrNotRiskOrder, id)
+		}
+		switch order.State {
+		case core.WorkOrderTimedOut:
+			return store.ErrWorkOrderTimedOut
+		case core.WorkOrderStale:
+			return store.ErrWorkOrderStale
+		case core.WorkOrderCancelled:
+			return store.ErrWorkOrderCancelled
+		case core.WorkOrderClaimed, core.WorkOrderCompleted:
+		default:
+			return store.Refusef("work order %s is not claimed", id)
+		}
+		if strings.TrimSpace(session) == "" || order.SessionID != session {
+			return store.Refusef("work order %s is claimed by another session", id)
+		}
+		if order.State == core.WorkOrderClaimed && !order.LeaseExpiresAt.After(time.Now()) {
+			return store.Refusef("work order lease expired")
+		}
+		return nil
+	}}
 }

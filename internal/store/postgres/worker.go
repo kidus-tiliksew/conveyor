@@ -65,8 +65,15 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	if store.ActorFromContext(ctx).Role == core.ActorCompanion && current.CompanionID == "" {
 		return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized
 	}
+	// A bound Companion renewal never reaches the personal UPDATE, even when
+	// its first read found a terminal row: that row goes straight to the
+	// acknowledgement below (component-mcp-protocol v48 invariant 8).
+	_, bound := store.ClaimBindingFromContext(ctx)
+	boundCompanion := bound && store.ActorFromContext(ctx).Role == core.ActorCompanion
 	var order core.WorkOrder
-	if current.CompanionID != "" && current.State == core.WorkOrderClaimed {
+	if boundCompanion && current.State != core.WorkOrderClaimed {
+		err = pgx.ErrNoRows
+	} else if current.CompanionID != "" && current.State == core.WorkOrderClaimed {
 		// A Companion claim's lease is extended only after the stored claim
 		// attribution is admitted again in the same transaction
 		// (component-companions invariants 2 and 3). A submitted or completed
@@ -103,6 +110,9 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 		if getErr == nil && current.WorkerID == claim.WorkerID && current.ClaimantID == claim.ClaimantID && current.SessionID == claim.SessionID && (current.State == core.WorkOrderSubmitted || current.State == core.WorkOrderCompleted) {
 			if refusal := store.ClaimCallerRefusal(ctx, current); refusal != nil {
 				return core.WorkOrder{}, refusal
+			}
+			if bound {
+				return s.boundRenewalAcknowledgement(ctx, workOrderID, claim)
 			}
 			return s.GetWorkOrder(ctx, workOrderID)
 		}
@@ -141,8 +151,40 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	_ = s.AppendEvent(ctx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.lease_renewed", Payload: core.JSONPayload(map[string]any{"attempt_id": order.AttemptID, "lease_expires_at": order.LeaseExpiresAt})})
+	// The lease event is a separate write: a bound renewal passes its binding,
+	// and a claim refusal there is not dropped.
+	if eventErr := s.AppendEvent(ctx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.lease_renewed", Payload: core.JSONPayload(map[string]any{"attempt_id": order.AttemptID, "lease_expires_at": order.LeaseExpiresAt})}); errors.Is(eventErr, store.ErrWorkOrderClaimUnauthorized) {
+		return core.WorkOrder{}, eventErr
+	}
 	return order, nil
+}
+
+// boundRenewalAcknowledgement returns the full order of a bound renewal's
+// submitted or completed acknowledgement only after judging that full row
+// itself: it holds the order row FOR UPDATE while it reads and checks the
+// session, claimant, worker, terminal state, and caller of the exact row it
+// returns (component-mcp-protocol v48 invariant 8).
+func (s *Store) boundRenewalAcknowledgement(ctx context.Context, workOrderID string, claim core.WorkOrderClaimIdentity) (core.WorkOrder, error) {
+	var full core.WorkOrder
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		var locked string
+		if err := tx.QueryRow(ctx, `SELECT id FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), workOrderID).Scan(&locked); err != nil {
+			return notFound(err, "work order %s", workOrderID)
+		}
+		var err error
+		if full, err = s.GetWorkOrder(ctx, workOrderID); err != nil {
+			return err
+		}
+		if full.WorkerID != claim.WorkerID || full.ClaimantID != claim.ClaimantID || full.SessionID != claim.SessionID ||
+			(full.State != core.WorkOrderSubmitted && full.State != core.WorkOrderCompleted) {
+			return store.ErrWorkOrderClaimLost
+		}
+		return store.ClaimCallerRefusal(ctx, full)
+	})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	return full, nil
 }
 
 func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops.TaskLease, workOrderID string, claim core.WorkOrderClaimIdentity, release core.WorkOrderRelease) (core.WorkOrder, error) {

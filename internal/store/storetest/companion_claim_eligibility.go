@@ -501,6 +501,12 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 	t.Run("LateClaimActs", func(t *testing.T) {
 		runCompanionLateClaimActs(t, f)
 	})
+	t.Run("BoundSubmittedActs", func(t *testing.T) {
+		runCompanionBoundSubmittedActs(t, f)
+	})
+	t.Run("ClaimWaitsForTaskLock", func(t *testing.T) {
+		runCompanionClaimWaitsForTaskLock(t, f)
+	})
 }
 
 // runCompanionClaimCallerBinding proves that renewal, release, and plan
@@ -655,6 +661,9 @@ func runCompanionLateClaimActs(t *testing.T, f companionFixture) {
 		}
 		return transcript
 	}
+	bind := func(ctx context.Context, order core.WorkOrder) context.Context {
+		return store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: order.ID, SessionID: order.SessionID, ClaimantID: order.ClaimantID})
+	}
 	acts := []companionLateAct{
 		{"progress report", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
 			order.Progress = "late progress from " + store.ActorFromContext(ctx).ID
@@ -694,8 +703,38 @@ func runCompanionLateClaimActs(t *testing.T, f companionFixture) {
 			})
 			return err
 		}},
+		{"bound artifact write", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			actor := store.ActorFromContext(ctx).ID
+			_, err := st.CreateArtifact(bind(ctx, order), core.Artifact{Workspace: f.Workspace, Name: "late-" + order.ID + ".txt", ContentType: "text/plain",
+				Role: core.ArtifactRoleGeneratedAudit, TaskID: order.TaskID}, []byte("late artifact from "+actor+" for "+order.ID))
+			return err
+		}},
+		{"bound job update", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			jobs, err := st.ListJobs(base, order.TaskID)
+			if err != nil {
+				return err
+			}
+			for _, job := range jobs {
+				if job.ID == order.JobID {
+					job.TokensIn, job.TokensOut = 911, 922
+					return st.UpdateJob(bind(ctx, order), job)
+				}
+			}
+			return fmt.Errorf("job %s not found", order.JobID)
+		}},
+		{"bound event", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			return st.AppendEvent(bind(ctx, order), core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.progress_reported",
+				Payload: core.JSONPayload(map[string]any{"work_order_id": order.ID, "message": "late"})})
+		}},
+		{"bound renewal", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			bound := bind(ctx, order)
+			_, err := taskops.ExecuteWorkOrder(bound, st, order.TaskID, core.WorkOrderCmdRenew, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+				return st.RenewWorkerClaimCommand(bound, lease, order.ID, core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID}, 2*time.Hour)
+			})
+			return err
+		}},
 		{"transcript upload", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
-			claimed := store.WithTranscriptClaim(ctx, store.TranscriptClaim{WorkOrderID: order.ID, SessionID: order.SessionID, ClaimantID: order.ClaimantID})
+			claimed := store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: order.ID, SessionID: order.SessionID, ClaimantID: order.ClaimantID})
 			return st.UpsertTranscript(claimed, core.Transcript{JobID: order.JobID, URI: "artifact://late-" + store.ActorFromContext(ctx).ID,
 				RedactionStats: core.RedactionStats{Exact: 7}, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)})
 		}},
@@ -717,11 +756,15 @@ func runCompanionLateClaimActs(t *testing.T, f companionFixture) {
 				}
 				replacement := core.Transcript{JobID: current.JobID, URI: "artifact://replacement-" + current.ID, RedactionStats: core.RedactionStats{Exact: 3, Pattern: 2},
 					CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
-				requireOK(t, st.UpsertTranscript(store.WithTranscriptClaim(holder, store.TranscriptClaim{WorkOrderID: current.ID, SessionID: current.SessionID, ClaimantID: current.ClaimantID}), replacement))
+				requireOK(t, st.UpsertTranscript(store.WithClaimBinding(holder, store.ClaimBinding{WorkOrderID: current.ID, SessionID: current.SessionID, ClaimantID: current.ClaimantID}), replacement))
 				before, err := st.GetWorkOrder(base, admitted.ID)
 				requireOK(t, err)
+				eventsBefore, jobsBefore, artifactsBefore := companionActEffects(t, f.Fixture, before.TaskID)
 				if err := act.run(ctx, admitted); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
 					t.Fatalf("%s: err=%v, want ErrWorkOrderClaimUnauthorized", label, err)
+				}
+				if events, jobs, artifacts := companionActEffects(t, f.Fixture, before.TaskID); events != eventsBefore || jobs != jobsBefore || artifacts != artifactsBefore {
+					t.Fatalf("%s wrote: events %d→%d, jobs %q→%q, artifacts %q→%q", label, eventsBefore, events, jobsBefore, jobs, artifactsBefore, artifacts)
 				}
 				after, err := st.GetWorkOrder(base, admitted.ID)
 				requireOK(t, err)
@@ -766,6 +809,183 @@ func runCompanionLateClaimActs(t *testing.T, f companionFixture) {
 				t.Fatalf("a person on their own claim: %v", err)
 			}
 		})
+	}
+}
+
+// companionActEffects reads what a refused claim act must leave unchanged:
+// the task's event count, its jobs, and its artifacts.
+func companionActEffects(t *testing.T, x Fixture, taskID string) (int, string, string) {
+	t.Helper()
+	events, err := x.Backend.ListEvents(x.Context, taskID)
+	requireOK(t, err)
+	jobs, err := x.Backend.ListJobs(x.Context, taskID)
+	requireOK(t, err)
+	artifacts, err := x.Backend.ListArtifactsForLineage(x.Context, []core.LineageNode{{Type: core.LineageTask, ID: taskID}})
+	requireOK(t, err)
+	var jobText, artifactText strings.Builder
+	for _, job := range jobs {
+		fmt.Fprintf(&jobText, "%s:%s:%d:%d;", job.ID, job.State, job.TokensIn, job.TokensOut)
+	}
+	for _, artifact := range artifacts {
+		fmt.Fprintf(&artifactText, "%s:%s;", artifact.ID, artifact.Role)
+	}
+	return len(events), jobText.String(), artifactText.String()
+}
+
+// runCompanionBoundSubmittedActs proves that a bound order update of a
+// submitted order (a progress report) and a bound renewal's submitted
+// acknowledgement judge the caller on the row the store reads under its
+// lock, though updateRequiresClaim is false for a submitted order
+// (component-mcp-protocol v48 invariant 8). Another connection of the same
+// owner with the same session, a person on a Companion's submitted order,
+// and a Companion on a person's submitted order are refused, and the order,
+// events, and jobs stay unchanged. The holder and a person on their own
+// order keep both acts.
+func runCompanionBoundSubmittedActs(t *testing.T, f companionFixture) {
+	st, base := f.Backend, f.Context
+	owner := f.operator
+	claimant := core.TaskRunClaimantID(owner)
+	input := store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}}
+	first := f.create(t, "Submitted first", input)
+	second := f.create(t, "Submitted second", input)
+	firstActor := store.WithActor(base, core.CompanionActor(first.ID, owner, ""))
+	secondActor := store.WithActor(base, core.CompanionActor(second.ID, owner, ""))
+	person := f.as(owner)
+	sequence := 0
+	submitted := func(t *testing.T, connection *store.IssuedCompanionConnection) core.WorkOrder {
+		t.Helper()
+		sequence++
+		order := newAggregateOrder(t, f.Fixture)
+		request := core.WorkOrderClaim{ClaimantID: claimant, SessionID: fmt.Sprintf("submitted-%d", sequence), ClientToken: fmt.Sprintf("submitted-token-%d", sequence),
+			Lease: time.Hour, ExecutionTimeout: time.Hour, OwnerUserID: owner}
+		if connection != nil {
+			request.CompanionID = connection.ID
+		}
+		claimed, err := ClaimWorkOrder(base, st, order.ID, request)
+		requireOK(t, err)
+		claimed.State, claimed.HeadSHA = core.WorkOrderSubmitted, "submitted-head"
+		_, err = taskops.ExecuteWorkOrder(base, st, claimed.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+			return st.SubmitImplementationCommand(base, lease, store.ImplementationSubmission{Order: claimed, EndedAt: time.Now().UTC().Truncate(time.Microsecond)})
+		})
+		requireOK(t, err)
+		current, err := st.GetWorkOrder(base, order.ID)
+		requireOK(t, err)
+		if current.State != core.WorkOrderSubmitted {
+			t.Fatalf("fixture order state = %s", current.State)
+		}
+		return current
+	}
+	bind := func(ctx context.Context, order core.WorkOrder) context.Context {
+		return store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: order.ID, SessionID: order.SessionID, ClaimantID: order.ClaimantID})
+	}
+	acts := []struct {
+		name string
+		run  func(context.Context, core.WorkOrder) error
+	}{
+		{"bound submitted progress", func(ctx context.Context, order core.WorkOrder) error {
+			order.Progress = "late progress from " + store.ActorFromContext(ctx).ID
+			return UpdateWorkOrder(bind(ctx, order), st, order)
+		}},
+		{"bound renewal acknowledgement", func(ctx context.Context, order core.WorkOrder) error {
+			bound := bind(ctx, order)
+			acknowledged, err := taskops.ExecuteWorkOrder(bound, st, order.TaskID, core.WorkOrderCmdRenew, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+				return st.RenewWorkerClaimCommand(bound, lease, order.ID, core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID}, time.Hour)
+			})
+			if err == nil && (acknowledged.ID != order.ID || acknowledged.State != core.WorkOrderSubmitted || acknowledged.CompanionID != order.CompanionID) {
+				return fmt.Errorf("acknowledgement returned %s/%s/%q", acknowledged.ID, acknowledged.State, acknowledged.CompanionID)
+			}
+			return err
+		}},
+	}
+	for _, act := range acts {
+		t.Run(act.name, func(t *testing.T) {
+			for _, c := range []struct {
+				name       string
+				ctx        context.Context
+				connection *store.IssuedCompanionConnection
+			}{
+				{"another connection of the same owner", secondActor, &first},
+				{"a person on a Companion's order", person, &first},
+				{"a Companion on a person's order", firstActor, nil},
+			} {
+				order := submitted(t, c.connection)
+				events, jobs, artifacts := companionActEffects(t, f.Fixture, order.TaskID)
+				if err := act.run(c.ctx, order); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+					t.Fatalf("%s: err=%v, want ErrWorkOrderClaimUnauthorized", c.name, err)
+				}
+				after, err := st.GetWorkOrder(base, order.ID)
+				requireOK(t, err)
+				if after.State != order.State || after.Progress != order.Progress || after.CompanionID != order.CompanionID || after.SessionID != order.SessionID || after.AttemptID != order.AttemptID {
+					t.Fatalf("%s changed the order: before=%+v after=%+v", c.name, order, after)
+				}
+				if e, j, a := companionActEffects(t, f.Fixture, order.TaskID); e != events || j != jobs || a != artifacts {
+					t.Fatalf("%s wrote: events %d→%d jobs %q→%q artifacts %q→%q", c.name, events, e, jobs, j, artifacts, a)
+				}
+			}
+			if err := act.run(firstActor, submitted(t, &first)); err != nil {
+				t.Fatalf("the Companion holder: %v", err)
+			}
+			if err := act.run(person, submitted(t, nil)); err != nil {
+				t.Fatalf("a person on their own order: %v", err)
+			}
+		})
+	}
+}
+
+// runCompanionClaimWaitsForTaskLock proves that a claim is serialized with
+// the task side-effect lock on every backend, as plan and implementation
+// submission rely on (component-mcp-protocol v48 invariant 8): a claim from
+// an independent context waits while the lock is held and succeeds once it
+// is released, and a claim made with the lock holder's own context reuses
+// the lock without deadlock.
+func runCompanionClaimWaitsForTaskLock(t *testing.T, f companionFixture) {
+	st, base := f.Backend, f.Context
+	owner := f.operator
+	connection := f.create(t, "Lock waiter", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+	claim := func(ctx context.Context, order core.WorkOrder, session string) error {
+		_, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(owner), SessionID: session, ClientToken: session + "-token",
+			Lease: time.Hour, ExecutionTimeout: time.Hour, CompanionID: connection.ID, OwnerUserID: owner})
+		return err
+	}
+	order := newAggregateOrder(t, f.Fixture)
+	locked, release, held := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		held <- st.WithTaskSideEffectLock(base, order.TaskID, func(context.Context) error {
+			close(locked)
+			<-release
+			return nil
+		})
+	}()
+	<-locked
+	claimed := make(chan error, 1)
+	go func() { claimed <- claim(base, order, "lock-waiter") }()
+	select {
+	case err := <-claimed:
+		close(release)
+		t.Fatalf("the claim finished while the task lock was held: %v", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	close(release)
+	requireOK(t, <-held)
+	select {
+	case err := <-claimed:
+		requireOK(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the claim did not finish after the task lock was released")
+	}
+
+	nested := newAggregateOrder(t, f.Fixture)
+	done := make(chan error, 1)
+	go func() {
+		done <- st.WithTaskSideEffectLock(base, nested.TaskID, func(lockedCtx context.Context) error {
+			return claim(lockedCtx, nested, "lock-owner")
+		})
+	}()
+	select {
+	case err := <-done:
+		requireOK(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("a claim with the lock holder's context deadlocked")
 	}
 }
 

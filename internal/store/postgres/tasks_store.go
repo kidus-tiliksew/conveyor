@@ -1015,6 +1015,12 @@ func (s *Store) CreateJob(ctx context.Context, job core.Job) error {
 func (s *Store) UpdateJob(ctx context.Context, job core.Job) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "UpdateJob")
 	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// A bound claim act updates only the job of the order it was judged
+		// for, checked on the locked order row before the job row lock
+		// (component-mcp-protocol v48 invariant 8).
+		if err := claimBindingRefusalTx(ctx, tx, job.TaskID, job.ID); err != nil {
+			return err
+		}
 		var current core.JobState
 		if err := tx.QueryRow(ctx, `SELECT j.state
 			FROM jobs j

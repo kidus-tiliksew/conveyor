@@ -438,7 +438,7 @@ func TestLateClaimCallsKeepTheReplacementClaim(t *testing.T) {
 					return
 				}
 				replacement = claim(t, jobID, second.ID)
-				holder := store.WithTranscriptClaim(secondCtx, store.TranscriptClaim{WorkOrderID: jobID, SessionID: replacement.SessionID, ClaimantID: replacement.ClaimantID})
+				holder := store.WithClaimBinding(secondCtx, store.ClaimBinding{WorkOrderID: jobID, SessionID: replacement.SessionID, ClaimantID: replacement.ClaimantID})
 				if err := st.UpsertTranscript(holder, kept); err != nil {
 					t.Error(err)
 				}
@@ -475,5 +475,207 @@ func TestLateClaimCallsKeepTheReplacementClaim(t *testing.T) {
 				t.Fatalf("a person's %s on their own claim: %v", name, err)
 			}
 		})
+	}
+}
+
+// pauseBeforeTaskLock runs pause once, right before the service takes the
+// task side-effect lock: after submit_for_review's first admission and
+// before its admission and replay inside the lock.
+type pauseBeforeTaskLock struct {
+	store.Backend
+	once  sync.Once
+	pause func()
+}
+
+func (s *pauseBeforeTaskLock) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
+	s.once.Do(s.pause)
+	return s.Backend.WithTaskSideEffectLock(ctx, taskID, fn)
+}
+
+// lateSubmissionFixture is a claimed implement order on a Companion
+// fixture with a submission-capable service.
+type lateSubmissionFixture struct {
+	st             store.Backend
+	opCtx          context.Context
+	system         context.Context
+	first, second  store.IssuedCompanionConnection
+	operator       string
+	cfg            *config.Config
+	jobID, session string
+}
+
+func newLateSubmissionFixture(t *testing.T) *lateSubmissionFixture {
+	t.Helper()
+	st, opCtx, first, operator := companionAdmissionFixture(t)
+	second, err := st.CreateCompanionConnection(opCtx, "alpha", store.CompanionConnectionInput{Name: "Second", OwnerUserID: operator, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &lateSubmissionFixture{st: st, opCtx: opCtx, system: store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha"), first: first, second: second, operator: operator, session: "shared-session"}
+	task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "app", Title: "Late submission", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	task.Branch = "conveyor/task-" + task.ID
+	if err := st.CreateTask(f.system, task); err != nil {
+		t.Fatal(err)
+	}
+	f.jobID = task.ID + "-implement-1"
+	if err := st.CreateJob(f.system, core.Job{ID: f.jobID, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storetest.For(st).CreateWorkOrder(f.system, core.WorkOrder{ID: f.jobID, JobID: f.jobID, TaskID: task.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+		t.Fatal(err)
+	}
+	f.cfg = &config.Config{Workspace: "alpha", Repos: []config.Repo{{Name: "app", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP, Timeout: time.Hour}}}}
+	return f
+}
+
+func (f *lateSubmissionFixture) actor(connection store.IssuedCompanionConnection) context.Context {
+	return store.WithActor(f.opCtx, core.CompanionActor(connection.ID, f.operator, ""))
+}
+
+func (f *lateSubmissionFixture) claim(t *testing.T, companionID, token string) core.WorkOrder {
+	t.Helper()
+	order, err := storetest.For(f.st).ClaimWorkOrder(f.system, f.jobID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(f.operator), OwnerUserID: f.operator, CompanionID: companionID,
+		SessionID: f.session, ClientToken: token, Lease: time.Hour, ExecutionTimeout: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return order
+}
+
+func (f *lateSubmissionFixture) service(st store.Backend) *Service {
+	dispatcher := dispatch.New(f.st, f.cfg, nil)
+	dispatcher.DisableMemoryQueueForTest()
+	service := &Service{Store: st, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return f.cfg, nil },
+		SubmissionChangedPaths: func(context.Context, *config.Config, core.Task) ([]string, error) {
+			return []string{"internal/change.go"}, nil
+		}}
+	prepareSubmissionTest(service)
+	return service
+}
+
+func (f *lateSubmissionFixture) events(t *testing.T) int {
+	t.Helper()
+	order, err := f.st.GetWorkOrder(f.system, f.jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := f.st.ListEvents(f.system, order.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(events)
+}
+
+// TestLateSubmissionReplayAnswersOnlyItsHolder proves the fourth review's
+// fix (component-mcp-protocol v48 invariant 8): a submit_for_review admitted
+// for one connection pauses before the task lock while another connection
+// of the same owner reclaims the order under the same session and submits
+// the same head. The paused caller is refused with neither receipt nor
+// governance data, a person and the first connection are refused on replay
+// too, and the matching caller replays the recorded result with no new
+// writes.
+func TestLateSubmissionReplayAnswersOnlyItsHolder(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	firstCtx, secondCtx := f.actor(f.first), f.actor(f.second)
+	plain := f.service(f.st)
+	head := submissionTestHead(plain)
+	admitted := f.claim(t, f.first.ID, "first-token")
+	var replacement map[string]any
+	paused := &pauseBeforeTaskLock{Backend: f.st, pause: func() {
+		if _, err := storetest.ReleaseWorkerClaim(firstCtx, f.st, f.jobID, "", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "replaced", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := storetest.RecoverWorkOrder(f.system, f.st, f.jobID, "recover-"+f.jobID, time.Hour); err != nil {
+			t.Error(err)
+			return
+		}
+		f.claim(t, f.second.ID, "second-token")
+		var err error
+		if replacement, err = plain.SubmitForReviewWithReviewSeats(secondCtx, f.jobID, f.session, head, nil, nil); err != nil {
+			t.Errorf("the replacement's submission: %v", err)
+		}
+	}}
+	late := f.service(paused)
+	result, err := late.SubmitForReviewWithReviewSeats(firstCtx, f.jobID, f.session, head, nil, nil)
+	if !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("the paused caller: result=%v err=%v, want no receipt and ErrWorkOrderClaimUnauthorized", result, err)
+	}
+	if replacement == nil {
+		t.Fatal("the replacement recorded no submission")
+	}
+	before := f.events(t)
+	for name, ctx := range map[string]context.Context{"the first connection": firstCtx, "the owning person": f.opCtx} {
+		if result, err := plain.SubmitForReviewWithReviewSeats(ctx, f.jobID, f.session, head, nil, nil); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+			t.Fatalf("%s replaying the replacement's submission: result=%v err=%v", name, result, err)
+		}
+	}
+	replay, err := plain.SubmitForReviewWithReviewSeats(secondCtx, f.jobID, f.session, head, nil, nil)
+	if err != nil || replay["replayed"] != true {
+		t.Fatalf("the matching caller's replay = %v err=%v", replay, err)
+	}
+	if after := f.events(t); after != before {
+		t.Fatalf("refused calls and the replay wrote %d events", after-before)
+	}
+}
+
+// swapHolderView serves the order to the first reads unchanged and, from
+// read swapAfter on, as reclaimed by another connection with a new attempt.
+type swapHolderView struct {
+	store.Backend
+	id          string
+	companionID string
+	mu          sync.Mutex
+	reads       int
+	swapAfter   int
+}
+
+func (s *swapHolderView) GetWorkOrder(ctx context.Context, id string) (core.WorkOrder, error) {
+	order, err := s.Backend.GetWorkOrder(ctx, id)
+	if err != nil || id != s.id {
+		return order, err
+	}
+	s.mu.Lock()
+	s.reads++
+	swapped := s.reads > s.swapAfter
+	s.mu.Unlock()
+	if swapped {
+		order.CompanionID, order.AttemptID = s.companionID, "attempt-replacement"
+	}
+	return order, nil
+}
+
+// TestAwaitReviewAnswersOnlyTheCurrentHolder proves that await_review judges
+// the caller again before it answers (component-mcp-protocol v48 invariant
+// 8): when the holder changes during the wait, the earlier caller gets
+// neither the review result nor the pending seat progress, and the matching
+// caller gets both.
+func TestAwaitReviewAnswersOnlyTheCurrentHolder(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	firstCtx, secondCtx := f.actor(f.first), f.actor(f.second)
+	order := f.claim(t, f.first.ID, "await-token")
+	view := func(swapAfter int) *Service {
+		return &Service{Store: &swapHolderView{Backend: f.st, id: f.jobID, companionID: f.second.ID, swapAfter: swapAfter}}
+	}
+	// Timeout: no result, so the answer is the pending progress.
+	if result, err := view(1).AwaitReview(firstCtx, f.jobID, f.session, 50*time.Millisecond); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("pending progress after a holder change: result=%v err=%v", result, err)
+	}
+	if result, err := view(0).AwaitReview(secondCtx, f.jobID, f.session, 50*time.Millisecond); err != nil || result["status"] != "pending" {
+		t.Fatalf("the matching caller's pending progress = %v err=%v", result, err)
+	}
+	// Result notice: a review result is recorded after the claim.
+	if err := f.st.AppendEvent(f.system, core.Event{TaskID: order.TaskID, Kind: "review.completed", Payload: core.JSONPayload(map[string]any{"verdict": "approve"})}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := view(1).AwaitReview(firstCtx, f.jobID, f.session, time.Second); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("a review result after a holder change: result=%v err=%v", result, err)
+	}
+	if result, err := view(0).AwaitReview(secondCtx, f.jobID, f.session, time.Second); err != nil || result["verdict"] != "approve" {
+		t.Fatalf("the matching caller's review result = %v err=%v", result, err)
+	}
+	// The unchanged holder still receives the result.
+	if result, err := (&Service{Store: f.st}).AwaitReview(firstCtx, f.jobID, f.session, time.Second); err != nil || result["verdict"] != "approve" {
+		t.Fatalf("the unchanged holder's review result = %v err=%v", result, err)
 	}
 }

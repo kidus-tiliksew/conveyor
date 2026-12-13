@@ -603,7 +603,7 @@ func TestMCPCompanionLateClaimCalls(t *testing.T) {
 					return
 				}
 				replacement = claimed
-				holder := store.WithTranscriptClaim(store.WithActor(ctx, core.CompanionActor(secondID, ownerUser, "")), store.TranscriptClaim{WorkOrderID: claimed.ID, SessionID: claimed.SessionID, ClaimantID: claimed.ClaimantID})
+				holder := store.WithClaimBinding(store.WithActor(ctx, core.CompanionActor(secondID, ownerUser, "")), store.ClaimBinding{WorkOrderID: claimed.ID, SessionID: claimed.SessionID, ClaimantID: claimed.ClaimantID})
 				if err := h.st.UpsertTranscript(holder, kept); err != nil {
 					t.Error(err)
 				}
@@ -626,6 +626,84 @@ func TestMCPCompanionLateClaimCalls(t *testing.T) {
 			h.mcpOK(second, tool, args(after))
 			h.mcpOK(h.operator(), tool, args(h.claim(ownerUser, "", "own-session")))
 		})
+	}
+}
+
+// mcpPauseBeforeTaskLock runs pause once, right before the work-order
+// service takes the task side-effect lock: after submit_for_review's first
+// admission and before its admission and replay inside the lock.
+type mcpPauseBeforeTaskLock struct {
+	store.Backend
+	once  sync.Once
+	pause func()
+}
+
+func (s *mcpPauseBeforeTaskLock) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
+	s.once.Do(s.pause)
+	return s.Backend.WithTaskSideEffectLock(ctx, taskID, fn)
+}
+
+// TestMCPCompanionLateSubmissionReplay proves the fourth review's fix over
+// /mcp (component-mcp-protocol v48 invariant 8): submit_for_review admitted
+// for one connection pauses before the task lock while another connection
+// of the same owner reclaims the order under the same session and submits
+// the same head. The paused caller is refused and receives no receipt or
+// governance data, and the matching caller replays the recorded result
+// without new writes.
+func TestMCPCompanionLateSubmissionReplay(t *testing.T) {
+	h := newMCPForumHarness(t)
+	ownerUser := h.users[core.WorkspaceRoleOperator]
+	secondConnection, second := h.createCompanion(h.operator(), "alpha", `{"name":"Second","capabilities":["forum_participate","claim_work"],"allowed_stages":["implement"]}`)
+	secondID := secondConnection["id"].(string)
+	service := h.server.WorkOrders
+	ctx := store.WithWorkspace(h.system, "alpha")
+	const head = "0123456789abcdef0123456789abcdef01234567"
+	admitted := h.claim(ownerUser, h.companionID, "submit-session")
+	args := map[string]any{"workspace_id": "alpha", "work_order_id": admitted.ID, "session_id": admitted.SessionID, "head_sha": head}
+	service.Store = &mcpPauseBeforeTaskLock{Backend: h.st, pause: func() {
+		if _, err := storetest.ReleaseWorkerClaim(ctx, h.st, admitted.ID, "", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "replaced", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := storetest.RecoverWorkOrder(ctx, h.st, admitted.ID, "recover-"+admitted.ID, time.Hour); err != nil {
+			t.Error(err)
+			return
+		}
+		claimed, err := storetest.For(h.st).ClaimWorkOrder(ctx, admitted.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(ownerUser), OwnerUserID: ownerUser, CompanionID: secondID,
+			SessionID: admitted.SessionID, ClientToken: "replacement-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		// The replacement submits the same head and its handoff advances the
+		// stage, as a recorded submission does.
+		claimed.State, claimed.HeadSHA = core.WorkOrderSubmitted, head
+		if _, err := taskops.ExecuteWorkOrder(ctx, h.st, claimed.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+			return h.st.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: claimed, EndedAt: time.Now().UTC()})
+		}); err != nil {
+			t.Error(err)
+			return
+		}
+		if err := h.st.AppendEvent(ctx, core.Event{TaskID: claimed.TaskID, Kind: "task.state_changed", Payload: core.JSONPayload(map[string]any{"from": core.TaskRunning, "to": core.TaskQueued, "command": core.TaskStageAdvance})}); err != nil {
+			t.Error(err)
+		}
+	}}
+	answer := h.mcpCall(h.companion, "submit_for_review", args)
+	service.Store = h.st
+	if !answer.isError || !strings.Contains(answer.text, store.ErrWorkOrderClaimUnauthorized.Error()) || strings.Contains(answer.raw, "replayed") || strings.Contains(answer.raw, "governance") {
+		t.Fatalf("the paused caller: isError=%v text=%q raw=%s", answer.isError, answer.text, answer.raw)
+	}
+	events, err := h.st.ListEvents(ctx, admitted.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay := h.mcpOK(second, "submit_for_review", args)
+	if replay["replayed"] != true {
+		t.Fatalf("the matching caller's replay = %v", replay)
+	}
+	after, err := h.st.ListEvents(ctx, admitted.TaskID)
+	if err != nil || len(after) != len(events) {
+		t.Fatalf("the replay wrote events: %d → %d err=%v", len(events), len(after), err)
 	}
 }
 

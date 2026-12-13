@@ -201,14 +201,17 @@ func (m *volatileMemory) companionPolicyLocked(ctx context.Context) memoryCompan
 }
 
 // ClaimWorkOrderCommand runs the memory claim with the volatile Companion
-// check under the same mutex hold that accepts the claim.
+// check under the same mutex hold that accepts the claim, inside the task's
+// side-effect lock as the base memory claim takes it.
 func (m *volatileMemory) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskops.TaskLease, id string, claim core.WorkOrderClaim) (core.WorkOrder, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.WorkOrder{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.claimWorkOrderLocked(ctx, lifecycleLease, id, claim, m.companionPolicyLocked(ctx))
+	return m.claimUnderTaskLock(ctx, id, func(locked context.Context) (core.WorkOrder, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.claimWorkOrderLocked(locked, lifecycleLease, id, claim, m.companionPolicyLocked(locked))
+	})
 }
 
 // RenewWorkerClaimCommand runs the memory renewal with the volatile

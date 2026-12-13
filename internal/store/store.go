@@ -854,11 +854,53 @@ func workspaceOrDefault(ctx context.Context, fallback string) string {
 
 func (m *memory) WithTaskSideEffectLock(ctx context.Context, taskID string, fn func(context.Context) error) error {
 	workspace, _ := WorkspaceFromContext(ctx)
+	return m.withTaskSideEffectLock(ctx, workspace, taskID, fn)
+}
+
+// memoryTaskLockOwner marks, in a callback context, that this store holds
+// the side-effect lock of one workspace and task.
+type memoryTaskLockOwner struct {
+	store     *memory
+	workspace string
+	task      string
+}
+
+type memoryTaskLockOwnerKey struct{}
+
+// withTaskSideEffectLock takes the workspace and task side-effect lock and
+// marks the callback context as its owner, so a synchronous nested call with
+// that context reuses the lock and only the outer owner unlocks, as the SQL
+// stores' task-operation locks do. Ownership names this store, workspace,
+// and task only and never leaves the callback. A caller never waits for
+// this lock while it holds m.mu.
+func (m *memory) withTaskSideEffectLock(ctx context.Context, workspace, taskID string, fn func(context.Context) error) error {
+	owner := memoryTaskLockOwner{store: m, workspace: workspace, task: taskID}
+	for held, _ := ctx.Value(memoryTaskLockOwnerKey{}).([]memoryTaskLockOwner); len(held) > 0; held = held[1:] {
+		if held[0] == owner {
+			return fn(ctx)
+		}
+	}
 	value, _ := m.taskLocks.LoadOrStore("task/"+workspace+"/"+taskID, &sync.Mutex{})
 	lock := value.(*sync.Mutex)
 	lock.Lock()
 	defer lock.Unlock()
-	return fn(ctx)
+	held, _ := ctx.Value(memoryTaskLockOwnerKey{}).([]memoryTaskLockOwner)
+	owned := append(append([]memoryTaskLockOwner{}, held...), owner)
+	return fn(context.WithValue(ctx, memoryTaskLockOwnerKey{}, owned))
+}
+
+// claimBindingRefusalLocked applies a present claim binding to a memory
+// write that targets taskID and, when it names one, jobID, under m.mu.
+func (m *memory) claimBindingRefusalLocked(ctx context.Context, taskID, jobID string) error {
+	binding, bound := ClaimBindingFromContext(ctx)
+	if !bound {
+		return nil
+	}
+	current, ok := m.workOrders[binding.WorkOrderID]
+	if !ok {
+		return fmt.Errorf("work order %s: %w", binding.WorkOrderID, ErrNotFound)
+	}
+	return ClaimBindingTargetRefusal(ctx, binding, current, taskID, jobID)
 }
 
 func (m *memory) AppendEvent(ctx context.Context, event core.Event) error {
@@ -869,6 +911,9 @@ func (m *memory) AppendEvent(ctx context.Context, event core.Event) error {
 	defer m.mu.Unlock()
 	if _, ok := m.tasks[event.TaskID]; !ok {
 		return fmt.Errorf("task %s not found", event.TaskID)
+	}
+	if err := m.claimBindingRefusalLocked(ctx, event.TaskID, event.JobID); err != nil {
+		return err
 	}
 	if event.JobID != "" {
 		job, _, ok := m.findJobLocked(event.JobID)
@@ -1013,39 +1058,63 @@ func (m *memory) ListActivityMarkersForTasks(ctx context.Context, taskIDs []stri
 	return result, nil
 }
 
-// TranscriptClaim names the claim a self-reported transcript belongs to.
-// UploadTranscript binds it to the write through WithTranscriptClaim, and
-// every backend's UpsertTranscript checks the named order, its job, session,
-// claimant, and caller under the same lock or transaction that writes the
-// transcript pointer and its event. A late upload from a caller that no
-// longer holds the claim then never replaces the pointer a replacement
-// holder wrote for the same job (component-mcp-protocol v48 invariant 8).
-type TranscriptClaim struct {
+// ClaimBinding names the claim a claim tool acts under: the order, its
+// session, and its run:<owner> claimant. The work-order service binds it to
+// the context of each claim act after it judged the caller
+// (claimBoundOrder), and every backend checks a present binding on the
+// order it reads under the same mutex, row lock, or task lock as the write
+// or replay read it guards (component-mcp-protocol v48 invariant 8). The
+// caller's connection comes from the context actor, never from the binding.
+// A read or write with no binding follows its old path exactly.
+type ClaimBinding struct {
 	WorkOrderID string
 	SessionID   string
 	ClaimantID  string
 }
 
-type transcriptClaimKey struct{}
+type claimBindingKey struct{}
 
-// WithTranscriptClaim binds UpsertTranscript calls made with the returned
-// context to claim. A transcript write without a bound claim is unchanged.
-func WithTranscriptClaim(ctx context.Context, claim TranscriptClaim) context.Context {
-	return context.WithValue(ctx, transcriptClaimKey{}, claim)
+// WithClaimBinding binds the claim acts made with the returned context to
+// binding.
+func WithClaimBinding(ctx context.Context, binding ClaimBinding) context.Context {
+	return context.WithValue(ctx, claimBindingKey{}, binding)
 }
 
-// TranscriptClaimFromContext returns the claim WithTranscriptClaim bound.
-func TranscriptClaimFromContext(ctx context.Context) (TranscriptClaim, bool) {
-	claim, ok := ctx.Value(transcriptClaimKey{}).(TranscriptClaim)
-	return claim, ok
+// ClaimBindingFromContext returns the binding WithClaimBinding set.
+func ClaimBindingFromContext(ctx context.Context) (ClaimBinding, bool) {
+	binding, ok := ctx.Value(claimBindingKey{}).(ClaimBinding)
+	return binding, ok
+}
+
+// ClaimBindingRefusal is the shared store check of a bound claim act: the
+// order read under the backend's lock must be the bound order with the
+// bound session and claimant, and the caller in ctx must satisfy its claim
+// attribution (ClaimCallerRefusal).
+func ClaimBindingRefusal(ctx context.Context, binding ClaimBinding, current core.WorkOrder) error {
+	if binding.SessionID == "" || current.ID != binding.WorkOrderID || current.SessionID != binding.SessionID || current.ClaimantID != binding.ClaimantID {
+		return ErrWorkOrderClaimUnauthorized
+	}
+	return ClaimCallerRefusal(ctx, current)
+}
+
+// ClaimBindingTargetRefusal is ClaimBindingRefusal for a write that names a
+// task and, optionally, a job: the write must target the bound order's task
+// and, when it names a job, the order's job.
+func ClaimBindingTargetRefusal(ctx context.Context, binding ClaimBinding, current core.WorkOrder, taskID, jobID string) error {
+	if err := ClaimBindingRefusal(ctx, binding, current); err != nil {
+		return err
+	}
+	if taskID != current.TaskID || (jobID != "" && jobID != current.JobID) {
+		return ErrWorkOrderClaimUnauthorized
+	}
+	return nil
 }
 
 // TranscriptClaimRefusal judges a claim-bound transcript write for job jobID
 // against current, the order the backend read under its lock or transaction.
-// The order must be the named one, own the job, be claimed with a live lease
-// or submitted, and keep the claim's session and claimant, and the caller
-// must satisfy the order's claim binding (ClaimCallerRefusal).
-func TranscriptClaimRefusal(ctx context.Context, claim TranscriptClaim, jobID string, current core.WorkOrder, now time.Time) error {
+// Beyond the shared binding check, the order must own the job and be claimed
+// with a live lease or submitted.
+func TranscriptClaimRefusal(ctx context.Context, claim ClaimBinding, jobID string, current core.WorkOrder, now time.Time) error {
 	switch current.State {
 	case core.WorkOrderTimedOut:
 		return ErrWorkOrderTimedOut
@@ -1061,10 +1130,10 @@ func TranscriptClaimRefusal(ctx context.Context, claim TranscriptClaim, jobID st
 	default:
 		return Refusef("work order %s is not claimed", claim.WorkOrderID)
 	}
-	if current.ID != claim.WorkOrderID || current.JobID != jobID || claim.SessionID == "" || current.SessionID != claim.SessionID || current.ClaimantID != claim.ClaimantID {
+	if current.JobID != jobID {
 		return ErrWorkOrderClaimUnauthorized
 	}
-	return ClaimCallerRefusal(ctx, current)
+	return ClaimBindingRefusal(ctx, claim, current)
 }
 
 func (m *memory) UpsertTranscript(ctx context.Context, transcript core.Transcript) error {
@@ -1077,7 +1146,7 @@ func (m *memory) UpsertTranscript(ctx context.Context, transcript core.Transcrip
 	if !ok {
 		return fmt.Errorf("job %s not found", transcript.JobID)
 	}
-	if claim, bound := TranscriptClaimFromContext(ctx); bound {
+	if claim, bound := ClaimBindingFromContext(ctx); bound {
 		current, found := m.workOrders[claim.WorkOrderID]
 		if !found {
 			return fmt.Errorf("work order %s: %w", claim.WorkOrderID, ErrNotFound)

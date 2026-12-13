@@ -2137,7 +2137,13 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *d
 		// order locked here, so a call admitted for a claim that was released and
 		// reclaimed under the same owner and session before this lock never writes
 		// the replacement claim (component-mcp-protocol v48 invariant 8).
-		if updateRequiresClaim(order.State, current.State) {
+		// A bound claim act (progress, usage) is judged in every state, the
+		// submitted state included, where updateRequiresClaim is false.
+		if binding, bound := store.ClaimBindingFromContext(ctx); bound {
+			if err := store.ClaimBindingRefusal(ctx, binding, current); err != nil {
+				return err
+			}
+		} else if updateRequiresClaim(order.State, current.State) {
 			if err := store.ClaimCallerRefusal(ctx, current); err != nil {
 				return err
 			}

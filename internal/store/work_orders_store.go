@@ -2015,9 +2015,37 @@ func (m *memory) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease tasko
 	if _, err := RequireActor(ctx); err != nil {
 		return core.WorkOrder{}, err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.claimWorkOrderLocked(ctx, lifecycleLease, id, claim, refuseMemoryCompanionClaim)
+	return m.claimUnderTaskLock(ctx, id, func(locked context.Context) (core.WorkOrder, error) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.claimWorkOrderLocked(locked, lifecycleLease, id, claim, refuseMemoryCompanionClaim)
+	})
+}
+
+// claimUnderTaskLock serializes a memory claim with the task's side-effect
+// lock, as PostgreSQL lockWorkOrderTaskTx and SingleStore orderTx → taskTx
+// do, so a reclaim never interleaves with plan or implementation submission
+// work done under that lock (component-mcp-protocol v48 invariant 8). It
+// resolves the task ID under a read hold it releases first, takes the
+// workspace and task lock before m.mu, and runs claim, which takes m.mu and
+// re-reads and validates the order and task. It never waits for the task
+// lock while it holds m.mu, and a context that already owns the lock reuses
+// it.
+func (m *memory) claimUnderTaskLock(ctx context.Context, id string, claim func(context.Context) (core.WorkOrder, error)) (core.WorkOrder, error) {
+	m.mu.RLock()
+	order, ok := m.workOrders[id]
+	m.mu.RUnlock()
+	if !ok {
+		return core.WorkOrder{}, fmt.Errorf("work order %s: %w", id, ErrNotFound)
+	}
+	workspace, _ := WorkspaceFromContext(ctx)
+	var result core.WorkOrder
+	err := m.withTaskSideEffectLock(ctx, workspace, order.TaskID, func(locked context.Context) error {
+		var claimErr error
+		result, claimErr = claim(locked)
+		return claimErr
+	})
+	return result, err
 }
 
 // claimWorkOrderLocked is the memory claim under m.mu. A Companion claim
@@ -2495,7 +2523,13 @@ func (m *memory) updateWorkOrderSubmissionLocked(ctx context.Context, lease task
 	// order locked here, so a call admitted for a claim that was released and
 	// reclaimed under the same owner and session before this lock never writes
 	// the replacement claim (component-mcp-protocol v48 invariant 8).
-	if updateRequiresClaim(order.State, current.State) {
+	// A bound claim act (progress, usage) is judged in every state, the
+	// submitted state included, where updateRequiresClaim is false.
+	if binding, bound := ClaimBindingFromContext(ctx); bound {
+		if err := ClaimBindingRefusal(ctx, binding, current); err != nil {
+			return err
+		}
+	} else if updateRequiresClaim(order.State, current.State) {
 		if err := ClaimCallerRefusal(ctx, current); err != nil {
 			return err
 		}

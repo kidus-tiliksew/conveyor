@@ -28,7 +28,7 @@ func (s *Store) UpsertTranscript(ctx context.Context, t core.Transcript) error {
 		// A claim-bound upload is judged against the order read under the
 		// task lock, before the pointer write and its event
 		// (component-mcp-protocol v48 invariant 8).
-		if claim, bound := store.TranscriptClaimFromContext(ctx); bound {
+		if claim, bound := store.ClaimBindingFromContext(ctx); bound {
 			current, err := getOrderRowColumns(ctx, tx, activityWorkOrderColumns, claim.WorkOrderID)
 			if err != nil {
 				return err
@@ -194,16 +194,49 @@ func (s *Store) CreateArtifact(ctx context.Context, a core.Artifact, content []b
 	if err != nil {
 		return core.Artifact{}, err
 	}
-	err = s.withTx(ctx, func(tx *sql.Tx) error {
+	write := func(tx *sql.Tx) error {
 		if err := insertArtifactTx(ctx, tx, a, content); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, `SELECT name,content_type,size_bytes,created_at FROM artifacts WHERE workspace_id=? AND id=?`, a.Workspace, a.ID).Scan(&a.Name, &a.ContentType, &a.SizeBytes, &a.CreatedAt)
-	})
+	}
+	if _, bound := store.ClaimBindingFromContext(ctx); bound {
+		// A bound claim act writes its artifact only for the order it was
+		// judged for, checked under the task lock in the write's
+		// transaction (component-mcp-protocol v48 invariant 8).
+		if a.TaskID == "" {
+			return core.Artifact{}, store.ErrWorkOrderClaimUnauthorized
+		}
+		err = s.taskTx(ctx, a.TaskID, func(tx *sql.Tx) error {
+			if err := claimBindingRefusalTx(ctx, tx, a.TaskID, ""); err != nil {
+				return err
+			}
+			return write(tx)
+		})
+	} else {
+		err = s.withTx(ctx, write)
+	}
 	if err != nil {
 		return core.Artifact{}, err
 	}
 	return a, nil
+}
+
+// claimBindingRefusalTx applies a present claim binding to a write in tx,
+// which holds the task lock: it reads the bound order in tx and judges it
+// with store.ClaimBindingTargetRefusal against the write's task and job
+// (component-mcp-protocol v48 invariant 8). A write with no binding does
+// nothing here.
+func claimBindingRefusalTx(ctx context.Context, tx *sql.Tx, taskID, jobID string) error {
+	binding, bound := store.ClaimBindingFromContext(ctx)
+	if !bound {
+		return nil
+	}
+	current, err := getOrderRowColumns(ctx, tx, activityWorkOrderColumns, binding.WorkOrderID)
+	if err != nil {
+		return err
+	}
+	return store.ClaimBindingTargetRefusal(ctx, binding, current, taskID, jobID)
 }
 func (s *Store) GetArtifact(ctx context.Context, id string) (core.Artifact, []byte, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "GetArtifact")

@@ -22,6 +22,14 @@ func (s *Store) CreateArtifact(ctx context.Context, artifact core.Artifact, cont
 	}
 	var result core.Artifact
 	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// A bound claim act writes its artifact only for the order it was
+		// judged for, checked on the locked order row
+		// (component-mcp-protocol v48 invariant 8).
+		if _, bound := store.ClaimBindingFromContext(ctx); bound {
+			if err := claimBindingRefusalTx(ctx, tx, artifact.TaskID, ""); err != nil {
+				return err
+			}
+		}
 		var err error
 		result, err = s.createArtifactTx(ctx, tx, artifact, content)
 		return err
