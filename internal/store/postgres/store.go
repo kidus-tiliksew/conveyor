@@ -578,14 +578,20 @@ func (s *Store) AppendEvent(ctx context.Context, event core.Event) error {
 }
 
 // claimBindingRefusalTx applies a present claim binding to a write in tx: it
-// locks the bound order row FOR UPDATE, before the write takes any row lock
-// of its own, and judges it with store.ClaimBindingTargetRefusal against the
-// write's task and job (component-mcp-protocol v48 invariant 8). A write with
-// no binding does nothing here.
+// takes the write's task-operation lock and then locks the bound order row
+// FOR UPDATE, before the write takes any row lock of its own, and judges it
+// with store.ClaimBindingTargetRefusal against the write's task and job
+// (component-mcp-protocol v48 invariant 8). The task-operation lock comes
+// first, in the order task cancellation and every work-order command use, so
+// a bound write never holds an order row while it waits for a task row
+// (lockTaskOperationTx). A write with no binding does nothing here.
 func claimBindingRefusalTx(ctx context.Context, tx pgx.Tx, taskID, jobID string) error {
 	binding, bound := store.ClaimBindingFromContext(ctx)
 	if !bound {
 		return nil
+	}
+	if err := lockTaskOperationTx(ctx, tx, workspace(ctx), taskID); err != nil {
+		return err
 	}
 	current, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), binding.WorkOrderID))
 	if err != nil {
@@ -1011,6 +1017,11 @@ func (s *Store) UpsertTranscript(ctx context.Context, transcript core.Transcript
 		// before the pointer write and its event (component-mcp-protocol v48
 		// invariant 8).
 		if claim, bound := store.ClaimBindingFromContext(ctx); bound {
+			// The task-operation lock comes before the order row lock, as
+			// in claimBindingRefusalTx.
+			if err := lockTaskOperationTx(ctx, tx, workspace(ctx), job.TaskID); err != nil {
+				return err
+			}
 			current, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), claim.WorkOrderID))
 			if err != nil {
 				return notFound(err, "work order %s", claim.WorkOrderID)

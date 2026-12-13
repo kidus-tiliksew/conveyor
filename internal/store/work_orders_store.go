@@ -2041,6 +2041,11 @@ func (m *memory) claimUnderTaskLock(ctx context.Context, id string, claim func(c
 	workspace, _ := WorkspaceFromContext(ctx)
 	var result core.WorkOrder
 	err := m.withTaskSideEffectLock(ctx, workspace, order.TaskID, func(locked context.Context) error {
+		// A request cancelled while it waited for the lock claims nothing,
+		// as a SQL claim whose context ends while it waits is rolled back.
+		if ctxErr := locked.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		var claimErr error
 		result, claimErr = claim(locked)
 		return claimErr

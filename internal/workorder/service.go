@@ -1589,7 +1589,7 @@ func artifactReferences(workOrderID string, artifacts []core.Artifact) []Artifac
 const maxProgressBytes = 4000
 
 func (s *Service) Progress(ctx context.Context, id, session, message string) (core.WorkOrder, error) {
-	order, bound, err := s.claimBoundOrder(ctx, id, session, claimObserved)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -1639,7 +1639,7 @@ func (s *Service) UsageWithRateLimit(ctx context.Context, id, session string, to
 // cost: the order and job keep any historical cost unchanged, and new events
 // omit it (req-usage-telemetry REQ-2; DEC-1).
 func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, tokensIn, tokensOut int64, rateLimit *core.RateLimitStatus) (core.WorkOrder, error) {
-	order, bound, err := s.claimBoundOrder(ctx, id, session, claimObserved)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -1695,7 +1695,7 @@ func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, to
 }
 
 func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript string) (core.Artifact, error) {
-	order, bound, err := s.claimBoundOrder(ctx, id, session, claimObserved)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 	if err != nil {
 		return core.Artifact{}, err
 	}
@@ -1709,7 +1709,13 @@ func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript 
 	content := []byte(clean)
 	sum := sha256.Sum256(content)
 	artifactID := fmt.Sprintf("%x", sum)
-	task, _ := s.Store.GetTask(ctx, order.TaskID)
+	// A task lookup failure is returned as it is: the bound artifact write
+	// would otherwise judge an empty task and answer a claim refusal to the
+	// caller that still holds the claim.
+	task, err := s.Store.GetTask(ctx, order.TaskID)
+	if err != nil {
+		return core.Artifact{}, err
+	}
 	// The artifact, the transcript pointer, and the event each carry the
 	// claim binding, so a caller that lost the claim after this check writes
 	// none of them (component-mcp-protocol v48 invariant 8).
@@ -1872,7 +1878,7 @@ func (s *Service) AwaitReview(ctx context.Context, id, session string, wait time
 	// authorized holder discards the stale answer and evaluates again within
 	// the original time limit.
 	current := func() (core.WorkOrder, bool, error) {
-		latest, _, recheckErr := s.claimBoundOrder(ctx, id, session, claimObserved)
+		latest, _, recheckErr := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 		if recheckErr != nil {
 			return core.WorkOrder{}, false, recheckErr
 		}
@@ -1904,16 +1910,29 @@ func (s *Service) AwaitReview(ctx context.Context, id, session string, wait time
 			if recheckErr != nil {
 				return nil, recheckErr
 			}
-			if same {
-				return progress, nil
+			// The time limit is spent: answer for the current attempt, and
+			// judge the caller again after each answer is read, so a holder
+			// change during that read refuses it.
+			for !same {
+				order = latest
+				answer, answerErr := s.latestReviewResult(ctx, order.TaskID, order.UpdatedAt)
+				if answerErr != nil && answerErr.Error() != "review pending" {
+					return nil, answerErr
+				}
+				if answerErr != nil {
+					if answer, answerErr = s.pendingReviewProgress(ctx, order.TaskID); answerErr != nil {
+						return nil, answerErr
+					}
+				}
+				if latest, same, recheckErr = current(); recheckErr != nil {
+					return nil, recheckErr
+				}
+				progress = answer
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 			}
-			// The time limit is spent: answer once for the current attempt.
-			if result, resultErr := s.latestReviewResult(ctx, latest.TaskID, latest.UpdatedAt); resultErr == nil {
-				return result, nil
-			} else if resultErr.Error() != "review pending" {
-				return nil, resultErr
-			}
-			return s.pendingReviewProgress(ctx, latest.TaskID)
+			return progress, nil
 		case <-subscription.C():
 		}
 	}
@@ -2008,7 +2027,7 @@ func (s *Service) authorizedForAwait(ctx context.Context, id, session string) (c
 }
 
 func (s *Service) authorizedForObservation(ctx context.Context, id, session string) (core.WorkOrder, error) {
-	order, _, err := s.claimBoundOrder(ctx, id, session, claimObserved)
+	order, _, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 	return order, err
 }
 
@@ -2026,23 +2045,50 @@ func (s *Service) authorized(ctx context.Context, id, session string) (core.Work
 
 // claimMode is how claimBoundOrder reads and judges the caller's order: the
 // snapshot selection, the row check, and, for the claim commands, the
-// caller's own run:<owner> claimant that the binding names.
+// caller's own run:<owner> claimant that the binding names. An ownClaim mode
+// is an "own claim" tool's read: it compares the row's claimant with the
+// caller's credential-derived run:<owner> (WithCallerClaimant) and binds
+// that caller claimant, never the row's.
 type claimMode struct {
 	snapshotFree bool
+	ownClaim     bool
 	claimant     string
 	check        func(ctx context.Context, order core.WorkOrder, id, session string) error
 }
 
 var (
 	// claimClaimed admits only a claimed order with a live lease.
-	claimClaimed = claimMode{check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+	claimClaimed = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
 		return authorizedSession(ctx, order, id, session, false)
 	}}
-	// claimObserved also admits the submitted order its own session holds.
+	// claimOwnObserved also admits the submitted order its own session and
+	// claimant hold.
+	claimOwnObserved = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		return authorizedSession(ctx, order, id, session, true)
+	}}
+	// claimObserved is get_work_order's observation rule: it compares the
+	// session on a claimed or submitted order, and the claim attribution,
+	// but not the claimant (component-mcp-protocol v48 invariant 8).
 	claimObserved = claimMode{check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
 		return authorizedSession(ctx, order, id, session, true)
 	}}
 )
+
+type callerClaimantKey struct{}
+
+// WithCallerClaimant names the caller's credential-derived run:<owner>
+// claimant for the own-claim reads that follow: a person's credential owner,
+// or a Companion connection's owning operator (component-mcp-protocol v48
+// invariant 8; component-work-orders invariant 9). A read with no named
+// claimant keeps its old behavior.
+func WithCallerClaimant(ctx context.Context, claimant string) context.Context {
+	return context.WithValue(ctx, callerClaimantKey{}, claimant)
+}
+
+func callerClaimant(ctx context.Context) (string, bool) {
+	claimant, ok := ctx.Value(callerClaimantKey{}).(string)
+	return claimant, ok && claimant != ""
+}
 
 // claimBoundOrder is the single Service read of the caller's order for the
 // claim tools (component-mcp-protocol v48 invariant 8). It reads the order
@@ -2059,6 +2105,14 @@ func (s *Service) claimBoundOrder(ctx context.Context, id, session string, mode 
 	if err != nil {
 		return core.WorkOrder{}, ctx, err
 	}
+	// An own-claim read compares the row's claimant with the caller's, a
+	// value the row cannot supply, before any other check of a row that
+	// holds the caller's session, so a different person's claim under the
+	// same session never answers (component-mcp-protocol v48 invariant 8).
+	expected, known := callerClaimant(ctx)
+	if mode.ownClaim && known && session != "" && order.SessionID == session && order.ClaimantID != expected {
+		return core.WorkOrder{}, ctx, store.ErrWorkOrderClaimUnauthorized
+	}
 	if mode.check != nil {
 		if err = mode.check(ctx, order, id, session); err != nil {
 			return core.WorkOrder{}, ctx, err
@@ -2067,6 +2121,8 @@ func (s *Service) claimBoundOrder(ctx context.Context, id, session string, mode 
 	claimant := order.ClaimantID
 	if mode.claimant != "" {
 		claimant = mode.claimant
+	} else if mode.ownClaim && known {
+		claimant = expected
 	}
 	return order, store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: order.ID, SessionID: session, ClaimantID: claimant}), nil
 }

@@ -84,7 +84,7 @@ func (s *Service) admitSubmission(ctx context.Context, id, session, headSHA stri
 // caller at its recorded head as a replay, and every other order as a
 // claimed one.
 func claimSubmission(headSHA string) claimMode {
-	return claimMode{check: func(ctx context.Context, current core.WorkOrder, id, session string) error {
+	return claimMode{ownClaim: true, check: func(ctx context.Context, current core.WorkOrder, id, session string) error {
 		if current.State != core.WorkOrderSubmitted || current.Stage != core.StageImplement {
 			return authorizedSession(ctx, current, id, session, false)
 		}

@@ -226,3 +226,109 @@ func (s *Service) Get(id string) int { return s.claimBoundOrder(id) }
 		t.Fatalf("the shared read alone reported %v", sites)
 	}
 }
+
+// claimBoundReadCalls counts the order reads claimBoundOrder executes: each
+// call of a getter, directly or through a local variable that holds one,
+// and whether any of those calls sits in a loop or a function literal,
+// where it could run more than once (component-mcp-protocol v48 invariant
+// 8; the plan's "It reads once per check").
+func claimBoundReadCalls(files []*ast.File) (calls int, repeated bool, found bool) {
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || funcKey(fn) != claimBoundReader || fn.Body == nil {
+				continue
+			}
+			found = true
+			readers := map[string]bool{}
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if assign, ok := node.(*ast.AssignStmt); ok {
+					for i, value := range assign.Rhs {
+						if sel, ok := value.(*ast.SelectorExpr); ok && orderGetters[sel.Sel.Name] && i < len(assign.Lhs) {
+							if ident, ok := assign.Lhs[i].(*ast.Ident); ok {
+								readers[ident.Name] = true
+							}
+						}
+					}
+				}
+				return true
+			})
+			var visit func(node ast.Node, nested bool)
+			visit = func(node ast.Node, nested bool) {
+				ast.Inspect(node, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.ForStmt, *ast.RangeStmt, *ast.FuncLit:
+						if x != node {
+							visit(x, true)
+							return false
+						}
+					case *ast.CallExpr:
+						read := false
+						switch f := x.Fun.(type) {
+						case *ast.SelectorExpr:
+							read = orderGetters[f.Sel.Name]
+						case *ast.Ident:
+							read = readers[f.Name]
+						}
+						if read {
+							calls++
+							repeated = repeated || nested
+						}
+					}
+					return true
+				})
+			}
+			visit(fn.Body, false)
+		}
+	}
+	return calls, repeated, found
+}
+
+// TestClaimBoundOrderReadsTheOrderOnce holds claimBoundOrder to one
+// executed read of the caller's order, through either getter, so the row it
+// judges is the row it returns.
+func TestClaimBoundOrderReadsTheOrderOnce(t *testing.T) {
+	calls, repeated, found := claimBoundReadCalls(parsePackageSources(t, "."))
+	if !found || calls != 1 || repeated {
+		t.Fatalf("claimBoundOrder: found=%v reads=%d repeated=%v, want one read outside any loop", found, calls, repeated)
+	}
+}
+
+// TestClaimBoundReadCountDetectsASecondRead proves the single-read check
+// reports a second read, direct or through the getter variable, and a read
+// in a loop, and accepts the full or snapshot-free choice of one getter.
+func TestClaimBoundReadCountDetectsASecondRead(t *testing.T) {
+	head := `package workorder
+type Service struct{ Store store }
+type store interface{ GetWorkOrder(string) int; GetWorkOrderWithoutSnapshots(string) int }
+`
+	for _, c := range []struct {
+		name            string
+		body            string
+		calls           int
+		repeated, valid bool
+	}{
+		{"one chosen getter", `read := s.Store.GetWorkOrder
+	if free { read = s.Store.GetWorkOrderWithoutSnapshots }
+	return read(id)`, 1, false, true},
+		{"a second direct read", `read := s.Store.GetWorkOrder
+	first := read(id)
+	return first + s.Store.GetWorkOrder(id)`, 2, false, false},
+		{"a second read through the variable", `read := s.Store.GetWorkOrderWithoutSnapshots
+	_ = read(id)
+	return read(id)`, 2, false, false},
+		{"a read in a loop", `n := 0
+	for i := 0; i < 2; i++ { n += s.Store.GetWorkOrder(id) }
+	return n`, 1, true, false},
+	} {
+		source := head + "func (s *Service) claimBoundOrder(id string, free bool) int {\n\t" + c.body + "\n}\n"
+		file, err := parser.ParseFile(token.NewFileSet(), "single.go", source, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		calls, repeated, found := claimBoundReadCalls([]*ast.File{file})
+		if !found || calls != c.calls || repeated != c.repeated || (calls == 1 && !repeated) != c.valid {
+			t.Fatalf("%s: reads=%d repeated=%v found=%v, want reads=%d repeated=%v", c.name, calls, repeated, found, c.calls, c.repeated)
+		}
+	}
+}

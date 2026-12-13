@@ -3,6 +3,7 @@ package workorder
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -14,6 +15,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
+	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -444,8 +446,22 @@ func TestLateClaimCallsKeepTheReplacementClaim(t *testing.T) {
 				}
 			}}
 			late := &Service{Store: paused, Pack: p}
+			artifactsBefore, err := st.ListArtifacts(system)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := call(late, firstCtx, jobID); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
 				t.Fatalf("the late %s: err=%v, want ErrWorkOrderClaimUnauthorized", name, err)
+			}
+			// The refused call stored no artifact: neither the late
+			// transcript's content nor any other.
+			if lateSum := sha256.Sum256([]byte("late transcript")); name == "transcript" {
+				if _, _, err := st.GetArtifact(system, fmt.Sprintf("%x", lateSum)); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("the late %s: artifact lookup err=%v, want ErrNotFound", name, err)
+				}
+			}
+			if artifactsAfter, err := st.ListArtifacts(system); err != nil || len(artifactsAfter) != len(artifactsBefore) {
+				t.Fatalf("the late %s stored artifacts: before=%d after=%d err=%v", name, len(artifactsBefore), len(artifactsAfter), err)
 			}
 			after, err := st.GetWorkOrder(system, jobID)
 			if err != nil {
@@ -625,9 +641,11 @@ type swapHolderView struct {
 	store.Backend
 	id          string
 	companionID string
-	mu          sync.Mutex
-	reads       int
-	swapAfter   int
+	// claimantID, when set, is the replacement claim's run:<owner>.
+	claimantID string
+	mu         sync.Mutex
+	reads      int
+	swapAfter  int
 }
 
 func (s *swapHolderView) GetWorkOrder(ctx context.Context, id string) (core.WorkOrder, error) {
@@ -641,8 +659,233 @@ func (s *swapHolderView) GetWorkOrder(ctx context.Context, id string) (core.Work
 	s.mu.Unlock()
 	if swapped {
 		order.CompanionID, order.AttemptID = s.companionID, "attempt-replacement"
+		if s.claimantID != "" {
+			order.ClaimantID = s.claimantID
+		}
 	}
 	return order, nil
+}
+
+// claimAs claims the fixture order for a person: owner's run:<owner>
+// claimant and no Companion attribution.
+func (f *lateSubmissionFixture) claimAs(t *testing.T, owner, token string) core.WorkOrder {
+	t.Helper()
+	order, err := storetest.For(f.st).ClaimWorkOrder(f.system, f.jobID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(owner), OwnerUserID: owner,
+		SessionID: f.session, ClientToken: token, Lease: time.Hour, ExecutionTimeout: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return order
+}
+
+// person is the context of a person's MCP call: the person actor, their
+// credential, and their credential-derived run:<owner> claimant.
+func (f *lateSubmissionFixture) person(owner string) context.Context {
+	ctx := store.WithCredential(store.WithActor(f.system, store.Actor{ID: store.UserActorID(owner), Role: core.ActorUser}),
+		core.AuthenticatedCredential{ID: "credential-" + owner, OwnerUserID: owner, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+	return WithCallerClaimant(ctx, core.TaskRunClaimantID(owner))
+}
+
+// otherOwner is a second person's user ID for the two-owner cases.
+const otherOwner = "usr_second_owner_fixture"
+
+// TestAwaitReviewAnswersOnlyTheCurrentPersonalClaimant proves that
+// await_review compares each fresh row's claimant with the caller's
+// credential-derived run:<owner> (component-mcp-protocol v48 invariant 8):
+// when another person's claim under the same session replaces the caller's
+// during the wait, the caller gets neither the review result nor the pending
+// progress, and the replacement's own owner gets both.
+func TestAwaitReviewAnswersOnlyTheCurrentPersonalClaimant(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	first, second := f.person(f.operator), f.person(otherOwner)
+	order := f.claimAs(t, f.operator, "personal-await-token")
+	view := func(swapAfter int) *Service {
+		return &Service{Store: &swapHolderView{Backend: f.st, id: f.jobID, claimantID: core.TaskRunClaimantID(otherOwner), swapAfter: swapAfter}}
+	}
+	// Timeout: no result, so the answer is the pending progress.
+	if result, err := view(1).AwaitReview(first, f.jobID, f.session, 50*time.Millisecond); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("pending progress after another person's claim: result=%v err=%v", result, err)
+	}
+	if result, err := view(0).AwaitReview(second, f.jobID, f.session, 50*time.Millisecond); err != nil || result["status"] != "pending" {
+		t.Fatalf("the replacement owner's pending progress = %v err=%v", result, err)
+	}
+	// Result notice.
+	if err := f.st.AppendEvent(f.system, core.Event{TaskID: order.TaskID, Kind: "review.completed", Payload: core.JSONPayload(map[string]any{"verdict": "approve"})}); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := view(1).AwaitReview(first, f.jobID, f.session, time.Second); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("a review result after another person's claim: result=%v err=%v", result, err)
+	}
+	if result, err := view(0).AwaitReview(second, f.jobID, f.session, time.Second); err != nil || result["verdict"] != "approve" {
+		t.Fatalf("the replacement owner's review result = %v err=%v", result, err)
+	}
+	// The unchanged holder, and another person who names no claimant (an
+	// unbound call), keep their answers.
+	if result, err := (&Service{Store: f.st}).AwaitReview(first, f.jobID, f.session, time.Second); err != nil || result["verdict"] != "approve" {
+		t.Fatalf("the unchanged holder's review result = %v err=%v", result, err)
+	}
+}
+
+// TestAwaitReviewTimeoutChecksTheReplacementAnswer proves that, at timeout,
+// an answer read for a new attempt of the same holder is judged again before
+// it leaves: if another connection takes the order during that read, the
+// caller is refused.
+func TestAwaitReviewTimeoutChecksTheReplacementAnswer(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	firstCtx := f.actor(f.first)
+	f.claim(t, f.first.ID, "timeout-replacement-token")
+	view := &stagedHolderView{Backend: f.st, id: f.jobID, stages: []func(*core.WorkOrder){
+		nil, // the first read admits the caller
+		func(o *core.WorkOrder) { o.AttemptID = "attempt-same-holder" },
+		func(o *core.WorkOrder) { o.AttemptID, o.CompanionID = "attempt-other-connection", f.second.ID },
+	}}
+	if result, err := (&Service{Store: view}).AwaitReview(firstCtx, f.jobID, f.session, 50*time.Millisecond); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("a replacement answer read while another connection took the order: result=%v err=%v", result, err)
+	}
+}
+
+// stagedHolderView serves the order's reads through stages, one per read;
+// the last stage holds for every later read.
+type stagedHolderView struct {
+	store.Backend
+	id     string
+	mu     sync.Mutex
+	reads  int
+	stages []func(*core.WorkOrder)
+}
+
+func (s *stagedHolderView) GetWorkOrder(ctx context.Context, id string) (core.WorkOrder, error) {
+	order, err := s.Backend.GetWorkOrder(ctx, id)
+	if err != nil || id != s.id {
+		return order, err
+	}
+	s.mu.Lock()
+	stage := s.stages[min(s.reads, len(s.stages)-1)]
+	s.reads++
+	s.mu.Unlock()
+	if stage != nil {
+		stage(&order)
+	}
+	return order, nil
+}
+
+// TestLateSubmissionReplayAcrossPersonalClaimants proves the submitted-order
+// replay compares the row's claimant with the caller's: another person's
+// claim under the same session submits the same head while a person's call
+// waits before the task lock, and the waiting person gets no receipt; the
+// replacement's owner replays its recorded result with no new writes.
+func TestLateSubmissionReplayAcrossPersonalClaimants(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	first, second := f.person(f.operator), f.person(otherOwner)
+	plain := f.service(f.st)
+	head := submissionTestHead(plain)
+	admitted := f.claimAs(t, f.operator, "personal-first-token")
+	var replacement map[string]any
+	paused := &pauseBeforeTaskLock{Backend: f.st, pause: func() {
+		if _, err := storetest.ReleaseWorkerClaim(f.system, f.st, f.jobID, "", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "replaced", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := storetest.RecoverWorkOrder(f.system, f.st, f.jobID, "recover-personal-"+f.jobID, time.Hour); err != nil {
+			t.Error(err)
+			return
+		}
+		f.claimAs(t, otherOwner, "personal-second-token")
+		var err error
+		if replacement, err = plain.SubmitForReviewWithReviewSeats(second, f.jobID, f.session, head, nil, nil); err != nil {
+			t.Errorf("the replacement's submission: %v", err)
+		}
+	}}
+	result, err := f.service(paused).SubmitForReviewWithReviewSeats(first, f.jobID, f.session, head, nil, nil)
+	if !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("the waiting person: result=%v err=%v, want no receipt and ErrWorkOrderClaimUnauthorized", result, err)
+	}
+	if replacement == nil {
+		t.Fatal("the replacement recorded no submission")
+	}
+	before := f.events(t)
+	if result, err := plain.SubmitForReviewWithReviewSeats(first, f.jobID, f.session, head, nil, nil); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) || result != nil {
+		t.Fatalf("the first person replaying: result=%v err=%v", result, err)
+	}
+	replay, err := plain.SubmitForReviewWithReviewSeats(second, f.jobID, f.session, head, nil, nil)
+	if err != nil || replay["replayed"] != true {
+		t.Fatalf("the replacement owner's replay = %v err=%v", replay, err)
+	}
+	if after := f.events(t); after != before {
+		t.Fatalf("refused calls and the replay wrote %d events", after-before)
+	}
+}
+
+// TestOwnClaimReadsCompareTheCallersClaimant proves that every own-claim
+// Service path through claimBoundOrder refuses a person whose session
+// matches but whose credential-derived run:<owner> is not the order's
+// claimant, while get_work_order keeps its observation rule and the
+// claimant's own owner keeps the act (component-mcp-protocol v48 invariant
+// 8).
+func TestOwnClaimReadsCompareTheCallersClaimant(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	first, second := f.person(f.operator), f.person(otherOwner)
+	f.claimAs(t, otherOwner, "own-claim-token")
+	p, err := pack.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: f.st, Pack: p}
+	for name, call := range map[string]func(context.Context) error{
+		"report_progress": func(ctx context.Context) error {
+			_, err := service.Progress(ctx, f.jobID, f.session, "own")
+			return err
+		},
+		"report_usage": func(ctx context.Context) error { _, err := service.Usage(ctx, f.jobID, f.session, 1, 2); return err },
+		"upload_transcript": func(ctx context.Context) error {
+			_, err := service.UploadTranscript(ctx, f.jobID, f.session, "own transcript")
+			return err
+		},
+		"read_artifact": func(ctx context.Context) error {
+			_, err := service.ReadArtifact(ctx, f.jobID, f.session, "missing")
+			return err
+		},
+		"refresh_work_order_context": func(ctx context.Context) error {
+			_, err := service.RefreshContext(ctx, f.jobID, f.session, "")
+			return err
+		},
+		"read_review_material": func(ctx context.Context) error {
+			_, err := service.ReadReviewMaterial(ctx, f.jobID, f.session, ReviewMaterialRequest{Part: "diff"})
+			return err
+		},
+		"submit_plan": func(ctx context.Context) error {
+			_, err := service.SubmitPlan(ctx, f.jobID, f.session, pipeline.StructuredPlan{})
+			return err
+		},
+		"submit_for_review preview": func(ctx context.Context) error {
+			_, err := service.PreviewSubmissionGovernance(ctx, f.jobID, f.session, "head")
+			return err
+		},
+		"submit_review_verdict": func(ctx context.Context) error {
+			_, err := service.SubmitVerdict(ctx, f.jobID, f.session, pipeline.Review{})
+			return err
+		},
+		"await_review": func(ctx context.Context) error {
+			_, err := service.AwaitReview(ctx, f.jobID, f.session, time.Millisecond)
+			return err
+		},
+	} {
+		if err := call(first); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+			t.Errorf("%s by another person with the same session: err=%v, want ErrWorkOrderClaimUnauthorized", name, err)
+		}
+	}
+	// The claimant's own owner keeps the acts.
+	if _, err := service.Progress(second, f.jobID, f.session, "own progress"); err != nil {
+		t.Fatalf("the claimant's own progress: %v", err)
+	}
+	if _, err := service.UploadTranscript(second, f.jobID, f.session, "own transcript"); err != nil {
+		t.Fatalf("the claimant's own transcript: %v", err)
+	}
+	// get_work_order keeps the observation rule: the session on a claimed
+	// order, and the claim attribution, not the claimant.
+	if _, err := service.Get(first, f.jobID, f.session); err != nil {
+		t.Fatalf("get_work_order under the observation rule: %v", err)
+	}
 }
 
 // TestAwaitReviewAnswersOnlyTheCurrentHolder proves that await_review judges
@@ -677,5 +920,38 @@ func TestAwaitReviewAnswersOnlyTheCurrentHolder(t *testing.T) {
 	// The unchanged holder still receives the result.
 	if result, err := (&Service{Store: f.st}).AwaitReview(firstCtx, f.jobID, f.session, time.Second); err != nil || result["verdict"] != "approve" {
 		t.Fatalf("the unchanged holder's review result = %v err=%v", result, err)
+	}
+}
+
+// failingTaskView fails every task lookup with err.
+type failingTaskView struct {
+	store.Backend
+	err error
+}
+
+func (s failingTaskView) GetTask(context.Context, string) (core.Task, error) {
+	return core.Task{}, s.err
+}
+
+// TestUploadTranscriptReturnsTaskLookupFailure proves that a task lookup
+// failure reaches the claim holder as it is, not as a claim refusal, and
+// that the upload stores nothing.
+func TestUploadTranscriptReturnsTaskLookupFailure(t *testing.T) {
+	f := newLateSubmissionFixture(t)
+	f.claimAs(t, f.operator, "lookup-failure-token")
+	lookup := errors.New("task lookup failed")
+	before, err := f.st.ListArtifacts(f.system)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = (&Service{Store: failingTaskView{Backend: f.st, err: lookup}}).UploadTranscript(f.person(f.operator), f.jobID, f.session, "holder transcript")
+	if !errors.Is(err, lookup) || errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+		t.Fatalf("upload with a failing task lookup: err=%v, want the lookup failure", err)
+	}
+	if after, err := f.st.ListArtifacts(f.system); err != nil || len(after) != len(before) {
+		t.Fatalf("the failed upload stored artifacts: before=%d after=%d err=%v", len(before), len(after), err)
+	}
+	if transcript, err := f.st.GetTranscript(f.system, f.jobID); err == nil {
+		t.Fatalf("the failed upload stored a transcript pointer: %+v", transcript)
 	}
 }

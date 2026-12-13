@@ -608,10 +608,19 @@ func TestMCPCompanionLateClaimCalls(t *testing.T) {
 					t.Error(err)
 				}
 			}}
+			artifactsBefore, err := h.st.ListArtifacts(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
 			answer := h.mcpCall(h.companion, tool, args(admitted))
 			service.Store = h.st
 			if !answer.isError || !strings.Contains(answer.text, store.ErrWorkOrderClaimUnauthorized.Error()) {
 				t.Fatalf("the late %s: isError=%v text=%q", tool, answer.isError, answer.text)
+			}
+			// The refused call stored no artifact, not even one written before
+			// the transcript pointer would have been refused.
+			if artifactsAfter, err := h.st.ListArtifacts(ctx); err != nil || len(artifactsAfter) != len(artifactsBefore) {
+				t.Fatalf("the late %s stored artifacts: before=%d after=%d err=%v", tool, len(artifactsBefore), len(artifactsAfter), err)
 			}
 			after := h.order(admitted.ID)
 			if after.State != core.WorkOrderClaimed || after.CompanionID != secondID || after.AttemptID != replacement.AttemptID || !after.LeaseExpiresAt.Equal(replacement.LeaseExpiresAt) ||
@@ -823,4 +832,50 @@ func TestMCPCompanionRefreshContext(t *testing.T) {
 	h.mcpOK(h.operator(), "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": personOrder.ID, "session_id": "person-refresh", "client_token": "person-refresh-secret", "agent": "person", "model": "person-model"})
 	h.mcpOK(h.operator(), "refresh_work_order_context", map[string]any{"workspace_id": "alpha", "work_order_id": personOrder.ID, "session_id": "person-refresh"})
 	h.mcpRefused(h.companion, "refresh_work_order_context", map[string]any{"workspace_id": "alpha", "work_order_id": personOrder.ID, "session_id": "person-refresh"}, store.ErrWorkOrderClaimUnauthorized.Error())
+}
+
+// TestMCPOwnClaimToolsCompareThePersonalClaimant proves the sixth review's
+// fix over /mcp (component-mcp-protocol v48 invariant 8): a person whose
+// credential-derived run:<owner> is not the order's claimant is refused by
+// every own-claim tool, even with the claim's own session, and changes
+// nothing; the claimant's own owner keeps each tool.
+func TestMCPOwnClaimToolsCompareThePersonalClaimant(t *testing.T) {
+	h := newMCPForumHarness(t)
+	ownerID, ownerToken := h.member("claim-owner@example.test", "Claim owner", "alpha", core.WorkspaceRoleOperator)
+	_, otherToken := h.member("other-person@example.test", "Other person", "alpha", core.WorkspaceRoleOperator)
+	order := h.claim(ownerID, "", "shared-person-session")
+	args := func(extra map[string]any) map[string]any {
+		out := map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": order.SessionID}
+		for key, value := range extra {
+			out[key] = value
+		}
+		return out
+	}
+	for name, extra := range map[string]map[string]any{
+		"renew_work_order":           {"lease_seconds": 900},
+		"report_progress":            {"message": "Other progress."},
+		"report_usage":               {"tokens_in": 1, "tokens_out": 1},
+		"upload_transcript":          {"transcript": "other transcript"},
+		"refresh_work_order_context": nil,
+		"read_artifact":              {"artifact_id": "missing"},
+		"await_review":               {"timeout_seconds": 1},
+		"submit_for_review":          {"head_sha": "0123456789abcdef0123456789abcdef01234567"},
+		"submit_risk_rating":         {"tier": "low", "rationale": "other"},
+		"request_plan_revision":      {"rationale": "the plan is wrong"},
+		"release_work_order":         {"reason": "release"},
+	} {
+		before := h.order(order.ID)
+		answer := h.mcpCall(otherToken, name, args(extra))
+		// Renewal keeps its own claim-lost refusal.
+		if !answer.isError || !(strings.Contains(answer.text, store.ErrWorkOrderClaimUnauthorized.Error()) || (name == "renew_work_order" && strings.Contains(answer.text, store.ErrWorkOrderClaimLost.Error()))) {
+			t.Fatalf("%s by another person with the claim's session: isError=%v text=%q", name, answer.isError, answer.text)
+		}
+		if after := h.order(order.ID); after.State != before.State || after.ClaimantID != before.ClaimantID || after.AttemptID != before.AttemptID ||
+			!after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) || after.Progress != before.Progress || after.TokensIn != before.TokensIn {
+			t.Fatalf("%s by another person changed the order: before=%+v after=%+v", name, before, after)
+		}
+	}
+	h.mcpOK(ownerToken, "report_progress", args(map[string]any{"message": "Own progress."}))
+	h.mcpOK(ownerToken, "renew_work_order", args(map[string]any{"lease_seconds": 900}))
+	h.mcpOK(ownerToken, "release_work_order", args(map[string]any{"reason": "The person stops, so the order returns to the queue."}))
 }

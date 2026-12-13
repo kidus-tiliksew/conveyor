@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -1024,6 +1025,37 @@ func runCompanionClaimWaitsForTaskLock(t *testing.T, f companionFixture) {
 	nested := newAggregateOrder(t, f.Fixture)
 	nestedClaim(t, st, nested, func(lockedCtx context.Context) error { return claim(lockedCtx, nested, "lock-owner") })
 
+	// A claim whose request is cancelled while it waits for the lock claims
+	// nothing once the lock is released.
+	cancelledOrder := newAggregateOrder(t, f.Fixture)
+	waitLocked, waitRelease, waitHeld := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		waitHeld <- st.WithTaskSideEffectLock(base, cancelledOrder.TaskID, func(context.Context) error {
+			close(waitLocked)
+			<-waitRelease
+			return nil
+		})
+	}()
+	<-waitLocked
+	waiting, cancelWaiting := context.WithCancel(base)
+	cancelledClaim := make(chan error, 1)
+	go func() { cancelledClaim <- claim(waiting, cancelledOrder, "lock-cancelled") }()
+	time.Sleep(100 * time.Millisecond)
+	cancelWaiting()
+	close(waitRelease)
+	requireOK(t, <-waitHeld)
+	select {
+	case err := <-cancelledClaim:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("a claim cancelled while it waited: err=%v, want context.Canceled", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("a cancelled claim did not finish after the task lock was released")
+	}
+	if current, err := st.GetWorkOrder(base, cancelledOrder.ID); err != nil || current.State != core.WorkOrderQueued || current.SessionID != "" {
+		t.Fatalf("a cancelled claim wrote the order: state=%s session=%q err=%v", current.State, current.SessionID, err)
+	}
+
 	plain := store.NewMemory()
 	task := core.Task{ID: fixtureTaskID(), Workspace: f.Workspace, Repo: "conveyor", Title: "Plain memory lock", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
 	task.Branch = "conveyor/task-" + task.ID
@@ -1136,9 +1168,17 @@ func runBoundRenewalAcknowledgement(t *testing.T, f companionFixture, options Bo
 			if options.HydratesAssignee && (reply.Assignee == nil || reply.Assignee.UserID != owner) {
 				t.Fatalf("acknowledgement assignee = %v, want %s", reply.Assignee, owner)
 			}
-			if fmt.Sprint(reply.ServedRequirementSnapshot) != fmt.Sprint(order.ServedRequirementSnapshot) || reply.GovernanceSnapshot == nil ||
-				len(reply.GovernanceSnapshot.Designs) != len(order.GovernanceSnapshot.Designs) || reply.GovernanceSnapshot.Designs[0].ID != order.GovernanceSnapshot.Designs[0].ID {
-				t.Fatalf("acknowledgement snapshots: requirements=%v governance=%v", reply.ServedRequirementSnapshot, reply.GovernanceSnapshot != nil)
+			// Both snapshots are compared whole, so a partial hydration (a
+			// design without its body or version) fails as a missing one does.
+			for name, pair := range map[string][2]any{
+				"requirements": {reply.ServedRequirementSnapshot, order.ServedRequirementSnapshot},
+				"governance":   {reply.GovernanceSnapshot, order.GovernanceSnapshot},
+			} {
+				got, gotErr := json.Marshal(pair[0])
+				want, wantErr := json.Marshal(pair[1])
+				if gotErr != nil || wantErr != nil || string(got) != string(want) {
+					t.Fatalf("acknowledgement %s snapshot = %s, want %s (errors %v, %v)", name, got, want, gotErr, wantErr)
+				}
 			}
 		})
 	}

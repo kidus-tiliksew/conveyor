@@ -404,6 +404,13 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 			return nil, err
 		}
 	}
+	// The own-claim reads after this gate compare each fresh order row with
+	// the caller's credential-derived run:<owner>, not with a claimant read
+	// from a row (component-mcp-protocol v48 invariant 8). get_work_order
+	// keeps its observation rule and ignores it.
+	if claimant, ok := mcpCallerClaimant(ctx); ok {
+		ctx = workorder.WithCallerClaimant(ctx, claimant)
+	}
 	switch name {
 	case "list_work_orders":
 		orders, listErr := s.WorkOrders.List(ctx)
@@ -793,7 +800,28 @@ func (s *Server) authorizeClaimantSession(ctx context.Context, workOrderID, sess
 	if err != nil {
 		return core.WorkOrderClaimIdentity{}, err
 	}
-	return claimIdentity(order), nil
+	// The identity the claim commands carry is the caller's own: the
+	// session the request names and the credential-derived run:<owner>,
+	// which claimantSessionOrder has just matched against the row.
+	claimant, ok := mcpCallerClaimant(ctx)
+	if !ok {
+		return claimIdentity(order), nil
+	}
+	return core.WorkOrderClaimIdentity{ClaimantID: claimant, SessionID: order.SessionID}, nil
+}
+
+// mcpCallerClaimant is the caller's credential-derived run:<owner> claimant:
+// a Companion connection's owning operator, or a person credential's owner
+// (component-work-orders invariant 9).
+func mcpCallerClaimant(ctx context.Context) (string, bool) {
+	if connection, ok := mcpCompanionFromContext(ctx); ok {
+		return core.TaskRunClaimantID(connection.OwnerUserID), connection.OwnerUserID != ""
+	}
+	credential, ok := store.CredentialFromContext(ctx)
+	if !ok || credential.Kind != core.CredentialUser || strings.TrimSpace(credential.OwnerUserID) == "" {
+		return "", false
+	}
+	return core.TaskRunClaimantID(credential.OwnerUserID), true
 }
 
 // claimantSessionOrder returns the snapshot-free order whose claimant matches
