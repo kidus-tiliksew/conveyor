@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
+	"math"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -49,6 +51,12 @@ type Event struct {
 	Summary     string
 	TargetPath  string
 	station     func(ctx context.Context) (string, error)
+	// audience, set only on a Forum event, names the people the post can
+	// notify: its resolved mentions and, for a comment, the thread's
+	// subscribers. A recipient outside it is skipped before any preference
+	// read (component-operator-notifications v5 invariant 19). Nil routes
+	// to every member, as for every other category.
+	audience map[string]bool
 }
 
 // Subject types that digest pruning reads (invariant 9).
@@ -59,6 +67,9 @@ const (
 	SubjectDecision       = "decision"
 	SubjectDrift          = "drift"
 	SubjectFeedbackReport = "feedback_report"
+	// SubjectForumThread is a Forum post's thread. Digest pruning never
+	// reads it: forum entries are informational (invariant 9).
+	SubjectForumThread = "forum_thread"
 )
 
 // IdentityReader is the fresh account and membership read of routing's
@@ -96,19 +107,23 @@ type SubjectCheck func(ctx context.Context, entry store.NotificationDigestEntry)
 //   - Enqueue is logqueue.EnqueueAt on the process's event log.
 //   - Subjects checks action-required digest entries at flush time.
 //   - Tasks reads a task's state and live occurrence for the task hook.
+//   - ForumSubscriptions keeps Forum thread subscriptions. AfterForumPost
+//     records the automatic ones with mail disabled too, and reads a
+//     thread's subscribers for a comment's mail (invariants 18 and 19).
 //   - Now is the injected UTC clock; nil reads time.Now.
 //
 // A nil *Router, or one with mail disabled, routes nothing.
 type Router struct {
-	Store       store.NotificationStore
-	Identities  IdentityReader
-	MailEnabled bool
-	PublicURL   string
-	Enqueue     EnqueueFunc
-	Subjects    SubjectCheck
-	Tasks       TaskStateReader
-	Now         func() time.Time
-	Logf        func(format string, args ...any)
+	Store              store.NotificationStore
+	ForumSubscriptions store.ForumSubscriptionStore
+	Identities         IdentityReader
+	MailEnabled        bool
+	PublicURL          string
+	Enqueue            EnqueueFunc
+	Subjects           SubjectCheck
+	Tasks              TaskStateReader
+	Now                func() time.Time
+	Logf               func(format string, args ...any)
 }
 
 // Enabled reports whether the service routes events: it is wired and the
@@ -189,13 +204,20 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 			s.logf("notification not routed: routing stopped on an internal fault. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		}
 	}()
+	// The event is committed: routing keeps the caller's values but not its
+	// cancellation, so a caller that ends early does not drop the routing.
+	s.deliver(context.WithoutCancel(ctx), e)
+}
+
+// deliver routes one committed event under ctx, which the caller has
+// already detached from its request. It checks the event, reads the
+// recipients once, and records each recipient's email job or digest entry.
+func (s *Router) deliver(ctx context.Context, e Event) {
 	if e.WorkspaceID == "" || e.Key == "" || !knownCategory(e.Category) {
 		s.logf("notification not routed: the event has no workspace, key, or known category. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		return
 	}
-	// The event is committed: routing keeps the caller's values but not its
-	// cancellation, so a caller that ends early does not drop the routing.
-	ctx = store.WithWorkspace(store.WithActor(context.WithoutCancel(ctx), store.SystemActor("notifications")), e.WorkspaceID)
+	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), e.WorkspaceID)
 	recipients, err := s.Store.ListNotificationRecipients(ctx, e.WorkspaceID)
 	if err != nil {
 		s.logf("notification not routed: the recipient read failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
@@ -213,6 +235,9 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 	nameRead, stationRead := false, false
 	var eventBelt *belt
 	for _, recipient := range recipients {
+		if e.audience != nil && !e.audience[recipient.UserID] {
+			continue
+		}
 		mode, prefs, ok := s.route(ctx, e, recipient, subscriptions)
 		if !ok || mode == ModeOff {
 			continue
@@ -499,6 +524,77 @@ func FeedbackReportEvent(workspaceID, reportID string, replyMessage bool) Event 
 		Summary:    summary,
 		TargetPath: InboxPath(workspaceID, "", reportID),
 	}
+}
+
+// Forum post event keys (component-operator-notifications v5 invariants 8
+// and 19). The key holds the event kind and the committed post ID, escaped
+// so that no ID can end the kind part: a thread's ID for a new thread and
+// the comment's ID for a comment. A hook that runs again for the same post
+// builds the same key.
+const (
+	ForumThreadCreatedKind  = "forum.thread_created"
+	ForumCommentCreatedKind = "forum.comment_created"
+)
+
+// ForumPostKey returns the occurrence key of a committed post.
+func ForumPostKey(kind, postID string) string {
+	return kind + ":" + url.QueryEscape(postID)
+}
+
+// maxForumAuthorRunes bounds the author's name in a Forum email, so a long
+// display name cannot take the whole subject line.
+const maxForumAuthorRunes = 80
+
+// forumAuthorName is the post's author as the email names it: a person's
+// recorded display name, or a Companion connection's name with its verified
+// agent handle. Each part is one clean line, and a missing name reads as
+// fixed copy. It never holds post text (invariant 19).
+func forumAuthorName(author store.ForumAuthor) string {
+	if author.ActorType == store.ForumActorCompanion {
+		name := cutRunes(cleanLine(author.CompanionName, math.MaxInt), maxForumAuthorRunes)
+		if name == "" {
+			name = "A Companion connection"
+		}
+		if handle := cleanLine(author.AgentHandle, maxForumAuthorRunes); handle != "" {
+			name += " (@" + handle + ")"
+		}
+		return name
+	}
+	name := cutRunes(cleanLine(author.DisplayName, math.MaxInt), maxForumAuthorRunes)
+	if name == "" {
+		return "A workspace member"
+	}
+	return name
+}
+
+// forumPostEvent is the forum event of a committed post, or false when the
+// post is not a whole thread or comment record. Its title is the stored
+// thread title and its summary names the author. It holds no body text and
+// no station, and it links to the thread on the Forum page
+// (component-operator-notifications v5 invariants 12, 15, and 19). A
+// Companion post has no posting person, so ActorUserID is empty and the
+// connection's owner is treated as any other member.
+func forumPostEvent(post ForumPost) (Event, bool) {
+	if post.WorkspaceID == "" || post.ThreadID == "" {
+		return Event{}, false
+	}
+	author := forumAuthorName(post.Author)
+	e := Event{
+		WorkspaceID: post.WorkspaceID, ActorUserID: forumPostPerson(post), Category: CategoryForum,
+		SubjectType: SubjectForumThread, SubjectID: post.ThreadID,
+		Title: post.ThreadTitle, TargetPath: ForumThreadPath(post.WorkspaceID, post.ThreadID),
+	}
+	switch {
+	case post.Kind == store.ForumPostThread && post.CommentID == "":
+		e.Key = ForumPostKey(ForumThreadCreatedKind, post.ThreadID)
+		e.Summary = author + " mentioned you in a new thread."
+	case post.Kind == store.ForumPostComment && post.CommentID != "":
+		e.Key = ForumPostKey(ForumCommentCreatedKind, post.CommentID)
+		e.Summary = "New reply from " + author + "."
+	default:
+		return Event{}, false
+	}
+	return e, true
 }
 
 func requirementTitle(title, id string) string {

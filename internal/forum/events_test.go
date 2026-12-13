@@ -1,6 +1,7 @@
 package forum
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -92,4 +93,42 @@ func TestCompanionEventForumFields(t *testing.T) {
 	if *ok.Payload.HumansOnly {
 		t.Fatal("a clone shares humans_only")
 	}
+}
+
+// TestAfterPostHookValue proves what AfterForumPost receives once per fresh
+// post (component-operator-notifications v5 invariant 19): the kind, the
+// workspace, the thread, the comment of a reply, the stored title, the
+// recorded actor, the post's own committed author record, and the resolved
+// mentioned user IDs, with no body. A panic in the hook is contained, and
+// the hook runs with or without a Companion emitter.
+func TestAfterPostHookValue(t *testing.T) {
+	thread := store.ForumThread{ID: "fth_1", Title: "Release plan", Body: "secret body",
+		Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "usr_1", DisplayName: "Ada"}}
+	comment := &store.ForumComment{ID: "fcm_1", ThreadID: "fth_1", Body: "reply text",
+		Author: store.ForumAuthor{ActorType: store.ForumActorCompanion, CompanionID: "cmp_1", CompanionName: "Night shift", AgentHandle: "scout"}}
+	var got []CommittedPost
+	service := &Service{AfterForumPost: func(_ context.Context, post CommittedPost) { got = append(got, post) }, Logf: func(string, ...any) {}}
+	service.afterPost(t.Context(), Person("usr_1"), "", store.ForumPostResult{Kind: store.ForumPostThread, WorkspaceID: "alpha", Thread: thread, MentionedUserIDs: []string{"usr_2"}})
+	service.afterPost(t.Context(), Companion(store.CompanionConnection{ID: "cmp_1", OwnerUserID: "usr_9"}), "scout",
+		store.ForumPostResult{Kind: store.ForumPostComment, WorkspaceID: "alpha", Thread: thread, Comment: comment, MentionedUserIDs: []string{"usr_3"}})
+	if len(got) != 2 {
+		t.Fatalf("hook calls = %d, want 2", len(got))
+	}
+	first, second := got[0], got[1]
+	if first.Kind != store.ForumPostThread || first.WorkspaceID != "alpha" || first.ThreadID != "fth_1" || first.CommentID != "" || first.ThreadTitle != "Release plan" ||
+		first.Author.DisplayName != "Ada" || first.Actor.ID != store.UserActorID("usr_1") || len(first.MentionedUserIDs) != 1 || first.MentionedUserIDs[0] != "usr_2" {
+		t.Fatalf("thread hook value = %+v", first)
+	}
+	if second.Kind != store.ForumPostComment || second.CommentID != "fcm_1" || second.Author.CompanionName != "Night shift" || second.Author.AgentHandle != "scout" ||
+		second.Actor.CompanionID != "cmp_1" || second.Actor.OwnerUserID != "usr_9" || second.MentionedUserIDs[0] != "usr_3" {
+		t.Fatalf("comment hook value = %+v", second)
+	}
+	encoded, _ := json.Marshal(got)
+	for _, text := range []string{"secret body", "reply text"} {
+		if strings.Contains(string(encoded), text) {
+			t.Fatalf("the hook value carries post text %q", text)
+		}
+	}
+	panicking := &Service{AfterForumPost: func(context.Context, CommittedPost) { panic("hook fault") }, Logf: func(string, ...any) {}}
+	panicking.afterPost(t.Context(), Person("usr_1"), "", store.ForumPostResult{Kind: store.ForumPostThread, WorkspaceID: "alpha", Thread: thread})
 }

@@ -547,3 +547,26 @@ func TestWriteSampleEmails(t *testing.T) {
 	}
 	write("digest", digest)
 }
+
+// TestForumEmailLabelsAndPath proves the Forum category's fixed copy, its
+// dark-mode tone rule, and the escaped thread path (invariants 12 and 19).
+func TestForumEmailLabelsAndPath(t *testing.T) {
+	if kickerLabel(CategoryForum) != "Forum" || categoryLabel(CategoryForum) != "Forum" || toneFor(CategoryForum).Name != CategoryForum {
+		t.Fatal("the Forum labels or tone differ")
+	}
+	message, err := renderImmediate(immediateView(Event{WorkspaceID: "ws", Category: CategoryForum, SubjectType: SubjectForumThread, Title: "T", Summary: "New reply from Ada.", TargetPath: ForumThreadPath("ws", "fth-1")}, "W", "https://c.example.test"))
+	if err != nil {
+		t.Fatal("render failed")
+	}
+	if !strings.Contains(message.HTML, ".cv-tone-forum { color: #6fd0c4 !important; }") {
+		t.Fatal("the HTML part has no dark-mode rule for the Forum tone")
+	}
+	for _, c := range []struct{ workspace, thread, want string }{
+		{"ws", "fth-1", "/w/ws/forum/fth-1"},
+		{"w s", "a/b?c#d", "/w/w%20s/forum/a%2Fb%3Fc%23d"},
+	} {
+		if got := ForumThreadPath(c.workspace, c.thread); got != c.want {
+			t.Errorf("ForumThreadPath(%q, %q) = %q, want %q", c.workspace, c.thread, got, c.want)
+		}
+	}
+}

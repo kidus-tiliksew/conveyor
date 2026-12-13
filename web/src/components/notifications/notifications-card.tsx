@@ -65,6 +65,7 @@ const categoryLabels: Record<NotificationCategory, string> = {
   proposals: 'Proposals',
   feedback: 'Feedback',
   completions: 'Completions',
+  forum: 'Forum',
 }
 
 const categoryHints: Record<NotificationCategory, string> = {
@@ -73,6 +74,7 @@ const categoryHints: Record<NotificationCategory, string> = {
   proposals: 'A document change waits for a decision.',
   feedback: 'A feedback report or a reply arrives.',
   completions: 'A task merges.',
+  forum: 'Replies to threads you follow and direct mentions.',
 }
 
 const modeLabels: Record<NotificationMode, string> = { off: 'Off', immediate: 'Immediate', digest: 'Digest' }
@@ -115,7 +117,7 @@ function editedValue(set: NotificationPreferences, edits: Map<FieldKey, FieldVal
 
 /**
  * The whole PUT document: S with the person's edits applied. It holds all
- * five categories, the default scope, both digest fields for either cadence,
+ * six categories, the default scope, both digest fields for either cadence,
  * and an override only for each workspace that S lists. "Use default" leaves
  * the key out, and no override left is an empty object
  * (component-operator-notifications, Public surfaces).
@@ -734,7 +736,8 @@ export function NotificationsCard() {
         <fieldset className="space-y-3">
           <legend className="mb-1 text-sm font-semibold text-foreground">Task scope</legend>
           <p className="text-sm leading-6 text-muted">
-            Task scope applies to approvals, failures, and completions. It does not apply to proposals or feedback.
+            Task scope applies to approvals, failures, and completions. It does not apply to proposals, feedback, or
+            Forum.
           </p>
           <p className="text-sm leading-6 text-muted">
             Subscribed tasks sends updates only for tasks you subscribe to.

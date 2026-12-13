@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -840,6 +841,475 @@ func TestWatchTasksStationReads(t *testing.T) {
 			}
 		} else if len(logs) != 0 {
 			t.Errorf("%s: unexpected log lines = %d", c.label, len(logs))
+		}
+	}
+}
+
+// Forum routing and automatic Forum subscriptions (req-operator-notifications
+// AC-3.1, AC-3.2, AC-3.3, AC-6.1, AC-6.2; component-operator-notifications
+// v5 invariants 5, 7, 8, 11, 18, and 19, Verification: Forum; DEC-171(4),
+// (6)).
+
+// forumPerson is a post by the person author, with the resolved mentions.
+func forumPerson(kind, author string, mentioned ...string) ForumPost {
+	post := ForumPost{Kind: kind, WorkspaceID: "ws", ThreadID: "fth-1", ThreadTitle: "Release plan",
+		Actor:  core.Actor{ID: store.UserActorID(author), Role: core.ActorUser},
+		Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: author, DisplayName: "Author " + author}, MentionedUserIDs: mentioned}
+	if kind == store.ForumPostComment {
+		post.CommentID = "fcm-1"
+	}
+	return post
+}
+
+// forumCompanion is a post by a Companion connection that owner operates.
+func forumCompanion(kind, owner string, mentioned ...string) ForumPost {
+	post := forumPerson(kind, owner, mentioned...)
+	post.Actor = core.CompanionActor("cmp-1", owner, "scout")
+	post.Author = store.ForumAuthor{ActorType: store.ForumActorCompanion, CompanionID: "cmp-1", CompanionName: "Night shift", OwnerUserID: owner, AgentHandle: "scout"}
+	return post
+}
+
+// forumDeliveries counts the immediate emails and digest entries for user.
+func forumDeliveries(st *fakeStore, q *fakeQueue, user string) int {
+	count := 0
+	for _, job := range q.ofKind("email_send") {
+		if job.args.(queue.EmailSendArgs).RecipientUserID == user {
+			count++
+		}
+	}
+	for _, entry := range st.entries {
+		if entry.UserID == user {
+			count++
+		}
+	}
+	return count
+}
+
+// TestAfterForumPostMatrix walks the plan's recipient table for both post
+// kinds, all three forum modes, and both task scopes: who is notified, how
+// often, and which subscription row the post leaves.
+func TestAfterForumPostMatrix(t *testing.T) {
+	type row struct {
+		label string
+		// setup prepares the recipient "r" and returns the post.
+		setup func(st *fakeStore, kind string) ForumPost
+		// thread and comment are the deliveries to r for each kind under
+		// a mode that delivers.
+		thread, comment int
+		// state is r's row after the post: subscribed, unsubscribed, or
+		// empty for no row.
+		state string
+	}
+	member := func(st *fakeStore) { st.member("ws", "r", "r@example.test", core.WorkspaceRoleViewer) }
+	rows := []row{
+		{"subscriber only", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			st.forumSubscribe("ws", "fth-1", "r", store.ForumSubscriptionSubscribed)
+			return forumPerson(kind, "a")
+		}, 0, 1, store.ForumSubscriptionSubscribed},
+		{"direct mention with no row", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			return forumPerson(kind, "a", "r")
+		}, 1, 1, store.ForumSubscriptionSubscribed},
+		{"subscribed and mentioned twice", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			st.forumSubscribe("ws", "fth-1", "r", store.ForumSubscriptionSubscribed)
+			return forumPerson(kind, "a", "r", "r")
+		}, 1, 1, store.ForumSubscriptionSubscribed},
+		{"author who mentions themself", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			return forumPerson(kind, "r", "r")
+		}, 0, 0, store.ForumSubscriptionSubscribed},
+		{"author with a stored opt-out", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			st.forumSubscribe("ws", "fth-1", "r", store.ForumSubscriptionUnsubscribed)
+			return forumPerson(kind, "r", "r")
+		}, 0, 0, store.ForumSubscriptionUnsubscribed},
+		{"unsubscribed and mentioned", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			st.forumSubscribe("ws", "fth-1", "r", store.ForumSubscriptionUnsubscribed)
+			return forumPerson(kind, "a", "r")
+		}, 1, 1, store.ForumSubscriptionUnsubscribed},
+		{"unsubscribed without a mention", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			st.forumSubscribe("ws", "fth-1", "r", store.ForumSubscriptionUnsubscribed)
+			return forumPerson(kind, "a")
+		}, 0, 0, store.ForumSubscriptionUnsubscribed},
+		{"deactivated account mentioned", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			st.inactive["r"] = true
+			return forumPerson(kind, "a", "r")
+		}, 0, 0, store.ForumSubscriptionSubscribed},
+		{"removed member mentioned", func(_ *fakeStore, kind string) ForumPost {
+			return forumPerson(kind, "a", "r")
+		}, 0, 0, store.ForumSubscriptionSubscribed},
+		{"removed member still subscribed", func(st *fakeStore, kind string) ForumPost {
+			st.forumSubscribe("ws", "fth-1", "r", store.ForumSubscriptionSubscribed)
+			return forumPerson(kind, "a")
+		}, 0, 0, store.ForumSubscriptionSubscribed},
+		{"member without view_workspace mentioned", func(st *fakeStore, kind string) ForumPost {
+			st.member("ws", "r", "r@example.test", core.WorkspaceRole("retired"))
+			return forumPerson(kind, "a", "r")
+		}, 0, 0, store.ForumSubscriptionSubscribed},
+		{"other reader", func(st *fakeStore, kind string) ForumPost {
+			member(st)
+			return forumPerson(kind, "a", "someone-else")
+		}, 0, 0, ""},
+		{"Companion owner only as owner", func(st *fakeStore, kind string) ForumPost {
+			st.member("ws", "r", "r@example.test", core.WorkspaceRoleOperator)
+			return forumCompanion(kind, "r")
+		}, 0, 0, ""},
+		{"Companion owner who subscribed", func(st *fakeStore, kind string) ForumPost {
+			st.member("ws", "r", "r@example.test", core.WorkspaceRoleOperator)
+			st.forumSubscribe("ws", "fth-1", "r", store.ForumSubscriptionSubscribed)
+			return forumCompanion(kind, "r")
+		}, 0, 1, store.ForumSubscriptionSubscribed},
+		{"Companion owner who is mentioned", func(st *fakeStore, kind string) ForumPost {
+			st.member("ws", "r", "r@example.test", core.WorkspaceRoleOperator)
+			return forumCompanion(kind, "r", "r")
+		}, 1, 1, store.ForumSubscriptionSubscribed},
+	}
+	for _, r := range rows {
+		for _, kind := range []string{store.ForumPostThread, store.ForumPostComment} {
+			for _, mode := range []string{ModeImmediate, ModeDigest, ModeOff} {
+				for _, scope := range []string{ScopeAll, ScopeSubscribed} {
+					label := fmt.Sprintf("%s, %s, %s, scope %s", r.label, kind, mode, scope)
+					st, q := newFakeStore(), &fakeQueue{}
+					post := r.setup(st, kind)
+					st.prefs["r"] = savedPrefs(map[string]string{"approvals": ModeOff, "failures": ModeOff, "proposals": ModeOff, "feedback": ModeOff, "completions": ModeOff, "forum": mode}, scope, nil)
+					service, _ := newTestService(st, q)
+					service.AfterForumPost(t.Context(), post)
+					want := r.thread
+					if kind == store.ForumPostComment {
+						want = r.comment
+					}
+					if mode == ModeOff {
+						want = 0
+					}
+					if got := forumDeliveries(st, q, "r"); got != want {
+						t.Errorf("%s: deliveries = %d, want %d", label, got, want)
+					}
+					if mode == ModeImmediate && len(st.entries) != 0 || mode == ModeDigest && len(q.ofKind("email_send")) != 0 {
+						t.Errorf("%s: the mode used the other delivery", label)
+					}
+					if got := st.forumSubscription("ws", "fth-1", "r"); got != r.state {
+						t.Errorf("%s: row = %q, want %q", label, got, r.state)
+					}
+					// Forum routing reads no task subscription and writes no
+					// row for a Companion connection or its handle.
+					if st.subListCalls != 0 {
+						t.Errorf("%s: task subscription reads = %d, want 0", label, st.subListCalls)
+					}
+					for _, user := range st.forumEnsureCalls {
+						if user == "" || strings.HasPrefix(user, "companion") || user == "cmp-1" || user == "scout" {
+							t.Errorf("%s: an automatic subscription named a connection or a handle", label)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestAfterForumPostUnsavedDefaults proves the forum default: a viewer who
+// never saved gets a digest entry, and a saved set from before the forum
+// category also reads digest (invariant 4; DEC-171(2)).
+func TestAfterForumPostUnsavedDefaults(t *testing.T) {
+	for _, c := range []struct {
+		label string
+		prefs store.NotificationPreferences
+	}{
+		{"never saved", store.NotificationPreferences{}},
+		{"saved before the forum category", savedPrefs(map[string]string{"approvals": ModeImmediate, "failures": ModeOff, "proposals": ModeOff, "feedback": ModeOff, "completions": ModeOff}, ScopeSubscribed, nil)},
+	} {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "v", "v@example.test", core.WorkspaceRoleViewer)
+		st.prefs["v"] = c.prefs
+		service, _ := newTestService(st, q)
+		service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "v"))
+		if len(st.entries) != 1 || len(q.ofKind("email_send")) != 0 || st.entries[0].Category != CategoryForum {
+			t.Errorf("%s: digest entries = %d, emails = %d", c.label, len(st.entries), len(q.ofKind("email_send")))
+		}
+	}
+}
+
+// TestAfterForumPostMailDisabled proves that the automatic subscriptions
+// still record with mail disabled, and that routing then reads nothing and
+// queues nothing (invariants 11 and 18; AC-2.4).
+func TestAfterForumPostMailDisabled(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "r", "r@example.test", core.WorkspaceRoleViewer)
+	st.forumSubscribe("ws", "fth-1", "sub", store.ForumSubscriptionSubscribed)
+	service, _ := newTestService(st, q)
+	service.MailEnabled = false
+	service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "r"))
+	if st.forumSubscription("ws", "fth-1", "a") != store.ForumSubscriptionSubscribed || st.forumSubscription("ws", "fth-1", "r") != store.ForumSubscriptionSubscribed {
+		t.Fatal("mail disabled: the author or the mentioned person has no subscription")
+	}
+	if st.count() != 0 || st.forumListCalls != 0 || len(q.jobs) != 0 || len(st.entries) != 0 {
+		t.Fatalf("mail disabled: store reads = %d, subscriber reads = %d, jobs = %d", st.count(), st.forumListCalls, len(q.jobs))
+	}
+	// A router with no store at all still records the subscriptions.
+	only := newFakeStore()
+	(&Router{ForumSubscriptions: only, Logf: func(string, ...any) {}}).AfterForumPost(t.Context(), forumPerson(store.ForumPostThread, "a", "r"))
+	if only.forumSubscription("ws", "fth-1", "a") != store.ForumSubscriptionSubscribed || only.forumSubscription("ws", "fth-1", "r") != store.ForumSubscriptionSubscribed {
+		t.Fatal("no mail service: the automatic subscriptions are missing")
+	}
+}
+
+// TestAfterForumPostOrder proves that the automatic subscriptions are
+// written before routing reads the thread's subscribers, author first, and
+// each person once.
+func TestAfterForumPostOrder(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "r", "r@example.test", core.WorkspaceRoleViewer)
+	service, _ := newTestService(st, q)
+	service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "r", "a", "r"))
+	want := []string{"forum ensure ws/fth-1/a", "forum ensure ws/fth-1/r", "forum list ws/fth-1"}
+	if strings.Join(st.ops, "|") != strings.Join(want, "|") {
+		t.Fatalf("operations = %v, want %v", st.ops, want)
+	}
+	// A new thread notifies only its mentions, so it reads no subscribers.
+	st2, q2 := newFakeStore(), &fakeQueue{}
+	st2.member("ws", "r", "r@example.test", core.WorkspaceRoleViewer)
+	service2, _ := newTestService(st2, q2)
+	service2.AfterForumPost(t.Context(), forumPerson(store.ForumPostThread, "a", "r"))
+	if st2.forumListCalls != 0 {
+		t.Fatalf("a new thread read the subscribers %d times", st2.forumListCalls)
+	}
+}
+
+// TestAfterForumPostFailures injects a failure at each step after the
+// commit. A failed automatic subscription leaves the others and routing in
+// place. A failed subscriber read routes the mentions only, never a wider
+// audience. A failed recipient read routes nobody. A failed queue logs. A
+// malformed post writes and routes nothing. None of them panics or reaches
+// the caller (invariants 11 and 18; DEC-171(4)).
+func TestAfterForumPostFailures(t *testing.T) {
+	setup := func() (*fakeStore, *fakeQueue, *Router, *[]string) {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "m", "m@example.test", core.WorkspaceRoleViewer)
+		st.member("ws", "sub", "sub@example.test", core.WorkspaceRoleViewer)
+		st.forumSubscribe("ws", "fth-1", "sub", store.ForumSubscriptionSubscribed)
+		service, logs := newTestService(st, q)
+		return st, q, service, logs
+	}
+
+	st, q, service, logs := setup()
+	st.forumEnsureErr["a"] = errors.New("write failed for secret-token-value")
+	service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "m"))
+	if st.forumSubscription("ws", "fth-1", "m") != store.ForumSubscriptionSubscribed || forumDeliveries(st, q, "m") != 1 || forumDeliveries(st, q, "sub") != 1 {
+		t.Fatal("a failed author subscription stopped the other subscription or the routing")
+	}
+	if len(*logs) == 0 {
+		t.Fatal("a failed automatic subscription was not logged")
+	}
+
+	st, q, service, _ = setup()
+	st.forumListErr = errors.New("read failed")
+	service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "m"))
+	if forumDeliveries(st, q, "m") != 1 || forumDeliveries(st, q, "sub") != 0 {
+		t.Fatalf("a failed subscriber read: mention deliveries = %d, subscriber deliveries = %d", forumDeliveries(st, q, "m"), forumDeliveries(st, q, "sub"))
+	}
+
+	st, q, service, _ = setup()
+	st.forumListErr = errors.New("read failed")
+	service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a"))
+	if len(q.jobs) != 0 || len(st.entries) != 0 || st.calls != 1 {
+		t.Fatalf("a failed subscriber read with no mention: jobs = %d, store reads = %d", len(q.jobs), st.calls)
+	}
+
+	st, q, service, logs = setup()
+	q.err = errors.New("queue down")
+	st.prefs["m"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "m"))
+	if len(q.jobs) != 0 || len(*logs) == 0 {
+		t.Fatal("a failed enqueue was not logged, or queued a job")
+	}
+
+	st, q, service, _ = setup()
+	st.insertErr = errors.New("insert failed")
+	service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "m"))
+	if len(q.jobs) != 0 || len(st.entries) != 0 {
+		t.Fatal("a failed digest insert scheduled a flush")
+	}
+
+	for _, bad := range []ForumPost{
+		{Kind: store.ForumPostComment, WorkspaceID: "ws", ThreadID: "fth-1"},
+		{Kind: store.ForumPostThread, WorkspaceID: "ws", ThreadID: "fth-1", CommentID: "fcm-1"},
+		{Kind: "reply", WorkspaceID: "ws", ThreadID: "fth-1", CommentID: "fcm-1"},
+		{Kind: store.ForumPostThread, ThreadID: "fth-1"},
+		{Kind: store.ForumPostThread, WorkspaceID: "ws"},
+	} {
+		bad.Actor = core.Actor{ID: store.UserActorID("a"), Role: core.ActorUser}
+		bad.MentionedUserIDs = []string{"m"}
+		st, q, service, _ = setup()
+		service.AfterForumPost(t.Context(), bad)
+		if len(st.forumEnsureCalls) != 0 || st.calls != 0 || len(q.jobs) != 0 {
+			t.Fatalf("a malformed post (kind %q) wrote or routed something", bad.Kind)
+		}
+	}
+
+	var nilRouter *Router
+	nilRouter.AfterForumPost(t.Context(), forumPerson(store.ForumPostThread, "a", "m"))
+}
+
+// TestAfterForumPostReplayAndKeys proves the stable keys of both post kinds,
+// one digest entry for a replay, one active email job for a replay, and the
+// immediate email job key of invariant 8.
+func TestAfterForumPostReplayAndKeys(t *testing.T) {
+	if got := ForumPostKey(ForumCommentCreatedKind, "fcm:1/x"); got != "forum.comment_created:fcm%3A1%2Fx" {
+		t.Fatalf("comment key = %q", got)
+	}
+	if got := ForumPostKey(ForumThreadCreatedKind, "fth-1"); got != "forum.thread_created:fth-1" {
+		t.Fatalf("thread key = %q", got)
+	}
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "d", "d@example.test", core.WorkspaceRoleViewer)
+	st.member("ws", "i", "i@example.test", core.WorkspaceRoleViewer)
+	st.prefs["i"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	service, _ := newTestService(st, q)
+	post := forumPerson(store.ForumPostComment, "a", "d", "i")
+	for range 2 {
+		service.AfterForumPost(t.Context(), post)
+	}
+	if len(st.entries) != 1 || st.entries[0].SourceEventKey != "ws:forum.comment_created:fcm-1" || st.entries[0].SubjectType != SubjectForumThread || st.entries[0].SubjectID != "fth-1" {
+		t.Fatalf("digest entries after a replay = %d", len(st.entries))
+	}
+	emails := q.ofKind("email_send")
+	if len(emails) != 1 || emails[0].key != "notif:ws:forum.comment_created:fcm-1:i" {
+		t.Fatalf("email jobs after a replay = %d", len(emails))
+	}
+	if digests := q.ofKind("notification_digest"); len(digests) != 1 {
+		t.Fatalf("digest jobs after a replay = %d, want 1", len(digests))
+	}
+	// Another comment on the same thread has its own key.
+	other := post
+	other.CommentID = "fcm-2"
+	service.AfterForumPost(t.Context(), other)
+	if len(st.entries) != 2 || len(q.ofKind("email_send")) != 2 {
+		t.Fatalf("a second comment: entries = %d, emails = %d", len(st.entries), len(q.ofKind("email_send")))
+	}
+}
+
+// TestAfterForumPostEmail proves both formats of an immediate Forum email:
+// the thread title and the author, no post body, the thread link under the
+// public URL with escaped segments and a kept prefix, no link when the URL
+// is unset, the Settings footer, no station, and a one-line subject
+// (invariants 12, 15, and 19).
+func TestAfterForumPostEmail(t *testing.T) {
+	for _, c := range []struct {
+		label, publicURL, link string
+		post                   ForumPost
+		subject, author        string
+	}{
+		{"reply", "https://conveyor.example.test/", "https://conveyor.example.test/w/ws/forum/fth-1", forumPerson(store.ForumPostComment, "a", "i"),
+			"New reply from Author a: Release plan (Name of ws)", "Author a"},
+		{"new thread by a Companion", "https://conveyor.example.test/base/", "https://conveyor.example.test/base/w/ws/forum/fth-1", forumCompanion(store.ForumPostThread, "owner", "i"),
+			"Night shift (@scout) mentioned you in a new thread: Release plan (Name of ws)", "Night shift (@scout)"},
+		{"no public URL", "", "", forumPerson(store.ForumPostComment, "a", "i"), "New reply from Author a: Release plan (Name of ws)", "Author a"},
+	} {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "i", "i@example.test", core.WorkspaceRoleViewer)
+		st.prefs["i"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+		service, _ := newTestService(st, q)
+		service.PublicURL = c.publicURL
+		post := c.post
+		post.ThreadTitle = "Release plan"
+		service.AfterForumPost(t.Context(), post)
+		emails := q.ofKind("email_send")
+		if len(emails) != 1 {
+			t.Fatalf("%s: emails = %d", c.label, len(emails))
+		}
+		email := emails[0].args.(queue.EmailSendArgs)
+		if email.Subject != c.subject || strings.ContainsAny(email.Subject, "\r\n") {
+			t.Errorf("%s: subject = %q", c.label, email.Subject)
+		}
+		for _, part := range []string{email.Text, email.HTML} {
+			if !strings.Contains(part, "Release plan") || !strings.Contains(part, c.author) || !strings.Contains(part, "Name of ws") {
+				t.Errorf("%s: a part lacks the title, the author, or the workspace", c.label)
+			}
+			if strings.Contains(part, "body of") {
+				t.Errorf("%s: a part holds post text", c.label)
+			}
+			if c.link != "" && !strings.Contains(part, c.link) {
+				t.Errorf("%s: a part lacks the thread link", c.label)
+			}
+			if c.link == "" && strings.Contains(part, "/forum/") {
+				t.Errorf("%s: a part has a thread link with no public URL", c.label)
+			}
+		}
+		if c.link != "" && !strings.Contains(email.Text, strings.TrimSuffix(c.publicURL, "/")+"/w/ws/settings") {
+			t.Errorf("%s: the text part lacks the Settings link", c.label)
+		}
+		if strings.Contains(email.HTML, `class="cv-panel"`) || strings.Contains(email.HTML, ">"+StationMerge+"</td>") {
+			t.Errorf("%s: the email shows a station", c.label)
+		}
+		if !slices.Equal(email.RecipientWorkspaceIDs, []string{"ws"}) || email.RecipientUserID != "i" {
+			t.Errorf("%s: the send check does not name the person and workspace", c.label)
+		}
+	}
+
+	// User text is escaped in HTML and folded to one line everywhere, and
+	// an ID cannot add a path segment.
+	st, q := newFakeStore(), &fakeQueue{}
+	st.member("ws", "i", "i@example.test", core.WorkspaceRoleViewer)
+	st.prefs["i"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	service, _ := newTestService(st, q)
+	post := forumPerson(store.ForumPostComment, "a", "i")
+	post.ThreadID = "fth/../x?y#z"
+	post.ThreadTitle = "<script>alert(1)</script>\r\nBcc: x@example.test"
+	post.Author.DisplayName = "<b>Mallory</b>"
+	service.AfterForumPost(t.Context(), post)
+	email := q.ofKind("email_send")[0].args.(queue.EmailSendArgs)
+	if strings.Contains(email.HTML, "<script>") || strings.Contains(email.HTML, "<b>Mallory") || strings.ContainsAny(email.Subject, "\r\n") {
+		t.Fatal("user text is not escaped or folded")
+	}
+	if !strings.Contains(email.Text, "/w/ws/forum/fth%2F..%2Fx%3Fy%23z") {
+		t.Fatal("the thread ID is not escaped in the link")
+	}
+}
+
+// TestAfterForumPostAccessLossBeforeSend proves the check before each send:
+// a person who lost membership, lost view_workspace, or was deactivated
+// after the post gets no immediate email and no digest entry at flush
+// (invariant 7; AC-3.3).
+func TestAfterForumPostAccessLossBeforeSend(t *testing.T) {
+	for _, loss := range []struct {
+		label string
+		apply func(st *fakeStore)
+	}{
+		{"removed from the workspace", func(st *fakeStore) { delete(st.members, "ws/r") }},
+		{"lost view_workspace", func(st *fakeStore) { st.members["ws/r"] = core.WorkspaceRole("retired") }},
+		{"deactivated", func(st *fakeStore) { st.inactive["r"] = true }},
+	} {
+		for _, mode := range []string{ModeImmediate, ModeDigest} {
+			st, q := newFakeStore(), &fakeQueue{}
+			st.member("ws", "r", "r@example.test", core.WorkspaceRoleViewer)
+			st.prefs["r"] = savedPrefs(allModes(mode), ScopeAll, nil)
+			service, _ := newTestService(st, q)
+			service.AfterForumPost(t.Context(), forumPerson(store.ForumPostComment, "a", "r"))
+			if forumDeliveries(st, q, "r") != 1 {
+				t.Fatalf("%s, %s: no delivery before the loss", loss.label, mode)
+			}
+			loss.apply(st)
+			if mode == ModeImmediate {
+				email := q.ofKind("email_send")[0].args.(queue.EmailSendArgs)
+				allowed, err := service.CheckRecipient(t.Context(), email.RecipientUserID, email.RecipientWorkspaceIDs)
+				if err != nil || allowed {
+					t.Errorf("%s: the send check allowed=%t", loss.label, allowed)
+				}
+				continue
+			}
+			due := st.entries[0].DeliverAfter
+			service.Now = func() time.Time { return due }
+			args := queue.NotificationDigestArgs{WorkspaceID: "ws", UserID: "r", WindowKey: "w", DeliverAfter: due}
+			if err := service.FlushDigest(t.Context(), "ws", args); err != nil {
+				t.Fatalf("%s: flush returned an error", loss.label)
+			}
+			if len(q.ofKind("email_send")) != 0 {
+				t.Errorf("%s: the digest sent the forum entry", loss.label)
+			}
 		}
 	}
 }

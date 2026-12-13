@@ -19,7 +19,7 @@ import (
 // validReplacement returns a whole, valid body as a mutable value.
 func validReplacement() map[string]any {
 	return map[string]any{
-		"categories":            map[string]any{"approvals": "immediate", "failures": "immediate", "proposals": "off", "feedback": "digest", "completions": "off"},
+		"categories":            map[string]any{"approvals": "immediate", "failures": "immediate", "proposals": "off", "feedback": "digest", "completions": "off", "forum": "digest"},
 		"default_task_scope":    "all",
 		"digest":                map[string]any{"cadence": "daily", "utc_hour": 9},
 		"workspace_task_scopes": map[string]any{},
@@ -86,7 +86,7 @@ func TestNotificationParseReplacementTable(t *testing.T) {
 			t.Errorf("%s: refused", c.label)
 			continue
 		}
-		if len(prefs.Categories) != 5 || !c.check(prefs) {
+		if len(prefs.Categories) != 6 || !c.check(prefs) {
 			t.Errorf("%s: parsed set differs (categories=%d)", c.label, len(prefs.Categories))
 		}
 	}
@@ -116,6 +116,13 @@ func TestNotificationParseReplacementTable(t *testing.T) {
 		{"numeric mode", []edit{setCategory("completions", 1)}, "categories.completions"},
 		{"unknown category", []edit{setCategory("mentions", "off")}, "categories.mentions"},
 		{"missing category", []edit{func(b map[string]any) { delete(b["categories"].(map[string]any), "completions") }}, "categories.completions"},
+		// A replacement names all six keys: a missing forum key is refused
+		// on a write, unlike a legacy stored row on a read (invariant 4;
+		// component-operator-notifications v5, Public surfaces).
+		{"missing forum category", []edit{func(b map[string]any) { delete(b["categories"].(map[string]any), "forum") }}, "categories.forum"},
+		{"null forum mode", []edit{setCategory("forum", nil)}, "categories.forum"},
+		{"unknown forum mode", []edit{setCategory("forum", "weekly")}, "categories.forum"},
+		{"plural forum category", []edit{setCategory("forums", "off")}, "categories.forums"},
 		{"categories as a list", []edit{set("categories", []any{"off"})}, "categories"},
 		{"unknown default scope", []edit{set("default_task_scope", "mine")}, "default_task_scope"},
 		// The retired scope is refused on every write (AC-1.1, AC-1.3;
@@ -179,40 +186,62 @@ func TestNotificationDefaults(t *testing.T) {
 	cases := []struct {
 		label                string
 		operate, confirm     bool
+		view                 bool
 		approvals, proposals string
 		failures, feedback   string
+		forum                string
 	}{
-		{"neither capability", false, false, "off", "off", "off", "off"},
-		{"operate_gates only", true, false, "immediate", "off", "immediate", "digest"},
-		{"confirm_documents only", false, true, "off", "digest", "off", "off"},
-		{"both capabilities", true, true, "immediate", "digest", "immediate", "digest"},
+		{"no capability", false, false, false, "off", "off", "off", "off", "off"},
+		{"view_workspace only", false, false, true, "off", "off", "off", "off", "digest"},
+		{"operate_gates only", true, false, false, "immediate", "off", "immediate", "digest", "off"},
+		{"confirm_documents only", false, true, false, "off", "digest", "off", "off", "off"},
+		{"every capability", true, true, true, "immediate", "digest", "immediate", "digest", "digest"},
 	}
 	for _, c := range cases {
-		want := map[string]string{"approvals": c.approvals, "failures": c.failures, "proposals": c.proposals, "feedback": c.feedback, "completions": "off"}
-		if got := DefaultCategories(c.operate, c.confirm); !maps.Equal(got, want) {
+		want := map[string]string{"approvals": c.approvals, "failures": c.failures, "proposals": c.proposals, "feedback": c.feedback, "completions": "off", "forum": c.forum}
+		if got := DefaultCategories(c.operate, c.confirm, c.view); !maps.Equal(got, want) {
 			t.Errorf("%s: defaults differ", c.label)
 		}
-		unsaved := EffectiveCategories(store.NotificationPreferences{}, c.operate, c.confirm)
+		unsaved := EffectiveCategories(store.NotificationPreferences{}, c.operate, c.confirm, c.view)
 		if !maps.Equal(unsaved, want) {
 			t.Errorf("%s: unsaved effective categories differ from the defaults", c.label)
 		}
 		unsaved["completions"] = "immediate"
-		if again := EffectiveCategories(store.NotificationPreferences{}, c.operate, c.confirm); again["completions"] != "off" {
+		if again := EffectiveCategories(store.NotificationPreferences{}, c.operate, c.confirm, c.view); again["completions"] != "off" {
 			t.Errorf("%s: a caller's edit reached the next result", c.label)
 		}
 	}
 
 	// A saved set applies in every workspace whatever the capabilities.
-	saved := store.NotificationPreferences{Version: 3, Categories: map[string]string{"approvals": "digest", "failures": "off", "proposals": "immediate", "feedback": "off", "completions": "immediate"}}
-	for _, caps := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
-		got := EffectiveCategories(saved, caps[0], caps[1])
+	saved := store.NotificationPreferences{Version: 3, Categories: map[string]string{"approvals": "digest", "failures": "off", "proposals": "immediate", "feedback": "off", "completions": "immediate", "forum": "off"}}
+	for _, caps := range [][3]bool{{false, false, false}, {true, false, true}, {false, true, true}, {true, true, true}} {
+		got := EffectiveCategories(saved, caps[0], caps[1], caps[2])
 		if !maps.Equal(got, saved.Categories) {
-			t.Errorf("saved set with operate=%t confirm=%t: effective categories differ", caps[0], caps[1])
+			t.Errorf("saved set with operate=%t confirm=%t view=%t: effective categories differ", caps[0], caps[1], caps[2])
 		}
 		got["approvals"] = "off"
 		if saved.Categories["approvals"] != "digest" {
 			t.Fatal("saved set: the result shares its map with the stored set")
 		}
+	}
+
+	// A set saved before the forum category holds five keys. Its forum
+	// reads digest under every capability, its other modes stay, and the
+	// read changes no stored map (invariant 4; DEC-171(2)). Another missing
+	// key still reads off.
+	legacy := store.NotificationPreferences{Version: 4, Categories: map[string]string{"approvals": "immediate", "failures": "off", "proposals": "off", "feedback": "digest", "completions": "off"}}
+	wantLegacy := map[string]string{"approvals": "immediate", "failures": "off", "proposals": "off", "feedback": "digest", "completions": "off", "forum": "digest"}
+	for _, caps := range [][3]bool{{false, false, false}, {true, true, true}} {
+		if got := EffectiveCategories(legacy, caps[0], caps[1], caps[2]); !maps.Equal(got, wantLegacy) {
+			t.Errorf("legacy set with view=%t: forum digest=%t", caps[2], got["forum"] == "digest")
+		}
+	}
+	if _, held := legacy.Categories["forum"]; held || len(legacy.Categories) != 5 || legacy.Version != 4 {
+		t.Fatal("legacy set: the read changed the stored set")
+	}
+	partial := store.NotificationPreferences{Version: 1, Categories: map[string]string{"forum": "immediate"}}
+	if got := EffectiveCategories(partial, true, true, true); got["forum"] != "immediate" || got["approvals"] != "off" || got["proposals"] != "off" {
+		t.Error("partial set: a saved forum mode or a missing other key differs")
 	}
 
 	if cadence, hour := DefaultDigestSchedule(); cadence != "daily" || hour != 9 {
@@ -255,7 +284,7 @@ func TestNotificationBuildView(t *testing.T) {
 	// No active membership: every global category is off and the list is
 	// empty, not null.
 	empty := BuildView(store.NotificationPreferences{}, nil)
-	if !maps.Equal(empty.Categories, DefaultCategories(false, false)) || empty.Workspaces == nil || len(empty.Workspaces) != 0 || empty.TaskScopes == nil ||
+	if !maps.Equal(empty.Categories, DefaultCategories(false, false, false)) || empty.Workspaces == nil || len(empty.Workspaces) != 0 || empty.TaskScopes == nil ||
 		empty.DefaultTaskScope != "subscribed" || empty.DigestCadence != "daily" || empty.DigestUTCHour != 9 || empty.UpdatedAt() != nil {
 		t.Fatal("no membership: the unsaved view differs")
 	}
@@ -268,21 +297,21 @@ func TestNotificationBuildView(t *testing.T) {
 		{ID: "gamma", Name: "Gamma", Role: core.WorkspaceRoleOperator, OperateGates: true, ConfirmDocuments: true},
 	}
 	unsaved := BuildView(store.NotificationPreferences{}, access[:2])
-	if !maps.Equal(unsaved.Categories, DefaultCategories(true, false)) {
+	if !maps.Equal(unsaved.Categories, DefaultCategories(true, false, true)) {
 		t.Error("unsaved view: global categories differ from the maintainer defaults")
 	}
-	if len(unsaved.Workspaces) != 2 || !maps.Equal(unsaved.Workspaces[0].EffectiveCategories, DefaultCategories(true, false)) || !maps.Equal(unsaved.Workspaces[1].EffectiveCategories, DefaultCategories(false, false)) {
+	if len(unsaved.Workspaces) != 2 || !maps.Equal(unsaved.Workspaces[0].EffectiveCategories, DefaultCategories(true, false, true)) || !maps.Equal(unsaved.Workspaces[1].EffectiveCategories, DefaultCategories(false, false, true)) {
 		t.Error("unsaved view: per-workspace categories differ")
 	}
 	all := BuildView(store.NotificationPreferences{}, access)
-	if !maps.Equal(all.Categories, DefaultCategories(true, true)) {
+	if !maps.Equal(all.Categories, DefaultCategories(true, true, true)) {
 		t.Error("unsaved view with an operator workspace: global categories differ")
 	}
 
 	// A saved set applies everywhere and carries its own schedule and
 	// overrides.
 	at := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	saved := store.NotificationPreferences{Version: 2, Categories: map[string]string{"approvals": "off", "failures": "digest", "proposals": "off", "feedback": "off", "completions": "immediate"},
+	saved := store.NotificationPreferences{Version: 2, Categories: map[string]string{"approvals": "off", "failures": "digest", "proposals": "off", "feedback": "off", "completions": "immediate", "forum": "immediate"},
 		DefaultTaskScope: "subscribed", DigestCadence: "hourly", DigestUTCHour: 5, WorkspaceTaskScopes: map[string]string{"beta": "all", "removed": "subscribed"}, UpdatedAt: &at}
 	view := BuildView(saved, access)
 	// The override of a workspace that is not in access stays out of the
@@ -295,6 +324,29 @@ func TestNotificationBuildView(t *testing.T) {
 		if !maps.Equal(workspace.EffectiveCategories, saved.Categories) {
 			t.Errorf("saved view: workspace with operate=%t has other categories", workspace.OperateGates)
 		}
+	}
+}
+
+// TestNotificationBuildViewReadsLegacyForum proves that a set saved before
+// the forum category, with five keys, serves forum as digest in the global
+// categories and in every workspace, keeps its other saved modes, version,
+// and update time, and leaves the stored set without a forum key
+// (component-operator-notifications v5 invariant 4, State and failure;
+// DEC-171(2)).
+func TestNotificationBuildViewReadsLegacyForum(t *testing.T) {
+	at := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	legacy := store.NotificationPreferences{Version: 7, Categories: map[string]string{"approvals": "off", "failures": "digest", "proposals": "off", "feedback": "off", "completions": "immediate"},
+		DefaultTaskScope: "all", DigestCadence: "daily", DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{}, UpdatedAt: &at}
+	want := map[string]string{"approvals": "off", "failures": "digest", "proposals": "off", "feedback": "off", "completions": "immediate", "forum": "digest"}
+	view := BuildView(legacy, []WorkspaceAccess{{ID: "alpha", Name: "Alpha", Role: core.WorkspaceRoleViewer}})
+	if !maps.Equal(view.Categories, want) || len(view.Workspaces) != 1 || !maps.Equal(view.Workspaces[0].EffectiveCategories, want) {
+		t.Fatalf("legacy view: forum digest=%t", view.Categories["forum"] == "digest")
+	}
+	if view.Preferences.Version != 7 || view.UpdatedAt() == nil || !view.UpdatedAt().Equal(at) {
+		t.Fatal("legacy view: the version or update time differs")
+	}
+	if _, held := legacy.Categories["forum"]; held || len(legacy.Categories) != 5 {
+		t.Fatal("legacy view: building the view changed the stored set")
 	}
 }
 

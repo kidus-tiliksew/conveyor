@@ -647,3 +647,42 @@ func TestFlushDigestTaskStations(t *testing.T) {
 		last = at
 	}
 }
+
+// TestFlushDigestKeepsForumEntriesLast proves that a forum entry is
+// informational: the flush never asks whether its subject is still open, the
+// email groups it last in its workspace under the Forum label with the
+// thread link, and its row shows no station (component-operator-notifications
+// v5 invariants 9 and 15; DEC-171(6)).
+func TestFlushDigestKeepsForumEntriesLast(t *testing.T) {
+	f := newDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	f.entry("forum", "alpha", CategoryForum, SubjectForumThread, "fth-1", due)
+	f.entry("done", "alpha", CategoryCompletions, SubjectTask, "t9", due)
+	f.st.entries[0].TargetPath = ForumThreadPath("alpha", "fth-1")
+	asked := 0
+	f.service.Subjects = func(context.Context, store.NotificationDigestEntry) (bool, error) {
+		asked++
+		return false, nil
+	}
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	if asked != 0 {
+		t.Fatalf("the flush asked %d times whether an informational entry is open", asked)
+	}
+	jobs := f.q.ofKind("email_send")
+	if len(jobs) != 1 {
+		t.Fatalf("digest emails = %d, want 1", len(jobs))
+	}
+	email := jobs[0].args.(queue.EmailSendArgs)
+	completions, forum := strings.Index(email.Text, "Completions"), strings.Index(email.Text, "Forum")
+	if completions < 0 || forum < completions || !strings.Contains(email.Text, "Title forum") {
+		t.Fatal("the forum group is missing or not last")
+	}
+	if !strings.Contains(email.Text, "https://conveyor.example.test/w/alpha/forum/fth-1") {
+		t.Fatal("the forum row lacks the thread link")
+	}
+	if strings.Count(email.HTML, `class="cv-tone-forum"`) == 0 {
+		t.Fatal("the forum group has no Forum tone")
+	}
+}

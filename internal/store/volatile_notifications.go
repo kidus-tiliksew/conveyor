@@ -20,6 +20,9 @@ type notificationState struct {
 	entries       map[string]NotificationDigestEntry
 	sources       map[notificationDigestSourceKey]string
 	subscriptions map[taskSubscriptionKey]TaskSubscription
+	// forumSubscriptions holds the Forum thread subscription rows
+	// (volatile_notifications_forum_subscriptions.go).
+	forumSubscriptions map[forumSubscriptionKey]ForumThreadSubscription
 }
 
 // taskSubscriptionKey is the exact (workspace_id, task_id, user_id) key of
@@ -32,6 +35,8 @@ func newNotificationState() notificationState {
 		entries:       map[string]NotificationDigestEntry{},
 		sources:       map[notificationDigestSourceKey]string{},
 		subscriptions: map[taskSubscriptionKey]TaskSubscription{},
+
+		forumSubscriptions: map[forumSubscriptionKey]ForumThreadSubscription{},
 	}
 }
 

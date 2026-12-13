@@ -24,6 +24,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
+	"github.com/kidus-tiliksew/conveyor/internal/forum"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
@@ -1769,5 +1770,125 @@ func TestConflictFixRetryOnAStandingEpisodeCarriesItsBinding(t *testing.T) {
 		if answers[true].Body.String() != answers[false].Body.String() {
 			t.Fatalf("mail=%v: the committed answer %q differs from the plain failure's %q", mail, answers[true].Body, answers[false].Body)
 		}
+	}
+}
+
+// installForumRouting replaces the Forum harness's recording hook with the
+// operator notification router, as the daemon wires it
+// (cmd/conveyord installForumNotifications).
+func installForumRouting(h *forumHarness, mail bool) *hookRecorder {
+	router, recorder := hookNotifier(h.st)
+	router.ForumSubscriptions = h.st
+	router.MailEnabled = mail
+	h.server.Forum.AfterForumPost = func(ctx context.Context, post forum.CommittedPost) {
+		router.AfterForumPost(ctx, notifications.ForumPost{
+			Kind: post.Kind, WorkspaceID: post.WorkspaceID, ThreadID: post.ThreadID, CommentID: post.CommentID,
+			ThreadTitle: post.ThreadTitle, Actor: post.Actor, Author: post.Author, MentionedUserIDs: post.MentionedUserIDs,
+		})
+	}
+	return recorder
+}
+
+// forumEntries counts the pending forum digest entries of one person whose
+// source names part.
+func forumEntries(t *testing.T, h *forumHarness, userID, part string) int {
+	t.Helper()
+	entries, err := h.st.ListDueNotificationDigestEntries(h.system, userID, time.Now().Add(48*time.Hour))
+	if err != nil {
+		t.Fatal("digest read failed")
+	}
+	n := 0
+	for _, entry := range entries {
+		if entry.Category == notifications.CategoryForum && strings.Contains(entry.SourceEventKey, part) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestNotificationHookForumPostsOverREST drives Forum posts through the REST
+// routes with the router installed (req-operator-notifications AC-6.1,
+// AC-6.2; component-operator-notifications v5 invariants 18 and 19): the
+// author and the mentioned person are subscribed, a new thread notifies
+// only its mention, a comment notifies subscribers and mentions once each
+// and never its author, a stored opt-out holds against later posts but not
+// against a mention, a Companion post notifies its subscribed owner and
+// writes no row for the connection, and no post creates a task.
+func TestNotificationHookForumPostsOverREST(t *testing.T) {
+	h := newForumHarness(t)
+	installForumRouting(h, true)
+	viewer, operator := h.users[core.WorkspaceRoleViewer], h.users[core.WorkspaceRoleOperator]
+	executor, contributor := h.users[core.WorkspaceRoleExecutor], h.users[core.WorkspaceRoleContributor]
+	thread := h.thread(h.tokens[core.WorkspaceRoleExecutor], "Release plan", "Please look, @"+viewer)
+	threadID := thread["id"].(string)
+	state := func(token string) string {
+		return h.want(http.StatusOK, token, http.MethodGet, forumSubscriptionPath("alpha", threadID), "")["state"].(string)
+	}
+	if state(h.tokens[core.WorkspaceRoleExecutor]) != "subscribed" || state(h.tokens[core.WorkspaceRoleViewer]) != "subscribed" || state(h.operator()) != "unsubscribed" {
+		t.Fatal("the author or the mentioned person is not subscribed, or another person is")
+	}
+	if forumEntries(t, h, viewer, "forum.thread_created") != 1 || forumEntries(t, h, operator, "forum.thread_created") != 0 || forumEntries(t, h, executor, "forum.thread_created") != 0 {
+		t.Fatal("a new thread notified someone other than its mention")
+	}
+
+	h.want(http.StatusOK, h.operator(), http.MethodPut, forumSubscriptionPath("alpha", threadID), `{"state":"subscribed"}`)
+	first := h.comment(h.tokens[core.WorkspaceRoleContributor], threadID, map[string]any{"body": "Done, @" + viewer})
+	key := "forum.comment_created:" + first["id"].(string)
+	for user, want := range map[string]int{viewer: 1, operator: 1, executor: 1, contributor: 0} {
+		if got := forumEntries(t, h, user, key); got != want {
+			t.Fatalf("a comment: entries = %d, want %d", got, want)
+		}
+	}
+
+	// An opt-out holds against a plain comment, a mention still notifies,
+	// and the mention keeps the opt-out.
+	h.want(http.StatusOK, h.tokens[core.WorkspaceRoleViewer], http.MethodPut, forumSubscriptionPath("alpha", threadID), `{"state":"unsubscribed"}`)
+	plain := h.comment(h.tokens[core.WorkspaceRoleContributor], threadID, map[string]any{"body": "One more"})
+	if forumEntries(t, h, viewer, "forum.comment_created:"+plain["id"].(string)) != 0 {
+		t.Fatal("an unsubscribed person got a plain comment")
+	}
+	mention := h.comment(h.tokens[core.WorkspaceRoleContributor], threadID, map[string]any{"body": "Again @" + viewer})
+	if forumEntries(t, h, viewer, "forum.comment_created:"+mention["id"].(string)) != 1 || state(h.tokens[core.WorkspaceRoleViewer]) != "unsubscribed" {
+		t.Fatal("a mention of an unsubscribed person did not notify once, or changed the opt-out")
+	}
+
+	// A Companion post: its owner, the operator, is subscribed and is
+	// notified like any member, and no row names the connection.
+	companion := h.want(http.StatusCreated, h.companion, http.MethodPost, forumBase+"/threads/"+threadID+"/comments", `{"body":"Agent note","agent_handle":"scout"}`)
+	if forumEntries(t, h, operator, "forum.comment_created:"+companion["id"].(string)) != 1 {
+		t.Fatal("a Companion post did not notify its subscribed owner")
+	}
+	rows, err := h.st.ListForumThreadSubscriptions(h.system, "alpha", threadID)
+	if err != nil {
+		t.Fatal("subscription read failed")
+	}
+	for _, row := range rows {
+		if row.UserID == h.companionID || row.UserID == "scout" {
+			t.Fatal("a row names the Companion connection or its handle")
+		}
+	}
+
+	tasks, err := h.st.ListTasks(store.WithWorkspace(h.system, "alpha"))
+	if err != nil || len(tasks) != 0 {
+		t.Fatalf("Forum posts created %d tasks", len(tasks))
+	}
+}
+
+// TestNotificationHookForumMailDisabled proves that the automatic Forum
+// subscriptions record over REST with mail disabled, and that no digest
+// entry or job is written (invariants 11 and 18; AC-2.4).
+func TestNotificationHookForumMailDisabled(t *testing.T) {
+	h := newForumHarness(t)
+	recorder := installForumRouting(h, false)
+	viewer := h.users[core.WorkspaceRoleViewer]
+	threadID := h.thread(h.tokens[core.WorkspaceRoleExecutor], "Quiet", "Hello @"+viewer)["id"].(string)
+	h.comment(h.tokens[core.WorkspaceRoleContributor], threadID, map[string]any{"body": "Reply"})
+	for role, want := range map[core.WorkspaceRole]string{core.WorkspaceRoleExecutor: "subscribed", core.WorkspaceRoleViewer: "subscribed", core.WorkspaceRoleContributor: "subscribed", core.WorkspaceRoleOperator: "unsubscribed"} {
+		if got := h.want(http.StatusOK, h.tokens[role], http.MethodGet, forumSubscriptionPath("alpha", threadID), "")["state"]; got != want {
+			t.Fatalf("%s: state = %v, want %s", role, got, want)
+		}
+	}
+	if recorder.count() != 0 || forumEntries(t, h, viewer, "forum.") != 0 {
+		t.Fatal("mail disabled: a job or a digest entry was written")
 	}
 }

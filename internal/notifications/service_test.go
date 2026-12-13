@@ -47,10 +47,77 @@ type fakeStore struct {
 	insertErr     error
 	subListErr    error
 	ensureErr     error
+	// Forum thread subscriptions: rows by workspace, thread, and user, the
+	// subscriber read count, and the injected failures.
+	forumSubs        map[string]string // workspace + "/" + thread + "/" + user
+	forumListCalls   int
+	forumListErr     error
+	forumEnsureErr   map[string]error // by user
+	forumEnsureCalls []string
 }
 
 func newFakeStore() *fakeStore {
-	return &fakeStore{prefs: map[string]store.NotificationPreferences{}, recipients: map[string][]store.NotificationRecipient{}, members: map[string]core.WorkspaceRole{}, inactive: map[string]bool{}, subscriptions: map[string]string{}}
+	return &fakeStore{prefs: map[string]store.NotificationPreferences{}, recipients: map[string][]store.NotificationRecipient{}, members: map[string]core.WorkspaceRole{}, inactive: map[string]bool{}, subscriptions: map[string]string{},
+		forumSubs: map[string]string{}, forumEnsureErr: map[string]error{}}
+}
+
+// forumSubscribe stores an explicit Forum thread subscription row.
+func (f *fakeStore) forumSubscribe(workspace, thread, user, state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.forumSubs[workspace+"/"+thread+"/"+user] = state
+}
+
+func (f *fakeStore) forumSubscription(workspace, thread, user string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.forumSubs[workspace+"/"+thread+"/"+user]
+}
+
+// Routing reads only ListForumThreadSubscriptions; the automatic
+// subscriptions write only EnsureForumThreadSubscription. Get and Set fail
+// if a test reaches them.
+func (f *fakeStore) GetForumThreadSubscription(context.Context, string, string, string) (store.ForumThreadSubscription, bool, error) {
+	return store.ForumThreadSubscription{}, false, errors.New("not used")
+}
+
+func (f *fakeStore) SetForumThreadSubscription(context.Context, string, string, string, string, time.Time) (store.ForumThreadSubscription, error) {
+	return store.ForumThreadSubscription{}, errors.New("not used")
+}
+
+func (f *fakeStore) ListForumThreadSubscriptions(_ context.Context, workspaceID, threadID string) ([]store.ForumThreadSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.forumListCalls++
+	f.ops = append(f.ops, "forum list "+workspaceID+"/"+threadID)
+	if f.forumListErr != nil {
+		return nil, f.forumListErr
+	}
+	var out []store.ForumThreadSubscription
+	for key, state := range f.forumSubs {
+		parts := strings.SplitN(key, "/", 3)
+		if parts[0] == workspaceID && parts[1] == threadID {
+			out = append(out, store.ForumThreadSubscription{WorkspaceID: parts[0], ThreadID: parts[1], UserID: parts[2], State: state})
+		}
+	}
+	slices.SortFunc(out, func(a, b store.ForumThreadSubscription) int { return strings.Compare(a.UserID, b.UserID) })
+	return out, nil
+}
+
+func (f *fakeStore) EnsureForumThreadSubscription(_ context.Context, workspaceID, threadID, userID string, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ops = append(f.ops, "forum ensure "+workspaceID+"/"+threadID+"/"+userID)
+	f.forumEnsureCalls = append(f.forumEnsureCalls, userID)
+	if err := f.forumEnsureErr[userID]; err != nil {
+		return err
+	}
+	key := workspaceID + "/" + threadID + "/" + userID
+	if f.forumSubs[key] == "" {
+		f.forumSubs[key] = store.ForumSubscriptionSubscribed
+	}
+	return nil
 }
 
 // subscribe stores an explicit subscription row.
@@ -277,7 +344,7 @@ func newTestService(st *fakeStore, q *fakeQueue) (*Router, *[]string) {
 	var mu sync.Mutex
 	clock := testNow
 	return &Router{
-		Store: st, Identities: st, MailEnabled: true, PublicURL: "https://conveyor.example.test/",
+		Store: st, ForumSubscriptions: st, Identities: st, MailEnabled: true, PublicURL: "https://conveyor.example.test/",
 		Enqueue: q.enqueue,
 		Now:     func() time.Time { return clock },
 		Logf: func(format string, args ...any) {
@@ -638,7 +705,8 @@ func TestNotifyStationReads(t *testing.T) {
 }
 
 // categoryEvent returns an event of category: a task event on t1 for a task
-// category, and a decision or feedback event for a workspace category.
+// category, a decision or feedback event for a workspace category, and a
+// real Forum comment event for forum, which reads no task subscription.
 func categoryEvent(workspace, category string) Event {
 	switch category {
 	case CategoryProposals:
@@ -646,6 +714,10 @@ func categoryEvent(workspace, category string) Event {
 		return e
 	case CategoryFeedback:
 		return FeedbackReportEvent(workspace, "rpt-1", false)
+	case CategoryForum:
+		e, _ := forumPostEvent(ForumPost{Kind: store.ForumPostComment, WorkspaceID: workspace, ThreadID: "fth-1", CommentID: "fcm-1", ThreadTitle: "Release plan",
+			Actor: core.Actor{ID: store.UserActorID("author"), Role: core.ActorUser}, Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "author", DisplayName: "Ada"}})
+		return e
 	}
 	e := taskApproval(workspace)
 	e.Category = category
