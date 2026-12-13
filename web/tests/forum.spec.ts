@@ -520,6 +520,21 @@ test('the rail lists sub-forums in order and each filter reads the list again fr
   await page.getByRole('button', { name: 'Show more threads' }).click()
   await expect(threads.getByRole('listitem')).toHaveCount(61)
   server.reply = undefined
+
+  // A failed rail read after a notice keeps the rail, marked out of date, with
+  // its message and Refresh (Thread list state: any failure).
+  server.reply = (request) =>
+    request.method === 'GET' && request.path === `${forum}/subforums`
+      ? { status: 500, json: { error: 'internal_error', message: 'Conveyor could not read the sub-forums.' } }
+      : undefined
+  await changes.activity()
+  await expect(rail.getByRole('alert')).toContainText(
+    'This list may be out of date. Conveyor could not read the sub-forums.',
+  )
+  await expect(rail.getByRole('link', { name: 'Design reviews' })).toBeVisible()
+  server.reply = undefined
+  await rail.getByRole('button', { name: 'Refresh' }).click()
+  await expect(rail.getByRole('alert')).toHaveCount(0)
 })
 
 test('the comment tree nests replies, tells members from agents, stops at 32 levels, and loads the next page', async ({
@@ -1226,6 +1241,8 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect(page.getByText('This thread is archived. Reopen it to add comments.')).toBeVisible()
   await expect(moderation.getByRole('button', { name: 'Create Task' })).toHaveCount(0)
   await expect(moderation.getByRole('form', { name: 'Add a link' })).toHaveCount(0)
+  // Any state can change to any other: an archived thread can also be resolved.
+  await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeEnabled()
   await moderation.getByRole('button', { name: 'Reopen' }).click()
   await expect(page.getByRole('form', { name: 'Add a comment' })).toBeVisible()
   expect(forumRequests(server, 'PATCH', '/threads/t1').map((request) => request.body)).toEqual([
@@ -1785,6 +1802,15 @@ test('the subscription label follows only reads sent after the last confirmed ch
       await expect.poll(() => changes.open()).toBeGreaterThan(0)
       await changes.ready()
       await expect(label('Subscribe')).toBeEnabled()
+      // The read mark from opening the thread, and the reads it starts, settle
+      // first, so no read the row does not hold replaces a held one.
+      await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBeGreaterThan(0)
+      await page.waitForTimeout(200)
+      await expect
+        .poll(() =>
+          withQueryClient(page, (client) => (client as unknown as { isFetching(): number }).isFetching(), null),
+        )
+        .toBe(0)
       await row.run()
     })
   }
@@ -2177,6 +2203,56 @@ test('Create Task retries with the same key after a lost answer, and a new reque
     await page.keyboard.press('Escape')
   })
 
+  await test.step("intake's own refusal keeps its message at every status; a failure after intake says how to finish the link", async () => {
+    const cases: { reply: Reply; shown: string }[] = [
+      {
+        reply: { status: 503, json: { error: 'task_intake_refused', message: 'task title generation is unavailable' } },
+        shown: 'task title generation is unavailable',
+      },
+      {
+        reply: { status: 500, json: { error: 'internal_error' } },
+        shown: 'Check for an existing task. Retry this request to finish the link.',
+      },
+    ]
+    for (const entry of cases) {
+      server.reply = (request) => (request.path.endsWith('/graduate/task') ? entry.reply : undefined)
+      const before = forumRequests(server, 'POST', '/threads/t1/graduate/task').length
+      await moderation.getByRole('button', { name: 'Create Task' }).click()
+      await dialog.getByRole('button', { name: 'Create Task' }).click()
+      await expect(dialog.getByRole('alert')).toHaveText(entry.shown)
+      // The key and the repository stay for Retry, and a kept attempt does not
+      // say that it makes another task.
+      await expect(dialog.getByLabel('Repository')).toBeDisabled()
+      await expect(dialog.getByText('This thread already created 3 tasks.')).toBeVisible()
+      await expect(dialog.getByText(/This makes another task/)).toHaveCount(0)
+      await dialog.getByRole('button', { name: 'Retry' }).click()
+      await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/graduate/task').length).toBe(before + 2)
+      const [first, second] = forumRequests(server, 'POST', '/threads/t1/graduate/task')
+        .slice(before)
+        .map((request) => request.body)
+      expect(second).toEqual(first)
+      await expect(dialog.getByRole('alert')).toHaveText(entry.shown)
+      await dialog.getByRole('button', { name: 'Start a new request' }).click()
+      await page.keyboard.press('Escape')
+    }
+    server.reply = undefined
+  })
+
+  await test.step('a refused workspace read shows its message, not a missing repository', async () => {
+    server.reply = (request) =>
+      request.path === '/v1/workspace'
+        ? { status: 500, json: { error: 'internal_error', message: 'Conveyor could not read the workspace.' } }
+        : undefined
+    await page.reload()
+    await moderation.getByRole('button', { name: 'Create Task' }).click()
+    await expect(dialog.getByText('Conveyor could not read the workspace.')).toBeVisible()
+    await expect(dialog.getByText('This workspace has no repository. Add one in Settings.')).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    server.reply = undefined
+    await page.reload()
+    await expect(moderation.getByRole('button', { name: 'Copy planning brief' })).toBeVisible()
+  })
+
   await test.step('the brief stays busy until the clipboard answers, and only then says it is copied', async () => {
     await page.evaluate(() => {
       const target = window as unknown as Record<string, unknown>
@@ -2254,6 +2330,14 @@ test('each refusal shows the server message and fields, or the page fallback for
     for (const text of entry.shown) await expect(alert, JSON.stringify(entry.reply)).toContainText(text)
     await expect(form.getByRole('combobox')).toHaveValue('Keep this draft')
   }
+  // A refused read of the people to mention shows its message at the text box.
+  server.reply = (request) =>
+    request.path === `${forum}/members`
+      ? { status: 500, json: { error: 'internal_error', message: 'Conveyor could not read the members.' } }
+      : undefined
+  await page.reload()
+  await expect(form.getByText('Conveyor could not read the members.')).toBeVisible()
+  server.reply = undefined
   expect(await page.locator('html').innerHTML()).not.toContain('<html>proxy')
 })
 
@@ -2342,6 +2426,57 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
   await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeEnabled()
   await expect(dialog.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
   expect(forumRequests(server, 'POST', '/threads')).toHaveLength(2)
+  await page.keyboard.press('Escape')
+  server.reply = undefined
+  // A refusal returns to the draft with its message and focus on the refused
+  // field (Composer state). A sub-forum archived since the rail loaded leaves
+  // no selection after the rail is read again: the person chooses the one
+  // left, and the title and text stay (approval answer 2).
+  server.subforums = seeded().slice(0, 2)
+  await page.reload()
+  await page.getByRole('button', { name: 'New thread' }).click()
+  await expect(dialog.getByLabel('Sub-forum')).toHaveValue('default-product')
+  await dialog.getByLabel('Title').fill('Kept title')
+  await dialog.getByLabel('Text').fill('Kept text')
+  server.reply = (request) => {
+    if (request.method !== 'POST' || request.path !== `${forum}/threads`) return undefined
+    if (request.body && (request.body as { subforum_id?: string }).subforum_id !== 'default-product') return undefined
+    server.subforums[0].archived_at = now
+    return { status: 409, json: { error: 'subforum_archived', message: 'This sub-forum is archived.' } }
+  }
+  await dialog.getByRole('button', { name: 'Post thread' }).click()
+  await expect(dialog.getByRole('alert')).toHaveText('This sub-forum is archived.')
+  await expect(dialog.getByLabel('Sub-forum')).toHaveValue('')
+  await expect(dialog.getByLabel('Sub-forum')).toBeFocused()
+  await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeDisabled()
+  await expect(dialog.getByLabel('Title')).toHaveValue('Kept title')
+  await dialog.getByLabel('Sub-forum').selectOption({ label: 'Architecture' })
+  await dialog.getByRole('button', { name: 'Post thread' }).click()
+  await expect(page.getByRole('heading', { name: 'Kept title' })).toBeVisible()
+  expect(forumRequests(server, 'POST', '/threads').at(-1)?.body).toEqual({
+    subforum_id: 'default-architecture',
+    title: 'Kept title',
+    body: 'Kept text',
+  })
+  // A field refusal focuses the field it names.
+  server.reply = (request) =>
+    request.method === 'POST' && request.path === `${forum}/threads`
+      ? {
+          status: 422,
+          json: {
+            error: 'validation_failed',
+            message: 'Check the marked fields.',
+            fields: [{ field: 'body', message: 'The text names more than 50 people or agents.' }],
+          },
+        }
+      : undefined
+  await page.getByRole('button', { name: 'New thread' }).click()
+  await dialog.getByLabel('Title').fill('Too many mentions')
+  await dialog.getByLabel('Text').fill('Many')
+  await dialog.getByRole('button', { name: 'Post thread' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('The text names more than 50 people or agents.')
+  await expect(dialog.getByLabel('Text')).toBeFocused()
+  await expect(dialog.getByLabel('Title')).toHaveValue('Too many mentions')
   await page.keyboard.press('Escape')
   server.reply = undefined
   server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: [] }

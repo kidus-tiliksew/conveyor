@@ -19,6 +19,7 @@ import {
   fetchForumSubforums,
   fetchForumThreads,
   forumKeys,
+  forumRefusal,
   forumScopeKey,
   onForumAccessRefusal,
   isCurrentForumScope,
@@ -251,7 +252,12 @@ function ForumLayout() {
     staleTime: 5 * 60_000,
     retry: false,
   })
-  const rosters = { members: members.data ?? [], agents: agents.data ?? [] }
+  const rosterError = members.error ?? agents.error
+  const rosters = {
+    members: members.data ?? [],
+    agents: agents.data ?? [],
+    problem: rosterError ? forumRefusal(rosterError).message : undefined,
+  }
   // A form closes when its act leaves with the caller's access, and does not
   // come back by itself when access returns (Web invariant 11).
   useEffect(() => {

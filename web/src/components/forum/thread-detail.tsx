@@ -55,7 +55,9 @@ export const stateLabels: Record<ForumThreadState, string> = {
 
 type ForumThreadDetailView = Awaited<ReturnType<typeof fetchForumThread>>
 
-export type Rosters = { members: ForumMember[]; agents: ForumAgent[] }
+// The people and agents to mention, and the message of a refused or failed
+// read of either list.
+export type Rosters = { members: ForumMember[]; agents: ForumAgent[]; problem?: string }
 
 export function RelativeTime({ value }: { value: string }) {
   const date = new Date(value)

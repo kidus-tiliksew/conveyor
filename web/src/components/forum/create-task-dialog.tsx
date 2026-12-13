@@ -13,6 +13,7 @@ import type { ForumLink, ForumThread } from '../../lib/types'
 import { useForumAccess } from '../../pages/forum'
 import { useWorkspace } from '../app-shell'
 import { Button } from '../ui/button'
+import { readableError } from '../ui/error-state'
 import { Dialog } from '../ui/dialog'
 import { Select } from '../ui/input'
 import { Field, RefusalNote } from './composer'
@@ -111,8 +112,13 @@ export function CreateTaskDialog({
       void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
     } catch (error) {
       const next = forumRefusal(error, { write: true })
-      // No answer, or a store failure after intake: the task may exist.
-      const refusal = next.uncertain || next.status >= 500 ? { ...next, message: linkFailure } : next
+      // Intake's own refusal keeps intake's message at every status, such as
+      // a 503 when task titles cannot be made (plan "Refusals in check
+      // order"). Otherwise no answer, or a store failure after intake, means
+      // the task may exist, so the page says how to finish the link.
+      const intakeRefused = next.code === 'task_intake_refused'
+      const refusal =
+        !intakeRefused && (next.uncertain || next.status >= 500) ? { ...next, message: linkFailure } : next
       settleAttempt(key, current.key, { ...current, pending: false, refusal })
       // Thread detail state: refetch on conflict. A thread_archived refusal
       // reads the thread again, which closes this dialog; the attempt stays.
@@ -145,13 +151,22 @@ export function CreateTaskDialog({
         </p>
         {earlier.length > 0 && (
           <p className="text-xs text-muted">
-            This thread already created {earlier.length === 1 ? 'a task' : `${earlier.length} tasks`}. This makes
-            another task.
+            This thread already created {earlier.length === 1 ? 'a task' : `${earlier.length} tasks`}.
+            {/* A kept attempt retries with its own key and returns its own
+                task (plan "Write then fail", Graduation); only a new request
+                makes another task. */}
+            {attempt ? null : ' This makes another task.'}
           </p>
         )}
         <Field label="Repository">
           {(id) =>
-            repos.length === 0 && !workspace.isPending ? (
+            workspace.isError && repos.length === 0 ? (
+              // The workspace read was refused or failed: its message, not
+              // a claim that the workspace has no repository.
+              <span role="alert" className="block text-xs text-failure">
+                {readableError(workspace.error, forumRefusal(undefined).message)}
+              </span>
+            ) : repos.length === 0 && !workspace.isPending ? (
               <span className="block text-xs text-failure">This workspace has no repository. Add one in Settings.</span>
             ) : (
               <Select

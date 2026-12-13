@@ -172,7 +172,9 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
     <section aria-label="Moderation" className="min-w-0 space-y-3 rounded-md border border-border p-3">
       <h3 className="text-xs font-medium uppercase tracking-wide text-faint">Moderation</h3>
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {thread.state === 'open' && (
+        {/* Any state can change to any other (plan "Input bounds"), so an
+            archived thread can also become resolved. */}
+        {thread.state !== 'resolved' && (
           <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('resolved')}>
             <CheckCircle2 aria-hidden="true" />
             Resolve

@@ -101,6 +101,18 @@ export function RefusalNote({
   )
 }
 
+// A refused or failed read of the people and agents to mention, shown at the
+// text box that offers them (plan "Refusals in check order": GET F/members
+// and GET W/companions/agents; show the message near the action).
+function RosterProblem({ rosters }: { rosters: Rosters }) {
+  if (!rosters.problem) return null
+  return (
+    <p role="status" className="text-xs text-muted [overflow-wrap:anywhere]">
+      {rosters.problem}
+    </p>
+  )
+}
+
 function ByteBudget({ text, maxBytes }: { text: string; maxBytes: number }) {
   const left = maxBytes - utf8Bytes(text)
   return (
@@ -195,6 +207,7 @@ export function Composer({
         </span>
       </div>
       {blocked && <p className="text-xs text-muted">{blocked}</p>}
+      <RosterProblem rosters={rosters} />
       <RefusalNote refusal={refusal} onRefresh={onRefresh} />
     </form>
   )
@@ -228,10 +241,26 @@ export function NewThreadDialog({
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
   const recovery = useRecoveryLock()
+  const formRef = useRef<HTMLFormElement>(null)
   const subforum = subforums.find((item) => item.id === subforumId)
+  // A sub-forum that left the rail (archived elsewhere, or refused as
+  // archived) is no selection: the list says so and the person chooses an
+  // active one; the title and text stay.
+  const selectedId = subforum ? subforum.id : ''
   const peopleOnly = humansOnly ?? subforum?.humans_only ?? false
   const titleIssue = titleProblem(title)
   const bodyIssue = bodyProblem(body, forumBounds.threadBodyBytes)
+  // Composer state: "act-in-flight | refusal | Return to draft with message
+  // and field focus". Focus moves to the refused field once the form is
+  // editable again: the field the server names, the sub-forum for an archived
+  // sub-forum, and otherwise the title.
+  useEffect(() => {
+    if (!refusal || busy) return
+    const field =
+      refusal.fields.find((item) => ['subforum_id', 'title', 'body'].includes(item.field))?.field ??
+      (refusal.code === 'subforum_archived' ? 'subforum_id' : 'title')
+    formRef.current?.querySelector<HTMLElement>(`[name="${field}"]`)?.focus()
+  }, [refusal, busy])
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (inFlight.current || recovery.locked || !access.participate || !subforum || titleIssue || bodyIssue) return
@@ -267,11 +296,22 @@ export function NewThreadDialog({
   }
   return (
     <Dialog label="New thread" onClose={busy ? () => {} : onClose} className="max-w-xl">
-      <form onSubmit={submit} className="space-y-3 p-5">
+      <form ref={formRef} onSubmit={submit} className="space-y-3 p-5">
         <h2 className="text-base font-semibold">New thread</h2>
         <Field label="Sub-forum">
           {(id) => (
-            <Select id={id} value={subforumId} onChange={(event) => setSubforumId(event.target.value)} disabled={busy}>
+            <Select
+              id={id}
+              name="subforum_id"
+              value={selectedId}
+              onChange={(event) => setSubforumId(event.target.value)}
+              disabled={busy}
+            >
+              {selectedId === '' && (
+                <option value="" disabled>
+                  Choose a sub-forum
+                </option>
+              )}
               {subforums.map((item) => (
                 <option key={item.id} value={item.id}>
                   {item.name}
@@ -283,7 +323,13 @@ export function NewThreadDialog({
         <Field label="Title">
           {(id) => (
             <>
-              <Input id={id} value={title} readOnly={busy} onChange={(event) => setTitle(event.target.value)} />
+              <Input
+                id={id}
+                name="title"
+                value={title}
+                readOnly={busy}
+                onChange={(event) => setTitle(event.target.value)}
+              />
               {title && titleIssue && <span className="text-xs text-failure">{titleIssue}</span>}
             </>
           )}
@@ -294,6 +340,7 @@ export function NewThreadDialog({
           </label>
           <MentionTextarea
             id="forum-new-thread-body"
+            name="body"
             value={body}
             onChange={setBody}
             members={rosters.members}
@@ -306,6 +353,7 @@ export function NewThreadDialog({
             <ByteBudget text={body} maxBytes={forumBounds.threadBodyBytes} />
             {body.trim() && bodyIssue && <span className="text-failure">{bodyIssue}</span>}
           </div>
+          <RosterProblem rosters={rosters} />
         </div>
         <label className="flex items-center gap-2 text-sm">
           <input

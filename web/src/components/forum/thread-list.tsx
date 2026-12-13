@@ -81,10 +81,22 @@ export function SubforumRail({
           </Button>
         </div>
       ) : (
-        <ul className="space-y-px">
-          {item(undefined, 'All sub-forums')}
-          {entries.map((subforum) => item(subforum.id, subforum.name, subforum))}
-        </ul>
+        <>
+          {/* Thread list state: "any | failure | Show message and retry. Keep
+              only same-key prior rows, marked stale", for the rail too. */}
+          {subforums.isError && (
+            <div role="alert" className="flex flex-wrap items-center gap-2 px-1 pb-2 text-xs">
+              <span className="text-muted">This list may be out of date. {forumRefusal(subforums.error).message}</span>
+              <Button variant="ghost" size="sm" onClick={() => void subforums.refetch()}>
+                Refresh
+              </Button>
+            </div>
+          )}
+          <ul className="space-y-px">
+            {item(undefined, 'All sub-forums')}
+            {entries.map((subforum) => item(subforum.id, subforum.name, subforum))}
+          </ul>
+        </>
       )}
     </nav>
   )
