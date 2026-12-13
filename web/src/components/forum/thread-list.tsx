@@ -1,7 +1,7 @@
 import type { InfiniteData, UseInfiniteQueryResult, UseQueryResult } from '@tanstack/react-query'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { Archive, MessageSquare, Pencil } from 'lucide-react'
-import { type ForumThreadFilters, type ForumThreadPage, forumRefusal, mergeById } from '../../lib/forum'
+import { type ForumThreadFilters, type ForumThreadPage, forumRefusal, mergeById, pagingProgress } from '../../lib/forum'
 import type { ForumSubforum, ForumThreadState } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { type ForumSearch, useForumAccess } from '../../pages/forum'
@@ -117,6 +117,9 @@ export function ThreadList({
   const navigate = useNavigate()
   const names = new Map(subforums.map((subforum) => [subforum.id, subforum.name]))
   const rows = mergeById((threads.data?.pages ?? []).map((page) => page.threads))
+  const paging = pagingProgress(
+    (threads.data?.pages ?? []).map((page) => ({ page: page.page, offset: page.offset, rows: page.threads })),
+  )
   const setSearch = (next: ForumSearch) =>
     void navigate({
       to: selectedThreadId ? '/w/$workspaceId/forum/$threadId' : '/w/$workspaceId/forum',
@@ -223,6 +226,19 @@ export function ThreadList({
                 )
               })}
             </ul>
+            {paging.incomplete && (
+              <div className="p-3">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="w-full"
+                  disabled={threads.isFetching}
+                  onClick={() => void threads.refetch()}
+                >
+                  Refresh
+                </Button>
+              </div>
+            )}
             {threads.hasNextPage && (
               <div className="p-3">
                 <Button

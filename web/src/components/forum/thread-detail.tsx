@@ -2,6 +2,7 @@ import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/r
 import { Link } from '@tanstack/react-router'
 import { Bell, BellOff, Bot, User } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { ForumRequestError } from '../../lib/api'
 import {
   authorView,
   bodyParts,
@@ -19,7 +20,7 @@ import {
   markForumThreadRead,
   mergeById,
   nextForumSequence,
-  nextPageOffset,
+  pagingProgress,
   postForumComment,
   scoped,
   setForumSubscription,
@@ -171,10 +172,14 @@ export function ThreadDetail({
     queryFn: ({ pageParam, signal }) =>
       scoped(queryClient, scope, () => fetchForumThread(scope.workspace, threadId, pageParam, signal)),
     initialPageParam: 0,
-    getNextPageParam: (last) => nextPageOffset(last.page, last.comments.length),
+    getNextPageParam: (_last, pages) =>
+      pagingProgress(pages.map((page) => ({ page: page.page, offset: page.offset, rows: page.comments }))).next,
     retry: false,
   })
   const first = detail.data?.pages[0]
+  const commentPaging = pagingProgress(
+    (detail.data?.pages ?? []).map((page) => ({ page: page.page, offset: page.offset, rows: page.comments })),
+  )
   const comments = mergeById((detail.data?.pages ?? []).map((page) => page.comments))
   const markRead = useMarkRead(threadId, detail.isSuccess && first !== undefined && access.view)
   const [replyTo, setReplyTo] = useState<string | undefined>(undefined)
@@ -216,10 +221,25 @@ export function ThreadDetail({
   }
   const postReply = (parentId?: string) =>
     drafts.send(draftKey(parentId), async (body) => {
-      await postForumComment(scope.workspace, threadId, {
-        body,
-        ...(parentId ? { parent_comment_id: parentId } : {}),
-      })
+      try {
+        await postForumComment(scope.workspace, threadId, {
+          body,
+          ...(parentId ? { parent_comment_id: parentId } : {}),
+        })
+      } catch (error) {
+        // Thread detail state: "pending | refusal | Show reason at source.
+        // Keep draft and branch. Refetch on conflict." A conflict such as
+        // thread_archived reads the thread again; the draft stays in its slot.
+        // A lost answer can hide a stored comment, so the thread is read
+        // again before any new send (write then fail: refresh before an
+        // explicit new send after uncertainty).
+        const conflict = error instanceof ForumRequestError && (error.status === 409 || error.uncertain)
+        if (conflict && isCurrentForumScope(queryClient, scope)) {
+          void queryClient.invalidateQueries({ queryKey: forumKeys.thread(scope, threadId) })
+          void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(scope), 'threads'] })
+        }
+        throw error
+      }
       if (!isCurrentForumScope(queryClient, scope)) return
       setReceipt(
         detail.hasNextPage ? 'Your comment is posted. It shows when its page loads.' : 'Your comment is posted.',
@@ -315,7 +335,10 @@ export function ThreadDetail({
             if (id !== replyTo) drafts.open(draftKey(id))
             setReplyTo(id)
           }}
-          onCancelReply={() => setReplyTo(undefined)}
+          onCancelReply={() => {
+            if (replyTo) drafts.discard(draftKey(replyTo))
+            setReplyTo(undefined)
+          }}
           renderReplyComposer={(parentId, blocked) => (
             <Composer
               {...composerProps(parentId)}
@@ -323,7 +346,10 @@ export function ThreadDetail({
               submitLabel="Post reply"
               autoFocus
               blocked={blocked ? 'This reply has no comment to answer.' : undefined}
-              onCancel={() => setReplyTo(undefined)}
+              onCancel={() => {
+                drafts.discard(draftKey(parentId))
+                setReplyTo(undefined)
+              }}
             />
           )}
         />
@@ -335,6 +361,11 @@ export function ThreadDetail({
             onClick={() => void detail.fetchNextPage()}
           >
             {detail.isFetchingNextPage ? 'Loading…' : 'Show more comments'}
+          </Button>
+        )}
+        {commentPaging.incomplete && (
+          <Button variant="secondary" size="sm" disabled={detail.isFetching} onClick={() => void detail.refetch()}>
+            Refresh
           </Button>
         )}
         {receipt && (
@@ -413,8 +444,14 @@ function useDrafts() {
   return {
     slot: (key: string) => slots[key] ?? emptySlot,
     edit: (key: string, text: string) => update(key, (slot) => (slot.pending ? slot : { ...slot, text })),
-    // Opening a branch starts an empty draft unless that branch is sending.
-    open: (key: string) => update(key, (slot) => (slot.pending ? slot : emptySlot)),
+    // Opening a branch starts an empty draft unless that branch is sending or
+    // holds a refused send, whose text and reason stay until success or an
+    // explicit discard (plan "Composer state": refusal returns to draft with
+    // the message).
+    open: (key: string) => update(key, (slot) => (slot.pending || slot.refusal ? slot : emptySlot)),
+    // Cancel or Close reply: the explicit discard. A send in flight keeps its
+    // slot until it settles.
+    discard: (key: string) => update(key, (slot) => (slot.pending ? slot : emptySlot)),
     send: async (key: string, post: (text: string) => Promise<void>) => {
       const slot = latest.current[key] ?? emptySlot
       if (slot.pending) return

@@ -7,6 +7,7 @@ import {
   forumBounds,
   forumKeys,
   forumRefusal,
+  forumScopeKey,
   isCurrentForumScope,
   titleProblem,
   utf8Bytes,
@@ -205,6 +206,10 @@ export function NewThreadDialog({
       if (next.code === 'subforum_archived' || next.fields.some((field) => field.field === 'subforum_id')) {
         void queryClient.invalidateQueries({ queryKey: forumKeys.subforums(access.scope) })
       }
+      // A lost answer can hide a stored thread: read the list again before
+      // any new send (write then fail: refresh before an explicit new send
+      // after uncertainty).
+      if (next.uncertain) void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
     } finally {
       inFlight.current = false
       setBusy(false)

@@ -114,6 +114,11 @@ export function CreateTaskDialog({
       // No answer, or a store failure after intake: the task may exist.
       const refusal = next.uncertain || next.status >= 500 ? { ...next, message: linkFailure } : next
       settleAttempt(key, current.key, { ...current, pending: false, refusal })
+      // Thread detail state: refetch on conflict. A thread_archived refusal
+      // reads the thread again, which closes this dialog; the attempt stays.
+      if (next.status === 409 && isCurrentForumScope(queryClient, access.scope)) {
+        void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, thread.id) })
+      }
     }
   }
   const submit = (event: FormEvent) => {

@@ -6,6 +6,7 @@ import {
   createForumSubforum,
   type ForumRefusal,
   forumBounds,
+  forumKeys,
   forumRefusal,
   isCurrentForumScope,
   updateForumSubforum,
@@ -102,7 +103,11 @@ export function SubforumDialog({
       onDone()
     } catch (error) {
       if (!isCurrentForumScope(queryClient, access.scope)) return
-      setRefusal(forumRefusal(error, { write: true }))
+      const next = forumRefusal(error, { write: true })
+      setRefusal(next)
+      // A lost answer leaves the change unknown: read the rail again (write
+      // then fail: reconcile other ambiguous edits by GET first).
+      if (next.uncertain) void queryClient.invalidateQueries({ queryKey: forumKeys.subforums(access.scope) })
     } finally {
       inFlight.current = false
       setBusy(false)

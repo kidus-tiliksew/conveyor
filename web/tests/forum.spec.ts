@@ -542,6 +542,53 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     'limit=100&offset=0',
     'limit=100&offset=100',
   ])
+
+  // Paging answers the plan says stop on (Layout and interaction: stop on
+  // empty pages or invalid headers and offer refresh rather than loop;
+  // Thread list state: stop at total or no progress).
+  const many = Array.from({ length: 250 }, (_, index) => comment(`p${index}`, 't1', null))
+  const headers = (offset: number) => ({
+    'X-Conveyor-Total': '250',
+    'X-Conveyor-Limit': '100',
+    'X-Conveyor-Offset': String(offset),
+  })
+  const pageRows = (offset: number) => many.slice(offset, offset + 100)
+  const body = (rows: ForumComment[]) => ({
+    thread: { ...listRow(server.threads[0]), body: server.threads[0].body },
+    links: [],
+    comments: rows,
+    subscription_state: 'unsubscribed',
+  })
+  const cases: { name: string; second: Reply }[] = [
+    { name: 'the second page answers offset 0 again', second: { json: body(pageRows(0)), headers: headers(0) } },
+    { name: 'the second page has no paging headers', second: { json: body(pageRows(100)) } },
+    { name: 'the second page is empty before the total', second: { json: body([]), headers: headers(100) } },
+    { name: 'the second page brings no new rows', second: { json: body(pageRows(0)), headers: headers(100) } },
+  ]
+  for (const entry of cases) {
+    await test.step(entry.name, async () => {
+      server.requests = []
+      server.threads = [thread('t1', { title: 'Paged', comment_count: 250, comments: many })]
+      server.reply = (request) =>
+        request.method === 'GET' && request.path === `${forum}/threads/t1` && request.search.get('offset') === '100'
+          ? entry.second
+          : undefined
+      await page.goto('/w/demo/forum/t1')
+      await expect(tree.locator('#comment-p99')).toBeVisible()
+      await page.getByRole('button', { name: 'Show more comments' }).click()
+      await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Show more comments' })).toHaveCount(0)
+      await page.waitForTimeout(300)
+      expect(distinctSearches(forumRequests(server, 'GET', '/threads/t1'))).toEqual([
+        'limit=100&offset=0',
+        'limit=100&offset=100',
+      ])
+      const before = forumRequests(server, 'GET', '/threads/t1').length
+      await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+      await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(before)
+      server.reply = undefined
+    })
+  }
 })
 
 test('a reply goes to its branch once, keeps its draft through a notice, and counts bytes', async ({ page }) => {
@@ -963,6 +1010,17 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
   await page.getByRole('dialog', { name: 'Archive General' }).getByRole('button', { name: 'Archive' }).click()
   await expect(rail.getByRole('link', { name: 'General', exact: true })).toHaveCount(0)
   await expect(page).not.toHaveURL(/subforum=/)
+  // A lost answer leaves the change unknown: the rail is read again.
+  server.reply = (request) => (request.method === 'PATCH' ? { abort: true } : undefined)
+  const railReads = forumRequests(server, 'GET', '/subforums').length
+  await rail.getByRole('button', { name: 'Edit Design reviews' }).click()
+  await edit.getByLabel('Description').fill('Lost answer')
+  await edit.getByRole('button', { name: 'Save' }).click()
+  await expect(edit.getByRole('alert')).toHaveText(
+    'The server did not confirm the change. Refresh before you try again.',
+  )
+  await expect.poll(() => forumRequests(server, 'GET', '/subforums').length).toBeGreaterThan(railReads)
+  server.reply = undefined
 })
 
 test('a moderator changes state and the people-only setting, and manages links with workspace destinations', async ({
@@ -1034,6 +1092,16 @@ test('a moderator changes state and the people-only setting, and manages links w
     { state: 'archived' },
     { state: 'open' },
   ])
+  // A lost answer leaves the edit unknown: the thread is read again (write
+  // then fail: reconcile other ambiguous edits by GET first).
+  server.reply = (request) => (request.method === 'PATCH' ? { abort: true } : undefined)
+  const reads = forumRequests(server, 'GET', '/threads/t1').length
+  await moderation.getByRole('button', { name: 'Resolve', exact: true }).click()
+  await expect(
+    moderation.getByText('The server did not confirm the change. Refresh before you try again.'),
+  ).toBeVisible()
+  await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(reads)
+  server.reply = undefined
 })
 
 // Event orders for drafts (plan "Composer state" and "Thread detail state").
@@ -1138,6 +1206,58 @@ test('each draft keeps its own text and send lock in every order of sends, switc
         await expect(replyBox('a').getByRole('alert')).toHaveText('This thread is archived. Reopen it first.')
         await expect(replyBox('a').getByRole('combobox')).toHaveValue('Answer for A')
         await expect(replyBox('a').getByRole('combobox')).not.toHaveAttribute('readonly', '')
+      },
+    },
+    {
+      name: 'reply to A is out; the person moves to B and types; A is refused; back at A its text and reason show, and Cancel discards them',
+      run: async ({ release }) => {
+        await openReply('a')
+        await replyBox('a').getByRole('combobox').fill('Answer for A')
+        await replyBox('a').getByRole('button', { name: 'Post reply' }).click()
+        await openReply('b')
+        await replyBox('b').getByRole('combobox').fill('Draft for B')
+        release({ status: 422, json: { error: 'validation_failed', message: 'Check the comment.' } })
+        await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/comments').length).toBe(1)
+        await page.waitForTimeout(200)
+        await expect(replyBox('b').getByRole('combobox')).toHaveValue('Draft for B')
+        await openReply('a')
+        await expect(replyBox('a').getByRole('combobox')).toHaveValue('Answer for A')
+        await expect(replyBox('a').getByRole('alert')).toHaveText('Check the comment.')
+        await replyBox('a').getByRole('button', { name: 'Cancel' }).click()
+        await openReply('a')
+        await expect(replyBox('a').getByRole('combobox')).toHaveValue('')
+      },
+    },
+    {
+      name: 'reply to A is refused because the thread was archived with no notice; the thread is read again and the draft returns when it reopens',
+      run: async ({ release }) => {
+        await openReply('a')
+        await replyBox('a').getByRole('combobox').fill('Answer for A')
+        await replyBox('a').getByRole('button', { name: 'Post reply' }).click()
+        server.threads[0].state = 'archived'
+        const reads = forumRequests(server, 'GET', '/threads/t1').length
+        release({ status: 409, json: { error: 'thread_archived' } })
+        await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(reads)
+        await expect(page.getByText('This thread is archived. Reopen it to add comments.')).toBeVisible()
+        await expect(replyBox('a')).toHaveCount(0)
+        server.threads[0].state = 'open'
+        await changes.activity()
+        await expect(replyBox('a').getByRole('combobox')).toHaveValue('Answer for A')
+        await expect(replyBox('a').getByRole('alert')).toHaveText('This thread is archived. Reopen it first.')
+      },
+    },
+    {
+      name: 'root comment answer is lost; the thread is read again before any new send and the draft stays',
+      run: async ({ release }) => {
+        await rootBox.getByRole('combobox').fill('Root text')
+        await rootBox.getByRole('button', { name: 'Post comment' }).click()
+        const reads = forumRequests(server, 'GET', '/threads/t1').length
+        release({ abort: true })
+        await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(reads)
+        await expect(rootBox.getByRole('combobox')).toHaveValue('Root text')
+        await expect(rootBox.getByRole('alert')).toHaveText(
+          'The server did not confirm the change. Refresh before you try again.',
+        )
       },
     },
     {
@@ -1351,14 +1471,20 @@ test('the subscription label follows only reads sent after the last confirmed ch
             server.threads[0].subscription = 'subscribed'
             return { abort: true }
           }
-          // Until Check again, every read that could confirm the state fails.
-          if (request.method === 'GET' && failCheck && request.path.startsWith(`${forum}/threads/t1`)) {
+          // Every detail read fails in this row, and the check fails until
+          // Check again, so only the check can confirm the state.
+          if (request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+            return { status: 500, json: { error: 'internal_error' } }
+          }
+          if (request.method === 'GET' && failCheck && request.path.endsWith('/subscription')) {
             return { status: 500, json: { error: 'internal_error' } }
           }
           return undefined
         }
         await label('Subscribe').click()
         await expect(page.getByRole('button', { name: 'Subscription', exact: true })).toBeDisabled()
+        // The failed check must have answered before reads may succeed again.
+        await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible()
         failCheck = false
         await page.getByRole('button', { name: 'Check again' }).click()
         await expect(label('Unsubscribe')).toBeEnabled()
@@ -1545,6 +1671,46 @@ test('a refused read or write, or an archive, closes every act until access or t
     })
   }
 
+  await test.step('the first list read is refused before any notice, with the identity already cached', async () => {
+    server.requests = []
+    server.reply = undefined
+    server.threads = [thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] })]
+    await page.goto('/w/demo/workspace')
+    await expect(
+      page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Forum', exact: true }),
+    ).toBeVisible()
+    await expect.poll(() => server.requests.filter((request) => request.path === '/v1/me').length).toBeGreaterThan(0)
+    const identity = deferred()
+    let refused = false
+    let rechecking = false
+    server.reply = async (request) => {
+      if (request.path === '/v1/me' && refused) {
+        rechecking = true
+        await identity.gate
+      }
+      // Every first list read is refused until the identity read starts; the
+      // dev server's StrictMode sends and drops a first read too.
+      if (!rechecking && request.method === 'GET' && request.path === `${forum}/threads`) {
+        refused = true
+        return denied
+      }
+      return undefined
+    }
+    const before = server.requests.filter((request) => request.path === '/v1/me').length
+    await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Forum', exact: true }).click()
+    await expect.poll(() => refused).toBe(true)
+    await expect
+      .poll(() => server.requests.filter((request) => request.path === '/v1/me').length)
+      .toBeGreaterThan(before)
+    // A maintainer's acts: no act is offered while the identity read is out.
+    await expect(page.getByRole('button', { name: 'New thread' })).toHaveCount(0)
+    await page.waitForTimeout(300)
+    await expect(page.getByRole('button', { name: 'New thread' })).toHaveCount(0)
+    identity.release()
+    await expect(page.getByRole('button', { name: 'New thread' })).toBeVisible()
+    server.reply = undefined
+  })
+
   await test.step('a comment that succeeds while access is paused sends its subscription check only after access returns', async () => {
     server.requests = []
     server.threads = [thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] })]
@@ -1724,6 +1890,28 @@ test('Create Task retries with the same key after a lost answer, and a new reque
     server.reply = undefined
   })
 
+  await test.step('Create Task refused because the thread was archived with no notice reads the thread again and closes', async () => {
+    server.reply = (request) => {
+      if (!request.path.endsWith('/graduate/task')) return undefined
+      server.threads[0].state = 'archived'
+      return { status: 409, json: { error: 'thread_archived' } }
+    }
+    const reads = forumRequests(server, 'GET', '/threads/t1').length
+    await moderation.getByRole('button', { name: 'Create Task' }).click()
+    await dialog.getByRole('button', { name: 'Create Task' }).click()
+    await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(reads)
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByText('This thread is archived. Reopen it to add comments.')).toBeVisible()
+    server.reply = undefined
+    server.threads[0].state = 'open'
+    await changes.activity()
+    await expect(moderation.getByRole('button', { name: 'Create Task' })).toBeVisible()
+    await moderation.getByRole('button', { name: 'Create Task' }).click()
+    await expect(dialog.getByRole('button', { name: 'Retry' })).toBeVisible()
+    await dialog.getByRole('button', { name: 'Start a new request' }).click()
+    await page.keyboard.press('Escape')
+  })
+
   await test.step('the brief stays busy until the clipboard answers, and only then says it is copied', async () => {
     await page.evaluate(() => {
       const target = window as unknown as Record<string, unknown>
@@ -1829,6 +2017,21 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
   expect(forumRequests(server, 'POST', '/threads').map((request) => request.body)).toEqual([
     { subforum_id: 'default-product', title: '😀'.repeat(200), body: 'Opening post' },
   ])
+  // A lost answer can hide a stored thread: the list is read again before
+  // any new send (write then fail: refresh before an explicit new send).
+  server.reply = (request) =>
+    request.method === 'POST' && request.path === `${forum}/threads` ? { abort: true } : undefined
+  const listReads = forumRequests(server, 'GET', '/threads').length
+  await page.getByRole('button', { name: 'New thread' }).click()
+  await dialog.getByLabel('Title').fill('Maybe stored')
+  await dialog.getByLabel('Text').fill('Body')
+  await dialog.getByRole('button', { name: 'Post thread' }).click()
+  await expect(dialog.getByRole('alert')).toHaveText(
+    'The server did not confirm the change. Refresh before you try again.',
+  )
+  await expect.poll(() => forumRequests(server, 'GET', '/threads').length).toBeGreaterThan(listReads)
+  await page.keyboard.press('Escape')
+  server.reply = undefined
   server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: [] }
   await page.reload()
   await expect(page.getByRole('heading', { name: 'You cannot open the Forum' })).toBeVisible()

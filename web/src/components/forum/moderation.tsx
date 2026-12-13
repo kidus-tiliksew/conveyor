@@ -49,9 +49,13 @@ function useAct() {
       if (!isCurrentForumScope(queryClient, access.scope)) return
       const next = forumRefusal(error, { write: true })
       setRefusal(next)
-      // A conflict means the thread changed; read it again.
-      if (next.status === 409)
+      // A conflict means the thread changed, and a lost answer leaves the
+      // edit unknown: read the thread again (Thread detail state: refetch on
+      // conflict; write then fail: reconcile other ambiguous edits by GET).
+      if (next.status === 409 || next.uncertain) {
         void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
+        void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
+      }
     } finally {
       inFlight.current = false
       setBusy(false)

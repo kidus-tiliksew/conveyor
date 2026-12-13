@@ -22,7 +22,7 @@ import {
   forumScopeKey,
   onForumAccessRefusal,
   isCurrentForumScope,
-  nextPageOffset,
+  pagingProgress,
   scoped,
   setCurrentForumScope,
 } from '../lib/forum'
@@ -164,10 +164,12 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
   // refuses with workspace_not_found reaches it through lib/forum.ts. It hides
   // every act at once and starts a new identity read; refetchQueries cancels
   // an identity read already in flight, so acts return only on an answer to a
-  // read sent after the refusal.
+  // read sent after the refusal. It is registered in a layout effect, which
+  // runs before any child read starts, so even the first list, rail, or
+  // thread read reaches it.
   const identityAt = useRef(identity.dataUpdatedAt)
   identityAt.current = identity.dataUpdatedAt
-  useEffect(
+  useLayoutEffect(
     () =>
       onForumAccessRefusal(scope, () => {
         if (!isCurrentForumScope(queryClient, scope)) return
@@ -228,7 +230,8 @@ function ForumLayout() {
     queryFn: ({ pageParam, signal }) =>
       scoped(queryClient, scope, () => fetchForumThreads(scope.workspace, filters, pageParam, signal)),
     initialPageParam: 0,
-    getNextPageParam: (last) => nextPageOffset(last.page, last.threads.length),
+    getNextPageParam: (_last, pages) =>
+      pagingProgress(pages.map((page) => ({ page: page.page, offset: page.offset, rows: page.threads }))).next,
     retry: false,
   })
 

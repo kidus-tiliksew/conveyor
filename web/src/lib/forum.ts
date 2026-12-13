@@ -136,12 +136,26 @@ function readPageInfo(headers: Headers): ForumPageInfo | undefined {
   return { total, limit, offset }
 }
 
-// The next offset after a page, or undefined at the end, after an empty page,
-// or on invalid headers.
-export function nextPageOffset(page: ForumPageInfo | undefined, rows: number) {
-  if (!page || rows === 0) return undefined
-  const next = page.offset + page.limit
-  return next < page.total ? next : undefined
+type LoadedPage<T> = { page?: ForumPageInfo; offset: number; rows: T[] }
+
+// Where paging stands after the loaded pages (plan "Layout and interaction":
+// use X-Conveyor-Offset plus X-Conveyor-Limit for the next page while below
+// X-Conveyor-Total; stop on empty pages or invalid headers and offer refresh
+// rather than loop; Thread list state: stop at total or no progress). The
+// last page must answer the offset it asked for with valid headers and bring
+// at least one new row before an end; anything else is incomplete, which
+// offers Refresh and never asks for another page.
+export function pagingProgress<T extends { id: string }>(pages: LoadedPage<T>[]) {
+  const last = pages[pages.length - 1]
+  if (!last) return { next: undefined, incomplete: false }
+  const info = last.page
+  if (!info || info.offset !== last.offset) return { next: undefined, incomplete: true }
+  const seen = new Set(pages.slice(0, -1).flatMap((page) => page.rows.map((row) => row.id)))
+  const fresh = last.rows.filter((row) => !seen.has(row.id)).length
+  const end = info.offset + info.limit
+  if (last.rows.length === 0) return { next: undefined, incomplete: info.offset < info.total }
+  if (fresh === 0) return { next: undefined, incomplete: true }
+  return end < info.total ? { next: end, incomplete: false } : { next: undefined, incomplete: false }
 }
 
 // Merges pages by ID in arrival order, keeping the first copy's position and
