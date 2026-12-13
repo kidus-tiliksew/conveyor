@@ -1,4 +1,4 @@
-import { useQueryClient } from '@tanstack/react-query'
+import { type QueryKey, useQueryClient } from '@tanstack/react-query'
 import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   bodyProblem,
@@ -9,6 +9,7 @@ import {
   forumRefusal,
   forumScopeKey,
   isCurrentForumScope,
+  readAgainAfterLostAnswer,
   titleProblem,
   utf8Bytes,
 } from '../../lib/forum'
@@ -19,6 +20,29 @@ import { Dialog } from '../ui/dialog'
 import { Input, Select } from '../ui/input'
 import { MentionTextarea } from './mention-panel'
 import type { Rosters } from './thread-detail'
+
+// The recovery lock of one act after a lost answer: 'reading' while the page
+// reads the affected data again, then 'failed' with Refresh until a read
+// succeeds (lib/forum.ts readAgainAfterLostAnswer). The act sends nothing
+// while it is locked.
+export function useRecoveryLock() {
+  const queryClient = useQueryClient()
+  const [state, setState] = useState<'reading' | 'failed' | undefined>(undefined)
+  const keys = useRef<QueryKey[]>([])
+  const read = async (next?: QueryKey[]) => {
+    if (next) keys.current = next
+    setState('reading')
+    const ok = await readAgainAfterLostAnswer(queryClient, keys.current)
+    setState(ok ? undefined : 'failed')
+    return ok
+  }
+  return {
+    state,
+    locked: state !== undefined,
+    read,
+    refresh: state === 'failed' ? () => void read() : undefined,
+  }
+}
 
 // A labelled form control: the label names the control by its ID.
 export function Field({
@@ -43,11 +67,27 @@ export function Field({
 
 // A refusal as the server stated it: its message, then every field message
 // with the field it names (component-forum v2, State and failure).
-export function RefusalNote({ refusal }: { refusal?: ForumRefusal }) {
+// A refusal at the place of the act. After a lost answer whose recovery
+// read failed, it also offers Refresh, which reads again; the act stays
+// locked until a read succeeds (lib/forum.ts readAgainAfterLostAnswer).
+export function RefusalNote({
+  refusal,
+  onRefresh,
+  refreshing,
+}: {
+  refusal?: ForumRefusal
+  onRefresh?: () => void
+  refreshing?: boolean
+}) {
   if (!refusal) return null
   return (
     <div role="alert" className="space-y-1 text-sm text-failure">
       <p className="[overflow-wrap:anywhere]">{refusal.message}</p>
+      {onRefresh && (
+        <Button type="button" variant="secondary" size="sm" disabled={refreshing} onClick={onRefresh}>
+          Refresh
+        </Button>
+      )}
       {refusal.fields.length > 0 && (
         <ul className="list-disc space-y-0.5 pl-5 text-xs">
           {refusal.fields.map((field) => (
@@ -88,6 +128,7 @@ export function Composer({
   onCancel,
   autoFocus,
   blocked,
+  onRefresh,
 }: {
   label: string
   maxBytes: number
@@ -102,6 +143,9 @@ export function Composer({
   autoFocus?: boolean
   // Why the box cannot send now, such as a reply whose parent left.
   blocked?: string
+  // Set after a lost answer whose recovery read failed: the box keeps its
+  // draft, sends nothing, and offers Refresh until a read succeeds.
+  onRefresh?: () => void
 }) {
   const access = useForumAccess()
   const id = useId()
@@ -112,7 +156,7 @@ export function Composer({
   const submit = (event: FormEvent) => {
     event.preventDefault()
     // The act is checked against the caller's access at the moment of sending.
-    if (busy || blocked || !access.participate || bodyProblem(value, maxBytes)) return
+    if (busy || onRefresh || blocked || !access.participate || bodyProblem(value, maxBytes)) return
     onSubmit()
   }
   return (
@@ -141,13 +185,17 @@ export function Composer({
               Cancel
             </Button>
           )}
-          <Button type="submit" size="sm" disabled={busy || Boolean(blocked) || Boolean(bodyProblem(value, maxBytes))}>
+          <Button
+            type="submit"
+            size="sm"
+            disabled={busy || Boolean(onRefresh) || Boolean(blocked) || Boolean(bodyProblem(value, maxBytes))}
+          >
             {busy ? 'Posting…' : submitLabel}
           </Button>
         </span>
       </div>
       {blocked && <p className="text-xs text-muted">{blocked}</p>}
-      <RefusalNote refusal={refusal} />
+      <RefusalNote refusal={refusal} onRefresh={onRefresh} />
     </form>
   )
 }
@@ -179,13 +227,14 @@ export function NewThreadDialog({
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
+  const recovery = useRecoveryLock()
   const subforum = subforums.find((item) => item.id === subforumId)
   const peopleOnly = humansOnly ?? subforum?.humans_only ?? false
   const titleIssue = titleProblem(title)
   const bodyIssue = bodyProblem(body, forumBounds.threadBodyBytes)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (inFlight.current || !access.participate || !subforum || titleIssue || bodyIssue) return
+    if (inFlight.current || recovery.locked || !access.participate || !subforum || titleIssue || bodyIssue) return
     inFlight.current = true
     setBusy(true)
     setRefusal(undefined)
@@ -208,8 +257,9 @@ export function NewThreadDialog({
       }
       // A lost answer can hide a stored thread: read the list again before
       // any new send (write then fail: refresh before an explicit new send
-      // after uncertainty). Post thread stays locked until that read settles.
-      if (next.uncertain) await queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
+      // after uncertainty). Post thread stays locked, with Refresh in the
+      // dialog, until that read succeeds; the draft stays.
+      if (next.uncertain) await recovery.read([[...forumScopeKey(access.scope), 'threads']])
     } finally {
       inFlight.current = false
       setBusy(false)
@@ -266,12 +316,15 @@ export function NewThreadDialog({
           />
           Only people can post in this thread
         </label>
-        <RefusalNote refusal={refusal} />
+        <RefusalNote refusal={refusal} onRefresh={recovery.refresh} refreshing={recovery.state === 'reading'} />
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" disabled={busy || !subforum || Boolean(titleIssue) || Boolean(bodyIssue)}>
+          <Button
+            type="submit"
+            disabled={busy || recovery.locked || !subforum || Boolean(titleIssue) || Boolean(bodyIssue)}
+          >
             {busy ? 'Posting…' : 'Post thread'}
           </Button>
         </div>

@@ -1027,15 +1027,23 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
   await expect(rail.getByRole('link', { name: 'General', exact: true })).toHaveCount(0)
   await expect(page).not.toHaveURL(/subforum=/)
   // A lost answer leaves the change unknown: the rail is read again, and
-  // Save stays locked until that read settles.
+  // Save stays locked while that read is out and while it has failed. Here
+  // the change was stored; after Refresh the edits compare against the
+  // stored sub-forum, so changing the text back saves it.
   const reread = deferred()
   let lost = false
+  let rereadFails = true
   server.reply = async (request) => {
-    if (request.method === 'PATCH') {
+    if (request.method === 'PATCH' && !lost) {
       lost = true
+      const stored = server.subforums.find((item) => item.id === 'sf_design')
+      if (stored) stored.description = 'Lost answer'
       return { abort: true }
     }
-    if (lost && request.method === 'GET' && request.path === `${forum}/subforums`) await reread.gate
+    if (lost && request.method === 'GET' && request.path === `${forum}/subforums`) {
+      await reread.gate
+      if (rereadFails) return { status: 500, json: { error: 'internal_error' } }
+    }
     return undefined
   }
   const railReads = forumRequests(server, 'GET', '/subforums').length
@@ -1050,7 +1058,20 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
   await page.waitForTimeout(300)
   await expect(edit.getByRole('button', { name: 'Saving…' })).toBeDisabled()
   reread.release()
-  await expect(edit.getByRole('button', { name: 'Save' })).toBeEnabled()
+  await expect(edit.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+  await expect(edit.getByRole('button', { name: 'Save' })).toBeDisabled()
+  rereadFails = false
+  await edit.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(edit.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
+  await expect(edit.getByRole('button', { name: 'Save' })).toBeDisabled()
+  await edit.getByLabel('Description').fill('Talk about designs.')
+  await edit.getByRole('button', { name: 'Save' }).click()
+  await expect(edit).toHaveCount(0)
+  expect(forumRequests(server, 'PATCH', '/subforums/sf_design').map((request) => request.body)).toEqual([
+    { description: 'Talk about designs.' },
+    { description: 'Lost answer' },
+    { description: 'Talk about designs.' },
+  ])
   server.reply = undefined
 })
 
@@ -1127,15 +1148,20 @@ test('a moderator changes state and the people-only setting, and manages links w
   // then fail: reconcile other ambiguous edits by GET first).
   // The control stays locked until that read settles and then shows the
   // state it returns: here the change was stored, so Reopen shows.
+  // A failed read keeps it locked with Refresh.
   const reread = deferred()
   let lost = false
+  let rereadFails = true
   server.reply = async (request) => {
     if (request.method === 'PATCH') {
       lost = true
       server.threads[0].state = 'resolved'
       return { abort: true }
     }
-    if (lost && request.method === 'GET' && request.path === `${forum}/threads/t1`) await reread.gate
+    if (lost && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+      await reread.gate
+      if (rereadFails) return { status: 500, json: { error: 'internal_error' } }
+    }
     return undefined
   }
   const reads = forumRequests(server, 'GET', '/threads/t1').length
@@ -1148,6 +1174,11 @@ test('a moderator changes state and the people-only setting, and manages links w
   await page.waitForTimeout(300)
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeDisabled()
   reread.release()
+  await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+  await page.waitForTimeout(300)
+  await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeDisabled()
+  rereadFails = false
+  await moderation.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(moderation.getByRole('button', { name: 'Reopen' })).toBeEnabled()
   expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(4)
   server.reply = undefined
@@ -1302,11 +1333,13 @@ test('each draft keeps its own text and send lock in every order of sends, switc
         await rootBox.getByRole('combobox').fill('Root text')
         await rootBox.getByRole('button', { name: 'Post comment' }).click()
         const reads = forumRequests(server, 'GET', '/threads/t1').length
-        // The send stays locked until the read settles.
+        // The send stays locked while the read is out and while it has
+        // failed; Refresh in the box reads again.
         const reread = deferred()
+        let rereadFails = true
         also((request) =>
           request.method === 'GET' && request.path === `${forum}/threads/t1`
-            ? reread.gate.then(() => undefined)
+            ? reread.gate.then(() => (rereadFails ? { status: 500, json: { error: 'internal_error' } } : undefined))
             : undefined,
         )
         release({ abort: true })
@@ -1315,6 +1348,11 @@ test('each draft keeps its own text and send lock in every order of sends, switc
         await page.waitForTimeout(300)
         await expect(rootBox.getByRole('button', { name: 'Posting…' })).toBeDisabled()
         reread.release()
+        await expect(rootBox.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+        await expect(rootBox.getByRole('button', { name: 'Post comment' })).toBeDisabled()
+        await expect(rootBox.getByRole('combobox')).toHaveValue('Root text')
+        rereadFails = false
+        await rootBox.getByRole('button', { name: 'Refresh', exact: true }).click()
         await expect(rootBox.getByRole('button', { name: 'Post comment' })).toBeEnabled()
         await expect(rootBox.getByRole('combobox')).toHaveValue('Root text')
         await expect(rootBox.getByRole('alert')).toHaveText(
@@ -2146,16 +2184,21 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
     { subforum_id: 'default-product', title: '😀'.repeat(200), body: 'Opening post' },
   ])
   // A lost answer can hide a stored thread: the list is read again before
-  // any new send, and Post thread stays locked until that read settles
+  // any new send. Post thread stays locked with the draft while that read is
+  // out and while it has failed, and Refresh in the dialog reads again
   // (write then fail: refresh before an explicit new send).
   const reread = deferred()
   let lost = false
+  let rereadFails = true
   server.reply = async (request) => {
     if (request.method === 'POST' && request.path === `${forum}/threads`) {
       lost = true
       return { abort: true }
     }
-    if (lost && request.method === 'GET' && request.path === `${forum}/threads`) await reread.gate
+    if (lost && request.method === 'GET' && request.path === `${forum}/threads`) {
+      await reread.gate
+      if (rereadFails) return { status: 500, json: { error: 'internal_error' } }
+    }
     return undefined
   }
   const listReads = forumRequests(server, 'GET', '/threads').length
@@ -2171,7 +2214,14 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
   await page.waitForTimeout(300)
   await expect(dialog.getByRole('button', { name: 'Posting…' })).toBeDisabled()
   reread.release()
+  // The read failed: still locked, the draft stays, and Refresh is offered.
+  await expect(dialog.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeDisabled()
+  await expect(dialog.getByLabel('Title')).toHaveValue('Maybe stored')
+  rereadFails = false
+  await dialog.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeEnabled()
+  await expect(dialog.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
   expect(forumRequests(server, 'POST', '/threads')).toHaveLength(2)
   await page.keyboard.press('Escape')
   server.reply = undefined

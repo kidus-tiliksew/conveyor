@@ -1,4 +1,4 @@
-import type { QueryClient } from '@tanstack/react-query'
+import type { QueryClient, QueryKey } from '@tanstack/react-query'
 import { type ForumFieldError, ForumRequestError, type ForumResponse, forumRequest } from './api'
 import type {
   ForumAgent,
@@ -111,6 +111,29 @@ export async function scoped<T>(queryClient: QueryClient, scope: ForumScope, req
   const answer = await request()
   if (!isCurrentForumScope(queryClient, scope)) throw new ForumStaleScopeError()
   return answer
+}
+
+// The one recovery read after a write whose answer was lost (plan "Write
+// then fail": refresh before an explicit new send after uncertainty;
+// reconcile other ambiguous edits by GET first; a failed refresh never means
+// a failed save). It reads every shown query under the keys again and is true
+// only when each one answered after the read started. A write keeps its lock
+// and its draft until this is true, and offers Refresh to read again.
+export async function readAgainAfterLostAnswer(queryClient: QueryClient, keys: QueryKey[]) {
+  const started = Date.now()
+  await Promise.all(keys.map((queryKey) => queryClient.refetchQueries({ queryKey, type: 'active' })))
+  return keys.every((queryKey) => {
+    const queries = queryClient.getQueryCache().findAll({ queryKey, type: 'active' })
+    return (
+      queries.length > 0 &&
+      queries.every(
+        (query) =>
+          query.state.status === 'success' &&
+          query.state.fetchStatus === 'idle' &&
+          query.state.dataUpdatedAt >= started,
+      )
+    )
+  })
 }
 
 // --- Paging ----------------------------------------------------------------

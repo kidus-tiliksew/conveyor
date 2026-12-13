@@ -22,6 +22,7 @@ import {
   nextForumSequence,
   pagingProgress,
   postForumComment,
+  readAgainAfterLostAnswer,
   scoped,
   setForumSubscription,
 } from '../../lib/forum'
@@ -219,40 +220,45 @@ export function ThreadDetail({
     void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(scope), 'threads'] })
     subscription.reconcile()
   }
+  // The recovery read after a lost comment answer: the thread and the list.
+  const readAgain = () =>
+    isCurrentForumScope(queryClient, scope)
+      ? readAgainAfterLostAnswer(queryClient, [forumKeys.thread(scope, threadId), [...forumScopeKey(scope), 'threads']])
+      : Promise.resolve(false)
   const postReply = (parentId?: string) =>
-    drafts.send(draftKey(parentId), async (body) => {
-      try {
-        await postForumComment(scope.workspace, threadId, {
-          body,
-          ...(parentId ? { parent_comment_id: parentId } : {}),
-        })
-      } catch (error) {
-        // Thread detail state: "pending | refusal | Show reason at source.
-        // Keep draft and branch. Refetch on conflict." A conflict such as
-        // thread_archived reads the thread again; the draft stays in its slot.
-        // A lost answer can hide a stored comment, so the thread is read
-        // again before any new send (write then fail: refresh before an
-        // explicit new send after uncertainty). After a lost answer the draft
-        // stays locked until the thread read settles.
-        const uncertain = error instanceof ForumRequestError && error.uncertain
-        const conflict = uncertain || (error instanceof ForumRequestError && error.status === 409)
-        if (conflict && isCurrentForumScope(queryClient, scope)) {
-          const reread = Promise.all([
-            queryClient.invalidateQueries({ queryKey: forumKeys.thread(scope, threadId) }),
-            queryClient.invalidateQueries({ queryKey: [...forumScopeKey(scope), 'threads'] }),
-          ])
-          if (uncertain) await reread
+    drafts.send(
+      draftKey(parentId),
+      async (body) => {
+        try {
+          await postForumComment(scope.workspace, threadId, {
+            body,
+            ...(parentId ? { parent_comment_id: parentId } : {}),
+          })
+        } catch (error) {
+          // Thread detail state: "pending | refusal | Show reason at source.
+          // Keep draft and branch. Refetch on conflict." A conflict such as
+          // thread_archived reads the thread again; the draft stays in its slot.
+          // A lost answer can hide a stored comment, so the thread is read
+          // again before any new send (write then fail: refresh before an
+          // explicit new send after uncertainty); useDrafts holds the draft
+          // through that read (readAgain below).
+          const conflict = error instanceof ForumRequestError && error.status === 409
+          if (conflict && isCurrentForumScope(queryClient, scope)) {
+            void queryClient.invalidateQueries({ queryKey: forumKeys.thread(scope, threadId) })
+            void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(scope), 'threads'] })
+          }
+          throw error
         }
-        throw error
-      }
-      if (!isCurrentForumScope(queryClient, scope)) return
-      setReceipt(
-        detail.hasNextPage ? 'Your comment is posted. It shows when its page loads.' : 'Your comment is posted.',
-      )
-      // A reply box still on the branch this reply answered closes.
-      if (parentId) setReplyTo((current) => (current === parentId ? undefined : current))
-      refreshAfterPost()
-    })
+        if (!isCurrentForumScope(queryClient, scope)) return
+        setReceipt(
+          detail.hasNextPage ? 'Your comment is posted. It shows when its page loads.' : 'Your comment is posted.',
+        )
+        // A reply box still on the branch this reply answered closes.
+        if (parentId) setReplyTo((current) => (current === parentId ? undefined : current))
+        refreshAfterPost()
+      },
+      readAgain,
+    )
   const composerProps = (parentId?: string) => {
     const key = draftKey(parentId)
     const slot = drafts.slot(key)
@@ -262,6 +268,7 @@ export function ThreadDetail({
       value: slot.text,
       busy: slot.pending,
       refusal: slot.refusal,
+      onRefresh: slot.recovery === 'failed' ? () => void drafts.recover(key, readAgain) : undefined,
       onChange: (text: string) => drafts.edit(key, text),
       onSubmit: () => void postReply(parentId),
     }
@@ -427,7 +434,11 @@ function useMarkRead(threadId: string, visible: boolean) {
 // the slot's frozen text, and a refusal unfreezes it with the text unchanged.
 // The slots live above the boxes, so a box that unmounts and mounts again
 // shows the same text and lock.
-type DraftSlot = { text: string; pending: boolean; refusal?: ForumRefusal }
+// After a lost answer the slot stays pending while the page reads again
+// ('reading'), and keeps its text locked with Refresh while that read has
+// failed ('failed'), until a read succeeds (plan "Write then fail": refresh
+// before an explicit new send after uncertainty).
+type DraftSlot = { text: string; pending: boolean; refusal?: ForumRefusal; recovery?: 'reading' | 'failed' }
 
 const emptySlot: DraftSlot = { text: '', pending: false }
 
@@ -446,6 +457,11 @@ function useDrafts() {
     latest.current = next
     setSlots(next)
   }
+  const recover = async (key: string, readAgain: () => Promise<boolean>) => {
+    update(key, (current) => ({ ...current, pending: true, recovery: 'reading' }))
+    const ok = await readAgain()
+    update(key, (current) => ({ ...current, pending: false, recovery: ok ? undefined : 'failed' }))
+  }
   return {
     slot: (key: string) => slots[key] ?? emptySlot,
     edit: (key: string, text: string) => update(key, (slot) => (slot.pending ? slot : { ...slot, text })),
@@ -456,18 +472,22 @@ function useDrafts() {
     open: (key: string) => update(key, (slot) => (slot.pending || slot.refusal ? slot : emptySlot)),
     // Cancel or Close reply: the explicit discard. A send in flight keeps its
     // slot until it settles.
-    discard: (key: string) => update(key, (slot) => (slot.pending ? slot : emptySlot)),
-    send: async (key: string, post: (text: string) => Promise<void>) => {
+    // A slot whose answer was lost stays until a read succeeds.
+    discard: (key: string) => update(key, (slot) => (slot.pending || slot.recovery ? slot : emptySlot)),
+    send: async (key: string, post: (text: string) => Promise<void>, readAgain: () => Promise<boolean>) => {
       const slot = latest.current[key] ?? emptySlot
-      if (slot.pending) return
+      if (slot.pending || slot.recovery) return
       update(key, (current) => ({ ...current, pending: true, refusal: undefined }))
       try {
         await post(slot.text)
         update(key, () => emptySlot)
       } catch (error) {
-        update(key, (current) => ({ ...current, pending: false, refusal: forumRefusal(error, { write: true }) }))
+        const refusal = forumRefusal(error, { write: true })
+        update(key, (current) => ({ ...current, pending: refusal.uncertain, refusal }))
+        if (refusal.uncertain) await recover(key, readAgain)
       }
     },
+    recover: (key: string, readAgain: () => Promise<boolean>) => recover(key, readAgain),
   }
 }
 

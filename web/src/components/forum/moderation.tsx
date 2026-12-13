@@ -21,23 +21,28 @@ import { useForumAccess } from '../../pages/forum'
 import { Button } from '../ui/button'
 import { Input, Select, Textarea } from '../ui/input'
 import { Switch } from '../ui/switch'
-import { Field, RefusalNote } from './composer'
+import { Field, RefusalNote, useRecoveryLock } from './composer'
 import { CreateTaskDialog, useGraduationAttempt } from './create-task-dialog'
 
 // One moderation act at a time per control: it locks while in flight, shows
 // the server's reason where it was taken, and on success reads the thread and
-// the list again. A refresh that fails never means the save failed.
-function useAct() {
+// the list again. A refresh that fails never means the save failed. After a
+// lost answer to an edit the control stays busy until a read of the thread
+// and the list succeeds, with Refresh while that read fails (write then
+// fail: reconcile other ambiguous edits by GET first). The planning brief
+// writes nothing, so its lost answer needs no such read (readAgain false).
+function useAct({ readAgain = true }: { readAgain?: boolean } = {}) {
   const access = useForumAccess()
   const queryClient = useQueryClient()
-  const [busy, setBusy] = useState(false)
+  const [sending, setSending] = useState(false)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
+  const recovery = useRecoveryLock()
   // The act stays busy until done settles too, such as a clipboard write.
   const run = async <T,>(act: () => Promise<T>, threadId: string, done?: (value: T) => void | Promise<void>) => {
-    if (inFlight.current) return
+    if (inFlight.current || recovery.locked) return
     inFlight.current = true
-    setBusy(true)
+    setSending(true)
     setRefusal(undefined)
     try {
       const value = await act()
@@ -52,21 +57,25 @@ function useAct() {
       // A conflict means the thread changed, and a lost answer leaves the
       // edit unknown: read the thread again (Thread detail state: refetch on
       // conflict; write then fail: reconcile other ambiguous edits by GET
-      // first). After a lost answer the control stays locked until the thread
-      // read settles, so it shows the state that read returns.
-      if (next.status === 409 || next.uncertain) {
-        const reread = Promise.all([
-          queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) }),
-          queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] }),
-        ])
-        if (next.uncertain) await reread
+      // first).
+      if (next.uncertain && readAgain) {
+        await recovery.read([forumKeys.thread(access.scope, threadId), [...forumScopeKey(access.scope), 'threads']])
+      } else if (next.status === 409 || next.uncertain) {
+        void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
+        void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
       }
     } finally {
       inFlight.current = false
-      setBusy(false)
+      setSending(false)
     }
   }
-  return { busy, refusal, run }
+  return {
+    busy: sending || recovery.locked,
+    refusal,
+    run,
+    refresh: recovery.refresh,
+    refreshing: recovery.state === 'reading',
+  }
 }
 
 export function LinkRemoveButton({ threadId, link }: { threadId: string; link: ForumLink }) {
@@ -83,7 +92,7 @@ export function LinkRemoveButton({ threadId, link }: { threadId: string; link: F
       >
         <X aria-hidden="true" />
       </Button>
-      <RefusalNote refusal={act.refusal} />
+      <RefusalNote refusal={act.refusal} onRefresh={act.refresh} refreshing={act.refreshing} />
     </span>
   )
 }
@@ -99,7 +108,7 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
   const state = useAct()
   const people = useAct()
   const link = useAct()
-  const brief = useAct()
+  const brief = useAct({ readAgain: false })
   const [kind, setKind] = useState<ForumLinkKind>('task')
   const [reference, setReference] = useState('')
   const [briefText, setBriefText] = useState<string | undefined>(undefined)
@@ -193,8 +202,8 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
           Only people can post
         </span>
       </div>
-      <RefusalNote refusal={state.refusal} />
-      <RefusalNote refusal={people.refusal} />
+      <RefusalNote refusal={state.refusal} onRefresh={state.refresh} refreshing={state.refreshing} />
+      <RefusalNote refusal={people.refusal} onRefresh={people.refresh} refreshing={people.refreshing} />
       {!archived && (
         <form onSubmit={addLink} className="flex min-w-0 flex-wrap items-end gap-2" aria-label="Add a link">
           <Field label="Link type" className="w-36 space-y-1 text-xs">
@@ -237,7 +246,7 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
           {referenceIssue && <span className="basis-full text-xs text-failure">{referenceIssue}</span>}
         </form>
       )}
-      <RefusalNote refusal={link.refusal} />
+      <RefusalNote refusal={link.refusal} onRefresh={link.refresh} refreshing={link.refreshing} />
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Button variant="secondary" size="sm" disabled={brief.busy} onClick={copyBrief}>
           <ClipboardCopy aria-hidden="true" />

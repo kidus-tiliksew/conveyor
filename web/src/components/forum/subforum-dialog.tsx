@@ -16,7 +16,7 @@ import { useForumAccess } from '../../pages/forum'
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
 import { Input, Textarea } from '../ui/input'
-import { Field, RefusalNote } from './composer'
+import { Field, RefusalNote, useRecoveryLock } from './composer'
 
 export type SubforumDialogMode =
   | { kind: 'create' }
@@ -38,7 +38,11 @@ export function SubforumDialog({
 }) {
   const access = useForumAccess()
   const queryClient = useQueryClient()
-  const original = mode.kind === 'create' ? undefined : mode.subforum
+  // The stored sub-forum the edits compare against. After a lost answer and
+  // a successful rail read it is the sub-forum that read returned, so the
+  // next save sends every field that differs from what is stored (write then
+  // fail: reconcile other ambiguous edits by GET first).
+  const [original, setOriginal] = useState(mode.kind === 'create' ? undefined : mode.subforum)
   const [slug, setSlug] = useState('')
   const [name, setName] = useState(original?.name ?? '')
   const [description, setDescription] = useState(original?.description ?? '')
@@ -47,6 +51,7 @@ export function SubforumDialog({
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
+  const recovery = useRecoveryLock()
 
   const roundsValue = /^\d{1,3}$/.test(rounds) ? Number(rounds) : Number.NaN
   const problems = {
@@ -81,7 +86,7 @@ export function SubforumDialog({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (inFlight.current || invalid) return
+    if (inFlight.current || recovery.locked || invalid) return
     inFlight.current = true
     setBusy(true)
     setRefusal(undefined)
@@ -107,12 +112,20 @@ export function SubforumDialog({
       setRefusal(next)
       // A lost answer leaves the change unknown: read the rail again (write
       // then fail: reconcile other ambiguous edits by GET first). Save stays
-      // locked until that read settles.
-      if (next.uncertain) await queryClient.invalidateQueries({ queryKey: forumKeys.subforums(access.scope) })
+      // locked, with Refresh, until that read succeeds.
+      if (next.uncertain) await reconcile([forumKeys.subforums(access.scope)])
     } finally {
       inFlight.current = false
       setBusy(false)
     }
+  }
+  const reconcile = async (keys?: Parameters<typeof recovery.read>[0]) => {
+    const ok = await recovery.read(keys)
+    if (!ok || !original || !isCurrentForumScope(queryClient, access.scope)) return
+    const stored = queryClient
+      .getQueryData<ForumSubforum[]>(forumKeys.subforums(access.scope))
+      ?.find((item) => item.id === original.id)
+    if (stored) setOriginal(stored)
   }
   const close = () => {
     if (!busy) onClose()
@@ -209,12 +222,20 @@ export function SubforumDialog({
             </Field>
           </>
         )}
-        <RefusalNote refusal={refusal} />
+        <RefusalNote
+          refusal={refusal}
+          onRefresh={recovery.state === 'failed' ? () => void reconcile() : undefined}
+          refreshing={recovery.state === 'reading'}
+        />
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={close}>
             Cancel
           </Button>
-          <Button type="submit" variant={mode.kind === 'archive' ? 'danger' : 'default'} disabled={busy || invalid}>
+          <Button
+            type="submit"
+            variant={mode.kind === 'archive' ? 'danger' : 'default'}
+            disabled={busy || recovery.locked || invalid}
+          >
             {busy ? 'Saving…' : mode.kind === 'create' ? 'Add sub-forum' : mode.kind === 'edit' ? 'Save' : 'Archive'}
           </Button>
         </div>
