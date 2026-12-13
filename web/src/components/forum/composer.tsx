@@ -106,7 +106,8 @@ export function Composer({
   const problem = value ? bodyProblem(value, maxBytes) : ''
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (inFlight.current || blocked || bodyProblem(value, maxBytes)) return
+    // The act is checked against the caller's access at the moment of sending.
+    if (inFlight.current || blocked || !access.participate || bodyProblem(value, maxBytes)) return
     inFlight.current = true
     setBusy(true)
     setRefusal(undefined)
@@ -192,7 +193,7 @@ export function NewThreadDialog({
   const bodyIssue = bodyProblem(body, forumBounds.threadBodyBytes)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (inFlight.current || !subforum || titleIssue || bodyIssue) return
+    if (inFlight.current || !access.participate || !subforum || titleIssue || bodyIssue) return
     inFlight.current = true
     setBusy(true)
     setRefusal(undefined)

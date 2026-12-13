@@ -1018,6 +1018,145 @@ test('a moderator changes state and the people-only setting, and manages links w
   ])
 })
 
+test('open forms close and send nothing when the thread is archived or access is refused', async ({ page }) => {
+  await installQueryClientProbe(page)
+  const server = await mockServer(page, {
+    identity: { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: maintainerCaps },
+    threads: [
+      thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] }),
+      thread('t2', { title: 'Other' }),
+    ],
+  })
+  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
+  await changes.ready()
+  const tree = page.getByRole('list', { name: 'Comment tree' })
+  await tree.locator('#comment-c1').getByRole('button', { name: 'Reply' }).click()
+  await page.getByRole('form', { name: 'Reply' }).getByRole('combobox').fill('A reply in progress')
+  await page.getByRole('button', { name: 'Create Task' }).click()
+  await expect(page.getByRole('dialog', { name: 'Create Task' })).toBeVisible()
+  // Another moderator archives the thread; the notice reads it again.
+  server.threads[0].state = 'archived'
+  await changes.activity()
+  await expect(page.getByRole('dialog', { name: 'Create Task' })).toHaveCount(0)
+  await expect(page.getByRole('form', { name: 'Reply' })).toHaveCount(0)
+  await expect(page.getByText('This thread is archived. Reopen it to add comments.')).toBeVisible()
+  // Reopened, the reply box returns with its text; Create Task stays closed.
+  server.threads[0].state = 'open'
+  await changes.activity()
+  await expect(page.getByRole('form', { name: 'Reply' }).getByRole('combobox')).toHaveValue('A reply in progress')
+  await expect(page.getByRole('dialog', { name: 'Create Task' })).toHaveCount(0)
+
+  // A refused subscription change reads identity again; the new identity is
+  // a viewer, so every posting form closes.
+  await page.getByRole('button', { name: 'New thread' }).click()
+  await page.getByRole('dialog', { name: 'New thread' }).getByLabel('Title').fill('Draft title')
+  const reads = server.identityReads
+  server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: viewerCaps }
+  await withQueryClient(
+    page,
+    (client) => {
+      void (client as unknown as { refetchQueries(f: object): Promise<void> }).refetchQueries({
+        queryKey: ['caller-identity', 'demo'],
+      })
+    },
+    null,
+  )
+  await expect(page.getByRole('dialog', { name: 'New thread' })).toHaveCount(0)
+  await expect(page.getByRole('form', { name: 'Reply' })).toHaveCount(0)
+  server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: maintainerCaps }
+  await page.reload()
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeEnabled()
+  const hold = deferred()
+  server.reply = async (request) => {
+    if (request.path === '/v1/me' && server.identityReads > reads + 1) await hold.gate
+    if (request.method === 'PUT' || request.path.endsWith('/read'))
+      return {
+        status: 404,
+        json: { error: 'workspace_not_found', message: 'You cannot open this workspace or use this action.' },
+      }
+    return undefined
+  }
+  const before = server.identityReads
+  await page.getByRole('button', { name: 'Subscribe' }).click()
+  await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeDisabled()
+  await expect.poll(() => server.requests.filter((request) => request.path === '/v1/me').length).toBeGreaterThan(before)
+  hold.release()
+  await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeEnabled()
+  // A refused read mark goes through the same identity check.
+  const marks = server.identityReads
+  await page.getByRole('link', { name: /Other/ }).click()
+  await expect.poll(() => server.identityReads).toBeGreaterThan(marks)
+  server.reply = undefined
+  expect(forumRequests(server, 'POST', /\/(comments|threads|graduate\/task)$/)).toEqual([])
+})
+
+test('a confirmed subscription survives more comments and a detail answer that was sent before it', async ({
+  page,
+}) => {
+  const many = Array.from({ length: 130 }, (_, index) => comment(`m${index}`, 't1', null))
+  const server = await mockServer(page, {
+    threads: [thread('t1', { comment_count: 130, comments: many, subscription: 'unsubscribed' })],
+  })
+  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
+  await changes.ready()
+  await page.getByRole('button', { name: 'Subscribe' }).click()
+  await expect(page.getByRole('button', { name: 'Unsubscribe' })).toBeEnabled()
+  await page.getByRole('button', { name: 'Show more comments' }).click()
+  await expect(page.locator('#comment-m129')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Unsubscribe' })).toBeEnabled()
+  // A detail read sent before the next change answers after it.
+  const hold = deferred()
+  let held = false
+  server.reply = async (request) => {
+    if (held || request.method !== 'GET' || request.path !== `${forum}/threads/t1`) return undefined
+    if (request.search.get('offset') !== '0') return undefined
+    held = true
+    const snapshot = forumAnswer(server, request)
+    await hold.gate
+    return snapshot
+  }
+  await changes.activity()
+  await expect.poll(() => held).toBe(true)
+  await page.getByRole('button', { name: 'Unsubscribe' }).click()
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeEnabled()
+  hold.release()
+  await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(3)
+  await page.waitForTimeout(300)
+  await expect(page.getByRole('button', { name: 'Subscribe' })).toBeEnabled()
+  expect(forumRequests(server, 'PUT', '/threads/t1/subscription').map((request) => request.body)).toEqual([
+    { state: 'subscribed' },
+    { state: 'unsubscribed' },
+  ])
+})
+
+test('a late reply success clears only its own draft, not one typed for another comment', async ({ page }) => {
+  const server = await mockServer(page, {
+    threads: [thread('t1', { comment_count: 2, comments: [comment('a', 't1', null), comment('b', 't1', null)] })],
+  })
+  await openForum(page, server, '/w/demo/forum/t1')
+  const tree = page.getByRole('list', { name: 'Comment tree' })
+  const hold = deferred()
+  server.reply = async (request) => {
+    if (request.method === 'POST' && request.path.endsWith('/comments')) await hold.gate
+    return undefined
+  }
+  await tree.locator('#comment-a').getByRole('button', { name: 'Reply' }).click()
+  await page.getByRole('form', { name: 'Reply' }).getByRole('combobox').fill('Answer for A')
+  await page.getByRole('button', { name: 'Post reply' }).click()
+  await expect(page.getByRole('button', { name: 'Posting…' })).toBeVisible()
+  await tree.locator('#comment-b').getByRole('button', { name: 'Reply' }).click()
+  const reply = tree.locator('#comment-b').getByRole('form', { name: 'Reply' })
+  await reply.getByRole('combobox').fill('Draft for B')
+  hold.release()
+  await expect(page.getByRole('status').filter({ hasText: 'Your comment is posted.' })).toBeVisible()
+  await expect(reply.getByRole('combobox')).toHaveValue('Draft for B')
+  expect(forumRequests(server, 'POST', '/threads/t1/comments').map((request) => request.body)).toEqual([
+    { body: 'Answer for A', parent_comment_id: 'a' },
+  ])
+})
+
 test('Create Task retries with the same key after a lost answer, and a new request makes another task', async ({
   page,
 }) => {
@@ -1279,6 +1418,18 @@ test('Forum screenshots at phone and desktop widths', async ({ page }) => {
     await expect(page.getByRole('dialog', { name: 'Add sub-forum' })).toBeVisible()
     await settle()
     await page.screenshot({ path: join(dir, `forum-subforum-${width}.png`) })
+    await page.keyboard.press('Escape')
+    // The Edit and Archive confirmation views of a sub-forum.
+    await page.goto('/w/demo/forum')
+    await page.getByRole('button', { name: 'Edit Product' }).click()
+    await expect(page.getByRole('dialog', { name: 'Edit Product' })).toBeVisible()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-subforum-edit-${width}.png`) })
+    await page.keyboard.press('Escape')
+    await page.getByRole('button', { name: 'Archive Product' }).click()
+    await expect(page.getByRole('dialog', { name: 'Archive Product' })).toBeVisible()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-subforum-archive-${width}.png`) })
     await page.keyboard.press('Escape')
   }
 })

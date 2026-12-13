@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Archive, CheckCircle2, ClipboardCopy, FilePlus2, RotateCcw, X } from 'lucide-react'
-import { type FormEvent, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useRef, useState } from 'react'
 import {
   addForumLink,
   exportForumPlanningBrief,
@@ -98,6 +98,13 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
   const [graduating, setGraduating] = useState(false)
   const [createdTask, setCreatedTask] = useState<string | undefined>(undefined)
   const archived = thread.state === 'archived'
+  // Create Task closes when the thread is archived or the caller loses the
+  // act, and stays closed until someone opens it again (plan "Create Task
+  // state", capability-loss).
+  const canGraduate = access.graduate && !archived
+  useEffect(() => {
+    if (!canGraduate) setGraduating(false)
+  }, [canGraduate])
   const referenceBytes = utf8Bytes(reference.trim())
   const referenceIssue =
     referenceBytes > forumBounds.targetRefBytes ? `Use at most ${forumBounds.targetRefBytes} bytes.` : ''
@@ -248,7 +255,7 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
           )}
         </Field>
       )}
-      {graduating && access.graduate && (
+      {graduating && canGraduate && (
         <CreateTaskDialog
           thread={thread}
           links={links}

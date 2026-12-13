@@ -63,6 +63,8 @@ const forumFraming = 'Forum posts are discussion. They do not change tasks or do
 // refused act hides every act until a new identity read arrives.
 type ForumAccess = {
   scope: ForumScope
+  // Reads, read marks, and your own subscription.
+  view: boolean
   participate: boolean
   moderate: boolean
   graduate: boolean
@@ -170,6 +172,7 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
   )
   return {
     scope,
+    view: has('view_workspace'),
     participate: has('view_workspace') && has('forum_participate'),
     moderate: has('view_workspace') && has('forum_moderate'),
     graduate: has('view_workspace') && has('forum_moderate') && has('create_tasks'),
@@ -240,6 +243,14 @@ function ForumLayout() {
     retry: false,
   })
   const rosters = { members: members.data ?? [], agents: agents.data ?? [] }
+  // A form closes when its act leaves with the caller's access, and does not
+  // come back by itself when access returns (Web invariant 11).
+  useEffect(() => {
+    if (!access.participate) setNewThread(false)
+  }, [access.participate])
+  useEffect(() => {
+    if (!access.manage) setSubforumDialog(undefined)
+  }, [access.manage])
 
   const listColumn = (
     <div className="flex min-h-0 min-w-0 flex-col lg:w-[22rem] lg:shrink-0 lg:border-r lg:border-border">
@@ -312,7 +323,7 @@ function ForumLayout() {
           )
         )}
       </div>
-      {newThread && (
+      {newThread && access.participate && (
         <NewThreadDialog
           subforums={activeSubforums}
           defaultSubforumId={filters.subforumId}

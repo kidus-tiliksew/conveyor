@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
+import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Bell, BellOff, Bot, User } from 'lucide-react'
 import { type ReactNode, useEffect, useRef, useState } from 'react'
@@ -48,6 +48,8 @@ export const stateLabels: Record<ForumThreadState, string> = {
   resolved: 'Resolved',
   archived: 'Archived',
 }
+
+type ForumThreadDetailView = Awaited<ReturnType<typeof fetchForumThread>>
 
 export type Rosters = { members: ForumMember[]; agents: ForumAgent[] }
 
@@ -172,13 +174,17 @@ export function ThreadDetail({
   })
   const first = detail.data?.pages[0]
   const comments = mergeById((detail.data?.pages ?? []).map((page) => page.comments))
-  const markRead = useMarkRead(threadId, detail.isSuccess && first !== undefined)
+  const markRead = useMarkRead(threadId, detail.isSuccess && first !== undefined && access.view)
   const [replyTo, setReplyTo] = useState<string | undefined>(undefined)
+  // The branch the reply box is on now, read when a send settles: a late
+  // success for one branch never clears a draft typed for another.
+  const replyToRef = useRef(replyTo)
+  replyToRef.current = replyTo
   // Drafts live here, so a refetch or a moved reply box keeps the text.
   const [replyDraft, setReplyDraft] = useState('')
   const [rootDraft, setRootDraft] = useState('')
   const [receipt, setReceipt] = useState('')
-  const subscription = useSubscription(threadId, first?.subscription_state, detail.dataUpdatedAt)
+  const subscription = useSubscription(threadId, first?.subscription_state, first?.requestedAt ?? 0)
 
   if (detail.isPending) {
     return (
@@ -216,7 +222,6 @@ export function ThreadDetail({
     })
     if (!isCurrentForumScope(queryClient, scope)) return
     setReceipt(detail.hasNextPage ? 'Your comment is posted. It shows when its page loads.' : 'Your comment is posted.')
-    setReplyTo(undefined)
     refreshAfterPost()
     return comment
   }
@@ -241,7 +246,7 @@ export function ThreadDetail({
       />
       <div className="flex flex-wrap items-center gap-2">
         <SubscriptionToggle subscription={subscription} />
-        {markRead.problem && (
+        {markRead.problem && access.view && (
           <span role="alert" className="inline-flex flex-wrap items-center gap-2 text-xs text-muted">
             {markRead.problem}
             <Button variant="ghost" size="sm" onClick={markRead.retry}>
@@ -306,6 +311,9 @@ export function ThreadDetail({
               onCancel={() => setReplyTo(undefined)}
               onSubmit={async (body) => {
                 await postReply(body, parentId)
+                // Clear only the draft of the branch this reply answered.
+                if (replyToRef.current !== parentId) return
+                setReplyTo(undefined)
                 setReplyDraft('')
               }}
             />
@@ -353,12 +361,14 @@ export function ThreadDetail({
 // Marks the thread read once per visible open, after its read succeeds
 // (component-forum invariant 14). A notice or a refetch sends no second mark.
 function useMarkRead(threadId: string, visible: boolean) {
-  const { scope } = useForumAccess()
+  const access = useForumAccess()
+  const { scope } = access
   const queryClient = useQueryClient()
   const sent = useRef(false)
   const [problem, setProblem] = useState('')
   const send = useRef(async () => {})
   send.current = async () => {
+    if (!access.view) return
     setProblem('')
     try {
       await markForumThreadRead(scope.workspace, threadId)
@@ -367,6 +377,8 @@ function useMarkRead(threadId: string, visible: boolean) {
       void queryClient.invalidateQueries({ queryKey: forumKeys.thread(scope, threadId) })
     } catch (error) {
       if (!isCurrentForumScope(queryClient, scope)) return
+      // An access refusal hides the act and reads identity again.
+      access.refused(error)
       setProblem(`Conveyor could not mark this thread as read. ${forumRefusal(error, { write: true }).message}`)
     }
   }
@@ -384,48 +396,61 @@ type SubscriptionView = {
   problem: string
   toggle: () => void
   reconcile: () => void
+  // False while the caller's access is refused or being checked again.
+  usable: boolean
 }
 
 // Your own subscription on the thread (req-forum AC-6.4; component-operator-
 // notifications v5). The control waits for a confirmed value, sends one PUT
 // with the explicit opposite state, and reads the state again after an
-// uncertain answer or after your own comment. A read that started before a
-// PUT never replaces the PUT's answer.
-function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | undefined, detailAt: number) {
-  const { scope } = useForumAccess()
+// uncertain answer or after your own comment. Each shown value remembers when
+// the request that produced it was sent; a detail read or a check that was
+// sent earlier never replaces it, so loading more comments or a late detail
+// answer cannot undo a confirmed change. A confirmed PUT also updates the
+// cached detail.
+function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | undefined, requestedAt: number) {
+  const access = useForumAccess()
+  const { scope } = access
   const queryClient = useQueryClient()
-  const [state, setState] = useState<ForumSubscriptionState | undefined>(fromDetail)
+  const [state, setState] = useState<ForumSubscriptionState | undefined>(undefined)
   const [pending, setPending] = useState(false)
   const [problem, setProblem] = useState('')
-  // Counts PUTs sent; a read applies only when no PUT started after it.
-  const writes = useRef(0)
-  const lastWriteAt = useRef(0)
+  // When the request behind the shown value was sent.
+  const confirmedAt = useRef(-1)
   const inFlight = useRef(false)
+  const adopt = (next: ForumSubscriptionState, sentAt: number) => {
+    if (inFlight.current || sentAt <= confirmedAt.current) return
+    confirmedAt.current = sentAt
+    setState(next)
+  }
+  const adoptRef = useRef(adopt)
+  adoptRef.current = adopt
   useEffect(() => {
-    // A detail read newer than the last write carries the current state.
-    if (fromDetail && detailAt > lastWriteAt.current && !inFlight.current) setState(fromDetail)
-  }, [fromDetail, detailAt])
+    if (fromDetail) adoptRef.current(fromDetail, requestedAt)
+  }, [fromDetail, requestedAt])
   const reconcile = () => {
-    const writesAtStart = writes.current
+    if (!access.view) return
+    const sentAt = Date.now()
     void fetchForumSubscription(scope.workspace, threadId).then(
       (next) => {
-        if (!isCurrentForumScope(queryClient, scope)) return
-        if (writes.current === writesAtStart && !inFlight.current) setState(next)
+        if (isCurrentForumScope(queryClient, scope)) adoptRef.current(next, sentAt)
       },
-      () => undefined,
+      (error) => {
+        if (isCurrentForumScope(queryClient, scope)) access.refused(error)
+      },
     )
   }
   const reconcileRef = useRef(reconcile)
   reconcileRef.current = reconcile
-  const detailLoaded = detailAt > 0
+  const detailLoaded = requestedAt > 0
   useEffect(() => {
     // A detail answer without a state is not a confirmed value: read it.
     if (detailLoaded && !fromDetail) reconcileRef.current()
   }, [detailLoaded, fromDetail])
   const toggle = () => {
-    if (!state || inFlight.current) return
+    if (!state || inFlight.current || !access.view) return
     const target: ForumSubscriptionState = state === 'subscribed' ? 'unsubscribed' : 'subscribed'
-    writes.current++
+    const sentAt = Date.now()
     inFlight.current = true
     setPending(true)
     setProblem('')
@@ -433,13 +458,22 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
       (next) => {
         inFlight.current = false
         if (!isCurrentForumScope(queryClient, scope)) return
-        lastWriteAt.current = Date.now()
+        confirmedAt.current = Math.max(confirmedAt.current, sentAt)
         setState(next)
         setPending(false)
+        queryClient.setQueryData<InfiniteData<ForumThreadDetailView>>(forumKeys.thread(scope, threadId), (data) =>
+          data
+            ? {
+                ...data,
+                pages: data.pages.map((page, index) => (index === 0 ? { ...page, subscription_state: next } : page)),
+              }
+            : data,
+        )
       },
       (error) => {
         inFlight.current = false
         if (!isCurrentForumScope(queryClient, scope)) return
+        access.refused(error)
         const refusal = forumRefusal(error, { write: true, fallback: 'Choose Subscribe or Unsubscribe.' })
         setProblem(refusal.message)
         setPending(false)
@@ -447,7 +481,7 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
       },
     )
   }
-  return { state, pending, problem, toggle, reconcile } satisfies SubscriptionView
+  return { state, pending, problem, toggle, reconcile, usable: access.view } satisfies SubscriptionView
 }
 
 function SubscriptionToggle({ subscription }: { subscription: SubscriptionView }) {
@@ -458,7 +492,7 @@ function SubscriptionToggle({ subscription }: { subscription: SubscriptionView }
         variant="secondary"
         size="sm"
         aria-pressed={subscription.state === undefined ? undefined : subscribed}
-        disabled={subscription.state === undefined || subscription.pending}
+        disabled={subscription.state === undefined || subscription.pending || !subscription.usable}
         onClick={subscription.toggle}
       >
         {subscribed ? <BellOff aria-hidden="true" /> : <Bell aria-hidden="true" />}

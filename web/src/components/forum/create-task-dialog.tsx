@@ -57,7 +57,8 @@ export function CreateTaskDialog({
   const earlier = links.filter((link) => link.relation === 'graduated_task')
 
   const send = async () => {
-    if (inFlight.current || !chosenRepo) return
+    // Checked at the moment of sending: an archived thread or a lost act sends nothing.
+    if (inFlight.current || !chosenRepo || !access.graduate || thread.state === 'archived') return
     // One key per attempt, not per network request.
     const current = attempt ?? { key: crypto.randomUUID(), repo: chosenRepo }
     attempts.set(attemptKey(access.scope, thread.id), current)

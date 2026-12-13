@@ -52,7 +52,7 @@ export function CommentTree({
     })
   return (
     <>
-      {parentMissing && (
+      {canReply && parentMissing && (
         <div className="space-y-2">
           <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-muted">
             The comment you reply to is no longer shown, so your reply cannot be posted. Copy your text if you want to
@@ -128,7 +128,9 @@ export function CommentTree({
                     </Button>
                   )}
                 </div>
-                {replyTo === comment.id && <div className="mt-2">{renderReplyComposer(comment.id, false)}</div>}
+                {canReply && replyTo === comment.id && (
+                  <div className="mt-2">{renderReplyComposer(comment.id, false)}</div>
+                )}
               </div>
             </li>
           )

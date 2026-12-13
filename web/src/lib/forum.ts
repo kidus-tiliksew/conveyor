@@ -191,7 +191,9 @@ export async function fetchForumThreads(
   return { threads: arrayOf(answer.data?.threads), page: readPageInfo(answer.headers), offset }
 }
 
-type ForumThreadDetailPage = ForumThreadDetail & { page?: ForumPageInfo; offset: number }
+// requestedAt is the browser time when the read was sent, so a read that
+// started before a write cannot replace that write's confirmed answer.
+type ForumThreadDetailPage = ForumThreadDetail & { page?: ForumPageInfo; offset: number; requestedAt: number }
 
 export async function fetchForumThread(
   workspace: string,
@@ -200,6 +202,7 @@ export async function fetchForumThread(
   signal?: AbortSignal,
 ): Promise<ForumThreadDetailPage> {
   const params = new URLSearchParams({ limit: String(commentPageSize), offset: String(offset) })
+  const requestedAt = Date.now()
   const answer = await forumRequest<ForumThreadDetail>({
     method: 'GET',
     path: `${threadPath(workspace, threadId)}?${params.toString()}`,
@@ -216,6 +219,7 @@ export async function fetchForumThread(
     subscription_state: subscriptionStateOf(detail.subscription_state),
     page: readPageInfo(answer.headers),
     offset,
+    requestedAt,
   }
 }
 
