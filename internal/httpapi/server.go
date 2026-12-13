@@ -39,6 +39,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/feedback"
+	"github.com/kidus-tiliksew/conveyor/internal/forum"
 	"github.com/kidus-tiliksew/conveyor/internal/mailer"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
@@ -254,6 +255,9 @@ type Server struct {
 	// connections; the routes then answer 404 (component-companions).
 	CompanionStore store.CompanionStore
 	Companions     *companions.Service
+	// Forum serves the Workspace Forum routes. Nil for a store that keeps
+	// no Forum; the routes then answer 404 (component-forum).
+	Forum *forum.Service
 }
 
 type CredentialVerifier interface {
@@ -305,6 +309,7 @@ func NewServer(s store.Store) *Server {
 		server.CompanionStore = companionStore
 		server.Companions = &companions.Service{Store: companionStore, Members: server.Memberships}
 	}
+	server.Forum = server.newForumService(s)
 	server.TrustedProxies = trustedProxiesFromEnvironment()
 	if source, ok := s.(interface{ Changes() *changes.Hub }); ok {
 		server.Changes = source.Changes()
@@ -467,6 +472,11 @@ func (s *Server) Handler() http.Handler {
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions/{companionID}/rotate-token", s.rotateCompanionToken)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions/{companionID}/rotate-webhook-secret", s.rotateCompanionWebhookSecret)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions/{companionID}/revoke", s.revokeCompanion)
+		// Workspace Forum (component-forum v2, Public surfaces): five routes
+		// admit a Companion token that holds forum_participate, and every
+		// other Forum route takes a person's capability through the human
+		// guards, which refuse a Companion token (forum_auth.go).
+		s.mountForumRoutes(r)
 		r.Group(func(r chi.Router) {
 			r.Use(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace))
 			r.Get("/activity", s.listActivity)

@@ -11,12 +11,22 @@ import (
 )
 
 // companionAdmittedRoutes are the only routes a Companion token reaches
-// (component-companions, Public surfaces).
+// (component-companions, Public surfaces): the three Companion routes and
+// the five Forum routes, three GETs and two POSTs, that name a Companion
+// (component-forum v2, Public surfaces).
 var companionAdmittedRoutes = []string{
 	"GET /v1/workspaces/{workspace_id}/companions/agents",
 	"PUT /v1/workspaces/{workspace_id}/companions/self/roster",
 	"GET /v1/workspaces/{workspace_id}/companions/events",
+	"GET /v1/workspaces/{workspace_id}/forum/subforums",
+	"GET /v1/workspaces/{workspace_id}/forum/threads",
+	"GET /v1/workspaces/{workspace_id}/forum/threads/{threadID}",
+	"POST /v1/workspaces/{workspace_id}/forum/threads",
+	"POST /v1/workspaces/{workspace_id}/forum/threads/{threadID}/comments",
 }
+
+// companionForumRoutes are the Forum routes of companionAdmittedRoutes.
+var companionForumRoutes = companionAdmittedRoutes[3:]
 
 // companionPublicRoutes answer without any credential, so a Companion token
 // adds nothing there: public content, signature-checked receivers, sign-in,
@@ -76,4 +86,48 @@ func TestCompanionCapabilityCeilingAcrossRoutes(t *testing.T) {
 	}
 	// The connection is unchanged and still live.
 	h.want(http.StatusOK, token, http.MethodGet, "/v1/workspaces/alpha/companions/events", "")
+}
+
+// TestCompanionForumRouteCeiling proves that a Companion token reaches
+// exactly three Forum GETs and two Forum POSTs: every other mounted Forum
+// route refuses it with 401 before any handler runs, so a Companion never
+// moderates, links, graduates a thread into a task, reads the member list,
+// or moves a read mark (component-forum, Public surfaces; DEC-165(9)).
+func TestCompanionForumRouteCeiling(t *testing.T) {
+	h := newCompanionHarness(t)
+	_, token := h.create(`{"name":"Forum ceiling","capabilities":["forum_participate","claim_work","request_changes"]}`)
+	var forumRoutes []string
+	if err := chi.Walk(h.handler.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if strings.Contains(route, "/forum/") {
+			forumRoutes = append(forumRoutes, method+" "+route)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	admitted, gets, posts := 0, 0, 0
+	for _, route := range forumRoutes {
+		method, pattern, _ := strings.Cut(route, " ")
+		path := strings.NewReplacer("{workspace_id}", "alpha", "{threadID}", "missing", "{subforumID}", "missing", "{linkID}", "missing").Replace(pattern)
+		response := h.do(token, method, path, `{}`)
+		if slices.Contains(companionForumRoutes, route) {
+			admitted++
+			switch method {
+			case http.MethodGet:
+				gets++
+			case http.MethodPost:
+				posts++
+			}
+			if response.Code == http.StatusUnauthorized || response.Code == http.StatusForbidden {
+				t.Fatalf("an admitted Forum route %s refused the Companion: %d %s", route, response.Code, response.Body)
+			}
+			continue
+		}
+		if response.Code != http.StatusUnauthorized {
+			t.Fatalf("a Companion token on %s answered %d: %s", route, response.Code, response.Body)
+		}
+	}
+	if admitted != 5 || gets != 3 || posts != 2 || len(forumRoutes) != 15 {
+		t.Fatalf("admitted=%d gets=%d posts=%d of %d Forum routes", admitted, gets, posts, len(forumRoutes))
+	}
 }

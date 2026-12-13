@@ -226,6 +226,18 @@ type CompanionEventPayload struct {
 	Stage            string   `json:"stage,omitempty"`
 	MentionedHandles []string `json:"mentioned_handles,omitempty"`
 	ActorType        string   `json:"actor_type,omitempty"`
+	// ParentCommentID, AgentHandle, HumansOnly, and MaxAgentRounds are
+	// routing metadata of a Forum event only: the parent of a nested reply,
+	// the verified handle of a Companion author, the thread's humans_only,
+	// and the sub-forum's max_agent_rounds as stored when the post committed.
+	// Every Forum event carries HumansOnly and MaxAgentRounds, false and 0
+	// included, so both are pointers; an event of another type carries none
+	// of the four (component-companions v4 invariant 7;
+	// req-companion-connections AC-4.1).
+	ParentCommentID string `json:"parent_comment_id,omitempty"`
+	AgentHandle     string `json:"agent_handle,omitempty"`
+	HumansOnly      *bool  `json:"humans_only,omitempty"`
+	MaxAgentRounds  *int   `json:"max_agent_rounds,omitempty"`
 }
 
 // CompanionEventInput is an event to record. An empty EventID gets a minted
@@ -743,11 +755,22 @@ func NormalizeCompanionEvent(event CompanionEventInput, now time.Time) (Companio
 		return CompanionEventInput{}, nil, companionInvalid("event_id must be at most %d ASCII bytes", CompanionServerIDMaxBytes)
 	}
 	payload := event.Payload
-	for _, value := range []string{payload.SubforumID, payload.ThreadID, payload.CommentID, payload.TaskID, payload.WorkOrderID, payload.ActorType} {
+	for _, value := range []string{payload.SubforumID, payload.ThreadID, payload.CommentID, payload.ParentCommentID, payload.TaskID, payload.WorkOrderID, payload.ActorType} {
 		if value != "" && !companionServerIDPattern.MatchString(value) {
 			return CompanionEventInput{}, nil, companionInvalid("payload identifiers must be at most %d ASCII bytes", CompanionServerIDMaxBytes)
 		}
 	}
+	if payload.AgentHandle != "" && !CompanionHandlePattern.MatchString(payload.AgentHandle) {
+		return CompanionEventInput{}, nil, companionInvalid("agent_handle must match %s", CompanionHandlePattern.String())
+	}
+	forumEvent := event.EventType == CompanionEventForumThreadCreated || event.EventType == CompanionEventForumCommentCreated
+	if !forumEvent && (payload.ParentCommentID != "" || payload.AgentHandle != "" || payload.HumansOnly != nil || payload.MaxAgentRounds != nil) {
+		return CompanionEventInput{}, nil, companionInvalid("parent_comment_id, agent_handle, humans_only, and max_agent_rounds belong to Forum events only")
+	}
+	if payload.MaxAgentRounds != nil && (*payload.MaxAgentRounds < 0 || *payload.MaxAgentRounds > ForumMaxAgentRoundsLimit) {
+		return CompanionEventInput{}, nil, companionInvalid("max_agent_rounds must be 0 to %d", ForumMaxAgentRoundsLimit)
+	}
+	payload = CloneCompanionEventPayload(payload)
 	if payload.Stage != "" && !core.ValidWorkOrderStage(core.Stage(payload.Stage)) {
 		return CompanionEventInput{}, nil, companionInvalid("payload stage is not a work-order stage")
 	}
@@ -756,7 +779,6 @@ func NormalizeCompanionEvent(event CompanionEventInput, now time.Time) (Companio
 			return CompanionEventInput{}, nil, companionInvalid("mentioned_handles must match %s", CompanionHandlePattern.String())
 		}
 	}
-	payload.MentionedHandles = slices.Clone(payload.MentionedHandles)
 	event.Payload = payload
 	encoded, err := json.Marshal(payload)
 	if err != nil {
@@ -770,6 +792,21 @@ func NormalizeCompanionEvent(event CompanionEventInput, now time.Time) (Companio
 	}
 	event.OccurredAt = CompanionTime(event.OccurredAt)
 	return event, encoded, nil
+}
+
+// CloneCompanionEventPayload deep-copies a payload, so no caller shares the
+// handle slice or an optional value with a stored event.
+func CloneCompanionEventPayload(payload CompanionEventPayload) CompanionEventPayload {
+	payload.MentionedHandles = slices.Clone(payload.MentionedHandles)
+	if payload.HumansOnly != nil {
+		value := *payload.HumansOnly
+		payload.HumansOnly = &value
+	}
+	if payload.MaxAgentRounds != nil {
+		value := *payload.MaxAgentRounds
+		payload.MaxAgentRounds = &value
+	}
+	return payload
 }
 
 // DecodeCompanionEventPayload reads a stored payload.

@@ -18,10 +18,12 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/envfile"
+	"github.com/kidus-tiliksew/conveyor/internal/httpapi"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -545,4 +547,30 @@ func TestCompanionRuntimeWiring(t *testing.T) {
 	if hooks.Emitter.Store != store.CompanionStore(st) || deliverer.Store != store.CompanionStore(st) {
 		t.Fatal("the Companion runtime does not use the daemon's store")
 	}
+}
+
+// TestForumServiceWiring proves the daemon completes the Forum service that
+// the server built: live authorization, Companion reads, work-order reads,
+// stored redaction secrets, and the Companion emitter, with no
+// AfterForumPost, so a post routes no notification (component-forum, State
+// and failure; component-companions invariants 7 and 8).
+func TestForumServiceWiring(t *testing.T) {
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	hooks, _ := newCompanionRuntime(st, time.Now, t.Logf)
+	srv := httpapi.NewServer(st)
+	if srv.Forum == nil || srv.Forum.Store == nil || srv.Forum.Intake == nil {
+		t.Fatalf("server forum = %+v", srv.Forum)
+	}
+	configureForum(srv.Forum, st, hooks.Emitter, t.Logf)
+	if srv.Forum.Authorizer == nil || srv.Forum.Companions == nil || srv.Forum.WorkOrders == nil || srv.Forum.Secrets == nil || srv.Forum.Logf == nil {
+		t.Fatalf("forum = %+v", srv.Forum)
+	}
+	if emitter, ok := srv.Forum.Emitter.(*companions.Emitter); !ok || emitter != hooks.Emitter {
+		t.Fatalf("emitter = %#v", srv.Forum.Emitter)
+	}
+	if srv.Forum.AfterForumPost != nil {
+		t.Fatal("the daemon installs a Forum notification hook")
+	}
+	configureForum(nil, st, hooks.Emitter, t.Logf)
 }

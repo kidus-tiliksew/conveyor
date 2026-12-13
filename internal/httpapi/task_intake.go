@@ -30,6 +30,11 @@ type taskCreateError struct {
 	Status  int
 	Code    string
 	Message string
+	// keyConflict marks the 409 of an idempotency key that already holds
+	// another input (component-task-lifecycle invariant 17). It changes no
+	// answer: only the Forum graduation adapter reads it, to answer
+	// idempotency_conflict (component-forum invariant 13).
+	keyConflict bool
 }
 
 func (e *taskCreateError) Error() string { return e.Message }
@@ -62,6 +67,19 @@ func (s *Server) createTaskRecord(ctx context.Context, req createTaskReq, intake
 }
 
 func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskReq, intakeKey, defaultSource string, initialState core.TaskState) (taskCreateResult, error) {
+	return s.createTaskRecordWithOptions(ctx, req, intakeKey, defaultSource, initialState, intakeOptions{})
+}
+
+// intakeOptions are caller choices of the shared intake path that no request
+// body sets.
+type intakeOptions struct {
+	// exactKey keeps the idempotency key byte for byte, as a Forum
+	// graduation requires; every other caller trims it (component-forum
+	// invariant 9).
+	exactKey bool
+}
+
+func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTaskReq, intakeKey, defaultSource string, initialState core.TaskState, options intakeOptions) (taskCreateResult, error) {
 	req.Repo = strings.TrimSpace(req.Repo)
 	req.BaseBranch = strings.TrimSpace(req.BaseBranch)
 	req.Source = strings.TrimSpace(req.Source)
@@ -74,7 +92,9 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 		return taskCreateResult{}, taskContextCreateError(err)
 	}
 	req.RequirementIDs, req.SystemDesignIDs = attached.RequirementIDs, attached.DesignIDs
-	intakeKey = strings.TrimSpace(intakeKey)
+	if !options.exactKey {
+		intakeKey = strings.TrimSpace(intakeKey)
+	}
 	if strings.TrimSpace(req.Body) == "" {
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Message: "body is required"}
 	}
@@ -132,7 +152,7 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 			}
 			existing.Context = active
 			if !sameIntakeRequest(existing, originalReq, intake, record) {
-				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task"}
+				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task", keyConflict: true}
 			}
 			return taskCreateResult{Task: existing}, nil
 		}
@@ -288,7 +308,7 @@ func (s *Server) createTaskRecordWithState(ctx context.Context, req createTaskRe
 				if sameIntakeRequest(existing, originalReq, intake, record) {
 					return taskCreateResult{Task: existing}, nil
 				}
-				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task"}
+				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task", keyConflict: true}
 			}
 		}
 		// A missing, foreign, or closed crate refuses the creation and names

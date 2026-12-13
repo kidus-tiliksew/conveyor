@@ -1,0 +1,95 @@
+package forum
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+)
+
+// TestWakeupEvent proves the IDs-only wakeup of a post (component-companions
+// v4 invariant 7): the entity IDs, parent_comment_id only on a nested reply,
+// the verified agent handle only when given, the mentioned handles, and
+// humans_only and max_agent_rounds present with false and 0; and a stable
+// occurrence ID per workspace, kind, and post.
+func TestWakeupEvent(t *testing.T) {
+	thread := store.ForumThread{ID: "fth_1", SubforumID: "default-general", Title: "secret title", Body: "secret body", Author: store.ForumAuthor{ActorType: "user", UserID: "usr_1"}, MentionedHandles: []string{"scout"},
+		MentionedUsers: []store.ForumMention{{UserID: "usr_2"}}, CreatedAt: time.Now()}
+	for _, c := range []struct {
+		name   string
+		result store.ForumPostResult
+		handle string
+		kind   string
+		keys   []string
+	}{
+		{"thread", store.ForumPostResult{Kind: store.ForumPostThread, WorkspaceID: "alpha", Thread: thread, MaxAgentRounds: 0}, "", store.CompanionEventForumThreadCreated,
+			[]string{"subforum_id", "thread_id", "actor_type", "mentioned_handles", "humans_only", "max_agent_rounds"}},
+		{"top comment", store.ForumPostResult{Kind: store.ForumPostComment, WorkspaceID: "alpha", Thread: thread, MaxAgentRounds: 3,
+			Comment: &store.ForumComment{ID: "fcm_1", ThreadID: "fth_1", Body: "reply text", Author: store.ForumAuthor{ActorType: "companion", AgentHandle: "scout"}}}, "scout", store.CompanionEventForumCommentCreated,
+			[]string{"subforum_id", "thread_id", "comment_id", "actor_type", "agent_handle", "humans_only", "max_agent_rounds"}},
+		{"nested reply", store.ForumPostResult{Kind: store.ForumPostComment, WorkspaceID: "alpha", Thread: thread, MaxAgentRounds: 1,
+			Comment: &store.ForumComment{ID: "fcm_2", ThreadID: "fth_1", ParentCommentID: "fcm_1", Body: "nested", Author: store.ForumAuthor{ActorType: "user"}, MentionedHandles: []string{"x"}}}, "", store.CompanionEventForumCommentCreated,
+			[]string{"subforum_id", "thread_id", "comment_id", "parent_comment_id", "actor_type", "mentioned_handles", "humans_only", "max_agent_rounds"}},
+	} {
+		event := WakeupEvent(c.result, c.handle)
+		if event.EventType != c.kind || event.EventID != WakeupEvent(c.result, c.handle).EventID || !strings.HasPrefix(event.EventID, "forum_") {
+			t.Fatalf("%s event = %+v", c.name, event)
+		}
+		if _, _, err := store.NormalizeCompanionEvent(event, time.Now()); err != nil {
+			t.Fatalf("%s does not validate: %v", c.name, err)
+		}
+		encoded, _ := json.Marshal(event.Payload)
+		var payload map[string]any
+		_ = json.Unmarshal(encoded, &payload)
+		if len(payload) != len(c.keys) {
+			t.Fatalf("%s payload = %s", c.name, encoded)
+		}
+		for _, key := range c.keys {
+			if _, ok := payload[key]; !ok {
+				t.Fatalf("%s payload lacks %s: %s", c.name, key, encoded)
+			}
+		}
+		for _, text := range []string{"secret", "reply text", "nested", "usr_"} {
+			if strings.Contains(string(encoded), text) {
+				t.Fatalf("%s payload carries %q: %s", c.name, text, encoded)
+			}
+		}
+	}
+	other := WakeupEventID("beta", store.CompanionEventForumThreadCreated, "fth_1")
+	if other == WakeupEventID("alpha", store.CompanionEventForumThreadCreated, "fth_1") || len(other) > 128 {
+		t.Fatalf("occurrence IDs = %s", other)
+	}
+}
+
+// TestCompanionEventForumFields proves the store's checks of the four Forum
+// routing fields: they validate on a Forum event, they are refused on
+// another event type, a malformed handle and a round count over 100 are
+// refused, and a payload without them stays readable.
+func TestCompanionEventForumFields(t *testing.T) {
+	no, zero, over := false, 0, 101
+	ok := store.CompanionEventInput{EventType: store.CompanionEventForumCommentCreated, Payload: store.CompanionEventPayload{ParentCommentID: "fcm_1", AgentHandle: "scout", HumansOnly: &no, MaxAgentRounds: &zero}}
+	if _, encoded, err := store.NormalizeCompanionEvent(ok, time.Now()); err != nil || !strings.Contains(string(encoded), `"humans_only":false`) || !strings.Contains(string(encoded), `"max_agent_rounds":0`) {
+		t.Fatalf("forum event = %s %v", encoded, err)
+	}
+	for name, input := range map[string]store.CompanionEventInput{
+		"other type":        {EventType: store.CompanionEventGateResolved, Payload: store.CompanionEventPayload{TaskID: "t", HumansOnly: &no}},
+		"other type handle": {EventType: store.CompanionEventWorkOrderClaimable, Payload: store.CompanionEventPayload{AgentHandle: "scout"}},
+		"bad handle":        {EventType: store.CompanionEventForumThreadCreated, Payload: store.CompanionEventPayload{AgentHandle: "Not Valid"}},
+		"rounds over":       {EventType: store.CompanionEventForumThreadCreated, Payload: store.CompanionEventPayload{MaxAgentRounds: &over}},
+	} {
+		if _, _, err := store.NormalizeCompanionEvent(input, time.Now()); err == nil {
+			t.Fatalf("%s was accepted", name)
+		}
+	}
+	legacy, err := store.DecodeCompanionEventPayload([]byte(`{"thread_id":"fth_1","actor_type":"user"}`))
+	if err != nil || legacy.HumansOnly != nil || legacy.MaxAgentRounds != nil {
+		t.Fatalf("legacy payload = %+v %v", legacy, err)
+	}
+	cloned := store.CloneCompanionEventPayload(ok.Payload)
+	*cloned.HumansOnly = true
+	if *ok.Payload.HumansOnly {
+		t.Fatal("a clone shares humans_only")
+	}
+}
