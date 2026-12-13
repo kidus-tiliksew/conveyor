@@ -706,7 +706,8 @@ func TestNotifyStationReads(t *testing.T) {
 
 // categoryEvent returns an event of category: a task event on t1 for a task
 // category, a decision or feedback event for a workspace category, and a
-// real Forum comment event for forum, which reads no task subscription.
+// real Forum comment event for forum that mentions op, with op in its
+// audience, which reads no task subscription.
 func categoryEvent(workspace, category string) Event {
 	switch category {
 	case CategoryProposals:
@@ -716,7 +717,11 @@ func categoryEvent(workspace, category string) Event {
 		return FeedbackReportEvent(workspace, "rpt-1", false)
 	case CategoryForum:
 		e, _ := forumPostEvent(ForumPost{Kind: store.ForumPostComment, WorkspaceID: workspace, ThreadID: "fth-1", CommentID: "fcm-1", ThreadTitle: "Release plan",
-			Actor: core.Actor{ID: store.UserActorID("author"), Role: core.ActorUser}, Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "author", DisplayName: "Ada"}})
+			Actor: core.Actor{ID: store.UserActorID("author"), Role: core.ActorUser}, Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "author", DisplayName: "Ada"},
+			MentionedUserIDs: []string{"op"}})
+		// The comment mentions op, so op is in the audience AfterForumPost
+		// builds (invariant 19). A Forum event without one is refused.
+		e.audience = map[string]bool{"op": true}
 		return e
 	}
 	e := taskApproval(workspace)
@@ -857,5 +862,48 @@ func TestNotifySubscriptionReadFailureSkipsTheEvent(t *testing.T) {
 	service.Notify(t.Context(), FeedbackReportEvent("ws", "rpt-3", false))
 	if len(q.ofKind("email_send")) != 1 {
 		t.Fatalf("a failed subscription read stopped a workspace category event")
+	}
+}
+
+// TestNotifyRefusesForumEventWithoutAudience proves that a Forum event with
+// no audience fails closed before any store read, whatever its entry and
+// whatever the recipient's mode and task scope: no recipient or preference
+// read, no email job, and no digest entry (component-operator-notifications
+// v5 invariant 19; req-operator-notifications AC-3.2, AC-6.2). The member
+// below is neither mentioned nor subscribed, and holds forum in every mode.
+func TestNotifyRefusesForumEventWithoutAudience(t *testing.T) {
+	post := ForumPost{Kind: store.ForumPostComment, WorkspaceID: "ws", ThreadID: "fth-1", CommentID: "fcm-1", ThreadTitle: "Release plan",
+		Actor: core.Actor{ID: store.UserActorID("author"), Role: core.ActorUser}, Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "author", DisplayName: "Ada"}}
+	for _, audience := range []map[string]bool{nil, {}} {
+		for _, mode := range []string{ModeImmediate, ModeDigest} {
+			for _, scope := range []string{ScopeAll, ScopeSubscribed} {
+				for _, entry := range []string{"Notify", "deliver"} {
+					label := fmt.Sprintf("audience %d, %s, scope %s, %s", len(audience), mode, scope, entry)
+					st, q := newFakeStore(), &fakeQueue{}
+					st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+					st.prefs["op"] = savedPrefs(allModes(mode), scope, nil)
+					service, logs := newTestService(st, q)
+					e, ok := forumPostEvent(post)
+					if !ok {
+						t.Fatalf("%s: the Forum event did not build", label)
+					}
+					e.audience = audience
+					if entry == "Notify" {
+						service.Notify(t.Context(), e)
+					} else {
+						service.deliver(t.Context(), e)
+					}
+					if st.count() != 0 || st.forumListCalls != 0 || st.subListCalls != 0 {
+						t.Errorf("%s: store reads = %d, want 0", label, st.count())
+					}
+					if len(q.jobs) != 0 || len(st.entries) != 0 {
+						t.Errorf("%s: jobs = %d, digest entries = %d, want none", label, len(q.jobs), len(st.entries))
+					}
+					if len(*logs) != 1 {
+						t.Errorf("%s: log lines = %d, want 1", label, len(*logs))
+					}
+				}
+			}
+		}
 	}
 }

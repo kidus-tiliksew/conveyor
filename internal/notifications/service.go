@@ -212,9 +212,19 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 // deliver routes one committed event under ctx, which the caller has
 // already detached from its request. It checks the event, reads the
 // recipients once, and records each recipient's email job or digest entry.
+//
+// A Forum event notifies only its mentions and, for a comment, the thread's
+// subscribers (component-operator-notifications v5 invariant 19), so it is
+// well formed only with the audience AfterForumPost builds. A Forum event
+// with no audience, from Notify or any other caller, is malformed and fails
+// closed before any store read: it never reaches the whole workspace.
 func (s *Router) deliver(ctx context.Context, e Event) {
 	if e.WorkspaceID == "" || e.Key == "" || !knownCategory(e.Category) {
 		s.logf("notification not routed: the event has no workspace, key, or known category. workspace=%s category=%s", e.WorkspaceID, e.Category)
+		return
+	}
+	if e.Category == CategoryForum && len(e.audience) == 0 {
+		s.logf("notification not routed: the Forum event names no audience. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		return
 	}
 	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), e.WorkspaceID)
