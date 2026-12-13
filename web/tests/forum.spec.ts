@@ -1568,6 +1568,9 @@ test('each draft keeps its own text and send lock in every order of sends, switc
 test('the subscription label follows only reads sent after the last confirmed change, in every order', async ({
   page,
 }) => {
+  // One table of event orders in one test (plan "Done criteria"): each row
+  // opens a fresh page, so the table runs past the default 30 seconds on CI.
+  test.setTimeout(90_000)
   await installQueryClientProbe(page)
   const server = await mockServer(page)
   const changes = await controlWorkspaceChanges(page)
@@ -1835,6 +1838,9 @@ test('the subscription label follows only reads sent after the last confirmed ch
 test('a refused read or write, or an archive, closes every act until access or the thread allows it again', async ({
   page,
 }) => {
+  // One table of event orders in one test (plan "Done criteria"): each row
+  // opens a fresh page, so the table runs past the default 30 seconds on CI.
+  test.setTimeout(90_000)
   await installQueryClientProbe(page)
   const server = await mockServer(page, {
     identity: { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: maintainerCaps },
