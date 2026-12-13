@@ -89,11 +89,14 @@ func (s *Server) getWorkOrder(w http.ResponseWriter, r *http.Request) {
 // projectWorkOrderSessions removes bearer session material unless the caller
 // is the principal that owns the claim. This projection is for list surfaces;
 // claim-time continuation and exact claimed-order reads keep their contracts.
+// A Companion connection's claim shares its owner's run:<owner> claimant but
+// is never the owner's session, so its session stays hidden from every
+// person (component-mcp-protocol v48 invariant 8).
 func (s *Server) projectWorkOrderSessions(ctx context.Context, orders []core.WorkOrder) ([]core.WorkOrder, error) {
 	credential, credentialAuth := store.CredentialFromContext(ctx)
 	for i := range orders {
 		owner := credentialAuth && credential.Kind == core.CredentialUser &&
-			orders[i].WorkerID == "" && orders[i].ClaimantID == core.TaskRunClaimantID(credential.OwnerUserID)
+			orders[i].WorkerID == "" && orders[i].CompanionID == "" && orders[i].ClaimantID == core.TaskRunClaimantID(credential.OwnerUserID)
 		if !owner {
 			orders[i].SessionID = ""
 		}

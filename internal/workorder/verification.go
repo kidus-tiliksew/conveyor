@@ -197,7 +197,11 @@ func (s *Service) verificationAccess(ctx context.Context, id, session, token str
 		if store.AuthorizeVerificationUserRead(ctx, membership, a) != nil {
 			return refuse()
 		}
-	} else if store.VerifyVerificationClaim(ctx, a, task, o, write, time.Now().UTC()) != nil {
+	} else if o.CompanionID != "" || store.VerifyVerificationClaim(ctx, a, task, o, write, time.Now().UTC()) != nil {
+		// No verification tool admits a Companion connection, and a person
+		// never uses a Companion's claim, so a claim that stores a Companion
+		// attribution passes no verification claim check
+		// (component-mcp-protocol v48 invariants 8 and 43).
 		return refuse()
 	}
 	return backend, a, o, nil
@@ -231,6 +235,11 @@ func (s *Service) verificationCheckpointReplayAccess(ctx context.Context, id, se
 		var claimed core.WorkOrder
 		if events[i].Kind != "work_order.claimed" || events[i].JobID != o.JobID || json.Unmarshal(events[i].Payload, &claimed) != nil || claimed.ID != o.ID || claimed.AttemptID != o.LastAttemptID || claimed.SessionID != session {
 			continue
+		}
+		// A checkpoint replay of a Companion connection's claim is refused
+		// as its live claim is (component-mcp-protocol v48 invariant 8).
+		if claimed.CompanionID != "" || o.CompanionID != "" {
+			return refuse()
 		}
 		a := store.VerificationAccess{TaskID: task.ID, WorkOrderID: o.ID, WorkOrderAttemptID: o.LastAttemptID, ClientToken: token, Claim: core.WorkOrderClaimIdentity{ClaimantID: claimed.ClaimantID, SessionID: session}}
 		return backend, a, o, nil

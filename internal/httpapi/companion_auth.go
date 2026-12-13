@@ -18,8 +18,10 @@ import (
 // Companion bearer authentication (component-companions v2 invariants 1, 3,
 // and 5; req-companion-connections AC-2.1, AC-2.2, AC-2.5;
 // req-security-boundaries AC-1.7; req-accounts-and-membership AC-3.5). It is
-// a distinct path, admitted only on the three Companion routes that name it:
-// the human workspace, self-service, MCP, and mutation guards keep refusing a
+// a distinct path, admitted only on the REST routes that name it and on
+// /mcp, where requireMCPEndpointAuth sends the token to the Companion
+// verifier (mcp_companion_auth.go; component-mcp-protocol v48 invariant 4):
+// the human workspace, self-service, and mutation guards keep refusing a
 // cv_cmp_ token because the human credential verifier never accepts one. A
 // Companion request never carries a person's credential, never becomes a user
 // actor, and never borrows its owner's capabilities.

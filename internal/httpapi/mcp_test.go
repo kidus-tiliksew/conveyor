@@ -620,7 +620,7 @@ func TestMCPToolsListRequiresAuthAndPublishesLifecycle(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"list_workspaces", "list_repositories", "list_tasks", "get_board", "get_task", "list_operator_inbox", "list_task_events", "get_task_context", "list_documents", "get_document", "search_documents", "list_document_events", "list_decisions", "get_decision", "list_crates", "get_crate", "list_environments", "list_feedback_reports", "get_lineage", "create_task", "add_task_dependency", "set_assignee", "attach_task_branch", "get_task_status", "list_work_orders", "claim_work_order", "renew_work_order", "release_work_order", "request_plan_revision", "get_work_order", "refresh_work_order_context", "read_artifact", "read_review_material", "report_progress", "report_usage", "upload_transcript", "submit_plan", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating", "submit_review_summary", "get_stage_preferences", "set_stage_preference"}
+	want := []string{"list_workspaces", "list_repositories", "list_tasks", "get_board", "get_task", "list_operator_inbox", "list_task_events", "get_task_context", "list_documents", "get_document", "search_documents", "list_document_events", "list_decisions", "get_decision", "list_crates", "get_crate", "list_environments", "list_feedback_reports", "get_lineage", "create_task", "add_task_dependency", "set_assignee", "attach_task_branch", "get_task_status", "list_work_orders", "claim_work_order", "renew_work_order", "release_work_order", "request_plan_revision", "get_work_order", "refresh_work_order_context", "read_artifact", "read_review_material", "report_progress", "report_usage", "upload_transcript", "submit_plan", "submit_for_review", "await_review", "submit_review_verdict", "submit_risk_rating", "submit_review_summary", "get_stage_preferences", "set_stage_preference", "list_subforums", "list_forum_threads", "get_forum_thread", "create_forum_thread", "create_forum_comment"}
 	want = append(append(append([]string{}, want[:19]...), verificationTools...), want[19:]...)
 	if len(envelope.Result.Tools) != len(want) {
 		t.Fatalf("tools = %d, want %d", len(envelope.Result.Tools), len(want))
@@ -854,14 +854,17 @@ func TestEveryRegisteredMCPToolHasExplicitCapability(t *testing.T) {
 
 // reservedMCPToolViolations names every tool whose capability AC-1.2 does not
 // admit on the list: each tool maps to view_workspace, claim_work, create_tasks,
-// or set_assignee, and only add_task_dependency and attach_task_branch may map
+// set_assignee, or forum_participate, and only add_task_dependency and attach_task_branch may map
 // to operate_gates. An unmapped tool has no admitted capability, so it fails too.
 func reservedMCPToolViolations(tools []map[string]any, capabilities map[string]core.Capability) []string {
+	// forum_participate posts to the Forum, which is never authority and
+	// decides no gate (component-mcp-protocol v48 invariant 44; DEC-170(1)).
 	admitted := map[core.Capability]bool{
-		core.CapabilityViewWorkspace: true,
-		core.CapabilityClaimWork:     true,
-		core.CapabilityCreateTasks:   true,
-		core.CapabilitySetAssignee:   true,
+		core.CapabilityViewWorkspace:    true,
+		core.CapabilityClaimWork:        true,
+		core.CapabilityCreateTasks:      true,
+		core.CapabilitySetAssignee:      true,
+		core.CapabilityForumParticipate: true,
 	}
 	operateGatesExceptions := map[string]bool{"add_task_dependency": true, "attach_task_branch": true}
 	var violations []string

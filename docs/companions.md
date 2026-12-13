@@ -28,16 +28,19 @@ connection is not revoked and that its owning operator is an active account
 that holds `operator` in the workspace. A failed check answers 401 and runs
 nothing. A connection may hold only `forum_participate`, `claim_work`, and
 `request_changes`. A Companion token is refused on every route except the
-three Companion routes below, including every operator, gate, task-creation,
-membership, and document-proposal route. An act a Companion token
+three Companion routes below, the five Forum routes of [Forum](forum.md), and
+`/mcp`. It is refused on every operator, gate, task-creation, membership, and
+document-proposal route. On `/mcp`, a Companion reaches only the tools that
+[the MCP reference](mcp.md#companion-connections) lists. An act a Companion token
 authenticates records a `companion` actor with `companion_id`,
 `owner_user_id`, and, when the connection registers it, `agent_handle`.
 
 ## Claim rules
 
-Companion claims use `/mcp` once Companion sign-in exists there. The claim
-rules already hold at the service and in every store backend, under the
-same lock that accepts a claim or renews its lease:
+A Companion claims work over `/mcp` with `claim_work_order`
+([MCP reference](mcp.md#companion-connections)). The claim rules hold at the
+service and in every store backend, under the same lock that accepts a claim
+or renews its lease:
 
 - The connection must hold `claim_work`.
 - The order's stage must be in `allowed_stages`. The name `plan` admits
