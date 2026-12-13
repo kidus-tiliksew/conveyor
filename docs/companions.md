@@ -201,15 +201,31 @@ every request again.
   webhook address sends `webhook_url: null` and removes the address and its
   secret.
 - A bearer token or a webhook signing secret shows one time only, in a
-  dialog with a Copy button for each value. Done, Escape, or a click outside
-  the dialog erases the values. The dashboard keeps them in no query cache,
-  browser storage, address, or log, and cannot show them again.
+  dialog with a Copy button for each value. Only Done erases the values.
+  While the values show, Escape and a click outside the dialog do nothing,
+  and keyboard focus stays in the dialog. The dashboard keeps the values in
+  no query cache, browser storage, address, or log, and cannot show them
+  again.
 - If the dialog shows a value and the person loses `manage_workspace`, the
-  card and its controls go away. The dialog stays until the person closes
-  it. A route change asks first, because it erases the values.
-- When a request gets no answer, the dashboard does not send it again. A
-  token or secret that did not arrive cannot be recovered: rotate it to get
-  a new one.
+  card and its controls go away. The dialog stays until the person selects
+  Done.
+- A route change asks first, because it erases the values. Stay keeps the
+  values on the page. Leave erases them and continues the route change. On
+  this question, Escape and a click outside the dialog mean Stay.
+- When a request gets no answer, the outcome is not known. The dashboard
+  does not send the request again, keeps the form, and reads the list and
+  the roster again.
+- When Conveyor answers with success but the dashboard cannot read the
+  answer, Conveyor made the change. The dashboard does not send the request
+  again and keeps no form. It shows a "Change complete" dialog that says
+  that Conveyor made the change and that the dashboard cannot read the
+  answer. It reads the list and the roster again, so the list shows the
+  change.
+- Create, Rotate token, Rotate webhook secret, and an edit that adds the
+  first webhook address make a new value. When the dashboard cannot read
+  the answer of such an act, the dialog also says which value it did not
+  show. A token or secret that did not arrive cannot be recovered: rotate it
+  to get a new one.
 
 ## Webhooks
 

@@ -3,7 +3,7 @@ import { Check, Copy } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button } from '../ui/button'
 import { Dialog } from '../ui/dialog'
-import type { CompanionsController, SecretOrigin, SecretState } from './companions-card'
+import { type CompanionsController, dialogBusy, type SecretOrigin, type SecretState } from './companions-card'
 
 const originText: Record<SecretOrigin, string> = {
   create: 'Conveyor made the connection.',
@@ -73,16 +73,27 @@ function SecretDialog({
   onDone: () => void
   onStay: () => void
 }) {
+  const contentRef = useRef<HTMLDivElement>(null)
+  // A click on the overlay moves focus out of the panel, and a swap of the
+  // dialog's contents removes the focused control. Focus returns to the
+  // panel only when it left the panel.
+  const keepFocus = useCallback(() => {
+    const panel = contentRef.current?.closest<HTMLElement>('[role="dialog"]')
+    if (panel && !panel.contains(document.activeElement)) panel.focus()
+  }, [])
+  // The swap between the values and the leave question is the trigger.
+  useEffect(keepFocus, [leaving, keepFocus])
   return (
-    // Escape and a click outside the panel are an explicit dismissal. On the
-    // leave question they mean Stay.
+    // While the values are shown, Escape and a click outside the panel do
+    // nothing: only Done erases them (req-companion-connections AC-1.1,
+    // AC-1.3, AC-5.2). On the leave question they mean Stay.
     <Dialog
       label={leaving ? 'Leave this page' : `One-time values of ${secret.name}`}
-      onClose={leaving ? onStay : onDone}
+      onClose={leaving ? onStay : keepFocus}
       className="w-[calc(100vw-2rem)] max-w-lg"
     >
       {leaving ? (
-        <div className="space-y-3 p-4" data-secret-leave>
+        <div ref={contentRef} className="space-y-3 p-4" data-secret-leave>
           <h2 className="text-base font-medium text-foreground">Leave this page?</h2>
           <p className="text-sm text-muted">
             The one-time values are still on the screen. If you leave, Conveyor erases them and cannot show them again.
@@ -98,7 +109,7 @@ function SecretDialog({
           </div>
         </div>
       ) : (
-        <div className="space-y-4 p-4" data-secret-dialog={secret.origin}>
+        <div ref={contentRef} className="space-y-4 p-4" data-secret-dialog={secret.origin}>
           <h2 className="break-words text-base font-medium text-foreground">
             Copy the values for <span className="break-all">{secret.name}</span>
           </h2>
@@ -125,7 +136,7 @@ function SecretDialog({
 // change waits for an act in progress, then asks before it erases the values.
 export function CompanionSecretDialog({ controller }: { controller: CompanionsController }) {
   const { secret, dialog } = controller
-  const busy = Boolean(dialog?.busy)
+  const busy = dialogBusy(dialog)
   const live = useRef({ busy, secret })
   live.current = { busy, secret }
   // Stable callbacks read the live state, so the router keeps one blocker.
