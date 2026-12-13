@@ -232,11 +232,16 @@ export function ThreadDetail({
         // thread_archived reads the thread again; the draft stays in its slot.
         // A lost answer can hide a stored comment, so the thread is read
         // again before any new send (write then fail: refresh before an
-        // explicit new send after uncertainty).
-        const conflict = error instanceof ForumRequestError && (error.status === 409 || error.uncertain)
+        // explicit new send after uncertainty). After a lost answer the draft
+        // stays locked until the thread read settles.
+        const uncertain = error instanceof ForumRequestError && error.uncertain
+        const conflict = uncertain || (error instanceof ForumRequestError && error.status === 409)
         if (conflict && isCurrentForumScope(queryClient, scope)) {
-          void queryClient.invalidateQueries({ queryKey: forumKeys.thread(scope, threadId) })
-          void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(scope), 'threads'] })
+          const reread = Promise.all([
+            queryClient.invalidateQueries({ queryKey: forumKeys.thread(scope, threadId) }),
+            queryClient.invalidateQueries({ queryKey: [...forumScopeKey(scope), 'threads'] }),
+          ])
+          if (uncertain) await reread
         }
         throw error
       }

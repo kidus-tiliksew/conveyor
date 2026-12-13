@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, MessagesSquare, Plus, Settings2 } from 'lucide-react'
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { callerIdentityQueryOptions, useWorkspaceSelection } from '../components/app-shell'
 import { NewThreadDialog } from '../components/forum/composer'
 import { SubforumDialog, type SubforumDialogMode } from '../components/forum/subforum-dialog'
@@ -166,15 +166,16 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
   // an identity read already in flight, so acts return only on an answer to a
   // read sent after the refusal. It is registered in a layout effect, which
   // runs before any child read starts, so even the first list, rail, or
-  // thread read reaches it.
-  const identityAt = useRef(identity.dataUpdatedAt)
-  identityAt.current = identity.dataUpdatedAt
+  // thread read reaches it. The refusal time is the newest identity answer in
+  // the cache, not the one last shown, so an answer stored before the refusal
+  // never restores acts when it renders after it.
   useLayoutEffect(
     () =>
       onForumAccessRefusal(scope, () => {
         if (!isCurrentForumScope(queryClient, scope)) return
-        setRefusedAt(identityAt.current)
-        void queryClient.refetchQueries({ queryKey: callerIdentityQueryOptions(scope.workspace).queryKey, exact: true })
+        const queryKey = callerIdentityQueryOptions(scope.workspace).queryKey
+        setRefusedAt(queryClient.getQueryState(queryKey)?.dataUpdatedAt ?? 0)
+        void queryClient.refetchQueries({ queryKey, exact: true })
       }),
     [queryClient, scope],
   )

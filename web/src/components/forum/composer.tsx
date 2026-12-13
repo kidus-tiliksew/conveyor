@@ -208,8 +208,8 @@ export function NewThreadDialog({
       }
       // A lost answer can hide a stored thread: read the list again before
       // any new send (write then fail: refresh before an explicit new send
-      // after uncertainty).
-      if (next.uncertain) void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
+      // after uncertainty). Post thread stays locked until that read settles.
+      if (next.uncertain) await queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
     } finally {
       inFlight.current = false
       setBusy(false)

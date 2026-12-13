@@ -159,6 +159,21 @@ export function ThreadList({
               Try again
             </Button>
           </div>
+        ) : rows.length === 0 && paging.incomplete ? (
+          // An empty page that does not end the list offers Refresh, never
+          // the empty message (plan "Layout and interaction": stop on empty
+          // pages or invalid headers and offer refresh).
+          <div className="p-3">
+            <Button
+              variant="secondary"
+              size="sm"
+              className="w-full"
+              disabled={threads.isFetching}
+              onClick={() => void threads.refetch()}
+            >
+              Refresh
+            </Button>
+          </div>
         ) : rows.length === 0 ? (
           <div className="p-6 text-center text-sm text-muted">
             <MessageSquare aria-hidden="true" className="mx-auto mb-2 size-5 text-faint" />

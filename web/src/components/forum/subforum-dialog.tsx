@@ -106,8 +106,9 @@ export function SubforumDialog({
       const next = forumRefusal(error, { write: true })
       setRefusal(next)
       // A lost answer leaves the change unknown: read the rail again (write
-      // then fail: reconcile other ambiguous edits by GET first).
-      if (next.uncertain) void queryClient.invalidateQueries({ queryKey: forumKeys.subforums(access.scope) })
+      // then fail: reconcile other ambiguous edits by GET first). Save stays
+      // locked until that read settles.
+      if (next.uncertain) await queryClient.invalidateQueries({ queryKey: forumKeys.subforums(access.scope) })
     } finally {
       inFlight.current = false
       setBusy(false)

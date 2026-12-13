@@ -153,7 +153,8 @@ export function pagingProgress<T extends { id: string }>(pages: LoadedPage<T>[])
   const seen = new Set(pages.slice(0, -1).flatMap((page) => page.rows.map((row) => row.id)))
   const fresh = last.rows.filter((row) => !seen.has(row.id)).length
   const end = info.offset + info.limit
-  if (last.rows.length === 0) return { next: undefined, incomplete: info.offset < info.total }
+  // An empty page is an end only as the first page of an empty list.
+  if (last.rows.length === 0) return { next: undefined, incomplete: pages.length > 1 || info.offset < info.total }
   if (fresh === 0) return { next: undefined, incomplete: true }
   return end < info.total ? { next: end, incomplete: false } : { next: undefined, incomplete: false }
 }

@@ -51,10 +51,15 @@ function useAct() {
       setRefusal(next)
       // A conflict means the thread changed, and a lost answer leaves the
       // edit unknown: read the thread again (Thread detail state: refetch on
-      // conflict; write then fail: reconcile other ambiguous edits by GET).
+      // conflict; write then fail: reconcile other ambiguous edits by GET
+      // first). After a lost answer the control stays locked until the thread
+      // read settles, so it shows the state that read returns.
       if (next.status === 409 || next.uncertain) {
-        void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
-        void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
+        const reread = Promise.all([
+          queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) }),
+          queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] }),
+        ])
+        if (next.uncertain) await reread
       }
     } finally {
       inFlight.current = false
