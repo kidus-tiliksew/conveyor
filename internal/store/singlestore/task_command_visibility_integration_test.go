@@ -1,0 +1,719 @@
+package singlestore
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog/s2log"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+)
+
+// staleTaskQuery is the plain task projection read that getTaskRow issues.
+// The stale view answers only this statement, so a locking read, a lock row,
+// an event, or a write always reaches SingleStore.
+const staleTaskQuery = `SELECT ` + taskColumns + ` FROM tasks WHERE workspace_id=? AND id=?`
+
+var errInjectedFault = errors.New("injected statement fault")
+
+// staleTaskView forces the visibility gap that a commit spanning partitions
+// can open: after a predecessor released the task-operation lock, the next
+// holder can still read the task row as it was before that commit. While
+// armed, the view answers the plain projection read of one task with the
+// row it captured earlier. It fakes no lock, transition, or result. It can
+// also fail the first insert that carries one event kind, so a test can
+// roll back a transaction after its terminal claim was written.
+type staleTaskView struct {
+	mu        sync.Mutex
+	taskID    string
+	capturing bool
+	armed     bool
+	columns   []string
+	row       []driver.Value
+	served    int
+	failKind  string
+	failed    bool
+	// holders lists the holders written on claimKey before the fault.
+	claimKey string
+	holders  []string
+}
+
+func namedArgsHold(args []driver.NamedValue, want string) bool {
+	for _, arg := range args {
+		switch value := arg.Value.(type) {
+		case string:
+			if value == want {
+				return true
+			}
+		case []byte:
+			if string(value) == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func copyDriverValues(values []driver.Value) []driver.Value {
+	out := make([]driver.Value, len(values))
+	for i, value := range values {
+		if raw, ok := value.([]byte); ok {
+			value = slices.Clone(raw)
+		}
+		out[i] = value
+	}
+	return out
+}
+
+func (v *staleTaskView) matches(query string, args []driver.NamedValue) bool {
+	return query == staleTaskQuery && v.taskID != "" && namedArgsHold(args, v.taskID)
+}
+
+// replay answers the target read from the captured row while armed.
+func (v *staleTaskView) replay(query string, args []driver.NamedValue) (driver.Rows, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.armed || v.row == nil || !v.matches(query, args) {
+		return nil, false
+	}
+	v.served++
+	return &replayRows{columns: slices.Clone(v.columns), row: copyDriverValues(v.row)}, true
+}
+
+// observe wraps the database rows of the target read while capturing.
+func (v *staleTaskView) observe(query string, args []driver.NamedValue, rows driver.Rows) driver.Rows {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if !v.capturing || !v.matches(query, args) {
+		return rows
+	}
+	return &capturingRows{Rows: rows, view: v}
+}
+
+func (v *staleTaskView) exec(query string, args []driver.NamedValue) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if strings.HasPrefix(query, "UPDATE conveyor_locks SET holder=") && len(args) == 2 && !v.failed && v.claimKey != "" {
+		holder, _ := args[0].Value.(string)
+		if key, _ := args[1].Value.(string); key == v.claimKey && holder != "" {
+			v.holders = append(v.holders, holder)
+		}
+	}
+	if v.failKind != "" && !v.failed && strings.HasPrefix(strings.TrimSpace(query), "INSERT") && namedArgsHold(args, v.failKind) {
+		v.failed = true
+		return errInjectedFault
+	}
+	return nil
+}
+
+// capture records the current projection row of taskID through the wrapped
+// store, the row the view later replays.
+func (v *staleTaskView) capture(t *testing.T, ctx context.Context, stale *Store, taskID string) core.Task {
+	t.Helper()
+	v.mu.Lock()
+	v.taskID, v.capturing, v.armed, v.row, v.columns, v.served = taskID, true, false, nil, nil, 0
+	v.mu.Unlock()
+	task, err := getTaskRow(ctx, stale.db, taskID)
+	v.mu.Lock()
+	v.capturing = false
+	captured := v.row != nil
+	v.mu.Unlock()
+	if err != nil || !captured {
+		t.Fatalf("capture task %s: captured=%v err=%v", taskID, captured, err)
+	}
+	return task
+}
+
+func (v *staleTaskView) arm(armed bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.armed = armed
+}
+
+func (v *staleTaskView) servedCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.served
+}
+
+// failNextInsert fails the first insert that carries kind and records the
+// holders written on the lock row of claimKey before it; it returns a
+// function that reports what the fault saw.
+func (v *staleTaskView) failNextInsert(kind, claimKey string) func() (failed bool, holders []string) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.failKind, v.failed, v.claimKey, v.holders = kind, false, lockRowKey(claimKey), nil
+	return func() (bool, []string) {
+		v.mu.Lock()
+		defer v.mu.Unlock()
+		failed, holders := v.failed, slices.Clone(v.holders)
+		v.failKind, v.claimKey = "", ""
+		return failed, holders
+	}
+}
+
+type staleTaskConnector struct {
+	driver.Connector
+	view *staleTaskView
+}
+
+func (c staleTaskConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &staleTaskConn{Conn: conn, view: c.view}, nil
+}
+
+type staleTaskConn struct {
+	driver.Conn
+	view *staleTaskView
+}
+
+func (c *staleTaskConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if rows, ok := c.view.replay(query, args); ok {
+		return rows, nil
+	}
+	queryer, ok := c.Conn.(driver.QueryerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	rows, err := queryer.QueryContext(ctx, query, args)
+	if err != nil {
+		return nil, err
+	}
+	return c.view.observe(query, args, rows), nil
+}
+
+func (c *staleTaskConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	execer, ok := c.Conn.(driver.ExecerContext)
+	if !ok {
+		return nil, driver.ErrSkip
+	}
+	if err := c.view.exec(query, args); err != nil {
+		return nil, err
+	}
+	return execer.ExecContext(ctx, query, args)
+}
+
+func (c *staleTaskConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	stmt, err := c.Conn.(driver.ConnPrepareContext).PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	return &staleTaskStmt{Stmt: stmt, view: c.view, query: query}, nil
+}
+
+func (c *staleTaskConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	return c.Conn.(driver.ConnBeginTx).BeginTx(ctx, opts)
+}
+
+func (c *staleTaskConn) CheckNamedValue(value *driver.NamedValue) error {
+	if checker, ok := c.Conn.(driver.NamedValueChecker); ok {
+		return checker.CheckNamedValue(value)
+	}
+	return driver.ErrSkip
+}
+
+func (c *staleTaskConn) Ping(ctx context.Context) error {
+	if pinger, ok := c.Conn.(driver.Pinger); ok {
+		return pinger.Ping(ctx)
+	}
+	return nil
+}
+
+func (c *staleTaskConn) ResetSession(ctx context.Context) error {
+	if resetter, ok := c.Conn.(driver.SessionResetter); ok {
+		return resetter.ResetSession(ctx)
+	}
+	return nil
+}
+
+func (c *staleTaskConn) IsValid() bool {
+	if validator, ok := c.Conn.(driver.Validator); ok {
+		return validator.IsValid()
+	}
+	return true
+}
+
+type staleTaskStmt struct {
+	driver.Stmt
+	view  *staleTaskView
+	query string
+}
+
+func (s *staleTaskStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if rows, ok := s.view.replay(s.query, args); ok {
+		return rows, nil
+	}
+	rows, err := s.Stmt.(driver.StmtQueryContext).QueryContext(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return s.view.observe(s.query, args, rows), nil
+}
+
+func (s *staleTaskStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	if err := s.view.exec(s.query, args); err != nil {
+		return nil, err
+	}
+	return s.Stmt.(driver.StmtExecContext).ExecContext(ctx, args)
+}
+
+func (s *staleTaskStmt) CheckNamedValue(value *driver.NamedValue) error {
+	if checker, ok := s.Stmt.(driver.NamedValueChecker); ok {
+		return checker.CheckNamedValue(value)
+	}
+	return driver.ErrSkip
+}
+
+type capturingRows struct {
+	driver.Rows
+	view *staleTaskView
+}
+
+func (r *capturingRows) Next(dest []driver.Value) error {
+	err := r.Rows.Next(dest)
+	if err == nil {
+		r.view.mu.Lock()
+		r.view.columns, r.view.row = slices.Clone(r.Rows.Columns()), copyDriverValues(dest)
+		r.view.mu.Unlock()
+	}
+	return err
+}
+
+type replayRows struct {
+	columns []string
+	row     []driver.Value
+	done    bool
+}
+
+func (r *replayRows) Columns() []string { return r.columns }
+func (r *replayRows) Close() error      { return nil }
+func (r *replayRows) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	copy(dest, copyDriverValues(r.row))
+	return nil
+}
+
+// terminalClaimKeyForTest names the terminal claim row of one task: the
+// workspace is length-framed so no workspace and task pair shares a key.
+func terminalClaimKeyForTest(ws, task string) string {
+	return "task-terminal:" + strconv.Itoa(len(ws)) + ":" + ws + ":" + task
+}
+
+type terminalClaimFixture struct {
+	st, stale *Store
+	view      *staleTaskView
+	ws        string
+	ctx       context.Context
+}
+
+func newTerminalClaimFixture(t *testing.T) *terminalClaimFixture {
+	t.Helper()
+	st := integrationStore(t)
+	ws := "terminal-claim-" + core.NewTaskID()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	t.Cleanup(cancel)
+	ctx = store.WithActor(store.WithWorkspace(ctx, ws), store.SystemActor())
+	if _, err := st.BootstrapWorkspaceConfig(ctx, &config.Config{Workspace: ws, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	view := &staleTaskView{}
+	connector, err := mysql.NewConnector(sharedDatabase.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(staleTaskConnector{Connector: connector, view: view})
+	t.Cleanup(func() { _ = db.Close() })
+	return &terminalClaimFixture{st: st, stale: &Store{db: db, log: s2log.New(db)}, view: view, ws: ws, ctx: ctx}
+}
+
+// gatedTask files an enforcing task and moves it to the merge gate, the
+// shape ReviewPolicyStatuses/ConcurrentCompletionsRecordOneBypass uses.
+func (f *terminalClaimFixture) gatedTask(t *testing.T) core.Task {
+	t.Helper()
+	id := core.NewTaskID()
+	task := core.Task{ID: id, Workspace: f.ws, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id,
+		State: core.TaskRunning, NextStage: core.StageReview, ReviewedHeadSHA: "policy-head", PolicyVersion: 1, MergeApproval: true, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	task.SetupContract = config.PolicyContract{MaxBounces: 3, Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}}
+	if err := f.st.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	out, err := taskops.New(f.st).Perform(f.ctx, id, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+	if err != nil || out.Task.State != core.TaskAwaiting {
+		t.Fatalf("gate task=%+v err=%v", out.Task, err)
+	}
+	return out.Task
+}
+
+func (f *terminalClaimFixture) holder(t *testing.T, taskID string) string {
+	t.Helper()
+	var holder string
+	err := f.st.db.QueryRowContext(f.ctx, "SELECT holder FROM conveyor_locks WHERE `key`=?", lockRowKey(terminalClaimKeyForTest(f.ws, taskID))).Scan(&holder)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ""
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return holder
+}
+
+func (f *terminalClaimFixture) setHolder(t *testing.T, taskID, holder string) {
+	t.Helper()
+	if _, err := f.st.db.ExecContext(f.ctx, "INSERT INTO conveyor_locks (`key`,holder) VALUES (?,?) ON DUPLICATE KEY UPDATE holder=VALUES(holder)", lockRowKey(terminalClaimKeyForTest(f.ws, taskID)), holder); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type taskHistory struct {
+	state       core.TaskState
+	transitions map[string]int
+	events      map[string]int
+	bypasses    []core.MergeBypass
+	approvals   []core.TaskApproval
+}
+
+// history reads the task outside the stale view.
+func (f *terminalClaimFixture) history(t *testing.T, taskID string) taskHistory {
+	t.Helper()
+	task, err := f.st.GetTask(f.ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := f.st.ListEvents(f.ctx, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := taskHistory{state: task.State, transitions: map[string]int{}, events: map[string]int{}}
+	for _, event := range events {
+		h.events[event.Kind]++
+		switch event.Kind {
+		case "task.state_changed":
+			var payload struct{ To string }
+			if err := json.Unmarshal(event.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			h.transitions[payload.To]++
+		case core.MergeBypassRecordedEvent:
+			var bypass core.MergeBypass
+			if err := json.Unmarshal(event.Payload, &bypass); err != nil {
+				t.Fatal(err)
+			}
+			h.bypasses = append(h.bypasses, bypass)
+		}
+	}
+	if h.approvals, err = f.st.ListTaskApprovals(f.ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+type terminalRace struct {
+	first, second error
+	secondLocked  bool
+	precondition  error
+}
+
+// race runs first on the real store. Its commit observer starts second on
+// the wrapped store after the first commit, with a different actor and the
+// stale view armed, so second takes the real task-operation lock and reads
+// the projection as it was before the first commit.
+func (f *terminalClaimFixture) race(t *testing.T, taskID string, first, second func(context.Context) error) terminalRace {
+	t.Helper()
+	before := f.view.capture(t, f.ctx, f.stale, taskID)
+	var r terminalRace
+	hookCtx, observer := observeTaskTxCommit(f.ctx, func() {
+		current, err := f.st.GetTask(f.ctx, taskID)
+		if err != nil || !core.TaskTerminal(current.State) {
+			r.precondition = fmt.Errorf("the first commit is not visible to the real store: state=%s err=%v", current.State, err)
+			return
+		}
+		// Control read through the wrapper: the old projection.
+		old, err := getTaskRow(f.ctx, f.stale.db, taskID)
+		if err != nil || old.State != before.State || f.view.servedCount() != 1 {
+			r.precondition = fmt.Errorf("the stale view served state=%s served=%d err=%v, want %s", old.State, f.view.servedCount(), err, before.State)
+			return
+		}
+		secondCtx, lock := observeLockReturn(store.WithActor(f.ctx, store.SystemActor("second-observer")))
+		r.second = second(secondCtx)
+		r.secondLocked = !lock.at.IsZero()
+	})
+	f.view.arm(true)
+	r.first = first(hookCtx)
+	f.view.arm(false)
+	if calls := observer.calls.Load(); calls != 1 {
+		t.Fatalf("first command commit hook ran %d times, want 1 (first err=%v)", calls, r.first)
+	}
+	if r.precondition != nil {
+		t.Fatal(r.precondition)
+	}
+	if r.first != nil {
+		t.Fatalf("first command: %v", r.first)
+	}
+	if !r.secondLocked {
+		t.Fatalf("second command took no task-operation lock: %v", r.second)
+	}
+	return r
+}
+
+// requireTerminalRefusal requires the lifecycle refusal from the terminal
+// state, not a timeout, a retryable conflict, or a malformed-claim error.
+func requireTerminalRefusal(t *testing.T, err error, from core.TaskState) {
+	t.Helper()
+	if errors.Is(err, store.ErrRetryable) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		t.Fatalf("refusal from %s was a wait failure: %v", from, err)
+	}
+	var invalid *core.ErrInvalidTransition
+	if !errors.As(err, &invalid) || invalid.From != string(from) || len(invalid.Allowed) != 0 {
+		t.Fatalf("refusal=%v, want the lifecycle refusal from %s with no legal successor", err, from)
+	}
+}
+
+func mergeRecover(plane func() *taskops.Plane, taskID string, bypass *core.MergeBypass, final *core.TaskApproval) func(context.Context) error {
+	return func(ctx context.Context) error {
+		_, err := plane().Perform(ctx, taskID, taskops.Command{Kind: core.TaskMergeRecover, ProjectStages: true, Bypass: bypass, FinalApproval: final})
+		return err
+	}
+}
+
+// TestTaskCommandVisibilitySingleStoreIntegration proves that a terminal
+// task command that takes the task-operation lock after another terminal
+// command of the same task committed is refused, even when the task row it
+// reads still shows the state before that commit, and that the task holds
+// one terminal transition, one merge bypass per head, and one final
+// approval (req-task-lifecycle-and-queue AC-1.1 to AC-1.3;
+// req-risk-based-review AC-8.7, AC-10.3; component-submission-merge
+// invariant 66; component-persistence).
+func TestTaskCommandVisibilitySingleStoreIntegration(t *testing.T) {
+	f := newTerminalClaimFixture(t)
+	realPlane := func() *taskops.Plane { return taskops.New(f.st) }
+	stalePlane := func() *taskops.Plane { return taskops.New(f.stale) }
+	bypassBy := func(actor string) *core.MergeBypass {
+		return &core.MergeBypass{ForgeActor: actor, HeadSHA: "policy-head", MergeCommitSHA: "landed", RequiredHumanApprovals: 1, MissingHumanApprovals: 1, RequiredAgentReviews: 1, RecordedAgentReviews: 1}
+	}
+	finalBy := func(taskID, user string) *core.TaskApproval {
+		return &core.TaskApproval{TaskID: taskID, Kind: core.TaskApprovalPerson, HeadSHA: "policy-head", ReviewRound: 1, UserID: user, Source: "merge"}
+	}
+
+	t.Run("StaleCompletionRecordsOneBypass", func(t *testing.T) {
+		task := f.gatedTask(t)
+		r := f.race(t, task.ID, mergeRecover(realPlane, task.ID, bypassBy("observer-first"), nil), mergeRecover(stalePlane, task.ID, bypassBy("observer-second"), nil))
+		h := f.history(t, task.ID)
+		succeeded := 1
+		if r.second == nil {
+			succeeded++
+		}
+		if succeeded != 1 || h.state != core.TaskMerged || len(h.bypasses) != 1 || h.transitions[string(core.TaskMerged)] != 1 {
+			t.Fatalf("succeeded=%d state=%s bypasses=%d merged_transitions=%d second_err=%v", succeeded, h.state, len(h.bypasses), h.transitions[string(core.TaskMerged)], r.second)
+		}
+		requireTerminalRefusal(t, r.second, core.TaskMerged)
+		if got := h.bypasses[0]; got.ForgeActor != "observer-first" || got.HeadSHA != "policy-head" || got.MissingHumanApprovals != 1 {
+			t.Fatalf("bypass=%+v, want the winner's actor, head and shortfall", got)
+		}
+		if len(h.approvals) != 0 || h.events["work_order.cancelled"] != 0 {
+			t.Fatalf("approvals=%+v cancelled_orders=%d", h.approvals, h.events["work_order.cancelled"])
+		}
+		if holder := f.holder(t, task.ID); holder != string(core.TaskMerged) {
+			t.Fatalf("terminal claim holder=%q, want merged", holder)
+		}
+	})
+
+	t.Run("StaleCompletionCreditsOneFinalApproval", func(t *testing.T) {
+		task := f.gatedTask(t)
+		r := f.race(t, task.ID, mergeRecover(realPlane, task.ID, nil, finalBy(task.ID, "usr-first")), mergeRecover(stalePlane, task.ID, nil, finalBy(task.ID, "usr-second")))
+		h := f.history(t, task.ID)
+		if r.second == nil || h.state != core.TaskMerged || h.transitions[string(core.TaskMerged)] != 1 || len(h.approvals) != 1 {
+			t.Fatalf("second_err=%v state=%s merged_transitions=%d approvals=%+v", r.second, h.state, h.transitions[string(core.TaskMerged)], h.approvals)
+		}
+		requireTerminalRefusal(t, r.second, core.TaskMerged)
+		if h.approvals[0].UserID != "usr-first" || len(h.bypasses) != 0 {
+			t.Fatalf("approvals=%+v bypasses=%d, want only the winner's credit", h.approvals, len(h.bypasses))
+		}
+	})
+
+	t.Run("StaleCloseReplays", func(t *testing.T) {
+		cancel := func(plane func() *taskops.Plane, taskID, reason string) func(context.Context) error {
+			return func(ctx context.Context) error {
+				_, err := plane().Cancel(ctx, core.Intervention{TaskID: taskID, Action: core.InterventionCancel, ReasonCode: reason})
+				return err
+			}
+		}
+		reject := func(plane func() *taskops.Plane, taskID string) func(context.Context) error {
+			return func(ctx context.Context) error {
+				_, err := plane().Perform(ctx, taskID, taskops.Command{Kind: core.TaskInterventionReject, ProjectStages: true})
+				return err
+			}
+		}
+		for _, tc := range []struct {
+			name          string
+			first, second func(taskID string) func(context.Context) error
+			terminalError bool
+		}{
+			{"CancelThenCancel", func(id string) func(context.Context) error { return cancel(realPlane, id, "first") }, func(id string) func(context.Context) error { return cancel(stalePlane, id, "second") }, true},
+			{"RejectThenReject", func(id string) func(context.Context) error { return reject(realPlane, id) }, func(id string) func(context.Context) error { return reject(stalePlane, id) }, false},
+			{"CancelThenMerge", func(id string) func(context.Context) error { return cancel(realPlane, id, "first") }, func(id string) func(context.Context) error {
+				return mergeRecover(stalePlane, id, bypassBy("observer-late"), nil)
+			}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				task := f.gatedTask(t)
+				r := f.race(t, task.ID, tc.first(task.ID), tc.second(task.ID))
+				h := f.history(t, task.ID)
+				if r.second == nil || h.state != core.TaskClosed || h.transitions[string(core.TaskClosed)] != 1 || h.transitions[string(core.TaskMerged)] != 0 || len(h.bypasses) != 0 {
+					t.Fatalf("second_err=%v state=%s closed_transitions=%d merged_transitions=%d bypasses=%d", r.second, h.state, h.transitions[string(core.TaskClosed)], h.transitions[string(core.TaskMerged)], len(h.bypasses))
+				}
+				if h.events["task.cancelled"] > 1 || h.events["intervention.cancel"] > 1 {
+					t.Fatalf("cancel audit duplicated: %v", h.events)
+				}
+				if tc.terminalError {
+					if !errors.Is(r.second, store.ErrTaskTerminal) {
+						t.Fatalf("direct cancel refusal=%v, want ErrTaskTerminal", r.second)
+					}
+				} else {
+					requireTerminalRefusal(t, r.second, core.TaskClosed)
+				}
+				if holder := f.holder(t, task.ID); holder != string(core.TaskClosed) {
+					t.Fatalf("terminal claim holder=%q, want closed", holder)
+				}
+			})
+		}
+	})
+
+	t.Run("FailedTerminalAttemptsLeaveNoClaim", func(t *testing.T) {
+		task := f.gatedTask(t)
+		// A refused payload fails before any write.
+		refused := bypassBy(" ")
+		if err := mergeRecover(stalePlane, task.ID, refused, nil)(f.ctx); err == nil {
+			t.Fatal("a completion with an invalid bypass was accepted")
+		}
+		if holder := f.holder(t, task.ID); holder != "" {
+			t.Fatalf("a refused completion left holder=%q", holder)
+		}
+		// A completion that fails after its claim was written rolls back
+		// with the claim.
+		report := f.view.failNextInsert("task.state_changed", terminalClaimKeyForTest(f.ws, task.ID))
+		err := mergeRecover(stalePlane, task.ID, bypassBy("observer-rolled-back"), nil)(f.ctx)
+		failed, holders := report()
+		if !errors.Is(err, errInjectedFault) || !failed {
+			t.Fatalf("faulted completion err=%v failed=%v", err, failed)
+		}
+		if !slices.Equal(holders, []string{string(core.TaskMerged)}) {
+			t.Fatalf("holders written before the fault=%v, want the merged claim", holders)
+		}
+		if holder := f.holder(t, task.ID); holder != "" {
+			t.Fatalf("a rolled-back completion left holder=%q", holder)
+		}
+		h := f.history(t, task.ID)
+		if h.state != core.TaskAwaiting || len(h.bypasses) != 0 || h.transitions[string(core.TaskMerged)] != 0 {
+			t.Fatalf("rolled-back completion left state=%s bypasses=%d", h.state, len(h.bypasses))
+		}
+		// The next legal completion succeeds and publishes the claim.
+		if err := mergeRecover(realPlane, task.ID, bypassBy("observer-legal"), nil)(f.ctx); err != nil {
+			t.Fatalf("legal completion after rollback: %v", err)
+		}
+		h = f.history(t, task.ID)
+		if h.state != core.TaskMerged || len(h.bypasses) != 1 || h.bypasses[0].ForgeActor != "observer-legal" {
+			t.Fatalf("legal completion state=%s bypasses=%+v", h.state, h.bypasses)
+		}
+		if holder := f.holder(t, task.ID); holder != string(core.TaskMerged) {
+			t.Fatalf("legal completion holder=%q, want merged", holder)
+		}
+	})
+
+	t.Run("NestedSideEffectLockOwnership", func(t *testing.T) {
+		task := f.gatedTask(t)
+		f.view.capture(t, f.ctx, f.stale, task.ID)
+		// The completion runs inside a side-effect lock whose own
+		// transaction rolls back; its claim commits with the command.
+		err := f.st.WithTaskSideEffectLock(f.ctx, task.ID, func(inner context.Context) error {
+			return mergeRecover(realPlane, task.ID, bypassBy("observer-nested"), nil)(inner)
+		})
+		if err != nil {
+			t.Fatalf("nested completion: %v", err)
+		}
+		if holder := f.holder(t, task.ID); holder != string(core.TaskMerged) {
+			t.Fatalf("nested completion holder=%q, want merged", holder)
+		}
+		f.view.arm(true)
+		err = f.stale.WithTaskSideEffectLock(f.ctx, task.ID, func(inner context.Context) error {
+			return mergeRecover(stalePlane, task.ID, bypassBy("observer-nested-stale"), nil)(inner)
+		})
+		f.view.arm(false)
+		if f.view.servedCount() == 0 && err == nil {
+			t.Fatal("the stale view served no read")
+		}
+		h := f.history(t, task.ID)
+		if err == nil || len(h.bypasses) != 1 || h.transitions[string(core.TaskMerged)] != 1 {
+			t.Fatalf("nested stale completion err=%v bypasses=%d merged_transitions=%d", err, len(h.bypasses), h.transitions[string(core.TaskMerged)])
+		}
+		requireTerminalRefusal(t, err, core.TaskMerged)
+	})
+
+	t.Run("TerminalBeforeClaimWithStaleView", func(t *testing.T) {
+		// A task that ended before terminal claims existed has a terminal
+		// row and an empty holder. A stale plain read must not reopen it.
+		for _, terminal := range []core.TaskState{core.TaskMerged, core.TaskClosed} {
+			t.Run(string(terminal), func(t *testing.T) {
+				task := f.gatedTask(t)
+				f.view.capture(t, f.ctx, f.stale, task.ID)
+				if _, err := f.st.db.ExecContext(f.ctx, "UPDATE tasks SET state=?, gate_kind='' WHERE workspace_id=? AND id=?", string(terminal), f.ws, task.ID); err != nil {
+					t.Fatal(err)
+				}
+				f.view.arm(true)
+				mergeErr := mergeRecover(stalePlane, task.ID, bypassBy("observer-upgrade"), nil)(f.ctx)
+				_, cancelErr := stalePlane().Cancel(f.ctx, core.Intervention{TaskID: task.ID, Action: core.InterventionCancel, ReasonCode: "upgrade"})
+				f.view.arm(false)
+				h := f.history(t, task.ID)
+				if mergeErr == nil || cancelErr == nil || h.state != terminal || len(h.bypasses) != 0 || h.transitions[string(core.TaskMerged)] != 0 || h.transitions[string(core.TaskClosed)] != 0 {
+					t.Fatalf("pre-claim terminal task reopened: merge_err=%v cancel_err=%v state=%s bypasses=%d transitions=%v", mergeErr, cancelErr, h.state, len(h.bypasses), h.transitions)
+				}
+				requireTerminalRefusal(t, mergeErr, terminal)
+				if !errors.Is(cancelErr, store.ErrTaskTerminal) {
+					t.Fatalf("direct cancel refusal=%v, want ErrTaskTerminal", cancelErr)
+				}
+				if holder := f.holder(t, task.ID); holder != "" {
+					t.Fatalf("a refusal wrote holder=%q", holder)
+				}
+			})
+		}
+	})
+
+	t.Run("MalformedClaimIsRefused", func(t *testing.T) {
+		task := f.gatedTask(t)
+		f.setHolder(t, task.ID, "awaiting")
+		mergeErr := mergeRecover(realPlane, task.ID, bypassBy("observer-malformed"), nil)(f.ctx)
+		_, cancelErr := realPlane().Cancel(f.ctx, core.Intervention{TaskID: task.ID, Action: core.InterventionCancel, ReasonCode: "malformed"})
+		h := f.history(t, task.ID)
+		if mergeErr == nil || cancelErr == nil || h.state != core.TaskAwaiting || len(h.bypasses) != 0 || h.transitions[string(core.TaskMerged)] != 0 || h.transitions[string(core.TaskClosed)] != 0 {
+			t.Fatalf("malformed claim accepted: merge_err=%v cancel_err=%v state=%s bypasses=%d", mergeErr, cancelErr, h.state, len(h.bypasses))
+		}
+		var invalid *core.ErrInvalidTransition
+		if errors.As(mergeErr, &invalid) || errors.Is(cancelErr, store.ErrTaskTerminal) || errors.As(cancelErr, &invalid) {
+			t.Fatalf("malformed claim was treated as a terminal result: merge_err=%v cancel_err=%v", mergeErr, cancelErr)
+		}
+		if holder := f.holder(t, task.ID); holder != "awaiting" {
+			t.Fatalf("a refusal rewrote holder=%q", holder)
+		}
+	})
+}
