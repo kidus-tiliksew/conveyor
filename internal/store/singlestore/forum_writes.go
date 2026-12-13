@@ -354,6 +354,10 @@ func (s *Store) CreateForumThread(ctx context.Context, input store.ForumThreadIn
 		if err != nil {
 			return err
 		}
+		// Every initial link shares one creation time, so the read order is
+		// by ID; the result returns them in that order (component-forum,
+		// Public surfaces).
+		store.SortForumLinks(links)
 		humansOnly := subforum.HumansOnly
 		if input.HumansOnly != nil {
 			humansOnly = *input.HumansOnly

@@ -303,6 +303,10 @@ func (m *volatileMemory) CreateForumThread(ctx context.Context, input ForumThrea
 	if err != nil {
 		return ForumPostResult{}, err
 	}
+	// Every initial link shares one creation time, so the read order is by
+	// ID; the result returns them in that order (component-forum, Public
+	// surfaces).
+	SortForumLinks(links)
 	if err := m.forumCheckTargetsLocked(workspaceID, links); err != nil {
 		return ForumPostResult{}, err
 	}

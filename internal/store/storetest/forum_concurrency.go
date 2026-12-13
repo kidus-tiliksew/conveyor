@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -184,12 +185,54 @@ func runForumConcurrentLinkCapacity(t *testing.T, f forumFixture) {
 	}
 }
 
-// runForumConcurrentReadMarks races read advances with replies and proves the
-// private mark never moves backward and ends at the latest activity it read.
+// runForumConcurrentReadMarks races read advances with replies and checks
+// the stored mark before any further write (component-forum invariant 14).
+//
+//   - One person races replies and read advances on the same thread. Each
+//     reply moves that person's mark to its own activity and each advance
+//     moves it to the activity it locked, never back, so whichever operation
+//     commits last, the thread reads as read for that person at once.
+//   - Another person only replies while a separate reader advances. The
+//     replier's own marks leave the thread read for the replier, each
+//     advance the reader gets back lies within the thread's activity, and
+//     the reader's stored mark never moves past the last activity or back.
 func runForumConcurrentReadMarks(t *testing.T, f forumFixture) {
 	st := f.Backend
-	thread := f.thread(t, f.person, "Marks", store.ForumThreadInput{}).Thread
+	unread := func(t *testing.T, ctx context.Context, threadID string) (bool, store.ForumThread) {
+		t.Helper()
+		detail, err := st.GetForumThread(ctx, threadID)
+		requireOK(t, err)
+		if detail.Thread.HasUnread == nil {
+			t.Fatal("a person's read omits has_unread")
+		}
+		return *detail.Thread.HasUnread, detail.Thread
+	}
+
+	// The same person replies and advances at once.
+	own := f.thread(t, f.person, "Own marks", store.ForumThreadInput{}).Thread
 	fns := make([]func() error, 0, 12)
+	for i := range 6 {
+		fns = append(fns,
+			func() error {
+				_, err := st.CreateForumComment(f.another, store.ForumCommentInput{ThreadID: own.ID, Body: fmt.Sprintf("own %d", i)}, nil)
+				return err
+			},
+			func() error {
+				_, err := st.AdvanceForumReadCursor(f.another, own.ID)
+				return err
+			})
+	}
+	for _, err := range forumRace(fns...) {
+		requireOK(t, err)
+	}
+	if behind, thread := unread(t, f.another, own.ID); behind || thread.CommentCount != 6 {
+		t.Fatalf("after racing own replies and advances: unread %v, %d comments", behind, thread.CommentCount)
+	}
+
+	// A separate reader advances while another person replies.
+	thread := f.thread(t, f.person, "Marks", store.ForumThreadInput{}).Thread
+	marks := make([]store.ForumReadCursor, 6)
+	fns = fns[:0]
 	for i := range 6 {
 		fns = append(fns,
 			func() error {
@@ -197,29 +240,37 @@ func runForumConcurrentReadMarks(t *testing.T, f forumFixture) {
 				return err
 			},
 			func() error {
-				_, err := st.AdvanceForumReadCursor(f.another, thread.ID)
+				mark, err := st.AdvanceForumReadCursor(f.another, thread.ID)
+				marks[i] = mark
 				return err
 			})
 	}
 	for _, err := range forumRace(fns...) {
 		requireOK(t, err)
 	}
-	first, err := st.AdvanceForumReadCursor(f.another, thread.ID)
-	requireOK(t, err)
-	detail, err := st.GetForumThread(f.another, thread.ID)
-	requireOK(t, err)
-	if !first.LastReadAt.Equal(detail.Thread.LastActivityAt) || detail.Thread.HasUnread == nil || *detail.Thread.HasUnread {
-		t.Fatalf("mark %v, activity %v", first.LastReadAt, detail.Thread.LastActivityAt)
-	}
-	second, err := st.AdvanceForumReadCursor(f.another, thread.ID)
-	requireOK(t, err)
-	if second.LastReadAt.Before(first.LastReadAt) {
-		t.Fatal("the read mark moved backward")
-	}
-	// The author's own replies left the author's thread read.
-	author, err := st.GetForumThread(f.person, thread.ID)
-	requireOK(t, err)
-	if author.Thread.HasUnread == nil || *author.Thread.HasUnread {
+	// The replier's own replies left the thread read for the replier.
+	if behind, _ := unread(t, f.person, thread.ID); behind {
 		t.Fatal("the author's replies left the thread unread for the author")
+	}
+	_, current := unread(t, f.another, thread.ID)
+	for i, mark := range marks {
+		if mark.ThreadID != thread.ID || mark.LastReadAt.Before(thread.CreatedAt) || mark.LastReadAt.After(current.LastActivityAt) {
+			t.Fatalf("racing advance %d returned %+v outside the thread's activity %v to %v", i, mark, thread.CreatedAt, current.LastActivityAt)
+		}
+	}
+	// The stored mark is at least every mark an advance returned: the next
+	// advance never moves it back, and it reaches the latest activity.
+	caught, err := st.AdvanceForumReadCursor(f.another, thread.ID)
+	requireOK(t, err)
+	for i, mark := range marks {
+		if caught.LastReadAt.Before(mark.LastReadAt) {
+			t.Fatalf("the read mark moved back from racing advance %d: %v before %v", i, caught.LastReadAt, mark.LastReadAt)
+		}
+	}
+	if !caught.LastReadAt.Equal(current.LastActivityAt) {
+		t.Fatalf("mark %v, activity %v", caught.LastReadAt, current.LastActivityAt)
+	}
+	if behind, _ := unread(t, f.another, thread.ID); behind {
+		t.Fatal("the reader is unread after catching up")
 	}
 }

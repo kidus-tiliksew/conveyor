@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -349,6 +350,48 @@ func runForumThreadsAndComments(t *testing.T, f forumFixture) {
 		_, err := st.CreateForumThread(ctx, input, nil)
 		requireForumErr(t, name, err, store.ErrForumValidation)
 	}
+	// Redacted text crosses the store unchanged (component-forum invariants
+	// 6 and 9). The submitted text passes the caps; the redacted text grows
+	// past the comment cap, and the store keeps it whole with no secret.
+	secret := "Fz9qP2xLw7Kd"
+	redactor := redact.New([]string{secret})
+	title := "ticket " + secret
+	body := strings.Repeat(secret+" ", store.ForumCommentBodyMaxBytes/(len(secret)+1))
+	body += strings.Repeat("a", store.ForumCommentBodyMaxBytes-len(body))
+	requireOK(t, store.CheckForumSubmittedText(store.ForumPostThread, title, "thread "+secret))
+	requireOK(t, store.CheckForumSubmittedText(store.ForumPostComment, "", body))
+	redactedTitle, stats := redactor.Redact(title)
+	redactedThreadBody, _ := redactor.Redact("thread " + secret)
+	redactedBody, _ := redactor.Redact(body)
+	if stats.Total() == 0 || strings.Contains(redactedTitle+redactedThreadBody+redactedBody, secret) || len(redactedBody) <= store.ForumCommentBodyMaxBytes {
+		t.Fatalf("the redaction fixture removed %d values and grew the body to %d bytes", stats.Total(), len(redactedBody))
+	}
+	if err := store.CheckForumSubmittedText(store.ForumPostComment, "", redactedBody); !errors.Is(err, store.ErrForumValidation) {
+		t.Fatalf("the redacted body is not past the submitted cap: %v", err)
+	}
+	redacted, err := st.CreateForumThread(ctx, store.ForumThreadInput{SubforumID: store.ForumDefaultSubforumIDs["general"], Title: redactedTitle, Body: redactedThreadBody}, nil)
+	requireOK(t, err)
+	redactedReply, err := st.CreateForumComment(ctx, store.ForumCommentInput{ThreadID: redacted.Thread.ID, Body: redactedBody}, nil)
+	requireOK(t, err)
+	if redacted.Thread.Title != redactedTitle || redacted.Thread.Body != redactedThreadBody || redactedReply.Comment.Body != redactedBody {
+		t.Fatal("a post result changed the redacted text")
+	}
+	stored, err := st.GetForumThread(ctx, redacted.Thread.ID)
+	requireOK(t, err)
+	comments, err := st.ListForumComments(ctx, redacted.Thread.ID, nil)
+	requireOK(t, err)
+	listed, err := st.ListForumThreads(ctx, store.ForumThreadQuery{Q: "[REDACTED"})
+	requireOK(t, err)
+	if stored.Thread.Title != redactedTitle || stored.Thread.Body != redactedThreadBody || len(comments.Comments) != 1 || comments.Comments[0].Body != redactedBody ||
+		listed.Total != 1 || listed.Threads[0].Title != redactedTitle {
+		t.Fatal("a read changed the redacted text")
+	}
+	raw, err := json.Marshal([]any{stored, comments, listed, f.forumAudits(t, f.Workspace)})
+	requireOK(t, err)
+	if strings.Contains(string(raw), secret) {
+		t.Fatal("a read or an audit holds the original secret")
+	}
+
 	// Fifty mentions pass.
 	fifty := f.thread(t, ctx, "Fifty", store.ForumThreadInput{MentionedHandles: forumHandles(49), MentionedUserIDs: []string{f.member, f.member}})
 	if len(fifty.Thread.MentionedHandles) != 49 || len(fifty.Thread.MentionedUsers) != 1 {
@@ -548,9 +591,37 @@ func runForumLinks(t *testing.T, f forumFixture) {
 	if len(thread.Links) != 2 || thread.Links[0].Relation != store.ForumRelationRelated || thread.Links[0].CreatedBy != store.UserActorID(f.operator) {
 		t.Fatalf("initial links = %+v", thread.Links)
 	}
+	// Several initial links share one creation time; the create result,
+	// the detail read, and the link list all return them in ID order.
+	several := f.thread(t, ctx, "Several", store.ForumThreadInput{Links: []store.ForumLinkInput{
+		{TargetKind: store.ForumLinkRepoPath, TargetRef: "conveyor:d"}, {TargetKind: store.ForumLinkRepoPath, TargetRef: "conveyor:a"},
+		{TargetKind: store.ForumLinkRepoPath, TargetRef: "conveyor:c"}, {TargetKind: store.ForumLinkRepoPath, TargetRef: "conveyor:b"},
+		{TargetKind: store.ForumLinkTask, TargetRef: task.ID},
+	}})
+	linkIDs := func(links []store.ForumThreadLink) []string {
+		ids := make([]string, 0, len(links))
+		for _, link := range links {
+			ids = append(ids, link.ID)
+		}
+		return ids
+	}
+	createdIDs := linkIDs(several.Links)
+	if len(createdIDs) != 5 || !slices.IsSorted(createdIDs) {
+		t.Fatalf("created links are not in ID order: %v", createdIDs)
+	}
+	severalDetail, err := st.GetForumThread(ctx, several.Thread.ID)
+	requireOK(t, err)
+	severalList, err := st.ListForumThreadLinks(ctx, several.Thread.ID)
+	requireOK(t, err)
+	if !slices.Equal(linkIDs(severalDetail.Links), createdIDs) || !slices.Equal(linkIDs(severalList), createdIDs) {
+		t.Fatalf("link orders differ: created %v, detail %v, list %v", createdIDs, linkIDs(severalDetail.Links), linkIDs(severalList))
+	}
+	if audit := forumAuditOf(t, f.forumAudits(t, f.Workspace)[1]); !slices.Equal(audit.LinkIDs, createdIDs) {
+		t.Fatalf("the audit lists %v, want %v", audit.LinkIDs, createdIDs)
+	}
 	// The initial links ride on forum.thread_created.
 	audits := f.forumAudits(t, f.Workspace)
-	if len(audits) != 1 || audits[0].Kind != store.ForumThreadCreatedEvent || len(forumAuditOf(t, audits[0]).LinkIDs) != 2 {
+	if len(audits) != 2 || audits[0].Kind != store.ForumThreadCreatedEvent || len(forumAuditOf(t, audits[0]).LinkIDs) != 2 {
 		t.Fatalf("thread audit = %v", forumKinds(audits))
 	}
 	threadID := thread.Thread.ID
@@ -565,9 +636,9 @@ func runForumLinks(t *testing.T, f forumFixture) {
 		_, _, err := st.AddForumThreadLink(ctx, threadID, link)
 		requireForumErr(t, name, err, store.ErrForumValidation)
 	}
-	_, err := st.CreateForumThread(ctx, store.ForumThreadInput{SubforumID: store.ForumDefaultSubforumIDs["general"], Title: "x", Body: "y", Links: []store.ForumLinkInput{{TargetKind: store.ForumLinkTask, TargetRef: "missing-task"}}}, nil)
+	_, err = st.CreateForumThread(ctx, store.ForumThreadInput{SubforumID: store.ForumDefaultSubforumIDs["general"], Title: "x", Body: "y", Links: []store.ForumLinkInput{{TargetKind: store.ForumLinkTask, TargetRef: "missing-task"}}}, nil)
 	requireForumErr(t, "missing initial target", err, store.ErrForumValidation)
-	f.requireForumAuditCount(t, "after refused links", f.Workspace, 1)
+	f.requireForumAuditCount(t, "after refused links", f.Workspace, 2)
 
 	added, created, err := st.AddForumThreadLink(ctx, threadID, store.ForumLinkInput{TargetKind: store.ForumLinkRepoPath, TargetRef: "app:web/src"})
 	requireOK(t, err)
@@ -605,7 +676,7 @@ func runForumLinks(t *testing.T, f forumFixture) {
 		}
 	}
 	kinds := forumKinds(f.forumAudits(t, f.Workspace))
-	want := []string{store.ForumThreadCreatedEvent, store.ForumLinkAddedEvent, store.ForumLinkAddedEvent, store.ForumLinkRemovedEvent, store.ForumThreadCreatedEvent}
+	want := []string{store.ForumThreadCreatedEvent, store.ForumThreadCreatedEvent, store.ForumLinkAddedEvent, store.ForumLinkAddedEvent, store.ForumLinkRemovedEvent, store.ForumThreadCreatedEvent}
 	if !slices.Equal(kinds, want) {
 		t.Fatalf("audits = %v, want %v", kinds, want)
 	}
@@ -936,6 +1007,54 @@ func runForumGraduation(t *testing.T, f forumFixture) {
 	requireForumErr(t, "graduation at capacity", err, store.ErrForumValidation)
 	_, err = st.GetForumGraduatedLink(ctx, full.ID, "key-1")
 	requireForumErr(t, "no link after a refused graduation", err, store.ErrNotFound)
+	// A freed slot lets the same thread, task, and key finish the
+	// graduation: intake's task survives the refused link, exactly one
+	// graduated_task link and one audit appear, and a repeat writes
+	// nothing (plan approval answer 4; component-forum invariant 13).
+	graduations := func(t *testing.T) (int, int) {
+		t.Helper()
+		links, err := st.ListForumThreadLinks(ctx, full.ID)
+		requireOK(t, err)
+		linkCount := 0
+		for _, link := range links {
+			if link.Relation == store.ForumRelationGraduatedTask {
+				linkCount++
+			}
+		}
+		audits := 0
+		for _, event := range f.forumAudits(t, f.Workspace) {
+			if event.Kind == store.ForumThreadGraduatedEvent && forumAuditOf(t, event).ThreadID == full.ID {
+				audits++
+			}
+		}
+		return linkCount, audits
+	}
+	if links, audits := graduations(t); links != 0 || audits != 0 {
+		t.Fatalf("a refused graduation stored %d links and %d audits", links, audits)
+	}
+	fullLinks, err := st.ListForumThreadLinks(ctx, full.ID)
+	requireOK(t, err)
+	requireOK(t, st.RemoveForumThreadLink(ctx, full.ID, fullLinks[0].ID))
+	retried, err := st.RecordForumGraduation(ctx, full.ID, store.ForumGraduationInput{IdempotencyKey: "key-1", TaskID: task.ID})
+	requireOK(t, err)
+	if !retried.Created || retried.Link.TargetRef != task.ID || retried.Link.IdempotencyKey != "key-1" || len(retried.Detail.Links) != store.ForumMaxThreadLinks {
+		t.Fatalf("the retried graduation = %+v with %d links", retried.Link, len(retried.Detail.Links))
+	}
+	if _, err := st.GetTask(f.Context, task.ID); err != nil {
+		t.Fatalf("the intake task did not survive: %v", err)
+	}
+	if links, audits := graduations(t); links != 1 || audits != 1 {
+		t.Fatalf("after the retry: %d graduated_task links and %d audits, want 1 and 1", links, audits)
+	}
+	before := len(f.forumAudits(t, f.Workspace))
+	repeated, err := st.RecordForumGraduation(ctx, full.ID, store.ForumGraduationInput{IdempotencyKey: "key-1", TaskID: task.ID})
+	requireOK(t, err)
+	if repeated.Created || repeated.Link.ID != retried.Link.ID {
+		t.Fatalf("a repeat after the retry = %+v", repeated)
+	}
+	if links, audits := graduations(t); links != 1 || audits != 1 || len(f.forumAudits(t, f.Workspace)) != before {
+		t.Fatalf("a repeat wrote: %d links, %d audits", links, audits)
+	}
 	archived := store.ForumThreadArchived
 	_, err = st.UpdateForumThread(ctx, thread.ID, store.ForumThreadPatch{State: &archived})
 	requireOK(t, err)
