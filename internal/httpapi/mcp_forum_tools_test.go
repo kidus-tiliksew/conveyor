@@ -389,11 +389,12 @@ func TestMCPForumCreates(t *testing.T) {
 	}
 	h.mcpOK(h.companion, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "Second", "work_order_id": order.ID, "session_id": "mcp-claim"})
 	// From two posts, a REST thread and an MCP comment race: exactly one
-	// is stored and the other is refused by the bound.
+	// is stored and the other is refused by the bound. The full MCP answer
+	// is kept: either outcome is an HTTP 200 with no RPC error, and a win
+	// names the stored comment while a loss is the quota refusal.
 	var wait sync.WaitGroup
 	var restCode int
-	var mcpAnswerText string
-	var mcpIsError bool
+	var race mcpAnswer
 	wait.Add(2)
 	go func() {
 		defer wait.Done()
@@ -402,14 +403,35 @@ func TestMCPForumCreates(t *testing.T) {
 	}()
 	go func() {
 		defer wait.Done()
-		answer := h.mcpCall(h.companion, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "Race", "work_order_id": order.ID, "session_id": "mcp-claim"})
-		mcpAnswerText, mcpIsError = answer.text, answer.isError
+		race = h.mcpCall(h.companion, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "Race", "work_order_id": order.ID, "session_id": "mcp-claim"})
 	}()
 	wait.Wait()
-	restWon := restCode == http.StatusCreated
-	mcpWon := !mcpIsError
-	if restWon == mcpWon || (!restWon && restCode != http.StatusTooManyRequests) || (!mcpWon && !strings.HasPrefix(mcpAnswerText, "claim_post_limit_reached:")) {
-		t.Fatalf("race: REST=%d MCP isError=%v text=%q", restCode, mcpIsError, mcpAnswerText)
+	if race.status != http.StatusOK || race.rpcError != nil {
+		t.Fatalf("race: the MCP answer failed on the wire: status=%d rpc=%v raw=%s", race.status, race.rpcError, race.raw)
+	}
+	if race.isError {
+		if !strings.HasPrefix(race.text, "claim_post_limit_reached:") || restCode != http.StatusCreated {
+			t.Fatalf("race: MCP lost with %q and REST answered %d, want claim_post_limit_reached and 201", race.text, restCode)
+		}
+	} else {
+		if restCode != http.StatusTooManyRequests {
+			t.Fatalf("race: MCP won and REST answered %d, want 429", restCode)
+		}
+		var won map[string]any
+		if err := json.Unmarshal([]byte(race.text), &won); err != nil {
+			t.Fatalf("race: MCP win is not a create result: %q", race.text)
+		}
+		comments, err := h.st.ListForumComments(store.WithWorkspace(h.system, "alpha"), threadID, &store.PageQuery{Limit: 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := false
+		for _, comment := range comments.Comments {
+			stored = stored || (comment.ID == won["id"] && comment.ThreadID == threadID && comment.Body == "Race")
+		}
+		if won["thread_id"] != threadID || !stored {
+			t.Fatalf("race: MCP win %v names no stored comment of thread %s", won, threadID)
+		}
 	}
 	h.mcpRefused(h.companion, mcpForumCreateThread, threadArgs(claim), "claim_post_limit_reached: The work order has reached its limit of 3 Forum posts.")
 	h.mcpRefused(h.companion, mcpForumCreateComment, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "body": "Fourth", "work_order_id": order.ID, "session_id": "mcp-claim"}, "claim_post_limit_reached:")
@@ -605,6 +627,45 @@ func TestMCPForumInternalFailure(t *testing.T) {
 	}
 }
 
+// membershipAnswer answers every workspace authorization with allowed and
+// err, as a membership store whose lookup fails or denies.
+type membershipAnswer struct {
+	store.MembershipStore
+	allowed bool
+	err     error
+}
+
+func (m membershipAnswer) AuthorizeWorkspace(context.Context, string, string, core.Capability) (bool, error) {
+	return m.allowed, m.err
+}
+
+// TestMCPForumMembershipFailure proves that a failed membership lookup on a
+// person's Forum call answers the generic Forum internal_error with a
+// request ID and no backend detail, and that a lookup that succeeds and
+// denies access still answers workspace_not_found (component-mcp-protocol
+// v48 invariant 44; DEC-105(1)).
+func TestMCPForumMembershipFailure(t *testing.T) {
+	h := newForumHarness(t)
+	memberships := h.server.Memberships
+	h.server.Memberships = membershipAnswer{MembershipStore: memberships, err: errors.New("dial secret-host: password hunter2 refused")}
+	for _, name := range []string{mcpForumListSubforums, mcpForumCreateThread} {
+		args := map[string]any{"workspace_id": "alpha"}
+		if name == mcpForumCreateThread {
+			args = map[string]any{"workspace_id": "alpha", "subforum_id": "default-general", "title": "Lookup", "body": "Body"}
+		}
+		answer := h.mcpCall(h.operator(), name, args)
+		if answer.status != http.StatusOK || answer.rpcError != nil || !answer.isError ||
+			!strings.HasPrefix(answer.text, "internal_error: An internal error occurred. (request_id ") {
+			t.Fatalf("%s with a failed lookup: status=%d rpc=%v isError=%v text=%q", name, answer.status, answer.rpcError, answer.isError, answer.text)
+		}
+		if strings.Contains(answer.raw, "hunter2") || strings.Contains(answer.raw, "secret-host") || strings.Contains(answer.raw, "workspace_not_found") {
+			t.Fatalf("%s with a failed lookup leaked the cause or hid the failure: %s", name, answer.raw)
+		}
+	}
+	h.server.Memberships = membershipAnswer{MembershipStore: memberships, allowed: false}
+	h.mcpRefused(h.operator(), mcpForumListSubforums, map[string]any{"workspace_id": "alpha"}, "workspace_not_found")
+}
+
 // failingEmitter records nothing and reports failure.
 type failingEmitter struct{}
 
@@ -715,6 +776,75 @@ func TestMCPForumStaleCountEndsTheRead(t *testing.T) {
 	if err := boundMCPForumPage([]json.RawMessage{item}, 0, 2, 100, func(kept []json.RawMessage, next *int) { big.Items, big.NextOffset = kept, next },
 		func() ([]byte, error) { return json.Marshal(big) }); err == nil || !strings.Contains(err.Error(), "output budget") {
 		t.Fatalf("an item that cannot fit = %v", err)
+	}
+}
+
+// lowCountForumStore answers a first comment page whose separate count
+// names one comment though the fetch returns every comment, as when a
+// comment commits between the count and the fetch.
+type lowCountForumStore struct{ store.ForumStore }
+
+func (s lowCountForumStore) ListForumComments(ctx context.Context, threadID string, page *store.PageQuery) (store.ForumCommentPage, error) {
+	result, err := s.ForumStore.ListForumComments(ctx, threadID, page)
+	if err == nil && page != nil && page.Offset == 0 {
+		result.Total = 1
+	}
+	return result, err
+}
+
+// TestMCPForumLowCountKeepsFetchedRows proves that a page counts every
+// fetched row as known: at offset 0 with a count of 1 and two fetched
+// comments, a page that holds only the first names the second in
+// next_offset 1, and the fit includes the next_offset bytes at the exact
+// byte bound. An empty fetch still ends the read, and the page carries no
+// snapshot (component-mcp-protocol v48 invariant 44; req-forum AC-5.1).
+func TestMCPForumLowCountKeepsFetchedRows(t *testing.T) {
+	first := json.RawMessage(`{"id":"c1","body":"` + strings.Repeat("a", 300) + `"}`)
+	second := json.RawMessage(`{"id":"c2","body":"` + strings.Repeat("b", 300) + `"}`)
+	page := mcpForumThreadPage{Thread: forumThreadJSON{ID: "t1"}, Links: []forumLinkJSON{}, Limit: 25, Offset: 0, Total: 1, Evidence: "e"}
+	encode := func() ([]byte, error) { return json.Marshal(page) }
+	set := func(kept []json.RawMessage, next *int) { page.Items, page.NextOffset = kept, next }
+	one := 1
+	page.Items, page.NextOffset = []json.RawMessage{first}, &one
+	exact, err := encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := boundMCPForumPage([]json.RawMessage{first, second}, 0, 1, len(exact), set, encode); err != nil {
+		t.Fatalf("one comment at the exact bound: %v", err)
+	}
+	data, _ := encode()
+	if len(page.Items) != 1 || page.NextOffset == nil || *page.NextOffset != 1 || len(data) != len(exact) || strings.Contains(string(data), "snapshot") {
+		t.Fatalf("page at the exact bound: items=%d next=%v bytes=%d want %d: %s", len(page.Items), page.NextOffset, len(data), len(exact), data)
+	}
+	// One byte less cannot hold the first comment with its next_offset.
+	if err := boundMCPForumPage([]json.RawMessage{first, second}, 0, 1, len(exact)-1, set, encode); err == nil || !strings.Contains(err.Error(), "output budget") {
+		t.Fatalf("one byte under the bound = %v, want the read budget error", err)
+	}
+	// An empty fetch past a count still ends the read.
+	if err := boundMCPForumPage(nil, 0, 1, len(exact), set, encode); err != nil || page.NextOffset != nil {
+		t.Fatalf("empty fetch next_offset=%v err=%v", page.NextOffset, err)
+	}
+
+	// Over /mcp: a 20,000-byte thread body and two 16 KiB comments of "<"
+	// leave room for only the first comment within the 262,144-byte bound.
+	h := newForumHarness(t)
+	executor := h.tokens[core.WorkspaceRoleExecutor]
+	thread := h.thread(executor, "Low count", strings.Repeat("<", 20000))
+	threadID := thread["id"].(string)
+	h.comment(executor, threadID, map[string]any{"body": strings.Repeat("<", 16*1024)})
+	h.comment(executor, threadID, map[string]any{"body": strings.Repeat("<", 16*1024)})
+	h.server.Forum.Store = lowCountForumStore{ForumStore: h.server.Forum.Store}
+	got := h.mcpOK(h.companion, mcpForumGetThread, map[string]any{"workspace_id": "alpha", "thread_id": threadID})
+	if items := got["items"].([]any); len(items) != 1 || got["next_offset"] != float64(1) {
+		t.Fatalf("low-count page: items=%d next_offset=%v", len(items), got["next_offset"])
+	}
+	if _, ok := got["snapshot"]; ok {
+		t.Fatalf("the page carries a snapshot: %v", got["snapshot"])
+	}
+	rest := h.mcpOK(h.companion, mcpForumGetThread, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "offset": 1})
+	if items := rest["items"].([]any); len(items) != 1 || rest["next_offset"] != nil {
+		t.Fatalf("second page: items=%d next_offset=%v", len(items), rest["next_offset"])
 	}
 }
 

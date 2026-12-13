@@ -25,6 +25,18 @@ func (s *Store) UpsertTranscript(ctx context.Context, t core.Transcript) error {
 		return notFound(err, "job %s", t.JobID)
 	}
 	return s.taskTx(ctx, task, func(tx *sql.Tx) error {
+		// A claim-bound upload is judged against the order read under the
+		// task lock, before the pointer write and its event
+		// (component-mcp-protocol v48 invariant 8).
+		if claim, bound := store.TranscriptClaimFromContext(ctx); bound {
+			current, err := getOrderRowColumns(ctx, tx, activityWorkOrderColumns, claim.WorkOrderID)
+			if err != nil {
+				return err
+			}
+			if err := store.TranscriptClaimRefusal(ctx, claim, t.JobID, current, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO transcripts(workspace_id,job_id,uri,redaction_stats,created_at) VALUES(?,?,?,?,?) ON DUPLICATE KEY UPDATE uri=VALUES(uri),redaction_stats=VALUES(redaction_stats),created_at=VALUES(created_at)`, documentWorkspace(ctx), t.JobID, t.URI, core.JSONPayload(t.RedactionStats), t.CreatedAt); err != nil {
 			return err
 		}

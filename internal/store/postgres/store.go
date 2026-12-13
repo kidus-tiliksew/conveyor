@@ -987,6 +987,18 @@ func (s *Store) UpsertTranscript(ctx context.Context, transcript core.Transcript
 		if err != nil {
 			return notFound(err, "job %s", transcript.JobID)
 		}
+		// A claim-bound upload is judged against the order row locked here,
+		// before the pointer write and its event (component-mcp-protocol v48
+		// invariant 8).
+		if claim, bound := store.TranscriptClaimFromContext(ctx); bound {
+			current, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), claim.WorkOrderID))
+			if err != nil {
+				return notFound(err, "work order %s", claim.WorkOrderID)
+			}
+			if err := store.TranscriptClaimRefusal(ctx, claim, job.ID, current, time.Now().UTC()); err != nil {
+				return err
+			}
+		}
 		if _, err := q.UpsertTranscript(ctx, db.UpsertTranscriptParams{
 			JobID: transcript.JobID, Uri: transcript.URI,
 			RedactionStats: core.JSONPayload(transcript.RedactionStats),

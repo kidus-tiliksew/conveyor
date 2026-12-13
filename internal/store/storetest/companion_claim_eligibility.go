@@ -498,6 +498,9 @@ func runCompanionClaimEligibility(t *testing.T, f companionFixture) {
 	t.Run("CallerBinding", func(t *testing.T) {
 		runCompanionClaimCallerBinding(t, f)
 	})
+	t.Run("LateClaimActs", func(t *testing.T) {
+		runCompanionLateClaimActs(t, f)
+	})
 }
 
 // runCompanionClaimCallerBinding proves that renewal, release, and plan
@@ -595,6 +598,174 @@ func runCompanionClaimCallerBinding(t *testing.T, f companionFixture) {
 	}
 	if err := renew(person, personClaim); err != nil {
 		t.Fatalf("the person renewing their own claim: %v", err)
+	}
+}
+
+// companionLateAct is one claim-bound store write that judged its caller
+// only before the write until the store checked it under its lock.
+type companionLateAct struct {
+	name  string
+	order func(t *testing.T) core.WorkOrder
+	run   func(ctx context.Context, order core.WorkOrder) error
+}
+
+// runCompanionLateClaimActs proves that a progress report, a usage report, a
+// plan submission, an implementation submission, a review verdict, a risk
+// rating, and a self-reported transcript judge the caller against the order
+// the store reads under its lock or transaction (component-mcp-protocol v48
+// invariant 8). A call admitted for one connection's claim runs after that
+// claim was released, recovered, and reclaimed by another connection of the
+// same owner under the same session, and it fails and leaves the replacement
+// claim, its attribution, attempt, lease, progress, usage, and transcript
+// unchanged. A person on a Companion's claim and a Companion on a person's
+// claim fail the same way. The live Companion holder and a person on their
+// own claim still perform every act.
+func runCompanionLateClaimActs(t *testing.T, f companionFixture) {
+	st, base := f.Backend, f.Context
+	owner := f.operator
+	claimant := core.TaskRunClaimantID(owner)
+	var stages []string
+	for _, stage := range []core.Stage{core.StageSpec, core.StageImplement, core.StageReview, core.StageRisk} {
+		stages = append(stages, store.CompanionStageName(stage))
+	}
+	input := store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: stages}
+	first := f.create(t, "Late acts first", input)
+	second := f.create(t, "Late acts second", input)
+	firstActor := store.WithActor(base, core.CompanionActor(first.ID, owner, ""))
+	secondActor := store.WithActor(base, core.CompanionActor(second.ID, owner, ""))
+	person := f.as(owner)
+	sequence := 0
+	claim := func(t *testing.T, order core.WorkOrder, session string, connection *store.IssuedCompanionConnection) core.WorkOrder {
+		t.Helper()
+		sequence++
+		request := core.WorkOrderClaim{ClaimantID: claimant, SessionID: session, ClientToken: fmt.Sprintf("late-act-token-%d", sequence),
+			Lease: time.Hour, ExecutionTimeout: time.Hour, OwnerUserID: owner}
+		if connection != nil {
+			request.CompanionID = connection.ID
+		}
+		claimed, err := ClaimWorkOrder(base, st, order.ID, request)
+		requireOK(t, err)
+		return claimed
+	}
+	transcriptOf := func(t *testing.T, jobID string) core.Transcript {
+		t.Helper()
+		transcript, err := st.GetTranscript(base, jobID)
+		if err != nil {
+			return core.Transcript{}
+		}
+		return transcript
+	}
+	acts := []companionLateAct{
+		{"progress report", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			order.Progress = "late progress from " + store.ActorFromContext(ctx).ID
+			return UpdateWorkOrder(ctx, st, order)
+		}},
+		{"usage report", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			order.TokensIn, order.TokensOut, order.UsageReported = 911, 922, true
+			return UpdateWorkOrder(ctx, st, order)
+		}},
+		{"plan submission", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture, core.StageSpec) }, func(ctx context.Context, order core.WorkOrder) error {
+			order.State = core.WorkOrderCompleted
+			return UpdateWorkOrder(ctx, st, order, core.WorkOrderCmdSubmitSpec)
+		}},
+		{"implementation submission", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			order.State, order.HeadSHA = core.WorkOrderSubmitted, "late-act-head"
+			_, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+				return st.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC().Truncate(time.Microsecond)})
+			})
+			return err
+		}},
+		{"review verdict", func(t *testing.T) core.WorkOrder {
+			task := newAggregateTask(t, f.Fixture, core.StageReview)
+			jobs, orders := reviewRound(task.ID, 1)
+			requireOK(t, CreateReviewRound(base, st, task.ID, jobs, orders))
+			return orders[0]
+		}, func(ctx context.Context, order core.WorkOrder) error {
+			return taskops.New(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: order.TaskID, JobID: order.JobID, ReviewWorkOrderID: order.ID,
+				ReviewRound: order.ReviewRound, ReviewSeat: order.ReviewSeat, ClaimSession: order.SessionID, Verdict: "approve", ReasonCode: "verified",
+				Summary: "late verdict fixture", PolicyVersion: 1, MaxBounces: 5})
+		}},
+		{"risk rating", func(t *testing.T) core.WorkOrder {
+			return companionRiskOrder(t, f.Fixture, newCompanionRiskTask(t, f.Fixture))
+		}, func(ctx context.Context, order core.WorkOrder) error {
+			_, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, core.WorkOrderCmdSubmitRiskRating, func(lease taskops.TaskLease) (core.RiskRating, error) {
+				return st.CompleteRiskOrderCommand(ctx, lease, store.RiskOrderCompleteRequest{WorkOrderID: order.ID,
+					Claim: core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID, WorkerID: order.WorkerID}, Tier: riskpolicy.TierLow, Reason: "late rating fixture"})
+			})
+			return err
+		}},
+		{"transcript upload", func(t *testing.T) core.WorkOrder { return newAggregateOrder(t, f.Fixture) }, func(ctx context.Context, order core.WorkOrder) error {
+			claimed := store.WithTranscriptClaim(ctx, store.TranscriptClaim{WorkOrderID: order.ID, SessionID: order.SessionID, ClaimantID: order.ClaimantID})
+			return st.UpsertTranscript(claimed, core.Transcript{JobID: order.JobID, URI: "artifact://late-" + store.ActorFromContext(ctx).ID,
+				RedactionStats: core.RedactionStats{Exact: 7}, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)})
+		}},
+	}
+	for _, act := range acts {
+		t.Run(act.name, func(t *testing.T) {
+			refused := func(t *testing.T, label string, ctx context.Context, admitted core.WorkOrder) {
+				t.Helper()
+				// The current holder keeps a transcript the late call must
+				// not replace.
+				holder := firstActor
+				current, err := st.GetWorkOrder(base, admitted.ID)
+				requireOK(t, err)
+				switch {
+				case current.CompanionID == second.ID:
+					holder = secondActor
+				case current.CompanionID == "":
+					holder = person
+				}
+				replacement := core.Transcript{JobID: current.JobID, URI: "artifact://replacement-" + current.ID, RedactionStats: core.RedactionStats{Exact: 3, Pattern: 2},
+					CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+				requireOK(t, st.UpsertTranscript(store.WithTranscriptClaim(holder, store.TranscriptClaim{WorkOrderID: current.ID, SessionID: current.SessionID, ClaimantID: current.ClaimantID}), replacement))
+				before, err := st.GetWorkOrder(base, admitted.ID)
+				requireOK(t, err)
+				if err := act.run(ctx, admitted); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+					t.Fatalf("%s: err=%v, want ErrWorkOrderClaimUnauthorized", label, err)
+				}
+				after, err := st.GetWorkOrder(base, admitted.ID)
+				requireOK(t, err)
+				if after.State != before.State || after.SessionID != before.SessionID || after.ClaimantID != before.ClaimantID || after.CompanionID != before.CompanionID ||
+					after.AttemptID != before.AttemptID || !after.LeaseExpiresAt.Equal(before.LeaseExpiresAt) || after.Progress != before.Progress ||
+					after.TokensIn != before.TokensIn || after.TokensOut != before.TokensOut || after.UsageReported != before.UsageReported || after.HeadSHA != before.HeadSHA {
+					t.Fatalf("%s changed the claim:\nbefore=%+v\nafter=%+v", label, before, after)
+				}
+				if kept := transcriptOf(t, before.JobID); kept.URI != replacement.URI || kept.RedactionStats != replacement.RedactionStats {
+					t.Fatalf("%s replaced the transcript: %+v, want %+v", label, kept, replacement)
+				}
+			}
+
+			// A call admitted for the first connection's claim runs after
+			// release, recovery, and a reclaim by another connection of the
+			// same owner under the same session.
+			order := act.order(t)
+			admitted := claim(t, order, "late-act-shared", &first)
+			_, err := ReleaseWorkerClaim(base, st, order.ID, "worker", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "late act released", Outcome: core.WorkOrderOutcomeReleased})
+			requireOK(t, err)
+			_, err = RecoverWorkOrder(base, st, order.ID, "late-act-recover-"+order.ID, time.Hour)
+			requireOK(t, err)
+			replacement := claim(t, order, "late-act-shared", &second)
+			if replacement.SessionID != admitted.SessionID || replacement.ClaimantID != admitted.ClaimantID || replacement.CompanionID != second.ID {
+				t.Fatalf("replacement claim = %s/%s/%s", replacement.SessionID, replacement.ClaimantID, replacement.CompanionID)
+			}
+			refused(t, "a late call from another connection of the same owner", firstActor, admitted)
+
+			// A person on a Companion's claim and a Companion on a person's
+			// claim are refused.
+			companionOrder := claim(t, act.order(t), "late-act-companion", &first)
+			refused(t, "a person on a Companion's claim", person, companionOrder)
+			personOrder := claim(t, act.order(t), "late-act-person", nil)
+			refused(t, "a Companion on a person's claim", firstActor, personOrder)
+
+			// The live Companion holder and a person on their own claim keep
+			// the act.
+			if err := act.run(firstActor, claim(t, act.order(t), "late-act-holder", &first)); err != nil {
+				t.Fatalf("the live Companion holder: %v", err)
+			}
+			if err := act.run(person, claim(t, act.order(t), "late-act-own", nil)); err != nil {
+				t.Fatalf("a person on their own claim: %v", err)
+			}
+		})
 	}
 }
 

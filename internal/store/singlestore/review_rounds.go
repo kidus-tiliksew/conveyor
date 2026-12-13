@@ -365,6 +365,13 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 			if err != nil || order.TaskID != decision.TaskID || order.JobID != decision.JobID || order.Stage != core.StageReview {
 				return fmt.Errorf("review work order %s does not belong to task %s in workspace %s", decision.ReviewWorkOrderID, decision.TaskID, documentWorkspace(ctx))
 			}
+			// The verdict, and its replay, are judged against the review
+			// order read under the task lock: a session and a live lease do
+			// not establish claim attribution (component-mcp-protocol v48
+			// invariant 8).
+			if err := store.ClaimCallerRefusal(ctx, order); err != nil {
+				return err
+			}
 		}
 		if accepted {
 			if decision.ClaimSession != "" {

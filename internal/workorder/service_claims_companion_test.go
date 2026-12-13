@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/pack"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 func companionAdmissionFixture(t *testing.T) (store.Backend, context.Context, store.IssuedCompanionConnection, string) {
@@ -319,5 +322,158 @@ func TestGetBindsTheObservedClaimToItsCaller(t *testing.T) {
 		if _, err := submitted.ObservableOrder(ctx, jobID, "shared-session"); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
 			t.Fatalf("%s observing a submitted Companion order: err=%v", name, err)
 		}
+	}
+}
+
+// pauseAfterAdmission runs pause once, right before the service's first
+// order update or transcript artifact write, which is after the service has
+// admitted the caller and before the store write that the caller check
+// guards.
+type pauseAfterAdmission struct {
+	store.Backend
+	once  sync.Once
+	pause func()
+}
+
+func (s *pauseAfterAdmission) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, order core.WorkOrder, commands ...core.WorkOrderCommand) error {
+	s.once.Do(s.pause)
+	return s.Backend.UpdateWorkOrderCommand(ctx, lease, order, commands...)
+}
+
+func (s *pauseAfterAdmission) CreateArtifact(ctx context.Context, artifact core.Artifact, content []byte) (core.Artifact, error) {
+	s.once.Do(s.pause)
+	return s.Backend.CreateArtifact(ctx, artifact, content)
+}
+
+// TestLateClaimCallsKeepTheReplacementClaim proves that a progress report, a
+// usage report, and a transcript upload admitted for one connection's claim
+// fail when that claim is released, recovered, and reclaimed by another
+// connection of the same owner under the same session before the store
+// write (component-mcp-protocol v48 invariant 8). The replacement claim
+// keeps its attribution, attempt, lease, progress, usage, and transcript,
+// and the refused upload records no self-reported event. The live holder
+// and a person on their own claim still report and upload.
+func TestLateClaimCallsKeepTheReplacementClaim(t *testing.T) {
+	st, opCtx, first, operator := companionAdmissionFixture(t)
+	second, err := st.CreateCompanionConnection(opCtx, "alpha", store.CompanionConnectionInput{Name: "Second", OwnerUserID: operator, Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstCtx := store.WithActor(opCtx, core.CompanionActor(first.ID, operator, ""))
+	secondCtx := store.WithActor(opCtx, core.CompanionActor(second.ID, operator, ""))
+	system := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "alpha")
+	adapter := storetest.For(st)
+	p, err := pack.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := 0
+	newOrder := func(t *testing.T) (core.Task, string) {
+		t.Helper()
+		task := core.Task{ID: core.NewTaskID(), Workspace: "alpha", Repo: "app", Title: "Late", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+		task.Branch = "conveyor/task-" + task.ID
+		if err := st.CreateTask(system, task); err != nil {
+			t.Fatal(err)
+		}
+		jobID := task.ID + "-implement-1"
+		if err := st.CreateJob(system, core.Job{ID: jobID, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		if err := adapter.CreateWorkOrder(system, core.WorkOrder{ID: jobID, JobID: jobID, TaskID: task.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+			t.Fatal(err)
+		}
+		return task, jobID
+	}
+	claim := func(t *testing.T, jobID, companionID string) core.WorkOrder {
+		t.Helper()
+		tokens++
+		order, err := adapter.ClaimWorkOrder(system, jobID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(operator), OwnerUserID: operator, CompanionID: companionID,
+			SessionID: "shared-session", ClientToken: fmt.Sprintf("late-token-%d", tokens), Lease: time.Hour, ExecutionTimeout: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return order
+	}
+	selfReported := func(t *testing.T, taskID string) int {
+		t.Helper()
+		events, err := st.ListEvents(system, taskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, event := range events {
+			if event.Kind == "transcript.self_reported" {
+				count++
+			}
+		}
+		return count
+	}
+	calls := map[string]func(*Service, context.Context, string) error{
+		"progress": func(s *Service, ctx context.Context, id string) error {
+			_, err := s.Progress(ctx, id, "shared-session", "late progress")
+			return err
+		},
+		"usage": func(s *Service, ctx context.Context, id string) error {
+			_, err := s.Usage(ctx, id, "shared-session", 911, 922)
+			return err
+		},
+		"transcript": func(s *Service, ctx context.Context, id string) error {
+			_, err := s.UploadTranscript(ctx, id, "shared-session", "late transcript")
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			task, jobID := newOrder(t)
+			admitted := claim(t, jobID, first.ID)
+			var replacement core.WorkOrder
+			kept := core.Transcript{JobID: jobID, URI: "artifact://replacement", RedactionStats: core.RedactionStats{Exact: 3}, CreatedAt: time.Now().UTC()}
+			paused := &pauseAfterAdmission{Backend: st, pause: func() {
+				if _, err := storetest.ReleaseWorkerClaim(firstCtx, st, jobID, "", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "replaced", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := storetest.RecoverWorkOrder(system, st, jobID, "recover-"+jobID, time.Hour); err != nil {
+					t.Error(err)
+					return
+				}
+				replacement = claim(t, jobID, second.ID)
+				holder := store.WithTranscriptClaim(secondCtx, store.TranscriptClaim{WorkOrderID: jobID, SessionID: replacement.SessionID, ClaimantID: replacement.ClaimantID})
+				if err := st.UpsertTranscript(holder, kept); err != nil {
+					t.Error(err)
+				}
+			}}
+			late := &Service{Store: paused, Pack: p}
+			if err := call(late, firstCtx, jobID); !errors.Is(err, store.ErrWorkOrderClaimUnauthorized) {
+				t.Fatalf("the late %s: err=%v, want ErrWorkOrderClaimUnauthorized", name, err)
+			}
+			after, err := st.GetWorkOrder(system, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if after.State != core.WorkOrderClaimed || after.CompanionID != second.ID || after.AttemptID != replacement.AttemptID || !after.LeaseExpiresAt.Equal(replacement.LeaseExpiresAt) ||
+				after.Progress != replacement.Progress || after.TokensIn != replacement.TokensIn || after.TokensOut != replacement.TokensOut || after.UsageReported != replacement.UsageReported {
+				t.Fatalf("the late %s changed the replacement:\nbefore=%+v\nafter=%+v", name, replacement, after)
+			}
+			transcript, err := st.GetTranscript(system, jobID)
+			if err != nil || transcript.URI != kept.URI || transcript.RedactionStats != kept.RedactionStats {
+				t.Fatalf("the late %s replaced the transcript: %+v err=%v", name, transcript, err)
+			}
+			if count := selfReported(t, task.ID); count != 0 {
+				t.Fatalf("the late %s recorded %d self-reported transcript events", name, count)
+			}
+
+			// The live holder keeps the act on its claim.
+			service := &Service{Store: st, Pack: p}
+			if err := call(service, secondCtx, jobID); err != nil {
+				t.Fatalf("the live holder's %s: %v", name, err)
+			}
+			// A person keeps the act on their own claim.
+			_, own := newOrder(t)
+			claim(t, own, "")
+			if err := call(service, opCtx, own); err != nil {
+				t.Fatalf("a person's %s on their own claim: %v", name, err)
+			}
+		})
 	}
 }

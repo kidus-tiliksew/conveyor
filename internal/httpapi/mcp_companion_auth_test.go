@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -532,6 +533,99 @@ func TestMCPCompanionClaimBinding(t *testing.T) {
 	}
 	if _, err := h.server.callMCPTool(request, "create_task", map[string]any{"workspace_id": "alpha"}); !errors.Is(err, errMCPCompanionToolRefused) {
 		t.Fatalf("direct Companion create_task = %v", err)
+	}
+}
+
+// mcpPauseAfterAdmission runs pause once, right before the work-order
+// service's first order update or transcript artifact write: after the
+// service admitted the caller and before the guarded store write.
+type mcpPauseAfterAdmission struct {
+	store.Backend
+	once  sync.Once
+	pause func()
+}
+
+func (s *mcpPauseAfterAdmission) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, order core.WorkOrder, commands ...core.WorkOrderCommand) error {
+	s.once.Do(s.pause)
+	return s.Backend.UpdateWorkOrderCommand(ctx, lease, order, commands...)
+}
+
+func (s *mcpPauseAfterAdmission) CreateArtifact(ctx context.Context, artifact core.Artifact, content []byte) (core.Artifact, error) {
+	s.once.Do(s.pause)
+	return s.Backend.CreateArtifact(ctx, artifact, content)
+}
+
+// TestMCPCompanionLateClaimCalls proves over /mcp that report_progress,
+// report_usage, and upload_transcript admitted for one connection's claim
+// fail when the claim is released, recovered, and reclaimed by another
+// connection of the same owner under the same session before the store
+// write. The replacement claim keeps its attribution, attempt, lease,
+// progress, usage, and transcript. The live holder and a person on their
+// own claim still call each tool (component-mcp-protocol v48 invariants 8
+// and 43).
+func TestMCPCompanionLateClaimCalls(t *testing.T) {
+	h := newMCPForumHarness(t)
+	ownerUser := h.users[core.WorkspaceRoleOperator]
+	secondConnection, second := h.createCompanion(h.operator(), "alpha", `{"name":"Second","capabilities":["forum_participate","claim_work"],"allowed_stages":["implement"]}`)
+	secondID := secondConnection["id"].(string)
+	service := h.server.WorkOrders
+	ctx := store.WithWorkspace(h.system, "alpha")
+	tools := map[string]map[string]any{
+		"report_progress":   {"message": "Late progress."},
+		"report_usage":      {"tokens_in": 911, "tokens_out": 922},
+		"upload_transcript": {"transcript": "late transcript"},
+	}
+	for tool, extra := range tools {
+		t.Run(tool, func(t *testing.T) {
+			args := func(order core.WorkOrder) map[string]any {
+				out := map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": order.SessionID}
+				for key, value := range extra {
+					out[key] = value
+				}
+				return out
+			}
+			admitted := h.claim(ownerUser, h.companionID, "late-session")
+			var replacement core.WorkOrder
+			kept := core.Transcript{JobID: admitted.JobID, URI: "artifact://replacement", RedactionStats: core.RedactionStats{Exact: 3}, CreatedAt: time.Now().UTC()}
+			service.Store = &mcpPauseAfterAdmission{Backend: h.st, pause: func() {
+				if _, err := storetest.ReleaseWorkerClaim(ctx, h.st, admitted.ID, "", core.WorkOrderRelease{SessionID: admitted.SessionID, Reason: "replaced", Outcome: core.WorkOrderOutcomeReleased}); err != nil {
+					t.Error(err)
+					return
+				}
+				if _, err := storetest.RecoverWorkOrder(ctx, h.st, admitted.ID, "recover-"+admitted.ID, time.Hour); err != nil {
+					t.Error(err)
+					return
+				}
+				claimed, err := storetest.For(h.st).ClaimWorkOrder(ctx, admitted.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(ownerUser), OwnerUserID: ownerUser, CompanionID: secondID,
+					SessionID: admitted.SessionID, ClientToken: "replacement-token", Lease: time.Hour, ExecutionTimeout: time.Hour})
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				replacement = claimed
+				holder := store.WithTranscriptClaim(store.WithActor(ctx, core.CompanionActor(secondID, ownerUser, "")), store.TranscriptClaim{WorkOrderID: claimed.ID, SessionID: claimed.SessionID, ClaimantID: claimed.ClaimantID})
+				if err := h.st.UpsertTranscript(holder, kept); err != nil {
+					t.Error(err)
+				}
+			}}
+			answer := h.mcpCall(h.companion, tool, args(admitted))
+			service.Store = h.st
+			if !answer.isError || !strings.Contains(answer.text, store.ErrWorkOrderClaimUnauthorized.Error()) {
+				t.Fatalf("the late %s: isError=%v text=%q", tool, answer.isError, answer.text)
+			}
+			after := h.order(admitted.ID)
+			if after.State != core.WorkOrderClaimed || after.CompanionID != secondID || after.AttemptID != replacement.AttemptID || !after.LeaseExpiresAt.Equal(replacement.LeaseExpiresAt) ||
+				after.Progress != replacement.Progress || after.TokensIn != replacement.TokensIn || after.TokensOut != replacement.TokensOut || after.UsageReported != replacement.UsageReported {
+				t.Fatalf("the late %s changed the replacement:\nbefore=%+v\nafter=%+v", tool, replacement, after)
+			}
+			if transcript, err := h.st.GetTranscript(ctx, admitted.JobID); err != nil || transcript.URI != kept.URI || transcript.RedactionStats != kept.RedactionStats {
+				t.Fatalf("the late %s replaced the transcript: %+v err=%v", tool, transcript, err)
+			}
+
+			// The live holder and a person on their own claim keep the tool.
+			h.mcpOK(second, tool, args(after))
+			h.mcpOK(h.operator(), tool, args(h.claim(ownerUser, "", "own-session")))
+		})
 	}
 }
 

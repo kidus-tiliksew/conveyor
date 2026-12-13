@@ -801,6 +801,12 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 		if order.ID == "" || order.TaskID != decision.TaskID || order.JobID != decision.JobID || order.Stage != core.StageReview {
 			return fmt.Errorf("review work order %s does not belong to task %s", decision.ReviewWorkOrderID, decision.TaskID)
 		}
+		// The verdict, and its replay, are judged against the review order
+		// read under the mutex: a session and a live lease do not establish
+		// claim attribution (component-mcp-protocol v48 invariant 8).
+		if err := ClaimCallerRefusal(ctx, order); err != nil {
+			return err
+		}
 		if order.State != core.WorkOrderCompleted {
 			if _, err := core.TransitionWorkOrder(order.State, core.WorkOrderCmdSubmitReviewVerdict); err != nil {
 				return err
@@ -2484,6 +2490,15 @@ func (m *memory) updateWorkOrderSubmissionLocked(ctx context.Context, lease task
 	if updateRequiresClaim(order.State, current.State) &&
 		(current.State != core.WorkOrderClaimed || current.SessionID == "" || current.SessionID != order.SessionID) {
 		return fmt.Errorf("work order %s is not claimed by this session", order.ID)
+	}
+	// A progress report, usage report, or submission is judged against the
+	// order locked here, so a call admitted for a claim that was released and
+	// reclaimed under the same owner and session before this lock never writes
+	// the replacement claim (component-mcp-protocol v48 invariant 8).
+	if updateRequiresClaim(order.State, current.State) {
+		if err := ClaimCallerRefusal(ctx, current); err != nil {
+			return err
+		}
 	}
 	command := taskops.WorkOrderMetadataCommand
 	if len(commands) == 1 {

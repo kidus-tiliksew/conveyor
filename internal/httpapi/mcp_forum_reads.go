@@ -63,6 +63,11 @@ func boundMCPForumPage(items []json.RawMessage, offset, total, bound int, setIte
 	if err != nil {
 		return err
 	}
+	// A fetch can return more rows than a separate count named, as a row can
+	// enter the filter between the count and the fetch. Every fetched row is
+	// a known row, so a page that leaves one out names it in next_offset
+	// (component-mcp-protocol v48 invariant 44; req-forum AC-5.1).
+	total = max(total, offset+len(items))
 	fit := mcpForumFit(len(base), items, offset, total, bound)
 	if fit == 0 && (len(items) > 0 || len(base) > bound) {
 		return mcpForumBudgetError(bound)

@@ -1698,7 +1698,13 @@ func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript 
 	if err != nil {
 		return core.Artifact{}, err
 	}
-	if err = s.Store.UpsertTranscript(ctx, core.Transcript{JobID: order.JobID, URI: "artifact://" + artifact.ID, RedactionStats: stats, CreatedAt: time.Now().UTC()}); err != nil {
+	// The store judges the claim and its caller again under the lock that
+	// writes the transcript pointer, so an upload that lost its claim after
+	// this check never replaces a replacement holder's transcript and
+	// records no self-reported event (component-mcp-protocol v48 invariant
+	// 8).
+	claimed := store.WithTranscriptClaim(ctx, store.TranscriptClaim{WorkOrderID: order.ID, SessionID: session, ClaimantID: order.ClaimantID})
+	if err = s.Store.UpsertTranscript(claimed, core.Transcript{JobID: order.JobID, URI: "artifact://" + artifact.ID, RedactionStats: stats, CreatedAt: time.Now().UTC()}); err != nil {
 		return core.Artifact{}, err
 	}
 	_ = s.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, JobID: order.JobID, Kind: "transcript.self_reported", Payload: core.JSONPayload(map[string]any{"artifact_id": artifact.ID, "self_reported": true})})

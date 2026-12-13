@@ -1117,6 +1117,15 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx *sql.Tx, cur
 			(current.State != core.WorkOrderClaimed || current.SessionID == "" || current.SessionID != order.SessionID) {
 			return fmt.Errorf("work order %s is not claimed by this session", order.ID)
 		}
+		// A progress report, usage report, or submission is judged against the
+		// order locked here, so a call admitted for a claim that was released and
+		// reclaimed under the same owner and session before this lock never writes
+		// the replacement claim (component-mcp-protocol v48 invariant 8).
+		if updateRequiresClaim(order.State, current.State) {
+			if err := store.ClaimCallerRefusal(ctx, current); err != nil {
+				return err
+			}
+		}
 		command := taskops.WorkOrderMetadataCommand
 		if len(commands) == 1 {
 			command = commands[0]

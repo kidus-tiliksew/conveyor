@@ -1013,6 +1013,60 @@ func (m *memory) ListActivityMarkersForTasks(ctx context.Context, taskIDs []stri
 	return result, nil
 }
 
+// TranscriptClaim names the claim a self-reported transcript belongs to.
+// UploadTranscript binds it to the write through WithTranscriptClaim, and
+// every backend's UpsertTranscript checks the named order, its job, session,
+// claimant, and caller under the same lock or transaction that writes the
+// transcript pointer and its event. A late upload from a caller that no
+// longer holds the claim then never replaces the pointer a replacement
+// holder wrote for the same job (component-mcp-protocol v48 invariant 8).
+type TranscriptClaim struct {
+	WorkOrderID string
+	SessionID   string
+	ClaimantID  string
+}
+
+type transcriptClaimKey struct{}
+
+// WithTranscriptClaim binds UpsertTranscript calls made with the returned
+// context to claim. A transcript write without a bound claim is unchanged.
+func WithTranscriptClaim(ctx context.Context, claim TranscriptClaim) context.Context {
+	return context.WithValue(ctx, transcriptClaimKey{}, claim)
+}
+
+// TranscriptClaimFromContext returns the claim WithTranscriptClaim bound.
+func TranscriptClaimFromContext(ctx context.Context) (TranscriptClaim, bool) {
+	claim, ok := ctx.Value(transcriptClaimKey{}).(TranscriptClaim)
+	return claim, ok
+}
+
+// TranscriptClaimRefusal judges a claim-bound transcript write for job jobID
+// against current, the order the backend read under its lock or transaction.
+// The order must be the named one, own the job, be claimed with a live lease
+// or submitted, and keep the claim's session and claimant, and the caller
+// must satisfy the order's claim binding (ClaimCallerRefusal).
+func TranscriptClaimRefusal(ctx context.Context, claim TranscriptClaim, jobID string, current core.WorkOrder, now time.Time) error {
+	switch current.State {
+	case core.WorkOrderTimedOut:
+		return ErrWorkOrderTimedOut
+	case core.WorkOrderStale:
+		return ErrWorkOrderStale
+	case core.WorkOrderCancelled:
+		return ErrWorkOrderCancelled
+	case core.WorkOrderClaimed:
+		if !current.LeaseExpiresAt.After(now) {
+			return Refusef("work order lease expired")
+		}
+	case core.WorkOrderSubmitted:
+	default:
+		return Refusef("work order %s is not claimed", claim.WorkOrderID)
+	}
+	if current.ID != claim.WorkOrderID || current.JobID != jobID || claim.SessionID == "" || current.SessionID != claim.SessionID || current.ClaimantID != claim.ClaimantID {
+		return ErrWorkOrderClaimUnauthorized
+	}
+	return ClaimCallerRefusal(ctx, current)
+}
+
 func (m *memory) UpsertTranscript(ctx context.Context, transcript core.Transcript) error {
 	if _, err := RequireActor(ctx); err != nil {
 		return err
@@ -1022,6 +1076,15 @@ func (m *memory) UpsertTranscript(ctx context.Context, transcript core.Transcrip
 	job, _, ok := m.findJobLocked(transcript.JobID)
 	if !ok {
 		return fmt.Errorf("job %s not found", transcript.JobID)
+	}
+	if claim, bound := TranscriptClaimFromContext(ctx); bound {
+		current, found := m.workOrders[claim.WorkOrderID]
+		if !found {
+			return fmt.Errorf("work order %s: %w", claim.WorkOrderID, ErrNotFound)
+		}
+		if err := TranscriptClaimRefusal(ctx, claim, job.ID, current, time.Now().UTC()); err != nil {
+			return err
+		}
 	}
 	if transcript.CreatedAt.IsZero() {
 		transcript.CreatedAt = time.Now().UTC()

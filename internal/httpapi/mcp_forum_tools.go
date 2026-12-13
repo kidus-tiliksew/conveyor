@@ -351,7 +351,11 @@ func (s *Server) mcpForumCaller(r *http.Request, name string, args map[string]an
 	}
 	allowed, err := s.Memberships.AuthorizeWorkspace(r.Context(), credential.OwnerUserID, workspace, mcpCapability(name))
 	if err != nil {
-		return "", forum.Principal{}, err
+		// A failed membership lookup is a backend failure: the caller gets
+		// the generic Forum error with the request ID and no cause, and a
+		// lookup that answers no access stays workspace_not_found
+		// (component-mcp-protocol v48 invariant 44; DEC-105(1)).
+		return "", forum.Principal{}, mcpForumError(err)
 	}
 	if !allowed {
 		return "", forum.Principal{}, errWorkspaceNotVisible
@@ -461,7 +465,10 @@ func mcpForumBudgetError(bound int) error {
 // with the fixed part of a page within bound. base is the encoded page with
 // no item and no next_offset. A page that leaves items out gains
 // `,"next_offset":N`, where N is the offset of the first item left out.
+// Every fetched item counts as a known row even when total, a separate
+// count, names fewer, so a fetched item left out always costs next_offset.
 func mcpForumFit(base int, items []json.RawMessage, offset, total, bound int) int {
+	total = max(total, offset+len(items))
 	size := base
 	fit := 0
 	for index, item := range items {
