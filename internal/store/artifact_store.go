@@ -98,6 +98,13 @@ func (m *memory) CreateArtifact(ctx context.Context, artifact core.Artifact, con
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// A bound claim act writes its artifact only for the order it was
+	// judged for (component-mcp-protocol v48 invariant 8).
+	if _, bound := ClaimBindingFromContext(ctx); bound {
+		if err := m.claimBindingRefusalLocked(ctx, artifact.TaskID, ""); err != nil {
+			return core.Artifact{}, err
+		}
+	}
 	return m.createArtifactLocked(ctx, artifact, content)
 }
 

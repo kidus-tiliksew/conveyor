@@ -569,9 +569,35 @@ func (s *Store) AppendEvent(ctx context.Context, event core.Event) error {
 			return fmt.Errorf("job %s does not belong to task %s in workspace %s", event.JobID, event.TaskID, workspace(ctx))
 		}
 	}
-	return s.inTx(ctx, func(_ pgx.Tx, q *db.Queries) error {
+	return s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := claimBindingRefusalTx(ctx, tx, event.TaskID, event.JobID); err != nil {
+			return err
+		}
 		return insertEvent(ctx, q, event)
 	})
+}
+
+// claimBindingRefusalTx applies a present claim binding to a write in tx: it
+// takes the write's task-operation lock and then locks the bound order row
+// FOR UPDATE, before the write takes any row lock of its own, and judges it
+// with store.ClaimBindingTargetRefusal against the write's task and job
+// (component-mcp-protocol v48 invariant 8). The task-operation lock comes
+// first, in the order task cancellation and every work-order command use, so
+// a bound write never holds an order row while it waits for a task row
+// (lockTaskOperationTx). A write with no binding does nothing here.
+func claimBindingRefusalTx(ctx context.Context, tx pgx.Tx, taskID, jobID string) error {
+	binding, bound := store.ClaimBindingFromContext(ctx)
+	if !bound {
+		return nil
+	}
+	if err := lockTaskOperationTx(ctx, tx, workspace(ctx), taskID); err != nil {
+		return err
+	}
+	current, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), binding.WorkOrderID))
+	if err != nil {
+		return notFound(err, "work order %s", binding.WorkOrderID)
+	}
+	return store.ClaimBindingTargetRefusal(ctx, binding, current, taskID, jobID)
 }
 
 func (s *Store) ListEvents(ctx context.Context, taskID string) ([]core.Event, error) {
@@ -986,6 +1012,23 @@ func (s *Store) UpsertTranscript(ctx context.Context, transcript core.Transcript
 		job, err := q.GetJob(ctx, db.GetJobParams{ID: transcript.JobID, WorkspaceID: workspace(ctx)})
 		if err != nil {
 			return notFound(err, "job %s", transcript.JobID)
+		}
+		// A claim-bound upload is judged against the order row locked here,
+		// before the pointer write and its event (component-mcp-protocol v48
+		// invariant 8).
+		if claim, bound := store.ClaimBindingFromContext(ctx); bound {
+			// The task-operation lock comes before the order row lock, as
+			// in claimBindingRefusalTx.
+			if err := lockTaskOperationTx(ctx, tx, workspace(ctx), job.TaskID); err != nil {
+				return err
+			}
+			current, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), claim.WorkOrderID))
+			if err != nil {
+				return notFound(err, "work order %s", claim.WorkOrderID)
+			}
+			if err := store.TranscriptClaimRefusal(ctx, claim, job.ID, current, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		if _, err := q.UpsertTranscript(ctx, db.UpsertTranscriptParams{
 			JobID: transcript.JobID, Uri: transcript.URI,

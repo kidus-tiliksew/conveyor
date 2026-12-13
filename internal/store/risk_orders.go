@@ -717,6 +717,12 @@ func (m *memory) CompleteRiskOrderCommand(ctx context.Context, lease taskops.Tas
 	// raise commits in between (component-risk-review invariant 12).
 	RiskCompletionRead(ctx, order.ID, order.State)
 	ratings := m.riskRatingsLocked(ctx, task)
+	// The rating, and its replay, are judged against the risk order read
+	// under the mutex: a session and a claimant do not establish claim
+	// attribution (component-mcp-protocol v48 invariant 8).
+	if err := ClaimCommandRefusal(ctx, order); err != nil {
+		return core.RiskRating{}, err
+	}
 	rating, created, err := PrepareRiskOrderCompletion(task, ratings, risk, request, now)
 	if err != nil || !created {
 		return rating, err

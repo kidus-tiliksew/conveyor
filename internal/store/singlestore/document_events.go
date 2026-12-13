@@ -545,7 +545,7 @@ func reviewDiagnosticKey(diagnostics []store.ReviewVerdictDiagnostic) string {
 
 func (s *Store) AppendEvent(ctx context.Context, e core.Event) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "AppendEvent")
-	return s.documentTx(ctx, func(tx *sql.Tx) error {
+	write := func(tx *sql.Tx) error {
 		if e.JobID != "" {
 			var taskID string
 			if err := documentRow(ctx, tx, `SELECT task_id FROM jobs WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), e.JobID).Scan(&taskID); err != nil || taskID != e.TaskID {
@@ -553,7 +553,19 @@ func (s *Store) AppendEvent(ctx context.Context, e core.Event) error {
 			}
 		}
 		return insertEvent(ctx, tx, e)
-	})
+	}
+	if _, bound := store.ClaimBindingFromContext(ctx); bound {
+		// A bound claim act records its event only for the order it was
+		// judged for, checked under the task lock (component-mcp-protocol
+		// v48 invariant 8).
+		return s.taskTx(ctx, e.TaskID, func(tx *sql.Tx) error {
+			if err := claimBindingRefusalTx(ctx, tx, e.TaskID, e.JobID); err != nil {
+				return err
+			}
+			return write(tx)
+		})
+	}
+	return s.documentTx(ctx, write)
 }
 func (s *Store) ListEvents(ctx context.Context, id string) ([]core.Event, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ListEvents")

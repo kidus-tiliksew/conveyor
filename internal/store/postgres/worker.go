@@ -58,8 +58,22 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	}
 	now := time.Now().UTC()
 	expires := now.Add(lease)
+	// A Companion caller never renews an order that stores no Companion
+	// attribution, so it never takes the companion_id IS NULL path below; a
+	// Companion claim is judged against its caller in the locked path
+	// (component-mcp-protocol v48 invariant 8).
+	if store.ActorFromContext(ctx).Role == core.ActorCompanion && current.CompanionID == "" {
+		return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized
+	}
+	// A bound Companion renewal never reaches the personal UPDATE, even when
+	// its first read found a terminal row: that row goes straight to the
+	// acknowledgement below (component-mcp-protocol v48 invariant 8).
+	_, bound := store.ClaimBindingFromContext(ctx)
+	boundCompanion := bound && store.ActorFromContext(ctx).Role == core.ActorCompanion
 	var order core.WorkOrder
-	if current.CompanionID != "" && current.State == core.WorkOrderClaimed {
+	if boundCompanion && current.State != core.WorkOrderClaimed {
+		err = pgx.ErrNoRows
+	} else if current.CompanionID != "" && current.State == core.WorkOrderClaimed {
 		// A Companion claim's lease is extended only after the stored claim
 		// attribution is admitted again in the same transaction
 		// (component-companions invariants 2 and 3). A submitted or completed
@@ -94,6 +108,12 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 			}
 		}
 		if getErr == nil && current.WorkerID == claim.WorkerID && current.ClaimantID == claim.ClaimantID && current.SessionID == claim.SessionID && (current.State == core.WorkOrderSubmitted || current.State == core.WorkOrderCompleted) {
+			if refusal := store.ClaimCommandRefusal(ctx, current); refusal != nil {
+				return core.WorkOrder{}, refusal
+			}
+			if bound {
+				return s.boundRenewalAcknowledgement(ctx, workOrderID, claim)
+			}
 			return s.GetWorkOrder(ctx, workOrderID)
 		}
 		if getErr == nil && current.State == core.WorkOrderQueued && current.WorkerID == "" && current.ClaimantID == "" && current.SessionID == "" &&
@@ -131,8 +151,55 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	_ = s.AppendEvent(ctx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.lease_renewed", Payload: core.JSONPayload(map[string]any{"attempt_id": order.AttemptID, "lease_expires_at": order.LeaseExpiresAt})})
+	// The lease event is a separate write: a bound renewal passes its binding,
+	// and a claim refusal there is not dropped.
+	if eventErr := s.AppendEvent(ctx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.lease_renewed", Payload: core.JSONPayload(map[string]any{"attempt_id": order.AttemptID, "lease_expires_at": order.LeaseExpiresAt})}); errors.Is(eventErr, store.ErrWorkOrderClaimUnauthorized) {
+		return core.WorkOrder{}, eventErr
+	}
 	return order, nil
+}
+
+// boundRenewalAcknowledgement returns the full order of a bound renewal's
+// submitted or completed acknowledgement only after judging that row itself
+// (component-mcp-protocol v48 invariant 8). Every read runs on the
+// transaction's own connection, so the acknowledgement never waits for a
+// second pool connection: it locks the snapshot-free row FOR UPDATE and
+// checks its session, claimant, worker, terminal state, and caller before it
+// reads any snapshot, then reads the full order and its assignee in the same
+// transaction and checks the returned row again before it answers.
+func (s *Store) boundRenewalAcknowledgement(ctx context.Context, workOrderID string, claim core.WorkOrderClaimIdentity) (core.WorkOrder, error) {
+	check := func(order core.WorkOrder) error {
+		if order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID || order.SessionID != claim.SessionID ||
+			(order.State != core.WorkOrderSubmitted && order.State != core.WorkOrderCompleted) {
+			return store.ErrWorkOrderClaimLost
+		}
+		return store.ClaimCommandRefusal(ctx, order)
+	}
+	var full core.WorkOrder
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		locked, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), workOrderID))
+		if err != nil {
+			return notFound(err, "work order %s", workOrderID)
+		}
+		if err = check(locked); err != nil {
+			return err
+		}
+		full, err = scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2", workspace(ctx), workOrderID))
+		if err != nil {
+			return notFound(err, "work order %s", workOrderID)
+		}
+		full = store.ProjectWorkOrderAt(full, time.Now().UTC())
+		items := []core.WorkOrder{full}
+		if err = hydrateWorkOrderAssigneesWith(ctx, tx, items); err != nil {
+			return err
+		}
+		full = items[0]
+		return check(full)
+	})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	return full, nil
 }
 
 func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops.TaskLease, workOrderID string, claim core.WorkOrderClaimIdentity, release core.WorkOrderRelease) (core.WorkOrder, error) {
@@ -198,6 +265,11 @@ func (s *Store) ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops
 	}
 	if current.WorkerID != claim.WorkerID || current.ClaimantID != claim.ClaimantID {
 		return core.WorkOrder{}, store.ErrWorkOrderClaimUnauthorized
+	}
+	// The caller is judged against the row locked FOR UPDATE above
+	// (component-mcp-protocol v48 invariant 8).
+	if err := store.ClaimCommandRefusal(ctx, current); err != nil {
+		return core.WorkOrder{}, err
 	}
 	queueTimeout := current.QueueDeadline.Sub(current.QueueEnteredAt)
 	if queueTimeout <= 0 {
@@ -340,6 +412,11 @@ func (s *Store) RequestPlanRevisionCommand(ctx context.Context, taskLease taskop
 	}
 	if current.WorkerID != claim.WorkerID || current.ClaimantID != claim.ClaimantID {
 		return store.PlanRevisionRequestResult{}, store.ErrWorkOrderClaimUnauthorized
+	}
+	// The caller is judged against the locked row (component-mcp-protocol
+	// v48 invariant 8).
+	if err := store.ClaimCommandRefusal(ctx, current); err != nil {
+		return store.PlanRevisionRequestResult{}, err
 	}
 	if current.Stage != core.StageImplement {
 		return store.PlanRevisionRequestResult{}, fmt.Errorf("request_plan_revision requires an implement-stage work order")
@@ -543,6 +620,12 @@ func renewCompanionClaimInTx(ctx context.Context, tx pgx.Tx, current core.WorkOr
 	}
 	if locked.State != core.WorkOrderClaimed || locked.CompanionID == "" || locked.CompanionID != current.CompanionID || locked.SessionID != claim.SessionID {
 		return core.WorkOrder{}, pgx.ErrNoRows
+	}
+	// The caller is judged against the locked row, not the earlier read, so
+	// another connection of the same owner, or a person, never renews this
+	// claim (component-mcp-protocol v48 invariant 8).
+	if err := store.ClaimCommandRefusal(ctx, locked); err != nil {
+		return core.WorkOrder{}, err
 	}
 	if locked.OwnerUserID != current.OwnerUserID {
 		// The owner rows locked above are the snapshot's; the order now

@@ -36,15 +36,16 @@ func (s *Service) RenewClaimWithLease(ctx context.Context, claim core.WorkOrderC
 	// The task lookup reads no authority snapshot, so a refused renewal
 	// decodes none; a missing order answers not found as GetWorkOrder did
 	// (component-work-orders invariant 23).
-	order, err := s.Store.GetWorkOrderWithoutSnapshots(ctx, id)
+	// The renewal reads through the shared claim read, snapshot-free, and
+	// renews with the bound context, so the store judges the caller on the
+	// row it renews or acknowledges and on its lease event
+	// (component-mcp-protocol v48 invariant 8).
+	order, bound, err := s.claimBoundOrder(ctx, id, sessionID, claimRenewal(claim))
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	if err = companionRenewalAdmission(ctx, order); err != nil {
-		return core.WorkOrder{}, err
-	}
-	renewed, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdRenew, func(taskLease taskops.TaskLease) (core.WorkOrder, error) {
-		return s.Store.RenewWorkerClaimCommand(ctx, taskLease, id, claim, lease)
+	renewed, err := taskops.ExecuteWorkOrder(bound, s.Store, order.TaskID, core.WorkOrderCmdRenew, func(taskLease taskops.TaskLease) (core.WorkOrder, error) {
+		return s.Store.RenewWorkerClaimCommand(bound, taskLease, id, claim, lease)
 	})
 	if err != nil {
 		return core.WorkOrder{}, err
@@ -105,7 +106,11 @@ func (s *Service) ReleaseClaim(ctx context.Context, claim core.WorkOrderClaimIde
 	if release.AutomaticRetryLimit <= 0 {
 		release.AutomaticRetryLimit = DefaultReleaseRetryLimit
 	}
-	current, err := s.Store.GetWorkOrder(ctx, id)
+	// The release names the order through the shared claim read; the store
+	// judges the caller on the row it releases, and checkpoint and
+	// cancellation answers stay errors (component-mcp-protocol v48
+	// invariant 8).
+	current, _, err := s.claimBoundOrder(ctx, id, release.SessionID, claimCommand(claim))
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -286,7 +291,10 @@ func (s *Service) RequestPlanRevisionClaim(ctx context.Context, claim core.WorkO
 	if rationale == "" {
 		return store.PlanRevisionRequestResult{}, fmt.Errorf("rationale is required")
 	}
-	current, err := s.Store.GetWorkOrder(ctx, id)
+	// The request names the order through the shared claim read; the store
+	// admits only the claimed order and judges the caller on it
+	// (component-mcp-protocol v48 invariant 8).
+	current, _, err := s.claimBoundOrder(ctx, id, sessionID, claimCommand(claim))
 	if err != nil {
 		return store.PlanRevisionRequestResult{}, err
 	}
@@ -357,4 +365,21 @@ func providerUsageLimit(detail string) bool {
 		}
 	}
 	return false
+}
+
+// claimRenewal is the renewal's shared read: snapshot-free, judged by the
+// Companion renewal admission, and bound to the caller's own claimant. It
+// imposes no live-only gate, so a submitted or completed order still gets
+// its acknowledgement.
+func claimRenewal(claim core.WorkOrderClaimIdentity) claimMode {
+	return claimMode{snapshotFree: true, claimant: claim.ClaimantID, check: func(ctx context.Context, order core.WorkOrder, _, _ string) error {
+		return companionRenewalAdmission(ctx, order)
+	}}
+}
+
+// claimCommand is the shared read of release and plan revision: the store
+// command judges the row it locks, so the read adds no gate of its own and
+// binds the caller's own claimant.
+func claimCommand(claim core.WorkOrderClaimIdentity) claimMode {
+	return claimMode{claimant: claim.ClaimantID}
 }

@@ -1898,3 +1898,36 @@ func TestVerificationEvidenceBindingRefusals(t *testing.T) {
 		t.Fatalf("exact envelope: %v", err)
 	}
 }
+
+// TestVerificationRefusesCompanionAttributedClaim proves that no
+// verification claim check admits a claim that stores a Companion
+// attribution: the owning person, who shares the claim's run:<owner>
+// claimant and knows its session and client token, is refused on the live
+// claim, and the Companion itself is refused by its tool set
+// (component-mcp-protocol v48 invariants 8 and 43).
+func TestVerificationRefusesCompanionAttributedClaim(t *testing.T) {
+	h := newMCPForumHarness(t)
+	record, verifier := h.createCompanion(h.operator(), "alpha", `{"name":"Verifier","capabilities":["claim_work"],"allowed_stages":["verify"]}`)
+	order := h.queuedOrder(core.StageVerify, "")
+	owner := h.users[core.WorkspaceRoleOperator]
+	claimed, err := storetest.For(h.st).ClaimWorkOrder(store.WithWorkspace(h.system, "alpha"), order.ID, core.WorkOrderClaim{
+		ClaimantID: core.TaskRunClaimantID(owner), OwnerUserID: owner, CompanionID: record["id"].(string),
+		SessionID: "verify-session", ClientToken: "verify-token", Lease: time.Hour, ExecutionTimeout: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.CompanionID != record["id"] {
+		t.Fatalf("claim attribution = %q", claimed.CompanionID)
+	}
+	args := map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": "verify-session", "client_token": "verify-token", "request_key": "prepare"}
+	request := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+	request = request.WithContext(withCredentialActor(request.Context(), core.AuthenticatedCredential{ID: "owner-pat", OwnerUserID: owner, Kind: core.CredentialUser, Scope: core.CredentialScopeUser}))
+	if _, err := h.server.callMCPTool(request, "prepare_verification", args); err == nil || !strings.Contains(err.Error(), "verification access refused") {
+		t.Fatalf("owner on a Companion's verify claim = %v", err)
+	}
+	h.mcpRefused(verifier, "prepare_verification", args, errMCPCompanionToolRefused.Error())
+	if got := h.order(order.ID); got.State != core.WorkOrderClaimed || got.SessionID != "verify-session" {
+		t.Fatalf("the refused calls changed the order: %+v", got)
+	}
+}

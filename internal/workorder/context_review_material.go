@@ -66,7 +66,7 @@ type ReviewMaterialPage struct {
 // lease, or order (component-work-orders invariant 68;
 // req-review-gates-evidence AC-13.3, AC-13.4, AC-13.5).
 func (s *Service) ReadReviewMaterial(ctx context.Context, id, session string, req ReviewMaterialRequest) (ReviewMaterialPage, error) {
-	order, err := s.authorizedSession(ctx, id, session, false)
+	order, err := s.authorized(ctx, id, session)
 	if err != nil {
 		return ReviewMaterialPage{}, err
 	}
@@ -153,7 +153,7 @@ func (s *Service) ReadReviewMaterial(ctx context.Context, id, session string, re
 	// deadline. A release, expiry, cancellation, replacement claim, or submit
 	// during the read returns no text (component-work-orders invariant 68;
 	// req-review-gates-evidence AC-13.5).
-	latest, authErr := s.authorizedSession(ctx, id, session, false)
+	latest, authErr := s.authorized(ctx, id, session)
 	if authErr != nil || latest.AttemptID != order.AttemptID || (!latest.ExecutionDeadline.IsZero() && !latest.ExecutionDeadline.After(time.Now())) {
 		return ReviewMaterialPage{}, store.ErrWorkOrderClaimUnauthorized
 	}

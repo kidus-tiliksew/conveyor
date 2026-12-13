@@ -62,7 +62,10 @@ func TestCompanionCapabilityCeilingAcrossRoutes(t *testing.T) {
 	checked := 0
 	for _, route := range routes {
 		method, pattern, _ := strings.Cut(route, " ")
-		if slices.Contains(companionAdmittedRoutes, route) || companionPublicRoutes.MatchString(route) || method == http.MethodOptions || method == http.MethodConnect || method == http.MethodTrace {
+		// /mcp admits a Companion connection token on every method
+		// (component-mcp-protocol v48 invariant 4), so the token reaches it;
+		// its tool set is held by the MCP tests (mcp_companion_auth_test.go).
+		if slices.Contains(companionAdmittedRoutes, route) || pattern == "/mcp" || companionPublicRoutes.MatchString(route) || method == http.MethodOptions || method == http.MethodConnect || method == http.MethodTrace {
 			continue
 		}
 		path := params.ReplaceAllStringFunc(pattern, func(param string) string {

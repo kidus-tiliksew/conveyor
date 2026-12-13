@@ -808,20 +808,23 @@ func (s *Service) retryReviewRound(ctx context.Context, taskID, requestID, reaso
 }
 
 func (s *Service) Get(ctx context.Context, id, session string) (Context, error) {
-	order, err := s.authorizedForObservation(ctx, id, session)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimObserved)
 	if err != nil {
 		return Context{}, err
 	}
 	if order.State != core.WorkOrderClaimed {
 		return s.contextForOrder(ctx, order)
 	}
-	return s.contextForClaimedOrder(ctx, order)
+	return s.contextForClaimedOrder(ctx, bound, order)
 }
 
 // contextForClaimedOrder treats the time spent assembling get_work_order as
 // activity by the exact current claim. Renewal stops before the response is
 // returned and never extends the fixed execution deadline.
-func (s *Service) contextForClaimedOrder(ctx context.Context, order core.WorkOrder) (result Context, err error) {
+//
+// bound is the context claimBoundOrder bound to order's claim; only the
+// renewals use it, so assembly writes stay unbound factory work.
+func (s *Service) contextForClaimedOrder(ctx, bound context.Context, order core.WorkOrder) (result Context, err error) {
 	started := time.Now()
 	defer func() {
 		outcome := "completed"
@@ -845,9 +848,14 @@ func (s *Service) contextForClaimedOrder(ctx context.Context, order core.WorkOrd
 	defer cancel()
 
 	claim := core.WorkOrderClaimIdentity{ClaimantID: order.ClaimantID, SessionID: order.SessionID}
+	// The assembly renewals carry the claim binding, so each is judged on the
+	// row it renews and on its lease event (component-mcp-protocol v48
+	// invariant 8).
+	binding, _ := store.ClaimBindingFromContext(bound)
+	renewCtx := store.WithClaimBinding(assemblyCtx, binding)
 	renew := func() error {
-		_, renewErr := taskops.ExecuteWorkOrder(assemblyCtx, s.Store, order.TaskID, core.WorkOrderCmdRenew, func(lease taskops.TaskLease) (core.WorkOrder, error) {
-			return s.Store.RenewWorkerClaimCommand(assemblyCtx, lease, order.ID, claim, remaining)
+		_, renewErr := taskops.ExecuteWorkOrder(renewCtx, s.Store, order.TaskID, core.WorkOrderCmdRenew, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			return s.Store.RenewWorkerClaimCommand(renewCtx, lease, order.ID, claim, remaining)
 		})
 		return renewErr
 	}
@@ -1581,7 +1589,7 @@ func artifactReferences(workOrderID string, artifacts []core.Artifact) []Artifac
 const maxProgressBytes = 4000
 
 func (s *Service) Progress(ctx context.Context, id, session, message string) (core.WorkOrder, error) {
-	order, err := s.authorizedForObservation(ctx, id, session)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -1600,7 +1608,10 @@ func (s *Service) Progress(ctx context.Context, id, session, message string) (co
 	if len(order.Progress) > maxProgressBytes {
 		order.Progress = order.Progress[:maxProgressBytes]
 	}
-	if err = guardedUpdateWorkOrder(ctx, s.Store, order, taskops.WorkOrderMetadataCommand); err != nil {
+	// The update and its event carry the claim binding, so each store write
+	// judges the caller on the row it locks, in the submitted state too
+	// (component-mcp-protocol v48 invariant 8).
+	if err = guardedUpdateWorkOrder(bound, s.Store, order, taskops.WorkOrderMetadataCommand); err != nil {
 		return core.WorkOrder{}, err
 	}
 	payload := map[string]any{"work_order_id": order.ID, "message": order.Progress}
@@ -1609,7 +1620,7 @@ func (s *Service) Progress(ctx context.Context, id, session, message string) (co
 	if stats.Total() > 0 {
 		payload["redactions"] = stats
 	}
-	err = s.Store.AppendEvent(ctx, core.Event{
+	err = s.Store.AppendEvent(bound, core.Event{
 		TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.progress_reported",
 		Payload: core.JSONPayload(payload),
 	})
@@ -1628,7 +1639,7 @@ func (s *Service) UsageWithRateLimit(ctx context.Context, id, session string, to
 // cost: the order and job keep any historical cost unchanged, and new events
 // omit it (req-usage-telemetry REQ-2; DEC-1).
 func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, tokensIn, tokensOut int64, rateLimit *core.RateLimitStatus) (core.WorkOrder, error) {
-	order, err := s.authorizedForObservation(ctx, id, session)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -1657,16 +1668,21 @@ func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, to
 		order.RateLimit = &status
 		order.RateLimitObservedAt = time.Now().UTC()
 	}
-	if err = guardedUpdateWorkOrder(ctx, s.Store, order, taskops.WorkOrderMetadataCommand); err != nil {
+	// The update, the job's tokens, and the event carry the claim binding
+	// (component-mcp-protocol v48 invariant 8). The job write stays best
+	// effort except for a claim refusal, which is returned.
+	if err = guardedUpdateWorkOrder(bound, s.Store, order, taskops.WorkOrderMetadataCommand); err != nil {
 		return core.WorkOrder{}, err
 	}
 	job, ok, _ := s.Store.GetLatestJob(ctx, order.TaskID)
 	if ok && job.ID == order.JobID {
 		job.TokensIn = tokensIn
 		job.TokensOut = tokensOut
-		_ = s.Store.UpdateJob(ctx, job)
+		if jobErr := s.Store.UpdateJob(bound, job); errors.Is(jobErr, store.ErrWorkOrderClaimUnauthorized) {
+			return core.WorkOrder{}, jobErr
+		}
 	}
-	if err = s.Store.AppendEvent(ctx, core.Event{
+	if err = s.Store.AppendEvent(bound, core.Event{
 		TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.usage_reported",
 		Payload: core.JSONPayload(map[string]any{
 			"work_order_id": order.ID, "tokens_in": tokensIn, "tokens_out": tokensOut,
@@ -1679,7 +1695,7 @@ func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, to
 }
 
 func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript string) (core.Artifact, error) {
-	order, err := s.authorizedForObservation(ctx, id, session)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
 	if err != nil {
 		return core.Artifact{}, err
 	}
@@ -1693,15 +1709,26 @@ func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript 
 	content := []byte(clean)
 	sum := sha256.Sum256(content)
 	artifactID := fmt.Sprintf("%x", sum)
-	task, _ := s.Store.GetTask(ctx, order.TaskID)
-	artifact, err := s.Store.CreateArtifact(ctx, core.Artifact{ID: artifactID, Workspace: task.Workspace, Name: order.ID + "-self-reported-transcript.txt", ContentType: "text/plain", SizeBytes: int64(len(content)), Role: core.ArtifactRoleGeneratedAudit, TaskID: task.ID}, content)
+	// A task lookup failure is returned as it is: the bound artifact write
+	// would otherwise judge an empty task and answer a claim refusal to the
+	// caller that still holds the claim.
+	task, err := s.Store.GetTask(ctx, order.TaskID)
 	if err != nil {
 		return core.Artifact{}, err
 	}
-	if err = s.Store.UpsertTranscript(ctx, core.Transcript{JobID: order.JobID, URI: "artifact://" + artifact.ID, RedactionStats: stats, CreatedAt: time.Now().UTC()}); err != nil {
+	// The artifact, the transcript pointer, and the event each carry the
+	// claim binding, so a caller that lost the claim after this check writes
+	// none of them (component-mcp-protocol v48 invariant 8).
+	artifact, err := s.Store.CreateArtifact(bound, core.Artifact{ID: artifactID, Workspace: task.Workspace, Name: order.ID + "-self-reported-transcript.txt", ContentType: "text/plain", SizeBytes: int64(len(content)), Role: core.ArtifactRoleGeneratedAudit, TaskID: task.ID}, content)
+	if err != nil {
 		return core.Artifact{}, err
 	}
-	_ = s.Store.AppendEvent(ctx, core.Event{TaskID: task.ID, JobID: order.JobID, Kind: "transcript.self_reported", Payload: core.JSONPayload(map[string]any{"artifact_id": artifact.ID, "self_reported": true})})
+	if err = s.Store.UpsertTranscript(bound, core.Transcript{JobID: order.JobID, URI: "artifact://" + artifact.ID, RedactionStats: stats, CreatedAt: time.Now().UTC()}); err != nil {
+		return core.Artifact{}, err
+	}
+	if eventErr := s.Store.AppendEvent(bound, core.Event{TaskID: task.ID, JobID: order.JobID, Kind: "transcript.self_reported", Payload: core.JSONPayload(map[string]any{"artifact_id": artifact.ID, "self_reported": true})}); errors.Is(eventErr, store.ErrWorkOrderClaimUnauthorized) {
+		return core.Artifact{}, eventErr
+	}
 	return artifact, nil
 }
 
@@ -1845,8 +1872,28 @@ func (s *Service) AwaitReview(ctx context.Context, id, session string, wait time
 	// (feature-quiet-idle-runtime, Peers; req-quiet-idle-runtime AC-1.3).
 	subscription := s.changeHub().SubscribeTask(workspace, order.TaskID)
 	defer subscription.Close()
+	// Before either answer leaves, the order is read afresh and the caller
+	// judged again (component-mcp-protocol v48 invariant 8): a holder change
+	// during the wait refuses this caller, and a new attempt of the same
+	// authorized holder discards the stale answer and evaluates again within
+	// the original time limit.
+	current := func() (core.WorkOrder, bool, error) {
+		latest, _, recheckErr := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
+		if recheckErr != nil {
+			return core.WorkOrder{}, false, recheckErr
+		}
+		return latest, latest.AttemptID == order.AttemptID, nil
+	}
 	for {
 		if result, resultErr := s.latestReviewResult(ctx, order.TaskID, order.UpdatedAt); resultErr == nil {
+			latest, same, recheckErr := current()
+			if recheckErr != nil {
+				return nil, recheckErr
+			}
+			if !same {
+				order = latest
+				continue
+			}
 			return result, nil
 		} else if resultErr.Error() != "review pending" {
 			return nil, resultErr
@@ -1855,7 +1902,37 @@ func (s *Service) AwaitReview(ctx context.Context, id, session string, wait time
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-deadline.C:
-			return s.pendingReviewProgress(ctx, order.TaskID)
+			progress, progressErr := s.pendingReviewProgress(ctx, order.TaskID)
+			if progressErr != nil {
+				return nil, progressErr
+			}
+			latest, same, recheckErr := current()
+			if recheckErr != nil {
+				return nil, recheckErr
+			}
+			// The time limit is spent: answer for the current attempt, and
+			// judge the caller again after each answer is read, so a holder
+			// change during that read refuses it.
+			for !same {
+				order = latest
+				answer, answerErr := s.latestReviewResult(ctx, order.TaskID, order.UpdatedAt)
+				if answerErr != nil && answerErr.Error() != "review pending" {
+					return nil, answerErr
+				}
+				if answerErr != nil {
+					if answer, answerErr = s.pendingReviewProgress(ctx, order.TaskID); answerErr != nil {
+						return nil, answerErr
+					}
+				}
+				if latest, same, recheckErr = current(); recheckErr != nil {
+					return nil, recheckErr
+				}
+				progress = answer
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+			}
+			return progress, nil
 		case <-subscription.C():
 		}
 	}
@@ -1950,7 +2027,8 @@ func (s *Service) authorizedForAwait(ctx context.Context, id, session string) (c
 }
 
 func (s *Service) authorizedForObservation(ctx context.Context, id, session string) (core.WorkOrder, error) {
-	return s.authorizedSession(ctx, id, session, true)
+	order, _, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
+	return order, err
 }
 
 // ObservableOrder applies get_work_order's observation check (same session,
@@ -1961,43 +2039,134 @@ func (s *Service) ObservableOrder(ctx context.Context, id, session string) (core
 }
 
 func (s *Service) authorized(ctx context.Context, id, session string) (core.WorkOrder, error) {
-	return s.authorizedSession(ctx, id, session, false)
+	order, _, err := s.claimBoundOrder(ctx, id, session, claimClaimed)
+	return order, err
+}
+
+// claimMode is how claimBoundOrder reads and judges the caller's order: the
+// snapshot selection, the row check, and, for the claim commands, the
+// caller's own run:<owner> claimant that the binding names. An ownClaim mode
+// is an "own claim" tool's read: it compares the row's claimant with the
+// caller's credential-derived run:<owner> (WithCallerClaimant) and binds
+// that caller claimant, never the row's.
+type claimMode struct {
+	snapshotFree bool
+	ownClaim     bool
+	claimant     string
+	check        func(ctx context.Context, order core.WorkOrder, id, session string) error
+}
+
+var (
+	// claimClaimed admits only a claimed order with a live lease.
+	claimClaimed = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		return authorizedSession(ctx, order, id, session, false)
+	}}
+	// claimOwnObserved also admits the submitted order its own session and
+	// claimant hold.
+	claimOwnObserved = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		return authorizedSession(ctx, order, id, session, true)
+	}}
+	// claimObserved is get_work_order's observation rule: it compares the
+	// session on a claimed or submitted order, and the claim attribution,
+	// but not the claimant (component-mcp-protocol v48 invariant 8).
+	claimObserved = claimMode{check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		return authorizedSession(ctx, order, id, session, true)
+	}}
+)
+
+type callerClaimantKey struct{}
+
+// WithCallerClaimant names the caller's credential-derived run:<owner>
+// claimant for the own-claim reads that follow: a person's credential owner,
+// or a Companion connection's owning operator (component-mcp-protocol v48
+// invariant 8; component-work-orders invariant 9). A read with no named
+// claimant keeps its old behavior.
+func WithCallerClaimant(ctx context.Context, claimant string) context.Context {
+	return context.WithValue(ctx, callerClaimantKey{}, claimant)
+}
+
+func callerClaimant(ctx context.Context) (string, bool) {
+	claimant, ok := ctx.Value(callerClaimantKey{}).(string)
+	return claimant, ok && claimant != ""
+}
+
+// claimBoundOrder is the single Service read of the caller's order for the
+// claim tools (component-mcp-protocol v48 invariant 8). It reads the order
+// once, judges that row under mode, and returns the checked order and a
+// context bound to its claim (store.WithClaimBinding), so each store write
+// or replay read made with that context judges the caller again on the row
+// it locks. A later read never replaces the checked order.
+func (s *Service) claimBoundOrder(ctx context.Context, id, session string, mode claimMode) (core.WorkOrder, context.Context, error) {
+	read := s.Store.GetWorkOrder
+	if mode.snapshotFree {
+		read = s.Store.GetWorkOrderWithoutSnapshots
+	}
+	order, err := read(ctx, id)
+	if err != nil {
+		return core.WorkOrder{}, ctx, err
+	}
+	// An own-claim read compares the row's claimant with the caller's, a
+	// value the row cannot supply, before any other check of a row that
+	// holds the caller's session, so a different person's claim under the
+	// same session never answers (component-mcp-protocol v48 invariant 8).
+	expected, known := callerClaimant(ctx)
+	if mode.ownClaim && known && session != "" && order.SessionID == session && order.ClaimantID != expected {
+		return core.WorkOrder{}, ctx, store.ErrWorkOrderClaimUnauthorized
+	}
+	if mode.check != nil {
+		if err = mode.check(ctx, order, id, session); err != nil {
+			return core.WorkOrder{}, ctx, err
+		}
+	}
+	claimant := order.ClaimantID
+	if mode.claimant != "" {
+		claimant = mode.claimant
+	} else if mode.ownClaim && known {
+		claimant = expected
+	}
+	return order, store.WithClaimBinding(ctx, store.ClaimBinding{WorkOrderID: order.ID, SessionID: session, ClaimantID: claimant}), nil
 }
 
 // authorizedSession keeps same-session admission separate from lifecycle
 // legality. Submitted orders remain observable by their owning session without
 // a live lease, while lifecycle mutations retain claimed-only admission
-// (component-work-orders).
-func (s *Service) authorizedSession(ctx context.Context, id, session string, allowSubmitted bool) (core.WorkOrder, error) {
-	order, err := s.Store.GetWorkOrder(ctx, id)
-	if err != nil {
-		return core.WorkOrder{}, err
-	}
+// (component-work-orders). It validates the row claimBoundOrder read and
+// reads nothing itself.
+func authorizedSession(ctx context.Context, order core.WorkOrder, id, session string, allowSubmitted bool) error {
 	if order.State == core.WorkOrderTimedOut {
-		return core.WorkOrder{}, store.ErrWorkOrderTimedOut
+		return store.ErrWorkOrderTimedOut
 	}
 	if order.State == core.WorkOrderStale {
-		return core.WorkOrder{}, store.ErrWorkOrderStale
+		return store.ErrWorkOrderStale
 	}
 	if order.State == core.WorkOrderCancelled {
-		return core.WorkOrder{}, store.ErrWorkOrderCancelled
+		return store.ErrWorkOrderCancelled
 	}
 	if allowSubmitted && order.State == core.WorkOrderSubmitted {
 		if session == "" || order.SessionID != session {
-			return core.WorkOrder{}, store.Refusef("work order %s belongs to another session", id)
+			return store.Refusef("work order %s belongs to another session", id)
 		}
-		return order, nil
+		// The caller is judged against this read, the one the contract is
+		// built from (component-mcp-protocol v48 invariant 8).
+		return store.ClaimCallerRefusal(ctx, order)
 	}
 	if order.State != core.WorkOrderClaimed {
-		return core.WorkOrder{}, store.Refusef("work order %s is not claimed", id)
+		return store.Refusef("work order %s is not claimed", id)
 	}
 	if session == "" || order.SessionID != session {
-		return core.WorkOrder{}, store.Refusef("work order %s is claimed by another session", id)
+		return store.Refusef("work order %s is claimed by another session", id)
+	}
+	// The caller is judged against this read, the one the contract is built
+	// from and renewed, so a person never uses a Companion's claim, a
+	// Companion never uses a person's, and one connection never uses
+	// another's (component-mcp-protocol v48 invariant 8).
+	if err := store.ClaimCallerRefusal(ctx, order); err != nil {
+		return err
 	}
 	if !order.LeaseExpiresAt.After(time.Now()) {
-		return core.WorkOrder{}, store.Refusef("work order lease expired")
+		return store.Refusef("work order lease expired")
 	}
-	return order, nil
+	return nil
 }
 
 func (s *Service) latestReviewResult(ctx context.Context, taskID string, after time.Time) (map[string]any, error) {
@@ -2023,7 +2192,7 @@ func (s *Service) latestReviewResult(ctx context.Context, taskID string, after t
 }
 
 func (s *Service) SubmitVerdict(ctx context.Context, id, session string, review pipeline.Review) (map[string]any, error) {
-	order, err := s.authorized(ctx, id, session)
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimClaimed)
 	if err != nil {
 		return nil, err
 	}
@@ -2081,7 +2250,17 @@ func (s *Service) SubmitVerdict(ctx context.Context, id, session string, review 
 		return nil, fmt.Errorf("review job unavailable")
 	}
 	freshness := s.refreshContext(ctx, order, "", "context.verdict_refresh_observed")
-	if err = s.Dispatcher.ApplyExternalReviewPinned(ctx, task, job, validated, order.ID, session, order.Model, order.ServedRequirementSnapshot, order.GovernanceSnapshot, true); err != nil {
+	// The decision command judges the caller's credential-derived claimant,
+	// session, and connection on the review order it locks, before its
+	// acceptance and its replay (component-mcp-protocol v48 invariant 8).
+	// The binding reaches only the claim command: the enqueue, policy status,
+	// and automatic merge that follow the decision are independent factory
+	// actions and stay unbound.
+	decisionCtx := ctx
+	if binding, ok := store.ClaimBindingFromContext(bound); ok {
+		decisionCtx = store.WithClaimCommandBinding(ctx, binding)
+	}
+	if err = s.Dispatcher.ApplyExternalReviewPinned(decisionCtx, task, job, validated, order.ID, session, order.Model, order.ServedRequirementSnapshot, order.GovernanceSnapshot, true); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"context_freshness": freshness, "verdict": validated.Verdict, "task_id": task.ID, "review_round": order.ReviewRound, "review_seat": order.ReviewSeat, "model_enforcement": order.ModelEnforcement}

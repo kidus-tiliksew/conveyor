@@ -84,6 +84,12 @@ func (s *Store) UpdateJob(ctx context.Context, j core.Job) error {
 		return notFound(err, "job %s", j.ID)
 	}
 	return s.taskTx(ctx, id, func(tx *sql.Tx) error {
+		// A bound claim act updates only the job of the order it was judged
+		// for, checked under the task lock (component-mcp-protocol v48
+		// invariant 8).
+		if err := claimBindingRefusalTx(ctx, tx, j.TaskID, j.ID); err != nil {
+			return err
+		}
 		current, err := scanJob(documentRow(ctx, tx, `SELECT `+jobColumns+` FROM jobs WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), j.ID))
 		if err != nil {
 			return notFound(err, "job %s", j.ID)

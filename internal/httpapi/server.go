@@ -676,9 +676,10 @@ func (s *Server) Handler() http.Handler {
 	// All methods route to the handler so non-POST gets a spec-correct 405
 	// (streamable-HTTP clients probe GET for an SSE stream); registering
 	// only Post would let GET fall through to the SPA catch-all as 200 HTML.
-	// /mcp admits a personal access token or an OAuth access token; the
-	// claim-bound delivery routes below keep requireMCPAuth, which admits a
-	// personal access token only (component-mcp-protocol invariant 4).
+	// /mcp admits a personal access token, an OAuth access token, or a
+	// Companion connection token; the claim-bound delivery routes below keep
+	// requireMCPAuth, which admits a personal access token only
+	// (component-mcp-protocol v48 invariant 4).
 	r.With(s.requireMCPEndpointAuth).HandleFunc("/mcp", s.handleMCP)
 	r.With(compressAPIJSON, s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace), s.requireMutationCapability(core.CapabilityOperateGates)).Post("/v1/work-orders/{id}/verification/permissions", s.grantVerificationPermissions)
 	// The operator grant projection is user-only and registered before the

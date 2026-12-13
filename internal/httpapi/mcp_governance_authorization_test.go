@@ -442,6 +442,18 @@ func TestMCPToolCapabilityDecidesEveryRole(t *testing.T) {
 				// This tool refuses an unknown field before anything else.
 				callArgs = map[string]any{"workspace_id": governanceWorkspace, "work_order_id": orderID, "session_id": "capability-session", "part": "diff"}
 			}
+			// The Forum tools judge their arguments before the capability
+			// (component-mcp-protocol v48 invariants 17 and 44), so each gets
+			// valid arguments and reaches the capability refusal.
+			if forumArgs, ok := map[string]map[string]any{
+				"list_subforums":       {"workspace_id": governanceWorkspace},
+				"list_forum_threads":   {"workspace_id": governanceWorkspace},
+				"get_forum_thread":     {"workspace_id": governanceWorkspace, "thread_id": "capability-thread"},
+				"create_forum_thread":  {"workspace_id": governanceWorkspace, "subforum_id": "default-general", "title": "Capability", "body": "Capability body"},
+				"create_forum_comment": {"workspace_id": governanceWorkspace, "thread_id": "capability-thread", "body": "Capability reply"},
+			}[name]; ok {
+				callArgs = forumArgs
+			}
 			text, isErr := f.call(token, name, callArgs)
 			if !isErr || !slices.ContainsFunc(refusals, func(refusal string) bool { return strings.Contains(text, refusal) }) {
 				t.Fatalf("%s without %s (%s): isError=%v text=%q, want a refusal", role, capability, name, isErr, text)

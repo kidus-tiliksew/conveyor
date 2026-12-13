@@ -20,6 +20,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/kidus-tiliksew/conveyor/internal/companions"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -338,13 +339,17 @@ func refuseOAuthBearerOutsideMCP(next http.Handler) http.Handler {
 	})
 }
 
-// requireMCPEndpointAuth admits `/mcp` with a personal access token or an
-// OAuth access token, never a session cookie (component-mcp-protocol
-// invariant 4). An access token goes only to the OAuth verifier, and every
-// other OAuth value is refused without a lookup. The claim-bound delivery
-// routes keep requireMCPAuth, which admits only a personal access token.
-// Live workspace capability stays in the shared MCP tool path, which reads
-// the owner's binding on every call (req-mcp-oauth AC-4.3).
+// requireMCPEndpointAuth admits `/mcp` with a personal access token, an
+// OAuth access token, or a Companion connection token, never a session
+// cookie (component-mcp-protocol v48 invariant 4). An access token goes only
+// to the OAuth verifier, and every other OAuth value is refused without a
+// lookup. A Companion connection token goes only to the Companion verifier,
+// with no fallback to the other verifiers, and a refused one answers the
+// same 401 challenge (req-security-boundaries AC-1.7). The claim-bound
+// delivery routes keep requireMCPAuth, which admits only a personal access
+// token. Live workspace capability stays in the shared MCP tool path, which
+// reads the owner's binding on every call (req-mcp-oauth AC-4.3), or for a
+// Companion the live connection (mcp_companion_auth.go).
 func (s *Server) requireMCPEndpointAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		provider, enabled := s.oauth()
@@ -361,6 +366,14 @@ func (s *Server) requireMCPEndpointAuth(next http.Handler) http.Handler {
 		provided, ok := bearerValue(r.Header.Get("Authorization"))
 		if !ok {
 			challenge()
+			return
+		}
+		if companions.IsToken(provided) {
+			authenticated, admitted := s.authenticateMCPCompanion(w, r, provided, challenge)
+			if !admitted {
+				return
+			}
+			next.ServeHTTP(w, authenticated)
 			return
 		}
 		var credential core.AuthenticatedCredential

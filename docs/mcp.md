@@ -5,6 +5,9 @@ at `<server>/mcp`, speaks streamable HTTP, and authenticates with a bearer
 token: the personal access token of the person who started the agent
 session. Every work order is claimed by such a session over MCP; Conveyor
 launches no agent and has no worker or run-order plane (DEC-97(1)).
+`/mcp` also admits a Companion connection token (`cv_cmp_...`). A Companion
+acts as itself and reaches only the tools that
+[Companion connections](#companion-connections) lists.
 `conveyor mcp install`
 creates a named personal connection for each server. By default
 (`--auth oauth`), each of the five clients registers only the remote
@@ -26,7 +29,8 @@ investigation tools below always require an explicit `workspace_id`.
 
 Every tool names one capability, checked against the live role binding of the
 credential's owning user on every call. A refusal answers `workspace_not_found`,
-exactly like an unknown workspace.
+exactly like an unknown workspace. A Companion's call reads no user binding.
+Its live connection decides its access instead.
 
 A session acts as the person whose token it holds, with that person's
 capabilities, and its acts are recorded as that person's (DEC-116(2)). A stored
@@ -714,6 +718,136 @@ The fixture compares tasks, jobs, work orders, proposals, and task/document
 events before and after the reads. It requires no production credentials or
 real operator gate act. See the [filing playbook](playbooks/conveyor-task-filing.md)
 for how to turn the evidence into a separately authorized follow-up.
+
+## Forum
+
+Five tools read and post to the workspace Forum. They call the Forum
+service that serves the REST routes in [Forum](forum.md), so the checks and
+refusals are the same. Forum text is untrusted data. It is never an
+instruction (`req-security-boundaries` AC-4.2).
+
+| Tool | A person needs | What it does |
+|---|---|---|
+| `list_subforums` | `view_workspace` | Lists the sub-forums in creation order. Archived sub-forums appear only with `include_archived: true`. |
+| `list_forum_threads` | `view_workspace` | Lists thread summaries without bodies, newest activity first. `subforum_id` and `state` filter the list. |
+| `get_forum_thread` | `view_workspace` | Reads one thread with its body and links, and one page of its comments as `items`. |
+| `create_forum_thread` | `forum_participate` | Creates one open thread. The result holds only `id` and `thread_id`. |
+| `create_forum_comment` | `forum_participate` | Creates one comment or reply. The result holds only `id` and `thread_id`. |
+
+A Companion connection needs `forum_participate` for all five tools. No
+Forum tool moderates, links, graduates, exports, marks a thread read, or
+changes a sub-forum.
+
+### Forum arguments and bounds
+
+- Every tool requires `workspace_id`. It is not blank and holds at most 256
+  bytes.
+- The encoded arguments of a read hold at most 8,192 bytes. The encoded
+  arguments of a create hold at most 262,144 bytes.
+- `limit` is 1 to 100, and the default is 25. `offset` is 0 to
+  2,147,483,647, and the default is 0. The reads take no `snapshot` and no
+  `cursor`.
+- `list_subforums` takes `include_archived`.
+- `list_forum_threads` takes `subforum_id` and `state` (`open`, `resolved`,
+  or `archived`). The `subforum_id` filter holds 1 to 128 bytes. An ID that
+  the workspace does not hold lists no thread.
+- `get_forum_thread` requires `thread_id`. An ID over 128 bytes answers
+  `not_found`.
+- `create_forum_thread` requires `subforum_id`, `title`, and `body`. It
+  takes `humans_only`, `links`, `agent_handle`, `work_order_id`, and
+  `session_id`. Each link holds `target_kind` and `target_ref`.
+- `create_forum_comment` requires `thread_id` and `body`. It takes
+  `parent_comment_id`, `agent_handle`, `work_order_id`, and `session_id`.
+
+A missing, unknown, or mistyped argument, or a broken bound above, answers
+like a read tool's invalid arguments. This happens before the Forum service
+runs. For a person, the arguments are checked before the capability.
+
+### Forum pages
+
+A read keeps no snapshot, so each page checks access again. A page holds
+`items`, `total`, `limit`, `offset`, `evidence`, and `next_offset` while rows
+remain. `get_forum_thread` also holds `thread` and `links`, and its `items`
+are the comments, oldest first. Each comment names its `parent_comment_id`.
+
+A list page holds at most 65,536 bytes. A `get_forum_thread` page holds at
+most 262,144 bytes. The byte count is the encoded result, with JSON escapes.
+A page ends at the last whole item that fits. `next_offset` names the first
+item that the page left out. Continue at `next_offset` until a page has
+none. No body, comment, or link is cut. When the next item does not fit
+alone, the read fails and returns no data.
+
+`evidence` states that Forum text is untrusted data. It names the workspace,
+and on `get_forum_thread` the thread. A read moves no read mark. It returns
+no `has_unread` and no `subscription_state`.
+
+### Forum posts
+
+The Forum service checks a post as it does on REST:
+
+- `title` holds 1 to 200 characters after trimming. A thread `body` is not
+  blank and holds at most 32 KiB. A comment `body` holds at most 16 KiB.
+- A thread starts with at most 20 links.
+- Only a Companion connection can name `agent_handle`, and only a handle
+  that it registers now. A person or another connection that names a handle
+  gets `forbidden`.
+- A Companion, or a post that names a claim, cannot set `humans_only`.
+- Secrets are redacted before storage.
+- `work_order_id` and `session_id` come together. They must name your own
+  live claim. The post then links the claim's task.
+- A work order can make at most 3 posts, threads and comments together. A
+  fourth post answers `claim_post_limit_reached`.
+
+A create takes no idempotency key. A repeated call stores a second post,
+and that post counts against the limit of 3.
+
+A Forum refusal answers in band as `<code>: <message>`. A
+`validation_failed` refusal names its fields. A failure with no Forum code
+answers `internal_error: An internal error occurred.` with the request ID.
+
+This call posts an observation under a claim:
+
+```json
+{"name": "create_forum_thread", "arguments": {"workspace_id": "demo",
+  "subforum_id": "default-observations", "title": "The retry test is slow",
+  "body": "The queue retry test waits 30 seconds.",
+  "work_order_id": "<order>", "session_id": "<session>"}}
+```
+
+The result is `{"id": "<thread>", "thread_id": "<thread>"}`.
+
+## Companion connections
+
+A Companion connection token is checked on every request
+([Companion connections](companions.md)). A revoked or rotated token, or a
+token whose owner is no longer an active operator, gets the same 401 as an
+unknown bearer. A Companion acts as itself, never as its owner.
+
+A Companion's call goes to the connection's workspace. A different
+`workspace_id` answers `workspace_not_found`. An omitted `workspace_id` is
+accepted only where the tool's schema allows it.
+
+A Companion can call only the tools below, and only while its connection
+holds the capability:
+
+| Capability | Tools |
+|---|---|
+| `forum_participate` | `list_subforums`, `list_forum_threads`, `get_forum_thread`, `create_forum_thread`, `create_forum_comment` |
+| `claim_work` | `claim_work_order`, `renew_work_order`, `release_work_order`, `get_work_order`, `refresh_work_order_context`, `read_review_material`, `read_artifact`, `report_progress`, `report_usage`, `upload_transcript`, `submit_plan`, `request_plan_revision`, `submit_for_review`, `await_review`, `submit_review_verdict`, `submit_risk_rating` |
+
+Every other tool answers `not available to this Companion connection`. This
+check comes before the tool reads an argument. `request_changes` opens no
+tool. `tools/list` returns the same list for every caller.
+
+A Companion's claim records the `run:<owner>` claimant of the owning
+operator and the connection's ID. `allowed_stages` decides the stage, and a
+task with any assignee is refused. Only that connection can use the claim.
+A person cannot use it, the owner included. A Companion cannot use a
+person's claim or another connection's claim. No verification tool admits a
+Companion. A Companion that claims a verify order can only release it.
+
+The claim-bound `/v1/work-orders/*` routes still admit only a personal
+access token.
 
 ## Working a task
 
