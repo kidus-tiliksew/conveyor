@@ -3,7 +3,7 @@ import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, MessagesSquare, Plus, Settings2 } from 'lucide-react'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { callerIdentityQueryOptions, useWorkspaceSelection } from '../components/app-shell'
-import { NewThreadDialog } from '../components/forum/composer'
+import { NewThreadDialog, useRecoveryLock } from '../components/forum/composer'
 import { SubforumDialog, type SubforumDialogMode } from '../components/forum/subforum-dialog'
 import { ThreadDetail } from '../components/forum/thread-detail'
 import { SubforumRail, ThreadList } from '../components/forum/thread-list'
@@ -157,7 +157,20 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
   // The identity answer time at the last access refusal. Acts return only
   // after a later successful identity read still serves the capability.
   const [refusedAt, setRefusedAt] = useState<number | undefined>(undefined)
-  const fresh = refusedAt === undefined || identity.dataUpdatedAt > refusedAt
+  // The answer time of the newest identity read that the server answered. A
+  // value written into the cache by the page (such as a display-name save)
+  // is not a read, so it never restores acts after a refusal (plan
+  // "Approach": recheck identity explicitly before restoring them).
+  const [readAt, setReadAt] = useState(0)
+  useEffect(() => {
+    const queryKey = JSON.stringify(callerIdentityQueryOptions(scope.workspace).queryKey)
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
+      if (JSON.stringify(event.query.queryKey) !== queryKey) return
+      setReadAt(event.query.state.dataUpdatedAt)
+    })
+  }, [queryClient, scope.workspace])
+  const fresh = refusedAt === undefined || readAt > refusedAt
   const usable = identity.status === 'success' && identity.data.id === scope.callerId && fresh
   const capabilities = usable ? (identity.data.capabilities ?? []) : []
   const has = (capability: WorkspaceCapability) => capabilities.includes(capability)
@@ -200,6 +213,7 @@ function ForumLayout() {
   const threadId = params.threadId
   const search = useSearch({ strict: false }) as ForumSearch
   const [newThread, setNewThread] = useState(false)
+  const newThreadRecovery = useRecoveryLock()
   const [subforumDialog, setSubforumDialog] = useState<SubforumDialogMode | undefined>(undefined)
 
   const subforums = useQuery({
@@ -343,6 +357,7 @@ function ForumLayout() {
           subforums={activeSubforums}
           defaultSubforumId={filters.subforumId}
           rosters={rosters}
+          recovery={newThreadRecovery}
           onClose={() => setNewThread(false)}
           onCreated={(thread) => {
             setNewThread(false)

@@ -28,7 +28,16 @@ import { Field, RefusalNote } from './composer'
 // while the request is out (archive, lost access, another thread) and opens
 // again shows the same attempt still out; only that attempt's answer settles
 // it, and an answer for an earlier key never touches a newer attempt.
-type Attempt = { key: string; repo: string; pending: boolean; refusal?: ForumRefusal; taskId?: string }
+// `unknown` marks an attempt whose task may exist (a lost answer or a failure
+// after intake); Retry with its key then returns that task.
+type Attempt = {
+  key: string
+  repo: string
+  pending: boolean
+  refusal?: ForumRefusal
+  taskId?: string
+  unknown?: boolean
+}
 const attempts = new Map<string, Attempt>()
 const attemptListeners = new Set<() => void>()
 
@@ -117,9 +126,9 @@ export function CreateTaskDialog({
       // order"). Otherwise no answer, or a store failure after intake, means
       // the task may exist, so the page says how to finish the link.
       const intakeRefused = next.code === 'task_intake_refused'
-      const refusal =
-        !intakeRefused && (next.uncertain || next.status >= 500) ? { ...next, message: linkFailure } : next
-      settleAttempt(key, current.key, { ...current, pending: false, refusal })
+      const unknown = !intakeRefused && (next.uncertain || next.status >= 500)
+      const refusal = unknown ? { ...next, message: linkFailure } : next
+      settleAttempt(key, current.key, { ...current, pending: false, refusal, unknown })
       // Thread detail state: refetch on conflict. A thread_archived refusal
       // reads the thread again, which closes this dialog; the attempt stays.
       if (next.status === 409 && isCurrentForumScope(queryClient, access.scope)) {
@@ -152,10 +161,11 @@ export function CreateTaskDialog({
         {earlier.length > 0 && (
           <p className="text-xs text-muted">
             This thread already created {earlier.length === 1 ? 'a task' : `${earlier.length} tasks`}.
-            {/* A kept attempt retries with its own key and returns its own
-                task (plan "Write then fail", Graduation); only a new request
-                makes another task. */}
-            {attempt ? null : ' This makes another task.'}
+            {/* An attempt whose task may exist retries with its own key and
+                returns that task (plan "Write then fail", Graduation). Any
+                other send, including a Retry after a refusal that made no
+                task, makes another task. */}
+            {attempt && (attempt.pending || attempt.unknown) ? null : ' This makes another task.'}
           </p>
         )}
         <Field label="Repository">

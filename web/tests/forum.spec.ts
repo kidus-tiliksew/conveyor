@@ -1141,7 +1141,12 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
     if (request.method === 'PATCH' && !lost) {
       lost = true
       const stored = server.subforums.find((item) => item.id === 'sf_design')
-      if (stored) stored.description = 'Lost answer'
+      // The change is stored, and someone else renames the sub-forum before
+      // the read that reconciles it.
+      if (stored) {
+        stored.description = 'Lost answer'
+        stored.name = 'Renamed elsewhere'
+      }
       return { abort: true }
     }
     if (lost && request.method === 'GET' && request.path === `${forum}/subforums`) {
@@ -1168,6 +1173,9 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
   await edit.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(edit.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
   await expect(edit.getByRole('button', { name: 'Save' })).toBeDisabled()
+  // A field the operator did not change takes the stored value, so the next
+  // save does not send the old name over the rename.
+  await expect(edit.getByLabel('Name')).toHaveValue('Renamed elsewhere')
   await edit.getByLabel('Description').fill('Talk about designs.')
   await edit.getByRole('button', { name: 'Save' }).click()
   await expect(edit).toHaveCount(0)
@@ -1292,30 +1300,34 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect.poll(() => changes.open()).toBeGreaterThan(0)
   await changes.ready()
   await page.waitForTimeout(300)
+  // The notice's follow-up read is still out when the lock opens: a read
+  // since the lost answer has succeeded, so the follow-up does not hold it.
   const second = deferred()
+  const followUp = deferred()
   let secondLost = false
-  let heldOnce = false
+  let detailReads = 0
   server.reply = async (request) => {
     if (request.method === 'PATCH') {
       secondLost = true
       server.threads[0].state = 'open'
       return { abort: true }
     }
-    if (secondLost && !heldOnce && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
-      heldOnce = true
-      await second.gate
+    if (secondLost && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+      detailReads += 1
+      if (detailReads === 1) await second.gate
+      else if (detailReads === 2) await followUp.gate
     }
     return undefined
   }
   await moderation.getByRole('button', { name: 'Reopen' }).click()
-  await expect.poll(() => heldOnce).toBe(true)
-  const beforeNotice = forumRequests(server, 'GET', '/threads/t1').length
+  await expect.poll(() => detailReads).toBe(1)
   await changes.activity()
   await page.waitForTimeout(300)
   second.release()
-  await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(beforeNotice)
+  await expect.poll(() => detailReads).toBe(2)
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeEnabled()
   await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
+  followUp.release()
   expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(5)
   server.reply = undefined
 })
@@ -2029,6 +2041,21 @@ test('a refused read or write, or an archive, closes every act until access or t
     await page.waitForTimeout(300)
     await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
     await expect(page.getByRole('button', { name: 'New thread' })).toHaveCount(0)
+    // A value the page writes into the cache while the identity read is out,
+    // such as a display-name save, is not an identity read and restores nothing.
+    await withQueryClient(
+      page,
+      (client) => {
+        const current = client
+          .getQueryCache()
+          .getAll()
+          .find((query) => JSON.stringify(query.queryKey) === '["caller-identity","demo"]')?.state.data
+        client.setQueryData(['caller-identity', 'demo'], { ...(current as object), display_name: 'Ada L.' })
+      },
+      null,
+    )
+    await page.waitForTimeout(300)
+    await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
     identity.release()
     await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
     server.reply = undefined
@@ -2204,14 +2231,18 @@ test('Create Task retries with the same key after a lost answer, and a new reque
   })
 
   await test.step("intake's own refusal keeps its message at every status; a failure after intake says how to finish the link", async () => {
-    const cases: { reply: Reply; shown: string }[] = [
+    // A refusal that made no task still says Retry makes another task; an
+    // answer that may hide a task does not, because Retry returns that task.
+    const cases: { reply: Reply; shown: string; another: boolean }[] = [
       {
         reply: { status: 503, json: { error: 'task_intake_refused', message: 'task title generation is unavailable' } },
         shown: 'task title generation is unavailable',
+        another: true,
       },
       {
         reply: { status: 500, json: { error: 'internal_error' } },
         shown: 'Check for an existing task. Retry this request to finish the link.',
+        another: false,
       },
     ]
     for (const entry of cases) {
@@ -2220,11 +2251,10 @@ test('Create Task retries with the same key after a lost answer, and a new reque
       await moderation.getByRole('button', { name: 'Create Task' }).click()
       await dialog.getByRole('button', { name: 'Create Task' }).click()
       await expect(dialog.getByRole('alert')).toHaveText(entry.shown)
-      // The key and the repository stay for Retry, and a kept attempt does not
-      // say that it makes another task.
+      // The key and the repository stay for Retry.
       await expect(dialog.getByLabel('Repository')).toBeDisabled()
-      await expect(dialog.getByText('This thread already created 3 tasks.')).toBeVisible()
-      await expect(dialog.getByText(/This makes another task/)).toHaveCount(0)
+      await expect(dialog.getByText(/This thread already created 3 tasks\./)).toBeVisible()
+      await expect(dialog.getByText(/This makes another task/)).toHaveCount(entry.another ? 1 : 0)
       await dialog.getByRole('button', { name: 'Retry' }).click()
       await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/graduate/task').length).toBe(before + 2)
       const [first, second] = forumRequests(server, 'POST', '/threads/t1/graduate/task')
@@ -2421,6 +2451,16 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
   await expect(dialog.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
   await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeDisabled()
   await expect(dialog.getByLabel('Title')).toHaveValue('Maybe stored')
+  // Closing the dialog does not end the lock: it opens again locked, with the
+  // message and Refresh, until a read succeeds.
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  await page.getByRole('button', { name: 'New thread' }).click()
+  await expect(dialog.getByRole('alert')).toContainText(
+    'The server did not confirm the change. Refresh before you try again.',
+  )
+  await dialog.getByLabel('Title').fill('Maybe stored')
+  await dialog.getByLabel('Text').fill('Body')
+  await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeDisabled()
   rereadFails = false
   await dialog.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeEnabled()

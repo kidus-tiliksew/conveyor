@@ -119,33 +119,29 @@ export async function scoped<T>(queryClient: QueryClient, scope: ForumScope, req
 // a failed save). It reads every shown query under the keys again and is true
 // only when each one answered after the read started. A write keeps its lock
 // and its draft until this is true, and offers Refresh to read again.
-// A read that replaces this one, such as a notice's follow-up or another
-// refresh, is awaited without being cancelled, so only a read that fails
-// leaves the act locked with Refresh.
+// A query counts once it has a successful answer from after the read
+// started, even while a later read of it (a notice's follow-up) is out. A
+// read that replaced this one before it answered is awaited without being
+// cancelled, so only a read that fails leaves the act locked with Refresh.
 export async function readAgainAfterLostAnswer(queryClient: QueryClient, keys: QueryKey[]) {
   const started = Date.now()
+  const answered = (query: { state: { status: string; dataUpdatedAt: number } }) =>
+    query.state.status === 'success' && query.state.dataUpdatedAt >= started
   await Promise.all(keys.map((queryKey) => queryClient.refetchQueries({ queryKey, type: 'active' })))
-  const fetching = {
+  const waiting = {
     type: 'active' as const,
-    predicate: (query: { state: { fetchStatus: string } }) => query.state.fetchStatus === 'fetching',
+    predicate: (query: { state: { status: string; dataUpdatedAt: number; fetchStatus: string } }) =>
+      !answered(query) && query.state.fetchStatus === 'fetching',
   }
   for (let round = 0; round < 3; round++) {
-    if (!keys.some((queryKey) => queryClient.getQueryCache().findAll({ queryKey, ...fetching }).length > 0)) break
+    if (!keys.some((queryKey) => queryClient.getQueryCache().findAll({ queryKey, ...waiting }).length > 0)) break
     await Promise.all(
-      keys.map((queryKey) => queryClient.refetchQueries({ queryKey, ...fetching }, { cancelRefetch: false })),
+      keys.map((queryKey) => queryClient.refetchQueries({ queryKey, ...waiting }, { cancelRefetch: false })),
     )
   }
   return keys.every((queryKey) => {
     const queries = queryClient.getQueryCache().findAll({ queryKey, type: 'active' })
-    return (
-      queries.length > 0 &&
-      queries.every(
-        (query) =>
-          query.state.status === 'success' &&
-          query.state.fetchStatus === 'idle' &&
-          query.state.dataUpdatedAt >= started,
-      )
-    )
+    return queries.length > 0 && queries.every(answered)
   })
 }
 

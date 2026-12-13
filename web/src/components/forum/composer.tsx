@@ -25,24 +25,32 @@ import type { Rosters } from './thread-detail'
 // reads the affected data again, then 'failed' with Refresh until a read
 // succeeds (lib/forum.ts readAgainAfterLostAnswer). The act sends nothing
 // while it is locked.
+// It also keeps the refusal that started it, so a form that closes and opens
+// again while locked shows why.
 export function useRecoveryLock() {
   const queryClient = useQueryClient()
   const [state, setState] = useState<'reading' | 'failed' | undefined>(undefined)
+  const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const keys = useRef<QueryKey[]>([])
-  const read = async (next?: QueryKey[]) => {
+  const read = async (next?: QueryKey[], cause?: ForumRefusal) => {
     if (next) keys.current = next
+    if (cause) setRefusal(cause)
     setState('reading')
     const ok = await readAgainAfterLostAnswer(queryClient, keys.current)
     setState(ok ? undefined : 'failed')
+    if (ok) setRefusal(undefined)
     return ok
   }
   return {
     state,
+    refusal: state === undefined ? undefined : refusal,
     locked: state !== undefined,
     read,
     refresh: state === 'failed' ? () => void read() : undefined,
   }
 }
+
+export type RecoveryLock = ReturnType<typeof useRecoveryLock>
 
 // A labelled form control: the label names the control by its ID.
 export function Field({
@@ -220,12 +228,18 @@ export function NewThreadDialog({
   subforums,
   defaultSubforumId,
   rosters,
+  recovery,
   onClose,
   onCreated,
 }: {
   subforums: ForumSubforum[]
   defaultSubforumId?: string
   rosters: Rosters
+  // Held by the page, above this dialog: a lost answer whose recovery read
+  // has not succeeded keeps Post thread locked, with its message and
+  // Refresh, when the dialog closes and opens again (plan "Write then fail":
+  // refresh before an explicit new send after uncertainty).
+  recovery: RecoveryLock
   onClose: () => void
   onCreated: (thread: ForumThread) => void
 }) {
@@ -240,7 +254,6 @@ export function NewThreadDialog({
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
-  const recovery = useRecoveryLock()
   const formRef = useRef<HTMLFormElement>(null)
   const subforum = subforums.find((item) => item.id === subforumId)
   // A sub-forum that left the rail (archived elsewhere, or refused as
@@ -288,7 +301,7 @@ export function NewThreadDialog({
       // any new send (write then fail: refresh before an explicit new send
       // after uncertainty). Post thread stays locked, with Refresh in the
       // dialog, until that read succeeds; the draft stays.
-      if (next.uncertain) await recovery.read([[...forumScopeKey(access.scope), 'threads']])
+      if (next.uncertain) await recovery.read([[...forumScopeKey(access.scope), 'threads']], next)
     } finally {
       inFlight.current = false
       setBusy(false)
@@ -364,7 +377,11 @@ export function NewThreadDialog({
           />
           Only people can post in this thread
         </label>
-        <RefusalNote refusal={refusal} onRefresh={recovery.refresh} refreshing={recovery.state === 'reading'} />
+        <RefusalNote
+          refusal={refusal ?? recovery.refusal}
+          onRefresh={recovery.refresh}
+          refreshing={recovery.state === 'reading'}
+        />
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>
             Cancel
