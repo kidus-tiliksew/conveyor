@@ -936,8 +936,8 @@ func runCompanionBoundSubmittedActs(t *testing.T, f companionFixture) {
 // the task side-effect lock on every backend, as plan and implementation
 // submission rely on (component-mcp-protocol v48 invariant 8): a claim from
 // an independent context waits while the lock is held and succeeds once it
-// is released, and a claim made with the lock holder's own context reuses
-// the lock without deadlock.
+// is released. On the memory stores, a claim made with the lock holder's own
+// context reuses the lock without deadlock.
 func runCompanionClaimWaitsForTaskLock(t *testing.T, f companionFixture) {
 	st, base := f.Backend, f.Context
 	owner := f.operator
@@ -974,19 +974,42 @@ func runCompanionClaimWaitsForTaskLock(t *testing.T, f companionFixture) {
 		t.Fatal("the claim did not finish after the task lock was released")
 	}
 
-	nested := newAggregateOrder(t, f.Fixture)
-	done := make(chan error, 1)
-	go func() {
-		done <- st.WithTaskSideEffectLock(base, nested.TaskID, func(lockedCtx context.Context) error {
-			return claim(lockedCtx, nested, "lock-owner")
-		})
-	}()
-	select {
-	case err := <-done:
-		requireOK(t, err)
-	case <-time.After(30 * time.Second):
-		t.Fatal("a claim with the lock holder's context deadlocked")
+	// Nested ownership is the memory stores' rule: their claim reuses a lock
+	// the caller's context already owns, on the volatile store under test
+	// and on the plain memory store. The SQL stores' claim runs its own
+	// transaction and never runs under a held side-effect lock.
+	if !strings.HasPrefix(fmt.Sprintf("%T", st), "*store.") {
+		return
 	}
+	nestedClaim := func(t *testing.T, backend store.Store, order core.WorkOrder, run func(context.Context) error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			done <- backend.WithTaskSideEffectLock(base, order.TaskID, run)
+		}()
+		select {
+		case err := <-done:
+			requireOK(t, err)
+		case <-time.After(30 * time.Second):
+			t.Fatal("a claim with the lock holder's context deadlocked")
+		}
+	}
+	nested := newAggregateOrder(t, f.Fixture)
+	nestedClaim(t, st, nested, func(lockedCtx context.Context) error { return claim(lockedCtx, nested, "lock-owner") })
+
+	plain := store.NewMemory()
+	task := core.Task{ID: fixtureTaskID(), Workspace: f.Workspace, Repo: "conveyor", Title: "Plain memory lock", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	task.Branch = "conveyor/task-" + task.ID
+	requireOK(t, plain.CreateTask(base, task))
+	job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
+	requireOK(t, plain.CreateJob(base, job))
+	plainOrder := core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: time.Now().UTC(), QueueDeadline: time.Now().UTC().Add(time.Hour)}
+	requireOK(t, CreateWorkOrder(base, plain, plainOrder))
+	nestedClaim(t, plain, plainOrder, func(lockedCtx context.Context) error {
+		_, err := ClaimWorkOrder(lockedCtx, plain, plainOrder.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID(owner), SessionID: "plain-lock-owner", ClientToken: "plain-lock-owner-token",
+			Lease: time.Hour, ExecutionTimeout: time.Hour, OwnerUserID: owner})
+		return err
+	})
 }
 
 // newCompanionRiskTask files a running implement task whose frozen policy
