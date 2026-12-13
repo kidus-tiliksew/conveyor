@@ -3,6 +3,7 @@ package singlestore
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -330,6 +331,13 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 			// nullable claim attribution columns of a Companion claim, each
 			// added only when missing (component-companions).
 			if err := s.addNullableColumns(ctx, companionClaimColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
+		if file.version == forumMigrationVersion {
+			// After every 0064 statement and before the ledger row, so a stop
+			// in between replays both the DDL and this seed step.
+			if err := s.migrateForumSeeds(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
@@ -966,4 +974,65 @@ func rewriteRetiredTaskScopes(stored string) (string, bool, error) {
 		return "", false, err
 	}
 	return string(encoded), true, nil
+}
+
+// forumSeedBatch bounds each workspace ID scan of the forum seed step.
+const forumSeedBatch = 500
+
+// migrateForumSeeds seeds the four default sub-forums of every existing
+// workspace (req-forum AC-2.1; component-forum invariant 2). The startup
+// migration lock serializes it with other migrators, and it takes the
+// workspace-registry lock that CreateWorkspace and BootstrapWorkspaceConfig
+// take, so no workspace commits during the scan. It reads workspace IDs in
+// bounded key order, closes each scan before it writes, inserts only missing
+// slugs, and rechecks that no workspace lacks one before commit. A fault
+// rolls the whole step back; the ledger row is written only after it, so a
+// later start replays it.
+func (s *Store) migrateForumSeeds(ctx context.Context) error {
+	ctx = store.WithActor(ctx, store.SystemActor())
+	return s.withTx(ctx, func(tx *sql.Tx) error {
+		if err := lockKey(ctx, tx, "workspace-registry"); err != nil {
+			return err
+		}
+		now := time.Now()
+		after := ""
+		for {
+			rows, err := tx.QueryContext(ctx, `SELECT id FROM workspaces WHERE id > ? ORDER BY id LIMIT ?`, after, forumSeedBatch)
+			if err != nil {
+				return err
+			}
+			var ids []string
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return err
+				}
+				ids = append(ids, id)
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, id := range ids {
+				if err := seedForumSubforumsTx(ctx, tx, id, now); err != nil {
+					return err
+				}
+			}
+			if len(ids) < forumSeedBatch {
+				break
+			}
+			after = ids[len(ids)-1]
+		}
+		missing, err := forumSeedsMissingTx(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if missing != 0 {
+			return fmt.Errorf("forum seed left %d workspaces without every default sub-forum", missing)
+		}
+		return nil
+	})
 }

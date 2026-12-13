@@ -5,8 +5,8 @@ package store
 // version, System Design version, or decision proposed, confirmed, or
 // dismissed, a workspace role granted, changed, or revoked, including an
 // invitation redeemed at sign-up, a crate created, renamed, closed, or
-// reopened, each reply link created or revoked, and each feedback report
-// change. Each raises one `workspace` notice for its
+// reopened, each reply link created or revoked, each feedback report
+// change, and each Forum audit event. Each raises one `workspace` notice for its
 // workspace when it commits, so a response memo that holds the pending
 // proposals or the caller's capabilities is dropped at once (DEC-140(3);
 // component-persistence invariant 23; component-next-action invariant 58).
@@ -52,6 +52,18 @@ var workspaceNoticeEventKinds = map[string]bool{
 	// reaches the crate read (component-reply-links invariant 16).
 	CrateReplyLinkCreatedEvent: true,
 	CrateReplyLinkRevokedEvent: true,
+	// Each Forum audit event raises one notice, so an open Forum page learns
+	// of the change; a read mark writes no event and raises none
+	// (component-forum invariants 14 and 15).
+	ForumSubforumCreatedEvent:  true,
+	ForumSubforumUpdatedEvent:  true,
+	ForumSubforumArchivedEvent: true,
+	ForumThreadCreatedEvent:    true,
+	ForumThreadUpdatedEvent:    true,
+	ForumCommentCreatedEvent:   true,
+	ForumLinkAddedEvent:        true,
+	ForumLinkRemovedEvent:      true,
+	ForumThreadGraduatedEvent:  true,
 }
 
 // WorkspaceEventRaisesNotice reports whether a committed task-less event of
