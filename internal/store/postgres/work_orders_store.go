@@ -1068,6 +1068,18 @@ func liveWorkOrderStates() []string {
 }
 
 func (s *Store) hydrateWorkOrderAssignees(ctx context.Context, orders []core.WorkOrder) error {
+	return hydrateWorkOrderAssigneesWith(ctx, s.boundary, orders)
+}
+
+// rowsQuerier is the read surface both the pool boundary and a pgx.Tx
+// provide, so a read inside a transaction stays on that transaction's
+// connection.
+type rowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+// hydrateWorkOrderAssigneesWith is hydrateWorkOrderAssignees over q.
+func hydrateWorkOrderAssigneesWith(ctx context.Context, q rowsQuerier, orders []core.WorkOrder) error {
 	if len(orders) == 0 {
 		return nil
 	}
@@ -1079,7 +1091,7 @@ func (s *Store) hydrateWorkOrderAssignees(ctx context.Context, orders []core.Wor
 		}
 		byTask[orders[i].TaskID] = append(byTask[orders[i].TaskID], i)
 	}
-	rows, err := s.boundary.Query(ctx, `SELECT t.id,u.id,u.email,u.display_name FROM tasks t
+	rows, err := q.Query(ctx, `SELECT t.id,u.id,u.email,u.display_name FROM tasks t
 		JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
 		JOIN users u ON u.id=b.user_id WHERE t.workspace_id=$1 AND t.id=ANY($2::text[])`, workspace(ctx), taskIDs)
 	if err != nil {

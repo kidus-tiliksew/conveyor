@@ -160,26 +160,41 @@ func (s *Store) RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.T
 }
 
 // boundRenewalAcknowledgement returns the full order of a bound renewal's
-// submitted or completed acknowledgement only after judging that full row
-// itself: it holds the order row FOR UPDATE while it reads and checks the
-// session, claimant, worker, terminal state, and caller of the exact row it
-// returns (component-mcp-protocol v48 invariant 8).
+// submitted or completed acknowledgement only after judging that row itself
+// (component-mcp-protocol v48 invariant 8). Every read runs on the
+// transaction's own connection, so the acknowledgement never waits for a
+// second pool connection: it locks the snapshot-free row FOR UPDATE and
+// checks its session, claimant, worker, terminal state, and caller before it
+// reads any snapshot, then reads the full order and its assignee in the same
+// transaction and checks the returned row again before it answers.
 func (s *Store) boundRenewalAcknowledgement(ctx context.Context, workOrderID string, claim core.WorkOrderClaimIdentity) (core.WorkOrder, error) {
-	var full core.WorkOrder
-	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
-		var locked string
-		if err := tx.QueryRow(ctx, `SELECT id FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), workOrderID).Scan(&locked); err != nil {
-			return notFound(err, "work order %s", workOrderID)
-		}
-		var err error
-		if full, err = s.GetWorkOrder(ctx, workOrderID); err != nil {
-			return err
-		}
-		if full.WorkerID != claim.WorkerID || full.ClaimantID != claim.ClaimantID || full.SessionID != claim.SessionID ||
-			(full.State != core.WorkOrderSubmitted && full.State != core.WorkOrderCompleted) {
+	check := func(order core.WorkOrder) error {
+		if order.WorkerID != claim.WorkerID || order.ClaimantID != claim.ClaimantID || order.SessionID != claim.SessionID ||
+			(order.State != core.WorkOrderSubmitted && order.State != core.WorkOrderCompleted) {
 			return store.ErrWorkOrderClaimLost
 		}
-		return store.ClaimCallerRefusal(ctx, full)
+		return store.ClaimCallerRefusal(ctx, order)
+	}
+	var full core.WorkOrder
+	err := s.inTx(ctx, func(tx pgx.Tx, _ *db.Queries) error {
+		locked, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), workOrderID))
+		if err != nil {
+			return notFound(err, "work order %s", workOrderID)
+		}
+		if err = check(locked); err != nil {
+			return err
+		}
+		full, err = scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2", workspace(ctx), workOrderID))
+		if err != nil {
+			return notFound(err, "work order %s", workOrderID)
+		}
+		full = store.ProjectWorkOrderAt(full, time.Now().UTC())
+		items := []core.WorkOrder{full}
+		if err = hydrateWorkOrderAssigneesWith(ctx, tx, items); err != nil {
+			return err
+		}
+		full = items[0]
+		return check(full)
 	})
 	if err != nil {
 		return core.WorkOrder{}, err
