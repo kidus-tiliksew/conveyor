@@ -185,15 +185,18 @@ func (h *notificationHarness) storedVersion(userID string) int64 {
 func notificationVersionText(v int64) string { return strconv.FormatInt(v, 10) }
 
 func notificationBody(overrides string) string {
-	return `{"categories":{"approvals":"digest","failures":"immediate","proposals":"off","feedback":"off","completions":"immediate"},` +
+	return `{"categories":{"approvals":"digest","failures":"immediate","proposals":"off","feedback":"off","completions":"immediate","forum":"off"},` +
 		`"default_task_scope":"subscribed","digest":{"cadence":"hourly","utc_hour":17},"workspace_task_scopes":` + overrides + `}`
 }
 
 var (
-	operatorDefaults   = notificationCategoriesJSON{Approvals: "immediate", Failures: "immediate", Proposals: "digest", Feedback: "digest", Completions: "off"}
-	maintainerDefaults = notificationCategoriesJSON{Approvals: "immediate", Failures: "immediate", Proposals: "off", Feedback: "digest", Completions: "off"}
-	allOff             = notificationCategoriesJSON{Approvals: "off", Failures: "off", Proposals: "off", Feedback: "off", Completions: "off"}
-	savedCategories    = notificationCategoriesJSON{Approvals: "digest", Failures: "immediate", Proposals: "off", Feedback: "off", Completions: "immediate"}
+	operatorDefaults   = notificationCategoriesJSON{Approvals: "immediate", Failures: "immediate", Proposals: "digest", Feedback: "digest", Completions: "off", Forum: "digest"}
+	maintainerDefaults = notificationCategoriesJSON{Approvals: "immediate", Failures: "immediate", Proposals: "off", Feedback: "digest", Completions: "off", Forum: "digest"}
+	// viewerDefaults holds only the forum default of view_workspace
+	// (component-operator-notifications v5 invariant 4; DEC-171(2)).
+	viewerDefaults  = notificationCategoriesJSON{Approvals: "off", Failures: "off", Proposals: "off", Feedback: "off", Completions: "off", Forum: "digest"}
+	allOff          = notificationCategoriesJSON{Approvals: "off", Failures: "off", Proposals: "off", Feedback: "off", Completions: "off", Forum: "off"}
+	savedCategories = notificationCategoriesJSON{Approvals: "digest", Failures: "immediate", Proposals: "off", Feedback: "off", Completions: "immediate", Forum: "off"}
 )
 
 // TestNotificationRESTUnsavedDefaults covers AC-1.2 and the Public surfaces
@@ -231,14 +234,15 @@ func TestNotificationRESTUnsavedDefaults(t *testing.T) {
 	want := map[string]struct {
 		role       string
 		categories notificationCategoriesJSON
-	}{"alpha": {"viewer", allOff}, "beta": {"maintainer", maintainerDefaults}, "gamma": {"viewer", allOff}}
+	}{"alpha": {"viewer", viewerDefaults}, "beta": {"maintainer", maintainerDefaults}, "gamma": {"viewer", viewerDefaults}}
 	for _, workspace := range member.Workspaces {
 		if expected, ok := want[workspace.ID]; !ok || workspace.Role != expected.role || workspace.EffectiveCategories != expected.categories {
 			t.Fatalf("member unsaved: workspace known=%t role matches=%t categories match=%t", ok, workspace.Role == expected.role, workspace.EffectiveCategories == expected.categories)
 		}
 	}
 
-	// No active membership: every category is off and the list is empty.
+	// No active membership: every category is off, forum included, and the
+	// list is empty.
 	raw = h.call(notificationRequest{method: http.MethodGet, token: h.lonerToken})
 	if err := json.Unmarshal(raw.Body.Bytes(), &shape); err != nil {
 		t.Fatal("loner unsaved: the response is not JSON")
@@ -442,8 +446,8 @@ func TestNotificationRESTWorkspaceAccess(t *testing.T) {
 	if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, h.loner.Email, "alpha", core.WorkspaceRoleViewer); err != nil {
 		t.Fatal("grant the loner viewer failed")
 	}
-	if viewer := h.get(h.lonerToken); len(viewer.Workspaces) != 1 || viewer.Workspaces[0].Role != "viewer" || viewer.Workspaces[0].EffectiveCategories != allOff || viewer.Categories != allOff {
-		t.Fatalf("loner as viewer: workspaces=%d all off=%t", len(viewer.Workspaces), viewer.Categories == allOff)
+	if viewer := h.get(h.lonerToken); len(viewer.Workspaces) != 1 || viewer.Workspaces[0].Role != "viewer" || viewer.Workspaces[0].EffectiveCategories != viewerDefaults || viewer.Categories != viewerDefaults {
+		t.Fatalf("loner as viewer: workspaces=%d viewer defaults=%t", len(viewer.Workspaces), viewer.Categories == viewerDefaults)
 	}
 	if _, err := h.st.GrantWorkspaceRole(h.ownerCtx, h.loner.Email, "alpha", core.WorkspaceRoleOperator); err != nil {
 		t.Fatal("change the loner's alpha role failed")
@@ -1860,5 +1864,62 @@ func TestTaskSubscriptionRESTMailAndFailures(t *testing.T) {
 		if response.Code != http.StatusNotFound {
 			t.Fatalf("no store: status=%d", response.Code)
 		}
+	}
+}
+
+// TestNotificationRESTForumCategory covers the sixth category on the REST
+// surface (req-operator-notifications AC-1.1, AC-1.2, AC-1.3;
+// component-operator-notifications v5, Public surfaces, invariant 4, State
+// and failure; DEC-171(2)): a set saved before the forum category reads
+// forum as digest with no write, a PUT that omits forum or names an
+// unknown forum mode answers 422 with no write, and a six-key PUT saves
+// forum at the next version.
+func TestNotificationRESTForumCategory(t *testing.T) {
+	h := newNotificationHarness(t)
+	legacy := store.NotificationPreferences{Categories: map[string]string{"approvals": "digest", "failures": "immediate", "proposals": "off", "feedback": "off", "completions": "immediate"},
+		DefaultTaskScope: "all", DigestCadence: "daily", DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{}}
+	stored, err := h.st.PutNotificationPreferences(h.ownerCtx, h.owner.ID, 0, legacy)
+	if err != nil || stored.Version != 1 {
+		t.Fatal("seed the legacy set failed")
+	}
+	view := h.get(notificationOwnerToken)
+	want := notificationCategoriesJSON{Approvals: "digest", Failures: "immediate", Proposals: "off", Feedback: "off", Completions: "immediate", Forum: "digest"}
+	if view.Version != 1 || view.Categories != want {
+		t.Fatalf("legacy read: version=%d forum digest=%t", view.Version, view.Categories.Forum == "digest")
+	}
+	for _, workspace := range view.Workspaces {
+		if workspace.EffectiveCategories != want {
+			t.Fatal("legacy read: a workspace reads another forum mode")
+		}
+	}
+	after, err := h.st.GetNotificationPreferences(h.t.Context(), h.owner.ID)
+	if _, held := after.Categories["forum"]; err != nil || held || after.Version != 1 {
+		t.Fatal("a legacy read wrote a forum key or a version")
+	}
+
+	five := `{"categories":{"approvals":"digest","failures":"immediate","proposals":"off","feedback":"off","completions":"immediate"},"default_task_scope":"all","digest":{"cadence":"daily","utc_hour":9},"workspace_task_scopes":{}}`
+	unknown := strings.Replace(notificationBody(`{}`), `"forum":"off"`, `"forum":"weekly"`, 1)
+	for _, c := range []struct{ label, body, field string }{
+		{"a five-key set", five, "categories.forum"},
+		{"an unknown forum mode", unknown, "categories.forum"},
+	} {
+		response := h.put(notificationOwnerToken, "1", c.body)
+		var refused struct {
+			Error  string `json:"error"`
+			Fields []struct {
+				Field string `json:"field"`
+			} `json:"fields"`
+		}
+		_ = json.Unmarshal(response.Body.Bytes(), &refused)
+		if response.Code != http.StatusUnprocessableEntity || refused.Error != "validation_failed" || len(refused.Fields) != 1 || refused.Fields[0].Field != c.field {
+			t.Fatalf("%s: status=%d names forum=%t", c.label, response.Code, len(refused.Fields) == 1 && refused.Fields[0].Field == c.field)
+		}
+		if h.storedVersion(h.owner.ID) != 1 {
+			t.Fatalf("%s: the refused write changed the version", c.label)
+		}
+	}
+	saved := h.decode("six-key save", h.put(notificationOwnerToken, "1", strings.Replace(notificationBody(`{}`), `"forum":"off"`, `"forum":"immediate"`, 1)))
+	if saved.Version != 2 || saved.Categories.Forum != "immediate" {
+		t.Fatalf("six-key save: version=%d forum immediate=%t", saved.Version, saved.Categories.Forum == "immediate")
 	}
 }

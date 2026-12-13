@@ -307,8 +307,22 @@ func (s *Server) getForumThread(w http.ResponseWriter, r *http.Request) {
 	for _, comment := range view.Comments.Comments {
 		comments = append(comments, forumCommentOf(comment))
 	}
+	body := map[string]any{"thread": forumThreadOf(view.Thread, true), "links": forumLinksOf(view.Links), "comments": comments}
+	// A person's detail also carries the caller's own thread subscription,
+	// read as GET .../subscription reads it. A Companion's has none, and no
+	// lookup runs for its owner. A failed read fails the read
+	// (component-forum v2, Public surfaces; component-operator-notifications
+	// v5, Public surfaces).
+	if !principal.IsCompanion() && s.ForumSubscriptions != nil {
+		state, err := s.forumSubscriptionState(r.Context(), workspaceID, view.Thread.ID, principal.UserID)
+		if err != nil {
+			writeForumError(w, r, err)
+			return
+		}
+		body["subscription_state"] = state
+	}
 	page.writeHeaders(w, view.Comments.Total)
-	writeJSON(w, http.StatusOK, map[string]any{"thread": forumThreadOf(view.Thread, true), "links": forumLinksOf(view.Links), "comments": comments})
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) updateForumThread(w http.ResponseWriter, r *http.Request) {

@@ -622,7 +622,7 @@ func TestForumThreadsCommentsAndReadMarks(t *testing.T) {
 	if err := json.Unmarshal(detail.Body.Bytes(), &view); err != nil {
 		t.Fatal(err)
 	}
-	requireKeys(t, "detail", view, "thread", "links", "comments")
+	requireKeys(t, "detail", view, "thread", "links", "comments", "subscription_state")
 	comments := view["comments"].([]any)
 	if detail.Header().Get("X-Conveyor-Total") != "32" || len(comments) != 2 || comments[0].(map[string]any)["id"] != reply["id"] || comments[1].(map[string]any)["parent_comment_id"] != reply["id"] {
 		t.Fatalf("detail page = %s headers=%v", detail.Body, detail.Header())

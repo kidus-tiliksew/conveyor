@@ -42,13 +42,18 @@ import (
 //     both states of one task only, Ensure inserts subscribed, keeps or
 //     overrides an explicit unsubscribe by its flag, never changes a
 //     subscribed row, and concurrent Ensure and Set calls leave one row per
-//     key (req-operator-notifications AC-5.1; DEC-163(5); invariant 16).
+//     key (req-operator-notifications AC-5.1; DEC-163(5); invariant 16);
+//   - a set saved before the forum category, with five keys, is stored and
+//     read back unchanged at its version, a six-key set round-trips, and a
+//     forum digest entry is stored and read like any other
+//     (component-operator-notifications v5 invariant 4; DEC-171(2)).
 func RunNotificationConformance(t *testing.T, x Fixture) {
 	t.Helper()
 	t.Run("Preferences", func(t *testing.T) { runNotificationPreferences(t, x) })
 	t.Run("DigestEntries", func(t *testing.T) { runNotificationDigestEntries(t, x) })
 	t.Run("Recipients", func(t *testing.T) { runNotificationRecipients(t, x) })
 	t.Run("TaskSubscriptions", func(t *testing.T) { runNotificationTaskSubscriptions(t, x) })
+	t.Run("ForumCategory", func(t *testing.T) { runNotificationForumCategory(t, x) })
 }
 
 func runNotifications(t *testing.T, x Fixture) { RunNotificationConformance(t, x) }
@@ -951,4 +956,65 @@ func runNotificationTaskSubscriptions(t *testing.T, x Fixture) {
 			t.Fatal("rows after concurrent writers: the state is outside the closed set")
 		}
 	})
+}
+
+// runNotificationForumCategory proves the store side of the forum category:
+// the store keeps a five-key set exactly as saved, so the Go read decides
+// the legacy forum default, and it keeps a six-key set and a forum digest
+// entry like any other (component-operator-notifications v5 invariant 4,
+// State and failure; DEC-171(2)).
+func runNotificationForumCategory(t *testing.T, x Fixture) {
+	st := x.Backend
+	ctx, _ := notificationOwner(t, x)
+	owner := notificationMember(t, x, ctx, "notifications-forum@example.test", x.Workspace, core.WorkspaceRoleViewer)
+	legacy := notificationPreferenceSet("immediate", "all", 9, nil)
+	if len(legacy.Categories) != 5 {
+		t.Fatalf("legacy set: count=%d, want 5", len(legacy.Categories))
+	}
+	saved, err := st.PutNotificationPreferences(ctx, owner.ID, 0, legacy)
+	noNotificationError(t, "save a five-key set", err)
+	for range 2 {
+		got, err := st.GetNotificationPreferences(ctx, owner.ID)
+		noNotificationError(t, "read a five-key set", err)
+		if _, held := got.Categories["forum"]; held || got.Version != saved.Version || !sameNotificationPreferences(got, legacy) {
+			t.Fatalf("read a five-key set: forum key=%t version=%d same=%t", held, got.Version, sameNotificationPreferences(got, legacy))
+		}
+	}
+	six := notificationPreferenceSet("immediate", "all", 9, nil)
+	six.Categories["forum"] = "off"
+	saved, err = st.PutNotificationPreferences(ctx, owner.ID, saved.Version, six)
+	noNotificationError(t, "save a six-key set", err)
+	got, err := st.GetNotificationPreferences(ctx, owner.ID)
+	noNotificationError(t, "read a six-key set", err)
+	if got.Version != 2 || saved.Version != 2 || got.Categories["forum"] != "off" || !sameNotificationPreferences(got, six) {
+		t.Fatalf("read a six-key set: version=%d forum off=%t same=%t", got.Version, got.Categories["forum"] == "off", sameNotificationPreferences(got, six))
+	}
+
+	at := time.Date(2026, 12, 13, 9, 0, 0, 0, time.UTC)
+	entry := store.NotificationDigestEntry{
+		UserID: owner.ID, WorkspaceID: x.Workspace, Category: "forum", SourceEventKey: x.Workspace + ":forum.comment_created:fcm_1",
+		SubjectType: "forum_thread", SubjectID: "fth_1", Title: "Release plan", Summary: "New reply from Owner.",
+		TargetPath: "/w/" + x.Workspace + "/forum/fth_1", CreatedAt: at.Add(-time.Hour), DeliverAfter: at,
+	}
+	inserted, err := st.InsertNotificationDigestEntry(ctx, entry)
+	noNotificationError(t, "insert a forum entry", err)
+	if !inserted {
+		t.Fatal("insert a forum entry: inserted=false")
+	}
+	inserted, err = st.InsertNotificationDigestEntry(ctx, entry)
+	noNotificationError(t, "insert the forum entry again", err)
+	if inserted {
+		t.Fatal("insert the forum entry again: inserted=true")
+	}
+	due, err := st.ListDueNotificationDigestEntries(ctx, owner.ID, at)
+	noNotificationError(t, "list the forum entry", err)
+	if len(due) != 1 || due[0].Category != "forum" || due[0].SubjectType != "forum_thread" || due[0].SubjectID != "fth_1" || due[0].TargetPath != entry.TargetPath {
+		t.Fatalf("list the forum entry: count=%d", len(due))
+	}
+	unknown := entry
+	unknown.Category = "forums"
+	unknown.SourceEventKey += ":unknown"
+	if _, err := st.InsertNotificationDigestEntry(ctx, unknown); !errors.Is(err, store.ErrRefusal) {
+		t.Fatalf("insert an unknown category: refused=%t", errors.Is(err, store.ErrRefusal))
+	}
 }

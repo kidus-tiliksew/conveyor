@@ -11,10 +11,11 @@ import (
 )
 
 // CommittedPost is what AfterForumPost receives once after a fresh post
-// commits (component-operator-notifications v5; DEC-171(4)): the event kind,
-// the workspace, the thread, the comment of a reply, the thread title as
-// stored, the recorded actor, and the resolved mentioned user IDs. It holds
-// no body.
+// commits (component-operator-notifications v5 invariant 19; DEC-171(4)):
+// the event kind, the workspace, the thread, the comment of a reply, the
+// thread title as stored, the recorded actor, the committed author record
+// of the post with its display name or connection name and verified handle,
+// and the resolved mentioned user IDs. It holds no body.
 type CommittedPost struct {
 	Kind             string
 	WorkspaceID      string
@@ -22,6 +23,7 @@ type CommittedPost struct {
 	CommentID        string
 	ThreadTitle      string
 	Actor            core.Actor
+	Author           store.ForumAuthor
 	MentionedUserIDs []string
 }
 
@@ -74,10 +76,11 @@ func (s *Service) afterPost(ctx context.Context, principal Principal, handle str
 	if s.AfterForumPost != nil {
 		post := CommittedPost{
 			Kind: result.Kind, WorkspaceID: result.WorkspaceID, ThreadID: result.Thread.ID, ThreadTitle: result.Thread.Title,
-			Actor: principal.actor(handle), MentionedUserIDs: slices.Clone(result.MentionedUserIDs),
+			Actor: principal.actor(handle), Author: result.Thread.Author, MentionedUserIDs: slices.Clone(result.MentionedUserIDs),
 		}
 		if result.Comment != nil {
 			post.CommentID = result.Comment.ID
+			post.Author = result.Comment.Author
 		}
 		s.runAfterForumPost(ctx, post)
 	}

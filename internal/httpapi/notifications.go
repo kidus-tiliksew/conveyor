@@ -268,20 +268,22 @@ func (s *Server) writeTaskSubscription(w http.ResponseWriter, r *http.Request, w
 	writeJSON(w, http.StatusOK, body)
 }
 
-// notificationCategoriesJSON keeps the five categories in display order.
+// notificationCategoriesJSON keeps the six categories in display order,
+// Forum last (component-operator-notifications v5, Public surfaces).
 type notificationCategoriesJSON struct {
 	Approvals   string `json:"approvals"`
 	Failures    string `json:"failures"`
 	Proposals   string `json:"proposals"`
 	Feedback    string `json:"feedback"`
 	Completions string `json:"completions"`
+	Forum       string `json:"forum"`
 }
 
 func notificationCategories(modes map[string]string) notificationCategoriesJSON {
 	return notificationCategoriesJSON{
 		Approvals: modes[notifications.CategoryApprovals], Failures: modes[notifications.CategoryFailures],
 		Proposals: modes[notifications.CategoryProposals], Feedback: modes[notifications.CategoryFeedback],
-		Completions: modes[notifications.CategoryCompletions],
+		Completions: modes[notifications.CategoryCompletions], Forum: modes[notifications.CategoryForum],
 	}
 }
 

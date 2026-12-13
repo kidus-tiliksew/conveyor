@@ -33,6 +33,7 @@ type Backend interface {
 	WorkspaceControlStore
 	StagePreferenceStore
 	NotificationStore
+	ForumSubscriptionStore
 	CrateStore
 	EnvironmentStore
 	FeedbackStore

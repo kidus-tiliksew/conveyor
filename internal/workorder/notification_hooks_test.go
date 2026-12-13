@@ -100,7 +100,7 @@ func (h *hookJobs) matching(part string) int {
 type savedAllRouting struct{ hookRouting }
 
 func (savedAllRouting) GetNotificationPreferences(context.Context, string) (store.NotificationPreferences, error) {
-	return store.NotificationPreferences{Version: 1, Categories: notifications.DefaultCategories(true, true), DefaultTaskScope: notifications.ScopeAll,
+	return store.NotificationPreferences{Version: 1, Categories: notifications.DefaultCategories(true, true, true), DefaultTaskScope: notifications.ScopeAll,
 		DigestCadence: notifications.CadenceDaily, DigestUTCHour: 9, WorkspaceTaskScopes: map[string]string{}}, nil
 }
 

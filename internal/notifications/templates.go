@@ -101,6 +101,8 @@ func toneFor(category string) tone {
 		return tone{Name: CategoryFeedback, Text: "#11699a", Fill: "#2a8fc4", Edge: "#11699a"}
 	case CategoryCompletions:
 		return tone{Name: CategoryCompletions, Text: "#1a7a4c", Fill: "#2fa36b", Edge: "#1a7a4c"}
+	case CategoryForum:
+		return tone{Name: CategoryForum, Text: "#0e6f68", Fill: "#1c9c91", Edge: "#0e6f68"}
 	}
 	return tone{Name: "unknown", Text: "#5e636e", Fill: "#5e636e", Edge: "#5e636e"}
 }
@@ -266,7 +268,7 @@ func link(publicURL, path string) string {
 }
 
 // Relative dashboard paths (web/src/router.tsx): task detail, Inbox with a
-// selected row, Monitor, and Settings.
+// selected row, Monitor, a Forum thread, and Settings.
 
 // TaskPath is the task detail page.
 func TaskPath(workspaceID, taskID string) string {
@@ -289,6 +291,12 @@ func MonitorPath(workspaceID string) string {
 	return "/w/" + url.PathEscape(workspaceID) + "/monitor"
 }
 
+// ForumThreadPath is one thread on the workspace's Forum page. Each segment
+// is escaped, so an ID can never add a path segment, a query, or a fragment.
+func ForumThreadPath(workspaceID, threadID string) string {
+	return "/w/" + url.PathEscape(workspaceID) + "/forum/" + url.PathEscape(threadID)
+}
+
 func settingsPath(workspaceID string) string {
 	return "/w/" + url.PathEscape(workspaceID) + "/settings"
 }
@@ -307,6 +315,8 @@ func kickerLabel(category string) string {
 		return "Feedback"
 	case CategoryCompletions:
 		return "Completion"
+	case CategoryForum:
+		return "Forum"
 	}
 	return "Notification"
 }
@@ -323,6 +333,8 @@ func categoryLabel(category string) string {
 		return "Feedback"
 	case CategoryCompletions:
 		return "Completions"
+	case CategoryForum:
+		return "Forum"
 	}
 	return "Notification"
 }

@@ -30,9 +30,11 @@ func taskScoped(category string) bool {
 }
 
 // actionRequired reports whether digest pruning checks the entry's subject
-// (invariant 9; AC-2.3). Completions report a finished act and always stay.
+// (invariant 9; AC-2.3). Completions report a finished act and always stay,
+// and forum entries are informational: invariant 9 names only approvals,
+// failures, proposals, and feedback.
 func actionRequired(category string) bool {
-	return category != CategoryCompletions
+	return category != CategoryCompletions && category != CategoryForum
 }
 
 func knownCategory(category string) bool {
@@ -74,8 +76,148 @@ func (s *Router) route(ctx context.Context, e Event, recipient store.Notificatio
 	}
 	modes := EffectiveCategories(prefs,
 		core.RoleAllows(recipient.Role, core.CapabilityOperateGates),
-		core.RoleAllows(recipient.Role, core.CapabilityConfirmDocuments))
+		core.RoleAllows(recipient.Role, core.CapabilityConfirmDocuments),
+		core.RoleAllows(recipient.Role, core.CapabilityViewWorkspace))
 	return modes[e.Category], prefs, true
+}
+
+// ForumPost is one committed Forum post as the Forum service's
+// AfterForumPost hook passes it (component-operator-notifications v5
+// invariant 19): the post kind (store.ForumPostThread or
+// store.ForumPostComment), the workspace, the thread, the comment of a
+// reply, the stored thread title, the recorded actor and author, and the
+// resolved mentioned user IDs. It holds no body. The daemon copies the
+// Forum service's value into it, so this package imports no Forum code.
+type ForumPost struct {
+	Kind             string
+	WorkspaceID      string
+	ThreadID         string
+	CommentID        string
+	ThreadTitle      string
+	Actor            core.Actor
+	Author           store.ForumAuthor
+	MentionedUserIDs []string
+}
+
+// forumPostTimeout bounds the hook's reads and writes. The hook runs after
+// the post commits, under a context detached from the request, so a slow
+// store cannot hold it without end.
+const forumPostTimeout = 30 * time.Second
+
+// forumPostPerson is the person who posted, or empty for a Companion
+// connection, which has no posting person (invariant 19). Only a recorded
+// "user:<id>" actor with the human role is a person (invariant 14).
+func forumPostPerson(post ForumPost) string {
+	return PersonActor(post.Actor.ID, post.Actor.Role)
+}
+
+// forumMentions returns the resolved mentioned user IDs once each, in their
+// first order, without blanks.
+func forumMentions(ids []string) []string {
+	seen := make(map[string]bool, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// AfterForumPost is the Forum service's post-commit hook
+// (req-operator-notifications AC-6.1, AC-6.2; component-operator-notifications
+// v5 invariants 5, 7, 11, 18, and 19; DEC-171(4), (6)). It returns nothing:
+// every failure is logged and never reaches the post.
+//
+//  1. It records subscribed, when the person holds no row, for the person
+//     who posted and for each person the post mentions. This runs with mail
+//     disabled too, never changes a stored unsubscribed, and writes no row
+//     for a Companion connection, an agent handle, or a connection's owner.
+//     A failed write is logged and the others go on.
+//  2. With mail enabled, it routes the post under the forum category to
+//     its mentioned people and, for a comment, to the thread's subscribers,
+//     each once. A mentioned person gets it even with a stored
+//     unsubscribed. The person who posted gets none. Routing then applies
+//     the active member and view_workspace check and the person's forum
+//     mode, and reads no task scope or task subscription. A failed
+//     subscriber read routes the mentions only.
+//
+// Routing changes no Inbox item or count.
+func (s *Router) AfterForumPost(ctx context.Context, post ForumPost) {
+	if s == nil {
+		return
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			s.logf("forum notification not routed: the hook stopped on an internal fault. workspace=%s", post.WorkspaceID)
+		}
+	}()
+	e, ok := forumPostEvent(post)
+	if !ok {
+		s.logf("forum notification not routed: the post has no workspace, thread, or known kind. workspace=%s", post.WorkspaceID)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forumPostTimeout)
+	defer cancel()
+	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), post.WorkspaceID)
+	mentioned := forumMentions(post.MentionedUserIDs)
+	s.ensureForumSubscriptions(ctx, post, mentioned)
+	if !s.enabled() {
+		return
+	}
+	audience := make(map[string]bool, len(mentioned))
+	for _, userID := range mentioned {
+		audience[userID] = true
+	}
+	if post.Kind == store.ForumPostComment {
+		s.addForumSubscribers(ctx, post, audience)
+	}
+	if len(audience) == 0 {
+		return
+	}
+	e.audience = audience
+	s.deliver(ctx, e)
+}
+
+// ensureForumSubscriptions records the automatic subscriptions of a post:
+// the posting person first and then each mentioned person, once each
+// (invariant 18).
+func (s *Router) ensureForumSubscriptions(ctx context.Context, post ForumPost, mentioned []string) {
+	if s.ForumSubscriptions == nil {
+		return
+	}
+	people := mentioned
+	if author := forumPostPerson(post); author != "" {
+		people = forumMentions(append([]string{author}, mentioned...))
+	}
+	now := s.now()
+	for _, userID := range people {
+		if err := s.ForumSubscriptions.EnsureForumThreadSubscription(ctx, post.WorkspaceID, post.ThreadID, userID, now); err != nil {
+			// Nothing repairs a missed automatic subscription (invariant 18).
+			s.logf("forum subscription not recorded: the write failed. workspace=%s thread=%s error=%q", post.WorkspaceID, post.ThreadID, logText(err))
+		}
+	}
+}
+
+// addForumSubscribers adds the people who hold subscribed on the comment's
+// thread. A failed read logs and adds nobody, so the audience is never
+// wider than the mentions.
+func (s *Router) addForumSubscribers(ctx context.Context, post ForumPost, audience map[string]bool) {
+	if s.ForumSubscriptions == nil {
+		return
+	}
+	rows, err := s.ForumSubscriptions.ListForumThreadSubscriptions(ctx, post.WorkspaceID, post.ThreadID)
+	if err != nil {
+		s.logf("forum notification for subscribers not routed: the subscription read failed, so only mentioned people are notified. workspace=%s thread=%s error=%q", post.WorkspaceID, post.ThreadID, logText(err))
+		return
+	}
+	for _, row := range rows {
+		if row.WorkspaceID == post.WorkspaceID && row.ThreadID == post.ThreadID && row.UserID != "" && row.State == store.ForumSubscriptionSubscribed {
+			audience[row.UserID] = true
+		}
+	}
 }
 
 // inTaskScope applies a person's effective task scope to the person's
