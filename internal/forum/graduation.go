@@ -245,10 +245,6 @@ func commentBlock(comment store.ForumComment, named bool) string {
 	return fmt.Sprintf("\nComment %s%s by %s at %s:\n%s\n", comment.ID, reply, authorLabel(comment.Author, named), stamp(comment.CreatedAt), comment.Body)
 }
 
-// omittedNoteMax bounds the omitted-comment sentence, reserved before any
-// comment is added.
-const omittedNoteMax = 128
-
 func omittedNote(count int) string {
 	if count == 0 {
 		return ""
@@ -258,9 +254,11 @@ func omittedNote(count int) string {
 
 // renderFramed assembles header, the fenced untrusted content (the fixed
 // thread fields, the thread body, as many whole comments in creation order as
-// fit, and the trailing text), and the omitted-comment count, in at most
-// RenderLimit bytes. The framing, the fixed fields, and the trailer are
-// budgeted first. The whole body is kept whenever it fits; only a stored body
+// fit, and the trailing text), and the omitted-comment note, in at most
+// RenderLimit bytes. The size check counts the exact bytes of the output: the
+// framing, the fixed fields, the trailer, the included comments, and the note
+// for the number of comments actually left out, which is empty when every
+// comment fits. The whole body is kept whenever it fits; only a stored body
 // that redaction made too long for the bound is cut, at a character boundary
 // and with a sentence that says so. The fence is longer than every backtick
 // run inside it, so no Forum text can close it (req-security-boundaries
@@ -268,48 +266,61 @@ func omittedNote(count int) string {
 // comment that does not fit.
 func (s *Service) renderFramed(ctx context.Context, threadID, header, fields, body, trailer string, named bool) (string, error) {
 	var parts []string
-	size := func(content, extra string, run int) int {
+	partBytes := 0
+	// size is the exact length of the output with content, the included
+	// parts, extra as one more part, and the note for omitted comments.
+	size := func(content, extra string, run, omitted int) int {
 		fence := max(3, run+1)
-		total := len(header) + 2*fence + len("text\n") + 2 + len(content) + len(trailer) + omittedNoteMax
-		for _, part := range parts {
-			total += len(part)
-		}
-		return total + len(extra)
+		return len(header) + fence + len("text\n") + len(content) + partBytes + len(extra) + len(trailer) + fence + len("\n") + len(omittedNote(omitted))
 	}
+	page, err := s.Store.ListForumComments(ctx, threadID, &store.PageQuery{Limit: commentReadPage, Offset: 0})
+	if err != nil {
+		return "", fmt.Errorf("read comments to render: %w", err)
+	}
+	total := page.Total
 	content := fields + body + "\n"
 	run := longestBacktickRun(content + trailer)
-	if size(content, "", run) > RenderLimit {
+	if size(content, "", run, total) > RenderLimit {
 		// The fence is judged on the whole body, an upper bound for any cut.
-		room := RenderLimit - size(fields+"\n", "", run) - bodyCutNoteMax
+		room := RenderLimit - size(fields+"\n", "", run, total) - bodyCutNoteMax
 		if room <= 0 {
 			return "", errors.New("forum render exceeds its bound without the thread body")
 		}
 		content = fields + cutBody(body, room) + "\n"
 		run = longestBacktickRun(content + trailer)
-		if size(content, "", run) > RenderLimit {
+		if size(content, "", run, total) > RenderLimit {
 			return "", errors.New("forum render exceeds its bound after the thread body was cut")
 		}
 	}
-	included, total, full := 0, 0, false
-	for offset := 0; !full; offset += commentReadPage {
-		page, err := s.Store.ListForumComments(ctx, threadID, &store.PageQuery{Limit: commentReadPage, Offset: offset})
-		if err != nil {
-			return "", fmt.Errorf("read comments to render: %w", err)
-		}
-		total = page.Total
+	included := 0
+	for offset := 0; ; {
+		full := false
 		for _, comment := range page.Comments {
 			block := commentBlock(comment, named)
 			next := max(run, longestBacktickRun(block))
-			if size(content, block, next) > RenderLimit {
+			if size(content, block, next, max(0, total-included-1)) > RenderLimit {
 				full = true
 				break
 			}
 			parts, run = append(parts, block), next
+			partBytes += len(block)
 			included++
 		}
-		if len(page.Comments) < commentReadPage || offset+len(page.Comments) >= total {
+		offset += len(page.Comments)
+		if full || len(page.Comments) < commentReadPage || offset >= total {
 			break
 		}
+		if page, err = s.Store.ListForumComments(ctx, threadID, &store.PageQuery{Limit: commentReadPage, Offset: offset}); err != nil {
+			return "", fmt.Errorf("read comments to render: %w", err)
+		}
+		total = page.Total
+	}
+	// A comment written while the pages were read can lengthen the note; drop
+	// the last included comments until the output fits again.
+	for len(parts) > 0 && size(content, "", run, max(0, total-included)) > RenderLimit {
+		partBytes -= len(parts[len(parts)-1])
+		parts = parts[:len(parts)-1]
+		included--
 	}
 	fence := strings.Repeat("`", max(3, run+1))
 	out := strings.Builder{}
@@ -322,6 +333,9 @@ func (s *Service) renderFramed(ctx context.Context, threadID, header, fields, bo
 	out.WriteString(trailer)
 	out.WriteString(fence + "\n")
 	out.WriteString(omittedNote(max(0, total-included)))
+	if out.Len() > RenderLimit {
+		return "", errors.New("forum render exceeds its bound")
+	}
 	return out.String(), nil
 }
 

@@ -3,6 +3,7 @@ package forum
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -281,6 +282,113 @@ func TestRenderKeepsTheBodyUnlessItOverflows(t *testing.T) {
 			if name == "export" && !strings.Contains(text, "app:docs/") {
 				t.Fatalf("%s export lost its links", c.name)
 			}
+		}
+	}
+}
+
+// renderStore serves one fixed thread and its comments to a render, and
+// counts the comment page reads.
+type renderStore struct {
+	store.ForumStore
+	thread   store.ForumThread
+	comments []store.ForumComment
+	reads    int
+}
+
+func (r *renderStore) GetForumThread(context.Context, string) (store.ForumThreadDetail, error) {
+	return store.ForumThreadDetail{Thread: r.thread, Links: []store.ForumThreadLink{}}, nil
+}
+
+func (r *renderStore) GetForumSubforum(context.Context, string) (store.ForumSubforum, error) {
+	return store.ForumSubforum{ID: "default-general", Slug: "general", Name: "General"}, nil
+}
+
+func (r *renderStore) ListForumComments(_ context.Context, _ string, page *store.PageQuery) (store.ForumCommentPage, error) {
+	r.reads++
+	start, end := store.ForumPageBounds(len(r.comments), page)
+	return store.ForumCommentPage{Comments: append([]store.ForumComment{}, r.comments[start:end]...), Total: len(r.comments)}, nil
+}
+
+// TestRenderBoundaries proves the exact render bound for graduation and
+// export (component-forum invariant 13; req-forum AC-4.2, AC-4.3): a last
+// comment that makes the output exactly 256 KiB is kept with no omitted
+// note; one more byte drops it and says one comment was left out; a body
+// without comments that makes the output exactly 256 KiB is kept whole, and
+// one more byte cuts it; and comments are read in bounded pages that stop at
+// the first comment that does not fit.
+func TestRenderBoundaries(t *testing.T) {
+	at := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	author := store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "usr_writer", DisplayName: "Writer"}
+	thread := store.ForumThread{ID: "fth_000000000000000000000001", SubforumID: "default-general", Title: "Bounds", Body: "Thread body", State: store.ForumThreadOpen, Author: author, CreatedAt: at}
+	comment := func(index int, body string) store.ForumComment {
+		return store.ForumComment{ID: fmt.Sprintf("fcm_%024d", index), ThreadID: thread.ID, Body: body, Author: author, CreatedAt: at.Add(time.Duration(index) * time.Second)}
+	}
+	filler := []store.ForumComment{comment(1, strings.Repeat("a", 60000)), comment(2, strings.Repeat("b", 60000)), comment(3, strings.Repeat("c", 60000))}
+	service, _ := newTestService(t)
+	renders := map[string]func(*renderStore) (string, error){
+		"graduation": func(r *renderStore) (string, error) {
+			service.Store = r
+			return service.renderGraduation(t.Context(), r.thread)
+		},
+		"export": func(r *renderStore) (string, error) {
+			service.Store = r
+			return service.ExportPlanning(t.Context(), "alpha", Person("moderator"), r.thread.ID)
+		},
+	}
+	for name, render := range renders {
+		measure := func(r *renderStore) string {
+			t.Helper()
+			text, err := render(r)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			return text
+		}
+		// A last comment sized to make the output exactly the bound.
+		lastWith := func(size int) *renderStore {
+			body := strings.Repeat("z", size-len("LAST-COMMENT-TAIL")) + "LAST-COMMENT-TAIL"
+			return &renderStore{thread: thread, comments: append(append([]store.ForumComment{}, filler...), comment(4, body))}
+		}
+		probe := measure(lastWith(1000))
+		exact := 1000 + RenderLimit - len(probe)
+		text := measure(lastWith(exact))
+		if len(text) != RenderLimit || !strings.Contains(text, "LAST-COMMENT-TAIL") || strings.Contains(text, "left out") {
+			t.Fatalf("%s at the bound: %d bytes, tail=%v", name, len(text), strings.Contains(text, "LAST-COMMENT-TAIL"))
+		}
+		text = measure(lastWith(exact + 1))
+		if len(text) > RenderLimit || strings.Contains(text, "LAST-COMMENT-TAIL") || !strings.Contains(text, "1 later comments were left out") || !strings.Contains(text, filler[2].ID) {
+			t.Fatalf("%s one byte over: %d bytes", name, len(text))
+		}
+		// A body without comments sized to make the output exactly the bound.
+		bodyWith := func(size int) *renderStore {
+			withBody := thread
+			withBody.Body = strings.Repeat("y", size-len("BODY-TAIL")) + "BODY-TAIL"
+			return &renderStore{thread: withBody}
+		}
+		probe = measure(bodyWith(1000))
+		exact = 1000 + RenderLimit - len(probe)
+		text = measure(bodyWith(exact))
+		if len(text) != RenderLimit || !strings.Contains(text, "BODY-TAIL") || strings.Contains(text, "was cut here") || strings.Contains(text, "left out") {
+			t.Fatalf("%s body at the bound: %d bytes", name, len(text))
+		}
+		text = measure(bodyWith(exact + 1))
+		if len(text) > RenderLimit || strings.Contains(text, "BODY-TAIL") || !strings.Contains(text, "was cut here") {
+			t.Fatalf("%s body one byte over: %d bytes", name, len(text))
+		}
+		// Bounded reads: 250 small comments take three pages; a first page
+		// that already overflows stops the reads.
+		var small []store.ForumComment
+		for index := range 250 {
+			small = append(small, comment(index+10, "small"))
+		}
+		paged := &renderStore{thread: thread, comments: small}
+		if text := measure(paged); paged.reads != 3 || strings.Contains(text, "left out") || !strings.Contains(text, small[249].ID) {
+			t.Fatalf("%s paged reads=%d", name, paged.reads)
+		}
+		big := append([]store.ForumComment{comment(5, strings.Repeat("q", RenderLimit))}, small...)
+		stopped := &renderStore{thread: thread, comments: big}
+		if text := measure(stopped); stopped.reads != 1 || !strings.Contains(text, "251 later comments were left out") {
+			t.Fatalf("%s stopped reads=%d", name, stopped.reads)
 		}
 	}
 }
