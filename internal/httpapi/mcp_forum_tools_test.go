@@ -717,3 +717,32 @@ func TestMCPForumStaleCountEndsTheRead(t *testing.T) {
 		t.Fatalf("an item that cannot fit = %v", err)
 	}
 }
+
+// TestMCPForumThreadBudgetErrorReachesTheCaller proves that a thread read
+// whose first comment cannot fit the 262,144-byte bound answers the read
+// budget error unchanged, with no partial data. It is not the generic
+// internal failure and names no request ID (component-mcp-protocol v48
+// invariant 44; req-forum AC-5.1). Each "<" encodes as six bytes, so a
+// 32 KiB body and a 16 KiB first comment of "<" encode to 294,912 bytes
+// before the page's other fields.
+func TestMCPForumThreadBudgetErrorReachesTheCaller(t *testing.T) {
+	h := newForumHarness(t)
+	executor := h.tokens[core.WorkspaceRoleExecutor]
+	thread := h.thread(executor, "Budget", strings.Repeat("<", 32*1024))
+	threadID := thread["id"].(string)
+	h.comment(executor, threadID, map[string]any{"body": strings.Repeat("<", 16*1024)})
+	for _, token := range []string{h.tokens[core.WorkspaceRoleViewer], h.companion} {
+		for _, limit := range []int{1, 25} {
+			answer := h.mcpCall(token, mcpForumGetThread, map[string]any{"workspace_id": "alpha", "thread_id": threadID, "limit": limit})
+			if answer.status != http.StatusOK || answer.rpcError != nil || !answer.isError {
+				t.Fatalf("limit %d: status=%d rpc=%v isError=%v text=%q", limit, answer.status, answer.rpcError, answer.isError, answer.text)
+			}
+			if answer.text != "read exceeds 262144-byte output budget: reduce limit or narrow request" {
+				t.Fatalf("limit %d: text = %q, want the read budget error", limit, answer.text)
+			}
+			if strings.Contains(answer.raw, `<`) || strings.Contains(answer.raw, "items") || strings.Contains(answer.raw, "internal_error") || strings.Contains(answer.raw, "request_id") {
+				t.Fatalf("limit %d: the refusal carries data or the generic failure: %s", limit, answer.raw)
+			}
+		}
+	}
+}

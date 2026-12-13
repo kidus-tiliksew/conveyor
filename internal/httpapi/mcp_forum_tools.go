@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -423,6 +424,13 @@ func mcpForumError(err error) error {
 	if typed := forum.AsError(err); typed != nil {
 		return &mcpForumRefusal{refusal: typed}
 	}
+	// The read budget error reaches the caller unchanged: it is a bound of
+	// the read, not a backend failure (component-mcp-protocol v48 invariant
+	// 44; the plan's "response budget failure if no page fits").
+	var budget *mcpForumBudgetFailure
+	if errors.As(err, &budget) {
+		return budget
+	}
 	return &mcpForumInternalError{cause: err}
 }
 
@@ -436,9 +444,17 @@ func mcpForumEvidence(workspace, threadID string) string {
 	return text + ". Authors keep their recorded origin. This read moved no read mark and retained no snapshot."
 }
 
+// mcpForumBudgetFailure is the read budget failure when no item fits. It
+// carries the existing read budget text and nothing else.
+type mcpForumBudgetFailure struct{ bound int }
+
+func (e *mcpForumBudgetFailure) Error() string {
+	return fmt.Sprintf("read exceeds %d-byte output budget: reduce limit or narrow request", e.bound)
+}
+
 // mcpForumBudgetError is the read budget failure when no item fits.
 func mcpForumBudgetError(bound int) error {
-	return fmt.Errorf("read exceeds %d-byte output budget: reduce limit or narrow request", bound)
+	return &mcpForumBudgetFailure{bound: bound}
 }
 
 // mcpForumFit returns how many of the encoded items, taken in order, fit
