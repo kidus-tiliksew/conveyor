@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -90,6 +91,86 @@ func scanTask(row interface{ Scan(...any) error }) (core.Task, error) {
 func getTaskRow(ctx context.Context, db s2log.Executor, id string) (core.Task, error) {
 	t, err := scanTask(documentRow(ctx, db, `SELECT `+taskColumns+` FROM tasks WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), id))
 	return t, notFound(err, "task %s", id)
+}
+
+// lockedTaskRow reads the task row under its row lock. The lock waits for the
+// last writer of the row, and the row commits on its own partition, so the
+// read returns the state, gate and plan that writer committed. A terminal
+// command reads its task this way when the terminal claim is empty.
+func lockedTaskRow(ctx context.Context, tx *sql.Tx, id string) (core.Task, error) {
+	t, err := scanTask(documentRow(ctx, tx, `SELECT `+taskColumns+` FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), id))
+	return t, notFound(err, "task %s", id)
+}
+
+// taskTerminalKey names the lock row that holds one task's terminal result.
+// The workspace is length-framed, so no other workspace and task pair names
+// the same key.
+func taskTerminalKey(ws, task string) string {
+	return "task-terminal:" + strconv.Itoa(len(ws)) + ":" + ws + ":" + task
+}
+
+// taskTerminalHolder locks the terminal claim row of one task and returns its
+// holder. A caller takes it after the task-operation lock and before the task
+// row. A commit that spans partitions can release the task-operation lock
+// before the task row it wrote is visible to the next holder (see claimKey).
+// The terminal result commits on the claim row itself, together with the
+// release of that row, so the next holder of the claim reads it
+// (component-persistence; component-submission-merge invariant 66).
+func taskTerminalHolder(ctx context.Context, tx *sql.Tx, id string) (string, error) {
+	return claimKey(ctx, tx, taskTerminalKey(documentWorkspace(ctx), id))
+}
+
+// parseTaskTerminal reads a terminal claim holder: "" when no terminal
+// command committed under the claim, or the terminal state it committed.
+// Every other value is refused. It is never treated as a terminal result.
+func parseTaskTerminal(id, holder string) (core.TaskState, error) {
+	switch state := core.TaskState(holder); state {
+	case "", core.TaskMerged, core.TaskClosed:
+		return state, nil
+	}
+	return "", fmt.Errorf("task %s has a malformed terminal claim %q", id, holder)
+}
+
+// claimTaskTerminal locks the terminal claim of one task for command. It
+// refuses the command with the lifecycle error from the recorded terminal
+// state, which has no legal successor, and it refuses a malformed holder.
+// An empty holder does not prove that the task is live: a task that ended
+// before terminal claims existed has none, so the caller reads the task row
+// with lockedTaskRow.
+func claimTaskTerminal(ctx context.Context, tx *sql.Tx, id string, command core.TaskCommand) error {
+	holder, err := taskTerminalHolder(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	terminal, err := parseTaskTerminal(id, holder)
+	if err != nil || terminal == "" {
+		return err
+	}
+	if _, err = core.TransitionTask(terminal, command); err != nil {
+		return err
+	}
+	return fmt.Errorf("task %s is %s", id, terminal)
+}
+
+// publishTaskTerminal records the terminal state on the claim row that the
+// transaction holds. It commits with the state write, or rolls back with it.
+func publishTaskTerminal(ctx context.Context, tx *sql.Tx, id string, state core.TaskState) error {
+	return setClaim(ctx, tx, taskTerminalKey(documentWorkspace(ctx), id), string(state))
+}
+
+// terminalGuardedCommand reports the commands applyTaskCommandTx applies
+// under the terminal claim: the commands that merge or close a task, and the
+// recovery that can close it. Every other command keeps the plain read.
+func terminalGuardedCommand(command taskops.Command) bool {
+	if command.TriageProceed {
+		return false
+	}
+	switch command.Kind {
+	case core.TaskMergeConfirm, core.TaskMergeRecover, core.TaskInterventionMerge, core.TaskInterventionReject,
+		core.TaskCancel, core.TaskBlueprintClose, core.TaskRecover:
+		return true
+	}
+	return false
 }
 func (s *Store) CreateTask(ctx context.Context, t core.Task) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "CreateTask")
@@ -1363,9 +1444,30 @@ func (s *Store) ApplyTaskCommand(ctx context.Context, lease taskops.TaskLease, i
 // applyTaskCommandTx applies one lifecycle command inside a transaction that
 // already holds the task-operation lock (component-task-lifecycle).
 func (s *Store) applyTaskCommandTx(ctx context.Context, tx *sql.Tx, id string, command taskops.Command) (core.Task, error) {
+	return s.applyTaskCommandClaimedTx(ctx, tx, id, command, false)
+}
+
+// applyTaskCommandClaimedTx applies command. A terminal guarded command
+// takes the terminal claim before it reads the task, unless claimed reports
+// that the caller already holds the claim with an empty holder and the task
+// row lock. It reads the task row under its lock and publishes a terminal
+// state on the claim in this transaction.
+func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id string, command taskops.Command, claimed bool) (core.Task, error) {
 	var result core.Task
 	err := func() error {
-		before, err := getTaskRow(ctx, tx, id)
+		guarded := claimed || terminalGuardedCommand(command)
+		if guarded && !claimed {
+			if err := claimTaskTerminal(ctx, tx, id, command.Kind); err != nil {
+				return err
+			}
+		}
+		var before core.Task
+		var err error
+		if guarded {
+			before, err = lockedTaskRow(ctx, tx, id)
+		} else {
+			before, err = getTaskRow(ctx, tx, id)
+		}
 		if err != nil {
 			return notFound(err, "task %s", id)
 		}
@@ -1444,6 +1546,11 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx *sql.Tx, id string, c
 		if err := taskWrite(ctx, tx, id, values); err != nil {
 			return err
 		}
+		if guarded && core.TaskTerminal(state) {
+			if err := publishTaskTerminal(ctx, tx, id, state); err != nil {
+				return err
+			}
+		}
 		if core.TaskTerminal(state) {
 			if err := deleteProposedTaskContextTx(ctx, tx, id); err != nil {
 				return err
@@ -1503,7 +1610,9 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx *sql.Tx, id string, c
 			}
 		}
 		if command.Kind == core.TaskRecover {
-			closed, closeErr := s.closeBlueprintParentTx(ctx, tx, id)
+			// The recovery holds this task's operation lock, terminal claim
+			// and row, so the close reuses them.
+			closed, closeErr := s.closeBlueprintParentClaimedTx(ctx, tx, id)
 			if closeErr != nil {
 				return closeErr
 			}
@@ -1520,10 +1629,27 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx *sql.Tx, id string, c
 	return result, err
 }
 
+// closeBlueprintParentTx closes a queued blueprint parent whose children all
+// ended. It takes the parent's operation lock, then its terminal claim, then
+// its row. A parent whose claim records a terminal state is left as it is.
 func (s *Store) closeBlueprintParentTx(ctx context.Context, tx *sql.Tx, parentID string) (bool, error) {
 	if err := s.lockTaskOperation(ctx, tx, documentWorkspace(ctx), parentID); err != nil {
 		return false, err
 	}
+	holder, err := taskTerminalHolder(ctx, tx, parentID)
+	if err != nil {
+		return false, err
+	}
+	if terminal, err := parseTaskTerminal(parentID, holder); err != nil || terminal != "" {
+		return false, err
+	}
+	return s.closeBlueprintParentClaimedTx(ctx, tx, parentID)
+}
+
+// closeBlueprintParentClaimedTx is closeBlueprintParentTx for a caller that
+// holds the parent's operation lock and its terminal claim with an empty
+// holder. A close publishes the closed state on the claim.
+func (s *Store) closeBlueprintParentClaimedTx(ctx context.Context, tx *sql.Tx, parentID string) (bool, error) {
 	var parentState core.TaskState
 	if err := documentRow(ctx, tx, `SELECT state FROM tasks
 		WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), parentID).Scan(&parentState); err != nil {
@@ -1544,6 +1670,9 @@ func (s *Store) closeBlueprintParentTx(ctx context.Context, tx *sql.Tx, parentID
 		return false, nil
 	}
 	if err = taskWrite(ctx, tx, parentID, map[string]any{"state": closed, "gate_kind": string(core.GateKindFor(closed, core.TaskBlueprintClose))}); err != nil {
+		return false, err
+	}
+	if err = publishTaskTerminal(ctx, tx, parentID, closed); err != nil {
 		return false, err
 	}
 	if err = deleteProposedTaskContextTx(ctx, tx, parentID); err != nil {
@@ -1642,7 +1771,7 @@ func (s *Store) CancelTaskCommand(ctx context.Context, lease taskops.TaskLease, 
 		return core.Task{}, fmt.Errorf("cancel intervention requires a reason")
 	}
 	i = normalizeIntervention(ctx, i)
-	err := s.taskTx(ctx, i.TaskID, func(tx *sql.Tx) error { return s.cancelTaskTx(ctx, tx, i) })
+	err := s.taskTx(ctx, i.TaskID, func(tx *sql.Tx) error { return s.cancelTaskTx(ctx, tx, i, false) })
 	if err != nil {
 		return core.Task{}, err
 	}
@@ -1664,7 +1793,12 @@ func (s *Store) MergeTaskAtGateCommand(ctx context.Context, lease taskops.TaskLe
 	approvedHead = strings.TrimSpace(approvedHead)
 	i = normalizeIntervention(ctx, i)
 	err := s.taskTx(ctx, i.TaskID, func(tx *sql.Tx) error {
-		before, err := getTaskRow(ctx, tx, i.TaskID)
+		// The terminal claim comes before the gate decision and every gate
+		// effect, and the merge below reuses it.
+		if err := claimTaskTerminal(ctx, tx, i.TaskID, core.TaskInterventionMerge); err != nil {
+			return err
+		}
+		before, err := lockedTaskRow(ctx, tx, i.TaskID)
 		if err != nil {
 			return err
 		}
@@ -1686,7 +1820,7 @@ func (s *Store) MergeTaskAtGateCommand(ctx context.Context, lease taskops.TaskLe
 		if err = taskEvent(ctx, tx, confirmed); err != nil {
 			return err
 		}
-		_, err = s.applyTaskCommandTx(ctx, tx, i.TaskID, taskops.Command{Kind: core.TaskInterventionMerge, FinalApproval: final})
+		_, err = s.applyTaskCommandClaimedTx(ctx, tx, i.TaskID, taskops.Command{Kind: core.TaskInterventionMerge, FinalApproval: final}, true)
 		return err
 	})
 	if err != nil {
@@ -1694,8 +1828,26 @@ func (s *Store) MergeTaskAtGateCommand(ctx context.Context, lease taskops.TaskLe
 	}
 	return s.GetTask(ctx, i.TaskID)
 }
-func (s *Store) cancelTaskTx(ctx context.Context, tx *sql.Tx, i core.Intervention) error {
-	before, err := getTaskRow(ctx, tx, i.TaskID)
+
+// cancelTaskTx closes the task. Unless claimed reports that the caller holds
+// the task's terminal claim with an empty holder and the task row lock, it
+// takes the claim and refuses a task whose claim records a terminal state
+// with store.ErrTaskTerminal. It publishes the closed state on the claim.
+func (s *Store) cancelTaskTx(ctx context.Context, tx *sql.Tx, i core.Intervention, claimed bool) error {
+	if !claimed {
+		holder, err := taskTerminalHolder(ctx, tx, i.TaskID)
+		if err != nil {
+			return err
+		}
+		terminal, err := parseTaskTerminal(i.TaskID, holder)
+		if err != nil {
+			return err
+		}
+		if terminal != "" {
+			return store.ErrTaskTerminal
+		}
+	}
+	before, err := lockedTaskRow(ctx, tx, i.TaskID)
 	if err != nil {
 		return err
 	}
@@ -1720,6 +1872,9 @@ func (s *Store) cancelTaskTx(ctx context.Context, tx *sql.Tx, i core.Interventio
 		return err
 	}
 	if err = taskWrite(ctx, tx, i.TaskID, map[string]any{"state": state, "gate_kind": string(core.GateKindFor(core.TaskState(state), core.TaskCancel)), "next_stage": "", "recovery_stage": ""}); err != nil {
+		return err
+	}
+	if err = publishTaskTerminal(ctx, tx, i.TaskID, state); err != nil {
 		return err
 	}
 	if err = deleteProposedTaskContextTx(ctx, tx, i.TaskID); err != nil {

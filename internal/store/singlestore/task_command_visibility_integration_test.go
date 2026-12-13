@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -315,12 +314,6 @@ func (r *replayRows) Next(dest []driver.Value) error {
 	return nil
 }
 
-// terminalClaimKeyForTest names the terminal claim row of one task: the
-// workspace is length-framed so no workspace and task pair shares a key.
-func terminalClaimKeyForTest(ws, task string) string {
-	return "task-terminal:" + strconv.Itoa(len(ws)) + ":" + ws + ":" + task
-}
-
 type terminalClaimFixture struct {
 	st, stale *Store
 	view      *staleTaskView
@@ -369,7 +362,7 @@ func (f *terminalClaimFixture) gatedTask(t *testing.T) core.Task {
 func (f *terminalClaimFixture) holder(t *testing.T, taskID string) string {
 	t.Helper()
 	var holder string
-	err := f.st.db.QueryRowContext(f.ctx, "SELECT holder FROM conveyor_locks WHERE `key`=?", lockRowKey(terminalClaimKeyForTest(f.ws, taskID))).Scan(&holder)
+	err := f.st.db.QueryRowContext(f.ctx, "SELECT holder FROM conveyor_locks WHERE `key`=?", lockRowKey(taskTerminalKey(f.ws, taskID))).Scan(&holder)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ""
 	}
@@ -381,7 +374,7 @@ func (f *terminalClaimFixture) holder(t *testing.T, taskID string) string {
 
 func (f *terminalClaimFixture) setHolder(t *testing.T, taskID, holder string) {
 	t.Helper()
-	if _, err := f.st.db.ExecContext(f.ctx, "INSERT INTO conveyor_locks (`key`,holder) VALUES (?,?) ON DUPLICATE KEY UPDATE holder=VALUES(holder)", lockRowKey(terminalClaimKeyForTest(f.ws, taskID)), holder); err != nil {
+	if _, err := f.st.db.ExecContext(f.ctx, "INSERT INTO conveyor_locks (`key`,holder) VALUES (?,?) ON DUPLICATE KEY UPDATE holder=VALUES(holder)", lockRowKey(taskTerminalKey(f.ws, taskID)), holder); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -612,7 +605,7 @@ func TestTaskCommandVisibilitySingleStoreIntegration(t *testing.T) {
 		}
 		// A completion that fails after its claim was written rolls back
 		// with the claim.
-		report := f.view.failNextInsert("task.state_changed", terminalClaimKeyForTest(f.ws, task.ID))
+		report := f.view.failNextInsert("task.state_changed", taskTerminalKey(f.ws, task.ID))
 		err := mergeRecover(stalePlane, task.ID, bypassBy("observer-rolled-back"), nil)(f.ctx)
 		failed, holders := report()
 		if !errors.Is(err, errInjectedFault) || !failed {
