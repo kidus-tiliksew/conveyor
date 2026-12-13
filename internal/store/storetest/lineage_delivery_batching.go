@@ -50,7 +50,7 @@ func assertSharedBlueprintDeliveryWalks(t *testing.T, fixture LineageFixture) {
 	}
 	newTask := func(title, parent string) core.Task {
 		t.Helper()
-		id := core.NewTaskID()
+		id := fixtureTaskID()
 		task := core.Task{ID: id, Workspace: workspace, Title: title, Repo: "conveyor", BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, CreatedAt: time.Now().UTC()}
 		if parent != "" {
 			task.ParentTaskID, task.OriginSpecVersion = parent, 1

@@ -65,7 +65,7 @@ func newVerificationFixtureBound(t *testing.T, x Fixture, scope []core.Verificat
 	t.Helper()
 	revisions := append([]core.VerificationRevision{}, scope...)
 	sort.SliceStable(revisions, func(i, j int) bool { return revisions[i].Repository < revisions[j].Repository })
-	id := core.NewTaskID()
+	id := fixtureTaskID()
 	task := core.Task{ID: id, Workspace: x.Workspace, Repo: scope[0].Repository, Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskRunning, NextStage: core.StageVerify, ReviewedHeadSHA: scope[0].SHA, CreatedAt: time.Now().UTC()}
 	task.SetupContract.VerifyStage = true
 	if setup != nil {
