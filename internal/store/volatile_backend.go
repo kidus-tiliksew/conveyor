@@ -43,7 +43,10 @@ type volatileMemory struct {
 	feedbackReportState feedbackReportState
 	// companions holds the Companion tables under the memory mutex
 	// (component-companions).
-	companions             companionState
+	companions companionState
+	// forum holds the Forum tables under the memory mutex
+	// (component-forum).
+	forum                  forumState
 	orgName                string
 	gitHubAppEncryptionKey []byte
 	log                    eventlog.Store
@@ -73,6 +76,7 @@ func NewVolatileBackend() Backend {
 		// feedbackReportState is keyed by workspace and environment ID.
 		feedbackReportState: newFeedbackReportState(),
 		companions:          newCompanionState(),
+		forum:               newForumState(),
 		orgName:             "Conveyor",
 		log:                 logqueue.Notify(memlog.New(), mem.changes),
 	}

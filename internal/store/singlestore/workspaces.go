@@ -90,6 +90,11 @@ func (s *Store) BootstrapWorkspaceConfig(ctx context.Context, cfg *config.Config
 		if err = upsertRepos(ctx, tx, cfg.Workspace, cfg.Repos); err != nil {
 			return err
 		}
+		// The four default sub-forums commit with the workspace (req-forum
+		// AC-2.1).
+		if err = seedForumSubforumsTx(ctx, tx, cfg.Workspace, time.Now()); err != nil {
+			return err
+		}
 		// Only the first workspace of an empty registry binds the active
 		// owner of the deployment marker. The workspace-registry lock row,
 		// which BootstrapIdentity also takes first, serializes the check
@@ -139,6 +144,9 @@ func (s *Store) CreateWorkspace(ctx context.Context, id, name string, cfg *confi
 			return err
 		}
 		if err := upsertRepos(ctx, tx, id, cfg.Repos); err != nil {
+			return err
+		}
+		if err := seedForumSubforumsTx(ctx, tx, id, now); err != nil {
 			return err
 		}
 		if credential, ok := store.CredentialFromContext(ctx); ok {

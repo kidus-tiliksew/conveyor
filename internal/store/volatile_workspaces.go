@@ -68,6 +68,9 @@ func (m *volatileMemory) CreateWorkspace(ctx context.Context, id, name string, c
 	record := workspaceRecord{Workspace: core.Workspace{ID: id, Name: name, ConfigVersion: 1, CreatedAt: time.Now().UTC()}, ConfigYAML: string(data)}
 	m.workspaces[id] = record
 	m.upsertReposLocked(id, cfg.Repos)
+	// The four default sub-forums publish with the workspace under the same
+	// mutex (req-forum AC-2.1).
+	m.seedForumSubforumsLocked(id, record.CreatedAt)
 	if credential, ok := CredentialFromContext(ctx); ok {
 		m.memberships[memoryScopedKey{workspace: id, id: credential.OwnerUserID}] = workspaceBinding{Role: core.WorkspaceRoleOperator, CreatedAt: record.CreatedAt}
 	}
@@ -122,6 +125,7 @@ func (m *volatileMemory) BootstrapWorkspaceConfig(_ context.Context, cfg *config
 	emptyRegistry := len(m.workspaces) == 0
 	m.workspaces[cfg.Workspace] = workspaceRecord{Workspace: core.Workspace{ID: cfg.Workspace, Name: cfg.Workspace, ConfigVersion: 1, CreatedAt: now}, ConfigYAML: string(configYAML)}
 	m.upsertReposLocked(cfg.Workspace, cfg.Repos)
+	m.seedForumSubforumsLocked(cfg.Workspace, now)
 	// Only the first workspace of an empty registry binds the deployment
 	// marker's owner; an established registry binds nobody (DEC-75(4)).
 	if owner, active := m.deploymentOwnerLocked(); emptyRegistry && active {
