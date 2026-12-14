@@ -13,13 +13,13 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
-const joinedJobColumns = `j.id,j.task_id,j.stage,j.harness,j.model_tier,j.auth_mode,j.runner,j.pack_version,j.confinement_tier,j.cost_usd,j.tokens_in,j.tokens_out,j.state,j.started_at,j.ended_at`
-const jobColumns = `id,task_id,stage,harness,model_tier,auth_mode,runner,pack_version,confinement_tier,cost_usd,tokens_in,tokens_out,state,started_at,ended_at`
+const joinedJobColumns = `j.id,j.task_id,j.stage,j.harness,j.model_tier,j.auth_mode,j.runner,j.pack_version,j.confinement_tier,j.cost_usd,j.tokens_in,j.tokens_out,j.cache_read_tokens,j.cache_write_tokens,j.state,j.started_at,j.ended_at`
+const jobColumns = `id,task_id,stage,harness,model_tier,auth_mode,runner,pack_version,confinement_tier,cost_usd,tokens_in,tokens_out,cache_read_tokens,cache_write_tokens,state,started_at,ended_at`
 
 func scanJob(row interface{ Scan(...any) error }) (core.Job, error) {
 	var j core.Job
 	var start, end *time.Time
-	err := row.Scan(&j.ID, &j.TaskID, &j.Stage, &j.Harness, &j.ModelTier, &j.AuthMode, &j.Runner, &j.PackVersion, &j.Confinement, &j.CostUSD, &j.TokensIn, &j.TokensOut, &j.State, &start, &end)
+	err := row.Scan(&j.ID, &j.TaskID, &j.Stage, &j.Harness, &j.ModelTier, &j.AuthMode, &j.Runner, &j.PackVersion, &j.Confinement, &j.CostUSD, &j.TokensIn, &j.TokensOut, &j.CacheReadTokens, &j.CacheWriteTokens, &j.State, &start, &end)
 	if start != nil {
 		j.StartedAt = *start
 	}
@@ -37,9 +37,11 @@ func jobValues(j core.Job) map[string]any {
 		"runner":           j.Runner,
 		"pack_version":     j.PackVersion,
 		"confinement_tier": j.Confinement,
-		"cost_usd":         j.CostUSD,
-		"tokens_in":        j.TokensIn,
-		"tokens_out":       j.TokensOut,
+		"cost_usd":           j.CostUSD,
+		"tokens_in":          j.TokensIn,
+		"tokens_out":         j.TokensOut,
+		"cache_read_tokens":  j.CacheReadTokens,
+		"cache_write_tokens": j.CacheWriteTokens,
 		"state":            j.State,
 		"started_at":       nullableTimeValue(j.StartedAt),
 		"ended_at":         nullableTimeValue(j.EndedAt),

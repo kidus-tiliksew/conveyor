@@ -140,6 +140,10 @@ func IntakePlanSpecVersion(task core.Task) core.SpecVersion {
 		commit := task.IntakePlan.BaseCommit
 		spec.BaseCommit = &commit
 	}
+	if task.IntakePlan.ReviewSeats != nil {
+		seats := *task.IntakePlan.ReviewSeats
+		spec.ReviewSeats = &seats
+	}
 	if task.IntakePlan.Approved {
 		spec.Approved = true
 		spec.ApprovedAt = task.CreatedAt

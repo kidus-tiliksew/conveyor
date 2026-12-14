@@ -402,7 +402,9 @@ admissions, and merges for the delegated tasks when two conditions hold
 - The required evidence and gates are satisfied.
 
 Record each one with the operator's own user credential, through the commands
-and endpoints in the `conveyor-work` Human gates table.
+and endpoints in the `conveyor-work` Human gates table. To approve every
+member task awaiting plan approval in a crate at once, run
+`conveyor crate approve-plans <crate-id> --reason <text>`.
 Never use a credential issued for execution.
 
 **Escalate.** Present the decision to the operator with a recommendation
@@ -499,6 +501,14 @@ Use these outcomes when reporting queue progress:
 - **Changed head:** bind an approval to the reviewed head. If the pull request
   head moves, do not reuse the approval; follow the existing refresh-review or
   conflict-fix path and obtain a decision for the new exact head when required.
+  On `crate/` branches, a clean rebase downgrades refresh review to
+  `RefreshReviewNone` so a passing verify stage skips a redundant LLM review,
+  and a `BEHIND` crate pull request can update through GitHub update-branch
+  without an LLM bounce.
+- **Crate consolidation:** when a crate has a consolidation task
+  (`consolidation: true`), `crate.Shipped` tracks that consolidation task
+  instead of leaf merges into the crate branch. Merging the consolidation task
+  closes the crate automatically.
 - **Missing evidence:** report the required evidence as missing and keep it
   distinct from an observed command failure. Never infer success from absence.
 - **Unavailable environment:** report a required validation environment as a

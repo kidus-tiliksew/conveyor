@@ -275,6 +275,7 @@ func TestReplyLinkValueIsNoCredential(t *testing.T) {
 		struct{ method, path string }{http.MethodGet, order + "/pull-request-template"},
 		struct{ method, path string }{http.MethodPost, order + "/submit-for-review"},
 		struct{ method, path string }{http.MethodPost, order + "/context-refresh"},
+		struct{ method, path string }{http.MethodPost, order + "/usage"},
 	)
 	for _, operation := range verificationTools {
 		routes = append(routes, struct{ method, path string }{http.MethodPost, order + "/verification/" + operation})
@@ -284,7 +285,8 @@ func TestReplyLinkValueIsNoCredential(t *testing.T) {
 	}
 	claimBound := []string{
 		"GET /v1/work-orders/{id}/pull-request-template", "POST /v1/work-orders/{id}/submit-for-review",
-		"POST /v1/work-orders/{id}/context-refresh", "POST /v1/work-orders/{id}/verification/{operation}",
+		"POST /v1/work-orders/{id}/context-refresh", "POST /v1/work-orders/{id}/usage",
+		"POST /v1/work-orders/{id}/verification/{operation}",
 		"GET /v1/work-orders/{id}/verification/{operation}",
 	}
 	// The workspace-class work-order routes take no claim and are not part

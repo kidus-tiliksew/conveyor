@@ -407,9 +407,11 @@ type Job struct {
 	Runner      string    `json:"runner"`
 	PackVersion string    `json:"pack_version,omitempty"`
 	Confinement string    `json:"confinement"`
-	CostUSD     *float64  `json:"cost_usd,omitempty"`
-	TokensIn    int64     `json:"tokens_in"`
-	TokensOut   int64     `json:"tokens_out"`
+	CostUSD          *float64  `json:"cost_usd,omitempty"`
+	TokensIn         int64     `json:"tokens_in"`
+	TokensOut        int64     `json:"tokens_out"`
+	CacheReadTokens  int64     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64     `json:"cache_write_tokens,omitempty"`
 	State       JobState  `json:"state"`
 	StartedAt   time.Time `json:"started_at"`
 	EndedAt     time.Time `json:"ended_at,omitempty"`
@@ -806,6 +808,8 @@ type WorkOrder struct {
 	CostUSD                          float64              `json:"cost_usd,omitempty"`
 	TokensIn                         int64                `json:"tokens_in"`
 	TokensOut                        int64                `json:"tokens_out"`
+	CacheReadTokens                  int64                `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens                 int64                `json:"cache_write_tokens,omitempty"`
 	UsageReported                    bool                 `json:"usage_reported"`
 	SelfReported                     bool                 `json:"self_reported"`
 	RateLimit                        *RateLimitStatus     `json:"rate_limit,omitempty"`

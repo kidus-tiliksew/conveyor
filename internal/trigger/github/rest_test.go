@@ -431,3 +431,142 @@ func TestEnsureBranchNeedsABoundCredential(t *testing.T) {
 		t.Fatalf("EnsureBranch without credential = %v", err)
 	}
 }
+
+func TestIsCleanBaseRebase(t *testing.T) {
+	const (
+		oldSHA = "1111111111111111111111111111111111111111"
+		newSHA = "2222222222222222222222222222222222222222"
+	)
+	oldPath := "/repos/acme/app/compare/crate/phase5..." + oldSHA
+	newPath := "/repos/acme/app/compare/crate/phase5..." + newSHA
+
+	t.Run("clean_rebase_identical_patches_different_order", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.EscapedPath() {
+			case oldPath:
+				_, _ = io.WriteString(w, `{"files":[{"sha":"aaa","filename":"b.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"@@ -1 +1,2 @@\n+x"},{"sha":"bbb","filename":"a.go","status":"added","additions":2,"deletions":0,"changes":2,"patch":"@@ -0,0 +1,2 @@\n+a\n+b"}]}`)
+			case newPath:
+				_, _ = io.WriteString(w, `{"files":[{"sha":"bbb","filename":"a.go","status":"added","additions":2,"deletions":0,"changes":2,"patch":"@@ -0,0 +1,2 @@\n+a\n+b"},{"sha":"aaa","filename":"b.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"@@ -1 +1,2 @@\n+x"}]}`)
+			default:
+				http.Error(w, "unexpected "+r.URL.EscapedPath(), http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+		prevClient, prevURL := defaultRESTHTTPClient, defaultRESTBaseURL
+		defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+		t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = prevClient, prevURL })
+
+		clean, err := IsCleanBaseRebase(WithCredential(t.Context(), "tok", "app"), "acme/app", "crate/phase5", oldSHA, newSHA)
+		if err != nil || !clean {
+			t.Fatalf("IsCleanBaseRebase = (%v, %v), want (true, nil)", clean, err)
+		}
+	})
+
+	t.Run("dirty_rebase_code_edit_returns_false", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.EscapedPath() {
+			case oldPath:
+				_, _ = io.WriteString(w, `{"files":[{"sha":"aaa","filename":"a.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"@@ -1 +1,2 @@\n+x"}]}`)
+			case newPath:
+				_, _ = io.WriteString(w, `{"files":[{"sha":"ccc","filename":"a.go","status":"modified","additions":1,"deletions":0,"changes":1,"patch":"@@ -1 +1,2 @@\n+y"}]}`)
+			default:
+				http.Error(w, "unexpected", http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+		prevClient, prevURL := defaultRESTHTTPClient, defaultRESTBaseURL
+		defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+		t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = prevClient, prevURL })
+
+		clean, err := IsCleanBaseRebase(WithCredential(t.Context(), "tok", "app"), "acme/app", "crate/phase5", oldSHA, newSHA)
+		if err != nil || clean {
+			t.Fatalf("IsCleanBaseRebase = (%v, %v), want (false, nil)", clean, err)
+		}
+	})
+
+	t.Run("omitted_patch_requires_matching_blob_sha", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.EscapedPath() {
+			case oldPath:
+				_, _ = io.WriteString(w, `{"files":[{"sha":"aaa","filename":"bin.dat","status":"modified","additions":0,"deletions":0,"changes":0,"patch":""}]}`)
+			case newPath:
+				_, _ = io.WriteString(w, `{"files":[{"sha":"bbb","filename":"bin.dat","status":"modified","additions":0,"deletions":0,"changes":0,"patch":""}]}`)
+			default:
+				http.Error(w, "unexpected", http.StatusNotFound)
+			}
+		}))
+		defer server.Close()
+		prevClient, prevURL := defaultRESTHTTPClient, defaultRESTBaseURL
+		defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+		t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = prevClient, prevURL })
+
+		clean, err := IsCleanBaseRebase(WithCredential(t.Context(), "tok", "app"), "acme/app", "crate/phase5", oldSHA, newSHA)
+		if err != nil || clean {
+			t.Fatalf("IsCleanBaseRebase = (%v, %v), want (false, nil)", clean, err)
+		}
+	})
+
+	t.Run("api_error_fails_closed", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"message":"boom"}`)
+		}))
+		defer server.Close()
+		prevClient, prevURL := defaultRESTHTTPClient, defaultRESTBaseURL
+		defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+		t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = prevClient, prevURL })
+
+		clean, err := IsCleanBaseRebase(WithCredential(t.Context(), "tok", "app"), "acme/app", "crate/phase5", oldSHA, newSHA)
+		if err == nil || clean {
+			t.Fatalf("IsCleanBaseRebase = (%v, %v), want (false, error)", clean, err)
+		}
+	})
+}
+
+func TestUpdatePullRequestBranch(t *testing.T) {
+	t.Run("accepted_202", func(t *testing.T) {
+		var gotMethod, gotPath string
+		var gotBody map[string]string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod, gotPath = r.Method, r.URL.EscapedPath()
+			if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+				t.Errorf("decode body: %v", err)
+			}
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"message":"Updating pull request branch.","url":"https://api.github.com/repos/acme/app/pulls/42"}`)
+		}))
+		defer server.Close()
+		prevClient, prevURL := defaultRESTHTTPClient, defaultRESTBaseURL
+		defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+		t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = prevClient, prevURL })
+
+		msg, err := UpdatePullRequestBranch(WithCredential(t.Context(), "tok", "app"), "acme/app", 42, "head-x1")
+		if err != nil {
+			t.Fatalf("UpdatePullRequestBranch error = %v", err)
+		}
+		if gotMethod != http.MethodPut || gotPath != "/repos/acme/app/pulls/42/update-branch" {
+			t.Fatalf("request = %s %s", gotMethod, gotPath)
+		}
+		if gotBody["expected_head_sha"] != "head-x1" {
+			t.Fatalf("body = %+v", gotBody)
+		}
+		if msg != "Updating pull request branch." {
+			t.Fatalf("message = %q", msg)
+		}
+	})
+
+	t.Run("unprocessable_422", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = io.WriteString(w, `{"message":"expected head sha didn't match current head ref."}`)
+		}))
+		defer server.Close()
+		prevClient, prevURL := defaultRESTHTTPClient, defaultRESTBaseURL
+		defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+		t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = prevClient, prevURL })
+
+		if _, err := UpdatePullRequestBranch(WithCredential(t.Context(), "tok", "app"), "acme/app", 42, "stale-sha"); err == nil || HTTPStatus(err) != http.StatusUnprocessableEntity {
+			t.Fatalf("err = %v (status %d), want 422", err, HTTPStatus(err))
+		}
+	})
+}

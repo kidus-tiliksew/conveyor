@@ -1008,6 +1008,7 @@ func (m *memory) settleAcceptedReviewLocked(ctx context.Context, decision core.R
 		}
 		job.State, job.EndedAt = core.JobDone, now
 		job.TokensIn, job.TokensOut = order.TokensIn, order.TokensOut
+		job.CacheReadTokens, job.CacheWriteTokens = order.CacheReadTokens, order.CacheWriteTokens
 		if cost := order.HistoricalCostUSD(); cost != nil {
 			job.CostUSD = cost
 		}

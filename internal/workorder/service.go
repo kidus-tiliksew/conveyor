@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -1627,34 +1628,68 @@ func (s *Service) Progress(ctx context.Context, id, session, message string) (co
 	return order, err
 }
 
+// UsageReport carries cumulative self-reported token, cache, cost, model,
+// and optional provider rate-limit telemetry for a work order.
+// Phase 5.5 BYOA telemetry intentionally supersedes DEC-1's drop of cost_usd
+// so self-reported BYOA runs persist per-order and per-job spend alongside
+// token and cache counts.
+type UsageReport struct {
+	TokensIn         int64
+	TokensOut        int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+	CostUSD          *float64
+	Model            string
+	RateLimit        *core.RateLimitStatus
+}
+
 func (s *Service) Usage(ctx context.Context, id, session string, tokensIn, tokensOut int64) (core.WorkOrder, error) {
 	return s.UsageWithRateLimit(ctx, id, session, tokensIn, tokensOut, nil)
 }
 
 func (s *Service) UsageWithRateLimit(ctx context.Context, id, session string, tokensIn, tokensOut int64, rateLimit *core.RateLimitStatus) (core.WorkOrder, error) {
-	return s.usageWithRateLimit(ctx, id, session, tokensIn, tokensOut, rateLimit)
+	return s.ReportUsage(ctx, id, session, UsageReport{
+		TokensIn:  tokensIn,
+		TokensOut: tokensOut,
+		RateLimit: rateLimit,
+	})
 }
 
-// usageWithRateLimit records cumulative token telemetry. Reports carry no
-// cost: the order and job keep any historical cost unchanged, and new events
-// omit it (req-usage-telemetry REQ-2; DEC-1).
-func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, tokensIn, tokensOut int64, rateLimit *core.RateLimitStatus) (core.WorkOrder, error) {
-	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
+// ReportUsage records cumulative token, cache, optional cost_usd, optional
+// resolved model, and optional provider rate-limit telemetry. Admits claimed,
+// submitted, and completed orders held by the caller's own session so
+// post-turn telemetry succeeds after terminal submissions complete the order.
+// Note: persisting optional cost_usd intentionally supersedes DEC-1's drop of
+// cost_usd for BYOA self-reported telemetry.
+func (s *Service) ReportUsage(ctx context.Context, id, session string, report UsageReport) (core.WorkOrder, error) {
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnUsage)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	if tokensIn < 0 || tokensOut < 0 {
+	if report.TokensIn < 0 || report.TokensOut < 0 || report.CacheReadTokens < 0 || report.CacheWriteTokens < 0 {
 		return core.WorkOrder{}, fmt.Errorf("usage values cannot be negative")
 	}
-	order.TokensIn = tokensIn
-	order.TokensOut = tokensOut
+	if report.CostUSD != nil && (*report.CostUSD < 0 || math.IsNaN(*report.CostUSD) || math.IsInf(*report.CostUSD, 0)) {
+		return core.WorkOrder{}, fmt.Errorf("usage cost_usd cannot be negative")
+	}
+	order.TokensIn = report.TokensIn
+	order.TokensOut = report.TokensOut
+	order.CacheReadTokens = report.CacheReadTokens
+	order.CacheWriteTokens = report.CacheWriteTokens
+	if report.CostUSD != nil {
+		order.CostUSD = *report.CostUSD
+	}
+	resolvedModel := strings.TrimSpace(report.Model)
+	if resolvedModel != "" {
+		order.Model = resolvedModel
+	}
 	// Usage is observational telemetry only and never lifecycle authority (DEC-1).
 	// Persist availability separately so an explicit zero remains distinguishable
 	// from a session that never reported usage.
 	order.UsageReported = true
 	order.SelfReported = true
-	if rateLimit != nil {
-		status := *rateLimit
+	if report.RateLimit != nil {
+		status := *report.RateLimit
 		status.Status = strings.TrimSpace(status.Status)
 		if status.Status == "" || len(status.Status) > 200 {
 			return core.WorkOrder{}, fmt.Errorf("rate_limit.status is required and must be at most 200 characters")
@@ -1675,19 +1710,52 @@ func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, to
 		return core.WorkOrder{}, err
 	}
 	job, ok, _ := s.Store.GetLatestJob(ctx, order.TaskID)
+	if !ok || job.ID != order.JobID {
+		ok = false
+		if jobs, listErr := s.Store.ListJobs(ctx, order.TaskID); listErr == nil {
+			for _, candidate := range jobs {
+				if candidate.ID == order.JobID {
+					job, ok = candidate, true
+					break
+				}
+			}
+		}
+	}
 	if ok && job.ID == order.JobID {
-		job.TokensIn = tokensIn
-		job.TokensOut = tokensOut
+		job.TokensIn = report.TokensIn
+		job.TokensOut = report.TokensOut
+		job.CacheReadTokens = report.CacheReadTokens
+		job.CacheWriteTokens = report.CacheWriteTokens
+		if report.CostUSD != nil {
+			cost := *report.CostUSD
+			job.CostUSD = &cost
+		}
 		if jobErr := s.Store.UpdateJob(bound, job); errors.Is(jobErr, store.ErrWorkOrderClaimUnauthorized) {
 			return core.WorkOrder{}, jobErr
 		}
 	}
+	payload := map[string]any{
+		"work_order_id": order.ID,
+		"tokens_in":     report.TokensIn,
+		"tokens_out":    report.TokensOut,
+		"rate_limit":    report.RateLimit,
+		"self_reported": true,
+	}
+	if report.CacheReadTokens > 0 {
+		payload["cache_read_tokens"] = report.CacheReadTokens
+	}
+	if report.CacheWriteTokens > 0 {
+		payload["cache_write_tokens"] = report.CacheWriteTokens
+	}
+	if report.CostUSD != nil {
+		payload["cost_usd"] = *report.CostUSD
+	}
+	if resolvedModel != "" {
+		payload["model"] = resolvedModel
+	}
 	if err = s.Store.AppendEvent(bound, core.Event{
 		TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.usage_reported",
-		Payload: core.JSONPayload(map[string]any{
-			"work_order_id": order.ID, "tokens_in": tokensIn, "tokens_out": tokensOut,
-			"rate_limit": rateLimit, "self_reported": true,
-		}),
+		Payload: core.JSONPayload(payload),
 	}); err != nil {
 		return core.WorkOrder{}, err
 	}
@@ -1828,6 +1896,8 @@ func (s *Service) submitStageDocumentLocked(ctx context.Context, id, session str
 	}
 	job.TokensIn = order.TokensIn
 	job.TokensOut = order.TokensOut
+	job.CacheReadTokens = order.CacheReadTokens
+	job.CacheWriteTokens = order.CacheWriteTokens
 	if err = s.Store.UpdateJob(ctx, job); err != nil {
 		return nil, err
 	}
@@ -2066,6 +2136,12 @@ var (
 	claimOwnObserved = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
 		return authorizedSession(ctx, order, id, session, true)
 	}}
+	// claimOwnUsage admits claimed, submitted, and completed orders held by
+	// the caller's own session and claimant so post-turn usage telemetry is
+	// accepted after terminal submissions complete the order.
+	claimOwnUsage = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		return authorizedSessionForUsage(ctx, order, id, session)
+	}}
 	// claimObserved is get_work_order's observation rule: it compares the
 	// session on a claimed or submitted order, and the claim attribution,
 	// but not the claimant (component-mcp-protocol v48 invariant 8).
@@ -2133,6 +2209,14 @@ func (s *Service) claimBoundOrder(ctx context.Context, id, session string, mode 
 // (component-work-orders). It validates the row claimBoundOrder read and
 // reads nothing itself.
 func authorizedSession(ctx context.Context, order core.WorkOrder, id, session string, allowSubmitted bool) error {
+	return authorizedSessionWithStates(ctx, order, id, session, allowSubmitted, false)
+}
+
+func authorizedSessionForUsage(ctx context.Context, order core.WorkOrder, id, session string) error {
+	return authorizedSessionWithStates(ctx, order, id, session, true, true)
+}
+
+func authorizedSessionWithStates(ctx context.Context, order core.WorkOrder, id, session string, allowSubmitted, allowCompleted bool) error {
 	if order.State == core.WorkOrderTimedOut {
 		return store.ErrWorkOrderTimedOut
 	}
@@ -2142,7 +2226,7 @@ func authorizedSession(ctx context.Context, order core.WorkOrder, id, session st
 	if order.State == core.WorkOrderCancelled {
 		return store.ErrWorkOrderCancelled
 	}
-	if allowSubmitted && order.State == core.WorkOrderSubmitted {
+	if (allowSubmitted && order.State == core.WorkOrderSubmitted) || (allowCompleted && order.State == core.WorkOrderCompleted) {
 		if session == "" || order.SessionID != session {
 			return store.Refusef("work order %s belongs to another session", id)
 		}

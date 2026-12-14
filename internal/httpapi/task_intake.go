@@ -184,21 +184,37 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	if repos != nil && !contains(repos, req.Repo) {
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Message: "unknown repo " + req.Repo}
 	}
-	if req.BaseBranch == "" {
-		if req.CrateID != "" {
-			if crates, ok := s.Store.(store.CrateStore); ok {
-				crate, crateErr := crates.GetCrate(ctx, req.CrateID)
-				if crateErr != nil {
-					var crateMissing *store.CrateNotFoundError
-					if errors.As(crateErr, &crateMissing) {
-						return taskCreateResult{}, &taskCreateError{Status: http.StatusNotFound, Code: "crate_not_found", Message: crateMissing.Error()}
-					}
-					return taskCreateResult{}, crateErr
+	consolidation := req.plan.Consolidation != nil && *req.plan.Consolidation
+	requestedBranch := ""
+	if req.plan.Branch != nil {
+		requestedBranch = strings.TrimSpace(*req.plan.Branch)
+	}
+	if consolidation && req.CrateID == "" {
+		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Message: "consolidation requires crate_id"}
+	}
+	var loadedCrate *store.CrateRecord
+	if req.CrateID != "" && (req.BaseBranch == "" || consolidation) {
+		if crates, ok := s.Store.(store.CrateStore); ok {
+			crate, crateErr := crates.GetCrate(ctx, req.CrateID)
+			if crateErr != nil {
+				var crateMissing *store.CrateNotFoundError
+				if errors.As(crateErr, &crateMissing) {
+					return taskCreateResult{}, &taskCreateError{Status: http.StatusNotFound, Code: "crate_not_found", Message: crateMissing.Error()}
 				}
-				if crate.State == store.CrateOpen && crate.Branch != nil {
-					req.BaseBranch = *crate.Branch
-				}
+				return taskCreateResult{}, crateErr
 			}
+			if consolidation && crate.State != store.CrateOpen {
+				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: "crate_closed", Message: (&store.CrateClosedError{ID: req.CrateID}).Error()}
+			}
+			loadedCrate = &crate
+		}
+	}
+	if consolidation && requestedBranch == "" && loadedCrate != nil && loadedCrate.Branch != nil {
+		requestedBranch = *loadedCrate.Branch
+	}
+	if req.BaseBranch == "" {
+		if !consolidation && loadedCrate != nil && loadedCrate.State == store.CrateOpen && loadedCrate.Branch != nil {
+			req.BaseBranch = *loadedCrate.Branch
 		}
 		if req.BaseBranch == "" {
 			req.BaseBranch = "main"
@@ -209,22 +225,50 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 			}
 		}
 	}
+	if requestedBranch != "" {
+		if !gitx.LegalBranchName(requestedBranch) {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Code: "invalid_branch", Message: store.ErrInvalidBranch.Error()}
+		}
+		if requestedBranch == strings.TrimSpace(req.BaseBranch) {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: "branch_not_attachable", Message: fmt.Sprintf("%s: branch %s must not equal base_branch %s", store.ErrBranchNotAttachable, requestedBranch, req.BaseBranch)}
+		}
+		if _, isDefault := gitx.DefaultAssignmentTaskID(requestedBranch); isDefault {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: "branch_not_attachable", Message: store.ErrBranchNotAttachable.Error()}
+		}
+		existingTasks, listErr := s.Store.ListTasks(ctx)
+		if listErr != nil {
+			return taskCreateResult{}, listErr
+		}
+		for _, existing := range existingTasks {
+			if existing.Repo == req.Repo && existing.Branch == requestedBranch && !core.TaskTerminal(existing.State) {
+				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: "task_branch_conflict", Message: store.TaskBranchInUseError(requestedBranch, existing.ID).Error()}
+			}
+		}
+	}
 	if err := s.Store.ValidateTaskDependencies(ctx, req.DependsOn); err != nil {
 		return taskCreateResult{}, &taskCreateError{
 			Status: http.StatusBadRequest, Code: "invalid_dependencies",
 			Message: fmt.Sprintf("invalid depends_on: %v", err),
 		}
 	}
-	if s.GenerateTaskTitle == nil {
-		return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "task title generation is unavailable"}
-	}
-	generated, err := s.GenerateTaskTitle(ctx, core.Task{Source: req.Source, Body: req.Body, Repo: req.Repo, SetupContract: selectedSetup})
-	if err != nil {
-		return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: fmt.Sprintf("generate task title: %v", err)}
-	}
-	title := strings.TrimSpace(generated)
-	if title == "" || len(title) > 200 {
-		return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "generate task title: AI returned an invalid title"}
+	var title string
+	if req.plan.Title != nil && strings.TrimSpace(*req.plan.Title) != "" {
+		title = strings.TrimSpace(*req.plan.Title)
+		if len(title) > 200 {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Message: "title must be at most 200 bytes"}
+		}
+	} else {
+		if s.GenerateTaskTitle == nil {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "task title generation is unavailable"}
+		}
+		generated, err := s.GenerateTaskTitle(ctx, core.Task{Source: req.Source, Body: req.Body, Repo: req.Repo, SetupContract: selectedSetup})
+		if err != nil {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: fmt.Sprintf("generate task title: %v", err)}
+		}
+		title = strings.TrimSpace(generated)
+		if title == "" || len(title) > 200 {
+			return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "generate task title: AI returned an invalid title"}
+		}
 	}
 	// A model can echo a secret from the body. Only the body is exempt from
 	// redaction, and a failed secret read refuses creation as a failed
@@ -240,6 +284,10 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	title = core.TruncateUTF8Bytes(title, 200)
 
 	id := core.NewTaskID()
+	branch := gitx.BranchName(id)
+	if requestedBranch != "" {
+		branch = requestedBranch
+	}
 	task := core.Task{
 		RepositoryInstallAttempt: req.repositoryInstallAttempt,
 
@@ -258,7 +306,7 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 		SetupContract: selectedSetup,
 		Repo:          req.Repo,
 		BaseBranch:    req.BaseBranch,
-		Branch:        gitx.BranchName(id),
+		Branch:        branch,
 		State:         initialState,
 		NextStage:     core.StageTriage,
 		CreatedAt:     time.Now().UTC(),
@@ -332,6 +380,21 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 			return taskCreateResult{}, err
 		}
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Message: fmt.Sprintf("create task: %v", err)}
+	}
+	if consolidation && req.CrateID != "" {
+		if crates, ok := s.Store.(store.CrateStore); ok {
+			consolidationID := task.ID
+			updateCtx := ctx
+			if store.ActorFromContext(updateCtx).ID == "" {
+				updateCtx = store.WithActor(updateCtx, store.Actor{ID: "system", Role: core.ActorSystem})
+			}
+			if _, err := crates.UpdateCrate(updateCtx, req.CrateID, store.CratePatch{
+				ConsolidationTaskIDSet: true,
+				ConsolidationTaskID:    &consolidationID,
+			}); err != nil {
+				return taskCreateResult{}, err
+			}
+		}
 	}
 	if initialState == core.TaskQueued && s.OnCreate != nil {
 		s.OnCreate(ctx, id)

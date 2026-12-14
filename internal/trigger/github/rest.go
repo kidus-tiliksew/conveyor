@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -854,7 +855,7 @@ func normalizePull(raw []byte) ([]byte, error) {
 			mergeable = "CONFLICTING"
 		}
 	}
-	return json.Marshal(map[string]any{"number": pull.Number, "url": pull.URL, "state": strings.ToUpper(pull.State), "mergedAt": pull.MergedAt, "mergedBy": strings.TrimSpace(pull.MergedBy.Login), "mergeCommit": strings.TrimSpace(pull.MergeCommitSHA), "mergeable": mergeable, "headRefOid": pull.Head.SHA, "headRefName": pull.Head.Ref, "baseRefOid": pull.Base.SHA, "body": pull.Body})
+	return json.Marshal(map[string]any{"number": pull.Number, "url": pull.URL, "state": strings.ToUpper(pull.State), "mergedAt": pull.MergedAt, "mergedBy": strings.TrimSpace(pull.MergedBy.Login), "mergeCommit": strings.TrimSpace(pull.MergeCommitSHA), "mergeable": mergeable, "mergeableState": strings.ToLower(strings.TrimSpace(pull.MergeableState)), "headRefOid": pull.Head.SHA, "headRefName": pull.Head.Ref, "baseRefOid": pull.Base.SHA, "body": pull.Body})
 }
 
 func normalizeIssues(raw []byte) ([]byte, error) {
@@ -1004,4 +1005,156 @@ func (c *restClient) readBranchRef(ctx context.Context, repo, escapedBranch stri
 		return "", false, forgeResponseError("branch ref of %s names no valid commit SHA", repo)
 	}
 	return ref.Object.SHA, true, nil
+}
+
+// compareFileLimit is GitHub's compare API file list cap. Reaching it means
+// the file list may be truncated, so IsCleanBaseRebase fails closed.
+const compareFileLimit = 300
+
+type compareFile struct {
+	SHA              string `json:"sha"`
+	Filename         string `json:"filename"`
+	Status           string `json:"status"`
+	Additions        int    `json:"additions"`
+	Deletions        int    `json:"deletions"`
+	Changes          int    `json:"changes"`
+	Patch            string `json:"patch"`
+	PreviousFilename string `json:"previous_filename"`
+}
+
+// IsCleanBaseRebase reports whether moving a pull request head from oldHeadSHA
+// to newHeadSHA against baseBranch introduces zero effective diff relative to
+// oldHeadSHA's changes against baseBranch. It compares the three-dot diffs
+// baseBranch...oldHeadSHA and baseBranch...newHeadSHA, which handles both clean
+// rebases onto baseBranch and clean merges of baseBranch (including GitHub's
+// Update Branch API). It is conservative and fail-closed: any API error,
+// invalid input, file-list truncation, missing blob SHA on an omitted patch, or
+// patch/hunk difference returns false.
+func IsCleanBaseRebase(ctx context.Context, repo, baseBranch, oldHeadSHA, newHeadSHA string) (bool, error) {
+	credential, ok := credentialFromContext(ctx)
+	if !ok {
+		return false, PermissionError(errors.New("workspace forge token is required; add or replace it in workspace settings"))
+	}
+	client := &restClient{http: defaultRESTHTTPClient, baseURL: strings.TrimRight(defaultRESTBaseURL, "/"), token: credential.Token, identity: credential.Identity}
+	return client.isCleanBaseRebase(ctx, repo, baseBranch, oldHeadSHA, newHeadSHA)
+}
+
+func (c *restClient) isCleanBaseRebase(ctx context.Context, repo, baseBranch, oldHeadSHA, newHeadSHA string) (bool, error) {
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(repo, "?#%\\ ") {
+		return false, &Error{Category: ForgeRequest, Err: fmt.Errorf("compare rebase: invalid repository %q", repo)}
+	}
+	oldHeadSHA = strings.TrimSpace(oldHeadSHA)
+	newHeadSHA = strings.TrimSpace(newHeadSHA)
+	if oldHeadSHA == "" || newHeadSHA == "" || strings.ContainsAny(oldHeadSHA, "/?#%\\ ") || strings.ContainsAny(newHeadSHA, "/?#%\\ ") {
+		return false, &Error{Category: ForgeRequest, Err: errors.New("compare rebase: valid old and new head SHAs are required")}
+	}
+	basePath, err := branchRefPath(baseBranch)
+	if err != nil {
+		return false, err
+	}
+	if oldHeadSHA == newHeadSHA {
+		return true, nil
+	}
+	oldFiles, err := c.readCompareFiles(ctx, repo, basePath, oldHeadSHA)
+	if err != nil {
+		return false, err
+	}
+	newFiles, err := c.readCompareFiles(ctx, repo, basePath, newHeadSHA)
+	if err != nil {
+		return false, err
+	}
+	if len(oldFiles) >= compareFileLimit || len(newFiles) >= compareFileLimit {
+		return false, nil
+	}
+	if len(oldFiles) != len(newFiles) {
+		return false, nil
+	}
+	sortCompareFiles(oldFiles)
+	sortCompareFiles(newFiles)
+	for i := range oldFiles {
+		a, b := oldFiles[i], newFiles[i]
+		if a.Filename != b.Filename ||
+			a.Status != b.Status ||
+			a.PreviousFilename != b.PreviousFilename ||
+			a.Additions != b.Additions ||
+			a.Deletions != b.Deletions ||
+			a.Changes != b.Changes ||
+			a.Patch != b.Patch {
+			return false, nil
+		}
+		// When GitHub omits the textual patch (binary, mode-only, or oversized
+		// diff), require an identical non-empty resulting blob SHA.
+		if a.Patch == "" && (a.SHA == "" || a.SHA != b.SHA) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func (c *restClient) readCompareFiles(ctx context.Context, repo, escapedBase, headSHA string) ([]compareFile, error) {
+	endpoint := "/repos/" + repo + "/compare/" + escapedBase + "..." + url.PathEscape(headSHA)
+	raw, _, _, err := c.request(ctx, http.MethodGet, endpoint, "application/vnd.github+json", nil)
+	if err != nil {
+		return nil, fmt.Errorf("compare %s...%s on %s: %w", escapedBase, headSHA, repo, err)
+	}
+	var response struct {
+		Files []compareFile `json:"files"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return nil, forgeResponseError("parse GitHub compare response for %s", repo)
+	}
+	return response.Files, nil
+}
+
+func sortCompareFiles(files []compareFile) {
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].Filename != files[j].Filename {
+			return files[i].Filename < files[j].Filename
+		}
+		return files[i].PreviousFilename < files[j].PreviousFilename
+	})
+}
+
+// UpdatePullRequestBranch asks GitHub to merge the pull request's base branch
+// into its head branch via PUT /repos/{owner}/{repo}/pulls/{number}/update-branch.
+// expectedHeadSHA is sent as expected_head_sha when non-empty so GitHub refuses
+// the update if the head has moved concurrently.
+func UpdatePullRequestBranch(ctx context.Context, repo string, number int, expectedHeadSHA string) (string, error) {
+	credential, ok := credentialFromContext(ctx)
+	if !ok {
+		return "", PermissionError(errors.New("workspace forge token is required; add or replace it in workspace settings"))
+	}
+	client := &restClient{http: defaultRESTHTTPClient, baseURL: strings.TrimRight(defaultRESTBaseURL, "/"), token: credential.Token, identity: credential.Identity}
+	return client.updatePullRequestBranch(ctx, repo, number, expectedHeadSHA)
+}
+
+func (c *restClient) updatePullRequestBranch(ctx context.Context, repo string, number int, expectedHeadSHA string) (string, error) {
+	parts := strings.Split(repo, "/")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" || strings.ContainsAny(repo, "?#%\\ ") {
+		return "", &Error{Category: ForgeRequest, Err: fmt.Errorf("update pull request branch: invalid repository %q", repo)}
+	}
+	if number <= 0 {
+		return "", &Error{Category: ForgeRequest, Err: fmt.Errorf("update pull request branch: invalid pull request number %d", number)}
+	}
+	body := map[string]string{}
+	if head := strings.TrimSpace(expectedHeadSHA); head != "" {
+		body["expected_head_sha"] = head
+	}
+	endpoint := fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, number)
+	raw, _, _, err := c.request(ctx, http.MethodPut, endpoint, "application/vnd.github+json", body)
+	if err != nil {
+		return "", fmt.Errorf("update pull request branch %s#%d: %w", repo, number, err)
+	}
+	var response struct {
+		Message string `json:"message"`
+		URL     string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return "", forgeResponseError("parse GitHub update-branch response for %s#%d", repo, number)
+	}
+	if msg := strings.TrimSpace(response.Message); msg != "" {
+		return msg, nil
+	}
+	return strings.TrimSpace(response.URL), nil
 }

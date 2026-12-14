@@ -121,6 +121,13 @@ cites:
   reads each named crate before the first task of the layer posts. A missing
   or closed crate refuses the whole tasks layer, names the item, and posts no
   task (`req-crates` AC-6.4).
+- A crate consolidation task can declare `branch: crate/<suffix>` and
+  `consolidation: true` in `tasks/<name>.md` front matter or on
+  `POST /v1/tasks`. Conveyor records the task in
+  `crates.consolidation_task_id`. When `consolidation_task_id` is set,
+  `crate.Shipped` tracks that consolidation task rather than leaf merges into
+  the crate branch, and merging the consolidation task closes the crate
+  automatically.
 - No MCP tool creates or edits a crate, or adds a task to a crate or removes
   it. Read crates with `list_crates` and `get_crate`. To list only
   independent (uncrated) tasks, filter `list_tasks` with `no_crate=true`. A
@@ -137,7 +144,12 @@ cites:
   person's approval gets a risk order. A plan filed as approved gets none.
   The risk policy never changes a task's plan state: `plan_state` and the
   plan decide it, as below (`req-risk-based-review` REQ-4, AC-4.7).
-- The title is generated from the body; don't write one.
+- `title` is optional. Supply an explicit `title` in REST intake or draft
+  front matter to skip LLM title generation, or omit it so Conveyor generates
+  a title from the body.
+- A task item with a plan file can set `plan_review_seats` (or `review_seats`)
+  in front matter or REST intake to declare the approved plan's review seat
+  count.
 - When tasks are filed out of order, use the human-only MCP
   `add_task_dependency` tool with `task_id`, `depends_on_task_id`, an audit
   `reason`, and a stable `request_id`. It applies the same open-task and
@@ -203,10 +215,10 @@ waiting for a later merge decision.
 Structure that has survived contact with the agents:
 
 1. Open directly with one paragraph: what was observed or decided, with
-   evidence (task/PR/review references) — the why. Do not open with a `#` or
-   `##` summary heading: the title is generated from the body (see Mechanics),
-   so a leading summary heading renders as a duplicate beneath the title in
-   the task view.
+   evidence (task/PR/review references) — the why. When you omit an explicit
+   `title`, do not open with a `#` or `##` summary heading: Conveyor generates
+   the title from the body (see Mechanics), so a leading summary heading
+   renders as a duplicate beneath the title in the task view.
 2. Numbered contract items, most important first. Each: the defect or
    goal, `file.go:line` anchors, a concrete failure scenario or behavior
    spec, and the fix **shape** (constrain the approach only where it

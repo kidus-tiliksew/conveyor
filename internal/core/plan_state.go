@@ -86,9 +86,10 @@ type PlanStateChange struct {
 // the filer's approval (component-plan-state invariant 2; req-task-plan-state
 // AC-2.2, AC-2.3, AC-2.5).
 type IntakePlan struct {
-	Content    string
-	BaseCommit string
-	Approved   bool
+	Content     string
+	BaseCommit  string
+	Approved    bool
+	ReviewSeats *int
 }
 
 // IntakePlanVersion is the plan version an intake plan becomes.

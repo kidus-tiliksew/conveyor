@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
@@ -106,6 +107,42 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 		order.ClearExecutionPins()
 	case "succeeded":
 		order.VerificationContextID = c.ContextID
+		// When a previously approved task entered a refresh cycle with
+		// RefreshReviewNone (for example after a clean rebase onto crate/<suffix>),
+		// passing verification clears the stale approval, rebinds both reviewed and
+		// approved heads to the verified head, and restores the approved or
+		// merge-approval gate state directly without scheduling a redundant LLM
+		// review round.
+		if task.ApprovalStale && task.RefreshReviewScope == config.RefreshReviewNone && (task.ApprovedHeadSHA != "" || task.RefreshBaselineSHA != "") {
+			priorApproved := task.ApprovedHeadSHA
+			if priorApproved == "" {
+				priorApproved = task.RefreshBaselineSHA
+			}
+			task.ReviewedHeadSHA = order.HeadSHA
+			task.ApprovedHeadSHA = order.HeadSHA
+			task.ApprovalStale = false
+			task.RefreshBaselineSHA = ""
+			task.RefreshHeadSHA = ""
+			task.RefreshReviewScope = ""
+			next = core.Stage("")
+			if task.MergeApproval {
+				command, recovery = core.TaskGateMerge, core.StageImplement
+			} else {
+				command, recovery = core.TaskReviewAccept, ""
+			}
+			out.Events = append(out.Events, core.Event{
+				TaskID: task.ID,
+				JobID:  job.ID,
+				Kind:   "review.refresh_skipped",
+				Payload: core.JSONPayload(map[string]any{
+					"workspace":     task.Workspace,
+					"task_id":       task.ID,
+					"reason_code":   "verified-clean-refresh",
+					"approved_head": priorApproved,
+					"new_head":      order.HeadSHA,
+				}),
+			})
+		}
 	default:
 		return out, ErrVerificationInvalid
 	}

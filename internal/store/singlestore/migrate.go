@@ -299,6 +299,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == crateConsolidationTaskMigrationVersion {
+			if err := s.addNullableColumns(ctx, crateConsolidationTaskColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == 59 {
 			if err := s.migrateActivityEventCounters(ctx); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
@@ -339,6 +344,14 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 			// Companion assignee column, added only when missing
 			// (component-task-lifecycle invariant 26).
 			if err := s.addNullableColumns(ctx, taskCompanionAssigneeColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
+		if file.version == workOrderCacheTokensMigrationVersion {
+			// After the 0068 marker and before the ledger row: cumulative
+			// cache read/write token columns on work_orders and jobs, each
+			// added only when missing.
+			if err := s.addNullableColumns(ctx, workOrderCacheTokenColumns...); err != nil {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
@@ -581,6 +594,17 @@ type nullableColumn struct{ table, name, definition string }
 const taskCompanionAssigneeMigrationVersion = 66
 
 var taskCompanionAssigneeColumn = nullableColumn{"tasks", "assignee_companion_id", "VARCHAR(128) NULL"}
+
+// workOrderCacheTokensMigrationVersion adds cache_read_tokens and
+// cache_write_tokens to work_orders and jobs (Phase 5.5 BYOA token telemetry).
+const workOrderCacheTokensMigrationVersion = 68
+
+var workOrderCacheTokenColumns = []nullableColumn{
+	{"work_orders", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
+	{"work_orders", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
+	{"jobs", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
+	{"jobs", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
+}
 
 // addNullableColumns adds each missing column behind an information_schema
 // check, because SingleStore DDL commits implicitly and has no ADD COLUMN IF

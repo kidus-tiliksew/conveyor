@@ -63,14 +63,78 @@ func planCheckCmd() *cobra.Command {
 }
 
 func planApproveCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "approve <draft-dir> <item-id>@<digest>...",
+	var allTasks bool
+	command := &cobra.Command{
+		Use:   "approve <draft-dir> [<item-id>@<digest>... | --all-tasks]",
 		Short: "Record approval of draft items at their current digests, all or none",
 		Long: "Record approval of the named draft items at their current digests. The command records all named items or none.\n" +
+			"With --all-tasks, runs plan check and approves every task item that has an execution plan file (tasks/<name>.plan.md) at its current digest.\n" +
 			"Push needs an approval only for a task with an execution plan file (tasks/<name>.plan.md). Push files that plan as approved.\n" +
 			"Requirements, decisions, System Design documents, and tasks without a plan file push without an approval.",
-		Args: cobra.MinimumNArgs(2),
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			out := cmd.OutOrStdout()
+			if allTasks {
+				if len(args) != 1 {
+					return fmt.Errorf("plan approve: --all-tasks takes only <draft-dir>, not item arguments")
+				}
+				draft, diagnostics, err := ReadPlanDraft(cmd.Context(), args[0])
+				if err != nil {
+					return err
+				}
+				checked, err := CheckPlanDraft(cmd.Context(), draft)
+				if err != nil {
+					return err
+				}
+				failures := 0
+				for _, diagnostic := range append(diagnostics, checked...) {
+					if !diagnostic.Warning {
+						failures++
+					}
+					if _, err := fmt.Fprintln(out, diagnostic.String()); err != nil {
+						return err
+					}
+				}
+				if failures > 0 {
+					return fmt.Errorf("plan approve: plan check found %d failure(s); no approval recorded", failures)
+				}
+				var pairs []string
+				for _, item := range draft.Items {
+					if item.Kind != PlanKindTask || !item.Task.HasPlan {
+						continue
+					}
+					digest, err := PlanItemDigest(item)
+					if err != nil {
+						return fmt.Errorf("plan approve: no approval recorded: %s: %w", item.ID, err)
+					}
+					pairs = append(pairs, item.ID+"@"+digest)
+				}
+				if len(pairs) == 0 {
+					_, err := fmt.Fprintln(out, "plan approve: no tasks with an execution plan file found")
+					return err
+				}
+				approvals, approvalFailures, err := approvePlanItems(draft, pairs)
+				if err != nil {
+					return fmt.Errorf("plan approve: no approval recorded: %w", err)
+				}
+				if len(approvalFailures) > 0 {
+					for _, failure := range approvalFailures {
+						if _, err := fmt.Fprintln(out, failure.String()); err != nil {
+							return err
+						}
+					}
+					return fmt.Errorf("plan approve: %d item(s) failed; no approval recorded", len(approvalFailures))
+				}
+				for _, approval := range approvals {
+					if _, err := fmt.Fprintf(out, "approved %s@%s\n", approval.ItemID, approval.Digest); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			if len(args) < 2 {
+				return fmt.Errorf("plan approve: requires at least 1 <item-id>@<digest> argument or --all-tasks")
+			}
 			draft, _, err := ReadPlanDraft(cmd.Context(), args[0])
 			if err != nil {
 				return err
@@ -79,7 +143,6 @@ func planApproveCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("plan approve: no approval recorded: %w", err)
 			}
-			out := cmd.OutOrStdout()
 			if len(failures) > 0 {
 				for _, failure := range failures {
 					if _, err := fmt.Fprintln(out, failure.String()); err != nil {
@@ -96,6 +159,8 @@ func planApproveCmd() *cobra.Command {
 			return nil
 		},
 	}
+	command.Flags().BoolVar(&allTasks, "all-tasks", false, "approve all checked tasks with an execution plan file at their current digests")
+	return command
 }
 
 func planStatusCmd() *cobra.Command {

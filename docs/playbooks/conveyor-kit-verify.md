@@ -141,8 +141,12 @@ implementation session starts, names itself in `claim_work_order`
 When the harness exposes token counts, call `report_usage` with the cumulative
 `tokens_in` and `tokens_out` for the verify order at natural checkpoints and
 immediately before `submit_verification` or `release_work_order`. Each report
-replaces the order's previous figures. Omit `cost_usd`: the server ignores it,
-and an unknown cost is never recorded as zero (req-usage-telemetry AC-2.1).
+replaces the order's previous figures. Include optional `cache_read_tokens`,
+`cache_write_tokens`, `cost_usd`, and resolved `model` when available, or run
+`conveyor order report-usage <order-id> --session-id <id> --tokens-in <n>
+--tokens-out <n> --cache-read <n> --cache-write <n> --cost-usd <f> --model <m>`.
+Conveyor accepts same-session usage reporting even after `submit_verification`
+completes the verify order.
 Leave `source` unset or `self_reported`; `worker_fallback` belongs to workers.
 A session without figures skips the call and invents none. Missing usage never
 delays or blocks a verification submission (DEC-1).

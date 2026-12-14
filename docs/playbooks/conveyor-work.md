@@ -219,8 +219,14 @@ terminal lifecycle tool: `submit_plan`, `conveyor submit` or
 
 - Each report replaces the order's previous figures, so send running totals,
   not increments.
-- Report tokens only. Omit `cost_usd`: the server ignores it, and an unknown
-  cost is never recorded as zero (req-usage-telemetry AC-2.1).
+- Include optional `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and
+  resolved `model` when the harness exposes them. You can also report usage
+  from the CLI with `conveyor order report-usage <order-id> --session-id <id>
+  --tokens-in <n> --tokens-out <n> --cache-read <n> --cache-write <n>
+  --cost-usd <f> --model <m>`.
+- Conveyor accepts `report_usage` and `conveyor order report-usage` for the
+  same session even after `submit_plan`, `submit_verification`,
+  `submit_review_verdict`, or `submit_risk_rating` completes the order.
 - Leave `source` unset or `self_reported`; the server refuses the retired
   `worker_fallback` value.
 - A session without figures skips the call and invents none.
@@ -648,7 +654,9 @@ When the operator's review seat count rule in agent memory directs it, the
 implementation submission declares the seat count for the review round it
 starts: pass
 `review_seats` on `submit_for_review`, or run
-`conveyor submit <task-id> --review-seats N`. Without the field or flag the
+`conveyor submit <task-id> --review-seats N`. A task with a plan can also
+declare `review_seats` (or `plan_review_seats`) at intake or in draft front
+matter. Without the field or flag the
 submission declares nothing (req-review-gates-evidence AC-2.3; DEC-77(2);
 DEC-135(1)). When the session's MCP tool schema omits `review_seats`, reload
 the registration instead of sending another field.
@@ -1172,6 +1180,10 @@ that submitted it. Each call waits up to `timeout_seconds`, at most 600.
    - A merge-conflict order directs the same merge: its redirect tells the
      agent to merge the base branch into the task branch, resolve, validate,
      push, and submit for refresh review (`component-submission-merge`).
+   - On `crate/` base branches, a clean rebase downgrades refresh review to
+     `RefreshReviewNone` so a passing verify stage skips a redundant LLM
+     review. A `BEHIND` pull request on a `crate/` branch can update through
+     GitHub update-branch without an LLM bounce.
    - Never resolve a conflict by rewriting history.
 5. Validate, commit, set the [CLI environment](#cli-environment) to the new
    order and session, and run `conveyor submit <task-id>`.

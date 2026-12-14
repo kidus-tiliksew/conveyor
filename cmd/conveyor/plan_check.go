@@ -394,6 +394,16 @@ func (c *planChecker) checkTask(item PlanItem) {
 	if item.Task.Crate != nil && *item.Task.Crate == "" {
 		c.fail(item.ID, planRuleCrate, "crate must name one crate ID. Remove the field to create the task in no crate")
 	}
+	if item.Task.Consolidation && (item.Task.Crate == nil || *item.Task.Crate == "") {
+		c.fail(item.ID, planRuleCrate, "consolidation requires crate")
+	}
+	if item.Task.PlanReviewSeats != nil {
+		if !item.Task.HasPlan {
+			c.fail(item.ID, planRulePlanState, "plan_review_seats requires an execution plan file")
+		} else if *item.Task.PlanReviewSeats < 1 {
+			c.fail(item.ID, planRulePlanState, "plan_review_seats must be at least 1")
+		}
+	}
 	c.checkTaskPlan(item)
 }
 

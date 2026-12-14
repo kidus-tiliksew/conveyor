@@ -195,9 +195,9 @@ func recordIntakePlanStateTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task
 	}
 	spec := store.IntakePlanSpecVersion(task)
 	if _, err := tx.Exec(ctx, `INSERT INTO task_specs (task_id,version,content,acceptance_count,acceptance,decomposition,approved,created_at,approved_at,agent,model,review_seats,origin,base_commit)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'','',NULL,$10,$11)`,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'','',$10,$11,$12)`,
 		spec.TaskID, spec.Version, spec.Content, spec.AcceptanceCount, spec.Acceptance, spec.Decomposition,
-		spec.Approved, timestamp(spec.CreatedAt), nullableTimestamp(spec.ApprovedAt), string(spec.Origin), spec.BaseCommit); err != nil {
+		spec.Approved, timestamp(spec.CreatedAt), nullableTimestamp(spec.ApprovedAt), spec.ReviewSeats, string(spec.Origin), spec.BaseCommit); err != nil {
 		return err
 	}
 	if err := insertEvent(ctx, q, store.IntakePlanVersionCreatedEvent(spec)); err != nil {
@@ -1137,7 +1137,7 @@ func (s *Store) ListJobPage(ctx context.Context, taskID string, page store.PageQ
 		return store.JobPage{}, err
 	}
 	rows, err := s.boundary.Query(ctx, `
-		SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode FROM jobs j
+		SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.cache_read_tokens, j.cache_write_tokens, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode FROM jobs j
 		JOIN tasks t ON t.id = j.task_id
 		LEFT JOIN work_orders wo ON wo.job_id = j.id
 		WHERE j.task_id = $1 AND t.workspace_id = $2
@@ -2061,7 +2061,7 @@ func jobInsertParams(job core.Job) db.InsertJobParams {
 		ModelTier: job.ModelTier, AuthMode: job.AuthMode, Runner: job.Runner,
 		PackVersion: job.PackVersion, ConfinementTier: job.Confinement,
 		CostUsd: nullableFloat(job.CostUSD), TokensIn: job.TokensIn,
-		TokensOut: job.TokensOut, State: string(job.State),
+		TokensOut: job.TokensOut, CacheReadTokens: job.CacheReadTokens, CacheWriteTokens: job.CacheWriteTokens, State: string(job.State),
 		StartedAt: nullableTimestamp(job.StartedAt), EndedAt: nullableTimestamp(job.EndedAt),
 	}
 }
@@ -2079,7 +2079,7 @@ func jobUpdateParams(job core.Job, workspace string) db.UpdateJobParams {
 		ModelTier: job.ModelTier, AuthMode: job.AuthMode, Runner: job.Runner,
 		PackVersion: job.PackVersion, ConfinementTier: job.Confinement,
 		CostUsd: nullableFloat(job.CostUSD), TokensIn: job.TokensIn,
-		TokensOut: job.TokensOut, State: string(job.State),
+		TokensOut: job.TokensOut, CacheReadTokens: job.CacheReadTokens, CacheWriteTokens: job.CacheWriteTokens, State: string(job.State),
 		StartedAt: nullableTimestamp(job.StartedAt), EndedAt: nullableTimestamp(job.EndedAt),
 		WorkspaceID: workspace,
 	}
@@ -2091,7 +2091,7 @@ func jobFromDB(job db.Job) core.Job {
 		ModelTier: job.ModelTier, AuthMode: job.AuthMode, Runner: job.Runner,
 		PackVersion: job.PackVersion, Confinement: job.ConfinementTier,
 		CostUSD: floatPointer(job.CostUsd), TokensIn: job.TokensIn,
-		TokensOut: job.TokensOut, State: core.JobState(job.State),
+		TokensOut: job.TokensOut, CacheReadTokens: job.CacheReadTokens, CacheWriteTokens: job.CacheWriteTokens, State: core.JobState(job.State),
 		StartedAt: job.StartedAt.Time, EndedAt: nullableTime(job.EndedAt),
 	}
 }

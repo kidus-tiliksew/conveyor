@@ -31,6 +31,13 @@ const crateBranchMigrationVersion = 58
 // nothing. There is no backfill: every existing crate has no branch.
 var crateBranchColumn = nullableColumn{"crates", "branch", "TEXT NULL"}
 
+// crateConsolidationTaskMigrationVersion is the migration that adds
+// crates.consolidation_task_id.
+const crateConsolidationTaskMigrationVersion = 67
+
+// crateConsolidationTaskColumn is the nullable consolidation task column.
+var crateConsolidationTaskColumn = nullableColumn{"crates", "consolidation_task_id", "VARCHAR(64) NULL"}
+
 // crateMemberKeyMigrationVersion is the migration whose Go step adds
 // crateMemberKey for the bounded work-order crate member read
 // (component-crates invariant 20; component-persistence invariant 36).

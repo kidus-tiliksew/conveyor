@@ -232,8 +232,52 @@ func TestCrateCommandIsRegistered(t *testing.T) {
 	for _, sub := range command.Commands() {
 		names = append(names, sub.Name())
 	}
-	want := []string{"add", "close", "create", "edit", "list", "remove", "reopen", "show"}
+	want := []string{"add", "approve-plans", "close", "create", "edit", "list", "remove", "reopen", "show"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("crate commands = %v, want %v", names, want)
+	}
+}
+
+func TestCrateApprovePlansCommand(t *testing.T) {
+	var gotMethod, gotPath string
+	var gotBody map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"crate_id":"crate-1","approved_task_ids":["task-1","task-2"],"skipped_count":1}`))
+	}))
+	defer server.Close()
+
+	run := func(args ...string) (string, error) {
+		cmd := crateCmdWith(func() *client { return &client{base: server.URL} })
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(args)
+		err := cmd.Execute()
+		return out.String(), err
+	}
+
+	out, err := run("approve-plans", "crate-1", "--reason", "batch ok")
+	if err != nil {
+		t.Fatalf("approve-plans: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/crates/crate-1/approve-plans" {
+		t.Fatalf("request = %s %s, want POST /v1/crates/crate-1/approve-plans", gotMethod, gotPath)
+	}
+	if gotBody["reason"] != "batch ok" {
+		t.Fatalf("body = %#v, want reason 'batch ok'", gotBody)
+	}
+	if !strings.Contains(out, "Approved 2 plan(s) in crate crate-1 (skipped 1)") || !strings.Contains(out, "task-1") || !strings.Contains(out, "task-2") {
+		t.Fatalf("unexpected output: %q", out)
+	}
+
+	jsonOut, err := run("approve-plans", "crate-1", "--json")
+	if err != nil {
+		t.Fatalf("approve-plans --json: %v", err)
+	}
+	if !strings.Contains(jsonOut, `"approved_task_ids":["task-1","task-2"]`) {
+		t.Fatalf("unexpected json output: %q", jsonOut)
 	}
 }

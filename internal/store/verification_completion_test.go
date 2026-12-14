@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
@@ -136,5 +138,130 @@ func TestVerificationHistoricalGroundReference(t *testing.T) {
 	}
 	if summary = verificationCheckpointSummary([]VerificationCheckpointGround{fresh}); !strings.HasPrefix(summary, "admission_refused ordinary:") || !strings.HasSuffix(summary, "[verifier-reported]") {
 		t.Fatalf("new summary = %q", summary)
+	}
+}
+
+func makeRefreshVerifyFixture(scope string, mergeApproval bool) (context.Context, core.Task, core.WorkOrder, core.Job, []VerificationRow, VerificationCommand, time.Time) {
+	now := time.Date(2026, 12, 14, 19, 0, 0, 0, time.UTC)
+	ctx := WithActor(WithWorkspace(context.Background(), "ws"), core.Actor{ID: "worker:verifier", Role: core.ActorAgent})
+	headX2 := strings.Repeat("b", 40)
+	headX1 := strings.Repeat("a", 40)
+	task := core.Task{
+		ID:                 "task-refresh-verify",
+		Workspace:          "ws",
+		Repo:               "app",
+		State:              core.TaskRunning,
+		NextStage:          core.StageVerify,
+		MergeApproval:      mergeApproval,
+		ReviewedHeadSHA:    headX2,
+		ApprovedHeadSHA:    headX1,
+		ApprovalStale:      true,
+		RefreshBaselineSHA: headX1,
+		RefreshHeadSHA:     headX2,
+		RefreshReviewScope: scope,
+		SetupContract:      config.PolicyContract{VerifyStage: true, RefreshReview: scope},
+	}
+	order := core.WorkOrder{
+		ID:        "wo-verify-1",
+		JobID:     "job-verify-1",
+		TaskID:    task.ID,
+		Stage:     core.StageVerify,
+		State:     core.WorkOrderClaimed,
+		HeadSHA:   headX2,
+		AttemptID: "attempt-1",
+		SessionID: "session-1",
+	}
+	job := core.Job{
+		ID:     order.JobID,
+		TaskID: task.ID,
+		Stage:  core.StageVerify,
+		State:  core.JobRunning,
+	}
+	vc := VerificationContext{
+		ID:                 "ctx-verify-1",
+		WorkspaceID:        "ws",
+		TaskID:             task.ID,
+		WorkOrderID:        order.ID,
+		WorkOrderAttemptID: order.AttemptID,
+		Revisions:          []core.VerificationRevision{{Repository: task.Repo, SHA: headX2}},
+		CreatedAt:          now.Add(-time.Minute),
+	}
+	vcBody, _ := json.Marshal(vc)
+	rows := []VerificationRow{
+		{Table: "verification_contexts", ID: vc.ID, TaskID: task.ID, ContextID: vc.ID, State: "open", Body: vcBody},
+	}
+	cmd := VerificationCommand{
+		Kind:      VerificationSeal,
+		ContextID: vc.ID,
+		Submission: &VerificationSubmission{
+			Outcome: "succeeded",
+		},
+	}
+	return ctx, task, order, job, rows, cmd, now
+}
+
+func TestPrepareVerificationCompletionRefreshReviewNoneSkipsReview(t *testing.T) {
+	t.Run("merge_approval_off_restores_approved", func(t *testing.T) {
+		ctx, task, order, job, rows, cmd, now := makeRefreshVerifyFixture(config.RefreshReviewNone, false)
+		out, err := PrepareVerificationCompletion(ctx, task, order, job, rows, nil, cmd, now)
+		if err != nil {
+			t.Fatalf("PrepareVerificationCompletion error = %v", err)
+		}
+		if out.Task.State != core.TaskApproved {
+			t.Fatalf("Task.State = %q, want %q", out.Task.State, core.TaskApproved)
+		}
+		if out.Task.NextStage != "" || out.Task.RecoveryStage != "" || out.Task.GateKind != "" {
+			t.Fatalf("stages/gate = (%q, %q, %q), want empty", out.Task.NextStage, out.Task.RecoveryStage, out.Task.GateKind)
+		}
+		if out.Task.ApprovalStale || out.Task.ApprovedHeadSHA != order.HeadSHA || out.Task.ReviewedHeadSHA != order.HeadSHA {
+			t.Fatalf("approval state = stale:%v approved:%q reviewed:%q, want false and %q", out.Task.ApprovalStale, out.Task.ApprovedHeadSHA, out.Task.ReviewedHeadSHA, order.HeadSHA)
+		}
+		if out.Task.RefreshBaselineSHA != "" || out.Task.RefreshHeadSHA != "" || out.Task.RefreshReviewScope != "" {
+			t.Fatalf("refresh fields not cleared: %q %q %q", out.Task.RefreshBaselineSHA, out.Task.RefreshHeadSHA, out.Task.RefreshReviewScope)
+		}
+		foundSkipped := false
+		for _, e := range out.Events {
+			if e.Kind == "review.refresh_skipped" {
+				foundSkipped = true
+			}
+		}
+		if !foundSkipped {
+			t.Fatalf("expected review.refresh_skipped event, got %+v", out.Events)
+		}
+	})
+
+	t.Run("merge_approval_on_restores_merge_gate", func(t *testing.T) {
+		ctx, task, order, job, rows, cmd, now := makeRefreshVerifyFixture(config.RefreshReviewNone, true)
+		out, err := PrepareVerificationCompletion(ctx, task, order, job, rows, nil, cmd, now)
+		if err != nil {
+			t.Fatalf("PrepareVerificationCompletion error = %v", err)
+		}
+		if out.Task.State != core.TaskAwaiting || out.Task.GateKind != core.GateKindMergeApproval {
+			t.Fatalf("Task.State=%q GateKind=%q, want awaiting/merge_approval", out.Task.State, out.Task.GateKind)
+		}
+		if out.Task.NextStage != "" || out.Task.RecoveryStage != core.StageImplement {
+			t.Fatalf("NextStage=%q RecoveryStage=%q, want empty/implement", out.Task.NextStage, out.Task.RecoveryStage)
+		}
+		if out.Task.ApprovalStale || out.Task.ApprovedHeadSHA != order.HeadSHA || out.Task.ReviewedHeadSHA != order.HeadSHA {
+			t.Fatalf("approval state = stale:%v approved:%q reviewed:%q, want false and %q", out.Task.ApprovalStale, out.Task.ApprovedHeadSHA, out.Task.ReviewedHeadSHA, order.HeadSHA)
+		}
+	})
+}
+
+func TestPrepareVerificationCompletionRefreshReviewDeltaAndFullEnterReview(t *testing.T) {
+	for _, scope := range []string{config.RefreshReviewDelta, config.RefreshReviewFull} {
+		t.Run(scope, func(t *testing.T) {
+			ctx, task, order, job, rows, cmd, now := makeRefreshVerifyFixture(scope, false)
+			out, err := PrepareVerificationCompletion(ctx, task, order, job, rows, nil, cmd, now)
+			if err != nil {
+				t.Fatalf("PrepareVerificationCompletion error = %v", err)
+			}
+			if out.Task.State != core.TaskQueued || out.Task.NextStage != core.StageReview {
+				t.Fatalf("Task.State=%q NextStage=%q, want queued/review", out.Task.State, out.Task.NextStage)
+			}
+			if !out.Task.ApprovalStale || out.Task.ApprovedHeadSHA != task.ApprovedHeadSHA {
+				t.Fatalf("expected approval to remain stale at %q, got stale:%v approved:%q", task.ApprovedHeadSHA, out.Task.ApprovalStale, out.Task.ApprovedHeadSHA)
+			}
+		})
 	}
 }

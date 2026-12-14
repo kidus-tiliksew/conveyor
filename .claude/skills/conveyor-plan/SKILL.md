@@ -19,7 +19,9 @@ Non-negotiables, restated: every draft item reaches the factory only through
 design decisions are settled and `conveyor plan check` passes, push each ready
 layer directly. Do not stop for a local approval or a `--dry-run` go-ahead.
 Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs
-`conveyor plan approve`. Record that approval only from the operator's own
+`conveyor plan approve`. Pass `<item-id>@<digest>` arguments or `--all-tasks`
+to approve every task item with a plan file at its current digest. Record
+that approval only from the operator's own
 approval, at the digest the operator was shown (DEC-162(4)). Every push is a
 **proposal** — the operator confirms, in the UI or on their explicit word in
 this conversation, never you. Offer confirm or dismiss as message text, never

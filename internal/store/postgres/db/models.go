@@ -123,9 +123,11 @@ type Job struct {
 	Runner          string             `json:"runner"`
 	PackVersion     string             `json:"pack_version"`
 	ConfinementTier string             `json:"confinement_tier"`
-	CostUsd         pgtype.Float8      `json:"cost_usd"`
-	TokensIn        int64              `json:"tokens_in"`
-	TokensOut       int64              `json:"tokens_out"`
+	CostUsd          pgtype.Float8      `json:"cost_usd"`
+	TokensIn         int64              `json:"tokens_in"`
+	TokensOut        int64              `json:"tokens_out"`
+	CacheReadTokens  int64              `json:"cache_read_tokens"`
+	CacheWriteTokens int64              `json:"cache_write_tokens"`
 	State           string             `json:"state"`
 	StartedAt       pgtype.Timestamptz `json:"started_at"`
 	EndedAt         pgtype.Timestamptz `json:"ended_at"`
@@ -408,6 +410,8 @@ type WorkOrder struct {
 	CostUsd                   float64            `json:"cost_usd"`
 	TokensIn                  int64              `json:"tokens_in"`
 	TokensOut                 int64              `json:"tokens_out"`
+	CacheReadTokens           int64              `json:"cache_read_tokens"`
+	CacheWriteTokens          int64              `json:"cache_write_tokens"`
 	SelfReported              bool               `json:"self_reported"`
 	CreatedAt                 pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt                 pgtype.Timestamptz `json:"updated_at"`

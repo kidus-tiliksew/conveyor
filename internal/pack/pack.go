@@ -349,7 +349,11 @@ report the tool failure instead of claiming that the verdict was submitted.
 Usage telemetry is best-effort and cumulative. When current token counts are
 available, call ` + "`report_usage`" + ` at natural checkpoints during a long
 review and immediately before ` + "`submit_review_verdict`" + `, using the
-cumulative ` + "`tokens_in`" + ` and ` + "`tokens_out`" + ` for this work order.
+cumulative ` + "`tokens_in`" + ` and ` + "`tokens_out`" + ` (plus optional
+` + "`cache_read_tokens`" + `, ` + "`cache_write_tokens`" + `, ` + "`cost_usd`" + `,
+and ` + "`model`" + ` when available) for this work order. Conveyor also accepts
+` + "`report_usage`" + ` or ` + "`conveyor order report-usage`" + ` for the same
+session after ` + "`submit_review_verdict`" + ` completes the order.
 If those counts are unavailable, continue normally: missing usage must never
 block a review verdict (DEC-1).`
 }

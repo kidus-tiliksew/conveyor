@@ -102,14 +102,18 @@ type PlanDecisionFields struct {
 // (AC-3.7). PlanApproval is the legacy alias of PlanState
 // (component-cli-onboarding invariant 27).
 type PlanTaskFields struct {
+	Title           string
 	Repo            string
 	BaseBranch      string
+	Branch          string
+	Consolidation   bool
 	DependsOn       []string
 	RequirementIDs  []string
 	SystemDesignIDs []string
 	PlanState       *string
 	PlanApproval    *bool
 	PlanBaseCommit  *string
+	PlanReviewSeats *int
 	MergeApproval   *bool
 	// Crate is the crate the item names. Nil means the item states no crate.
 	// A stated empty, null, or non-scalar value is a pointer to "", which
@@ -189,14 +193,19 @@ type planDocumentFrontMatter struct {
 }
 
 type planTaskFrontMatter struct {
+	Title           string   `yaml:"title"`
 	Repo            string   `yaml:"repo"`
 	BaseBranch      string   `yaml:"base_branch"`
+	Branch          string   `yaml:"branch"`
+	Consolidation   bool     `yaml:"consolidation"`
 	DependsOn       []string `yaml:"depends_on"`
 	RequirementIDs  []string `yaml:"requirement_ids"`
 	SystemDesignIDs []string `yaml:"system_design_ids"`
 	PlanState       *string  `yaml:"plan_state"`
 	PlanApproval    *bool    `yaml:"plan_approval"`
 	PlanBaseCommit  *string  `yaml:"plan_base_commit"`
+	PlanReviewSeats *int     `yaml:"plan_review_seats"`
+	ReviewSeats     *int     `yaml:"review_seats"`
 	MergeApproval   *bool    `yaml:"merge_approval"`
 	// Crate is a node so a stated null stays apart from an omitted field.
 	Crate yaml.Node `yaml:"crate"`
@@ -452,15 +461,36 @@ func parsePlanTaskItem(item *PlanItem, data []byte) error {
 	if err := decodePlanYAML(frontMatter, &fields); err != nil {
 		return fmt.Errorf("front matter: %w", err)
 	}
+	var reviewSeats *int
+	if fields.PlanReviewSeats != nil && fields.ReviewSeats != nil && *fields.PlanReviewSeats != *fields.ReviewSeats {
+		return fmt.Errorf("front matter: plan_review_seats and review_seats disagree")
+	}
+	if fields.PlanReviewSeats != nil {
+		seats := *fields.PlanReviewSeats
+		reviewSeats = &seats
+	} else if fields.ReviewSeats != nil {
+		seats := *fields.ReviewSeats
+		reviewSeats = &seats
+	}
+	title := strings.TrimSpace(fields.Title)
+	if title == "" {
+		if heading, ok := core.DocumentHeadingTitle(body); ok {
+			title = strings.TrimSpace(heading)
+		}
+	}
 	item.Task = PlanTaskFields{
+		Title:           title,
 		Repo:            strings.TrimSpace(fields.Repo),
 		BaseBranch:      strings.TrimSpace(fields.BaseBranch),
+		Branch:          strings.TrimSpace(fields.Branch),
+		Consolidation:   fields.Consolidation,
 		DependsOn:       trimPlanList(fields.DependsOn),
 		RequirementIDs:  trimPlanList(fields.RequirementIDs),
 		SystemDesignIDs: trimPlanList(fields.SystemDesignIDs),
 		PlanState:       trimPlanString(fields.PlanState),
 		PlanApproval:    fields.PlanApproval,
 		PlanBaseCommit:  trimPlanString(fields.PlanBaseCommit),
+		PlanReviewSeats: reviewSeats,
 		MergeApproval:   fields.MergeApproval,
 		Crate:           planTaskCrate(fields.Crate),
 	}
@@ -579,8 +609,17 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 			"requirement_ids":   planStringList(item.Task.RequirementIDs),
 			"system_design_ids": planStringList(item.Task.SystemDesignIDs),
 		}
+		if item.Task.Title != "" {
+			body["title"] = item.Task.Title
+		}
 		if item.Task.BaseBranch != "" {
 			body["base_branch"] = item.Task.BaseBranch
+		}
+		if item.Task.Branch != "" {
+			body["branch"] = item.Task.Branch
+		}
+		if item.Task.Consolidation {
+			body["consolidation"] = true
 		}
 		if state, stated := planTaskPlanState(item.Task); stated {
 			body["plan_state"] = state
@@ -601,6 +640,9 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 			body["plan"] = strings.TrimSpace(item.Task.Plan)
 			if item.Task.PlanBaseCommit != nil {
 				body["plan_base_commit"] = *item.Task.PlanBaseCommit
+			}
+			if item.Task.PlanReviewSeats != nil {
+				body["plan_review_seats"] = *item.Task.PlanReviewSeats
 			}
 			body["plan_approved"] = true
 		}

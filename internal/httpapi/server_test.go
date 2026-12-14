@@ -1086,8 +1086,15 @@ func TestCreateTaskAlwaysGeneratesTitleBeforePersistenceAndRejectsTitleInput(t *
 	explicit.Header.Set("Authorization", "Bearer token")
 	explicitResponse := httptest.NewRecorder()
 	s.Handler().ServeHTTP(explicitResponse, explicit)
-	if explicitResponse.Code != http.StatusBadRequest || generated != 1 || !strings.Contains(explicitResponse.Body.String(), "must not be supplied") {
+	if explicitResponse.Code != http.StatusCreated || generated != 1 {
 		t.Fatalf("explicit status=%d body=%s generated=%d", explicitResponse.Code, explicitResponse.Body.String(), generated)
+	}
+	var explicitTask core.Task
+	if err := json.Unmarshal(explicitResponse.Body.Bytes(), &explicitTask); err != nil {
+		t.Fatal(err)
+	}
+	if explicitTask.Title != "Keep this title" {
+		t.Fatalf("explicit task=%+v", explicitTask)
 	}
 }
 

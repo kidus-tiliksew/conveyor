@@ -30,8 +30,9 @@ parallel workflow.
    Prefer a stable source key such as `github:owner/repo#123`; otherwise use a
    caller-scoped UUID. Reuse a key only for an exact retry.
 3. Include the issue body and source URL when available. Include a base branch
-   only when required. Titles are generated from the body; supply neither a
-   title nor an execution mode. Preserve workspace gate defaults unless the
+   only when required. Supply an optional explicit `title` to skip generated
+   titles, or omit it so Conveyor generates a title from the body. Supply no
+   execution mode. Preserve workspace gate defaults unless the
    user explicitly asks to change them.
 4. Report the returned task ID. Creation enqueues Conveyor's existing triage
    and specification pipeline; do not run a second triage path in Codex.
@@ -65,8 +66,11 @@ parallel workflow.
 7. Work only in the configured repository, returned task worktree, and exact
    assigned branch. Implement the approved specification and run the
    repository's required validation there.
-8. Use `report_progress` for meaningful milestones and `report_usage` with
-   cumulative, truthful usage. Also call `report_progress` at least once in
+8. Use `report_progress` for meaningful milestones and `report_usage` (or
+   `conveyor order report-usage`) with cumulative, truthful usage including
+   optional cache tokens, `cost_usd`, and `model`. Conveyor accepts
+   same-session usage reporting even after the terminal submission tool
+   completes the order. Also call `report_progress` at least once in
    each progress report interval while the claim is live. Read the interval
    from `progress_report_interval_seconds` in `get_work_order`. Use 10 minutes
    when the field is absent. When the field is 0, no interval applies. Respect the lease and fixed execution deadline;

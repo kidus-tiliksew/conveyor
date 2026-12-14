@@ -26,22 +26,28 @@ const (
 
 // intakePlanFieldNames are the intake plan fields of component-plan-state's
 // public surfaces, in the order a refusal names them.
-var intakePlanFieldNames = []string{"plan_state", "plan", "plan_base_commit", "plan_approved"}
+var intakePlanFieldNames = []string{"plan_state", "plan", "plan_base_commit", "plan_approved", "plan_review_seats", "review_seats", "title", "branch", "consolidation"}
 
-// intakePlanInput carries the plan fields a request supplied. A field a JSON
-// body supplied with the wrong type, null included, is kept as a refusal so
-// the route answers it before the idempotency lookup.
+// intakePlanInput carries the plan fields (and optional intake extensions:
+// review seats, explicit title, declarative branch, consolidation flag) a
+// request supplied. A field a JSON body supplied with the wrong type, null
+// included, is kept as a refusal so the route answers it before the
+// idempotency lookup.
 type intakePlanInput struct {
 	PlanState      *string
 	Plan           *string
 	PlanBaseCommit *string
 	PlanApproved   *bool
+	ReviewSeats    *int
+	Title          *string
+	Branch         *string
+	Consolidation  *bool
 	typeErr        string
 }
 
 // supplied reports whether the request carried any intake plan field.
 func (p intakePlanInput) supplied() bool {
-	return p.PlanState != nil || p.Plan != nil || p.PlanBaseCommit != nil || p.PlanApproved != nil || p.typeErr != ""
+	return p.PlanState != nil || p.Plan != nil || p.PlanBaseCommit != nil || p.PlanApproved != nil || p.ReviewSeats != nil || p.typeErr != ""
 }
 
 // decodeIntakePlanFields reads the plan fields from a task request object.
@@ -85,6 +91,42 @@ func decodeIntakePlanFields(fields map[string]json.RawMessage) intakePlanInput {
 				continue
 			}
 			input.PlanApproved = value
+		case "plan_review_seats", "review_seats":
+			var number json.Number
+			dec := json.NewDecoder(strings.NewReader(string(raw)))
+			dec.UseNumber()
+			if err := dec.Decode(&number); err != nil {
+				input.recordTypeErr(fmt.Sprintf("%s must be an integer from 1 to %d", field, maxReviewSeats))
+				continue
+			}
+			seats, ok := exactReviewSeats(string(number))
+			if !ok {
+				input.recordTypeErr(fmt.Sprintf("%s must be an integer from 1 to %d", field, maxReviewSeats))
+				continue
+			}
+			if input.ReviewSeats != nil && *input.ReviewSeats != seats {
+				input.recordTypeErr("plan_review_seats and review_seats disagree")
+				continue
+			}
+			input.ReviewSeats = &seats
+		case "title", "branch":
+			var value *string
+			if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+				input.recordTypeErr(field + " must be a string")
+				continue
+			}
+			if field == "title" {
+				input.Title = value
+			} else {
+				input.Branch = value
+			}
+		case "consolidation":
+			var value *bool
+			if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+				input.recordTypeErr("consolidation must be a boolean")
+				continue
+			}
+			input.Consolidation = value
 		}
 	}
 	return input
@@ -124,6 +166,9 @@ func validateIntakePlan(req createTaskReq) (store.PlanStateRequest, *core.Intake
 		if input.PlanApproved != nil {
 			return request, nil, planIntakeError("plan_approved requires plan")
 		}
+		if input.ReviewSeats != nil {
+			return request, nil, planIntakeError("plan_review_seats requires plan")
+		}
 		if request.PlanState != nil && req.SpecApproval != nil && store.PlanStateFromSpecApproval(*req.SpecApproval) != *request.PlanState {
 			return request, nil, planIntakeError("spec_approval %t disagrees with plan_state %s; send only plan_state", *req.SpecApproval, *request.PlanState)
 		}
@@ -147,6 +192,13 @@ func validateIntakePlan(req createTaskReq) (store.PlanStateRequest, *core.Intake
 	}
 	if input.PlanApproved != nil {
 		plan.Approved = *input.PlanApproved
+	}
+	if input.ReviewSeats != nil {
+		if *input.ReviewSeats < 1 || *input.ReviewSeats > maxReviewSeats {
+			return request, nil, planIntakeError("plan_review_seats must be an integer from 1 to %d", maxReviewSeats)
+		}
+		seats := *input.ReviewSeats
+		plan.ReviewSeats = &seats
 	}
 	request.HasPlan, request.PlanApproved = true, plan.Approved
 	return request, plan, nil
@@ -212,6 +264,8 @@ func sameIntakePlan(req createTaskReq, intake taskIntakeRecord) bool {
 	if intake.PlanVersion.BaseCommit != nil {
 		baseCommit = *intake.PlanVersion.BaseCommit
 	}
+	sameSeats := (intake.PlanVersion.ReviewSeats == nil && plan.ReviewSeats == nil) ||
+		(intake.PlanVersion.ReviewSeats != nil && plan.ReviewSeats != nil && *intake.PlanVersion.ReviewSeats == *plan.ReviewSeats)
 	return intake.PlanVersion.Content == plan.Content && baseCommit == plan.BaseCommit &&
-		intake.PlanState == store.ResolveIntakePlanState(resolved, "")
+		sameSeats && intake.PlanState == store.ResolveIntakePlanState(resolved, "")
 }

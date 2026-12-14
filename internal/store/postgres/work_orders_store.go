@@ -170,7 +170,7 @@ queue_entered_at, queue_deadline, queue_blocked_at, execution_started_at, execut
 last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_message, last_failure_detail, last_failure_exit_status, last_failure_at,
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
-redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, usage_reported, self_reported,
+redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, cache_read_tokens, cache_write_tokens, usage_reported, self_reported,
 rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats,
 companion_id, owner_user_id, agent_handle`
 
@@ -2208,17 +2208,17 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *d
 			execution_deadline=$13, last_attempt_id=$14, last_attempt_outcome=$15, last_failure_category=$16, last_failure_message=$17, last_failure_detail=$18,
 			last_failure_exit_status=$19, last_failure_at=$20, automatic_retry_count=$21,
 			next_retry_at=$22, retry_suppressed=$23, retry_suppression_reason=$24, redispatch_count=$25, progress=$26,
-			cost_usd=$27, tokens_in=$28, tokens_out=$29, usage_reported=$30, self_reported=$31,
-			operator_direction=$32,
-			rate_limit=$33, rate_limit_observed_at=$34, updated_at=now()
-			WHERE workspace_id=$35 AND id=$36`, order.State, order.ClaimantID, order.SessionID, order.AttemptID,
+			cost_usd=$27, tokens_in=$28, tokens_out=$29, cache_read_tokens=$30, cache_write_tokens=$31, usage_reported=$32, self_reported=$33,
+			operator_direction=$34,
+			rate_limit=$35, rate_limit_observed_at=$36, updated_at=now()
+			WHERE workspace_id=$37 AND id=$38`, order.State, order.ClaimantID, order.SessionID, order.AttemptID,
 			order.ClientTokenHash, order.Agent, order.Model, nullableTimeValue(order.LeaseExpiresAt),
 			order.ModelEnforcement,
 			order.QueueEnteredAt, order.QueueDeadline, nullableTimeValue(order.ExecutionStartedAt),
 			nullableTimeValue(order.ExecutionDeadline), order.LastAttemptID, order.LastAttemptOutcome, order.LastFailureCategory, order.LastFailureMessage, order.LastFailureDetail,
 			order.LastFailureExitStatus, nullableTimeValue(order.LastFailureAt), order.AutomaticRetryCount,
 			nullableTimeValue(order.NextRetryAt), order.RetrySuppressed, order.RetrySuppressionReason, order.RedispatchCount, order.Progress,
-			order.CostUSD, order.TokensIn, order.TokensOut, order.UsageReported, order.SelfReported,
+			order.CostUSD, order.TokensIn, order.TokensOut, order.CacheReadTokens, order.CacheWriteTokens, order.UsageReported, order.SelfReported,
 			order.OperatorDirection,
 			rateLimitJSON(order.RateLimit), nullableTimeValue(order.RateLimitObservedAt), workspace(ctx), order.ID)
 		if err != nil {
@@ -2543,6 +2543,7 @@ func (s *Store) settleAcceptedReviewTx(ctx context.Context, tx pgx.Tx, q *db.Que
 		}
 		job.State, job.EndedAt = core.JobDone, now
 		job.TokensIn, job.TokensOut = order.TokensIn, order.TokensOut
+		job.CacheReadTokens, job.CacheWriteTokens = order.CacheReadTokens, order.CacheWriteTokens
 		if cost := order.HistoricalCostUSD(); cost != nil {
 			job.CostUSD = cost
 		}
@@ -2722,7 +2723,7 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 		&order.AutomaticRetryCount, &nextRetryAt, &order.RetrySuppressed, &order.RetrySuppressionReason,
 		&order.AutomaticRecoveryCount, &recoveryWindow, &nextAutomaticRecovery, &baseConflictChecked,
 		&order.RedispatchCount, &order.OperatorDirection, &checkpoint, &order.Progress, &order.CostUSD, &order.TokensIn,
-		&order.TokensOut, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
+		&order.TokensOut, &order.CacheReadTokens, &order.CacheWriteTokens, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
 		&order.DeclaredReviewSeats, &companionID, &ownerUserID, &agentHandle)
 	order.CompanionID, order.OwnerUserID, order.AgentHandle = companionID.String, ownerUserID.String, agentHandle.String
 

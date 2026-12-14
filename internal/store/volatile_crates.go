@@ -33,7 +33,7 @@ func (m *memory) CreateCrate(ctx context.Context, input CrateInput) (Crate, erro
 		return Crate{}, err
 	}
 	crate := Crate{
-		ID: NewCrateID(), Workspace: workspace, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: CrateOpen,
+		ID: NewCrateID(), Workspace: workspace, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, ConsolidationTaskID: input.ConsolidationTaskID, State: CrateOpen,
 		CreatedBy: actor.ID, CreatedAt: CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
 	}
 	if input.AutoBranch && input.Branch == nil {
@@ -135,6 +135,38 @@ func (m *memory) IsCrateBranch(ctx context.Context, branch string) (bool, error)
 		}
 	}
 	return false, nil
+}
+
+// CloseCrateForConsolidationTask implements CrateStore.
+func (m *memory) CloseCrateForConsolidationTask(ctx context.Context, taskID string) (string, bool, error) {
+	actor, err := RequireActor(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return "", false, nil
+	}
+	workspace := workspaceOrDefault(ctx, "")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, current := range m.crates {
+		if key.workspace != workspace || current.State != CrateOpen || current.ConsolidationTaskID == nil || *current.ConsolidationTaskID != taskID {
+			continue
+		}
+		closed := CrateClosed
+		now := time.Now()
+		next, kind, payload := ApplyCratePatch(cloneCrate(current), CratePatch{State: &closed}, now)
+		if kind != "" {
+			m.crates[key] = cloneCrate(next)
+			m.appendEventLocked(ctx, core.Event{Kind: kind, At: CrateTime(now), Payload: payload})
+			if kind == CrateClosedEvent {
+				m.revokeReplyLinkLocked(ctx, workspace, key.id, actor.ID, CrateTime(now), true)
+			}
+		}
+		return current.ID, true, nil
+	}
+	return "", false, nil
 }
 
 // GetCrate implements CrateStore.
@@ -444,11 +476,11 @@ func (m *memory) crateMembersLocked(crate Crate) []core.Task {
 func (m *memory) crateWithCountsLocked(crate Crate) Crate {
 	crate = cloneCrate(crate)
 	members := m.crateMembersLocked(crate)
-	states := make([]core.TaskState, len(members))
+	crateMembers := make([]CrateMember, len(members))
 	for i, member := range members {
-		states[i] = member.State
+		crateMembers[i] = CrateMember{CrateID: crate.ID, TaskID: member.ID, State: member.State}
 	}
-	ApplyCrateCounts(&crate, states)
+	ApplyCrateMembers(&crate, crateMembers)
 	return crate
 }
 
@@ -460,6 +492,10 @@ func cloneCrate(crate Crate) Crate {
 	if crate.Branch != nil {
 		value := *crate.Branch
 		crate.Branch = &value
+	}
+	if crate.ConsolidationTaskID != nil {
+		value := *crate.ConsolidationTaskID
+		crate.ConsolidationTaskID = &value
 	}
 	if crate.ClosedAt != nil {
 		closedAt := *crate.ClosedAt

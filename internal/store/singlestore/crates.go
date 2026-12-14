@@ -19,7 +19,7 @@ import (
 var _ store.CrateStore = (*Store)(nil)
 
 // crateColumns reads one crate row. The date reads back as YYYY-MM-DD text.
-const crateColumns = `id,name,DATE_FORMAT(target_date,'%Y-%m-%d'),branch,state,created_by,created_at,closed_at`
+const crateColumns = `id,name,DATE_FORMAT(target_date,'%Y-%m-%d'),branch,consolidation_task_id,state,created_by,created_at,closed_at`
 
 // crateStateKey names the claim row whose holder records a crate's state. A
 // commit spanning partitions can release a lock row before the rows it wrote
@@ -196,10 +196,11 @@ func scanCrate(row interface{ Scan(...any) error }, workspaceID string) (store.C
 	var crate store.Crate
 	var targetDate sql.NullString
 	var branch sql.NullString
+	var consolidationTaskID sql.NullString
 	var state string
 	var createdAt time.Time
 	var closedAt sql.NullTime
-	if err := row.Scan(&crate.ID, &crate.Name, &targetDate, &branch, &state, &crate.CreatedBy, &createdAt, &closedAt); err != nil {
+	if err := row.Scan(&crate.ID, &crate.Name, &targetDate, &branch, &consolidationTaskID, &state, &crate.CreatedBy, &createdAt, &closedAt); err != nil {
 		return store.Crate{}, err
 	}
 	crate.Workspace = workspaceID
@@ -212,6 +213,10 @@ func scanCrate(row interface{ Scan(...any) error }, workspaceID string) (store.C
 	if branch.Valid {
 		value := branch.String
 		crate.Branch = &value
+	}
+	if consolidationTaskID.Valid {
+		value := consolidationTaskID.String
+		crate.ConsolidationTaskID = &value
 	}
 	if closedAt.Valid {
 		at := store.CrateTime(closedAt.Time)
@@ -239,7 +244,7 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		return store.Crate{}, err
 	}
 	crate := store.Crate{
-		ID: store.NewCrateID(), Workspace: ws, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, State: store.CrateOpen,
+		ID: store.NewCrateID(), Workspace: ws, Name: input.Name, TargetDate: input.TargetDate, Branch: input.Branch, ConsolidationTaskID: input.ConsolidationTaskID, State: store.CrateOpen,
 		CreatedBy: actor.ID, CreatedAt: store.CrateTime(time.Now()), RequirementIDs: append([]string{}, input.RequirementIDs...),
 	}
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
@@ -269,8 +274,8 @@ func (s *Store) CreateCrate(ctx context.Context, input store.CrateInput) (store.
 		if _, err := claimKey(ctx, tx, key); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO crates (workspace_id,id,name,target_date,state,created_by,created_at,branch) VALUES (?,?,?,?,?,?,?,?)`,
-			ws, crate.ID, crate.Name, nullableDate(crate.TargetDate), string(crate.State), crate.CreatedBy, crate.CreatedAt, nullableDate(crate.Branch)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO crates (workspace_id,id,name,target_date,state,created_by,created_at,branch,consolidation_task_id) VALUES (?,?,?,?,?,?,?,?,?)`,
+			ws, crate.ID, crate.Name, nullableDate(crate.TargetDate), string(crate.State), crate.CreatedBy, crate.CreatedAt, nullableDate(crate.Branch), nullableDate(crate.ConsolidationTaskID)); err != nil {
 			return err
 		}
 		if err := replaceCrateRequirementsTx(ctx, tx, ws, crate.ID, crate.RequirementIDs); err != nil {
@@ -358,8 +363,8 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 			}
 		}
 		if kind != "" {
-			if _, err := tx.ExecContext(ctx, `UPDATE crates SET name=?, target_date=?, state=?, closed_at=?, branch=? WHERE workspace_id=? AND id=?`,
-				next.Name, nullableDate(next.TargetDate), string(next.State), nullableTime(next.ClosedAt), nullableDate(next.Branch), ws, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE crates SET name=?, target_date=?, state=?, closed_at=?, branch=?, consolidation_task_id=? WHERE workspace_id=? AND id=?`,
+				next.Name, nullableDate(next.TargetDate), string(next.State), nullableTime(next.ClosedAt), nullableDate(next.Branch), nullableDate(next.ConsolidationTaskID), ws, id); err != nil {
 				return err
 			}
 			if patch.RequirementIDs != nil {
@@ -393,11 +398,11 @@ func (s *Store) UpdateCrate(ctx context.Context, id string, patch store.CratePat
 				return err
 			}
 		}
-		states, err := crateMemberStatesTx(ctx, tx, ws, id)
+		members, err := crateMemberStatesTx(ctx, tx, ws, id)
 		if err != nil {
 			return err
 		}
-		store.ApplyCrateCounts(&next, states)
+		store.ApplyCrateMembers(&next, members)
 		result = next
 		return nil
 	})
@@ -421,6 +426,80 @@ func (s *Store) IsCrateBranch(ctx context.Context, branch string) (bool, error) 
 	var exists bool
 	err = documentRow(ctx, s.db, `SELECT EXISTS (SELECT 1 FROM crates WHERE workspace_id=? AND branch=?)`, ws, branch).Scan(&exists)
 	return exists, err
+}
+
+// CloseCrateForConsolidationTask implements store.CrateStore.
+func (s *Store) CloseCrateForConsolidationTask(ctx context.Context, taskID string) (string, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "CloseCrateForConsolidationTask")
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return "", false, nil
+	}
+	ws, err := workspace(ctx)
+	if err != nil {
+		return "", false, err
+	}
+	actor := store.ActorFromContext(ctx)
+	if actor.ID == "" {
+		actor = store.Actor{ID: "system", Role: core.ActorSystem}
+		ctx = store.WithActor(ctx, actor)
+	}
+	var candidateID string
+	err = documentRow(ctx, s.db, `SELECT id FROM crates WHERE workspace_id=? AND consolidation_task_id=? AND state='open' LIMIT 1`, ws, taskID).Scan(&candidateID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	var closedCrateID string
+	err = s.withTx(ctx, func(tx *sql.Tx) error {
+		key := crateStateKey(ws, candidateID)
+		holder, err := claimKey(ctx, tx, key)
+		if err != nil {
+			return err
+		}
+		current, err := scanCrate(tx.QueryRowContext(ctx, `SELECT `+crateColumns+` FROM crates WHERE workspace_id=? AND id=? FOR UPDATE`, ws, candidateID), ws)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if holder == string(store.CrateOpen) || holder == string(store.CrateClosed) {
+			current.State = store.CrateState(holder)
+		}
+		if current.State != store.CrateOpen || current.ConsolidationTaskID == nil || *current.ConsolidationTaskID != taskID {
+			return nil
+		}
+		closed := store.CrateClosed
+		now := time.Now()
+		next, kind, payload := store.ApplyCratePatch(current, store.CratePatch{State: &closed}, now)
+		if kind == "" {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE crates SET state=?, closed_at=? WHERE workspace_id=? AND id=?`,
+			string(next.State), nullableTime(next.ClosedAt), ws, current.ID); err != nil {
+			return err
+		}
+		if err := setClaim(ctx, tx, key, string(next.State)); err != nil {
+			return err
+		}
+		if err := insertWorkspaceEvent(ctx, tx, core.Event{Kind: kind, At: store.CrateTime(now), Payload: payload}); err != nil {
+			return err
+		}
+		if kind == store.CrateClosedEvent {
+			if _, err := revokeReplyLinkTx(ctx, tx, ws, current.ID, actor.ID, store.CrateTime(now), true); err != nil {
+				return err
+			}
+		}
+		closedCrateID = current.ID
+		return nil
+	})
+	if err != nil {
+		return "", false, err
+	}
+	return closedCrateID, closedCrateID != "", nil
 }
 
 // GetCrate implements store.CrateStore.
@@ -460,19 +539,19 @@ func (s *Store) GetCrate(ctx context.Context, id string) (store.CrateRecord, err
 	}
 	defer rows.Close()
 	record := store.CrateRecord{TaskIDs: []string{}}
-	var states []core.TaskState
+	var members []store.CrateMember
 	for rows.Next() {
 		var taskID, state string
 		if err := rows.Scan(&taskID, &state); err != nil {
 			return store.CrateRecord{}, err
 		}
 		record.TaskIDs = append(record.TaskIDs, taskID)
-		states = append(states, core.TaskState(state))
+		members = append(members, store.CrateMember{CrateID: id, TaskID: taskID, State: core.TaskState(state)})
 	}
 	if err := rows.Err(); err != nil {
 		return store.CrateRecord{}, err
 	}
-	store.ApplyCrateCounts(&crate, states)
+	store.ApplyCrateMembers(&crate, members)
 	record.Crate = crate
 	return record, nil
 }
@@ -519,7 +598,7 @@ func (s *Store) ListCrates(ctx context.Context, query store.CrateListQuery) ([]s
 	if err := requirementRows.Err(); err != nil {
 		return nil, err
 	}
-	memberRows, err := documentRows(ctx, s.db, `SELECT crate_id,state FROM tasks WHERE workspace_id=? AND crate_id IS NOT NULL`, ws)
+	memberRows, err := documentRows(ctx, s.db, `SELECT crate_id,id,state FROM tasks WHERE workspace_id=? AND crate_id IS NOT NULL`, ws)
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +606,7 @@ func (s *Store) ListCrates(ctx context.Context, query store.CrateListQuery) ([]s
 	for memberRows.Next() {
 		var member store.CrateMember
 		var state string
-		if err := memberRows.Scan(&member.CrateID, &state); err != nil {
+		if err := memberRows.Scan(&member.CrateID, &member.TaskID, &state); err != nil {
 			memberRows.Close()
 			return nil, err
 		}
@@ -1036,21 +1115,21 @@ func crateRequirementIDsTx(ctx context.Context, tx *sql.Tx, ws, crateID string) 
 	return ids, rows.Err()
 }
 
-func crateMemberStatesTx(ctx context.Context, tx *sql.Tx, ws, crateID string) ([]core.TaskState, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT state FROM tasks WHERE workspace_id=? AND crate_id=?`, ws, crateID)
+func crateMemberStatesTx(ctx context.Context, tx *sql.Tx, ws, crateID string) ([]store.CrateMember, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,state FROM tasks WHERE workspace_id=? AND crate_id=?`, ws, crateID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var states []core.TaskState
+	var members []store.CrateMember
 	for rows.Next() {
-		var state string
-		if err := rows.Scan(&state); err != nil {
+		var taskID, state string
+		if err := rows.Scan(&taskID, &state); err != nil {
 			return nil, err
 		}
-		states = append(states, core.TaskState(state))
+		members = append(members, store.CrateMember{CrateID: crateID, TaskID: taskID, State: core.TaskState(state)})
 	}
-	return states, rows.Err()
+	return members, rows.Err()
 }
 
 func replaceCrateRequirementsTx(ctx context.Context, tx *sql.Tx, ws, crateID string, ids []string) error {

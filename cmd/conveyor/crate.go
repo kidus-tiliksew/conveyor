@@ -182,10 +182,45 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 		},
 	}
 
+	var approveReason string
+	approvePlans := &cobra.Command{Use: "approve-plans <crate-id>", Short: "Approve all member tasks awaiting plan approval in a crate", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fields := map[string]any{}
+			if strings.TrimSpace(approveReason) != "" {
+				fields["reason"] = strings.TrimSpace(approveReason)
+			}
+			body, err := crateRequest(connect(), http.MethodPost, "/v1/crates/"+url.PathEscape(args[0])+"/approve-plans", fields)
+			if err != nil {
+				return err
+			}
+			if asJSON {
+				return printCrateJSON(cmd.OutOrStdout(), body)
+			}
+			var result struct {
+				CrateID         string   `json:"crate_id"`
+				ApprovedTaskIDs []string `json:"approved_task_ids"`
+				SkippedCount    int      `json:"skipped_count"`
+			}
+			if err := json.Unmarshal(body, &result); err != nil {
+				return fmt.Errorf("parse approve-plans response: %w", err)
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Approved %d plan(s) in crate %s (skipped %d)\n", len(result.ApprovedTaskIDs), result.CrateID, result.SkippedCount); err != nil {
+				return err
+			}
+			for _, taskID := range result.ApprovedTaskIDs {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  %s\n", taskID); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+	approvePlans.Flags().StringVar(&approveReason, "reason", "", "optional approval reason")
+
 	command.AddCommand(list, show, create, edit,
 		stateCommand("close", "Close a crate", "closed", "Closed crate"),
 		stateCommand("reopen", "Reopen a closed crate", "open", "Reopened crate"),
-		add, remove)
+		add, remove, approvePlans)
 	return command
 }
 

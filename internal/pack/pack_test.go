@@ -452,13 +452,13 @@ func TestMCPRolePromptsRequireBestEffortCumulativeUsage(t *testing.T) {
 	}
 }
 
-// Usage telemetry is tokens only; no role prompt asks an agent for cost
-// (req-usage-telemetry REQ-2; DEC-1).
+// Usage telemetry reports cumulative tokens plus optional cache tokens,
+// cost_usd, and model, and accepts same-session reporting after completion.
 func TestRolePromptsRequestTokensWithoutCost(t *testing.T) {
 	t.Parallel()
 	loader := Loader{Dir: filepath.Join("..", "..", "pack")}
 	prompts := map[string]string{"review": MCPReviewRole("")}
-	for _, stage := range []core.Stage{core.StageSpec, core.StageImplement, core.StageReview} {
+	for _, stage := range []core.Stage{core.StageSpec, core.StageImplement, core.StageReview, core.StageRisk, core.StageVerify} {
 		role, err := loader.Role(stage)
 		if err != nil {
 			t.Fatal(err)
@@ -466,11 +466,12 @@ func TestRolePromptsRequestTokensWithoutCost(t *testing.T) {
 		prompts[string(stage)+" role"] = role
 	}
 	for name, prompt := range prompts {
-		if strings.Contains(prompt, "cost_usd") || strings.Contains(prompt, "token and cost") {
-			t.Errorf("%s prompt still requests cost", name)
-		}
-		if strings.Contains(prompt, "report_usage") && (!strings.Contains(prompt, "`tokens_in`") || !strings.Contains(prompt, "`tokens_out`")) {
-			t.Errorf("%s prompt names report_usage without token fields", name)
+		if strings.Contains(prompt, "report_usage") {
+			for _, field := range []string{"`tokens_in`", "`tokens_out`", "`cache_read_tokens`", "`cache_write_tokens`", "`cost_usd`", "`model`", "conveyor order report-usage"} {
+				if !strings.Contains(prompt, field) {
+					t.Errorf("%s prompt names report_usage without %s", name, field)
+				}
+			}
 		}
 	}
 	if !strings.Contains(prompts["review"], "missing usage must never") {

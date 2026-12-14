@@ -118,7 +118,11 @@ document specifies the mechanism. This section directs the session.
    `merge_approval`, the value comes from the operator's direct instruction
    in this conversation (AC-4.7). Without one, omit the field so the
    workspace default applies. `plan_approval` is the legacy alias of
-   `plan_state`; write `plan_state` in a new item.
+   `plan_state`; write `plan_state` in a new item. A task item can also set
+   optional front matter fields: `title` (to skip generated titles),
+   `plan_review_seats` or `review_seats` (when the item has a plan file),
+   `branch` (for example `branch: crate/<suffix>`), and `consolidation: true`
+   for a crate's consolidation task.
 5. Add an execution plan file `tasks/<name>.plan.md` beside a task item only
    for a plan the operator approves with that item. Set the item's
    `plan_base_commit` to the full commit ID the plan was read against. An
@@ -165,7 +169,12 @@ AC-4.7; DEC-162(4)).
    rank, or recommend a reply. Take each requested change from the
    operator's own text (AC-4.2).
 3. Record approvals with
-   `conveyor plan approve <draft-dir> <item-id>@<digest>...`. Name exactly
+   `conveyor plan approve <draft-dir> <item-id>@<digest>...`. To approve every
+   task item with a plan file at its current digest after `conveyor plan check`
+   passes, run `conveyor plan approve <draft-dir> --all-tasks`. After tasks
+   are pushed into a crate, the operator can also batch-approve all member
+   tasks awaiting plan approval with
+   `conveyor crate approve-plans <crate-id> --reason <text>`. Name exactly
    the items the operator approved, at the digests the operator was shown
    (AC-4.3). An approval is one of these acts:
    - The operator directly approves the named items in this conversation.

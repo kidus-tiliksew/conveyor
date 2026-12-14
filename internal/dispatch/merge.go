@@ -227,6 +227,45 @@ func (d *Dispatcher) reconcileForgeMergeLocked(ctx context.Context, task core.Ta
 	return false, nil
 }
 
+// Injectable forge seams for clean-rebase equivalence checks and BEHIND crate
+// PR branch updates. Production resolves the workspace App credential through
+// workspaceForgeContext; tests override these variables with t.Cleanup.
+var (
+	isCleanBaseRebaseFunc       = github.IsCleanBaseRebase
+	updatePullRequestBranchFunc = github.UpdatePullRequestBranch
+)
+
+func isCrateBaseBranch(branch string) bool {
+	return strings.HasPrefix(strings.TrimSpace(branch), "crate/")
+}
+
+func (d *Dispatcher) isCleanBaseRebase(ctx context.Context, githubRepo, baseBranch, oldHeadSHA, newHeadSHA string) (bool, error) {
+	if githubRepo == "" || baseBranch == "" || oldHeadSHA == "" || newHeadSHA == "" {
+		return false, nil
+	}
+	forgeCtx := ctx
+	if d.WorkspaceGitHubApps != nil {
+		var err error
+		forgeCtx, err = d.workspaceForgeContext(ctx, githubRepo)
+		if err != nil {
+			return false, err
+		}
+	}
+	return isCleanBaseRebaseFunc(forgeCtx, githubRepo, baseBranch, oldHeadSHA, newHeadSHA)
+}
+
+func (d *Dispatcher) updatePullRequestBranch(ctx context.Context, githubRepo string, number int, expectedHeadSHA string) (string, error) {
+	forgeCtx := ctx
+	if d.WorkspaceGitHubApps != nil {
+		var err error
+		forgeCtx, err = d.workspaceForgeContext(ctx, githubRepo)
+		if err != nil {
+			return "", err
+		}
+	}
+	return updatePullRequestBranchFunc(forgeCtx, githubRepo, number, expectedHeadSHA)
+}
+
 func (d *Dispatcher) refreshScope(task core.Task, conflict bool) string {
 	scope := task.SetupContract.RefreshReview
 	if scope == "" {
@@ -339,6 +378,30 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 		return fmt.Errorf("task %s requires distinct approved and current heads for refresh", task.ID)
 	}
 	scope := d.refreshScope(task, conflict)
+	cfg, err := d.currentConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if task.SetupContract.HasFrozenPolicy() {
+		cfg = cfg.WithPolicy(task.SetupContract)
+	}
+	// Clean-rebase resilience on crate/<suffix> branches: when a non-conflict
+	// head move X1 -> X2 introduces zero diff relative to X1 against the crate
+	// base branch, downgrade the refresh review scope to RefreshReviewNone.
+	// - When VerifyStage is false: SkipTaskRefresh rebinds approval to X2 with
+	//   no refresh work order and no LLM review.
+	// - When VerifyStage is true: StageVerify still runs on the new tree X2,
+	//   and PrepareVerificationCompletion honors RefreshReviewNone to restore
+	//   the approved/merge-gate state directly without a redundant LLM review.
+	// Any uncertainty or GitHub API error fails closed and keeps the normal
+	// refresh review scope.
+	if !conflict && scope != config.RefreshReviewNone && isCrateBaseBranch(task.BaseBranch) {
+		if repo, ok := cfg.Repo(task.Repo); ok && repo.GitHub != "" {
+			if clean, cleanErr := d.isCleanBaseRebase(ctx, repo.GitHub, task.BaseBranch, baseline, newHead); cleanErr == nil && clean {
+				scope = config.RefreshReviewNone
+			}
+		}
+	}
 	// A refresh already engaged for this exact head pair and scope must not be
 	// re-marked: every re-mark re-runs the recover transition, demoting a task
 	// whose refresh round may hold a claimed, deliberating seat — observed
@@ -347,13 +410,6 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 	// only a changed head pair or a rebound approval starts a new episode.
 	if task.ApprovalStale && task.RefreshBaselineSHA == baseline && task.RefreshHeadSHA == newHead && task.RefreshReviewScope == scope {
 		return nil
-	}
-	cfg, err := d.currentConfig(ctx)
-	if err != nil {
-		return err
-	}
-	if task.SetupContract.HasFrozenPolicy() {
-		cfg = cfg.WithPolicy(task.SetupContract)
 	}
 	evidence, err := d.refreshDocumentationEvidence(ctx, cfg, task, observed)
 	if err != nil {
@@ -1127,6 +1183,15 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		}
 		return ineligibleMerge(fmt.Errorf("approval is stale: reviewed head %s differs from current head %s; refresh review dispatched", approvedHead, pr.HeadSHA))
 	}
+	// When a crate PR is strictly behind its crate/<suffix> base branch (no
+	// conflicts), ask GitHub to merge the crate base in place instead of
+	// failing merge or bouncing to an LLM implement order. The resulting head
+	// move is then recognized as a clean base rebase on the next reconcile.
+	if pr.MergeableState == "behind" && isCrateBaseBranch(current.BaseBranch) {
+		if _, updateErr := d.updatePullRequestBranch(ctx, repo.GitHub, pr.Number, pr.HeadSHA); updateErr == nil {
+			return fmt.Errorf("pull request %s#%d is behind %s; branch update requested: %w", repo.GitHub, pr.Number, current.BaseBranch, ErrMergeReadinessPending)
+		}
+	}
 	if pr.Mergeable != "MERGEABLE" {
 		return d.recordIneligibleMerge(ctx, current, "pull_request_not_mergeable", fmt.Errorf("pull request %s#%d is not mergeable (%s); update the branch or resolve required checks and retry", repo.GitHub, pr.Number, pr.Mergeable), author)
 	}
@@ -1611,10 +1676,17 @@ func (d *Dispatcher) confirmTaskMergedWith(ctx context.Context, taskID string, f
 	}
 	if bypass != nil {
 		_, err = taskops.New(d.Store).Perform(ctx, taskID, taskops.Command{Kind: command, ProjectStages: true, Bypass: bypass})
+		if err == nil {
+			d.closeCrateForMergedConsolidationTask(ctx, taskID)
+		}
 		return err
 	}
 	if final == nil {
-		return d.transition(ctx, taskID, command, "", "")
+		err = d.transition(ctx, taskID, command, "", "")
+		if err == nil {
+			d.closeCrateForMergedConsolidationTask(ctx, taskID)
+		}
+		return err
 	}
 	final.TaskID = taskID
 	if final.UserID != "" {
@@ -1622,7 +1694,21 @@ func (d *Dispatcher) confirmTaskMergedWith(ctx context.Context, taskID string, f
 		ctx = store.WithActor(ctx, core.Actor{ID: store.UserActorID(final.UserID), Role: core.ActorUser})
 	}
 	_, err = taskops.New(d.Store).Perform(ctx, taskID, taskops.Command{Kind: command, ProjectStages: true, FinalApproval: final})
+	if err == nil {
+		d.closeCrateForMergedConsolidationTask(ctx, taskID)
+	}
 	return err
+}
+
+func (d *Dispatcher) closeCrateForMergedConsolidationTask(ctx context.Context, taskID string) {
+	crates, ok := d.Store.(store.CrateStore)
+	if !ok {
+		return
+	}
+	if store.ActorFromContext(ctx).ID == "" {
+		ctx = store.WithActor(ctx, core.Actor{ID: "dispatcher", Role: core.ActorSystem})
+	}
+	_, _, _ = crates.CloseCrateForConsolidationTask(ctx, taskID)
 }
 
 func (d *Dispatcher) recordMergeFailureWithAuthor(ctx context.Context, task core.Task, reason string, mergeErr error, author core.ForgeAuthoringIdentity) error {

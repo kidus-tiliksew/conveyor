@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/crateinsight"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/feedback"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -210,6 +212,10 @@ func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if patch.Branch, patch.BranchSet, err = crateStringField(fields, "branch", true); err != nil {
+		writeCrateError(w, r, err)
+		return
+	}
+	if patch.ConsolidationTaskID, patch.ConsolidationTaskIDSet, err = crateStringField(fields, "consolidation_task_id", true); err != nil {
 		writeCrateError(w, r, err)
 		return
 	}
@@ -657,6 +663,128 @@ func (s *Server) refuseCrateBaseBranch(w http.ResponseWriter, r *http.Request, b
 		return true
 	}
 	return false
+}
+
+type approveCratePlansRequest struct {
+	Reason string `json:"reason"`
+}
+
+type approveCratePlansResponse struct {
+	CrateID         string   `json:"crate_id"`
+	ApprovedTaskIDs []string `json:"approved_task_ids"`
+	SkippedCount    int      `json:"skipped_count"`
+}
+
+// approveCratePlans serves POST /v1/crates/{id}/approve-plans. It approves
+// every member task currently awaiting plan approval via the existing
+// plan-approval intervention path and returns the approved task IDs and
+// skipped count.
+func (s *Server) approveCratePlans(w http.ResponseWriter, r *http.Request) {
+	backend, ok := s.crateStore(w)
+	if !ok {
+		return
+	}
+	var req approveCratePlansRequest
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, taskRouteBodyLimit+1))
+		if err != nil {
+			http.Error(w, "read request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		if len(raw) > taskRouteBodyLimit {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := json.Unmarshal(raw, &req); err != nil {
+				http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+		}
+	}
+	record, err := backend.GetCrate(r.Context(), chi.URLParam(r, "id"))
+	if err != nil {
+		writeCrateError(w, r, err)
+		return
+	}
+	r, releaseRouting := s.holdRouting(r)
+	defer releaseRouting()
+	reason := strings.TrimSpace(req.Reason)
+	approvedIDs := []string{}
+	skipped := 0
+	for _, taskID := range record.TaskIDs {
+		task, err := s.Store.GetTask(r.Context(), taskID)
+		if errors.Is(err, store.ErrNotFound) {
+			skipped++
+			continue
+		}
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		awaitingPlan := task.PlanState == core.PlanAwaitingApproval || (task.State == core.TaskAwaiting && task.GateKind == core.GateKindPlanApproval)
+		if !awaitingPlan {
+			skipped++
+			continue
+		}
+		latestJob, hasJob, err := s.Store.GetLatestJob(r.Context(), taskID)
+		if err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		jobID := ""
+		if hasJob {
+			jobID = latestJob.ID
+		}
+		intervention := core.Intervention{
+			TaskID:  taskID,
+			JobID:   jobID,
+			Action:  core.InterventionApprove,
+			Comment: reason,
+		}
+		if s.OnIntervention != nil {
+			if err := s.OnIntervention(r.Context(), task, latestJob, intervention); err != nil {
+				var interventionCommitted *dispatch.InterventionCommittedError
+				if errors.As(err, &interventionCommitted) {
+					s.participate(r.Context(), task.Workspace, taskID)
+				}
+				var invalidTransition *core.ErrInvalidTransition
+				var riskOpen *store.PlanRiskRatingOpenError
+				switch {
+				case errors.As(err, &riskOpen):
+					writePlanRiskRatingOpen(w, riskOpen)
+				case errors.As(err, &invalidTransition):
+					http.Error(w, err.Error(), http.StatusConflict)
+				case isOperationRefusal(err):
+					http.Error(w, err.Error(), http.StatusConflict)
+				default:
+					writeStoreFailure(w, r, err)
+				}
+				return
+			}
+		} else {
+			if latestSpec, found, specErr := s.Store.GetLatestSpecVersion(r.Context(), taskID); specErr != nil {
+				writeStoreFailure(w, r, specErr)
+				return
+			} else if found && !latestSpec.Approved {
+				if err := s.Store.ApproveSpecVersion(r.Context(), taskID, latestSpec.Version); err != nil {
+					writeStoreFailure(w, r, err)
+					return
+				}
+			}
+		}
+		if err := s.Store.CreateIntervention(r.Context(), intervention); err != nil {
+			writeStoreFailure(w, r, err)
+			return
+		}
+		s.participate(r.Context(), task.Workspace, taskID)
+		approvedIDs = append(approvedIDs, taskID)
+	}
+	writeJSON(w, http.StatusOK, approveCratePlansResponse{
+		CrateID:         record.ID,
+		ApprovedTaskIDs: approvedIDs,
+		SkippedCount:    skipped,
+	})
 }
 
 // writeCrateError maps the crate refusals to the codes component-crates

@@ -608,6 +608,7 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates/{id}/briefing", s.generateCrateBriefing)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates", s.createCrate)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Patch("/crates/{id}", s.patchCrate)
+			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/crates/{id}/approve-plans", s.approveCratePlans)
 			// A crate's reply link: both acts need create_tasks
 			// (component-reply-links invariants 2 and 4).
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates/{id}/reply-link", s.createReplyLink)
@@ -687,6 +688,7 @@ func (s *Server) Handler() http.Handler {
 	r.With(compressAPIJSON, s.requireMCPAuth).Get("/v1/work-orders/{id}/pull-request-template", s.getSubmissionTemplate)
 	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/submit-for-review", s.submitWorkOrderReview)
 	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/context-refresh", s.refreshWorkOrderContext)
+	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/usage", s.reportWorkOrderUsage)
 	r.Get("/", serveDashboard)
 	// The SPA router owns all non-API paths; adding a client route no longer
 	// requires duplicating it in the Go server.
@@ -1752,9 +1754,6 @@ func (req *createTaskReq) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	for name := range fields {
-		if strings.EqualFold(name, "title") {
-			return fmt.Errorf("title is generated and must not be supplied")
-		}
 		if strings.EqualFold(name, "mode") {
 			return fmt.Errorf("mode is retired and must not be supplied")
 		}
