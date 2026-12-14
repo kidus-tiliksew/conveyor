@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -287,6 +288,18 @@ func (c cascadeFixture) companionAuditsSince(t *testing.T, companionID string, b
 	return audits[before:]
 }
 
+// foreignWorkspace creates a second workspace that registers the conveyor
+// repository, whose operator is the fixture operator.
+func (c cascadeFixture) foreignWorkspace(t *testing.T, suffix string) string {
+	t.Helper()
+	other := c.Workspace + "-" + suffix
+	systemCtx := store.WithActor(store.WithWorkspace(context.Background(), other), store.SystemActor())
+	_, err := c.Backend.CreateWorkspace(systemCtx, other, "Companion "+suffix, &config.Config{Workspace: other, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}})
+	requireOK(t, err)
+	c.grant(t, other, c.operator, c.email(t, c.operator), core.WorkspaceRoleOperator)
+	return other
+}
+
 // runCascadeClear proves one trigger on a workspace that holds every kind of
 // task: three queued tasks, a merged task, and a closed task assigned to the
 // connection, a task assigned to another connection, one assigned to a
@@ -312,7 +325,7 @@ func runCascadeClear(t *testing.T, c cascadeFixture, trigger cascadeTrigger) {
 	c.assign(t, otherOrder.TaskID, "", otherConnection.ID)
 	c.assign(t, memberOrder.TaskID, member, "")
 
-	foreignWorkspace := c.otherWorkspace(t, "cascade")
+	foreignWorkspace := c.foreignWorkspace(t, "cascade")
 	foreignCtx := store.WithWorkspace(c.Context, foreignWorkspace)
 	foreignConnection, err := st.CreateCompanionConnection(store.WithWorkspace(c.ctx, foreignWorkspace), foreignWorkspace, store.CompanionConnectionInput{Name: "Cascade target", OwnerUserID: c.operator, Capabilities: cascadeClaimWork, AllowedStages: []string{"implement"}})
 	requireOK(t, err)
