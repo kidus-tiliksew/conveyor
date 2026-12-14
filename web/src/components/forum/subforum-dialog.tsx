@@ -51,6 +51,10 @@ export function SubforumDialog({
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
+  // How many edits each field has had. A recovery read compares the counts
+  // from its start with the counts when it answers, so an edit made while
+  // the read is out stays, even one that ends on the earlier value.
+  const edits = useRef({ name: 0, description: 0, humansOnly: 0, rounds: 0 })
   const recovery = useRecoveryLock()
 
   const roundsValue = /^\d{1,3}$/.test(rounds) ? Number(rounds) : Number.NaN
@@ -120,10 +124,11 @@ export function SubforumDialog({
     }
   }
   const reconcile = async (keys?: Parameters<typeof recovery.read>[0]) => {
-    // The fields as they stand when the read starts. An edit made while the
-    // read is out is the operator's, even one back to the earlier value, so
-    // it stays (Sub-forum dialog state: return to dialog-open with all edits).
-    const atStart = { name, description, humansOnly, rounds }
+    // The edit counts when the read starts. A field edited while the read is
+    // out is the operator's, even when it ends on the earlier value, so it
+    // stays (Sub-forum dialog state: return to dialog-open with all edits).
+    const atStart = { ...edits.current }
+    const unedited = (field: keyof typeof atStart) => edits.current[field] === atStart[field]
     const ok = await recovery.read(keys)
     if (!ok || !original || !isCurrentForumScope(queryClient, access.scope)) return
     const stored = queryClient
@@ -136,17 +141,15 @@ export function SubforumDialog({
     // that still differs is the operator's change and stays.
     const before = original
     setOriginal(stored)
-    setName((current) => (current === atStart.name && current.trim() === before.name ? stored.name : current))
-    setDescription((current) =>
-      current === atStart.description && current === before.description ? stored.description : current,
-    )
-    setHumansOnly((current) =>
-      current === atStart.humansOnly && current === before.humans_only ? stored.humans_only : current,
-    )
+    const keepName = !unedited('name')
+    const keepDescription = !unedited('description')
+    const keepHumansOnly = !unedited('humansOnly')
+    const keepRounds = !unedited('rounds')
+    setName((current) => (!keepName && current.trim() === before.name ? stored.name : current))
+    setDescription((current) => (!keepDescription && current === before.description ? stored.description : current))
+    setHumansOnly((current) => (!keepHumansOnly && current === before.humans_only ? stored.humans_only : current))
     setRounds((current) =>
-      current === atStart.rounds && current === String(before.max_agent_rounds)
-        ? String(stored.max_agent_rounds)
-        : current,
+      !keepRounds && current === String(before.max_agent_rounds) ? String(stored.max_agent_rounds) : current,
     )
   }
   const close = () => {
@@ -197,7 +200,15 @@ export function SubforumDialog({
             <Field label="Name">
               {(id) => (
                 <>
-                  <Input id={id} value={name} readOnly={busy} onChange={(event) => setName(event.target.value)} />
+                  <Input
+                    id={id}
+                    value={name}
+                    readOnly={busy}
+                    onChange={(event) => {
+                      edits.current.name += 1
+                      setName(event.target.value)
+                    }}
+                  />
                   {problems.name && name && <span className="block text-xs text-failure">{problems.name}</span>}
                 </>
               )}
@@ -209,7 +220,10 @@ export function SubforumDialog({
                     id={id}
                     value={description}
                     readOnly={busy}
-                    onChange={(event) => setDescription(event.target.value)}
+                    onChange={(event) => {
+                      edits.current.description += 1
+                      setDescription(event.target.value)
+                    }}
                   />
                   {problems.description && <span className="block text-xs text-failure">{problems.description}</span>}
                 </>
@@ -220,7 +234,10 @@ export function SubforumDialog({
                 type="checkbox"
                 checked={humansOnly}
                 disabled={busy}
-                onChange={(event) => setHumansOnly(event.target.checked)}
+                onChange={(event) => {
+                  edits.current.humansOnly += 1
+                  setHumansOnly(event.target.checked)
+                }}
               />
               Only people can post in new threads
             </label>
@@ -232,7 +249,10 @@ export function SubforumDialog({
                     inputMode="numeric"
                     value={rounds}
                     readOnly={busy}
-                    onChange={(event) => setRounds(event.target.value)}
+                    onChange={(event) => {
+                      edits.current.rounds += 1
+                      setRounds(event.target.value)
+                    }}
                     className="w-24"
                   />
                   <span className="block text-xs text-faint">

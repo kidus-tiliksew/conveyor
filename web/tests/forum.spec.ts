@@ -105,7 +105,9 @@ function comment(id: string, threadId: string, parent: string | null, overrides:
 }
 
 type Reply = { status?: number; json?: unknown; body?: string; abort?: boolean; headers?: Record<string, string> }
-type Recorded = { method: string; path: string; search: URLSearchParams; body: unknown }
+// `answeredAt` is the number of requests recorded when the fake server began
+// its answer, so a request at that index or later was sent after it.
+type Recorded = { method: string; path: string; search: URLSearchParams; body: unknown; answeredAt?: number }
 
 interface Server {
   identity: { id: string; display_name: string; capabilities: string[] }
@@ -190,10 +192,17 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
     }
     const recorded: Recorded = { method, path, search: url.searchParams, body }
     server.requests.push(recorded)
+    const fulfill = (options: Parameters<Route['fulfill']>[0]) => {
+      recorded.answeredAt = server.requests.length
+      return route.fulfill(options)
+    }
     const override = await server.reply?.(recorded)
-    if (override?.abort) return route.abort('failed')
+    if (override?.abort) {
+      recorded.answeredAt = server.requests.length
+      return route.abort('failed')
+    }
     if (override)
-      return route.fulfill({
+      return fulfill({
         status: override.status ?? 200,
         json: override.json,
         body: override.body,
@@ -201,17 +210,17 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
       })
     if (path === '/v1/me') {
       server.identityReads++
-      return route.fulfill({ json: callerIdentity({ ...server.identity, role: 'operator' }, request) })
+      return fulfill({ json: callerIdentity({ ...server.identity, role: 'operator' }, request) })
     }
     if (path === '/v1/workspaces')
-      return route.fulfill({
+      return fulfill({
         json: [
           { id: workspace, name: 'Demo' },
           { id: 'other', name: 'Other' },
         ],
       })
     if (path === '/v1/workspace')
-      return route.fulfill({
+      return fulfill({
         json: {
           workspace: url.searchParams.get('workspace_id'),
           max_bounces: 3,
@@ -220,13 +229,13 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
         },
       })
     if (path === '/v1/pending-proposals')
-      return route.fulfill({
+      return fulfill({
         json: { items: [], attention: { total: 2, task_count: 0, pending_proposal_count: 0, operator_decisions: 2 } },
       })
-    if (path === '/v1/sign-out') return route.fulfill({ status: 204 })
+    if (path === '/v1/sign-out') return fulfill({ status: 204 })
     const answer = forumAnswer(server, recorded)
-    if (answer) return route.fulfill(answer)
-    return route.fulfill({ status: 404, json: { error: 'not_found', message: 'unexpected request' } })
+    if (answer) return fulfill(answer)
+    return fulfill({ status: 404, json: { error: 'not_found', message: 'unexpected request' } })
   }
   return server
 }
@@ -1188,42 +1197,52 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
     { description: 'Talk about designs.' },
   ])
   // An edit made while a delayed Refresh read is out stays, even one back to
-  // the earlier value (Sub-forum dialog state: return with all edits).
-  const delayed = deferred()
-  let secondLost = false
-  let failFirst = true
-  let holdRefresh = false
-  server.reply = async (request) => {
-    if (request.method === 'PATCH' && !secondLost) {
-      secondLost = true
-      const stored = server.subforums.find((item) => item.id === 'sf_design')
-      if (stored) stored.name = 'Renamed again'
-      return { abort: true }
-    }
-    if (secondLost && request.method === 'GET' && request.path === `${forum}/subforums`) {
-      if (failFirst) {
-        failFirst = false
-        return { status: 500, json: { error: 'internal_error' } }
+  // the earlier value (Sub-forum dialog state: return with all edits). Each
+  // row names the stored name, the name another person saves meanwhile, the
+  // edit before Refresh, and the edits while the read is out.
+  const delayedRows = [
+    { stored: 'Renamed elsewhere', renamed: 'Renamed again', before: 'Interim name', during: ['Renamed elsewhere'] },
+    { stored: 'Renamed again', renamed: 'Renamed thrice', before: undefined, during: ['Temporary', 'Renamed again'] },
+  ]
+  for (const row of delayedRows) {
+    const delayed = deferred()
+    let lost = false
+    let failFirst = true
+    let holdRefresh = false
+    server.reply = async (request) => {
+      if (request.method === 'PATCH' && !lost) {
+        lost = true
+        const stored = server.subforums.find((item) => item.id === 'sf_design')
+        if (stored) stored.name = row.renamed
+        return { abort: true }
       }
-      if (holdRefresh) await delayed.gate
+      if (lost && request.method === 'GET' && request.path === `${forum}/subforums`) {
+        if (failFirst) {
+          failFirst = false
+          return { status: 500, json: { error: 'internal_error' } }
+        }
+        if (holdRefresh) await delayed.gate
+      }
+      return undefined
     }
-    return undefined
+    const again = page.getByRole('dialog', { name: `Edit ${row.stored}` })
+    await rail.getByRole('button', { name: `Edit ${row.stored}` }).click()
+    await again.getByLabel('Description').fill(`Lost answer for ${row.stored}`)
+    await again.getByRole('button', { name: 'Save' }).click()
+    await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+    if (row.before) await again.getByLabel('Name').fill(row.before)
+    holdRefresh = true
+    const before = forumRequests(server, 'GET', '/subforums').length
+    await again.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await expect.poll(() => forumRequests(server, 'GET', '/subforums').length).toBeGreaterThan(before)
+    for (const value of row.during) await again.getByLabel('Name').fill(value)
+    delayed.release()
+    await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
+    await expect(again.getByLabel('Name'), row.during.join(' then ')).toHaveValue(row.stored)
+    await page.keyboard.press('Escape')
+    await expect(again).toHaveCount(0)
+    await expect(rail.getByRole('button', { name: `Edit ${row.renamed}` })).toBeVisible()
   }
-  const again = page.getByRole('dialog', { name: 'Edit Renamed elsewhere' })
-  await rail.getByRole('button', { name: 'Edit Renamed elsewhere' }).click()
-  await again.getByLabel('Description').fill('Second lost answer')
-  await again.getByRole('button', { name: 'Save' }).click()
-  await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
-  await again.getByLabel('Name').fill('Interim name')
-  holdRefresh = true
-  const before = forumRequests(server, 'GET', '/subforums').length
-  await again.getByRole('button', { name: 'Refresh', exact: true }).click()
-  await expect.poll(() => forumRequests(server, 'GET', '/subforums').length).toBeGreaterThan(before)
-  await again.getByLabel('Name').fill('Renamed elsewhere')
-  delayed.release()
-  await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
-  await expect(again.getByLabel('Name')).toHaveValue('Renamed elsewhere')
-  await page.keyboard.press('Escape')
   server.reply = undefined
 })
 
@@ -1553,28 +1572,33 @@ test('each draft keeps its own text and send lock in every order of sends, switc
     {
       name: 'root comment answer is lost; a subscription change writes the thread while its read is out; only a server read of the thread unlocks',
       run: async ({ release, also }) => {
-        // The read mark from opening the thread, and the reads it starts,
-        // settle first, so the first held read is the recovery read.
-        // The read mark's answer starts a thread read outside the query
-        // client's count, so the row waits for a thread read sent after the
-        // mark, and then for every read to settle.
-        const markAt = () =>
-          server.requests.findIndex(
-            (request) => request.method === 'POST' && request.path === `${forum}/threads/t1/read`,
-          )
-        await expect.poll(markAt).toBeGreaterThanOrEqual(0)
+        // The refresh that `ready` schedules, the read mark from opening the
+        // thread, and the reads they start all settle first, so the first
+        // held read is the recovery read. The refresh runs from a page timer
+        // of 250 ms (workspaceChangeRefreshDelayMs); a later page timer with a
+        // longer delay runs after it.
+        const settled = () =>
+          expect
+            .poll(() =>
+              withQueryClient(page, (client) => (client as unknown as { isFetching(): number }).isFetching(), null),
+            )
+            .toBe(0)
+        await page.evaluate(() => new Promise((resolve) => window.setTimeout(resolve, 400)))
+        await settled()
+        // The read mark's answer starts a thread read that the query client
+        // does not count while the mark is out, so the row waits for that
+        // answer and for a thread read sent after it.
+        const mark = () =>
+          server.requests.find((request) => request.method === 'POST' && request.path === `${forum}/threads/t1/read`)
+        await expect.poll(() => mark()?.answeredAt).toBeGreaterThan(0)
         await expect
           .poll(() =>
             server.requests
-              .slice(markAt() + 1)
+              .slice(mark()?.answeredAt)
               .some((request) => request.method === 'GET' && request.path === `${forum}/threads/t1`),
           )
           .toBe(true)
-        await expect
-          .poll(() =>
-            withQueryClient(page, (client) => (client as unknown as { isFetching(): number }).isFetching(), null),
-          )
-          .toBe(0)
+        await settled()
         await rootBox.getByRole('combobox').fill('Root text')
         await rootBox.getByRole('button', { name: 'Post comment' }).click()
         // Both recovery reads are held. A confirmed subscription change then
