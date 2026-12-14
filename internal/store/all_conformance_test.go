@@ -91,6 +91,12 @@ func TestMemoryConformance(t *testing.T) {
 				store.SeedRiskRatingForTest(t, st, ctx, rating)
 			}, SeedVerificationAttemptAuthorization: func(t *testing.T, ctx context.Context, attemptID, authorizationID string) {
 				store.SeedVerificationAttemptAuthorizationForTest(t, st, ctx, attemptID, authorizationID)
+			}, SeedHistoricalVerification: func(t *testing.T, ctx context.Context, seed storetest.HistoricalVerificationSeed) {
+				paths, values := [][]string{}, []json.RawMessage{}
+				for _, v := range seed.Set {
+					paths, values = append(paths, v.Path), append(values, v.Value)
+				}
+				store.SeedHistoricalVerificationForTest(t, st, ctx, seed.Table, seed.ID, paths, values, seed.OrderID, seed.Checkpoint)
 			}, SeedDashboardSessionTimes: func(t *testing.T, _ context.Context, sessionID string, lastUsedAgo, expiresIn time.Duration) {
 				store.SeedDashboardSessionTimesForTest(t, st, sessionID, lastUsedAgo, expiresIn)
 			}, DashboardSessionTimes: func(t *testing.T, _ context.Context, sessionID string) (time.Time, time.Time) {

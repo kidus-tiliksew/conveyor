@@ -1,7 +1,6 @@
 package config
 
 import (
-	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -40,20 +39,21 @@ func (g KitPermissionGrant) Validate() error {
 	return nil
 }
 
+// KitActions returns the normalized local actions for one server, workspace,
+// and repository. Every record is validated first. No matching record is not
+// an error: an exercise that declares no external target or credential binding
+// needs no kit_permissions record, and the runner refuses an exercise whose
+// declared binding finds no local action before any start (DEC-175(3);
+// req-verification-kits AC-7.3).
 func (c *Config) KitActions(server, workspace, repository string) ([]verification.VerificationPermission, error) {
 	out := []verification.VerificationPermission{}
-	found := false
 	for _, g := range c.KitPermissions {
 		if err := g.Validate(); err != nil {
 			return nil, err
 		}
 		if strings.TrimRight(g.Server, "/") == strings.TrimRight(server, "/") && g.Workspace == workspace && g.Repository == repository {
-			found = true
 			out = append(out, g.Actions...)
 		}
-	}
-	if !found {
-		return nil, errors.New("missing local kit_permissions grant for this server, workspace, and repository")
 	}
 	normalized, err := verification.NormalizeVerificationPermissions(out)
 	if err != nil {

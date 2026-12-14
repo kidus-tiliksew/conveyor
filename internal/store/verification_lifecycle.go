@@ -123,13 +123,11 @@ func verificationWritableRun(c VerificationCommand, rows []VerificationRow) (Ver
 		return VerificationAttempt{}, ErrVerificationAccess
 	}
 	v := verificationDecode[VerificationAttempt](r)
-	cr, ok := verificationFind(rows, "verification_contexts", c.ContextID)
-	if !ok {
+	if _, ok := verificationFind(rows, "verification_contexts", c.ContextID); !ok {
 		return v, ErrVerificationAccess
 	}
-	if _, err := verificationLiveGrant(rows, verificationDecode[VerificationContext](cr), v.GrantID, v.Subject); err != nil {
-		return v, err
-	}
+	// The live claim the caller authenticated is the server authority; no
+	// grant row takes part (DEC-175(2)).
 	if v.WorkOrderAttemptID != c.Access.WorkOrderAttemptID {
 		return VerificationAttempt{}, ErrVerificationAccess
 	}
@@ -138,7 +136,7 @@ func verificationWritableRun(c VerificationCommand, rows []VerificationRow) (Ver
 	}
 	return v, nil
 }
-func verificationAttemptMutation(c VerificationCommand, rows []VerificationRow, vc VerificationContext, actor string, now time.Time, r *redact.Redactor, out *VerificationMutation) error {
+func verificationAttemptMutation(c VerificationCommand, rows []VerificationRow, actor string, now time.Time, r *redact.Redactor, out *VerificationMutation) error {
 	if c.Attempt == nil {
 		return ErrVerificationInvalid
 	}
@@ -181,25 +179,27 @@ func verificationAttemptMutation(c VerificationCommand, rows []VerificationRow, 
 			return verificationRefusal(ErrVerificationState, VerificationCodeSubjectUnregistered, "subject", verificationRemedySubject, "the subject matches no selected kit subject or registered obligation of this context, including its digest.")
 		}
 		v.EffectivePermissions = contract.Permissions // A manifest declaration is not execution authority.
-		grant, err := verificationLiveGrant(rows, vc, v.GrantID, v.Subject)
-		if err != nil {
-			return err
-		}
+		// component-verification-service invariant 18: the live claim is the
+		// server authority. Every effective action must fit the frozen
+		// contract's slots, and every external target or credential action
+		// must be covered by local_actions. A start records no grant, even when
+		// a direct store caller supplies grant fields (DEC-175(2), (4)).
+		v.GrantID = ""
+		v.GrantSnapshot = nil
 		if v.LocalActions == nil {
 			v.LocalActions = []core.VerificationPermission{}
 		}
-		effective, err := verification.RequireVerificationPermissions(v.EffectiveActions, grant.Actions, v.LocalActions)
+		effective, err := verification.RequireVerificationPermissions(v.EffectiveActions, v.LocalActions)
 		if err != nil {
-			return verificationRefusal(ErrVerificationAccess, VerificationCodeGrantActionsUncovered, "effective_actions", verificationRemedyAction, "%v", err)
+			return verificationRefusal(ErrVerificationAccess, VerificationCodeActionsUncovered, "effective_actions", verificationRemedyAction, "%v", err)
 		}
 		if err := verification.ValidateRequestedActions(contract, effective); err != nil {
-			return verificationRefusal(ErrVerificationAccess, VerificationCodeGrantActionsUncovered, "effective_actions", verificationRemedyAction, "%v", err)
+			return verificationRefusal(ErrVerificationAccess, VerificationCodeActionsUncovered, "effective_actions", verificationRemedyAction, "%v", err)
 		}
 		v.LocalActions, err = verification.NormalizeVerificationPermissions(v.LocalActions)
 		if err != nil {
 			return ErrVerificationInvalid
 		}
-		v.GrantSnapshot = &grant
 		v.EffectiveActions = effective
 		if len(v.EffectiveActions) == 0 {
 			v.EffectiveActions = nil
@@ -255,6 +255,12 @@ func verificationAttemptMutation(c VerificationCommand, rows []VerificationRow, 
 					// and a replayed key consumes nothing
 					// (component-verification-service invariant 19).
 					old.ReplayAuthorizationID = ""
+					// An attempt started before grants were removed holds
+					// its grant fields as history. They take no part in the
+					// replay comparison, and the stored row keeps them
+					// (DEC-175(4)).
+					old.GrantID = ""
+					old.GrantSnapshot = nil
 					old.ID = ""
 					old.State = "running"
 					old.StartedAt = time.Time{}

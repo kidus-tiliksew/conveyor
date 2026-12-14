@@ -63,7 +63,8 @@ func boundActions() []verification.VerificationPermission {
 	return []verification.VerificationPermission{{Kind: "container_use", Binding: "pg", Target: "docker-id:" + boundIDA}, {Kind: "database", Binding: "pg", Target: boundDatabase}}
 }
 
-// newBoundHarness grants actions on the server and in local configuration;
+// newBoundHarness binds actions in local configuration only, since no server
+// grant exists (DEC-175(2));
 // settings replace the toolchain settings, and searchKit=false leaves the
 // stand-in docker off the search path.
 func newBoundHarness(t *testing.T, e func(h *boundHarness) verification.Exercise, actions []verification.VerificationPermission, settings map[string]string, searchKit bool) *boundHarness {
@@ -99,7 +100,6 @@ func newBoundHarness(t *testing.T, e func(h *boundHarness) verification.Exercise
 		local[i].Actions = append(local[i].Actions, a)
 	}
 	h.options = ordinaryKitVerifyOptions(t, h.f, "no_manifest", local...)
-	h.f.snapshot.PermissionGrants[0].Actions = append([]verification.VerificationPermission{}, actions...)
 	raw, err := os.ReadFile(h.options.configPath)
 	if err != nil {
 		t.Fatal(err)
@@ -667,17 +667,16 @@ func TestKitBoundContainerResolution(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		permissions []verification.Permission
-		server      []verification.VerificationPermission
 		local       []verification.VerificationPermission
 		want        string
 	}{
-		{"missing container_use", boundPermissions(), []verification.VerificationPermission{containerA, database}, []verification.VerificationPermission{database}, "missing local grant for container_use binding pg"},
-		{"ambiguous container_use", boundPermissions(), []verification.VerificationPermission{containerA, containerB, database}, []verification.VerificationPermission{containerA, containerB, database}, "container_use binding pg has ambiguous local targets"},
-		{"missing database", boundPermissions(), []verification.VerificationPermission{containerA, database}, []verification.VerificationPermission{containerA}, "missing local grant for database binding pg"},
-		{"ambiguous database", boundPermissions(), []verification.VerificationPermission{containerA, database, other}, []verification.VerificationPermission{containerA, database, other}, "database binding pg has ambiguous local targets"},
-		{"container only", []verification.Permission{{Kind: "container_use", TargetBinding: "pg"}}, []verification.VerificationPermission{containerA}, []verification.VerificationPermission{containerA}, ""},
-		{"service by database", boundPermissions(), []verification.VerificationPermission{containerA, database}, []verification.VerificationPermission{containerA, database}, ""},
-		{"service without binding", []verification.Permission{{Kind: "container_use", TargetBinding: "pg"}}, []verification.VerificationPermission{containerA}, []verification.VerificationPermission{containerA}, "service"},
+		{"missing container_use", boundPermissions(), []verification.VerificationPermission{database}, "missing local kit_permissions binding for container_use binding pg"},
+		{"ambiguous container_use", boundPermissions(), []verification.VerificationPermission{containerA, containerB, database}, "container_use binding pg has ambiguous local targets"},
+		{"missing database", boundPermissions(), []verification.VerificationPermission{containerA}, "missing local kit_permissions binding for database binding pg"},
+		{"ambiguous database", boundPermissions(), []verification.VerificationPermission{containerA, database, other}, "database binding pg has ambiguous local targets"},
+		{"container only", []verification.Permission{{Kind: "container_use", TargetBinding: "pg"}}, []verification.VerificationPermission{containerA}, ""},
+		{"service by database", boundPermissions(), []verification.VerificationPermission{containerA, database}, ""},
+		{"service without binding", []verification.Permission{{Kind: "container_use", TargetBinding: "pg"}}, []verification.VerificationPermission{containerA}, "service"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newBoundHarness(t, func(h *boundHarness) verification.Exercise {
@@ -687,7 +686,6 @@ func TestKitBoundContainerResolution(t *testing.T) {
 				}
 				return e
 			}, tc.local, nil, true)
-			h.f.snapshot.PermissionGrants[0].Actions = tc.server
 			// container only: no published port is needed without database.
 			h.scenario(t, map[string]any{"records": map[string]any{boundIDA: boundRecord(boundIDA, true, "", "")}})
 			if tc.name == "service by database" {

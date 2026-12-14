@@ -53,8 +53,9 @@ func newVerificationServiceFixture(t *testing.T) verificationServiceFixture {
 }
 func (f verificationServiceFixture) call(t *testing.T, name string, input any) any {
 	t.Helper()
-	if start, ok := input.(VerificationStartRequest); ok && start.GrantID == "" {
-		start.GrantID = storetest.GrantVerificationFixture(t, f.b, f.ctx, f.o.TaskID, f.o.ID, start.ContextID, "grant-"+start.StartKey, start.Subject, nil)
+	// A start that omits its effective actions sends the explicit empty list
+	// an action-free subject needs; supplied actions are never replaced.
+	if start, ok := input.(VerificationStartRequest); ok && start.EffectiveActions == nil {
 		start.EffectiveActions = []core.VerificationPermission{}
 		input = start
 	}

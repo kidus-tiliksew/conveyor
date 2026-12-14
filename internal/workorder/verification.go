@@ -51,7 +51,6 @@ type VerificationObligationRequest struct {
 }
 type VerificationStartRequest struct {
 	LocalActions         []core.VerificationPermission `json:"local_actions,omitempty"`
-	GrantID              string                        `json:"grant_id"`
 	EffectiveActions     []core.VerificationPermission `json:"effective_actions"`
 	Coverage             store.VerificationCoverage    `json:"coverage"`
 	ContextID            string                        `json:"context_id"`
@@ -335,7 +334,7 @@ func (s *Service) Verification(ctx context.Context, id, session, token, operatio
 			}
 			return nil, store.VerificationRequestShapeRefusal("subject", verificationRuleSubject)
 		}
-		command.Attempt = &store.VerificationAttempt{LocalActions: r.LocalActions, GrantID: r.GrantID, EffectiveActions: r.EffectiveActions, Subject: r.Subject, Environment: r.Environment, SafeInputs: r.SafeInputs, EffectivePermissions: r.EffectivePermissions}
+		command.Attempt = &store.VerificationAttempt{LocalActions: r.LocalActions, EffectiveActions: r.EffectiveActions, Subject: r.Subject, Environment: r.Environment, SafeInputs: r.SafeInputs, EffectivePermissions: r.EffectivePermissions}
 	case *VerificationOutcomeRequest:
 		command.Kind, command.ContextID, command.RunID = store.VerificationTerminateAttempt, r.ContextID, r.RunID
 		command.Attempt = &store.VerificationAttempt{State: r.State, Explanation: r.Explanation, ExitCode: r.ExitCode}

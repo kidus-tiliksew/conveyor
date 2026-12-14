@@ -97,7 +97,7 @@ func TestKitRunnerSlowServerRecordsRelayedEvidence(t *testing.T) {
 		releaseEvidence()
 	}
 	attemptRoot := t.TempDir()
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	// launch can return before the drain starts; a held answer must still end.
 	releaseEvidence()
 	f.mu.Lock()
@@ -152,7 +152,7 @@ func TestKitRunnerSpooledRelayClaimLossFailsAttempt(t *testing.T) {
 	}
 	attemptRoot := t.TempDir()
 	started := time.Now()
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	select {
 	case <-attempted:
 	default:
@@ -191,7 +191,7 @@ func TestKitRunnerDrainKeepsClaimRenewed(t *testing.T) {
 	f.evidenceDelay.Store(int64(2 * time.Second))
 	attemptRoot := t.TempDir()
 	started := time.Now()
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err != nil || f.outcome != "succeeded" {
@@ -231,7 +231,7 @@ func TestKitRunnerCancelDuringDrainKeepsTeardownBound(t *testing.T) {
 		}()
 	}
 	attemptRoot := t.TempDir()
-	err := f.v.launch(ctx, e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(ctx, e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	returned := time.Now()
 	var at time.Time
 	select {
@@ -265,7 +265,7 @@ func TestKitRunnerSpoolFullRefusesRelay(t *testing.T) {
 	f := newKitExecutionFixture(t, e)
 	f.evidenceUnavailable = true
 	attemptRoot := t.TempDir()
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	if err == nil || !strings.Contains(err.Error(), "retained") {
 		t.Fatalf("unuploaded evidence must fail the attempt: %v", err)
 	}

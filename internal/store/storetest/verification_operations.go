@@ -65,17 +65,6 @@ func runVerificationOperations(t *testing.T, x Fixture) {
 		key := "recovery-operation-" + v.runID
 		op := v.apply(t, store.VerificationCommand{Kind: store.VerificationPrepareOperation, Key: key, Operation: &store.VerificationOperation{StepID: "step", Target: "fixture", InputDigest: verificationSHA([]byte("{}"))}})
 		v.apply(t, store.VerificationCommand{Kind: store.VerificationTerminateAttempt, Attempt: &store.VerificationAttempt{State: "failed", Explanation: "provider acknowledgement lost"}})
-		// Revoked grants remain historical evidence. They cannot block the
-		// separate operator recovery command after claim loss (v4 recovery split).
-		originalGrant := v.snapshot(t).Attempts
-		for _, run := range originalGrant {
-			if run.ID != v.runID {
-				continue
-			}
-			operator, owner := bootstrapOwner(t, x)
-			_, err := x.Backend.ApplyVerification(operator, store.VerificationCommand{Access: store.VerificationAccess{UserID: owner.ID, TaskID: v.access.TaskID, WorkOrderID: v.access.WorkOrderID}, Kind: store.VerificationRevokePermissions, ContextID: v.contextID, Key: "revoke-before-recovery", Permissions: &store.VerificationPermissionRequest{RevokeGrantID: run.GrantID, Reason: "stop execution"}})
-			requireOK(t, err)
-		}
 		oldAccess, oldContext, oldRun := v.access, v.contextID, v.runID
 		order, err := x.Backend.GetWorkOrder(v.ctx, v.access.WorkOrderID)
 		requireOK(t, err)
@@ -134,7 +123,6 @@ func runVerificationOperations(t *testing.T, x Fixture) {
 		if _, err = x.Backend.ApplyVerification(v.ctx, v.command(start)); err == nil {
 			t.Fatal("disposition silently replaced reconciliation")
 		}
-		GrantVerificationFixture(t, x.Backend, x.Context, v.access.TaskID, v.access.WorkOrderID, v.contextID, "successor-reconciliation", v.subject, nil)
 		v.apply(t, store.VerificationCommand{Kind: store.VerificationReconcileOperation, Operation: &store.VerificationOperation{ID: op.ID}, Observation: &store.VerificationOperationObservation{State: "not_applied", Source: "fresh provider read", CapturedAt: time.Now().UTC()}})
 		assertOperationAuthorization(t, &observer, oldContext, op.ID, "")
 		started := v.apply(t, start)
@@ -817,8 +805,6 @@ func runNextActionGatedAttemptBinding(t *testing.T, x Fixture) {
 	}
 	refused := func(c store.VerificationCommand) {
 		t.Helper()
-		c.Attempt.GrantID = GrantVerificationFixture(t, x.Backend, x.Context, v.access.TaskID, v.access.WorkOrderID, v.contextID, "grant-"+c.Key, c.Attempt.Subject, nil)
-		c.Attempt.EffectiveActions = []core.VerificationPermission{}
 		_, err := x.Backend.ApplyVerification(v.ctx, v.command(c))
 		var refusal *store.VerificationRefusal
 		if !errors.As(err, &refusal) || refusal.Code != store.VerificationCodeRetryAuthorizationRequired {
@@ -920,8 +906,6 @@ func runVerificationRetryGateScope(t *testing.T, x Fixture) {
 	}
 	refused := func(t *testing.T, v *verificationFixture, c store.VerificationCommand, code string) {
 		t.Helper()
-		c.Attempt.GrantID = GrantVerificationFixture(t, x.Backend, x.Context, v.access.TaskID, v.access.WorkOrderID, v.contextID, "grant-"+c.Key, c.Attempt.Subject, nil)
-		c.Attempt.EffectiveActions = []core.VerificationPermission{}
 		before := len(v.snapshot(t).Attempts)
 		_, err := x.Backend.ApplyVerification(v.ctx, v.command(c))
 		var refusal *store.VerificationRefusal
@@ -1709,7 +1693,6 @@ func runOperationAuthorizationServesOneReprepare(t *testing.T, x Fixture) {
 
 	recoveryFixtureReclaim(t, x, &v, "provider-successor")
 	v.subject.ContractDigest = recoveryFixtureRegister(t, &v, obligation).ContractDigest
-	GrantVerificationFixture(t, x.Backend, x.Context, v.access.TaskID, v.access.WorkOrderID, v.contextID, "provider-reconciliation", v.subject, nil)
 	reconcile := store.VerificationCommand{Kind: store.VerificationReconcileOperation, Operation: &store.VerificationOperation{ID: op.ID}, Observation: &store.VerificationOperationObservation{State: "not_applied", Source: "fresh provider read", CapturedAt: time.Now().UTC()}}
 	v.apply(t, reconcile)
 	assertOperationAuthorization(t, &observer, oldContext, op.ID, "")
@@ -2028,20 +2011,20 @@ func boundContainerObligation(id string) store.VerificationObligation {
 }
 
 // newBoundContainerFixture registers the bound obligation under id in a new
-// task and grants its two actions.
-func newBoundContainerFixture(t *testing.T, x Fixture, id string) (verificationFixture, string) {
+// task. Its starts carry the two actions as local bindings; no server grant
+// exists (DEC-175(2), (3)).
+func newBoundContainerFixture(t *testing.T, x Fixture, id string) verificationFixture {
 	t.Helper()
 	v := newVerificationFixture(t, x, true)
 	if id == "" {
 		id = "bound-" + v.access.TaskID
 	}
 	v.subject = recoveryFixtureRegister(t, &v, boundContainerObligation(id))
-	grant := GrantVerificationFixture(t, x.Backend, x.Context, v.access.TaskID, v.access.WorkOrderID, v.contextID, "bound-grant", v.subject, boundContainerActions)
-	return v, grant
+	return v
 }
 
-func boundContainerStart(key, grant string, subject core.VerificationSubject, inputs map[string]json.RawMessage) store.VerificationCommand {
-	return store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: key, Attempt: &store.VerificationAttempt{Subject: subject, GrantID: grant, EffectiveActions: boundContainerActions, LocalActions: boundContainerActions, SafeInputs: inputs, Environment: recoveryFixtureEnvironment}}
+func boundContainerStart(key string, subject core.VerificationSubject, inputs map[string]json.RawMessage) store.VerificationCommand {
+	return store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: key, Attempt: &store.VerificationAttempt{Subject: subject, EffectiveActions: boundContainerActions, LocalActions: boundContainerActions, SafeInputs: inputs, Environment: recoveryFixtureEnvironment}}
 }
 
 // boundContainerPrepare prepares step on target under key, with the input
@@ -2096,8 +2079,8 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 	// BC-O1, BC-O2, BC-O3.
 	for _, resolution := range []string{"completed", "applied", "not_applied"} {
 		t.Run("SecondAttemptRegistersAfter_"+resolution, func(t *testing.T) {
-			v, grant := newBoundContainerFixture(t, x, "")
-			v.runID = v.apply(t, boundContainerStart("first", grant, v.subject, empty)).ID
+			v := newBoundContainerFixture(t, x, "")
+			v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
 			first := v.apply(t, boundContainerPrepare("op-"+v.runID, "db", empty))
 			if !v.apply(t, boundContainerObserve(first.ID, "dispatching")).DispatchAuthorized {
 				t.Fatal("first dispatch not authorized")
@@ -2109,7 +2092,7 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 				v.apply(t, boundContainerTerminate())
 				v.apply(t, boundContainerReconcile(first.ID, resolution))
 			}
-			v.runID = v.apply(t, boundContainerStart("second", grant, v.subject, empty)).ID
+			v.runID = v.apply(t, boundContainerStart("second", v.subject, empty)).ID
 			second := v.apply(t, boundContainerPrepare("op-"+v.runID, "db", empty))
 			if second.ID == first.ID || second.State != "registered" {
 				t.Fatalf("second attempt reused %s: %+v", first.ID, second)
@@ -2125,8 +2108,8 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 	}
 	// BC-O4a: an unresolved operation still blocks the next start.
 	t.Run("UnknownOutcomeBlocksNextStart", func(t *testing.T) {
-		v, grant := newBoundContainerFixture(t, x, "")
-		v.runID = v.apply(t, boundContainerStart("first", grant, v.subject, empty)).ID
+		v := newBoundContainerFixture(t, x, "")
+		v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
 		op := v.apply(t, boundContainerPrepare("op-"+v.runID, "db", empty))
 		v.apply(t, boundContainerObserve(op.ID, "dispatching"))
 		v.apply(t, boundContainerTerminate())
@@ -2134,7 +2117,7 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 			t.Fatalf("state = %s", state)
 		}
 		before := verificationPublicState(t, &v)
-		if _, err := x.Backend.ApplyVerification(v.ctx, v.command(boundContainerStart("second", grant, v.subject, empty))); err == nil {
+		if _, err := x.Backend.ApplyVerification(v.ctx, v.command(boundContainerStart("second", v.subject, empty))); err == nil {
 			t.Fatal("start admitted over an unknown outcome")
 		}
 		if !reflect.DeepEqual(before, verificationPublicState(t, &v)) {
@@ -2143,30 +2126,30 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 	})
 	// BC-O4b: another task's unresolved operation refuses the prepare.
 	t.Run("ForeignUnresolvedOperationRefusesPrepare", func(t *testing.T) {
-		owner, ownerGrant := newBoundContainerFixture(t, x, "")
+		owner := newBoundContainerFixture(t, x, "")
 		shared := "bound-" + owner.access.TaskID
-		owner.runID = owner.apply(t, boundContainerStart("first", ownerGrant, owner.subject, empty)).ID
+		owner.runID = owner.apply(t, boundContainerStart("first", owner.subject, empty)).ID
 		held := owner.apply(t, boundContainerPrepare("op-"+owner.runID, "db", empty))
 		owner.apply(t, boundContainerObserve(held.ID, "dispatching"))
-		v, grant := newBoundContainerFixture(t, x, shared)
-		v.runID = v.apply(t, boundContainerStart("first", grant, v.subject, empty)).ID
+		v := newBoundContainerFixture(t, x, shared)
+		v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
 		refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "db", empty), store.ErrVerificationState)
 		v.apply(t, boundContainerTerminate())
 		changed := map[string]json.RawMessage{"case_id": json.RawMessage(`"b"`)}
-		v.runID = v.apply(t, boundContainerStart("changed", grant, v.subject, changed)).ID
+		v.runID = v.apply(t, boundContainerStart("changed", v.subject, changed)).ID
 		refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "db", changed), store.ErrVerificationConflict)
 	})
 	// BC-O5: same-run replay returns the first receipt; an earlier attempt's
 	// key from a later attempt conflicts.
 	t.Run("KeyReplayIsRunScoped", func(t *testing.T) {
-		v, grant := newBoundContainerFixture(t, x, "")
-		v.runID = v.apply(t, boundContainerStart("first", grant, v.subject, empty)).ID
+		v := newBoundContainerFixture(t, x, "")
+		v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
 		firstKey := "op-" + v.runID
 		first := v.apply(t, boundContainerPrepare(firstKey, "db", empty))
 		v.apply(t, boundContainerObserve(first.ID, "dispatching"))
 		v.apply(t, boundContainerObserve(first.ID, "completed"))
 		v.apply(t, boundContainerTerminate())
-		v.runID = v.apply(t, boundContainerStart("second", grant, v.subject, empty)).ID
+		v.runID = v.apply(t, boundContainerStart("second", v.subject, empty)).ID
 		second := v.apply(t, boundContainerPrepare("op-"+v.runID, "db", empty))
 		before := verificationPublicState(t, &v)
 		if replay := v.apply(t, boundContainerPrepare("op-"+v.runID, "db", empty)); replay.ID != second.ID || replay.State != second.State {
@@ -2183,12 +2166,12 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 	// BC-O8 (BCA-009): another task's key on a bound container target stays
 	// refused as access, never replayed or treated as a fresh attempt key.
 	t.Run("ForeignKeyRefusedOnBoundTarget", func(t *testing.T) {
-		owner, ownerGrant := newBoundContainerFixture(t, x, "")
-		owner.runID = owner.apply(t, boundContainerStart("first", ownerGrant, owner.subject, empty)).ID
+		owner := newBoundContainerFixture(t, x, "")
+		owner.runID = owner.apply(t, boundContainerStart("first", owner.subject, empty)).ID
 		key := "op-" + owner.runID
 		owner.apply(t, boundContainerPrepare(key, "db", empty))
-		v, grant := newBoundContainerFixture(t, x, "")
-		v.runID = v.apply(t, boundContainerStart("first", grant, v.subject, empty)).ID
+		v := newBoundContainerFixture(t, x, "")
+		v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
 		refuseUnchanged(t, &v, boundContainerPrepare(key, "db", empty), store.ErrVerificationAccess)
 	})
 	// BC-O6: a target that is not a bound container keeps today's rules.
@@ -2211,8 +2194,8 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 	// attempt does not succeed, and reconciliation records the observation.
 	for _, observed := range []string{"not_applied", "applied"} {
 		t.Run("UnknownOutcomeReconciles_"+observed, func(t *testing.T) {
-			v, grant := newBoundContainerFixture(t, x, "")
-			v.runID = v.apply(t, boundContainerStart("first", grant, v.subject, empty)).ID
+			v := newBoundContainerFixture(t, x, "")
+			v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
 			op := v.apply(t, boundContainerPrepare("op-"+v.runID, "db", empty))
 			v.apply(t, boundContainerObserve(op.ID, "dispatching"))
 			exit := 0

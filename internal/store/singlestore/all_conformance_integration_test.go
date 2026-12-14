@@ -500,6 +500,37 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 				if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 					t.Fatalf("seed attempt authorization rows=%d err=%v", rows, err)
 				}
+			}, SeedHistoricalVerification: func(t *testing.T, ctx context.Context, seed storetest.HistoricalVerificationSeed) {
+				// Records an earlier release wrote while server grants
+				// existed; no public writer writes them (DEC-175(4)).
+				if seed.Table != "verification_attempts" && seed.Table != "verification_contexts" {
+					t.Fatalf("seed table %q is not a historical verification table", seed.Table)
+				}
+				for _, value := range seed.Set {
+					keys := ""
+					for _, key := range value.Path {
+						if strings.Trim(key, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") != "" || key == "" {
+							t.Fatalf("seed key %q is not a plain key", key)
+						}
+						keys += "'" + key + "',"
+					}
+					result, err := st.db.ExecContext(ctx, `UPDATE `+seed.Table+` SET body=JSON_SET_JSON(body,`+keys+`?) WHERE workspace_id=? AND id=?`, string(value.Value), ws, seed.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+						t.Fatalf("seed historical verification rows=%d err=%v", rows, err)
+					}
+				}
+				if seed.OrderID != "" {
+					result, err := st.db.ExecContext(ctx, `UPDATE work_orders SET checkpoint=? WHERE workspace_id=? AND id=?`, string(seed.Checkpoint), ws, seed.OrderID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if rows, err := result.RowsAffected(); err != nil || rows != 1 {
+						t.Fatalf("seed historical checkpoint rows=%d err=%v", rows, err)
+					}
+				}
 			}, SeedDashboardSessionTimes: func(t *testing.T, ctx context.Context, sessionID string, lastUsedAgo, expiresIn time.Duration) {
 				// No public writer sets a session's stored times
 				// (component-identity-membership).

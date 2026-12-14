@@ -366,6 +366,37 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err = tx.Commit(ctx); err != nil {
 					t.Fatal(err)
 				}
+			}, SeedHistoricalVerification: func(t *testing.T, ctx context.Context, seed storetest.HistoricalVerificationSeed) {
+				// Records an earlier release wrote while server grants
+				// existed. The retention guard refuses ordinary updates, so
+				// only this isolated transaction changes its trigger mode
+				// (DEC-175(4)).
+				if seed.Table != "verification_attempts" && seed.Table != "verification_contexts" {
+					t.Fatalf("seed table %q is not a historical verification table", seed.Table)
+				}
+				tx, err := st.pool.Begin(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = tx.Rollback(ctx) }()
+				if _, err = tx.Exec(ctx, "SET LOCAL session_replication_role = replica"); err != nil {
+					t.Fatal(err)
+				}
+				for _, value := range seed.Set {
+					tag, err := tx.Exec(ctx, `UPDATE `+seed.Table+` SET body=jsonb_set(body,$3::text[],$4::jsonb) WHERE workspace_id=$1 AND id=$2`, workspace, seed.ID, value.Path, string(value.Value))
+					if err != nil || tag.RowsAffected() != 1 {
+						t.Fatalf("seed historical verification rows=%d err=%v", tag.RowsAffected(), err)
+					}
+				}
+				if seed.OrderID != "" {
+					tag, err := tx.Exec(ctx, `UPDATE work_orders SET checkpoint=$3::jsonb WHERE workspace_id=$1 AND id=$2`, workspace, seed.OrderID, string(seed.Checkpoint))
+					if err != nil || tag.RowsAffected() != 1 {
+						t.Fatalf("seed historical checkpoint rows=%d err=%v", tag.RowsAffected(), err)
+					}
+				}
+				if err = tx.Commit(ctx); err != nil {
+					t.Fatal(err)
+				}
 			}, SeedDashboardSessionTimes: func(t *testing.T, ctx context.Context, sessionID string, lastUsedAgo, expiresIn time.Duration) {
 				// No public writer sets a session's stored times
 				// (component-identity-membership).

@@ -128,8 +128,7 @@ func TestVerificationMCPRESTParityAndScope(t *testing.T) {
 	}
 	contextID := snapshot.Contexts[0].ID
 	obligation := parity("register_verification_obligation", map[string]any{"context_id": contextID, "obligation_id": "observe", "description": "Observe fixture", "sources": []any{map[string]any{"document_id": "req-fixture", "version": 1, "section_id": "REQ-1"}}, "observation_procedure": "Read fixture state", "contract": map[string]any{"id": "observe", "kind": "observation", "argv": []string{}, "cwd": ".", "timeout_seconds": 30, "stages": []string{"verify"}, "prerequisites": []any{}, "permissions": []any{}, "inputs": []any{}, "required_assertions": []string{}, "retry_policy": "safe_to_replay", "safety_basis": "read only", "operations": []any{}, "evidence_outputs": []any{map[string]any{"type": "state_observation", "schema_version": 1, "minimum_items": 1}}, "supports": []any{}}}).(store.VerificationReceipt)
-	grantID := storetest.GrantVerificationFixture(t, s.Store.(store.Backend), ctx, "verification-http", id, contextID, "grant", core.VerificationSubject{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest}, nil)
-	run := parity("start_verification_attempt", map[string]any{"grant_id": grantID, "effective_actions": []core.VerificationPermission{}, "coverage": store.VerificationCoverage{ObligationIDs: []string{"observe"}, Justification: "Fixture coverage", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Current observation covers the fixture", Subjects: []core.VerificationSubject{{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest}}}}}, "context_id": contextID, "start_key": "start", "subject": core.VerificationSubject{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest}, "environment": core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, "effective_permissions": []any{}, "safe_inputs": map[string]any{}}).(store.VerificationReceipt)
+	run := parity("start_verification_attempt", map[string]any{"effective_actions": []core.VerificationPermission{}, "coverage": store.VerificationCoverage{ObligationIDs: []string{"observe"}, Justification: "Fixture coverage", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Current observation covers the fixture", Subjects: []core.VerificationSubject{{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest}}}}}, "context_id": contextID, "start_key": "start", "subject": core.VerificationSubject{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest}, "environment": core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, "effective_permissions": []any{}, "safe_inputs": map[string]any{}}).(store.VerificationReceipt)
 	content := []byte("captured fixture output")
 	parity("upload_verification_artifact", map[string]any{"context_id": contextID, "run_id": run.ID, "upload_id": "output", "index": 0, "content": content})
 	parity("upload_verification_artifact", map[string]any{"context_id": contextID, "run_id": run.ID, "upload_id": "output", "finalize": map[string]any{"name": "output.txt", "content_type": "text/plain", "size_bytes": len(content), "sha256": fmt.Sprintf("%x", sha256.Sum256(content))}})
@@ -301,8 +300,7 @@ func TestVerificationOperationToolsAndSealing(t *testing.T) {
 	}
 	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "mutate", ContractDigest: out.(store.VerificationReceipt).Digest}
 	coverage := store.VerificationCoverage{ObligationIDs: []string{"mutate"}, Justification: "Fixture source is covered", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Declared fixture action", Subjects: []core.VerificationSubject{subject}}}}
-	grantID := storetest.GrantVerificationFixture(t, s.Store.(store.Backend), ctx, "verification-http", id, vc.ID, "grant", subject, nil)
-	out, _, err = invoke("start_verification_attempt", workorder.VerificationStartRequest{GrantID: grantID, EffectiveActions: []core.VerificationPermission{}, ContextID: vc.ID, StartKey: "operation-run", Subject: subject, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage})
+	out, _, err = invoke("start_verification_attempt", workorder.VerificationStartRequest{EffectiveActions: []core.VerificationPermission{}, ContextID: vc.ID, StartKey: "operation-run", Subject: subject, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +472,7 @@ func TestVerificationCheckpointRemedyAndMissingGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, outcome := range []string{"blocked", "waiting", "failed"} {
-		_, args, err := invoke("submit_verification", workorder.VerificationSubmitRequest{ContextID: vc.ID, Outcome: outcome, Coverage: coverage, Feedback: "missing grant", RequiredAction: "grant network"})
+		_, args, err := invoke("submit_verification", workorder.VerificationSubmitRequest{ContextID: vc.ID, Outcome: outcome, Coverage: coverage, Feedback: "missing local binding", RequiredAction: "add the network binding"})
 		var remedy *store.VerificationRemedyError
 		if !errors.As(err, &remedy) || remedy.Code != "verification_outcome_unsupported" || !strings.Contains(err.Error(), "report_verification_outcome.state") {
 			t.Fatalf("MCP %s: %v", outcome, err)
@@ -489,7 +487,7 @@ func TestVerificationCheckpointRemedyAndMissingGrant(t *testing.T) {
 			t.Fatalf("foreign scope received the remedy: %d %s", response.Code, response.Body)
 		}
 	}
-	_, args, err := invoke("submit_verification", workorder.VerificationSubmitRequest{ContextID: vc.ID, Outcome: "operator_action_required", Coverage: coverage, Feedback: "missing grant"})
+	_, args, err := invoke("submit_verification", workorder.VerificationSubmitRequest{ContextID: vc.ID, Outcome: "operator_action_required", Coverage: coverage, Feedback: "missing local binding"})
 	var remedy *store.VerificationRemedyError
 	if !errors.As(err, &remedy) || remedy.Code != "verification_checkpoint_incomplete" {
 		t.Fatalf("incomplete checkpoint: %v", err)
@@ -498,14 +496,14 @@ func TestVerificationCheckpointRemedyAndMissingGrant(t *testing.T) {
 	if err != nil || len(after) != len(events) {
 		t.Fatal("refused outcomes wrote events")
 	}
-	args["required_action"] = "Recover the verify order, then grant network access for the next context."
+	args["required_action"] = "Add the network binding to the local kit_permissions, then recover the verify order."
 	response := verificationRESTCall(s, ctx, id, "submit_verification", args)
 	var receipt store.VerificationReceipt
 	if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &receipt) != nil || receipt.State != "operator_action_required" {
 		t.Fatalf("REST checkpoint: %d %s", response.Code, response.Body)
 	}
 	order, err = s.Store.GetWorkOrder(ctx, id)
-	if err != nil || order.State != core.WorkOrderQueued || !order.RetrySuppressed || order.Checkpoint == nil || order.Checkpoint.Verification == nil || order.Checkpoint.Verification.ContextID != vc.ID || len(order.Checkpoint.Verification.Grounds) != 1 || order.Checkpoint.Verification.Grounds[0].Kind != store.VerificationGroundMissingGrant || order.VerificationContextID != "" {
+	if err != nil || order.State != core.WorkOrderQueued || !order.RetrySuppressed || order.Checkpoint == nil || order.Checkpoint.Verification == nil || order.Checkpoint.Verification.ContextID != vc.ID || len(order.Checkpoint.Verification.Grounds) != 1 || order.Checkpoint.Verification.Grounds[0].Kind != store.VerificationGroundAdmissionRefused || order.Checkpoint.Verification.Grounds[0].ServerVerified || order.VerificationContextID != "" {
 		t.Fatalf("checkpoint order = %+v", order)
 	}
 	task, err := s.Store.GetTask(ctx, order.TaskID)
@@ -521,7 +519,7 @@ func TestVerificationCheckpointRemedyAndMissingGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	projected, _ := json.Marshal(views[0])
-	if !strings.Contains(string(projected), `"verification":{"context_id":"`+vc.ID+`"`) || !strings.Contains(string(projected), `"kind":"missing_grant"`) {
+	if !strings.Contains(string(projected), `"verification":{"context_id":"`+vc.ID+`"`) || !strings.Contains(string(projected), `"kind":"admission_refused"`) {
 		t.Fatalf("activity projection dropped the checkpoint reference: %s", projected)
 	}
 	// component-verification-service: the retained claim replays after release.
@@ -670,8 +668,8 @@ func (f *noEligibleKitFixture) register(contextID, obligation string) core.Verif
 	return core.VerificationSubject{Kind: "ordinary", ObligationID: obligation, ContractDigest: snapshot.Obligations[0].Digest}
 }
 
-func (f *noEligibleKitFixture) start(contextID, key, grantID string, subject core.VerificationSubject, coverage store.VerificationCoverage) workorder.VerificationStartRequest {
-	return workorder.VerificationStartRequest{ContextID: contextID, StartKey: key, GrantID: grantID, Subject: subject, EffectiveActions: []core.VerificationPermission{}, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage}
+func (f *noEligibleKitFixture) start(contextID, key string, subject core.VerificationSubject, coverage store.VerificationCoverage) workorder.VerificationStartRequest {
+	return workorder.VerificationStartRequest{ContextID: contextID, StartKey: key, Subject: subject, EffectiveActions: []core.VerificationPermission{}, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage}
 }
 
 func (f *noEligibleKitFixture) intervention() string {
@@ -699,8 +697,12 @@ func TestVerificationNoEligibleKitOutcomes(t *testing.T) {
 		contextID := f.context("malformed", "malformed", malformedIntegrationsKit, malformedIntegrationsDiagnostics)
 		subject := f.register(contextID, "plan-drift")
 		coverage := f.coverage(subject)
-		// The incident's attempt 1: a start without a grant names the grant rule.
-		f.refused("start_verification_attempt", f.start(contextID, "plan-drift-1", "", subject, coverage), store.VerificationCodeGrantMissing, "grant_id", http.StatusConflict)
+		// The incident's attempt 1, under DEC-175(2): a start needs no grant,
+		// but an action outside the frozen contract names the action rule.
+		undeclared := f.start(contextID, "plan-drift-1", subject, coverage)
+		undeclared.EffectiveActions = []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "https://api.test:443"}}
+		undeclared.LocalActions = undeclared.EffectiveActions
+		f.refused("start_verification_attempt", undeclared, store.VerificationCodeActionsUncovered, "effective_actions", http.StatusConflict)
 		// Success is never admitted over a malformed declaration (AC-1.3).
 		f.refused("submit_verification", workorder.VerificationSubmitRequest{ContextID: contextID, Outcome: "succeeded", Coverage: coverage}, store.VerificationCodeDiscoveryNotValid, "outcome", http.StatusConflict)
 		finding := store.VerificationFinding{Source: f.planSource(), Statement: "The approved plan omits the operator decision."}
@@ -726,12 +728,12 @@ func TestVerificationNoEligibleKitOutcomes(t *testing.T) {
 		f := newNoEligibleKitFixture(t)
 		contextID := f.context("malformed", "malformed", malformedIntegrationsKit, malformedIntegrationsDiagnostics)
 		subject := f.register(contextID, "plan-drift")
-		_, err, response := f.call("submit_verification", workorder.VerificationSubmitRequest{ContextID: contextID, Outcome: "operator_action_required", Coverage: f.coverage(subject), Feedback: "The plan check needs an operator grant.", RequiredAction: "Grant ordinary obligation plan-drift."}, true)
+		_, err, response := f.call("submit_verification", workorder.VerificationSubmitRequest{ContextID: contextID, Outcome: "operator_action_required", Coverage: f.coverage(subject), Feedback: "The plan check could not start on the verifier host.", RequiredAction: "Correct the verifier host, then recover the verify order."}, true)
 		if err != nil || response.Code != http.StatusOK {
 			t.Fatalf("checkpoint: %v %d %s", err, response.Code, response.Body)
 		}
 		order, err := f.s.Store.GetWorkOrder(f.ctx, f.id)
-		if err != nil || !order.RetrySuppressed || order.VerificationContextID != "" || order.Checkpoint.Verification.Grounds[0].Kind != store.VerificationGroundMissingGrant {
+		if err != nil || !order.RetrySuppressed || order.VerificationContextID != "" || order.Checkpoint.Verification.Grounds[0].Kind != store.VerificationGroundAdmissionRefused || order.Checkpoint.Verification.Grounds[0].ServerVerified {
 			t.Fatalf("checkpoint order = %+v %v", order.Checkpoint, err)
 		}
 	})
@@ -760,9 +762,8 @@ func TestVerificationNoEligibleKitOutcomes(t *testing.T) {
 			contextID := f.context("success-"+discovery.name, discovery.state, discovery.kits, []verification.Diagnostic{})
 			subject := f.register(contextID, "plan-check")
 			coverage := f.coverage(subject)
-			grantID := storetest.GrantVerificationFixture(t, f.s.Store.(store.Backend), f.ctx, f.order.TaskID, f.id, contextID, "grant", subject, nil)
 			f.refused("submit_verification", workorder.VerificationSubmitRequest{ContextID: contextID, Outcome: "succeeded", Coverage: coverage}, store.VerificationCodeSubjectUnstarted, "outcome", http.StatusConflict)
-			if _, err, _ := f.call("start_verification_attempt", f.start(contextID, "plan-check-1", grantID, subject, coverage), false); err != nil {
+			if _, err, _ := f.call("start_verification_attempt", f.start(contextID, "plan-check-1", subject, coverage), false); err != nil {
 				t.Fatal(err)
 			}
 			snapshot, err := f.s.Store.(store.VerificationStore).ReadVerification(f.ctx, f.access(), contextID)
@@ -819,6 +820,11 @@ func TestVerificationCorrectableRefusals(t *testing.T) {
 	contextID := f.context("refusals", "no_manifest", []verification.KitReceipt{}, []verification.Diagnostic{})
 	subject := f.register(contextID, "plan-check")
 	valid := f.coverage(subject)
+	// An action outside the frozen contract is refused at effective_actions
+	// over MCP and REST alike (component-verification-service invariant 18).
+	undeclared := f.start(contextID, "start-1", subject, valid)
+	undeclared.EffectiveActions = []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "https://api.test:443"}}
+	undeclared.LocalActions = undeclared.EffectiveActions
 	submit := func(mutate func(*store.VerificationCoverage)) workorder.VerificationSubmitRequest {
 		c := valid
 		c.Sources = append([]store.VerificationCoverageSource{}, valid.Sources...)
@@ -852,13 +858,13 @@ func TestVerificationCorrectableRefusals(t *testing.T) {
 		{"feedback too long", store.VerificationCodeFeedbackTooLong, "feedback", 400, workorder.VerificationSubmitRequest{ContextID: contextID, Outcome: "feedback", Coverage: valid, Feedback: strings.Repeat("x", store.VerificationCheckpointTextLimit+1)}},
 		{"unstarted on success", store.VerificationCodeSubjectUnstarted, "outcome", 409, workorder.VerificationSubmitRequest{ContextID: contextID, Outcome: "succeeded", Coverage: valid}},
 		{"checkpoint ungrounded", store.VerificationCodeCheckpointUngrounded, "outcome", 409, workorder.VerificationSubmitRequest{ContextID: contextID, Outcome: "operator_action_required", Coverage: store.VerificationCoverage{}, Feedback: "x", RequiredAction: "y"}},
-		{"grant missing", store.VerificationCodeGrantMissing, "grant_id", 409, f.start(contextID, "start-1", "", subject, valid)},
-		{"start key missing", store.VerificationCodeFieldRequired, "start_key", 400, f.start(contextID, "", "", subject, valid)},
+		{"action undeclared", store.VerificationCodeActionsUncovered, "effective_actions", 409, undeclared},
+		{"start key missing", store.VerificationCodeFieldRequired, "start_key", 400, f.start(contextID, "", subject, valid)},
 	}
 	for _, tc := range cases {
 		if tc.name == "checkpoint ungrounded" {
 			// A checkpoint over the registered, unstarted obligation is grounded by
-			// missing_grant, so this case seals no subject: use a fresh context.
+			// admission_refused, so this case seals no subject: use a fresh context.
 			g := newNoEligibleKitFixture(t)
 			fresh := g.context("ungrounded", "no_manifest", []verification.KitReceipt{}, []verification.Diagnostic{})
 			g.refused("submit_verification", workorder.VerificationSubmitRequest{ContextID: fresh, Outcome: "operator_action_required", Coverage: g.coverage(), Feedback: "x", RequiredAction: "y"}, tc.code, tc.field, tc.status)
@@ -938,7 +944,7 @@ func TestVerificationRequestShapeRefusals(t *testing.T) {
 	subject := f.register(contextID, "plan-check")
 	start := func(mutate func(map[string]any)) map[string]any {
 		args := map[string]any{}
-		if err := json.Unmarshal(core.JSONPayload(f.start(contextID, "shape-start", "", subject, f.coverage(subject))), &args); err != nil {
+		if err := json.Unmarshal(core.JSONPayload(f.start(contextID, "shape-start", subject, f.coverage(subject))), &args); err != nil {
 			t.Fatal(err)
 		}
 		mutate(args)
@@ -1387,9 +1393,8 @@ func attemptedReviewClaimFixtureSeatDesign(t *testing.T, seatDesignVersion int) 
 		{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "The obligation reads the state", Subjects: []core.VerificationSubject{subject}},
 		{Source: store.VerificationCoverageReference{DocumentID: design.ID, Version: design.Version, SectionID: "Fixture section"}, Disposition: "not_applicable", Explanation: "Covered by the requirement check", Subjects: []core.VerificationSubject{}},
 	}}
-	grantID := storetest.GrantVerificationFixture(t, s.Store.(store.Backend), ctx, order.TaskID, id, contextID, "grant", subject, nil)
 	environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}
-	run := call("start_verification_attempt", workorder.VerificationStartRequest{ContextID: contextID, StartKey: "observe-1", GrantID: grantID, Subject: subject, EffectiveActions: []core.VerificationPermission{}, Environment: environment, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage}).(store.VerificationReceipt).ID
+	run := call("start_verification_attempt", workorder.VerificationStartRequest{ContextID: contextID, StartKey: "observe-1", Subject: subject, EffectiveActions: []core.VerificationPermission{}, Environment: environment, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage}).(store.VerificationReceipt).ID
 	at := time.Now().UTC().Format(time.RFC3339Nano)
 	zero, no := 0, false
 	report := core.VerificationEvidence{ID: "observe-report", Type: "execution_report", SchemaVersion: 1, SubmissionKey: "evidence", CapturedAt: at, ReceivedAt: at, SubmittedBy: "user:fixture", CapturedBy: core.VerificationCaptureActor{Identity: "fixture", Kind: "tool", Version: "1", Attribution: "self_reported"}, WorkspaceID: "demo", TaskID: order.TaskID, WorkOrderID: id, WorkOrderAttemptID: order.AttemptID, ContextID: contextID, RunID: run, Subject: subject, Revisions: vc.Revisions, GoverningPins: pins, SafeInputs: map[string]json.RawMessage{}, Environment: environment}
@@ -1825,8 +1830,7 @@ func TestVerificationEvidenceBindingRefusals(t *testing.T) {
 	contextID := f.context("binding", "no_manifest", []verification.KitReceipt{}, []verification.Diagnostic{})
 	subject := f.register(contextID, "plan-check")
 	coverage := f.coverage(subject)
-	grantID := storetest.GrantVerificationFixture(t, f.s.Store.(store.Backend), f.ctx, f.order.TaskID, f.id, contextID, "grant", subject, nil)
-	if _, err, _ := f.call("start_verification_attempt", f.start(contextID, "binding-1", grantID, subject, coverage), false); err != nil {
+	if _, err, _ := f.call("start_verification_attempt", f.start(contextID, "binding-1", subject, coverage), false); err != nil {
 		t.Fatal(err)
 	}
 	snapshot, err := f.s.Store.(store.VerificationStore).ReadVerification(f.ctx, f.access(), contextID)
@@ -1929,5 +1933,89 @@ func TestVerificationRefusesCompanionAttributedClaim(t *testing.T) {
 	h.mcpRefused(verifier, "prepare_verification", args, errMCPCompanionToolRefused.Error())
 	if got := h.order(order.ID); got.State != core.WorkOrderClaimed || got.SessionID != "verify-session" {
 		t.Fatalf("the refused calls changed the order: %+v", got)
+	}
+}
+
+// TestVerificationPermissionRoutesRemoved pins DEC-175(2): the permission
+// routes and their tool are gone, and the start schema names no grant. The
+// generic claim-bound operation route still answers its own way: a request
+// without a personal bearer token gets the authentication refusal, and one
+// with a bearer gets the unknown-operation 404 (component-http-api;
+// component-mcp-protocol).
+func TestVerificationPermissionRoutesRemoved(t *testing.T) {
+	st := store.NewVolatileBackend()
+	t.Cleanup(st.Close)
+	system := store.WithActor(t.Context(), store.SystemActor())
+	if _, err := st.BootstrapWorkspaceConfig(store.WithWorkspace(system, "demo"), &config.Config{Workspace: "demo", Repos: []config.Repo{{Name: "repo", URL: "https://example.test/repo", Base: "main"}}}); err != nil {
+		t.Fatal(err)
+	}
+	const ownerPAT = "verification-permissions-owner-token"
+	if _, err := st.BootstrapIdentity(system, config.FirstOperatorIdentity{OrganizationName: "Verification", Email: "owner@example.test", DisplayName: "Owner"}, ownerPAT); err != nil {
+		t.Fatal(err)
+	}
+	s := NewServer(st)
+	s.Workspace = "demo"
+	handler := s.Handler()
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		for _, bearer := range []string{"", ownerPAT} {
+			request := httptest.NewRequest(method, "/v1/work-orders/order-1/verification/permissions?workspace_id=demo", strings.NewReader(`{"context_id":"ctx","request_key":"grant","subject":{},"actions":[]}`))
+			if bearer != "" {
+				request.Header.Set("Authorization", "Bearer "+bearer)
+			}
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			want := http.StatusUnauthorized
+			if bearer != "" {
+				want = http.StatusNotFound
+			}
+			if response.Code != want || strings.Contains(response.Body.String(), "<html") {
+				t.Fatalf("%s permissions with bearer %t: %d %s, want %d", method, bearer != "", response.Code, response.Body, want)
+			}
+		}
+	}
+	for _, tool := range verificationMCPTools() {
+		name := tool["name"].(string)
+		if strings.Contains(name, "permission") || strings.Contains(name, "grant") {
+			t.Fatalf("MCP still offers %s", name)
+		}
+		schema := tool["inputSchema"].(map[string]any)
+		if _, ok := schema["properties"].(map[string]any)["grant_id"]; ok {
+			t.Fatalf("%s schema declares grant_id", name)
+		}
+	}
+
+	// An older runner that sends grant_id is refused by the closed schema
+	// over MCP and REST alike, and the refusal writes nothing.
+	s, ctx, id := verificationHTTPFixture(t)
+	base := map[string]any{"workspace_id": "demo", "work_order_id": id, "session_id": "session", "client_token": "token", "request_key": "prepare"}
+	request := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(ctx)
+	prepared, err := s.callMCPTool(request, "prepare_verification", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	contextID := prepared.(store.VerificationSnapshot).Contexts[0].ID
+	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "observe", ContractDigest: strings.Repeat("b", 64)}
+	start := map[string]any{"workspace_id": "demo", "work_order_id": id, "session_id": "session", "client_token": "token", "context_id": contextID, "start_key": "older-runner", "grant_id": contextID + ":grant", "subject": subject, "effective_actions": []core.VerificationPermission{}, "effective_permissions": []any{}, "safe_inputs": map[string]any{}, "environment": core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, "coverage": store.VerificationCoverage{ObligationIDs: []string{"observe"}, Justification: "Fixture coverage", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Current observation", Subjects: []core.VerificationSubject{subject}}}}}
+	events, err := s.Store.ListEvents(ctx, "verification-http")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.callMCPTool(request, "start_verification_attempt", start)
+	var refusal *store.VerificationRefusal
+	if !errors.As(err, &refusal) || refusal.Code != store.VerificationCodeRequestShape || refusal.Field != "grant_id" {
+		t.Fatalf("MCP start with grant_id: %v", err)
+	}
+	response := verificationRESTCall(s, ctx, id, "start_verification_attempt", start)
+	var body map[string]string
+	if response.Code != http.StatusBadRequest || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["code"] != store.VerificationCodeRequestShape || body["field"] != "grant_id" {
+		t.Fatalf("REST start with grant_id: %d %s", response.Code, response.Body)
+	}
+	after, err := s.Store.ListEvents(ctx, "verification-http")
+	if err != nil || len(after) != len(events) {
+		t.Fatal("refused start wrote events")
+	}
+	snapshot, err := s.Store.(store.VerificationStore).ReadVerification(ctx, store.VerificationAccess{TaskID: "verification-http", WorkOrderID: id, WorkOrderAttemptID: prepared.(store.VerificationSnapshot).Contexts[0].WorkOrderAttemptID, ClientToken: "token", Claim: core.WorkOrderClaimIdentity{ClaimantID: core.TaskRunClaimantID("fixture"), SessionID: "session"}}, contextID)
+	if err != nil || len(snapshot.Attempts) != 0 {
+		t.Fatalf("refused start wrote an attempt: %+v %v", snapshot.Attempts, err)
 	}
 }

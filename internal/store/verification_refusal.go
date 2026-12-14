@@ -51,8 +51,9 @@ func (e *VerificationRefusal) Unwrap() error {
 	return e.Class
 }
 
-// HTTPStatus maps the refusal class to its REST status. A grant refusal is
-// computed after scope authentication, so it answers 409 rather than 404.
+// HTTPStatus maps the refusal class to its REST status. An action-coverage
+// refusal is computed after scope authentication, so it answers 409 rather
+// than 404.
 func (e *VerificationRefusal) HTTPStatus() int {
 	if errors.Is(e.Unwrap(), ErrVerificationInvalid) {
 		return http.StatusBadRequest
@@ -85,10 +86,7 @@ const (
 	VerificationCodePlanMissing                = "verification_coverage_plan_missing"
 	VerificationCodeFindingInvalid             = "verification_finding_invalid"
 	VerificationCodeSubjectUnregistered        = "verification_subject_unregistered"
-	VerificationCodeGrantMissing               = "verification_grant_missing"
-	VerificationCodeGrantRevoked               = "verification_grant_revoked"
-	VerificationCodeGrantExpired               = "verification_grant_expired"
-	VerificationCodeGrantActionsUncovered      = "verification_grant_actions_uncovered"
+	VerificationCodeActionsUncovered           = "verification_actions_uncovered"
 	VerificationCodeDiscoveryNotValid          = "verification_discovery_not_valid"
 	VerificationCodeSelectionInvalid           = "verification_selection_invalid"
 	VerificationCodeAttemptRunning             = "verification_attempt_running"
@@ -115,7 +113,7 @@ const (
 	verificationRemedyOutcome   = VerificationOutcomeMapping
 	verificationRemedyFeedback  = "Submit feedback only with a failed latest attempt, a declaration defect in the context, or at least one finding that cites the approved plan or a served requirement and appears in coverage.sources."
 	verificationRemedyConflict  = "Resubmit the original request unchanged, or read the sealed context with get_verification_context."
-	verificationRemedyAction    = "Request only actions the grant and the local kit_permissions both cover, or ask an operator to grant the missing action."
+	verificationRemedyAction    = "Send effective_actions that fill every slot of the subject's frozen contract and no other slot. Cover each network, container_use, database, and credential action with a matching local_actions entry from operator-selected kit_permissions outside the checkout."
 	verificationRemedyOperation = "Reconcile each unresolved operation with reconcile_verification_operation, or submit operator_action_required."
 	verificationRemedyRetry     = "The latest attempt's retry policy is operator_action_required: submit operator_action_required. The operator authorizes one retry with conveyor order recover <order-id> --disposition applied|not_applied. The next run uses that authorization and needs no flag."
 	verificationRemedyShape     = "Compare the call with the tool's input schema from tools/list: send every required property, use the listed JSON types and values, and omit properties the schema does not define."
@@ -160,11 +158,4 @@ func VerificationRequestShapeRefusal(field, rule string) error {
 		field = field[:verificationRuleLimit-3] + "..."
 	}
 	return verificationRefusal(ErrVerificationInvalid, VerificationCodeRequestShape, field, verificationRemedyShape, rule)
-}
-
-// VerificationMissingGrantRemedy is the two-phase missing-grant phrase that
-// component-verification-runner prints (cmd/conveyor/kit_verify.go#kitMissingGrantRemedy)
-// and that a verification_grant_missing refusal carries.
-func VerificationMissingGrantRemedy(orderID, contextID string) string {
-	return fmt.Sprintf("while this claim is live, an operator runs `conveyor verification permissions inspect %[1]s` and grants the missing subject against context %[2]s; if the grant wait ends first, submit_verification with outcome operator_action_required seals context %[2]s and releases the order, and the operator then recovers verify order %[1]s, waits for the successor claim to prepare a new context, runs `conveyor verification permissions inspect %[1]s` again and grants against that new context; a grant on the sealed context does not carry over", orderID, contextID)
 }

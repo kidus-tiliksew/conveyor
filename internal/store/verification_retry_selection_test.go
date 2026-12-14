@@ -39,8 +39,6 @@ func newRetrySelectionFixture() retrySelectionFixture {
 	for _, c := range []VerificationContext{first, second} {
 		rows = append(rows, verificationRow("verification_obligations", c.ID+":gated", "task", c.ID, "", "", "", VerificationObligation{ID: "gated", ContextID: c.ID, Digest: subject.ContractDigest, Contract: contract}))
 	}
-	grant := VerificationPermissionGrant{ID: "grant", ContextID: second.ID, TaskID: "task", WorkOrderID: "verify", WorkOrderAttemptID: "attempt-2", Subject: subject, Revisions: revisions, Actions: []core.VerificationPermission{}, ContractDigest: verificationHash(verificationJSON(contract))}
-	rows = append(rows, verificationRow("verification_permission_grants", grant.ID, "task", second.ID, "", "", "", grant))
 	safe := map[string]json.RawMessage{}
 	return retrySelectionFixture{rows: rows, vc: second, subject: subject, digest: verificationHash(verificationJSON(safe)), base: sealed.Add(-time.Hour)}
 }
@@ -66,9 +64,9 @@ func (f *retrySelectionFixture) authorization(id, runID string, minute int) Veri
 func (f *retrySelectionFixture) start(t *testing.T) (VerificationMutation, error) {
 	t.Helper()
 	c := VerificationCommand{Kind: VerificationStartAttempt, ContextID: f.vc.ID, Key: "retry", Coverage: &VerificationCoverage{}, Access: VerificationAccess{TaskID: "task", WorkOrderID: "verify", WorkOrderAttemptID: "attempt-2"},
-		Attempt: &VerificationAttempt{Subject: f.subject, SafeInputs: map[string]json.RawMessage{}, GrantID: "grant", EffectiveActions: []core.VerificationPermission{}, ReplayAuthorizationID: "recovery:caller-named"}}
+		Attempt: &VerificationAttempt{Subject: f.subject, SafeInputs: map[string]json.RawMessage{}, EffectiveActions: []core.VerificationPermission{}, ReplayAuthorizationID: "recovery:caller-named"}}
 	var out VerificationMutation
-	err := verificationAttemptMutation(c, f.rows, f.vc, "claim:worker", f.base.Add(3*time.Hour), redact.New(nil), &out)
+	err := verificationAttemptMutation(c, f.rows, "claim:worker", f.base.Add(3*time.Hour), redact.New(nil), &out)
 	return out, err
 }
 

@@ -81,7 +81,6 @@ const (
 	VerificationGroundAttemptWaiting       = "attempt_waiting"
 	VerificationGroundAttemptTimedOut      = "attempt_timed_out"
 	VerificationGroundAttemptCancelled     = "attempt_cancelled"
-	VerificationGroundMissingGrant         = "missing_grant"
 	VerificationGroundAdmissionRefused     = "admission_refused"
 	VerificationGroundOperationUnresolved  = "operation_unresolved"
 	VerificationGroundDiscoveryUnavailable = "discovery_unavailable"
@@ -287,12 +286,11 @@ func ValidateVerificationSeal(c VerificationCommand, rows []VerificationRow, now
 				feedback.MissingSubjects = append(feedback.MissingSubjects, subject)
 				continue
 			}
-			// component-verification-service: an unstarted subject is recorded as missing evidence, never
-			// as an executed attempt. A missing grant is verified from records.
-			ground := VerificationCheckpointGround{Kind: VerificationGroundMissingGrant, Subject: subject, ServerVerified: true}
-			if verificationSubjectGranted(snapshot, vc, subject) {
-				ground.Kind, ground.ServerVerified, ground.Explanation = VerificationGroundAdmissionRefused, false, "verifier-reported admission refusal before start"
-			}
+			// component-verification-service invariant 40: an unstarted
+			// subject is recorded as missing evidence, never as an executed
+			// attempt. No server record proves why it did not start, so its
+			// ground is the verifier-reported admission refusal (DEC-175(2)).
+			ground := VerificationCheckpointGround{Kind: VerificationGroundAdmissionRefused, Subject: subject, Explanation: "verifier-reported admission refusal before start"}
 			if contract, err := verificationContract(rows, vc.ID, subject); err == nil {
 				ground.Permissions = contract.Permissions
 			}
@@ -443,19 +441,6 @@ func ValidateVerificationOutcome(s VerificationSubmission) error {
 	return ErrVerificationOutcomeUnsupported
 }
 
-func verificationSubjectGranted(snapshot VerificationSnapshot, vc VerificationContext, subject core.VerificationSubject) bool {
-	revoked := map[string]bool{}
-	for _, r := range snapshot.PermissionRevocations {
-		revoked[r.GrantID] = true
-	}
-	for _, g := range snapshot.PermissionGrants {
-		if !revoked[g.ID] && g.ContextID == vc.ID && g.WorkOrderAttemptID == vc.WorkOrderAttemptID && verificationEqual(g.Subject, subject) && verificationEqual(g.Revisions, vc.Revisions) {
-			return true
-		}
-	}
-	return false
-}
-
 func verificationAttemptEvidence(snapshot VerificationSnapshot, runID string) []string {
 	ids := []string{}
 	for _, e := range snapshot.Evidence {
@@ -516,7 +501,7 @@ func verificationCheckpointAttemptGrounds(grounds []VerificationCheckpointGround
 }
 
 // verificationPermissionNames renders declared permissions as kind:binding
-// with an optional path, the form operators grant against (component-verification-runner).
+// with an optional path, the form a contract slot takes (component-verification-runner).
 func verificationPermissionNames(permissions []verification.Permission) []string {
 	names := []string{}
 	for _, p := range permissions {

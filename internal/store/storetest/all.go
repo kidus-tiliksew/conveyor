@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"net/http"
@@ -106,6 +107,14 @@ type Fixture struct {
 	// legacy-row case requires it and never skips
 	// (component-verification-service invariant 19).
 	SeedVerificationAttemptAuthorization func(t *testing.T, ctx context.Context, attemptID, authorizationID string)
+	// SeedHistoricalVerification replaces the stored JSON body of one existing
+	// verification attempt or context row and, when the seed names an order,
+	// that work order's stored checkpoint. It models records an earlier
+	// release wrote while server grants existed: an attempt's GrantID and
+	// GrantSnapshot and a sealed missing_grant ground. No public writer writes
+	// either any more, so each test binary seeds them directly. The historical
+	// grant cases require it and never skip (DEC-175(4)).
+	SeedHistoricalVerification func(t *testing.T, ctx context.Context, seed HistoricalVerificationSeed)
 	// SeedWorkspaceConfigYAML replaces the bound workspace's stored
 	// configuration document with raw YAML without changing its version,
 	// modelling a row an earlier release wrote, and WorkspaceConfigYAML
@@ -420,4 +429,23 @@ func (f Factory) validate() error {
 		return fmt.Errorf("production backend must support identity, membership and tokens")
 	}
 	return nil
+}
+
+// HistoricalVerificationSeed is one SeedHistoricalVerification write. Table is
+// verification_attempts or verification_contexts, and each Set entry writes
+// Value at its key Path inside that row's stored body, creating the last key
+// when absent. A non-empty OrderID replaces that work order's stored
+// checkpoint with Checkpoint.
+type HistoricalVerificationSeed struct {
+	Table, ID  string
+	Set        []HistoricalVerificationValue
+	OrderID    string
+	Checkpoint json.RawMessage
+}
+
+// HistoricalVerificationValue is one JSON value at a key path of a stored body.
+// Each key holds only ASCII letters and underscores.
+type HistoricalVerificationValue struct {
+	Path  []string
+	Value json.RawMessage
 }

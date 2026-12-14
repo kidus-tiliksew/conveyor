@@ -27,7 +27,7 @@ type VerificationRow struct {
 	ExpiresAt                                              *time.Time
 }
 
-var VerificationTables = []string{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations", "verification_evidence", "verification_evidence_links", "verification_publications", "verification_upload_chunks", "verification_permission_grants", "verification_permission_revocations"}
+var VerificationTables = []string{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations", "verification_evidence", "verification_evidence_links", "verification_publications", "verification_upload_chunks"}
 
 // VerificationUploadLifetime is how long an upload's staging chunks live
 // after its first chunk (component-verification-evidence).
@@ -167,10 +167,6 @@ func VerificationSnapshotFromRows(rows []VerificationRow, contextID string) (Ver
 			continue
 		}
 		switch r.Table {
-		case "verification_permission_grants":
-			s.PermissionGrants = append(s.PermissionGrants, verificationDecode[VerificationPermissionGrant](r))
-		case "verification_permission_revocations":
-			s.PermissionRevocations = append(s.PermissionRevocations, verificationDecode[VerificationPermissionRevocation](r))
 		case "verification_contexts":
 			vc := verificationDecode[VerificationContext](r)
 			if vc.Result != nil && vc.Result.Checkpoint != nil {
@@ -361,18 +357,12 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 		}
 		vc := verificationDecode[VerificationContext](r)
 		if vc.WorkOrderID != c.Access.WorkOrderID || vc.WorkOrderAttemptID != c.Access.WorkOrderAttemptID {
-			if VerificationPermissionCommand(c) {
-				return out, verificationRefuse(ErrVerificationAccess, VerificationRefusalContextStale)
-			}
 			return out, ErrVerificationAccess
 		}
 		if vc.SealedAt != nil {
 			if c.Kind == VerificationSeal && vc.Result != nil && c.Submission != nil && verificationEqual(vc.Result.Submission, *c.Submission) {
 				out.Receipt = verificationSealReceipt(vc)
 				return out, nil
-			}
-			if VerificationPermissionCommand(c) {
-				return out, verificationRefuse(ErrVerificationState, VerificationRefusalContextStale)
 			}
 			return out, ErrVerificationState
 		}
@@ -395,26 +385,8 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 				}
 				return out, ErrVerificationAccess
 			}
-			run := verificationDecode[VerificationAttempt](rr)
-			if _, e := verificationLiveGrant(rows, vc, run.GrantID, run.Subject); e != nil {
-				return out, e
-			}
 		}
 		switch c.Kind {
-		case VerificationGrantPermissions, VerificationRevokePermissions:
-			data, stats, e := clean(c.Permissions)
-			if e != nil {
-				return out, e
-			}
-			var permissions VerificationPermissionRequest
-			if json.Unmarshal(data, &permissions) != nil {
-				return out, ErrVerificationInvalid
-			}
-			c.Permissions = &permissions
-			out.Redactions.Add(stats)
-			if err := verificationPermissionMutation(c, rows, vc, actor, now, &out); err != nil {
-				return out, err
-			}
 		case VerificationRecordSelection:
 			if c.Selection == nil {
 				return out, ErrVerificationInvalid
@@ -527,7 +499,7 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 					out.Redactions.Add(stats)
 				}
 			}
-			if err := verificationAttemptMutation(c, rows, vc, actor, now, redactor, &out); err != nil {
+			if err := verificationAttemptMutation(c, rows, actor, now, redactor, &out); err != nil {
 				return out, err
 			}
 		case VerificationPrepareOperation, VerificationObserveOperation, VerificationReconcileOperation:
