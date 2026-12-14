@@ -221,13 +221,61 @@ func (t Task) TaskCrateID() string {
 	return t.Crate.ID
 }
 
-// TaskAssignee is the member-safe identity rendered on task and work-order
-// claimability surfaces. Persistence stores only UserID; display fields are
-// projected from the workspace membership join.
+// TaskAssignee is the one assignee of a task: a workspace member or a
+// Companion connection (component-task-lifecycle invariant 26; DEC-173(4)).
+// A member carries user_id, email, and display_name; a connection carries
+// companion_id and name, and never a user field or its owner. Persistence
+// stores only the ID; display fields are projected from the membership or
+// connection row at read time.
+//
+// CompanionStages and CompanionUnavailable are live read facts of an assigned
+// connection that no JSON surface carries: the connection's allowed_stages,
+// and whether component-companions invariant 3 or a missing claim_work refuses
+// it now (component-companions invariants 2, 3, and 10). They are copies,
+// never aliases into a connection record.
 type TaskAssignee struct {
-	UserID      string `json:"user_id"`
-	Email       string `json:"email,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
+	UserID               string   `json:"user_id,omitempty"`
+	Email                string   `json:"email,omitempty"`
+	DisplayName          string   `json:"display_name,omitempty"`
+	CompanionID          string   `json:"companion_id,omitempty"`
+	Name                 string   `json:"name,omitempty"`
+	CompanionStages      []string `json:"-"`
+	CompanionUnavailable bool     `json:"-"`
+}
+
+// IsCompanion reports whether the assignee is a Companion connection.
+func (a *TaskAssignee) IsCompanion() bool { return a != nil && a.CompanionID != "" }
+
+// AssigneeID returns the assigned identity: the connection ID for a
+// connection, the user ID for a member, and "" for no assignee.
+func (a *TaskAssignee) AssigneeID() string {
+	switch {
+	case a == nil:
+		return ""
+	case a.CompanionID != "":
+		return a.CompanionID
+	default:
+		return a.UserID
+	}
+}
+
+// SameIdentity reports whether two assignees name the same kind and ID. It
+// compares no display field.
+func (a *TaskAssignee) SameIdentity(b *TaskAssignee) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.UserID == b.UserID && a.CompanionID == b.CompanionID
+}
+
+// Clone returns an independent copy of the assignee, or nil.
+func (a *TaskAssignee) Clone() *TaskAssignee {
+	if a == nil {
+		return nil
+	}
+	clone := *a
+	clone.CompanionStages = append([]string(nil), a.CompanionStages...)
+	return &clone
 }
 
 // TaskContext is the operator-attached desired-state authority carried by a

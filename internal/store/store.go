@@ -82,6 +82,14 @@ var (
 	ErrDependencyEdgeNotFound   = errors.New("dependency edge not found")
 	ErrAssigneeNotMember        = errors.New("assignee_not_member")
 	ErrAssigneeLacksCapability  = errors.New("assignee_lacks_capability")
+	// ErrAssigneeAmbiguous refuses a request that names both a member and a
+	// Companion connection. ErrAssigneeCompanionNotFound refuses a
+	// connection that is missing or belongs to another workspace, and
+	// ErrAssigneeCompanionRevoked a revoked one (component-task-lifecycle
+	// invariant 26; component-companions invariant 10; DEC-173(4)).
+	ErrAssigneeAmbiguous         = errors.New("assignee_ambiguous")
+	ErrAssigneeCompanionNotFound = errors.New("assignee_companion_not_found")
+	ErrAssigneeCompanionRevoked  = errors.New("assignee_companion_revoked")
 	ErrLineageRebuildValidation = errors.New("invalid lineage rebuild request")
 	ErrLineageRebuildConflict   = errors.New("lineage rebuild request conflicts with a prior request")
 	// ErrWorkOrderClaimLost reports that the caller's credential is valid but
@@ -774,6 +782,13 @@ type memory struct {
 	// as EvaluateTaskApprovals does for a store without that boundary.
 	readTrustedAuthors func(workspace, repo string) ([]string, error)
 	operateGatesLocked func(workspace, userID string) bool
+	// companionAssigneeLocked reads the live state of an assigned Companion
+	// connection under m.mu. The volatile backend sets it over its
+	// Companion tables. A raw memory store keeps no connections and leaves
+	// it nil, so it refuses every connection as an assignee and reads an
+	// assigned connection as unavailable (component-companions invariants 2
+	// and 10).
+	companionAssigneeLocked func(workspace, companionID string) CompanionClaimState
 	mu                 sync.RWMutex
 	tasks              map[string]core.Task
 	// crates holds crate records by workspace and crate ID
