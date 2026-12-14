@@ -209,7 +209,7 @@ func TestTaskCompanionAssignmentBindingsIntegration(t *testing.T) {
 	if userColumn == nil || *userColumn != owner.ID || companionColumn != nil {
 		t.Fatalf("member reassignment columns user=%v companion=%v", userColumn, companionColumn)
 	}
-	rows, err := st.pool.Query(ctx, `SELECT kind, payload FROM events WHERE workspace_id=$1 AND task_id=$2 AND kind LIKE 'task.assignee.%' ORDER BY id`, workspace, task.ID)
+	rows, err := st.pool.Query(ctx, `SELECT kind, payload_json FROM events WHERE workspace_id=$1 AND task_id=$2 AND kind LIKE 'task.assignee.%' ORDER BY id`, workspace, task.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
