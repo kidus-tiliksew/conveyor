@@ -9,6 +9,7 @@ package httpapi
 // Failure messages print fixed labels and counts.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -605,6 +606,186 @@ func TestNotificationHookFeedbackEmailsRedactAtEachRoute(t *testing.T) {
 		}
 		requireNoText(t, route+" digest email", []string{digest.Subject, digest.Text, digest.HTML}, hookSecret, r.raw)
 		requireNoText(t, route+" log line", logs.all(), append([]string{hookSecret, r.raw, title}, r.extra...)...)
+	}
+}
+
+// hookOrder records, in order, what a route does before its notification
+// hook's first read: the store write's return, the response status and body
+// the handler wrote, and each flush. At the first notification read it keeps
+// a copy of what had happened, so a test can prove that the route answered
+// before any notification work began.
+type hookOrder struct {
+	mu       sync.Mutex
+	events   []string
+	status   int
+	body     bytes.Buffer
+	flushes  int
+	atRead   *hookOrderSnapshot
+	readSeen int
+}
+
+// hookOrderSnapshot is what had happened when the first notification read
+// began.
+type hookOrderSnapshot struct {
+	events  []string
+	status  int
+	body    string
+	flushes int
+}
+
+func (o *hookOrder) add(event string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, event)
+}
+
+// notificationRead records a notification read and, at the first one, keeps
+// what had happened before it.
+func (o *hookOrder) notificationRead(name string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.readSeen++
+	if o.atRead == nil {
+		o.atRead = &hookOrderSnapshot{events: slices.Clone(o.events), status: o.status, body: o.body.String(), flushes: o.flushes}
+	}
+	o.events = append(o.events, "read:"+name)
+}
+
+func (o *hookOrder) snapshot() (*hookOrderSnapshot, int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.atRead, o.readSeen
+}
+
+// hookOrderWriter is the response writer of an order test. It records the
+// status, the body, and each flush in the order's log.
+type hookOrderWriter struct {
+	*httptest.ResponseRecorder
+	order *hookOrder
+}
+
+func (w *hookOrderWriter) WriteHeader(code int) {
+	w.order.mu.Lock()
+	if w.order.status == 0 {
+		w.order.status = code
+		w.order.events = append(w.order.events, "response:"+strconv.Itoa(code))
+	}
+	w.order.mu.Unlock()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w *hookOrderWriter) Write(b []byte) (int, error) {
+	w.order.mu.Lock()
+	if w.order.status == 0 {
+		w.order.status = http.StatusOK
+		w.order.events = append(w.order.events, "response:200")
+	}
+	w.order.body.Write(b)
+	w.order.mu.Unlock()
+	return w.ResponseRecorder.Write(b)
+}
+
+func (w *hookOrderWriter) Flush() {
+	w.order.mu.Lock()
+	w.order.flushes++
+	w.order.events = append(w.order.events, "flush")
+	w.order.mu.Unlock()
+	w.ResponseRecorder.Flush()
+}
+
+// hookOrderStore records the return of a route's store write and the
+// notification reads of the feedback hooks in the order's log.
+type hookOrderStore struct {
+	store.Backend
+	order *hookOrder
+}
+
+func (s *hookOrderStore) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) ([]string, error) {
+	created, err := s.Backend.RecordFeedbackReports(ctx, batch)
+	s.order.add("write returned")
+	return created, err
+}
+
+func (s *hookOrderStore) RecordReplyMessage(ctx context.Context, message store.ReplyMessage) (store.FeedbackReport, error) {
+	report, err := s.Backend.RecordReplyMessage(ctx, message)
+	s.order.add("write returned")
+	return report, err
+}
+
+func (s *hookOrderStore) ReadFeedbackReports(ctx context.Context, ids []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
+	s.order.notificationRead("ReadFeedbackReports")
+	return s.Backend.ReadFeedbackReports(ctx, ids)
+}
+
+func (s *hookOrderStore) ReadFeedbackReport(ctx context.Context, id string) (store.FeedbackReport, store.FeedbackReportDetails, error) {
+	s.order.notificationRead("ReadFeedbackReport")
+	return s.Backend.ReadFeedbackReport(ctx, id)
+}
+
+func (s *hookOrderStore) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
+	s.order.notificationRead("CrateNames")
+	return s.Backend.CrateNames(ctx, ids)
+}
+
+// TestNotificationHookReportAnswersBeforeTheRead proves the report route's
+// order: the store write returns, the handler writes and flushes the 202
+// whose body holds only accepted_at, and only then does the hook make its
+// first notification read (component-feedback-reports, report route;
+// component-operator-notifications invariant 11).
+func TestNotificationHookReportAnswersBeforeTheRead(t *testing.T) {
+	h := newFeedbackHarness(t)
+	notifier, recorder := hookNotifier(h.st)
+	order := &hookOrder{}
+	h.server.Store = &hookOrderStore{Backend: h.st, order: order}
+	h.server.Notifier = notifier
+	h.advance(feedbackSignalWindow)
+	request := httptest.NewRequest(http.MethodPost, environmentReportPath, strings.NewReader(reportBody(reportEntryJSON("ordered"))))
+	request.Header.Set("Authorization", "Bearer "+h.key.Value)
+	request.Header.Set("X-Workspace-ID", "alpha")
+	writer := &hookOrderWriter{ResponseRecorder: httptest.NewRecorder(), order: order}
+	h.handler.ServeHTTP(writer, request)
+	if writer.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s, want 202", writer.Code, writer.Body)
+	}
+	at, reads := order.snapshot()
+	if at == nil || reads != 1 || recorder.count() == 0 {
+		t.Fatalf("notification reads=%d jobs=%d, want one read that notified", reads, recorder.count())
+	}
+	if !slices.Equal(at.events, []string{"write returned", "response:202", "flush"}) {
+		t.Fatalf("before the first notification read: %q, want the write's return, the 202, and the flush", at.events)
+	}
+	var answer map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(at.body), &answer); err != nil || len(answer) != 1 || answer["accepted_at"] == nil || at.status != http.StatusAccepted || at.flushes != 1 {
+		t.Fatalf("at the first notification read: status=%d flushes=%d body=%q, want a flushed 202 with only accepted_at", at.status, at.flushes, at.body)
+	}
+}
+
+// TestNotificationHookReplyAnswersBeforeTheRead proves the reply route's
+// order: RecordReplyMessage returns and the handler writes the 202 with an
+// empty JSON object before the hook reads the crate's name. The route
+// flushes nothing, as at the base commit.
+func TestNotificationHookReplyAnswersBeforeTheRead(t *testing.T) {
+	h := newReplyPublicHarness(t, 0, roomy)
+	notifier, recorder := hookNotifier(h.st)
+	order := &hookOrder{}
+	h.server.Store = &hookOrderStore{Backend: h.double, order: order}
+	h.server.Notifier = notifier
+	request := httptest.NewRequest(http.MethodPost, "/v1/reply/messages", strings.NewReader(replyMessageBody(h.link.Value, store.ReplyMessageProblem, "The export button does nothing.")))
+	request.Header.Set("Content-Type", "application/json")
+	writer := &hookOrderWriter{ResponseRecorder: httptest.NewRecorder(), order: order}
+	h.handler.ServeHTTP(writer, request)
+	if writer.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s, want 202", writer.Code, writer.Body)
+	}
+	at, reads := order.snapshot()
+	if at == nil || reads != 1 || recorder.count() == 0 {
+		t.Fatalf("notification reads=%d jobs=%d, want one name read that notified", reads, recorder.count())
+	}
+	if !slices.Equal(at.events, []string{"write returned", "response:202"}) {
+		t.Fatalf("before the first notification read: %q, want the write's return and the 202", at.events)
+	}
+	if at.status != http.StatusAccepted || strings.TrimSpace(at.body) != "{}" {
+		t.Fatalf("at the first notification read: status=%d body=%q, want a 202 with an empty JSON object", at.status, at.body)
 	}
 }
 
