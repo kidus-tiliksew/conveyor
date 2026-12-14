@@ -23,10 +23,61 @@ var templateFiles embed.FS
 
 var (
 	immediateText = texttemplate.Must(texttemplate.ParseFS(templateFiles, "templates/immediate.txt.tmpl"))
-	immediateHTML = htmltemplate.Must(htmltemplate.ParseFS(templateFiles, "templates/immediate.html.tmpl", "templates/parts.html.tmpl"))
+	immediateHTML = htmltemplate.Must(htmltemplate.New("immediate.html.tmpl").Funcs(previewFuncs).ParseFS(templateFiles, "templates/immediate.html.tmpl", "templates/parts.html.tmpl"))
 	digestText    = texttemplate.Must(texttemplate.ParseFS(templateFiles, "templates/digest.txt.tmpl"))
-	digestHTML    = htmltemplate.Must(htmltemplate.ParseFS(templateFiles, "templates/digest.html.tmpl", "templates/parts.html.tmpl"))
+	digestHTML    = htmltemplate.Must(htmltemplate.New("digest.html.tmpl").Funcs(previewFuncs).ParseFS(templateFiles, "templates/digest.html.tmpl", "templates/parts.html.tmpl"))
 )
+
+// previewFuncs are the helpers of the shared hidden preview element in
+// parts.html.tmpl. Both return plain strings, so html/template escapes them
+// like every other value (invariant 12).
+var previewFuncs = htmltemplate.FuncMap{
+	"digestPreview": digestPreview,
+	"previewFiller": previewFiller,
+}
+
+// maxPreviewRunes bounds the digest's preview text. A cut text ends with
+// "…", which counts toward the bound.
+const maxPreviewRunes = 200
+
+// previewFillerPairs is the number of zero-width non-joiner and no-break
+// space pairs after the preview text. A mail app neither shows nor collapses
+// these pairs. 150 pairs are 300 characters, which fill the inbox preview
+// after even a short preview text, so the brand mark after the hidden element
+// does not show there. 150 is the fewest pairs that make 300 characters, so
+// the filler adds the fewest bytes.
+const previewFillerPairs = 150
+
+// previewFiller is the filler after the preview text in the hidden element of
+// both HTML emails: previewFillerPairs pairs of U+200C and U+00A0.
+func previewFiller() string {
+	return strings.Repeat("\u200c\u00a0", previewFillerPairs)
+}
+
+// digestPreview is the preview text of a digest email: one sentence for each
+// workspace, in the email's order, "<workspace name>: <n> in <group label>,
+// <n> in <group label>.", joined by one space. A workspace name is one clean
+// line cut to maxSubjectWorkspaceRunes runes, and the whole text is cut to
+// maxPreviewRunes runes. A model with no workspace has the digest's headline
+// sentence.
+func digestPreview(m digestModel) string {
+	if len(m.Workspaces) == 0 {
+		if m.Count == 1 {
+			return "Your Conveyor digest has 1 item."
+		}
+		return "Your Conveyor digest has " + itoa(m.Count) + " items."
+	}
+	sentences := make([]string, 0, len(m.Workspaces))
+	for _, workspace := range m.Workspaces {
+		groups := make([]string, 0, len(workspace.Groups))
+		for _, group := range workspace.Groups {
+			groups = append(groups, itoa(len(group.Items))+" in "+group.Label)
+		}
+		name := cutRunes(cleanLine(workspace.Name, math.MaxInt), maxSubjectWorkspaceRunes)
+		sentences = append(sentences, name+": "+strings.Join(groups, ", ")+".")
+	}
+	return cutRunes(strings.Join(sentences, " "), maxPreviewRunes)
+}
 
 // renderedEmail is one email's subject and both parts.
 type renderedEmail struct {
