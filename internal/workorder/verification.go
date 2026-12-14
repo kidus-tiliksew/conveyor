@@ -472,6 +472,10 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 	selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ContextPins: selectionPins, Stage: "verify", ManifestRevision: o.HeadSHA, SourceRevision: o.HeadSHA, Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{}}
 	vc := store.VerificationContext{ReviewScope: o.ReviewScope, BaselineSHA: o.BaselineSHA, RequestDigest: scopeHash, GoverningPins: pins, Discovery: []json.RawMessage{}}
 	seenRepos, seenKits := map[string]bool{}, map[string]bool{}
+	// autoGrant holds the selected kit subjects the workspace's
+	// verification_auto_grant setting covers. The setting is read here, live,
+	// from the same configuration snapshot that scoped the repositories.
+	var autoGrant []core.VerificationSubject
 	for _, source := range scope {
 		repo, ok := cfg.Repo(source.Repository)
 		if !ok || seenRepos[source.Repository] {
@@ -508,7 +512,11 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 							if !stageMatch {
 								continue
 							}
-							selection.Subjects = append(selection.Subjects, store.VerificationSubjectContract{Subject: core.VerificationSubject{Kind: "kit", KitID: kit.ID, KitVersion: kit.Version, ContentDigest: selected.Digest, ExerciseID: exercise.ID}, Contract: exercise})
+							subject := core.VerificationSubject{Kind: "kit", KitID: kit.ID, KitVersion: kit.Version, ContentDigest: selected.Digest, ExerciseID: exercise.ID}
+							selection.Subjects = append(selection.Subjects, store.VerificationSubjectContract{Subject: subject, Contract: exercise})
+							if cfg.VerificationAutoGrantCovers(source.Repository, kit.ID) {
+								autoGrant = append(autoGrant, subject)
+							}
 						}
 					}
 				}
@@ -523,7 +531,7 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 		vc.Discovery = append(vc.Discovery, discovery)
 		vc.Revisions = append(vc.Revisions, core.VerificationRevision{Repository: source.Repository, RemoteIdentity: repo.URL, SHA: source.SHA})
 	}
-	result, err := b.ApplyVerification(ctx, store.VerificationCommand{Access: a, Kind: store.VerificationCreateContext, Key: r.RequestKey, Context: &vc, Selection: &selection})
+	result, err := b.ApplyVerification(ctx, store.VerificationCommand{Access: a, Kind: store.VerificationCreateContext, Key: r.RequestKey, Context: &vc, Selection: &selection, AutoGrantSubjects: autoGrant})
 	if errors.Is(err, store.ErrVerificationConflict) {
 		snapshot, readErr := b.ReadVerification(ctx, a, "request:"+r.RequestKey)
 		if readErr != nil {

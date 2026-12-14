@@ -305,6 +305,11 @@ func (s *Store) applyVerification(ctx context.Context, lease taskops.TaskLease, 
 		if err = taskEvent(ctx, tx, mutation.Event); err != nil {
 			return err
 		}
+		for _, e := range mutation.GrantEvents {
+			if err = taskEvent(ctx, tx, e); err != nil {
+				return err
+			}
+		}
 		if err = store.VerificationFault(ctx, "event"); err != nil {
 			return err
 		}

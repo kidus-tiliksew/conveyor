@@ -583,6 +583,53 @@ value as `progress_report_interval_seconds`, so a change applies at the next
 read. Report timing gates no claim, lease renewal, submission, review, or
 merge (`req-delegated-execution` REQ-6; `component-runtime` invariant 42).
 
+`verification_auto_grant` lets the workspace grant verification kits ahead of
+time, so a verifier does not wait for an operator grant on each context. It
+maps a configured repository name to the kit IDs to grant:
+
+```yaml
+verification_auto_grant:
+  flux-saas-runtime: ["*"]
+  other-repo: [smoke, lint-kit]
+```
+
+The key is absent by default, and a document without it reads, saves and
+freezes as before. `["*"]` names every kit of the repository, and `*` is valid
+only as the whole list. A kit ID is 1 to 128 bytes of valid UTF-8 with no
+whitespace or control characters. A save is refused with 422
+`validation_failed` when it names a repository that no configured repository
+has, gives an empty list, mixes `*` with other IDs, or lists a malformed ID.
+Conveyor stores each list sorted and without duplicates. Renaming a
+configured repository while `verification_auto_grant` keeps the old name is
+refused, so change both in one save. A change is recorded as the
+`verification_auto_grant` section of `config.updated`. The setting is read
+from the current workspace configuration at each preparation; no task freezes
+it. A workspace created through the creation request cannot carry it, so set
+it by a later configuration save.
+
+When `prepare_verification` selects a verify-stage kit of a named repository,
+it records one automatic grant for each selected kit subject of a named kit.
+The grant has actor `workspace-config` and source `automatic`, and it covers
+every action slot that the kit's frozen contract declares. The operator reads
+it back with `conveyor verification permissions inspect`, which shows the
+source, and each grant has its own `verification.permissions.grant` event.
+A replayed preparation issues no new grant, even after the setting changed. An
+ordinary obligation registers after the context exists, so it never receives an
+automatic grant. An operator can still revoke an automatic grant, which stops
+the attempts that depend on it.
+
+An automatic grant carries no target. The verifier machine's local
+`kit_permissions` record still supplies each filesystem root, network origin,
+credential handle and container or database target, and an action with no
+local entry still refuses. An automatic grant does not cover
+`operator_interaction` on a contract that declares no interaction slot; that
+action still needs an operator grant.
+
+An automatic grant lets a kit's `argv` run on the verifier machine with no
+per-context operator act. Name only repositories and kits whose manifests you
+trust to run there. The verifier machine's `kit_permissions` and
+`verification_toolchains` are the remaining limits.
+
 ## Workspace GitHub App connection
 
 Connect the app through Workspace settings in an authenticated dashboard session.

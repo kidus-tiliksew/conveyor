@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -647,6 +648,84 @@ func TestWorkspaceConfigAutoCrateBranchRoundTripAndRefusal(t *testing.T) {
 	}
 	if field := validationField(errors.New(`parse workspace creation: auto_crate_branch must be a boolean`)); field != "auto_crate_branch" {
 		t.Fatalf("validation field=%q, want auto_crate_branch", field)
+	}
+}
+
+// The workspace configuration saves verification_auto_grant sorted, serves it
+// on the next read, and refuses an unconfigured repository (including one
+// whose name holds another field's name), an empty list, a malformed kit ID,
+// a star beside another entry, and a wrong type with 422 validation_failed
+// naming the field, saving nothing (component-verification-runner invariant 44).
+func TestWorkspaceConfigVerificationAutoGrantRoundTripAndRefusal(t *testing.T) {
+	document := contextualWorkspaceDocument()
+	backend := &fakeWorkspaceConfigStore{record: config.VersionedDocument{Document: document, Version: 1}}
+	s := NewServer(store.NewMemory())
+	s.BearerToken = "token"
+	s.Deployment = &config.Config{Workspace: "demo", Database: config.Database{Backend: "memory"}}
+	s.ConfigStore = backend
+	h := s.Handler()
+	call := func(method, body string, version int64) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, "/v1/workspace/config", strings.NewReader(body))
+		request.Header.Set("Authorization", "Bearer token")
+		request.Header.Set("If-Match", fmt.Sprint(version))
+		result := httptest.NewRecorder()
+		h.ServeHTTP(result, request)
+		return result
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || strings.Contains(read.Body.String(), "verification_auto_grant") {
+		t.Fatalf("default GET status=%d body=%s", read.Code, read.Body)
+	}
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withValue := func(value any) string {
+		var fields map[string]any
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatal(err)
+		}
+		fields["verification_auto_grant"] = value
+		body, err := json.Marshal(map[string]any{"document": fields})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(body)
+	}
+	for name, value := range map[string]any{
+		"unconfigured repository":       map[string]any{"other": []string{"api"}},
+		"repository named like a field": map[string]any{"review-tools": []string{"api"}},
+		"empty list":                    map[string]any{"conveyor": []string{}},
+		"malformed kit ID":              map[string]any{"conveyor": []string{"a b"}},
+		"star beside a kit":             map[string]any{"conveyor": []string{"*", "other"}},
+		"star twice":                    map[string]any{"conveyor": []string{"*", "*"}},
+		"wrong type":                    map[string]any{"conveyor": "api"},
+		"not a map":                     []string{"api"},
+	} {
+		result := call(http.MethodPut, withValue(value), 1)
+		if result.Code != http.StatusUnprocessableEntity || backend.updates != 0 || !strings.Contains(result.Body.String(), `"error":"validation_failed"`) || !strings.Contains(result.Body.String(), `"field":"verification_auto_grant"`) {
+			t.Fatalf("%s: status=%d updates=%d body=%s", name, result.Code, backend.updates, result.Body)
+		}
+	}
+	if result := call(http.MethodPut, withValue(map[string]any{"conveyor": []string{"web", "api", "web"}}), 1); result.Code != http.StatusOK || !reflect.DeepEqual(backend.record.Document.VerificationAutoGrant, map[string][]string{"conveyor": {"api", "web"}}) {
+		t.Fatalf("save status=%d document=%+v body=%s", result.Code, backend.record.Document, result.Body)
+	}
+	if read := call(http.MethodGet, "", 0); read.Code != http.StatusOK || !strings.Contains(read.Body.String(), `"verification_auto_grant":{"conveyor":["api","web"]}`) {
+		t.Fatalf("GET after save status=%d body=%s", read.Code, read.Body)
+	}
+	// A save that spreads the served document back keeps the setting.
+	var served struct {
+		Document map[string]any `json:"document"`
+	}
+	read := call(http.MethodGet, "", 0)
+	if err := json.Unmarshal(read.Body.Bytes(), &served); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"document": served.Document})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := call(http.MethodPut, string(body), backend.record.Version); result.Code != http.StatusOK || !reflect.DeepEqual(backend.record.Document.VerificationAutoGrant, map[string][]string{"conveyor": {"api", "web"}}) {
+		t.Fatalf("resave status=%d document=%+v body=%s", result.Code, backend.record.Document, result.Body)
 	}
 }
 

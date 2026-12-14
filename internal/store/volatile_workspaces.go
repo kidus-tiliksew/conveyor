@@ -266,6 +266,9 @@ func configDiff(before, after config.WorkspaceDocument) []string {
 	if !reflect.DeepEqual(before.RiskPolicy, after.RiskPolicy) {
 		sections = append(sections, "risk_policy")
 	}
+	if !reflect.DeepEqual(before.VerificationAutoGrant, after.VerificationAutoGrant) {
+		sections = append(sections, "verification_auto_grant")
+	}
 	return sections
 }
 

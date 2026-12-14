@@ -164,6 +164,9 @@ func (m *volatileMemory) applyVerification(ctx context.Context, lease taskops.Ta
 	}
 	m.putDeliveriesLocked(deliveryUpdates)
 	m.appendEventLocked(ctx, mutation.Event)
+	for _, e := range mutation.GrantEvents {
+		m.appendEventLocked(ctx, e)
+	}
 	committed = true
 	return mutation.Receipt, nil
 }

@@ -601,6 +601,14 @@ it prepares the context and registers ordinary obligations. A filesystem root,
 network origin, credential handle, container ID or database server comes only
 from your `--action` argument.
 
+`inspect` names each grant's source: `operator`, or `automatic (workspace
+configuration)` for a grant that `prepare_verification` recorded from the
+workspace's `verification_auto_grant` setting. It lists a subject that holds
+no unrevoked grant under "Waiting for an operator grant". A subject with an
+automatic grant needs no operator grant, and revoking that grant puts it back
+in the wait. `conveyor kit verify` without `--coverage` prints the
+`AwaitingOperatorGrant` list in its context document.
+
 Two action kinds name an existing local target that the operator started:
 
 - `container_use:<binding>=docker-id:<id>`, where `<id>` is the container's

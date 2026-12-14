@@ -170,7 +170,10 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 	}
 	if o.coveragePath == "" {
 		_ = json.NewEncoder(output).Encode(v.snapshot)
-		return fmt.Errorf("context %s prepared; supply --coverage after registering ordinary obligations and operator permission grants", vc.ID)
+		if len(v.snapshot.AwaitingOperatorGrant) > 0 {
+			return fmt.Errorf("context %s prepared; %d subject(s) await an operator grant (listed in AwaitingOperatorGrant); supply --coverage after registering ordinary obligations and operator permission grants", vc.ID, len(v.snapshot.AwaitingOperatorGrant))
+		}
+		return fmt.Errorf("context %s prepared; every selected subject holds a grant; supply --coverage after registering ordinary obligations", vc.ID)
 	}
 	data, err := os.ReadFile(o.coveragePath)
 	if err != nil {
@@ -693,7 +696,14 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	if v.ui != nil {
 		actions = append(actions, verification.VerificationPermission{Kind: "operator_interaction", Binding: v.task.Repo})
 	}
-	effective, err := verification.RequireVerificationPermissions(actions, grant.Actions, local)
+	var effective []verification.VerificationPermission
+	if grant.CoversContract {
+		// An automatic grant covers every action filling a contract slot;
+		// the local record still supplies each target.
+		effective, err = verification.RequireContractCoveredPermissions(e, actions, local)
+	} else {
+		effective, err = verification.RequireVerificationPermissions(actions, grant.Actions, local)
+	}
 	if err != nil {
 		return &kitAdmissionError{err}
 	}

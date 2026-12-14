@@ -40,7 +40,12 @@ type VerificationMutation struct {
 	Artifacts          []VerificationRetainedArtifact
 	Receipt            VerificationReceipt
 	Event              core.Event
-	Publication        *VerificationPublication
+	// GrantEvents holds one verification.permissions.grant event per automatic
+	// grant a create-context command writes. A backend appends them in the
+	// same transaction as Event, so the context, its grants, and their events
+	// commit together or not at all.
+	GrantEvents []core.Event
+	Publication *VerificationPublication
 	// Redactions counts what redaction removed from the text this write stores.
 	// It reaches the write's event by class and never by value, and a replay
 	// that writes nothing records nothing (req-security-boundaries AC-3.1).
@@ -168,7 +173,7 @@ func VerificationSnapshotFromRows(rows []VerificationRow, contextID string) (Ver
 		}
 		switch r.Table {
 		case "verification_permission_grants":
-			s.PermissionGrants = append(s.PermissionGrants, verificationDecode[VerificationPermissionGrant](r))
+			s.PermissionGrants = append(s.PermissionGrants, verificationDecodeGrant(r))
 		case "verification_permission_revocations":
 			s.PermissionRevocations = append(s.PermissionRevocations, verificationDecode[VerificationPermissionRevocation](r))
 		case "verification_contexts":
@@ -203,6 +208,7 @@ func VerificationSnapshotFromRows(rows []VerificationRow, contextID string) (Ver
 	if len(s.Contexts) != 1 {
 		return VerificationSnapshot{}, ErrVerificationAccess
 	}
+	s.AwaitingOperatorGrant = verificationSubjectsAwaitingGrant(s, contextID)
 	return s, nil
 }
 
@@ -352,6 +358,16 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 				return VerificationMutation{}, err
 			}
 			out.Rows = append(out.Rows, selected.Rows...)
+		}
+		if len(c.AutoGrantSubjects) > 0 {
+			granted, err := verificationAutomaticGrants(v, c.AutoGrantSubjects, append(append([]VerificationRow{}, rows...), out.Rows...), now)
+			if err != nil {
+				return VerificationMutation{}, err
+			}
+			for _, g := range granted {
+				put(verificationRow("verification_permission_grants", g.ID, c.Access.TaskID, v.ID, "", g.ID, "granted", g))
+				out.GrantEvents = append(out.GrantEvents, verificationAutomaticGrantEvent(c.Access.TaskID, g))
+			}
 		}
 
 	} else {

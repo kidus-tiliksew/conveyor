@@ -241,6 +241,20 @@ lapse, deadline expiry, a changed head and a successor claim close the window.
 A successor claim prepares a new context, and earlier grants never authorize
 it. Preparation, queued orders and manifests confer no permission.
 
+A workspace can also grant kits ahead of time through its
+`verification_auto_grant` setting. `prepare_verification` then records an
+automatic grant, with source `automatic` and actor `workspace-config`, for each
+selected kit subject of a named kit. The snapshot from `prepare_verification`
+and `get_verification_context` shows each grant's `Source`, and its
+`AwaitingOperatorGrant` list names the subjects that still hold no unrevoked
+grant. A subject with an automatic grant needs no operator grant and does not
+enter the wait below. The grant carries no target, so the local
+`kit_permissions` record still supplies every filesystem root, network origin,
+credential handle and container or database target. An automatic grant does
+not cover `operator_interaction` on a contract that declares no interaction
+slot; that action still needs an operator grant. An ordinary obligation never
+receives an automatic grant. Revoking one puts its subject back in the wait.
+
 When a selected subject lacks a matching unrevoked grant, wait for it instead
 of releasing at once:
 

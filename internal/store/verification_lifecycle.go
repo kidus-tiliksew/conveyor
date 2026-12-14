@@ -188,7 +188,14 @@ func verificationAttemptMutation(c VerificationCommand, rows []VerificationRow, 
 		if v.LocalActions == nil {
 			v.LocalActions = []core.VerificationPermission{}
 		}
-		effective, err := verification.RequireVerificationPermissions(v.EffectiveActions, grant.Actions, v.LocalActions)
+		var effective []verification.VerificationPermission
+		if grant.CoversContract {
+			// An automatic grant covers every action filling a contract slot;
+			// the local record still supplies each target.
+			effective, err = verification.RequireContractCoveredPermissions(contract, v.EffectiveActions, v.LocalActions)
+		} else {
+			effective, err = verification.RequireVerificationPermissions(v.EffectiveActions, grant.Actions, v.LocalActions)
+		}
 		if err != nil {
 			return verificationRefusal(ErrVerificationAccess, VerificationCodeGrantActionsUncovered, "effective_actions", verificationRemedyAction, "%v", err)
 		}
@@ -263,6 +270,12 @@ func verificationAttemptMutation(c VerificationCommand, rows []VerificationRow, 
 					old.Explanation = ""
 					old.Ordinal = 0
 					old.Recovery = nil
+					if old.GrantSnapshot != nil && old.GrantSnapshot.Source == "" {
+						// A snapshot stored before grants carried a source was an operator grant.
+						snapshot := *old.GrantSnapshot
+						snapshot.Source = VerificationGrantSourceOperator
+						old.GrantSnapshot = &snapshot
+					}
 					if !verificationEqual(old, v) {
 						return ErrVerificationConflict
 					}

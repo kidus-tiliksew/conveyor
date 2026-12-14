@@ -12,6 +12,16 @@ import (
 const VerificationGrantPermissions = "permissions.grant"
 const VerificationRevokePermissions = "permissions.revoke"
 
+// Grant sources. An operator grant is written by an operator act. An
+// automatic grant is written by prepare_verification from the workspace's
+// verification_auto_grant setting, under the workspace-config actor
+// (req-verification-kits REQ-11; component-verification-runner invariant 46).
+const (
+	VerificationGrantSourceOperator  = "operator"
+	VerificationGrantSourceAutomatic = "automatic"
+	VerificationAutoGrantActor       = "workspace-config"
+)
+
 type VerificationPermissionGrant struct {
 	ID, ContextID, WorkspaceID, TaskID, WorkOrderID, WorkOrderAttemptID string
 	Key, Actor, ContractDigest                                          string
@@ -19,6 +29,23 @@ type VerificationPermissionGrant struct {
 	Revisions                                                           []core.VerificationRevision
 	Actions                                                             []core.VerificationPermission
 	CreatedAt                                                           time.Time
+	// Source is operator or automatic; a row stored before the member
+	// existed reads as operator (verificationDecodeGrant). CoversContract
+	// marks a grant that covers every action filling a slot of the frozen
+	// contract, which an automatic grant always does.
+	Source         string
+	CoversContract bool
+}
+
+// verificationDecodeGrant decodes a stored grant row. A row written before the
+// source member existed was an operator grant, so an empty source reads as
+// operator; the stored row never changes.
+func verificationDecodeGrant(r VerificationRow) VerificationPermissionGrant {
+	g := verificationDecode[VerificationPermissionGrant](r)
+	if g.Source == "" {
+		g.Source = VerificationGrantSourceOperator
+	}
+	return g
 }
 
 type VerificationPermissionRevocation struct {
@@ -117,10 +144,10 @@ func verificationPermissionMutation(c VerificationCommand, rows []VerificationRo
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrVerificationInvalid, err)
 	}
-	v := VerificationPermissionGrant{ContextID: vc.ID, WorkspaceID: vc.WorkspaceID, TaskID: vc.TaskID, WorkOrderID: vc.WorkOrderID, WorkOrderAttemptID: vc.WorkOrderAttemptID, Key: c.Key, Actor: actor, ContractDigest: verificationHash(verificationJSON(contract)), Subject: p.Subject, Revisions: vc.Revisions, Actions: actions}
+	v := VerificationPermissionGrant{ContextID: vc.ID, WorkspaceID: vc.WorkspaceID, TaskID: vc.TaskID, WorkOrderID: vc.WorkOrderID, WorkOrderAttemptID: vc.WorkOrderAttemptID, Key: c.Key, Actor: actor, ContractDigest: verificationHash(verificationJSON(contract)), Subject: p.Subject, Revisions: vc.Revisions, Actions: actions, Source: VerificationGrantSourceOperator}
 	v.ID = vc.ID + ":" + c.Key
 	if prior, ok := verificationFind(rows, "verification_permission_grants", v.ID); ok {
-		old := verificationDecode[VerificationPermissionGrant](prior)
+		old := verificationDecodeGrant(prior)
 		old.CreatedAt = time.Time{}
 		if !verificationEqual(old, v) {
 			return verificationRefuse(ErrVerificationConflict, VerificationRefusalRequestConflict)
@@ -147,7 +174,7 @@ func verificationLiveGrant(rows []VerificationRow, vc VerificationContext, id st
 	if !ok || r.ContextID != vc.ID || r.TaskID != vc.TaskID {
 		return VerificationPermissionGrant{}, missing
 	}
-	g := verificationDecode[VerificationPermissionGrant](r)
+	g := verificationDecodeGrant(r)
 	contract, err := verificationContract(rows, vc.ID, subject)
 	if err != nil {
 		return g, err

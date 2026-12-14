@@ -264,7 +264,7 @@ func reconcileVerificationOperation(c VerificationCommand, rows []VerificationRo
 		if candidate.Table != "verification_permission_grants" || candidate.ContextID != vc.ID {
 			continue
 		}
-		grant := verificationDecode[VerificationPermissionGrant](candidate)
+		grant := verificationDecodeGrant(candidate)
 		if verificationSubjectKey(grant.Subject) != op.SubjectKey {
 			continue
 		}

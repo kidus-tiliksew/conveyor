@@ -249,4 +249,111 @@ func runVerificationPermissions(t *testing.T, x Fixture) {
 			t.Fatalf("predecessor context: %s %v", reason, err)
 		}
 	})
+
+	// req-verification-kits REQ-11 / component-verification-runner invariant 46:
+	// prepare_verification writes an automatic grant for each configured kit
+	// subject, once, in the context transaction; the grant covers the contract
+	// but never an operator_interaction the contract does not declare.
+	t.Run("AutomaticGrantCoversContractOnly", func(t *testing.T) {
+		v := newVerificationFixture(t, x, true)
+		exercise := verification.Exercise{ID: "unit", Kind: "script", Argv: []string{"true"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "safe_to_replay", SafetyBasis: "read-only fixture", Permissions: []verification.Permission{{Kind: "network", TargetBinding: "api"}}}
+		granted := core.VerificationSubject{Kind: "kit", KitID: "smoke", KitVersion: "1", ContentDigest: strings.Repeat("d", 64), ExerciseID: "unit"}
+		waiting := core.VerificationSubject{Kind: "kit", KitID: "other", KitVersion: "1", ContentDigest: strings.Repeat("e", 64), ExerciseID: "unit"}
+		pins := []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}}
+		kits := []verification.KitReceipt{}
+		for _, s := range []core.VerificationSubject{granted, waiting} {
+			kits = append(kits, verification.KitReceipt{KitID: s.KitID, Digest: s.ContentDigest, Pins: pins, StageMatch: true, Eligibility: "eligible", Reasons: []verification.SelectionReason{}})
+		}
+		selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ManifestRevision: v.revisions[0].SHA, SourceRevision: v.revisions[0].SHA, ContextPins: pins, Stage: "verify", Kits: kits, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{{Subject: granted, Contract: exercise}, {Subject: waiting, Contract: exercise}}}
+		create := func(key string, auto ...core.VerificationSubject) (store.VerificationReceipt, error) {
+			return x.Backend.ApplyVerification(v.ctx, v.command(store.VerificationCommand{Kind: store.VerificationCreateContext, Key: key, Context: &store.VerificationContext{Revisions: v.revisions, GoverningPins: v.pins, Discovery: []json.RawMessage{}}, Selection: &selection, AutoGrantSubjects: auto}))
+		}
+		grantEvents := func() int {
+			events, err := x.Backend.ListEvents(x.Context, v.access.TaskID)
+			requireOK(t, err)
+			n := 0
+			for _, e := range events {
+				if e.Kind == "verification.permissions.grant" && e.ActorID == store.VerificationAutoGrantActor && e.ActorRole == core.ActorSystem {
+					n++
+				}
+			}
+			return n
+		}
+		// A subject the command did not select, or an ordinary subject, is
+		// refused and the whole context write rolls back.
+		stranger := granted
+		stranger.KitID = "unselected"
+		for _, bad := range []core.VerificationSubject{stranger, {Kind: "ordinary", ObligationID: "ordinary", ContractDigest: strings.Repeat("f", 64)}} {
+			if _, err := create("auto-refused", bad); !errors.Is(err, store.ErrVerificationInvalid) {
+				t.Fatalf("unselected automatic grant %+v: %v", bad, err)
+			}
+		}
+		if grantEvents() != 0 {
+			t.Fatal("refused automatic grant left an event")
+		}
+		receipt, err := create("auto", granted, granted)
+		requireOK(t, err)
+		v.contextID = receipt.ID
+		snapshot := v.snapshot(t)
+		if len(snapshot.PermissionGrants) != 1 {
+			t.Fatalf("grants = %d, want one for a subject listed twice", len(snapshot.PermissionGrants))
+		}
+		grant := snapshot.PermissionGrants[0]
+		if grant.Source != store.VerificationGrantSourceAutomatic || grant.Actor != store.VerificationAutoGrantActor || !grant.CoversContract || grant.Subject != granted || len(grant.Actions) != 0 {
+			t.Fatalf("automatic grant = %+v", grant)
+		}
+		if !reflect.DeepEqual(snapshot.AwaitingOperatorGrant, []core.VerificationSubject{waiting}) {
+			t.Fatalf("awaiting = %+v", snapshot.AwaitingOperatorGrant)
+		}
+		if grantEvents() != 1 {
+			t.Fatalf("grant events = %d", grantEvents())
+		}
+		replay, err := create("auto", granted, granted)
+		requireOK(t, err)
+		if replay.ID != receipt.ID || len(v.snapshot(t).PermissionGrants) != 1 || grantEvents() != 1 {
+			t.Fatal("create-context replay wrote a second grant or event")
+		}
+
+		api := core.VerificationPermission{Kind: "network", Binding: "api", Target: "https://api.test:443"}
+		start := func(key string, effective, local []core.VerificationPermission) (store.VerificationReceipt, error) {
+			return x.Backend.ApplyVerification(v.ctx, v.command(store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: key, Attempt: &store.VerificationAttempt{Subject: granted, GrantID: grant.ID, EffectiveActions: effective, LocalActions: local, SafeInputs: map[string]json.RawMessage{}}}))
+		}
+		interaction := core.VerificationPermission{Kind: "operator_interaction", Binding: v.revisions[0].Repository}
+		other := core.VerificationPermission{Kind: "network", Binding: "other", Target: "https://other.test:443"}
+		before := verificationPublicState(t, &v)
+		for name, c := range map[string]struct{ effective, local []core.VerificationPermission }{
+			"operator_interaction on a contract with no slot": {[]core.VerificationPermission{api, interaction}, []core.VerificationPermission{api, interaction}},
+			"action outside the contract":                     {[]core.VerificationPermission{other}, []core.VerificationPermission{other}},
+			"no local grant":                                  {[]core.VerificationPermission{api}, nil},
+		} {
+			if _, err := start("refused", c.effective, c.local); !errors.Is(err, store.ErrVerificationAccess) {
+				t.Fatalf("%s: %v", name, err)
+			}
+			if !reflect.DeepEqual(before, verificationPublicState(t, &v)) {
+				t.Fatalf("%s: refusal mutated aggregate", name)
+			}
+		}
+		admitted, err := start("auto-start", []core.VerificationPermission{api}, []core.VerificationPermission{api})
+		requireOK(t, err)
+		if !admitted.LaunchAuthorized {
+			t.Fatal("start under an automatic grant was not admitted")
+		}
+		var run store.VerificationAttempt
+		for _, a := range v.snapshot(t).Attempts {
+			if a.ID == admitted.ID {
+				run = a
+			}
+		}
+		if run.GrantSnapshot == nil || run.GrantSnapshot.Source != store.VerificationGrantSourceAutomatic || !reflect.DeepEqual(run.EffectiveActions, []core.VerificationPermission{api}) {
+			t.Fatalf("attempt grant snapshot = %+v", run.GrantSnapshot)
+		}
+
+		// Revoking the automatic grant makes its subject wait for an operator again.
+		operator, owner := bootstrapOwner(t, x)
+		_, err = x.Backend.ApplyVerification(operator, store.VerificationCommand{Access: store.VerificationAccess{UserID: owner.ID, TaskID: v.access.TaskID, WorkOrderID: v.access.WorkOrderID}, Kind: store.VerificationRevokePermissions, ContextID: v.contextID, Key: "revoke-auto", Permissions: &store.VerificationPermissionRequest{ContextID: v.contextID, RequestKey: "revoke-auto", RevokeGrantID: grant.ID, Reason: "fixture"}})
+		requireOK(t, err)
+		if got := v.snapshot(t).AwaitingOperatorGrant; len(got) != 2 {
+			t.Fatalf("awaiting after revocation = %+v", got)
+		}
+	})
 }

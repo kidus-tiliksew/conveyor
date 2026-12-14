@@ -589,6 +589,39 @@ func TestKitVerifyPreStartRefusalsPrintCheckpoint(t *testing.T) {
 	}
 }
 
+// An automatic grant carries no action list and covers every slot of the
+// contract; an operator grant with an empty list covers nothing. The local
+// record supplies the target in both cases (component-verification-runner
+// invariant 46).
+func TestKitRunnerAdmitsUnderAutomaticGrantOnly(t *testing.T) {
+	local := config.KitPermissionGrant{Binding: "provider", Actions: []verification.VerificationPermission{{Kind: "network", Binding: "provider", Target: "https://provider.test:443"}}}
+	for _, tc := range []struct {
+		name   string
+		covers bool
+		want   string
+	}{
+		{"automatic grant covers the declared network slot", true, ""},
+		{"operator grant with no actions covers nothing", false, "work-order authorization"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}, Permissions: []verification.Permission{{Kind: "network", TargetBinding: "provider"}}}
+			f := newKitExecutionFixture(t, e)
+			options := ordinaryKitVerifyOptions(t, f, "no_manifest", local)
+			f.snapshot.PermissionGrants[0].CoversContract = tc.covers
+			err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output)
+			if tc.want == "" {
+				if err != nil || f.starts != 1 || f.outcome != "succeeded" {
+					t.Fatalf("covered start: %v starts=%d outcome=%q\n%s", err, f.starts, f.outcome, f.output.String())
+				}
+				return
+			}
+			if err == nil || !strings.Contains(f.output.String()+err.Error(), tc.want) || f.starts != 0 {
+				t.Fatalf("uncovered start: %v starts=%d\n%s", err, f.starts, f.output.String())
+			}
+		})
+	}
+}
+
 func TestKitRunnerUIExecutionReport(t *testing.T) {
 	e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"sh", "-c", "sleep 0.2"}, TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
 	f := newKitExecutionFixture(t, e)

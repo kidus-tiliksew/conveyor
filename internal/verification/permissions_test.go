@@ -234,3 +234,36 @@ func TestActionRequirementsBoundContainerSlots(t *testing.T) {
 		}
 	}
 }
+
+func TestRequireContractCoveredPermissions(t *testing.T) {
+	root := t.TempDir()
+	contract := Exercise{Kind: "script", Permissions: []Permission{{Kind: "filesystem_write", TargetBinding: "repo", Path: "out"}, {Kind: "network", TargetBinding: "api"}}}
+	write := VerificationPermission{Kind: "filesystem_write", Binding: "repo", Target: filepath.Join(root, "out")}
+	network := VerificationPermission{Kind: "network", Binding: "api", Target: "https://api.test:443"}
+	interaction := VerificationPermission{Kind: "operator_interaction", Binding: "repo"}
+	for _, tc := range []struct {
+		name      string
+		contract  Exercise
+		requested []VerificationPermission
+		local     []VerificationPermission
+		want      string
+	}{
+		{"every declared slot", contract, []VerificationPermission{write, network}, []VerificationPermission{write, network}, ""},
+		{"a subset of the slots", contract, []VerificationPermission{network}, []VerificationPermission{network}, ""},
+		{"no local grant for a covered action", contract, []VerificationPermission{network}, []VerificationPermission{}, "local grant"},
+		{"an action outside every slot", contract, []VerificationPermission{{Kind: "network", Binding: "other", Target: "https://other.test:443"}}, []VerificationPermission{network}, "work-order authorization"},
+		{"a path outside the slot's kit path", contract, []VerificationPermission{{Kind: "filesystem_write", Binding: "repo", Target: filepath.Join(root, "elsewhere")}}, []VerificationPermission{write}, "work-order authorization"},
+		{"operator_interaction with no interaction slot", contract, []VerificationPermission{network, interaction}, []VerificationPermission{network, interaction}, "work-order authorization"},
+		{"operator_interaction with an interaction slot", Exercise{Kind: "interactive"}, []VerificationPermission{interaction}, []VerificationPermission{interaction}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RequireContractCoveredPermissions(tc.contract, tc.requested, tc.local)
+			if tc.want == "" && err != nil {
+				t.Fatal(err)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+				t.Fatalf("got %v", err)
+			}
+		})
+	}
+}

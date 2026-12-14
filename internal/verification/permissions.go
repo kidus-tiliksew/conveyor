@@ -264,16 +264,7 @@ func ValidateRequestedActions(e Exercise, actions []VerificationPermission) erro
 		required[identity{r.Kind, r.Binding, r.Path}] = r.Required
 	}
 	matches := func(key identity, a VerificationPermission) bool {
-		if a.Kind != key.kind || (key.binding != "" && a.Binding != key.binding) {
-			return false
-		}
-		if key.kind == "filesystem_read" || key.kind == "filesystem_write" {
-			path := filepath.Clean(key.path)
-			if path != "." && !strings.HasSuffix(a.Target, string(filepath.Separator)+path) {
-				return false
-			}
-		}
-		return true
+		return actionFillsRequirement(ActionRequirement{Kind: key.kind, Binding: key.binding, Path: key.path}, a)
 	}
 	for key, needed := range required {
 		if !needed {
@@ -302,4 +293,64 @@ func ValidateRequestedActions(e Exercise, actions []VerificationPermission) erro
 		}
 	}
 	return nil
+}
+
+// actionFillsRequirement reports whether an action fills one contract slot:
+// the same kind, the slot's binding when it names one, and for a filesystem
+// action the slot's kit-relative path as the target's suffix.
+func actionFillsRequirement(r ActionRequirement, a VerificationPermission) bool {
+	if a.Kind != r.Kind || (r.Binding != "" && a.Binding != r.Binding) {
+		return false
+	}
+	if r.Kind == "filesystem_read" || r.Kind == "filesystem_write" {
+		path := filepath.Clean(r.Path)
+		if path != "." && !strings.HasSuffix(a.Target, string(filepath.Separator)+path) {
+			return false
+		}
+	}
+	return true
+}
+
+// RequireContractCoveredPermissions is RequireVerificationPermissions for a
+// grant that covers the contract (an automatic grant). The grant leg passes
+// when each requested action fills a slot of the frozen contract's
+// ActionRequirements, with the same matching ValidateRequestedActions uses.
+// The operator_interaction exception that lets an optional UI launch pass any
+// contract does not fill a slot, so a contract that declares no interaction
+// slot still needs an operator grant for it. The local leg is unchanged: the
+// local record still supplies every target (component-verification-runner
+// invariants 4 and 46).
+func RequireContractCoveredPermissions(contract Exercise, requested, local []VerificationPermission) ([]VerificationPermission, error) {
+	r, err := NormalizeVerificationPermissions(requested)
+	if err != nil {
+		return nil, err
+	}
+	l, err := NormalizeVerificationPermissions(local)
+	if err != nil {
+		return nil, err
+	}
+	slots := ActionRequirements(contract)
+	for _, p := range r {
+		covered := false
+		for _, slot := range slots {
+			if actionFillsRequirement(slot, p) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return nil, fmt.Errorf("missing work-order authorization for %s binding %s target %s", p.Kind, p.Binding, p.Target)
+		}
+		allowed := false
+		for _, g := range l {
+			if VerificationPermissionContains(g, p) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("missing local grant for %s binding %s target %s", p.Kind, p.Binding, p.Target)
+		}
+	}
+	return r, nil
 }

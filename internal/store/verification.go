@@ -240,6 +240,12 @@ type VerificationCommand struct {
 	// by the backend adapter inside its transaction (component-verification-service). It is never
 	// decoded from a request.
 	SubmittedHeadSHA string
+	// AutoGrantSubjects names the selected kit subjects of a create-context
+	// command that the workspace's verification_auto_grant setting covers.
+	// Only prepare_verification binds it, from the live workspace
+	// configuration; it is never decoded from a request, and the store
+	// refuses a subject the same command did not select.
+	AutoGrantSubjects []core.VerificationSubject `json:"-"`
 }
 
 const (
@@ -272,4 +278,8 @@ type VerificationSnapshot struct {
 	Evidence              []VerificationEvidenceRecord
 	Links                 []VerificationEvidenceLink
 	Publications          []VerificationPublication
+	// AwaitingOperatorGrant lists the context's selected kit subjects and
+	// registered ordinary obligations that hold no unrevoked grant. It is
+	// derived on read and never stored.
+	AwaitingOperatorGrant []core.VerificationSubject
 }

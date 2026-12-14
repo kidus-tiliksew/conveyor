@@ -139,7 +139,7 @@ func TestVerificationPermissionsCLIGrantReadBackAndRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Eligibility  eligible", "ordinary:network", f.networkSubject.ContractDigest, "action       network binding api (required; target unresolved", "Context      " + f.contextID} {
+	for _, want := range []string{"Eligibility  eligible", "ordinary:network", f.networkSubject.ContractDigest, "action       network binding api (required; target unresolved", "Context      " + f.contextID, "Waiting for an operator grant ("} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("inspect output lacks %q:\n%s", want, out)
 		}
@@ -186,6 +186,35 @@ func TestVerificationPermissionsCLIGrantReadBackAndRevoke(t *testing.T) {
 	out, err = runVerificationCLI(t, f.operatorPAT, "", append(grantArgs, "--yes")...)
 	if !errors.As(err, &refusal) || refusal.Reason != store.VerificationRefusalGrantRevoked {
 		t.Fatalf("revoked key replay: %v\n%s", err, out)
+	}
+}
+
+// An automatic grant reads as workspace configuration, never as an operator
+// act, and a subject without a grant is listed as waiting for one.
+func TestRenderVerificationPermissionViewNamesGrantSource(t *testing.T) {
+	kit := core.VerificationSubject{Kind: "kit", KitID: "smoke", KitVersion: "1", ContentDigest: strings.Repeat("d", 64), ExerciseID: "unit"}
+	other := core.VerificationSubject{Kind: "kit", KitID: "other", KitVersion: "1", ContentDigest: strings.Repeat("e", 64), ExerciseID: "unit"}
+	automatic := store.VerificationPermissionGrantView{ID: "ctx:auto", Subject: kit, Actor: store.VerificationAutoGrantActor, Source: store.VerificationGrantSourceAutomatic, CoversContract: true, Actions: []core.VerificationPermission{}}
+	operator := store.VerificationPermissionGrantView{ID: "ctx:op", Subject: other, Actor: "user:operator", Source: store.VerificationGrantSourceOperator, Actions: []core.VerificationPermission{}}
+	var out bytes.Buffer
+	renderVerificationGrant(&out, automatic)
+	for _, want := range []string{"actor        workspace-config", "source       automatic (workspace configuration)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("automatic grant lacks %q:\n%s", want, out.String())
+		}
+	}
+	if strings.Contains(out.String(), "actions      none") {
+		t.Fatalf("automatic grant claims no actions:\n%s", out.String())
+	}
+	out.Reset()
+	renderVerificationGrant(&out, operator)
+	if !strings.Contains(out.String(), "source       operator") || !strings.Contains(out.String(), "actions      none") {
+		t.Fatalf("operator grant:\n%s", out.String())
+	}
+	out.Reset()
+	renderVerificationPermissionView(&out, store.VerificationPermissionView{AwaitingOperatorGrant: []core.VerificationSubject{other}})
+	if !strings.Contains(out.String(), "Waiting for an operator grant (1)") || !strings.Contains(out.String(), "kit:other") {
+		t.Fatalf("view omits the waiting subject:\n%s", out.String())
 	}
 }
 

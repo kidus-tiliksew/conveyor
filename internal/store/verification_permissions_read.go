@@ -123,6 +123,8 @@ type VerificationPermissionGrantView struct {
 	ContractDigest     string                                `json:"contract_digest"`
 	Revisions          []core.VerificationRevision           `json:"revisions"`
 	Actor              string                                `json:"actor"`
+	Source             string                                `json:"source"`
+	CoversContract     bool                                  `json:"covers_contract"`
 	CreatedAt          time.Time                             `json:"created_at"`
 	Revocation         *VerificationPermissionRevocationView `json:"revocation,omitempty"`
 }
@@ -143,7 +145,10 @@ type VerificationPermissionView struct {
 	Eligibility        VerificationPermissionEligibility   `json:"eligibility"`
 	Subjects           []VerificationPermissionSubjectView `json:"subjects"`
 	Grants             []VerificationPermissionGrantView   `json:"grants"`
-	NextCursor         string                              `json:"next_cursor,omitempty"`
+	// AwaitingOperatorGrant names the context's subjects that hold no
+	// unrevoked grant, so an operator sees what still needs a grant.
+	AwaitingOperatorGrant []core.VerificationSubject `json:"awaiting_operator_grant"`
+	NextCursor            string                     `json:"next_cursor,omitempty"`
 }
 
 // VerificationPermissionViewRequest selects one context page. Explicit is true
@@ -172,7 +177,7 @@ func BuildVerificationPermissionView(task core.Task, order core.WorkOrder, snaps
 	if limit < 1 || limit > VerificationPageLimit || len(req.Cursor) > 2048 {
 		return VerificationPermissionView{}, ErrVerificationInvalid
 	}
-	v := VerificationPermissionView{TaskID: task.ID, WorkOrderID: order.ID, OrderState: string(order.State), WorkOrderAttemptID: order.AttemptID, ObservedAt: now, SubmittedHead: core.VerifyStageHead(task), Subjects: []VerificationPermissionSubjectView{}, Grants: []VerificationPermissionGrantView{}}
+	v := VerificationPermissionView{TaskID: task.ID, WorkOrderID: order.ID, OrderState: string(order.State), WorkOrderAttemptID: order.AttemptID, ObservedAt: now, SubmittedHead: core.VerifyStageHead(task), Subjects: []VerificationPermissionSubjectView{}, Grants: []VerificationPermissionGrantView{}, AwaitingOperatorGrant: []core.VerificationSubject{}}
 	if !order.LeaseExpiresAt.IsZero() {
 		at := order.LeaseExpiresAt.UTC()
 		v.LeaseExpiresAt = &at
@@ -219,6 +224,10 @@ func BuildVerificationPermissionView(task core.Task, order core.WorkOrder, snaps
 		}
 		return v, nil
 	}
+	v.AwaitingOperatorGrant = snapshot.AwaitingOperatorGrant
+	if v.AwaitingOperatorGrant == nil {
+		v.AwaitingOperatorGrant = []core.VerificationSubject{}
+	}
 	revocations := map[string]VerificationPermissionRevocationView{}
 	for _, r := range snapshot.PermissionRevocations {
 		if prior, ok := revocations[r.GrantID]; r.ContextID != vc.ID || (ok && !r.CreatedAt.Before(prior.CreatedAt)) {
@@ -231,7 +240,7 @@ func BuildVerificationPermissionView(task core.Task, order core.WorkOrder, snaps
 		if g.ContextID != vc.ID {
 			continue
 		}
-		view := VerificationPermissionGrantView{ID: g.ID, RequestKey: g.Key, ContextID: g.ContextID, WorkOrderID: g.WorkOrderID, WorkOrderAttemptID: g.WorkOrderAttemptID, Subject: g.Subject, Actions: g.Actions, ContractDigest: g.ContractDigest, Revisions: g.Revisions, Actor: g.Actor, CreatedAt: g.CreatedAt}
+		view := VerificationPermissionGrantView{ID: g.ID, RequestKey: g.Key, ContextID: g.ContextID, WorkOrderID: g.WorkOrderID, WorkOrderAttemptID: g.WorkOrderAttemptID, Subject: g.Subject, Actions: g.Actions, ContractDigest: g.ContractDigest, Revisions: g.Revisions, Actor: g.Actor, Source: g.Source, CoversContract: g.CoversContract, CreatedAt: g.CreatedAt}
 		if view.Actions == nil {
 			view.Actions = []core.VerificationPermission{}
 		}

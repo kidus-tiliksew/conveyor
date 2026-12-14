@@ -1000,6 +1000,13 @@ type WorkspaceDocument struct {
 	// and leaves the stored document unchanged (req-risk-based-review REQ-1,
 	// AC-1.1; component-risk-review).
 	RiskPolicy *riskpolicy.Settings `yaml:"risk_policy,omitempty" json:"risk_policy,omitempty"`
+	// VerificationAutoGrant names, per repository, the verification kits whose
+	// selected subjects prepare_verification grants itself, or ["*"] for every
+	// verify-stage kit of that repository. An absent key grants nothing and
+	// leaves the stored document unchanged (req-verification-kits REQ-11;
+	// component-verification-runner invariants 44 to 47). It is read live and
+	// never frozen into a task policy contract.
+	VerificationAutoGrant map[string][]string `yaml:"verification_auto_grant,omitempty" json:"verification_auto_grant,omitempty"`
 
 	// v1.3 compatibility input; never emitted after normalization.
 	LegacyImage string `yaml:"image,omitempty" json:"-"`
@@ -1030,7 +1037,8 @@ func (d WorkspaceDocument) MarshalJSON() ([]byte, error) {
 		DeleteMergedTaskBranch    bool                 `json:"delete_merged_task_branch"`
 		AutoCrateBranch           bool                 `json:"auto_crate_branch"`
 		RiskPolicy                *riskpolicy.Settings `json:"risk_policy,omitempty"`
-	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.AutoCrateBranch, d.RiskPolicy})
+		VerificationAutoGrant     map[string][]string  `json:"verification_auto_grant,omitempty"`
+	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.AutoCrateBranch, d.RiskPolicy, d.VerificationAutoGrant})
 }
 
 var ErrVersionConflict = errors.New("workspace config version conflict")
@@ -1089,6 +1097,9 @@ type Config struct {
 	// RiskPolicy is the validated workspace risk policy, stated with its full
 	// table, or nil when the workspace has none (req-risk-based-review REQ-1).
 	RiskPolicy *riskpolicy.Settings `yaml:"risk_policy,omitempty"`
+	// VerificationAutoGrant is the validated workspace auto-grant setting, or
+	// nil when the workspace has none. Only a workspace document sets it.
+	VerificationAutoGrant map[string][]string `yaml:"-" json:"-"`
 }
 
 func ParseWorkspaceDocument(data []byte, deployment *Config, source string) (*Config, error) {
@@ -1137,6 +1148,11 @@ func ParseWorkspaceDocument(data []byte, deployment *Config, source string) (*Co
 		return nil, err
 	}
 	next.RiskPolicy = riskPolicy
+	verificationAutoGrant, err := normalizeVerificationAutoGrant(document.VerificationAutoGrant, next.Repos)
+	if err != nil {
+		return nil, err
+	}
+	next.VerificationAutoGrant = verificationAutoGrant
 	return normalizePolicy(&next, document)
 }
 
@@ -1241,6 +1257,7 @@ func cloneConfig(source *Config) Config {
 	next.Monitor.Repositories = cloneStrings(source.Monitor.Repositories)
 	next.PlanningModels = cloneStrings(source.PlanningModels)
 	next.RiskPolicy = source.RiskPolicy.Clone()
+	next.VerificationAutoGrant = cloneVerificationAutoGrant(source.VerificationAutoGrant)
 	return next
 }
 
@@ -1857,6 +1874,7 @@ func (c *Config) WorkspaceDocument() WorkspaceDocument {
 		AutoCrateBranch:           c.AutoCrateBranch,
 		PlanningModels:            append([]string(nil), c.PlanningModels...),
 		RiskPolicy:                c.RiskPolicy.Clone(),
+		VerificationAutoGrant:     cloneVerificationAutoGrant(c.VerificationAutoGrant),
 	}
 	document.StageTimeouts = make(map[string]string, 3)
 	for _, stage := range []string{"spec", "implement", "review", "verify"} {

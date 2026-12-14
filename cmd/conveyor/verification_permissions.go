@@ -340,11 +340,22 @@ func renderVerificationPermissionView(w io.Writer, v store.VerificationPermissio
 	for _, g := range v.Grants {
 		renderVerificationGrant(w, g)
 	}
+	if len(v.AwaitingOperatorGrant) > 0 {
+		fmt.Fprintf(w, "\nWaiting for an operator grant (%d)\n", len(v.AwaitingOperatorGrant))
+		for _, s := range v.AwaitingOperatorGrant {
+			fmt.Fprintf(w, "  %s\n", verificationSubjectRef(s))
+		}
+	}
 }
 
 func renderVerificationGrant(w io.Writer, g store.VerificationPermissionGrantView) {
 	fmt.Fprintf(w, "  %s\n    request key  %s\n    actor        %s at %s\n    subject      %s\n    attempt      %s\n", g.ID, g.RequestKey, g.Actor, g.CreatedAt.Format(time.RFC3339), verificationSubjectRef(g.Subject), g.WorkOrderAttemptID)
-	if len(g.Actions) == 0 {
+	if g.Source == store.VerificationGrantSourceAutomatic {
+		fmt.Fprintln(w, "    source       automatic (workspace configuration); covers every action the contract declares, local grants still supply each target")
+	} else {
+		fmt.Fprintln(w, "    source       operator")
+	}
+	if len(g.Actions) == 0 && !g.CoversContract {
 		fmt.Fprintln(w, "    actions      none")
 	}
 	for _, a := range g.Actions {
