@@ -3,6 +3,7 @@ import { ExternalLink, GitMerge, TriangleAlert, UserRound } from 'lucide-react'
 import {
   deriveCurrentExecutionState,
   failedTriage,
+  isCompanionAssignee,
   latestPlanRevisionRequest,
   mergeGateReview,
 } from '../../lib/activity'
@@ -55,7 +56,9 @@ export function isReviewable(item: ActivityItem): boolean {
   return action?.actor === 'operator' && gateKinds[action.kind] === true && !failedTriage(item)
 }
 
-// Request changes follows the server's assignee-aware rule. Identity loading
+// Request changes follows the server's assignee-aware rule. A task assigned
+// to a Companion connection matches no person, not even the connection's
+// owner, so only set_assignee admits a person then. Identity loading
 // and failures are deliberately fail-closed so capability alone never exposes
 // an action that an assigned task would refuse.
 export function useCanRequestTaskChanges(task: Task): boolean {
@@ -71,7 +74,9 @@ export function useCanRequestTaskChanges(task: Task): boolean {
   return Boolean(
     identity.data &&
       canRequestChanges &&
-      (!task.assignee || task.assignee.user_id === identity.data.id || canSetAssignee),
+      (!task.assignee ||
+        (!isCompanionAssignee(task.assignee) && task.assignee.user_id === identity.data.id) ||
+        canSetAssignee),
   )
 }
 

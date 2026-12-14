@@ -834,6 +834,30 @@ export async function fetchWorkspaceMembers(workspace: string) {
   return ((await response.json()) as import('./types').WorkspaceMembership[]) ?? []
 }
 
+// GET /v1/workspaces/{id}/companions/assignable, behind set_assignee: every
+// unrevoked connection that holds claim_work, in name order, as ID and name
+// (component-companions, Public surfaces). The read sends no page parameters,
+// so it is the whole list. A body that is not {companions: [{id, name}]} with
+// nonempty string fields is a failed read, not an empty list.
+export async function fetchAssignableCompanions(workspace: string, signal?: AbortSignal) {
+  const response = await fetch(`/v1/workspaces/${encodeURIComponent(workspace)}/companions/assignable`, {
+    headers: mutationHeaders(),
+    signal,
+  })
+  if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
+  const body = (await response.json()) as unknown
+  const rows =
+    body && typeof body === 'object' && !Array.isArray(body) ? (body as { companions?: unknown }).companions : undefined
+  if (!Array.isArray(rows)) throw new Error('The assignable connections response is not readable.')
+  return rows.map((row): import('./types').AssignableCompanion => {
+    const entry = row && typeof row === 'object' ? (row as Record<string, unknown>) : {}
+    if (typeof entry.id !== 'string' || !entry.id || typeof entry.name !== 'string' || !entry.name.trim()) {
+      throw new Error('The assignable connections response is not readable.')
+    }
+    return { id: entry.id, name: entry.name }
+  })
+}
+
 // A caller without the membership-management capability is answered exactly
 // like one addressing a workspace that does not exist. That is the deliberate
 // server contract, so the distinct error type lets the surface fall back to a
@@ -2396,11 +2420,31 @@ export async function cancelTask(workspace: string, taskId: string, reason: stri
   return response.json() as Promise<Task>
 }
 
-export async function setTaskAssignee(workspace: string, taskId: string, assigneeUserId: string) {
+// The one assignee a PUT names: a member, a Companion connection, or nobody.
+// A member is sent as assignee_user_id and a connection as
+// assignee_companion_id, never both, and a clear sends an empty
+// assignee_user_id (component-task-lifecycle invariant 26).
+export type AssigneeChoice =
+  | { kind: 'member'; userId: string }
+  | { kind: 'companion'; companionId: string }
+  | { kind: 'clear' }
+
+function assigneeBody(choice: AssigneeChoice) {
+  switch (choice.kind) {
+    case 'member':
+      return { assignee_user_id: choice.userId }
+    case 'companion':
+      return { assignee_companion_id: choice.companionId }
+    case 'clear':
+      return { assignee_user_id: '' }
+  }
+}
+
+export async function setTaskAssignee(workspace: string, taskId: string, choice: AssigneeChoice) {
   const response = await fetch(workspaceURL(`/v1/tasks/${encodeURIComponent(taskId)}/assignee`, workspace), {
     method: 'PUT',
     headers: mutationHeaders(),
-    body: JSON.stringify({ assignee_user_id: assigneeUserId }),
+    body: JSON.stringify(assigneeBody(choice)),
   })
   if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
   return response.json() as Promise<Task>

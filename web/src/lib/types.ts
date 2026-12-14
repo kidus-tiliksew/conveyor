@@ -414,10 +414,35 @@ export interface PlanActs {
   attach: boolean
 }
 
-export interface TaskAssignee {
+// A task's one assignee is a workspace member or a Companion connection,
+// never both (component-task-lifecycle invariant 26; DEC-173(4)). The member
+// form keeps the fields of a workspace membership, so a roster entry can stand
+// in for it. The connection form carries the connection's ID and name and no
+// user field, not even its owner's.
+export interface TaskMemberAssignee {
   user_id: string
   email?: string
   display_name?: string
+  companion_id?: never
+  name?: never
+}
+
+export interface TaskCompanionAssignee {
+  companion_id: string
+  name: string
+  user_id?: never
+  email?: never
+  display_name?: never
+}
+
+export type TaskAssignee = TaskMemberAssignee | TaskCompanionAssignee
+
+// One row of GET /v1/workspaces/{id}/companions/assignable: an unrevoked
+// connection that holds claim_work, as its ID and name only
+// (component-companions, Public surfaces).
+export interface AssignableCompanion {
+  id: string
+  name: string
 }
 
 export interface TaskContext {

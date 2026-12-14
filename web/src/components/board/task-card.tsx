@@ -1,7 +1,7 @@
 import { Link } from '@tanstack/react-router'
 import { Check, Workflow, X } from 'lucide-react'
 import { useId } from 'react'
-import { reviewDiagnosticBadge, taskWasRestarted } from '../../lib/activity'
+import { isCompanionAssignee, reviewDiagnosticBadge, taskWasRestarted } from '../../lib/activity'
 import { useShowStageProgress } from '../../lib/board-preferences'
 import type { ActivitySummary } from '../../lib/types'
 import { cn, relativeTime } from '../../lib/utils'
@@ -130,10 +130,18 @@ export function TaskCard({ item, selected }: { item: ActivitySummary; selected: 
         </span>
         {/* The same chip the Tasks rows carry, so a colleague's assignment reads
             identically on both surfaces (REQ-4, AC-4.3). */}
-        {item.task.assignee && (
+        {item.task.assignee && !isCompanionAssignee(item.task.assignee) && (
           <AssigneeChip assignee={item.task.assignee} compact className="shrink-0 text-[11px] text-muted" />
         )}
       </div>
+      {/* A Companion connection shows its name and mark, so its chip takes a
+          line of its own and wraps there, and the status and time keep their
+          row (component-web-task-surfaces invariant 36). */}
+      {isCompanionAssignee(item.task.assignee) && (
+        <div className="mt-1.5 flex min-w-0">
+          <AssigneeChip assignee={item.task.assignee} compact className="max-w-full text-[11px] text-muted" />
+        </div>
+      )}
       {chips && (
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           {restarted && <Badge variant="mono">restarted</Badge>}

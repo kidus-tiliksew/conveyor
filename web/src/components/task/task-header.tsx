@@ -21,11 +21,20 @@ import {
   dependencyRelationLabel,
   failedTriage,
   pullRequestURL,
+  companionLabel,
+  isCompanionAssignee,
   restartPullRequestOutcome,
   taskCreator,
   taskRestartLinks,
 } from '../../lib/activity'
-import { addTaskDependency, cancelTask, fetchOpenTasks, removeTaskDependency, setTaskAssignee } from '../../lib/api'
+import {
+  type AssigneeChoice,
+  addTaskDependency,
+  cancelTask,
+  fetchOpenTasks,
+  removeTaskDependency,
+  setTaskAssignee,
+} from '../../lib/api'
 import { findBlueprint } from '../../lib/blueprint'
 import { taskStateLabels } from '../../lib/contracts'
 import { errorMessage } from '../../lib/errors'
@@ -48,6 +57,7 @@ import { AssigneeChip } from './assignee-chip'
 import { RiskTierValue } from './risk-tier'
 import { SectionHeading } from './section-heading'
 import { TaskRestartControl, TaskRestartNotice } from './task-restart-dialog'
+import { useAssignableCompanions } from './use-assignable-companions'
 import { useCollapsibleContent } from './use-collapsible-content'
 
 // The task-header facts: state badges,
@@ -380,8 +390,11 @@ export function TaskFacts({
         {/* A labelled fact answers "who holds this?", so it says Unassigned
             rather than going blank — unlike the list rows and board cards,
             where absence is the answer. */}
+        {/* A Companion chip wraps so its mark stays visible beside a long name
+            (component-web-task-surfaces invariant 36). */}
         <Fact
           label="Assignee"
+          valueClassName={isCompanionAssignee(item.task.assignee) ? 'break-words' : undefined}
           value={
             item.task.assignee ? (
               <AssigneeChip assignee={item.task.assignee} />
@@ -832,7 +845,8 @@ function TaskBody({ body }: { body: string }) {
 
 /**
  * Set, reassign, or clear the task's assignee from the workspace's own member
- * list (req-task-lifecycle-and-queue AC-2.4, AC-2.5). Assigning constrains who
+ * list or its assignable Companion connections (req-task-lifecycle-and-queue
+ * AC-2.4, AC-2.5; DEC-173(4)). Assigning constrains who
  * may claim the task's work orders; it never touches queue order
  * (req-task-lifecycle-and-queue AC-2.3, AC-2.7; DEC-125(4)).
  *
@@ -846,12 +860,17 @@ function AssigneeControl({ item, onClose }: { item: ActivityItem; onClose: () =>
   const { workspace } = useWorkspaceSelection()
   const queryClient = useQueryClient()
   const ref = useRef<HTMLDivElement>(null)
+  const membersHeading = useId()
+  const companionsHeading = useId()
   const terminal = item.task.state === 'merged' || item.task.state === 'closed'
   const enabled = Boolean(workspace) && !terminal
   const canAssign = useWorkspaceCapability('set_assignee')
   const members = useWorkspaceMembers()
+  // The connections are a separate read behind set_assignee, so a failure
+  // leaves the members usable (component-web-task-surfaces invariant 36).
+  const companions = useAssignableCompanions(enabled)
   const mutation = useMutation({
-    mutationFn: (userId: string) => setTaskAssignee(workspace, item.task.id, userId),
+    mutationFn: (choice: AssigneeChoice) => setTaskAssignee(workspace, item.task.id, choice),
     onSuccess: () => {
       onClose()
       void queryClient.invalidateQueries({ queryKey: ['activity'] })
@@ -882,41 +901,81 @@ function AssigneeControl({ item, onClose }: { item: ActivityItem; onClose: () =>
   }, [])
   if (!enabled || !canAssign) return null
   const roster = members.data ?? []
+  const assignee = item.task.assignee
+  const optionClass =
+    'flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs hover:bg-raised aria-selected:bg-raised disabled:opacity-40'
+  const headingClass = 'px-2 pb-1 pt-1.5 text-[11px] font-medium text-muted'
   return (
     <div className="relative" ref={ref}>
       <div className="absolute right-0 z-30 mt-1 w-64 overflow-hidden rounded-xl border border-border bg-surface shadow-2xl">
-        <div role="listbox" aria-label="Workspace members" className="max-h-56 overflow-y-auto p-1">
-          {roster.map((member) => {
-            const name = member.display_name || member.email || member.user_id
-            const current = item.task.assignee?.user_id === member.user_id
-            return (
-              <button
-                key={member.user_id}
-                type="button"
-                role="option"
-                aria-selected={current}
-                disabled={mutation.isPending}
-                onClick={() => mutation.mutate(member.user_id)}
-                className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs hover:bg-raised aria-selected:bg-raised disabled:opacity-40"
-              >
-                <span className="min-w-0 flex-1 truncate">{name}</span>
-                {current && <Check className="size-3 shrink-0 text-primary" aria-hidden="true" />}
-              </button>
-            )
-          })}
-          {members.isSuccess && roster.length === 0 && (
-            <p className="px-2.5 py-3 text-xs text-muted">No workspace members to assign.</p>
+        <div role="listbox" aria-label="Assignee" className="max-h-72 overflow-y-auto p-1">
+          {/* biome-ignore lint/a11y/useSemanticElements: a listbox may only contain option and group children, so a fieldset would break the ARIA tree. */}
+          <div role="group" aria-labelledby={membersHeading}>
+            <p id={membersHeading} className={headingClass}>
+              Workspace members
+            </p>
+            {roster.map((member) => {
+              const name = member.display_name || member.email || member.user_id
+              const current = !isCompanionAssignee(assignee) && assignee?.user_id === member.user_id
+              return (
+                <button
+                  key={`member:${member.user_id}`}
+                  type="button"
+                  role="option"
+                  aria-selected={current}
+                  disabled={mutation.isPending}
+                  onClick={() => mutation.mutate({ kind: 'member', userId: member.user_id })}
+                  className={optionClass}
+                >
+                  <span className="min-w-0 flex-1 truncate">{name}</span>
+                  {current && <Check className="size-3 shrink-0 text-primary" aria-hidden="true" />}
+                </button>
+              )
+            })}
+            {members.isSuccess && roster.length === 0 && (
+              <p className="px-2.5 py-3 text-xs text-muted">No workspace members to assign.</p>
+            )}
+            {members.isLoading && <p className="px-2.5 py-3 text-xs text-muted">Loading members…</p>}
+          </div>
+          {companions.companions.length > 0 && (
+            // biome-ignore lint/a11y/useSemanticElements: a listbox may only contain option and group children, so a fieldset would break the ARIA tree.
+            <div role="group" aria-labelledby={companionsHeading} className="mt-1 border-t border-border pt-1">
+              <p id={companionsHeading} className={headingClass}>
+                Companion connections
+              </p>
+              {companions.companions.map((connection) => {
+                const current = isCompanionAssignee(assignee) && assignee.companion_id === connection.id
+                return (
+                  <button
+                    key={`companion:${connection.id}`}
+                    type="button"
+                    role="option"
+                    aria-selected={current}
+                    disabled={mutation.isPending}
+                    onClick={() => mutation.mutate({ kind: 'companion', companionId: connection.id })}
+                    className={optionClass}
+                  >
+                    <span className="min-w-0 flex-1 break-words">{companionLabel(connection.name)}</span>
+                    {current && <Check className="size-3 shrink-0 text-primary" aria-hidden="true" />}
+                  </button>
+                )
+              })}
+            </div>
           )}
-          {members.isLoading && <p className="px-2.5 py-3 text-xs text-muted">Loading members…</p>}
         </div>
-        {item.task.assignee && (
+        {companions.status === 'error' && (
+          <p role="status" className="border-t border-border px-3 py-2 text-xs text-muted">
+            Conveyor could not load Companion connections.
+          </p>
+        )}
+        {assignee && (
           <button
             type="button"
             disabled={mutation.isPending}
-            onClick={() => mutation.mutate('')}
+            onClick={() => mutation.mutate({ kind: 'clear' })}
             className="w-full border-t border-border px-3 py-2 text-left text-xs text-muted transition-colors hover:bg-raised hover:text-foreground disabled:opacity-40"
           >
-            Clear assignee
+            Unassigned
           </button>
         )}
         {mutation.error != null && (

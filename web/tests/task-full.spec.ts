@@ -1,8 +1,17 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, type Locator, type Page, type Request, type Route } from '@playwright/test'
-import { buildTimeline, type TimelineEntry } from '../src/lib/activity'
-import type { ActivityItem, TaskReviewSeatMetadata, TaskSummaries, WorkOrder } from '../src/lib/types'
+import { expect, type Locator, type Page, type Request, type Route, type TestInfo } from '@playwright/test'
+import { buildTimeline, deriveCurrentExecutionState, historyNoteEntries, type TimelineEntry } from '../src/lib/activity'
+import type {
+  ActivityItem,
+  NextAction,
+  TaskAssignee,
+  TaskEventView,
+  TaskReviewSeatMetadata,
+  TaskSummaries,
+  WorkOrder,
+  WorkspaceMembership,
+} from '../src/lib/types'
 import { boundedView, type CompleteActivity, test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { expectNoNextActionOmissions } from './helpers/next-action-omissions'
@@ -2477,14 +2486,14 @@ test('checkpoint recovery requires and submits operator direction', async ({ pag
       hidden: 'returned 409',
     },
     // A claim refusal whose assignee resolves to no name keeps its meaning
-    // without the raw account ID.
+    // without the raw account ID, and calls nobody a person.
     {
       task: 'claim-refused',
       ...stalled,
       label: 'Needs recovery',
       stage: 'Implementation',
       order: 'attempt-recovery-implement-1',
-      blocker: 'Assigned to another person — only they can pick this up.',
+      blocker: 'Only the assignee can claim this work order.',
       hidden: 'usr_hidden',
     },
     {
@@ -4269,7 +4278,381 @@ function mergeFailureItem() {
 }
 
 // DEC-64(6): an unconfirmed merge can have landed, so its entry claims no refusal.
-test('the timeline titles an unconfirmed merge apart from a refused merge', async ({ page }) => {
+// The visual check (AGENTS.md): every run attaches the image to its report,
+// which CI uploads, and a run with CONVEYOR_SCREENSHOT_DIR set also saves it
+// there. The target is scrolled into view after the fonts load.
+async function attachVisualCheck(page: Page, testInfo: TestInfo, target: Page | Locator, name: string) {
+  await page.evaluate(() => document.fonts.ready)
+  if (target !== page) await (target as Locator).scrollIntoViewIfNeeded()
+  const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+  const body = await target.screenshot({ animations: 'disabled', ...(dir ? { path: join(dir, name) } : {}) })
+  await testInfo.attach(name, { body, contentType: 'image/png' })
+}
+
+// The assignment wordings (component-web-task-surfaces invariant 36;
+// component-task-lifecycle invariant 26). A connection's name comes from its
+// event alone; a member's name comes from the task's current member and then
+// the roster. Each row runs through the bounded timeline and the history
+// pages, which share one formatter.
+const assignmentRoster: WorkspaceMembership[] = [
+  {
+    workspace_id: 'demo',
+    user_id: 'usr_rosa',
+    display_name: 'Rosa Roster',
+    email: 'rosa@example.test',
+    role: 'contributor',
+    created_at: createdAt,
+  },
+  { workspace_id: 'demo', user_id: 'usr_mail', email: 'mail@example.test', role: 'contributor', created_at: createdAt },
+]
+const relayNow: TaskAssignee = { companion_id: 'cmp_relay', name: 'Relay renamed later' }
+const boNow: TaskAssignee = { user_id: 'usr_bo', display_name: 'Bo Member', email: 'bo@example.test' }
+const connectionCascadeDetail = 'The operator revoked the connection or removed its permission to claim work.'
+const memberCascadeDetail = 'The member lost workspace access or permission to claim work.'
+const unnamedMemberCascade =
+  'Conveyor cleared the assignment because a member lost workspace access or permission to claim work.'
+const assignmentWordings: Array<{
+  name: string
+  kind: 'task.assignee.set' | 'task.assignee.cleared'
+  payload: Record<string, unknown> | null
+  assignee?: TaskAssignee
+  title: string
+  detail?: string
+}> = [
+  {
+    name: 'connection set takes the name from its event',
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_relay', assignee_companion_name: 'Relay at assignment' },
+    assignee: relayNow,
+    title: 'Assigned to Relay at assignment (Companion connection)',
+  },
+  {
+    name: 'connection set without a name',
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_relay' },
+    assignee: relayNow,
+    title: 'Assigned to a Companion connection',
+  },
+  {
+    name: 'connection set with a blank name',
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_relay', assignee_companion_name: '   ' },
+    assignee: relayNow,
+    title: 'Assigned to a Companion connection',
+  },
+  {
+    name: 'connection set with a name that is not text',
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_relay', assignee_companion_name: 7 },
+    assignee: relayNow,
+    title: 'Assigned to a Companion connection',
+  },
+  {
+    name: 'member set names the current member',
+    kind: 'task.assignee.set',
+    payload: { assignee_user_id: 'usr_bo' },
+    assignee: boNow,
+    title: 'Assigned to Bo Member',
+  },
+  {
+    name: 'member set names a roster member',
+    kind: 'task.assignee.set',
+    payload: { assignee_user_id: 'usr_rosa' },
+    assignee: relayNow,
+    title: 'Assigned to Rosa Roster',
+  },
+  {
+    name: 'member set with an email only',
+    kind: 'task.assignee.set',
+    payload: { assignee_user_id: 'usr_mail' },
+    title: 'Assigned to mail@example.test',
+  },
+  {
+    name: 'member set for a member the page does not hold',
+    kind: 'task.assignee.set',
+    payload: { assignee_user_id: 'usr_gone' },
+    assignee: boNow,
+    title: 'Assigned to usr_gone',
+  },
+  {
+    name: 'member set never takes a connection name for the same ID',
+    kind: 'task.assignee.set',
+    payload: { assignee_user_id: 'cmp_relay' },
+    assignee: relayNow,
+    title: 'Assigned to cmp_relay',
+  },
+  { name: 'member set without an identifier', kind: 'task.assignee.set', payload: {}, title: 'Assignee set' },
+  {
+    name: 'manual clear',
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '' },
+    title: 'Assignee cleared',
+  },
+  {
+    name: 'connection cascade takes the name from its event',
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '', revoked_companion_id: 'cmp_relay', revoked_companion_name: 'Relay at revoke' },
+    assignee: relayNow,
+    title: 'Conveyor cleared the assignment to Relay at revoke (Companion connection).',
+    detail: connectionCascadeDetail,
+  },
+  {
+    name: 'connection cascade without a name',
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '', revoked_companion_id: 'cmp_relay' },
+    assignee: relayNow,
+    title: 'Conveyor cleared the assignment to a Companion connection.',
+    detail: connectionCascadeDetail,
+  },
+  {
+    name: 'member cascade names a roster member',
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '', revoked_user_id: 'usr_rosa' },
+    title: 'Conveyor cleared the assignment to Rosa Roster.',
+    detail: memberCascadeDetail,
+  },
+  {
+    name: 'member cascade with an email only names nobody',
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '', revoked_user_id: 'usr_mail' },
+    title: unnamedMemberCascade,
+  },
+  {
+    name: 'member cascade for a member the page does not hold names nobody',
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '', revoked_user_id: 'usr_gone' },
+    assignee: relayNow,
+    title: unnamedMemberCascade,
+  },
+  {
+    name: 'omitted set payload',
+    kind: 'task.assignee.set',
+    payload: null,
+    assignee: relayNow,
+    title: 'Assignee set',
+    detail: 'Details omitted from this page',
+  },
+  {
+    name: 'omitted clear payload is not read as a cascade',
+    kind: 'task.assignee.cleared',
+    payload: null,
+    title: 'Assignee cleared',
+    detail: 'Details omitted from this page',
+  },
+]
+
+// The claim refusal on a recovery card names the assignee only when the
+// task's assignee has the refused ID and a name (component-web-task-surfaces
+// invariant 36). The store's text names the task; the order read leaves the
+// task ID out.
+const refusalText = (id: string, task = 'refusal-table') =>
+  `task ${task ? `${task} ` : ''}is assigned to ${id}; only that assignee may claim its work orders`
+const assignmentRefusals: Array<{ name: string; message: string; assignee?: TaskAssignee; blocker: string }> = [
+  {
+    name: 'matched connection',
+    message: refusalText('cmp_relay'),
+    assignee: { companion_id: 'cmp_relay', name: 'Relay' },
+    blocker: 'Only Relay (Companion connection) can claim this work order.',
+  },
+  {
+    name: 'matched connection in the order-read form',
+    message: refusalText('cmp_relay', ''),
+    assignee: { companion_id: 'cmp_relay', name: 'Relay' },
+    blocker: 'Only Relay (Companion connection) can claim this work order.',
+  },
+  {
+    name: 'connection assignee and a refusal of another ID',
+    message: refusalText('usr_ada'),
+    assignee: { companion_id: 'cmp_relay', name: 'Relay' },
+    blocker: 'Only the assignee can claim this work order.',
+  },
+  {
+    name: 'matched member',
+    message: refusalText('usr_bo'),
+    assignee: boNow,
+    blocker: 'Assigned to Bo Member — only they can pick this up.',
+  },
+  {
+    name: 'member assignee and a refusal of a connection ID',
+    message: refusalText('cmp_relay'),
+    assignee: boNow,
+    blocker: 'Only the assignee can claim this work order.',
+  },
+  {
+    name: 'member without a name',
+    message: refusalText('usr_hidden'),
+    assignee: { user_id: 'usr_hidden' },
+    blocker: 'Only the assignee can claim this work order.',
+  },
+  {
+    name: 'no assignee',
+    message: refusalText('usr_hidden'),
+    blocker: 'Only the assignee can claim this work order.',
+  },
+]
+
+function assignmentTableItem(assignee: TaskAssignee | undefined, events: TaskEventView[], orders: WorkOrder[] = []) {
+  const item = activity('assignment-table', false) as unknown as ActivityItem
+  return {
+    ...item,
+    task: { ...item.task, assignee },
+    jobs: [],
+    events,
+    work_orders: orders,
+    interventions: [],
+    risk: undefined,
+    summaries: {},
+  } as ActivityItem
+}
+
+function expectAssignmentWordings() {
+  for (const row of assignmentWordings) {
+    const event = {
+      id: '700',
+      task_id: 'assignment-table',
+      kind: row.kind,
+      actor_id: 'usr_ada',
+      actor_role: 'human',
+      payload: row.payload,
+      at: createdAt,
+      ...(row.payload === null ? { payload_omitted: true, audit_available: true, payload_index: {} } : {}),
+    } as TaskEventView
+    const item = assignmentTableItem(row.assignee, [event])
+    const timeline = buildTimeline(item, assignmentRoster).filter((entry) => entry.type === 'note')
+    const history = historyNoteEntries(item, [event], assignmentRoster)
+    for (const [source, notes] of [
+      ['timeline', timeline],
+      ['history', history],
+    ] as const) {
+      expect(
+        notes.map((note) => (note.type === 'note' ? [note.title, note.detail] : [])),
+        `${row.name} (${source})`,
+      ).toEqual([[row.title, row.detail]])
+    }
+  }
+  for (const row of assignmentRefusals) {
+    const order = {
+      id: 'refusal-table-implement-1',
+      task_id: 'assignment-table',
+      job_id: 'refusal-table-implement-1',
+      stage: 'implement',
+      state: 'queued',
+      last_attempt_outcome: 'released',
+      last_failure_message: row.message,
+      queue_entered_at: createdAt,
+      queue_deadline: createdAt,
+    } as unknown as WorkOrder
+    const action = {
+      label: 'Needs recovery',
+      actor: 'operator',
+      kind: 'stalled',
+      judgment: false,
+      summary: 'Automatic retries for this work order are paused.',
+      deadline: null,
+      choices: [],
+      current_order: { id: order.id },
+      details: { stall_reason: 'retry_suppressed' },
+    } as unknown as NextAction
+    const state = deriveCurrentExecutionState(assignmentTableItem(row.assignee, [], [order]), action)
+    expect(state?.blocker, row.name).toBe(row.blocker)
+    for (const id of ['cmp_relay', 'usr_ada', 'usr_bo', 'usr_hidden', 'refusal-table']) {
+      expect(state?.blocker, `${row.name}: no raw ID`).not.toContain(id)
+    }
+  }
+}
+
+// One task's assignment history on the page, read by a person without
+// set_assignee. Each connection entry keeps the name its own event recorded
+// after a rename, a replacement, a revocation, and a reload, and the page reads
+// no connection list to name it.
+const assignmentHistory: Array<{ kind: string; payload: Record<string, unknown>; title: string; detail?: string }> = [
+  {
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_relay', assignee_companion_name: 'Relay first name' },
+    title: 'Assigned to Relay first name (Companion connection)',
+  },
+  { kind: 'task.assignee.cleared', payload: { assignee_user_id: '' }, title: 'Assignee cleared' },
+  {
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_relay', assignee_companion_name: 'Relay second name' },
+    title: 'Assigned to Relay second name (Companion connection)',
+  },
+  {
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_echo', assignee_companion_name: 'Echo at assignment' },
+    title: 'Assigned to Echo at assignment (Companion connection)',
+  },
+  {
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '', revoked_companion_id: 'cmp_echo', revoked_companion_name: 'Echo at revoke' },
+    title: 'Conveyor cleared the assignment to Echo at revoke (Companion connection).',
+    detail: connectionCascadeDetail,
+  },
+  { kind: 'task.assignee.set', payload: { assignee_user_id: 'usr_bo' }, title: 'Assigned to usr_bo' },
+  {
+    kind: 'task.assignee.cleared',
+    payload: { assignee_user_id: '', revoked_user_id: 'usr_bo' },
+    title: unnamedMemberCascade,
+  },
+]
+
+async function expectAssignmentHistoryPage(page: Page, testInfo: TestInfo) {
+  const companionReads: string[] = []
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (path.startsWith('/v1/') && path.includes('/companions')) companionReads.push(path)
+  })
+  await page.route('**/v1/me**', (route) =>
+    route.fulfill({ json: callerIdentity({ id: 'usr_ada', role: 'contributor' }, route.request()) }),
+  )
+  await page.route('**/v1/workspaces/demo/members**', (route) =>
+    route.fulfill({ json: assignmentMembers.filter((member) => member.user_id === 'usr_ada') }),
+  )
+  await page.route('**/v1/tasks/assignment-history/activity*', async (route) => {
+    const item = activity('assignment-history', false)
+    item.task.assignee = { companion_id: 'cmp_echo', name: 'Echo live name' }
+    item.events = [
+      ...item.events,
+      ...assignmentHistory.map((entry, index) => ({
+        id: 950 + index,
+        task_id: 'assignment-history',
+        kind: entry.kind,
+        actor_id: 'usr_ada',
+        actor_role: 'human' as const,
+        payload: entry.payload,
+        at: `2026-07-15T13:0${index}:00Z`,
+      })),
+    ]
+    await route.fulfill({ json: item })
+  })
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 900 })
+    for (const load of ['open', 'reload']) {
+      if (load === 'open') await page.goto('/w/demo/tasks/assignment-history/full')
+      else await page.reload()
+      const entries = page.getByLabel('Execution event timeline').locator('li')
+      for (const entry of assignmentHistory) {
+        const row = entries.filter({ hasText: entry.title })
+        await expect(row, `${entry.title} at ${width} px after ${load}`).toHaveCount(1)
+        if (entry.detail) await expect(row).toContainText(entry.detail)
+      }
+      await expect(entries.filter({ hasText: 'Echo live name' })).toHaveCount(0)
+      await expect(page.getByLabel('Execution event timeline')).not.toContainText('cmp_echo')
+    }
+    await attachVisualCheck(
+      page,
+      testInfo,
+      page.getByLabel('Execution event timeline'),
+      `assignment-timeline-${width}.png`,
+    )
+  }
+  expect(companionReads).toEqual([])
+}
+
+test('the timeline titles merge failures and assignment changes from their events', async ({ page }, testInfo) => {
+  // The assignment history loads four times and is captured at two widths.
+  test.setTimeout(90_000)
+  expectAssignmentWordings()
   await page.route('**/v1/tasks/forge-failure/activity*', (route) => route.fulfill({ json: mergeFailureItem() }))
   await page.goto('/w/demo/tasks/forge-failure/full')
   const entries = page.getByLabel('Execution event timeline').locator('li')
@@ -4283,6 +4666,7 @@ test('the timeline titles an unconfirmed merge apart from a refused merge', asyn
   await expect(entries.filter({ hasText: 'Conveyor could not confirm the merge' })).toHaveCount(2)
   // The forge_merge_failed event of the shared fixture keeps the refusal title.
   await expect(entries.filter({ hasText: 'Merge needs operator action' })).toHaveCount(3)
+  await expectAssignmentHistoryPage(page, testInfo)
 })
 
 // The checkpoint shape of task 261015-3721c6: seven citations across four
@@ -4810,16 +5194,30 @@ const assignmentMembers = [
   },
 ]
 
+// The assignable Companion connections the server lists for set_assignee, by
+// name (component-companions, Public surfaces).
+const assignableConnections = [{ id: 'cmp_relay', name: 'Release relay' }]
+
+type AssignmentState = {
+  assignee?: TaskAssignee
+  events: TaskEventFixture[]
+  // Every PUT body, in order.
+  puts: Record<string, unknown>[]
+  assignableReads: number
+  // The answer to every assignable read until the test changes it.
+  assignable: { status: number; json: unknown }
+}
+
 /**
  * Mount task detail with the reads the assignment control depends on, holding
  * the assignee server-side so a set or clear comes back through the projection
  * rather than from browser state.
  *
- * `operator` decides only the role the server reports for the caller, which is
- * the real discriminator: the surface asks who it is rather than guessing.
+ * The caller's capabilities come from the server's identity read, which is the
+ * real discriminator: the surface asks what the caller may do rather than
+ * guessing. A later call replaces the identity for a fresh page.
  */
-async function routeAssignment(page: Page, options: { operator: boolean }) {
-  const state: { assignee?: (typeof assignmentMembers)[number]; events: TaskEventFixture[] } = { events: [] }
+async function routeAssignment(page: Page, state: AssignmentState, identity: { capabilities?: string[] } = {}) {
   // The app shell reconciles the stored selection against this enumeration, and
   // the membership reads are workspace-scoped, so the selection has to survive.
   await page.route('**/v1/workspaces', (route) => route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] }))
@@ -4830,24 +5228,39 @@ async function routeAssignment(page: Page, options: { operator: boolean }) {
           id: 'usr_ada',
           email: 'ada@example.test',
           display_name: 'Ada Owner',
-          role: options.operator ? 'operator' : 'contributor',
+          role: 'operator',
+          capabilities: identity.capabilities,
         },
         route.request(),
       ),
     }),
   )
   await page.route('**/v1/workspaces/demo/members**', (route) => route.fulfill({ json: assignmentMembers }))
+  await page.route('**/v1/workspaces/demo/companions/assignable**', async (route) => {
+    state.assignableReads++
+    await route.fulfill({ status: state.assignable.status, json: state.assignable.json })
+  })
   await page.route('**/v1/tasks/assignable/assignee**', async (route) => {
-    const body = JSON.parse(route.request().postData() ?? '{}') as { assignee_user_id?: string }
-    const userID = (body.assignee_user_id ?? '').trim()
-    state.assignee = assignmentMembers.find((member) => member.user_id === userID)
+    const body = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>
+    state.puts.push(body)
+    const userID = typeof body.assignee_user_id === 'string' ? body.assignee_user_id.trim() : ''
+    const companionID = typeof body.assignee_companion_id === 'string' ? body.assignee_companion_id.trim() : ''
+    const connection = assignableConnections.find((entry) => entry.id === companionID)
+    const member = assignmentMembers.find((entry) => entry.user_id === userID)
+    state.assignee = connection
+      ? { companion_id: connection.id, name: connection.name }
+      : member
+        ? { user_id: member.user_id, email: member.email, display_name: member.display_name }
+        : undefined
     state.events.push({
       id: 900 + state.events.length,
       task_id: 'assignable',
       kind: state.assignee ? 'task.assignee.set' : 'task.assignee.cleared',
       actor_id: 'usr_ada',
       actor_role: 'human',
-      payload: { assignee_user_id: userID },
+      payload: connection
+        ? { assignee_companion_id: connection.id, assignee_companion_name: connection.name }
+        : { assignee_user_id: userID },
       at: '2026-07-15T13:00:00Z',
     })
     await route.fulfill({ json: {} })
@@ -4855,12 +5268,6 @@ async function routeAssignment(page: Page, options: { operator: boolean }) {
   await page.route('**/v1/tasks/assignable/activity**', async (route) => {
     const item = activity('assignable', false)
     item.task.assignee = state.assignee
-      ? {
-          user_id: state.assignee.user_id,
-          email: state.assignee.email,
-          display_name: state.assignee.display_name,
-        }
-      : undefined
     item.events = [...item.events, ...state.events]
     await route.fulfill({ json: item })
   })
@@ -4876,37 +5283,176 @@ type TaskEventFixture = {
   at: string
 }
 
-// req-task-lifecycle-and-queue AC-2.4/AC-2.5: an operator routes the task by
-// picking a workspace co-member, and the audited outcome reads back in the
-// timeline like every other operator act. Assignment constrains who may claim
-// it and nothing else (AC-2.3, AC-2.7; DEC-125(4)).
-test('an operator assigns a task from the member picker and the timeline records it', async ({ page }) => {
-  await routeAssignment(page, { operator: true })
+const connectionChip = 'Assigned to Release relay (Companion connection)'
 
+// req-task-lifecycle-and-queue AC-2.4/AC-2.5 and DEC-173(4): an operator
+// assigns the task to a workspace co-member or to an assignable Companion
+// connection, and the audited outcome reads back in the chip and the timeline.
+// Assignment constrains who may claim it and nothing else (AC-2.3, AC-2.7).
+// The steps follow the task's state table: unassigned, a member, a connection,
+// a failed connections read, and a caller without set_assignee
+// (component-web-task-surfaces invariant 36).
+test('an operator assigns a task to a member or a Companion connection and the chip and timeline follow', async ({
+  page,
+}, testInfo) => {
+  // Five identity and read scenarios and four images run in one smoke test.
+  test.setTimeout(120_000)
+  const state: AssignmentState = {
+    events: [],
+    puts: [],
+    assignableReads: 0,
+    assignable: { status: 200, json: { companions: [] } },
+  }
+  await routeAssignment(page, state)
+  const actions = page.getByRole('button', { name: 'Task actions' })
+  const picker = page.getByRole('listbox', { name: 'Assignee' })
+  const openPicker = async (label: 'Assign' | 'Reassign') => {
+    await actions.click()
+    await page.getByRole('menuitem', { name: label, exact: true }).click()
+    await expect(picker).toBeVisible()
+  }
+  const closePicker = async () => {
+    await page.keyboard.press('Escape')
+    await expect(picker).toHaveCount(0)
+  }
+  const optionNames = (names: string[]) => expect(picker.getByRole('option')).toHaveText(names)
+  const selected = (names: string[]) =>
+    expect(picker.getByRole('option', { selected: true })).toHaveText(names.length ? names : [])
+
+  // Unassigned: no chip. An empty connection list shows no connection group.
   await page.goto('/w/demo/tasks/assignable/full')
-  await page.getByRole('button', { name: 'Task actions' }).click()
+  await actions.click()
   await expect(page.getByRole('menuitem', { name: 'Assign', exact: true })).toBeVisible()
-  // Nothing claims the task yet, so no chip stands in for an assignment.
   await expect(page.getByTitle(/^Assigned to/)).toHaveCount(0)
-
   await page.getByRole('menuitem', { name: 'Assign', exact: true }).click()
-  const picker = page.getByRole('listbox', { name: 'Workspace members' })
-  await expect(picker.getByRole('option', { name: 'Ada Owner' })).toBeVisible()
+  await expect.poll(() => state.assignableReads).toBeGreaterThan(0)
+  await optionNames(['Ada Owner', 'Bo Member'])
+  await expect(picker.getByRole('group', { name: 'Workspace members' })).toBeVisible()
+  await expect(picker.getByRole('group', { name: 'Companion connections' })).toHaveCount(0)
+  await closePicker()
+  // Each open reads again. The members come first, then the connections.
+  const readsAtClose = state.assignableReads
+  state.assignable = { status: 200, json: { companions: assignableConnections } }
+  await openPicker('Assign')
+  await expect.poll(() => state.assignableReads).toBeGreaterThan(readsAtClose)
+  await optionNames(['Ada Owner', 'Bo Member', 'Release relay (Companion connection)'])
+  await expect(
+    picker.getByRole('group', { name: 'Companion connections' }).getByRole('option', { name: /Release relay/ }),
+  ).toBeVisible()
+  await selected([])
+
+  // Assigned to a member: the member is checked on the next open.
   await picker.getByRole('option', { name: 'Bo Member' }).click()
-
-  // The header fact and the control both follow the server's answer.
   await expect(page.getByTitle('Assigned to Bo Member — bo@example.test · usr_bo')).toBeVisible()
-  await page.getByRole('button', { name: 'Task actions' }).click()
-  await expect(page.getByRole('menuitem', { name: 'Reassign', exact: true })).toBeVisible()
+  expect(state.puts).toEqual([{ assignee_user_id: 'usr_bo' }])
   await expect(page.getByRole('region', { name: 'Activity' })).toContainText('Assigned to Bo Member')
+  await openPicker('Reassign')
+  await optionNames(['Ada Owner', 'Bo Member', 'Release relay (Companion connection)'])
+  await selected(['Bo Member'])
+  await expect(picker.getByRole('option', { name: 'Bo Member' }).locator('svg')).toHaveCount(1)
 
-  // Clearing restores the unassigned presentation rather than leaving a blank.
-  await page.getByRole('menuitem', { name: 'Reassign', exact: true }).click()
-  await page.getByRole('button', { name: 'Clear assignee' }).click()
-  await page.getByRole('button', { name: 'Task actions' }).click()
+  // Assigned to a connection: one PUT names the connection alone, and the
+  // chip and the timeline show its name with the Companion mark.
+  await picker.getByRole('option', { name: 'Release relay (Companion connection)' }).click()
+  const chip = page.getByRole('button', { name: connectionChip })
+  await expect(chip).toBeVisible()
+  await expect(chip).toHaveText('Release relay (Companion connection)')
+  await expect(chip).toHaveAttribute('title', connectionChip)
+  expect(state.puts).toEqual([{ assignee_user_id: 'usr_bo' }, { assignee_companion_id: 'cmp_relay' }])
+  await expect(page.getByRole('region', { name: 'Activity' })).toContainText(connectionChip)
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 900 })
+    await openPicker('Reassign')
+    await selected(['Release relay (Companion connection)'])
+    await expect(chip).toBeVisible()
+    await attachVisualCheck(page, testInfo, page, `assignee-control-open-${width}.png`)
+    await closePicker()
+  }
+
+  // The connections read fails: no earlier connection stays on screen, the
+  // members stay usable, and the chip does not change.
+  state.assignable = { status: 500, json: { error: 'internal error' } }
+  for (const width of [375, 1280]) {
+    await page.setViewportSize({ width, height: 900 })
+    await openPicker('Reassign')
+    await expect(
+      page.getByRole('status').filter({ hasText: 'Conveyor could not load Companion connections.' }),
+    ).toBeVisible()
+    await optionNames(['Ada Owner', 'Bo Member'])
+    await expect(picker.getByRole('group', { name: 'Companion connections' })).toHaveCount(0)
+    await expect(chip).toBeVisible()
+    await attachVisualCheck(page, testInfo, page, `assignee-control-failed-${width}.png`)
+    await closePicker()
+  }
+  await openPicker('Reassign')
+  await expect(page.getByText('Conveyor could not load Companion connections.')).toBeVisible()
+  await picker.getByRole('option', { name: 'Bo Member' }).click()
+  await expect(page.getByTitle('Assigned to Bo Member — bo@example.test · usr_bo')).toBeVisible()
+  expect(state.puts.at(-1)).toEqual({ assignee_user_id: 'usr_bo' })
+
+  // Clearing sends an empty member ID and restores the unassigned header.
+  await openPicker('Reassign')
+  await page.getByRole('button', { name: 'Unassigned' }).click()
+  await actions.click()
   await expect(page.getByRole('menuitem', { name: 'Assign', exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
   await expect(page.getByTitle(/^Assigned to/)).toHaveCount(0)
+  expect(state.puts.at(-1)).toEqual({ assignee_user_id: '' })
+  expect(state.puts).toHaveLength(4)
   await expect(page.getByRole('region', { name: 'Activity' })).toContainText('Assignee cleared')
+
+  // A caller without set_assignee gets no control and makes no connections
+  // read, and still sees the connection chip. The caller holds operate_gates,
+  // so the action menu is there without the assignment item.
+  state.assignee = { companion_id: 'cmp_relay', name: 'Release relay' }
+  const readsBefore = state.assignableReads
+  await routeAssignment(page, state, {
+    capabilities: ['view_workspace', 'claim_work', 'request_changes', 'operate_gates'],
+  })
+  await page.goto('/w/demo/tasks/assignable/full')
+  await expect(chip).toBeVisible()
+  await actions.click()
+  await expect(page.getByRole('menuitem', { name: 'Link dependency' })).toBeVisible()
+  await expect(page.getByRole('menuitem', { name: /^(Assign|Reassign)$/ })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  expect(state.assignableReads).toBe(readsBefore)
+
+  // Request changes at the merge gate: a task assigned to a connection matches
+  // no person, not even its owner, so only set_assignee admits the caller. A
+  // task assigned to the caller as a member still admits them.
+  const gateCases: Array<{ name: string; assignee: TaskAssignee; capabilities: string[]; allowed: boolean }> = [
+    {
+      name: 'the caller as the member assignee',
+      assignee: { user_id: 'usr_ada', display_name: 'Ada Owner' },
+      capabilities: ['view_workspace', 'request_changes'],
+      allowed: true,
+    },
+    {
+      name: 'a connection assignee without set_assignee',
+      assignee: { companion_id: 'cmp_relay', name: 'Owned relay' },
+      capabilities: ['view_workspace', 'request_changes'],
+      allowed: false,
+    },
+    {
+      name: 'a connection assignee with set_assignee',
+      assignee: { companion_id: 'cmp_relay', name: 'Owned relay' },
+      capabilities: ['view_workspace', 'request_changes', 'set_assignee'],
+      allowed: true,
+    },
+  ]
+  for (const gateCase of gateCases) {
+    await routeAssignment(page, state, { capabilities: gateCase.capabilities })
+    await page.route('**/v1/tasks/merge-request-changes/activity**', async (route) => {
+      const item = activity('merge-request-changes', false)
+      item.task.assignee = gateCase.assignee
+      await route.fulfill({ json: item })
+    })
+    await page.goto('/w/demo/tasks/merge-request-changes/full')
+    await expect(page.getByRole('region', { name: 'Activity' }), gateCase.name).toBeVisible()
+    await expect(page.getByTitle(/^Assigned to/).first(), gateCase.name).toBeVisible()
+    const gate = page.getByRole('region', { name: 'Human gate' }).getByRole('button', { name: 'Request changes' })
+    await expect(gate, gateCase.name).toHaveCount(gateCase.allowed ? 1 : 0)
+  }
 })
 
 // ---- Review seat minimum (feature-review-seat-minimum RS-7, RS-3) ----------
