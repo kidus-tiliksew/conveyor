@@ -230,9 +230,10 @@ func (t Task) TaskCrateID() string {
 //
 // CompanionStages and CompanionUnavailable are live read facts of an assigned
 // connection that no JSON surface carries: the connection's allowed_stages,
-// and whether component-companions invariant 3 or a missing claim_work refuses
-// it now (component-companions invariants 2, 3, and 10). They are copies,
-// never aliases into a connection record.
+// and, when component-companions invariant 3 or a missing claim_work refuses
+// it now, the reason (empty while it is available; component-companions
+// invariants 2, 3, and 10). They are copies, never aliases into a connection
+// record.
 type TaskAssignee struct {
 	UserID               string   `json:"user_id,omitempty"`
 	Email                string   `json:"email,omitempty"`
@@ -240,7 +241,7 @@ type TaskAssignee struct {
 	CompanionID          string   `json:"companion_id,omitempty"`
 	Name                 string   `json:"name,omitempty"`
 	CompanionStages      []string `json:"-"`
-	CompanionUnavailable bool     `json:"-"`
+	CompanionUnavailable string   `json:"-"`
 }
 
 // IsCompanion reports whether the assignee is a Companion connection.

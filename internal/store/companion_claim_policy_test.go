@@ -118,7 +118,7 @@ func TestCompanionClaimRefusalTable(t *testing.T) {
 // every member, its owner included, only at a stage in its allowed_stages.
 func TestMemberClaimRefusalTable(t *testing.T) {
 	connection := &core.TaskAssignee{CompanionID: "cmp_1", Name: "bot", CompanionStages: []string{"implement", "plan"}}
-	unavailable := &core.TaskAssignee{CompanionID: "cmp_1", CompanionStages: []string{"implement"}, CompanionUnavailable: true}
+	unavailable := &core.TaskAssignee{CompanionID: "cmp_1", CompanionStages: []string{"implement"}, CompanionUnavailable: CompanionUnavailableOwner}
 	for _, c := range []struct {
 		name     string
 		assignee *core.TaskAssignee
@@ -215,11 +215,11 @@ func TestAssigneeTargetAndPayload(t *testing.T) {
 	stages := []string{"implement"}
 	CompanionAssigneeFacts(assignee, CompanionConnection{ID: "cmp_1", Name: "bot", AllowedStages: stages, Capabilities: []core.Capability{core.CapabilityClaimWork}}, true, false)
 	stages[0] = "review"
-	if assignee.Name != "bot" || assignee.CompanionStages[0] != "implement" || !assignee.CompanionUnavailable {
+	if assignee.Name != "bot" || assignee.CompanionStages[0] != "implement" || assignee.CompanionUnavailable != CompanionUnavailableOwner {
 		t.Fatalf("facts = %+v", assignee)
 	}
 	CompanionAssigneeFacts(assignee, CompanionConnection{}, false, true)
-	if assignee.CompanionID != "cmp_1" || !assignee.CompanionUnavailable {
+	if assignee.CompanionID != "cmp_1" || assignee.CompanionUnavailable != CompanionUnavailableMissing {
 		t.Fatalf("missing connection facts = %+v", assignee)
 	}
 }
@@ -234,7 +234,7 @@ func TestTaskAssigneeJSONArms(t *testing.T) {
 		want     string
 	}{
 		{core.TaskAssignee{UserID: "usr_a", Email: "a@example.test", DisplayName: "A"}, `{"user_id":"usr_a","email":"a@example.test","display_name":"A"}`},
-		{core.TaskAssignee{CompanionID: "cmp_1", Name: "bot", CompanionStages: []string{"implement"}, CompanionUnavailable: true}, `{"companion_id":"cmp_1","name":"bot"}`},
+		{core.TaskAssignee{CompanionID: "cmp_1", Name: "bot", CompanionStages: []string{"implement"}, CompanionUnavailable: CompanionUnavailableRevoked}, `{"companion_id":"cmp_1","name":"bot"}`},
 	} {
 		raw, err := json.Marshal(c.assignee)
 		if err != nil || string(raw) != c.want {

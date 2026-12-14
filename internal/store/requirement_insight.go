@@ -250,10 +250,7 @@ func (m *memory) ReadRequirementInsightInputs(ctx context.Context, requirementID
 	for _, attachment := range serving {
 		task := m.tasks[attachment.TaskID]
 		task.Dependencies, task.BlockingTaskIDs, task.Children = nil, nil, nil
-		if task.Assignee != nil {
-			assignee := *task.Assignee
-			task.Assignee = &assignee
-		}
+		task.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
 		tasks[task.ID] = task
 		for dependency := range m.dependencies[task.ID] {
 			dependencies[task.ID] = append(dependencies[task.ID], dependency)

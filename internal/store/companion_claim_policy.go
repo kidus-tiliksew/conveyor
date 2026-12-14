@@ -325,13 +325,32 @@ func CompanionAssigneeFacts(assignee *core.TaskAssignee, connection CompanionCon
 		return
 	}
 	if !found {
-		assignee.Name, assignee.CompanionStages, assignee.CompanionUnavailable = "", nil, true
+		assignee.Name, assignee.CompanionStages, assignee.CompanionUnavailable = "", nil, CompanionUnavailableMissing
 		return
 	}
 	assignee.Name = connection.Name
 	assignee.CompanionStages = append([]string(nil), connection.AllowedStages...)
-	assignee.CompanionUnavailable = !connection.Active() || !ownerEligible || !slices.Contains(connection.Capabilities, core.CapabilityClaimWork)
+	switch {
+	case !connection.Active():
+		assignee.CompanionUnavailable = CompanionUnavailableRevoked
+	case !slices.Contains(connection.Capabilities, core.CapabilityClaimWork):
+		assignee.CompanionUnavailable = CompanionUnavailableNoClaimWork
+	case !ownerEligible:
+		assignee.CompanionUnavailable = CompanionUnavailableOwner
+	default:
+		assignee.CompanionUnavailable = ""
+	}
 }
+
+// Reasons an assigned connection cannot claim now, held in
+// core.TaskAssignee.CompanionUnavailable (component-companions invariants 3
+// and 10).
+const (
+	CompanionUnavailableMissing     = "the assigned companion connection no longer exists"
+	CompanionUnavailableRevoked     = "the assigned companion connection is revoked"
+	CompanionUnavailableNoClaimWork = "the assigned companion connection does not hold claim_work"
+	CompanionUnavailableOwner       = "the assigned companion connection's owner is not an active operator of the workspace"
+)
 
 // AssignmentEventPayload is the payload of a task.assignee.set or
 // task.assignee.cleared event a command appends. A member set carries only
@@ -347,4 +366,59 @@ func AssignmentEventPayload(target *core.TaskAssignee, companionName string) (st
 	default:
 		return "task.assignee.set", map[string]any{"assignee_user_id": target.UserID}
 	}
+}
+
+// AssigneeRow is one task's assignee as a backend's read of the task row and
+// its joined member or connection columns returns it. The member arm is set
+// when MemberFound; the connection arm when CompanionID is not empty.
+type AssigneeRow struct {
+	UserID      string
+	MemberFound bool
+	Email       string
+	DisplayName string
+
+	CompanionID    string
+	CompanionFound bool
+	Name           string
+	Capabilities   []byte
+	AllowedStages  []byte
+	Revoked        bool
+	OwnerStatus    string
+	OwnerRole      string
+	OwnerBound     bool
+}
+
+// Assignee decodes the row into the task's assignee. A member whose binding
+// is gone reads as no assignee, as every backend read did before
+// connections. A connection keeps its ID even when its row is gone, so a
+// reservation never turns into an unassigned task; it then reads as
+// unavailable. A stored list that does not decode is an error, and the read
+// returns no partial result.
+func (r AssigneeRow) Assignee() (*core.TaskAssignee, error) {
+	if r.CompanionID != "" {
+		assignee := &core.TaskAssignee{CompanionID: r.CompanionID}
+		if !r.CompanionFound {
+			CompanionAssigneeFacts(assignee, CompanionConnection{}, false, false)
+			return assignee, nil
+		}
+		capabilities, err := DecodeCompanionList(r.Capabilities, CompanionCapabilityAdmitted)
+		if err != nil {
+			return nil, fmt.Errorf("decode companion connection %s capabilities: %w", r.CompanionID, err)
+		}
+		stages, err := DecodeCompanionList(r.AllowedStages, CompanionStageAdmitted)
+		if err != nil {
+			return nil, fmt.Errorf("decode companion connection %s allowed stages: %w", r.CompanionID, err)
+		}
+		connection := CompanionConnection{ID: r.CompanionID, Name: r.Name, Capabilities: capabilities, AllowedStages: stages}
+		if r.Revoked {
+			revoked := time.Time{}
+			connection.RevokedAt = &revoked
+		}
+		CompanionAssigneeFacts(assignee, connection, true, CompanionOwnerEligible(r.OwnerStatus, core.WorkspaceRole(r.OwnerRole), r.OwnerBound))
+		return assignee, nil
+	}
+	if r.UserID == "" || !r.MemberFound {
+		return nil, nil
+	}
+	return &core.TaskAssignee{UserID: r.UserID, Email: r.Email, DisplayName: r.DisplayName}, nil
 }

@@ -1084,32 +1084,21 @@ func hydrateWorkOrderAssigneesWith(ctx context.Context, q rowsQuerier, orders []
 		return nil
 	}
 	taskIDs := make([]string, 0, len(orders))
-	byTask := make(map[string][]int, len(orders))
+	seen := make(map[string]bool, len(orders))
 	for i := range orders {
-		if _, ok := byTask[orders[i].TaskID]; !ok {
+		if !seen[orders[i].TaskID] {
+			seen[orders[i].TaskID] = true
 			taskIDs = append(taskIDs, orders[i].TaskID)
 		}
-		byTask[orders[i].TaskID] = append(byTask[orders[i].TaskID], i)
 	}
-	rows, err := q.Query(ctx, `SELECT t.id,u.id,u.email,u.display_name FROM tasks t
-		JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
-		JOIN users u ON u.id=b.user_id WHERE t.workspace_id=$1 AND t.id=ANY($2::text[])`, workspace(ctx), taskIDs)
+	assignees, err := readTaskAssignees(ctx, q, workspace(ctx), taskIDs)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var taskID string
-		var assignee core.TaskAssignee
-		if err = rows.Scan(&taskID, &assignee.UserID, &assignee.Email, &assignee.DisplayName); err != nil {
-			return err
-		}
-		for _, index := range byTask[taskID] {
-			copy := assignee
-			orders[index].Assignee = &copy
-		}
+	for i := range orders {
+		orders[i].Assignee = assignees[orders[i].TaskID].Clone()
 	}
-	return rows.Err()
+	return nil
 }
 
 func (s *Store) ListCheckpointContextCandidates(ctx context.Context, requirementID string) ([]store.CheckpointContextCandidate, error) {

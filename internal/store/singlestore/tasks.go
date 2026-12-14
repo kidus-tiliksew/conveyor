@@ -545,7 +545,11 @@ func (s *Store) hydrateTaskRelations(ctx context.Context, t *core.Task) error {
 	if err != nil {
 		return err
 	}
-	if t.Assignee != nil {
+	if t.Assignee.IsCompanion() {
+		if err = hydrateCompanionAssignees(ctx, s.db, []*core.Task{t}); err != nil {
+			return err
+		}
+	} else if t.Assignee != nil {
 		err = documentRow(ctx, s.db, `SELECT u.email,u.display_name FROM users u JOIN workspace_role_bindings b ON b.user_id=u.id WHERE b.workspace_id=? AND u.id=?`, documentWorkspace(ctx), t.Assignee.UserID).Scan(&t.Assignee.Email, &t.Assignee.DisplayName)
 		if errors.Is(err, sql.ErrNoRows) {
 			t.Assignee = nil
@@ -606,7 +610,7 @@ func (s *Store) hydrateTaskRelationsBatch(ctx context.Context, tasks []core.Task
 	for i := range tasks {
 		ids[i] = tasks[i].ID
 		byID[tasks[i].ID] = &tasks[i]
-		if a := tasks[i].Assignee; a != nil && !seenAssignee[a.UserID] {
+		if a := tasks[i].Assignee; a != nil && !a.IsCompanion() && !seenAssignee[a.UserID] {
 			seenAssignee[a.UserID] = true
 			assignees = append(assignees, a.UserID)
 		}
@@ -718,14 +722,74 @@ func (s *Store) hydrateTaskRelationsBatch(ctx context.Context, tasks []core.Task
 	if err != nil {
 		return err
 	}
+	companions := make([]*core.Task, 0)
 	for i := range tasks {
-		if a := tasks[i].Assignee; a != nil {
+		if a := tasks[i].Assignee; a.IsCompanion() {
+			companions = append(companions, &tasks[i])
+		} else if a != nil {
 			p, ok := profiles[a.UserID]
 			if !ok {
 				tasks[i].Assignee = nil
 				continue
 			}
 			a.Email, a.DisplayName = p.email, p.displayName
+		}
+	}
+	return hydrateCompanionAssignees(ctx, s.db, companions)
+}
+
+// hydrateCompanionAssignees gives each listed task that is assigned to a
+// Companion connection the connection's current name and live read facts:
+// its allowed stages, and whether revocation, a missing claim_work, or an
+// owner who is not an active operator makes it unavailable
+// (component-task-lifecycle invariant 26; component-companions invariants 2,
+// 3, and 10). It reads the distinct connections with one workspace-scoped
+// read per hydrationChunk IDs. A connection whose row is gone keeps its ID
+// and reads as unavailable. A query, scan, decode, or iteration error returns
+// the error and leaves no partial result.
+func hydrateCompanionAssignees(ctx context.Context, db s2log.Executor, tasks []*core.Task) error {
+	ids := []string{}
+	seen := map[string]bool{}
+	for _, task := range tasks {
+		if a := task.Assignee; a.IsCompanion() && !seen[a.CompanionID] {
+			seen[a.CompanionID] = true
+			ids = append(ids, a.CompanionID)
+		}
+	}
+	found := make(map[string]*core.TaskAssignee, len(ids))
+	err := eachIDChunk(ids, func(marks string, args []any) error {
+		rows, err := documentRows(ctx, db, `SELECT c.id,c.name,c.capabilities,c.allowed_stages,c.revoked_at IS NOT NULL,COALESCE(u.status,''),COALESCE(b.role,''),b.user_id IS NOT NULL
+FROM companion_connections c LEFT JOIN users u ON u.id=c.owner_user_id
+LEFT JOIN workspace_role_bindings b ON b.workspace_id=c.workspace_id AND b.user_id=c.owner_user_id
+WHERE c.workspace_id=? AND c.id IN (`+marks+`)`, append([]any{documentWorkspace(ctx)}, args...)...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			row := store.AssigneeRow{CompanionFound: true}
+			if err = rows.Scan(&row.CompanionID, &row.Name, &row.Capabilities, &row.AllowedStages, &row.Revoked, &row.OwnerStatus, &row.OwnerRole, &row.OwnerBound); err != nil {
+				rows.Close()
+				return err
+			}
+			assignee, decodeErr := row.Assignee()
+			if decodeErr != nil {
+				rows.Close()
+				return decodeErr
+			}
+			found[row.CompanionID] = assignee
+		}
+		return closeRows(rows)
+	})
+	if err != nil {
+		return err
+	}
+	for _, task := range tasks {
+		if a := task.Assignee; a.IsCompanion() {
+			if live, ok := found[a.CompanionID]; ok {
+				task.Assignee = live.Clone()
+			} else {
+				store.CompanionAssigneeFacts(a, store.CompanionConnection{}, false, false)
+			}
 		}
 	}
 	return nil
@@ -991,10 +1055,10 @@ func (s *Store) taskPredicate(ctx context.Context, f store.TaskFilter) (string, 
 		q += " AND NOT EXISTS (SELECT 1 FROM tasks child WHERE child.workspace_id=tasks.workspace_id AND child.parent_task_id=tasks.id)"
 	}
 	if f.Assignee == "unassigned" {
-		q += " AND assignee_user_id IS NULL"
+		q += " AND assignee_user_id IS NULL AND assignee_companion_id IS NULL"
 	} else if f.Assignee != "" {
-		q += " AND assignee_user_id=?"
-		args = append(args, f.Assignee)
+		q += " AND (assignee_user_id=? OR assignee_companion_id=?)"
+		args = append(args, f.Assignee, f.Assignee)
 	}
 	if f.Query != "" {
 		q += " AND (LOCATE(LOWER(?),LOWER(title))>0 OR LOCATE(LOWER(?),LOWER(id))>0 OR LOCATE(LOWER(?),LOWER(source))>0 OR LOCATE(LOWER(?),LOWER(branch))>0)"

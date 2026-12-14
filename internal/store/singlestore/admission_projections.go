@@ -156,9 +156,18 @@ func (s *Store) ListCallerAttentionTaskPage(ctx context.Context, q store.CallerA
 	if err := q.Validate(); err != nil {
 		return store.TaskPage{}, err
 	}
-	tasks, err := s.ListTasksFiltered(ctx, store.TaskFilter{Assignee: q.UserID})
+	filtered, err := s.ListTasksFiltered(ctx, store.TaskFilter{Assignee: q.UserID})
 	if err != nil {
 		return store.TaskPage{}, err
+	}
+	// The caller's own member arm only: the filter also matches a
+	// connection ID, and a person's attention never holds a connection's
+	// assignment, the caller's own connections included.
+	tasks := filtered[:0]
+	for _, t := range filtered {
+		if t.Assignee != nil && t.Assignee.UserID == q.UserID {
+			tasks = append(tasks, t)
+		}
 	}
 	items, err := s.ListPendingProposals(ctx)
 	if err != nil {

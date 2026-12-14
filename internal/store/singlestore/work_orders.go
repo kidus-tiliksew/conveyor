@@ -513,25 +513,45 @@ func (s *Store) hydrateWorkOrderAssignees(ctx context.Context, orders []core.Wor
 		}
 		byTask[orders[i].TaskID] = append(byTask[orders[i].TaskID], i)
 	}
-	return eachIDChunk(taskIDs, func(marks string, args []any) error {
-		rows, err := documentRows(ctx, s.db, `SELECT t.id,u.id,u.email,u.display_name FROM tasks t JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id JOIN users u ON u.id=b.user_id WHERE t.workspace_id=? AND t.id IN (`+marks+`)`, append([]any{documentWorkspace(ctx)}, args...)...)
+	assigned := []*core.Task{}
+	err := eachIDChunk(taskIDs, func(marks string, args []any) error {
+		rows, err := documentRows(ctx, s.db, `SELECT t.id,COALESCE(t.assignee_user_id,''),COALESCE(t.assignee_companion_id,''),u.id IS NOT NULL,COALESCE(u.email,''),COALESCE(u.display_name,'') FROM tasks t LEFT JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id LEFT JOIN users u ON u.id=b.user_id WHERE t.workspace_id=? AND t.id IN (`+marks+`) AND (t.assignee_user_id IS NOT NULL OR t.assignee_companion_id IS NOT NULL)`, append([]any{documentWorkspace(ctx)}, args...)...)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var taskID string
-			var a core.TaskAssignee
-			if err = rows.Scan(&taskID, &a.UserID, &a.Email, &a.DisplayName); err != nil {
+			var row store.AssigneeRow
+			if err = rows.Scan(&taskID, &row.UserID, &row.CompanionID, &row.MemberFound, &row.Email, &row.DisplayName); err != nil {
 				rows.Close()
 				return err
 			}
-			for _, i := range byTask[taskID] {
-				assignee := a
-				orders[i].Assignee = &assignee
+			// A member whose binding is gone reads as no assignee; a
+			// connection keeps its ID for the read below.
+			task := &core.Task{ID: taskID}
+			if row.CompanionID != "" {
+				task.Assignee = &core.TaskAssignee{CompanionID: row.CompanionID}
+			} else if row.MemberFound {
+				task.Assignee = &core.TaskAssignee{UserID: row.UserID, Email: row.Email, DisplayName: row.DisplayName}
+			}
+			if task.Assignee != nil {
+				assigned = append(assigned, task)
 			}
 		}
 		return closeRows(rows)
 	})
+	if err != nil {
+		return err
+	}
+	if err := hydrateCompanionAssignees(ctx, s.db, assigned); err != nil {
+		return err
+	}
+	for _, task := range assigned {
+		for _, i := range byTask[task.ID] {
+			orders[i].Assignee = task.Assignee.Clone()
+		}
+	}
+	return nil
 }
 func orderDefaults(o core.WorkOrder) core.WorkOrder {
 	if o.CreatedAt.IsZero() {

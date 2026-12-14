@@ -494,10 +494,7 @@ func (m *memory) ReadCrateInsightInputs(ctx context.Context, id string) (CrateIn
 		// next-action projection reads it.
 		member.Body = ""
 		member.Dependencies, member.BlockingTaskIDs, member.Children = nil, nil, nil
-		if member.Assignee != nil {
-			assignee := *member.Assignee
-			member.Assignee = &assignee
-		}
+		member.Assignee = m.hydrateAssigneeLocked(member.Workspace, member.Assignee)
 		if member.Crate != nil {
 			crateRef := *member.Crate
 			member.Crate = &crateRef

@@ -1024,7 +1024,30 @@ func (m *memory) attachSourcedTaskContextLocked(ctx context.Context, workspace, 
 	return appended, nil
 }
 
+// hydrateAssigneeLocked returns a fresh copy of a stored assignee. A
+// connection gains its current name and live read facts from the Companion
+// tables under m.mu, so a task, an order, and a claim judge one value
+// (component-companions invariants 2 and 10).
+func (m *memory) hydrateAssigneeLocked(workspace string, stored *core.TaskAssignee) *core.TaskAssignee {
+	assignee := stored.Clone()
+	if assignee.IsCompanion() {
+		state := CompanionClaimState{}
+		if m.companionAssigneeLocked != nil {
+			state = m.companionAssigneeLocked(workspace, assignee.CompanionID)
+		}
+		CompanionAssigneeFacts(assignee, state.Connection, state.Found, state.OwnerEligible)
+	}
+	return assignee
+}
+
+// taskAssigneeLocked is the hydrated assignee of a stored task.
+func (m *memory) taskAssigneeLocked(taskID string) *core.TaskAssignee {
+	task := m.tasks[taskID]
+	return m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
+}
+
 func (m *memory) hydrateTaskLocked(task core.Task) core.Task {
+	task.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
 	if task.Crate != nil {
 		crate := *task.Crate
 		task.Crate = &crate
@@ -1228,7 +1251,7 @@ func (m *memory) taskMatchesFilterLocked(task core.Task, filter TaskFilter) bool
 			if task.Assignee != nil {
 				return false
 			}
-		} else if task.Assignee == nil || task.Assignee.UserID != filter.Assignee {
+		} else if task.Assignee == nil || task.Assignee.AssigneeID() != filter.Assignee {
 			return false
 		}
 	}
@@ -1391,7 +1414,9 @@ func (m *memory) ListCallerAttentionTaskPage(ctx context.Context, query CallerAt
 	}
 	candidates := make([]core.Task, 0, len(tasks))
 	for _, task := range tasks {
-		if core.TaskTerminal(task.State) || core.BlueprintAnchor(task) {
+		// The caller's own member arm only: the filter also matches a
+		// connection ID (component-task-lifecycle invariant 26).
+		if core.TaskTerminal(task.State) || core.BlueprintAnchor(task) || task.Assignee == nil || task.Assignee.UserID != query.UserID {
 			continue
 		}
 		candidates = append(candidates, task)
@@ -1426,42 +1451,81 @@ func (m *memory) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskL
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, err
 	}
+	return m.setTaskAssignee(ctx, lease, id, assigneeUserID, "")
+}
+
+func (m *memory) setTaskAssignee(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return core.Task{}, err
+	}
 	if !lease.ValidForCommand(id, taskops.SetAssigneeCommand) {
 		return core.Task{}, fmt.Errorf("task assignment requires a valid taskops lease")
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	target, err := NormalizeAssigneeTarget(assigneeUserID, assigneeCompanionID)
+	if err != nil {
+		return core.Task{}, err
+	}
+	// The assignment takes the task's side-effect lock before m.mu, as a
+	// claim does, so an assignment and a claim of the task are serialized
+	// on one order (component-persistence invariant 7).
+	m.mu.RLock()
+	_, exists := m.tasks[id]
+	m.mu.RUnlock()
+	if !exists {
+		return core.Task{}, fmt.Errorf("task %s: %w", id, ErrNotFound)
+	}
+	workspace, _ := WorkspaceFromContext(ctx)
+	var result core.Task
+	err = m.withTaskSideEffectLock(ctx, workspace, id, func(locked context.Context) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		var assignErr error
+		result, assignErr = m.setTaskAssigneeLocked(locked, id, target)
+		return assignErr
+	})
+	return result, err
+}
+
+func (m *memory) setTaskAssigneeLocked(ctx context.Context, id string, target *core.TaskAssignee) (core.Task, error) {
 	task, ok := m.tasks[id]
 	if !ok {
 		return core.Task{}, fmt.Errorf("task %s: %w", id, ErrNotFound)
 	}
-	assigneeUserID = strings.TrimSpace(assigneeUserID)
-	if assigneeUserID != "" {
-		key := memoryScopedKey{workspace: task.Workspace, id: assigneeUserID}
+	companionName := ""
+	switch {
+	case target.IsCompanion():
+		// The connection is read and checked under the same hold that
+		// writes the assignment, so a revoke that committed first refuses
+		// it (component-companions invariant 10).
+		state := CompanionClaimState{}
+		if m.companionAssigneeLocked != nil {
+			state = m.companionAssigneeLocked(task.Workspace, target.CompanionID)
+		}
+		if err := CompanionAssigneeRefusal(state.Connection, state.Found, task.Workspace, target.CompanionID); err != nil {
+			return core.Task{}, err
+		}
+		companionName = state.Connection.Name
+	case target != nil:
+		key := memoryScopedKey{workspace: task.Workspace, id: target.UserID}
 		if !m.workspaceMembers[key] {
-			return core.Task{}, fmt.Errorf("assignee %s is not an active member of workspace %s: %w", assigneeUserID, task.Workspace, ErrAssigneeNotMember)
+			return core.Task{}, fmt.Errorf("assignee %s is not an active member of workspace %s: %w", target.UserID, task.Workspace, ErrAssigneeNotMember)
 		}
 		role := m.workspaceMemberRoles[key]
 		if role == "" {
 			role = core.WorkspaceRoleContributor
 		}
 		if !core.RoleAllows(role, core.CapabilityClaimWork) {
-			return core.Task{}, fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", assigneeUserID, role, core.CapabilityClaimWork, task.Workspace, ErrAssigneeLacksCapability)
+			return core.Task{}, fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", target.UserID, role, core.CapabilityClaimWork, task.Workspace, ErrAssigneeLacksCapability)
 		}
 	}
-	if (task.Assignee != nil && task.Assignee.UserID == assigneeUserID) || (task.Assignee == nil && assigneeUserID == "") {
-		return task, nil
+	if task.Assignee.SameIdentity(target) {
+		return m.hydrateTaskLocked(task), nil
 	}
-	kind := "task.assignee.set"
-	if assigneeUserID == "" {
-		task.Assignee = nil
-		kind = "task.assignee.cleared"
-	} else {
-		task.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
-	}
+	task.Assignee = target.Clone()
 	m.tasks[id] = task
-	m.appendEventLocked(ctx, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})})
-	return task, nil
+	kind, payload := AssignmentEventPayload(target, companionName)
+	m.appendEventLocked(ctx, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(payload)})
+	return m.hydrateTaskLocked(task), nil
 }
 
 func (m *memory) UpdateTaskClassification(ctx context.Context, id, class string) error {

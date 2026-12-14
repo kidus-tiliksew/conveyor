@@ -691,49 +691,79 @@ func (s *Store) hydrateTaskRelationsBatch(ctx context.Context, tasks []core.Task
 	return rows.Err()
 }
 
-func (s *Store) hydrateTaskAssignee(ctx context.Context, task *core.Task) error {
-	var assignee core.TaskAssignee
-	err := s.boundary.QueryRow(ctx, `SELECT u.id,u.email,u.display_name
-		FROM tasks t JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
-		JOIN users u ON u.id=b.user_id
-		WHERE t.workspace_id=$1 AND t.id=$2`, workspace(ctx), task.ID).
-		Scan(&assignee.UserID, &assignee.Email, &assignee.DisplayName)
-	if errors.Is(err, pgx.ErrNoRows) {
-		task.Assignee = nil
-		return nil
+// taskAssigneeSelect reads each listed task's assignee: a member joined to
+// its workspace binding and account, or a Companion connection joined by
+// workspace and ID, with its name, capabilities, allowed stages, revocation,
+// and its owner's account and binding. The connection join is independent
+// of the member join (component-task-lifecycle invariant 26;
+// component-companions invariants 2, 3, and 10).
+const taskAssigneeSelect = `SELECT t.id, COALESCE(t.assignee_user_id,''), u.id IS NOT NULL, COALESCE(u.email,''), COALESCE(u.display_name,''),
+	COALESCE(t.assignee_companion_id,''), c.id IS NOT NULL, COALESCE(c.name,''), c.capabilities, c.allowed_stages, c.revoked_at IS NOT NULL,
+	COALESCE(ou.status,''), COALESCE(ob.role,''), ob.user_id IS NOT NULL
+FROM tasks t
+LEFT JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
+LEFT JOIN users u ON u.id=b.user_id
+LEFT JOIN companion_connections c ON c.workspace_id=t.workspace_id AND c.id=t.assignee_companion_id
+LEFT JOIN users ou ON ou.id=c.owner_user_id
+LEFT JOIN workspace_role_bindings ob ON ob.workspace_id=c.workspace_id AND ob.user_id=c.owner_user_id
+WHERE t.workspace_id=$1 AND t.id=ANY($2::text[]) AND (t.assignee_user_id IS NOT NULL OR t.assignee_companion_id IS NOT NULL)`
+
+// readTaskAssignees returns the assignee of each listed task that has one.
+// A query, scan, decode, or iteration error returns no partial result.
+func readTaskAssignees(ctx context.Context, q rowsQuerier, workspaceID string, taskIDs []string) (map[string]*core.TaskAssignee, error) {
+	assignees := map[string]*core.TaskAssignee{}
+	if len(taskIDs) == 0 {
+		return assignees, nil
 	}
+	rows, err := q.Query(ctx, taskAssigneeSelect, workspaceID, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var taskID string
+		var row store.AssigneeRow
+		if err = rows.Scan(&taskID, &row.UserID, &row.MemberFound, &row.Email, &row.DisplayName,
+			&row.CompanionID, &row.CompanionFound, &row.Name, &row.Capabilities, &row.AllowedStages, &row.Revoked,
+			&row.OwnerStatus, &row.OwnerRole, &row.OwnerBound); err != nil {
+			return nil, err
+		}
+		assignee, decodeErr := row.Assignee()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if assignee != nil {
+			assignees[taskID] = assignee
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return assignees, nil
+}
+
+func (s *Store) hydrateTaskAssignee(ctx context.Context, task *core.Task) error {
+	assignees, err := readTaskAssignees(ctx, s.boundary, workspace(ctx), []string{task.ID})
 	if err != nil {
 		return err
 	}
-	task.Assignee = &assignee
+	task.Assignee = assignees[task.ID]
 	return nil
 }
 
 func (s *Store) hydrateTaskAssignees(ctx context.Context, tasks []core.Task) error {
 	ids := make([]string, len(tasks))
-	byID := make(map[string]*core.Task, len(tasks))
 	for i := range tasks {
 		ids[i] = tasks[i].ID
-		byID[tasks[i].ID] = &tasks[i]
 	}
-	rows, err := s.boundary.Query(ctx, `SELECT t.id,u.id,u.email,u.display_name
-		FROM tasks t JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
-		JOIN users u ON u.id=b.user_id WHERE t.workspace_id=$1 AND t.id=ANY($2::text[])`, workspace(ctx), ids)
+	assignees, err := readTaskAssignees(ctx, s.boundary, workspace(ctx), ids)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var taskID string
-		var assignee core.TaskAssignee
-		if err = rows.Scan(&taskID, &assignee.UserID, &assignee.Email, &assignee.DisplayName); err != nil {
-			return err
-		}
-		if task := byID[taskID]; task != nil {
-			task.Assignee = &assignee
-		}
+	for i := range tasks {
+		tasks[i].Assignee = assignees[tasks[i].ID]
 	}
-	return rows.Err()
+	return nil
 }
 
 func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
