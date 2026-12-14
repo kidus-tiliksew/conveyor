@@ -1901,67 +1901,244 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 		}
 	})
 
+	// editObservation is how long a claim, holding its connection read at
+	// the owner-read hook, watches for a concurrent edit of that connection
+	// to finish. A correct store makes the edit wait for the claim, so the
+	// window always runs out; it orders nothing and only detects an edit that
+	// committed while the claim held the read.
+	const editObservation = 300 * time.Millisecond
+	// watchedClaim claims order with claim under the owner-read hook. At the
+	// hook it records whether edit had already returned, then, when start is
+	// set, starts edit itself so the claim's read comes first, and watches
+	// for edit to return while the claim still holds its read. It returns
+	// the claim's result and the two observations once both acts finished.
+	watchedClaim := func(t *testing.T, what string, order core.WorkOrder, claim core.WorkOrderClaim, edit func() error, startFromHook bool) (core.WorkOrder, error, bool, bool) {
+		t.Helper()
+		editDone := make(chan struct{})
+		var editErr error
+		runEdit := func() { defer close(editDone); editErr = edit() }
+		var once sync.Once
+		var doneAtRead, doneDuringHold bool
+		hooked := store.WithCompanionClaimTestHook(ctx, func(stage string) error {
+			if stage != store.CompanionHookOwnerRead {
+				return nil
+			}
+			once.Do(func() {
+				select {
+				case <-editDone:
+					doneAtRead = true
+					return
+				default:
+				}
+				if startFromHook {
+					go runEdit()
+				}
+				select {
+				case <-editDone:
+					doneDuringHold = true
+				case <-time.After(editObservation):
+				}
+			})
+			return nil
+		})
+		var claimed core.WorkOrder
+		var claimErr error
+		if startFromHook {
+			finished := make(chan struct{})
+			go func() { defer close(finished); claimed, claimErr = ClaimWorkOrder(hooked, st, order.ID, claim) }()
+			select {
+			case <-finished:
+			case <-time.After(30 * time.Second):
+				t.Fatalf("%s: the claim did not finish", what)
+			}
+		} else {
+			raceBounded(t, what, func() { claimed, claimErr = ClaimWorkOrder(hooked, st, order.ID, claim) }, runEdit)
+		}
+		select {
+		case <-editDone:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s: the edit did not finish", what)
+		}
+		requireOK(t, editErr)
+		return claimed, claimErr, doneAtRead, doneDuringHold
+	}
+
 	t.Run("StageEditClaimRace", func(t *testing.T) {
 		// An edit of the assigned connection's allowed_stages races a claim
-		// of the task's implement order. The member's claim is refused while
-		// the connection still reserves implement and admitted once the edit
-		// removing it committed. The connection's own claim is admitted
-		// while it allows implement, and a renewal after the edit is then
-		// refused, or it is refused by the edit. Every outcome is one of
-		// these, and both acts finish.
-		for attempt := range 4 {
-			for _, caller := range []string{"member", "connection"} {
-				edited := f.create(t, fmt.Sprintf("Stage race %s %d", caller, attempt), store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
-				order := newAggregateOrder(t, f.Fixture)
-				assign(t, order.TaskID, "", edited.ID)
-				var claim core.WorkOrderClaim
-				if caller == "member" {
-					claim = memberClaim(memberA)
-				} else {
-					claim = connectionClaim(edited)
-				}
+		// of the task's implement order on every store, and both acts finish
+		// within the bound. The member's claim is refused while the
+		// connection still reserves implement and admitted once the edit
+		// removing it committed; the admission is itself the order evidence,
+		// because before the edit the connection reserves implement. The
+		// connection's own claim is admitted only from the stages it read
+		// before the edit, and then the edit waits for the claim: at the
+		// claim's eligibility read the edit has not returned, and it does not
+		// return while the claim holds that read. Otherwise the edit took
+		// effect first and the claim is refused by its stages. A forced order
+		// of each kind proves both serial outcomes.
+		removeImplement := func(connection store.IssuedCompanionConnection) func() error {
+			return func() error {
 				stages := []string{"review"}
-				var claimed core.WorkOrder
-				var claimErr, editErr error
-				raceBounded(t, fmt.Sprintf("attempt %d %s", attempt, caller), func() {
-					claimed, claimErr = ClaimWorkOrder(ctx, st, order.ID, claim)
-				}, func() {
-					_, editErr = st.UpdateCompanionConnection(f.ctx, f.Workspace, edited.ID, store.CompanionConnectionUpdate{AllowedStages: &stages})
-				})
-				requireOK(t, editErr)
-				switch {
-				case caller == "member" && claimErr != nil:
-					if !strings.Contains(claimErr.Error(), "is assigned to "+edited.ID) {
-						t.Fatalf("attempt %d member: refusal = %v", attempt, claimErr)
-					}
-				case caller == "member":
-					if claimed.State != core.WorkOrderClaimed || claimed.CompanionID != "" {
-						t.Fatalf("attempt %d member: claim = %+v", attempt, claimed)
-					}
-				case claimErr != nil:
-					if !errors.Is(claimErr, store.ErrCompanionClaimRefused) || !strings.Contains(claimErr.Error(), "allowed stages") {
-						t.Fatalf("attempt %d connection: refusal = %v", attempt, claimErr)
-					}
-				default:
-					_, err := RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
-					if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
-						t.Fatalf("attempt %d connection: a renewal after the edit = %v", attempt, err)
-					}
-				}
-				if claimErr != nil {
-					stored, err := st.GetWorkOrder(ctx, order.ID)
-					requireOK(t, err)
-					if stored.State != core.WorkOrderQueued || stored.SessionID != "" {
-						t.Fatalf("attempt %d %s: a refused claim wrote the order", attempt, caller)
-					}
-				}
-				// After the edit the member is always admitted.
-				if caller == "member" && claimErr != nil {
-					_, err := ClaimWorkOrder(ctx, st, order.ID, memberClaim(memberA))
-					requireOK(t, err)
-				}
+				_, err := st.UpdateCompanionConnection(f.ctx, f.Workspace, connection.ID, store.CompanionConnectionUpdate{AllowedStages: &stages})
+				return err
 			}
 		}
+		requireUnwritten := func(t *testing.T, what string, order core.WorkOrder) {
+			t.Helper()
+			stored, err := st.GetWorkOrder(ctx, order.ID)
+			requireOK(t, err)
+			if stored.State != core.WorkOrderQueued || stored.SessionID != "" {
+				t.Fatalf("%s: a refused claim wrote the order", what)
+			}
+		}
+		requireAdmittedBeforeEdit := func(t *testing.T, what string, order, claimed core.WorkOrder, doneAtRead, doneDuringHold bool) {
+			t.Helper()
+			if doneAtRead || doneDuringHold {
+				t.Fatalf("%s: the claim was admitted, but the edit returned before its read (%v) or while it held the read (%v)", what, doneAtRead, doneDuringHold)
+			}
+			if claimed.State != core.WorkOrderClaimed || claimed.CompanionID == "" {
+				t.Fatalf("%s: claim = %+v", what, claimed)
+			}
+			_, err := RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+			if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
+				t.Fatalf("%s: a renewal after the edit = %v", what, err)
+			}
+		}
+		for attempt := range 4 {
+			// The member's claim against the edit.
+			edited := f.create(t, fmt.Sprintf("Stage race member %d", attempt), store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+			order := newAggregateOrder(t, f.Fixture)
+			assign(t, order.TaskID, "", edited.ID)
+			var claimed core.WorkOrder
+			var claimErr, editErr error
+			raceBounded(t, fmt.Sprintf("attempt %d member", attempt), func() {
+				claimed, claimErr = ClaimWorkOrder(ctx, st, order.ID, memberClaim(memberA))
+			}, func() { editErr = removeImplement(edited)() })
+			requireOK(t, editErr)
+			if claimErr != nil {
+				if !strings.Contains(claimErr.Error(), "is assigned to "+edited.ID) {
+					t.Fatalf("attempt %d member: refusal = %v", attempt, claimErr)
+				}
+				requireUnwritten(t, fmt.Sprintf("attempt %d member", attempt), order)
+				// After the edit the member is always admitted.
+				_, err := ClaimWorkOrder(ctx, st, order.ID, memberClaim(memberA))
+				requireOK(t, err)
+			} else if claimed.State != core.WorkOrderClaimed || claimed.CompanionID != "" {
+				t.Fatalf("attempt %d member: claim = %+v", attempt, claimed)
+			}
+
+			// The connection's own claim against the edit, raced freely.
+			edited = f.create(t, fmt.Sprintf("Stage race connection %d", attempt), store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+			order = newAggregateOrder(t, f.Fixture)
+			assign(t, order.TaskID, "", edited.ID)
+			what := fmt.Sprintf("attempt %d connection", attempt)
+			claimed, claimErr, doneAtRead, doneDuringHold := watchedClaim(t, what, order, connectionClaim(edited), removeImplement(edited), false)
+			if claimErr != nil {
+				if !errors.Is(claimErr, store.ErrCompanionClaimRefused) || !strings.Contains(claimErr.Error(), "allowed stages") {
+					t.Fatalf("%s: refusal = %v", what, claimErr)
+				}
+				requireUnwritten(t, what, order)
+			} else {
+				requireAdmittedBeforeEdit(t, what, order, claimed, doneAtRead, doneDuringHold)
+			}
+		}
+
+		// Forced order, claim first: the edit starts only once the claim
+		// holds its eligibility read, and it waits for the claim to commit.
+		edited := f.create(t, "Stage race claim first", store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+		order := newAggregateOrder(t, f.Fixture)
+		assign(t, order.TaskID, "", edited.ID)
+		claimed, claimErr, doneAtRead, doneDuringHold := watchedClaim(t, "claim first", order, connectionClaim(edited), removeImplement(edited), true)
+		requireOK(t, claimErr)
+		requireAdmittedBeforeEdit(t, "claim first", order, claimed, doneAtRead, doneDuringHold)
+
+		// Forced order, edit first: the edit committed before the claim, so
+		// the claim is refused by its stages and writes nothing.
+		edited = f.create(t, "Stage race edit first", store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+		order = newAggregateOrder(t, f.Fixture)
+		assign(t, order.TaskID, "", edited.ID)
+		requireOK(t, removeImplement(edited)())
+		if _, err := ClaimWorkOrder(ctx, st, order.ID, connectionClaim(edited)); !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
+			t.Fatalf("edit first: claim = %v", err)
+		}
+		requireUnwritten(t, "edit first", order)
+	})
+
+	t.Run("AssignmentStageEditRace", func(t *testing.T) {
+		// An assignment of a task to a connection races an edit that renames
+		// the connection and removes implement from its allowed_stages, on
+		// every store, and both acts finish within the bound. The set event
+		// names the connection as the assignment's locked read saw it, so it
+		// identifies which serial order happened: the old name when the
+		// assignment committed first, the new name when the edit did. Either
+		// way the final reservation is the edited connection: the task reads
+		// the new name and stages, and a member's claim of the implement
+		// order is admitted. Each forced order proves its serial outcome.
+		setName := func(t *testing.T, taskID string) string {
+			t.Helper()
+			var set []core.Event
+			for _, event := range assignmentEvents(t, taskID) {
+				if event.Kind == "task.assignee.set" {
+					set = append(set, event)
+				}
+			}
+			if len(set) != 1 {
+				t.Fatalf("task %s holds %d set events, want 1", taskID, len(set))
+			}
+			name, _ := payloadOf(t, set[0])["assignee_companion_name"].(string)
+			return name
+		}
+		requireFinalReservation := func(t *testing.T, what string, order core.WorkOrder, connection store.IssuedCompanionConnection, newName string) {
+			t.Helper()
+			task, err := st.GetTask(ctx, order.TaskID)
+			requireOK(t, err)
+			if a := task.Assignee; a == nil || a.CompanionID != connection.ID || a.Name != newName || strings.Join(a.CompanionStages, ",") != "review" {
+				t.Fatalf("%s: final reservation = %+v", what, task.Assignee)
+			}
+			if _, err := ClaimWorkOrder(ctx, st, order.ID, memberClaim(memberA)); err != nil {
+				t.Fatalf("%s: a member's claim outside the final stages = %v", what, err)
+			}
+		}
+		edit := func(connection store.IssuedCompanionConnection, newName string) func() error {
+			return func() error {
+				stages := []string{"review"}
+				_, err := st.UpdateCompanionConnection(f.ctx, f.Workspace, connection.ID, store.CompanionConnectionUpdate{Name: &newName, AllowedStages: &stages})
+				return err
+			}
+		}
+		for attempt := range 4 {
+			oldName, newName := fmt.Sprintf("Assignment race %d", attempt), fmt.Sprintf("Assignment race %d edited", attempt)
+			connection := f.create(t, oldName, store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+			order := newAggregateOrder(t, f.Fixture)
+			var assignErr, editErr error
+			raceBounded(t, fmt.Sprintf("attempt %d", attempt), func() {
+				_, assignErr = plane.SetAssignee(f.ctx, order.TaskID, "", connection.ID)
+			}, func() { editErr = edit(connection, newName)() })
+			requireOK(t, assignErr)
+			requireOK(t, editErr)
+			if got := setName(t, order.TaskID); got != oldName && got != newName {
+				t.Fatalf("attempt %d: the set event names %q, want %q or %q", attempt, got, oldName, newName)
+			}
+			requireFinalReservation(t, fmt.Sprintf("attempt %d", attempt), order, connection, newName)
+		}
+		// Forced order, assignment first.
+		connection := f.create(t, "Assignment first", store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+		order := newAggregateOrder(t, f.Fixture)
+		assign(t, order.TaskID, "", connection.ID)
+		requireOK(t, edit(connection, "Assignment first edited")())
+		if got := setName(t, order.TaskID); got != "Assignment first" {
+			t.Fatalf("assignment first: the set event names %q", got)
+		}
+		requireFinalReservation(t, "assignment first", order, connection, "Assignment first edited")
+		// Forced order, edit first.
+		connection = f.create(t, "Edit first", store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+		order = newAggregateOrder(t, f.Fixture)
+		requireOK(t, edit(connection, "Edit first edited")())
+		assign(t, order.TaskID, "", connection.ID)
+		if got := setName(t, order.TaskID); got != "Edit first edited" {
+			t.Fatalf("edit first: the set event names %q", got)
+		}
+		requireFinalReservation(t, "edit first", order, connection, "Edit first edited")
 	})
 
 	t.Run("ReservationRead", func(t *testing.T) {
