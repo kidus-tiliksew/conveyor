@@ -650,6 +650,20 @@ func TestMCPToolsListRequiresAuthAndPublishesLifecycle(t *testing.T) {
 				t.Fatalf("list_tasks description omits crate_id: %q", envelope.Result.Tools[i].Description)
 			}
 		}
+		// set_assignee takes a member or a Companion connection, and only
+		// task_id is required: both IDs empty clears
+		// (component-task-lifecycle invariant 26).
+		if name == "set_assignee" {
+			schema := envelope.Result.Tools[i].InputSchema
+			for _, argument := range []string{"assignee_user_id", "assignee_companion_id"} {
+				if property, found := schema.Properties[argument]; !found || property["type"] != "string" || slices.Contains(schema.Required, argument) {
+					t.Fatalf("set_assignee %s = %v (required %v), want an optional string", argument, property, schema.Required)
+				}
+			}
+			if !slices.Equal(schema.Required, []string{"task_id"}) {
+				t.Fatalf("set_assignee required = %v", schema.Required)
+			}
+		}
 		// The crate read descriptions state the bounded member IDs
 		// (component-crates invariant 14).
 		if name == "list_crates" && (!strings.Contains(envelope.Result.Tools[i].Description, "no member task IDs") || strings.Contains(envelope.Result.Tools[i].Description, "task_ids")) {

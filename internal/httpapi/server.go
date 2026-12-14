@@ -472,6 +472,7 @@ func (s *Server) Handler() http.Handler {
 		// Companion bearer token, each through its own path.
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Get("/workspaces/{workspace_id}/companions", s.listCompanions)
 		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityManageWorkspace)).Post("/workspaces/{workspace_id}/companions", s.createCompanion)
+		r.With(s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilitySetAssignee)).Get("/workspaces/{workspace_id}/companions/assignable", s.listAssignableCompanions)
 		r.With(s.requireCompanionOrMember).Get("/workspaces/{workspace_id}/companions/agents", s.listCompanionAgents)
 		r.With(s.requireCompanion).Put("/workspaces/{workspace_id}/companions/self/roster", s.replaceCompanionRoster)
 		r.With(s.requireCompanion).Get("/workspaces/{workspace_id}/companions/events", s.listCompanionEvents)
@@ -806,12 +807,45 @@ func (s *Server) retiredTaskHold(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusGone, map[string]string{"error": taskHoldRetired, "message": taskHoldRetiredRouteMessage})
 }
 
+// assigneeAmbiguousReason is the refusal of a request that names both a
+// member and a Companion connection. REST answers it with 400 and MCP
+// set_assignee in band, with the same text (component-task-lifecycle
+// invariant 26; component-mcp-protocol invariant 2).
+const assigneeAmbiguousReason = "name assignee_user_id or assignee_companion_id, not both"
+
+// assigneeRefusals maps the stable assignment refusals to their 400 text. A
+// connection's missing claim_work names no member role.
+func assigneeRefusals(companion bool) []storeRefusal {
+	capability := "assignee role lacks the claim_work capability"
+	if companion {
+		capability = "assignee companion connection lacks the claim_work capability"
+	}
+	return []storeRefusal{
+		refuseSentinel(store.ErrNotFound, http.StatusBadRequest, "task not found"),
+		refuseSentinel(store.ErrAssigneeAmbiguous, http.StatusBadRequest, assigneeAmbiguousReason),
+		refuseSentinel(store.ErrAssigneeNotMember, http.StatusBadRequest, "assignee is not an active member of the workspace"),
+		refuseSentinel(store.ErrAssigneeCompanionNotFound, http.StatusBadRequest, "assignee companion connection is not in the workspace"),
+		refuseSentinel(store.ErrAssigneeCompanionRevoked, http.StatusBadRequest, "assignee companion connection is revoked"),
+		refuseSentinel(store.ErrAssigneeLacksCapability, http.StatusBadRequest, capability),
+	}
+}
+
+// setTaskAssignee sets, changes, or clears the task's one assignee: a member
+// in assignee_user_id or a Companion connection in assignee_companion_id.
+// Both nonempty answer 400 before any write, and both empty clear
+// (component-task-lifecycle invariant 26).
 func (s *Server) setTaskAssignee(w http.ResponseWriter, r *http.Request) {
 	var request struct {
-		AssigneeUserID string `json:"assignee_user_id"`
+		AssigneeUserID      string `json:"assignee_user_id"`
+		AssigneeCompanionID string `json:"assignee_companion_id"`
 	}
 	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
 		writeBodyDecodeError(w, err)
+		return
+	}
+	request.AssigneeUserID, request.AssigneeCompanionID = strings.TrimSpace(request.AssigneeUserID), strings.TrimSpace(request.AssigneeCompanionID)
+	if request.AssigneeUserID != "" && request.AssigneeCompanionID != "" {
+		http.Error(w, assigneeAmbiguousReason, http.StatusBadRequest)
 		return
 	}
 	// The assignment hook that holdRouting installs subscribes the committed
@@ -820,12 +854,9 @@ func (s *Server) setTaskAssignee(w http.ResponseWriter, r *http.Request) {
 	// subscription (req-operator-notifications AC-5.3).
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	task, err := taskops.New(s.Store).SetAssignee(r.Context(), chi.URLParam(r, "id"), request.AssigneeUserID)
+	task, err := taskops.New(s.Store).SetAssignee(r.Context(), chi.URLParam(r, "id"), request.AssigneeUserID, request.AssigneeCompanionID)
 	if err != nil {
-		writeClassifiedStoreError(w, r, err,
-			refuseSentinel(store.ErrNotFound, http.StatusBadRequest, "task not found"),
-			refuseSentinel(store.ErrAssigneeNotMember, http.StatusBadRequest, "assignee is not an active member of the workspace"),
-			refuseSentinel(store.ErrAssigneeLacksCapability, http.StatusBadRequest, "assignee role lacks the claim_work capability"))
+		writeClassifiedStoreError(w, r, err, assigneeRefusals(request.AssigneeCompanionID != "")...)
 		return
 	}
 	s.writeTaskJSON(w, r, http.StatusOK, task)

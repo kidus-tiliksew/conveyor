@@ -700,3 +700,76 @@ func TestCompanionRoutesUseSharedAdmission(t *testing.T) {
 		t.Fatalf("beta connections = %+v err=%v", betaConnections, err)
 	}
 }
+
+// harnessMember provisions a member of alpha with role and returns its user
+// ID and personal access token.
+func (h *companionHarness) harnessMember(email string, role core.WorkspaceRole) (string, string) {
+	h.t.Helper()
+	user, err := h.st.ProvisionIdentityUser(h.ownerTx, email, "Name "+string(role))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if _, err := h.st.GrantWorkspaceRole(h.ownerTx, email, "alpha", role); err != nil {
+		h.t.Fatal(err)
+	}
+	token, err := h.st.IssueOwnPersonalAccessToken(store.WithActor(h.t.Context(), store.Actor{ID: store.UserActorID(user.ID), Role: core.ActorUser}), user.ID, "companion test")
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return user.ID, token.Value
+}
+
+// TestAssignableCompanionsRoute proves GET
+// /v1/workspaces/{id}/companions/assignable (component-companions, Public
+// surfaces): it requires set_assignee, so a maintainer reads it without
+// manage_workspace and a contributor, a viewer, a Companion token, and a
+// member of another workspace are refused. Each row holds id and name only,
+// in name order, and revoked connections and connections without claim_work
+// are left out before paging, so the total counts only assignable rows. Without limit it is the whole list.
+func TestAssignableCompanionsRoute(t *testing.T) {
+	h := newCompanionHarness(t)
+	path := "/v1/workspaces/alpha/companions/assignable"
+	empty := h.want(http.StatusOK, h.tokens[core.WorkspaceRoleMaintainer], http.MethodGet, path, "")
+	if rows, ok := empty["companions"].([]any); !ok || len(rows) != 0 {
+		t.Fatalf("empty workspace = %v", empty)
+	}
+	zulu, zuluToken := h.create(`{"name":"Zulu","capabilities":["claim_work"],"allowed_stages":["implement"]}`)
+	alpha, _ := h.create(`{"name":"Alpha","capabilities":["claim_work","forum_participate"]}`)
+	h.create(`{"name":"Forum only","capabilities":["forum_participate"]}`)
+	revoked, _ := h.create(`{"name":"Revoked","capabilities":["claim_work"]}`)
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+revoked["id"].(string)+"/revoke", "")
+	_, contributor := h.harnessMember("contributor@example.test", core.WorkspaceRoleContributor)
+	for _, token := range []string{h.tokens[core.WorkspaceRoleMaintainer], h.operator()} {
+		response := h.do(token, http.MethodGet, path, "")
+		var body map[string][]map[string]any
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil {
+			t.Fatalf("assignable read status=%d body=%s", response.Code, response.Body)
+		}
+		rows := body["companions"]
+		if len(rows) != 2 || rows[0]["id"] != alpha["id"] || rows[0]["name"] != "Alpha" || rows[1]["id"] != zulu["id"] || rows[1]["name"] != "Zulu" {
+			t.Fatalf("assignable rows = %v", rows)
+		}
+		for _, row := range rows {
+			requireKeys(t, "assignable row", row, "id", "name")
+		}
+		if response.Header().Get("X-Conveyor-Total") != "" {
+			t.Fatalf("an unpaged answer set paging headers: %v", response.Header())
+		}
+	}
+	paged := h.do(h.operator(), http.MethodGet, path+"?limit=1&offset=1", "")
+	var page map[string][]map[string]any
+	if paged.Code != http.StatusOK || json.Unmarshal(paged.Body.Bytes(), &page) != nil || len(page["companions"]) != 1 || page["companions"][0]["name"] != "Zulu" ||
+		paged.Header().Get("X-Conveyor-Total") != "2" || paged.Header().Get("X-Conveyor-Limit") != "1" || paged.Header().Get("X-Conveyor-Offset") != "1" {
+		t.Fatalf("paged assignable status=%d headers=%v body=%s", paged.Code, paged.Header(), paged.Body)
+	}
+	for _, query := range []string{"limit=0", "limit=x", "offset=1"} {
+		if refused := h.do(h.operator(), http.MethodGet, path+"?"+query, ""); refused.Code != http.StatusBadRequest {
+			t.Fatalf("?%s status=%d", query, refused.Code)
+		}
+	}
+	for name, token := range map[string]string{"contributor": contributor, "viewer": h.tokens[core.WorkspaceRoleViewer], "companion": zuluToken, "foreign": h.foreign} {
+		if response := h.do(token, http.MethodGet, path, ""); response.Code == http.StatusOK {
+			t.Fatalf("%s read the assignable list: %s", name, response.Body)
+		}
+	}
+}

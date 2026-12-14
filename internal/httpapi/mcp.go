@@ -371,7 +371,23 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		}
 		return added, nil
 	case "set_assignee":
-		task, err := taskops.New(s.Store).SetAssignee(ctx, stringArg("task_id"), stringArg("assignee_user_id"))
+		// Each assignee argument is a string when present; a value of
+		// another type is refused, never read as a clear. Two nonempty
+		// values are refused in band before any write, with the REST text
+		// (component-task-lifecycle invariant 26; component-mcp-protocol
+		// invariant 2).
+		for _, key := range []string{"assignee_user_id", "assignee_companion_id"} {
+			if value, present := args[key]; present && value != nil {
+				if _, isString := value.(string); !isString {
+					return nil, fmt.Errorf("%s must be a string", key)
+				}
+			}
+		}
+		userID, companionID := strings.TrimSpace(stringArg("assignee_user_id")), strings.TrimSpace(stringArg("assignee_companion_id"))
+		if userID != "" && companionID != "" {
+			return nil, errors.New(assigneeAmbiguousReason)
+		}
+		task, err := taskops.New(s.Store).SetAssignee(ctx, stringArg("task_id"), userID, companionID)
 		if err != nil {
 			return task, err
 		}
@@ -490,6 +506,13 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		if err != nil {
 			return nil, err
 		}
+		// The returned order judges claimability by the assignee of the
+		// task this contract holds, as the work-order lists do; it never
+		// turns a claimed order claimable (component-companions invariant 2).
+		if contract.Order.Assignee == nil {
+			contract.Order.Assignee = contract.Task.Assignee.Clone()
+		}
+		contract.Order = projectAssigneeClaimability(ctx, []core.WorkOrder{contract.Order})[0]
 		return contract.Outbound(), nil
 	case "refresh_work_order_context":
 		if _, err := s.authorizeClaimMutation(ctx, stringArg("work_order_id"), session); err != nil {
@@ -1223,7 +1246,7 @@ func mcpTools() []map[string]any {
 	return append(append(append(mcpReadTools(), verificationMCPTools()...), []map[string]any{
 		{"name": "create_task", "description": "Create one durable task in an explicit workspace with optional desired-state context, generate its title from body, and enqueue triage. idempotency_key is required; reusing it returns the original task. The credential's owner needs create_tasks in the workspace; the task records MCP as its source and that person as its creator, enters triage like any other task, and grants the session no further capability (DEC-116(5)). An omitted plan_state or merge_approval takes the workspace default; a supplied plan_state of needed or not_required applies, and a supplied boolean applies. A plan, a Markdown execution plan with Approach, Files touched, Ordering, Risks, and Done criteria headings, becomes plan version 1 and leaves the task at plan awaiting approval for a person's decision; plan_base_commit names the full commit ID it was read against. plan_state with plan, an invalid plan, or plan_base_commit without plan or not 40 lowercase hex characters fails with invalid_plan_intake and records nothing. spec_approval is the legacy alias of plan_state, true as needed and false as not_required. A null or non-boolean gate, a non-string level, an unrecognized level, or any plan_approved argument fails with invalid_agent_gate_override and records nothing.", "inputSchema": object(map[string]any{"workspace_id": str, "body": map[string]any{"type": "string", "description": "Task description in GitHub-flavored Markdown. Structured descriptions using headings and lists are encouraged."}, "repo": str, "base_branch": str, "source": str, "depends_on": map[string]any{"type": "array", "items": str, "description": "Optional open task IDs in this workspace that must merge first."}, "requirement_ids": map[string]any{"type": "array", "items": str, "description": "Optional confirmed requirements this task serves."}, "system_design_ids": map[string]any{"type": "array", "items": str, "description": "Optional confirmed System Design documents governing this task."}, "crate_id": map[string]any{"type": "string", "description": "Optional ID of an open crate of this workspace. The task joins that crate when it is created. A closed, missing, or foreign crate fails with crate_closed or crate_not_found and records no task. A crate attaches no requirement: the task takes only the requirement_ids that this call names. A retry with the same idempotency_key and a different crate_id is refused."}, "plan_state": map[string]any{"type": "string", "enum": []string{string(core.PlanNeeded), string(core.PlanNotRequired)}, "description": "Optional plan state; omit it to take the workspace default."}, "plan": map[string]any{"type": "string", "description": "Optional Markdown execution plan; it leaves the task at plan awaiting approval. A plan states no risk tier. Under a risk mode of record or enforce, the plan gets a risk order."}, "plan_base_commit": map[string]any{"type": "string", "description": "Optional full commit ID the plan was read against; requires plan."}, "spec_approval": map[string]string{"type": "boolean", "description": "Legacy alias of plan_state: true as needed, false as not_required."}, "merge_approval": map[string]string{"type": "boolean"}, "idempotency_key": str}, "body", "repo", "idempotency_key")},
 		{"name": "add_task_dependency", "description": "Make one existing open task depend on another as an audited operator act. Existing dependencies are idempotent and cycles are rejected.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "depends_on_task_id": str, "reason": str, "request_id": str}, "task_id", "depends_on_task_id", "reason", "request_id")},
-		{"name": "set_assignee", "description": "Set or clear a task assignee as an audited operator act. Assignment constrains claim eligibility and never queue order.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "assignee_user_id": str}, "task_id", "assignee_user_id")},
+		{"name": "set_assignee", "description": "Set or clear a task's one assignee as an audited operator act: a member in assignee_user_id or a Companion connection in assignee_companion_id, never both. Both empty clears. Assignment constrains claim eligibility and never queue order.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "assignee_user_id": str, "assignee_companion_id": str}, "task_id")},
 		{"name": "attach_task_branch", "description": "Replace a non-terminal task's assigned git branch name as an audited operator act. Same-name is a no-op. Refused when a pull request is recorded, a work order is claimed, the name is illegal, not attachable, or already held by another open task.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "branch": str}, "task_id", "branch", "workspace_id")},
 		{"name": "get_task_status", "description": "Read one task's server-stated next action: its label, who acts next, the kind, whether operator judgment is needed, the summary, the question, each choice with its effect, what happens if nobody acts, the deadline, blockers, and the current order and attempt. Any workspace member reads any task in the workspace. Read-only; it never renews a claim.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str}, "task_id")},
 		{"name": "list_work_orders", "description": "List the spec, implement, verify, review, and risk orders of one workspace that are active, stale, or timed out in execution. Each order shows its queue, execution, and lease clocks. A risk order also carries risk_subject: the plan version, or the head and base commit, that it rates.", "inputSchema": object(map[string]any{"workspace_id": str})},

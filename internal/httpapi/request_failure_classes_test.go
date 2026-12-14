@@ -275,6 +275,7 @@ func TestTaskRoutesAnswerBackendOperationGenerically(t *testing.T) {
 // component-http-api invariant 15).
 func TestTaskRoutesKeepNamedRefusals(t *testing.T) {
 	assignee := `{"assignee_user_id":"usr_x"}`
+	companionAssignee := `{"assignee_companion_id":"cmp_x"}`
 	add := `{"depends_on_task_id":"failure-gate","reason":"r","request_id":"q"}`
 	remove := `{"reason":"r","request_id":"q"}`
 	preempt := `{"reason":"r","request_id":"q"}`
@@ -288,7 +289,11 @@ func TestTaskRoutesKeepNamedRefusals(t *testing.T) {
 	}{
 		{"assignee task missing", http.MethodPut, "/v1/tasks/failure-task/assignee", assignee, "SetTaskAssigneeCommand", fmt.Errorf("task t: %w", store.ErrNotFound), http.StatusBadRequest, "task not found"},
 		{"assignee not a member", http.MethodPut, "/v1/tasks/failure-task/assignee", assignee, "SetTaskAssigneeCommand", fmt.Errorf("assignee usr_x: %w", store.ErrAssigneeNotMember), http.StatusBadRequest, "not an active member"},
-		{"assignee lacks capability", http.MethodPut, "/v1/tasks/failure-task/assignee", assignee, "SetTaskAssigneeCommand", fmt.Errorf("assignee usr_x: %w", store.ErrAssigneeLacksCapability), http.StatusBadRequest, "lacks the claim_work capability"},
+		{"assignee lacks capability", http.MethodPut, "/v1/tasks/failure-task/assignee", assignee, "SetTaskAssigneeCommand", fmt.Errorf("assignee usr_x: %w", store.ErrAssigneeLacksCapability), http.StatusBadRequest, "assignee role lacks the claim_work capability"},
+		{"assignee ambiguous", http.MethodPut, "/v1/tasks/failure-task/assignee", assignee, "SetTaskAssigneeCommand", fmt.Errorf("both: %w", store.ErrAssigneeAmbiguous), http.StatusBadRequest, assigneeAmbiguousReason},
+		{"assignee connection missing", http.MethodPut, "/v1/tasks/failure-task/assignee", companionAssignee, "SetTaskAssigneeCommand", fmt.Errorf("assignee cmp_x: %w", store.ErrAssigneeCompanionNotFound), http.StatusBadRequest, "companion connection is not in the workspace"},
+		{"assignee connection revoked", http.MethodPut, "/v1/tasks/failure-task/assignee", companionAssignee, "SetTaskAssigneeCommand", fmt.Errorf("assignee cmp_x: %w", store.ErrAssigneeCompanionRevoked), http.StatusBadRequest, "companion connection is revoked"},
+		{"assignee connection lacks capability", http.MethodPut, "/v1/tasks/failure-task/assignee", companionAssignee, "SetTaskAssigneeCommand", fmt.Errorf("assignee cmp_x: %w", store.ErrAssigneeLacksCapability), http.StatusBadRequest, "companion connection lacks the claim_work capability"},
 		{"add dependency invalid", http.MethodPost, "/v1/tasks/failure-task/dependencies", add, "AddTaskDependency", store.ErrTaskDependencyInvalid, http.StatusBadRequest, "are required"},
 		{"add dependency missing", http.MethodPost, "/v1/tasks/failure-task/dependencies", add, "AddTaskDependency", fmt.Errorf("task t: %w", store.ErrNotFound), http.StatusNotFound, "not found"},
 		{"add dependency terminal", http.MethodPost, "/v1/tasks/failure-task/dependencies", add, "AddTaskDependency", store.ErrTaskTerminal, http.StatusConflict, "terminal"},
