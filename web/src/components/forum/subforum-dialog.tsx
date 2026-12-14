@@ -120,6 +120,10 @@ export function SubforumDialog({
     }
   }
   const reconcile = async (keys?: Parameters<typeof recovery.read>[0]) => {
+    // The fields as they stand when the read starts. An edit made while the
+    // read is out is the operator's, even one back to the earlier value, so
+    // it stays (Sub-forum dialog state: return to dialog-open with all edits).
+    const atStart = { name, description, humansOnly, rounds }
     const ok = await recovery.read(keys)
     if (!ok || !original || !isCurrentForumScope(queryClient, access.scope)) return
     const stored = queryClient
@@ -132,10 +136,18 @@ export function SubforumDialog({
     // that still differs is the operator's change and stays.
     const before = original
     setOriginal(stored)
-    setName((current) => (current.trim() === before.name ? stored.name : current))
-    setDescription((current) => (current === before.description ? stored.description : current))
-    setHumansOnly((current) => (current === before.humans_only ? stored.humans_only : current))
-    setRounds((current) => (current === String(before.max_agent_rounds) ? String(stored.max_agent_rounds) : current))
+    setName((current) => (current === atStart.name && current.trim() === before.name ? stored.name : current))
+    setDescription((current) =>
+      current === atStart.description && current === before.description ? stored.description : current,
+    )
+    setHumansOnly((current) =>
+      current === atStart.humansOnly && current === before.humans_only ? stored.humans_only : current,
+    )
+    setRounds((current) =>
+      current === atStart.rounds && current === String(before.max_agent_rounds)
+        ? String(stored.max_agent_rounds)
+        : current,
+    )
   }
   const close = () => {
     if (!busy) onClose()

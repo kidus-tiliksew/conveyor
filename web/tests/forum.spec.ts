@@ -1187,6 +1187,43 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
     { description: 'Lost answer' },
     { description: 'Talk about designs.' },
   ])
+  // An edit made while a delayed Refresh read is out stays, even one back to
+  // the earlier value (Sub-forum dialog state: return with all edits).
+  const delayed = deferred()
+  let secondLost = false
+  let failFirst = true
+  let holdRefresh = false
+  server.reply = async (request) => {
+    if (request.method === 'PATCH' && !secondLost) {
+      secondLost = true
+      const stored = server.subforums.find((item) => item.id === 'sf_design')
+      if (stored) stored.name = 'Renamed again'
+      return { abort: true }
+    }
+    if (secondLost && request.method === 'GET' && request.path === `${forum}/subforums`) {
+      if (failFirst) {
+        failFirst = false
+        return { status: 500, json: { error: 'internal_error' } }
+      }
+      if (holdRefresh) await delayed.gate
+    }
+    return undefined
+  }
+  const again = page.getByRole('dialog', { name: 'Edit Renamed elsewhere' })
+  await rail.getByRole('button', { name: 'Edit Renamed elsewhere' }).click()
+  await again.getByLabel('Description').fill('Second lost answer')
+  await again.getByRole('button', { name: 'Save' }).click()
+  await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+  await again.getByLabel('Name').fill('Interim name')
+  holdRefresh = true
+  const before = forumRequests(server, 'GET', '/subforums').length
+  await again.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect.poll(() => forumRequests(server, 'GET', '/subforums').length).toBeGreaterThan(before)
+  await again.getByLabel('Name').fill('Renamed elsewhere')
+  delayed.release()
+  await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
+  await expect(again.getByLabel('Name')).toHaveValue('Renamed elsewhere')
+  await page.keyboard.press('Escape')
   server.reply = undefined
 })
 
@@ -1518,7 +1555,21 @@ test('each draft keeps its own text and send lock in every order of sends, switc
       run: async ({ release, also }) => {
         // The read mark from opening the thread, and the reads it starts,
         // settle first, so the first held read is the recovery read.
-        await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBeGreaterThan(0)
+        // The read mark's answer starts a thread read outside the query
+        // client's count, so the row waits for a thread read sent after the
+        // mark, and then for every read to settle.
+        const markAt = () =>
+          server.requests.findIndex(
+            (request) => request.method === 'POST' && request.path === `${forum}/threads/t1/read`,
+          )
+        await expect.poll(markAt).toBeGreaterThanOrEqual(0)
+        await expect
+          .poll(() =>
+            server.requests
+              .slice(markAt() + 1)
+              .some((request) => request.method === 'GET' && request.path === `${forum}/threads/t1`),
+          )
+          .toBe(true)
         await expect
           .poll(() =>
             withQueryClient(page, (client) => (client as unknown as { isFetching(): number }).isFetching(), null),
