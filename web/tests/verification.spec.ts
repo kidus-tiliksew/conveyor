@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { expect, type Page } from '@playwright/test'
+import { expect, type Locator, type Page } from '@playwright/test'
 import { test } from './helpers/bounded-detail'
 import { callerIdentity } from './helpers/caller-identity'
 import { serveNextActionsFromActivity } from './helpers/next-action-stub'
@@ -64,6 +64,26 @@ const oldest = metadata(
   'sealed',
   'oldest',
 )
+const checkpointReason = 'One subject could not start on the verifier host.'
+const checkpointAction = 'Configure the local database binding, then recover verification.'
+const checkpointExplanation = 'No local target is configured for binding db.'
+// A stored checkpoint: a missing_grant ground recorded before server grants
+// were removed, and an admission refusal that the verifier reported.
+const checkpointGrounds = [
+  {
+    kind: 'missing_grant',
+    subject: { kind: 'ordinary', obligation_id: 'legacy-network' },
+    permissions: [{ kind: 'network', target_binding: 'fixture' }],
+    server_verified: true,
+  },
+  {
+    kind: 'admission_refused',
+    subject: { kind: 'kit', kit_id: 'supabase-kit', exercise_id: 'seed-and-read' },
+    explanation: checkpointExplanation,
+    permissions: [{ kind: 'database', target_binding: 'db', path: '/schema' }],
+    server_verified: false,
+  },
+]
 
 // Every verify execution is a job with a work order; the timeline entry finds
 // its context through the order id.
@@ -101,13 +121,12 @@ async function fixture(
     active?: boolean
     review?: boolean
     drift?: boolean
-    permissions?: boolean
+    checkpoint?: boolean
     cancel?: boolean
   } = {},
 ) {
   const counts = new Map<string, number>()
   const observations: Record<string, unknown>[] = []
-  const permissionWrites: string[] = []
   // With `cancel`, the close route records each request body, and later
   // activity reads serve the closed task with its stored cancellation.
   const closeBodies: unknown[] = []
@@ -117,13 +136,27 @@ async function fixture(
     release = resolve
   })
   await page.addInitScript(() => localStorage.setItem('conveyor-workspace', 'demo'))
-  const context = options.active
+  const context = options.checkpoint
     ? metadata(
         'current',
-        { source_sha: sha, work_order_id: 'verify-1', claimant: 'worker-verifier', attempt_count: '2' },
-        'open',
+        {
+          source_sha: sha,
+          work_order_id: 'verify-1',
+          claimant: 'worker-verifier',
+          sealed_at: at,
+          outcome: 'operator_action_required',
+          reason: checkpointReason,
+          required_action: checkpointAction,
+        },
+        'sealed',
       )
-    : current
+    : options.active
+      ? metadata(
+          'current',
+          { source_sha: sha, work_order_id: 'verify-1', claimant: 'worker-verifier', attempt_count: '2' },
+          'open',
+        )
+      : current
   const task = {
     id: 'verification-fixture',
     workspace: 'demo',
@@ -178,7 +211,20 @@ async function fixture(
     work_orders: [
       verifyOrder('verify-o', '2026-09-20T08:00:00Z', 'completed'),
       verifyOrder('verify-h', '2026-09-20T09:00:00Z', 'completed'),
-      verifyOrder('verify-1', at, options.active ? 'claimed' : 'completed'),
+      options.checkpoint
+        ? {
+            ...verifyOrder('verify-1', at, 'completed'),
+            checkpoint: {
+              verification: {
+                context_id: 'current',
+                head_sha: sha,
+                reason: checkpointReason,
+                required_action: checkpointAction,
+                grounds: checkpointGrounds,
+              },
+            },
+          }
+        : verifyOrder('verify-1', at, options.active ? 'claimed' : 'completed'),
     ],
     spec: {
       task_id: task.id,
@@ -227,15 +273,6 @@ async function fixture(
         ],
       })
     if (path.endsWith('/activity')) return route.fulfill({ json: cancelled ? closedItem : item })
-    if (options.permissions && path === '/v1/work-orders/verify-1/verification/permissions') {
-      // Records every write and fulfills none: opening and reviewing a grant
-      // must never send one.
-      if (route.request().method() !== 'GET') {
-        permissionWrites.push(route.request().method())
-        return route.abort()
-      }
-      return route.fulfill({ json: permissionView })
-    }
     if (path.endsWith('/events/stream')) {
       await stream
       return route.fulfill({ contentType: 'text/event-stream', body: 'event: activity\ndata: {}\n\n' })
@@ -472,10 +509,38 @@ async function fixture(
     if (path.endsWith('/contexts')) return route.fulfill({ json: { items: [current] } })
     return route.fulfill({ json: { items: [] } })
   })
-  return { counts, observations, release, permissionWrites, closeBodies }
+  return { counts, observations, release, closeBodies }
 }
 
 const entries = (page: Page) => page.getByRole('article', { name: 'Verification', exact: true })
+
+// With CONVEYOR_VISUAL_CHECK_DIR set, saves one verify card at one width
+// outside the checkout once layout settles, and checks that the page does not
+// scroll sideways (AGENTS.md, UI changes). Without it, the case runs unchanged.
+async function captureVerifyCard(page: Page, entry: Locator, name: string, width: number) {
+  const visualDir = process.env.CONVEYOR_VISUAL_CHECK_DIR
+  if (!visualDir) return
+  mkdirSync(visualDir, { recursive: true })
+  await page.setViewportSize({ width, height: 900 })
+  await expect(entry).toBeVisible()
+  // The page scrolls inside its own panel, so the viewport grows to hold the
+  // whole card and the capture is never cut off.
+  const height = await entry.evaluate((element) => element.getBoundingClientRect().height)
+  await page.setViewportSize({ width, height: Math.max(900, Math.ceil(height) + 400) })
+  await entry.scrollIntoViewIfNeeded()
+  // A running entry pulses forever, so only finite animations are awaited.
+  await page.evaluate(() =>
+    Promise.all(
+      document
+        .getAnimations()
+        .filter((animation) => animation.effect?.getTiming().iterations !== Number.POSITIVE_INFINITY)
+        .map((animation) => animation.finished),
+    ),
+  )
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
+  await entry.screenshot({ path: join(visualDir, `verify-card-${name}-${width}.png`), animations: 'disabled' })
+}
 
 // A desktop width and a phone width, one test each.
 async function expectVerificationEntry(page: Page, width: number) {
@@ -612,9 +677,12 @@ test('kit selection shows each drifted pin with both versions', async ({ page })
   await expect(drift.getByRole('listitem').last()).toContainText(
     'system_design component-review: kit pins v1, authoritative v2',
   )
-  await expect(entry).toContainText('The drift is a warning and changes no grant.')
+  await expect(entry).toContainText('A kit pinned to an older document version stays eligible. The drift is a warning.')
+  await expect(entry).not.toContainText(/grant/i)
   // The drift-only kit is eligible; the kit with a newer pin is not.
   await expect(entry).toContainText('1 not eligible for this revision')
+  await captureVerifyCard(page, entry, 'drift', 1366)
+  await captureVerifyCard(page, entry, 'drift', 375)
   await entry.locator('summary', { hasText: /^Details$/ }).click()
   await entry.locator('summary', { hasText: /^Kit selection$/ }).click()
   const warnings = entry.getByRole('list', { name: 'Pin drift warnings' })
@@ -633,11 +701,21 @@ test('task sheet shows a running verification and viewer has no observation acti
   await expect(entry.getByRole('button', { name: 'Record observation' })).toHaveCount(0)
 })
 
+// component-web-task-surfaces: the running verify card offers the operator
+// observation and no Permissions control. The verifier host supplies its own
+// local configuration (DEC-175; req-verification-kits AC-7.3), so the page
+// reads no work-order permissions.
 test('operator observation retries retain one key and exclude server provenance', async ({ page }) => {
-  const { observations } = await fixture(page, { active: true })
+  const { counts, observations } = await fixture(page, { active: true })
   await page.goto('/w/demo/tasks/verification-fixture/full')
   const entry = entries(page).filter({ hasText: 'Running' })
-  await entry.getByRole('button', { name: 'Record observation', exact: true }).click()
+  const record = entry.getByRole('button', { name: 'Record observation', exact: true })
+  await expect(entry).toBeVisible()
+  await expect(record).toBeVisible()
+  await expect(entry.getByRole('button', { name: 'Permissions', exact: true })).toHaveCount(0)
+  await captureVerifyCard(page, entry, 'running', 1366)
+  await captureVerifyCard(page, entry, 'running', 375)
+  await record.click()
   await entry.getByLabel('Observed fact', { exact: true }).fill('The expected result is visible.')
   await entry.getByLabel('Supporting evidence IDs (comma separated)', { exact: true }).fill('e1')
   await entry.getByRole('button', { name: 'Save observation', exact: true }).click()
@@ -647,6 +725,7 @@ test('operator observation retries retain one key and exclude server provenance'
   expect(observations).toHaveLength(2)
   expect(observations[0]).toEqual(observations[1])
   expect(Object.keys(observations[0]).sort()).toEqual(['context_id', 'fact', 'idempotency_key', 'run_id', 'supporting'])
+  expect([...counts.keys()].filter((path) => path.includes('/verification/permissions'))).toEqual([])
 })
 
 test('merge gate shows one verdict line and loads cited evidence independently', async ({ page }) => {
@@ -662,144 +741,35 @@ test('merge gate shows one verdict line and loads cited evidence independently',
   expect(counts.get('/v1/tasks/verification-fixture/verification/contexts/current/evidence/e1')).toBeUndefined()
 })
 
-const containerID = 'f'.repeat(64)
-const permissionSubject = {
-  kind: 'kit',
-  kit_id: 'supabase-kit',
-  kit_version: '1.0.0',
-  content_digest: 'e'.repeat(64),
-  exercise_id: 'seed-and-read',
-}
-// The two kinds of binding db arrive separated and reversed, in both the
-// requirements and the granted actions.
-const permissionView = {
-  task_id: 'verification-fixture',
-  work_order_id: 'verify-1',
-  order_state: 'claimed',
-  work_order_attempt_id: 'attempt-1',
-  observed_at: at,
-  submitted_head: sha,
-  context: {
-    id: 'current',
-    work_order_attempt_id: 'attempt-1',
-    revisions: [{ repository: 'conveyor', remote_identity: 'github.com/acme/conveyor', sha }],
-    governing_pins: [],
-    sealed: false,
-    created_at: at,
-  },
-  eligibility: { state: 'eligible' },
-  subjects: [
-    {
-      subject: permissionSubject,
-      description: 'Seeds one row and reads it back.',
-      exercise_kind: 'script',
-      permissions: [],
-      action_requirements: [
-        { kind: 'database', binding: 'db', required: true },
-        { kind: 'network', binding: 'api', required: true },
-        { kind: 'container_use', binding: 'db', required: true },
-      ],
-      prerequisites: [],
-      inputs: [],
-      retry_policy: 'reconciliation_required',
-      grant_ids: ['grant-1'],
-    },
-  ],
-  grants: [
-    {
-      id: 'grant-1',
-      request_key: 'key-1',
-      context_id: 'current',
-      work_order_id: 'verify-1',
-      work_order_attempt_id: 'attempt-1',
-      subject: permissionSubject,
-      actions: [
-        { kind: 'database', binding: 'db', target: 'postgres://127.0.0.1:54322' },
-        { kind: 'network', binding: 'api', target: 'https://127.0.0.1:54321' },
-        { kind: 'container_use', binding: 'db', target: `docker-id:${containerID}` },
-      ],
-      contract_digest: 'c'.repeat(64),
-      revisions: [{ repository: 'conveyor', remote_identity: 'github.com/acme/conveyor', sha }],
-      actor: 'user:operator',
-      created_at: at,
-    },
-  ],
-}
-
-// Approved plan v1 §1 copy; cases PD-01 to PD-11 (independent intent cases).
-const containerScope =
-  'The exercise runs any command inside this existing container. It does not create, stop, or remove it.'
-const databaseScope =
-  'The exercise can reach every database and login on this server. Conveyor does not limit it to one database.'
-const admission = "This grant admits the kit's code and does not confine it."
-
-test('permissions disclosure shows bound container and database scope', async ({ page }) => {
-  const { permissionWrites } = await fixture(page, { active: true, permissions: true })
+// component-web-task-surfaces invariant 52; component-verification-service
+// invariant 40; DEC-175(4): a stored checkpoint keeps its recorded grounds
+// readable. A historical missing_grant ground shows under a neutral label, an
+// admission refusal is marked verifier-reported, and each ground lists its
+// declared permissions with no grant action.
+test('Stored checkpoint shows history and refused admission permissions', async ({ page }) => {
+  await fixture(page, { checkpoint: true })
   await page.goto('/w/demo/tasks/verification-fixture/full')
-  const entry = entries(page).filter({ hasText: 'Running' })
-  await entry.getByRole('button', { name: 'Permissions', exact: true }).click()
-  const subjects = entry.getByRole('region', { name: 'Subjects' })
-  await subjects.getByRole('button', { name: 'Select', exact: true }).click()
-  const request = entry.getByRole('region', { name: 'Grant request' })
-  const grants = entry.getByRole('region', { name: 'Grants' })
-
-  // PD-02, PD-04: requirements carry the scope and group binding db.
-  const requirements = subjects.getByRole('listitem')
-  await expect(requirements).toHaveCount(3)
-  await expect(requirements.nth(0)).toContainText('network · binding api')
-  await expect(requirements.nth(1)).toContainText('container_use · binding db')
-  await expect(requirements.nth(1)).toContainText(`${containerScope} ${admission}`)
-  await expect(requirements.nth(2)).toContainText('database · binding db')
-  await expect(requirements.nth(2)).toContainText(`${databaseScope} ${admission}`)
-
-  // PD-01, PD-05: editors follow the grouping and show the kind placeholders.
-  const editors = request.getByRole('group')
-  await expect(editors).toHaveCount(3)
-  await expect(editors.nth(0)).toContainText('network')
-  const container = editors.nth(1)
-  const database = editors.nth(2)
-  await expect(container.getByLabel('Target')).toHaveAttribute('placeholder', 'docker-id:<full container ID>')
-  await expect(container.getByLabel('Target')).toHaveValue('')
-  await expect(container).toContainText(containerScope)
-  await expect(database.getByLabel('Target')).toHaveAttribute(
-    'placeholder',
-    'postgres://127.0.0.1:<port> or mysql://127.0.0.1:<port>',
+  const entry = entries(page).filter({ hasText: 'Verification checkpoint' })
+  await expect(entry).toBeVisible()
+  await expect(entry).toContainText(checkpointReason)
+  await expect(entry).toContainText(`Required action: ${checkpointAction}`)
+  const grounds = entry.getByRole('list', { name: 'Checkpoint grounds' }).getByRole('listitem')
+  await expect(grounds).toHaveCount(2)
+  await expect(grounds.nth(0)).toContainText(
+    'Historical checkpoint: ordinary legacy-network — no attempt ran; evidence missing',
   )
-  await expect(database.getByLabel('Target')).toHaveValue('')
-  await expect(database).toContainText(databaseScope)
-
-  // PD-07, PD-08, PD-09: the command names this factory, one action per
-  // requirement in grouped order, and placeholders only.
-  const origin = new URL(page.url()).origin
-  await expect(request.locator('code').filter({ hasText: /^conveyor / })).toHaveText(
-    `conveyor --server '${origin}' --workspace 'demo' verification permissions grant 'verify-1'` +
-      ` --subject 'kit:supabase-kit/seed-and-read'` +
-      ` --action 'network:api=<https origin>'` +
-      ` --action 'container_use:db=docker-id:<full container ID>'` +
-      ` --action 'database:db=<postgres or mysql>://127.0.0.1:<port>'` +
-      ` --request-key '<stable-key>'`,
+  await expect(grounds.nth(0)).not.toContainText('verifier-reported')
+  await expect(grounds.nth(0)).toContainText('Declared permissions: network:fixture')
+  await expect(grounds.nth(1)).toContainText(
+    'Admission refused: kit supabase-kit/seed-and-read — no attempt ran; evidence missing (verifier-reported)',
   )
-
-  // PD-03, PD-06: granted actions show exact targets, grouped, with scope.
-  const granted = grants.getByRole('list', { name: 'Granted actions' }).getByRole('listitem')
-  await expect(granted).toHaveCount(3)
-  await expect(granted.nth(0)).toHaveText('network api → https://127.0.0.1:54321')
-  await expect(granted.nth(1)).toHaveText(`container_use db → docker-id:${containerID}${containerScope} ${admission}`)
-  await expect(granted.nth(2)).toHaveText(`database db → postgres://127.0.0.1:54322${databaseScope} ${admission}`)
-
-  // PD-10: filling the grouped editors keeps each target on its own slot.
-  const newID = '0123456789abcdef'.repeat(4)
-  await container.getByLabel('Target').fill(`docker-id:${newID}`)
-  await database.getByLabel('Target').fill('postgres://127.0.0.1:54399')
-  await editors.nth(0).getByLabel('Target').fill('https://127.0.0.1:54398')
-  await request.getByRole('button', { name: 'Review request', exact: true }).click()
-  const preview = JSON.parse((await request.locator('pre').textContent()) ?? '{}')
-  expect(preview.actions).toEqual([
-    { kind: 'database', binding: 'db', target: 'postgres://127.0.0.1:54399' },
-    { kind: 'network', binding: 'api', target: 'https://127.0.0.1:54398' },
-    { kind: 'container_use', binding: 'db', target: `docker-id:${newID}` },
-  ])
-
-  // PD-11: reviewing previews only; no grant was sent.
-  expect(permissionWrites).toEqual([])
+  await expect(grounds.nth(1)).toContainText(checkpointExplanation)
+  await expect(grounds.nth(1)).toContainText('Declared permissions: database:db /schema')
+  // No ground ran an attempt or retained evidence, so none links one.
+  await expect(grounds.getByRole('link')).toHaveCount(0)
+  await expect(grounds.getByRole('button')).toHaveCount(0)
+  await expect(entry).not.toContainText(/grant/i)
+  await expect(entry.getByRole('button', { name: /permissions/i })).toHaveCount(0)
+  await captureVerifyCard(page, entry, 'checkpoint', 1366)
+  await captureVerifyCard(page, entry, 'checkpoint', 375)
 })

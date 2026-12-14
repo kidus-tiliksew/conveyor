@@ -26,7 +26,6 @@ import {
   useVerificationEvidence,
   VerificationObservationForm,
 } from './verification-evidence'
-import { VerificationPermissions } from './verification-permissions'
 import { CollectionPages } from './verification-stage'
 
 // The verify stage is a structured result, not a narration, so like the
@@ -161,7 +160,6 @@ export function VerificationEntry({
             <JobProgress orderId={order?.id} progress={progress} />
           </div>
         )}
-        {order && <VerificationPermissions order={order} />}
         {footer}
       </article>
     </li>
@@ -258,7 +256,7 @@ function ContextBody({
               ))}
             </ul>
             <p className="mt-1 text-xs text-muted">
-              A kit pinned to an older document version stays eligible. The drift is a warning and changes no grant.
+              A kit pinned to an older document version stays eligible. The drift is a warning.
             </p>
           </Row>
         )}
