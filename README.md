@@ -23,7 +23,7 @@ When agents are writing code faster than you can review it, it’s easy to lose 
 
 Conveyor gives your team and agents a shared plan. People approve the requirements, system designs, and decisions. Agents use those documents to plan, build, and review changes on your own machines. You can trace each change back to why it was made.
 
-https://github.com/user-attachments/assets/18cc4bec-e940-47d4-acdb-1c75474480c8
+https://github.com/user-attachments/assets/9c0f6323-4bfb-44cc-b99a-ce82b4cdaabb
 
 ## Get started
 
