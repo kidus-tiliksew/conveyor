@@ -382,6 +382,18 @@ async function openForum(page: Page, server: Server, path = '/w/demo/forum') {
   return { server, changes }
 }
 
+// The Moderation panel starts collapsed on each visit to a thread. This opens
+// it and first requires that it is collapsed, so no step toggles an open
+// panel by mistake.
+async function expandModeration(page: Page) {
+  const toggle = page
+    .getByRole('region', { name: 'Moderation' })
+    .getByRole('button', { name: 'Moderation', exact: true })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+}
+
 function deferred() {
   let release: () => void = () => {}
   const gate = new Promise<void>((resolve) => {
@@ -1072,6 +1084,7 @@ test('a refused act hides the Forum controls until a new identity read restores 
       }
     return undefined
   }
+  await expandModeration(page)
   await page.getByRole('button', { name: 'Resolve', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
   await expect(page.getByRole('form', { name: 'Add a comment' })).toHaveCount(0)
@@ -1340,8 +1353,46 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect(links.getByText('rep_42')).toHaveCount(0)
   expect(forumRequests(server, 'DELETE', '/threads/t1/links/l3')).toHaveLength(1)
   const moderation = page.getByRole('region', { name: 'Moderation' })
+  // The panel starts collapsed: it shows only its header row, and its button
+  // names the hidden body that it controls.
+  const toggle = moderation.getByRole('button', { name: 'Moderation', exact: true })
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  const bodyId = await toggle.getAttribute('aria-controls')
+  expect(bodyId).toBeTruthy()
+  const body = page.locator(`[id="${bodyId}"]`)
+  await expect(body).toBeHidden()
+  await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toHaveCount(0)
+  await expect(moderation.getByRole('form', { name: 'Add a link' })).toHaveCount(0)
+  // A click and the Enter and Space keys each open and close it.
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(body).toBeVisible()
+  await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeVisible()
+  await toggle.click()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(body).toBeHidden()
+  await toggle.focus()
+  const keys = [
+    ['Enter', 'true'],
+    ['Enter', 'false'],
+    ['Space', 'true'],
+    ['Space', 'false'],
+  ] as const
+  for (const [key, expanded] of keys) {
+    await page.keyboard.press(key)
+    await expect(toggle).toHaveAttribute('aria-expanded', expanded)
+    if (expanded === 'true') await expect(body).toBeVisible()
+    else await expect(body).toBeHidden()
+  }
+  await toggle.click()
   await moderation.getByLabel('Link type').selectOption('decision')
   await moderation.getByLabel('ID').fill('DEC-170')
+  // A collapse keeps the link type and the unsent ID.
+  await toggle.click()
+  await expect(body).toBeHidden()
+  await toggle.click()
+  await expect(moderation.getByLabel('Link type')).toHaveValue('decision')
+  await expect(moderation.getByLabel('ID')).toHaveValue('DEC-170')
   await moderation.getByRole('button', { name: 'Add link' }).click()
   await expect(links.getByRole('link', { name: 'DEC-170' })).toHaveAttribute('href', '/w/demo/decisions/DEC-170')
   await moderation.getByRole('switch', { name: 'Only people can post' }).click()
@@ -1386,10 +1437,15 @@ test('a moderator changes state and the people-only setting, and manages links w
   ).toBeVisible()
   await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(reads)
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeDisabled()
+  // While the act is locked, the panel stays open and cannot collapse.
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(toggle).toBeDisabled()
   await page.waitForTimeout(300)
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeDisabled()
   reread.release()
   await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(toggle).toBeDisabled()
   await page.waitForTimeout(300)
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeDisabled()
   rereadFails = false
@@ -1454,15 +1510,37 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
   await page.getByRole('link', { name: /Thread t2/ }).click()
   await expect(page.getByRole('heading', { name: 'Thread t2' })).toBeVisible()
+  // The other thread's panel starts collapsed.
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(toggle).toBeEnabled()
   await page.getByRole('link', { name: /Thread t1/ }).click()
   await expect(page.getByRole('heading', { name: 'Thread t1' })).toBeVisible()
   await page.waitForTimeout(300)
+  // Back on the thread, the lock opens the panel with no click.
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(toggle).toBeDisabled()
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeDisabled()
   await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
   awayFails = false
   await moderation.getByRole('button', { name: 'Refresh', exact: true }).click()
+  // With the lock gone, the choice of this visit applies again: collapsed.
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  await expect(toggle).toBeEnabled()
+  await toggle.click()
   await expect(moderation.getByRole('button', { name: 'Reopen' })).toBeEnabled()
   expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(6)
+  // A definite refusal shows where the act was taken with no other click:
+  // the panel stays open and its button stays disabled while it shows.
+  server.reply = (request) =>
+    request.method === 'PATCH' ? { status: 409, json: { error: 'thread_archived' } } : undefined
+  await moderation.getByRole('button', { name: 'Reopen' }).click()
+  await expect(moderation.getByRole('alert')).toHaveText('This thread is archived. Reopen it first.')
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(toggle).toBeDisabled()
+  await page.waitForTimeout(300)
+  await expect(moderation.getByRole('alert')).toHaveText('This thread is archived. Reopen it first.')
+  await expect(toggle).toBeDisabled()
+  expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(7)
   server.reply = undefined
 })
 
@@ -2324,7 +2402,10 @@ test('a refused read or write, or an archive, closes every act until access or t
     {
       name: 'a moderation change',
       refuse: (request) => request.method === 'PATCH',
-      act: () => page.getByRole('button', { name: 'Resolve', exact: true }).click(),
+      act: async () => {
+        await expandModeration(page)
+        await page.getByRole('button', { name: 'Resolve', exact: true }).click()
+      },
     },
     {
       name: 'a reply',
@@ -2487,6 +2568,7 @@ test('a refused read or write, or an archive, closes every act until access or t
       },
       null,
     )
+    await expandModeration(page)
     await page.getByRole('button', { name: 'Resolve', exact: true }).click()
     await expect.poll(() => refused).toBe(true)
     await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
@@ -2538,6 +2620,7 @@ test('a refused read or write, or an archive, closes every act until access or t
       }
       return undefined
     }
+    await expandModeration(page)
     await page.getByRole('button', { name: 'Resolve', exact: true }).click()
     await expect.poll(() => refused).toBe(true)
     await expect(page.getByRole('heading', { name: 'You cannot open the Forum' })).toBeVisible()
@@ -2586,6 +2669,7 @@ test('a refused read or write, or an archive, closes every act until access or t
     await page.goto('/w/demo/forum/t1')
     await expect.poll(() => changes.open()).toBeGreaterThan(0)
     await changes.ready()
+    await expandModeration(page)
     await page.getByRole('button', { name: 'Resolve', exact: true }).click()
     await expect.poll(() => forumRequests(server, 'PATCH', '/threads/t1').length).toBe(1)
     // The caller changes in the same workspace while the refusal is out.
@@ -2620,6 +2704,7 @@ test('a refused read or write, or an archive, closes every act until access or t
     await changes.ready()
     await page.locator('#comment-c1').getByRole('button', { name: 'Reply' }).click()
     await replyBox.getByRole('combobox').fill('A reply in progress')
+    await expandModeration(page)
     await page.getByRole('button', { name: 'Create Task' }).click()
     await expect(page.getByRole('dialog', { name: 'Create Task' })).toBeVisible()
     server.threads[0].state = 'archived'
@@ -2641,6 +2726,7 @@ test('Create Task retries with the same key after a lost answer, and a new reque
   const { changes } = await openForum(page, server, '/w/demo/forum/t1')
   await changes.ready()
   const moderation = page.getByRole('region', { name: 'Moderation' })
+  const toggle = moderation.getByRole('button', { name: 'Moderation', exact: true })
   let lose = true
   server.reply = (request) => {
     if (!request.path.endsWith('/graduate/task') || !lose) return undefined
@@ -2649,9 +2735,13 @@ test('Create Task retries with the same key after a lost answer, and a new reque
     forumAnswer(server, request)
     return { abort: true }
   }
+  await expandModeration(page)
   await moderation.getByRole('button', { name: 'Create Task' }).click()
   const dialog = page.getByRole('dialog', { name: 'Create Task' })
   await expect(dialog.getByLabel('Repository')).toHaveValue('conveyor')
+  // The open dialog holds the panel open.
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(toggle).toBeDisabled()
   await dialog.getByRole('button', { name: 'Create Task' }).click()
   await expect(dialog.getByRole('alert')).toHaveText(
     'Check for an existing task. Retry this request to finish the link.',
@@ -2659,6 +2749,9 @@ test('Create Task retries with the same key after a lost answer, and a new reque
   await dialog.getByRole('button', { name: 'Retry' }).click()
   await expect(dialog).toHaveCount(0)
   await expect(moderation.getByRole('link', { name: 'task-1' })).toHaveAttribute('href', '/w/demo/tasks/task-1')
+  // The created task note holds the panel open.
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  await expect(toggle).toBeDisabled()
   const sent = forumRequests(server, 'POST', '/threads/t1/graduate/task').map(
     (request) => request.body as { repo: string; idempotency_key: string },
   )
@@ -2805,12 +2898,14 @@ test('Create Task retries with the same key after a lost answer, and a new reque
         ? { status: 500, json: { error: 'internal_error', message: 'Conveyor could not read the workspace.' } }
         : undefined
     await page.reload()
+    await expandModeration(page)
     await moderation.getByRole('button', { name: 'Create Task' }).click()
     await expect(dialog.getByText('Conveyor could not read the workspace.')).toBeVisible()
     await expect(dialog.getByText('This workspace has no repository. Add one in Settings.')).toHaveCount(0)
     await page.keyboard.press('Escape')
     server.reply = undefined
     await page.reload()
+    await expandModeration(page)
     await expect(moderation.getByRole('button', { name: 'Copy planning brief' })).toBeVisible()
   })
 
@@ -2829,12 +2924,18 @@ test('Create Task retries with the same key after a lost answer, and a new reque
       .toBe(true)
     await expect(moderation.getByRole('button', { name: 'Preparing…' })).toBeDisabled()
     await expect(moderation.getByText('The planning brief is copied.')).toHaveCount(0)
+    // The brief in progress holds the panel open, and so do its box and note.
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await expect(toggle).toBeDisabled()
     await page.evaluate(() => {
       const target = window as unknown as Record<string, unknown>
       ;(target.__clipboardRelease as () => void)()
       target.__clipboardHold = undefined
     })
     await expect(moderation.getByText('The planning brief is copied.')).toBeVisible()
+    await expect(moderation.getByLabel(/Planning brief/)).toHaveValue(/# Graduate me/)
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await expect(toggle).toBeDisabled()
     expect(forumRequests(server, 'POST', '/threads/t1/export-planning')).toHaveLength(3)
   })
 })
@@ -3204,6 +3305,15 @@ test('Forum screenshots at phone and desktop widths', async ({ page }) => {
     await settle()
     await page.screenshot({ path: join(dir, `forum-refusal-${width}.png`) })
     server.reply = undefined
+    // The Moderation panel, collapsed and then expanded.
+    const moderation = page.getByRole('region', { name: 'Moderation' })
+    await moderation.scrollIntoViewIfNeeded()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-moderation-collapsed-${width}.png`) })
+    await expandModeration(page)
+    await moderation.scrollIntoViewIfNeeded()
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-moderation-expanded-${width}.png`) })
     await page.getByRole('button', { name: 'Create Task' }).click()
     await expect(page.getByRole('dialog', { name: 'Create Task' })).toBeVisible()
     await settle()

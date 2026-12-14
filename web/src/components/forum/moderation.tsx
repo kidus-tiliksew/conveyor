@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
-import { Archive, CheckCircle2, ClipboardCopy, FilePlus2, RotateCcw, X } from 'lucide-react'
-import { type FormEvent, useEffect, useState, useSyncExternalStore } from 'react'
+import { Archive, CheckCircle2, ChevronRight, ClipboardCopy, FilePlus2, RotateCcw, X } from 'lucide-react'
+import { type FormEvent, useEffect, useId, useState, useSyncExternalStore } from 'react'
 import {
   addForumLink,
   exportForumPlanningBrief,
@@ -19,6 +19,7 @@ import {
   utf8Bytes,
 } from '../../lib/forum'
 import type { ForumLink, ForumLinkKind, ForumThread, ForumThreadState } from '../../lib/types'
+import { cn } from '../../lib/utils'
 import { useForumAccess } from '../../pages/forum'
 import { Button } from '../ui/button'
 import { Input, Select, Textarea } from '../ui/input'
@@ -117,7 +118,11 @@ const linkKinds = Object.keys(linkKindLabels) as ForumLinkKind[]
 
 // The moderation bar for people with forum_moderate (req-forum AC-6.3):
 // state changes, the people-only setting, links, the planning brief, and
-// Create Task for people who may also create tasks.
+// Create Task for people who may also create tasks. It starts collapsed on
+// each visit to a thread, behind one "Moderation" disclosure button, and one
+// click shows every control. The open choice lives only in this component,
+// not in browser storage or on the server, and the drafts stay here, so a
+// collapse discards none of them.
 export function ModerationBar({ thread, links }: { thread: ForumThread; links: ForumLink[] }) {
   const access = useForumAccess()
   const { scope } = access
@@ -131,6 +136,8 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
   const [briefNote, setBriefNote] = useState('')
   const [graduating, setGraduating] = useState(false)
   const [createdTask, setCreatedTask] = useState<string | undefined>(undefined)
+  const [open, setOpen] = useState(false)
+  const bodyId = useId()
   const archived = thread.state === 'archived'
   // Create Task closes when the thread is archived or the caller loses the
   // act, and stays closed until someone opens it again (plan "Create Task
@@ -151,6 +158,20 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
   useEffect(() => {
     if (!canGraduate) setGraduating(false)
   }, [canGraduate])
+  // The panel stays open, whatever the person chose, while it shows something
+  // the person must see: an act in flight or held by its recovery lock, a
+  // refusal, the planning brief or its note, the created task, or the Create
+  // Task dialog. The disclosure button is disabled for that time, and the
+  // earlier choice applies again when none of these shows.
+  const mustShow =
+    [state, people, link, brief].some(
+      (act) => act.busy || act.refusal !== undefined || act.readRefusal !== undefined,
+    ) ||
+    briefText !== undefined ||
+    briefNote !== '' ||
+    Boolean(createdTask) ||
+    (graduating && canGraduate)
+  const expanded = open || mustShow
   const referenceBytes = utf8Bytes(reference.trim())
   const referenceIssue =
     referenceBytes > forumBounds.targetRefBytes ? `Use at most ${forumBounds.targetRefBytes} bytes.` : ''
@@ -185,147 +206,174 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
       },
     )
   return (
-    <section aria-label="Moderation" className="min-w-0 space-y-3 rounded-md border border-border p-3">
-      <h3 className="text-xs font-medium uppercase tracking-wide text-faint">Moderation</h3>
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        {/* Any state can change to any other (plan "Input bounds"), so an
-            archived thread can also become resolved. */}
-        {thread.state !== 'resolved' && (
-          <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('resolved')}>
-            <CheckCircle2 aria-hidden="true" />
-            Resolve
-          </Button>
-        )}
-        {thread.state !== 'open' && (
-          <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('open')}>
-            <RotateCcw aria-hidden="true" />
-            Reopen
-          </Button>
-        )}
-        {!archived && (
-          <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('archived')}>
-            <Archive aria-hidden="true" />
-            Archive
-          </Button>
-        )}
-        <span className="inline-flex items-center gap-2 text-sm">
-          <Switch
-            checked={thread.humans_only}
-            aria-label="Only people can post"
-            onChange={(value) =>
-              !people.busy &&
-              void people.run(() => updateForumThread(scope.workspace, thread.id, { humans_only: value }), thread.id)
-            }
+    <section aria-label="Moderation" className="min-w-0 rounded-md border border-border p-3">
+      <h3 className="text-xs font-medium uppercase tracking-wide text-faint">
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={bodyId}
+          disabled={mustShow}
+          onClick={() => setOpen(!open)}
+          className="-m-1 inline-flex items-center gap-1 rounded-sm p-1 uppercase tracking-wide hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary disabled:cursor-default disabled:hover:text-faint"
+        >
+          <ChevronRight
+            aria-hidden="true"
+            className={cn(
+              'size-3.5 shrink-0 transition-transform motion-reduce:transition-none',
+              expanded && 'rotate-90',
+            )}
           />
-          Only people can post
-        </span>
-      </div>
-      <RefusalNote
-        refusal={state.refusal}
-        onRefresh={state.refresh}
-        refreshing={state.refreshing}
-        readRefusal={state.readRefusal}
-      />
-      <RefusalNote
-        refusal={people.refusal}
-        onRefresh={people.refresh}
-        refreshing={people.refreshing}
-        readRefusal={people.readRefusal}
-      />
-      {!archived && (
-        <form onSubmit={addLink} className="flex min-w-0 flex-wrap items-end gap-2" aria-label="Add a link">
-          <Field label="Link type" className="w-36 space-y-1 text-xs">
-            {(id) => (
-              <Select
-                id={id}
-                value={kind}
-                disabled={link.busy}
-                onChange={(event) => setKind(event.target.value as ForumLinkKind)}
-              >
-                {linkKinds.map((value) => (
-                  <option key={value} value={value}>
-                    {linkKindLabels[value]}
-                  </option>
-                ))}
-              </Select>
+          Moderation
+        </button>
+      </h3>
+      {/* The hidden wrapper holds no display class, so no layout rule can
+          show the controls while the panel is collapsed. */}
+      <div id={bodyId} hidden={!expanded}>
+        <div className="mt-3 min-w-0 space-y-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            {/* Any state can change to any other (plan "Input bounds"), so an
+            archived thread can also become resolved. */}
+            {thread.state !== 'resolved' && (
+              <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('resolved')}>
+                <CheckCircle2 aria-hidden="true" />
+                Resolve
+              </Button>
             )}
-          </Field>
-          <Field
-            label={kind === 'repo_path' ? 'Repository and path, as repo:path' : 'ID'}
-            className="min-w-40 flex-1 space-y-1 text-xs"
-          >
-            {(id) => (
-              <Input
-                id={id}
-                value={reference}
-                readOnly={link.busy}
-                onChange={(event) => setReference(event.target.value)}
+            {thread.state !== 'open' && (
+              <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('open')}>
+                <RotateCcw aria-hidden="true" />
+                Reopen
+              </Button>
+            )}
+            {!archived && (
+              <Button variant="secondary" size="sm" disabled={state.busy} onClick={() => setState('archived')}>
+                <Archive aria-hidden="true" />
+                Archive
+              </Button>
+            )}
+            <span className="inline-flex items-center gap-2 text-sm">
+              <Switch
+                checked={thread.humans_only}
+                aria-label="Only people can post"
+                onChange={(value) =>
+                  !people.busy &&
+                  void people.run(
+                    () => updateForumThread(scope.workspace, thread.id, { humans_only: value }),
+                    thread.id,
+                  )
+                }
               />
-            )}
-          </Field>
-          <Button
-            type="submit"
-            size="sm"
-            variant="secondary"
-            disabled={link.busy || !reference.trim() || Boolean(referenceIssue)}
-          >
-            Add link
-          </Button>
-          {referenceIssue && <span className="basis-full text-xs text-failure">{referenceIssue}</span>}
-        </form>
-      )}
-      <RefusalNote
-        refusal={link.refusal}
-        onRefresh={link.refresh}
-        refreshing={link.refreshing}
-        readRefusal={link.readRefusal}
-      />
-      <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Button variant="secondary" size="sm" disabled={brief.busy} onClick={copyBrief}>
-          <ClipboardCopy aria-hidden="true" />
-          {brief.busy ? 'Preparing…' : 'Copy planning brief'}
-        </Button>
-        {access.graduate && !archived && (
-          <Button size="sm" onClick={() => setGraduating(true)}>
-            <FilePlus2 aria-hidden="true" />
-            Create Task
-          </Button>
-        )}
-        {createdTask && (
-          <span role="status" className="text-sm">
-            Task created:{' '}
-            <Link
-              to="/w/$workspaceId/tasks/$taskId"
-              params={{ workspaceId: scope.workspace, taskId: createdTask }}
-              className="font-mono text-primary underline-offset-2 hover:underline"
-            >
-              {createdTask}
-            </Link>
-          </span>
-        )}
-      </div>
-      <RefusalNote refusal={brief.refusal} />
-      {briefNote && (
-        <p role="status" className="text-xs text-muted">
-          {briefNote}
-        </p>
-      )}
-      {briefText !== undefined && (
-        <Field label="Planning brief. It frames the thread as untrusted text." className="space-y-1 text-xs">
-          {(id) => (
-            <Textarea
-              id={id}
-              readOnly
-              value={briefText}
-              className="min-h-32 font-mono text-xs"
-              onFocus={(event) => event.target.select()}
-            />
+              Only people can post
+            </span>
+          </div>
+          <RefusalNote
+            refusal={state.refusal}
+            onRefresh={state.refresh}
+            refreshing={state.refreshing}
+            readRefusal={state.readRefusal}
+          />
+          <RefusalNote
+            refusal={people.refusal}
+            onRefresh={people.refresh}
+            refreshing={people.refreshing}
+            readRefusal={people.readRefusal}
+          />
+          {!archived && (
+            <form onSubmit={addLink} className="flex min-w-0 flex-wrap items-end gap-2" aria-label="Add a link">
+              <Field label="Link type" className="w-36 space-y-1 text-xs">
+                {(id) => (
+                  <Select
+                    id={id}
+                    value={kind}
+                    disabled={link.busy}
+                    onChange={(event) => setKind(event.target.value as ForumLinkKind)}
+                  >
+                    {linkKinds.map((value) => (
+                      <option key={value} value={value}>
+                        {linkKindLabels[value]}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </Field>
+              <Field
+                label={kind === 'repo_path' ? 'Repository and path, as repo:path' : 'ID'}
+                className="min-w-40 flex-1 space-y-1 text-xs"
+              >
+                {(id) => (
+                  <Input
+                    id={id}
+                    value={reference}
+                    readOnly={link.busy}
+                    onChange={(event) => setReference(event.target.value)}
+                  />
+                )}
+              </Field>
+              <Button
+                type="submit"
+                size="sm"
+                variant="secondary"
+                disabled={link.busy || !reference.trim() || Boolean(referenceIssue)}
+              >
+                Add link
+              </Button>
+              {referenceIssue && <span className="basis-full text-xs text-failure">{referenceIssue}</span>}
+            </form>
           )}
-        </Field>
-      )}
-      {graduating && canGraduate && (
-        <CreateTaskDialog thread={thread} links={links} onClose={() => setGraduating(false)} />
-      )}
+          <RefusalNote
+            refusal={link.refusal}
+            onRefresh={link.refresh}
+            refreshing={link.refreshing}
+            readRefusal={link.readRefusal}
+          />
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <Button variant="secondary" size="sm" disabled={brief.busy} onClick={copyBrief}>
+              <ClipboardCopy aria-hidden="true" />
+              {brief.busy ? 'Preparing…' : 'Copy planning brief'}
+            </Button>
+            {access.graduate && !archived && (
+              <Button size="sm" onClick={() => setGraduating(true)}>
+                <FilePlus2 aria-hidden="true" />
+                Create Task
+              </Button>
+            )}
+            {createdTask && (
+              <span role="status" className="text-sm">
+                Task created:{' '}
+                <Link
+                  to="/w/$workspaceId/tasks/$taskId"
+                  params={{ workspaceId: scope.workspace, taskId: createdTask }}
+                  className="font-mono text-primary underline-offset-2 hover:underline"
+                >
+                  {createdTask}
+                </Link>
+              </span>
+            )}
+          </div>
+          <RefusalNote refusal={brief.refusal} />
+          {briefNote && (
+            <p role="status" className="text-xs text-muted">
+              {briefNote}
+            </p>
+          )}
+          {briefText !== undefined && (
+            <Field label="Planning brief. It frames the thread as untrusted text." className="space-y-1 text-xs">
+              {(id) => (
+                <Textarea
+                  id={id}
+                  readOnly
+                  value={briefText}
+                  className="min-h-32 font-mono text-xs"
+                  onFocus={(event) => event.target.select()}
+                />
+              )}
+            </Field>
+          )}
+          {graduating && canGraduate && (
+            <CreateTaskDialog thread={thread} links={links} onClose={() => setGraduating(false)} />
+          )}
+        </div>
+      </div>
     </section>
   )
 }
