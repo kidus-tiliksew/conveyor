@@ -21,8 +21,9 @@ import (
 // actor and admits them. A claim by a person never carries Companion
 // attribution, whatever its caller set. A Companion claim takes the
 // connection's live configuration, a handle the connection currently
-// registers, and an unassigned task; the owner's capabilities never admit
-// it.
+// registers, and a task that is unassigned or assigned to that connection
+// (component-companions invariant 2); the owner's capabilities never admit
+// it, and a task assigned to the owner refuses it.
 func companionClaimAdmission(ctx context.Context, st store.Store, claim *core.WorkOrderClaim, order core.WorkOrder, task core.Task) error {
 	actor := store.ActorFromContext(ctx)
 	if actor.Role != core.ActorCompanion {

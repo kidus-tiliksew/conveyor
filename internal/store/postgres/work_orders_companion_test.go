@@ -193,8 +193,8 @@ var companionFaultTime = time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 // the implement stage, an active operator owner, and the claimed order.
 func companionScriptRow(sql string) map[int]any {
 	switch {
-	case strings.Contains(sql, "assignee_user_id FROM tasks"):
-		return map[int]any{0: nil}
+	case strings.Contains(sql, "assignee_user_id, assignee_companion_id FROM tasks"):
+		return map[int]any{0: nil, 1: nil}
 	case strings.Contains(sql, "FROM companion_connections"):
 		return map[int]any{
 			0: companionFaultWorkspace, 1: companionFaultID, 2: "Companion", 3: companionFaultOwner,
@@ -316,8 +316,8 @@ func TestCompanionClaimAdmissionTxFaults(t *testing.T) {
 	claim := core.WorkOrderClaim{CompanionID: companionFaultID, OwnerUserID: companionFaultOwner, AgentHandle: "agent-a", SessionID: companionFaultSession}
 	order := core.WorkOrder{ID: companionFaultOrder, TaskID: companionFaultTask, Stage: core.StageImplement}
 	cases := append([]companionFaultCase{
-		{read: "assignee", match: "assignee_user_id FROM tasks", kind: companionQueryFault},
-		{read: "assignee", match: "assignee_user_id FROM tasks", kind: companionScanFault},
+		{read: "assignee", match: "assignee_user_id, assignee_companion_id FROM tasks", kind: companionQueryFault},
+		{read: "assignee", match: "assignee_user_id, assignee_companion_id FROM tasks", kind: companionScanFault},
 	}, companionCheckFaults...)
 	for _, tc := range cases {
 		t.Run(tc.name(), func(t *testing.T) {
@@ -330,8 +330,9 @@ func TestCompanionClaimAdmissionTxFaults(t *testing.T) {
 	if err := companionClaimAdmissionTx(companionFaultContext(), tx, companionFaultWorkspace, claim, order); err != nil {
 		t.Fatalf("admission without a fault = %v after %q", err, tx.statements)
 	}
-	// The Companion claim locks the task row before it reads the assignee.
-	if want := `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`; tx.statements[0] != want {
+	// The Companion claim locks the task row before it reads both assignee
+	// columns.
+	if want := `SELECT assignee_user_id, assignee_companion_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`; tx.statements[0] != want {
 		t.Fatalf("assignee read = %q, want %q", tx.statements[0], want)
 	}
 }
@@ -346,8 +347,8 @@ func TestRenewCompanionClaimInTxFaults(t *testing.T) {
 		{read: "task-operation lock", match: "pg_advisory_xact_lock", kind: companionQueryFault},
 		{read: "locked order", match: "FROM work_orders", kind: companionQueryFault},
 		{read: "locked order", match: "FROM work_orders", kind: companionScanFault},
-		{read: "assignee", match: "assignee_user_id FROM tasks", kind: companionQueryFault},
-		{read: "assignee", match: "assignee_user_id FROM tasks", kind: companionScanFault},
+		{read: "assignee", match: "assignee_user_id, assignee_companion_id FROM tasks", kind: companionQueryFault},
+		{read: "assignee", match: "assignee_user_id, assignee_companion_id FROM tasks", kind: companionScanFault},
 	}, companionCheckFaults...)
 	for _, tc := range cases {
 		t.Run(tc.name(), func(t *testing.T) {

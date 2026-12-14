@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -633,13 +632,12 @@ func renewCompanionClaimInTx(ctx context.Context, tx pgx.Tx, current core.WorkOr
 		// caller rereads the order and tries again.
 		return core.WorkOrder{}, errCompanionOwnerMoved
 	}
-	var assigneeUserID pgtype.Text
-	if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspace(ctx), locked.TaskID).Scan(&assigneeUserID); err != nil {
+	// Both assignee columns are read under the row lock, so a reassignment
+	// to a member or to another connection that commits first refuses the
+	// renewal (component-companions invariant 2).
+	assignee, err := lockedTaskAssigneeIdentityTx(ctx, tx, workspace(ctx), locked.TaskID, "FOR SHARE")
+	if err != nil {
 		return core.WorkOrder{}, err
-	}
-	var assignee *core.TaskAssignee
-	if assigneeUserID.Valid {
-		assignee = &core.TaskAssignee{UserID: assigneeUserID.String}
 	}
 	if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(workspace(ctx), locked, assignee)); err != nil {
 		return core.WorkOrder{}, err

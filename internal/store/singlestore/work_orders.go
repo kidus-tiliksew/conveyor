@@ -1247,10 +1247,27 @@ func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOr
 			claim.OwnerUserID = c.OwnerUserID
 		}
 	}
-	if task.Assignee != nil && task.Assignee.UserID != claim.OwnerUserID {
-		return fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", task.ID, task.Assignee.UserID)
+	assignee := task.Assignee.Clone()
+	if assignee.IsCompanion() {
+		// A member's claim on a task reserved to a connection reads the
+		// connection's allowed_stages under its row lock, after the
+		// Companion workspace lock, as every Companion writer orders them
+		// (component-persistence invariant 8; component-work-orders
+		// invariant 10).
+		if _, err := lockCompanionWorkspaceTx(ctx, tx, documentWorkspace(ctx)); err != nil {
+			return err
+		}
+		record, err := lockedCompanionRecordTx(ctx, tx, documentWorkspace(ctx), assignee.CompanionID)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			assignee.CompanionStages = nil
+		case err != nil:
+			return err
+		default:
+			assignee.CompanionStages = append([]string(nil), record.AllowedStages...)
+		}
 	}
-	return nil
+	return store.MemberClaimRefusal(task.ID, assignee, claim.OwnerUserID, order.Stage)
 }
 
 func (s *Store) reviewClaimGuardTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder, claim core.WorkOrderClaim, hash string) error {
@@ -1345,7 +1362,12 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 				return err
 			}
 		}
-		task, err = getTaskRow(ctx, tx, o.TaskID)
+		// The decisive assignee pair is read under the task row lock, after
+		// the task-operation lock and the order lookup, so the claim waits
+		// for an assignment that wrote the row rather than trusting
+		// cross-partition visibility (component-persistence invariants 7
+		// and 8; component-companions invariant 2).
+		task, err = lockedTaskRow(ctx, tx, o.TaskID)
 		if err != nil {
 			return err
 		}
