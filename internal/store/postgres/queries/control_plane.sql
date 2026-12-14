@@ -220,8 +220,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
            ) = 'task.context_design_added'
        ))
   AND (sqlc.arg(assignee)::text = '' OR
-       (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL) OR
-       (sqlc.arg(assignee) <> 'unassigned' AND t.assignee_user_id = sqlc.arg(assignee)))
+       (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL AND t.assignee_companion_id IS NULL) OR
+       (sqlc.arg(assignee) <> 'unassigned' AND (t.assignee_user_id = sqlc.arg(assignee) OR t.assignee_companion_id = sqlc.arg(assignee))))
   AND (sqlc.narg(updated_from)::timestamptz IS NULL OR t.last_event_at >= sqlc.narg(updated_from))
   AND (sqlc.narg(updated_to)::timestamptz IS NULL OR t.last_event_at < sqlc.narg(updated_to))
   AND (NOT sqlc.arg(open_only)::boolean OR (
@@ -283,8 +283,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
            ) = 'task.context_design_added'
        ))
   AND (sqlc.arg(assignee)::text = '' OR
-       (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL) OR
-       (sqlc.arg(assignee) <> 'unassigned' AND t.assignee_user_id = sqlc.arg(assignee)))
+       (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL AND t.assignee_companion_id IS NULL) OR
+       (sqlc.arg(assignee) <> 'unassigned' AND (t.assignee_user_id = sqlc.arg(assignee) OR t.assignee_companion_id = sqlc.arg(assignee))))
   AND (sqlc.narg(updated_from)::timestamptz IS NULL OR t.last_event_at >= sqlc.narg(updated_from))
   AND (sqlc.narg(updated_to)::timestamptz IS NULL OR t.last_event_at < sqlc.narg(updated_to))
   AND (NOT sqlc.arg(open_only)::boolean OR (
@@ -338,8 +338,8 @@ WHERE t.workspace_id = sqlc.arg(workspace_id)
            ) = 'task.context_design_added'
        ))
   AND (sqlc.arg(assignee)::text = '' OR
-       (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL) OR
-       (sqlc.arg(assignee) <> 'unassigned' AND t.assignee_user_id = sqlc.arg(assignee)))
+       (sqlc.arg(assignee) = 'unassigned' AND t.assignee_user_id IS NULL AND t.assignee_companion_id IS NULL) OR
+       (sqlc.arg(assignee) <> 'unassigned' AND (t.assignee_user_id = sqlc.arg(assignee) OR t.assignee_companion_id = sqlc.arg(assignee))))
   AND (sqlc.narg(updated_from)::timestamptz IS NULL OR t.last_event_at >= sqlc.narg(updated_from))
   AND (sqlc.narg(updated_to)::timestamptz IS NULL OR t.last_event_at < sqlc.narg(updated_to))
   AND (NOT sqlc.arg(open_only)::boolean OR (
@@ -387,7 +387,7 @@ RETURNING *;
 
 -- name: UpdateTaskAssignee :one
 UPDATE tasks
-SET assignee_user_id = sqlc.narg(assignee_user_id), updated_at = now()
+SET assignee_user_id = sqlc.narg(assignee_user_id), assignee_companion_id = sqlc.narg(assignee_companion_id), updated_at = now()
 WHERE id = sqlc.arg(id)
   AND workspace_id = sqlc.arg(workspace_id)
 RETURNING *;

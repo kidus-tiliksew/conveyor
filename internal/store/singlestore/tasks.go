@@ -59,15 +59,15 @@ func taskEvent(ctx context.Context, tx *sql.Tx, e core.Event) error {
 // writer from before migration 0035 that still runs during an overlapping
 // deployment inserts such a row after the fill, and its reads must not fail
 // (component-plan-state invariant 8).
-const taskColumns = `id,workspace_id,source,COALESCE(intake_key,''),title,body,class,escalation_level,mode,hold,spec_approval,merge_approval,policy_version,setup_name,setup_contract,reviewed_head_sha,approved_head_sha,approval_stale,refresh_baseline_sha,refresh_head_sha,refresh_review_scope,repo_name,base_branch,branch,state,next_stage,recovery_stage,COALESCE(parent_task_id,''),origin_spec_version,origin_sub_id,created_at,COALESCE(assignee_user_id,''),COALESCE(supersedes,''),COALESCE(superseded_by,''),intake_operator_direction,COALESCE(gate_kind,''),check_status_deadline,COALESCE(check_status_deadline_head,''),COALESCE(plan_state,'needed'),COALESCE(crate_id,'')`
+const taskColumns = `id,workspace_id,source,COALESCE(intake_key,''),title,body,class,escalation_level,mode,hold,spec_approval,merge_approval,policy_version,setup_name,setup_contract,reviewed_head_sha,approved_head_sha,approval_stale,refresh_baseline_sha,refresh_head_sha,refresh_review_scope,repo_name,base_branch,branch,state,next_stage,recovery_stage,COALESCE(parent_task_id,''),origin_spec_version,origin_sub_id,created_at,COALESCE(assignee_user_id,''),COALESCE(supersedes,''),COALESCE(superseded_by,''),intake_operator_direction,COALESCE(gate_kind,''),check_status_deadline,COALESCE(check_status_deadline_head,''),COALESCE(plan_state,'needed'),COALESCE(crate_id,''),COALESCE(assignee_companion_id,'')`
 
 func scanTask(row interface{ Scan(...any) error }) (core.Task, error) {
 	var t core.Task
 	var setup []byte
 	var assignee string
 	var checkStatusDeadline sql.NullTime
-	var crateID string
-	err := row.Scan(&t.ID, &t.Workspace, &t.Source, &t.IntakeKey, &t.Title, &t.Body, &t.Class, &t.Level, &t.Mode, &t.Hold, &t.SpecApproval, &t.MergeApproval, &t.PolicyVersion, &t.SetupName, &setup, &t.ReviewedHeadSHA, &t.ApprovedHeadSHA, &t.ApprovalStale, &t.RefreshBaselineSHA, &t.RefreshHeadSHA, &t.RefreshReviewScope, &t.Repo, &t.BaseBranch, &t.Branch, &t.State, &t.NextStage, &t.RecoveryStage, &t.ParentTaskID, &t.OriginSpecVersion, &t.OriginSubID, &t.CreatedAt, &assignee, &t.Supersedes, &t.SupersededBy, &t.IntakeOperatorDirection, &t.GateKind, &checkStatusDeadline, &t.CheckStatusDeadlineHead, &t.PlanState, &crateID)
+	var crateID, assigneeCompanion string
+	err := row.Scan(&t.ID, &t.Workspace, &t.Source, &t.IntakeKey, &t.Title, &t.Body, &t.Class, &t.Level, &t.Mode, &t.Hold, &t.SpecApproval, &t.MergeApproval, &t.PolicyVersion, &t.SetupName, &setup, &t.ReviewedHeadSHA, &t.ApprovedHeadSHA, &t.ApprovalStale, &t.RefreshBaselineSHA, &t.RefreshHeadSHA, &t.RefreshReviewScope, &t.Repo, &t.BaseBranch, &t.Branch, &t.State, &t.NextStage, &t.RecoveryStage, &t.ParentTaskID, &t.OriginSpecVersion, &t.OriginSubID, &t.CreatedAt, &assignee, &t.Supersedes, &t.SupersededBy, &t.IntakeOperatorDirection, &t.GateKind, &checkStatusDeadline, &t.CheckStatusDeadlineHead, &t.PlanState, &crateID, &assigneeCompanion)
 	if err != nil {
 		return core.Task{}, err
 	}
@@ -80,7 +80,11 @@ func scanTask(row interface{ Scan(...any) error }) (core.Task, error) {
 			return core.Task{}, err
 		}
 	}
-	if assignee != "" {
+	// At most one arm is set; the writer keeps it so. A connection reads
+	// as its ID until hydration adds its name and live read facts.
+	if assigneeCompanion != "" {
+		t.Assignee = &core.TaskAssignee{CompanionID: assigneeCompanion}
+	} else if assignee != "" {
 		t.Assignee = &core.TaskAssignee{UserID: assignee}
 	}
 	if crateID != "" {
