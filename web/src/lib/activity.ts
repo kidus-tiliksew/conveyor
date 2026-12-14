@@ -10,8 +10,10 @@ import type {
   RiskTier,
   Task,
   TaskAssignee,
+  TaskCompanionAssignee,
   TaskEventView,
   TaskJobResult,
+  TaskMemberAssignee,
   TaskPlanCycle,
   TaskRelation,
   TaskReviewResult,
@@ -26,12 +28,40 @@ import type {
   WorkspaceMembership,
 } from './types'
 
-// The name a person is known by, falling through the identity fields the task
-// projection carries. The raw user ID is the last resort: it identifies an
-// account, it does not name a colleague, so it never displaces a real name
-// (REQ-4, AC-4.3).
+// A task's assignee is a Companion connection when it carries a connection ID
+// (component-task-lifecycle invariant 26). Every other assignee is a member.
+export function isCompanionAssignee(assignee?: TaskAssignee): assignee is TaskCompanionAssignee {
+  return typeof assignee?.companion_id === 'string' && assignee.companion_id !== ''
+}
+
+// The mark that says a name belongs to a Companion connection, not to a
+// person. It is plain text, so it shows without hover and is part of every
+// accessible name (component-web-task-surfaces invariant 36).
+export function companionLabel(name: string): string {
+  return `${name} (Companion connection)`
+}
+
+// The name an assignee is known by. A member falls through the identity
+// fields the task projection carries. The raw user ID is the last resort: it
+// identifies an account, it does not name a colleague, so it never displaces
+// a real name (REQ-4, AC-4.3). A connection is known by its name, and one
+// without a usable name has none here: its ID is never shown in its place.
 export function assigneeName(assignee: TaskAssignee): string {
+  if (isCompanionAssignee(assignee)) return recordedName(assignee.name)
   return assignee.display_name || assignee.email || assignee.user_id
+}
+
+// The assignee as the chip, the control, and the filter print it: a member's
+// name, or a connection's name with the Companion mark.
+export function assigneeLabel(assignee: TaskAssignee): string {
+  if (!isCompanionAssignee(assignee)) return assigneeName(assignee)
+  const name = assigneeName(assignee)
+  return name ? companionLabel(name) : 'Companion connection'
+}
+
+// A name an event recorded: a nonblank string, or nothing.
+function recordedName(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
 }
 
 // req-accounts-and-membership REQ-3 and AC-4.3: keep credential-derived
@@ -72,20 +102,39 @@ export function taskCreator(creator: TaskSummaries['creator'], members: Workspac
 }
 
 // The store refuses a claim on an assigned task by naming the assignee's raw
-// account ID ("task T is assigned to usr_x; only that assignee may claim its
-// work orders", conveyor:internal/store/store.go). That sentence is written for
-// an agent's error channel, not for a person reading a task, so every surface
+// ID, a member's user ID or a connection's ID ("task T is assigned to usr_x;
+// only that assignee may claim its work orders",
+// conveyor:internal/store/companion_claim_policy.go). The order read projects
+// the same sentence without the task ID. That sentence is written for an
+// agent's error channel, not for a person reading a task, so every surface
 // that would otherwise print it says who holds the task instead (AC-4.1,
-// AC-4.3). The hydrated assignee supplies the name; without one the account ID
-// is still better than the transport sentence around it.
-const claimRefusalPattern = /task \S+ is assigned to (\S+?);\s*only that assignee may claim its work orders/i
+// AC-4.3). The hydrated assignee supplies the name when its kind and ID match
+// the refusal.
+const claimRefusalPattern = /task (?:\S+ )?is assigned to (\S+?);\s*only that assignee may claim its work orders/i
 
+// The blocker for a claim refused because of the task's assignee. An
+// assignee that the page cannot name reads as "the assignee", never as a
+// person.
+function claimRefusalText(refusedID: string, assignee?: TaskAssignee): string {
+  if (isCompanionAssignee(assignee)) {
+    const name = assigneeName(assignee)
+    if (assignee.companion_id === refusedID && name) return `Only ${companionLabel(name)} can claim this work order.`
+  } else if (assignee?.user_id === refusedID && (assignee.display_name || assignee.email)) {
+    return `Assigned to ${assignee.display_name || assignee.email} — only they can pick this up.`
+  }
+  return 'Only the assignee can claim this work order.'
+}
+
+// A member named by user ID, from the task's current member assignee first and
+// then the workspace roster. A connection assignee never matches a user ID,
+// even its owner's.
 function assigneeForUser(
   userID: string,
   assignee?: TaskAssignee,
   members: WorkspaceMembership[] = [],
-): TaskAssignee | undefined {
-  if (assignee?.user_id === userID) return assignee
+): TaskMemberAssignee | undefined {
+  if (!userID) return undefined
+  if (assignee && !isCompanionAssignee(assignee) && assignee.user_id === userID) return assignee
   return members.find((member) => member.user_id === userID)
 }
 
@@ -792,14 +841,11 @@ function pausedExecutionState(
   // card never prints it (req-operator-next-action AC-1.9;
   // component-next-action invariant 41). The one fact read from it is a claim
   // refusal on an assigned task, which names the assignee only when the task's
-  // hydrated assignee carries a display name or email, never the raw account ID.
+  // hydrated assignee carries a display name or email, or is a connection with
+  // a name, and never the raw ID. The refusal's ID must match the assignee of
+  // the same kind.
   const refusal = claimRefusalPattern.exec(order.last_failure_message ?? '')
-  const assignee = item.task.assignee
-  const assigned = refusal
-    ? assignee?.user_id === refusal[1] && (assignee.display_name || assignee.email)
-      ? `Assigned to ${assignee.display_name || assignee.email} — only they can pick this up.`
-      : 'Assigned to another person — only they can pick this up.'
-    : undefined
+  const assigned = refusal ? claimRefusalText(refusal[1], item.task.assignee) : undefined
   return withDependencyContext(
     {
       kind: order.last_attempt_outcome === 'released' ? 'released' : 'stalled',
@@ -1315,7 +1361,11 @@ function noteFor(
   if (isDeliveredPullRequestEvent(event, deliveries)) return undefined
   if (event.payload_omitted && !event.payload) {
     if (!humanTimelineKinds.has(event.kind)) return undefined
-    const title = noteContent(event.kind, event.payload_index ?? {}, panels, assignee, members)?.title
+    const content = noteContent(event.kind, event.payload_index ?? {}, panels, assignee, members)
+    // A cascade clear keeps its cause in the title, since the detail line
+    // says that details were omitted.
+    const title =
+      event.kind === 'task.assignee.cleared' && content?.detail ? `${content.title} ${content.detail}` : content?.title
     return {
       title: title ?? humanizeKind(event.kind),
       detail: 'Details omitted from this page',
@@ -1336,20 +1386,51 @@ function noteContent(
   switch (noteKind) {
     // Assignment is an audited operator act, so it folds into the timeline
     // beside the other decisions rather than being legible only as a header
-    // field that silently changed (REQ-4, AC-1.2). The event payload carries
-    // the account ID alone; the task's hydrated assignee is what supplies a
-    // name, so a still-current assignment reads as a person.
+    // field that silently changed (REQ-4, AC-1.2). A connection's event
+    // carries the connection's name at that moment, and the entry reads it
+    // from the event alone, so a later rename, replacement, or revocation
+    // never changes it (component-web-task-surfaces invariant 36). A member's
+    // event carries the user ID alone; the task's current member and then the
+    // roster supply a name.
     case 'task.assignee.set': {
-      const userID = typeof payload.assignee_user_id === 'string' ? payload.assignee_user_id : ''
+      if (recordedName(payload.assignee_companion_id)) {
+        const name = recordedName(payload.assignee_companion_name)
+        return { title: name ? `Assigned to ${companionLabel(name)}` : 'Assigned to a Companion connection' }
+      }
+      const userID = recordedName(payload.assignee_user_id)
       const resolved = assigneeForUser(userID, assignee, members)
       const name = resolved ? assigneeName(resolved) : userID
       return { title: name ? `Assigned to ${name}` : 'Assignee set' }
     }
-    // Revoking a member's workspace binding clears their assignments too, so
-    // this entry is not always a deliberate unassignment; it states what
-    // happened and leaves the cause to the surrounding entries.
-    case 'task.assignee.cleared':
+    // A clear is a deliberate unassignment unless it names the revoked
+    // connection or member whose loss cleared it. A cascade names its cause.
+    // A connection's name comes from the event alone; a member's display name
+    // comes from the page, and without one the entry names nobody.
+    case 'task.assignee.cleared': {
+      if (recordedName(payload.revoked_companion_id)) {
+        const name = recordedName(payload.revoked_companion_name)
+        return {
+          title: name
+            ? `Conveyor cleared the assignment to ${companionLabel(name)}.`
+            : 'Conveyor cleared the assignment to a Companion connection.',
+          detail: 'The operator revoked the connection or removed its permission to claim work.',
+        }
+      }
+      const revokedUserID = recordedName(payload.revoked_user_id)
+      if (revokedUserID) {
+        const displayName = assigneeForUser(revokedUserID, assignee, members)?.display_name?.trim()
+        return displayName
+          ? {
+              title: `Conveyor cleared the assignment to ${displayName}.`,
+              detail: 'The member lost workspace access or permission to claim work.',
+            }
+          : {
+              title:
+                'Conveyor cleared the assignment because a member lost workspace access or permission to claim work.',
+            }
+      }
       return { title: 'Assignee cleared' }
+    }
     case 'work_order.child_failed':
       return {
         title:

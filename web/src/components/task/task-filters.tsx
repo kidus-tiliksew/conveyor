@@ -14,11 +14,13 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { companionLabel } from '../../lib/activity'
 import { fetchRequirements, fetchSystemDesigns } from '../../lib/api'
 import { planStateLabels, planStates, taskStateLabels } from '../../lib/contracts'
 import { useWorkspace, useWorkspaceMembers, useWorkspaceSelection } from '../app-shell'
 import { Button } from '../ui/button'
 import { Input } from '../ui/input'
+import { useAssignableCompanions } from './use-assignable-companions'
 
 export type UpdatedWindow = 'any' | '7d' | '30d' | '90d' | 'custom'
 
@@ -43,8 +45,8 @@ export interface TaskFilterState {
   // Assignee is single-valued, unlike the list members: a task has one
   // assignee, so a union of two people is a question nobody asks. Empty means
   // anyone, UNASSIGNED_ASSIGNEE selects tasks nobody holds, and any other
-  // value is a workspace member's user ID (req-task-lifecycle-and-queue
-  // AC-2.3; DEC-125(4)).
+  // value is a workspace member's user ID or a Companion connection's ID, sent
+  // as it is (req-task-lifecycle-and-queue AC-2.3; DEC-173(4)).
   assignee: string
 }
 
@@ -399,6 +401,7 @@ function FilterMenu({
   requirements,
   designs,
   assignees,
+  assigneeUnmatched,
   fallback,
   changed,
   activeCount,
@@ -413,6 +416,9 @@ function FilterMenu({
   requirements: Option[]
   designs: Option[]
   assignees: Option[]
+  // An assignee value is active that no loaded option matches, such as a
+  // saved or linked connection ID for a caller who cannot read connections.
+  assigneeUnmatched: boolean
   fallback: TaskFilterState
   changed: boolean
   activeCount: number
@@ -626,6 +632,11 @@ function FilterMenu({
                 className="h-8 pl-7 text-xs"
               />
             </div>
+            {category === 'assignee' && assigneeUnmatched && (
+              <p role="status" className="mb-2 px-2 text-xs text-muted">
+                Assignee filter active
+              </p>
+            )}
             <div
               className="max-h-60 overflow-y-auto"
               role="listbox"
@@ -665,7 +676,9 @@ function FilterMenu({
                       {checked && <Check className="size-3" aria-hidden="true" />}
                     </span>
                     <ValueIcon className="hidden size-4 shrink-0 text-muted sm:block" aria-hidden="true" />
-                    <span className="truncate">{option.title}</span>
+                    {/* An assignee wraps, so a connection's Companion mark stays
+                        visible beside a long name. */}
+                    <span className={category === 'assignee' ? 'min-w-0 break-words' : 'truncate'}>{option.title}</span>
                   </button>
                 )
               })}
@@ -728,6 +741,12 @@ export function TaskFilters({
   // Co-members, never a user directory: this read is workspace-scoped and the
   // server answers it for any member (AC-3.2).
   const members = useWorkspaceMembers()
+  // The assignable connections need set_assignee, so a caller without it
+  // reads none and gets members alone. The read waits for the menu to open
+  // or for an active assignee value, as the document lists do, and each later
+  // open reads again, so a failed read can recover.
+  const companionsActive = menuOpened || selection.assignee !== ''
+  const companions = useAssignableCompanions(companionsActive)
   const requirementOptions = (requirements.data ?? [])
     .filter((item) => item.current_version != null)
     .map((item) => ({ id: item.requirement.id, title: item.requirement.title }))
@@ -742,7 +761,16 @@ export function TaskFilters({
       id: member.user_id,
       title: member.display_name || member.email || member.user_id,
     })),
+    ...companions.companions.map((connection) => ({ id: connection.id, title: companionLabel(connection.name) })),
   ]
+  // A value with no matching option stays active and is sent unchanged; the
+  // menu says that a filter is active without guessing what the value names
+  // or printing it. It waits until the option lists have settled.
+  const assigneeUnmatched =
+    value.assignee !== '' &&
+    !members.isPending &&
+    companions.status !== 'pending' &&
+    !assigneeOptions.some((option) => option.id === value.assignee)
   const set = (patch: Partial<TaskFilterState>) => onChange({ ...value, ...patch })
   const rangeError = taskFilterRangeError(value)
   const changed = JSON.stringify(value) !== JSON.stringify(fallback)
@@ -781,12 +809,18 @@ export function TaskFilters({
         requirements={requirementOptions}
         designs={designOptions}
         assignees={assigneeOptions}
+        assigneeUnmatched={assigneeUnmatched}
         fallback={fallback}
         changed={changed}
         activeCount={activeCount}
         rangeError={rangeError}
         iconOnly={iconOnly}
-        onOpen={() => setMenuOpened(true)}
+        onOpen={() => {
+          // The first activation reads by enabling the query; an open after
+          // that reads again. The hook reads nothing without set_assignee.
+          if (companionsActive) companions.refresh()
+          setMenuOpened(true)
+        }}
       />
       {changed && (
         <Button variant="ghost" size="sm" aria-label="Reset filters" onClick={() => onChange(fallback)}>

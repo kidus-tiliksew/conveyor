@@ -1,4 +1,5 @@
-import { assigneeName } from '../../lib/activity'
+import { Bot } from 'lucide-react'
+import { assigneeLabel, assigneeName, isCompanionAssignee } from '../../lib/activity'
 import type { TaskAssignee } from '../../lib/types'
 import { Disclosure } from '../ui/disclosure'
 
@@ -38,6 +39,27 @@ export function AssigneeChip({
   tone?: 'primary' | 'neutral'
 }) {
   if (!assignee) return null
+  const disc = `flex size-4 shrink-0 items-center justify-center rounded-full text-[11px] font-medium leading-none ${
+    tone === 'neutral' ? 'bg-raised text-muted ring-1 ring-border' : 'bg-primary/15 text-primary'
+  }`
+  // A Companion connection is not a person, so it gets no initials. Its name
+  // and the Companion mark show in every layout, the compact card included,
+  // and the accessible name says the same (component-web-task-surfaces
+  // invariant 36). A long name wraps instead of hiding the mark.
+  if (isCompanionAssignee(assignee)) {
+    const label = assigneeLabel(assignee)
+    const text = assigneeName(assignee) ? `Assigned to ${label}` : 'Assigned to a Companion connection'
+    return (
+      <Disclosure className={className} triggerClassName="gap-1.5" label={text} content={text} title={text}>
+        <span aria-hidden="true" className={disc}>
+          <Bot className="size-3" />
+        </span>
+        <span data-companion-assignee className="min-w-0 break-words">
+          {label}
+        </span>
+      </Disclosure>
+    )
+  }
   const name = assigneeName(assignee)
   const detail = [assignee.email, assignee.user_id].filter((value) => value && value !== name).join(' · ')
   return (
@@ -47,12 +69,7 @@ export function AssigneeChip({
       content={detail ? `Assigned to ${name} — ${detail}` : `Assigned to ${name}`}
       title={detail ? `Assigned to ${name} — ${detail}` : `Assigned to ${name}`}
     >
-      <span
-        aria-hidden="true"
-        className={`flex size-4 shrink-0 items-center justify-center rounded-full text-[11px] font-medium leading-none ${
-          tone === 'neutral' ? 'bg-raised text-muted ring-1 ring-border' : 'bg-primary/15 text-primary'
-        }`}
-      >
+      <span aria-hidden="true" className={disc}>
         {initials(name)}
       </span>
       <span className={compact ? 'sr-only' : 'truncate'}>{name}</span>

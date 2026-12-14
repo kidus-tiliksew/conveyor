@@ -1,6 +1,8 @@
-import { expect, type Page, test } from '@playwright/test'
+import { join } from 'node:path'
+import { expect, type Locator, type Page, type TestInfo, test } from '@playwright/test'
 import type { TaskFlow, TaskFlowStage, TaskFlowStatus } from '../src/lib/types'
 import { callerIdentity } from './helpers/caller-identity'
+import { installQueryClientProbe, withQueryClient } from './helpers/query-client'
 
 // The Board card (req-operator-next-action AC-3.1 to AC-3.5;
 // component-next-action invariants 28, 30, 39; component-web-task-surfaces).
@@ -222,6 +224,18 @@ function flowFor(taskId: string): TaskFlow {
   }
 }
 
+// The workspace roster the assignee filter offers (AC-3.2).
+const boardMembers = [
+  {
+    workspace_id: 'demo',
+    user_id: 'usr_kt',
+    display_name: 'Kidus Tiliksew',
+    email: 'kt@example.test',
+    role: 'operator',
+    created_at: at,
+  },
+]
+
 async function mockBoard(
   page: Page,
   {
@@ -229,14 +243,31 @@ async function mockBoard(
     stream,
     flow: flowOverride,
     cards = items,
+    capabilities,
+    assignable = { status: 200, json: { companions: [] } },
+    total,
   }: {
     stageProgress?: string
     stream?: () => Promise<string | null>
     flow?: (taskId: string) => TaskFlow
     cards?: typeof items
+    // The caller's served capabilities; the operator role's list by default.
+    capabilities?: string[]
+    // The answer to GET /v1/workspaces/demo/companions/assignable.
+    assignable?: { status: number; json: unknown }
+    // The served total, so the Board shows its pager.
+    total?: number
   } = {},
 ) {
-  const counts = { flow: 0, detail: 0, flowTasks: new Set<string>(), activityQueries: [] as string[] }
+  const counts = {
+    flow: 0,
+    detail: 0,
+    flowTasks: new Set<string>(),
+    activityQueries: [] as string[],
+    // Each /v1/activity read's assignee and offset parameters.
+    activityReads: [] as Array<{ assignee: string | null; offset: string | null }>,
+    assignableReads: 0,
+  }
   await page.addInitScript((value) => {
     localStorage.setItem('conveyor-workspace', 'demo')
     if (value !== undefined) localStorage.setItem('conveyor-show-stage-progress', value)
@@ -247,8 +278,16 @@ async function mockBoard(
     if (path === '/v1/workspaces') return route.fulfill({ json: [{ id: 'demo', name: 'Demo' }] })
     if (path === '/v1/me')
       return route.fulfill({
-        json: callerIdentity({ id: 'operator', email: 'operator@example.test', role: 'operator' }, route.request()),
+        json: callerIdentity(
+          { id: 'operator', email: 'operator@example.test', role: 'operator', capabilities },
+          route.request(),
+        ),
       })
+    if (path === '/v1/workspaces/demo/members') return route.fulfill({ json: boardMembers })
+    if (path === '/v1/workspaces/demo/companions/assignable') {
+      counts.assignableReads++
+      return route.fulfill({ status: assignable.status, json: assignable.json })
+    }
     if (path === '/v1/workspace') return route.fulfill({ json: { workspace: 'demo', repos: [] } })
     if (path === '/v1/pending-proposals')
       return route.fulfill({ json: { items: [], attention: { total: 0, task_count: 0, pending_proposal_count: 0 } } })
@@ -287,14 +326,22 @@ async function mockBoard(
     }
     if (path === '/v1/activity') {
       const q = url.searchParams.get('q') ?? ''
+      const assignee = url.searchParams.get('assignee')
       counts.activityQueries.push(q)
-      const matching = cards.filter((item) => !q || item.task.id.includes(q) || item.task.title.includes(q))
+      counts.activityReads.push({ assignee, offset: url.searchParams.get('offset') })
+      const matching = cards.filter((item) => {
+        const held = item.task.assignee as { user_id?: string; companion_id?: string } | undefined
+        const assigned =
+          !assignee ||
+          (assignee === 'unassigned' ? !held : held?.user_id === assignee || held?.companion_id === assignee)
+        return assigned && (!q || item.task.id.includes(q) || item.task.title.includes(q))
+      })
       return route.fulfill({
         json: matching,
         headers: {
-          'X-Conveyor-Total': String(matching.length),
+          'X-Conveyor-Total': String(total ?? matching.length),
           'X-Conveyor-Limit': '100',
-          'X-Conveyor-Offset': '0',
+          'X-Conveyor-Offset': url.searchParams.get('offset') ?? '0',
         },
       })
     }
@@ -716,6 +763,254 @@ test('a detail refresh refreshes an opted-in card stripe', async ({ page }) => {
 })
 
 // The light and the dark theme, one test each.
+// The visual check (AGENTS.md): every run attaches the image to its report,
+// which CI uploads, and a run with CONVEYOR_SCREENSHOT_DIR set also saves it
+// there.
+async function attachVisualCheck(page: Page, testInfo: TestInfo, target: Locator, name: string) {
+  await page.evaluate(() => document.fonts.ready)
+  await target.scrollIntoViewIfNeeded()
+  const dir = process.env.CONVEYOR_SCREENSHOT_DIR
+  const body = await target.screenshot({ animations: 'disabled', ...(dir ? { path: join(dir, name) } : {}) })
+  await testInfo.attach(name, { body, contentType: 'image/png' })
+}
+
+const relayName = 'Nightly release relay for the payments service'
+const relayLabel = `${relayName} (Companion connection)`
+const savedFilterKey = 'conveyor-task-filters:board:demo'
+
+// A card assigned to a Companion connection shows the connection's name with
+// the Companion mark on a line of its own, and the assignee filter offers the
+// members and, for a caller with set_assignee, the connections. A caller
+// without set_assignee keeps a saved or linked connection value without any
+// connection read (component-web-task-surfaces invariant 36; DEC-173(4)).
+test('a Companion assignee shows on the card and the assignee filter sends members and connections', async ({
+  page,
+}, testInfo) => {
+  test.setTimeout(90_000)
+  const cards = [
+    ...items,
+    card(
+      'task-relay',
+      'Rotate the payment keys',
+      'implement',
+      working,
+      {},
+      { assignee: { companion_id: 'cmp_relay', name: relayName } },
+    ),
+    // The server keeps the ID of a connection whose row is gone and omits its
+    // empty name.
+    card(
+      'task-relay-gone',
+      'Retire the old relay',
+      'implement',
+      working,
+      {},
+      { assignee: { companion_id: 'cmp_gone' } },
+    ),
+  ]
+  const relayRows = { companions: [{ id: 'cmp_relay', name: relayName }] }
+  // The test changes this answer between opens of the filter.
+  const assignable: { status: number; json: unknown } = { status: 500, json: { error: 'internal error' } }
+  await installQueryClientProbe(page)
+  const counts = await mockBoard(page, { cards, total: 250, assignable })
+  await page.goto('/')
+  const relay = cardFor(page, 'Rotate the payment keys')
+  const chip = relay.getByRole('button', { name: `Assigned to ${relayLabel}` })
+  await expect(chip).toHaveText(relayLabel)
+  await expect(chip).toHaveAttribute('title', `Assigned to ${relayLabel}`)
+  await expect(relay.locator('[data-next-action-label]')).toHaveText('Working')
+  // The member card keeps its initials in the status row.
+  await expect(cardFor(page, 'Build the opt-in stripe').getByRole('button', { name: /Kidus Tiliksew/ })).toContainText(
+    'KT',
+  )
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 900 })
+    await relay.scrollIntoViewIfNeeded()
+    // The long name wraps inside the card: nothing overflows, and the status
+    // and time keep their row above the chip.
+    expect(await relay.evaluate((element) => element.scrollWidth <= element.clientWidth), `${width} px`).toBe(true)
+    const [cardBox, chipBox, labelBox] = [
+      await relay.boundingBox(),
+      await chip.boundingBox(),
+      await relay.locator('[data-next-action-label]').boundingBox(),
+    ]
+    expect(chipBox && cardBox && chipBox.x + chipBox.width <= cardBox.x + cardBox.width, `${width} px`).toBe(true)
+    expect(chipBox && labelBox && chipBox.y >= labelBox.y + labelBox.height, `${width} px`).toBe(true)
+    await attachVisualCheck(page, testInfo, relay, `board-card-companion-${width}.png`)
+    // A connection without a name keeps the Companion mark and never shows
+    // its ID.
+    const gone = cardFor(page, 'Retire the old relay')
+    const goneChip = gone.getByRole('button', { name: 'Assigned to a Companion connection', exact: true })
+    await expect(goneChip, `${width} px`).toHaveText('Companion connection')
+    await expect(goneChip, `${width} px`).toHaveAttribute('title', 'Assigned to a Companion connection')
+    await expect(goneChip.locator('svg'), `${width} px`).toHaveCount(1)
+    await expect(gone, `${width} px`).not.toContainText('cmp_gone')
+    expect(await gone.evaluate((element) => element.scrollWidth <= element.clientWidth), `${width} px`).toBe(true)
+    await attachVisualCheck(page, testInfo, gone, `board-card-companion-id-only-${width}.png`)
+  }
+  await page.setViewportSize({ width: 1280, height: 900 })
+
+  // The closed filter reads no connections. On the second page, each assignee
+  // choice sends its ID as it is and returns to the first page.
+  expect(counts.assignableReads).toBe(0)
+  await page.getByRole('button', { name: 'Next' }).click()
+  await expect.poll(() => counts.activityReads.at(-1)).toEqual({ assignee: null, offset: '100' })
+  const openAssigneeFilter = async () => {
+    await page.getByRole('button', { name: 'Filters', exact: true }).click()
+    await page.getByRole('tab', { name: /Assignee/ }).click()
+  }
+  const options = page.getByRole('listbox', { name: 'Assignee' }).getByRole('option')
+  // The first read fails: the filter offers the members alone.
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(0)
+  await expect(options).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew'])
+  await page.keyboard.press('Escape')
+  // The next open reads again and offers the connection that read returns.
+  assignable.status = 200
+  assignable.json = relayRows
+  let readsBefore = counts.assignableReads
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(readsBefore)
+  await expect(options).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew', relayLabel])
+  await expect(page.getByText('Assignee filter active')).toHaveCount(0)
+  for (const choice of [
+    { option: relayLabel, assignee: 'cmp_relay', shown: ['Rotate the payment keys'] },
+    { option: 'Kidus Tiliksew', assignee: 'usr_kt', shown: ['Build the opt-in stripe'] },
+    { option: 'Unassigned', assignee: 'unassigned', shown: ['Confirm the dashboard proposal'] },
+  ]) {
+    await page.getByRole('option', { name: choice.option, exact: true }).click()
+    await expect
+      .poll(() => counts.activityReads.at(-1), choice.option)
+      .toEqual({ assignee: choice.assignee, offset: '0' })
+    await expect(page.getByRole('option', { name: choice.option, exact: true })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    for (const title of choice.shown) await expect(cardFor(page, title), choice.option).toBeVisible()
+  }
+  // Any assignee drops the value. The unfiltered first page can come from the
+  // cache, so a read after the reset, if any, names no assignee.
+  const readsAtReset = counts.activityReads.length
+  await page.getByRole('option', { name: 'Any assignee', exact: true }).click()
+  await expect(page.getByRole('option', { name: 'Any assignee', exact: true })).toHaveAttribute('aria-selected', 'true')
+  for (const title of ['Rotate the payment keys', 'Build the opt-in stripe', 'Confirm the dashboard proposal']) {
+    await expect(cardFor(page, title), 'Any assignee').toBeVisible()
+  }
+  expect(counts.activityReads.slice(readsAtReset).filter((read) => read.assignee !== null)).toEqual([])
+  await page.getByRole('option', { name: relayLabel, exact: true }).click()
+  await expect(cardFor(page, 'Rotate the payment keys')).toBeVisible()
+  await expect(cardFor(page, 'Build the opt-in stripe')).toHaveCount(0)
+  await attachVisualCheck(page, testInfo, page.locator('[data-filter-panel]'), 'board-assignee-filter-1280.png')
+  await page.keyboard.press('Escape')
+  // With the connection filter active, each open reads again: a failed read
+  // leaves the value active with no option, and the next open recovers it.
+  assignable.status = 500
+  assignable.json = { error: 'internal error' }
+  readsBefore = counts.assignableReads
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(readsBefore)
+  await expect(options).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew'])
+  await expect(page.getByRole('status').filter({ hasText: 'Assignee filter active' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  // The value stays applied: the Board still shows only the connection's task.
+  await expect(cardFor(page, 'Rotate the payment keys')).toBeVisible()
+  await expect(cardFor(page, 'Build the opt-in stripe')).toHaveCount(0)
+  assignable.status = 200
+  assignable.json = relayRows
+  readsBefore = counts.assignableReads
+  await page.setViewportSize({ width: 375, height: 900 })
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(readsBefore)
+  await expect(page.getByRole('option', { name: relayLabel, exact: true })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByText('Assignee filter active')).toHaveCount(0)
+  await attachVisualCheck(page, testInfo, page.locator('[data-filter-panel]'), 'board-assignee-filter-375.png')
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({ width: 1280, height: 900 })
+
+  // The caller loses set_assignee while the connection list is still cached:
+  // the filter offers no connection from that cache.
+  await mockBoard(page, {
+    cards,
+    capabilities: ['view_workspace', 'claim_work', 'request_changes'],
+    assignable: { status: 200, json: { companions: [{ id: 'cmp_relay', name: relayName }] } },
+  })
+  const cached = await withQueryClient(
+    page,
+    async (client) => {
+      const real = client as unknown as {
+        invalidateQueries(filter: { queryKey: readonly unknown[] }): Promise<void>
+        getQueryData(key: readonly unknown[]): unknown
+      }
+      await real.invalidateQueries({ queryKey: ['caller-identity'] })
+      return real.getQueryData(['assignable-companions', 'demo'])
+    },
+    null,
+  )
+  expect(cached).toEqual([{ id: 'cmp_relay', name: relayName }])
+  await page.getByRole('button', { name: 'Filters', exact: true }).click()
+  await page.getByRole('tab', { name: /Assignee/ }).click()
+  await expect(options).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew'])
+  await expect(page.getByRole('status').filter({ hasText: 'Assignee filter active' })).toBeVisible()
+  await page.keyboard.press('Escape')
+
+  // A fresh page for the same caller: a saved connection value and then a
+  // linked one stay active, are sent unchanged, and read no connection list.
+  // The linked value matches no card, not even the ID-only one, so every lane
+  // is empty.
+  const lanes = page.locator('section[data-lane]')
+  const boardCards = lanes.locator('a[href*="/tasks/"]')
+  for (const scenario of [
+    { name: 'saved', value: 'cmp_relay', titles: ['Rotate the payment keys'] },
+    { name: 'linked', value: 'cmp_unmatched', titles: [] as string[] },
+  ]) {
+    const fresh = await mockBoard(page, {
+      cards,
+      capabilities: ['view_workspace', 'claim_work', 'request_changes'],
+      assignable: { status: 200, json: { companions: [{ id: 'cmp_relay', name: relayName }] } },
+    })
+    if (scenario.name === 'saved') {
+      await page.evaluate(
+        ([key, value]) => localStorage.setItem(key, JSON.stringify({ assignee: value })),
+        [savedFilterKey, scenario.value],
+      )
+      await page.reload()
+    } else {
+      await page.evaluate((key) => localStorage.removeItem(key), savedFilterKey)
+      await page.goto(`/?assignee=${scenario.value}`)
+    }
+    await expect
+      .poll(() => fresh.activityReads.at(-1), scenario.name)
+      .toEqual({
+        assignee: scenario.value,
+        offset: '0',
+      })
+    // The filtered result has rendered: the Board shows exactly these cards,
+    // and with none, every lane says it has no matching task.
+    await expect(lanes.first(), scenario.name).toBeVisible()
+    await expect(boardCards, scenario.name).toHaveCount(scenario.titles.length)
+    for (const title of scenario.titles) await expect(cardFor(page, title), scenario.name).toBeVisible()
+    if (scenario.titles.length === 0) {
+      const laneCount = await lanes.count()
+      expect(laneCount, scenario.name).toBeGreaterThan(0)
+      await expect(lanes.filter({ hasText: 'No matching tasks' }), scenario.name).toHaveCount(laneCount)
+    }
+    await page.getByRole('button', { name: 'Filters', exact: true }).click()
+    await page.getByRole('tab', { name: /Assignee/ }).click()
+    await expect(page.getByRole('status').filter({ hasText: 'Assignee filter active' }), scenario.name).toBeVisible()
+    await expect(options, scenario.name).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew'])
+    await expect(
+      page.getByRole('listbox', { name: 'Assignee' }).getByRole('option', { selected: true }),
+      scenario.name,
+    ).toHaveCount(0)
+    await expect(page.locator('[data-filter-panel]'), scenario.name).not.toContainText(scenario.value)
+    await page.getByRole('option', { name: 'Any assignee', exact: true }).click()
+    await expect.poll(() => fresh.activityReads.at(-1), scenario.name).toEqual({ assignee: null, offset: '0' })
+    await expect(page.getByText('Assignee filter active'), scenario.name).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    expect(fresh.assignableReads, scenario.name).toBe(0)
+  }
+})
+
 async function expectCardsInTheme(page: Page, theme: 'light' | 'dark') {
   await page.addInitScript((value) => localStorage.setItem('conveyor-theme', value), theme)
   await mockBoard(page)
