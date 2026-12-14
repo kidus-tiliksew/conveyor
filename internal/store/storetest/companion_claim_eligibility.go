@@ -1665,6 +1665,17 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 				t.Fatalf("listed order assignee = %+v", listedOrder.Assignee)
 			}
 		}
+		taskMap, err := st.ListTaskMap(ctx, store.TaskMapQuery{})
+		requireOK(t, err)
+		mapped := false
+		for _, open := range taskMap.OpenTasks {
+			if open.ID == second.TaskID {
+				mapped = open.Assignee != nil && open.Assignee.CompanionID == renamed.ID && open.Assignee.Name == name
+			}
+		}
+		if !mapped {
+			t.Fatalf("the task map lacks the renamed connection assignee")
+		}
 		if payload := payloadOf(t, assignmentEvents(t, second.TaskID)[1]); payload["assignee_companion_name"] != "Assignee before rename" {
 			t.Fatalf("a rename rewrote the set event: %v", payload)
 		}

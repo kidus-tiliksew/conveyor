@@ -172,6 +172,7 @@ func (m *memory) ListTaskMap(ctx context.Context, query TaskMapQuery) (TaskMap, 
 		}
 		task.Body = ""
 		task.Dependencies, task.BlockingTaskIDs, task.Children = nil, nil, nil
+		task.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
 		loaded = append(loaded, task)
 		for dependency := range m.dependencies[task.ID] {
 			edges[task.ID] = append(edges[task.ID], dependency)
