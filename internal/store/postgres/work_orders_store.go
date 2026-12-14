@@ -1084,32 +1084,21 @@ func hydrateWorkOrderAssigneesWith(ctx context.Context, q rowsQuerier, orders []
 		return nil
 	}
 	taskIDs := make([]string, 0, len(orders))
-	byTask := make(map[string][]int, len(orders))
+	seen := make(map[string]bool, len(orders))
 	for i := range orders {
-		if _, ok := byTask[orders[i].TaskID]; !ok {
+		if !seen[orders[i].TaskID] {
+			seen[orders[i].TaskID] = true
 			taskIDs = append(taskIDs, orders[i].TaskID)
 		}
-		byTask[orders[i].TaskID] = append(byTask[orders[i].TaskID], i)
 	}
-	rows, err := q.Query(ctx, `SELECT t.id,u.id,u.email,u.display_name FROM tasks t
-		JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
-		JOIN users u ON u.id=b.user_id WHERE t.workspace_id=$1 AND t.id=ANY($2::text[])`, workspace(ctx), taskIDs)
+	assignees, err := readTaskAssignees(ctx, q, workspace(ctx), taskIDs)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var taskID string
-		var assignee core.TaskAssignee
-		if err = rows.Scan(&taskID, &assignee.UserID, &assignee.Email, &assignee.DisplayName); err != nil {
-			return err
-		}
-		for _, index := range byTask[taskID] {
-			copy := assignee
-			orders[index].Assignee = &copy
-		}
+	for i := range orders {
+		orders[i].Assignee = assignees[orders[i].TaskID].Clone()
 	}
-	return rows.Err()
+	return nil
 }
 
 func (s *Store) ListCheckpointContextCandidates(ctx context.Context, requirementID string) ([]store.CheckpointContextCandidate, error) {
@@ -1363,17 +1352,28 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease taskop
 			return core.WorkOrder{}, err
 		}
 	} else {
-		var assigneeUserID pgtype.Text
-		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), order.TaskID).Scan(&assigneeUserID); err != nil {
+		// A member's claim reads both assignee columns under the task's
+		// claim serialization. A connection assignee is judged from its
+		// allowed_stages read under a share lock on its row, so a stage edit
+		// commits either before this read or after the claim
+		// (component-work-orders invariant 10; component-companions
+		// invariant 2).
+		assignee, err := lockedTaskAssigneeIdentityTx(ctx, tx, workspace(ctx), order.TaskID, "")
+		if err != nil {
 			return core.WorkOrder{}, err
+		}
+		if assignee.IsCompanion() {
+			if assignee.CompanionStages, err = sharedCompanionStagesTx(ctx, tx, workspace(ctx), assignee.CompanionID); err != nil {
+				return core.WorkOrder{}, err
+			}
 		}
 		if claim.OwnerUserID == "" {
 			if credential, ok := store.CredentialFromContext(ctx); ok {
 				claim.OwnerUserID = credential.OwnerUserID
 			}
 		}
-		if assigneeUserID.Valid && assigneeUserID.String != claim.OwnerUserID {
-			return core.WorkOrder{}, fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", order.TaskID, assigneeUserID.String)
+		if err := store.MemberClaimRefusal(order.TaskID, assignee, claim.OwnerUserID, order.Stage); err != nil {
+			return core.WorkOrder{}, err
 		}
 	}
 	if order.Stage == core.StageReview {
@@ -2923,15 +2923,42 @@ func approvePlanStateTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID st
 // issues no write, and an error from any read returns before the claim
 // writes anything (component-companions invariants 2 and 3).
 func companionClaimAdmissionTx(ctx context.Context, tx pgx.Tx, workspaceID string, claim core.WorkOrderClaim, order core.WorkOrder) error {
-	var assigneeUserID pgtype.Text
-	if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR NO KEY UPDATE`, workspaceID, order.TaskID).Scan(&assigneeUserID); err != nil {
+	assignee, err := lockedTaskAssigneeIdentityTx(ctx, tx, workspaceID, order.TaskID, "FOR NO KEY UPDATE")
+	if err != nil {
 		return err
 	}
-	var assignee *core.TaskAssignee
-	if assigneeUserID.Valid {
-		assignee = &core.TaskAssignee{UserID: assigneeUserID.String}
-	}
 	return companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(workspaceID, claim, order, assignee))
+}
+
+// lockedTaskAssigneeIdentityTx reads the task's assignee identity, member or
+// connection, from both columns with the named row lock ("" for none). It
+// reads no display field.
+func lockedTaskAssigneeIdentityTx(ctx context.Context, tx pgx.Tx, workspaceID, taskID, lock string) (*core.TaskAssignee, error) {
+	var userID, companionID pgtype.Text
+	if err := tx.QueryRow(ctx, `SELECT assignee_user_id, assignee_companion_id FROM tasks WHERE workspace_id=$1 AND id=$2 `+lock, workspaceID, taskID).Scan(&userID, &companionID); err != nil {
+		return nil, err
+	}
+	switch {
+	case companionID.Valid:
+		return &core.TaskAssignee{CompanionID: companionID.String}, nil
+	case userID.Valid:
+		return &core.TaskAssignee{UserID: userID.String}, nil
+	}
+	return nil, nil
+}
+
+// sharedCompanionStagesTx reads an assigned connection's allowed_stages
+// under a share lock on its row. A missing row reserves no stage.
+func sharedCompanionStagesTx(ctx context.Context, tx pgx.Tx, workspaceID, companionID string) ([]string, error) {
+	var raw []byte
+	err := tx.QueryRow(ctx, `SELECT allowed_stages FROM companion_connections WHERE workspace_id=$1 AND id=$2 FOR SHARE`, workspaceID, companionID).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return store.DecodeCompanionList(raw, store.CompanionStageAdmitted)
 }
 
 // companionClaimCheckTx reads the live Companion claim state inside the claim

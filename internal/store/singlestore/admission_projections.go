@@ -20,47 +20,71 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
-func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
+func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "SetTaskAssigneeCommand")
 	if !lease.ValidForCommand(id, taskops.SetAssigneeCommand) {
 		return core.Task{}, fmt.Errorf("task assignment requires a valid taskops lease")
 	}
-	assigneeUserID = strings.TrimSpace(assigneeUserID)
+	target, err := store.NormalizeAssigneeTarget(assigneeUserID, assigneeCompanionID)
+	if err != nil {
+		return core.Task{}, err
+	}
 	changed := false
-	err := s.taskTx(ctx, id, func(tx *sql.Tx) error {
-		t, err := getTaskRow(ctx, tx, id)
+	companionName := ""
+	err = s.taskTx(ctx, id, func(tx *sql.Tx) error {
+		// Lock order (component-persistence invariants 7 and 8): the
+		// task-operation lock that taskTx takes, the task row, the Companion
+		// workspace row, then the target connection row. A claim takes the
+		// task-operation lock and the task row first, and a revoke takes the
+		// Companion workspace row first, so neither waits in the opposite
+		// order, and a revoke that commits first refuses the assignment.
+		t, err := lockedTaskRow(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		if assigneeUserID != "" {
+		switch {
+		case target.IsCompanion():
+			if _, err := lockCompanionWorkspaceTx(ctx, tx, documentWorkspace(ctx)); err != nil {
+				return err
+			}
+			record, err := lockedCompanionRecordTx(ctx, tx, documentWorkspace(ctx), target.CompanionID)
+			found := err == nil
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if err := store.CompanionAssigneeRefusal(record.CompanionConnection, found, documentWorkspace(ctx), target.CompanionID); err != nil {
+				return err
+			}
+			// The event keeps the name the locked row holds now.
+			companionName = record.Name
+		case target != nil:
 			var active bool
 			var role core.WorkspaceRole
-			err := documentRow(ctx, tx, `SELECT u.status='active',b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id WHERE b.workspace_id=? AND b.user_id=?`, documentWorkspace(ctx), assigneeUserID).Scan(&active, &role)
+			err := documentRow(ctx, tx, `SELECT u.status='active',b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id WHERE b.workspace_id=? AND b.user_id=?`, documentWorkspace(ctx), target.UserID).Scan(&active, &role)
 			if errors.Is(err, sql.ErrNoRows) || (err == nil && !active) {
-				return fmt.Errorf("assignee %s is not an active member of workspace %s: %w", assigneeUserID, documentWorkspace(ctx), store.ErrAssigneeNotMember)
+				return fmt.Errorf("assignee %s is not an active member of workspace %s: %w", target.UserID, documentWorkspace(ctx), store.ErrAssigneeNotMember)
 			}
 			if err != nil {
 				return err
 			}
 			if !core.RoleAllows(role, core.CapabilityClaimWork) {
-				return fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", assigneeUserID, role, core.CapabilityClaimWork, documentWorkspace(ctx), store.ErrAssigneeLacksCapability)
+				return fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", target.UserID, role, core.CapabilityClaimWork, documentWorkspace(ctx), store.ErrAssigneeLacksCapability)
 			}
 		}
-		current := ""
-		if t.Assignee != nil {
-			current = t.Assignee.UserID
-		}
-		if current == assigneeUserID {
+		if t.Assignee.SameIdentity(target) {
 			return nil
 		}
-		if err := taskWrite(ctx, tx, id, map[string]any{"assignee_user_id": nullString(assigneeUserID)}); err != nil {
+		values := map[string]any{"assignee_user_id": nil, "assignee_companion_id": nil}
+		if target.IsCompanion() {
+			values["assignee_companion_id"] = target.CompanionID
+		} else if target != nil {
+			values["assignee_user_id"] = target.UserID
+		}
+		if err := taskWrite(ctx, tx, id, values); err != nil {
 			return err
 		}
-		kind := "task.assignee.set"
-		if assigneeUserID == "" {
-			kind = "task.assignee.cleared"
-		}
-		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})}); err != nil {
+		kind, payload := store.AssignmentEventPayload(target, companionName)
+		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(payload)}); err != nil {
 			return err
 		}
 		changed = true
@@ -74,12 +98,14 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 	// read itself can fail. The command plane subscribes the committed
 	// assignee either way (component-operator-notifications invariant 17;
 	// req-operator-notifications AC-5.3).
-	committed := core.Task{ID: id, Workspace: documentWorkspace(ctx)}
-	if assigneeUserID != "" {
-		committed.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
+	committed := core.Task{ID: id, Workspace: documentWorkspace(ctx), Assignee: target.Clone()}
+	if committed.Assignee.IsCompanion() {
+		committed.Assignee.Name = companionName
 	}
 	if changed {
 		taskops.NoteCommittedAssignment(ctx, committed)
+	} else {
+		taskops.NoteUnchangedAssignment(ctx)
 	}
 	task, err := s.GetTask(ctx, id)
 	if err != nil && changed {
@@ -156,9 +182,18 @@ func (s *Store) ListCallerAttentionTaskPage(ctx context.Context, q store.CallerA
 	if err := q.Validate(); err != nil {
 		return store.TaskPage{}, err
 	}
-	tasks, err := s.ListTasksFiltered(ctx, store.TaskFilter{Assignee: q.UserID})
+	filtered, err := s.ListTasksFiltered(ctx, store.TaskFilter{Assignee: q.UserID})
 	if err != nil {
 		return store.TaskPage{}, err
+	}
+	// The caller's own member arm only: the filter also matches a
+	// connection ID, and a person's attention never holds a connection's
+	// assignment, the caller's own connections included.
+	tasks := filtered[:0]
+	for _, t := range filtered {
+		if t.Assignee != nil && t.Assignee.UserID == q.UserID {
+			tasks = append(tasks, t)
+		}
 	}
 	items, err := s.ListPendingProposals(ctx)
 	if err != nil {

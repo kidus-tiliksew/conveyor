@@ -879,3 +879,161 @@ func TestMCPOwnClaimToolsCompareThePersonalClaimant(t *testing.T) {
 	h.mcpOK(ownerToken, "renew_work_order", args(map[string]any{"lease_seconds": 900}))
 	h.mcpOK(ownerToken, "release_work_order", args(map[string]any{"reason": "The person stops, so the order returns to the queue."}))
 }
+
+// assignToConnection assigns an order's task to a Companion connection
+// through the command plane.
+func (h *forumHarness) assignToConnection(order core.WorkOrder, companionID string) {
+	h.t.Helper()
+	ctx := store.WithWorkspace(h.system, "alpha")
+	if _, err := taskops.New(h.st).SetAssignee(ctx, order.TaskID, "", companionID); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// TestMCPCompanionAssignedClaim proves the claim rule of a task assigned to
+// a Companion connection over /mcp (component-companions invariant 2;
+// component-work-orders invariant 10). The assigned connection claims its
+// own task and its get_work_order names the assignee with no assignment
+// refusal. Another connection of the same owner is refused, and so is a
+// member, the owner included, at a stage the connection allows; at another
+// stage the member claims as on an unassigned task. A reassignment to
+// another connection refuses the renewal and leaves the lease. The member
+// list read agrees, and a Companion credential stays refused on
+// list_work_orders and set_assignee. set_assignee takes
+// assignee_companion_id, and two IDs or a value that is not a string are
+// refused in band with the REST text before any write.
+func TestMCPCompanionAssignedClaim(t *testing.T) {
+	h := newMCPForumHarness(t)
+	other, otherToken := h.createCompanion(h.operator(), "alpha", `{"name":"Second","capabilities":["claim_work"],"allowed_stages":["implement"]}`)
+	otherID := other["id"].(string)
+	claimArgs := func(order core.WorkOrder, session string) map[string]any {
+		return map[string]any{"workspace_id": "alpha", "work_order_id": order.ID, "session_id": session, "client_token": session + "-secret", "agent": "scout", "model": "scout-model", "lease_seconds": 600}
+	}
+
+	own := h.queuedOrder(core.StageImplement, "")
+	h.assignToConnection(own, h.companionID)
+	h.mcpOK(h.companion, "claim_work_order", claimArgs(own, "own"))
+	if got := h.order(own.ID); got.State != core.WorkOrderClaimed || got.CompanionID != h.companionID {
+		t.Fatalf("own assigned claim = %+v", got)
+	}
+	contract := h.mcpOK(h.companion, "get_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": own.ID, "session_id": "own"})
+	order := contract["work_order"].(map[string]any)
+	if assignee, _ := order["assignee"].(map[string]any); assignee["companion_id"] != h.companionID || order["claimable"] != false || order["claim_refusal_reason"] != nil {
+		t.Fatalf("get_work_order order = %v", order)
+	}
+	if assignee, _ := contract["task"].(map[string]any)["assignee"].(map[string]any); assignee["companion_id"] != h.companionID || assignee["name"] != "Scout" {
+		t.Fatalf("get_work_order task assignee = %v", contract["task"].(map[string]any)["assignee"])
+	}
+
+	reserved := h.queuedOrder(core.StageImplement, "")
+	h.assignToConnection(reserved, otherID)
+	if answer := h.mcpCall(h.companion, "claim_work_order", claimArgs(reserved, "sibling")); !answer.isError || !strings.Contains(answer.text, otherID) {
+		t.Fatalf("a sibling connection's claim = %+v", answer)
+	}
+	for name, token := range map[string]string{"owner": h.operator(), "maintainer": h.tokens[core.WorkspaceRoleMaintainer]} {
+		h.mcpRefused(token, "claim_work_order", claimArgs(reserved, "member-"+name), "is assigned to "+otherID)
+	}
+	if got := h.order(reserved.ID); got.State != core.WorkOrderQueued {
+		t.Fatalf("a refused claim changed the order: %+v", got)
+	}
+	outside := h.queuedOrder(core.StageReview, "")
+	h.assignToConnection(outside, otherID)
+	listed := h.mcpCall(h.tokens[core.WorkspaceRoleMaintainer], "list_work_orders", map[string]any{"workspace_id": "alpha"})
+	var orders []core.WorkOrder
+	if listed.isError || json.Unmarshal([]byte(listed.text), &orders) != nil {
+		t.Fatalf("member list = %+v", listed)
+	}
+	found := map[string]bool{}
+	for _, listedOrder := range orders {
+		found[listedOrder.ID] = true
+		switch listedOrder.ID {
+		case reserved.ID:
+			if listedOrder.Claimable || listedOrder.ClaimRefusalReason != "task is assigned to "+otherID+"; only that assignee may claim its work orders" {
+				t.Fatalf("reserved order = %+v", listedOrder)
+			}
+		case outside.ID:
+			if !listedOrder.Claimable || listedOrder.ClaimRefusalReason != "" || listedOrder.Assignee == nil || listedOrder.Assignee.CompanionID != otherID {
+				t.Fatalf("order outside the connection's stages = %+v", listedOrder)
+			}
+		}
+	}
+	if !found[reserved.ID] || !found[outside.ID] {
+		t.Fatalf("member list lacks the reserved order (%v) or the order outside the stages (%v)", found[reserved.ID], found[outside.ID])
+	}
+	h.mcpOK(h.operator(), "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": outside.ID, "session_id": "owner-review", "client_token": "owner-review-secret", "agent": "person", "model": "person-model"})
+
+	// A reassignment to the sibling refuses the assigned connection's renewal.
+	h.assignToConnection(own, otherID)
+	before := h.order(own.ID)
+	h.mcpRefused(h.companion, "renew_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": own.ID, "session_id": "own", "lease_seconds": 900}, "is assigned to "+otherID)
+	if got := h.order(own.ID); got.LeaseExpiresAt != before.LeaseExpiresAt {
+		t.Fatalf("a refused renewal moved the lease")
+	}
+	// get_work_order renews the lease while it assembles the contract, and
+	// that renewal is judged by the same rule: after the reassignment the
+	// connection gets no contract and the lease stays.
+	h.mcpRefused(h.companion, "get_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": own.ID, "session_id": "own"}, "is assigned to "+otherID)
+	if got := h.order(own.ID); got.LeaseExpiresAt != before.LeaseExpiresAt {
+		t.Fatalf("a refused get_work_order moved the lease")
+	}
+
+	// A submitted order is an observation under the existing session rule:
+	// after a reassignment the submitting connection still reads its
+	// submitted contract, which is never claimable.
+	submitted := h.queuedOrder(core.StageImplement, "")
+	h.assignToConnection(submitted, h.companionID)
+	h.mcpOK(h.companion, "claim_work_order", claimArgs(submitted, "submitted"))
+	claimedOrder := h.order(submitted.ID)
+	claimedOrder.State, claimedOrder.HeadSHA = core.WorkOrderSubmitted, "0123456789abcdef0123456789abcdef01234567"
+	ctx := store.WithWorkspace(h.system, "alpha")
+	if _, err := taskops.ExecuteWorkOrder(ctx, h.st, claimedOrder.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+		return h.st.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: claimedOrder, EndedAt: time.Now().UTC()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.assignToConnection(submitted, otherID)
+	observed := h.mcpOK(h.companion, "get_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": submitted.ID, "session_id": "submitted"})
+	if order := observed["work_order"].(map[string]any); order["state"] != string(core.WorkOrderSubmitted) || order["claimable"] != false ||
+		order["assignee"].(map[string]any)["companion_id"] != otherID {
+		t.Fatalf("submitted observation after reassignment = %v", order)
+	}
+
+	for _, tool := range []string{"list_work_orders", "set_assignee"} {
+		h.mcpRefused(otherToken, tool, map[string]any{"workspace_id": "alpha", "task_id": own.TaskID, "assignee_companion_id": otherID}, errMCPCompanionToolRefused.Error())
+	}
+	maintainer := h.tokens[core.WorkspaceRoleMaintainer]
+	fresh := h.queuedOrder(core.StageImplement, "")
+	h.mcpRefused(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, "assignee_user_id": h.users[core.WorkspaceRoleOperator], "assignee_companion_id": otherID}, assigneeAmbiguousReason)
+	h.mcpRefused(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, "assignee_companion_id": 7}, "assignee_companion_id must be a string")
+	if task, err := h.st.GetTask(store.WithWorkspace(h.system, "alpha"), fresh.TaskID); err != nil || task.Assignee != nil {
+		t.Fatalf("a refused set_assignee wrote %+v, %v", task.Assignee, err)
+	}
+	set := h.mcpOK(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, "assignee_companion_id": otherID})
+	if assignee, _ := set["assignee"].(map[string]any); assignee["companion_id"] != otherID || assignee["name"] != "Second" || len(assignee) != 2 {
+		t.Fatalf("set_assignee result assignee = %v", set["assignee"])
+	}
+	// An explicit null is refused on the assigned task, writes nothing, and
+	// is never read as a clear.
+	eventsBefore, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), fresh.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"assignee_companion_id", "assignee_user_id"} {
+		h.mcpRefused(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, key: nil}, key+" must be a string")
+	}
+	eventsAfter, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), fresh.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task, err := h.st.GetTask(store.WithWorkspace(h.system, "alpha"), fresh.TaskID); err != nil || task.Assignee.AssigneeID() != otherID || len(eventsAfter) != len(eventsBefore) {
+		t.Fatalf("a refused null changed the task: %+v events %d -> %d err=%v", task.Assignee, len(eventsBefore), len(eventsAfter), err)
+	}
+	cleared := h.mcpOK(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID})
+	if _, has := cleared["assignee"]; has {
+		t.Fatalf("a clear kept the assignee: %v", cleared["assignee"])
+	}
+	h.mcpOK(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, "assignee_companion_id": otherID})
+	if cleared = h.mcpOK(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, "assignee_user_id": "", "assignee_companion_id": " "}); cleared["assignee"] != nil {
+		t.Fatalf("an empty string did not clear: %v", cleared["assignee"])
+	}
+}

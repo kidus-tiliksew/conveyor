@@ -301,11 +301,27 @@ bounce re-queues the implementation order like any other: the agent session
 that implemented it claims the successor order, or any eligible member's
 session can claim it.
 
-An assignee narrows claim eligibility to one person: assigned tasks are
-claimable only by the assignee, unassigned tasks are first-come. Assignment
-never affects queue order, and the assignee must be a workspace member whose
-role can claim work. Otherwise, queued work is served oldest-first, with
-review seats taking precedence.
+An assignee narrows claim eligibility to one member or one Companion
+connection. Unassigned tasks are first-come.
+
+- A member assignee must be a workspace member whose role can claim work.
+  Only that member can claim the task's orders.
+- A connection assignee must be an active connection of the workspace that
+  holds `claim_work`. The connection can claim the task's orders at the
+  stages in its `allowed_stages`. No member can claim those orders, the
+  connection's owner included. At any other stage, any eligible member can
+  claim the order as on an unassigned task.
+- `PUT /v1/tasks/{id}/assignee` takes `assignee_user_id` or
+  `assignee_companion_id`. Both set answers 400, and both empty clears.
+  `GET /v1/workspaces/{id}/companions/assignable` lists the `id` and `name`
+  of each connection that can be assigned. Both need `set_assignee`.
+- The `assignee` filter of the task lists takes a user ID, a connection ID,
+  or `unassigned`.
+
+Revoking a connection or removing its `claim_work` does not yet clear its
+assignments. An operator clears them by hand until that change ships.
+Assignment never affects queue order. Otherwise, queued work is served
+oldest-first, with review seats taking precedence.
 
 The dashboard's **Start over** action is available on non-terminal tasks to
 members with `operate_gates`. Its dialog requires a reason (up to 200

@@ -45,8 +45,9 @@ or renews its lease:
 - The connection must hold `claim_work`.
 - The order's stage must be in `allowed_stages`. The name `plan` admits
   orders whose stage is `spec`. An empty list admits no order.
-- The task must have no assignee. A task assigned to any user, the owning
-  operator included, is refused.
+- The task must have no assignee or be assigned to this connection. A task
+  assigned to any user, the owning operator included, or to another
+  connection is refused.
 - An `agent_handle` must be one the connection currently registers.
 - A renewal checks all of these again. A reclaim after release, expiry, or
   retry, and every successor order, takes full fresh admission.
@@ -279,7 +280,9 @@ Delivery rules:
 `work_order.claimable` is recorded once for each new stage order or review
 seat that is claimable when it is created, for each release that requeues an
 order as claimable, and for each order that a committed clock write makes
-claimable. `gate.resolved` is recorded when a committed command moves a task
+claimable. It is also recorded once for each queued order that a
+connection can claim after a task is assigned to it, after the assignment
+commits. `gate.resolved` is recorded when a committed command moves a task
 out of its open gate, by approval, rejection, redirect, cancellation, or a
 merge at the merge gate. The decision comes from the state change the
 command committed, which names the state it read under its own lock. The

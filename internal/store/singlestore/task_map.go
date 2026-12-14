@@ -54,7 +54,24 @@ func (s *Store) scanTaskMapRows(ctx context.Context, query string, args ...any) 
 		}
 		out = append(out, task)
 	}
-	return out, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	// A task assigned to a Companion connection reads the connection's
+	// current name and live read facts. The read runs only when a scanned
+	// task has a connection assignee, one set-based read per hydrationChunk
+	// connections (component-task-lifecycle invariant 26).
+	assigned := make([]*core.Task, 0)
+	for i := range out {
+		if out[i].Assignee.IsCompanion() {
+			assigned = append(assigned, &out[i])
+		}
+	}
+	if err = hydrateCompanionAssignees(ctx, s.db, assigned); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListTaskMap reads the workspace task map in at most five set-based

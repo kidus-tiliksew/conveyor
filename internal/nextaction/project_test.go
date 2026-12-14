@@ -665,3 +665,39 @@ func TestAttemptUserIsTheRunClaimant(t *testing.T) {
 		})
 	}
 }
+
+// TestConnectionReservationStall proves row 15 for a task assigned to a
+// Companion connection (component-companions invariants 3 and 10;
+// component-next-action row 15): an order whose stage the connection
+// reserves is an open order that cannot be claimed while the connection is
+// unavailable, with or without configured claimants; a stage outside its
+// allowed_stages and an available connection read as normal waiting; a
+// restored owner clears the stall.
+func TestConnectionReservationStall(t *testing.T) {
+	now := time.Date(2026, 12, 14, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name        string
+		unavailable string
+		stage       core.Stage
+		claimants   *ClaimantView
+		stalled     bool
+	}{
+		{"owner lost without claimants", "owner is not an active operator", core.StageImplement, nil, true},
+		{"owner lost with claimants", "owner is not an active operator", core.StageImplement, &ClaimantView{UserIDs: []string{"usr_a"}}, true},
+		{"revoked plan reserves spec", "revoked", core.StageSpec, nil, true},
+		{"outside stages falls back to members", "revoked", core.StageReview, nil, false},
+		{"outside stages with claimants", "revoked", core.StageReview, &ClaimantView{UserIDs: []string{"usr_a"}}, false},
+		{"available without claimants", "", core.StageImplement, nil, false},
+		{"owner restored with claimants", "", core.StageImplement, &ClaimantView{UserIDs: []string{"usr_a"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assignee := &core.TaskAssignee{CompanionID: "cmp_1", Name: "bot", CompanionStages: []string{"plan", "implement"}, CompanionUnavailable: tc.unavailable}
+			in := Input{Task: core.Task{ID: "t", State: core.TaskRunning, Assignee: assignee}, Assignee: assignee, LiveClaimants: tc.claimants,
+				Orders: []core.WorkOrder{{ID: "o", TaskID: "t", State: core.WorkOrderQueued, Stage: tc.stage, Assignee: assignee}}, Now: now}
+			got := Project(in)
+			if stalled := got.Kind == KindStalled && got.Details.StallReason == StallUnclaimable; stalled != tc.stalled {
+				t.Fatalf("kind=%s stall=%s, want stalled %v", got.Kind, got.Details.StallReason, tc.stalled)
+			}
+		})
+	}
+}

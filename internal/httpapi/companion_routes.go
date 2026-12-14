@@ -6,12 +6,15 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/kidus-tiliksew/conveyor/internal/companions"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -308,6 +311,52 @@ func (s *Server) listCompanions(w http.ResponseWriter, r *http.Request) {
 	connections, total := companionListPage(page, connections)
 	page.writeHeaders(w, total)
 	writeJSON(w, http.StatusOK, map[string]any{"companions": connections})
+}
+
+// assignableCompanion is one row of the assignment read: the connection's ID
+// and name and no other field (component-companions, Public surfaces).
+type assignableCompanion struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// listAssignableCompanions is GET
+// /v1/workspaces/{workspace_id}/companions/assignable, behind set_assignee.
+// It lists each active connection that holds claim_work, in name order, as
+// id and name only. It reads the shared page parameters with no default
+// page, and the rows are filtered before they are paged, so the total counts
+// only assignable connections (component-companions, Public surfaces;
+// component-http-api invariant 19).
+func (s *Server) listAssignableCompanions(w http.ResponseWriter, r *http.Request) {
+	service, ok := s.companionService(w)
+	if !ok {
+		return
+	}
+	page, ok := readListPage(w, r, 0)
+	if !ok {
+		return
+	}
+	_, workspaceID := companionOperator(r)
+	connections, err := service.Store.ListCompanionConnections(r.Context(), workspaceID)
+	if err != nil {
+		writeCompanionFailure(w, r, "list assignable", err)
+		return
+	}
+	rows := make([]assignableCompanion, 0, len(connections))
+	for _, connection := range connections {
+		if connection.Active() && slices.Contains(connection.Capabilities, core.CapabilityClaimWork) {
+			rows = append(rows, assignableCompanion{ID: connection.ID, Name: connection.Name})
+		}
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].Name != rows[j].Name {
+			return rows[i].Name < rows[j].Name
+		}
+		return rows[i].ID < rows[j].ID
+	})
+	rows, total := companionListPage(page, rows)
+	page.writeHeaders(w, total)
+	writeJSON(w, http.StatusOK, map[string]any{"companions": rows})
 }
 
 // companionListPage returns the page of items that page names and the

@@ -297,6 +297,7 @@ type Task struct {
 	CheckStatusDeadlineHead pgtype.Text        `json:"check_status_deadline_head"`
 	PlanState               string             `json:"plan_state"`
 	CrateID                 pgtype.Text        `json:"crate_id"`
+	AssigneeCompanionID     pgtype.Text        `json:"assignee_companion_id"`
 }
 
 type TaskDependency struct {

@@ -334,6 +334,14 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == taskCompanionAssigneeMigrationVersion {
+			// After the 0066 marker and before the ledger row: the nullable
+			// Companion assignee column, added only when missing
+			// (component-task-lifecycle invariant 26).
+			if err := s.addNullableColumns(ctx, taskCompanionAssigneeColumn); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -566,6 +574,13 @@ func (s *Store) migrateFeedbackReportFixCheck(ctx context.Context) error {
 }
 
 type nullableColumn struct{ table, name, definition string }
+
+// taskCompanionAssigneeMigrationVersion adds tasks.assignee_companion_id, the
+// Companion connection arm of a task's assignee (component-task-lifecycle
+// invariant 26; DEC-173(4)).
+const taskCompanionAssigneeMigrationVersion = 66
+
+var taskCompanionAssigneeColumn = nullableColumn{"tasks", "assignee_companion_id", "VARCHAR(128) NULL"}
 
 // addNullableColumns adds each missing column behind an information_schema
 // check, because SingleStore DDL commits implicitly and has no ADD COLUMN IF

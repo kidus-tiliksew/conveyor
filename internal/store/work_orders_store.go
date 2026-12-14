@@ -457,7 +457,7 @@ func (m *memory) renewWorkerClaimLocked(ctx context.Context, taskLease taskops.T
 	}
 	if order.CompanionID != "" {
 		task := m.tasks[order.TaskID]
-		if err := companion(CompanionRenewalSubject(task.Workspace, order, task.Assignee)); err != nil {
+		if err := companion(CompanionRenewalSubject(task.Workspace, order, m.taskAssigneeLocked(order.TaskID))); err != nil {
 			return core.WorkOrder{}, err
 		}
 	}
@@ -1639,7 +1639,7 @@ func (m *memory) GetWorkOrder(ctx context.Context, id string) (core.WorkOrder, e
 	if selected, present := WorkspaceFromContext(ctx); present && selected != "" && m.tasks[order.TaskID].Workspace != selected {
 		return core.WorkOrder{}, memoryWorkOrderNotFound(id)
 	}
-	order.Assignee = m.tasks[order.TaskID].Assignee
+	order.Assignee = m.taskAssigneeLocked(order.TaskID)
 	return ProjectWorkOrderAt(order, time.Now().UTC()), nil
 }
 
@@ -1649,7 +1649,7 @@ func (m *memory) ListWorkOrders(ctx context.Context) ([]core.WorkOrder, error) {
 	now := time.Now()
 	orders := make([]core.WorkOrder, 0, len(m.workOrders))
 	for _, order := range m.workOrders {
-		order.Assignee = m.tasks[order.TaskID].Assignee
+		order.Assignee = m.taskAssigneeLocked(order.TaskID)
 		orders = append(orders, ProjectWorkOrderAt(order, now))
 	}
 	// Ties break by ID, as PostgreSQL's ORDER BY created_at,id does, so the
@@ -1681,7 +1681,7 @@ func (m *memory) ListLiveWorkOrders(ctx context.Context) ([]core.WorkOrder, erro
 		if scoped && selected != "" && m.tasks[order.TaskID].Workspace != selected {
 			continue
 		}
-		order.Assignee = m.tasks[order.TaskID].Assignee
+		order.Assignee = m.taskAssigneeLocked(order.TaskID)
 		orders = append(orders, withoutAuthoritySnapshots(ProjectWorkOrderAt(order, now)))
 	}
 	sort.Slice(orders, func(i, j int) bool {
@@ -1724,7 +1724,7 @@ func (m *memory) ListWorkOrdersForTasks(ctx context.Context, taskIDs []string) (
 		if !wanted[order.TaskID] || scoped && selected != "" && (!ok || task.Workspace != selected) {
 			continue
 		}
-		order.Assignee = task.Assignee
+		order.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
 		orders = append(orders, withoutAuthoritySnapshots(ProjectWorkOrderAt(order, now)))
 	}
 	sort.Slice(orders, func(i, j int) bool {
@@ -1833,7 +1833,7 @@ func (m *memory) ListTaskWorkOrders(ctx context.Context, taskID string) ([]core.
 		if !ok || order.TaskID != taskID || workspaceSelected && workspace != "" && task.Workspace != workspace {
 			continue
 		}
-		order.Assignee = task.Assignee
+		order.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
 		// Pin bodies stay out of the projected read, as in the SQL backends;
 		// the digest stays, ListTaskWorkOrdersSnapshot returns the bodies.
 		order.ServedRequirementSnapshot, order.GovernanceSnapshot = nil, nil
@@ -1857,7 +1857,7 @@ func (m *memory) ListTaskWorkOrdersStored(ctx context.Context, taskID string) ([
 		if !ok || order.TaskID != taskID || workspaceSelected && workspace != "" && task.Workspace != workspace {
 			continue
 		}
-		order.Assignee = task.Assignee
+		order.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
 		order.DeclaredReviewSeats = copySeatCount(order.DeclaredReviewSeats)
 		out = append(out, withoutAuthoritySnapshots(order))
 	}
@@ -1911,7 +1911,7 @@ func (m *memory) ListTaskWorkOrdersSnapshot(ctx context.Context, taskID string) 
 		if !ok || order.TaskID != taskID || workspaceSelected && workspace != "" && task.Workspace != workspace {
 			continue
 		}
-		order.Assignee = task.Assignee
+		order.Assignee = m.hydrateAssigneeLocked(task.Workspace, task.Assignee)
 		orders = append(orders, ProjectWorkOrderAt(order, now))
 	}
 	sort.Slice(orders, func(i, j int) bool {
@@ -2065,13 +2065,17 @@ func (m *memory) claimWorkOrderLocked(ctx context.Context, lifecycleLease taskop
 	if !lifecycleLease.ValidForCommand(order.TaskID, string(core.WorkOrderCmdClaim)) {
 		return core.WorkOrder{}, fmt.Errorf("work-order claim requires a valid taskops lease")
 	}
+	// The assignee, with an assigned connection's live allowed_stages, is
+	// read under the same hold that accepts the claim (component-work-orders
+	// invariant 10; component-companions invariant 2).
+	assignee := m.taskAssigneeLocked(order.TaskID)
 	if strings.TrimSpace(claim.CompanionID) != "" {
 		task := m.tasks[order.TaskID]
-		if err := companion(CompanionClaimSubjectFor(task.Workspace, claim, order, task.Assignee)); err != nil {
+		if err := companion(CompanionClaimSubjectFor(task.Workspace, claim, order, assignee)); err != nil {
 			return core.WorkOrder{}, err
 		}
-	} else if task := m.tasks[order.TaskID]; task.Assignee != nil && task.Assignee.UserID != claim.OwnerUserID {
-		return core.WorkOrder{}, fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", order.TaskID, task.Assignee.UserID)
+	} else if err := MemberClaimRefusal(order.TaskID, assignee, claim.OwnerUserID, order.Stage); err != nil {
+		return core.WorkOrder{}, err
 	}
 	if !core.ValidWorkOrderStage(order.Stage) {
 		return core.WorkOrder{}, fmt.Errorf("invalid work-order stage %s", order.Stage)

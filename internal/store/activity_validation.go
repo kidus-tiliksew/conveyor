@@ -236,7 +236,7 @@ func (m *memory) workOrdersAt(now time.Time) []core.WorkOrder {
 	defer m.mu.RUnlock()
 	orders := make([]core.WorkOrder, 0, len(m.workOrders))
 	for _, order := range m.workOrders {
-		order.Assignee = m.tasks[order.TaskID].Assignee
+		order.Assignee = m.taskAssigneeLocked(order.TaskID)
 		orders = append(orders, withoutAuthoritySnapshots(ProjectWorkOrderAt(order, now)))
 	}
 	sort.Slice(orders, func(i, j int) bool {

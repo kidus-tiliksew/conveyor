@@ -83,6 +83,12 @@ func TestCompanionClaimAdmission(t *testing.T) {
 		forged.CompanionID != issued.ID || forged.OwnerUserID != operator || forged.AgentHandle != "builder" {
 		t.Fatalf("a Companion claim = %+v err=%v", forged, err)
 	}
+	// A task assigned to the claiming connection admits it; the trusted
+	// actor's connection ID decides, never the owner.
+	self := core.Task{ID: "t-1", Workspace: "alpha", Assignee: &core.TaskAssignee{CompanionID: issued.ID, Name: issued.Name}}
+	if err := companionClaimAdmission(companionCtx(""), st, &core.WorkOrderClaim{}, implement, self); err != nil {
+		t.Fatalf("assigned to the claiming connection: %v", err)
+	}
 	spec := core.WorkOrder{ID: "o-2", TaskID: "t-1", Stage: core.StageSpec}
 	if err := companionClaimAdmission(companionCtx(""), st, &core.WorkOrderClaim{}, spec, unassigned); err != nil {
 		t.Fatalf("plan admits spec: %v", err)
@@ -97,6 +103,8 @@ func TestCompanionClaimAdmission(t *testing.T) {
 		{"review outside the allowlist", companionCtx(""), st, core.WorkOrder{ID: "o-3", TaskID: "t-1", Stage: core.StageReview}, unassigned},
 		{"assigned to the owner", companionCtx(""), st, implement, core.Task{ID: "t-1", Workspace: "alpha", Assignee: &core.TaskAssignee{UserID: operator}}},
 		{"assigned to another user", companionCtx(""), st, implement, core.Task{ID: "t-1", Workspace: "alpha", Assignee: &core.TaskAssignee{UserID: "usr_other"}}},
+		{"assigned to another connection of the owner", companionCtx(""), st, implement, core.Task{ID: "t-1", Workspace: "alpha", Assignee: &core.TaskAssignee{CompanionID: "cmp_000000000000000000000000", CompanionStages: []string{"implement"}}}},
+		{"assigned to self outside the allowlist", companionCtx(""), st, core.WorkOrder{ID: "o-3", TaskID: "t-1", Stage: core.StageReview}, self},
 		{"unregistered handle", companionCtx("stranger"), st, implement, unassigned},
 		{"another workspace", companionCtx(""), st, implement, core.Task{ID: "t-1", Workspace: "beta"}},
 		{"store without Companion tables", companionCtx(""), store.NewMemory(), implement, unassigned},

@@ -6740,3 +6740,251 @@ func newVerificationEvidenceDownload(t *testing.T) verificationEvidenceDownload 
 	}
 	return verificationEvidenceDownload{handler: s.Handler(), ctx: operator, path: "/v1/tasks/verification-http/verification/contexts/" + contextID + "/evidence/support/artifacts/" + hash, content: content}
 }
+
+// TestProjectAssigneeClaimabilityTable runs the read projection of the claim
+// rule over every assignee and caller, a connection's allowed stages
+// included (component-work-orders invariant 10;
+// component-companions invariant 2; req-task-lifecycle-and-queue AC-2.6). A
+// and B are members, O is the operator who owns connections C and D, and
+// each connection allows implement only. A reserved order is refused with
+// the assigned ID in the reason, an admitted order keeps its claimability,
+// a claimed order never becomes claimable, and every order keeps its
+// assignee. The owner gains nothing from its connection's assignment.
+func TestProjectAssigneeClaimabilityTable(t *testing.T) {
+	member := func(id string) context.Context {
+		return store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "pat-" + id, OwnerUserID: id, Kind: core.CredentialUser})
+	}
+	connection := func(id string) context.Context {
+		ctx := withCompanionConnection(member("usr_o"), store.CompanionConnection{ID: id, WorkspaceID: "ws", OwnerUserID: "usr_o", AllowedStages: []string{"implement"}})
+		return store.WithActor(ctx, core.CompanionActor(id, "usr_o", ""))
+	}
+	callers := map[string]context.Context{"A": member("usr_a"), "B": member("usr_b"), "O": member("usr_o"), "C": connection("cmp_c"), "D": connection("cmp_d"), "none": t.Context()}
+	assignees := map[string]*core.TaskAssignee{
+		"none": nil,
+		"A":    {UserID: "usr_a"},
+		"O":    {UserID: "usr_o"},
+		"C":    {CompanionID: "cmp_c", Name: "C", CompanionStages: []string{"implement"}},
+		"D":    {CompanionID: "cmp_d", Name: "D", CompanionStages: []string{"implement"}},
+	}
+	ids := map[string]string{"A": "usr_a", "O": "usr_o", "C": "cmp_c", "D": "cmp_d"}
+	// admitted[assignee][caller] lists the stages at which the caller may
+	// claim as far as the assignment decides.
+	admitted := map[string]map[string][]core.Stage{
+		"none": {"A": {"implement", "review"}, "B": {"implement", "review"}, "O": {"implement", "review"}, "C": {"implement"}, "D": {"implement"}, "none": {"implement", "review"}},
+		"A":    {"A": {"implement", "review"}},
+		"O":    {"O": {"implement", "review"}},
+		"C":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "C": {"implement"}},
+		"D":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "D": {"implement"}},
+	}
+	// A connection allows implement only, so at review the stage refusal
+	// comes first on every order, its own and unassigned ones included.
+	stageRefused := func(caller string, stage core.Stage) bool {
+		return (caller == "C" || caller == "D") && stage != core.StageImplement
+	}
+	// A Companion actor without its authenticated connection reads no
+	// allowed stage, so it sees every order as refused.
+	bare := store.WithActor(member("usr_o"), core.CompanionActor("cmp_c", "usr_o", ""))
+	if got := projectAssigneeClaimability(bare, []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true}}); got[0].Claimable {
+		t.Fatal("a Companion actor without its connection read an order as claimable")
+	}
+	for assigneeName, assignee := range assignees {
+		for callerName, ctx := range callers {
+			for _, stage := range []core.Stage{core.StageImplement, core.StageReview} {
+				name := assigneeName + "/" + callerName + "/" + string(stage)
+				queued := core.WorkOrder{ID: "o", TaskID: "t", Stage: stage, State: core.WorkOrderQueued, Claimable: true, Assignee: assignee.Clone()}
+				claimed := queued
+				claimed.State, claimed.Claimable = core.WorkOrderClaimed, false
+				got := projectAssigneeClaimability(ctx, []core.WorkOrder{queued, claimed})
+				want := slices.Contains(admitted[assigneeName][callerName], stage)
+				if got[0].Claimable != want {
+					t.Fatalf("%s: claimable=%v want %v (%s)", name, got[0].Claimable, want, got[0].ClaimRefusalReason)
+				}
+				switch {
+				case want:
+				case stageRefused(callerName, stage):
+					if got[0].ClaimRefusalReason != "stage review is outside the companion connection's allowed stages" {
+						t.Fatalf("%s: stage reason=%q", name, got[0].ClaimRefusalReason)
+					}
+				case got[0].ClaimRefusalReason != "task is assigned to "+ids[assigneeName]+"; only that assignee may claim its work orders":
+					t.Fatalf("%s: reason=%q", name, got[0].ClaimRefusalReason)
+				}
+				if want && got[0].ClaimRefusalReason != "" {
+					t.Fatalf("%s: an admitted order carries reason %q", name, got[0].ClaimRefusalReason)
+				}
+				if got[1].Claimable || !got[0].Assignee.SameIdentity(assignee) {
+					t.Fatalf("%s: claimed=%v assignee=%+v", name, got[1].Claimable, got[0].Assignee)
+				}
+			}
+		}
+	}
+}
+
+// TestTaskAssigneeConnectionRoutes proves the REST assignment of a Companion
+// connection and the member reads end to end on the volatile backend
+// (component-task-lifecycle invariant 26; component-work-orders invariant
+// 10; req-task-lifecycle-and-queue AC-2.3 to AC-2.6). A maintainer assigns a
+// connection with assignee_companion_id and the task carries companion_id
+// and name only; two IDs, a value that is not a string, a missing, revoked,
+// or no-claim_work connection answer 400 and write nothing; an empty body
+// clears. A member, the owning operator included, reads an order of a task
+// assigned to the connection as refused at a stage in its allowed_stages and
+// as claimable at another stage, on the work-order list, the order read, the
+// task read, and the observation, and the filter takes the connection ID.
+func TestTaskAssigneeConnectionRoutes(t *testing.T) {
+	h := newCompanionHarness(t)
+	connection, _ := h.create(`{"name":"Builder","capabilities":["claim_work"],"allowed_stages":["implement"]}`)
+	forum, _ := h.create(`{"name":"Forum","capabilities":["forum_participate"]}`)
+	revoked, _ := h.create(`{"name":"Gone","capabilities":["claim_work"]}`)
+	h.want(http.StatusOK, h.operator(), http.MethodPost, "/v1/workspaces/alpha/companions/"+revoked["id"].(string)+"/revoke", "")
+	connectionID := connection["id"].(string)
+	now := time.Now().UTC()
+	task := core.Task{ID: "assigned-task", Workspace: "alpha", Repo: "app", Title: "Assigned", Body: "fixture", BaseBranch: "main", Branch: "conveyor/task-assigned", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: now}
+	if err := h.st.CreateTask(h.opCtx, task); err != nil {
+		t.Fatal(err)
+	}
+	// fixtureOrders names each order the test creates with its stage; every
+	// read below must serve exactly these IDs.
+	fixtureOrders := map[string]core.Stage{}
+	for _, stage := range []core.Stage{core.StageImplement, core.StageReview} {
+		jobID := task.ID + "-" + string(stage)
+		fixtureOrders[jobID] = stage
+		if err := h.st.CreateJob(h.opCtx, core.Job{ID: jobID, TaskID: task.ID, Stage: stage, State: core.JobPending}); err != nil {
+			t.Fatal(err)
+		}
+		order := core.WorkOrder{ID: jobID, TaskID: task.ID, JobID: jobID, Stage: stage, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}
+		if err := storetest.For(h.st).CreateWorkOrder(h.opCtx, order); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assignee := "/v1/tasks/" + task.ID + "/assignee?workspace_id=alpha"
+	maintainer := h.tokens[core.WorkspaceRoleMaintainer]
+	for _, refused := range []struct{ body, text string }{
+		{`{"assignee_user_id":"` + h.users[core.WorkspaceRoleOperator] + `","assignee_companion_id":"` + connectionID + `"}`, assigneeAmbiguousReason},
+		{`{"assignee_companion_id":5}`, ""},
+		{`{"assignee_companion_id":"cmp_missing"}`, "assignee companion connection is not in the workspace"},
+		{`{"assignee_companion_id":"` + revoked["id"].(string) + `"}`, "assignee companion connection is revoked"},
+		{`{"assignee_companion_id":"` + forum["id"].(string) + `"}`, "assignee companion connection lacks the claim_work capability"},
+	} {
+		response := h.do(maintainer, http.MethodPut, assignee, refused.body)
+		if response.Code != http.StatusBadRequest || (refused.text != "" && strings.TrimSpace(response.Body.String()) != refused.text) {
+			t.Fatalf("PUT %s status=%d body=%q", refused.body, response.Code, response.Body)
+		}
+	}
+	if events, err := h.st.ListEvents(h.opCtx, task.ID); err != nil || slices.ContainsFunc(events, func(e core.Event) bool { return strings.HasPrefix(e.Kind, "task.assignee.") }) {
+		t.Fatalf("a refused assignment wrote an event: %v %v", events, err)
+	}
+	if _, contributor := h.harnessMember("contributor-assign@example.test", core.WorkspaceRoleContributor); h.do(contributor, http.MethodPut, assignee, `{"assignee_companion_id":"`+connectionID+`"}`).Code == http.StatusOK {
+		t.Fatal("a contributor assigned the task")
+	}
+	set := h.want(http.StatusOK, maintainer, http.MethodPut, assignee, `{"assignee_companion_id":" `+connectionID+` "}`)
+	requireKeys(t, "connection assignee", set["assignee"].(map[string]any), "companion_id", "name")
+	if set["assignee"].(map[string]any)["companion_id"] != connectionID || set["assignee"].(map[string]any)["name"] != "Builder" {
+		t.Fatalf("assigned task = %v", set["assignee"])
+	}
+	for name, token := range map[string]string{"maintainer": maintainer, "owning operator": h.operator()} {
+		var orders []core.WorkOrder
+		response := h.do(token, http.MethodGet, "/v1/work-orders?workspace_id=alpha", "")
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &orders) != nil {
+			t.Fatalf("%s list status=%d body=%s", name, response.Code, response.Body)
+		}
+		reason := "task is assigned to " + connectionID + "; only that assignee may claim its work orders"
+		// checkOrder judges one served order against its fixture stage: the
+		// implement order is inside the connection's stages and refused, the
+		// review order is outside them and claimable.
+		checkOrder := func(surface string, order core.WorkOrder, stage core.Stage) {
+			t.Helper()
+			reserved := stage == core.StageImplement
+			if order.Stage != stage || order.Claimable == reserved || (reserved && order.ClaimRefusalReason != reason) || (!reserved && order.ClaimRefusalReason != "") ||
+				order.Assignee == nil || order.Assignee.CompanionID != connectionID || order.Assignee.Name != "Builder" {
+				t.Fatalf("%s %s order %s = stage %s claimable %v reason %q assignee %+v", name, surface, order.ID, order.Stage, order.Claimable, order.ClaimRefusalReason, order.Assignee)
+			}
+		}
+		listed := map[string]core.WorkOrder{}
+		for _, order := range orders {
+			if order.TaskID == task.ID {
+				listed[order.ID] = order
+			}
+		}
+		if len(listed) != len(fixtureOrders) {
+			t.Fatalf("%s list holds %d orders of the task, want %d: %+v", name, len(listed), len(fixtureOrders), listed)
+		}
+		for id, stage := range fixtureOrders {
+			order, ok := listed[id]
+			if !ok {
+				t.Fatalf("%s list lacks fixture order %s", name, id)
+			}
+			checkOrder("list", order, stage)
+			var single core.WorkOrder
+			one := h.do(token, http.MethodGet, "/v1/work-orders/"+id+"?workspace_id=alpha", "")
+			if one.Code != http.StatusOK || json.Unmarshal(one.Body.Bytes(), &single) != nil || single.ID != id {
+				t.Fatalf("%s get order %s status=%d body=%s", name, id, one.Code, one.Body)
+			}
+			checkOrder("get", single, stage)
+		}
+		// Task activity serves the same orders with the task's assignee and
+		// the caller's view of the assignment rule.
+		var activity struct {
+			WorkOrders []core.WorkOrder `json:"work_orders"`
+		}
+		activityResponse := h.do(token, http.MethodGet, "/v1/tasks/"+task.ID+"/activity?workspace_id=alpha", "")
+		if activityResponse.Code != http.StatusOK || json.Unmarshal(activityResponse.Body.Bytes(), &activity) != nil {
+			t.Fatalf("%s activity status=%d body=%s", name, activityResponse.Code, activityResponse.Body)
+		}
+		served := map[string]core.WorkOrder{}
+		for _, order := range activity.WorkOrders {
+			served[order.ID] = order
+		}
+		if len(served) != len(fixtureOrders) || len(activity.WorkOrders) != len(fixtureOrders) {
+			t.Fatalf("%s activity orders = %+v", name, activity.WorkOrders)
+		}
+		for id, stage := range fixtureOrders {
+			order, ok := served[id]
+			if !ok {
+				t.Fatalf("%s activity lacks fixture order %s", name, id)
+			}
+			checkOrder("activity", order, stage)
+		}
+		observation := h.want(http.StatusOK, token, http.MethodGet, "/v1/tasks/"+task.ID+"/observation?workspace_id=alpha", "")
+		claimable, _ := observation["claimable_orders"].([]any)
+		if len(claimable) != 1 || claimable[0].(map[string]any)["stage"] != "review" {
+			t.Fatalf("%s observation claimable = %v", name, observation["claimable_orders"])
+		}
+		read := h.want(http.StatusOK, token, http.MethodGet, "/v1/tasks/"+task.ID+"?workspace_id=alpha", "")
+		if read["assignee"].(map[string]any)["companion_id"] != connectionID {
+			t.Fatalf("%s task read assignee = %v", name, read["assignee"])
+		}
+	}
+	var filtered []map[string]any
+	list := h.do(maintainer, http.MethodGet, "/v1/tasks?workspace_id=alpha&assignee="+connectionID, "")
+	if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &filtered) != nil || len(filtered) != 1 || filtered[0]["id"] != task.ID {
+		t.Fatalf("filter by connection status=%d body=%s", list.Code, list.Body)
+	}
+	// An explicit null is refused on an assigned task and writes nothing; it
+	// is never read as a clear.
+	eventsBefore, err := h.st.ListEvents(h.opCtx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"assignee_companion_id":null}`, `{"assignee_user_id":null}`, `{"assignee_user_id":null,"assignee_companion_id":""}`} {
+		response := h.do(maintainer, http.MethodPut, assignee, body)
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "must be a string") {
+			t.Fatalf("PUT %s status=%d body=%q", body, response.Code, response.Body)
+		}
+	}
+	eventsAfter, err := h.st.ListEvents(h.opCtx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := h.st.GetTask(h.opCtx, task.ID); err != nil || stored.Assignee.AssigneeID() != connectionID || len(eventsAfter) != len(eventsBefore) {
+		t.Fatalf("a refused null changed the task: assignee=%+v events %d -> %d err=%v", stored.Assignee, len(eventsBefore), len(eventsAfter), err)
+	}
+	cleared := h.want(http.StatusOK, maintainer, http.MethodPut, assignee, `{}`)
+	if _, has := cleared["assignee"]; has {
+		t.Fatalf("a clear kept the assignee: %v", cleared["assignee"])
+	}
+	// An empty or blank string still clears.
+	h.want(http.StatusOK, maintainer, http.MethodPut, assignee, `{"assignee_companion_id":"`+connectionID+`"}`)
+	if cleared = h.want(http.StatusOK, maintainer, http.MethodPut, assignee, `{"assignee_user_id":"","assignee_companion_id":"  "}`); cleared["assignee"] != nil {
+		t.Fatalf("an empty string did not clear: %v", cleared["assignee"])
+	}
+}

@@ -180,7 +180,7 @@ func verificationRows(query string) [][]driver.Value {
 	case strings.HasPrefix(query, "SELECT id FROM tasks WHERE"):
 		return [][]driver.Value{{"t1"}}
 	case strings.HasPrefix(query, "SELECT "+taskColumns+" FROM tasks WHERE"):
-		return [][]driver.Value{columnRow(taskColumns, map[string]driver.Value{"id": "t1", "workspace_id": "demo"})}
+		return [][]driver.Value{columnRow(taskColumns, map[string]driver.Value{"id": "t1", "workspace_id": "demo", "COALESCE(assignee_companion_id,'')": ""})}
 	case strings.HasPrefix(query, "SELECT "+workOrderColumns+" FROM work_orders WHERE"):
 		return [][]driver.Value{columnRow(workOrderColumns, map[string]driver.Value{"id": "wo1", "task_id": "t1", "stage": "verify", "state": "claimed", "attempt_id": "attempt-1"})}
 	}

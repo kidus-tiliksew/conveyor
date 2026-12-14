@@ -1428,8 +1428,8 @@ WHERE t.workspace_id = $1
            ) = 'task.context_design_added'
        ))
   AND ($9::text = '' OR
-       ($9 = 'unassigned' AND t.assignee_user_id IS NULL) OR
-       ($9 <> 'unassigned' AND t.assignee_user_id = $9))
+       ($9 = 'unassigned' AND t.assignee_user_id IS NULL AND t.assignee_companion_id IS NULL) OR
+       ($9 <> 'unassigned' AND (t.assignee_user_id = $9 OR t.assignee_companion_id = $9)))
   AND ($10::timestamptz IS NULL OR t.last_event_at >= $10)
   AND ($11::timestamptz IS NULL OR t.last_event_at < $11)
   AND (NOT $12::boolean OR (
@@ -1630,8 +1630,8 @@ WHERE t.workspace_id = $1
            ) = 'task.context_design_added'
        ))
   AND ($9::text = '' OR
-       ($9 = 'unassigned' AND t.assignee_user_id IS NULL) OR
-       ($9 <> 'unassigned' AND t.assignee_user_id = $9))
+       ($9 = 'unassigned' AND t.assignee_user_id IS NULL AND t.assignee_companion_id IS NULL) OR
+       ($9 <> 'unassigned' AND (t.assignee_user_id = $9 OR t.assignee_companion_id = $9)))
   AND ($10::timestamptz IS NULL OR t.last_event_at >= $10)
   AND ($11::timestamptz IS NULL OR t.last_event_at < $11)
   AND (NOT $14::boolean OR (
@@ -2127,20 +2127,21 @@ func (q *Queries) UpdateTaskClassification(ctx context.Context, arg UpdateTaskCl
 
 const updateTaskAssignee = `-- name: UpdateTaskAssignee :one
 UPDATE tasks
-SET assignee_user_id = $1, updated_at = now()
-WHERE id = $2
-  AND workspace_id = $3
-RETURNING id, workspace_id, source, title, body, class, escalation_level, repo_name, base_branch, branch, state, parent_task_id, created_at, updated_at, next_stage, recovery_stage, intake_key, mode, spec_approval, merge_approval, policy_version, setup_name, setup_contract, hold, reviewed_head_sha, approved_head_sha, approval_stale, refresh_baseline_sha, refresh_head_sha, refresh_review_scope, origin_spec_version, origin_sub_id, supersedes, superseded_by, intake_operator_direction, assignee_user_id, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id
+SET assignee_user_id = $1, assignee_companion_id = $2, updated_at = now()
+WHERE id = $3
+  AND workspace_id = $4
+RETURNING id, workspace_id, source, title, body, class, escalation_level, repo_name, base_branch, branch, state, parent_task_id, created_at, updated_at, next_stage, recovery_stage, intake_key, mode, spec_approval, merge_approval, policy_version, setup_name, setup_contract, hold, reviewed_head_sha, approved_head_sha, approval_stale, refresh_baseline_sha, refresh_head_sha, refresh_review_scope, origin_spec_version, origin_sub_id, supersedes, superseded_by, intake_operator_direction, assignee_user_id, gate_kind, check_status_deadline, check_status_deadline_head, plan_state, crate_id, assignee_companion_id
 `
 
 type UpdateTaskAssigneeParams struct {
-	AssigneeUserID pgtype.Text `json:"assignee_user_id"`
-	ID             string      `json:"id"`
-	WorkspaceID    string      `json:"workspace_id"`
+	AssigneeUserID      pgtype.Text `json:"assignee_user_id"`
+	AssigneeCompanionID pgtype.Text `json:"assignee_companion_id"`
+	ID                  string      `json:"id"`
+	WorkspaceID         string      `json:"workspace_id"`
 }
 
 func (q *Queries) UpdateTaskAssignee(ctx context.Context, arg UpdateTaskAssigneeParams) (Task, error) {
-	row := q.db.QueryRow(ctx, updateTaskAssignee, arg.AssigneeUserID, arg.ID, arg.WorkspaceID)
+	row := q.db.QueryRow(ctx, updateTaskAssignee, arg.AssigneeUserID, arg.AssigneeCompanionID, arg.ID, arg.WorkspaceID)
 	var i Task
 	err := row.Scan(
 		&i.ID, &i.WorkspaceID, &i.Source, &i.Title, &i.Body, &i.Class,
@@ -2157,6 +2158,7 @@ func (q *Queries) UpdateTaskAssignee(ctx context.Context, arg UpdateTaskAssignee
 		&i.CheckStatusDeadlineHead,
 		&i.PlanState,
 		&i.CrateID,
+		&i.AssigneeCompanionID,
 	)
 	return i, err
 }

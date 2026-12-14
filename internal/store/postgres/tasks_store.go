@@ -558,7 +558,7 @@ SELECT t.supersedes, t.superseded_by, t.intake_operator_direction, t.id, t.works
 	t.state, t.parent_task_id, t.created_at, t.updated_at, t.next_stage, t.recovery_stage, t.intake_key,
 	t.mode, t.spec_approval, t.merge_approval, t.policy_version, t.setup_name, t.setup_contract, t.hold,
 	t.reviewed_head_sha, t.approved_head_sha, t.approval_stale, t.refresh_baseline_sha, t.refresh_head_sha,
-	t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, t.assignee_user_id, t.gate_kind, t.check_status_deadline, t.check_status_deadline_head, t.plan_state, t.crate_id
+	t.refresh_review_scope, t.origin_spec_version, t.origin_sub_id, t.assignee_user_id, t.gate_kind, t.check_status_deadline, t.check_status_deadline_head, t.plan_state, t.crate_id, t.assignee_companion_id
 FROM tasks t
 WHERE t.workspace_id=$1 AND t.assignee_user_id=$2
   AND t.state NOT IN ('merged','closed')
@@ -691,89 +691,154 @@ func (s *Store) hydrateTaskRelationsBatch(ctx context.Context, tasks []core.Task
 	return rows.Err()
 }
 
-func (s *Store) hydrateTaskAssignee(ctx context.Context, task *core.Task) error {
-	var assignee core.TaskAssignee
-	err := s.boundary.QueryRow(ctx, `SELECT u.id,u.email,u.display_name
-		FROM tasks t JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
-		JOIN users u ON u.id=b.user_id
-		WHERE t.workspace_id=$1 AND t.id=$2`, workspace(ctx), task.ID).
-		Scan(&assignee.UserID, &assignee.Email, &assignee.DisplayName)
-	if errors.Is(err, pgx.ErrNoRows) {
-		task.Assignee = nil
-		return nil
+// taskAssigneeSelect reads each listed task's assignee: a member joined to
+// its workspace binding and account, or a Companion connection joined by
+// workspace and ID, with its name, capabilities, allowed stages, revocation,
+// and its owner's account and binding. The connection join is independent
+// of the member join (component-task-lifecycle invariant 26;
+// component-companions invariants 2, 3, and 10).
+const taskAssigneeSelect = `SELECT t.id, COALESCE(t.assignee_user_id,''), u.id IS NOT NULL, COALESCE(u.email,''), COALESCE(u.display_name,''),
+	COALESCE(t.assignee_companion_id,''), c.id IS NOT NULL, COALESCE(c.name,''), c.capabilities, c.allowed_stages, c.revoked_at IS NOT NULL,
+	COALESCE(ou.status,''), COALESCE(ob.role,''), ob.user_id IS NOT NULL
+FROM tasks t
+LEFT JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
+LEFT JOIN users u ON u.id=b.user_id
+LEFT JOIN companion_connections c ON c.workspace_id=t.workspace_id AND c.id=t.assignee_companion_id
+LEFT JOIN users ou ON ou.id=c.owner_user_id
+LEFT JOIN workspace_role_bindings ob ON ob.workspace_id=c.workspace_id AND ob.user_id=c.owner_user_id
+WHERE t.workspace_id=$1 AND t.id=ANY($2::text[]) AND (t.assignee_user_id IS NOT NULL OR t.assignee_companion_id IS NOT NULL)`
+
+// readTaskAssignees returns the assignee of each listed task that has one.
+// A query, scan, decode, or iteration error returns no partial result.
+func readTaskAssignees(ctx context.Context, q rowsQuerier, workspaceID string, taskIDs []string) (map[string]*core.TaskAssignee, error) {
+	assignees := map[string]*core.TaskAssignee{}
+	if len(taskIDs) == 0 {
+		return assignees, nil
 	}
+	rows, err := q.Query(ctx, taskAssigneeSelect, workspaceID, taskIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var taskID string
+		var row store.AssigneeRow
+		if err = rows.Scan(&taskID, &row.UserID, &row.MemberFound, &row.Email, &row.DisplayName,
+			&row.CompanionID, &row.CompanionFound, &row.Name, &row.Capabilities, &row.AllowedStages, &row.Revoked,
+			&row.OwnerStatus, &row.OwnerRole, &row.OwnerBound); err != nil {
+			return nil, err
+		}
+		assignee, decodeErr := row.Assignee()
+		if decodeErr != nil {
+			return nil, decodeErr
+		}
+		if assignee != nil {
+			assignees[taskID] = assignee
+		}
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	return assignees, nil
+}
+
+func (s *Store) hydrateTaskAssignee(ctx context.Context, task *core.Task) error {
+	assignees, err := readTaskAssignees(ctx, s.boundary, workspace(ctx), []string{task.ID})
 	if err != nil {
 		return err
 	}
-	task.Assignee = &assignee
+	task.Assignee = assignees[task.ID]
 	return nil
 }
 
 func (s *Store) hydrateTaskAssignees(ctx context.Context, tasks []core.Task) error {
 	ids := make([]string, len(tasks))
-	byID := make(map[string]*core.Task, len(tasks))
 	for i := range tasks {
 		ids[i] = tasks[i].ID
-		byID[tasks[i].ID] = &tasks[i]
 	}
-	rows, err := s.boundary.Query(ctx, `SELECT t.id,u.id,u.email,u.display_name
-		FROM tasks t JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id
-		JOIN users u ON u.id=b.user_id WHERE t.workspace_id=$1 AND t.id=ANY($2::text[])`, workspace(ctx), ids)
+	assignees, err := readTaskAssignees(ctx, s.boundary, workspace(ctx), ids)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var taskID string
-		var assignee core.TaskAssignee
-		if err = rows.Scan(&taskID, &assignee.UserID, &assignee.Email, &assignee.DisplayName); err != nil {
-			return err
-		}
-		if task := byID[taskID]; task != nil {
-			task.Assignee = &assignee
-		}
+	for i := range tasks {
+		tasks[i].Assignee = assignees[tasks[i].ID]
 	}
-	return rows.Err()
+	return nil
 }
 
-func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
+func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "SetTaskAssigneeCommand")
 	if !lease.ValidForCommand(id, taskops.SetAssigneeCommand) {
 		return core.Task{}, fmt.Errorf("task assignment requires a valid taskops lease")
 	}
-	assigneeUserID = strings.TrimSpace(assigneeUserID)
+	target, err := store.NormalizeAssigneeTarget(assigneeUserID, assigneeCompanionID)
+	if err != nil {
+		return core.Task{}, err
+	}
 	changed := false
-	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		var current pgtype.Text
-		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), id).Scan(&current); err != nil {
+	companionName := ""
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// Lock order: the task-operation lock, the task row, then the
+		// target connection row. A claim holds the same task-operation lock
+		// before it reads the assignee, and a revoke locks the connection
+		// row, so a revoke that commits first refuses the assignment
+		// (component-persistence invariant 7; component-companions
+		// invariant 10).
+		if err := lockTaskOperationTx(ctx, tx, workspace(ctx), id); err != nil {
+			return err
+		}
+		var currentUser, currentCompanion pgtype.Text
+		if err := tx.QueryRow(ctx, `SELECT assignee_user_id, assignee_companion_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), id).Scan(&currentUser, &currentCompanion); err != nil {
 			return notFound(err, "task %s", id)
 		}
-		if assigneeUserID != "" {
+		switch {
+		case target.IsCompanion():
+			record, err := lockedCompanionRecordTx(ctx, tx, workspace(ctx), target.CompanionID)
+			found := err == nil
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if err := store.CompanionAssigneeRefusal(record.CompanionConnection, found, workspace(ctx), target.CompanionID); err != nil {
+				return err
+			}
+			// The event keeps the name the locked row holds now.
+			companionName = record.Name
+		case target != nil:
 			var active bool
 			var role core.WorkspaceRole
 			err := tx.QueryRow(ctx, `SELECT u.status='active',b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
-				WHERE b.workspace_id=$1 AND b.user_id=$2`, workspace(ctx), assigneeUserID).Scan(&active, &role)
+				WHERE b.workspace_id=$1 AND b.user_id=$2`, workspace(ctx), target.UserID).Scan(&active, &role)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
-				return fmt.Errorf("assignee %s is not an active member of workspace %s: %w", assigneeUserID, workspace(ctx), store.ErrAssigneeNotMember)
+				return fmt.Errorf("assignee %s is not an active member of workspace %s: %w", target.UserID, workspace(ctx), store.ErrAssigneeNotMember)
 			}
 			if err != nil {
 				return err
 			}
 			if !core.RoleAllows(role, core.CapabilityClaimWork) {
-				return fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", assigneeUserID, role, core.CapabilityClaimWork, workspace(ctx), store.ErrAssigneeLacksCapability)
+				return fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", target.UserID, role, core.CapabilityClaimWork, workspace(ctx), store.ErrAssigneeLacksCapability)
 			}
 		}
-		if current.String == assigneeUserID && current.Valid == (assigneeUserID != "") {
+		var current *core.TaskAssignee
+		switch {
+		case currentCompanion.Valid:
+			current = &core.TaskAssignee{CompanionID: currentCompanion.String}
+		case currentUser.Valid:
+			current = &core.TaskAssignee{UserID: currentUser.String}
+		}
+		if current.SameIdentity(target) {
 			return nil
 		}
-		if _, err := q.UpdateTaskAssignee(ctx, db.UpdateTaskAssigneeParams{ID: id, WorkspaceID: workspace(ctx), AssigneeUserID: nullableText(assigneeUserID)}); err != nil {
+		params := db.UpdateTaskAssigneeParams{ID: id, WorkspaceID: workspace(ctx)}
+		if target.IsCompanion() {
+			params.AssigneeCompanionID = nullableText(target.CompanionID)
+		} else if target != nil {
+			params.AssigneeUserID = nullableText(target.UserID)
+		}
+		if _, err := q.UpdateTaskAssignee(ctx, params); err != nil {
 			return err
 		}
-		kind := "task.assignee.set"
-		if assigneeUserID == "" {
-			kind = "task.assignee.cleared"
-		}
-		if err := insertEvent(ctx, q, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})}); err != nil {
+		kind, payload := store.AssignmentEventPayload(target, companionName)
+		if err := insertEvent(ctx, q, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(payload)}); err != nil {
 			return err
 		}
 		changed = true
@@ -787,12 +852,14 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 	// read itself can fail. The command plane subscribes the committed
 	// assignee either way (component-operator-notifications invariant 17;
 	// req-operator-notifications AC-5.3).
-	committed := core.Task{ID: id, Workspace: workspace(ctx)}
-	if assigneeUserID != "" {
-		committed.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
+	committed := core.Task{ID: id, Workspace: workspace(ctx), Assignee: target.Clone()}
+	if committed.Assignee.IsCompanion() {
+		committed.Assignee.Name = companionName
 	}
 	if changed {
 		taskops.NoteCommittedAssignment(ctx, committed)
+	} else {
+		taskops.NoteUnchangedAssignment(ctx)
 	}
 	task, err := s.GetTask(ctx, id)
 	if err != nil && changed {

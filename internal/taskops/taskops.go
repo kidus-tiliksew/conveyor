@@ -159,23 +159,36 @@ func (p *Plane) RequestChanges(ctx context.Context, request RequestChanges) (cor
 	return task, err
 }
 
-func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) (core.Task, error) {
+// SetAssignee sets, changes, or clears the task's one assignee: a member
+// in assigneeUserID, or a Companion connection in the optional trailing
+// assigneeCompanionID (component-task-lifecycle invariant 26). Both empty
+// clears. The backend refuses both nonempty; more than one trailing value is
+// refused here.
+func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string, assigneeCompanionID ...string) (core.Task, error) {
 	if p == nil || p.backend == nil {
 		return core.Task{}, fmt.Errorf("taskops plane requires a backend")
 	}
 	if taskID == "" {
 		return core.Task{}, fmt.Errorf("taskops task id is required")
 	}
+	if len(assigneeCompanionID) > 1 {
+		return core.Task{}, fmt.Errorf("taskops assignment takes at most one companion connection ID")
+	}
+	companionID := ""
+	if len(assigneeCompanionID) == 1 {
+		companionID = assigneeCompanionID[0]
+	}
 	backend, ok := p.backend.(interface {
-		SetTaskAssigneeCommand(context.Context, TaskLease, string, string) (core.Task, error)
+		SetTaskAssigneeCommand(context.Context, TaskLease, string, string, string) (core.Task, error)
 	})
 	if !ok {
 		return core.Task{}, fmt.Errorf("taskops backend does not support assignment")
 	}
 	ctx, done := watch(ctx, taskID)
+	ctx, companionDone := companionWatch(ctx, CompanionPointAssignment, taskID)
 	note := &committedAssignmentNote{}
 	ctx = context.WithValue(ctx, committedAssignmentKey{}, note)
-	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
+	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID, companionID)
 	// The assignment is committed when the write succeeded, and when only
 	// the backend's read after the commit failed (CommittedAssignmentError).
 	// Its hook runs before the watch ends, so the assignee's subscription is
@@ -194,18 +207,27 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 		if committedTask, noted := note.get(); noted {
 			hookTask = committedTask
 		}
-		runAssignmentHook(ctx, hookTask)
+		// An assignment that changed nothing committed no write, so it
+		// subscribes no one and keeps an earlier opt-out
+		// (component-operator-notifications invariant 17).
+		if !note.isUnchanged() {
+			runAssignmentHook(ctx, hookTask)
+		}
 		done(nil)
+		companionDone(nil)
 	case errors.As(err, &committed):
 		runAssignmentHook(ctx, committed.Task)
 		// The write is committed; only the read after it failed. The watch
 		// evaluates the committed write, after the subscription attempt, as
 		// for a success, and the caller still receives the read error
-		// (component-operator-notifications invariants 13 and 17).
+		// (component-operator-notifications invariants 13 and 17). The
+		// Companion wakeup follows the committed write the same way.
 		done(nil)
+		companionDone(nil)
 	default:
 		// A refusal or rollback: the watch evaluates nothing.
 		done(err)
+		companionDone(err)
 	}
 	return task, err
 }
@@ -215,15 +237,37 @@ type committedAssignmentKey struct{}
 // committedAssignmentNote holds the assignment that one SetAssignee call's
 // write committed, as its backend notes it.
 type committedAssignmentNote struct {
-	mu    sync.Mutex
-	task  core.Task
-	noted bool
+	mu        sync.Mutex
+	task      core.Task
+	noted     bool
+	unchanged bool
 }
 
 func (n *committedAssignmentNote) get() (core.Task, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.task, n.noted
+}
+
+func (n *committedAssignmentNote) isUnchanged() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.unchanged && !n.noted
+}
+
+// NoteUnchangedAssignment records, for the SetAssignee call whose context
+// ctx is, that its backend found the requested assignee already in place
+// and wrote nothing. The plane then runs no assignment hook for the call.
+// A backend calls it on every store when the requested identity equals the
+// stored one. Outside a SetAssignee call it does nothing.
+func NoteUnchangedAssignment(ctx context.Context) {
+	note, ok := ctx.Value(committedAssignmentKey{}).(*committedAssignmentNote)
+	if !ok {
+		return
+	}
+	note.mu.Lock()
+	defer note.mu.Unlock()
+	note.unchanged = true
 }
 
 // NoteCommittedAssignment records, for the SetAssignee call whose context
@@ -459,8 +503,9 @@ func noWatch(error) {}
 // CompanionWatch is the post-commit Companion wakeup seam of the command
 // plane (component-companions invariants 7 and 8; req-companion-connections
 // AC-4.1). The plane calls it only at its listed commit points: point
-// "gate" for Perform, Cancel, and MergeAtGateWithApproval, and point
-// "clock" for each task TickOrderClock writes. It returns the context for
+// "gate" for Perform, Cancel, and MergeAtGateWithApproval, point "clock"
+// for each task TickOrderClock writes, and point "assignment" for
+// SetAssignee (component-companions invariant 10). It returns the context for
 // the write and a function the plane calls with the write's result after
 // the write returns, outside the backend's transaction. It never changes the
 // write or its result.
@@ -468,8 +513,9 @@ type CompanionWatch func(ctx context.Context, point, taskID string) (context.Con
 
 // Companion watch points.
 const (
-	CompanionPointGate  = "gate"
-	CompanionPointClock = "clock"
+	CompanionPointGate       = "gate"
+	CompanionPointClock      = "clock"
+	CompanionPointAssignment = "assignment"
 )
 
 var installedCompanionWatch atomic.Pointer[CompanionWatch]

@@ -513,25 +513,45 @@ func (s *Store) hydrateWorkOrderAssignees(ctx context.Context, orders []core.Wor
 		}
 		byTask[orders[i].TaskID] = append(byTask[orders[i].TaskID], i)
 	}
-	return eachIDChunk(taskIDs, func(marks string, args []any) error {
-		rows, err := documentRows(ctx, s.db, `SELECT t.id,u.id,u.email,u.display_name FROM tasks t JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id JOIN users u ON u.id=b.user_id WHERE t.workspace_id=? AND t.id IN (`+marks+`)`, append([]any{documentWorkspace(ctx)}, args...)...)
+	assigned := []*core.Task{}
+	err := eachIDChunk(taskIDs, func(marks string, args []any) error {
+		rows, err := documentRows(ctx, s.db, `SELECT t.id,COALESCE(t.assignee_user_id,''),COALESCE(t.assignee_companion_id,''),u.id IS NOT NULL,COALESCE(u.email,''),COALESCE(u.display_name,'') FROM tasks t LEFT JOIN workspace_role_bindings b ON b.workspace_id=t.workspace_id AND b.user_id=t.assignee_user_id LEFT JOIN users u ON u.id=b.user_id WHERE t.workspace_id=? AND t.id IN (`+marks+`) AND (t.assignee_user_id IS NOT NULL OR t.assignee_companion_id IS NOT NULL)`, append([]any{documentWorkspace(ctx)}, args...)...)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			var taskID string
-			var a core.TaskAssignee
-			if err = rows.Scan(&taskID, &a.UserID, &a.Email, &a.DisplayName); err != nil {
+			var row store.AssigneeRow
+			if err = rows.Scan(&taskID, &row.UserID, &row.CompanionID, &row.MemberFound, &row.Email, &row.DisplayName); err != nil {
 				rows.Close()
 				return err
 			}
-			for _, i := range byTask[taskID] {
-				assignee := a
-				orders[i].Assignee = &assignee
+			// A member whose binding is gone reads as no assignee; a
+			// connection keeps its ID for the read below.
+			task := &core.Task{ID: taskID}
+			if row.CompanionID != "" {
+				task.Assignee = &core.TaskAssignee{CompanionID: row.CompanionID}
+			} else if row.MemberFound {
+				task.Assignee = &core.TaskAssignee{UserID: row.UserID, Email: row.Email, DisplayName: row.DisplayName}
+			}
+			if task.Assignee != nil {
+				assigned = append(assigned, task)
 			}
 		}
 		return closeRows(rows)
 	})
+	if err != nil {
+		return err
+	}
+	if err := hydrateCompanionAssignees(ctx, s.db, assigned); err != nil {
+		return err
+	}
+	for _, task := range assigned {
+		for _, i := range byTask[task.ID] {
+			orders[i].Assignee = task.Assignee.Clone()
+		}
+	}
+	return nil
 }
 func orderDefaults(o core.WorkOrder) core.WorkOrder {
 	if o.CreatedAt.IsZero() {
@@ -1215,6 +1235,11 @@ func updateRequiresClaim(next, current core.WorkOrderState) bool {
 	return current != next && (next == core.WorkOrderSubmitted || next == core.WorkOrderCompleted)
 }
 
+// claimOwnerTx decides the claim's caller against the task's assignee read
+// at claim entry. The decisive check runs again in
+// lockedClaimAssigneeTx under the task row lock right before the claim
+// writes (component-companions invariant 2; component-work-orders
+// invariant 10).
 func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOrderClaim, task core.Task, order core.WorkOrder) error {
 	if strings.TrimSpace(claim.CompanionID) != "" {
 		// A Companion claim is decided from the connection, its owner, and
@@ -1227,8 +1252,65 @@ func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOr
 			claim.OwnerUserID = c.OwnerUserID
 		}
 	}
-	if task.Assignee != nil && task.Assignee.UserID != claim.OwnerUserID {
-		return fmt.Errorf("task %s is assigned to %s; only that assignee may claim its work orders", task.ID, task.Assignee.UserID)
+	if task.Assignee.IsCompanion() {
+		// The connection's stages are read under its lock in
+		// lockedClaimAssigneeTx.
+		return nil
+	}
+	return store.MemberClaimRefusal(task.ID, task.Assignee, claim.OwnerUserID, order.Stage)
+}
+
+// lockedClaimAssigneeTx is the decisive assignee check of a claim. It reads
+// the assignee pair under the task row lock, after the task-operation lock,
+// the order lookup, and every check that can wait, and before the claim's
+// first write, so the claim waits for an assignment that wrote the row
+// rather than trusting cross-partition visibility, and no wait runs while it
+// holds the row (component-persistence invariants 7 and 8). A Companion
+// claim takes it after its connection and owner locks: a membership
+// revocation locks the binding row before the task rows it clears, so the
+// claim locks the same rows in the same order. A member's claim on a task
+// reserved to a connection then reads the connection's allowed_stages under
+// the Companion workspace lock and the connection row lock, the order an
+// assignment takes (component-companions invariant 2; component-work-orders
+// invariant 10).
+func lockedClaimAssigneeTx(ctx context.Context, tx *sql.Tx, claim core.WorkOrderClaim, order core.WorkOrder) error {
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		return lockedCompanionAssigneeRecheckTx(ctx, tx, order.TaskID, claim.CompanionID)
+	}
+	locked, err := lockedTaskRow(ctx, tx, order.TaskID)
+	if err != nil {
+		return err
+	}
+	assignee := locked.Assignee.Clone()
+	if assignee.IsCompanion() {
+		if _, err := lockCompanionWorkspaceTx(ctx, tx, documentWorkspace(ctx)); err != nil {
+			return err
+		}
+		record, err := lockedCompanionRecordTx(ctx, tx, documentWorkspace(ctx), assignee.CompanionID)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			assignee.CompanionStages = nil
+		case err != nil:
+			return err
+		default:
+			assignee.CompanionStages = append([]string(nil), record.AllowedStages...)
+		}
+	}
+	return store.MemberClaimRefusal(order.TaskID, assignee, claim.OwnerUserID, order.Stage)
+}
+
+// lockedCompanionAssigneeRecheckTx reads the task's assignee pair under the
+// task row lock and refuses a Companion claim or renewal of companionID when
+// the task is assigned to a member or to another connection
+// (component-companions invariant 2). The caller has already locked the
+// connection and owner rows and decided the rest of the rule.
+func lockedCompanionAssigneeRecheckTx(ctx context.Context, tx *sql.Tx, taskID, companionID string) error {
+	locked, err := lockedTaskRow(ctx, tx, taskID)
+	if err != nil {
+		return err
+	}
+	if locked.Assignee != nil && locked.Assignee.CompanionID != strings.TrimSpace(companionID) {
+		return fmt.Errorf("%w: %s", store.ErrCompanionClaimRefused, store.AssignedClaimRefusalText(locked.Assignee))
 	}
 	return nil
 }
@@ -1355,6 +1437,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		// AC-12.1). The refusal returns before any write.
 		tokenHistoryGaps, err := riskClaimCheckTx(ctx, tx, o, claim.SessionID, hash, siblings)
 		if err != nil {
+			return err
+		}
+		if err = lockedClaimAssigneeTx(ctx, tx, claim, o); err != nil {
 			return err
 		}
 		now := time.Now().UTC()

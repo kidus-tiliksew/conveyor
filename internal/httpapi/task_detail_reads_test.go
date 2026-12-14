@@ -1059,9 +1059,9 @@ func (c *taskDetailCountingStore) RetryReviewRoundCommand(a0 context.Context, a1
 	return c.Store.RetryReviewRoundCommand(a0, a1, a2, a3, a4, a5)
 }
 
-func (c *taskDetailCountingStore) SetTaskAssigneeCommand(a0 context.Context, a1 taskops.TaskLease, a2 string, a3 string) (core.Task, error) {
+func (c *taskDetailCountingStore) SetTaskAssigneeCommand(a0 context.Context, a1 taskops.TaskLease, a2 string, a3 string, a4 string) (core.Task, error) {
 	c.count("SetTaskAssigneeCommand")
-	return c.Store.SetTaskAssigneeCommand(a0, a1, a2, a3)
+	return c.Store.SetTaskAssigneeCommand(a0, a1, a2, a3, a4)
 }
 
 func (c *taskDetailCountingStore) SkipTaskRefresh(a0 context.Context, a1 string, a2 string, a3 string) error {

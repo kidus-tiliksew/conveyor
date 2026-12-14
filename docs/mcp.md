@@ -840,8 +840,10 @@ check comes before the tool reads an argument. `request_changes` opens no
 tool. `tools/list` returns the same list for every caller.
 
 A Companion's claim records the `run:<owner>` claimant of the owning
-operator and the connection's ID. `allowed_stages` decides the stage, and a
-task with any assignee is refused. Only that connection can use the claim.
+operator and the connection's ID. `allowed_stages` decides the stage. A
+task must be unassigned or assigned to that connection: a task assigned to a
+person, the owner included, or to another connection is refused. Only that
+connection can use the claim.
 A person cannot use it, the owner included. A Companion cannot use a
 person's claim or another connection's claim. No verification tool admits a
 Companion. A Companion that claims a verify order can only release it.
@@ -1068,7 +1070,7 @@ the version is stale.
 |---|---|
 | `create_task` | Create one durable task: `body`, `repo`, and a caller-stable `idempotency_key` required; optional `base_branch`, `depends_on`, `requirement_ids`, `system_design_ids`, `crate_id`, `plan_state` (`needed` or `not_required`), `plan`, `plan_base_commit`, and gate overrides. `crate_id` names an open crate of the workspace, and the task joins it when it is created. When that crate has a `branch` and `base_branch` is omitted, intake defaults `base_branch` to the crate's `branch` (an explicit `base_branch` is kept). A closed crate is refused with `crate_closed`, and a missing crate or a crate of another workspace with `crate_not_found`. A refused crate records no task. A crate attaches no requirement: the task takes only the `requirement_ids` that the call names. A non-string `crate_id` is refused with `invalid_crate`. A retry with the same `idempotency_key` and another `crate_id` is refused as different input. `spec_approval` is the legacy alias of `plan_state`, `true` as `needed` and `false` as `not_required`. A `plan` passes the content rules of a submitted plan and becomes plan version 1 with origin `intake` at plan state `awaiting_approval`; `plan_base_commit` is the full commit ID it was read against. `plan_state` with `plan`, an invalid plan, a disagreeing `spec_approval` and `plan_state`, and `plan_base_commit` without `plan` or not 40 lowercase hex characters are refused with `invalid_plan_intake`. MCP never records a plan approval: any `plan_approved` argument, null included, is refused with `invalid_agent_gate_override`. Every refusal precedes the idempotency lookup and records nothing. A task carries no hold (DEC-125(3)): a new `hold: true` or a non-boolean `hold` is refused with `task_hold_retired`, while a retry whose key names an existing task still returns it. The title is generated; supplying one is an error. Requires `create_tasks` on the credential's owner. An omitted gate takes the workspace default and a supplied boolean applies, `false` included. A null or non-boolean gate, a non-string level, or an unrecognized level is refused with `invalid_agent_gate_override` before any lookup, for every caller, so a mistyped gate never takes the workspace default. The task records MCP as its source and the person as its creator, enters triage like any other task, and grants the session nothing further (DEC-116(5)). |
 | `add_task_dependency` | Make an existing open task depend on another. Requires `task_id`, `depends_on_task_id`, an audit `reason`, and caller-stable `request_id`; rejects terminal tasks, self-links, and cycles. Requires `operate_gates`. |
-| `set_assignee` | Set or clear a task's assignee as an audited act. Constrains claim eligibility, never queue order. Requires `set_assignee`. |
+| `set_assignee` | Set or clear a task's one assignee as an audited act: a member in `assignee_user_id` or a Companion connection in `assignee_companion_id`. Two nonempty IDs are refused in band, and both empty clears. Constrains claim eligibility, never queue order. Requires `set_assignee`. |
 
 No tool recovers or redispatches a work order (`req-security-boundaries`
 AC-1.2). Those are operator routes that require `recover_work`:
