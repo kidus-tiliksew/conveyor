@@ -333,8 +333,9 @@ func (h *Hooks) afterClock(ctx context.Context, task core.Task, committed []stor
 
 // afterAssignment records work_order.claimable for each queued order of the
 // task that the assigned connection may claim after this write committed:
-// the order is claimable under the queue, dependency, retry, and recovery
-// rules, its stage is in the connection's allowed_stages, and the
+// the order is claimable under the queue and retry rules and admitted by the
+// claim's recovery, plan-revision, dependency, and conflict refusals, its
+// stage is in the connection's allowed_stages, and the
 // connection is available. The committed set event must name a connection,
 // and the task must still be assigned to it, so a member assignment, a clear,
 // a rolled-back try, and a later reassignment record nothing here. Each
@@ -365,15 +366,46 @@ func (h *Hooks) afterAssignment(ctx context.Context, taskID string, committed st
 		h.Emitter.logf("companion claimable not recorded: workspace=%s task=%s error_class=%s", task.Workspace, taskID, errorClass(err))
 		return
 	}
+	// A pending plan-revision decision is read from the task's events, which
+	// only a task at a gate needs.
+	var events []core.Event
+	if task.State == core.TaskAwaiting {
+		if events, err = h.Store.ListEvents(ctx, taskID); err != nil {
+			h.Emitter.logf("companion claimable not recorded: workspace=%s task=%s error_class=%s", task.Workspace, taskID, errorClass(err))
+			return
+		}
+	}
 	now := h.now()
 	source := "assignment-" + strconv.FormatInt(committed.ID, 10)
 	for _, order := range orders {
-		if !Claimable(order, now) || !order.Claimable || order.RecoveryRefusal != "" || len(order.BlockingTaskIDs) > 0 ||
-			!store.CompanionStageAllows(assignee.CompanionStages, order.Stage) {
+		if !Claimable(order, now) || !store.CompanionStageAllows(assignee.CompanionStages, order.Stage) ||
+			!assignmentClaimAdmits(task, order, orders, events) {
 			continue
 		}
 		h.emitClaimable(ctx, task.Workspace, order, source)
 	}
+}
+
+// assignmentClaimAdmits applies to a queued order the refusals the claim
+// itself applies from the task and its orders: a same-stage successor or a
+// later stage that supersedes it, a pending plan-revision decision, an
+// unmerged dependency of an implement or verify order, and a conflicting
+// claimed order (component-work-orders, Claim admission). The task order
+// read projects clocks only, so these come from the stored task, its
+// orders, and its events, never from projected order fields.
+func assignmentClaimAdmits(task core.Task, order core.WorkOrder, orders []core.WorkOrder, events []core.Event) bool {
+	if store.WorkOrderRecoveryRefusal(task, order, orders) != nil || store.WorkOrderPlanRevisionRefusal(task, events, order.ID) != nil {
+		return false
+	}
+	if (order.Stage == core.StageImplement || order.Stage == core.StageVerify) && len(task.BlockingTaskIDs) > 0 {
+		return false
+	}
+	for _, other := range orders {
+		if core.ConflictingExecutorClaims(order, other) {
+			return false
+		}
+	}
+	return true
 }
 
 // committedAssignmentTarget reads the payload of the set event this write
