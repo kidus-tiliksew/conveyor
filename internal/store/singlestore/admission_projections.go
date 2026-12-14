@@ -34,10 +34,15 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 	err = s.taskTx(ctx, id, func(tx *sql.Tx) error {
 		// Lock order (component-persistence invariants 7 and 8): the
 		// task-operation lock that taskTx takes, the task row, the Companion
-		// workspace row, then the target connection row. A claim takes the
-		// task-operation lock and the task row first, and a revoke takes the
-		// Companion workspace row first, so neither waits in the opposite
-		// order, and a revoke that commits first refuses the assignment.
+		// workspace row, then the target connection row. A member's claim
+		// takes the task-operation lock and the task row first. A Companion
+		// claim takes the task-operation lock before the Companion workspace
+		// row and rechecks the task row after its owner locks. A revoke or a
+		// loss of claim_work takes the task-operation locks and then the rows
+		// of its matching tasks before the Companion workspace row and the
+		// connection row, and rechecks the matching set under them. So no
+		// two of these wait in opposite orders, and a revoke that commits
+		// first refuses the assignment.
 		t, err := lockedTaskRow(ctx, tx, id)
 		if err != nil {
 			return err

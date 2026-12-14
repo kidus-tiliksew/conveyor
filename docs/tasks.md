@@ -318,8 +318,10 @@ connection. Unassigned tasks are first-come.
 - The `assignee` filter of the task lists takes a user ID, a connection ID,
   or `unassigned`.
 
-Revoking a connection or removing its `claim_work` does not yet clear its
-assignments. An operator clears them by hand until that change ships.
+Revoking a connection, or an update that removes its `claim_work`, clears
+every assignment to that connection in the same transaction. Each task it
+clears records a `task.assignee.cleared` event that names the connection and
+the operator. No manual clear is necessary.
 Assignment never affects queue order. Otherwise, queued work is served
 oldest-first, with review seats taking precedence.
 
