@@ -6843,8 +6843,12 @@ func TestTaskAssigneeConnectionRoutes(t *testing.T) {
 	if err := h.st.CreateTask(h.opCtx, task); err != nil {
 		t.Fatal(err)
 	}
+	// fixtureOrders names each order the test creates with its stage; every
+	// read below must serve exactly these IDs.
+	fixtureOrders := map[string]core.Stage{}
 	for _, stage := range []core.Stage{core.StageImplement, core.StageReview} {
 		jobID := task.ID + "-" + string(stage)
+		fixtureOrders[jobID] = stage
 		if err := h.st.CreateJob(h.opCtx, core.Job{ID: jobID, TaskID: task.ID, Stage: stage, State: core.JobPending}); err != nil {
 			t.Fatal(err)
 		}
@@ -6885,24 +6889,38 @@ func TestTaskAssigneeConnectionRoutes(t *testing.T) {
 			t.Fatalf("%s list status=%d body=%s", name, response.Code, response.Body)
 		}
 		reason := "task is assigned to " + connectionID + "; only that assignee may claim its work orders"
-		seen := map[core.Stage]bool{}
-		for _, order := range orders {
-			if order.TaskID != task.ID {
-				continue
-			}
-			seen[order.Stage] = true
-			reserved := order.Stage == core.StageImplement
-			if order.Claimable == reserved || (reserved && order.ClaimRefusalReason != reason) || (!reserved && order.ClaimRefusalReason != "") || order.Assignee == nil || order.Assignee.CompanionID != connectionID {
-				t.Fatalf("%s list order %s = claimable %v reason %q assignee %+v", name, order.Stage, order.Claimable, order.ClaimRefusalReason, order.Assignee)
-			}
-			var single core.WorkOrder
-			one := h.do(token, http.MethodGet, "/v1/work-orders/"+order.ID+"?workspace_id=alpha", "")
-			if one.Code != http.StatusOK || json.Unmarshal(one.Body.Bytes(), &single) != nil || single.Claimable != order.Claimable || single.ClaimRefusalReason != order.ClaimRefusalReason {
-				t.Fatalf("%s get order %s status=%d body=%s", name, order.Stage, one.Code, one.Body)
+		// checkOrder judges one served order against its fixture stage: the
+		// implement order is inside the connection's stages and refused, the
+		// review order is outside them and claimable.
+		checkOrder := func(surface string, order core.WorkOrder, stage core.Stage) {
+			t.Helper()
+			reserved := stage == core.StageImplement
+			if order.Stage != stage || order.Claimable == reserved || (reserved && order.ClaimRefusalReason != reason) || (!reserved && order.ClaimRefusalReason != "") ||
+				order.Assignee == nil || order.Assignee.CompanionID != connectionID || order.Assignee.Name != "Builder" {
+				t.Fatalf("%s %s order %s = stage %s claimable %v reason %q assignee %+v", name, surface, order.ID, order.Stage, order.Claimable, order.ClaimRefusalReason, order.Assignee)
 			}
 		}
-		if !seen[core.StageImplement] || !seen[core.StageReview] || len(seen) != 2 {
-			t.Fatalf("%s list holds the task's orders at stages %v, want implement and review", name, seen)
+		listed := map[string]core.WorkOrder{}
+		for _, order := range orders {
+			if order.TaskID == task.ID {
+				listed[order.ID] = order
+			}
+		}
+		if len(listed) != len(fixtureOrders) {
+			t.Fatalf("%s list holds %d orders of the task, want %d: %+v", name, len(listed), len(fixtureOrders), listed)
+		}
+		for id, stage := range fixtureOrders {
+			order, ok := listed[id]
+			if !ok {
+				t.Fatalf("%s list lacks fixture order %s", name, id)
+			}
+			checkOrder("list", order, stage)
+			var single core.WorkOrder
+			one := h.do(token, http.MethodGet, "/v1/work-orders/"+id+"?workspace_id=alpha", "")
+			if one.Code != http.StatusOK || json.Unmarshal(one.Body.Bytes(), &single) != nil || single.ID != id {
+				t.Fatalf("%s get order %s status=%d body=%s", name, id, one.Code, one.Body)
+			}
+			checkOrder("get", single, stage)
 		}
 		// Task activity serves the same orders with the task's assignee and
 		// the caller's view of the assignment rule.
@@ -6913,17 +6931,19 @@ func TestTaskAssigneeConnectionRoutes(t *testing.T) {
 		if activityResponse.Code != http.StatusOK || json.Unmarshal(activityResponse.Body.Bytes(), &activity) != nil {
 			t.Fatalf("%s activity status=%d body=%s", name, activityResponse.Code, activityResponse.Body)
 		}
-		activityStages := map[core.Stage]bool{}
+		served := map[string]core.WorkOrder{}
 		for _, order := range activity.WorkOrders {
-			activityStages[order.Stage] = true
-			reserved := order.Stage == core.StageImplement
-			if order.Claimable == reserved || (reserved && order.ClaimRefusalReason != reason) || (!reserved && order.ClaimRefusalReason != "") ||
-				order.Assignee == nil || order.Assignee.CompanionID != connectionID || order.Assignee.Name != "Builder" {
-				t.Fatalf("%s activity order %s = claimable %v reason %q assignee %+v", name, order.Stage, order.Claimable, order.ClaimRefusalReason, order.Assignee)
-			}
+			served[order.ID] = order
 		}
-		if !activityStages[core.StageImplement] || !activityStages[core.StageReview] || len(activity.WorkOrders) != 2 {
+		if len(served) != len(fixtureOrders) || len(activity.WorkOrders) != len(fixtureOrders) {
 			t.Fatalf("%s activity orders = %+v", name, activity.WorkOrders)
+		}
+		for id, stage := range fixtureOrders {
+			order, ok := served[id]
+			if !ok {
+				t.Fatalf("%s activity lacks fixture order %s", name, id)
+			}
+			checkOrder("activity", order, stage)
 		}
 		observation := h.want(http.StatusOK, token, http.MethodGet, "/v1/tasks/"+task.ID+"/observation?workspace_id=alpha", "")
 		claimable, _ := observation["claimable_orders"].([]any)
