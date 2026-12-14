@@ -28,32 +28,39 @@ func kitInputValues(e verification.Exercise, provided map[string]json.RawMessage
 			if present {
 				return nil, nil, nil, nil, fmt.Errorf("sensitive input %s must use an approved credential handle, not an input file", input.Name)
 			}
+			// Resolve one unique handle from the local records alone, before
+			// any environment lookup. Two distinct handles are ambiguous
+			// whichever of them holds a value, and identical records are one
+			// handle (component-verification-runner invariant 13;
+			// req-verification-kits AC-3.2, AC-7.3).
+			var handle verification.VerificationPermission
 			for _, binding := range local {
-				if binding.Kind == "credential" && binding.Binding == input.Name {
-					if !strings.HasPrefix(binding.Target, "CONVEYOR_KIT_SECRET_") {
-						return nil, nil, nil, nil, kitAdmission("sensitive input %s requires a kit credential handle", input.Name)
-					}
-					secret := os.Getenv(binding.Target)
-					if secret == "" {
-						continue
-					}
-					if present {
-						return nil, nil, nil, nil, kitAdmission("ambiguous sensitive input binding %s", input.Name)
-					}
-					for _, parentSecret := range kitParentSecrets() {
-						if strings.Contains(secret, parentSecret) {
-							return nil, nil, nil, nil, kitAdmission("factory credential refused as input %s", input.Name)
-						}
-					}
-					if input.Type == "string" {
-						value, _ = json.Marshal(secret)
-					} else {
-						value = json.RawMessage(secret)
-					}
-					present = true
-					actions = append(actions, binding)
-					secrets = append(secrets, secret)
+				if binding.Kind != "credential" || binding.Binding != input.Name {
+					continue
 				}
+				if !strings.HasPrefix(binding.Target, "CONVEYOR_KIT_SECRET_") {
+					return nil, nil, nil, nil, kitAdmission("sensitive input %s requires a kit credential handle", input.Name)
+				}
+				if handle.Target != "" && handle.Target != binding.Target {
+					return nil, nil, nil, nil, kitAdmission("ambiguous sensitive input binding %s", input.Name)
+				}
+				handle = binding
+			}
+			// An unset or empty handle leaves the input absent, as before.
+			if secret := os.Getenv(handle.Target); handle.Target != "" && secret != "" {
+				for _, parentSecret := range kitParentSecrets() {
+					if strings.Contains(secret, parentSecret) {
+						return nil, nil, nil, nil, kitAdmission("factory credential refused as input %s", input.Name)
+					}
+				}
+				if input.Type == "string" {
+					value, _ = json.Marshal(secret)
+				} else {
+					value = json.RawMessage(secret)
+				}
+				present = true
+				actions = append(actions, handle)
+				secrets = append(secrets, secret)
 			}
 		}
 		if !present {

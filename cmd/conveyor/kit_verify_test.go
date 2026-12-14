@@ -1134,3 +1134,165 @@ func TestRootCommandHasNoVerificationPermissions(t *testing.T) {
 		}
 	}
 }
+
+// TestKitSensitiveInputAmbiguousHandlesRefused gives one required sensitive
+// input two distinct local credential handles and sets only one of their
+// variables. The runner must refuse the ambiguity before any environment
+// lookup, as an admission refusal, and start, launch, register, and upload
+// nothing (component-verification-runner invariant 13;
+// req-verification-kits AC-3.2, AC-7.3).
+func TestKitSensitiveInputAmbiguousHandlesRefused(t *testing.T) {
+	for _, set := range []string{"CONVEYOR_KIT_SECRET_PW_A", "CONVEYOR_KIT_SECRET_PW_B"} {
+		t.Run(set, func(t *testing.T) {
+			t.Setenv("CONVEYOR_KIT_SECRET_PW_A", "")
+			t.Setenv("CONVEYOR_KIT_SECRET_PW_B", "")
+			t.Setenv(set, "sensitive-input-fixture")
+			marker := filepath.Join(t.TempDir(), "launched")
+			e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"sh", "-c", "touch " + marker}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}}, Inputs: []verification.Input{{Name: "password", Type: "string", Required: true, Sensitive: true}}}
+			f := newKitExecutionFixture(t, e)
+			options := ordinaryKitVerifyOptions(t, f, "no_manifest", config.KitPermissionGrant{Binding: "password", Actions: []verification.VerificationPermission{{Kind: "credential", Binding: "password", Target: "CONVEYOR_KIT_SECRET_PW_A"}, {Kind: "credential", Binding: "password", Target: "CONVEYOR_KIT_SECRET_PW_B"}}})
+			err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output)
+			var admission *kitAdmissionError
+			if err == nil || !errors.As(err, &admission) || !strings.Contains(err.Error(), "ambiguous sensitive input binding password") {
+				t.Fatalf("ambiguous handles were not an admission refusal: %v", err)
+			}
+			if !strings.Contains(f.output.String(), `outcome "operator_action_required"`) || !strings.Contains(f.output.String(), "no attempt ran") {
+				t.Fatalf("refusal did not print the checkpoint guidance:\n%s", f.output.String())
+			}
+			if strings.Contains(f.output.String()+err.Error(), "sensitive-input-fixture") {
+				t.Fatal("refusal disclosed the credential value")
+			}
+			if f.starts != 0 || len(f.operations) != 0 || f.uploads != 0 || f.outcome != "" {
+				t.Fatalf("ambiguous handles consumed work: starts=%d operations=%v uploads=%d outcome=%q", f.starts, f.operations, f.uploads, f.outcome)
+			}
+			if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+				t.Fatalf("ambiguous handles launched the child: %v", statErr)
+			}
+		})
+	}
+}
+
+// TestKitInputValuesSensitiveHandles pins the sensitive input cases that the
+// unique-handle rule leaves unchanged, and the ambiguity it refuses
+// (component-verification-runner invariant 13): an absent optional input stays
+// absent, one handle whose variable is unset refuses a required input and
+// leaves an optional one absent, and two records with the identical target are
+// one handle.
+func TestKitInputValuesSensitiveHandles(t *testing.T) {
+	t.Setenv("CONVEYOR_KIT_SECRET_SET", "sensitive-input-fixture")
+	t.Setenv("CONVEYOR_KIT_SECRET_OTHER", "other-input-fixture")
+	t.Setenv("CONVEYOR_KIT_SECRET_UNSET", "")
+	handle := func(target string) verification.VerificationPermission {
+		return verification.VerificationPermission{Kind: "credential", Binding: "password", Target: target}
+	}
+	for _, tc := range []struct {
+		name      string
+		required  bool
+		local     []verification.VerificationPermission
+		want      string
+		admission bool
+		present   bool
+	}{
+		{"absent optional input", false, nil, "", false, false},
+		{"absent required input", true, nil, "missing credential binding for required sensitive input password", true, false},
+		{"optional handle unset", false, []verification.VerificationPermission{handle("CONVEYOR_KIT_SECRET_UNSET")}, "", false, false},
+		{"required handle unset", true, []verification.VerificationPermission{handle("CONVEYOR_KIT_SECRET_UNSET")}, "missing credential binding for required sensitive input password", true, false},
+		{"one handle set", true, []verification.VerificationPermission{handle("CONVEYOR_KIT_SECRET_SET")}, "", false, true},
+		{"identical records are one handle", true, []verification.VerificationPermission{handle("CONVEYOR_KIT_SECRET_SET"), handle("CONVEYOR_KIT_SECRET_SET")}, "", false, true},
+		{"distinct handles, one set", true, []verification.VerificationPermission{handle("CONVEYOR_KIT_SECRET_UNSET"), handle("CONVEYOR_KIT_SECRET_SET")}, "ambiguous sensitive input binding password", true, false},
+		{"distinct handles, both set", true, []verification.VerificationPermission{handle("CONVEYOR_KIT_SECRET_SET"), handle("CONVEYOR_KIT_SECRET_OTHER")}, "ambiguous sensitive input binding password", true, false},
+		{"distinct handles, optional, none set", false, []verification.VerificationPermission{handle("CONVEYOR_KIT_SECRET_UNSET"), handle("CONVEYOR_KIT_SECRET_ABSENT")}, "ambiguous sensitive input binding password", true, false},
+		{"handle without the kit prefix", true, []verification.VerificationPermission{handle("PASSWORD")}, "requires a kit credential handle", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := verification.Exercise{Inputs: []verification.Input{{Name: "password", Type: "string", Required: tc.required, Sensitive: true}}}
+			safe, env, actions, secrets, err := kitInputValues(e, map[string]json.RawMessage{}, tc.local)
+			if tc.want != "" {
+				var admission *kitAdmissionError
+				if err == nil || !strings.Contains(err.Error(), tc.want) || errors.As(err, &admission) != tc.admission {
+					t.Fatalf("err = %v, want %q (admission %t)", err, tc.want, tc.admission)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A present sensitive input appears in the safe inputs only as
+			// the redaction marker, and an absent one not at all.
+			if got, ok := safe["password"]; ok != tc.present || (ok && string(got) != `"[redacted]"`) {
+				t.Fatalf("present=%t: safe input %s", tc.present, got)
+			}
+			if tc.present != (len(actions) == 1 && len(secrets) == 1 && secrets[0] == "sensitive-input-fixture") || (!tc.present && (len(actions) != 0 || len(secrets) != 0)) {
+				t.Fatalf("present=%t: actions %+v secrets %d", tc.present, actions, len(secrets))
+			}
+			if inputs := strings.Join(env, "\n"); tc.present != strings.Contains(inputs, "sensitive-input-fixture") {
+				t.Fatalf("present=%t: child inputs %q", tc.present, inputs)
+			}
+		})
+	}
+}
+
+// TestKitSensitiveInputIdenticalHandlesAreOne runs a required sensitive input
+// whose two local records name the identical handle. They are one handle, so
+// the exercise starts and succeeds, as it did before the unique-handle rule
+// (component-verification-runner invariant 13).
+func TestKitSensitiveInputIdenticalHandlesAreOne(t *testing.T) {
+	t.Setenv("CONVEYOR_KIT_SECRET_PW_A", "sensitive-input-fixture")
+	e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}, Inputs: []verification.Input{{Name: "password", Type: "string", Required: true, Sensitive: true}}}
+	f := newKitExecutionFixture(t, e)
+	record := config.KitPermissionGrant{Binding: "password", Actions: []verification.VerificationPermission{{Kind: "credential", Binding: "password", Target: "CONVEYOR_KIT_SECRET_PW_A"}}}
+	options := ordinaryKitVerifyOptions(t, f, "no_manifest", record, record)
+	if err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output); err != nil {
+		t.Fatal(err)
+	}
+	if f.starts != 1 || f.outcome != "succeeded" || len(f.started) != 1 {
+		t.Fatalf("identical handles: starts=%d outcome=%q", f.starts, f.outcome)
+	}
+	if local := f.started[0].LocalActions; len(local) != 1 || local[0].Target != "CONVEYOR_KIT_SECRET_PW_A" {
+		t.Fatalf("identical handles sent local actions %+v", local)
+	}
+}
+
+// TestKitExerciseActionsRefuseDistinctTargets reads the other explicit local
+// resolvers against component-verification-runner invariant 13: two distinct
+// local targets for one declared network binding, or two distinct handles for
+// one credential prerequisite, are admission refusals before any environment
+// lookup, and identical records are one target. The container_use and database
+// cases are in the bound-container table (kit_verify_containers_test.go).
+func TestKitExerciseActionsRefuseDistinctTargets(t *testing.T) {
+	t.Setenv("CONVEYOR_KIT_SECRET_KEY_A", "credential-a-fixture")
+	t.Setenv("CONVEYOR_KIT_SECRET_KEY_B", "")
+	network := verification.Exercise{Argv: []string{"true"}, Permissions: []verification.Permission{{Kind: "network", TargetBinding: "api"}}}
+	credential := verification.Exercise{Argv: []string{"true"}, Prerequisites: []verification.Prerequisite{{ID: "key", Kind: "credential", EnvironmentBinding: "key"}}}
+	api := func(target string) verification.VerificationPermission {
+		return verification.VerificationPermission{Kind: "network", Binding: "api", Target: target}
+	}
+	key := func(target string) verification.VerificationPermission {
+		return verification.VerificationPermission{Kind: "credential", Binding: "key", Target: target}
+	}
+	for _, tc := range []struct {
+		name  string
+		e     verification.Exercise
+		local []verification.VerificationPermission
+		want  string
+	}{
+		{"network distinct targets", network, []verification.VerificationPermission{api("https://a.test:443"), api("https://b.test:443")}, "network binding api has ambiguous local destinations"},
+		{"network identical targets", network, []verification.VerificationPermission{api("https://a.test:443"), api("https://a.test:443")}, ""},
+		{"credential distinct handles, one set", credential, []verification.VerificationPermission{key("CONVEYOR_KIT_SECRET_KEY_A"), key("CONVEYOR_KIT_SECRET_KEY_B")}, "ambiguous credential binding key"},
+		{"credential identical handles", credential, []verification.VerificationPermission{key("CONVEYOR_KIT_SECRET_KEY_A"), key("CONVEYOR_KIT_SECRET_KEY_A")}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actions, _, _, err := kitExerciseActions(tc.e, t.TempDir(), "repo", tc.local)
+			if tc.want == "" {
+				if err != nil || len(actions) != 1 {
+					t.Fatalf("identical records: actions %+v err %v", actions, err)
+				}
+				return
+			}
+			var admission *kitAdmissionError
+			if err == nil || !errors.As(err, &admission) || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want admission refusal %q", err, tc.want)
+			}
+		})
+	}
+}
