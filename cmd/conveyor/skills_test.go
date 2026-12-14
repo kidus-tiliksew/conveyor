@@ -982,8 +982,8 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 			"Missing usage never delays or blocks a verification submission",
 			// The verifier's usage source rule matches conveyor-work.
 			"Leave `source` unset or `self_reported`",
-			// AC-2.4: the report interval beside the lease cadence, during
-			// the grant wait, and during a kit run.
+			// AC-2.4: the report interval beside the lease cadence, after a
+			// refusal before start, and during a kit run.
 			"Also call `report_progress` at least once in each progress report interval while the claim is live. This is the report rule `conveyor-work` states",
 			"Read the interval from `progress_report_interval_seconds` in `get_work_order`. Use 10 minutes when the field is absent. When the field is 0, no interval applies.",
 			"The milestone reports count toward the interval.",
@@ -992,10 +992,21 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 			// before it seals the stage.
 			"Follow the closing summary rule in `conveyor-work` immediately before `submit_verification`.",
 			"Send the closing summary as step 2 of [Establish the exact context](#establish-the-exact-context) describes. Report available usage",
-			"During the grant wait, report at least once in each interval. Name the subjects that still have no grant and how many subjects have one.",
+			"When the runner refuses a subject before start, name that subject and the operator act in your next report, as [Refusal before start](#refusal-before-start) describes.",
 			"Before a kit run that can run longer than the interval, report first. Run `conveyor kit verify` in the background, or wait on it with a timeout that you repeat. Report at each return with the exercises that finished.",
 			"The rule ends with the claim. A submitted or released order needs no report.",
-			"Report progress at least once in each progress report interval while you wait, as step 2 of [Establish the exact context](#establish-the-exact-context) describes.",
+			// The live claim admits a start directly, and an exercise
+			// without an external target or credential needs no local
+			// record (DEC-175(2), (3); component-verification-runner
+			// invariants 1 and 13).
+			"The live verify claim admits execution. No operator grant exists, and no grant wait comes before a start (DEC-175(2)).",
+			"An exercise without an external target or credential starts with an empty local action list.",
+			// A refusal before start names the host-local remedy, and the
+			// server grounds the unstarted subject as verifier-reported
+			// (component-verification-runner invariant 32;
+			// component-verification-service invariant 40).
+			"The operator corrects the item in operator-selected configuration outside the checkout on the verifier host. Then the operator recovers the verify order with `conveyor order recover`.",
+			"A subject with no attempt becomes an `admission_refused` ground, labelled verifier-reported and not server-verified",
 		}, claimIdentity...),
 		"conveyor-kit-verify/SKILL.md": {
 			"A verifier's claim names the harness in `agent` and the runtime's concrete model ID in `model`, or the harness's reported value such as `auto` verbatim when the harness does not expose one; never guess a model ID",
@@ -1011,6 +1022,10 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 		},
 		"conveyor-kit-verify/conveyor-kit-verify.md": {
 			"Each report states what the session did since its previous report",
+			// Server grants and the grant wait are removed (DEC-175(2)).
+			"During the grant wait",
+			"verification permissions",
+			"missing_grant",
 		},
 	}
 	for _, destination := range destinations {

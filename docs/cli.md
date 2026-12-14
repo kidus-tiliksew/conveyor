@@ -585,43 +585,6 @@ Replay every workspace event and repair the lineage projection in one
 transaction. Rows that cannot be regenerated from events are preserved and
 reported, never deleted.
 
-## verification permissions
-
-Operator grants for a claimed verify work order. The commands use your user
-credential and an explicit `--workspace`.
-
-| Command | What it does |
-|---|---|
-| `conveyor verification permissions inspect <work-order-id> [--context-id <id>] [--json]` | Show the claim bounds, submitted head, context and revisions, eligibility with recovery text, each subject with its exact digests and required actions, and existing grants. |
-| `conveyor verification permissions grant <work-order-id> --subject <ref> (--action kind:binding=target ... \| --no-actions) --request-key <key> [--yes] [--json]` | Copy the subject from the projection, print the exact request, send it after confirmation and read the receipt back. `<ref>` is `kit:<kit-id>/<exercise-id>` or `ordinary:<obligation-id>`. `operator_interaction:<binding>` takes no target. |
-| `conveyor verification permissions revoke <work-order-id> --grant-id <id> --reason <text> --request-key <key> [--yes] [--json]` | Revoke one grant and read back the revocation. |
-
-Grants can be issued only while the verifier holds and renews its claim, after
-it prepares the context and registers ordinary obligations. A filesystem root,
-network origin, credential handle, container ID or database server comes only
-from your `--action` argument.
-
-Two action kinds name an existing local target that the operator started:
-
-- `container_use:<binding>=docker-id:<id>`, where `<id>` is the container's
-  full ID of 64 lowercase hexadecimal characters.
-- `database:<binding>=postgres://<address>:<port>` or
-  `database:<binding>=mysql://<address>:<port>`, where `<address>` is a
-  loopback IP literal such as `127.0.0.1`. The scheme names the wire protocol,
-  so `mysql` also serves SingleStore. The target names a whole server and no
-  database.
-
-A `container:` action is refused. The confirmation prints one scope line for
-each of these actions: either grant covers the whole container or server, and
-Conveyor cannot narrow it.
-
-A grant is one input to the runner's intersection with the executing machine's
-local `kit_permissions`, so it never authorizes execution by itself. Reuse the
-request key to retry an uncertain response: an unchanged retry returns the
-same grant, and a changed request under that key is refused with
-`request_conflict`. A refusal exits nonzero with a stable reason and recovery
-text. See the [verification playbook](playbooks/conveyor-kit-verify.md).
-
 ## user
 
 ```sh

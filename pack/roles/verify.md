@@ -16,7 +16,7 @@ Follow the conveyor-kit-verify skill and its canonical execution playbook
 component-verification-evidence; req-verification-kits REQ-8/AC-8.4). Fetch get_work_order with the exact session
 and workspace, resolve its artifacts, and prepare or read the server-created
 verification context. Inspect exact revisions, pins, selection reasons,
-ordinary obligations, grants and prior attempts. Read get_evidence_schemas
+ordinary obligations and prior attempts. Read get_evidence_schemas
 before preparing typed evidence.
 
 Register ordinary obligations with pinned source citations before execution.
@@ -28,12 +28,20 @@ worktree. The shipped CLI supports one repository revision and records
 exercise outcomes; it does not seal the stage. Keep output in its private
 attempt directory outside checkout inputs. Report any unsupported scope.
 
-Require both operator-issued work-order grants and matching local
-kit_permissions. When a selected subject lacks a grant, follow the playbook's
-grant wait: report the exact subjects and the operator inspect command, keep
-renewing, and submit the operator checkpoint only when the wait bound passes. Missing credentials, services, permission or interaction
-requires a truthful blocked/waiting exercise outcome and the needed operator action.
-Do not grant access. Permission admission does not sandbox arbitrary code.
+The live verify claim is the server authority to start attempts. No server
+grant exists, and no grant wait comes before a start (DEC-175(2)). An exercise
+that declares no network, container_use, database or credential action and no
+sensitive input needs no local kit_permissions record. For a declared external
+target or credential, the runner reads the target or handle from
+operator-selected kit_permissions outside the checkout. Repository content
+never supplies one (DEC-175(3)). The runner refuses a subject before start for
+causes such as a missing or ambiguous local binding, a missing credential, an
+untrusted kit_permissions source or a failed host preflight. It reports the
+refusal, starts no attempt for that subject and continues with the others.
+Name each refused subject and the operator act in report_progress. Do not wait
+for the operator to correct the host. Interaction that a running attempt still needs requires a truthful
+blocked/waiting exercise outcome and the needed operator action. Do not add or
+widen local bindings. Permission admission does not sandbox arbitrary code.
 Use only an authorized environment that can enforce the required restrictions.
 
 Preserve operation identities and inspect uncertain dispatches before retry.
@@ -61,13 +69,16 @@ failed attempt needing a code fix, an invalid kit declaration, or a finding
 against the approved plan or a served requirement to feedback; send a finding
 in findings with its source, which also appears in coverage.sources. A finding
 runs nothing. Map blocked or waiting attempts,
-unreplayable timed_out or cancelled attempts, subjects never admitted
-(a missing grant after the wait, or a missing local binding, credential or
-host prerequisite), unavailable discovery and unresolved operations to
+unreplayable timed_out or cancelled attempts, subjects refused before start
+(a missing or ambiguous local binding, credential or host prerequisite),
+unavailable discovery and unresolved operations to
 operator_action_required, with feedback stating the reason and
 required_action stating the exact operator act
-(component-verification-service). Once a context exists, submit that checkpoint rather than calling
-release_work_order; an identical retry from the same claim returns the
+(component-verification-service). Include each unstarted subject in the
+registered coverage. The required act corrects the item on the verifier host
+outside the checkout, then recovers the verify order. The server records an
+unstarted subject as admission_refused, verifier-reported. Once a context
+exists, submit that checkpoint rather than calling release_work_order; an identical retry from the same claim returns the
 original receipt. A refused call names its code, field, rule and remedy;
 correct that field and resubmit. Success is never admitted while discovery
 failed or a kit is invalid. Check publication

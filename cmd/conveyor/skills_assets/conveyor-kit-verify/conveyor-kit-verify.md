@@ -17,10 +17,12 @@ selection), `component-verification-runner` (execution authority, toolchain
 and preflight) and `component-verification-evidence` (typed evidence); DEC-53,
 DEC-40 and DEC-43. The `conveyor-kit` skill covers the full authoring
 contract. This playbook describes the shipped CLI and MCP protocol, including
-ordinary checks when no kit is selected. The operator grant flow and the grant
-wait follow `req-verification-kits` REQ-3/AC-3.2, REQ-7/AC-7.3 and
-REQ-8/AC-8.2 and `component-verification-runner` ("Operator grants and
-revocations").
+ordinary checks when no kit is selected. A live verify claim is the server
+authority to start attempts, submit evidence and uploads, report outcomes and
+reconcile operations. Local configuration on the verifier host supplies only
+the external targets and credentials that an exercise declares. No operator
+grant exists (`req-verification-kits` REQ-3/AC-3.2, REQ-7/AC-7.3 and
+REQ-8/AC-8.2; DEC-175; `component-verification-runner` "Execution authority").
 
 ## Establish the exact context
 
@@ -33,9 +35,9 @@ revocations").
 2. Set `lease_seconds` on the claim to cover the longest expected step, up to
    the 3600-second maximum. Call `renew_work_order` with the same
    `lease_seconds` at each progress milestone and before any step that may
-   outlast one third of the remaining lease, such as the grant wait or a kit
-   run. This is the cadence `conveyor-work` states. Renewal never extends the
-   fixed execution deadline. If renewal fails or the server no longer reports
+   outlast one third of the remaining lease, such as a kit run. This is the
+   cadence `conveyor-work` states. Renewal never extends the fixed execution
+   deadline. If renewal fails or the server no longer reports
    the order claimed by this session, stop.
 
    Also call `report_progress` at least once in each progress report interval
@@ -47,8 +49,9 @@ revocations").
    - In every report except the closing summary, state what you did since
      your previous report and what you do next. When no step finished, name
      what the session waits for and how far that has got.
-   - During the grant wait, report at least once in each interval. Name the
-     subjects that still have no grant and how many subjects have one.
+   - When the runner refuses a subject before start, name that subject and
+     the operator act in your next report, as
+     [Refusal before start](#refusal-before-start) describes.
    - Before a kit run that can run longer than the interval, report first.
      Run `conveyor kit verify` in the background, or wait on it with a timeout
      that you repeat. Report at each return with the exercises that finished.
@@ -69,13 +72,16 @@ revocations").
    checkout inputs.
 6. Call `prepare_verification` with an idempotent `request_key`, or inspect an
    existing context with `get_verification_context`. Read exact revisions,
-   pins, discovery, selected/excluded kits, reasons, obligations, grants,
-   operations and attempts. The server reads the manifest and kit tree from
+   pins, discovery, selected/excluded kits, reasons, obligations, operations
+   and attempts. The server reads the manifest and kit tree from
    the exact forge revision. Never substitute local discovery for that receipt.
 7. Call `get_evidence_schemas` for current payload and provenance schemas.
-   Register ordinary obligations and build coverage before execution. Obtain
-   operator-issued grants through the grant wait below and inspect the local
-   configuration file.
+   Register ordinary obligations and build coverage before execution. Read
+   the operator-selected local configuration file. Check that it supplies each
+   external target and credential that a selected subject declares, as
+   [Permission admission and invocation](#permission-admission-and-invocation)
+   describes. Do not wait for an operator grant. None exists, and the live
+   claim admits the start.
 8. Call `refresh_work_order_context` before you execute anything and again
    before you seal. Follow [Late task context](#late-task-context) when it
    reports `comparison_status: authority_diverged`.
@@ -229,114 +235,53 @@ with source dispositions and scope justification. Manifest absence alone is
 insufficient. The reviewer judges the adequacy of this interpretation under
 DEC-53; mechanical coverage validation does not infer all governing prose.
 
-## Operator grants and the claim-bound window
-
-An operator grant binds the context's workspace, task, order, claim attempt,
-revision set and subject contract digest. The server admits a grant only while
-this verify claim is live at the submitted head. Grants become possible after
-`prepare_verification` and, for an ordinary subject, after
-`register_verification_obligation`. Renewal keeps the window open without
-changing the attempt; the execution deadline stays fixed. Release, lease
-lapse, deadline expiry, a changed head and a successor claim close the window.
-A successor claim prepares a new context, and earlier grants never authorize
-it. Preparation, queued orders and manifests confer no permission.
-
-When a selected subject lacks a matching unrevoked grant, wait for it instead
-of releasing at once:
-
-1. Call `report_progress` naming the work-order ID, context ID, each subject
-   (`kit:<kit-id>/<exercise-id>` or `ordinary:<obligation-id>`) with its
-   declared action kinds and bindings, and the operator command
-   `conveyor verification permissions inspect <work-order-id>`. Grants and
-   `report_progress` name a kit subject `kit:<kit-id>/<exercise-id>`, with a
-   slash; `--inputs` keys use `kit:<kit-id>:<exercise-id>`, with a colon, as
-   [Toolchain environment and preflight](#toolchain-environment-and-preflight)
-   shows.
-2. Keep renewing the claim. Reread `get_verification_context` at most every
-   30 seconds. Report progress at least once in each progress report interval
-   while you wait, as step 2 of
-   [Establish the exact context](#establish-the-exact-context) describes.
-3. Continue when every selected subject has a grant. Stop waiting when the
-   remaining execution time falls below the longest declared timeout among the
-   ungranted subjects plus ten minutes. Then submit the operator checkpoint
-   described under "Stage outcome mapping": `feedback` names each missing
-   grant and `required_action` names the operator act. The server records each
-   ungranted subject as a `missing_grant` ground with no attempt, and releases
-   the order at the operator checkpoint.
-
-Never issue, request through MCP or simulate a grant yourself. No MCP tool
-grants or revokes; only an authenticated operator user with
-`operate_gates` can.
-
-The operator works from the projection of
-`GET /v1/work-orders/{id}/verification/permissions`:
-
-```sh
-conveyor --server '<server>' --workspace '<workspace>' \
-  verification permissions inspect '<work-order-id>'
-conveyor --server '<server>' --workspace '<workspace>' \
-  verification permissions grant '<work-order-id>' \
-  --subject 'kit:<kit-id>/<exercise-id>' \
-  --action 'network:<binding>=https://<host>:<port>' \
-  --action 'container_use:<binding>=docker-id:<full container ID>' \
-  --action 'database:<binding>=postgres://127.0.0.1:<port>' \
-  --request-key '<stable-key>'
-conveyor --server '<server>' --workspace '<workspace>' \
-  verification permissions revoke '<work-order-id>' \
-  --grant-id '<grant-id>' --reason '<why>' --request-key '<stable-key>'
-```
-
-The task's Verify entry offers the same flow under Permissions. Both surfaces
-copy the exact subject and digests from the frozen context. They show the
-submitted revisions, the declared action kinds and bindings, the claim's lease
-expiry and fixed deadline, and whether a grant can be issued. A filesystem
-root, network origin or credential handle depends on the executing machine,
-so it stays unresolved until the operator supplies it. A subject without
-declared actions takes `--no-actions`, an explicit empty list. The operator
-reviews the exact request before sending it and reads the receipt back by
-grant ID. Reusing the request key after an uncertain response returns the same
-grant; a changed request under that key is refused.
-
-A `container_use` or `database` action names an existing container or
-database server that the operator starts and reserves before the run, such as
-a local Supabase stack. Starting the stack, and any check that it is reserved
-for this run, is the operator's act outside Conveyor. Conveyor never creates,
-starts, stops or removes a container. For a local Supabase stack, grant the
-database container by its full ID, so the kit runs `psql` through
-`docker exec`, add a `database` action for its loopback port on the same
-binding, and grant the HTTP API as a `network` binding.
-
-An authorized operator's refusal names a stable reason with recovery text:
-`not_claimed`, `claim_expired`, `head_changed`, `context_missing`,
-`context_stale`, `subject_unregistered`, `request_conflict`, `grant_unknown`
-or `grant_revoked`. Foreign and unauthorized callers receive a generic
-refusal. If the window closed before the grant arrived, the operator recovers
-the verify order; the next verifier claim prepares a new context and repeats
-the wait, and the operator grants against that context. `conveyor kit verify`
-prints this remedy in both phases, in its inline refusal and in its checkpoint
-guidance: grant against the current context while this claim is live, and
-recover and grant against the successor's new context only after the
-checkpoint seal releases the order.
-
 ## Permission admission and invocation
 
-Local `kit_permissions` entries identify `server`, `workspace`, `repository`,
-`binding` and an explicit `actions` list. Actions contain `kind`, `binding`
-and, where applicable, `target`: absolute filesystem roots, exact HTTP origins,
-credential handle names, `docker-id:<full container ID>` for `container_use`,
-or `postgres://<loopback IP>:<port>` or `mysql://<loopback IP>:<port>` for
-`database`. `operator_interaction` has no target. The binding
-of each action must match its local grant. The work-order grant separately
-binds the subject contract and submitted revision. The runner requires both
-grants to cover every requested action and checks revocation while running.
+The live verify claim admits execution. No operator grant exists, and no
+grant wait comes before a start (DEC-175(2)). At each start, the store
+checks the live claim and the registered subject of the unsealed context. It
+also checks that each action fits a slot of the frozen contract, and that a
+local action covers each external target or credential action
+(`component-verification-service` invariant 18). The retry gate in
+[Reconciliation, retries and UI](#reconciliation-retries-and-ui) still applies
+to a later attempt. Preparation, queued orders and manifests confer no
+permission.
+
+An exercise needs a local `kit_permissions` record only for an external target
+or a credential that it declares (`component-verification-runner` invariant 13):
+
+| The exercise declares | Local `kit_permissions` record |
+| --- | --- |
+| No action | None |
+| `filesystem_read` or `filesystem_write` with a kit-relative path | None. The runner resolves the path inside the kit root. |
+| `operator_interaction`, or the `interactive` or `hybrid` kind | None. The action has no target. The exercise still needs the operator interaction. |
+| `network`, `container_use` or `database` | One target for the binding |
+| A `credential` prerequisite or a required sensitive input | One `CONVEYOR_KIT_SECRET_*` handle for the binding |
+
+An exercise without an external target or credential starts with an empty
+local action list. An optional sensitive input without a record stays absent.
+
+Local `kit_permissions` records identify `server`, `workspace`, `repository`,
+`binding` and an explicit `actions` list. The runner uses the records whose
+server, workspace and repository match the task. Each action holds `kind`,
+`binding` and `target`, and its binding must equal the record's binding. The
+target is an exact HTTP origin for `network` and a handle name for
+`credential`. It is `docker-id:<full container ID>` for `container_use`, and
+`postgres://<loopback IP>:<port>` or `mysql://<loopback IP>:<port>` for
+`database`. A record names a credential handle, never its value. Keep secret
+values out of the records, the `--inputs` JSON and evidence. The CLI refuses to
+load a configuration file that holds an invalid record. Only the operator
+edits `kit_permissions`.
+Never add or widen a record on the operator's behalf.
 
 Local `kit_permissions` records are honored only from operator-selected
 configuration: the file named by `--config`, by `CONVEYOR_CONFIG`, or the user
 default, resolving outside the verified checkout and its Git common directory
 after symlinks. Records in a working-directory `conveyor.yaml`, in a file
 inside the checkout, or behind a symlink into it are refused with
-`kit_permissions_untrusted_source` before any attempt starts. Treat that as an
-admission refusal: the remedy moves the records to operator configuration
+`kit_permissions_untrusted_source` before any attempt starts. The refusal
+applies to each subject, also to a subject that needs no record. Treat that as
+an admission refusal: the remedy moves the records to operator configuration
 outside the checkout. Never copy records into the checkout yourself.
 
 A bound container needs a local `container_use` record and, for its database
@@ -353,23 +298,89 @@ kit_permissions:
       - {kind: database, binding: supabase-db, target: "postgres://127.0.0.1:<port>"}
 ```
 
+A `container_use` or `database` target names an existing container or
+database server that the operator starts and reserves before the run, such as
+a local Supabase stack. Starting the stack, and any check that it is reserved
+for this run, is the operator's act outside Conveyor. Conveyor never creates,
+starts, stops or removes a container. For a local Supabase stack, the operator
+binds the database container by its full ID, so the kit runs `psql` through
+`docker exec`. The operator adds a `database` action for its loopback port on
+the same binding, and binds the HTTP API as a `network` binding.
+
 The child receives the container ID, without its `docker-id:` prefix, as
 `CONVEYOR_KIT_BOUND_CONTAINER_<UPPERCASE_BINDING>`, the database target as
 `CONVEYOR_KIT_BINDING_<UPPERCASE_BINDING>`, and the Docker endpoint as
-`DOCKER_HOST`. These grants cover the whole container and the whole server: a
-`container_use` grant admits any command inside the container, including a
-database superuser session, and a `database` grant admits every database and
+`DOCKER_HOST`. These bindings cover the whole container and the whole server:
+a `container_use` binding admits any command inside the container, including a
+database superuser session, and a `database` binding admits every database and
 login on that server that the kit's credentials allow. Conveyor cannot narrow
 either one to a database, schema or table. Admission does not confine the
 kit's code (`component-verification-runner` invariant 35).
 
-The manifest cannot grant access. Missing grants, prerequisites or interaction
-require a truthful blocked/waiting report identifying the needed operator act.
-Never approve access or supply an ambient factory/forge credential. Sensitive
-inputs use approved `CONVEYOR_KIT_SECRET_*` handles; the runner rejects them in
-the safe inputs file. Permission admission does not sandbox arbitrary code;
-execute only in an operator-authorized environment that enforces the required
-restrictions (`component-verification-runner`).
+The manifest supplies no target and no credential. A missing local binding,
+credential or host prerequisite refuses the subject before start, as
+[Refusal before start](#refusal-before-start) describes. Interaction that a
+running attempt still needs requires a truthful blocked/waiting report
+identifying the needed operator act. Never approve access or supply an ambient
+factory/forge credential. Sensitive inputs use approved `CONVEYOR_KIT_SECRET_*`
+handles. The runner rejects them in the safe inputs file. Permission admission
+does not sandbox arbitrary code. Execute only in an operator-authorized
+environment that enforces the required restrictions
+(`component-verification-runner`).
+
+### Refusal before start
+
+The runner refuses a subject before start when host configuration is missing
+or invalid (`component-verification-runner` invariants 31 and 32). The causes
+are:
+
+- `kit_permissions` from an untrusted source
+  (`kit_permissions_untrusted_source`).
+- A missing or ambiguous local binding, such as
+  `missing local kit_permissions binding for network binding api`.
+- A missing credential handle or value, or no binding for a required
+  sensitive input.
+- A local action that does not cover a declared action.
+- A failed host preflight, such as `toolchain preflight refused` or
+  `bound container check refused`.
+
+These texts are runner diagnostics, not server codes. For each refused
+subject, the runner sends a `report_progress` message that starts with
+`Verification blocked for`. It starts no attempt for that subject and continues
+with the other subjects. At the end, it lists the refused subjects, prints the
+`submit_verification` checkpoint guidance and exits nonzero. The guidance
+names the operator act. The operator corrects the item in operator-selected
+configuration outside the checkout on the verifier host. Then the operator
+recovers the verify order with `conveyor order recover`.
+
+A refusal before start is not a blocked or waiting attempt. A blocked or
+waiting attempt started and then ended in that state through
+`report_verification_outcome`. Both map to `operator_action_required`, as
+[Stage outcome mapping](#stage-outcome-mapping) shows. An invalid contract
+declaration and claim loss are not refusals before start. They end the command
+at that subject.
+
+After a refusal before start:
+
+1. In your next `report_progress`, name each refused subject and the operator
+   act. Name a kit subject `kit:<kit-id>/<exercise-id>`, with a slash, and an
+   ordinary subject `ordinary:<obligation-id>`. `--inputs` keys use
+   `kit:<kit-id>:<exercise-id>`, with a colon, as
+   [Toolchain environment and preflight](#toolchain-environment-and-preflight)
+   shows.
+2. Do not wait for the operator to correct the host. The checkpoint gives
+   that act to the operator.
+3. Submit `operator_action_required` with the `context_id`, the registered
+   coverage including the unstarted subject, `feedback` and
+   `required_action`, as [Stage outcome mapping](#stage-outcome-mapping)
+   shows.
+
+For example, the host has no `network` target for the binding `api`. The
+runner refuses the subject before start, and the verifier submits the
+checkpoint. The operator sets the `api` target in the local `kit_permissions`
+outside the checkout, then recovers the verify order. The next verifier claim
+prepares a new context. The server records the unstarted subject as an
+`admission_refused` ground, verifier-reported and not server-verified.
 
 ## Toolchain environment and preflight
 
@@ -402,15 +413,16 @@ verification_toolchains:
 ```
 
 For an exercise with a bound container, preflight also reads each bound
-container's Docker record with `docker container inspect` and the granted ID,
+container's Docker record with `docker container inspect` and the bound ID,
 before any attempt starts (`component-verification-runner` invariant 41). It
 refuses with `bound container check refused`, naming the binding, the ID and
 the failed check, when Docker has no container with that ID, the record
-carries another ID, the container is not running, a granted database port is
-not published on the granted loopback address, or the read itself fails. The
-remedy is to start the stack, or to grant the ID of the container that
-replaced it. This check catches a stale grant or a stopped stack; it is not a
-sandbox and adds nothing to a grant.
+carries another ID, the container is not running, a bound database port is
+not published on the bound loopback address, or the read itself fails. The
+remedy is to start the container, or to set the `container_use` target in the
+local `kit_permissions` record to the full ID of the container that replaced
+it. This check catches a stale container ID or a stopped stack. It is not a
+sandbox and adds nothing to a binding.
 
 The Docker endpoint is the default socket `unix:///var/run/docker.sock`. For
 another local socket, set `DOCKER_HOST` in the `settings` of the
@@ -447,15 +459,15 @@ pattern is refused, because credentials travel only through approved
 with the subject, the failed prerequisite or configuration field, the search
 path and the `verification_toolchains` remedy. It starts no attempt, registers
 no operation, launches no child and reports no execution. Report that
-diagnostic and the operator act it names. With a matching unrevoked grant, it
-is the runner's admission refusal for that subject (`admission_refused`;
-`component-verification-runner`). A tool or fingerprinted configured location that changes
-after preflight or during execution blocks the attempt through the existing
-outcome path.
+diagnostic and the operator act it names. It is the runner's admission refusal
+for that subject, as [Refusal before start](#refusal-before-start) describes
+(`component-verification-runner` invariant 31). A tool or fingerprinted
+configured location that changes after preflight or during execution blocks
+the attempt through the existing outcome path.
 
 A configured `home` exposes operator-approved tool configuration and can make
 caches shared between runs. A configured directory is neither a filesystem or
-network grant nor a sandbox; the runner never creates or cleans shared `HOME`
+network binding nor a sandbox. The runner never creates or cleans shared `HOME`
 or cache directories.
 
 Run from the dedicated worktree, substituting the actual context and paths:
@@ -488,7 +500,7 @@ teardown never waits on the server (`component-verification-runner`).
 
 Without `--context-id`, the CLI prepares the current claim's context. Without
 `--coverage`, it prints that context and exits with a request to register
-obligations and grants; this is preparation, not a completed run. Reuse that
+ordinary obligations. This is preparation, not a completed run. Reuse that
 context after setup. The shipped CLI accepts exactly one revision for the task
 repository. If the context requires additional repositories, report the scope
 limitation rather than claim those repositories were executed.
@@ -496,8 +508,8 @@ limitation rather than claim those repositories were executed.
 The runner executes selected kit exercises, then covered ordinary obligations.
 It checks HEAD and cleanliness before and during execution, supervises process
 groups, limits runtime by the exercise and claim deadlines, and stops on claim
-loss, cancellation or grant revocation. Children receive the resolved toolchain
-environment, approved bindings, JSON `CONVEYOR_KIT_INPUTS`, and a private
+loss or cancellation. Children receive the resolved toolchain
+environment, the local bindings, JSON `CONVEYOR_KIT_INPUTS`, and a private
 `CONVEYOR_KIT_ATTEMPT_DIR`. Each child environment key is unique; a collision
 with a toolchain or runner key is refused. Evidence environment attributes
 record the toolchain scope and search path, the `HOME` mode, fingerprints of
@@ -574,7 +586,7 @@ A `waiting` attempt has ended. It refuses new evidence and its outcome can't
 change, so only a new attempt can succeed. Its explanation names the required
 assertions without a passing result, the outputs below their `minimum_items`,
 and a missing operator observation. A changed contract has a new digest, so it
-needs a newly registered obligation and a new operator grant.
+needs a newly registered obligation.
 
 When you submit evidence yourself, use the running attempt's `run_id`. That is
 the verification attempt's ID, not the work order's `attempt-...` ID. Copy
@@ -670,7 +682,7 @@ submit them as the stage outcome (`component-verification-service`).
 | Discovery is `unavailable`, `permission`, `unknown_revision`, `truncated` or `transport` | `operator_action_required` |
 | A required subject's latest attempt is `blocked` or `waiting` | `operator_action_required` |
 | A latest attempt is `timed_out` or `cancelled` and no replay is admitted within the remaining deadline | `operator_action_required` |
-| A subject never started because admission was refused: a missing grant after the grant wait, or a missing local binding, credential handle or value, host prerequisite or sensitive input binding | `operator_action_required` |
+| A subject never started because the runner refused it before start: a missing or ambiguous local binding, a missing credential handle or value, an untrusted `kit_permissions` source, a failed host preflight or a missing sensitive input binding | `operator_action_required` |
 | An external operation is unresolved | `operator_action_required` |
 
 A checkpoint submission keeps the same `context_id` and completed `coverage`:
@@ -678,19 +690,21 @@ A checkpoint submission keeps the same `context_id` and completed `coverage`:
 ```json
 {"context_id": "<context-id>", "coverage": {"...": "the registered coverage"},
  "outcome": "operator_action_required",
- "feedback": "<the reason, for example: no grant covers network:api after the grant wait>",
- "required_action": "<the exact operator act, for example: recover verify order <id>, then grant network:api for the next claim's context>"}
+ "feedback": "<the reason, for example: the verifier host has no local kit_permissions binding for network api>",
+ "required_action": "<the exact operator act, for example: add the network target for api to the local kit_permissions outside the checkout, then recover verify order <id>>"}
 ```
 
 `feedback` and `required_action` are both required and bounded to 4096
 characters. The server computes the checkpoint grounds from its own records
 and never from this prose: blocked, waiting, timed-out or cancelled attempts,
-`missing_grant` for an ungranted subject that never started,
-`admission_refused` (labelled verifier-reported) for a granted subject the
-runner could not admit, and unresolved operations. `conveyor kit verify`
-prints this call for every subject it refused before start; an invalid
-contract declaration or claim loss is an ordinary refusal instead. A checkpoint creates no
-attempt, grant or evidence, so absent evidence stays visibly absent. It
+unresolved operations and unavailable discovery are server-verified grounds.
+A subject with no attempt becomes an `admission_refused` ground, labelled
+verifier-reported and not server-verified, because no server record shows why
+it did not start (`component-verification-service` invariant 40).
+`conveyor kit verify` prints this call for every subject it refused before
+start. An invalid contract declaration or claim loss is an ordinary refusal
+instead. A checkpoint creates no attempt or evidence, so absent evidence stays
+visibly absent. It
 releases the order with retry suppression, keeps the task on verify, and never
 admits review. If a lost response leaves the result unknown, repeat the
 identical call from the same claim; it returns the original receipt. Once a
@@ -707,9 +721,9 @@ declaration still has a sealable verify stage (`component-verification-service`)
 The examples use an approved plan v1 whose done criteria include `DC-2`, and a
 served requirement `req-example` v3 with `AC-1.1`.
 
-**Success.** Register each applicable ordinary obligation, wait for an
-operator grant, run it with `conveyor kit verify`, and submit the registered
-coverage. A justified empty set needs no run:
+**Success.** Register each applicable ordinary obligation, run it with
+`conveyor kit verify`, and submit the registered coverage. A justified empty
+set needs no run:
 
 ```json
 {"context_id": "<context-id>", "outcome": "succeeded",
@@ -724,9 +738,9 @@ Success is refused with `verification_discovery_not_valid` or
 and with `verification_subject_unstarted` while a registered obligation has no
 attempt.
 
-**Plan feedback.** A finding runs nothing and needs no grant. Each finding
-cites the approved plan or a served requirement, and the same source appears
-in `coverage.sources`. Registered obligations may stay unstarted; the seal
+**Plan feedback.** A finding runs nothing and needs no local binding. Each
+finding cites the approved plan or a served requirement, and the same source
+appears in `coverage.sources`. Registered obligations may stay unstarted; the seal
 records them as missing, never as passed:
 
 ```json
@@ -750,10 +764,11 @@ diagnostics travel to the implementer without a finding; add findings for
 anything else you observed. When the declaration lives outside the task's
 scope, say so in `feedback` so the implementer can report it.
 
-**Missing grant.** A start without a grant answers
-`verification_grant_missing at grant_id` with the two-phase grant remedy.
-After the grant wait, submit the checkpoint shown above with the registered,
-unstarted obligation in `coverage`; the server grounds it as `missing_grant`.
+**Missing local binding.** The runner refuses the subject before start, for
+example with `missing local kit_permissions binding for network binding api`.
+That text is a runner diagnostic, not a server code. Submit the checkpoint
+shown above with the registered, unstarted subject in `coverage`. The server
+grounds it as `admission_refused`, verifier-reported.
 
 **Unavailable discovery.** Submit `operator_action_required` with the coverage
 above; the server grounds it as `discovery_unavailable` even when no subject
@@ -765,13 +780,16 @@ After your claim is authenticated, a refused call names a stable `code`, the
 request `field`, the `rule` that failed and a `remedy`. MCP returns
 `<code> at <field>: <rule> <remedy>`; REST returns
 `{error, code, field, rule, remedy}` with status 400 for invalid input and 409
-for state, grant, evidence binding and conflict refusals. Correct that field
+for state, action coverage, evidence binding and conflict refusals. Correct that field
 and resubmit; a
 refused call wrote nothing. Examples: `verification_field_required at
 coverage.sources[1].subjects` (send `[]`), `verification_citation_unresolved at
 coverage.sources[0].source` (name a section ID the pinned document holds),
 `verification_coverage_plan_missing at coverage.sources` (add the
-`approved_plan` source). A foreign or stale claim keeps the generic
+`approved_plan` source), `verification_actions_uncovered at effective_actions`
+(fill every slot of the frozen contract and cover each external target or
+credential action with a matching local action). A foreign or stale claim keeps
+the generic
 `verification access refused` with no detail.
 
 `submit_verification_evidence` names two evidence codes. An envelope that does
