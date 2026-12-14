@@ -6743,7 +6743,8 @@ func newVerificationEvidenceDownload(t *testing.T) verificationEvidenceDownload 
 }
 
 // TestProjectAssigneeClaimabilityTable runs the read projection of the claim
-// rule over every assignee and caller (component-work-orders invariant 10;
+// rule over every assignee and caller, a connection's allowed stages
+// included (component-work-orders invariant 10;
 // component-companions invariant 2; req-task-lifecycle-and-queue AC-2.6). A
 // and B are members, O is the operator who owns connections C and D, and
 // each connection allows implement only. A reserved order is refused with
@@ -6755,7 +6756,8 @@ func TestProjectAssigneeClaimabilityTable(t *testing.T) {
 		return store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "pat-" + id, OwnerUserID: id, Kind: core.CredentialUser})
 	}
 	connection := func(id string) context.Context {
-		return store.WithActor(member("usr_o"), core.CompanionActor(id, "usr_o", ""))
+		ctx := withCompanionConnection(member("usr_o"), store.CompanionConnection{ID: id, WorkspaceID: "ws", OwnerUserID: "usr_o", AllowedStages: []string{"implement"}})
+		return store.WithActor(ctx, core.CompanionActor(id, "usr_o", ""))
 	}
 	callers := map[string]context.Context{"A": member("usr_a"), "B": member("usr_b"), "O": member("usr_o"), "C": connection("cmp_c"), "D": connection("cmp_d"), "none": t.Context()}
 	assignees := map[string]*core.TaskAssignee{
@@ -6769,11 +6771,22 @@ func TestProjectAssigneeClaimabilityTable(t *testing.T) {
 	// admitted[assignee][caller] lists the stages at which the caller may
 	// claim as far as the assignment decides.
 	admitted := map[string]map[string][]core.Stage{
-		"none": {"A": {"implement", "review"}, "B": {"implement", "review"}, "O": {"implement", "review"}, "C": {"implement", "review"}, "D": {"implement", "review"}, "none": {"implement", "review"}},
+		"none": {"A": {"implement", "review"}, "B": {"implement", "review"}, "O": {"implement", "review"}, "C": {"implement"}, "D": {"implement"}, "none": {"implement", "review"}},
 		"A":    {"A": {"implement", "review"}},
 		"O":    {"O": {"implement", "review"}},
-		"C":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "C": {"implement", "review"}},
-		"D":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "D": {"implement", "review"}},
+		"C":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "C": {"implement"}},
+		"D":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "D": {"implement"}},
+	}
+	// A connection allows implement only, so at review the stage refusal
+	// comes first on every order, its own and unassigned ones included.
+	stageRefused := func(caller string, stage core.Stage) bool {
+		return (caller == "C" || caller == "D") && stage != core.StageImplement
+	}
+	// A Companion actor without its authenticated connection reads no
+	// allowed stage, so it sees every order as refused.
+	bare := store.WithActor(member("usr_o"), core.CompanionActor("cmp_c", "usr_o", ""))
+	if got := projectAssigneeClaimability(bare, []core.WorkOrder{{ID: "o", Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true}}); got[0].Claimable {
+		t.Fatal("a Companion actor without its connection read an order as claimable")
 	}
 	for assigneeName, assignee := range assignees {
 		for callerName, ctx := range callers {
@@ -6787,7 +6800,13 @@ func TestProjectAssigneeClaimabilityTable(t *testing.T) {
 				if got[0].Claimable != want {
 					t.Fatalf("%s: claimable=%v want %v (%s)", name, got[0].Claimable, want, got[0].ClaimRefusalReason)
 				}
-				if !want && got[0].ClaimRefusalReason != "task is assigned to "+ids[assigneeName]+"; only that assignee may claim its work orders" {
+				switch {
+				case want:
+				case stageRefused(callerName, stage):
+					if got[0].ClaimRefusalReason != "stage review is outside the companion connection's allowed stages" {
+						t.Fatalf("%s: stage reason=%q", name, got[0].ClaimRefusalReason)
+					}
+				case got[0].ClaimRefusalReason != "task is assigned to "+ids[assigneeName]+"; only that assignee may claim its work orders":
 					t.Fatalf("%s: reason=%q", name, got[0].ClaimRefusalReason)
 				}
 				if want && got[0].ClaimRefusalReason != "" {
@@ -6866,10 +6885,12 @@ func TestTaskAssigneeConnectionRoutes(t *testing.T) {
 			t.Fatalf("%s list status=%d body=%s", name, response.Code, response.Body)
 		}
 		reason := "task is assigned to " + connectionID + "; only that assignee may claim its work orders"
+		seen := map[core.Stage]bool{}
 		for _, order := range orders {
 			if order.TaskID != task.ID {
 				continue
 			}
+			seen[order.Stage] = true
 			reserved := order.Stage == core.StageImplement
 			if order.Claimable == reserved || (reserved && order.ClaimRefusalReason != reason) || (!reserved && order.ClaimRefusalReason != "") || order.Assignee == nil || order.Assignee.CompanionID != connectionID {
 				t.Fatalf("%s list order %s = claimable %v reason %q assignee %+v", name, order.Stage, order.Claimable, order.ClaimRefusalReason, order.Assignee)
@@ -6879,6 +6900,30 @@ func TestTaskAssigneeConnectionRoutes(t *testing.T) {
 			if one.Code != http.StatusOK || json.Unmarshal(one.Body.Bytes(), &single) != nil || single.Claimable != order.Claimable || single.ClaimRefusalReason != order.ClaimRefusalReason {
 				t.Fatalf("%s get order %s status=%d body=%s", name, order.Stage, one.Code, one.Body)
 			}
+		}
+		if !seen[core.StageImplement] || !seen[core.StageReview] || len(seen) != 2 {
+			t.Fatalf("%s list holds the task's orders at stages %v, want implement and review", name, seen)
+		}
+		// Task activity serves the same orders with the task's assignee and
+		// the caller's view of the assignment rule.
+		var activity struct {
+			WorkOrders []core.WorkOrder `json:"work_orders"`
+		}
+		activityResponse := h.do(token, http.MethodGet, "/v1/tasks/"+task.ID+"/activity?workspace_id=alpha", "")
+		if activityResponse.Code != http.StatusOK || json.Unmarshal(activityResponse.Body.Bytes(), &activity) != nil {
+			t.Fatalf("%s activity status=%d body=%s", name, activityResponse.Code, activityResponse.Body)
+		}
+		activityStages := map[core.Stage]bool{}
+		for _, order := range activity.WorkOrders {
+			activityStages[order.Stage] = true
+			reserved := order.Stage == core.StageImplement
+			if order.Claimable == reserved || (reserved && order.ClaimRefusalReason != reason) || (!reserved && order.ClaimRefusalReason != "") ||
+				order.Assignee == nil || order.Assignee.CompanionID != connectionID || order.Assignee.Name != "Builder" {
+				t.Fatalf("%s activity order %s = claimable %v reason %q assignee %+v", name, order.Stage, order.Claimable, order.ClaimRefusalReason, order.Assignee)
+			}
+		}
+		if !activityStages[core.StageImplement] || !activityStages[core.StageReview] || len(activity.WorkOrders) != 2 {
+			t.Fatalf("%s activity orders = %+v", name, activity.WorkOrders)
 		}
 		observation := h.want(http.StatusOK, token, http.MethodGet, "/v1/tasks/"+task.ID+"/observation?workspace_id=alpha", "")
 		claimable, _ := observation["claimable_orders"].([]any)

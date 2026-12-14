@@ -108,18 +108,25 @@ func (s *Server) projectWorkOrderSessions(ctx context.Context, orders []core.Wor
 // to the caller's view of each order (req-task-lifecycle-and-queue AC-2.6;
 // component-work-orders invariant 10; component-companions invariant 2). An
 // authenticated Companion connection is judged by its connection ID, never
-// by its owner; a person is judged by the credential's user ID, with a
+// by its owner, and by its live allowed_stages on every order, an
+// unassigned one included, with the stage refusal first as the claim
+// decides it. A person is judged by the credential's user ID, with a
 // connection assignee reserving only the stages in its live allowed_stages.
 // The projection only ever turns claimable off, and every order keeps its
 // assignee.
 func projectAssigneeClaimability(ctx context.Context, orders []core.WorkOrder) []core.WorkOrder {
-	companionID, userID, known := assigneeClaimCaller(ctx)
+	caller := assigneeClaimCaller(ctx)
 	for i := range orders {
+		if caller.companion && !store.CompanionStageAllows(caller.stages, orders[i].Stage) {
+			orders[i].Claimable = false
+			orders[i].ClaimRefusalReason = store.CompanionStageRefusalText(orders[i].Stage)
+			continue
+		}
 		assignee := orders[i].Assignee
 		if assignee == nil {
 			continue
 		}
-		if !known || store.AssigneeReservedFor(assignee, companionID, userID, orders[i].Stage) {
+		if !caller.known || store.AssigneeReservedFor(assignee, caller.companionID, caller.userID, orders[i].Stage) {
 			orders[i].Claimable = false
 			orders[i].ClaimRefusalReason = store.AssignedClaimRefusalText(assignee)
 		}
@@ -127,17 +134,34 @@ func projectAssigneeClaimability(ctx context.Context, orders []core.WorkOrder) [
 	return orders
 }
 
+// claimCaller is the identity a read judges claimability for.
+type claimCaller struct {
+	companion   bool
+	companionID string
+	// stages are the authenticated connection's allowed_stages, read live
+	// when its token was verified for this request.
+	stages []string
+	userID string
+	known  bool
+}
+
 // assigneeClaimCaller names the identity a read judges claimability for:
 // the trusted Companion connection that authenticated the request, or else
-// the person whose credential did. known is false for neither.
-func assigneeClaimCaller(ctx context.Context) (companionID, userID string, known bool) {
+// the person whose credential did. known is false for neither. A Companion
+// actor without its authenticated connection reads no allowed stage, so
+// every order reads as refused to it.
+func assigneeClaimCaller(ctx context.Context) claimCaller {
 	if actor := store.ActorFromContext(ctx); actor.Role == core.ActorCompanion {
-		return actor.CompanionID, "", actor.CompanionID != ""
+		caller := claimCaller{companion: true, companionID: actor.CompanionID, known: actor.CompanionID != ""}
+		if connection, ok := mcpCompanionFromContext(ctx); ok && connection.ID == actor.CompanionID {
+			caller.stages = append([]string(nil), connection.AllowedStages...)
+		}
+		return caller
 	}
 	if credential, ok := store.CredentialFromContext(ctx); ok {
-		return "", credential.OwnerUserID, true
+		return claimCaller{userID: credential.OwnerUserID, known: true}
 	}
-	return "", "", false
+	return claimCaller{}
 }
 
 func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {

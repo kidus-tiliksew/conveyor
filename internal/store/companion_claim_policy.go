@@ -118,7 +118,7 @@ func CompanionClaimRefusal(state CompanionClaimState, subject CompanionClaimSubj
 		return companionClaimRefused("the companion connection does not hold claim_work")
 	}
 	if !CompanionStageAllows(connection.AllowedStages, subject.Stage) {
-		return companionClaimRefused("stage %s is outside the companion connection's allowed stages", subject.Stage)
+		return companionClaimRefused("%s", CompanionStageRefusalText(subject.Stage))
 	}
 	// A connection reaches only an unassigned task or a task assigned to
 	// itself. A member assignee, the owning operator included, and another
@@ -234,6 +234,13 @@ func (m *volatileMemory) RenewWorkerClaimCommand(ctx context.Context, taskLease 
 // AC-2.3).
 func assignedRefusalText(assignee *core.TaskAssignee) string {
 	return fmt.Sprintf("task is assigned to %s; only that assignee may claim its work orders", assignee.AssigneeID())
+}
+
+// CompanionStageRefusalText is the refusal text of a Companion claim, and of
+// the read that projects it, for an order whose stage is outside the
+// connection's allowed_stages (component-companions invariant 2).
+func CompanionStageRefusalText(stage core.Stage) string {
+	return fmt.Sprintf("stage %s is outside the companion connection's allowed stages", stage)
 }
 
 // AssignedClaimRefusalText is the text a read projects for an order that the
