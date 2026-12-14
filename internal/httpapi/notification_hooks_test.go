@@ -1062,7 +1062,18 @@ func TestRepeatedAssignmentKeepsAnOptOut(t *testing.T) {
 			"arguments": map[string]any{"workspace_id": "alpha", "task_id": "repeat", "assignee_user_id": "usr_peer"}}})
 		response := h.do(participantToken, http.MethodPost, "/mcp", payload)
 		taskops.InstallWatch(nil)
-		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), `"isError":true`) || h.state("repeat", "usr_peer") != store.TaskSubscriptionUnsubscribed {
+		// The repeated MCP assignment must succeed as a tool result: a
+		// JSON-RPC error would leave the opt-out unchanged without running
+		// the assignment at all.
+		if response.Code != http.StatusOK {
+			t.Fatalf("mail=%v: MCP status=%d body=%s", mail, response.Code, response.Body)
+		}
+		text, isError := decodeMCPToolText(t, response.Body.Bytes())
+		var repeated core.Task
+		if isError || json.Unmarshal([]byte(text), &repeated) != nil || repeated.ID != "repeat" || repeated.Assignee == nil || repeated.Assignee.UserID != "usr_peer" {
+			t.Fatalf("mail=%v: the repeated MCP assignment did not succeed: isError=%v text=%s", mail, isError, text)
+		}
+		if h.state("repeat", "usr_peer") != store.TaskSubscriptionUnsubscribed {
 			t.Fatalf("mail=%v: a repeated MCP assignment replaced the opt-out: %s", mail, response.Body)
 		}
 		assign("usr_op")
