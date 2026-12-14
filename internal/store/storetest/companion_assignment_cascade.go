@@ -73,23 +73,71 @@ func newCascadeFixture(t *testing.T, factory Factory) cascadeFixture {
 }
 
 // cascadeTrigger is one act that clears a connection's assignments, and the
-// refusal an assignment to the connection meets after it.
+// refusal an assignment to the connection meets after it, and the text of
+// the Companion claim refusal that names its cause (companion_claim_policy.go,
+// CompanionClaimRefusal). respond returns the connection the command answers.
 type cascadeTrigger struct {
 	name          string
-	run           func(ctx context.Context, st store.Backend, workspaceID, companionID string) error
+	respond       func(ctx context.Context, st store.Backend, workspaceID, companionID string) (store.CompanionConnection, error)
 	assignRefusal error
+	claimRefusal  string
+}
+
+// run runs the trigger and returns only its error.
+func (trigger cascadeTrigger) run(ctx context.Context, st store.Backend, workspaceID, companionID string) error {
+	_, err := trigger.respond(ctx, st, workspaceID, companionID)
+	return err
 }
 
 var cascadeTriggers = []cascadeTrigger{
-	{"Revoke", func(ctx context.Context, st store.Backend, workspaceID, companionID string) error {
-		_, err := st.RevokeCompanionConnection(ctx, workspaceID, companionID)
-		return err
-	}, store.ErrAssigneeCompanionRevoked},
-	{"RemoveClaimWork", func(ctx context.Context, st store.Backend, workspaceID, companionID string) error {
+	{"Revoke", func(ctx context.Context, st store.Backend, workspaceID, companionID string) (store.CompanionConnection, error) {
+		return st.RevokeCompanionConnection(ctx, workspaceID, companionID)
+	}, store.ErrAssigneeCompanionRevoked, "the companion connection is revoked"},
+	{"RemoveClaimWork", func(ctx context.Context, st store.Backend, workspaceID, companionID string) (store.CompanionConnection, error) {
 		capabilities := []core.Capability{core.CapabilityForumParticipate}
-		_, err := st.UpdateCompanionConnection(ctx, workspaceID, companionID, store.CompanionConnectionUpdate{Capabilities: &capabilities})
-		return err
-	}, store.ErrAssigneeLacksCapability},
+		issued, err := st.UpdateCompanionConnection(ctx, workspaceID, companionID, store.CompanionConnectionUpdate{Capabilities: &capabilities})
+		return issued.CompanionConnection, err
+	}, store.ErrAssigneeLacksCapability, "the companion connection does not hold claim_work"},
+}
+
+// requireTriggerRefusal requires the Companion claim refusal whose cause is
+// the trigger: a revoked connection for a revoke, a missing claim_work for
+// the capability loss. Another refusal cause, such as a wrong owner, a
+// missing connection, or an excluded stage, fails.
+func requireTriggerRefusal(t *testing.T, what string, err error, trigger cascadeTrigger) {
+	t.Helper()
+	if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), trigger.claimRefusal) {
+		t.Fatalf("%s: err=%v, want ErrCompanionClaimRefused because %s", what, err, trigger.claimRefusal)
+	}
+}
+
+// requireTriggerResponse holds the connection a trigger answered to the
+// expected result and to the stored record: the same identity, workspace,
+// owner, and name, the revocation status and time, and the capabilities.
+func requireTriggerResponse(t *testing.T, what string, trigger cascadeTrigger, response, stored store.CompanionConnection, id, workspace, owner, name string) {
+	t.Helper()
+	wantCapabilities := cascadeClaimWork
+	if trigger.name != "Revoke" {
+		wantCapabilities = []core.Capability{core.CapabilityForumParticipate}
+	}
+	for _, c := range []struct {
+		label      string
+		connection store.CompanionConnection
+	}{{"response", response}, {"stored record", stored}} {
+		got := c.connection
+		if got.ID != id || got.WorkspaceID != workspace || got.OwnerUserID != owner || got.Name != name {
+			t.Fatalf("%s: %s identity %s/%s owner %s name %q, want %s/%s owner %s name %q", what, c.label, got.WorkspaceID, got.ID, got.OwnerUserID, got.Name, workspace, id, owner, name)
+		}
+		if got.Active() != (trigger.name != "Revoke") {
+			t.Fatalf("%s: %s revoked_at %v, want revoked %v", what, c.label, got.RevokedAt, trigger.name == "Revoke")
+		}
+		if !slices.Equal(got.Capabilities, wantCapabilities) {
+			t.Fatalf("%s: %s capabilities %v, want %v", what, c.label, got.Capabilities, wantCapabilities)
+		}
+	}
+	if (response.RevokedAt == nil) != (stored.RevokedAt == nil) || (response.RevokedAt != nil && !response.RevokedAt.Equal(*stored.RevokedAt)) {
+		t.Fatalf("%s: response revoked_at %v, stored %v", what, response.RevokedAt, stored.RevokedAt)
+	}
 }
 
 var cascadeClaimWork = []core.Capability{core.CapabilityClaimWork}
@@ -360,21 +408,15 @@ func runCascadeClear(t *testing.T, c cascadeFixture, trigger cascadeTrigger) {
 	auditsBefore := len(c.audits(t, target.ID))
 	otherAuditsBefore := len(c.audits(t, otherConnection.ID))
 
-	requireOK(t, trigger.run(c.actorCtx, st, c.Workspace, target.ID))
+	response, err := trigger.respond(c.actorCtx, st, c.Workspace, target.ID)
+	requireOK(t, err)
 
-	// The connection write answers as it did before the cascade.
+	// The connection write answers as it did before the cascade: the
+	// command's own response and the stored record name the connection,
+	// its revocation, and its capabilities after the trigger.
 	stored, err := st.GetCompanionConnection(c.Context, c.Workspace, target.ID)
 	requireOK(t, err)
-	switch trigger.name {
-	case "Revoke":
-		if stored.Active() || stored.Name != name {
-			t.Fatalf("revoked connection = %+v", stored)
-		}
-	default:
-		if !stored.Active() || !slices.Equal(stored.Capabilities, []core.Capability{core.CapabilityForumParticipate}) || stored.Name != name {
-			t.Fatalf("updated connection = %+v", stored)
-		}
-	}
+	requireTriggerResponse(t, "the trigger", trigger, response, stored, target.ID, c.Workspace, c.operator, name)
 	audits := c.companionAuditsSince(t, target.ID, auditsBefore)
 	wantAudit := store.CompanionRevokedEvent
 	if trigger.name != "Revoke" {
@@ -427,8 +469,12 @@ func runCascadeClear(t *testing.T, c cascadeFixture, trigger cascadeTrigger) {
 		t.Fatalf("orders after the clear = %+v, want %+v", after, ordersBefore)
 	}
 
-	// A repeat adds no clear and no audit.
-	requireOK(t, trigger.run(c.actorCtx, st, c.Workspace, target.ID))
+	// A repeat adds no clear and no audit, and answers the same connection.
+	repeated, err := trigger.respond(c.actorCtx, st, c.Workspace, target.ID)
+	requireOK(t, err)
+	storedAgain, err := st.GetCompanionConnection(c.Context, c.Workspace, target.ID)
+	requireOK(t, err)
+	requireTriggerResponse(t, "the repeated trigger", trigger, repeated, storedAgain, target.ID, c.Workspace, c.operator, name)
 	for _, taskID := range cleared {
 		c.requireNoTaskEvents(t, "a repeated trigger", taskID, eventsBefore[taskID]+1)
 	}
@@ -439,10 +485,10 @@ func runCascadeClear(t *testing.T, c cascadeFixture, trigger cascadeTrigger) {
 	// The released orders are claimable as an unassigned task's are: by an
 	// eligible member and by another eligible connection, never by the
 	// connection that lost its claim.
-	c.requireClaimRefused(t, "the connection's claim after the clear", func() error {
+	requireTriggerRefusal(t, "the connection's claim after the clear", func() error {
 		_, err := ClaimWorkOrder(c.Context, st, queued[2].ID, c.companionClaim(target, ""))
 		return err
-	}())
+	}(), trigger)
 	memberClaimed, err := ClaimWorkOrder(c.Context, st, queued[0].ID, c.memberClaim(member))
 	requireOK(t, err)
 	if memberClaimed.State != core.WorkOrderClaimed || memberClaimed.CompanionID != "" {
@@ -1312,7 +1358,7 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 			}
 			gate.open()
 			requireOK(t, joinCascade(t, r.trigger, "the trigger", done))
-			r.requireClaimThenClear(t, order, a, claimed)
+			r.requireClaimThenClear(t, order, a, claimed, trigger)
 			requireCascadeSequence(t, probe, cascadeSequence(r.sql, "locked"))
 		})
 
@@ -1335,7 +1381,7 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 			waitCascade(t, r.claimer, "the claim's entry", entry.entered, claimDone)
 			gate.open()
 			requireOK(t, joinCascade(t, r.trigger, "the trigger", done))
-			r.requireClaimRefused(t, "a claim that entered under the trigger's locks", joinCascade(t, r.claimer, "the claim", claimDone))
+			requireTriggerRefusal(t, "a claim that entered under the trigger's locks", joinCascade(t, r.claimer, "the claim", claimDone), trigger)
 			if eventIndex(r.events(t, order.TaskID), "work_order.claimed", claimedBy(order)) >= 0 {
 				t.Fatal("a refused claim wrote a claim event")
 			}
@@ -1344,8 +1390,14 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 			if stored.State != core.WorkOrderQueued || stored.SessionID != "" {
 				t.Fatalf("a refused claim wrote the order: %+v", stored)
 			}
-			if clears := r.clearsOf(t, order.TaskID); len(clears) != 1 {
+			clears := r.clearsOf(t, order.TaskID)
+			if len(clears) != 1 {
 				t.Fatalf("the task was cleared %d times", len(clears))
+			}
+			requireCascadeClear(t, "the clear before the refused claim", clears[0], a.ID, a.Name, r.actor)
+			// No reservation is left once both acts finished.
+			if got := r.assigneeID(t, order.TaskID); got != "" {
+				t.Fatalf("the task stays assigned to %q after both acts", got)
 			}
 			requireCascadeSequence(t, probe, cascadeSequence(r.sql, "locked"))
 		})
@@ -1392,7 +1444,7 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 			result := joinCascade(t, r.claimer, "the claim", claimDone)
 			requireOK(t, result.err)
 			requireOK(t, joinCascade(t, r.trigger, "the trigger", done))
-			r.requireClaimThenClear(t, order, a, result.order)
+			r.requireClaimThenClear(t, order, a, result.order, trigger)
 			requireCascadeSequence(t, probe, cascadeSequence(r.sql, "locked"))
 		})
 
@@ -1473,7 +1525,7 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 			requireOK(t, err)
 			gate.open()
 			requireOK(t, joinCascade(t, r.trigger, "the trigger", done))
-			r.requireClaimThenClear(t, order, a, claimed)
+			r.requireClaimThenClear(t, order, a, claimed, trigger)
 			requireCascadeSequence(t, probe, cascadeSequence(r.sql, "locked"))
 		})
 
@@ -1498,8 +1550,8 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 			waitCascade(t, r.claimer, "the renewal's entry", entry.entered, renewed)
 			gate.open()
 			requireOK(t, joinCascade(t, r.trigger, "the trigger", done))
-			r.requireClaimRefused(t, "a renewal that entered under the trigger's locks", joinCascade(t, r.claimer, "the renewal", renewed))
-			r.requireClaimThenClear(t, order, a, claimed)
+			requireTriggerRefusal(t, "a renewal that entered under the trigger's locks", joinCascade(t, r.claimer, "the renewal", renewed), trigger)
+			r.requireClaimThenClear(t, order, a, claimed, trigger)
 			requireCascadeSequence(t, probe, cascadeSequence(r.sql, "locked"))
 		})
 
@@ -1546,6 +1598,7 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 						t.Fatalf("attempt %d: an accepted claim has events %v, want the claim before the clear", attempt, eventKinds(events))
 					}
 				case errors.Is(ownErr, store.ErrCompanionClaimRefused):
+					requireTriggerRefusal(t, fmt.Sprintf("attempt %d: the connection's refused claim", attempt), ownErr, trigger)
 					if claimAt >= 0 {
 						t.Fatalf("attempt %d: a refused claim wrote a claim event", attempt)
 					}
@@ -1579,8 +1632,8 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 			requireOK(t, err)
 			requireOK(t, trigger.run(r.trigger, r.Backend, r.Workspace, a.ID))
 			_, err = ClaimWorkOrder(r.Context, r.Backend, after.ID, r.companionClaim(a, ""))
-			r.requireClaimRefused(t, "a claim after the trigger", err)
-			r.requireClaimThenClear(t, before, a, claimed)
+			requireTriggerRefusal(t, "a claim after the trigger", err, trigger)
+			r.requireClaimThenClear(t, before, a, claimed, trigger)
 		})
 	}
 }
@@ -1588,7 +1641,7 @@ func runCascadeRevokeVsClaim(t *testing.T, factory Factory) {
 // requireClaimThenClear proves that the connection's accepted claim came
 // before the one clear of its task, that the claim keeps its lease, and
 // that the connection cannot renew it after the clear.
-func (c cascadeFixture) requireClaimThenClear(t *testing.T, order core.WorkOrder, connection store.IssuedCompanionConnection, claimed core.WorkOrder) {
+func (c cascadeFixture) requireClaimThenClear(t *testing.T, order core.WorkOrder, connection store.IssuedCompanionConnection, claimed core.WorkOrder, trigger cascadeTrigger) {
 	t.Helper()
 	events := c.events(t, order.TaskID)
 	claimAt := eventIndex(events, "work_order.claimed", claimedBy(order))
@@ -1607,7 +1660,7 @@ func (c cascadeFixture) requireClaimThenClear(t *testing.T, order core.WorkOrder
 		t.Fatalf("the clear changed the accepted claim: %+v", stored)
 	}
 	_, err = RenewWorkerClaim(c.Context, c.Backend, order.ID, "worker", claimed.SessionID, 2*time.Minute)
-	c.requireClaimRefused(t, "a renewal after the clear", err)
+	requireTriggerRefusal(t, "a renewal after the clear", err, trigger)
 	if got := c.assigneeID(t, order.TaskID); got != "" {
 		t.Fatalf("the task stays assigned to %q", got)
 	}
