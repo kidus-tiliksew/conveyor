@@ -43,14 +43,17 @@ func cancelledSessionMatches(ctx context.Context, tx *sql.Tx, ws, task, job, ses
 // the stored claim attribution. It writes no lease, and an error from any
 // read returns before the renewal's lease update.
 func companionRenewalCheckTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder) error {
-	// The assignee pair is read under the task row lock, so a reassignment
-	// that committed first refuses the renewal (component-companions
-	// invariant 2).
-	task, err := lockedTaskRow(ctx, tx, o.TaskID)
+	task, err := getTaskRow(ctx, tx, o.TaskID)
 	if err != nil {
 		return err
 	}
-	return companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(documentWorkspace(ctx), o, task.Assignee))
+	if err := companionClaimCheckTx(ctx, tx, store.CompanionRenewalSubject(documentWorkspace(ctx), o, task.Assignee)); err != nil {
+		return err
+	}
+	// The assignee pair is read again under the task row lock, after the
+	// connection and owner locks, so a reassignment that committed first
+	// refuses the renewal (component-companions invariant 2).
+	return lockedCompanionAssigneeRecheckTx(ctx, tx, o.TaskID, o.CompanionID)
 }
 
 func (s *Store) RenewWorkerClaimCommand(ctx context.Context, lease taskops.TaskLease, id string, c core.WorkOrderClaimIdentity, duration time.Duration) (core.WorkOrder, error) {
