@@ -105,9 +105,7 @@ function comment(id: string, threadId: string, parent: string | null, overrides:
 }
 
 type Reply = { status?: number; json?: unknown; body?: string; abort?: boolean; headers?: Record<string, string> }
-// `answeredAt` is the number of requests recorded when the fake server began
-// its answer, so a request at that index or later was sent after it.
-type Recorded = { method: string; path: string; search: URLSearchParams; body: unknown; answeredAt?: number }
+type Recorded = { method: string; path: string; search: URLSearchParams; body: unknown }
 
 interface Server {
   identity: { id: string; display_name: string; capabilities: string[] }
@@ -192,17 +190,10 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
     }
     const recorded: Recorded = { method, path, search: url.searchParams, body }
     server.requests.push(recorded)
-    const fulfill = (options: Parameters<Route['fulfill']>[0]) => {
-      recorded.answeredAt = server.requests.length
-      return route.fulfill(options)
-    }
     const override = await server.reply?.(recorded)
-    if (override?.abort) {
-      recorded.answeredAt = server.requests.length
-      return route.abort('failed')
-    }
+    if (override?.abort) return route.abort('failed')
     if (override)
-      return fulfill({
+      return route.fulfill({
         status: override.status ?? 200,
         json: override.json,
         body: override.body,
@@ -210,17 +201,17 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
       })
     if (path === '/v1/me') {
       server.identityReads++
-      return fulfill({ json: callerIdentity({ ...server.identity, role: 'operator' }, request) })
+      return route.fulfill({ json: callerIdentity({ ...server.identity, role: 'operator' }, request) })
     }
     if (path === '/v1/workspaces')
-      return fulfill({
+      return route.fulfill({
         json: [
           { id: workspace, name: 'Demo' },
           { id: 'other', name: 'Other' },
         ],
       })
     if (path === '/v1/workspace')
-      return fulfill({
+      return route.fulfill({
         json: {
           workspace: url.searchParams.get('workspace_id'),
           max_bounces: 3,
@@ -229,13 +220,13 @@ async function mockServer(page: Page, options: Partial<Server> = {}): Promise<Se
         },
       })
     if (path === '/v1/pending-proposals')
-      return fulfill({
+      return route.fulfill({
         json: { items: [], attention: { total: 2, task_count: 0, pending_proposal_count: 0, operator_decisions: 2 } },
       })
-    if (path === '/v1/sign-out') return fulfill({ status: 204 })
+    if (path === '/v1/sign-out') return route.fulfill({ status: 204 })
     const answer = forumAnswer(server, recorded)
-    if (answer) return fulfill(answer)
-    return fulfill({ status: 404, json: { error: 'not_found', message: 'unexpected request' } })
+    if (answer) return route.fulfill(answer)
+    return route.fulfill({ status: 404, json: { error: 'not_found', message: 'unexpected request' } })
   }
   return server
 }
@@ -1488,8 +1479,10 @@ test('each draft keeps its own text and send lock in every order of sends, switc
   const openReply = (id: string) => tree.locator(`#comment-${id}`).getByRole('button', { name: 'Reply' }).click()
   const posts = () => forumRequests(server, 'POST', '/threads/t1/comments').map((request) => request.body)
   type Extra = (request: Recorded) => Reply | undefined | Promise<Reply | undefined>
-  type Context = { release: (reply?: Reply) => void; also: (reply: Extra) => void }
-  type Row = { name: string; run: (context: Context) => Promise<void> }
+  type Context = { release: (reply?: Reply) => void; also: (reply: Extra) => void; releaseMark: () => void }
+  // holdMark holds the read mark from opening the thread until the row
+  // releases it.
+  type Row = { name: string; holdMark?: boolean; run: (context: Context) => Promise<void> }
   const rows: Row[] = [
     {
       name: 'reply to A is out; the person moves to B and types; A succeeds',
@@ -1655,30 +1648,30 @@ test('each draft keeps its own text and send lock in every order of sends, switc
     },
     {
       name: 'root comment answer is lost; a subscription change writes the thread while its read is out; only a server read of the thread unlocks',
-      run: async ({ release, also }) => {
+      holdMark: true,
+      run: async ({ release, also, releaseMark }) => {
         // The refresh that `ready` schedules, the read mark from opening the
         // thread, and the reads they start all settle first, so the first
         // held read is the recovery read. The refresh runs from a page timer
         // of 250 ms (workspaceChangeRefreshDelayMs); a later page timer with a
-        // longer delay runs after it.
+        // longer delay runs after it. The read mark is held until then, so
+        // the thread read its answer starts is the only one sent after the
+        // release.
         const settled = () =>
           expect
             .poll(() =>
               withQueryClient(page, (client) => (client as unknown as { isFetching(): number }).isFetching(), null),
             )
             .toBe(0)
+        await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBe(1)
         await page.evaluate(() => new Promise((resolve) => window.setTimeout(resolve, 400)))
         await settled()
-        // The read mark's answer starts a thread read that the query client
-        // does not count while the mark is out, so the row waits for that
-        // answer and for a thread read sent after it.
-        const mark = () =>
-          server.requests.find((request) => request.method === 'POST' && request.path === `${forum}/threads/t1/read`)
-        await expect.poll(() => mark()?.answeredAt).toBeGreaterThan(0)
+        const beforeMark = server.requests.length
+        releaseMark()
         await expect
           .poll(() =>
             server.requests
-              .slice(mark()?.answeredAt)
+              .slice(beforeMark)
               .some((request) => request.method === 'GET' && request.path === `${forum}/threads/t1`),
           )
           .toBe(true)
@@ -1782,7 +1775,16 @@ test('each draft keeps its own text and send lock in every order of sends, switc
   for (const row of rows) {
     await test.step(row.name, async () => {
       server.requests = []
-      server.reply = undefined
+      const mark = deferred()
+      const markHeld = async (request: Recorded) => {
+        if (row.holdMark && request.method === 'POST' && request.path === `${forum}/threads/t1/read`) {
+          await mark.gate
+        }
+      }
+      server.reply = async (request) => {
+        await markHeld(request)
+        return undefined
+      }
       server.threads = [
         thread('t1', { comment_count: 2, comments: [comment('a', 't1', null), comment('b', 't1', null)] }),
       ]
@@ -1798,6 +1800,7 @@ test('each draft keeps its own text and send lock in every order of sends, switc
           await hold.gate
           return answer
         }
+        await markHeld(request)
         return extra?.(request)
       }
       await row.run({
@@ -1808,6 +1811,7 @@ test('each draft keeps its own text and send lock in every order of sends, switc
         also: (reply) => {
           extra = reply
         },
+        releaseMark: () => mark.release(),
       })
     })
   }
@@ -2476,8 +2480,14 @@ test('a refused read or write, or an archive, closes every act until access or t
     await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
     let refused = false
     let failIdentity = false
-    server.reply = (request) => {
+    const recheck = deferred()
+    let holdIdentity = false
+    server.reply = async (request) => {
       if (request.path === '/v1/me' && failIdentity) return { status: 500, json: { error: 'internal_error' } }
+      if (request.path === '/v1/me' && holdIdentity) {
+        await recheck.gate
+        return undefined
+      }
       if (!refused && request.method === 'PATCH') {
         refused = true
         failIdentity = true
@@ -2489,7 +2499,13 @@ test('a refused read or write, or an archive, closes every act until access or t
     await expect.poll(() => refused).toBe(true)
     await expect(page.getByRole('heading', { name: 'You cannot open the Forum' })).toBeVisible()
     // A display-name save writes the old identity back into the cache; the
-    // Forum view mounts again but shows no act until the server answers.
+    // Forum view mounts again but shows no act until the server answers. The
+    // identity read it sends is held, so the check sees the view while that
+    // read is still out.
+    failIdentity = false
+    holdIdentity = true
+    const identityReads = () => server.requests.filter((request) => request.path === '/v1/me').length
+    const readsBefore = identityReads()
     await withQueryClient(
       page,
       (client) => {
@@ -2501,9 +2517,11 @@ test('a refused read or write, or an archive, closes every act until access or t
       },
       null,
     )
+    await expect.poll(identityReads).toBeGreaterThan(readsBefore)
     await page.waitForTimeout(300)
     await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
-    failIdentity = false
+    holdIdentity = false
+    recheck.release()
     const tryAgain = page.getByRole('button', { name: 'Try again' })
     await expect(tryAgain.or(page.getByRole('region', { name: 'Moderation' }))).toBeVisible()
     if (await tryAgain.isVisible()) await tryAgain.click()
