@@ -1655,10 +1655,18 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 		}
 		listed, err := st.ListWorkOrders(ctx)
 		requireOK(t, err)
+		listedThird := false
 		for _, listedOrder := range listed {
-			if listedOrder.ID == third.ID && (listedOrder.Assignee == nil || listedOrder.Assignee.CompanionID != renamed.ID) {
-				t.Fatalf("listed order assignee = %+v", listedOrder.Assignee)
+			if listedOrder.ID != third.ID {
+				continue
 			}
+			listedThird = true
+			if listedOrder.Assignee == nil || listedOrder.Assignee.CompanionID != renamed.ID || listedOrder.Assignee.Name != name {
+				t.Fatalf("listed order assignee = %+v, want %s named %q", listedOrder.Assignee, renamed.ID, name)
+			}
+		}
+		if !listedThird {
+			t.Fatalf("the order list lacks order %s of the task assigned to the renamed connection", third.ID)
 		}
 		taskMap, err := st.ListTaskMap(ctx, store.TaskMapQuery{})
 		requireOK(t, err)
