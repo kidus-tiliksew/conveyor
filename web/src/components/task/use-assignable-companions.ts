@@ -15,6 +15,9 @@ export interface AssignableCompanions {
   // none, so a cached list never outlives the permission or a failure.
   companions: AssignableCompanion[]
   status: 'idle' | 'pending' | 'success' | 'error'
+  // Starts a fresh read for a caller with set_assignee, joining one that is
+  // already running. It does nothing for any other caller.
+  refresh: () => void
 }
 
 // The assignable Companion connections that the assignee control and the
@@ -36,11 +39,15 @@ export function useAssignableCompanions(active = true): AssignableCompanions {
     retry: false,
     refetchOnWindowFocus: false,
   })
-  if (!allowed) return { allowed, companions: [], status: 'idle' }
-  // A list read before this mount is not shown while the fresh read runs, so
-  // a refused or failed fresh read never leaves an earlier list on screen.
-  if (query.isFetching) return { allowed, companions: [], status: 'pending' }
-  if (query.status === 'error') return { allowed, companions: [], status: 'error' }
-  if (query.status === 'success') return { allowed, companions: query.data, status: 'success' }
-  return { allowed, companions: [], status: active ? 'pending' : 'idle' }
+  const refresh = () => {
+    if (allowed) void query.refetch({ cancelRefetch: false })
+  }
+  if (!allowed) return { allowed, companions: [], status: 'idle', refresh }
+  // A list read before this mount is not shown while the fresh read runs or
+  // waits for the network, so a refused, failed, or paused fresh read never
+  // leaves an earlier list on screen.
+  if (query.fetchStatus !== 'idle') return { allowed, companions: [], status: 'pending', refresh }
+  if (query.status === 'error') return { allowed, companions: [], status: 'error', refresh }
+  if (query.status === 'success') return { allowed, companions: query.data, status: 'success', refresh }
+  return { allowed, companions: [], status: active ? 'pending' : 'idle', refresh }
 }

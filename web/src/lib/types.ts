@@ -418,7 +418,8 @@ export interface PlanActs {
 // never both (component-task-lifecycle invariant 26; DEC-173(4)). The member
 // form keeps the fields of a workspace membership, so a roster entry can stand
 // in for it. The connection form carries the connection's ID and name and no
-// user field, not even its owner's.
+// user field, not even its owner's. The name is absent when the connection
+// row is gone: the store keeps the ID and the encoder omits an empty name.
 export interface TaskMemberAssignee {
   user_id: string
   email?: string
@@ -429,7 +430,7 @@ export interface TaskMemberAssignee {
 
 export interface TaskCompanionAssignee {
   companion_id: string
-  name: string
+  name?: string
   user_id?: never
   email?: never
   display_name?: never

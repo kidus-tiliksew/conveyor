@@ -743,8 +743,10 @@ export function TaskFilters({
   const members = useWorkspaceMembers()
   // The assignable connections need set_assignee, so a caller without it
   // reads none and gets members alone. The read waits for the menu to open
-  // or for an active assignee value, as the document lists do.
-  const companions = useAssignableCompanions(menuOpened || selection.assignee !== '')
+  // or for an active assignee value, as the document lists do, and each later
+  // open reads again, so a failed read can recover.
+  const companionsActive = menuOpened || selection.assignee !== ''
+  const companions = useAssignableCompanions(companionsActive)
   const requirementOptions = (requirements.data ?? [])
     .filter((item) => item.current_version != null)
     .map((item) => ({ id: item.requirement.id, title: item.requirement.title }))
@@ -813,7 +815,12 @@ export function TaskFilters({
         activeCount={activeCount}
         rangeError={rangeError}
         iconOnly={iconOnly}
-        onOpen={() => setMenuOpened(true)}
+        onOpen={() => {
+          // The first activation reads by enabling the query; an open after
+          // that reads again. The hook reads nothing without set_assignee.
+          if (companionsActive) companions.refresh()
+          setMenuOpened(true)
+        }}
       />
       {changed && (
         <Button variant="ghost" size="sm" aria-label="Reset filters" onClick={() => onChange(fallback)}>

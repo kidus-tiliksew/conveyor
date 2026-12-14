@@ -44,9 +44,10 @@ export function companionLabel(name: string): string {
 // The name an assignee is known by. A member falls through the identity
 // fields the task projection carries. The raw user ID is the last resort: it
 // identifies an account, it does not name a colleague, so it never displaces
-// a real name (REQ-4, AC-4.3). A connection is known by its name.
+// a real name (REQ-4, AC-4.3). A connection is known by its name, and one
+// without a usable name has none here: its ID is never shown in its place.
 export function assigneeName(assignee: TaskAssignee): string {
-  if (isCompanionAssignee(assignee)) return assignee.name.trim()
+  if (isCompanionAssignee(assignee)) return recordedName(assignee.name)
   return assignee.display_name || assignee.email || assignee.user_id
 }
 

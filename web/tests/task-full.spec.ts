@@ -4348,6 +4348,13 @@ const assignmentWordings: Array<{
     title: 'Assigned to a Companion connection',
   },
   {
+    name: 'connection set when the current connection has no name',
+    kind: 'task.assignee.set',
+    payload: { assignee_companion_id: 'cmp_relay', assignee_companion_name: 'Relay at assignment' },
+    assignee: { companion_id: 'cmp_relay' },
+    title: 'Assigned to Relay at assignment (Companion connection)',
+  },
+  {
     name: 'member set names the current member',
     kind: 'task.assignee.set',
     payload: { assignee_user_id: 'usr_bo' },
@@ -4476,6 +4483,12 @@ const assignmentRefusals: Array<{ name: string; message: string; assignee?: Task
     name: 'member assignee and a refusal of a connection ID',
     message: refusalText('cmp_relay'),
     assignee: boNow,
+    blocker: 'Only the assignee can claim this work order.',
+  },
+  {
+    name: 'matched connection without a name',
+    message: refusalText('cmp_relay'),
+    assignee: { companion_id: 'cmp_relay' },
     blocker: 'Only the assignee can claim this work order.',
   },
   {
@@ -5369,6 +5382,17 @@ test('an operator assigns a task to a member or a Companion connection and the c
     await closePicker()
   }
 
+  // Offline, the fresh read waits for the network: the earlier list does not
+  // show as the answer, and no failure is claimed. Back online, the read runs.
+  await page.context().setOffline(true)
+  await openPicker('Reassign')
+  await optionNames(['Ada Owner', 'Bo Member'])
+  await expect(page.getByText('Conveyor could not load Companion connections.')).toHaveCount(0)
+  await expect(chip).toBeVisible()
+  await page.context().setOffline(false)
+  await optionNames(['Ada Owner', 'Bo Member', 'Release relay (Companion connection)'])
+  await closePicker()
+
   // The connections read fails: no earlier connection stays on screen, the
   // members stay usable, and the chip does not change.
   state.assignable = { status: 500, json: { error: 'internal error' } }
@@ -5416,6 +5440,21 @@ test('an operator assigns a task to a member or a Companion connection and the c
   await expect(page.getByRole('menuitem', { name: /^(Assign|Reassign)$/ })).toHaveCount(0)
   await page.keyboard.press('Escape')
   expect(state.assignableReads).toBe(readsBefore)
+
+  // A connection whose row is gone arrives with its ID and no name. The page
+  // still renders, the chip keeps the Companion mark, and the ID never shows.
+  state.assignee = { companion_id: 'cmp_gone' }
+  for (const width of [1280, 375]) {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/w/demo/tasks/assignable/full')
+    const nameless = page.getByRole('button', { name: 'Assigned to a Companion connection', exact: true })
+    await expect(nameless, `${width} px`).toHaveText('Companion connection')
+    await expect(nameless.locator('svg'), `${width} px`).toHaveCount(1)
+    await expect(page.getByRole('region', { name: 'Activity' }), `${width} px`).toBeVisible()
+    await expect(page.locator('main'), `${width} px`).not.toContainText('cmp_gone')
+    await attachVisualCheck(page, testInfo, page, `assignee-chip-id-only-${width}.png`)
+  }
+  await page.setViewportSize({ width: 1280, height: 900 })
 
   // Request changes at the merge gate: a task assigned to a connection matches
   // no person, not even its owner, so only set_assignee admits the caller. A

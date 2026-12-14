@@ -797,13 +797,22 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
       {},
       { assignee: { companion_id: 'cmp_relay', name: relayName } },
     ),
+    // The server keeps the ID of a connection whose row is gone and omits its
+    // empty name.
+    card(
+      'task-relay-gone',
+      'Retire the old relay',
+      'implement',
+      working,
+      {},
+      { assignee: { companion_id: 'cmp_gone' } },
+    ),
   ]
+  const relayRows = { companions: [{ id: 'cmp_relay', name: relayName }] }
+  // The test changes this answer between opens of the filter.
+  const assignable: { status: number; json: unknown } = { status: 500, json: { error: 'internal error' } }
   await installQueryClientProbe(page)
-  const counts = await mockBoard(page, {
-    cards,
-    total: 250,
-    assignable: { status: 200, json: { companions: [{ id: 'cmp_relay', name: relayName }] } },
-  })
+  const counts = await mockBoard(page, { cards, total: 250, assignable })
   await page.goto('/')
   const relay = cardFor(page, 'Rotate the payment keys')
   const chip = relay.getByRole('button', { name: `Assigned to ${relayLabel}` })
@@ -828,6 +837,16 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
     expect(chipBox && cardBox && chipBox.x + chipBox.width <= cardBox.x + cardBox.width, `${width} px`).toBe(true)
     expect(chipBox && labelBox && chipBox.y >= labelBox.y + labelBox.height, `${width} px`).toBe(true)
     await attachVisualCheck(page, testInfo, relay, `board-card-companion-${width}.png`)
+    // A connection without a name keeps the Companion mark and never shows
+    // its ID.
+    const gone = cardFor(page, 'Retire the old relay')
+    const goneChip = gone.getByRole('button', { name: 'Assigned to a Companion connection', exact: true })
+    await expect(goneChip, `${width} px`).toHaveText('Companion connection')
+    await expect(goneChip, `${width} px`).toHaveAttribute('title', 'Assigned to a Companion connection')
+    await expect(goneChip.locator('svg'), `${width} px`).toHaveCount(1)
+    await expect(gone, `${width} px`).not.toContainText('cmp_gone')
+    expect(await gone.evaluate((element) => element.scrollWidth <= element.clientWidth), `${width} px`).toBe(true)
+    await attachVisualCheck(page, testInfo, gone, `board-card-companion-id-only-${width}.png`)
   }
   await page.setViewportSize({ width: 1280, height: 900 })
 
@@ -836,11 +855,23 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
   expect(counts.assignableReads).toBe(0)
   await page.getByRole('button', { name: 'Next' }).click()
   await expect.poll(() => counts.activityReads.at(-1)).toEqual({ assignee: null, offset: '100' })
-  await page.getByRole('button', { name: 'Filters', exact: true }).click()
-  await page.getByRole('tab', { name: /Assignee/ }).click()
+  const openAssigneeFilter = async () => {
+    await page.getByRole('button', { name: 'Filters', exact: true }).click()
+    await page.getByRole('tab', { name: /Assignee/ }).click()
+  }
   const options = page.getByRole('listbox', { name: 'Assignee' }).getByRole('option')
+  // The first read fails: the filter offers the members alone.
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(0)
+  await expect(options).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew'])
+  await page.keyboard.press('Escape')
+  // The next open reads again and offers the connection that read returns.
+  assignable.status = 200
+  assignable.json = relayRows
+  let readsBefore = counts.assignableReads
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(readsBefore)
   await expect(options).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew', relayLabel])
-  expect(counts.assignableReads).toBeGreaterThan(0)
   await expect(page.getByText('Assignee filter active')).toHaveCount(0)
   for (const choice of [
     { option: relayLabel, assignee: 'cmp_relay', shown: ['Rotate the payment keys'] },
@@ -871,10 +902,27 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
   await expect(cardFor(page, 'Build the opt-in stripe')).toHaveCount(0)
   await attachVisualCheck(page, testInfo, page.locator('[data-filter-panel]'), 'board-assignee-filter-1280.png')
   await page.keyboard.press('Escape')
+  // With the connection filter active, each open reads again: a failed read
+  // leaves the value active with no option, and the next open recovers it.
+  assignable.status = 500
+  assignable.json = { error: 'internal error' }
+  readsBefore = counts.assignableReads
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(readsBefore)
+  await expect(options).toHaveText(['Any assignee', 'Unassigned', 'Kidus Tiliksew'])
+  await expect(page.getByRole('status').filter({ hasText: 'Assignee filter active' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  // The value stays applied: the Board still shows only the connection's task.
+  await expect(cardFor(page, 'Rotate the payment keys')).toBeVisible()
+  await expect(cardFor(page, 'Build the opt-in stripe')).toHaveCount(0)
+  assignable.status = 200
+  assignable.json = relayRows
+  readsBefore = counts.assignableReads
   await page.setViewportSize({ width: 375, height: 900 })
-  await page.getByRole('button', { name: 'Filters', exact: true }).click()
-  await page.getByRole('tab', { name: /Assignee/ }).click()
+  await openAssigneeFilter()
+  await expect.poll(() => counts.assignableReads).toBeGreaterThan(readsBefore)
   await expect(page.getByRole('option', { name: relayLabel, exact: true })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.getByText('Assignee filter active')).toHaveCount(0)
   await attachVisualCheck(page, testInfo, page.locator('[data-filter-panel]'), 'board-assignee-filter-375.png')
   await page.keyboard.press('Escape')
   await page.setViewportSize({ width: 1280, height: 900 })
