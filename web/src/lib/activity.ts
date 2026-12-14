@@ -2069,12 +2069,13 @@ const verificationGroundLabels: Record<WorkOrderVerificationCheckpointGround['ki
   attempt_waiting: 'Waiting attempt',
   attempt_timed_out: 'Timed-out attempt',
   attempt_cancelled: 'Cancelled attempt',
-  missing_grant: 'Missing grant',
+  // A stored ground from before server grants were removed (DEC-175(4)).
+  missing_grant: 'Historical checkpoint',
   admission_refused: 'Admission refused',
   operation_unresolved: 'Unresolved external operation',
 }
 
-// The grantable form of a declared permission: kind:binding and any path.
+// A declared permission as kind:binding and any path.
 export function verificationPermissionText(permission: WorkOrderVerificationCheckpointPermission): string {
   const binding = permission.target_binding ? `:${permission.target_binding}` : ''
   return `${permission.kind}${binding}${permission.path ? ` ${permission.path}` : ''}`

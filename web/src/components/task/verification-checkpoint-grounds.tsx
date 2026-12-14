@@ -4,9 +4,10 @@ import { cn } from '../../lib/utils'
 import { VerificationEvidenceDisclosure } from './verification-evidence'
 
 // component-verification-service; component-web-task-surfaces:
-// each checkpoint ground names its subject, the permissions an operator grants
-// for an unstarted subject, and links the attempt and retained evidence. A
-// ground without an attempt states that its evidence is missing.
+// each checkpoint ground names its subject, the permissions an unstarted
+// subject declares, and links the attempt and retained evidence. A ground
+// without an attempt states that its evidence is missing. Declared permissions
+// are evidence for the record, not an action on this page (DEC-175).
 
 export function verificationAttemptAnchor(contextId: string, attemptId: string) {
   return `verification-${contextId}-attempt-${attemptId}`
@@ -79,7 +80,7 @@ export function VerificationCheckpointGrounds({
           {ground.explanation && <p className="whitespace-pre-wrap break-words text-muted">{ground.explanation}</p>}
           {(ground.permissions?.length ?? 0) > 0 && (
             <p>
-              Requires{' '}
+              Declared permissions:{' '}
               <span className="font-mono">
                 {ground.permissions?.map((permission) => verificationPermissionText(permission)).join(', ')}
               </span>
