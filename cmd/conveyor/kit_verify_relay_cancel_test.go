@@ -144,7 +144,7 @@ func TestKitRelayCancelHangupDuringCheckoutCheck(t *testing.T) {
 		first <- observed
 		return observed.err
 	}
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	if observed := kitRelayCancelFirst(t, first); !observed.liveAtEntry || observed.err == nil {
 		t.Fatalf("relay checkout check: live at entry=%v err=%v, want a check that fails after a hangup inside it", observed.liveAtEntry, observed.err)
 	}
@@ -175,9 +175,9 @@ func TestKitRelayCancelHangupDuringLiveCheck(t *testing.T) {
 	attemptRoot := t.TempDir()
 	var calls atomic.Int32
 	first := make(chan kitRelayCancelObservation, 1)
-	f.v.relayLive = func(ctx context.Context, grantID string) error {
+	f.v.relayLive = func(ctx context.Context) error {
 		if calls.Add(1) != 1 {
-			return f.v.live(ctx, grantID)
+			return f.v.live(ctx)
 		}
 		// The child hangs up while the relay is inside this check, after the
 		// checkout check passed; the real liveness call then runs under the
@@ -187,11 +187,11 @@ func TestKitRelayCancelHangupDuringLiveCheck(t *testing.T) {
 			t.Error(err)
 		}
 		<-ctx.Done()
-		observed.err = f.v.live(ctx, grantID)
+		observed.err = f.v.live(ctx)
 		first <- observed
 		return observed.err
 	}
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	if observed := kitRelayCancelFirst(t, first); !observed.liveAtEntry || observed.err == nil {
 		t.Fatalf("relay liveness check: live at entry=%v err=%v, want a check that fails after a hangup inside it", observed.liveAtEntry, observed.err)
 	}
@@ -220,9 +220,9 @@ func TestKitRelayCancelTransientRenewalFailure(t *testing.T) {
 	f := newKitExecutionFixture(t, e)
 	var calls atomic.Int32
 	firstErr := make(chan error, 1)
-	f.v.relayLive = func(ctx context.Context, grantID string) error {
+	f.v.relayLive = func(ctx context.Context) error {
 		if calls.Add(1) != 1 {
-			return f.v.live(ctx, grantID)
+			return f.v.live(ctx)
 		}
 		// The server answers 503 for the whole call. A monitor renewal in
 		// this window fails transiently too, which the monitor tolerates.
@@ -232,7 +232,7 @@ func TestKitRelayCancelTransientRenewalFailure(t *testing.T) {
 		f.v.mu.Lock()
 		f.v.lastRenew = time.Time{}
 		f.v.mu.Unlock()
-		err := f.v.live(ctx, grantID)
+		err := f.v.live(ctx)
 		f.mu.Lock()
 		f.offline = false
 		f.mu.Unlock()
@@ -240,7 +240,7 @@ func TestKitRelayCancelTransientRenewalFailure(t *testing.T) {
 		return err
 	}
 	attemptRoot := t.TempDir()
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	if liveErr := kitRelayCancelFirst(t, firstErr); !transientWorkerError(liveErr) {
 		t.Fatalf("relay liveness error %v, want a transient renewal failure", liveErr)
 	}
@@ -291,7 +291,7 @@ func TestKitRelayCancelSourceChange(t *testing.T) {
 		return err
 	}
 	attemptRoot := t.TempDir()
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	observed := kitRelayCancelFirst(t, first)
 	if observed.err == nil || !strings.Contains(observed.err.Error(), "dirty") || !observed.live {
 		t.Fatalf("relay check: err=%v live=%v, want a dirty checkout seen under a live request", observed.err, observed.live)
@@ -315,9 +315,9 @@ func TestKitRelayCancelRefusedRenewal(t *testing.T) {
 	f := newKitExecutionFixture(t, e)
 	var calls atomic.Int32
 	firstErr := make(chan error, 1)
-	f.v.relayLive = func(ctx context.Context, grantID string) error {
+	f.v.relayLive = func(ctx context.Context) error {
 		if calls.Add(1) != 1 {
-			return f.v.live(ctx, grantID)
+			return f.v.live(ctx)
 		}
 		f.mu.Lock()
 		f.loseClaim = true
@@ -325,12 +325,12 @@ func TestKitRelayCancelRefusedRenewal(t *testing.T) {
 		f.v.mu.Lock()
 		f.v.lastRenew = time.Time{}
 		f.v.mu.Unlock()
-		err := f.v.live(ctx, grantID)
+		err := f.v.live(ctx)
 		firstErr <- err
 		return err
 	}
 	attemptRoot := t.TempDir()
-	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", "grant", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
+	err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", f.snapshot.Attempts[0].Subject, kitRelayEnvironment(), nil)
 	if liveErr := kitRelayCancelFirst(t, firstErr); liveErr == nil || !strings.Contains(liveErr.Error(), "renew_work_order refused") {
 		t.Fatalf("relay liveness error %v, want a refused renewal", liveErr)
 	}

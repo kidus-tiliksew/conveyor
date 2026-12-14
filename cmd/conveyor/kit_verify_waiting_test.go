@@ -34,7 +34,7 @@ func TestKitRunnerPlainScriptAssertionOutcomes(t *testing.T) {
 			f := newKitExecutionFixture(t, e)
 			subject := f.snapshot.Attempts[0].Subject
 			environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", subject, environment, nil)
+			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", subject, environment, nil)
 			if f.outcome != tc.want {
 				t.Fatalf("outcome %q want %q: %v", f.outcome, tc.want, err)
 			}

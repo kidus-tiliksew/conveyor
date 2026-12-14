@@ -20,7 +20,7 @@ func (s VerificationTableSet) index() map[string]bool {
 
 // VerificationSnapshotTables is every table VerificationSnapshotFromRows
 // decodes. Upload chunks are staging rows no snapshot exposes.
-var VerificationSnapshotTables = VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations", "verification_evidence", "verification_evidence_links", "verification_publications", "verification_permission_grants", "verification_permission_revocations"}
+var VerificationSnapshotTables = VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations", "verification_evidence", "verification_evidence_links", "verification_publications"}
 
 // VerificationClaimTables is what VerificationReconciliationCommands reads: the
 // task's live attempts and the contexts that bind them.
@@ -46,8 +46,8 @@ var VerificationRepinTables = VerificationTableSet{"verification_contexts", "ver
 var VerificationRecoveryTables = VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations"}
 
 // verificationOperationTables is the set every operation and attempt command
-// decodes: the binding, the writable run, its live grant, and the contract.
-var verificationOperationTables = VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations", "verification_permission_grants", "verification_permission_revocations"}
+// decodes: the binding, the writable run, and the contract.
+var verificationOperationTables = VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations"}
 
 // VerificationCommandTables names the tables a command's mutation preparation
 // decodes, so its read carries no row it never looks at. Each set is covered by
@@ -63,19 +63,19 @@ func VerificationCommandTables(c VerificationCommand) VerificationTableSet {
 		// context, its run, the operations, the evidence and the publications.
 		return VerificationDeliveryTables
 	case VerificationStageChunk:
-		return VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_evidence", "verification_upload_chunks", "verification_permission_grants", "verification_permission_revocations"}
+		return VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_evidence", "verification_upload_chunks"}
 	case VerificationExpireChunks:
 		return VerificationTableSet{"verification_contexts", "verification_upload_chunks"}
 	case VerificationStartAttempt:
 		// A start validates coverage against the whole context snapshot.
 		return VerificationSnapshotTables
 	case VerificationWriteEvidence, VerificationFinalizeArtifact:
-		return VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations", "verification_evidence", "verification_evidence_links", "verification_publications", "verification_upload_chunks", "verification_permission_grants", "verification_permission_revocations"}
+		return VerificationTableSet{"verification_contexts", "verification_selections", "verification_obligations", "verification_attempts", "verification_operations", "verification_evidence", "verification_evidence_links", "verification_publications", "verification_upload_chunks"}
 	case VerificationTerminateAttempt:
 		// Success evaluation reads the attempt's evidence through the context
 		// snapshot.
 		return VerificationSnapshotTables
-	case VerificationAuthorizeRetry, VerificationPrepareOperation, VerificationObserveOperation, VerificationReconcileOperation, VerificationGrantPermissions, VerificationRevokePermissions:
+	case VerificationAuthorizeRetry, VerificationPrepareOperation, VerificationObserveOperation, VerificationReconcileOperation:
 		return verificationOperationTables
 	case VerificationReconcileClaimLoss:
 		return VerificationTableSet{"verification_contexts", "verification_attempts", "verification_operations"}

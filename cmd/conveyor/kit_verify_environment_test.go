@@ -96,14 +96,12 @@ func (h toolchainHost) observedEnv(t *testing.T, name string) map[string]string 
 	return env
 }
 
-// grantToolchainSubject gives the subject an unrevoked grant and local
-// kit_permissions, so only the toolchain decides admission.
-func grantToolchainSubject(f *kitExecutionFixture, subject store.VerificationSubjectContract, toolchains []config.VerificationToolchain) {
+// toolchainSubject gives the subject operator-selected configuration with the
+// toolchain records and no kit_permissions record, so only the toolchain
+// decides admission. Its actions need no local binding (DEC-175(3)).
+func toolchainSubject(f *kitExecutionFixture, toolchains []config.VerificationToolchain) {
 	f.snapshot.Attempts, f.v.snapshot.Attempts = nil, nil
-	grant := store.VerificationPermissionGrant{ID: "grant", Subject: subject.Subject, Actions: []core.VerificationPermission{{Kind: "operator_interaction", Binding: "repo"}}}
-	f.snapshot.PermissionGrants = []store.VerificationPermissionGrant{grant}
-	f.v.snapshot.PermissionGrants = f.snapshot.PermissionGrants
-	f.v.config = &config.Config{KitPermissions: []config.KitPermissionGrant{{Server: f.v.rpc.client.base, Workspace: "demo", Repository: "repo", Binding: "repo", Actions: []verification.VerificationPermission{{Kind: "operator_interaction", Binding: "repo"}}}}, VerificationToolchains: toolchains}
+	f.v.config = &config.Config{VerificationToolchains: toolchains}
 	f.v.configPath = "/operator/conveyor.yaml"
 }
 
@@ -157,20 +155,20 @@ func TestKitToolchainOrdinarySubject(t *testing.T) {
 
 	f := newKitExecutionFixture(t, e)
 	subject := store.VerificationSubjectContract{Subject: f.snapshot.Attempts[0].Subject, Contract: e}
-	grantToolchainSubject(f, subject, nil)
+	toolchainSubject(f, nil)
 	err := f.v.run(t.Context(), subject, t.TempDir())
 	assertPreflightRefusal(t, f, err, "entrypoint fixture-go is unavailable", "default search path", "add a verification_toolchains record")
 
 	partial := h.record(f.v.rpc.client.base)
 	partial.SearchPaths = []string{h.brew, "/usr/bin", "/bin"}
-	grantToolchainSubject(f, subject, []config.VerificationToolchain{partial})
+	toolchainSubject(f, []config.VerificationToolchain{partial})
 	err = f.v.run(t.Context(), subject, t.TempDir())
 	assertPreflightRefusal(t, f, err, "executable prerequisite lint fixture-lint is unavailable", "configured search path")
 
 	e.Operations = []verification.Operation{}
 	f = newKitExecutionFixture(t, e)
 	subject = store.VerificationSubjectContract{Subject: f.snapshot.Attempts[0].Subject, Contract: e}
-	grantToolchainSubject(f, subject, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
+	toolchainSubject(f, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
 	if err := f.v.run(t.Context(), subject, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -293,11 +291,11 @@ func TestKitToolchainKitSubject(t *testing.T) {
 	secrets := setParentCredentials(t)
 	h := newToolchainHost(t)
 	f, subject := newToolchainKitFixture(t, h)
-	grantToolchainSubject(f, subject, nil)
+	toolchainSubject(f, nil)
 	err := f.v.run(t.Context(), subject, t.TempDir())
 	assertPreflightRefusal(t, f, err, "entrypoint fixture-go is unavailable")
 
-	grantToolchainSubject(f, subject, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
+	toolchainSubject(f, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
 	if err := f.v.run(t.Context(), subject, t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +318,7 @@ func TestKitToolchainKitUI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(h.observed, "expect-ui"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	grantToolchainSubject(f, subject, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
+	toolchainSubject(f, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
 	if err := f.v.run(t.Context(), subject, t.TempDir()); err != nil || f.starts != 1 || f.outcome != "succeeded" || len(f.snapshot.Evidence) != 2 {
 		t.Fatalf("kit UI run: starts=%d outcome=%s evidence=%d err=%v", f.starts, f.outcome, len(f.snapshot.Evidence), err)
 	}
@@ -344,7 +342,7 @@ func TestKitToolchainChangeDuringExecution(t *testing.T) {
 	e := h.exercise("mutate", lint)
 	f := newKitExecutionFixture(t, e)
 	subject := store.VerificationSubjectContract{Subject: f.snapshot.Attempts[0].Subject, Contract: e}
-	grantToolchainSubject(f, subject, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
+	toolchainSubject(f, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
 	if err := f.v.run(t.Context(), subject, t.TempDir()); err == nil || f.outcome != "blocked" || !strings.Contains(err.Error(), "changed during execution") {
 		t.Fatalf("changed prerequisite accepted: outcome=%s err=%v", f.outcome, err)
 	}
@@ -362,7 +360,7 @@ func TestKitToolchainConfigurationChangeDuringExecution(t *testing.T) {
 			subject := store.VerificationSubjectContract{Subject: f.snapshot.Attempts[0].Subject, Contract: e}
 			record := h.record(f.v.rpc.client.base)
 			record.Settings["GOENV"] = h.goenv
-			grantToolchainSubject(f, subject, []config.VerificationToolchain{record})
+			toolchainSubject(f, []config.VerificationToolchain{record})
 			if err := f.v.run(t.Context(), subject, t.TempDir()); err == nil || f.outcome != "blocked" || !strings.Contains(err.Error(), "configured toolchain location changed during execution") {
 				t.Fatalf("changed GOENV accepted: outcome=%s err=%v", f.outcome, err)
 			}
@@ -421,7 +419,7 @@ func TestKitToolchainConfigurationChangedAfterPreflight(t *testing.T) {
 			}
 			f.v.toolchain, f.v.tools = &toolchain, &tools
 			env := core.VerificationEnvironment{Attributes: map[string]string{}}
-			if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, env, nil); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
+			if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, env, nil); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
 				t.Fatalf("launch accepted changed configuration: %v", err)
 			}
 			if f.outcome != "blocked" || f.uploads != 0 {
@@ -444,7 +442,7 @@ func TestKitToolchainConfigurationCredentialRefused(t *testing.T) {
 	subject := store.VerificationSubjectContract{Subject: f.snapshot.Attempts[0].Subject, Contract: e}
 	record := h.record(f.v.rpc.client.base)
 	record.Settings["GOENV"] = h.goenv
-	grantToolchainSubject(f, subject, []config.VerificationToolchain{record})
+	toolchainSubject(f, []config.VerificationToolchain{record})
 	err := f.v.run(t.Context(), subject, t.TempDir())
 	assertPreflightRefusal(t, f, err, "settings.GOENV contains a credential value")
 	assertNoCredentials(t, secrets, err.Error(), f.output.String())
@@ -461,8 +459,9 @@ func TestKitToolchainRepositoryConfigurationRefused(t *testing.T) {
 	subject := f.snapshot.Attempts[0].Subject
 	f.snapshot.Attempts = nil
 	f.snapshot.Selections = []store.VerificationSelection{{Receipt: verification.SelectionReceipt{Kits: []verification.KitReceipt{{KitID: "sample", Eligibility: "ineligible", Reasons: []verification.SelectionReason{{Code: "pin_mismatch"}}}}}}}
-	f.snapshot.PermissionGrants = []store.VerificationPermissionGrant{{ID: "grant", Subject: subject, Actions: []core.VerificationPermission{}}}
-	cfg := config.Config{KitPermissions: []config.KitPermissionGrant{{Server: f.v.rpc.client.base, Workspace: "demo", Repository: "repo", Binding: "repo", Actions: []verification.VerificationPermission{}}}, VerificationToolchains: []config.VerificationToolchain{h.record(f.v.rpc.client.base)}}
+	// The repository file holds a real kit_permissions record, which the
+	// runner must refuse from that source.
+	cfg := config.Config{KitPermissions: []config.KitPermissionGrant{{Server: f.v.rpc.client.base, Workspace: "demo", Repository: "repo", Binding: "api", Actions: []verification.VerificationPermission{{Kind: "network", Binding: "api", Target: "https://api.test:443"}}}}, VerificationToolchains: []config.VerificationToolchain{h.record(f.v.rpc.client.base)}}
 	cfgBytes, err := yaml.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -565,7 +564,7 @@ func TestKitToolchainChangedAfterPreflight(t *testing.T) {
 	}
 	f.v.toolchain, f.v.tools = &toolchain, &tools
 	env := core.VerificationEnvironment{Attributes: map[string]string{}}
-	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, env, nil); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
+	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, env, nil); err == nil || !strings.Contains(err.Error(), "changed after preflight") {
 		t.Fatalf("launch accepted a changed entrypoint: %v", err)
 	}
 	if f.outcome != "blocked" || f.uploads != 0 {

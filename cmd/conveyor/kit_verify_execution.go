@@ -63,7 +63,7 @@ func kitExerciseActions(e verification.Exercise, root, repository string, local 
 				}
 			}
 			if a.Target == "" {
-				return nil, nil, nil, kitAdmission("missing local grant for %s binding %s", p.Kind, p.TargetBinding)
+				return nil, nil, nil, kitAdmission("missing local kit_permissions binding for %s binding %s", p.Kind, p.TargetBinding)
 			}
 			switch p.Kind {
 			case "container_use":
@@ -202,7 +202,7 @@ func (b *kitBoundedOutput) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, attemptRoot, runID, grantID string, subject core.VerificationSubject, environment core.VerificationEnvironment, env []string) error {
+func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, attemptRoot, runID string, subject core.VerificationSubject, environment core.VerificationEnvironment, env []string) error {
 	vc := v.snapshot.Contexts[0]
 	toolchain, tools := kitDefaultToolchain(), v.tools
 	if v.toolchain != nil {
@@ -311,7 +311,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		if signal.Type != "operation.dispatching" && signal.Type != "operation.completed" {
 			return nil, fmt.Errorf("unknown operation signal")
 		}
-		if err := relayLive(requestCtx, grantID); err != nil {
+		if err := relayLive(requestCtx); err != nil {
 			// A hangup or a transient call failure records no authority loss,
 			// so the signal is refused while the known lease holds. Claim
 			// loss, expiry or revocation cancels the run, as in the monitor
@@ -363,7 +363,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	// Register the entire closed operation set before any child starts (component-verification-runner).
 	// A child that exits without signalling must still leave durable uncertainty.
 	for _, op := range e.Operations {
-		if err := v.liveFresh(launchCtx, grantID); err != nil {
+		if err := v.liveFresh(launchCtx); err != nil {
 			return err
 		}
 		parts := []any{v.task.ID, core.VerificationOperationSubject(subject), op.ID, op.TargetBinding, vc.Revisions}
@@ -395,24 +395,24 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	}
 	env, err = kitMergeEnvironment(toolchain.environment(dir), env, runnerKeys)
 	if err != nil {
-		return v.prelaunchBlocked(launchCtx, dir, runID, grantID, "child environment keys collide")
+		return v.prelaunchBlocked(launchCtx, dir, runID, "child environment keys collide")
 	}
 	environment.Attributes["child_environment_keys"] = kitEnvironmentKeys(env)
 	stdout, stderr := &kitBoundedOutput{limit: 1 << 20}, &kitBoundedOutput{limit: 1 << 20}
 	tool, err := toolchain.lookPath(e.Argv[0], cwd)
 	if err != nil {
-		return v.prelaunchBlocked(launchCtx, dir, runID, grantID, "exercise executable is unavailable")
+		return v.prelaunchBlocked(launchCtx, dir, runID, "exercise executable is unavailable")
 	}
 	before, err := kitToolDigest(tool)
 	if err != nil {
-		return v.prelaunchBlocked(launchCtx, dir, runID, grantID, "exercise executable digest could not be prepared")
+		return v.prelaunchBlocked(launchCtx, dir, runID, "exercise executable digest could not be prepared")
 	}
 	if tools != nil {
 		if tools.entrypoint == nil || tools.entrypoint.path != tool || tools.entrypoint.digest != before {
-			return v.prelaunchBlocked(launchCtx, dir, runID, grantID, "exercise executable changed after preflight")
+			return v.prelaunchBlocked(launchCtx, dir, runID, "exercise executable changed after preflight")
 		}
 		if tools.recheck(toolchain, cwd, v.uiRoot) != nil {
-			return v.prelaunchBlocked(launchCtx, dir, runID, grantID, "resolved tool or configured toolchain location changed after preflight")
+			return v.prelaunchBlocked(launchCtx, dir, runID, "resolved tool or configured toolchain location changed after preflight")
 		}
 	}
 	environment.Attributes["tool_sha256_before"] = before
@@ -437,7 +437,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			}
 		}
 	}
-	if err := v.liveFresh(launchCtx, grantID); err != nil {
+	if err := v.liveFresh(launchCtx); err != nil {
 		return err
 	}
 	if err := launchCtx.Err(); err != nil {
@@ -449,7 +449,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		// renewal and reread, and a refused check reports nothing and says
 		// so, as prelaunchBlocked does (component-verification-runner
 		// invariant 26).
-		if checkErr := v.liveForced(ctx, grantID); checkErr != nil {
+		if checkErr := v.liveForced(ctx); checkErr != nil {
 			return fmt.Errorf("exercise executable could not start; outcome not reported: %w", checkErr)
 		}
 		_ = v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: vc.ID, RunID: runID, State: "blocked", Explanation: "exercise executable could not start"}, nil)
@@ -479,7 +479,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	monitorDone := make(chan struct{})
 	go func() {
 		defer close(monitorDone)
-		v.monitor(monitorCtx, grantID, cancel)
+		v.monitor(monitorCtx, cancel)
 	}()
 	var monitorOnce sync.Once
 	stopMonitoring := func() {
@@ -583,7 +583,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	stopMonitoring()
 	// The spool is empty: renew and reread unconditionally before the
 	// outcome (component-verification-runner invariant 26).
-	if err = v.liveForced(ctx, grantID); err != nil {
+	if err = v.liveForced(ctx); err != nil {
 		return err
 	}
 	state, explanation := "succeeded", ""
@@ -650,14 +650,14 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 // component-verification-runner: an authorized attempt that cannot launch stays missing
 // execution evidence. Report only while the original authority remains valid;
 // leave prepared operations untouched for the server's reconciliation rules.
-func (v *kitVerifier) prelaunchBlocked(ctx context.Context, dir, runID, grantID, diagnostic string) error {
+func (v *kitVerifier) prelaunchBlocked(ctx context.Context, dir, runID, diagnostic string) error {
 	// Callers supply fixed diagnostics, never raw paths, argv, or credentials.
 	if err := v.checkCheckout(ctx); err != nil {
 		return fmt.Errorf("%s; outcome not reported: %w", diagnostic, err)
 	}
 	// A blocked outcome is reported only after a fixed-point renewal and
 	// reread (component-verification-runner invariant 26).
-	if err := v.liveForced(ctx, grantID); err != nil {
+	if err := v.liveForced(ctx); err != nil {
 		return fmt.Errorf("%s; outcome not reported: %w", diagnostic, err)
 	}
 	if err := ctx.Err(); err != nil {

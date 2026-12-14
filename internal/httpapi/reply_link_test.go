@@ -288,11 +288,10 @@ func TestReplyLinkValueIsNoCredential(t *testing.T) {
 		"GET /v1/work-orders/{id}/verification/{operation}",
 	}
 	// The workspace-class work-order routes take no claim and are not part
-	// of the agent-capable class: the order read, the two recovery acts,
-	// and the operator's verification permissions.
+	// of the agent-capable class: the order read and the two recovery acts.
+	// The verification permission routes are removed (DEC-175(2)).
 	workspaceClass := []string{
 		"GET /v1/work-orders/{id}", "POST /v1/work-orders/{id}/recover", "POST /v1/work-orders/{id}/preempt",
-		"GET /v1/work-orders/{id}/verification/permissions", "POST /v1/work-orders/{id}/verification/permissions",
 	}
 	var mounted []string
 	if err := chi.Walk(h.handler.(chi.Routes), func(method, route string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {

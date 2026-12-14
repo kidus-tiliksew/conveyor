@@ -28,12 +28,12 @@ func kitInputValues(e verification.Exercise, provided map[string]json.RawMessage
 			if present {
 				return nil, nil, nil, nil, fmt.Errorf("sensitive input %s must use an approved credential handle, not an input file", input.Name)
 			}
-			for _, grant := range local {
-				if grant.Kind == "credential" && grant.Binding == input.Name {
-					if !strings.HasPrefix(grant.Target, "CONVEYOR_KIT_SECRET_") {
+			for _, binding := range local {
+				if binding.Kind == "credential" && binding.Binding == input.Name {
+					if !strings.HasPrefix(binding.Target, "CONVEYOR_KIT_SECRET_") {
 						return nil, nil, nil, nil, kitAdmission("sensitive input %s requires a kit credential handle", input.Name)
 					}
-					secret := os.Getenv(grant.Target)
+					secret := os.Getenv(binding.Target)
 					if secret == "" {
 						continue
 					}
@@ -51,7 +51,7 @@ func kitInputValues(e verification.Exercise, provided map[string]json.RawMessage
 						value = json.RawMessage(secret)
 					}
 					present = true
-					actions = append(actions, grant)
+					actions = append(actions, binding)
 					secrets = append(secrets, secret)
 				}
 			}
@@ -134,7 +134,7 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 	} else if err != nil {
 		return err
 	}
-	spool := verification.EvidenceSpool{Directory: dir, Limit: 8 << 20, Check: func(ctx context.Context) error { return v.liveFresh(ctx, attempt.GrantID) }}
+	spool := verification.EvidenceSpool{Directory: dir, Limit: 8 << 20, Check: func(ctx context.Context) error { return v.liveFresh(ctx) }}
 	return spool.Flush(ctx, func(ctx context.Context, b []byte) error {
 		var batch workorder.VerificationEvidenceRequest
 		if err := json.Unmarshal(b, &batch); err != nil {
@@ -147,7 +147,7 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 	})
 }
 
-func (v *kitVerifier) observe(ctx context.Context, e verification.Exercise, runID, grantID string) error {
+func (v *kitVerifier) observe(ctx context.Context, e verification.Exercise, runID string) error {
 	if e.Kind != "observation" {
 		return fmt.Errorf("missing runnable entrypoint")
 	}
@@ -161,7 +161,7 @@ func (v *kitVerifier) observe(ctx context.Context, e verification.Exercise, runI
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
-		if err := v.live(waitCtx, grantID); err != nil {
+		if err := v.live(waitCtx); err != nil {
 			if waitCtx.Err() != nil {
 				break
 			}
@@ -196,7 +196,7 @@ func (v *kitVerifier) observe(ctx context.Context, e verification.Exercise, runI
 	defer finishCancel()
 	// The observation's outcome is a fixed point: renew and reread
 	// unconditionally before it (component-verification-runner invariant 26).
-	if err := v.liveForced(finishCtx, grantID); err != nil {
+	if err := v.liveForced(finishCtx); err != nil {
 		return err
 	}
 	if state != "succeeded" {

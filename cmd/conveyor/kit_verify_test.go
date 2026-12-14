@@ -104,7 +104,7 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 	order := core.WorkOrder{ID: "order", TaskID: "task", SessionID: "session", AttemptID: "claim", Stage: core.StageVerify, State: core.WorkOrderClaimed, HeadSHA: strings.TrimSpace(string(head)), LeaseExpiresAt: time.Now().Add(time.Minute), ExecutionDeadline: time.Now().Add(time.Minute)}
 	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: strings.Repeat("a", 64)}
 	vc := store.VerificationContext{ID: "context", WorkspaceID: "demo", TaskID: "task", WorkOrderID: "order", WorkOrderAttemptID: "claim", Revisions: []core.VerificationRevision{{Repository: "repo", RemoteIdentity: "https://example.test/repo", SHA: order.HeadSHA}}, GoverningPins: []core.VerificationPin{}}
-	f := &kitExecutionFixture{order: order, snapshot: store.VerificationSnapshot{Contexts: []store.VerificationContext{vc}, Obligations: []store.VerificationObligation{{ID: e.ID, Digest: subject.ContractDigest, Contract: e}}, Attempts: []store.VerificationAttempt{{ID: "run", ContextID: "context", Subject: subject, State: "running", GrantID: "grant"}}}}
+	f := &kitExecutionFixture{order: order, snapshot: store.VerificationSnapshot{Contexts: []store.VerificationContext{vc}, Obligations: []store.VerificationObligation{{ID: e.ID, Digest: subject.ContractDigest, Contract: e}}, Attempts: []store.VerificationAttempt{{ID: "run", ContextID: "context", Subject: subject, State: "running"}}}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -186,7 +186,7 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			if f.uniqueRuns {
 				runID = fmt.Sprintf("run-%d", f.starts)
 			}
-			f.snapshot.Attempts = append(f.snapshot.Attempts, store.VerificationAttempt{ID: runID, ContextID: "context", StartKey: args.StartKey, Subject: args.Subject, GrantID: args.GrantID, State: "running"})
+			f.snapshot.Attempts = append(f.snapshot.Attempts, store.VerificationAttempt{ID: runID, ContextID: "context", StartKey: args.StartKey, Subject: args.Subject, State: "running"})
 			result = store.VerificationReceipt{ID: runID, State: "running", LaunchAuthorized: true}
 		case "report_progress":
 			result = f.order
@@ -301,7 +301,7 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": failed, "content": []map[string]string{{"type": "text", "text": string(text)}}}})
 	}))
 	t.Cleanup(server.Close)
-	f.v = &kitVerifier{rpc: kitRPC{client: &client{base: server.URL, token: "factory-secret-fixture", workspace: "demo"}, order: "order", session: "session", claimToken: "claim-secret-fixture"}, root: root, order: order, task: core.Task{ID: "task", Repo: "repo"}, snapshot: f.snapshot, output: &f.output, redactor: redact.New([]string{"factory-secret-fixture", "claim-secret-fixture", "credential-secret-fixture"})}
+	f.v = &kitVerifier{rpc: kitRPC{client: &client{base: server.URL, token: "factory-secret-fixture", workspace: "demo"}, order: "order", session: "session", claimToken: "claim-secret-fixture"}, root: root, order: order, task: core.Task{ID: "task", Repo: "repo"}, snapshot: f.snapshot, config: &config.Config{}, output: &f.output, redactor: redact.New([]string{"factory-secret-fixture", "claim-secret-fixture", "credential-secret-fixture"})}
 	return f
 }
 
@@ -321,7 +321,7 @@ func TestKitRunnerExecutionOutcomes(t *testing.T) {
 			f := newKitExecutionFixture(t, e)
 			subject := f.snapshot.Attempts[0].Subject
 			environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", subject, environment, nil)
+			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", subject, environment, nil)
 			if f.outcome != tc.want {
 				t.Fatalf("outcome %q want %q: %v", f.outcome, tc.want, err)
 			}
@@ -353,7 +353,7 @@ func TestKitRunnerCancellationAndClaimLoss(t *testing.T) {
 			}
 			env := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
 			started := time.Now()
-			err := f.v.launch(ctx, e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, env, nil)
+			err := f.v.launch(ctx, e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, env, nil)
 			if err == nil || time.Since(started) > 8*time.Second {
 				t.Fatalf("teardown: %v duration %s", err, time.Since(started))
 			}
@@ -376,7 +376,7 @@ func TestKitRunnerChildEnvironmentAndMissingCredentials(t *testing.T) {
 	e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"sh", "-c", `test -z "$CONVEYOR_API_TOKEN$CONVEYOR_CLIENT_TOKEN$GH_TOKEN$OPENAI_API_KEY" && test -n "$CONVEYOR_KIT_OPERATIONS"`}, TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}}
 	f := newKitExecutionFixture(t, e)
 	env := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, env, nil); err != nil {
+	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, env, nil); err != nil {
 		t.Fatal(err)
 	}
 	e.Prerequisites = []verification.Prerequisite{{ID: "api", Kind: "credential", EnvironmentBinding: "api"}}
@@ -434,7 +434,7 @@ func TestKitRunnerDurableOperationRelay(t *testing.T) {
 			f := newKitExecutionFixture(t, e)
 			f.refuseDispatch = refused
 			env := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, env, []string{"FIXTURE_PROVIDER_URL=" + f.v.rpc.client.base + "/provider"})
+			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, env, []string{"FIXTURE_PROVIDER_URL=" + f.v.rpc.client.base + "/provider"})
 			if refused {
 				if err == nil || f.mutations != 0 || f.outcome != "blocked" {
 					t.Fatalf("refused dispatch: mutations=%d state=%s err=%v", f.mutations, f.outcome, err)
@@ -450,7 +450,7 @@ func TestKitRunnerUninstrumentedMutationIsBlocked(t *testing.T) {
 	e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"sh", "-c", "exit 0"}, TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{{ID: "create", TargetBinding: "fixture"}}}
 	f := newKitExecutionFixture(t, e)
 	env := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, env, nil); err == nil || f.outcome != "blocked" {
+	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, env, nil); err == nil || f.outcome != "blocked" {
 		t.Fatalf("uninstrumented mutation: %s %v", f.outcome, err)
 	}
 }
@@ -492,8 +492,9 @@ func TestKitVerifyOrdinaryObligationsAndReplay(t *testing.T) {
 	}
 }
 
-// ordinaryKitVerifyOptions prepares one granted ordinary obligation for a full
-// verifyKits run. local adds client-local kit_permissions bindings.
+// ordinaryKitVerifyOptions prepares one ordinary obligation for a full
+// verifyKits run. Its configuration holds no kit_permissions record unless
+// local adds client-local bindings.
 func ordinaryKitVerifyOptions(t *testing.T, f *kitExecutionFixture, discovery string, local ...config.KitPermissionGrant) kitVerifyOptions {
 	t.Helper()
 	subject := f.snapshot.Attempts[0].Subject
@@ -514,8 +515,7 @@ func ordinaryKitVerifyOptions(t *testing.T, f *kitExecutionFixture, discovery st
 	} else {
 		f.snapshot.Selections = []store.VerificationSelection{{Receipt: verification.SelectionReceipt{Kits: []verification.KitReceipt{{KitID: "sample", Eligibility: "ineligible", Reasons: []verification.SelectionReason{{Code: "pin_mismatch"}}}}}}}
 	}
-	f.snapshot.PermissionGrants = []store.VerificationPermissionGrant{{ID: "grant", Subject: subject, Actions: []core.VerificationPermission{}}}
-	cfg := config.Config{KitPermissions: []config.KitPermissionGrant{{Server: f.v.rpc.client.base, Workspace: "demo", Repository: "repo", Binding: "repo", Actions: []verification.VerificationPermission{}}}}
+	cfg := config.Config{}
 	for _, g := range local {
 		g.Server, g.Workspace, g.Repository = f.v.rpc.client.base, "demo", "repo"
 		cfg.KitPermissions = append(cfg.KitPermissions, g)
@@ -558,7 +558,7 @@ func TestKitVerifyPreStartRefusalsPrintCheckpoint(t *testing.T) {
 		}, []config.KitPermissionGrant{{Binding: "api", Actions: []verification.VerificationPermission{{Kind: "credential", Binding: "api", Target: "CONVEYOR_KIT_SECRET_EMPTY"}}}}, "missing credential api", true},
 		{"missing local network binding", func(e *verification.Exercise) {
 			e.Permissions = []verification.Permission{{Kind: "network", TargetBinding: "provider"}}
-		}, nil, "missing local grant for network binding provider", true},
+		}, nil, "missing local kit_permissions binding for network binding provider", true},
 		{"missing executable prerequisite", func(e *verification.Exercise) {
 			e.Prerequisites = []verification.Prerequisite{{ID: "tool", Kind: "executable", EnvironmentBinding: "kit-unavailable-fixture"}}
 		}, nil, "executable prerequisite tool kit-unavailable-fixture is unavailable", true},
@@ -595,7 +595,7 @@ func TestKitRunnerUIExecutionReport(t *testing.T) {
 	f.v.ui = &verification.UI{Argv: []string{"sh", "-c", "sleep 30 & wait"}, Port: 8765}
 	f.v.uiRoot = f.v.root
 	environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, environment, nil); err != nil {
+	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, environment, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.snapshot.Evidence) != 2 {
@@ -621,7 +621,7 @@ func TestKitRunnerOfflineEvidenceRetentionAndRetry(t *testing.T) {
 	root := t.TempDir()
 	time.AfterFunc(200*time.Millisecond, func() { f.mu.Lock(); f.offline = true; f.mu.Unlock() })
 	environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-	err := f.v.launch(t.Context(), e, f.v.root, root, "run", "grant", f.snapshot.Attempts[0].Subject, environment, nil)
+	err := f.v.launch(t.Context(), e, f.v.root, root, "run", f.snapshot.Attempts[0].Subject, environment, nil)
 	if err == nil || !strings.Contains(err.Error(), "retained") {
 		t.Fatalf("offline output not retained: %v", err)
 	}
@@ -643,15 +643,18 @@ func TestKitRunnerOfflineEvidenceRetentionAndRetry(t *testing.T) {
 	}
 }
 
-func TestKitRunnerRevocationAndExpiryDuringRequest(t *testing.T) {
-	for _, revoke := range []bool{false, true} {
-		t.Run(fmt.Sprint(revoke), func(t *testing.T) {
+// TestKitRunnerRefusedContextAndExpiryDuringRequest stops a running child
+// when a context reread is refused, as for a replaced claim, or when the lease
+// expires during a slow renewal (component-verification-runner invariant 22).
+func TestKitRunnerRefusedContextAndExpiryDuringRequest(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprint(refused), func(t *testing.T) {
 			e := verification.Exercise{ID: "stop", Kind: "script", Argv: []string{"sh", "-c", "sleep 20 & wait"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
 			f := newKitExecutionFixture(t, e)
-			if revoke {
+			if refused {
 				time.AfterFunc(200*time.Millisecond, func() {
 					f.mu.Lock()
-					f.snapshot.PermissionRevocations = append(f.snapshot.PermissionRevocations, store.VerificationPermissionRevocation{GrantID: "grant"})
+					f.contextFails = true
 					f.mu.Unlock()
 				})
 			} else {
@@ -661,12 +664,12 @@ func TestKitRunnerRevocationAndExpiryDuringRequest(t *testing.T) {
 			}
 			environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
 			started := time.Now()
-			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", f.snapshot.Attempts[0].Subject, environment, nil)
+			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, environment, nil)
 			if err == nil || time.Since(started) > kitContextPollMax+4*time.Second {
 				t.Fatalf("teardown %v after %s", err, time.Since(started))
 			}
 			if f.uploads != 0 || f.outcome != "" {
-				t.Fatal("worker wrote after revoked or expired authority")
+				t.Fatal("worker wrote after refused or expired authority")
 			}
 		})
 	}
@@ -687,7 +690,7 @@ func TestKitRunnerRetainsSanitizedOutput(t *testing.T) {
 	f := newKitExecutionFixture(t, e)
 	root := t.TempDir()
 	env := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-	if err := f.v.launch(t.Context(), e, f.v.root, root, "run", "grant", f.snapshot.Attempts[0].Subject, env, []string{"KIT_VALUE=credential-secret-fixture"}); err != nil {
+	if err := f.v.launch(t.Context(), e, f.v.root, root, "run", f.snapshot.Attempts[0].Subject, env, []string{"KIT_VALUE=credential-secret-fixture"}); err != nil {
 		t.Fatal(err)
 	}
 	output, err := os.ReadFile(filepath.Join(root, "run", "output.json"))
@@ -701,7 +704,7 @@ func TestKitRunnerRetainsSanitizedOutput(t *testing.T) {
 	}
 }
 
-func TestKitRunnerDigestAndMissingGrantAdmission(t *testing.T) {
+func TestKitRunnerDigestAndMissingBindingAdmission(t *testing.T) {
 	f := newKitExecutionFixture(t, verification.Exercise{ID: "observe"})
 	f.v.snapshot.Contexts[0].GoverningPins = []core.VerificationPin{{Kind: "requirement", DocumentID: "req-sample", Version: 1}}
 	subject := store.VerificationSubjectContract{Subject: core.VerificationSubject{Kind: "kit", KitID: "sample", KitVersion: "1", ExerciseID: "observe", ContentDigest: strings.Repeat("b", 64)}, Contract: verification.Exercise{ID: "observe"}}
@@ -747,7 +750,7 @@ func TestKitRunnerInteractiveCompletionUsesOperatorEvidence(t *testing.T) {
 	f.snapshot.Evidence = append(f.snapshot.Evidence, store.VerificationEvidenceRecord{Envelope: observation})
 	env := observation.Environment
 	env.Attributes = map[string]string{}
-	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", "grant", subject, env, nil); err != nil {
+	if err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", subject, env, nil); err != nil {
 		t.Fatal(err)
 	}
 	if f.outcome != "succeeded" {
@@ -786,7 +789,7 @@ func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 			f.loseClaim = name == "authority-loss"
 			root := t.TempDir()
 			env := core.VerificationEnvironment{Attributes: map[string]string{}}
-			err := f.v.launch(t.Context(), e, f.v.root, root, "run", "grant", f.snapshot.Attempts[0].Subject, env, nil)
+			err := f.v.launch(t.Context(), e, f.v.root, root, "run", f.snapshot.Attempts[0].Subject, env, nil)
 			if err == nil {
 				t.Fatal("pre-launch error returned success")
 			}
@@ -817,7 +820,7 @@ func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 			}
 			// Reusing the same attempt directory cannot launch or report again.
 			before := len(f.operations)
-			if err := f.v.launch(t.Context(), e, f.v.root, root, "run", "grant", f.snapshot.Attempts[0].Subject, env, nil); err == nil {
+			if err := f.v.launch(t.Context(), e, f.v.root, root, "run", f.snapshot.Attempts[0].Subject, env, nil); err == nil {
 				t.Fatal("attempt replay accepted")
 			}
 			if f.uploads != 0 || f.mutations != 0 || len(f.operations) != before {
@@ -827,38 +830,61 @@ func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 	}
 }
 
-// TestKitMissingGrantGuidanceIsPhased requires the inline admission refusal and
-// the printed checkpoint guidance to carry one phased remedy: grant on the live
-// claim's current context first, and recover and grant the successor's new
-// context only after the checkpoint seal releases the order
-// (req-verification-kits AC-3.2, AC-7.3; component-verification-runner).
-func TestKitMissingGrantGuidanceIsPhased(t *testing.T) {
+// TestKitMissingLocalBindingGuidance requires that an exercise whose declared
+// external target has no local kit_permissions binding is refused before any
+// start, and that the printed checkpoint guidance names the local correction
+// on the verifier host and the recovery, never a server grant
+// (req-verification-kits AC-3.2, AC-7.3; DEC-175(2), (3);
+// component-verification-runner invariant 1).
+func TestKitMissingLocalBindingGuidance(t *testing.T) {
+	e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}, Permissions: []verification.Permission{{Kind: "network", TargetBinding: "provider"}}}
+	f := newKitExecutionFixture(t, e)
+	options := ordinaryKitVerifyOptions(t, f, "no_manifest")
+	err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output)
+	var admission *kitAdmissionError
+	if err == nil || !errors.As(err, &admission) || !strings.Contains(err.Error(), "missing local kit_permissions binding for network binding provider") {
+		t.Fatalf("missing local binding was not an admission refusal: %v", err)
+	}
+	output := f.output.String()
+	for _, want := range []string{"no attempt ran", `outcome "operator_action_required"`, "operator-selected configuration outside the checkout", "recover verify order order"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("printed guidance lacks %q:\n%s", want, output)
+		}
+	}
+	for _, retired := range []string{"grant", "verification permissions"} {
+		if strings.Contains(strings.ToLower(output+err.Error()), retired) {
+			t.Fatalf("guidance names the retired %q:\n%s\n%v", retired, output, err)
+		}
+	}
+	if f.starts != 0 || f.uploads != 0 || f.outcome != "" {
+		t.Fatalf("missing local binding started work: starts=%d uploads=%d outcome=%q", f.starts, f.uploads, f.outcome)
+	}
+}
+
+// TestKitActionFreeRunNeedsNoLocalBinding runs an exercise that declares no
+// external target or credential from operator configuration that holds no
+// kit_permissions record, and requires that its start sends explicit empty
+// effective actions and no local action (DEC-175(3);
+// component-verification-runner invariant 1).
+func TestKitActionFreeRunNeedsNoLocalBinding(t *testing.T) {
 	e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
 	f := newKitExecutionFixture(t, e)
 	options := ordinaryKitVerifyOptions(t, f, "no_manifest")
-	f.snapshot.PermissionGrants = nil
-	err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output)
-	var admission *kitAdmissionError
-	if err == nil || !errors.As(err, &admission) {
-		t.Fatalf("missing grant was not an admission refusal: %v", err)
+	raw, err := os.ReadFile(options.configPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	remedy := kitMissingGrantRemedy("order", "context")
-	if !strings.Contains(err.Error(), remedy) {
-		t.Fatalf("inline refusal lacks the shared remedy:\n%v", err)
+	if strings.Contains(string(raw), "kit_permissions") && !strings.Contains(string(raw), "kit_permissions: []") {
+		t.Fatalf("fixture configuration holds a kit_permissions record:\n%s", raw)
 	}
-	if !strings.Contains(f.output.String(), "Missing grant: "+remedy) {
-		t.Fatalf("printed guidance lacks the shared remedy:\n%s", f.output.String())
+	if err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output); err != nil {
+		t.Fatal(err)
 	}
-	live := strings.Index(remedy, "while this claim is live")
-	inspect := strings.Index(remedy, "conveyor verification permissions inspect order` and grants the missing subject against context context")
-	sealed := strings.Index(remedy, "seals context context and releases the order")
-	recovery := strings.Index(remedy, "recovers verify order order")
-	successor := strings.Index(remedy, "grants against that new context")
-	if live != 0 || inspect < live || sealed < inspect || recovery < sealed || successor < recovery || !strings.Contains(remedy, "does not carry over") {
-		t.Fatalf("remedy phases are out of order: %s", remedy)
+	if f.starts != 1 || f.outcome != "succeeded" || len(f.started) != 1 {
+		t.Fatalf("action-free run: starts=%d outcome=%q", f.starts, f.outcome)
 	}
-	if f.starts != 0 || f.uploads != 0 || f.outcome != "" {
-		t.Fatalf("missing grant started work: starts=%d uploads=%d outcome=%q", f.starts, f.uploads, f.outcome)
+	if start := f.started[0]; start.EffectiveActions == nil || len(start.EffectiveActions) != 0 || len(start.LocalActions) != 0 {
+		t.Fatalf("action-free start = %+v", start)
 	}
 }
 
@@ -869,6 +895,9 @@ func TestKitMissingGrantGuidanceIsPhased(t *testing.T) {
 // (req-verification-kits REQ-7/AC-7.3; component-verification-runner).
 func TestKitPermissionsUntrustedSourceRefused(t *testing.T) {
 	e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
+	// A real record the exercise does not use. An untrusted source is refused
+	// even for an exercise that needs no local binding (DEC-175(3)).
+	untrustedRecord := config.KitPermissionGrant{Binding: "api", Actions: []verification.VerificationPermission{{Kind: "network", Binding: "api", Target: "https://api.test:443"}}}
 	refusedRun := func(t *testing.T, f *kitExecutionFixture, options kitVerifyOptions, want string) {
 		t.Helper()
 		err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output)
@@ -966,14 +995,14 @@ func TestKitPermissionsUntrustedSourceRefused(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newKitExecutionFixture(t, e)
-			options := tc.setup(t, f, ordinaryKitVerifyOptions(t, f, "no_manifest"))
+			options := tc.setup(t, f, ordinaryKitVerifyOptions(t, f, "no_manifest", untrustedRecord))
 			refusedRun(t, f, options, tc.want)
 		})
 	}
 	for _, source := range []string{"flag", "environment CONVEYOR_CONFIG", "user default"} {
 		t.Run("external "+source, func(t *testing.T) {
 			f := newKitExecutionFixture(t, e)
-			options := ordinaryKitVerifyOptions(t, f, "no_manifest")
+			options := ordinaryKitVerifyOptions(t, f, "no_manifest", untrustedRecord)
 			options.configSource = source
 			if err := verifyKits(t.Context(), f.v.rpc, f.v.root, "task", options, &f.output); err != nil {
 				t.Fatal(err)
@@ -986,7 +1015,8 @@ func TestKitPermissionsUntrustedSourceRefused(t *testing.T) {
 	t.Run("kit subject", func(t *testing.T) {
 		h := newToolchainHost(t)
 		f, subject := newToolchainKitFixture(t, h)
-		grantToolchainSubject(f, subject, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
+		toolchainSubject(f, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
+		f.v.config.KitPermissions = []config.KitPermissionGrant{{Server: f.v.rpc.client.base, Workspace: "demo", Repository: "repo", Binding: untrustedRecord.Binding, Actions: untrustedRecord.Actions}}
 		f.v.configSource, f.v.configRefusal = "flag", "is repository content inside the verified checkout"
 		err := f.v.run(t.Context(), subject, t.TempDir())
 		var admission *kitAdmissionError
@@ -1038,7 +1068,7 @@ func TestKitRPCSurfacesServerRefusal(t *testing.T) {
 		want     string
 	}{
 		{"json-rpc error", map[string]any{"jsonrpc": "2.0", "id": 1, "error": map[string]any{"code": -32602, "message": "invalid tool arguments"}}, "start_verification_attempt refused: invalid tool arguments"},
-		{"control characters", map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": "verification_grant_missing at grant_id:\nno grant\x1b[31m"}}}}, "start_verification_attempt refused: verification_grant_missing at grant_id: no grant [31m"},
+		{"control characters", map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": "verification_actions_uncovered at effective_actions:\nno binding\x1b[31m"}}}}, "start_verification_attempt refused: verification_actions_uncovered at effective_actions: no binding [31m"},
 		{"empty envelope", map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{}}, fallback},
 		{"empty refusal", map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": " "}}}}, fallback},
 		{"two items", map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": "a"}, {"type": "text", "text": "b"}}}}, fallback},
@@ -1082,5 +1112,25 @@ func TestKitRPCRedactsEchoedTokens(t *testing.T) {
 	rpc := kitRPC{client: &client{base: server.URL, token: "factory-secret-fixture", workspace: "demo"}, order: "order", session: "session", claimToken: "claim-secret-fixture"}
 	if err := rpc.call(t.Context(), "start_verification_attempt", map[string]any{}, nil); err == nil || strings.Contains(err.Error(), "claim-secret-fixture") || !strings.Contains(err.Error(), "refused: bad ") {
 		t.Fatalf("JSON-RPC echo: %v", err)
+	}
+}
+
+// TestRootCommandHasNoVerificationPermissions pins DEC-175(2): the CLI has no
+// verification command, so no inspect, grant, or revoke path exists, while
+// kit verify and order recover stay.
+func TestRootCommandHasNoVerificationPermissions(t *testing.T) {
+	root := newRootCmd()
+	if cmd, _, err := root.Find([]string{"verification", "permissions"}); err == nil && cmd != root {
+		t.Fatalf("root command still has %q", cmd.CommandPath())
+	}
+	for _, c := range root.Commands() {
+		if c.Name() == "verification" {
+			t.Fatal("root command still registers verification")
+		}
+	}
+	for _, path := range [][]string{{"kit", "verify"}, {"order", "recover"}} {
+		if cmd, _, err := root.Find(path); err != nil || cmd.Name() != path[1] {
+			t.Fatalf("root command lacks %v: %v", path, err)
+		}
 	}
 }

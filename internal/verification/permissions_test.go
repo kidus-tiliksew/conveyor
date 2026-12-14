@@ -8,30 +8,65 @@ import (
 	"testing"
 )
 
-func TestKitPermissionIntersection(t *testing.T) {
+// TestKitPermissionLocalCoverage proves that only actions needing a host-local
+// target require a local binding, and that a local binding covers an action
+// only on equal kind, binding, and target (DEC-175(3);
+// component-verification-runner invariants 1 and 3).
+func TestKitPermissionLocalCoverage(t *testing.T) {
 	root := t.TempDir()
-	a := VerificationPermission{Kind: "filesystem_write", Binding: "repo", Target: filepath.Join(root, "output")}
-	grant := VerificationPermission{Kind: a.Kind, Binding: a.Binding, Target: root}
+	write := VerificationPermission{Kind: "filesystem_write", Binding: "repo", Target: filepath.Join(root, "output")}
+	read := VerificationPermission{Kind: "filesystem_read", Binding: "repo", Target: filepath.Join(root, "input")}
+	ui := VerificationPermission{Kind: "operator_interaction", Binding: "repo"}
+	api := VerificationPermission{Kind: "network", Binding: "api", Target: "https://api.test:443"}
+	key := VerificationPermission{Kind: "credential", Binding: "key", Target: "API_KEY"}
+	use := VerificationPermission{Kind: "container_use", Binding: "db", Target: testDockerID}
+	db := VerificationPermission{Kind: "database", Binding: "db", Target: "postgres://127.0.0.1:5432"}
 	for _, tc := range []struct {
-		name              string
-		authorized, local []VerificationPermission
-		want              string
+		name             string
+		requested, local []VerificationPermission
+		want             string
 	}{
-		{"allowed", []VerificationPermission{grant}, []VerificationPermission{a}, ""},
-		{"server denied", []VerificationPermission{}, []VerificationPermission{grant}, "work-order authorization"},
-		{"local denied", []VerificationPermission{grant}, []VerificationPermission{}, "local grant"},
-		{"sibling denied", []VerificationPermission{{Kind: a.Kind, Binding: a.Binding, Target: root + "-other"}}, []VerificationPermission{grant}, "filesystem_write"},
-		{"binding denied", []VerificationPermission{{Kind: a.Kind, Binding: "other", Target: root}}, []VerificationPermission{grant}, "binding repo"},
+		{"no actions", []VerificationPermission{}, []VerificationPermission{}, ""},
+		{"kit-relative filesystem and interaction need no local record", []VerificationPermission{write, read, ui}, []VerificationPermission{}, ""},
+		{"external kinds covered", []VerificationPermission{api, key, use, db}, []VerificationPermission{db, use, key, api}, ""},
+		{"extra local records are ignored", []VerificationPermission{write}, []VerificationPermission{api}, ""},
+		{"network missing", []VerificationPermission{api}, []VerificationPermission{}, "local binding for network binding api"},
+		{"credential missing", []VerificationPermission{key}, []VerificationPermission{api}, "local binding for credential binding key"},
+		{"container_use missing", []VerificationPermission{use, db}, []VerificationPermission{db}, "local binding for container_use"},
+		{"database missing", []VerificationPermission{use, db}, []VerificationPermission{use}, "local binding for database"},
+		{"other origin", []VerificationPermission{api}, []VerificationPermission{{Kind: "network", Binding: "api", Target: "https://other.test"}}, "network"},
+		{"other binding", []VerificationPermission{key}, []VerificationPermission{{Kind: "credential", Binding: "other", Target: "API_KEY"}}, "credential"},
+		{"other handle", []VerificationPermission{key}, []VerificationPermission{{Kind: "credential", Binding: "key", Target: "OTHER"}}, "credential"},
+		{"nil requested list", nil, []VerificationPermission{}, "explicit bounded list"},
+		{"nil local list", []VerificationPermission{}, nil, "explicit bounded list"},
+		{"unknown kind", []VerificationPermission{{Kind: "shell", Binding: "repo"}}, []VerificationPermission{}, "unknown action"},
+		{"malformed local record", []VerificationPermission{write}, []VerificationPermission{{Kind: "network", Binding: "api", Target: "https://*.test"}}, "HTTP origin"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := RequireVerificationPermissions([]VerificationPermission{a}, tc.authorized, tc.local)
-			if tc.want == "" && err != nil {
-				t.Fatal(err)
+			got, err := RequireVerificationPermissions(tc.requested, tc.local)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got == nil || len(got) != len(tc.requested) {
+					t.Fatalf("effective = %#v, want the %d requested actions", got, len(tc.requested))
+				}
+				return
 			}
-			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
-				t.Fatalf("got %v", err)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
 			}
 		})
+	}
+	for _, kind := range []string{"network", "container_use", "database", "credential"} {
+		if !VerificationLocalBindingKind(kind) {
+			t.Fatalf("%s needs a local binding", kind)
+		}
+	}
+	for _, kind := range []string{"filesystem_read", "filesystem_write", "operator_interaction", ""} {
+		if VerificationLocalBindingKind(kind) {
+			t.Fatalf("%q needs no local binding", kind)
+		}
 	}
 }
 
@@ -202,7 +237,7 @@ func TestKitPermissionBoundTargetsContain(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("covered = %v, want %v", got, tc.want)
 			}
-			_, err := RequireVerificationPermissions([]VerificationPermission{tc.action}, grants, grants)
+			_, err := RequireVerificationPermissions([]VerificationPermission{tc.action}, grants)
 			if (err == nil) != tc.want {
 				t.Fatalf("require err = %v, want covered %v", err, tc.want)
 			}

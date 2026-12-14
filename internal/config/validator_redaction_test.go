@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 // Fake misplaced values. A secret stays the same text in every form, so each
@@ -353,9 +355,12 @@ func TestOtherConfigurationRefusalsHoldNoDocumentValue(t *testing.T) {
 		}
 	})
 
-	t.Run("kit_permissions missing grant", func(t *testing.T) {
-		_, err := (&Config{}).KitActions("https://"+misplacedSegment+".test", misplacedSegment, misplacedSegment)
-		if problem := redactionProblem(err, "missing local kit_permissions grant"); problem != "" {
+	t.Run("kit_permissions invalid record", func(t *testing.T) {
+		// No matching record is an empty list, so the refusal under test is an
+		// invalid record whose fields hold the misplaced value (DEC-175(3)).
+		c := &Config{KitPermissions: []KitPermissionGrant{{Server: "https://factory.test", Workspace: misplacedSegment, Repository: misplacedSegment, Binding: "api", Actions: []verification.VerificationPermission{{Kind: "network", Binding: "api", Target: "https://" + misplacedSegment + ".test/path"}}}}}
+		_, err := c.KitActions("https://factory.test", misplacedSegment, misplacedSegment)
+		if problem := redactionProblem(err, "kit_permissions", "HTTP origin"); problem != "" {
 			t.Error(problem)
 		}
 	})

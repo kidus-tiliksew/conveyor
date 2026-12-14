@@ -20,9 +20,10 @@ import (
 // the unconditional checks of component-verification-runner invariants 17
 // and 26.
 
-// newFixedPointFixture is a polling fixture with an ordinary script subject,
-// its unrevoked grant, and operator kit_permissions, primed by one periodic
-// check so the last successful renewal and context read are recent.
+// newFixedPointFixture is a polling fixture with an ordinary script subject
+// and operator-selected configuration with no kit_permissions record, which
+// an action-free subject needs no more of (DEC-175(3)). One periodic check
+// primes it, so the last successful renewal and context read are recent.
 func newFixedPointFixture(t *testing.T, script string) (*pollingFixture, store.VerificationSubjectContract) {
 	t.Helper()
 	p := newPollingFixture(t)
@@ -30,11 +31,9 @@ func newFixedPointFixture(t *testing.T, script string) (*pollingFixture, store.V
 	p.snapshot.Obligations[0].Contract = e
 	subject := store.VerificationSubjectContract{Subject: p.snapshot.Attempts[0].Subject, Contract: e}
 	p.snapshot.Attempts, p.v.snapshot.Attempts = nil, nil
-	p.snapshot.PermissionGrants = []store.VerificationPermissionGrant{{ID: "grant", Subject: subject.Subject, Actions: []core.VerificationPermission{}}}
-	p.v.snapshot.PermissionGrants = p.snapshot.PermissionGrants
-	p.v.config = &config.Config{KitPermissions: []config.KitPermissionGrant{{Server: p.v.rpc.client.base, Workspace: "demo", Repository: "repo", Binding: "repo", Actions: []verification.VerificationPermission{}}}}
+	p.v.config = &config.Config{}
 	p.v.configPath = "/operator/conveyor.yaml"
-	if err := p.v.live(t.Context(), "grant"); err != nil {
+	if err := p.v.live(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	p.resetRPCs()
@@ -129,14 +128,14 @@ func TestKitRunnerFixedPointsRenewAndRereadUnderLongLease(t *testing.T) {
 // TestKitRunnerObservationOutcomeRenewsAndRereads proves the observation
 // path renews and rereads before its outcome under a long lease.
 func TestKitRunnerObservationOutcomeRenewsAndRereads(t *testing.T) {
-	p, _ := newFixedPointFixture(t, "exit 0")
+	p, subject := newFixedPointFixture(t, "exit 0")
 	e := verification.Exercise{ID: "check", Kind: "observation", TimeoutSeconds: 30, EvidenceOutputs: []verification.EvidenceOutput{{Type: "state_observation", MinimumItems: 1}}}
 	p.snapshot.Obligations[0].Contract = e
-	p.snapshot.Attempts = []store.VerificationAttempt{{ID: "run", ContextID: "context", Subject: p.snapshot.PermissionGrants[0].Subject, State: "running", GrantID: "grant"}}
-	p.snapshot.Evidence = append(p.snapshot.Evidence, store.VerificationEvidenceRecord{Envelope: core.VerificationEvidence{Type: "state_observation", RunID: "run", Subject: p.snapshot.PermissionGrants[0].Subject}})
+	p.snapshot.Attempts = []store.VerificationAttempt{{ID: "run", ContextID: "context", Subject: subject.Subject, State: "running"}}
+	p.snapshot.Evidence = append(p.snapshot.Evidence, store.VerificationEvidenceRecord{Envelope: core.VerificationEvidence{Type: "state_observation", RunID: "run", Subject: subject.Subject}})
 	// The next periodic context read is due, the next renewal is not.
 	p.advance(kitContextPollMax)
-	if err := p.v.observe(t.Context(), e, "run", "grant"); err != nil {
+	if err := p.v.observe(t.Context(), e, "run"); err != nil {
 		t.Fatal(err)
 	}
 	if p.outcome != "succeeded" {
@@ -154,7 +153,7 @@ func TestKitRunnerObservationOutcomeRenewsAndRereads(t *testing.T) {
 func TestKitRunnerBlockedOutcomeRenewsAndRereads(t *testing.T) {
 	p, _ := newFixedPointFixture(t, "exit 0")
 	dir := t.TempDir()
-	err := p.v.prelaunchBlocked(t.Context(), dir, "run", "grant", "exercise executable is unavailable")
+	err := p.v.prelaunchBlocked(t.Context(), dir, "run", "exercise executable is unavailable")
 	if err == nil || p.outcome != "blocked" {
 		t.Fatalf("blocked outcome %q err %v, want a reported blocked outcome", p.outcome, err)
 	}
@@ -162,7 +161,7 @@ func TestKitRunnerBlockedOutcomeRenewsAndRereads(t *testing.T) {
 }
 
 // TestKitRunnerFixedPointRefusalStopsStartAndOutcome proves a refused
-// fixed-point renewal or a revocation that only the forced reread can see
+// fixed-point renewal or a context refusal that only the forced reread can see
 // starts nothing and reports nothing, on every outcome path.
 func TestKitRunnerFixedPointRefusalStopsStartAndOutcome(t *testing.T) {
 	t.Run("renewal refused before start", func(t *testing.T) {
@@ -175,18 +174,18 @@ func TestKitRunnerFixedPointRefusalStopsStartAndOutcome(t *testing.T) {
 			t.Fatalf("refused renewal: starts %d outcome %q rpcs %v", p.starts, p.outcome, rpcs)
 		}
 	})
-	t.Run("grant revoked before start", func(t *testing.T) {
+	t.Run("context read refused before start", func(t *testing.T) {
 		p, subject := newFixedPointFixture(t, "exit 0")
-		// Only the server knows the revocation; the runner's own snapshot
-		// still holds the grant, and no periodic read is due.
+		// Only the forced reread can see the refusal: no periodic read is
+		// due, and the renewal still succeeds.
 		p.kitExecutionFixture.mu.Lock()
-		p.snapshot.PermissionRevocations = []store.VerificationPermissionRevocation{{GrantID: "grant"}}
+		p.contextFails = true
 		p.kitExecutionFixture.mu.Unlock()
-		if err := p.v.run(t.Context(), subject, t.TempDir()); err == nil || !strings.Contains(err.Error(), "revoked") {
-			t.Fatalf("revoked grant: %v", err)
+		if err := p.v.run(t.Context(), subject, t.TempDir()); err == nil {
+			t.Fatal("the run started after a refused context read")
 		}
-		if p.starts != 0 || p.outcome != "" {
-			t.Fatalf("revoked grant: starts %d outcome %q", p.starts, p.outcome)
+		if rpcs := p.rpcLog(); p.starts != 0 || slices.Contains(rpcs, "start_verification_attempt") || p.outcome != "" {
+			t.Fatalf("refused context read: starts %d outcome %q rpcs %v", p.starts, p.outcome, rpcs)
 		}
 	})
 	t.Run("renewal refused before the execution outcome", func(t *testing.T) {
@@ -205,15 +204,15 @@ func TestKitRunnerFixedPointRefusalStopsStartAndOutcome(t *testing.T) {
 		}
 	})
 	t.Run("renewal refused before the observation outcome", func(t *testing.T) {
-		p, _ := newFixedPointFixture(t, "exit 0")
+		p, subject := newFixedPointFixture(t, "exit 0")
 		e := verification.Exercise{ID: "check", Kind: "observation", TimeoutSeconds: 30, EvidenceOutputs: []verification.EvidenceOutput{{Type: "state_observation", MinimumItems: 1}}}
 		p.snapshot.Obligations[0].Contract = e
-		p.snapshot.Attempts = []store.VerificationAttempt{{ID: "run", ContextID: "context", Subject: p.snapshot.PermissionGrants[0].Subject, State: "running", GrantID: "grant"}}
-		p.snapshot.Evidence = append(p.snapshot.Evidence, store.VerificationEvidenceRecord{Envelope: core.VerificationEvidence{Type: "state_observation", RunID: "run", Subject: p.snapshot.PermissionGrants[0].Subject}})
+		p.snapshot.Attempts = []store.VerificationAttempt{{ID: "run", ContextID: "context", Subject: subject.Subject, State: "running"}}
+		p.snapshot.Evidence = append(p.snapshot.Evidence, store.VerificationEvidenceRecord{Envelope: core.VerificationEvidence{Type: "state_observation", RunID: "run", Subject: subject.Subject}})
 		// The next periodic context read is due, the next renewal is not.
 		p.advance(kitContextPollMax)
 		p.refuseRenewAfter = p.renewCalls
-		if err := p.v.observe(t.Context(), e, "run", "grant"); err == nil {
+		if err := p.v.observe(t.Context(), e, "run"); err == nil {
 			t.Fatal("the observation reported after a refused renewal")
 		}
 		if rpcs := p.rpcLog(); p.outcome != "" || slices.Contains(rpcs, "report_verification_outcome") {
@@ -224,7 +223,7 @@ func TestKitRunnerFixedPointRefusalStopsStartAndOutcome(t *testing.T) {
 		p, _ := newFixedPointFixture(t, "exit 0")
 		p.refuseRenewAfter = p.renewCalls
 		dir := t.TempDir()
-		err := p.v.prelaunchBlocked(t.Context(), dir, "run", "grant", "exercise executable is unavailable")
+		err := p.v.prelaunchBlocked(t.Context(), dir, "run", "exercise executable is unavailable")
 		if err == nil || !strings.Contains(err.Error(), "outcome not reported") {
 			t.Fatalf("refused blocked renewal: %v", err)
 		}
@@ -298,7 +297,7 @@ func TestKitForcedRereadUsesTheRenewedLease(t *testing.T) {
 	p.v.order.LeaseExpiresAt = short
 	p.v.mu.Unlock()
 	p.onContext = func(int) { time.Sleep(600 * time.Millisecond) }
-	if err := p.v.liveForced(t.Context(), "grant"); err != nil {
+	if err := p.v.liveForced(t.Context()); err != nil {
 		t.Fatalf("forced check failed under the renewed lease: %v", err)
 	}
 	if rpcs := p.rpcLog(); len(rpcs) != 2 || rpcs[0] != "renew_work_order" || rpcs[1] != "get_verification_context" {
@@ -317,7 +316,7 @@ func TestKitForcedRereadUsesTheRenewedLease(t *testing.T) {
 func TestKitRunnerStartFailureRenewsAndRereadsBeforeBlockedReport(t *testing.T) {
 	for _, refused := range []bool{false, true} {
 		t.Run(map[bool]string{false: "reported", true: "refused"}[refused], func(t *testing.T) {
-			p, _ := newFixedPointFixture(t, "exit 0")
+			p, subject := newFixedPointFixture(t, "exit 0")
 			// An executable file the kernel cannot run: no ELF header and no
 			// interpreter line.
 			tool := filepath.Join(t.TempDir(), "not-a-program")
@@ -329,7 +328,7 @@ func TestKitRunnerStartFailureRenewsAndRereadsBeforeBlockedReport(t *testing.T) 
 				p.refuseRenewAfter = p.renewCalls
 			}
 			environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "fixture", Deployment: "unknown", Attributes: map[string]string{}}
-			err := p.v.launch(t.Context(), e, p.v.root, t.TempDir(), "run", "grant", p.snapshot.PermissionGrants[0].Subject, environment, nil)
+			err := p.v.launch(t.Context(), e, p.v.root, t.TempDir(), "run", subject.Subject, environment, nil)
 			if err == nil || !strings.Contains(err.Error(), "could not start") {
 				t.Fatalf("start failure: %v", err)
 			}

@@ -143,7 +143,7 @@ func (u *kitEvidenceUploader) drain() error {
 // claim loss, expiry or revocation cancels the run; a transient call failure
 // does not, and the cached lease bound still applies on the next tick
 // (component-verification-runner).
-func (v *kitVerifier) monitor(ctx context.Context, grantID string, cancelRun context.CancelFunc) {
+func (v *kitVerifier) monitor(ctx context.Context, cancelRun context.CancelFunc) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -158,7 +158,7 @@ func (v *kitVerifier) monitor(ctx context.Context, grantID string, cancelRun con
 			}
 			return
 		}
-		if err := v.live(ctx, grantID); err != nil {
+		if err := v.live(ctx); err != nil {
 			if ctx.Err() != nil {
 				return
 			}

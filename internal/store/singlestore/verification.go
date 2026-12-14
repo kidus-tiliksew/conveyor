@@ -235,15 +235,6 @@ func (s *Store) applyVerification(ctx context.Context, lease taskops.TaskLease, 
 		if err != nil {
 			return err
 		}
-		if store.VerificationPermissionCommand(c) {
-			tr, e := getTaskRow(ctx, tx, c.Access.TaskID)
-			if e != nil {
-				return e
-			}
-			if e = store.BindVerificationPermissionOrder(ctx, &c, tr, order, time.Now().UTC()); e != nil {
-				return e
-			}
-		}
 		if err = store.VerifyVerificationAuthority(c, authority, order); err != nil {
 			return err
 		}

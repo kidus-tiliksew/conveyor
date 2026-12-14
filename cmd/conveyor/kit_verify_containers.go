@@ -66,7 +66,7 @@ func kitInspectBoundContainers(ctx context.Context, subject string, toolchain ki
 
 // kitInspectBoundContainer returns the failed check and its remedy, or "".
 func kitInspectBoundContainer(ctx context.Context, toolchain kitToolchain, docker *kitResolvedTool, endpoint, attemptRoot string, c kitBoundContainer) (string, string) {
-	const replaced = "start the container, or grant the ID of the container that replaced it"
+	const replaced = "start the container, or set the container_use target in the operator-selected local kit_permissions outside the checkout to the full ID of the container that replaced it"
 	if docker == nil {
 		return "docker is missing", "add docker to the subject's toolchain search path"
 	}
