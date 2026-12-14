@@ -89,7 +89,7 @@ func newRetryAuthorizationStore(t *testing.T, head string, gated, safe []verific
 	// The first context ends one attempt of every subject.
 	s.prepare(t, head, "first")
 	for i, subject := range s.subjects(t) {
-		start := store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: fmt.Sprintf("first-%d", i), Attempt: &store.VerificationAttempt{Subject: subject, GrantID: s.grant(t, subject), EffectiveActions: []core.VerificationPermission{}, SafeInputs: map[string]json.RawMessage{}, Environment: core.VerificationEnvironment{Target: "repo", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}}
+		start := store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: fmt.Sprintf("first-%d", i), Attempt: &store.VerificationAttempt{Subject: subject, EffectiveActions: []core.VerificationPermission{}, SafeInputs: map[string]json.RawMessage{}, Environment: core.VerificationEnvironment{Target: "repo", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}}
 		r := s.apply(t, start)
 		if slices.Contains(s.gated, subject.ObligationID) {
 			s.oldRuns[subject.ObligationID] = r.ID
@@ -119,9 +119,6 @@ func newRetryAuthorizationStore(t *testing.T, head string, gated, safe []verific
 	}
 	s.claim(t, ctx, order.ID, "successor", "successor-token", order.ServedRequirementSnapshot)
 	s.prepare(t, head, "successor")
-	for _, subject := range s.subjects(t) {
-		s.grant(t, subject)
-	}
 	for _, id := range s.gated {
 		if a := s.recovered(t, id); a.Successor != nil {
 			t.Fatalf("recovery authorization of %s already consumed: %+v", id, a.Successor)
@@ -196,19 +193,6 @@ func (s *retryAuthorizationStore) coverage(t *testing.T) store.VerificationCover
 		c.ObligationIDs = append(c.ObligationIDs, subject.ObligationID)
 	}
 	return c
-}
-
-// grant opens an operator permission grant for subject in the current
-// context and returns its ID.
-func (s *retryAuthorizationStore) grant(t *testing.T, subject core.VerificationSubject) string {
-	t.Helper()
-	key := "grant-" + s.contextID + "-" + subject.ObligationID
-	request := store.VerificationPermissionRequest{ContextID: s.contextID, RequestKey: key, Subject: subject, Actions: []core.VerificationPermission{}}
-	r, err := s.b.ApplyVerification(s.operator, store.VerificationCommand{Access: store.VerificationAccess{UserID: s.ownerID, TaskID: s.access.TaskID, WorkOrderID: s.access.WorkOrderID}, Kind: store.VerificationGrantPermissions, ContextID: s.contextID, Key: key, Permissions: &request})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return r.ID
 }
 
 // recovered returns the one authorization on the recovered attempt of the
@@ -299,7 +283,7 @@ func serveRealStarts(t *testing.T, s *retryAuthorizationStore, f *kitExecutionFi
 			start.receipt = result.(store.VerificationReceipt)
 			text = string(core.JSONPayload(result))
 			f.mu.Lock()
-			f.snapshot.Attempts = append(f.snapshot.Attempts, store.VerificationAttempt{ID: start.receipt.ID, ContextID: request.ContextID, StartKey: request.StartKey, Subject: request.Subject, GrantID: request.GrantID, State: "running"})
+			f.snapshot.Attempts = append(f.snapshot.Attempts, store.VerificationAttempt{ID: start.receipt.ID, ContextID: request.ContextID, StartKey: request.StartKey, Subject: request.Subject, State: "running"})
 			f.mu.Unlock()
 		}
 		mu.Lock()
@@ -348,7 +332,9 @@ func TestKitVerifyStartsEverySubjectAfterOneRecovery(t *testing.T) {
 	rpc := kitRPC{client: &client{base: proxy, token: "factory-secret-fixture", workspace: "demo"}, order: s.order.ID, session: s.order.SessionID, claimToken: s.token}
 
 	dir := t.TempDir()
-	cfg := config.Config{KitPermissions: []config.KitPermissionGrant{{Server: proxy, Workspace: "demo", Repository: "repo", Binding: "repo", Actions: []verification.VerificationPermission{}}}}
+	// The subjects need no local binding, so the operator configuration
+	// holds no kit_permissions record (DEC-175(3)).
+	cfg := config.Config{}
 	data, err := yaml.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)

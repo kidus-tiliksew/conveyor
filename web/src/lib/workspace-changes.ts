@@ -2,6 +2,7 @@ import type { Query, QueryClient, QueryKey } from '@tanstack/react-query'
 import { nextActionsQueryKey } from '../components/inbox/use-next-actions'
 import { feedbackReportsQueryKey } from '../components/reports/query-keys'
 import { workspaceChangeStreamURL } from './api'
+import { forumStreamResources } from './forum'
 
 // Waits before reopening the stream, indexed by consecutive connections that
 // ended before `ready`; the last entry caps the delay at 30 seconds.
@@ -19,6 +20,9 @@ export type WorkspaceChangeRefreshOptions = {
   // Whether a crates route is open; crate reads refresh only there
   // (component-crates invariant 18).
   cratesActive?: () => boolean
+  // Whether a Forum route is open; Forum reads refresh only there
+  // (component-web-dashboard invariants 14 to 17; component-forum invariant 15).
+  forumActive?: () => boolean
 }
 
 type Batch = { connected: boolean; allTasks: boolean; taskIds: Set<string> }
@@ -109,6 +113,12 @@ export function startWorkspaceChangeRefresh(
     if (options.blueprintsActive()) refreshQueries(['blueprints', workspace])
     // A member task's change moves the crate's counts, rows, and activity.
     if (options.cratesActive?.()) refreshQueries(['crates', workspace])
+    // Every Forum write raises a workspace notice. Only the sub-forum rail,
+    // the thread list, and the open thread read again; the mention rosters
+    // and the subscription read do not, and caller identity never does.
+    if (options.forumActive?.()) {
+      refreshQueries(['forum', workspace], (query) => forumStreamResources.has(String(query.queryKey[3])))
+    }
     // `['task', workspace]` is the prefix of every taskDetailQueryKey entry.
     if (connected || allTasks) {
       refreshQueries(['task', workspace])

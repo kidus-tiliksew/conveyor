@@ -682,10 +682,6 @@ func (s *Server) Handler() http.Handler {
 	// requireMCPAuth, which admits a personal access token only
 	// (component-mcp-protocol v48 invariant 4).
 	r.With(s.requireMCPEndpointAuth).HandleFunc("/mcp", s.handleMCP)
-	r.With(compressAPIJSON, s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace), s.requireMutationCapability(core.CapabilityOperateGates)).Post("/v1/work-orders/{id}/verification/permissions", s.grantVerificationPermissions)
-	// The operator grant projection is user-only and registered before the
-	// generic MCP-authenticated operation routes (component-verification-runner).
-	r.With(compressAPIJSON, s.requireWorkspaceAuth, s.resolveWorkspaceContext, s.requireWorkspaceCapability(core.CapabilityViewWorkspace), s.requireWorkspaceCapability(core.CapabilityOperateGates)).Get("/v1/work-orders/{id}/verification/permissions", s.getVerificationPermissions)
 	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/verification/{operation}", s.verificationOrder)
 	r.With(compressAPIJSON, s.requireMCPAuth).Get("/v1/work-orders/{id}/verification/{operation}", s.verificationOrder)
 	r.With(compressAPIJSON, s.requireMCPAuth).Get("/v1/work-orders/{id}/pull-request-template", s.getSubmissionTemplate)

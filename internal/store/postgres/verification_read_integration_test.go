@@ -73,8 +73,8 @@ func newVerificationReadFixture(t *testing.T) *verificationReadFixture {
 	if _, err := s.BootstrapWorkspaceConfig(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	// The owner matches the shared conformance identity, because
-	// storetest.GrantVerificationFixture bootstraps that same identity.
+	// The owner matches the shared conformance identity that the storetest
+	// helpers bootstrap.
 	if _, err := s.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Conformance", Email: "owner@example.test", DisplayName: "Owner"}, "conformance-bootstrap"); err != nil {
 		t.Fatal(err)
 	}
@@ -122,9 +122,8 @@ func newVerificationReadFixture(t *testing.T) *verificationReadFixture {
 	obligation := store.VerificationObligation{ID: "ordinary", Description: "Observe the test state", Sources: []store.VerificationCitation{{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}}, Contract: verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "safe_to_replay", SafetyBasis: "read-only observation"}}
 	digest := f.apply(t, store.VerificationCommand{Kind: store.VerificationRegisterObligation, Obligation: &obligation}).Digest
 	f.subject = core.VerificationSubject{Kind: "ordinary", ObligationID: "ordinary", ContractDigest: digest}
-	grant := storetest.GrantVerificationFixture(t, s, ctx, id, order.ID, f.contextID, "grant-start", f.subject, nil)
 	coverage := store.VerificationCoverage{ObligationIDs: []string{"ordinary"}, Justification: "Assessment of pinned fixture source.", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}, Disposition: "covered", Explanation: "The registered fixture check covers this source.", Subjects: []core.VerificationSubject{f.subject}}}}
-	f.runID = f.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "start-1", Coverage: &coverage, Attempt: &store.VerificationAttempt{Subject: f.subject, GrantID: grant, EffectiveActions: []core.VerificationPermission{}, SafeInputs: map[string]json.RawMessage{}, Environment: verificationReadEnvironment()}}).ID
+	f.runID = f.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "start-1", Coverage: &coverage, Attempt: &store.VerificationAttempt{Subject: f.subject, EffectiveActions: []core.VerificationPermission{}, SafeInputs: map[string]json.RawMessage{}, Environment: verificationReadEnvironment()}}).ID
 	f.evidenceID = f.writeEvidence(t, "read-plain", nil)
 	f.artifact = []byte("read lock artifact")
 	f.artifactID = fmt.Sprintf("%x", sha256.Sum256(f.artifact))

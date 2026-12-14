@@ -330,26 +330,23 @@ func buildKitEnginesChild(t *testing.T) string {
 	return dir
 }
 
-// grant gives the subject the server grant and local kit_permissions for the
-// engine container and database target.
-func (h kitEnginesHost) grant(f *kitExecutionFixture, subject store.VerificationSubjectContract, container, port string) {
+// bind gives the subject local kit_permissions for the engine container and
+// database target. The live verify claim is the server authority, so no
+// server grant exists (DEC-175(2), (3)).
+func (h kitEnginesHost) bind(f *kitExecutionFixture, container, port string) {
 	target := fmt.Sprintf("%s://127.0.0.1:%s", h.spec.scheme, port)
 	actions := []verification.VerificationPermission{{Kind: "container_use", Binding: "engine", Target: "docker-id:" + container}, {Kind: "database", Binding: "engine", Target: target}}
 	base := f.v.rpc.client.base
 	local := []config.KitPermissionGrant{{Server: base, Workspace: "demo", Repository: "repo", Binding: "engine", Actions: actions}}
-	granted := slices.Clone(actions)
 	if h.engine == "singlestore" {
 		credential := verification.VerificationPermission{Kind: "credential", Binding: "singlestore-root", Target: kitEnginesPassword}
 		local = append(local, config.KitPermissionGrant{Server: base, Workspace: "demo", Repository: "repo", Binding: "singlestore-root", Actions: []verification.VerificationPermission{credential}})
-		granted = append(granted, credential)
 	}
 	record := config.VerificationToolchain{Server: base, Workspace: "demo", Repository: "repo", SearchPaths: h.searchPaths()}
 	if h.endpoint != "" {
 		record.Settings = map[string]string{"DOCKER_HOST": h.endpoint}
 	}
 	f.snapshot.Attempts, f.v.snapshot.Attempts = nil, nil
-	f.snapshot.PermissionGrants = []store.VerificationPermissionGrant{{ID: "grant", Subject: subject.Subject, Actions: granted}}
-	f.v.snapshot.PermissionGrants = f.snapshot.PermissionGrants
 	f.v.config = &config.Config{KitPermissions: local, VerificationToolchains: []config.VerificationToolchain{record}}
 	f.v.configPath = "/operator/conveyor.yaml"
 }
@@ -368,7 +365,7 @@ func (h kitEnginesHost) run(t *testing.T, container, port string, failure bool) 
 	f, subjects := newKitEnginesFixture(t)
 	f.uniqueRuns = true
 	subject := subjects[h.engine]
-	h.grant(f, subject, container, port)
+	h.bind(f, container, port)
 	if failure {
 		f.v.inputs = map[string]map[string]json.RawMessage{core.VerificationOperationSubject(subject.Subject): {"failure": json.RawMessage(`"second_statement"`)}}
 	}

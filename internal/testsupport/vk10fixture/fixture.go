@@ -495,18 +495,12 @@ func (f *fixture) prepareRunner() (string, string, string) {
 		}
 		f.coverage.Sources = append(f.coverage.Sources, store.VerificationCoverageSource{Source: store.VerificationCoverageReference{DocumentID: p.DocumentID, Version: p.Version, SectionID: section}, Disposition: "covered", Explanation: "Inspect current fixture API observations.", Subjects: all})
 	}
+	// The live verify claim is the server authority, so no grant precedes
+	// the run. The local kit_permissions record supplies only the fixture's
+	// network target; the UI's operator interaction needs no local record
+	// (DEC-175(2), (3)).
 	network := core.VerificationPermission{Kind: "network", Binding: "fixture", Target: f.provider.URL}
-	interaction := core.VerificationPermission{Kind: "operator_interaction", Binding: "conveyor"}
 	for _, s := range all {
-		actions := []core.VerificationPermission{network}
-		if s.KitID == "vk10-loopback-ui" {
-			actions = append(actions, interaction)
-		}
-		key := s.KitID
-		if key == "" {
-			key = s.ObligationID
-		}
-		must(t, f.rest("POST", "/v1/work-orders/"+f.order.ID+"/verification/permissions?workspace_id="+f.ws, store.VerificationPermissionRequest{ContextID: vc.ID, RequestKey: "grant-" + key, Subject: s, Actions: actions}, nil))
 		inputs[core.VerificationOperationSubject(s)] = map[string]string{"context": vc.ID}
 	}
 	f.refresh()
@@ -514,8 +508,8 @@ func (f *fixture) prepareRunner() (string, string, string) {
 	coveragePath, inputsPath, configPath := filepath.Join(dir, "coverage.json"), filepath.Join(dir, "inputs.json"), filepath.Join(dir, "config.yaml")
 	write(t, coveragePath, core.JSONPayload(f.coverage))
 	write(t, inputsPath, core.JSONPayload(inputs))
-	grants := []config.KitPermissionGrant{{Server: f.api.URL, Workspace: f.ws, Repository: "conveyor", Binding: "fixture", Actions: []verification.VerificationPermission{network}}, {Server: f.api.URL, Workspace: f.ws, Repository: "conveyor", Binding: "conveyor", Actions: []verification.VerificationPermission{interaction}}}
-	write(t, configPath, core.JSONPayload(map[string]any{"kit_permissions": grants}))
+	bindings := []config.KitPermissionGrant{{Server: f.api.URL, Workspace: f.ws, Repository: "conveyor", Binding: "fixture", Actions: []verification.VerificationPermission{network}}}
+	write(t, configPath, core.JSONPayload(map[string]any{"kit_permissions": bindings}))
 	_, err := config.LoadClient(configPath, nil)
 	must(t, err)
 	return coveragePath, inputsPath, configPath

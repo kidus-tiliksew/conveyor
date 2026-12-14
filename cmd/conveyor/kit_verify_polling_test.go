@@ -61,13 +61,13 @@ func (p *pollingFixture) calls() (renew, context int) {
 func TestKitLivePollingKeepsServerCallRateBounded(t *testing.T) {
 	p := newPollingFixture(t)
 	ctx := t.Context()
-	if err := p.v.live(ctx, "grant"); err != nil {
+	if err := p.v.live(ctx); err != nil {
 		t.Fatal(err)
 	}
 	const seconds = 600
 	for range seconds {
 		p.advance(time.Second)
-		if err := p.v.live(ctx, "grant"); err != nil {
+		if err := p.v.live(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -98,7 +98,7 @@ func TestKitLiveContextBackoffResetsOnChange(t *testing.T) {
 	check := func(advance time.Duration, want int) {
 		t.Helper()
 		p.advance(advance)
-		if err := p.v.live(ctx, "grant"); err != nil {
+		if err := p.v.live(ctx); err != nil {
 			t.Fatal(err)
 		}
 		_, got := p.calls()
@@ -126,7 +126,7 @@ func TestKitLiveContextBackoffResetsOnChange(t *testing.T) {
 func TestKitLiveNoticesLostClaimWithinOneContextInterval(t *testing.T) {
 	p := newPollingFixture(t)
 	ctx := t.Context()
-	if err := p.v.live(ctx, "grant"); err != nil {
+	if err := p.v.live(ctx); err != nil {
 		t.Fatal(err)
 	}
 	p.kitExecutionFixture.mu.Lock()
@@ -136,7 +136,7 @@ func TestKitLiveNoticesLostClaimWithinOneContextInterval(t *testing.T) {
 	detected := time.Duration(-1)
 	for range int(kitContextPollMax/time.Second) + 1 {
 		p.advance(time.Second)
-		if err := p.v.live(ctx, "grant"); err != nil {
+		if err := p.v.live(ctx); err != nil {
 			detected = p.now().Sub(start)
 			break
 		}
@@ -152,7 +152,7 @@ func TestKitLiveNoticesLostClaimWithinOneContextInterval(t *testing.T) {
 func TestKitLiveNoticesExpiredLeaseWithoutAServerCall(t *testing.T) {
 	p := newPollingFixture(t)
 	ctx := t.Context()
-	if err := p.v.live(ctx, "grant"); err != nil {
+	if err := p.v.live(ctx); err != nil {
 		t.Fatal(err)
 	}
 	renew, contexts := p.calls()
@@ -162,7 +162,7 @@ func TestKitLiveNoticesExpiredLeaseWithoutAServerCall(t *testing.T) {
 	p.v.mu.Lock()
 	p.v.order.LeaseExpiresAt = time.Now().Add(-time.Second)
 	p.v.mu.Unlock()
-	if err := p.v.live(ctx, "grant"); err == nil {
+	if err := p.v.live(ctx); err == nil {
 		t.Fatal("live accepted an expired lease")
 	}
 	afterRenew, afterContexts := p.calls()
@@ -179,7 +179,7 @@ func TestKitObservationAcceptsEvidenceAtDeadline(t *testing.T) {
 			f.snapshot.Evidence = append(f.snapshot.Evidence, store.VerificationEvidenceRecord{Envelope: core.VerificationEvidence{Type: "state_observation", RunID: "run", Subject: f.snapshot.Attempts[0].Subject}})
 		}
 	}
-	if err := f.v.observe(t.Context(), e, "run", "grant"); err != nil {
+	if err := f.v.observe(t.Context(), e, "run"); err != nil {
 		t.Fatal(err)
 	}
 	if f.outcome != "succeeded" {
@@ -211,7 +211,7 @@ func TestKitObservationPollingKeepsProgressAndCallsBounded(t *testing.T) {
 		}
 		return nil
 	}
-	if err := p.v.observe(t.Context(), e, "run", "grant"); err != nil {
+	if err := p.v.observe(t.Context(), e, "run"); err != nil {
 		t.Fatal(err)
 	}
 	renew, contexts := p.calls()

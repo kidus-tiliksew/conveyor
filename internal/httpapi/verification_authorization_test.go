@@ -50,7 +50,7 @@ func TestVerificationSurfacesRefuseCallerAuthorization(t *testing.T) {
 	environment := core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}
 	coverage := store.VerificationCoverage{ObligationIDs: []string{"ordinary"}, Justification: "Cover the fixture source", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}, Disposition: "covered", Explanation: "Exercise observes the requirement", Subjects: []core.VerificationSubject{subject}}}}
 	requests := map[string]any{
-		"start_verification_attempt":       workorder.VerificationStartRequest{Coverage: coverage, ContextID: contextID, StartKey: "caller-named", Subject: subject, GrantID: "grant", EffectiveActions: []core.VerificationPermission{}, Environment: environment, SafeInputs: map[string]json.RawMessage{}},
+		"start_verification_attempt":       workorder.VerificationStartRequest{Coverage: coverage, ContextID: contextID, StartKey: "caller-named", Subject: subject, EffectiveActions: []core.VerificationPermission{}, Environment: environment, SafeInputs: map[string]json.RawMessage{}},
 		"prepare_verification_operation":   workorder.VerificationOperationRequest{ContextID: contextID, RunID: "run", Action: "prepare", Key: "operation", StepID: "step", Target: "fixture", InputDigest: strings.Repeat("a", 64)},
 		"reconcile_verification_operation": workorder.VerificationReconcileRequest{ContextID: contextID, OperationID: "operation", Outcome: "not_applied", Source: "provider read", CapturedAt: time.Now().UTC()},
 	}

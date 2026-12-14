@@ -13,10 +13,21 @@ func TestKitPermissionLocalScope(t *testing.T) {
 	if err != nil || len(got) != 1 || got[0].Target != "https://api.test:443" {
 		t.Fatalf("%+v %v", got, err)
 	}
+	// A foreign scope, or no record at all, is an empty non-nil list, not an
+	// error (DEC-175(3)).
 	for _, scope := range [][3]string{{"https://other.test", "demo", "repo"}, {"https://factory.test", "other", "repo"}, {"https://factory.test", "demo", "other"}} {
-		if _, err := c.KitActions(scope[0], scope[1], scope[2]); err == nil {
-			t.Fatal("foreign scope acquired local permission")
+		got, err := c.KitActions(scope[0], scope[1], scope[2])
+		if err != nil || got == nil || len(got) != 0 {
+			t.Fatalf("foreign scope %v: %#v %v", scope, got, err)
 		}
+	}
+	if got, err := (&Config{}).KitActions("https://factory.test", "demo", "repo"); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("no records: %#v %v", got, err)
+	}
+	// An invalid record still refuses, even outside the requested scope.
+	invalid := &Config{KitPermissions: append(append([]KitPermissionGrant{}, c.KitPermissions...), KitPermissionGrant{Server: "https://factory.test", Workspace: "other", Repository: "repo", Binding: "api", Actions: []verification.VerificationPermission{{Kind: "network", Binding: "api", Target: "https://*.test"}}})}
+	if _, err := invalid.KitActions("https://factory.test/", "demo", "repo"); err == nil {
+		t.Fatal("invalid record accepted")
 	}
 	encoded, err := json.Marshal(c)
 	if err != nil {

@@ -117,18 +117,17 @@ func (v *verificationFixture) command(c store.VerificationCommand) store.Verific
 	if c.Kind == store.VerificationStartAttempt && c.Coverage == nil {
 		snapshot, err := v.x.Backend.ReadVerification(v.ctx, v.access, v.contextID)
 		if err == nil {
-			if c.Attempt != nil && c.Attempt.GrantID == "" {
-				for _, g := range snapshot.PermissionGrants {
-					if g.Subject == c.Attempt.Subject {
-						c.Attempt.GrantID = g.ID
-						c.Attempt.EffectiveActions = []core.VerificationPermission{}
-						break
-					}
-				}
-			}
 			coverage := verificationFixtureCoverage(snapshot)
 			c.Coverage = &coverage
 		}
+	}
+	// A start that omits its effective actions sends the explicit empty list
+	// an action-free subject needs. Supplied actions, including [], are never
+	// replaced (component-verification-service invariant 18).
+	if c.Kind == store.VerificationStartAttempt && c.Attempt != nil && c.Attempt.EffectiveActions == nil {
+		attempt := *c.Attempt
+		attempt.EffectiveActions = []core.VerificationPermission{}
+		c.Attempt = &attempt
 	}
 	c.Access = v.access
 	c.ContextID = v.contextID
@@ -137,10 +136,6 @@ func (v *verificationFixture) command(c store.VerificationCommand) store.Verific
 }
 func (v *verificationFixture) apply(t *testing.T, c store.VerificationCommand) store.VerificationReceipt {
 	t.Helper()
-	if c.Kind == store.VerificationStartAttempt && c.Attempt != nil && c.Attempt.GrantID == "" {
-		c.Attempt.GrantID = GrantVerificationFixture(t, v.x.Backend, v.x.Context, v.access.TaskID, v.access.WorkOrderID, v.contextID, "grant-"+c.Key, c.Attempt.Subject, nil)
-		c.Attempt.EffectiveActions = []core.VerificationPermission{}
-	}
 	r, err := v.x.Backend.ApplyVerification(v.ctx, v.command(c))
 	requireOK(t, err)
 	return r

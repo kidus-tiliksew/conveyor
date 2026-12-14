@@ -256,6 +256,71 @@ func SeedTaskIntakeKeyForTest(t *testing.T, st Backend, taskID, key string) bool
 	return true
 }
 
+// SeedHistoricalVerificationForTest replaces one stored verification row's
+// body and, when orderID is set, that work order's checkpoint, as an earlier
+// release wrote them while server grants existed; no public writer can
+// (DEC-175(4)). The rows are keyed by workspace, and the order is the stored
+// copy that every read returns.
+func SeedHistoricalVerificationForTest(t *testing.T, st Backend, ctx context.Context, table, id string, paths [][]string, values []json.RawMessage, orderID string, checkpoint json.RawMessage) {
+	t.Helper()
+	ws, ok := WorkspaceFromContext(ctx)
+	if !ok {
+		t.Fatal("seed requires a workspace context")
+	}
+	if table != "verification_attempts" && table != "verification_contexts" {
+		t.Fatalf("seed table %q is not a historical verification table", table)
+	}
+	m := st.(*volatileMemory).memory
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id != "" {
+		key := ws + "\x00" + table + "\x00" + id
+		row, ok := m.verificationRows[key]
+		if !ok {
+			t.Fatal("seed requires an existing verification row")
+		}
+		var body any
+		if err := json.Unmarshal(row.Body, &body); err != nil {
+			t.Fatal(err)
+		}
+		for i, path := range paths {
+			var value any
+			if err := json.Unmarshal(values[i], &value); err != nil {
+				t.Fatal(err)
+			}
+			node, ok := body.(map[string]any)
+			for _, k := range path[:len(path)-1] {
+				if !ok {
+					break
+				}
+				node, ok = node[k].(map[string]any)
+			}
+			if !ok {
+				t.Fatalf("seed path %v is absent", path)
+			}
+			node[path[len(path)-1]] = value
+		}
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row.Body = encoded
+		m.verificationRows[key] = row
+	}
+	if orderID != "" {
+		order, ok := m.workOrders[orderID]
+		if !ok {
+			t.Fatal("seed requires an existing work order")
+		}
+		var stored core.WorkOrderCheckpoint
+		if err := json.Unmarshal(checkpoint, &stored); err != nil {
+			t.Fatal(err)
+		}
+		order.Checkpoint = &stored
+		m.workOrders[orderID] = order
+	}
+}
+
 // SeedVerificationAttemptAuthorizationForTest sets one stored attempt's
 // ReplayAuthorizationID, as an ungated start wrote it before ungated starts
 // stopped recording the caller's ID; no public writer can

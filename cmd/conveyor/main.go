@@ -102,7 +102,6 @@ func newRootCmd() *cobra.Command {
 		orderCmd(),
 		artifactCmd(),
 		kitCmd(),
-		verificationCmd(),
 		configCmd(),
 		monitorCmd(),
 		initCmd(),

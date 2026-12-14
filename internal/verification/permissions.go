@@ -10,7 +10,7 @@ import (
 )
 
 // VerificationPermission names an action in an operator-owned environment.
-// Grants are admission authority, not a sandbox (component-verification-runner; req-verification-kits REQ-7/AC-7.3).
+// Declared actions and local bindings are admission, not a sandbox (component-verification-runner; req-verification-kits REQ-7/AC-7.3).
 type VerificationPermission struct {
 	Kind    string `json:"kind" yaml:"kind"`
 	Binding string `json:"binding" yaml:"binding"`
@@ -170,14 +170,15 @@ func VerificationPermissionContains(grant, action VerificationPermission) bool {
 	return grant.Target == action.Target
 }
 
-// RequireVerificationPermissions returns the canonical requested subset only
-// when both independently supplied authorities cover every action.
-func RequireVerificationPermissions(requested, authorized, local []VerificationPermission) ([]VerificationPermission, error) {
+// RequireVerificationPermissions returns the canonical requested list only when
+// operator-selected local configuration covers every action that needs a
+// host-local target: network, container_use, database, and credential. A
+// kit-relative filesystem action and operator_interaction need no local
+// record. A live verify claim is the server authority, so no server grant
+// takes part (component-verification-runner invariants 1 and 11; DEC-175(2),
+// (3); req-verification-kits AC-7.3).
+func RequireVerificationPermissions(requested, local []VerificationPermission) ([]VerificationPermission, error) {
 	r, err := NormalizeVerificationPermissions(requested)
-	if err != nil {
-		return nil, err
-	}
-	a, err := NormalizeVerificationPermissions(authorized)
 	if err != nil {
 		return nil, err
 	}
@@ -186,24 +187,31 @@ func RequireVerificationPermissions(requested, authorized, local []VerificationP
 		return nil, err
 	}
 	for _, p := range r {
-		for i, grants := range [][]VerificationPermission{a, l} {
-			allowed := false
-			for _, g := range grants {
-				if VerificationPermissionContains(g, p) {
-					allowed = true
-					break
-				}
+		if !VerificationLocalBindingKind(p.Kind) {
+			continue
+		}
+		allowed := false
+		for _, g := range l {
+			if VerificationPermissionContains(g, p) {
+				allowed = true
+				break
 			}
-			if !allowed {
-				source := "work-order authorization"
-				if i == 1 {
-					source = "local grant"
-				}
-				return nil, fmt.Errorf("missing %s for %s binding %s target %s", source, p.Kind, p.Binding, p.Target)
-			}
+		}
+		if !allowed {
+			return nil, fmt.Errorf("missing local binding for %s binding %s target %s", p.Kind, p.Binding, p.Target)
 		}
 	}
 	return r, nil
+}
+
+// VerificationLocalBindingKind reports whether an action kind takes its target
+// from operator-selected local kit_permissions (DEC-175(3)).
+func VerificationLocalBindingKind(kind string) bool {
+	switch kind {
+	case "network", "container_use", "database", "credential":
+		return true
+	}
+	return false
 }
 
 // ActionRequirement is one action slot of a frozen exercise contract. Binding
@@ -217,8 +225,8 @@ type ActionRequirement struct {
 }
 
 // ActionRequirements lists the closed action slots ValidateRequestedActions
-// enforces, in declaration order. Operator grant surfaces present these slots
-// with unresolved targets (component-verification-runner).
+// enforces, in declaration order. Targets stay unresolved here: the verifying
+// host resolves them (component-verification-runner).
 func ActionRequirements(e Exercise) []ActionRequirement {
 	var out []ActionRequirement
 	index := map[ActionRequirement]int{}
@@ -255,8 +263,9 @@ func ActionRequirements(e Exercise) []ActionRequirement {
 }
 
 // ValidateRequestedActions checks the closed action kinds and bindings declared
-// by the frozen contract. The host resolves paths and bindings; the server
-// independently checks that those actions are covered by the exact grant.
+// by the frozen contract. The host resolves paths and bindings; the runner and
+// the store each run this check independently (component-verification-runner
+// invariant 4).
 func ValidateRequestedActions(e Exercise, actions []VerificationPermission) error {
 	type identity struct{ kind, binding, path string }
 	required := map[identity]bool{}

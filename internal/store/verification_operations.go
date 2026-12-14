@@ -251,29 +251,11 @@ func reconcileVerificationOperation(c VerificationCommand, rows []VerificationRo
 	if op.Original.ContextID == "" || !sameVerificationAuthority(op.Original, binding) {
 		return ErrVerificationConflict
 	}
-	// component-verification-service: claim-bound reconciliation needs fresh subject
-	// authority, even before a successor execution attempt can be started.
-	// Operator recovery and the internal claim-loss reconciler do not pass here.
-	cr, ok := verificationFind(rows, "verification_contexts", c.ContextID)
-	if !ok {
-		return ErrVerificationAccess
-	}
-	vc := verificationDecode[VerificationContext](cr)
-	granted := false
-	for _, candidate := range rows {
-		if candidate.Table != "verification_permission_grants" || candidate.ContextID != vc.ID {
-			continue
-		}
-		grant := verificationDecode[VerificationPermissionGrant](candidate)
-		if verificationSubjectKey(grant.Subject) != op.SubjectKey {
-			continue
-		}
-		if _, err := verificationLiveGrant(rows, vc, grant.ID, grant.Subject); err == nil {
-			granted = true
-			break
-		}
-	}
-	if !granted {
+	// component-verification-service: claim-bound reconciliation runs under
+	// the caller's live claim of this context, which the store authenticated
+	// before this point. No grant row takes part (DEC-175(2)). Operator
+	// recovery and the internal claim-loss reconciler do not pass here.
+	if _, ok := verificationFind(rows, "verification_contexts", c.ContextID); !ok {
 		return ErrVerificationAccess
 	}
 	if op.RetryPolicy == "operator_action_required" {

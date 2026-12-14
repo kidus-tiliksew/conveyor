@@ -893,14 +893,6 @@ func runDispositionRecoverRefusal(t *testing.T, x Fixture) {
 	v := newVerificationFixture(t, x)
 	op := v.apply(t, store.VerificationCommand{Kind: store.VerificationPrepareOperation, Key: "disposition-refusal-" + v.runID, Operation: &store.VerificationOperation{StepID: "step", Target: "fixture", InputDigest: verificationSHA([]byte("{}"))}})
 	v.apply(t, store.VerificationCommand{Kind: store.VerificationTerminateAttempt, Attempt: &store.VerificationAttempt{State: "failed", Explanation: "provider acknowledgement lost"}})
-	for _, run := range v.snapshot(t).Attempts {
-		if run.ID != v.runID {
-			continue
-		}
-		operator, owner := bootstrapOwner(t, x)
-		_, err := st.ApplyVerification(operator, store.VerificationCommand{Access: store.VerificationAccess{UserID: owner.ID, TaskID: v.access.TaskID, WorkOrderID: v.access.WorkOrderID}, Kind: store.VerificationRevokePermissions, ContextID: v.contextID, Key: "revoke-before-recovery", Permissions: &store.VerificationPermissionRequest{RevokeGrantID: run.GrantID, Reason: "stop execution"}})
-		requireOK(t, err)
-	}
 	order, err := st.GetWorkOrder(ctx, v.access.WorkOrderID)
 	requireOK(t, err)
 	order.State = core.WorkOrderTimedOut

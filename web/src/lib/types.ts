@@ -2994,3 +2994,116 @@ export interface FeedbackReportPage {
   total: number
   offset: number
 }
+
+// Workspace Forum wire records (component-forum v2, Public surfaces;
+// docs/forum.md). The Forum is discussion, never authority: no field here
+// feeds a work order, lineage, planning prompt, Inbox item, or proposal
+// (DEC-170(1), (6)).
+export type ForumThreadState = 'open' | 'resolved' | 'archived'
+export type ForumLinkKind = 'task' | 'requirement' | 'system_design' | 'decision' | 'feedback_report' | 'repo_path'
+export type ForumLinkRelation = 'related' | 'origin' | 'graduated_task'
+export type ForumSubscriptionState = 'subscribed' | 'unsubscribed'
+
+export interface ForumSubforum {
+  id: string
+  slug: string
+  name: string
+  description: string
+  humans_only: boolean
+  max_agent_rounds: number
+  archived_at: string | null
+  created_at: string
+  updated_at: string
+}
+
+// The author is the authenticated credential: a person, or a Companion
+// connection with an optional verified agent handle (component-forum
+// invariant 4). The page never infers an author from text.
+export type ForumAuthor =
+  | { actor_type: 'user'; user_id: string; display_name?: string }
+  | { actor_type: 'companion'; companion_id: string; companion_name?: string; agent_handle?: string }
+
+export interface ForumMention {
+  user_id: string
+  display_name: string
+}
+
+export interface ForumThread {
+  id: string
+  subforum_id: string
+  title: string
+  // Absent in a list row.
+  body?: string
+  state: ForumThreadState
+  humans_only: boolean
+  author: ForumAuthor
+  mentioned_users: ForumMention[]
+  mentioned_handles: string[]
+  origin_work_order_id?: string
+  last_activity_at: string
+  comment_count: number
+  created_at: string
+  updated_at: string
+  // A person's own unread state; a Companion's answer has none.
+  has_unread?: boolean
+}
+
+export interface ForumComment {
+  id: string
+  thread_id: string
+  parent_comment_id: string | null
+  body: string
+  author: ForumAuthor
+  mentioned_users: ForumMention[]
+  mentioned_handles: string[]
+  origin_work_order_id?: string
+  created_at: string
+}
+
+export interface ForumLink {
+  id: string
+  thread_id: string
+  target_kind: ForumLinkKind
+  target_ref: string
+  relation: ForumLinkRelation
+  idempotency_key?: string
+  created_at: string
+}
+
+export interface ForumThreadDetail {
+  thread: ForumThread
+  links: ForumLink[]
+  comments: ForumComment[]
+  subscription_state?: ForumSubscriptionState
+}
+
+export interface ForumMember {
+  user_id: string
+  display_name: string
+}
+
+// One registered agent of a Companion connection, as
+// GET /v1/workspaces/{id}/companions/agents serves it (component-companions
+// v4, Public surfaces).
+export interface ForumAgent {
+  companion_id: string
+  companion_name: string
+  handle: string
+  display_name: string
+}
+
+export interface ForumGraduation {
+  task_id: string
+  thread: ForumThread
+  links: ForumLink[]
+}
+
+export interface ForumSubscription {
+  thread_id: string
+  state: ForumSubscriptionState
+}
+
+export interface ForumReadMark {
+  thread_id: string
+  last_read_at: string
+}

@@ -87,7 +87,7 @@ type kitVerifier struct {
 	// relayCheckout and relayLive, when set by a test, stand in for the
 	// operation relay's checkout and liveness checks (kit_verify_execution.go).
 	relayCheckout func(context.Context) error
-	relayLive     func(context.Context, string) error
+	relayLive     func(context.Context) error
 	// mu guards order bounds and lost; liveMu serializes live checks so a
 	// slow control-plane call never holds mu (component-verification-runner).
 	mu     sync.Mutex
@@ -170,7 +170,7 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 	}
 	if o.coveragePath == "" {
 		_ = json.NewEncoder(output).Encode(v.snapshot)
-		return fmt.Errorf("context %s prepared; supply --coverage after registering ordinary obligations and operator permission grants", vc.ID)
+		return fmt.Errorf("context %s prepared; supply --coverage after registering ordinary obligations", vc.ID)
 	}
 	data, err := os.ReadFile(o.coveragePath)
 	if err != nil {
@@ -266,8 +266,8 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 }
 
 // kitAdmissionError marks a subject the runner refused before any attempt
-// started because an operator must act: a missing grant, local binding,
-// credential handle or value, or host prerequisite. Claim loss and invalid
+// started because an operator must act: a missing local binding, credential
+// handle or value, or host prerequisite. Claim loss and invalid
 // contract declarations are never admission refusals.
 type kitAdmissionError struct{ err error }
 
@@ -278,16 +278,6 @@ func kitAdmission(format string, args ...any) error {
 	return &kitAdmissionError{fmt.Errorf(format, args...)}
 }
 
-// kitMissingGrantRemedy is the one missing-grant remedy that the inline
-// admission refusal and the printed checkpoint guidance share. The server
-// admits a grant only for the live claim's unsealed context, so the remedy
-// names the live-claim grant first and the recovery path only after the
-// checkpoint seal releases the order (req-verification-kits AC-3.2, AC-7.3;
-// component-verification-runner, component-verification-service).
-func kitMissingGrantRemedy(orderID, contextID string) string {
-	return store.VerificationMissingGrantRemedy(orderID, contextID)
-}
-
 // kitCheckpointGuidance prints the exact operator-checkpoint submission for
 // subjects that never started (component-verification-service).
 func kitCheckpointGuidance(output io.Writer, orderID, contextID string, refused []string, causes []error) error {
@@ -295,8 +285,7 @@ func kitCheckpointGuidance(output io.Writer, orderID, contextID string, refused 
 	for _, message := range refused {
 		_, _ = fmt.Fprintf(output, "  - %s\n", message)
 	}
-	_, _ = fmt.Fprintf(output, "Missing grant: %s.\n", kitMissingGrantRemedy(orderID, contextID))
-	_, _ = fmt.Fprintf(output, "After the grant wait, record the operator checkpoint: call submit_verification with context_id %q, the registered coverage, outcome \"operator_action_required\", feedback stating the reason above and required_action stating the operator act. For a missing grant the act is the recovery phase above. For a missing local binding, credential, prerequisite or untrusted kit_permissions source the act is: correct it on the verifier host, then recover verify order %s. Do not submit blocked or waiting as the stage outcome; those are report_verification_outcome states.\n", contextID, orderID)
+	_, _ = fmt.Fprintf(output, "Record the operator checkpoint: call submit_verification with context_id %q, the registered coverage, outcome \"operator_action_required\", feedback stating the reason above and required_action stating the operator act. The act is: correct the missing local binding, credential, prerequisite or untrusted kit_permissions source in operator-selected configuration outside the checkout on the verifier host, then recover verify order %s with conveyor order recover. Do not submit blocked or waiting as the stage outcome; those are report_verification_outcome states.\n", contextID, orderID)
 	// The causes stay inspectable, so a toolchain preflight refusal keeps its
 	// typed diagnostic and remedy.
 	return errors.Join(append([]error{fmt.Errorf("verification blocked: %d subject(s) not admitted before start", len(refused))}, causes...)...)
@@ -372,28 +361,27 @@ const (
 // lease share and re-reads the verification context on its own backoff, so a
 // long-running observation no longer asks the server once per second
 // (component-verification-runner invariant 22).
-func (v *kitVerifier) live(ctx context.Context, grantID string) error {
-	return v.checkLive(ctx, grantID, kitLivePeriodic)
+func (v *kitVerifier) live(ctx context.Context) error {
+	return v.checkLive(ctx, kitLivePeriodic)
 }
 
 // liveFresh is live at a point where the run needs the current server state
 // after its own writes. It always reads the verification context and renews
 // the claim only when the lease share elapsed. It is not a fixed point:
 // before a run starts and before an outcome is reported, use liveForced.
-func (v *kitVerifier) liveFresh(ctx context.Context, grantID string) error {
-	return v.checkLive(ctx, grantID, kitLiveContext)
+func (v *kitVerifier) liveFresh(ctx context.Context) error {
+	return v.checkLive(ctx, kitLiveContext)
 }
 
 // liveForced is the fixed-point check. It renews the claim unconditionally,
-// however recent the last renewal is, and then rereads the context for
-// revocation. A refusal stops the start or the outcome report. The renewal
+// however recent the last renewal is, and then rereads the context. A refusal stops the start or the outcome report. The renewal
 // also restarts the periodic schedule of invariant 22 from its own time
 // (component-verification-runner invariants 17, 22, and 26).
-func (v *kitVerifier) liveForced(ctx context.Context, grantID string) error {
-	return v.checkLive(ctx, grantID, kitLiveForced)
+func (v *kitVerifier) liveForced(ctx context.Context) error {
+	return v.checkLive(ctx, kitLiveForced)
 }
 
-func (v *kitVerifier) checkLive(ctx context.Context, grantID string, mode kitLiveMode) error {
+func (v *kitVerifier) checkLive(ctx context.Context, mode kitLiveMode) error {
 	v.liveMu.Lock()
 	defer v.liveMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -419,7 +407,7 @@ func (v *kitVerifier) checkLive(ctx context.Context, grantID string, mode kitLiv
 	// remainder of the one it replaced.
 	readCtx, cancel := context.WithDeadline(ctx, v.claimDeadline())
 	defer cancel()
-	return v.readContext(readCtx, grantID, now)
+	return v.readContext(readCtx, now)
 }
 
 // clock is the verifier's time source; a test replaces it to advance the
@@ -485,19 +473,13 @@ func leaseRenewInterval(lease time.Duration) time.Duration {
 	return interval
 }
 
-func (v *kitVerifier) readContext(ctx context.Context, grantID string, now time.Time) error {
+func (v *kitVerifier) readContext(ctx context.Context, now time.Time) error {
 	var snapshot store.VerificationSnapshot
 	if err := v.rpc.call(ctx, "get_verification_context", workorder.VerificationContextRequest{ContextID: v.snapshot.Contexts[0].ID}, &snapshot); err != nil {
 		if ctx.Err() == nil && !transientWorkerError(err) {
 			v.markLost()
 		}
 		return err
-	}
-	for _, r := range snapshot.PermissionRevocations {
-		if r.GrantID == grantID {
-			v.markLost()
-			return fmt.Errorf("verification permission grant revoked")
-		}
 	}
 	v.recordContext(snapshot, now)
 	return nil
@@ -647,25 +629,11 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 			}
 		}
 	}
-	var grant *store.VerificationPermissionGrant
-	revoked := map[string]bool{}
-	for _, r := range v.snapshot.PermissionRevocations {
-		revoked[r.GrantID] = true
-	}
-	for i := range v.snapshot.PermissionGrants {
-		g := &v.snapshot.PermissionGrants[i]
-		if g.Subject == subject.Subject && !revoked[g.ID] && (grant == nil || g.CreatedAt.After(grant.CreatedAt)) {
-			grant = g
-		}
-	}
-	if grant == nil {
-		// component-verification-runner: name the exact operator act that opens the grant window.
-		return &kitAdmissionError{fmt.Errorf("blocked: missing work-order authorization for exercise %s; required actions: %s; %s", e.ID, kitRequiredActions(e), kitMissingGrantRemedy(v.order.ID, vc.ID))}
-	}
 	// The run's start is a fixed point: renew the claim and reread the
-	// context for this grant's revocation however recent the last renewal is
-	// (component-verification-runner invariant 17).
-	if err := v.liveForced(ctx, grant.ID); err != nil {
+	// context however recent the last renewal is. The live claim is the
+	// server authority; no server grant exists (component-verification-runner
+	// invariants 1 and 17; DEC-175(2)).
+	if err := v.liveForced(ctx); err != nil {
 		return err
 	}
 	// Checkout content cannot supply local authority: kit_permissions from a
@@ -693,10 +661,18 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	if v.ui != nil {
 		actions = append(actions, verification.VerificationPermission{Kind: "operator_interaction", Binding: v.task.Repo})
 	}
-	effective, err := verification.RequireVerificationPermissions(actions, grant.Actions, local)
+	// Every external target or credential action must be covered by the
+	// actual local list, and every action must fit the frozen contract's
+	// slots. The store repeats both checks (component-verification-runner
+	// invariants 1, 4, and 11; req-verification-kits AC-7.3).
+	effective, err := verification.RequireVerificationPermissions(actions, local)
 	if err != nil {
-		return &kitAdmissionError{err}
+		return kitAdmissionActions(&kitAdmissionError{err}, e)
 	}
+	if err = verification.ValidateRequestedActions(e, effective); err != nil {
+		return err
+	}
+	localActions := kitMatchingLocalActions(effective, local)
 	v.redactor = redact.New(append(append(secrets, kitParentSecrets()...), v.rpc.client.token, v.rpc.claimToken))
 
 	cwd, err := verification.ResolvePermissionPath(kitRoot, e.Cwd)
@@ -762,16 +738,32 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	}
 	v.toolchain, v.tools = &toolchain, &tools
 	var receipt store.VerificationReceipt
-	if err = v.rpc.call(ctx, "start_verification_attempt", workorder.VerificationStartRequest{ContextID: vc.ID, StartKey: startKey, Subject: subject.Subject, LocalActions: local, GrantID: grant.ID, EffectiveActions: effective, EffectivePermissions: e.Permissions, SafeInputs: v.safeInputs, Environment: environment, Coverage: v.coverage}, &receipt); err != nil {
+	if err = v.rpc.call(ctx, "start_verification_attempt", workorder.VerificationStartRequest{ContextID: vc.ID, StartKey: startKey, Subject: subject.Subject, LocalActions: localActions, EffectiveActions: effective, EffectivePermissions: e.Permissions, SafeInputs: v.safeInputs, Environment: environment, Coverage: v.coverage}, &receipt); err != nil {
 		return err
 	}
 	if !receipt.LaunchAuthorized {
 		return fmt.Errorf("attempt %s already exists; start replay cannot launch a child", receipt.ID)
 	}
 	if len(e.Argv) == 0 {
-		return v.observe(ctx, e, receipt.ID, grant.ID)
+		return v.observe(ctx, e, receipt.ID)
 	}
-	return v.launch(ctx, e, cwd, attemptRoot, receipt.ID, grant.ID, subject.Subject, environment, env)
+	return v.launch(ctx, e, cwd, attemptRoot, receipt.ID, subject.Subject, environment, env)
+}
+
+// kitMatchingLocalActions returns the local actions that cover an effective
+// external target or credential action, so a start sends only the bindings it
+// uses and none for a run that needs no local binding (DEC-175(3)).
+func kitMatchingLocalActions(effective, local []verification.VerificationPermission) []verification.VerificationPermission {
+	out := []verification.VerificationPermission{}
+	for _, l := range local {
+		for _, a := range effective {
+			if verification.VerificationLocalBindingKind(a.Kind) && verification.VerificationPermissionContains(l, a) {
+				out = append(out, l)
+				break
+			}
+		}
+	}
+	return out
 }
 
 // kitAdmissionActions names the exercise's required actions on an admission
