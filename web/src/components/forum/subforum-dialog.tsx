@@ -55,6 +55,10 @@ export function SubforumDialog({
   // from its start with the counts when it answers, so an edit made while
   // the read is out stays, even one that ends on the earlier value.
   const edits = useRef({ name: 0, description: 0, humansOnly: 0, rounds: 0 })
+  // The counts when the first read after the lost save started. They stay
+  // through every failed Refresh, so an edit made during a read that failed
+  // stays too, and clear once a read succeeds.
+  const sinceLost = useRef<typeof edits.current | undefined>(undefined)
   const recovery = useRecoveryLock()
 
   const roundsValue = /^\d{1,3}$/.test(rounds) ? Number(rounds) : Number.NaN
@@ -124,13 +128,17 @@ export function SubforumDialog({
     }
   }
   const reconcile = async (keys?: Parameters<typeof recovery.read>[0]) => {
-    // The edit counts when the read starts. A field edited while the read is
-    // out is the operator's, even when it ends on the earlier value, so it
-    // stays (Sub-forum dialog state: return to dialog-open with all edits).
-    const atStart = { ...edits.current }
+    // The edit counts when the first read after the lost save started. A
+    // field edited since then is the operator's, even when it ends on the
+    // earlier value, so it stays (Sub-forum dialog state: return to
+    // dialog-open with all edits).
+    const atStart = sinceLost.current ?? { ...edits.current }
+    sinceLost.current = atStart
     const unedited = (field: keyof typeof atStart) => edits.current[field] === atStart[field]
     const ok = await recovery.read(keys)
-    if (!ok || !original || !isCurrentForumScope(queryClient, access.scope)) return
+    if (!ok) return
+    sinceLost.current = undefined
+    if (!original || !isCurrentForumScope(queryClient, access.scope)) return
     const stored = queryClient
       .getQueryData<ForumSubforum[]>(forumKeys.subforums(access.scope))
       ?.find((item) => item.id === original.id)
@@ -148,8 +156,11 @@ export function SubforumDialog({
     setName((current) => (!keepName && current.trim() === before.name ? stored.name : current))
     setDescription((current) => (!keepDescription && current === before.description ? stored.description : current))
     setHumansOnly((current) => (!keepHumansOnly && current === before.humans_only ? stored.humans_only : current))
+    // Rounds compare as Save reads them, so "003" is the stored 3.
     setRounds((current) =>
-      !keepRounds && current === String(before.max_agent_rounds) ? String(stored.max_agent_rounds) : current,
+      !keepRounds && /^\d{1,3}$/.test(current) && Number(current) === before.max_agent_rounds
+        ? String(stored.max_agent_rounds)
+        : current,
     )
   }
   const close = () => {

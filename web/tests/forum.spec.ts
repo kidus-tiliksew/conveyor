@@ -1199,16 +1199,25 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
   // An edit made while a delayed Refresh read is out stays, even one back to
   // the earlier value (Sub-forum dialog state: return with all edits). Each
   // row names the stored name, the name another person saves meanwhile, the
-  // edit before Refresh, and the edits while the read is out.
+  // edit before Refresh, and the edits while the read is out. With heldFails,
+  // that read fails and a second Refresh succeeds: the edits stay through it.
   const delayedRows = [
     { stored: 'Renamed elsewhere', renamed: 'Renamed again', before: 'Interim name', during: ['Renamed elsewhere'] },
     { stored: 'Renamed again', renamed: 'Renamed thrice', before: undefined, during: ['Temporary', 'Renamed again'] },
+    {
+      stored: 'Renamed thrice',
+      renamed: 'Renamed fourth',
+      before: undefined,
+      during: ['Temporary', 'Renamed thrice'],
+      heldFails: true,
+    },
   ]
   for (const row of delayedRows) {
     const delayed = deferred()
     let lost = false
     let failFirst = true
     let holdRefresh = false
+    let heldFailed = false
     server.reply = async (request) => {
       if (request.method === 'PATCH' && !lost) {
         lost = true
@@ -1221,7 +1230,13 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
           failFirst = false
           return { status: 500, json: { error: 'internal_error' } }
         }
-        if (holdRefresh) await delayed.gate
+        if (holdRefresh) {
+          await delayed.gate
+          if (row.heldFails && !heldFailed) {
+            heldFailed = true
+            return { status: 500, json: { error: 'internal_error' } }
+          }
+        }
       }
       return undefined
     }
@@ -1237,12 +1252,48 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
     await expect.poll(() => forumRequests(server, 'GET', '/subforums').length).toBeGreaterThan(before)
     for (const value of row.during) await again.getByLabel('Name').fill(value)
     delayed.release()
+    if (row.heldFails) {
+      await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled()
+      await again.getByRole('button', { name: 'Refresh', exact: true }).click()
+    }
     await expect(again.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
     await expect(again.getByLabel('Name'), row.during.join(' then ')).toHaveValue(row.stored)
     await page.keyboard.press('Escape')
     await expect(again).toHaveCount(0)
     await expect(rail.getByRole('button', { name: `Edit ${row.renamed}` })).toBeVisible()
   }
+  // Rounds compare as Save reads them: "003" for a stored 3 is no change, so
+  // after a lost save the stored value replaces it and the next save sends no
+  // old rounds over another person's change.
+  const design = server.subforums.find((item) => item.id === 'sf_design')
+  const storedRounds = design?.max_agent_rounds ?? 0
+  let roundsLost = false
+  let roundsFailFirst = true
+  server.reply = (request) => {
+    if (request.method === 'PATCH' && !roundsLost) {
+      roundsLost = true
+      if (design) design.max_agent_rounds = storedRounds + 2
+      return { abort: true }
+    }
+    if (roundsLost && roundsFailFirst && request.method === 'GET' && request.path === `${forum}/subforums`) {
+      roundsFailFirst = false
+      return { status: 500, json: { error: 'internal_error' } }
+    }
+    return undefined
+  }
+  const rounds = page.getByRole('dialog', { name: 'Edit Renamed fourth' })
+  await rail.getByRole('button', { name: 'Edit Renamed fourth' }).click()
+  await rounds.getByLabel('Agent rounds for each thread').fill(`00${storedRounds}`)
+  await rounds.getByLabel('Description').fill('Rounds lost answer')
+  await rounds.getByRole('button', { name: 'Save' }).click()
+  await rounds.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(rounds.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
+  await expect(rounds.getByLabel('Agent rounds for each thread')).toHaveValue(String(storedRounds + 2))
+  await rounds.getByRole('button', { name: 'Save' }).click()
+  await expect(rounds).toHaveCount(0)
+  expect(forumRequests(server, 'PATCH', '/subforums/sf_design').at(-1)?.body).toEqual({
+    description: 'Rounds lost answer',
+  })
   server.reply = undefined
 })
 
