@@ -1360,7 +1360,16 @@ test('a moderator changes state and the people-only setting, and manages links w
   const bodyId = await toggle.getAttribute('aria-controls')
   expect(bodyId).toBeTruthy()
   const body = page.locator(`[id="${bodyId}"]`)
-  await expect(body).toBeHidden()
+  // A closed panel keeps its body mounted: exactly one element in the region
+  // has the controlled ID, and it carries the hidden attribute. toBeHidden
+  // alone also passes when nothing matches.
+  const bodyInRegion = moderation.locator(`[id="${bodyId}"]`)
+  const expectClosedBody = async () => {
+    await expect(bodyInRegion).toHaveCount(1)
+    await expect(bodyInRegion).toHaveAttribute('hidden', '')
+    await expect(body).toBeHidden()
+  }
+  await expectClosedBody()
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toHaveCount(0)
   await expect(moderation.getByRole('form', { name: 'Add a link' })).toHaveCount(0)
   // A click and the Enter and Space keys each open and close it.
@@ -1370,7 +1379,7 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeVisible()
   await toggle.click()
   await expect(toggle).toHaveAttribute('aria-expanded', 'false')
-  await expect(body).toBeHidden()
+  await expectClosedBody()
   await toggle.focus()
   const keys = [
     ['Enter', 'true'],
@@ -1382,14 +1391,14 @@ test('a moderator changes state and the people-only setting, and manages links w
     await page.keyboard.press(key)
     await expect(toggle).toHaveAttribute('aria-expanded', expanded)
     if (expanded === 'true') await expect(body).toBeVisible()
-    else await expect(body).toBeHidden()
+    else await expectClosedBody()
   }
   await toggle.click()
   await moderation.getByLabel('Link type').selectOption('decision')
   await moderation.getByLabel('ID').fill('DEC-170')
   // A collapse keeps the link type and the unsent ID.
   await toggle.click()
-  await expect(body).toBeHidden()
+  await expectClosedBody()
   await toggle.click()
   await expect(moderation.getByLabel('Link type')).toHaveValue('decision')
   await expect(moderation.getByLabel('ID')).toHaveValue('DEC-170')
