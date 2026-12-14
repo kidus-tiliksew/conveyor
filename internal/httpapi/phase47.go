@@ -104,15 +104,40 @@ func (s *Server) projectWorkOrderSessions(ctx context.Context, orders []core.Wor
 	return orders, nil
 }
 
+// projectAssigneeClaimability applies the claim rule of the task's assignee
+// to the caller's view of each order (req-task-lifecycle-and-queue AC-2.6;
+// component-work-orders invariant 10; component-companions invariant 2). An
+// authenticated Companion connection is judged by its connection ID, never
+// by its owner; a person is judged by the credential's user ID, with a
+// connection assignee reserving only the stages in its live allowed_stages.
+// The projection only ever turns claimable off, and every order keeps its
+// assignee.
 func projectAssigneeClaimability(ctx context.Context, orders []core.WorkOrder) []core.WorkOrder {
-	credential, authenticated := store.CredentialFromContext(ctx)
+	companionID, userID, known := assigneeClaimCaller(ctx)
 	for i := range orders {
-		if orders[i].Assignee != nil && (!authenticated || orders[i].Assignee.UserID != credential.OwnerUserID) {
+		assignee := orders[i].Assignee
+		if assignee == nil {
+			continue
+		}
+		if !known || store.AssigneeReservedFor(assignee, companionID, userID, orders[i].Stage) {
 			orders[i].Claimable = false
-			orders[i].ClaimRefusalReason = fmt.Sprintf("task is assigned to %s; only that assignee may claim its work orders", orders[i].Assignee.UserID)
+			orders[i].ClaimRefusalReason = store.AssignedClaimRefusalText(assignee)
 		}
 	}
 	return orders
+}
+
+// assigneeClaimCaller names the identity a read judges claimability for:
+// the trusted Companion connection that authenticated the request, or else
+// the person whose credential did. known is false for neither.
+func assigneeClaimCaller(ctx context.Context) (companionID, userID string, known bool) {
+	if actor := store.ActorFromContext(ctx); actor.Role == core.ActorCompanion {
+		return actor.CompanionID, "", actor.CompanionID != ""
+	}
+	if credential, ok := store.CredentialFromContext(ctx); ok {
+		return "", credential.OwnerUserID, true
+	}
+	return "", "", false
 }
 
 func (s *Server) recoverWorkOrder(w http.ResponseWriter, r *http.Request) {

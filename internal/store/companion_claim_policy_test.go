@@ -183,7 +183,10 @@ func TestAssigneeTargetAndPayload(t *testing.T) {
 		{"missing", func(*CompanionConnection) bool { return false }, ErrAssigneeCompanionNotFound, ""},
 		{"foreign", func(c *CompanionConnection) bool { c.WorkspaceID = "other"; return true }, ErrAssigneeCompanionNotFound, ""},
 		{"revoked", func(c *CompanionConnection) bool { c.RevokedAt = &revoked; return true }, ErrAssigneeCompanionRevoked, ""},
-		{"no claim_work", func(c *CompanionConnection) bool { c.Capabilities = []core.Capability{core.CapabilityForumParticipate}; return true }, ErrAssigneeLacksCapability, ""},
+		{"no claim_work", func(c *CompanionConnection) bool {
+			c.Capabilities = []core.Capability{core.CapabilityForumParticipate}
+			return true
+		}, ErrAssigneeLacksCapability, ""},
 	} {
 		connection := CloneCompanionConnection(live)
 		found := c.edit(&connection)

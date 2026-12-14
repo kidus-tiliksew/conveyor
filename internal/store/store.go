@@ -78,10 +78,10 @@ var (
 	// exist. ErrAssigneeNotMember and ErrAssigneeLacksCapability refuse an
 	// assignee the workspace cannot assign (component-task-lifecycle invariants
 	// 26, 29; DEC-105(2)).
-	ErrTaskDependencyInvalid    = errors.New("task_id, depends_on_task_id, reason, and request_id are required")
-	ErrDependencyEdgeNotFound   = errors.New("dependency edge not found")
-	ErrAssigneeNotMember        = errors.New("assignee_not_member")
-	ErrAssigneeLacksCapability  = errors.New("assignee_lacks_capability")
+	ErrTaskDependencyInvalid   = errors.New("task_id, depends_on_task_id, reason, and request_id are required")
+	ErrDependencyEdgeNotFound  = errors.New("dependency edge not found")
+	ErrAssigneeNotMember       = errors.New("assignee_not_member")
+	ErrAssigneeLacksCapability = errors.New("assignee_lacks_capability")
 	// ErrAssigneeAmbiguous refuses a request that names both a member and a
 	// Companion connection. ErrAssigneeCompanionNotFound refuses a
 	// connection that is missing or belongs to another workspace, and
@@ -90,8 +90,8 @@ var (
 	ErrAssigneeAmbiguous         = errors.New("assignee_ambiguous")
 	ErrAssigneeCompanionNotFound = errors.New("assignee_companion_not_found")
 	ErrAssigneeCompanionRevoked  = errors.New("assignee_companion_revoked")
-	ErrLineageRebuildValidation = errors.New("invalid lineage rebuild request")
-	ErrLineageRebuildConflict   = errors.New("lineage rebuild request conflicts with a prior request")
+	ErrLineageRebuildValidation  = errors.New("invalid lineage rebuild request")
+	ErrLineageRebuildConflict    = errors.New("lineage rebuild request conflicts with a prior request")
 	// ErrWorkOrderClaimLost reports that the caller's credential is valid but
 	// the order is no longer claimed by it, typically because the claim lease expired and
 	// ownership returned to the queue. Kept distinct so agents do
@@ -789,8 +789,8 @@ type memory struct {
 	// assigned connection as unavailable (component-companions invariants 2
 	// and 10).
 	companionAssigneeLocked func(workspace, companionID string) CompanionClaimState
-	mu                 sync.RWMutex
-	tasks              map[string]core.Task
+	mu                      sync.RWMutex
+	tasks                   map[string]core.Task
 	// crates holds crate records by workspace and crate ID
 	// (component-crates). Membership lives on each task's Crate.
 	crates map[memoryScopedKey]Crate

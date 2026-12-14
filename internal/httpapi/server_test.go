@@ -6741,3 +6741,62 @@ func newVerificationEvidenceDownload(t *testing.T) verificationEvidenceDownload 
 	}
 	return verificationEvidenceDownload{handler: s.Handler(), ctx: operator, path: "/v1/tasks/verification-http/verification/contexts/" + contextID + "/evidence/support/artifacts/" + hash, content: content}
 }
+
+// TestProjectAssigneeClaimabilityTable runs the read projection of the claim
+// rule over every assignee and caller (component-work-orders invariant 10;
+// component-companions invariant 2; req-task-lifecycle-and-queue AC-2.6). A
+// and B are members, O is the operator who owns connections C and D, and
+// each connection allows implement only. A reserved order is refused with
+// the assigned ID in the reason, an admitted order keeps its claimability,
+// a claimed order never becomes claimable, and every order keeps its
+// assignee. The owner gains nothing from its connection's assignment.
+func TestProjectAssigneeClaimabilityTable(t *testing.T) {
+	member := func(id string) context.Context {
+		return store.WithCredential(t.Context(), core.AuthenticatedCredential{ID: "pat-" + id, OwnerUserID: id, Kind: core.CredentialUser})
+	}
+	connection := func(id string) context.Context {
+		return store.WithActor(member("usr_o"), core.CompanionActor(id, "usr_o", ""))
+	}
+	callers := map[string]context.Context{"A": member("usr_a"), "B": member("usr_b"), "O": member("usr_o"), "C": connection("cmp_c"), "D": connection("cmp_d"), "none": t.Context()}
+	assignees := map[string]*core.TaskAssignee{
+		"none": nil,
+		"A":    {UserID: "usr_a"},
+		"O":    {UserID: "usr_o"},
+		"C":    {CompanionID: "cmp_c", Name: "C", CompanionStages: []string{"implement"}},
+		"D":    {CompanionID: "cmp_d", Name: "D", CompanionStages: []string{"implement"}},
+	}
+	ids := map[string]string{"A": "usr_a", "O": "usr_o", "C": "cmp_c", "D": "cmp_d"}
+	// admitted[assignee][caller] lists the stages at which the caller may
+	// claim as far as the assignment decides.
+	admitted := map[string]map[string][]core.Stage{
+		"none": {"A": {"implement", "review"}, "B": {"implement", "review"}, "O": {"implement", "review"}, "C": {"implement", "review"}, "D": {"implement", "review"}, "none": {"implement", "review"}},
+		"A":    {"A": {"implement", "review"}},
+		"O":    {"O": {"implement", "review"}},
+		"C":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "C": {"implement", "review"}},
+		"D":    {"A": {"review"}, "B": {"review"}, "O": {"review"}, "D": {"implement", "review"}},
+	}
+	for assigneeName, assignee := range assignees {
+		for callerName, ctx := range callers {
+			for _, stage := range []core.Stage{core.StageImplement, core.StageReview} {
+				name := assigneeName + "/" + callerName + "/" + string(stage)
+				queued := core.WorkOrder{ID: "o", TaskID: "t", Stage: stage, State: core.WorkOrderQueued, Claimable: true, Assignee: assignee.Clone()}
+				claimed := queued
+				claimed.State, claimed.Claimable = core.WorkOrderClaimed, false
+				got := projectAssigneeClaimability(ctx, []core.WorkOrder{queued, claimed})
+				want := slices.Contains(admitted[assigneeName][callerName], stage)
+				if got[0].Claimable != want {
+					t.Fatalf("%s: claimable=%v want %v (%s)", name, got[0].Claimable, want, got[0].ClaimRefusalReason)
+				}
+				if !want && got[0].ClaimRefusalReason != "task is assigned to "+ids[assigneeName]+"; only that assignee may claim its work orders" {
+					t.Fatalf("%s: reason=%q", name, got[0].ClaimRefusalReason)
+				}
+				if want && got[0].ClaimRefusalReason != "" {
+					t.Fatalf("%s: an admitted order carries reason %q", name, got[0].ClaimRefusalReason)
+				}
+				if got[1].Claimable || !got[0].Assignee.SameIdentity(assignee) {
+					t.Fatalf("%s: claimed=%v assignee=%+v", name, got[1].Claimable, got[0].Assignee)
+				}
+			}
+		}
+	}
+}

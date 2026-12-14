@@ -185,6 +185,7 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string, 
 		return core.Task{}, fmt.Errorf("taskops backend does not support assignment")
 	}
 	ctx, done := watch(ctx, taskID)
+	ctx, companionDone := companionWatch(ctx, CompanionPointAssignment, taskID)
 	note := &committedAssignmentNote{}
 	ctx = context.WithValue(ctx, committedAssignmentKey{}, note)
 	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID, companionID)
@@ -208,16 +209,20 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string, 
 		}
 		runAssignmentHook(ctx, hookTask)
 		done(nil)
+		companionDone(nil)
 	case errors.As(err, &committed):
 		runAssignmentHook(ctx, committed.Task)
 		// The write is committed; only the read after it failed. The watch
 		// evaluates the committed write, after the subscription attempt, as
 		// for a success, and the caller still receives the read error
-		// (component-operator-notifications invariants 13 and 17).
+		// (component-operator-notifications invariants 13 and 17). The
+		// Companion wakeup follows the committed write the same way.
 		done(nil)
+		companionDone(nil)
 	default:
 		// A refusal or rollback: the watch evaluates nothing.
 		done(err)
+		companionDone(err)
 	}
 	return task, err
 }
@@ -471,8 +476,9 @@ func noWatch(error) {}
 // CompanionWatch is the post-commit Companion wakeup seam of the command
 // plane (component-companions invariants 7 and 8; req-companion-connections
 // AC-4.1). The plane calls it only at its listed commit points: point
-// "gate" for Perform, Cancel, and MergeAtGateWithApproval, and point
-// "clock" for each task TickOrderClock writes. It returns the context for
+// "gate" for Perform, Cancel, and MergeAtGateWithApproval, point "clock"
+// for each task TickOrderClock writes, and point "assignment" for
+// SetAssignee (component-companions invariant 10). It returns the context for
 // the write and a function the plane calls with the write's result after
 // the write returns, outside the backend's transaction. It never changes the
 // write or its result.
@@ -480,8 +486,9 @@ type CompanionWatch func(ctx context.Context, point, taskID string) (context.Con
 
 // Companion watch points.
 const (
-	CompanionPointGate  = "gate"
-	CompanionPointClock = "clock"
+	CompanionPointGate       = "gate"
+	CompanionPointClock      = "clock"
+	CompanionPointAssignment = "assignment"
 )
 
 var installedCompanionWatch atomic.Pointer[CompanionWatch]

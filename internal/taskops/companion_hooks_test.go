@@ -67,7 +67,7 @@ func TestCompanionWatchPoints(t *testing.T) {
 				return err
 			}, ""},
 			{"AcceptReviewDecision", func() error { return plane.AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: "t1"}) }, ""},
-			{"SetAssignee", func() error { _, err := plane.SetAssignee(ctx, "t1", "u1"); return err }, ""},
+			{"SetAssignee", func() error { _, err := plane.SetAssignee(ctx, "t1", "u1"); return err }, taskops.CompanionPointAssignment},
 		} {
 			calls := installCompanionRecorder(t)
 			backend.seen = nil

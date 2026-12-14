@@ -252,3 +252,62 @@ func TestRequestChangesAssignmentAllowsAssigneeAndOperatorOnly(t *testing.T) {
 		})
 	}
 }
+
+// TestRequestChangesConnectionAssignmentNeedsSetAssignee proves that on a
+// task assigned to a Companion connection, request changes at the merge gate
+// is open only to a set_assignee holder: no member is the assignee, so an
+// ordinary member and the connection's owner without the grant are refused
+// (component-task-lifecycle invariant 40).
+func TestRequestChangesConnectionAssignmentNeedsSetAssignee(t *testing.T) {
+	ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
+	st := store.NewMemory()
+	fixture := &membershipFixture{
+		workspaces: []core.Workspace{{ID: "demo"}},
+		roles: map[string]map[string]core.WorkspaceRole{
+			"usr-owner":    {"demo": core.WorkspaceRoleContributor},
+			"usr-member":   {"demo": core.WorkspaceRoleContributor},
+			"usr-operator": {"demo": core.WorkspaceRoleOperator},
+		},
+	}
+	server := NewServer(st)
+	server.Workspaces, server.Memberships = fixture, fixture
+	server.Credentials = staticCredentialVerifier{
+		"owner-token":    {ID: "pat-owner", OwnerUserID: "usr-owner", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+		"member-token":   {ID: "pat-member", OwnerUserID: "usr-member", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+		"operator-token": {ID: "pat-operator", OwnerUserID: "usr-operator", Kind: core.CredentialUser, Scope: core.CredentialScopeUser},
+	}
+	for _, test := range []struct {
+		name, token string
+		want        int
+	}{
+		{name: "set_assignee holder", token: "operator-token", want: http.StatusAccepted},
+		{name: "ordinary member", token: "member-token", want: http.StatusNotFound},
+		{name: "connection owner without the grant", token: "owner-token", want: http.StatusNotFound},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// The plain memory store keeps no connections, so the fixture
+			// stores the connection assignee on the task directly.
+			task := core.Task{ID: "connection-merge-gate-" + strings.ReplaceAll(test.name, " ", "-"), Workspace: "demo", Repo: "conveyor", State: core.TaskRunning, NextStage: core.StageReview, RecoveryStage: core.StageImplement,
+				Assignee: &core.TaskAssignee{CompanionID: "cmp_owned"}, CreatedAt: time.Now().UTC()}
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			if stored, err := st.GetTask(ctx, task.ID); err != nil || !stored.Assignee.IsCompanion() {
+				t.Fatalf("fixture assignee = %+v, %v", stored.Assignee, err)
+			}
+			if err := st.CreateJob(ctx, core.Job{ID: task.ID + "-review", TaskID: task.ID, Stage: core.StageReview, State: core.JobDone}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true}); err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodPost, "/v1/tasks/"+task.ID+"/request-changes?workspace_id=demo", bytes.NewBufferString(`{"feedback":"fix it"}`))
+			request.Header.Set("Authorization", "Bearer "+test.token)
+			response := httptest.NewRecorder()
+			server.Handler().ServeHTTP(response, request)
+			if response.Code != test.want {
+				t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+			}
+		})
+	}
+}

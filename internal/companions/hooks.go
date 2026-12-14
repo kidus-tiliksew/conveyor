@@ -21,7 +21,20 @@ const (
 	// PointClock is Plane.TickOrderClock: an order that the committed clock
 	// write made claimable records work_order.claimable.
 	PointClock = "clock"
+	// PointAssignment is Plane.SetAssignee: a committed assignment to a
+	// connection records work_order.claimable once for each queued order
+	// of the task that the connection may then claim (component-companions
+	// invariant 10).
+	PointAssignment = "assignment"
 )
+
+// AssignmentSetEvent is the event every backend commits with a changed
+// assignment to a member or a connection.
+const AssignmentSetEvent = "task.assignee.set"
+
+// assignmentEventWindow bounds the newest-first read of a task's assignment
+// events that finds the one this write committed.
+const assignmentEventWindow = 20
 
 // Sources of an explicit claimable emission.
 const (
@@ -114,8 +127,26 @@ func (h *Hooks) emitClaimable(ctx context.Context, workspaceID string, order cor
 // source event, read from the write's own collector.
 func (h *Hooks) Watch(ctx context.Context, point, taskID string) (context.Context, func(error)) {
 	noop := func(error) {}
-	if !h.enabled() || taskID == "" || (point != PointGate && point != PointClock) {
+	if !h.enabled() || taskID == "" || (point != PointGate && point != PointClock && point != PointAssignment) {
 		return ctx, noop
+	}
+	if point == PointAssignment {
+		// The assignment decides nothing from a pre-read: the committed set
+		// event names the connection, and the task read after the commit
+		// names what it may claim then.
+		watched, collector := store.WithOccurrenceCollector(ctx)
+		return watched, func(writeErr error) {
+			if writeErr != nil {
+				return
+			}
+			read, cancel := AdvisoryContext(ctx)
+			defer cancel()
+			for _, event := range collector.Events() {
+				if event.TaskID == taskID && event.Kind == AssignmentSetEvent {
+					h.afterAssignment(read, taskID, event)
+				}
+			}
+		}
 	}
 	beforeCtx, cancelBefore := AdvisoryContext(ctx)
 	defer cancelBefore()
@@ -298,4 +329,82 @@ func (h *Hooks) afterClock(ctx context.Context, task core.Task, committed []stor
 		}
 		h.emitClaimable(ctx, task.Workspace, order, strconv.FormatInt(source, 10))
 	}
+}
+
+// afterAssignment records work_order.claimable for each queued order of the
+// task that the assigned connection may claim after this write committed:
+// the order is claimable under the queue, dependency, retry, and recovery
+// rules, its stage is in the connection's allowed_stages, and the
+// connection is available. The committed set event must name a connection,
+// and the task must still be assigned to it, so a member assignment, a clear,
+// a rolled-back try, and a later reassignment record nothing here. Each
+// event ID names the order and the assignment event, so a repeated callback
+// records nothing twice and a later assignment is a new occurrence
+// (component-companions invariants 7, 8, and 10). A read error is logged by
+// class and records nothing; the assignment itself is never touched.
+func (h *Hooks) afterAssignment(ctx context.Context, taskID string, committed store.CommittedTaskEvent) {
+	companionID, err := h.committedAssignmentTarget(ctx, taskID, committed)
+	if err != nil {
+		h.Emitter.logf("companion claimable not recorded: task=%s error_class=%s", taskID, errorClass(err))
+		return
+	}
+	if companionID == "" {
+		return
+	}
+	task, err := h.Store.GetTask(ctx, taskID)
+	if err != nil {
+		h.Emitter.logf("companion claimable not recorded: task=%s error_class=%s", taskID, errorClass(err))
+		return
+	}
+	assignee := task.Assignee
+	if !assignee.IsCompanion() || assignee.CompanionID != companionID || assignee.CompanionUnavailable != "" {
+		return
+	}
+	orders, err := h.Store.ListTaskWorkOrders(ctx, taskID)
+	if err != nil {
+		h.Emitter.logf("companion claimable not recorded: workspace=%s task=%s error_class=%s", task.Workspace, taskID, errorClass(err))
+		return
+	}
+	now := h.now()
+	source := "assignment-" + strconv.FormatInt(committed.ID, 10)
+	for _, order := range orders {
+		if !Claimable(order, now) || !order.Claimable || order.RecoveryRefusal != "" || len(order.BlockingTaskIDs) > 0 ||
+			!store.CompanionStageAllows(assignee.CompanionStages, order.Stage) {
+			continue
+		}
+		h.emitClaimable(ctx, task.Workspace, order, source)
+	}
+}
+
+// committedAssignmentTarget reads the payload of the set event this write
+// committed and returns the connection it names, or "" for a member.
+func (h *Hooks) committedAssignmentTarget(ctx context.Context, taskID string, committed store.CommittedTaskEvent) (string, error) {
+	window, err := h.Store.ReadTaskEventWindow(ctx, store.TaskEventWindowQuery{TaskID: taskID, Kind: AssignmentSetEvent, Descending: true, Limit: assignmentEventWindow, MaxBytes: store.TaskEventWindowMaxBytes})
+	if err != nil {
+		return "", err
+	}
+	events := window.Events
+	found := false
+	for _, event := range events {
+		found = found || event.ID == committed.ID
+	}
+	if !found {
+		if events, err = h.Store.ListEvents(ctx, taskID); err != nil {
+			return "", err
+		}
+	}
+	for _, event := range events {
+		if event.ID != committed.ID || event.Kind != AssignmentSetEvent {
+			continue
+		}
+		var payload struct {
+			CompanionID string `json:"assignee_companion_id"`
+		}
+		if err := json.Unmarshal(event.Payload, &payload); err != nil {
+			return "", err
+		}
+		return payload.CompanionID, nil
+	}
+	// A rolled-back try appended an event no committed read holds.
+	return "", nil
 }

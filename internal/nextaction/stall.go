@@ -1,6 +1,7 @@
 package nextaction
 
 import (
+	"slices"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -84,9 +85,28 @@ func unclaimable(task core.Task, order core.WorkOrder, claimants *ClaimantView) 
 			return true
 		}
 	}
-	if claimants == nil || task.Assignee == nil || task.Assignee.UserID == "" {
+	assignee := task.Assignee
+	if assignee == nil {
+		assignee = order.Assignee
+	}
+	// An order reserved to an assigned Companion connection, a stage in its
+	// live allowed_stages, cannot be claimed while the connection is
+	// revoked, lacks claim_work, or has an owner who is not an active
+	// operator: no member may claim it and the connection is refused. This
+	// holds whether or not claimants are configured, and an order outside
+	// the connection's stages falls through to the member rules
+	// (component-companions invariants 2, 3, and 10; component-next-action
+	// row 15).
+	if assignee.IsCompanion() {
+		if !slices.Contains(assignee.CompanionStages, companionStageName(order.Stage)) {
+			return false
+		}
+		return assignee.CompanionUnavailable != ""
+	}
+	if claimants == nil || assignee == nil || assignee.UserID == "" {
 		return false
 	}
+	task.Assignee = assignee
 	for _, id := range claimants.UserIDs {
 		if id == task.Assignee.UserID {
 			return false
@@ -118,4 +138,16 @@ func trim(s string) string {
 // Claim-failure stall; req-operator-next-action AC-1.8).
 func claimFailing(order core.WorkOrder, failure core.WorkOrderClaimFailure) bool {
 	return order.State == core.WorkOrderQueued && failure.WorkOrderID == order.ID && failure.ConsecutiveFailures >= ClaimFailureStallThreshold
+}
+
+// companionStageName maps a work-order stage to the allowed_stages name that
+// admits it, as store.CompanionStageName does: spec is admitted by plan.
+func companionStageName(stage core.Stage) string {
+	if stage == core.StageSpec {
+		return "plan"
+	}
+	if core.IsCompanionStage(string(stage)) {
+		return string(stage)
+	}
+	return ""
 }

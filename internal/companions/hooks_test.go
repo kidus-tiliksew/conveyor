@@ -9,6 +9,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
@@ -402,5 +403,119 @@ func TestWatchReadFailuresRecordNothing(t *testing.T) {
 	done(nil)
 	if events := feed(t, f, connection.ID); len(events) != 0 {
 		t.Fatalf("failed reads recorded %+v", events)
+	}
+}
+
+// TestWatchAssignmentClaimable proves the assignment point
+// (component-companions invariants 7, 8, and 10): after an assignment to a
+// connection commits, each queued order of the task that the connection may
+// claim records one IDs-only work_order.claimable named by the order and the
+// committed set event. An order outside the connection's stages, a blocked,
+// suppressed, claimed, or refused order, an unavailable connection, a member
+// assignment, a task reassigned before the read, a rolled-back try, a failed
+// write, and a failed read record nothing, and a repeated callback records
+// nothing twice. A later assignment is a new occurrence.
+func TestWatchAssignmentClaimable(t *testing.T) {
+	f, scripted, hooks, connection := hookFixture(t)
+	assignee := &core.TaskAssignee{CompanionID: connection.ID, Name: "Feed", CompanionStages: []string{"plan", "implement"}}
+	claimable := func(order core.WorkOrder) core.WorkOrder { order.Claimable = true; return order }
+	suppressed := claimable(queuedOrder("o-suppressed", "task-a", core.StageImplement))
+	suppressed.RetrySuppressed = true
+	blocked := claimable(queuedOrder("o-blocked", "task-a", core.StageImplement))
+	blocked.QueueBlockedAt = time.Now()
+	refused := claimable(queuedOrder("o-refused", "task-a", core.StageImplement))
+	refused.RecoveryRefusal = "recovery refused"
+	claimed := claimable(queuedOrder("o-claimed", "task-a", core.StageImplement))
+	claimed.State = core.WorkOrderClaimed
+	scripted.orders = []core.WorkOrder{claimable(queuedOrder("o-spec", "task-a", core.StageSpec)), claimable(queuedOrder("o-review", "task-a", core.StageReview)), suppressed, blocked, refused, claimed}
+	setEvent := func(id int64, payload map[string]any) core.Event {
+		return core.Event{TaskID: "task-a", ID: id, Kind: AssignmentSetEvent, Payload: core.JSONPayload(payload)}
+	}
+	assign := func(event core.Event, writeErr error) {
+		t.Helper()
+		watched, done := hooks.Watch(f.opCtx, PointAssignment, "task-a")
+		store.NoteCommittedTaskEvent(watched, event)
+		done(writeErr)
+	}
+	scripted.task = core.Task{ID: "task-a", Workspace: "alpha", Assignee: assignee}
+	scripted.events = []core.Event{setEvent(7, map[string]any{"assignee_companion_id": connection.ID, "assignee_companion_name": "Feed"})}
+	assign(scripted.events[0], errors.New("rolled back"))
+	if got := len(feed(t, f, connection.ID)); got != 0 {
+		t.Fatalf("a failed write recorded %d events", got)
+	}
+	assign(scripted.events[0], nil)
+	assign(scripted.events[0], nil)
+	events := feed(t, f, connection.ID)
+	if len(events) != 1 || events[0].EventID != ClaimableEventID("o-spec", "assignment-7") ||
+		!reflect.DeepEqual(events[0].Payload, store.CompanionEventPayload{TaskID: "task-a", WorkOrderID: "o-spec", Stage: "spec", ActorType: "system"}) {
+		t.Fatalf("events = %+v", events)
+	}
+	for _, c := range []struct {
+		name  string
+		event core.Event
+		task  core.Task
+		err   error
+	}{
+		{"member assignment", setEvent(8, map[string]any{"assignee_user_id": "usr_a"}), core.Task{ID: "task-a", Workspace: "alpha", Assignee: &core.TaskAssignee{UserID: "usr_a"}}, nil},
+		{"reassigned before the read", setEvent(9, map[string]any{"assignee_companion_id": connection.ID, "assignee_companion_name": "Feed"}), core.Task{ID: "task-a", Workspace: "alpha", Assignee: &core.TaskAssignee{CompanionID: "cmp_other"}}, nil},
+		{"unavailable connection", setEvent(10, map[string]any{"assignee_companion_id": connection.ID, "assignee_companion_name": "Feed"}), core.Task{ID: "task-a", Workspace: "alpha", Assignee: &core.TaskAssignee{CompanionID: connection.ID, CompanionStages: []string{"plan"}, CompanionUnavailable: store.CompanionUnavailableOwner}}, nil},
+		{"rolled-back try", core.Event{TaskID: "task-a", ID: 99, Kind: AssignmentSetEvent}, scripted.task, nil},
+		{"failed read", setEvent(11, map[string]any{"assignee_companion_id": connection.ID, "assignee_companion_name": "Feed"}), scripted.task, errors.New("read failed")},
+	} {
+		previous := scripted.task
+		scripted.task, scripted.readErr = c.task, c.err
+		if c.event.ID != 99 {
+			scripted.events = append(scripted.events, c.event)
+		}
+		assign(c.event, nil)
+		scripted.task, scripted.readErr = previous, nil
+		if got := len(feed(t, f, connection.ID)); got != 1 {
+			t.Fatalf("%s recorded %d events in total, want 1", c.name, got)
+		}
+	}
+	// A later assignment to the same connection is a new occurrence.
+	later := setEvent(12, map[string]any{"assignee_companion_id": connection.ID, "assignee_companion_name": "Feed"})
+	scripted.events = append(scripted.events, later)
+	assign(later, nil)
+	if events := feed(t, f, connection.ID); len(events) != 2 || events[1].EventID != ClaimableEventID("o-spec", "assignment-12") {
+		t.Fatalf("a later assignment = %+v", events)
+	}
+}
+
+// TestAssignmentThroughPlaneRecordsClaimable proves the assignment point on
+// a real backend through the command plane: assigning a task to a
+// connection records work_order.claimable for its queued order in the
+// connection's stages, and an unchanged assignment and a clear record
+// nothing more.
+func TestAssignmentThroughPlaneRecordsClaimable(t *testing.T) {
+	f := newFixture(t)
+	connection := f.create(t, "Worker", store.CompanionConnectionInput{Capabilities: []core.Capability{core.CapabilityClaimWork}, AllowedStages: []string{"implement"}, SubscribedEventTypes: []string{store.CompanionEventWorkOrderClaimable}})
+	hooks := &Hooks{Emitter: &Emitter{Store: f.st}, Store: f.st}
+	taskops.InstallCompanionWatch(hooks.Watch)
+	t.Cleanup(func() { taskops.InstallCompanionWatch(nil) })
+	task := core.Task{ID: "task-p", Workspace: "alpha", Repo: "app", Title: "task-p", Body: "fixture", BaseBranch: "main", Branch: "conveyor/task-p", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now().UTC()}
+	if err := f.st.CreateTask(f.opCtx, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.CreateJob(f.opCtx, core.Job{ID: "job-p", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	order := core.WorkOrder{ID: "order-p", TaskID: task.ID, JobID: "job-p", Stage: core.StageImplement, State: core.WorkOrderQueued, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}
+	if err := storetest.For(f.st).CreateWorkOrder(f.opCtx, order); err != nil {
+		t.Fatal(err)
+	}
+	plane := taskops.New(f.st)
+	for range 2 {
+		if _, err := plane.SetAssignee(f.opCtx, task.ID, "", connection.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := plane.SetAssignee(f.opCtx, task.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	events := feed(t, f, connection.ID)
+	if len(events) != 1 || events[0].Payload.WorkOrderID != order.ID || events[0].EventType != store.CompanionEventWorkOrderClaimable {
+		t.Fatalf("events = %+v", events)
 	}
 }
