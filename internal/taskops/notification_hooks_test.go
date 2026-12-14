@@ -10,6 +10,7 @@ package taskops_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -325,4 +326,36 @@ func TestSetAssigneeTakesOneConnection(t *testing.T) {
 	if _, err := taskops.New(backend).SetAssignee(t.Context(), "t1", "", "cmp_1"); err != nil {
 		t.Fatalf("one connection ID: %v", err)
 	}
+}
+
+// unchangedAssignmentBackend finds the requested assignee already in place,
+// notes it as every store does, and writes nothing.
+type unchangedAssignmentBackend struct {
+	hookBackend
+}
+
+func (b *unchangedAssignmentBackend) SetTaskAssigneeCommand(ctx context.Context, _ taskops.TaskLease, id, _, _ string) (core.Task, error) {
+	taskops.NoteUnchangedAssignment(ctx)
+	return core.Task{ID: id, Assignee: &core.TaskAssignee{UserID: "usr_1"}}, nil
+}
+
+// TestSetAssigneeSkipsTheHookWhenNothingChanged proves that an assignment
+// the backend found unchanged runs no assignment hook, while the watch
+// still ends as for a success (review finding 5;
+// component-operator-notifications invariant 17).
+func TestSetAssigneeSkipsTheHookWhenNothingChanged(t *testing.T) {
+	var order []string
+	taskops.InstallWatch(func(ctx context.Context, _ ...string) (context.Context, func(error)) {
+		order = append(order, "watch")
+		return ctx, func(err error) { order = append(order, fmt.Sprintf("watch ended %v", err)) }
+	})
+	defer taskops.InstallWatch(nil)
+	ctx := taskops.WithAssignmentHook(t.Context(), func(_ context.Context, task core.Task) { order = append(order, "hook "+task.ID) })
+	if _, err := taskops.New(&unchangedAssignmentBackend{}).SetAssignee(ctx, "t1", "usr_1"); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"watch", "watch ended <nil>"}; !slices.Equal(order, want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	taskops.NoteUnchangedAssignment(t.Context())
 }

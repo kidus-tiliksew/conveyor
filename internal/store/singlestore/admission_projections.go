@@ -104,6 +104,8 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 	}
 	if changed {
 		taskops.NoteCommittedAssignment(ctx, committed)
+	} else {
+		taskops.NoteUnchangedAssignment(ctx)
 	}
 	task, err := s.GetTask(ctx, id)
 	if err != nil && changed {

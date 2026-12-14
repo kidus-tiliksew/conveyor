@@ -207,7 +207,12 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string, 
 		if committedTask, noted := note.get(); noted {
 			hookTask = committedTask
 		}
-		runAssignmentHook(ctx, hookTask)
+		// An assignment that changed nothing committed no write, so it
+		// subscribes no one and keeps an earlier opt-out
+		// (component-operator-notifications invariant 17).
+		if !note.isUnchanged() {
+			runAssignmentHook(ctx, hookTask)
+		}
 		done(nil)
 		companionDone(nil)
 	case errors.As(err, &committed):
@@ -232,15 +237,37 @@ type committedAssignmentKey struct{}
 // committedAssignmentNote holds the assignment that one SetAssignee call's
 // write committed, as its backend notes it.
 type committedAssignmentNote struct {
-	mu    sync.Mutex
-	task  core.Task
-	noted bool
+	mu        sync.Mutex
+	task      core.Task
+	noted     bool
+	unchanged bool
 }
 
 func (n *committedAssignmentNote) get() (core.Task, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.task, n.noted
+}
+
+func (n *committedAssignmentNote) isUnchanged() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.unchanged && !n.noted
+}
+
+// NoteUnchangedAssignment records, for the SetAssignee call whose context
+// ctx is, that its backend found the requested assignee already in place
+// and wrote nothing. The plane then runs no assignment hook for the call.
+// A backend calls it on every store when the requested identity equals the
+// stored one. Outside a SetAssignee call it does nothing.
+func NoteUnchangedAssignment(ctx context.Context) {
+	note, ok := ctx.Value(committedAssignmentKey{}).(*committedAssignmentNote)
+	if !ok {
+		return
+	}
+	note.mu.Lock()
+	defer note.mu.Unlock()
+	note.unchanged = true
 }
 
 // NoteCommittedAssignment records, for the SetAssignee call whose context

@@ -1033,6 +1033,45 @@ func TestAssignmentSubscriptions(t *testing.T) {
 	}
 }
 
+// A repeated assignment of the same member changes nothing, so it runs no
+// assignment hook and keeps the assignee's later opt-out, on REST and on
+// MCP, with mail on and off. A real change afterwards still subscribes the
+// new assignee (review finding 5; component-operator-notifications
+// invariant 17).
+func TestRepeatedAssignmentKeepsAnOptOut(t *testing.T) {
+	for _, mail := range []bool{true, false} {
+		h := newParticipationHarness(t, mail)
+		h.task("repeat", nil)
+		assign := func(user string) {
+			t.Helper()
+			if response := h.do(participantToken, http.MethodPut, "/v1/tasks/repeat/assignee", mustJSONText(t, map[string]string{"assignee_user_id": user})); response.Code != http.StatusOK {
+				t.Fatalf("mail=%v: assign %q status=%d body=%s", mail, user, response.Code, response.Body)
+			}
+		}
+		assign("usr_peer")
+		if h.state("repeat", "usr_peer") != store.TaskSubscriptionSubscribed {
+			t.Fatalf("mail=%v: the first assignment did not subscribe the assignee", mail)
+		}
+		h.setState("repeat", "usr_peer", store.TaskSubscriptionUnsubscribed)
+		assign("usr_peer")
+		if h.state("repeat", "usr_peer") != store.TaskSubscriptionUnsubscribed {
+			t.Fatalf("mail=%v: a repeated assignment replaced the assignee's opt-out", mail)
+		}
+		taskops.InstallWatch(h.server.Notifier.WatchTasks)
+		payload := mustJSONText(t, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "set_assignee",
+			"arguments": map[string]any{"workspace_id": "alpha", "task_id": "repeat", "assignee_user_id": "usr_peer"}}})
+		response := h.do(participantToken, http.MethodPost, "/mcp", payload)
+		taskops.InstallWatch(nil)
+		if response.Code != http.StatusOK || strings.Contains(response.Body.String(), `"isError":true`) || h.state("repeat", "usr_peer") != store.TaskSubscriptionUnsubscribed {
+			t.Fatalf("mail=%v: a repeated MCP assignment replaced the opt-out: %s", mail, response.Body)
+		}
+		assign("usr_op")
+		if h.state("repeat", "usr_op") != store.TaskSubscriptionSubscribed || h.state("repeat", "usr_peer") != store.TaskSubscriptionUnsubscribed {
+			t.Fatalf("mail=%v: a real change did not subscribe the new assignee, or changed the earlier opt-out", mail)
+		}
+	}
+}
+
 // Commit-error paths (component-operator-notifications v4 invariant 17,
 // "Automatic subscription recording runs on committed task mutations"; plan
 // v3, "Approved revision: committed writes followed by errors"). Each

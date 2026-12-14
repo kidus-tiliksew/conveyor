@@ -1512,6 +1512,7 @@ func (m *memory) setTaskAssigneeLocked(ctx context.Context, id string, target *c
 		}
 	}
 	if task.Assignee.SameIdentity(target) {
+		taskops.NoteUnchangedAssignment(ctx)
 		return m.hydrateTaskLocked(task), nil
 	}
 	task.Assignee = target.Clone()
