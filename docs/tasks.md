@@ -450,9 +450,12 @@ When the task's frozen `verify_stage` policy is on, a verify order sits
 between submission and review. A verifier claims it in a fresh session,
 prepares a verification context bound to the exact submitted head, runs the
 repository's selected [verification kits](playbooks/conveyor-kit.md) and any
-ordinary checks, and submits typed evidence that is sealed for review. Actions
-that need operator authority wait for a claim-bound grant
-(`conveyor verification permissions`). Review is not dispatched until a
+ordinary checks, and submits typed evidence that is sealed for review. The
+live verify claim is the server authority to start runs. No operator grant or
+grant wait exists. An exercise that declares an external target or credential
+takes it from the verifier host's local `kit_permissions`. A subject whose
+local binding is missing starts no attempt and leads to an operator
+checkpoint. Review is not dispatched until a
 completed verify order exists for the submitted head. A passing kit is
 evidence only, never approval. With the policy off, submission goes straight
 to review. The [verification playbook](playbooks/conveyor-kit-verify.md) has

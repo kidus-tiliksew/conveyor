@@ -259,8 +259,20 @@ DEC-97(1)). The file holds:
   keeps the old placement. Existing worktrees are never moved.
 
 - `kit_permissions` and `verification_toolchains`: the operator's local
-  verification records that `conveyor kit verify` intersects with server
-  grants, described in the `conveyor-kit-verify` playbook.
+  verification records for `conveyor kit verify`, described in the
+  `conveyor-kit-verify` playbook. A `kit_permissions` record supplies the
+  exact target or credential handle for a `network`, `container_use`,
+  `database` or `credential` binding, or a sensitive input, that an exercise
+  declares. An exercise that declares none of them needs no record, because a
+  live verify claim admits the start and no server grant exists.
+  `verification_toolchains` sets the child's search path, home and tool
+  settings. The runner honors either section only from the file that
+  `--config`, `CONVEYOR_CONFIG` or the user default selects, outside the
+  verified checkout and its Git common directory after symlinks. A
+  working-directory `conveyor.yaml` or a file inside the checkout never
+  supplies them: `kit_permissions` from such a file refuses with
+  `kit_permissions_untrusted_source`, and a matching toolchain record refuses
+  before any attempt starts.
 
 A file that an earlier release wrote may still carry `harnesses`,
 `execution_settings`, `execution`, `review`, `routing`, `setups`,

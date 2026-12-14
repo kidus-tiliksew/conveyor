@@ -146,15 +146,23 @@ schema 2, or any description under schema 1 makes that kit an invalid entry.
 
 ## Permissions and child inputs
 
-Governance matching and repository content grant no access. The runner checks
-requested actions against both an operator-issued work-order grant and local
-`kit_permissions` for the exact server, workspace, repository and binding.
-Missing permission, credentials, service bindings or interaction blocks the
-run with a required action. Never widen a grant on the operator's behalf.
-These checks admit execution into an operator-authorized environment; they do
-not sandbox arbitrary scripts. Block execution if required restrictions cannot
-be enforced there (`component-verification-runner`; `req-verification-kits`
-AC-7.3).
+Governance matching and repository content supply no access. A live verify
+claim admits the start, and no operator grant exists (DEC-175(2)). The
+operator supplies each machine-specific target in a local `kit_permissions`
+record, outside the checkout, for the exact server, workspace, repository and
+binding. Only a declared `network`, `container_use`, `database` or
+`credential` action, or a sensitive input, takes its target or handle from a
+record. An exercise with no action, with kit-relative `filesystem_read` or
+`filesystem_write` paths, or with `operator_interaction` alone needs no record
+(DEC-175(3)).
+
+A missing local binding, credential or service binding refuses the subject
+before start, and the runner names the operator act. Missing interaction
+during a run blocks the attempt with a required action. Never add or widen a
+local record on the operator's behalf. These checks admit execution into an
+operator-authorized environment. They do not sandbox arbitrary scripts. Block
+execution if required restrictions cannot be enforced there
+(`component-verification-runner`; `req-verification-kits` AC-7.3).
 
 The runner builds the child environment from the subject's toolchain snapshot
 (`component-verification-runner`). It passes typed values as JSON in
@@ -170,20 +178,21 @@ A `container_use` permission binds the exercise to one container that already
 runs on the verifying machine, such as the database container of a local
 Supabase stack. A `database` permission on the same binding adds connections
 to the database server that container publishes on a loopback port. The
-operator grants the container's full ID and the loopback address; the
-manifest names only the binding. The child receives the granted ID as
+operator binds the container's full ID and the loopback address in local
+`kit_permissions`. The manifest names only the binding. The child receives the
+bound ID as
 `CONVEYOR_KIT_BOUND_CONTAINER_<UPPERCASE_BINDING>` and the database target as
 `CONVEYOR_KIT_BINDING_<UPPERCASE_BINDING>`.
 
-Such a grant covers the whole container and the whole server: any command
+Such a binding covers the whole container and the whole server: any command
 inside the container, and every database and login on the server that the
 exercise's credentials allow. Conveyor cannot narrow it to one database,
-schema or table. The grant admits the kit's code and does not confine it, so
+schema or table. The binding admits the kit's code and does not confine it, so
 the kit itself must follow these steps (`component-verification-runner`
 invariants 38, 40, 42 and 43):
 
-1. Address the container by the granted full ID. Run commands only inside a
-   container whose ID was granted.
+1. Address the container by the bound full ID. Run commands only inside a
+   container whose ID the local `kit_permissions` record supplied.
 2. Make only these calls without an operation: `docker info`, a read of a
    container record by its full ID, and the status command of the tool that
    started the stack, such as `supabase status`, each with the delivered
@@ -195,12 +204,12 @@ invariants 38, 40, 42 and 43):
 4. Run one operation for each dispatch: one atomic database transaction, or
    one statement that must stand alone, such as a schema statement on a
    MySQL-protocol server or `CREATE DATABASE` on PostgreSQL. Send it through
-   one `docker container exec` of one database client that names the granted
-   ID, or through one connection to the granted loopback target.
+   one `docker container exec` of one database client that names the bound
+   ID, or through one connection to the bound loopback target.
 5. Signal completion only after the server acknowledges the commit, with the
    container ID as the provider reference. After a rollback, an error before
    the commit, or a lost acknowledgement, signal nothing.
-6. Read the container record by the granted ID before the first command or
+6. Read the container record by the bound ID before the first command or
    statement, and immediately before and after each operation. Each reading
    must show the same ID, start time and port map, with the container
    running. On a mismatch before dispatch, ask for no dispatch and fail; on a
