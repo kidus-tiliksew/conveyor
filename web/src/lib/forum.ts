@@ -119,30 +119,44 @@ export async function scoped<T>(queryClient: QueryClient, scope: ForumScope, req
 // a failed save). It reads every shown query under the keys again and is true
 // only when each one answered after the read started. A write keeps its lock
 // and its draft until this is true, and offers Refresh to read again.
-// A query counts once it has a successful answer from after the read
-// started, even while a later read of it (a notice's follow-up) is out. A
-// read that replaced this one before it answered is awaited without being
-// cancelled, so only a read that fails leaves the act locked with Refresh.
-export async function readAgainAfterLostAnswer(queryClient: QueryClient, keys: QueryKey[]) {
-  const started = Date.now()
-  const answered = (query: { state: { status: string; dataUpdatedAt: number } }) =>
-    query.state.status === 'success' && query.state.dataUpdatedAt >= started
-  await Promise.all(keys.map((queryKey) => queryClient.refetchQueries({ queryKey, type: 'active' })))
-  const waiting = {
-    type: 'active' as const,
-    predicate: (query: { state: { status: string; dataUpdatedAt: number; fetchStatus: string } }) =>
-      !answered(query) && query.state.fetchStatus === 'fetching',
-  }
-  for (let round = 0; round < 3; round++) {
-    if (!keys.some((queryKey) => queryClient.getQueryCache().findAll({ queryKey, ...waiting }).length > 0)) break
-    await Promise.all(
-      keys.map((queryKey) => queryClient.refetchQueries({ queryKey, ...waiting }, { cancelRefetch: false })),
-    )
-  }
-  return keys.every((queryKey) => {
-    const queries = queryClient.getQueryCache().findAll({ queryKey, type: 'active' })
-    return queries.length > 0 && queries.every(answered)
+// A query counts only once the server has answered a read of it that was
+// sent after the lost answer. A value the page writes into the cache itself,
+// such as a confirmed subscription change, is not a read and counts for
+// nothing. A read that replaced this one before it answered is awaited
+// without being cancelled. When a read fails, the act stays locked with
+// Refresh, and the failed read's own refusal comes back to be shown there
+// (plan "Refusals in check order").
+export async function readAgainAfterLostAnswer(
+  queryClient: QueryClient,
+  keys: QueryKey[],
+): Promise<{ ok: boolean; refusal?: ForumRefusal }> {
+  const read = new Set<string>()
+  const stop = queryClient.getQueryCache().subscribe((event) => {
+    if (event.type === 'updated' && event.action.type === 'success' && !event.action.manual) {
+      read.add(event.query.queryHash)
+    }
   })
+  try {
+    const answered = (query: { queryHash: string }) => read.has(query.queryHash)
+    await Promise.all(keys.map((queryKey) => queryClient.refetchQueries({ queryKey, type: 'active' })))
+    const waiting = {
+      type: 'active' as const,
+      predicate: (query: { queryHash: string; state: { fetchStatus: string } }) =>
+        !answered(query) && query.state.fetchStatus === 'fetching',
+    }
+    for (let round = 0; round < 3; round++) {
+      if (!keys.some((queryKey) => queryClient.getQueryCache().findAll({ queryKey, ...waiting }).length > 0)) break
+      await Promise.all(
+        keys.map((queryKey) => queryClient.refetchQueries({ queryKey, ...waiting }, { cancelRefetch: false })),
+      )
+    }
+    const groups = keys.map((queryKey) => queryClient.getQueryCache().findAll({ queryKey, type: 'active' }))
+    if (groups.every((queries) => queries.length > 0 && queries.every(answered))) return { ok: true }
+    const failed = groups.flat().find((query) => !answered(query) && query.state.error)
+    return { ok: false, refusal: failed ? forumRefusal(failed.state.error) : undefined }
+  } finally {
+    stop()
+  }
 }
 
 // --- Paging ----------------------------------------------------------------

@@ -9,6 +9,7 @@ import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
 import { SegmentedControl } from '../ui/segmented-control'
 import { Skeleton } from '../ui/skeleton'
+import { RefusalFields } from './composer'
 import { RelativeTime, stateLabels } from './thread-detail'
 
 // The sub-forum rail: All, then the active sub-forums in creation order as
@@ -167,6 +168,8 @@ export function ThreadList({
           <div role="alert" className="space-y-2 p-4 text-sm">
             <p className="font-medium">Conveyor could not read the threads.</p>
             <p className="text-muted">{forumRefusal(threads.error).message}</p>
+            {/* A refused filter names each field (GET F/threads: V for filters). */}
+            <RefusalFields refusal={forumRefusal(threads.error)} />
             <Button variant="secondary" size="sm" onClick={() => void threads.refetch()}>
               Try again
             </Button>
@@ -201,6 +204,7 @@ export function ThreadList({
                 className="flex flex-wrap items-center gap-2 border-b border-border bg-surface px-3 py-2 text-xs"
               >
                 <span className="text-muted">This list may be out of date. {forumRefusal(threads.error).message}</span>
+                <RefusalFields refusal={forumRefusal(threads.error)} />
                 <Button variant="ghost" size="sm" onClick={() => void threads.refetch()}>
                   Refresh
                 </Button>

@@ -247,6 +247,7 @@ export function SubforumDialog({
           refusal={refusal}
           onRefresh={recovery.state === 'failed' ? () => void reconcile() : undefined}
           refreshing={recovery.state === 'reading'}
+          readRefusal={recovery.readRefusal}
         />
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={close}>

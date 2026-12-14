@@ -74,6 +74,7 @@ function useAct({ readAgain = true }: { readAgain?: boolean } = {}) {
     refusal,
     run,
     refresh: recovery.refresh,
+    readRefusal: recovery.readRefusal,
     refreshing: recovery.state === 'reading',
   }
 }
@@ -92,7 +93,12 @@ export function LinkRemoveButton({ threadId, link }: { threadId: string; link: F
       >
         <X aria-hidden="true" />
       </Button>
-      <RefusalNote refusal={act.refusal} onRefresh={act.refresh} refreshing={act.refreshing} />
+      <RefusalNote
+        refusal={act.refusal}
+        onRefresh={act.refresh}
+        refreshing={act.refreshing}
+        readRefusal={act.readRefusal}
+      />
     </span>
   )
 }
@@ -204,8 +210,18 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
           Only people can post
         </span>
       </div>
-      <RefusalNote refusal={state.refusal} onRefresh={state.refresh} refreshing={state.refreshing} />
-      <RefusalNote refusal={people.refusal} onRefresh={people.refresh} refreshing={people.refreshing} />
+      <RefusalNote
+        refusal={state.refusal}
+        onRefresh={state.refresh}
+        refreshing={state.refreshing}
+        readRefusal={state.readRefusal}
+      />
+      <RefusalNote
+        refusal={people.refusal}
+        onRefresh={people.refresh}
+        refreshing={people.refreshing}
+        readRefusal={people.readRefusal}
+      />
       {!archived && (
         <form onSubmit={addLink} className="flex min-w-0 flex-wrap items-end gap-2" aria-label="Add a link">
           <Field label="Link type" className="w-36 space-y-1 text-xs">
@@ -248,7 +264,12 @@ export function ModerationBar({ thread, links }: { thread: ForumThread; links: F
           {referenceIssue && <span className="basis-full text-xs text-failure">{referenceIssue}</span>}
         </form>
       )}
-      <RefusalNote refusal={link.refusal} onRefresh={link.refresh} refreshing={link.refreshing} />
+      <RefusalNote
+        refusal={link.refusal}
+        onRefresh={link.refresh}
+        refreshing={link.refreshing}
+        readRefusal={link.readRefusal}
+      />
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <Button variant="secondary" size="sm" disabled={brief.busy} onClick={copyBrief}>
           <ClipboardCopy aria-hidden="true" />

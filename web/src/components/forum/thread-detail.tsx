@@ -44,7 +44,7 @@ import { CopyButton } from '../ui/copy-button'
 import { ErrorState } from '../ui/error-state'
 import { Skeleton } from '../ui/skeleton'
 import { CommentTree } from './comment-tree'
-import { Composer } from './composer'
+import { Composer, RefusalFields } from './composer'
 import { LinkRemoveButton, ModerationBar } from './moderation'
 
 export const stateLabels: Record<ForumThreadState, string> = {
@@ -226,7 +226,7 @@ export function ThreadDetail({
   const readAgain = () =>
     isCurrentForumScope(queryClient, scope)
       ? readAgainAfterLostAnswer(queryClient, [forumKeys.thread(scope, threadId), [...forumScopeKey(scope), 'threads']])
-      : Promise.resolve(false)
+      : Promise.resolve({ ok: false })
   const postReply = (parentId?: string) =>
     drafts.send(
       draftKey(parentId),
@@ -271,6 +271,7 @@ export function ThreadDetail({
       busy: slot.pending,
       refusal: slot.refusal,
       onRefresh: slot.recovery === 'failed' ? () => void drafts.recover(key, readAgain) : undefined,
+      readRefusal: slot.recovery === 'failed' ? slot.readRefusal : undefined,
       onChange: (text: string) => drafts.edit(key, text),
       onSubmit: () => void postReply(parentId),
     }
@@ -442,7 +443,15 @@ function useMarkRead(threadId: string, visible: boolean) {
 // ('reading'), and keeps its text locked with Refresh while that read has
 // failed ('failed'), until a read succeeds (plan "Write then fail": refresh
 // before an explicit new send after uncertainty).
-type DraftSlot = { text: string; pending: boolean; refusal?: ForumRefusal; recovery?: 'reading' | 'failed' }
+type DraftSlot = {
+  text: string
+  pending: boolean
+  refusal?: ForumRefusal
+  recovery?: 'reading' | 'failed'
+  // The refusal of the recovery read that failed, shown with Refresh.
+  readRefusal?: ForumRefusal
+}
+type ReadAgain = () => Promise<{ ok: boolean; refusal?: ForumRefusal }>
 
 const emptySlot: DraftSlot = { text: '', pending: false }
 
@@ -461,10 +470,15 @@ function useDrafts() {
     latest.current = next
     setSlots(next)
   }
-  const recover = async (key: string, readAgain: () => Promise<boolean>) => {
-    update(key, (current) => ({ ...current, pending: true, recovery: 'reading' }))
-    const ok = await readAgain()
-    update(key, (current) => ({ ...current, pending: false, recovery: ok ? undefined : 'failed' }))
+  const recover = async (key: string, readAgain: ReadAgain) => {
+    update(key, (current) => ({ ...current, pending: true, recovery: 'reading', readRefusal: undefined }))
+    const result = await readAgain()
+    update(key, (current) => ({
+      ...current,
+      pending: false,
+      recovery: result.ok ? undefined : 'failed',
+      readRefusal: result.refusal,
+    }))
   }
   return {
     slot: (key: string) => slots[key] ?? emptySlot,
@@ -478,7 +492,7 @@ function useDrafts() {
     // slot until it settles.
     // A slot whose answer was lost stays until a read succeeds.
     discard: (key: string) => update(key, (slot) => (slot.pending || slot.recovery ? slot : emptySlot)),
-    send: async (key: string, post: (text: string) => Promise<void>, readAgain: () => Promise<boolean>) => {
+    send: async (key: string, post: (text: string) => Promise<void>, readAgain: ReadAgain) => {
       const slot = latest.current[key] ?? emptySlot
       if (slot.pending || slot.recovery) return
       update(key, (current) => ({ ...current, pending: true, refusal: undefined }))
@@ -491,20 +505,22 @@ function useDrafts() {
         if (refusal.uncertain) await recover(key, readAgain)
       }
     },
-    recover: (key: string, readAgain: () => Promise<boolean>) => recover(key, readAgain),
+    recover: (key: string, readAgain: ReadAgain) => recover(key, readAgain),
   }
 }
 
 type SubscriptionView = {
   state: ForumSubscriptionState | undefined
   pending: boolean
-  problem: string
+  // The refusal of the last change, with its message and every field.
+  problem: ForumRefusal | undefined
   toggle: () => void
   reconcile: () => void
   // False while the caller's access is refused or being checked again.
   usable: boolean
-  // The last check of an unknown state failed.
+  // The last check of an unknown state failed, and its refusal.
   checkFailed: boolean
+  checkRefusal: ForumRefusal | undefined
 }
 
 // Your own subscription on the thread (req-forum AC-6.4; component-operator-
@@ -524,7 +540,7 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
   const queryClient = useQueryClient()
   const [state, setState] = useState<ForumSubscriptionState | undefined>(undefined)
   const [pending, setPending] = useState(false)
-  const [problem, setProblem] = useState('')
+  const [problem, setProblem] = useState<ForumRefusal | undefined>(undefined)
   // The sequence number behind the shown value.
   const shownSeq = useRef(0)
   const inFlight = useRef(false)
@@ -544,6 +560,9 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
   viewRef.current = access.view
   const checkDue = useRef(false)
   const [checkFailed, setCheckFailed] = useState(false)
+  const [checkRefusal, setCheckRefusal] = useState<ForumRefusal | undefined>(undefined)
+  // The newest check: only its answer may report a failure.
+  const latestCheck = useRef(0)
   const reconcile = () => {
     if (!viewRef.current) {
       checkDue.current = true
@@ -551,15 +570,21 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
     }
     checkDue.current = false
     setCheckFailed(false)
+    setCheckRefusal(undefined)
     const readSeq = nextForumSequence()
+    latestCheck.current = readSeq
     fetchForumSubscription(scope.workspace, threadId).then(
       (next) => {
         if (isCurrentForumScope(queryClient, scope)) adoptRef.current(next, readSeq)
       },
-      // A failed check offers Check again; an access refusal also reaches the
-      // page's access handler through the transport.
-      () => {
-        if (isCurrentForumScope(queryClient, scope)) setCheckFailed(true)
+      // A failed check offers Check again with the server's refusal (plan
+      // "Refusals in check order", GET T/subscription); an access refusal
+      // also reaches the page's access handler through the transport. An
+      // older check that fails after a newer one was sent reports nothing.
+      (error) => {
+        if (!isCurrentForumScope(queryClient, scope) || readSeq !== latestCheck.current) return
+        setCheckFailed(true)
+        setCheckRefusal(forumRefusal(error))
       },
     )
   }
@@ -578,7 +603,7 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
     const target: ForumSubscriptionState = state === 'subscribed' ? 'unsubscribed' : 'subscribed'
     inFlight.current = true
     setPending(true)
-    setProblem('')
+    setProblem(undefined)
     setForumSubscription(scope.workspace, threadId, target).then(
       async (next) => {
         // Taken at completion: every read sent before now is older.
@@ -604,7 +629,7 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
         inFlight.current = false
         if (!isCurrentForumScope(queryClient, scope)) return
         const refusal = forumRefusal(error, { write: true, fallback: 'Choose Subscribe or Unsubscribe.' })
-        setProblem(refusal.message)
+        setProblem(refusal)
         setPending(false)
         // No answer: the stored state is unknown until a check confirms it
         // (plan "Subscription state": reconcile by GET after an uncertain
@@ -628,6 +653,7 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
     reconcile: () => reconcileRef.current(),
     usable: access.view,
     checkFailed,
+    checkRefusal,
   } satisfies SubscriptionView
 }
 
@@ -646,13 +672,21 @@ function SubscriptionToggle({ subscription }: { subscription: SubscriptionView }
         {subscription.state === undefined ? 'Subscription' : subscribed ? 'Unsubscribe' : 'Subscribe'}
       </Button>
       {subscription.problem && (
-        <span role="alert" className="text-xs text-failure">
-          {subscription.problem}
+        <span role="alert" className="text-xs text-failure [overflow-wrap:anywhere]">
+          {subscription.problem.message}
+          <RefusalFields refusal={subscription.problem} />
         </span>
       )}
       {subscription.state === undefined && subscription.checkFailed && subscription.usable && (
         <span role="alert" className="inline-flex flex-wrap items-center gap-2 text-xs text-muted">
           Conveyor could not read your subscription.
+          {/* The server's own refusal of the check, when one arrived. */}
+          {subscription.checkRefusal && subscription.checkRefusal.status !== 0 && (
+            <span className="[overflow-wrap:anywhere]">
+              {subscription.checkRefusal.message}
+              <RefusalFields refusal={subscription.checkRefusal} />
+            </span>
+          )}
           <Button variant="ghost" size="sm" onClick={subscription.reconcile}>
             Check again
           </Button>

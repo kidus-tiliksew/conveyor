@@ -31,19 +31,24 @@ export function useRecoveryLock() {
   const queryClient = useQueryClient()
   const [state, setState] = useState<'reading' | 'failed' | undefined>(undefined)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
+  // The refusal of the recovery read that failed, shown with Refresh.
+  const [readRefusal, setReadRefusal] = useState<ForumRefusal | undefined>(undefined)
   const keys = useRef<QueryKey[]>([])
   const read = async (next?: QueryKey[], cause?: ForumRefusal) => {
     if (next) keys.current = next
     if (cause) setRefusal(cause)
     setState('reading')
-    const ok = await readAgainAfterLostAnswer(queryClient, keys.current)
-    setState(ok ? undefined : 'failed')
-    if (ok) setRefusal(undefined)
-    return ok
+    setReadRefusal(undefined)
+    const result = await readAgainAfterLostAnswer(queryClient, keys.current)
+    setState(result.ok ? undefined : 'failed')
+    setReadRefusal(result.refusal)
+    if (result.ok) setRefusal(undefined)
+    return result.ok
   }
   return {
     state,
     refusal: state === undefined ? undefined : refusal,
+    readRefusal: state === 'failed' ? readRefusal : undefined,
     locked: state !== undefined,
     read,
     refresh: state === 'failed' ? () => void read() : undefined,
@@ -82,10 +87,13 @@ export function RefusalNote({
   refusal,
   onRefresh,
   refreshing,
+  readRefusal,
 }: {
   refusal?: ForumRefusal
   onRefresh?: () => void
   refreshing?: boolean
+  // The refusal of a recovery read that failed after a lost answer.
+  readRefusal?: ForumRefusal
 }) {
   if (!refusal) return null
   return (
@@ -96,16 +104,28 @@ export function RefusalNote({
           Refresh
         </Button>
       )}
-      {refusal.fields.length > 0 && (
-        <ul className="list-disc space-y-0.5 pl-5 text-xs">
-          {refusal.fields.map((field) => (
-            <li key={`${field.field}:${field.message}`} className="[overflow-wrap:anywhere]">
-              <span className="font-mono">{field.field}</span>: {field.message}
-            </li>
-          ))}
-        </ul>
+      <RefusalFields refusal={refusal} />
+      {readRefusal && (
+        <>
+          <p className="[overflow-wrap:anywhere]">{readRefusal.message}</p>
+          <RefusalFields refusal={readRefusal} />
+        </>
       )}
     </div>
+  )
+}
+
+// Every field and message of a refusal (plan "Refusals in check order").
+export function RefusalFields({ refusal }: { refusal: ForumRefusal }) {
+  if (refusal.fields.length === 0) return null
+  return (
+    <ul className="list-disc space-y-0.5 pl-5 text-xs">
+      {refusal.fields.map((field) => (
+        <li key={`${field.field}:${field.message}`} className="[overflow-wrap:anywhere]">
+          <span className="font-mono">{field.field}</span>: {field.message}
+        </li>
+      ))}
+    </ul>
   )
 }
 
@@ -149,6 +169,7 @@ export function Composer({
   autoFocus,
   blocked,
   onRefresh,
+  readRefusal,
 }: {
   label: string
   maxBytes: number
@@ -166,6 +187,7 @@ export function Composer({
   // Set after a lost answer whose recovery read failed: the box keeps its
   // draft, sends nothing, and offers Refresh until a read succeeds.
   onRefresh?: () => void
+  readRefusal?: ForumRefusal
 }) {
   const access = useForumAccess()
   const id = useId()
@@ -216,7 +238,7 @@ export function Composer({
       </div>
       {blocked && <p className="text-xs text-muted">{blocked}</p>}
       <RosterProblem rosters={rosters} />
-      <RefusalNote refusal={refusal} onRefresh={onRefresh} />
+      <RefusalNote refusal={refusal} onRefresh={onRefresh} readRefusal={readRefusal} />
     </form>
   )
 }
@@ -381,6 +403,7 @@ export function NewThreadDialog({
           refusal={refusal ?? recovery.refusal}
           onRefresh={recovery.refresh}
           refreshing={recovery.state === 'reading'}
+          readRefusal={recovery.readRefusal}
         />
         <div className="flex justify-end gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={onClose}>

@@ -1510,6 +1510,56 @@ test('each draft keeps its own text and send lock in every order of sends, switc
       },
     },
     {
+      name: 'root comment answer is lost; a subscription change writes the thread while its read is out; only a server read of the thread unlocks',
+      run: async ({ release, also }) => {
+        await rootBox.getByRole('combobox').fill('Root text')
+        await rootBox.getByRole('button', { name: 'Post comment' }).click()
+        // Both recovery reads are held. A confirmed subscription change then
+        // writes the cached thread and starts its own thread read, which is
+        // held and then refused. No stream notice comes.
+        const recoveryRead = deferred()
+        const replacement = deferred()
+        const listRead = deferred()
+        let detailReads = 0
+        let listHeld = false
+        let refuseReplacement = true
+        also(async (request) => {
+          if (request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+            detailReads += 1
+            if (detailReads === 1) await recoveryRead.gate
+            if (detailReads >= 2 && refuseReplacement) {
+              await replacement.gate
+              return { status: 404, json: { error: 'not_found', message: 'The Forum record was not found.' } }
+            }
+          }
+          if (request.method === 'GET' && request.path === `${forum}/threads` && !listHeld) {
+            listHeld = true
+            await listRead.gate
+          }
+          return undefined
+        })
+        release({ abort: true })
+        await expect.poll(() => detailReads).toBe(1)
+        await expect.poll(() => listHeld).toBe(true)
+        await page.getByRole('button', { name: 'Subscribe', exact: true }).click()
+        await expect.poll(() => forumRequests(server, 'PUT', '/threads/t1/subscription').length).toBe(1)
+        await expect.poll(() => detailReads).toBeGreaterThanOrEqual(2)
+        listRead.release()
+        await page.waitForTimeout(300)
+        await expect(rootBox.getByRole('button', { name: 'Posting…' })).toBeDisabled()
+        replacement.release()
+        await expect(rootBox.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+        await expect(rootBox.getByRole('alert')).toContainText('The Forum record was not found.')
+        await expect(rootBox.getByRole('button', { name: 'Post comment' })).toBeDisabled()
+        await expect(rootBox.getByRole('combobox')).toHaveValue('Root text')
+        refuseReplacement = false
+        await rootBox.getByRole('button', { name: 'Refresh', exact: true }).click()
+        await expect(rootBox.getByRole('button', { name: 'Post comment' })).toBeEnabled()
+        expect(posts()).toEqual([{ body: 'Root text' }])
+        recoveryRead.release()
+      },
+    },
+    {
       name: 'root comment is out; a read is refused and access returns; the root answer arrives with no second send',
       run: async ({ release, also }) => {
         await rootBox.getByRole('combobox').fill('Root text')
@@ -1799,6 +1849,54 @@ test('the subscription label follows only reads sent after the last confirmed ch
           request.method === 'PUT' ? { status: 422, json: { error: 'validation_failed' } } : undefined
         await label('Subscribe').click()
         await expect(page.getByText('Choose Subscribe or Unsubscribe.')).toBeVisible()
+        await expect(label('Subscribe')).toBeEnabled()
+      },
+    },
+    {
+      name: 'the change answer is lost and the check is refused; its message shows with Check again',
+      run: async () => {
+        let refuseCheck = true
+        server.reply = (request) => {
+          if (request.method === 'PUT') {
+            server.threads[0].subscription = 'subscribed'
+            return { abort: true }
+          }
+          if (request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+            return { status: 500, json: { error: 'internal_error' } }
+          }
+          if (request.method === 'GET' && refuseCheck && request.path.endsWith('/subscription')) {
+            return { status: 404, json: { error: 'not_found', message: 'The Forum record was not found.' } }
+          }
+          return undefined
+        }
+        await label('Subscribe').click()
+        await expect(page.getByText('The Forum record was not found.')).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Subscription', exact: true })).toBeDisabled()
+        refuseCheck = false
+        await page.getByRole('button', { name: 'Check again' }).click()
+        await expect(label('Unsubscribe')).toBeEnabled()
+        await expect(page.getByText('The Forum record was not found.')).toHaveCount(0)
+      },
+    },
+    {
+      name: 'the change is refused with fields; each field and its message show at the control',
+      run: async () => {
+        server.reply = (request) =>
+          request.method === 'PUT'
+            ? {
+                status: 422,
+                json: {
+                  error: 'validation_failed',
+                  message: 'Check the marked fields.',
+                  fields: [{ field: 'state', message: 'Use subscribed or unsubscribed.' }],
+                },
+              }
+            : undefined
+        await label('Subscribe').click()
+        await expect(page.getByText('Check the marked fields.')).toBeVisible()
+        await expect(page.getByText('Use subscribed or unsubscribed.')).toBeVisible()
+        await expect(page.locator('li', { hasText: 'Use subscribed or unsubscribed.' })).toContainText('state')
         await expect(label('Subscribe')).toBeEnabled()
       },
     },
@@ -2398,6 +2496,21 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
   const emptyReads = forumRequests(server, 'GET', '/threads').length
   await page.getByRole('button', { name: 'Refresh', exact: true }).click()
   await expect.poll(() => forumRequests(server, 'GET', '/threads').length).toBeGreaterThan(emptyReads)
+  // A refused filter shows its message and each field (GET F/threads: V).
+  server.reply = (request) =>
+    request.method === 'GET' && request.path === `${forum}/threads`
+      ? {
+          status: 422,
+          json: {
+            error: 'validation_failed',
+            message: 'Check the marked fields.',
+            fields: [{ field: 'state', message: 'Use open, resolved, or archived.' }],
+          },
+        }
+      : undefined
+  await page.goto('/w/demo/forum')
+  await expect(page.getByText('Check the marked fields.')).toBeVisible()
+  await expect(page.locator('li', { hasText: 'Use open, resolved, or archived.' })).toContainText('state')
   server.reply = (request) =>
     request.path === `${forum}/threads` ? { status: 500, json: { error: 'internal_error' } } : undefined
   await page.goto('/w/demo/forum')
