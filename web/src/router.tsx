@@ -14,6 +14,7 @@ import { BlueprintsPage } from './pages/blueprints'
 import { CratePage, validateCrateSearch } from './pages/crate'
 import { CratesPage, validateCratesSearch } from './pages/crates'
 import { DecisionPage, DecisionsPage } from './pages/decisions'
+import { ForumPage, validateForumSearch } from './pages/forum'
 import { InboxPage } from './pages/inbox'
 import { MonitorPage } from './pages/monitor'
 import { OAuthAuthorizePage } from './pages/oauth-authorize'
@@ -295,6 +296,22 @@ const crateRoute = createRoute({
   validateSearch: validateCrateSearch,
   component: CratePage,
 })
+// The Workspace Forum list and one thread (req-forum AC-6.1, AC-6.2;
+// component-forum v2, Public surfaces). A notification email opens
+// `/w/<workspace>/forum/<thread>`. The search holds the list filters, which a
+// thread address keeps so Back returns to the same list.
+const forumRoute = createRoute({
+  getParentRoute: () => workspaceLayoutRoute,
+  path: '/forum',
+  validateSearch: validateForumSearch,
+  component: ForumPage,
+})
+const forumThreadRoute = createRoute({
+  getParentRoute: () => workspaceLayoutRoute,
+  path: '/forum/$threadId',
+  validateSearch: validateForumSearch,
+  component: ForumPage,
+})
 const monitorRoute = createRoute({
   getParentRoute: () => workspaceLayoutRoute,
   path: '/monitor',
@@ -323,6 +340,8 @@ const routeTree = rootRoute.addChildren([
     blueprintsRoute,
     blueprintDetailRoute,
     planningRoute,
+    forumRoute,
+    forumThreadRoute,
     monitorRoute,
     settingsRoute,
   ]),

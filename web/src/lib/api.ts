@@ -3228,3 +3228,101 @@ export function fetchMergedTasks(workspace: string, query: string, signal?: Abor
   if (query.trim()) params.set('q', query.trim())
   return getJSON<Task[]>(workspaceURL(`/v1/tasks?${params.toString()}`, workspace), signal)
 }
+
+// The Workspace Forum transport (component-forum v2, Public surfaces;
+// component-web-dashboard invariants 9, 10, and 13). Every Forum request
+// leaves through forumRequest: the dashboard session cookie, JSON bodies,
+// `X-Conveyor-CSRF: 1` on every unsafe method, and the browser's own Origin.
+// It never sends Authorization. A refusal keeps its status, its JSON `error`
+// code, its message, and every `fields[]` entry, or a short plain-text body,
+// so lib/forum.ts can show exactly what the server said.
+export interface ForumFieldError {
+  field: string
+  message: string
+}
+
+export class ForumRequestError extends Error {
+  constructor(
+    message: string,
+    // 0 when no response arrived.
+    readonly status: number,
+    // The JSON `error` code, or '' for a plain-text or empty refusal.
+    readonly code: string,
+    readonly fields: ForumFieldError[],
+  ) {
+    super(message)
+  }
+
+  // No response arrived, so the server may or may not have acted.
+  get uncertain() {
+    return this.status === 0
+  }
+}
+
+export interface ForumResponse<T> {
+  status: number
+  data: T
+  headers: Headers
+}
+
+export async function forumRequest<T>(input: {
+  method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  path: string
+  body?: unknown
+  signal?: AbortSignal
+  // A 204 answer carries no JSON to decode.
+  noContent?: boolean
+}): Promise<ForumResponse<T>> {
+  const write = input.method !== 'GET'
+  let response: Response
+  try {
+    response = await fetch(input.path, {
+      method: input.method,
+      headers: write ? mutationHeaders() : undefined,
+      body: input.body === undefined ? undefined : JSON.stringify(input.body),
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: input.signal,
+    })
+  } catch (cause) {
+    if (input.signal?.aborted) throw cause
+    throw new ForumRequestError('', 0, '', [])
+  }
+  if (!response.ok) {
+    const text = await response.text().catch(() => '')
+    throw forumRefusal(response.status, text)
+  }
+  if (input.noContent) return { status: response.status, data: undefined as T, headers: response.headers }
+  let data: unknown
+  try {
+    data = await response.json()
+  } catch {
+    // A success without a readable body is not a confirmed result.
+    throw new ForumRequestError('', 0, '', [])
+  }
+  return { status: response.status, data: data as T, headers: response.headers }
+}
+
+function forumRefusal(status: number, body: string) {
+  const text = body.trim()
+  let parsed: unknown
+  try {
+    parsed = text ? JSON.parse(text) : undefined
+  } catch {
+    return new ForumRequestError(plainErrorText(text) ?? '', status, '', [])
+  }
+  const envelope = plainObject(parsed)
+  if (!envelope) return new ForumRequestError('', status, '', [])
+  const code = typeof envelope.error === 'string' && /^[a-z0-9_.-]{1,64}$/.test(envelope.error) ? envelope.error : ''
+  const message = typeof envelope.message === 'string' ? (plainErrorText(envelope.message.trim()) ?? '') : ''
+  const fields = Array.isArray(envelope.fields)
+    ? envelope.fields.flatMap((entry) => {
+        const item = plainObject(entry)
+        if (!item || typeof item.field !== 'string' || typeof item.message !== 'string') return []
+        const field = plainErrorText(item.field.trim())
+        const fieldMessage = plainErrorText(item.message.trim())
+        return field && fieldMessage ? [{ field, message: fieldMessage }] : []
+      })
+    : []
+  return new ForumRequestError(message, status, code, fields)
+}
