@@ -623,10 +623,15 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
       // A failed check shows the server's refusal beside the control, with
       // Check again, whether or not a value is shown (plan "Refusals in check
       // order", GET T/subscription); an access refusal also reaches the
-      // page's access handler through the transport. An older check that
-      // fails after a newer one was sent reports nothing.
+      // page's access handler through the transport. A failure passes the
+      // same test as an answer ("Discard older reads across a PUT"): it
+      // reports nothing while a change is out, or when a change or a read
+      // sent after this check has set the shown value, or when a newer check
+      // was sent.
       (error) => {
-        if (!isCurrentForumScope(queryClient, scope) || readSeq !== subscriptionRecord(key).latestCheck) return
+        if (!isCurrentForumScope(queryClient, scope)) return
+        const current = subscriptionRecord(key)
+        if (readSeq !== current.latestCheck || current.pending || readSeq <= current.seq) return
         updateSubscription(key, { check: { seq: readSeq, refusal: forumRefusal(error) } })
       },
     )

@@ -2206,6 +2206,45 @@ test('the subscription label follows only reads sent after the last confirmed ch
         detail.release()
       },
     },
+    {
+      name: 'the check after your own comment is held; a change and its detail read complete, then that check is refused; the confirmed label stays without its message',
+      run: async () => {
+        const check = deferred()
+        let posted = false
+        const message = 'This older check of the subscription was refused.'
+        server.reply = async (request) => {
+          if (request.method === 'POST' && request.path.endsWith('/comments')) {
+            posted = true
+            return undefined
+          }
+          if (posted && request.method === 'GET' && request.path.endsWith('/subscription')) {
+            await check.gate
+            return { status: 404, json: { error: 'not_found', message } }
+          }
+          return undefined
+        }
+        await page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox').fill('Count me in')
+        await page.getByRole('button', { name: 'Post comment' }).click()
+        await expect.poll(() => forumRequests(server, 'GET', '/threads/t1/subscription').length).toBeGreaterThan(0)
+        // Your comment subscribed you; the detail read after it confirms that.
+        await expect(label('Unsubscribe')).toBeEnabled()
+        const reads = forumRequests(server, 'GET', '/threads/t1').length
+        await label('Unsubscribe').click()
+        await expect(label('Subscribe')).toBeEnabled()
+        // The change's own detail read answers before the older check does.
+        await expect.poll(() => forumRequests(server, 'GET', '/threads/t1').length).toBeGreaterThan(reads)
+        await expect
+          .poll(() =>
+            withQueryClient(page, (client) => (client as unknown as { isFetching(): number }).isFetching(), null),
+          )
+          .toBe(0)
+        check.release()
+        await page.waitForTimeout(400)
+        await expect(label('Subscribe')).toBeEnabled()
+        await expect(page.getByText(message)).toHaveCount(0)
+        await expect(page.getByRole('button', { name: 'Check again' })).toHaveCount(0)
+      },
+    },
   ]
   for (const row of rows) {
     await test.step(row.name, async () => {
