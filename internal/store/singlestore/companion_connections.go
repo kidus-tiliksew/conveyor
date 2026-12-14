@@ -63,6 +63,156 @@ func lockCompanionWorkspaceTx(ctx context.Context, tx *sql.Tx, workspaceID strin
 	return seq, err
 }
 
+// The assignment cascade (component-companions invariant 10;
+// req-companion-connections AC-1.5; req-task-lifecycle-and-queue AC-2.7,
+// AC-2.8). A revoke, and an update whose capability list leaves out
+// claim_work, lock in this order on each companionTx attempt:
+//
+//  1. A plain discovery read of the tasks assigned to the connection, every
+//     state included, ordered child first and then by ID as crate locking
+//     orders them (store.ChildFirstOrder).
+//  2. The task-operation lock O of every candidate in that order, the lock
+//     taskTx takes, then each candidate task row T FOR UPDATE that still
+//     names the connection.
+//  3. The Companion workspace row W and the connection row C, as every
+//     Companion write takes them.
+//
+// This is the one Companion write that takes O and T before W. Assignment
+// (O, T, W, C), the member claim (O, T, then W and C for a connection
+// assignee), the Companion claim and renewal (O, W, C, owner rows, then T at
+// the final recheck) all take O first, so a path on a candidate task waits
+// for O before it holds T, W, or C, and the cascade never waits for a task
+// lock while it holds W or C. The task-operation lock is the conveyor_locks
+// row, not the task row: taking O alone proves no visibility. Tasks, W, and
+// C share the workspace_id shard key, so under W and C a fresh read of that
+// partition compares the matches with the locked set. A match that appeared
+// after discovery, an assignment that committed before W was granted, rolls
+// the attempt back with store.ErrRetryable, and companionTx discovers again
+// within its three attempts. A later assignment waits for W and then sees
+// the revocation or the lost capability. Only locked IDs are cleared, so a
+// reassignment away from the connection keeps its new assignee
+// (component-persistence invariants 5, 7, and 8; component-task-lifecycle
+// invariant 8).
+
+// lockCompanionCascadeCandidatesTx discovers the tasks of workspaceID
+// assigned to companionID, takes their task-operation locks and then their
+// rows in child-first order, and returns the IDs whose locked row still
+// names the connection, in lock order. It takes no Companion lock.
+func (s *Store) lockCompanionCascadeCandidatesTx(ctx context.Context, tx *sql.Tx, workspaceID, companionID string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id, COALESCE(parent_task_id, '') FROM tasks WHERE workspace_id=? AND assignee_companion_id=?`, workspaceID, companionID)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	parentOf := map[string]string{}
+	for rows.Next() {
+		var id, parent string
+		if err := rows.Scan(&id, &parent); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+		parentOf[id] = parent
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	// Ancestors give depth only; they are not candidates.
+	if err := loadTaskAncestorsTx(ctx, tx, workspaceID, parentOf); err != nil {
+		return nil, err
+	}
+	order := store.ChildFirstOrder(ids, parentOf)
+	if err := store.RunCompanionClaimTestHook(ctx, store.CompanionHookCascadeDiscovered); err != nil {
+		return nil, err
+	}
+	for _, id := range order {
+		if err := s.lockTaskOperation(ctx, tx, workspaceID, id); err != nil {
+			return nil, err
+		}
+	}
+	locked := make([]string, 0, len(order))
+	for _, id := range order {
+		var found string
+		err := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE workspace_id=? AND id=? AND assignee_companion_id=? FOR UPDATE`, workspaceID, id, companionID).Scan(&found)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Reassigned or cleared after discovery: not a match.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		locked = append(locked, id)
+	}
+	if err := store.RunCompanionClaimTestHook(ctx, store.CompanionHookCascadeCandidatesLocked); err != nil {
+		return nil, err
+	}
+	return locked, nil
+}
+
+// recheckCompanionCascadeTx reads every task that names companionID again,
+// under W and C, and returns store.ErrRetryable when one is not in locked.
+func recheckCompanionCascadeTx(ctx context.Context, tx *sql.Tx, workspaceID, companionID string, locked []string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM tasks WHERE workspace_id=? AND assignee_companion_id=?`, workspaceID, companionID)
+	if err != nil {
+		return err
+	}
+	held := make(map[string]bool, len(locked))
+	for _, id := range locked {
+		held[id] = true
+	}
+	grew := false
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		if !held[id] {
+			grew = true
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if grew {
+		if err := store.RunCompanionClaimTestHook(ctx, store.CompanionHookCascadeRestart); err != nil {
+			return err
+		}
+		return fmt.Errorf("companion assignment cascade: a task was assigned to the connection after discovery: %w", store.ErrRetryable)
+	}
+	return store.RunCompanionClaimTestHook(ctx, store.CompanionHookCascadeLocked)
+}
+
+// clearCompanionAssignmentsTx clears the locked assignments to companionID
+// in task ID order and appends one task.assignee.cleared per task with the
+// connection's name at the clear. Each update is conditional on the locked
+// row still naming the connection and must change exactly that row.
+func clearCompanionAssignmentsTx(ctx context.Context, tx *sql.Tx, workspaceID, companionID, name string, locked []string) error {
+	ids := slices.Clone(locked)
+	slices.Sort(ids)
+	for _, id := range ids {
+		result, err := activityExec(ctx, tx, workspaceID, "UPDATE tasks SET assignee_companion_id=NULL WHERE workspace_id=? AND id=? AND assignee_companion_id=?", workspaceID, id, companionID)
+		if err != nil {
+			return err
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if affected != 1 {
+			return fmt.Errorf("companion assignment cascade changed %d rows of locked task %s", affected, id)
+		}
+		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: store.TaskAssigneeClearedEvent, Payload: core.JSONPayload(store.CompanionAssigneeClearedPayload(companionID, name))}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func bumpCompanionRevisionTx(ctx context.Context, tx *sql.Tx, workspaceID string) error {
 	_, err := tx.ExecContext(ctx, `UPDATE companion_workspace_state SET mutation_revision=mutation_revision+1 WHERE workspace_id=?`, workspaceID)
 	return err
@@ -431,7 +581,19 @@ func (s *Store) UpdateCompanionConnection(ctx context.Context, workspaceID, comp
 		return store.IssuedCompanionConnection{}, err
 	}
 	var issued store.IssuedCompanionConnection
+	cascade := store.CompanionUpdateMayDropClaimWork(update)
 	err = s.companionTx(ctx, workspaceID, func(ctx context.Context, tx *sql.Tx) error {
+		// Only an update whose capability list leaves out claim_work can
+		// remove it, so only that update takes the cascade's candidate
+		// locks before W. The set belongs to this attempt alone.
+		var candidates []string
+		if cascade {
+			locked, err := s.lockCompanionCascadeCandidatesTx(ctx, tx, workspaceID, companionID)
+			if err != nil {
+				return err
+			}
+			candidates = locked
+		}
 		if _, err := lockCompanionWorkspaceTx(ctx, tx, workspaceID); err != nil {
 			return err
 		}
@@ -462,6 +624,12 @@ func (s *Store) UpdateCompanionConnection(ctx context.Context, workspaceID, comp
 				return store.ErrCompanionNameConflict
 			}
 		}
+		lost := cascade && store.CompanionClaimWorkLost(current.Capabilities, next.Capabilities)
+		if lost {
+			if err := recheckCompanionCascadeTx(ctx, tx, workspaceID, companionID, candidates); err != nil {
+				return err
+			}
+		}
 		if len(result.Changed) > 0 {
 			if _, err := tx.ExecContext(ctx, `UPDATE companion_connections SET name=?, owner_user_id=?, capabilities=?, allowed_stages=?,
 subscribed_event_types=?, webhook_url=?, webhook_secret_ciphertext=?, updated_at=? WHERE workspace_id=? AND id=?`,
@@ -474,6 +642,12 @@ subscribed_event_types=?, webhook_url=?, webhook_secret_ciphertext=?, updated_at
 				return err
 			}
 			if err := insertCompanionAudit(ctx, tx, store.CompanionUpdatedEvent, next.UpdatedAt, store.CompanionEventAudit{CompanionID: companionID, OwnerUserID: next.OwnerUserID, ChangedFields: result.Changed}); err != nil {
+				return err
+			}
+		}
+		if lost {
+			// The name is the locked row's effective name after this update.
+			if err := clearCompanionAssignmentsTx(ctx, tx, workspaceID, companionID, next.Name, candidates); err != nil {
 				return err
 			}
 		}
@@ -578,6 +752,12 @@ func (s *Store) RevokeCompanionConnection(ctx context.Context, workspaceID, comp
 	}
 	var summary store.CompanionConnection
 	err = s.companionTx(ctx, workspaceID, func(ctx context.Context, tx *sql.Tx) error {
+		// The cascade's candidate locks come before W, and the set belongs
+		// to this attempt alone.
+		candidates, err := s.lockCompanionCascadeCandidatesTx(ctx, tx, workspaceID, companionID)
+		if err != nil {
+			return err
+		}
 		if _, err := lockCompanionWorkspaceTx(ctx, tx, workspaceID); err != nil {
 			return err
 		}
@@ -586,6 +766,9 @@ func (s *Store) RevokeCompanionConnection(ctx context.Context, workspaceID, comp
 			return err
 		}
 		if record.Active() {
+			if err := recheckCompanionCascadeTx(ctx, tx, workspaceID, companionID, candidates); err != nil {
+				return err
+			}
 			now := store.CompanionTime(time.Now())
 			record.RevokedAt, record.UpdatedAt = &now, now
 			if _, err := tx.ExecContext(ctx, `UPDATE companion_connections SET revoked_at=?, updated_at=? WHERE workspace_id=? AND id=?`, now, now, workspaceID, companionID); err != nil {
@@ -598,6 +781,9 @@ func (s *Store) RevokeCompanionConnection(ctx context.Context, workspaceID, comp
 				return err
 			}
 			if err := insertCompanionAudit(ctx, tx, store.CompanionRevokedEvent, now, store.CompanionEventAudit{CompanionID: companionID}); err != nil {
+				return err
+			}
+			if err := clearCompanionAssignmentsTx(ctx, tx, workspaceID, companionID, record.Name, candidates); err != nil {
 				return err
 			}
 		}

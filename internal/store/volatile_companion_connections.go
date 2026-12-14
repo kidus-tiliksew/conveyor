@@ -4,11 +4,87 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 var _ CompanionStore = (*volatileMemory)(nil)
+
+// The assignment cascade of a Companion connection (req-companion-connections
+// AC-1.5; req-task-lifecycle-and-queue AC-2.7, AC-2.8; component-companions
+// invariant 10; DEC-173(4)). A revoke, or an update that removes claim_work,
+// clears every task assignment to the connection in the same transaction or
+// mutex hold as the connection write. It matches the workspace and the
+// connection exactly, tasks in every state included, and changes no task
+// state, order, or queue position. Each cleared task gets one
+// task.assignee.cleared with the connection's ID and its name at the clear,
+// and the acting operator as its actor. An owner who lapses clears nothing:
+// component-companions invariant 3 refuses the connection instead.
+
+// Companion assignment cascade test points. The durable backends run them
+// through RunCompanionClaimTestHook in this order on each transaction
+// attempt: CompanionHookCascadeDiscovered after the plain discovery read and
+// before any lock, CompanionHookCascadeCandidatesLocked after the candidate
+// task-operation locks and task rows and before the Companion workspace row,
+// then either CompanionHookCascadeRestart before a rollback for a match that
+// appeared after discovery, or CompanionHookCascadeLocked under every lock,
+// after validation and the recheck, and before the first write. The memory
+// store runs CompanionHookCascadeDiscovered before it takes its mutex and
+// CompanionHookCascadeLocked under it. Without an installed hook they do
+// nothing.
+const (
+	CompanionHookCascadeDiscovered       = "companion_cascade_discovered"
+	CompanionHookCascadeCandidatesLocked = "companion_cascade_candidates_locked"
+	CompanionHookCascadeRestart          = "companion_cascade_restart"
+	CompanionHookCascadeLocked           = "companion_cascade_locked"
+)
+
+// TaskAssigneeClearedEvent is the task event of a cleared assignment.
+const TaskAssigneeClearedEvent = "task.assignee.cleared"
+
+// CompanionAssigneeClearedPayload is the payload of the task.assignee.cleared
+// event the cascade writes: exactly the empty member assignee, the connection
+// ID, and the connection's name read under the cascade's lock
+// (component-companions invariant 10).
+func CompanionAssigneeClearedPayload(companionID, name string) map[string]any {
+	return map[string]any{"assignee_user_id": "", "revoked_companion_id": companionID, "revoked_companion_name": name}
+}
+
+// CompanionUpdateMayDropClaimWork reports whether update names a capability
+// list without claim_work, the only update that can remove it. Another
+// update keeps the ordinary path and takes no task lock.
+func CompanionUpdateMayDropClaimWork(update CompanionConnectionUpdate) bool {
+	return update.Capabilities != nil && !slices.Contains(*update.Capabilities, core.CapabilityClaimWork)
+}
+
+// CompanionClaimWorkLost reports whether an update took claim_work from
+// before to after. Only present to absent clears assignments.
+func CompanionClaimWorkLost(before, after []core.Capability) bool {
+	return slices.Contains(before, core.CapabilityClaimWork) && !slices.Contains(after, core.CapabilityClaimWork)
+}
+
+// clearCompanionAssignmentsLocked clears every task assignment of workspace
+// to companionID under m.mu, in task ID order, and appends one
+// task.assignee.cleared per task. It only writes: the caller has finished
+// every check that can fail.
+func (m *volatileMemory) clearCompanionAssignmentsLocked(ctx context.Context, workspaceID, companionID, name string) {
+	var ids []string
+	for id, task := range m.tasks {
+		if task.Workspace == workspaceID && task.Assignee.IsCompanion() && task.Assignee.CompanionID == companionID {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		task := m.tasks[id]
+		task.Assignee = nil
+		m.tasks[id] = task
+		m.appendEventLocked(WithWorkspace(ctx, workspaceID), core.Event{TaskID: id, Kind: TaskAssigneeClearedEvent, Payload: core.JSONPayload(CompanionAssigneeClearedPayload(companionID, name))})
+	}
+}
 
 // companionState mirrors the Companion tables under the memory mutex. One
 // mutex hold covers validation, conflict checks, replacement, cursor
@@ -157,6 +233,15 @@ func (m *volatileMemory) UpdateCompanionConnection(ctx context.Context, workspac
 	if err != nil {
 		return IssuedCompanionConnection{}, err
 	}
+	// One mutex hold covers the update, the cascade, and its audits. No
+	// path takes a task lock while it holds m.mu, so the memory store needs
+	// no candidate locks or retry.
+	cascade := CompanionUpdateMayDropClaimWork(update)
+	if cascade {
+		if err := RunCompanionClaimTestHook(ctx, CompanionHookCascadeDiscovered); err != nil {
+			return IssuedCompanionConnection{}, err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current, err := m.companionRecordLocked(workspaceID, companionID)
@@ -176,6 +261,12 @@ func (m *volatileMemory) UpdateCompanionConnection(ctx context.Context, workspac
 			return IssuedCompanionConnection{}, ErrCompanionNameConflict
 		}
 	}
+	lost := cascade && CompanionClaimWorkLost(current.Capabilities, next.Capabilities)
+	if lost {
+		if err := RunCompanionClaimTestHook(ctx, CompanionHookCascadeLocked); err != nil {
+			return IssuedCompanionConnection{}, err
+		}
+	}
 	if len(result.Changed) > 0 {
 		if result.NameChanged {
 			delete(m.companions.names, memoryScopedKey{workspace: workspaceID, id: current.Name})
@@ -183,6 +274,10 @@ func (m *volatileMemory) UpdateCompanionConnection(ctx context.Context, workspac
 		}
 		m.companions.connections[memoryScopedKey{workspace: workspaceID, id: next.ID}] = cloneCompanionRecord(next)
 		m.appendCompanionAuditLocked(ctx, workspaceID, CompanionEventAudit{CompanionID: next.ID, OwnerUserID: next.OwnerUserID, ChangedFields: result.Changed}, CompanionUpdatedEvent, next.UpdatedAt)
+	}
+	if lost {
+		// The name is the effective name after this update.
+		m.clearCompanionAssignmentsLocked(ctx, workspaceID, next.ID, next.Name)
 	}
 	return IssuedCompanionConnection{CompanionConnection: m.companionSummaryLocked(next), WebhookSecret: result.WebhookSecret}, nil
 }
@@ -257,6 +352,9 @@ func (m *volatileMemory) RevokeCompanionConnection(ctx context.Context, workspac
 	if err != nil {
 		return CompanionConnection{}, err
 	}
+	if err := RunCompanionClaimTestHook(ctx, CompanionHookCascadeDiscovered); err != nil {
+		return CompanionConnection{}, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	record, err := m.companionRecordLocked(workspaceID, companionID)
@@ -265,6 +363,9 @@ func (m *volatileMemory) RevokeCompanionConnection(ctx context.Context, workspac
 	}
 	if !record.Active() {
 		return m.companionSummaryLocked(record), nil
+	}
+	if err := RunCompanionClaimTestHook(ctx, CompanionHookCascadeLocked); err != nil {
+		return CompanionConnection{}, err
 	}
 	now := CompanionTime(time.Now())
 	record.RevokedAt, record.UpdatedAt = &now, now
@@ -275,6 +376,7 @@ func (m *volatileMemory) RevokeCompanionConnection(ctx context.Context, workspac
 	}
 	m.companions.connections[memoryScopedKey{workspace: workspaceID, id: record.ID}] = cloneCompanionRecord(record)
 	m.appendCompanionAuditLocked(ctx, workspaceID, CompanionEventAudit{CompanionID: record.ID}, CompanionRevokedEvent, now)
+	m.clearCompanionAssignmentsLocked(ctx, workspaceID, record.ID, record.Name)
 	return m.companionSummaryLocked(record), nil
 }
 
