@@ -2,7 +2,7 @@
 <html lang="en">
 {{template "head"}}
 <body class="cv-page" style="margin: 0; padding: 0; background: #f5f6f8;">
-{{template "preview" (printf "%s %s" .Summary .Title)}}
+{{if .TitleFirst}}{{template "preview" (printf "%s %s" .Title .Summary)}}{{else}}{{template "preview" (printf "%s %s" .Summary .Title)}}{{end}}
 <table role="presentation" class="cv-page" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #f5f6f8;">
 <tr><td align="center" style="padding: 28px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width: 560px;">
@@ -16,8 +16,8 @@
 {{- end}}
 <tr><td class="cv-pad" style="padding: 24px 28px 28px 28px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif;">
 <div class="cv-tone-{{.Tone.Name}}" style="font-size: 12px; line-height: 18px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: {{.Tone.Text}};">{{.Kicker}}</div>
-<h1 class="cv-text" style="margin: 6px 0 0 0; font-size: 22px; line-height: 30px; font-weight: 700; letter-spacing: -0.01em; color: #1d1f24;">{{.Summary}}</h1>
-<div class="cv-body" style="margin-top: 14px; font-size: 15px; line-height: 23px; color: #33363d;">{{.Title}}</div>
+<h1 class="cv-text" style="margin: 6px 0 0 0; font-size: 22px; line-height: 30px; font-weight: 700; letter-spacing: -0.01em; color: #1d1f24;">{{if .TitleFirst}}{{.Title}}{{else}}{{.Summary}}{{end}}</h1>
+<div class="cv-body" style="margin-top: 14px; font-size: 15px; line-height: 23px; color: #33363d;">{{if .TitleFirst}}{{.Summary}}{{else}}{{.Title}}{{end}}</div>
 {{- if .SubjectURL}}
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin-top: 22px;">
 <tr><td class="cv-button" bgcolor="#4453d6" style="border-radius: 8px; background: #4453d6;"><a href="{{.SubjectURL}}" style="display: inline-block; padding: 12px 22px; font-family: -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; font-size: 14px; line-height: 20px; font-weight: 600; color: #ffffff; text-decoration: none;">Open it in Conveyor</a></td></tr>

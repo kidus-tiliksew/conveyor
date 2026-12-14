@@ -57,6 +57,21 @@ type Event struct {
 	// read (component-operator-notifications v5 invariant 19). Nil routes
 	// to every member, as for every other category.
 	audience map[string]bool
+	// feedback, set only on a feedback event built from a report that was
+	// read, holds what the subject line names of the report: the kind and
+	// the environment's name of a watcher's report, or that it is a reply
+	// message (component-operator-notifications v6 invariant 20). Nil is
+	// the fixed copy of a report that could not be read.
+	feedback *feedbackSubject
+}
+
+// feedbackSubject is what the subject line of an immediate feedback email
+// names besides the event's title: the lower-case kind word and the
+// environment's name, each one clean line, or that the report is a reply
+// message, whose subject holds no text of the message.
+type feedbackSubject struct {
+	reply             bool
+	kind, environment string
 }
 
 // Subject types that digest pruning reads (invariant 9).
@@ -90,8 +105,29 @@ type EnqueueFunc func(ctx context.Context, workspace, kind, key string, args any
 // still stands: the task still waits on the same reason, the proposal is
 // still pending, the drift record is still open, or the report is still
 // open. A read error is returned as an error, never as a closed subject
-// (invariant 9).
-type SubjectCheck func(ctx context.Context, entry store.NotificationDigestEntry) (open bool, err error)
+// (invariant 9). For an open feedback report it also returns the row's copy
+// from the same read (invariant 20).
+type SubjectCheck func(ctx context.Context, entry store.NotificationDigestEntry) (SubjectStatus, error)
+
+// SubjectStatus is the answer of a SubjectCheck. Open reports whether the
+// entry's action still stands. Feedback is set only for an open feedback
+// report: the row's copy at the flush, from the read that decided Open.
+type SubjectStatus struct {
+	Open     bool
+	Feedback *FeedbackRow
+}
+
+// FeedbackRow is a feedback digest row's copy at the flush: the report's
+// stored summary as Title and the line under it as Summary, with the count
+// the report holds at the read (component-operator-notifications v6
+// invariant 20). When a name read failed, Title and Summary are the fixed
+// copy and Failed names the field: environment_name, crate_name, or
+// report. EnvironmentID is the report's environment, for the log line.
+type FeedbackRow struct {
+	Title, Summary string
+	Failed         string
+	EnvironmentID  string
+}
 
 // Router routes committed workspace events to people and flushes scheduled
 // digests (req-operator-notifications REQ-2, REQ-3;
@@ -162,6 +198,18 @@ func logText(err error) string {
 		logged = logged[:cut]
 	}
 	return logged
+}
+
+// errorField is the " error=..." part of a failure line: the error's text
+// through logText. A feedback write or enqueue logs no error text, because
+// the failed value can hold report text, which no log line holds
+// (component-operator-notifications v6 invariant 20). The line still names
+// the workspace and the category.
+func errorField(category string, err error) string {
+	if category == CategoryFeedback {
+		return ""
+	}
+	return " error=" + strconv.Quote(logText(err))
 }
 
 // occurrenceKey is the workspace-qualified source event key. A key longer
@@ -244,6 +292,7 @@ func (s *Router) deliver(ctx context.Context, e Event) {
 	now := s.now()
 	nameRead, stationRead := false, false
 	var eventBelt *belt
+	var rendered renderOnce
 	for _, recipient := range recipients {
 		if e.audience != nil && !e.audience[recipient.UserID] {
 			continue
@@ -267,7 +316,7 @@ func (s *Router) deliver(ctx context.Context, e Event) {
 				stationRead = true
 				eventBelt = s.eventBelt(ctx, e)
 			}
-			s.enqueueImmediate(ctx, e, workspaceName, eventBelt, recipient, now)
+			s.enqueueImmediate(ctx, e, workspaceName, eventBelt, &rendered, recipient, now)
 		case ModeDigest:
 			s.recordDigest(ctx, e, recipient, prefs, now)
 		}
@@ -306,10 +355,28 @@ func (s *Router) eventBelt(ctx context.Context, e Event) *belt {
 	return newBelt(e.Category, name)
 }
 
-func (s *Router) enqueueImmediate(ctx context.Context, e Event, workspaceName string, eventBelt *belt, recipient store.NotificationRecipient, now time.Time) {
-	model := immediateView(e, workspaceName, s.PublicURL)
-	model.Belt = eventBelt
-	message, err := renderImmediate(model)
+// renderOnce renders an event's immediate email at the first immediate
+// recipient, and every later recipient of the event reuses it. Nothing in the
+// email depends on the recipient, so a feedback email states the count of the
+// one read that built the event to every recipient (invariant 20).
+type renderOnce struct {
+	done    bool
+	email   renderedEmail
+	failure error
+}
+
+func (r *renderOnce) message(e Event, workspaceName, publicURL string, eventBelt *belt) (renderedEmail, error) {
+	if !r.done {
+		r.done = true
+		model := immediateView(e, workspaceName, publicURL)
+		model.Belt = eventBelt
+		r.email, r.failure = renderImmediate(model)
+	}
+	return r.email, r.failure
+}
+
+func (s *Router) enqueueImmediate(ctx context.Context, e Event, workspaceName string, eventBelt *belt, rendered *renderOnce, recipient store.NotificationRecipient, now time.Time) {
+	message, err := rendered.message(e, workspaceName, s.PublicURL, eventBelt)
 	if err != nil {
 		s.logf("notification not sent: the email did not render. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		return
@@ -326,7 +393,7 @@ func (s *Router) enqueueImmediate(ctx context.Context, e Event, workspaceName st
 	}
 	if _, err := s.Enqueue(ctx, e.WorkspaceID, args.Kind(), args.UniqueKey(), args, queue.EmailSendMaxAttempts, now, time.Time{}); err != nil {
 		// Nothing repairs a missed enqueue (invariant 11).
-		s.logf("notification not sent: the email job was not queued. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
+		s.logf("notification not sent: the email job was not queued. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
 	}
 }
 
@@ -349,7 +416,7 @@ func (s *Router) recordDigest(ctx context.Context, e Event, recipient store.Noti
 		CreatedAt: now, DeliverAfter: deliverAfter,
 	})
 	if err != nil {
-		s.logf("notification not recorded: the digest entry write failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
+		s.logf("notification not recorded: the digest entry write failed. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
 		return
 	}
 	if !inserted {
@@ -360,7 +427,7 @@ func (s *Router) recordDigest(ctx context.Context, e Event, recipient store.Noti
 	if _, err := s.Enqueue(ctx, e.WorkspaceID, args.Kind(), args.UniqueKey(), args, notificationDigestMaxAttempts, now, deliverAfter); err != nil {
 		// The entry stays pending for the person's next digest job
 		// (invariants 10 and 11).
-		s.logf("notification digest not scheduled: the digest job was not queued, so the entry waits for the next digest. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
+		s.logf("notification digest not scheduled: the digest job was not queued, so the entry waits for the next digest. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
 	}
 }
 
@@ -518,14 +585,56 @@ func DriftEvent(workspaceID, driftID, repository string) Event {
 	}
 }
 
+// Feedback event copy (component-operator-notifications v6 invariant 20;
+// component-feedback-reports invariants 5 and 35). The fixed copy names no
+// report: it is what an email states when the report cannot be read.
+const (
+	feedbackFixedTitle        = "New feedback report"
+	feedbackFixedSummary      = "A new feedback report is in the Inbox."
+	replyMessageFixedTitle    = "New message"
+	replyMessageFixedSummary  = "A new message from a reply link is in the Inbox."
+	replyMessageSubjectPrefix = "New message from a reply link"
+)
+
+// The fields a failed feedback read names in its log line.
+const (
+	feedbackFailedReport      = "report"
+	feedbackFailedEnvironment = "environment_name"
+	feedbackFailedCrate       = "crate_name"
+)
+
 // FeedbackReportEvent is the feedback event of a newly created report or
-// reply-link message. It carries no report text: only fixed copy and the
-// report ID, which is the report's Inbox key.
-func FeedbackReportEvent(workspaceID, reportID string, replyMessage bool) Event {
-	title, summary := "New feedback report", "A new feedback report is in the Inbox."
-	if replyMessage {
-		title, summary = "New message", "A new message from a reply link is in the Inbox."
+// reply-link message, named with the report's stored, redacted text and
+// never with text as it arrived. name is the environment's name for a
+// watcher's report and the crate's name for a reply message. When the copy
+// cannot be built, the event holds the fixed copy and failed names the field
+// that was missing; otherwise failed is empty. The key, the subject, and
+// the Inbox link are the same in both cases.
+func FeedbackReportEvent(workspaceID string, report store.FeedbackReport, name string) (e Event, failed string) {
+	title, summary, subject, failed := feedbackCopy(report, name)
+	if failed != "" {
+		return fixedFeedbackEvent(workspaceID, report.ID, report.IsReplyMessage()), failed
 	}
+	e = feedbackEvent(workspaceID, report.ID, title, summary)
+	e.feedback = &subject
+	return e, ""
+}
+
+// fixedFeedbackEvent is the feedback event of a report that cannot be read:
+// fixed copy and the report ID, which is the report's Inbox key.
+func fixedFeedbackEvent(workspaceID, reportID string, replyMessage bool) Event {
+	title, summary := fixedFeedbackCopy(replyMessage)
+	return feedbackEvent(workspaceID, reportID, title, summary)
+}
+
+func fixedFeedbackCopy(replyMessage bool) (title, summary string) {
+	if replyMessage {
+		return replyMessageFixedTitle, replyMessageFixedSummary
+	}
+	return feedbackFixedTitle, feedbackFixedSummary
+}
+
+func feedbackEvent(workspaceID, reportID, title, summary string) Event {
 	return Event{
 		WorkspaceID: workspaceID, Key: "feedback_report:" + reportID,
 		Category:    CategoryFeedback,
@@ -534,6 +643,233 @@ func FeedbackReportEvent(workspaceID, reportID string, replyMessage bool) Event 
 		Summary:    summary,
 		TargetPath: InboxPath(workspaceID, "", reportID),
 	}
+}
+
+// feedbackKindWords are the kind words the dashboard prints
+// (web/src/components/reports/report-text.ts, kindLabels).
+var feedbackKindWords = map[string]string{
+	store.FeedbackReportError:   "Error",
+	store.FeedbackReportAlert:   "Alert",
+	store.FeedbackReportMessage: "Message",
+}
+
+// replyMessageTypeWords are the words of a reply message's type.
+var replyMessageTypeWords = map[string]string{
+	store.ReplyMessageProblem: "Problem",
+	store.ReplyMessageRequest: "Request",
+}
+
+// feedbackCopy builds a feedback email's title and the line under it from
+// the stored report and the resolved name (invariant 20):
+//
+//   - A watcher's report: the title is the summary, and the line is
+//     "<Kind> in <environment name>, service <service>. Seen <n> times.",
+//     without ", service <service>" when the report states no service, and
+//     with "Seen 1 time." for a count of 1.
+//   - A reply message: the title is the summary, and the line is
+//     "<Problem|Request> from a reply link for crate <crate name>."
+//
+// Every value is one clean line. The title is cut to maxTitleRunes and the
+// line to maxSummaryRunes, each cut ending with "…". The fixed words and the
+// whole count are kept first, and the names share the rest of the line, so a
+// long name never hides the count. A blank summary, an unknown kind or type,
+// or a blank name fails the copy, and failed names the field.
+func feedbackCopy(report store.FeedbackReport, name string) (title, summary string, subject feedbackSubject, failed string) {
+	title = cutRunes(cleanLine(report.Summary, math.MaxInt), maxTitleRunes)
+	name = cleanLine(name, math.MaxInt)
+	if report.IsReplyMessage() {
+		word, known := replyMessageTypeWords[report.MessageType]
+		switch {
+		case title == "" || !known:
+			return "", "", feedbackSubject{}, feedbackFailedReport
+		case name == "":
+			return "", "", feedbackSubject{}, feedbackFailedCrate
+		}
+		prefix := word + " from a reply link for crate "
+		crate := cutRunes(name, max(maxSummaryRunes-utf8.RuneCountInString(prefix)-len("."), 1))
+		return title, cutRunes(prefix+crate+".", maxSummaryRunes), feedbackSubject{reply: true}, ""
+	}
+	word, known := feedbackKindWords[report.Kind]
+	switch {
+	case title == "" || !known:
+		return "", "", feedbackSubject{}, feedbackFailedReport
+	case name == "":
+		return "", "", feedbackSubject{}, feedbackFailedEnvironment
+	}
+	service := cleanLine(report.Service, math.MaxInt)
+	seen := ". Seen " + strconv.FormatInt(report.Count, 10) + " times."
+	if report.Count == 1 {
+		seen = ". Seen 1 time."
+	}
+	const serviceWords = ", service "
+	budget := maxSummaryRunes - utf8.RuneCountInString(word+" in "+seen)
+	if service != "" {
+		budget -= utf8.RuneCountInString(serviceWords)
+	}
+	environmentLimit, serviceLimit := budget, 0
+	if service != "" {
+		environmentLimit, serviceLimit = shareRunes(budget, utf8.RuneCountInString(name), utf8.RuneCountInString(service))
+	}
+	line := word + " in " + cutRunes(name, max(environmentLimit, 1))
+	if service != "" {
+		line += serviceWords + cutRunes(service, max(serviceLimit, 1))
+	}
+	line += seen
+	return title, cutRunes(line, maxSummaryRunes), feedbackSubject{kind: strings.ToLower(word), environment: name}, ""
+}
+
+// shareRunes shares a budget of runes between two values of lengths a and
+// b: each gets half, and the space a shorter value leaves goes to the
+// longer one.
+func shareRunes(budget, a, b int) (int, int) {
+	half := budget / 2
+	switch {
+	case a+b <= budget:
+		return a, b
+	case a <= budget-half:
+		return a, budget - a
+	case b <= half:
+		return budget - b, b
+	}
+	return budget - half, half
+}
+
+// feedbackRow is the copy of an open feedback report's digest row from the
+// flush's read of the report and its details: the environment's name for a
+// watcher's report, and the crate of the reply link for a reply message.
+// A missing or blank name gives the fixed copy and names the failed field.
+func feedbackRow(report store.FeedbackReport, details store.FeedbackReportDetails) *FeedbackRow {
+	name := details.Environments[report.EnvironmentID].Name
+	if report.IsReplyMessage() {
+		name = details.Replies[report.ReplyLinkID()].CrateName
+	}
+	title, summary, _, failed := feedbackCopy(report, name)
+	if failed != "" {
+		title, summary = fixedFeedbackCopy(report.IsReplyMessage())
+	}
+	return &FeedbackRow{Title: title, Summary: summary, Failed: failed, EnvironmentID: report.EnvironmentID}
+}
+
+// FeedbackReportsReader reads stored reports with their details as one
+// answer. store.ReportReadStore satisfies it.
+type FeedbackReportsReader interface {
+	ReadFeedbackReports(ctx context.Context, reportIDs []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error)
+}
+
+// CrateNameReader reads the names of a workspace's crates. store.CrateStore
+// satisfies it.
+type CrateNameReader interface {
+	CrateNames(ctx context.Context, ids []string) (map[string]string, error)
+}
+
+// NotifyFeedbackReports notifies the feedback category of the reports one
+// report request created, after the request's write committed. It reads the
+// reports and their environments once, in one store call, whatever the
+// number of reports and recipients, and builds each event from the stored
+// report (component-operator-notifications v6 invariants 11, 14, and 20). A
+// failed read, or a report or environment name the read does not return,
+// gives that report the fixed copy and one log line that holds IDs only; it
+// never stops the send. It returns nothing and never reaches the request.
+// With mail disabled it reads nothing.
+func (s *Router) NotifyFeedbackReports(ctx context.Context, reader FeedbackReportsReader, workspaceID, environmentID string, reportIDs []string) {
+	if !s.enabled() || len(reportIDs) == 0 {
+		return
+	}
+	defer s.recoverFeedback(workspaceID)
+	ctx = feedbackReadContext(ctx, workspaceID)
+	var (
+		reports map[string]store.FeedbackReport
+		details store.FeedbackReportDetails
+		read    bool
+	)
+	if reader != nil {
+		list, answered, err := reader.ReadFeedbackReports(ctx, reportIDs)
+		if err == nil {
+			read, details = true, answered
+			reports = make(map[string]store.FeedbackReport, len(list))
+			for _, report := range list {
+				reports[report.ID] = report
+			}
+		}
+	}
+	events := make([]Event, 0, len(reportIDs))
+	failures := map[string][]string{}
+	for _, id := range reportIDs {
+		report, found := reports[id]
+		if !read || !found {
+			failures[feedbackFailedReport] = append(failures[feedbackFailedReport], id)
+			events = append(events, fixedFeedbackEvent(workspaceID, id, false))
+			continue
+		}
+		event, failed := FeedbackReportEvent(workspaceID, report, details.Environments[report.EnvironmentID].Name)
+		if failed != "" {
+			failures[failed] = append(failures[failed], id)
+		}
+		events = append(events, event)
+	}
+	for _, field := range []string{feedbackFailedReport, feedbackFailedEnvironment, feedbackFailedCrate} {
+		if ids := failures[field]; len(ids) > 0 {
+			s.logFeedbackFailure(workspaceID, environmentID, ids, field)
+		}
+	}
+	for _, event := range events {
+		s.Notify(ctx, event)
+	}
+}
+
+// NotifyReplyMessage notifies the feedback category of a stored reply
+// message, after its write committed. report is the stored report the write
+// returned, so the message text it names is the stored, redacted summary.
+// It reads the crate's name once through crates, and never reads the report
+// again. A nil reader, a failed read, or a missing or blank name gives the
+// fixed copy and one log line that holds IDs only; it never stops the send
+// (invariants 11, 14, and 20). With mail disabled it reads nothing.
+func (s *Router) NotifyReplyMessage(ctx context.Context, crates CrateNameReader, workspaceID string, report store.FeedbackReport, crateID string) {
+	if !s.enabled() || report.ID == "" {
+		return
+	}
+	defer s.recoverFeedback(workspaceID)
+	ctx = feedbackReadContext(ctx, workspaceID)
+	if !report.IsReplyMessage() {
+		s.logFeedbackFailure(workspaceID, report.EnvironmentID, []string{report.ID}, feedbackFailedReport)
+		s.Notify(ctx, fixedFeedbackEvent(workspaceID, report.ID, true))
+		return
+	}
+	var name string
+	if crates != nil && crateID != "" {
+		if names, err := crates.CrateNames(ctx, []string{crateID}); err == nil {
+			name = names[crateID]
+		}
+	}
+	event, failed := FeedbackReportEvent(workspaceID, report, name)
+	if failed != "" {
+		s.logFeedbackFailure(workspaceID, report.EnvironmentID, []string{report.ID}, failed)
+	}
+	s.Notify(ctx, event)
+}
+
+// feedbackReadContext scopes a feedback hook's reads to the workspace and
+// the notifications system actor, without the caller's cancellation: the
+// write it notifies is committed.
+func feedbackReadContext(ctx context.Context, workspaceID string) context.Context {
+	return store.WithWorkspace(store.WithActor(context.WithoutCancel(ctx), store.SystemActor("notifications")), workspaceID)
+}
+
+// recoverFeedback keeps a fault of a feedback hook from the caller's write
+// path, as Notify does.
+func (s *Router) recoverFeedback(workspaceID string) {
+	if recovered := recover(); recovered != nil {
+		s.logf("notification not routed: routing stopped on an internal fault. workspace=%s category=%s", workspaceID, CategoryFeedback)
+	}
+}
+
+// logFeedbackFailure logs one line for a feedback email that uses the fixed
+// copy. It holds IDs and a fixed field name only: never an error, a name,
+// report text, a link value, or a rendered part (invariant 20). An unknown
+// ID is empty.
+func (s *Router) logFeedbackFailure(workspaceID, environmentID string, reportIDs []string, field string) {
+	s.logf("Feedback email uses fixed text. workspace=%s environment_id=%s report_id=%s outcome=read_failed field=%s",
+		workspaceID, environmentID, strings.Join(reportIDs, ","), field)
 }
 
 // Forum post event keys (component-operator-notifications v5 invariants 8

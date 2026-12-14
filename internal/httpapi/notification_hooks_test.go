@@ -9,13 +9,16 @@ package httpapi
 // Failure messages print fixed labels and counts.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html/template"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +30,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/forum"
 	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 	"github.com/kidus-tiliksew/conveyor/internal/notifications"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
@@ -37,6 +41,7 @@ import (
 
 type hookJob struct {
 	kind, key string
+	args      any
 }
 
 type hookRecorder struct {
@@ -44,10 +49,10 @@ type hookRecorder struct {
 	jobs []hookJob
 }
 
-func (r *hookRecorder) enqueue(_ context.Context, _, kind, key string, _ any, _ int, _, _ time.Time) (bool, error) {
+func (r *hookRecorder) enqueue(_ context.Context, _, kind, key string, args any, _ int, _, _ time.Time) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.jobs = append(r.jobs, hookJob{kind: kind, key: key})
+	r.jobs = append(r.jobs, hookJob{kind: kind, key: key, args: args})
 	return true, nil
 }
 
@@ -55,6 +60,191 @@ func (r *hookRecorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.jobs)
+}
+
+// ofKind returns the number of recorded jobs of one kind.
+func (r *hookRecorder) ofKind(kind string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, job := range r.jobs {
+		if job.kind == kind {
+			n++
+		}
+	}
+	return n
+}
+
+// emails returns the recorded email jobs.
+func (r *hookRecorder) emails() []queue.EmailSendArgs {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []queue.EmailSendArgs
+	for _, job := range r.jobs {
+		if email, ok := job.args.(queue.EmailSendArgs); ok {
+			out = append(out, email)
+		}
+	}
+	return out
+}
+
+// hookLog keeps the notifier's log lines.
+type hookLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *hookLog) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *hookLog) all() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.lines)
+}
+
+// feedbackLines returns the log lines of feedback emails that use the fixed
+// text.
+func (l *hookLog) feedbackLines() []string {
+	var out []string
+	for _, line := range l.all() {
+		if strings.HasPrefix(line, "Feedback email uses fixed text.") {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// hookReadCounter counts the report and crate name reads that the feedback
+// hooks make through the server's store, and can fail or trim the batch read.
+type hookReadCounter struct {
+	store.Backend
+	mu         sync.Mutex
+	batchReads int
+	batchIDs   int
+	oneReads   int
+	nameReads  int
+	batchErr   error
+	omit       map[string]bool
+	blankNames bool
+	// onRead, when set, sees the IDs of the first batch read before it is
+	// answered, so a case can choose which report the read leaves out.
+	onRead func(ids []string)
+}
+
+func (c *hookReadCounter) ReadFeedbackReports(ctx context.Context, ids []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
+	c.mu.Lock()
+	onRead := c.onRead
+	c.onRead = nil
+	c.mu.Unlock()
+	if onRead != nil {
+		onRead(slices.Clone(ids))
+	}
+	c.mu.Lock()
+	c.batchReads++
+	c.batchIDs += len(ids)
+	fail, omit, blank := c.batchErr, c.omit, c.blankNames
+	c.mu.Unlock()
+	if fail != nil {
+		return nil, store.FeedbackReportDetails{}, fail
+	}
+	reports, details, err := c.Backend.ReadFeedbackReports(ctx, ids)
+	var kept []store.FeedbackReport
+	for _, report := range reports {
+		if !omit[report.ID] {
+			kept = append(kept, report)
+		}
+	}
+	if blank {
+		for id, environment := range details.Environments {
+			environment.Name = " \n "
+			details.Environments[id] = environment
+		}
+	}
+	return kept, details, err
+}
+
+func (c *hookReadCounter) ReadFeedbackReport(ctx context.Context, id string) (store.FeedbackReport, store.FeedbackReportDetails, error) {
+	c.mu.Lock()
+	c.oneReads++
+	c.mu.Unlock()
+	return c.Backend.ReadFeedbackReport(ctx, id)
+}
+
+func (c *hookReadCounter) GetFeedbackReport(ctx context.Context, id string) (store.FeedbackReport, error) {
+	c.mu.Lock()
+	c.oneReads++
+	c.mu.Unlock()
+	return c.Backend.GetFeedbackReport(ctx, id)
+}
+
+func (c *hookReadCounter) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
+	c.mu.Lock()
+	c.nameReads++
+	c.mu.Unlock()
+	return c.Backend.CrateNames(ctx, ids)
+}
+
+// reads returns the batch report reads, the IDs they named, the single
+// report reads, and the crate name reads.
+func (c *hookReadCounter) reads() (batch, ids, one, names int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.batchReads, c.batchIDs, c.oneReads, c.nameReads
+}
+
+// hookOperator is the workspace operator, the member the manager token
+// names.
+func hookOperator(t *testing.T, h *environmentHarness) string {
+	t.Helper()
+	operator, err := h.st.VerifyPersonalAccessToken(h.ctx, h.manager())
+	if err != nil {
+		t.Fatal("token read failed")
+	}
+	return operator.ID
+}
+
+// feedbackImmediate saves preferences that send the feedback category to
+// one person at once; every other category goes to the digest.
+func feedbackImmediate(t *testing.T, h *environmentHarness, userID string) {
+	t.Helper()
+	modes := map[string]string{}
+	for _, category := range notifications.Categories {
+		modes[category] = notifications.ModeDigest
+	}
+	modes[notifications.CategoryFeedback] = notifications.ModeImmediate
+	prefs := store.NotificationPreferences{Categories: modes, DefaultTaskScope: notifications.ScopeAll, DigestCadence: notifications.CadenceDaily, DigestUTCHour: 9}
+	if _, err := h.st.PutNotificationPreferences(h.ctx, userID, 0, prefs); err != nil {
+		t.Fatalf("preference write failed: %v", err)
+	}
+}
+
+// hookWorkspaceName is the workspace name an email states.
+func hookWorkspaceName(t *testing.T, h *environmentHarness) string {
+	t.Helper()
+	workspace, err := h.st.GetWorkspace(h.ctx, "alpha")
+	if err != nil || workspace.Name == "" {
+		t.Fatal("workspace read failed")
+	}
+	return workspace.Name
+}
+
+// hookSecret is a credential shape the store's redaction removes.
+const hookSecret = "ghp_0123456789abcdefghij0123456789abcdefghij"
+
+// requireNoText fails when any value holds one of the texts.
+func requireNoText(t *testing.T, what string, values []string, texts ...string) {
+	t.Helper()
+	for _, value := range values {
+		for _, text := range texts {
+			if text != "" && strings.Contains(value, text) {
+				t.Fatalf("%s holds %q: %q", what, text, value)
+			}
+		}
+	}
 }
 
 func hookNotifier(st store.Backend) (*notifications.Router, *hookRecorder) {
@@ -98,36 +288,68 @@ func entriesWith(entries map[string][]store.NotificationDigestEntry, part string
 	return n
 }
 
+// TestNotificationHookReportIngestNotifiesCreatedReportsOnly proves that a
+// report request notifies each report it created and no report it updated,
+// and that each entry and email names the report with the stored, redacted
+// summary: the text as it arrived and the secret in it never reach a title,
+// a summary, a subject line, or a log line (component-operator-notifications
+// v6 invariant 20; component-feedback-reports invariant 5).
 func TestNotificationHookReportIngestNotifiesCreatedReportsOnly(t *testing.T) {
 	h := newFeedbackHarness(t)
 	notifier, recorder := hookNotifier(h.st)
+	logs := &hookLog{}
+	notifier.Logf = logs.logf
 	h.server.Notifier = notifier
-	h.acceptReport(reportBody(reportEntryJSON("hook-first")))
+	feedbackImmediate(t, h.environmentHarness, hookOperator(t, h.environmentHarness))
+	workspace := hookWorkspaceName(t, h.environmentHarness)
+	arrived := "Request failed with token " + hookSecret
+	h.acceptReport(reportBody(`"kind":"error","key":"hook-first","summary":"` + arrived + `"`))
 	report := h.reportByKey("hook-first")
+	if report.Summary == arrived || strings.Contains(report.Summary, hookSecret) || !strings.Contains(report.Summary, "[REDACTED:") {
+		t.Fatalf("the stored summary %q is not the redacted text", report.Summary)
+	}
 	entries := pendingDigestEntries(t, h.st, h.ctx)
 	created := entriesWith(entries, ":feedback_report:"+report.ID)
-	if created == 0 || created != recorder.count() {
-		t.Fatalf("feedback digest entries = %d, digest jobs = %d, want one per operator", created, recorder.count())
+	if created == 0 || created != recorder.ofKind("notification_digest") || recorder.ofKind("email_send") != 1 {
+		t.Fatalf("feedback digest entries = %d, digest jobs = %d, emails = %d, want one entry per digest operator and one email",
+			created, recorder.ofKind("notification_digest"), recorder.ofKind("email_send"))
 	}
 	// A second request for the same key updates the report: nothing new.
-	h.acceptReport(reportBody(reportEntryJSON("hook-first")))
-	if again := entriesWith(pendingDigestEntries(t, h.st, h.ctx), ":feedback_report:"); again != created || recorder.count() != created {
+	h.acceptReport(reportBody(`"kind":"error","key":"hook-first","summary":"` + arrived + `"`))
+	if again := entriesWith(pendingDigestEntries(t, h.st, h.ctx), ":feedback_report:"); again != created || recorder.count() != created+1 {
 		t.Fatalf("an updated report notified again (%d entries)", again)
 	}
 	// A request with an update and a new report notifies only the new one.
-	h.acceptReport(reportBody(reportEntryJSON("hook-first"), reportEntryJSON("hook-second")))
+	h.acceptReport(reportBody(`"kind":"error","key":"hook-first","summary":"`+arrived+`"`, reportEntryJSON("hook-second", `"service":"checkout"`)))
 	second := h.reportByKey("hook-second")
 	after := pendingDigestEntries(t, h.st, h.ctx)
-	if entriesWith(after, ":feedback_report:"+second.ID) != created || entriesWith(after, ":feedback_report:") != 2*created {
+	if entriesWith(after, ":feedback_report:"+second.ID) != created || entriesWith(after, ":feedback_report:") != 2*created || recorder.ofKind("email_send") != 2 {
 		t.Fatalf("a mixed request did not notify exactly its new report")
 	}
+	want := map[string][2]string{
+		report.ID: {report.Summary, "Error in Production. Seen 1 time."},
+		second.ID: {"Request failed", "Error in Production, service checkout. Seen 1 time."},
+	}
+	var shown []string
 	for _, list := range after {
 		for _, entry := range list {
-			if strings.Contains(entry.Title+entry.Summary, "Request failed") {
-				t.Fatal("a digest entry copied the report text")
+			pair, ok := want[entry.SubjectID]
+			if !ok || entry.Title != pair[0] || entry.Summary != pair[1] {
+				t.Fatalf("entry of %s reads %q / %q, want %q", entry.SubjectID, entry.Title, entry.Summary, pair)
 			}
+			shown = append(shown, entry.Title, entry.Summary, entry.SourceEventKey, entry.TargetPath)
 		}
 	}
+	emails := recorder.emails()
+	wantSubjects := []string{"New error in Production: " + report.Summary + " (" + workspace + ")", "New error in Production: Request failed (" + workspace + ")"}
+	for i, email := range emails {
+		if email.Subject != wantSubjects[i] {
+			t.Fatalf("email %d subject = %q, want %q", i, email.Subject, wantSubjects[i])
+		}
+		shown = append(shown, email.Subject)
+	}
+	requireNoText(t, "a title, summary, or subject line", shown, arrived, hookSecret)
+	requireNoText(t, "a log line", logs.all(), arrived, hookSecret, report.Summary)
 }
 
 func TestNotificationHookProposalsSuppressTheProposer(t *testing.T) {
@@ -170,33 +392,566 @@ func TestNotificationHookProposalsSuppressTheProposer(t *testing.T) {
 	}
 }
 
+// TestNotificationHookReplyLinkMessage proves that a reply-link message
+// notifies by its report ID and names the message with the stored, redacted
+// summary and the crate's name. The text as it arrived, the secret in it,
+// and the reply link's secret never reach a title, a summary, a subject
+// line, or a log line, and the subject line holds no text of the message
+// (component-operator-notifications v6 invariant 20;
+// component-feedback-reports invariant 35).
 func TestNotificationHookReplyLinkMessage(t *testing.T) {
 	h := newReplyPublicHarness(t, 0, roomy)
-	notifier, _ := hookNotifier(h.st)
+	notifier, recorder := hookNotifier(h.st)
+	logs := &hookLog{}
+	notifier.Logf = logs.logf
 	h.server.Notifier = notifier
-	requireReplyStatus(t, "message", h.send(h.link.Value, "", "The checkout page shows an error."), http.StatusAccepted)
+	feedbackImmediate(t, h.environmentHarness, hookOperator(t, h.environmentHarness))
+	workspace := hookWorkspaceName(t, h.environmentHarness)
+	arrived := "The checkout page shows an error.\nMy token is " + hookSecret
+	requireReplyStatus(t, "message", h.send(h.link.Value, "", arrived), http.StatusAccepted)
+	stored := h.stored()
+	if len(stored) != 1 {
+		t.Fatalf("stored messages = %d, want 1", len(stored))
+	}
+	summary, _ := stored[0]["summary"].(string)
+	if summary == "" || strings.Contains(summary, hookSecret) || !strings.Contains(summary, "[REDACTED:") {
+		t.Fatalf("the stored summary %q is not the redacted text", summary)
+	}
+	wantTitle := "The checkout page shows an error. My token is " + summary[strings.Index(summary, "[REDACTED:"):]
 	entries := pendingDigestEntries(t, h.st, h.ctx)
-	got := entriesWith(entries, ":feedback_report:rpt-")
-	if got == 0 {
+	if got := entriesWith(entries, ":feedback_report:rpt-"); got == 0 {
 		t.Fatal("a reply-link message notified nobody")
 	}
+	var shown []string
 	for _, list := range entries {
 		for _, entry := range list {
-			if strings.Contains(entry.SourceEventKey+entry.Title+entry.Summary+entry.TargetPath, h.link.Value) || strings.Contains(entry.Title+entry.Summary, "checkout page") {
-				t.Fatal("a digest entry holds the link secret or the message text")
+			if entry.Title != wantTitle || entry.Summary != "Problem from a reply link for crate Replies." {
+				t.Fatalf("entry reads %q / %q, want %q / the reply line", entry.Title, entry.Summary, wantTitle)
+			}
+			shown = append(shown, entry.Title, entry.Summary, entry.SourceEventKey, entry.TargetPath)
+		}
+	}
+	emails := recorder.emails()
+	if len(emails) != 1 || emails[0].Subject != "New message from a reply link ("+workspace+")" {
+		t.Fatalf("emails = %d, want one with the fixed reply subject line", len(emails))
+	}
+	requireNoText(t, "the subject line", []string{emails[0].Subject}, "checkout", "token", "REDACTED")
+	shown = append(shown, emails[0].Subject)
+	requireNoText(t, "a title, summary, or subject line", shown, arrived, hookSecret, h.link.Value)
+	requireNoText(t, "a log line", logs.all(), arrived, hookSecret, h.link.Value, "checkout page")
+}
+
+// TestNotificationHookDisabledMailReadsNothing proves that with mail
+// disabled neither route reads a report or a crate name for a notification
+// (component-operator-notifications invariant 11).
+func TestNotificationHookDisabledMailReadsNothing(t *testing.T) {
+	h := newFeedbackHarness(t)
+	notifier, recorder := hookNotifier(h.st)
+	notifier.MailEnabled = false
+	counter := &hookReadCounter{Backend: h.st}
+	h.server.Store = counter
+	h.server.Notifier = notifier
+	h.acceptReport(reportBody(reportEntryJSON("quiet")))
+	if recorder.count() != 0 || entriesWith(pendingDigestEntries(t, h.st, h.ctx), ":feedback_report:") != 0 {
+		t.Fatal("disabled mail recorded a notification")
+	}
+	if batch, _, _, names := counter.reads(); batch != 0 || names != 0 {
+		t.Fatalf("disabled mail made %d report reads and %d name reads on the report route", batch, names)
+	}
+
+	reply := newReplyPublicHarness(t, 0, roomy)
+	replyNotifier, replyRecorder := hookNotifier(reply.st)
+	replyNotifier.MailEnabled = false
+	replyCounter := &hookReadCounter{Backend: reply.double}
+	reply.server.Store = replyCounter
+	reply.server.Notifier = replyNotifier
+	requireReplyStatus(t, "message", reply.send(reply.link.Value, "", "Quiet message."), http.StatusAccepted)
+	if replyRecorder.count() != 0 || entriesWith(pendingDigestEntries(t, reply.st, reply.ctx), ":feedback_report:") != 0 {
+		t.Fatal("disabled mail recorded a reply notification")
+	}
+	if batch, _, one, names := replyCounter.reads(); batch != 0 || one != 0 || names != 0 {
+		t.Fatalf("disabled mail made %d batch reads, %d report reads, and %d name reads on the reply route", batch, one, names)
+	}
+}
+
+// hookPreviewOpen opens the hidden preview element of both HTML emails.
+const hookPreviewOpen = `<div style="display: none; max-height: 0; overflow: hidden; opacity: 0; color: transparent;">`
+
+// requireFeedbackEmail checks every part of an immediate feedback email
+// against the exact copy: the subject line, the title and the line under
+// it in the HTML part, the hidden preview text, and the plain-text part.
+func requireFeedbackEmail(t *testing.T, what string, email queue.EmailSendArgs, subject, title, line string) {
+	t.Helper()
+	if email.Subject != subject {
+		t.Fatalf("%s: subject = %q, want %q", what, email.Subject, subject)
+	}
+	escTitle, escLine := template.HTMLEscapeString(title), template.HTMLEscapeString(line)
+	if !strings.Contains(email.HTML, hookPreviewOpen+escTitle+" "+escLine+"\u200c") {
+		t.Fatalf("%s: the preview text is not the title and the line", what)
+	}
+	if !strings.Contains(email.HTML, `color: #1d1f24;">`+escTitle+`</h1>`) || !strings.Contains(email.HTML, `color: #33363d;">`+escLine+`</div>`) {
+		t.Fatalf("%s: the HTML part does not show the title and then the line", what)
+	}
+	if !strings.HasPrefix(email.Text, title+"\n"+line+"\n\nWorkspace: ") {
+		t.Fatalf("%s: the text part starts %q", what, email.Text[:min(len(email.Text), 200)])
+	}
+}
+
+// TestNotificationHookFeedbackEmailsRedactAtEachRoute sends a summary that
+// holds a credential the store redacts, through each route, and proves that
+// the subject line, the title, the line, the preview text, the plain-text
+// part, and the HTML part of the immediate email hold the store's
+// placeholder and never the credential. The digest row at the flush does
+// the same, with the count the report holds at the flush
+// (component-operator-notifications v6 invariant 20;
+// component-feedback-reports invariants 5 and 35). The report route reads
+// the created reports once, and the reply route reads the crate's name once
+// and the report never again.
+func TestNotificationHookFeedbackEmailsRedactAtEachRoute(t *testing.T) {
+	type routed struct {
+		h       *environmentHarness
+		counter *hookReadCounter
+		send    func()
+		again   func()
+		subject func(title string) string
+		line    string
+		lineAt  string
+		raw     string
+		extra   []string
+	}
+	for _, route := range []string{"report", "reply"} {
+		var r routed
+		switch route {
+		case "report":
+			h := newFeedbackHarness(t)
+			r.h = h.environmentHarness
+			r.counter = &hookReadCounter{Backend: h.st}
+			h.server.Store = r.counter
+			r.raw = "Login failed for token " + hookSecret
+			body := reportBody(`"kind":"alert","key":"leak","service":"auth-api","summary":` + strconv.Quote(r.raw))
+			r.send = func() { h.acceptReport(body) }
+			r.again = func() { h.acceptReport(body) }
+			r.line, r.lineAt = "Alert in Production, service auth-api. Seen 1 time.", "Alert in Production, service auth-api. Seen 2 times."
+			r.subject = func(title string) string {
+				return "New alert in Production: " + title + " (" + hookWorkspaceName(t, r.h) + ")"
+			}
+		case "reply":
+			h := newReplyPublicHarness(t, 0, roomy)
+			r.h = h.environmentHarness
+			r.counter = &hookReadCounter{Backend: h.double}
+			h.server.Store = r.counter
+			r.raw = "Login failed for token " + hookSecret
+			r.send = func() {
+				requireReplyStatus(t, "message", h.post("/v1/reply/messages", replyMessageBody(h.link.Value, store.ReplyMessageRequest, r.raw), "", nil), http.StatusAccepted)
+			}
+			r.line, r.lineAt = "Request from a reply link for crate Replies.", "Request from a reply link for crate Replies."
+			r.subject = func(string) string { return "New message from a reply link (" + hookWorkspaceName(t, r.h) + ")" }
+			r.extra = []string{h.link.Value}
+		}
+		notifier, recorder := hookNotifier(r.h.st)
+		logs := &hookLog{}
+		notifier.Logf = logs.logf
+		r.h.server.Notifier = notifier
+		feedbackImmediate(t, r.h, hookOperator(t, r.h))
+		r.send()
+		if batch, ids, one, names := r.counter.reads(); (route == "report" && (batch != 1 || ids != 1 || names != 0)) || (route == "reply" && (batch != 0 || one != 0 || names != 1)) {
+			t.Fatalf("%s: batch reads=%d ids=%d single reads=%d name reads=%d", route, batch, ids, one, names)
+		}
+		emails := recorder.emails()
+		if len(emails) != 1 {
+			t.Fatalf("%s: emails = %d, want 1", route, len(emails))
+		}
+		var title string
+		for _, list := range pendingDigestEntries(t, r.h.st, r.h.ctx) {
+			for _, entry := range list {
+				title = entry.Title
+			}
+		}
+		if !strings.Contains(title, "[REDACTED:") || strings.Contains(title, hookSecret) {
+			t.Fatalf("%s: the title %q is not the store's redacted summary", route, title)
+		}
+		requireFeedbackEmail(t, route+" immediate", emails[0], r.subject(title), title, r.line)
+		requireNoText(t, route+" immediate email", []string{emails[0].Subject, emails[0].Text, emails[0].HTML}, hookSecret, r.raw)
+
+		// The digest row at the flush reads the report once and states the
+		// count it holds then.
+		if r.again != nil {
+			r.again()
+		}
+		var digestUser string
+		for user, list := range pendingDigestEntries(t, r.h.st, r.h.ctx) {
+			if len(list) > 0 {
+				digestUser = user
+			}
+		}
+		if digestUser == "" {
+			t.Fatalf("%s: no person has the report in a digest", route)
+		}
+		notifier.Subjects = notifications.StoreSubjects(r.counter, nil, nil)
+		notifier.Now = func() time.Time { return time.Now().UTC().Add(72 * time.Hour) }
+		_, _, before, _ := r.counter.reads()
+		if err := notifier.FlushDigest(r.h.ctx, "alpha", queue.NotificationDigestArgs{WorkspaceID: "alpha", UserID: digestUser, WindowKey: "test"}); err != nil {
+			t.Fatalf("%s: flush failed: %v", route, err)
+		}
+		if _, _, after, _ := r.counter.reads(); after != before+1 {
+			t.Fatalf("%s: the flush made %d report reads for one row, want 1", route, after-before)
+		}
+		emails = recorder.emails()
+		digest := emails[len(emails)-1]
+		if digest.Subject != "Conveyor digest: 1 item" || !strings.Contains(digest.Text, "\n- "+title+": "+r.lineAt+"\n") {
+			t.Fatalf("%s: the digest text does not hold the row %q / %q:\n%s", route, title, r.lineAt, digest.Text)
+		}
+		if !strings.Contains(digest.HTML, ">"+template.HTMLEscapeString(title)+"</a>") || !strings.Contains(digest.HTML, `color: #5e636e;">`+template.HTMLEscapeString(r.lineAt)+"</div>") {
+			t.Fatalf("%s: the digest HTML does not show the row", route)
+		}
+		requireNoText(t, route+" digest email", []string{digest.Subject, digest.Text, digest.HTML}, hookSecret, r.raw)
+		requireNoText(t, route+" log line", logs.all(), append([]string{hookSecret, r.raw, title}, r.extra...)...)
+	}
+}
+
+// hookOrder records, in order, what a route does before its notification
+// hook's first read: the store write's return, the response status and body
+// the handler wrote, and each flush. At the first notification read it keeps
+// a copy of what had happened, so a test can prove that the route answered
+// before any notification work began.
+type hookOrder struct {
+	mu       sync.Mutex
+	events   []string
+	status   int
+	body     bytes.Buffer
+	flushes  int
+	atRead   *hookOrderSnapshot
+	readSeen int
+}
+
+// hookOrderSnapshot is what had happened when the first notification read
+// began.
+type hookOrderSnapshot struct {
+	events  []string
+	status  int
+	body    string
+	flushes int
+}
+
+func (o *hookOrder) add(event string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.events = append(o.events, event)
+}
+
+// notificationRead records a notification read and, at the first one, keeps
+// what had happened before it.
+func (o *hookOrder) notificationRead(name string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.readSeen++
+	if o.atRead == nil {
+		o.atRead = &hookOrderSnapshot{events: slices.Clone(o.events), status: o.status, body: o.body.String(), flushes: o.flushes}
+	}
+	o.events = append(o.events, "read:"+name)
+}
+
+func (o *hookOrder) snapshot() (*hookOrderSnapshot, int) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.atRead, o.readSeen
+}
+
+// hookOrderWriter is the response writer of an order test. It records the
+// status, the body, and each flush in the order's log.
+type hookOrderWriter struct {
+	*httptest.ResponseRecorder
+	order *hookOrder
+}
+
+func (w *hookOrderWriter) WriteHeader(code int) {
+	w.order.mu.Lock()
+	if w.order.status == 0 {
+		w.order.status = code
+		w.order.events = append(w.order.events, "response:"+strconv.Itoa(code))
+	}
+	w.order.mu.Unlock()
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w *hookOrderWriter) Write(b []byte) (int, error) {
+	w.order.mu.Lock()
+	if w.order.status == 0 {
+		w.order.status = http.StatusOK
+		w.order.events = append(w.order.events, "response:200")
+	}
+	w.order.body.Write(b)
+	w.order.mu.Unlock()
+	return w.ResponseRecorder.Write(b)
+}
+
+func (w *hookOrderWriter) Flush() {
+	w.order.mu.Lock()
+	w.order.flushes++
+	w.order.events = append(w.order.events, "flush")
+	w.order.mu.Unlock()
+	w.ResponseRecorder.Flush()
+}
+
+// hookOrderStore records the return of a route's store write and the
+// notification reads of the feedback hooks in the order's log.
+type hookOrderStore struct {
+	store.Backend
+	order *hookOrder
+}
+
+func (s *hookOrderStore) RecordFeedbackReports(ctx context.Context, batch store.FeedbackReportBatch) ([]string, error) {
+	created, err := s.Backend.RecordFeedbackReports(ctx, batch)
+	s.order.add("write returned")
+	return created, err
+}
+
+func (s *hookOrderStore) RecordReplyMessage(ctx context.Context, message store.ReplyMessage) (store.FeedbackReport, error) {
+	report, err := s.Backend.RecordReplyMessage(ctx, message)
+	s.order.add("write returned")
+	return report, err
+}
+
+func (s *hookOrderStore) ReadFeedbackReports(ctx context.Context, ids []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
+	s.order.notificationRead("ReadFeedbackReports")
+	return s.Backend.ReadFeedbackReports(ctx, ids)
+}
+
+func (s *hookOrderStore) ReadFeedbackReport(ctx context.Context, id string) (store.FeedbackReport, store.FeedbackReportDetails, error) {
+	s.order.notificationRead("ReadFeedbackReport")
+	return s.Backend.ReadFeedbackReport(ctx, id)
+}
+
+func (s *hookOrderStore) CrateNames(ctx context.Context, ids []string) (map[string]string, error) {
+	s.order.notificationRead("CrateNames")
+	return s.Backend.CrateNames(ctx, ids)
+}
+
+// TestNotificationHookReportAnswersBeforeTheRead proves the report route's
+// order: the store write returns, the handler writes and flushes the 202
+// whose body holds only accepted_at, and only then does the hook make its
+// first notification read (component-feedback-reports, report route;
+// component-operator-notifications invariant 11).
+func TestNotificationHookReportAnswersBeforeTheRead(t *testing.T) {
+	h := newFeedbackHarness(t)
+	notifier, recorder := hookNotifier(h.st)
+	order := &hookOrder{}
+	h.server.Store = &hookOrderStore{Backend: h.st, order: order}
+	h.server.Notifier = notifier
+	h.advance(feedbackSignalWindow)
+	request := httptest.NewRequest(http.MethodPost, environmentReportPath, strings.NewReader(reportBody(reportEntryJSON("ordered"))))
+	request.Header.Set("Authorization", "Bearer "+h.key.Value)
+	request.Header.Set("X-Workspace-ID", "alpha")
+	writer := &hookOrderWriter{ResponseRecorder: httptest.NewRecorder(), order: order}
+	h.handler.ServeHTTP(writer, request)
+	if writer.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s, want 202", writer.Code, writer.Body)
+	}
+	at, reads := order.snapshot()
+	if at == nil || reads != 1 || recorder.count() == 0 {
+		t.Fatalf("notification reads=%d jobs=%d, want one read that notified", reads, recorder.count())
+	}
+	if !slices.Equal(at.events, []string{"write returned", "response:202", "flush"}) {
+		t.Fatalf("before the first notification read: %q, want the write's return, the 202, and the flush", at.events)
+	}
+	var answer map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(at.body), &answer); err != nil || len(answer) != 1 || answer["accepted_at"] == nil || at.status != http.StatusAccepted || at.flushes != 1 {
+		t.Fatalf("at the first notification read: status=%d flushes=%d body=%q, want a flushed 202 with only accepted_at", at.status, at.flushes, at.body)
+	}
+}
+
+// TestNotificationHookReplyAnswersBeforeTheRead proves the reply route's
+// order: RecordReplyMessage returns and the handler writes the 202 with an
+// empty JSON object before the hook reads the crate's name. The route
+// flushes nothing, as at the base commit.
+func TestNotificationHookReplyAnswersBeforeTheRead(t *testing.T) {
+	h := newReplyPublicHarness(t, 0, roomy)
+	notifier, recorder := hookNotifier(h.st)
+	order := &hookOrder{}
+	h.server.Store = &hookOrderStore{Backend: h.double, order: order}
+	h.server.Notifier = notifier
+	request := httptest.NewRequest(http.MethodPost, "/v1/reply/messages", strings.NewReader(replyMessageBody(h.link.Value, store.ReplyMessageProblem, "The export button does nothing.")))
+	request.Header.Set("Content-Type", "application/json")
+	writer := &hookOrderWriter{ResponseRecorder: httptest.NewRecorder(), order: order}
+	h.handler.ServeHTTP(writer, request)
+	if writer.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s, want 202", writer.Code, writer.Body)
+	}
+	at, reads := order.snapshot()
+	if at == nil || reads != 1 || recorder.count() == 0 {
+		t.Fatalf("notification reads=%d jobs=%d, want one name read that notified", reads, recorder.count())
+	}
+	if !slices.Equal(at.events, []string{"write returned", "response:202"}) {
+		t.Fatalf("before the first notification read: %q, want the write's return and the 202", at.events)
+	}
+	if at.status != http.StatusAccepted || strings.TrimSpace(at.body) != "{}" {
+		t.Fatalf("at the first notification read: status=%d body=%q, want a 202 with an empty JSON object", at.status, at.body)
+	}
+}
+
+// TestNotificationHookReportReadsOncePerRequest counts the hook's reads for
+// a request that creates no report, one report, and 50 reports, with more
+// than one recipient: one batch read for a request that creates any, none
+// otherwise, and no name or single report read (component-operator-
+// notifications v6 invariants 11 and 20).
+func TestNotificationHookReportReadsOncePerRequest(t *testing.T) {
+	for _, n := range []int{0, 1, store.MaxFeedbackReportEntries} {
+		h := newFeedbackHarness(t)
+		h.acceptReport(reportBody(reportEntryJSON("seed")))
+		notifier, recorder := hookNotifier(h.st)
+		counter := &hookReadCounter{Backend: h.st}
+		h.server.Store = counter
+		h.server.Notifier = notifier
+		feedbackImmediate(t, h.environmentHarness, hookOperator(t, h.environmentHarness))
+		entries := []string{reportEntryJSON("seed")}
+		for i := range n {
+			entries = append(entries, reportEntryJSON(fmt.Sprintf("bulk-%02d", i), `"service":"svc-`+strconv.Itoa(i)+`"`))
+		}
+		if n == store.MaxFeedbackReportEntries {
+			entries = entries[1:]
+		}
+		h.acceptReport(reportBody(entries...))
+		batch, ids, one, names := counter.reads()
+		wantBatch := 0
+		if n > 0 {
+			wantBatch = 1
+		}
+		if batch != wantBatch || ids != n || one != 0 || names != 0 {
+			t.Fatalf("%d reports: batch reads=%d ids=%d single reads=%d name reads=%d, want %d batch reads", n, batch, ids, one, names, wantBatch)
+		}
+		people := map[string]bool{}
+		for user, list := range pendingDigestEntries(t, h.st, h.ctx) {
+			for _, entry := range list {
+				if strings.Contains(entry.SourceEventKey, ":feedback_report:") {
+					people[user] = true
+				}
+			}
+		}
+		if recorder.ofKind("email_send") != n || (n > 0 && len(people)+1 < 2) {
+			t.Fatalf("%d reports: emails=%d digest people=%d, want one email each and more than one recipient", n, recorder.ofKind("email_send"), len(people))
+		}
+		for i, email := range recorder.emails() {
+			if want := fmt.Sprintf("Error in Production, service svc-%d. Seen 1 time.", i); !strings.HasPrefix(email.Text, "Request failed\n"+want+"\n") {
+				t.Fatalf("%d reports: email %d does not name its report", n, i)
 			}
 		}
 	}
 }
 
-func TestNotificationHookDisabledMailReadsNothing(t *testing.T) {
-	h := newFeedbackHarness(t)
-	notifier, recorder := hookNotifier(h.st)
-	notifier.MailEnabled = false
-	h.server.Notifier = notifier
-	h.acceptReport(reportBody(reportEntryJSON("quiet")))
-	if recorder.count() != 0 || entriesWith(pendingDigestEntries(t, h.st, h.ctx), ":feedback_report:") != 0 {
-		t.Fatal("disabled mail recorded a notification")
+// TestNotificationHookReportReadFailures proves each read failure of the
+// report route: a failed batch read, a report the read does not return, and
+// a blank environment name. Each gives the failed reports the fixed copy and
+// one log line with IDs only, the others keep their copy, and the request
+// still answers 202 and notifies every report (component-operator-
+// notifications v6 invariants 11 and 20).
+func TestNotificationHookReportReadFailures(t *testing.T) {
+	cases := []struct {
+		name  string
+		edit  func(*hookReadCounter, []string)
+		fixed []int
+		field string
+	}{
+		{"the batch read fails", func(c *hookReadCounter, _ []string) {
+			c.batchErr = errors.New("read failed: Request failed " + hookSecret)
+		}, []int{0, 1}, "report"},
+		{"the read leaves out a report", func(c *hookReadCounter, ids []string) { c.omit = map[string]bool{ids[0]: true} }, []int{0}, "report"},
+		{"the environment name is blank", func(c *hookReadCounter, _ []string) { c.blankNames = true }, []int{0, 1}, "environment_name"},
+	}
+	for _, c := range cases {
+		h := newFeedbackHarness(t)
+		notifier, _ := hookNotifier(h.st)
+		logs := &hookLog{}
+		notifier.Logf = logs.logf
+		counter := &hookReadCounter{Backend: h.st}
+		h.server.Store = counter
+		h.server.Notifier = notifier
+		var ids []string
+		edit := c.edit
+		// The IDs are known only after the write, so the case edits the
+		// counter when the hook's read names them.
+		counter.onRead = func(created []string) { ids = created; edit(counter, created) }
+		h.acceptReport(reportBody(reportEntryJSON("first"), reportEntryJSON("second")))
+		if len(ids) != 2 {
+			t.Fatalf("%s: the hook read %d IDs, want 2", c.name, len(ids))
+		}
+		entries := pendingDigestEntries(t, h.st, h.ctx)
+		for i, id := range ids {
+			wantTitle, wantLine := "Request failed", "Error in Production. Seen 1 time."
+			if slices.Contains(c.fixed, i) {
+				wantTitle, wantLine = "New feedback report", "A new feedback report is in the Inbox."
+			}
+			found := 0
+			for _, list := range entries {
+				for _, entry := range list {
+					if entry.SubjectID != id {
+						continue
+					}
+					found++
+					if entry.Title != wantTitle || entry.Summary != wantLine || entry.TargetPath != "/w/alpha/inbox?selected="+id {
+						t.Fatalf("%s: report %d reads %q / %q", c.name, i, entry.Title, entry.Summary)
+					}
+				}
+			}
+			if found == 0 {
+				t.Fatalf("%s: report %d notified nobody", c.name, i)
+			}
+		}
+		var failed []string
+		for _, i := range c.fixed {
+			failed = append(failed, ids[i])
+		}
+		want := "Feedback email uses fixed text. workspace=alpha environment_id=" + h.environment.ID + " report_id=" + strings.Join(failed, ",") + " outcome=read_failed field=" + c.field
+		if lines := logs.feedbackLines(); len(lines) != 1 || lines[0] != want {
+			t.Fatalf("%s: log lines %q, want %q", c.name, lines, want)
+		}
+		requireNoText(t, c.name+" log", logs.all(), "Request failed", hookSecret, "read failed")
+	}
+}
+
+// TestNotificationHookReplyCrateReadFailures proves the reply route's name
+// read failures: a failed read and a crate the read does not return. Each
+// sends the fixed copy with one log line that holds IDs only, makes one name
+// read and no report read, and the message still answers 202.
+func TestNotificationHookReplyCrateReadFailures(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		edit func(*replyLinkStoreDouble)
+	}{
+		{"the name read fails", func(d *replyLinkStoreDouble) { d.crateErr = errors.New("crate read failed " + hookSecret) }},
+		{"the read returns no name", func(d *replyLinkStoreDouble) { d.crateMissing = true }},
+	} {
+		h := newReplyPublicHarness(t, 0, roomy)
+		notifier, recorder := hookNotifier(h.st)
+		logs := &hookLog{}
+		notifier.Logf = logs.logf
+		counter := &hookReadCounter{Backend: h.double}
+		h.server.Store = counter
+		h.server.Notifier = notifier
+		feedbackImmediate(t, h.environmentHarness, hookOperator(t, h.environmentHarness))
+		c.edit(h.double)
+		requireReplyStatus(t, c.name, h.send(h.link.Value, "", "The checkout page shows an error."), http.StatusAccepted)
+		if batch, _, one, names := counter.reads(); batch != 0 || one != 0 || names != 1 {
+			t.Fatalf("%s: batch reads=%d single reads=%d name reads=%d, want one name read", c.name, batch, one, names)
+		}
+		var reportID string
+		for _, list := range pendingDigestEntries(t, h.st, h.ctx) {
+			for _, entry := range list {
+				reportID = entry.SubjectID
+				if entry.Title != "New message" || entry.Summary != "A new message from a reply link is in the Inbox." {
+					t.Fatalf("%s: entry reads %q / %q, want the fixed reply copy", c.name, entry.Title, entry.Summary)
+				}
+			}
+		}
+		emails := recorder.emails()
+		if reportID == "" || len(emails) != 1 || emails[0].Subject != "A new message from a reply link is in the Inbox ("+hookWorkspaceName(t, h.environmentHarness)+")" {
+			t.Fatalf("%s: the fixed reply email was not sent", c.name)
+		}
+		want := "Feedback email uses fixed text. workspace=alpha environment_id= report_id=" + reportID + " outcome=read_failed field=crate_name"
+		if lines := logs.feedbackLines(); len(lines) != 1 || lines[0] != want {
+			t.Fatalf("%s: log lines %q, want %q", c.name, lines, want)
+		}
+		requireNoText(t, c.name+" email", []string{emails[0].Subject, emails[0].Text, emails[0].HTML}, "checkout page", hookSecret, h.link.Value)
+		requireNoText(t, c.name+" log", logs.all(), "checkout page", hookSecret, h.link.Value, "crate read failed")
 	}
 }
 

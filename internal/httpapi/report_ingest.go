@@ -11,7 +11,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/kidus-tiliksew/conveyor/internal/notifications"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -129,11 +128,13 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 	// feedback category; an updated or reopened report does not
 	// (component-operator-notifications, Category mapping; invariants 13 and
 	// 14). An environment key is no person, so no recipient is suppressed.
-	if s.Notifier.Enabled() {
-		ctx := context.WithoutCancel(r.Context())
-		for _, id := range created {
-			s.Notifier.Notify(ctx, notifications.FeedbackReportEvent(scope.key.Workspace, id, false))
-		}
+	// The hook reads the created reports once, after the commit, and names
+	// each one with its stored, redacted summary, never with the request's
+	// text (component-operator-notifications v6 invariant 20;
+	// component-feedback-reports invariant 5). With mail disabled it reads
+	// nothing (invariant 11).
+	if s.Notifier.Enabled() && len(created) > 0 {
+		s.Notifier.NotifyFeedbackReports(context.WithoutCancel(r.Context()), backend, scope.key.Workspace, scope.key.EnvironmentID, created)
 	}
 }
 

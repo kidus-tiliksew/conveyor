@@ -1,7 +1,10 @@
-{{.Summary}}
+{{if .TitleFirst}}{{.Title}}
+{{.Summary}}{{else}}{{.Summary}}{{end}}
 
 Workspace: {{.WorkspaceName}}
+{{- if not .TitleFirst}}
 Item: {{.Title}}
+{{- end}}
 {{- if .SubjectURL}}
 
 Open it in Conveyor:

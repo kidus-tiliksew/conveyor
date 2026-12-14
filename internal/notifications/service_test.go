@@ -391,7 +391,7 @@ func TestNotifyRoutingTable(t *testing.T) {
 		{"unsaved operator gets no approval of a task with no subscription row", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event { return taskApproval("ws") }, 0, 0},
 		{"unsaved viewer gets nothing", func(st *fakeStore) { st.member("ws", "v", "v@example.test", core.WorkspaceRoleViewer) }, func() Event { return taskApproval("ws") }, 0, 0},
 		{"unsaved operator gets feedback in the digest", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
-			return FeedbackReportEvent("ws", "rpt-1", false)
+			return testFeedbackEvent("ws", "rpt-1", false)
 		}, 0, 1},
 		{"unsaved operator gets no completion", func(st *fakeStore) { st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator) }, func() Event {
 			e := taskApproval("ws")
@@ -451,7 +451,7 @@ func TestNotifyRoutingTable(t *testing.T) {
 		{"subscribed never filters feedback", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 			st.prefs["op"] = savedPrefs(allModes(ModeImmediate), ScopeSubscribed, nil)
-		}, func() Event { return FeedbackReportEvent("ws", "rpt-2", true) }, 1, 0},
+		}, func() Event { return testFeedbackEvent("ws", "rpt-2", true) }, 1, 0},
 		{"a deactivated account is not routed", func(st *fakeStore) {
 			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
 			st.inactive["op"] = true
@@ -714,7 +714,7 @@ func categoryEvent(workspace, category string) Event {
 		e, _ := DecisionProposalEvent(workspace, core.Decision{ID: "DEC-9", Status: core.DecisionProposed}, "")
 		return e
 	case CategoryFeedback:
-		return FeedbackReportEvent(workspace, "rpt-1", false)
+		return testFeedbackEvent(workspace, "rpt-1", false)
 	case CategoryForum:
 		e, _ := forumPostEvent(ForumPost{Kind: store.ForumPostComment, WorkspaceID: workspace, ThreadID: "fth-1", CommentID: "fcm-1", ThreadTitle: "Release plan",
 			Actor: core.Actor{ID: store.UserActorID("author"), Role: core.ActorUser}, Author: store.ForumAuthor{ActorType: store.ForumActorUser, UserID: "author", DisplayName: "Ada"},
@@ -859,7 +859,7 @@ func TestNotifySubscriptionReadFailureSkipsTheEvent(t *testing.T) {
 	if len(*logs) != 1 || !strings.Contains((*logs)[0], "task subscription read failed") || strings.Contains((*logs)[0], "op@example.test") {
 		t.Fatalf("the failed subscription read was not logged once without an address")
 	}
-	service.Notify(t.Context(), FeedbackReportEvent("ws", "rpt-3", false))
+	service.Notify(t.Context(), testFeedbackEvent("ws", "rpt-3", false))
 	if len(q.ofKind("email_send")) != 1 {
 		t.Fatalf("a failed subscription read stopped a workspace category event")
 	}
@@ -903,6 +903,215 @@ func TestNotifyRefusesForumEventWithoutAudience(t *testing.T) {
 						t.Errorf("%s: log lines = %d, want 1", label, len(*logs))
 					}
 				}
+			}
+		}
+	}
+}
+
+// testWatcherReport is a stored, open watcher's report of environment env-1.
+func testWatcherReport(id, kind, summary, service string, count int64) store.FeedbackReport {
+	return store.FeedbackReport{ID: id, EnvironmentID: "env-1", Kind: kind, Key: id, Summary: summary, Service: service, Count: count,
+		State: store.FeedbackReportOpen, InInbox: true, Origin: store.FeedbackReportOrigin{Source: store.FeedbackSourceReport, Label: "key-1"}}
+}
+
+// testReplyReport is a stored, open reply message of reply link rl-1.
+func testReplyReport(id, messageType, summary string) store.FeedbackReport {
+	return store.FeedbackReport{ID: id, Kind: store.FeedbackReportMessage, MessageType: messageType, Key: id, Summary: summary, Count: 1,
+		State: store.FeedbackReportOpen, InInbox: true, Origin: store.FeedbackReportOrigin{Source: store.FeedbackSourceReplyLink, Label: "rl-1"}}
+}
+
+// testFeedbackEvent is the feedback event of a report that was read: a
+// watcher's alert in "Runtime production", or a reply message of crate
+// "Replies".
+func testFeedbackEvent(workspace, reportID string, reply bool) Event {
+	report, name := testWatcherReport(reportID, store.FeedbackReportAlert, "A pre-stop hook failed on a pod of edge.", "edge", 2), "Runtime production"
+	if reply {
+		report, name = testReplyReport(reportID, store.ReplyMessageProblem, "The export button does nothing."), "Replies"
+	}
+	e, failed := FeedbackReportEvent(workspace, report, name)
+	if failed != "" {
+		panic("the test feedback event fell back to the fixed copy")
+	}
+	return e
+}
+
+// batchReader is a FeedbackReportsReader over a fixed answer that counts its
+// calls.
+type batchReader struct {
+	mu      sync.Mutex
+	calls   int
+	reports []store.FeedbackReport
+	details store.FeedbackReportDetails
+	err     error
+}
+
+func (r *batchReader) ReadFeedbackReports(context.Context, []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	return r.reports, r.details, r.err
+}
+
+// crateReader is a CrateNameReader over fixed names that counts its calls.
+type crateReader struct {
+	calls int
+	names map[string]string
+	err   error
+}
+
+func (r *crateReader) CrateNames(context.Context, []string) (map[string]string, error) {
+	r.calls++
+	return r.names, r.err
+}
+
+// TestNotifyFeedbackReportsReadsOnceAndRendersOnce proves that the report
+// hook reads its reports once for every report and recipient, that every
+// immediate recipient gets the same rendered email with the count of that
+// read, and that disabled mail reads nothing (component-operator-
+// notifications v6 invariants 11 and 20).
+func TestNotifyFeedbackReportsReadsOnceAndRendersOnce(t *testing.T) {
+	st, q := newFakeStore(), &fakeQueue{}
+	for _, user := range []string{"op1", "op2", "op3"} {
+		st.member("ws", user, user+"@example.test", core.WorkspaceRoleOperator)
+	}
+	st.prefs["op1"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	st.prefs["op2"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+	service, _ := newTestService(st, q)
+	reader := &batchReader{
+		reports: []store.FeedbackReport{
+			testWatcherReport("rpt-1", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of auth-api.", "auth-api", 1),
+			testWatcherReport("rpt-2", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of edge.", "edge", 3),
+		},
+		details: store.FeedbackReportDetails{Environments: map[string]store.FeedbackReportEnvironment{"env-1": {ID: "env-1", Name: "Runtime production"}}},
+	}
+	service.NotifyFeedbackReports(t.Context(), reader, "ws", "env-1", []string{"rpt-1", "rpt-2"})
+	if reader.calls != 1 {
+		t.Fatalf("report reads = %d, want 1", reader.calls)
+	}
+	emails := q.ofKind("email_send")
+	if len(emails) != 4 || len(st.entries) != 2 {
+		t.Fatalf("emails = %d, digest entries = %d, want 4 and 2", len(emails), len(st.entries))
+	}
+	byReport := map[string][]queue.EmailSendArgs{}
+	for _, job := range emails {
+		args := job.args.(queue.EmailSendArgs)
+		report := "rpt-1"
+		if strings.Contains(job.key, "rpt-2") {
+			report = "rpt-2"
+		}
+		byReport[report] = append(byReport[report], args)
+	}
+	lines := map[string]string{"rpt-1": "Alert in Runtime production, service auth-api. Seen 1 time.", "rpt-2": "Alert in Runtime production, service edge. Seen 3 times."}
+	for report, list := range byReport {
+		if len(list) != 2 || list[0].Subject != list[1].Subject || list[0].Text != list[1].Text || list[0].HTML != list[1].HTML || list[0].To == list[1].To {
+			t.Fatalf("%s: the recipients did not get one rendered email each", report)
+		}
+		if !strings.Contains(list[0].Text, "\n"+lines[report]+"\n") || !strings.HasPrefix(list[0].Subject, "New alert in Runtime production: A pre-stop hook failed on a pod of ") {
+			t.Fatalf("%s: the email does not name the report", report)
+		}
+	}
+	for _, entry := range st.entries {
+		if entry.Summary != lines[entry.SubjectID] {
+			t.Fatalf("digest entry of %s reads %q", entry.SubjectID, entry.Summary)
+		}
+	}
+
+	disabled := &batchReader{}
+	service.MailEnabled = false
+	service.NotifyFeedbackReports(t.Context(), disabled, "ws", "env-1", []string{"rpt-1"})
+	service.NotifyReplyMessage(t.Context(), &crateReader{}, "ws", testReplyReport("rpt-9", store.ReplyMessageProblem, "S"), "cr-1")
+	if disabled.calls != 0 {
+		t.Fatalf("disabled mail read the reports")
+	}
+	var nilRouter *Router
+	nilRouter.NotifyFeedbackReports(t.Context(), disabled, "ws", "env-1", []string{"rpt-1"})
+	if disabled.calls != 0 {
+		t.Fatalf("a nil router read the reports")
+	}
+}
+
+// TestNotifyFeedbackHookFailures proves the fixed copy and the single log
+// line of each hook failure, with no report text, name, or error in the line
+// (invariant 20), and that delivery continues.
+func TestNotifyFeedbackHookFailures(t *testing.T) {
+	watcher := testWatcherReport("rpt-1", store.FeedbackReportError, "Request failed for checkout", "", 1)
+	environments := store.FeedbackReportDetails{Environments: map[string]store.FeedbackReportEnvironment{"env-1": {ID: "env-1", Name: "Prod"}}}
+	cases := []struct {
+		label     string
+		run       func(*Router)
+		wantTitle string
+		wantLog   string
+	}{
+		{"no report reader", func(s *Router) { s.NotifyFeedbackReports(t.Context(), nil, "ws", "env-1", []string{"rpt-1"}) },
+			"New feedback report", "field=report report_id=rpt-1"},
+		{"the batch read fails", func(s *Router) {
+			s.NotifyFeedbackReports(t.Context(), &batchReader{err: errors.New("read failed: Request failed for checkout")}, "ws", "env-1", []string{"rpt-1"})
+		}, "New feedback report", "field=report report_id=rpt-1"},
+		{"the read leaves the report out", func(s *Router) {
+			s.NotifyFeedbackReports(t.Context(), &batchReader{details: environments}, "ws", "env-1", []string{"rpt-1"})
+		}, "New feedback report", "field=report report_id=rpt-1"},
+		{"the environment has no name", func(s *Router) {
+			s.NotifyFeedbackReports(t.Context(), &batchReader{reports: []store.FeedbackReport{watcher}}, "ws", "env-1", []string{"rpt-1"})
+		}, "New feedback report", "field=environment_name report_id=rpt-1"},
+		{"no crate reader", func(s *Router) {
+			s.NotifyReplyMessage(t.Context(), nil, "ws", testReplyReport("rpt-1", store.ReplyMessageProblem, "Request failed for checkout"), "cr-1")
+		}, "New message", "field=crate_name report_id=rpt-1"},
+		{"the crate read fails", func(s *Router) {
+			s.NotifyReplyMessage(t.Context(), &crateReader{err: errors.New("crate read failed: Request failed for checkout")}, "ws", testReplyReport("rpt-1", store.ReplyMessageProblem, "Request failed for checkout"), "cr-1")
+		}, "New message", "field=crate_name report_id=rpt-1"},
+		{"the crate read has no name", func(s *Router) {
+			s.NotifyReplyMessage(t.Context(), &crateReader{names: map[string]string{"cr-1": " "}}, "ws", testReplyReport("rpt-1", store.ReplyMessageProblem, "Request failed for checkout"), "cr-1")
+		}, "New message", "field=crate_name report_id=rpt-1"},
+		{"the stored report is no reply message", func(s *Router) {
+			s.NotifyReplyMessage(t.Context(), &crateReader{names: map[string]string{"cr-1": "Replies"}}, "ws", watcher, "cr-1")
+		}, "New message", "field=report report_id=rpt-1"},
+	}
+	for _, c := range cases {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+		service, _ := newTestService(st, q)
+		var logs []string
+		service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+		c.run(service)
+		if len(st.entries) != 1 || st.entries[0].Title != c.wantTitle {
+			t.Fatalf("%s: entries = %d, want one with the fixed title %q", c.label, len(st.entries), c.wantTitle)
+		}
+		if len(logs) != 1 || !strings.HasPrefix(logs[0], "Feedback email uses fixed text. workspace=ws environment_id=") || !strings.Contains(logs[0], " outcome=read_failed ") {
+			t.Fatalf("%s: logs = %q, want one fixed-text line", c.label, logs)
+		}
+		field, report, _ := strings.Cut(c.wantLog, " ")
+		if !strings.HasSuffix(logs[0], field) || !strings.Contains(logs[0], " "+report+" ") {
+			t.Fatalf("%s: log line %q does not name %s", c.label, logs[0], c.wantLog)
+		}
+		if strings.Contains(logs[0], "Request failed") || strings.Contains(logs[0], "checkout") || strings.Contains(logs[0], "Prod") {
+			t.Fatalf("%s: the log line holds report text, a name, or an error", c.label)
+		}
+	}
+}
+
+// TestFeedbackWriteFailuresLogNoErrorText proves that a failed feedback
+// digest write or email enqueue logs no error text, which could hold report
+// text, while every other category logs its error as before (invariant 20).
+func TestFeedbackWriteFailuresLogNoErrorText(t *testing.T) {
+	for _, mode := range []string{ModeImmediate, ModeDigest} {
+		for _, feedback := range []bool{true, false} {
+			st, q := newFakeStore(), &fakeQueue{err: errors.New("queue full: Request failed for checkout")}
+			st.member("ws", "op", "op@example.test", core.WorkspaceRoleOperator)
+			st.prefs["op"] = savedPrefs(allModes(mode), ScopeAll, nil)
+			st.subscribe("ws", "t1", "op", store.TaskSubscriptionSubscribed)
+			service, _ := newTestService(st, q)
+			var logs []string
+			service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+			event := taskApproval("ws")
+			if feedback {
+				event = testFeedbackEvent("ws", "rpt-1", false)
+			}
+			service.Notify(t.Context(), event)
+			if len(logs) != 1 {
+				t.Fatalf("%s feedback=%v: logs = %q, want one line", mode, feedback, logs)
+			}
+			if leaked := strings.Contains(logs[0], "error="); leaked == feedback {
+				t.Fatalf("%s feedback=%v: log line %q", mode, feedback, logs[0])
 			}
 		}
 	}

@@ -133,7 +133,13 @@ func (s *Router) FlushDigest(ctx context.Context, workspaceID string, args queue
 		RecipientWorkspaceIDs: view.workspaceIDs(),
 	}
 	if _, err := s.Enqueue(ctx, workspaceID, email.Kind(), email.UniqueKey(), email, queue.EmailSendMaxAttempts, now, time.Time{}); err != nil {
-		s.logf("notification digest not sent: the email job was not queued after the entries were marked, so they are lost. workspace=%s error=%q", workspaceID, logText(err))
+		// A digest with a feedback row logs no error text, which could
+		// echo report text (invariant 20).
+		category := ""
+		if slices.ContainsFunc(selected, func(entry store.NotificationDigestEntry) bool { return entry.Category == CategoryFeedback }) {
+			category = CategoryFeedback
+		}
+		s.logf("notification digest not sent: the email job was not queued after the entries were marked, so they are lost. workspace=%s%s", workspaceID, errorField(category, err))
 	}
 	return nil
 }
@@ -143,11 +149,17 @@ func (s *Router) FlushDigest(ctx context.Context, workspaceID string, args queue
 var errDigestRead = errors.New("notification digest: a read before the send failed")
 
 // qualifying returns the IDs of entries the person can still view whose
-// action still stands (invariant 9). A task entry stands only while the
-// task's live occurrence is the one the entry stores, so an entry of a wait
-// that closed never reads as open because a later wait of the same reason
-// opened, whether or not that later wait has an entry of its own (approved
-// plan: "preserve the specific gate/order/head/proposal occurrence so
+// action still stands (invariant 9). An open feedback report's entry takes
+// the row copy that the subject check read with the report's state: the
+// stored summary and the line with the count the report holds now
+// (invariant 20). It is set on the entry in entries by index, so the rows
+// FlushDigest renders show it, and no other read is made for the row. A copy
+// that fell back to the fixed text logs one line that holds IDs only.
+//
+// A task entry stands only while the task's live occurrence is the one the
+// entry stores, so an entry of a wait that closed never reads as open
+// because a later wait of the same reason opened, whether or not that later
+// wait has an entry of its own (approved plan: "preserve the specific gate/order/head/proposal occurrence so
 // digest pruning never treats a later, unrelated wait as the original").
 //
 // A stalled entry stands while the task is stalled now on the entry's work
@@ -162,7 +174,7 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 	stalls := map[string]stallLine{}
 	states := map[string]TaskState{}
 	live := map[string]*stallLine{}
-	for _, entry := range entries {
+	for i, entry := range entries {
 		allowed, seen := visible[entry.WorkspaceID]
 		if !seen {
 			var err error
@@ -201,12 +213,18 @@ func (s *Router) qualifying(ctx context.Context, userID string, entries []store.
 			continue
 		}
 		if actionRequired(entry.Category) && s.Subjects != nil {
-			open, err := s.Subjects(store.WithWorkspace(ctx, entry.WorkspaceID), entry)
+			status, err := s.Subjects(store.WithWorkspace(ctx, entry.WorkspaceID), entry)
 			if err != nil {
 				return nil, nil, nil, err
 			}
-			if !open {
+			if !status.Open {
 				continue
+			}
+			if row := status.Feedback; row != nil && entry.SubjectType == SubjectFeedbackReport {
+				if row.Failed != "" {
+					s.logFeedbackFailure(entry.WorkspaceID, row.EnvironmentID, []string{entry.SubjectID}, row.Failed)
+				}
+				entries[i].Title, entries[i].Summary = row.Title, row.Summary
 			}
 		}
 		out[entry.ID] = true
@@ -305,7 +323,7 @@ type SubjectReader interface {
 	GetRequirementVersion(ctx context.Context, requirementID string, version int) (core.RequirementVersion, error)
 	GetSystemDesignVersion(ctx context.Context, documentID string, version int) (core.SystemDesignVersion, error)
 	GetDecision(ctx context.Context, id string) (core.Decision, error)
-	GetFeedbackReport(ctx context.Context, reportID string) (store.FeedbackReport, error)
+	ReadFeedbackReport(ctx context.Context, reportID string) (store.FeedbackReport, store.FeedbackReportDetails, error)
 }
 
 // TaskOccurrence reads a task's notified reason and the identity of its live
@@ -322,17 +340,42 @@ type DriftOpen func(ctx context.Context, driftID string) (bool, error)
 // while the drift record is unresolved, and a feedback entry while the
 // report is open. A subject that no longer exists does not qualify. Every
 // other read error is returned.
+//
+// A feedback entry reads its report once, with its details
+// (ReadFeedbackReport). The same read decides whether the report is open and
+// gives an open report's row copy: its stored summary, its kind, the
+// environment's name or the reply link's crate name, and the count it holds
+// now (component-operator-notifications v6 invariant 20). The row makes no
+// other read.
 func StoreSubjects(reader SubjectReader, task TaskOccurrence, drift DriftOpen) SubjectCheck {
-	return func(ctx context.Context, entry store.NotificationDigestEntry) (bool, error) {
-		open, err := subjectOpen(ctx, reader, task, drift, entry)
+	return func(ctx context.Context, entry store.NotificationDigestEntry) (SubjectStatus, error) {
+		status, err := subjectOpen(ctx, reader, task, drift, entry)
 		if errors.Is(err, store.ErrNotFound) {
-			return false, nil
+			return SubjectStatus{}, nil
 		}
-		return open, err
+		if err != nil {
+			return SubjectStatus{}, err
+		}
+		return status, nil
 	}
 }
 
-func subjectOpen(ctx context.Context, reader SubjectReader, task TaskOccurrence, drift DriftOpen, entry store.NotificationDigestEntry) (bool, error) {
+func subjectOpen(ctx context.Context, reader SubjectReader, task TaskOccurrence, drift DriftOpen, entry store.NotificationDigestEntry) (SubjectStatus, error) {
+	if entry.SubjectType == SubjectFeedbackReport {
+		report, details, err := reader.ReadFeedbackReport(ctx, entry.SubjectID)
+		if err != nil {
+			return SubjectStatus{}, err
+		}
+		if report.State != store.FeedbackReportOpen {
+			return SubjectStatus{}, nil
+		}
+		return SubjectStatus{Open: true, Feedback: feedbackRow(report, details)}, nil
+	}
+	open, err := subjectStands(ctx, reader, task, drift, entry)
+	return SubjectStatus{Open: open}, err
+}
+
+func subjectStands(ctx context.Context, reader SubjectReader, task TaskOccurrence, drift DriftOpen, entry store.NotificationDigestEntry) (bool, error) {
 	switch entry.SubjectType {
 	case SubjectTask:
 		wantReason, wantOccurrence, ok := taskOccurrenceOf(entry)
@@ -380,12 +423,6 @@ func subjectOpen(ctx context.Context, reader SubjectReader, task TaskOccurrence,
 		return item.Status == core.DecisionProposed, nil
 	case SubjectDrift:
 		return drift(ctx, entry.SubjectID)
-	case SubjectFeedbackReport:
-		report, err := reader.GetFeedbackReport(ctx, entry.SubjectID)
-		if err != nil {
-			return false, err
-		}
-		return report.State == store.FeedbackReportOpen, nil
 	}
 	return false, nil
 }

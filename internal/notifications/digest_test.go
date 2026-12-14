@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -63,11 +64,11 @@ func newDigestFixture(t *testing.T) *digestFixture {
 	f.st.member("alpha", "op", "op@example.test", core.WorkspaceRoleOperator)
 	f.st.member("beta", "op", "op@example.test", core.WorkspaceRoleOperator)
 	f.service, _ = newTestService(f.st, f.q)
-	f.service.Subjects = func(_ context.Context, entry store.NotificationDigestEntry) (bool, error) {
+	f.service.Subjects = func(_ context.Context, entry store.NotificationDigestEntry) (SubjectStatus, error) {
 		if f.readErr != nil {
-			return false, f.readErr
+			return SubjectStatus{}, f.readErr
 		}
-		return f.open[entry.SubjectID], nil
+		return SubjectStatus{Open: f.open[entry.SubjectID]}, nil
 	}
 	return f
 }
@@ -375,6 +376,7 @@ type subjectReader struct {
 	design      core.SystemDesignVersion
 	decision    core.Decision
 	report      store.FeedbackReport
+	details     store.FeedbackReportDetails
 	err         error
 	reason      string
 	occurrence  string
@@ -391,8 +393,8 @@ func (r subjectReader) GetSystemDesignVersion(context.Context, string, int) (cor
 func (r subjectReader) GetDecision(context.Context, string) (core.Decision, error) {
 	return r.decision, r.err
 }
-func (r subjectReader) GetFeedbackReport(context.Context, string) (store.FeedbackReport, error) {
-	return r.report, r.err
+func (r subjectReader) ReadFeedbackReport(context.Context, string) (store.FeedbackReport, store.FeedbackReportDetails, error) {
+	return r.report, r.details, r.err
 }
 
 func TestStoreSubjectsTable(t *testing.T) {
@@ -439,8 +441,11 @@ func TestStoreSubjectsTable(t *testing.T) {
 			return reader.reason, reader.occurrence, nil
 		}, func(context.Context, string) (bool, error) { return reader.openDrift, nil })
 		got, err := check(t.Context(), c.entry)
-		if err != nil || got != c.want {
-			t.Errorf("%s: open=%v err=%v, want %v", c.label, got, err != nil, c.want)
+		if err != nil || got.Open != c.want {
+			t.Errorf("%s: open=%v err=%v, want %v", c.label, got.Open, err != nil, c.want)
+		}
+		if got.Feedback != nil && (c.entry.SubjectType != SubjectFeedbackReport || !got.Open) {
+			t.Errorf("%s: a row copy came with a subject that is not an open report", c.label)
 		}
 	}
 	failing := StoreSubjects(subjectReader{err: errors.New("read failed")}, nil, nil)
@@ -660,9 +665,9 @@ func TestFlushDigestKeepsForumEntriesLast(t *testing.T) {
 	f.entry("done", "alpha", CategoryCompletions, SubjectTask, "t9", due)
 	f.st.entries[0].TargetPath = ForumThreadPath("alpha", "fth-1")
 	asked := 0
-	f.service.Subjects = func(context.Context, store.NotificationDigestEntry) (bool, error) {
+	f.service.Subjects = func(context.Context, store.NotificationDigestEntry) (SubjectStatus, error) {
 		asked++
-		return false, nil
+		return SubjectStatus{}, nil
 	}
 	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
 		t.Fatalf("flush returned an error")
@@ -685,4 +690,182 @@ func TestFlushDigestKeepsForumEntriesLast(t *testing.T) {
 	if strings.Count(email.HTML, `class="cv-tone-forum"`) == 0 {
 		t.Fatal("the forum group has no Forum tone")
 	}
+}
+
+// reportReader is a SubjectReader that answers feedback reports from a map,
+// counts each read, and answers a fixed error for the IDs in errs.
+type reportReader struct {
+	subjectReader
+	mu      sync.Mutex
+	reports map[string]store.FeedbackReport
+	details store.FeedbackReportDetails
+	errs    map[string]error
+	reads   map[string]int
+}
+
+func (r *reportReader) ReadFeedbackReport(_ context.Context, id string) (store.FeedbackReport, store.FeedbackReportDetails, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reads == nil {
+		r.reads = map[string]int{}
+	}
+	r.reads[id]++
+	if err := r.errs[id]; err != nil {
+		return store.FeedbackReport{}, store.FeedbackReportDetails{}, err
+	}
+	report, ok := r.reports[id]
+	if !ok {
+		return store.FeedbackReport{}, store.FeedbackReportDetails{}, store.ErrNotFound
+	}
+	return report, r.details, nil
+}
+
+// feedbackDigestFixture is a digest fixture whose subject check reads
+// feedback reports through StoreSubjects, with one environment, "Runtime
+// production", and one reply link of crate "Replies".
+func feedbackDigestFixture(t *testing.T) (*digestFixture, *reportReader, *[]string) {
+	t.Helper()
+	f := newDigestFixture(t)
+	reader := &reportReader{reports: map[string]store.FeedbackReport{}, details: store.FeedbackReportDetails{
+		Environments: map[string]store.FeedbackReportEnvironment{"env-1": {ID: "env-1", Name: "Runtime production"}},
+		Replies:      map[string]store.FeedbackReportReply{"rl-1": {LinkID: "rl-1", CrateID: "cr-1", CrateName: "Replies"}},
+	}}
+	f.service.Subjects = StoreSubjects(reader, nil, nil)
+	var logs []string
+	f.service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	return f, reader, &logs
+}
+
+// feedbackEntry is a stored feedback entry with the fixed copy that the
+// base commit recorded.
+func (f *digestFixture) feedbackEntry(id, reportID string, due time.Time) {
+	f.entry(id, "alpha", CategoryFeedback, SubjectFeedbackReport, reportID, due)
+	last := &f.st.entries[len(f.st.entries)-1]
+	last.Title, last.Summary, last.TargetPath = "New feedback report", "A new feedback report is in the Inbox.", InboxPath("alpha", "", reportID)
+}
+
+// TestFlushDigestNamesFeedbackRows proves the digest rows of the task's
+// first paragraph: each row shows the report's summary and, under it, the
+// line with the count the report holds at the flush, from the one read that
+// also decides that the report is open. A row recorded with the fixed copy
+// gets the current copy, a reply message names its crate, and a closed
+// report is left out (component-operator-notifications v6 invariants 9 and
+// 20).
+func TestFlushDigestNamesFeedbackRows(t *testing.T) {
+	f, reader, logs := feedbackDigestFixture(t)
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	reader.reports["rpt-auth"] = testWatcherReport("rpt-auth", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of auth-api.", "auth-api", 1)
+	// The edge report was created with a count of 1 and seen again before
+	// the flush.
+	reader.reports["rpt-edge"] = testWatcherReport("rpt-edge", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of edge.", "edge", 2)
+	reader.reports["rpt-reply"] = testReplyReport("rpt-reply", store.ReplyMessageRequest, "Please add a CSV export.")
+	closed := testWatcherReport("rpt-closed", store.FeedbackReportError, "Closed already", "", 5)
+	closed.State = store.FeedbackReportClosed
+	reader.reports["rpt-closed"] = closed
+	f.feedbackEntry("e1", "rpt-auth", due)
+	f.feedbackEntry("e2", "rpt-edge", due)
+	f.st.entries[1].Title, f.st.entries[1].Summary = "A pre-stop hook failed on a pod of edge.", "Alert in Runtime production, service edge. Seen 1 time."
+	f.feedbackEntry("e3", "rpt-reply", due)
+	f.feedbackEntry("e4", "rpt-closed", due)
+	if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+		t.Fatalf("flush returned an error")
+	}
+	jobs := f.q.ofKind("email_send")
+	if len(jobs) != 1 {
+		t.Fatalf("digest emails = %d, want 1", len(jobs))
+	}
+	email := jobs[0].args.(queue.EmailSendArgs)
+	wantRows := "\nFeedback\n" +
+		"- A pre-stop hook failed on a pod of auth-api.: Alert in Runtime production, service auth-api. Seen 1 time.\n  https://conveyor.example.test/w/alpha/inbox?selected=rpt-auth\n" +
+		"- A pre-stop hook failed on a pod of edge.: Alert in Runtime production, service edge. Seen 2 times.\n  https://conveyor.example.test/w/alpha/inbox?selected=rpt-edge\n" +
+		"- Please add a CSV export.: Request from a reply link for crate Replies.\n  https://conveyor.example.test/w/alpha/inbox?selected=rpt-reply\n"
+	if email.Subject != "Conveyor digest: 3 items" || !strings.Contains(email.Text, wantRows) || strings.Contains(email.Text, "Closed already") || strings.Contains(email.Text, "New feedback report") {
+		t.Fatalf("digest text:\n%s\nwant the rows:\n%s", email.Text, wantRows)
+	}
+	for _, want := range []string{
+		`>A pre-stop hook failed on a pod of auth-api.</a></div>` + "\n" + `<div class="cv-muted" style="font-size: 13px; line-height: 20px; color: #5e636e;">Alert in Runtime production, service auth-api. Seen 1 time.</div>`,
+		`>A pre-stop hook failed on a pod of edge.</a></div>` + "\n" + `<div class="cv-muted" style="font-size: 13px; line-height: 20px; color: #5e636e;">Alert in Runtime production, service edge. Seen 2 times.</div>`,
+	} {
+		if !strings.Contains(email.HTML, want) {
+			t.Fatalf("digest HTML lacks the row %q", want)
+		}
+	}
+	if strings.Count(email.HTML, `colspan="2"`) != 3 || strings.Contains(email.HTML, `width="112"`) {
+		t.Fatalf("a feedback row does not use the whole width")
+	}
+	for id, n := range reader.reads {
+		if n != 1 {
+			t.Fatalf("report %s was read %d times, want once", id, n)
+		}
+	}
+	if len(reader.reads) != 4 || len(f.delivered()) != 4 || len(*logs) != 0 {
+		t.Fatalf("reads=%d delivered=%d logs=%q", len(reader.reads), len(f.delivered()), *logs)
+	}
+}
+
+// TestFlushDigestFeedbackFailures proves each flush failure. A report the
+// read does not find is left out, and any other read error fails the job
+// before it marks an entry, as at the base commit (operator answer 1 on the
+// plan). An open report whose environment or crate name is missing or blank
+// gets the fixed copy and one log line that holds IDs only.
+func TestFlushDigestFeedbackFailures(t *testing.T) {
+	due := time.Date(2026, 12, 8, 10, 0, 0, 0, time.UTC)
+	t.Run("a report the read does not find is left out", func(t *testing.T) {
+		f, reader, _ := feedbackDigestFixture(t)
+		reader.reports["rpt-auth"] = testWatcherReport("rpt-auth", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of auth-api.", "auth-api", 1)
+		f.feedbackEntry("e1", "rpt-gone", due)
+		f.feedbackEntry("e2", "rpt-auth", due)
+		if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+			t.Fatalf("flush returned an error")
+		}
+		email := f.q.ofKind("email_send")[0].args.(queue.EmailSendArgs)
+		if email.Subject != "Conveyor digest: 1 item" || strings.Contains(email.Text, "rpt-gone") || len(f.delivered()) != 2 {
+			t.Fatalf("a missing report was not left out")
+		}
+		f2, _, _ := feedbackDigestFixture(t)
+		f2.feedbackEntry("e1", "rpt-gone", due)
+		if err := f2.service.FlushDigest(t.Context(), "alpha", f2.args("alpha")); err != nil || len(f2.q.ofKind("email_send")) != 0 || len(f2.delivered()) != 1 {
+			t.Fatalf("a digest of only a missing report was sent or not marked")
+		}
+	})
+	t.Run("any other read error fails the job before marking", func(t *testing.T) {
+		f, reader, logs := feedbackDigestFixture(t)
+		reader.reports["rpt-auth"] = testWatcherReport("rpt-auth", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of auth-api.", "auth-api", 1)
+		reader.errs = map[string]error{"rpt-auth": errors.New("connection reset: A pre-stop hook failed")}
+		f.feedbackEntry("e1", "rpt-auth", due)
+		err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha"))
+		if !errors.Is(err, errDigestRead) || len(f.delivered()) != 0 || len(f.q.ofKind("email_send")) != 0 {
+			t.Fatalf("a failed read did not fail the job before marking (err=%v delivered=%d)", err, len(f.delivered()))
+		}
+		for _, line := range *logs {
+			if strings.Contains(line, "pre-stop") {
+				t.Fatalf("a log line holds report text: %q", line)
+			}
+		}
+	})
+	t.Run("a missing name gives the fixed copy", func(t *testing.T) {
+		f, reader, logs := feedbackDigestFixture(t)
+		reader.details.Environments = map[string]store.FeedbackReportEnvironment{"env-1": {ID: "env-1", Name: " \n "}}
+		reader.details.Replies = map[string]store.FeedbackReportReply{}
+		reader.reports["rpt-auth"] = testWatcherReport("rpt-auth", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of auth-api.", "auth-api", 1)
+		reader.reports["rpt-reply"] = testReplyReport("rpt-reply", store.ReplyMessageProblem, "The export button does nothing.")
+		f.feedbackEntry("e1", "rpt-auth", due)
+		f.feedbackEntry("e2", "rpt-reply", due)
+		f.st.entries[1].Title, f.st.entries[1].Summary = "The export button does nothing.", "Problem from a reply link for crate Old name."
+		if err := f.service.FlushDigest(t.Context(), "alpha", f.args("alpha")); err != nil {
+			t.Fatalf("flush returned an error")
+		}
+		email := f.q.ofKind("email_send")[0].args.(queue.EmailSendArgs)
+		want := "- New feedback report: A new feedback report is in the Inbox.\n  https://conveyor.example.test/w/alpha/inbox?selected=rpt-auth\n- New message: A new message from a reply link is in the Inbox.\n  https://conveyor.example.test/w/alpha/inbox?selected=rpt-reply\n"
+		if !strings.Contains(email.Text, want) || strings.Contains(email.Text, "pre-stop") || strings.Contains(email.Text, "export button") {
+			t.Fatalf("digest text:\n%s\nwant the fixed rows", email.Text)
+		}
+		wantLogs := []string{
+			"Feedback email uses fixed text. workspace=alpha environment_id=env-1 report_id=rpt-auth outcome=read_failed field=environment_name",
+			"Feedback email uses fixed text. workspace=alpha environment_id= report_id=rpt-reply outcome=read_failed field=crate_name",
+		}
+		if !slices.Equal(*logs, wantLogs) {
+			t.Fatalf("logs = %q, want %q", *logs, wantLogs)
+		}
+	})
 }

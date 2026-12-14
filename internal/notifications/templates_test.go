@@ -112,9 +112,16 @@ func TestEventBuildersTable(t *testing.T) {
 	if drift.TargetPath != "/w/ws/monitor" || drift.Key != "drift:drift-1" || drift.Category != CategoryProposals {
 		t.Errorf("drift event is wrong")
 	}
-	report := FeedbackReportEvent("ws", "rpt-1", true)
-	if report.Category != CategoryFeedback || report.TargetPath != "/w/ws/inbox?selected=rpt-1" || report.ActorUserID != "" {
-		t.Errorf("report event is wrong")
+	report := testFeedbackEvent("ws", "rpt-1", true)
+	if report.Category != CategoryFeedback || report.TargetPath != "/w/ws/inbox?selected=rpt-1" || report.ActorUserID != "" ||
+		report.Key != "feedback_report:rpt-1" || report.SubjectType != SubjectFeedbackReport || report.SubjectID != "rpt-1" ||
+		report.Title != "The export button does nothing." || report.Summary != "Problem from a reply link for crate Replies." {
+		t.Errorf("report event is wrong: %+v", report)
+	}
+	fixed := fixedFeedbackEvent("ws", "rpt-1", false)
+	if fixed.Key != report.Key || fixed.TargetPath != report.TargetPath || fixed.SubjectID != "rpt-1" || fixed.Category != CategoryFeedback ||
+		fixed.Title != "New feedback report" || fixed.Summary != "A new feedback report is in the Inbox." || fixed.feedback != nil {
+		t.Errorf("fixed report event is wrong: %+v", fixed)
 	}
 	for _, key := range []string{requirement.Key, design.Key, drift.Key, report.Key} {
 		if len(occurrenceKey("ws", key)) > 512 {
@@ -128,10 +135,13 @@ func TestEventBuildersTable(t *testing.T) {
 }
 
 func TestDigestEmailCopy(t *testing.T) {
-	model := digestModel{Count: 1, SettingsURL: "https://c.example.test/w/ws/settings", Workspaces: []digestWorkspace{{ID: "ws", Name: "<Team>", Groups: []digestGroup{{Category: CategoryFeedback, Label: "Feedback", Items: []digestItem{{Title: "New message", Summary: "A new message is in the Inbox.", URL: "https://c.example.test/w/ws/inbox?selected=rpt-1"}}}}}}}
+	model := digestModel{Count: 1, SettingsURL: "https://c.example.test/w/ws/settings", Workspaces: []digestWorkspace{{ID: "ws", Name: "<Team>", Groups: []digestGroup{{Category: CategoryFeedback, Label: "Feedback", Items: []digestItem{{Title: "The export button does nothing.", Summary: "Problem from a reply link for crate Replies.", URL: "https://c.example.test/w/ws/inbox?selected=rpt-1"}}}}}}}
 	message, err := renderDigest(model)
 	if err != nil {
 		t.Fatalf("render failed")
+	}
+	if !strings.Contains(message.Text, "\n- The export button does nothing.: Problem from a reply link for crate Replies.\n  https://c.example.test/w/ws/inbox?selected=rpt-1\n") {
+		t.Fatalf("digest text does not hold the feedback row by its values")
 	}
 	if message.Subject != "Conveyor digest: 1 item" || !strings.Contains(message.Text, "has 1 item.") {
 		t.Fatalf("digest copy does not count one item")
@@ -177,10 +187,19 @@ func TestPlainTextPartsMatchTheBaseline(t *testing.T) {
 		{"a feedback email with no title and no links", Event{WorkspaceID: "ws", Category: CategoryFeedback, SubjectType: SubjectFeedbackReport, Summary: "A new feedback report is in the Inbox.", TargetPath: InboxPath("ws", "", "rpt-1")},
 			"Team & Co", "",
 			"A new feedback report is in the Inbox.\n\nWorkspace: Team & Co\nItem: Feedback\n\nYou get this email because of your notification settings in Conveyor.\n"},
+		{"a feedback email for a report that cannot be read", fixedFeedbackEvent("ws", "rpt-1", true),
+			"Team & Co", "https://conveyor.example.test",
+			"A new message from a reply link is in the Inbox.\n\nWorkspace: Team & Co\nItem: New message\n\nOpen it in Conveyor:\nhttps://conveyor.example.test/w/ws/inbox?selected=rpt-1\n\nYou get this email because of your notification settings in Conveyor.\nTo change these emails, go to Settings:\nhttps://conveyor.example.test/w/ws/settings\n"},
+		{"a feedback email for a watcher's report", testFeedbackEvent("ws", "rpt-1", false),
+			"Team & Co", "https://conveyor.example.test",
+			"A pre-stop hook failed on a pod of edge.\nAlert in Runtime production, service edge. Seen 2 times.\n\nWorkspace: Team & Co\n\nOpen it in Conveyor:\nhttps://conveyor.example.test/w/ws/inbox?selected=rpt-1\n\nYou get this email because of your notification settings in Conveyor.\nTo change these emails, go to Settings:\nhttps://conveyor.example.test/w/ws/settings\n"},
 	}
 	for _, c := range cases {
 		model := immediateView(c.event, c.workspace, c.publicURL)
-		model.Belt = newBelt(c.event.Category, StationReview)
+		if c.event.Category != CategoryFeedback {
+			// A feedback email shows no station (invariant 15).
+			model.Belt = newBelt(c.event.Category, StationReview)
+		}
 		message, err := renderImmediate(model)
 		if err != nil {
 			t.Fatalf("%s: render failed", c.label)
@@ -193,12 +212,12 @@ func TestPlainTextPartsMatchTheBaseline(t *testing.T) {
 		{Category: CategoryApprovals, Label: "Approvals", Tone: toneFor(CategoryApprovals), Items: []digestItem{
 			{Title: "Task one", Summary: "A plan waits for your approval.", URL: "https://c.example.test/w/ws/tasks/t1", Belt: newBelt(CategoryApprovals, StationPlan)},
 			{Title: "Task two", Summary: "The task is parked."}}},
-		{Category: CategoryFeedback, Label: "Feedback", Tone: toneFor(CategoryFeedback), Items: []digestItem{{Title: "New message", Summary: "A new message is in the Inbox.", URL: "https://c.example.test/w/ws/inbox?selected=rpt-1"}}}}}}}
+		{Category: CategoryFeedback, Label: "Feedback", Tone: toneFor(CategoryFeedback), Items: []digestItem{{Title: "A pre-stop hook failed on a pod of edge.", Summary: "Alert in Runtime production, service edge. Seen 2 times.", URL: "https://c.example.test/w/ws/inbox?selected=rpt-1"}}}}}}}
 	message, err := renderDigest(model)
 	if err != nil {
 		t.Fatalf("digest render failed")
 	}
-	want := "Your Conveyor digest has 3 items.\n\nWorkspace: <Team>\n\nApprovals\n- Task one: A plan waits for your approval.\n  https://c.example.test/w/ws/tasks/t1\n- Task two: The task is parked.\n\nFeedback\n- New message: A new message is in the Inbox.\n  https://c.example.test/w/ws/inbox?selected=rpt-1\n\nYou get this email because of your notification settings in Conveyor.\nTo change these emails, go to Settings:\nhttps://c.example.test/w/ws/settings\n"
+	want := "Your Conveyor digest has 3 items.\n\nWorkspace: <Team>\n\nApprovals\n- Task one: A plan waits for your approval.\n  https://c.example.test/w/ws/tasks/t1\n- Task two: The task is parked.\n\nFeedback\n- A pre-stop hook failed on a pod of edge.: Alert in Runtime production, service edge. Seen 2 times.\n  https://c.example.test/w/ws/inbox?selected=rpt-1\n\nYou get this email because of your notification settings in Conveyor.\nTo change these emails, go to Settings:\nhttps://c.example.test/w/ws/settings\n"
 	if message.Text != want {
 		t.Errorf("digest text part = %q, want the baseline %q", message.Text, want)
 	}
@@ -285,8 +304,10 @@ func TestImmediateSubjectTable(t *testing.T) {
 	}{
 		{"an ordinary task", Event{Category: CategoryApprovals, SubjectType: SubjectTask, Title: "Create SingleStore user_tags columnstore schema, migration, and billing tags store", Summary: "A plan waits for your approval."},
 			"FunnelFlux Pro", "A plan waits for your approval: Create SingleStore user_tags columnstore schema, migration, and billing tags store (FunnelFlux Pro)"},
-		{"a feedback event has no title", Event{Category: CategoryFeedback, SubjectType: SubjectFeedbackReport, Title: "New feedback report", Summary: "A new feedback report is in the Inbox."},
+		{"a feedback report that cannot be read has no title part", Event{Category: CategoryFeedback, SubjectType: SubjectFeedbackReport, Title: "New feedback report", Summary: "A new feedback report is in the Inbox."},
 			"FunnelFlux Pro", "A new feedback report is in the Inbox (FunnelFlux Pro)"},
+		{"a reply message that cannot be read has no title part", fixedFeedbackEvent("ws", "rpt-1", true),
+			"FunnelFlux Pro", "A new message from a reply link is in the Inbox (FunnelFlux Pro)"},
 		{"an empty title is the category label", Event{Category: CategoryFailures, SubjectType: SubjectTask, Title: " \r\n ", Summary: "A job failed, and the task waits for you."},
 			"Team", "A job failed, and the task waits for you: Failures (Team)"},
 		{"a long title is cut with an ellipsis", Event{Category: CategoryCompletions, SubjectType: SubjectTask, Title: longTitle, Summary: "The task merged."},
@@ -394,7 +415,7 @@ func TestEmailStationRendering(t *testing.T) {
 		{ID: "b", WorkspaceID: "ws", Category: CategoryFailures, SubjectType: SubjectTask, SubjectID: "parked", Title: "Parked", Summary: "S", DeliverAfter: due},
 		{ID: "c", WorkspaceID: "ws", Category: CategoryFailures, SubjectType: SubjectTask, SubjectID: "gone", Title: "Gone", Summary: "S", DeliverAfter: due},
 		{ID: "d", WorkspaceID: "ws", Category: CategoryProposals, SubjectType: SubjectDecision, SubjectID: "DEC-9", Title: "Decision DEC-9", Summary: "S", DeliverAfter: due},
-		{ID: "e", WorkspaceID: "ws", Category: CategoryFeedback, SubjectType: SubjectFeedbackReport, SubjectID: "rpt-1", Title: "New message", Summary: "S", DeliverAfter: due},
+		{ID: "e", WorkspaceID: "ws", Category: CategoryFeedback, SubjectType: SubjectFeedbackReport, SubjectID: "rpt-1", Title: "The export button does nothing.", Summary: "Problem from a reply link for crate Replies.", DeliverAfter: due},
 	}
 	view := router.digestView(t.Context(), entries, nil, due)
 	var belts []string
@@ -612,7 +633,7 @@ func TestHTMLEmailsStartWithPreviewText(t *testing.T) {
 	if err != nil {
 		t.Fatalf("immediate: render failed")
 	}
-	feedback := digestGroup{Category: CategoryFeedback, Label: categoryLabel(CategoryFeedback), Tone: toneFor(CategoryFeedback), Items: []digestItem{{Title: "New feedback report", Summary: "A new feedback report is in the Inbox."}, {Title: "New feedback report", Summary: "A new feedback report is in the Inbox."}}}
+	feedback := digestGroup{Category: CategoryFeedback, Label: categoryLabel(CategoryFeedback), Tone: toneFor(CategoryFeedback), Items: []digestItem{{Title: "A pre-stop hook failed on a pod of auth-api.", Summary: "Alert in Runtime production, service auth-api. Seen 1 time."}, {Title: "A pre-stop hook failed on a pod of edge.", Summary: "Alert in Runtime production, service edge. Seen 2 times."}}}
 	approvals := digestGroup{Category: CategoryApprovals, Label: categoryLabel(CategoryApprovals), Tone: toneFor(CategoryApprovals), Items: []digestItem{{Title: "Plan", Summary: "A plan waits for your approval."}}}
 	failures := digestGroup{Category: CategoryFailures, Label: categoryLabel(CategoryFailures), Tone: toneFor(CategoryFailures), Items: []digestItem{{Title: "Stuck", Summary: "A task is parked."}}}
 	digest, err := renderDigest(digestModel{Count: 4, Workspaces: []digestWorkspace{{ID: "ffp", Name: "FunnelFlux Pro", Groups: []digestGroup{approvals, feedback}}, {ID: "cv", Name: "Conveyor", Groups: []digestGroup{failures}}}})
@@ -735,7 +756,7 @@ func TestWriteSampleEmails(t *testing.T) {
 		entry("e3", "ffp", CategoryFailures, SubjectTask, "t4", "Move tag writes to the queue", reasonSummary(ReasonParked), TaskPath("ffp", "t4")),
 		entry("e4", "ffp", CategoryFailures, SubjectTask, "t9", "A task whose read fails", reasonSummary("job_failure"), TaskPath("ffp", "t9")),
 		entry("e5", "ffp", CategoryProposals, SubjectDecision, "DEC-162", "Decision DEC-162", "A new decision waits for confirmation.", InboxPath("ffp", "decisions", "decision:DEC-162")),
-		entry("e6", "ffp", CategoryFeedback, SubjectFeedbackReport, "rpt-1", "New feedback report", "A new feedback report is in the Inbox.", InboxPath("ffp", "", "rpt-1")),
+		entry("e6", "ffp", CategoryFeedback, SubjectFeedbackReport, "rpt-1", "A pre-stop hook failed on a pod of edge.", "Alert in Runtime production, service edge. Seen 2 times.", InboxPath("ffp", "", "rpt-1")),
 		entry("e7", "ffp", CategoryCompletions, SubjectTask, "t3", "Create tags table", reasonSummary(ReasonMerged), TaskPath("ffp", "t3")),
 		entry("e8", "ops", CategoryApprovals, SubjectTask, "t2", "Rotate the deploy key", reasonSummary("agent_question"), TaskPath("ops", "t2")),
 	}
@@ -744,6 +765,49 @@ func TestWriteSampleEmails(t *testing.T) {
 		t.Fatalf("digest: render failed")
 	}
 	write("digest", digest)
+
+	// The feedback samples of the visual check (task body item 8): the
+	// immediate email and the digest for a watcher's report and for a reply
+	// message, built from stored reports as the hooks and the flush build
+	// them.
+	details := store.FeedbackReportDetails{
+		Environments: map[string]store.FeedbackReportEnvironment{"env-1": {ID: "env-1", Name: "Runtime production"}},
+		Replies:      map[string]store.FeedbackReportReply{"rl-1": {LinkID: "rl-1", CrateID: "cr-1", CrateName: "Checkout redesign"}},
+	}
+	watchers := []store.FeedbackReport{
+		testWatcherReport("rpt-auth", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of auth-api.", "auth-api", 1),
+		testWatcherReport("rpt-edge", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of edge.", "edge", 2),
+	}
+	replies := []store.FeedbackReport{
+		testReplyReport("rpt-reply-1", store.ReplyMessageProblem, "The export button on the billing page does nothing when I pick CSV."),
+		testReplyReport("rpt-reply-2", store.ReplyMessageRequest, "Please add a way to filter invoices by customer tag."),
+	}
+	for name, report := range map[string]store.FeedbackReport{"feedback-watcher": watchers[1], "feedback-reply": replies[0]} {
+		event, failed := FeedbackReportEvent("ffp", report, map[bool]string{false: "Runtime production", true: "Checkout redesign"}[report.IsReplyMessage()])
+		if failed != "" {
+			t.Fatalf("%s: the event fell back to the fixed copy", name)
+		}
+		message, err := renderImmediate(immediateView(event, "FunnelFlux Pro", publicURL))
+		if err != nil {
+			t.Fatalf("%s: render failed", name)
+		}
+		write(name, message)
+	}
+	for name, reports := range map[string][]store.FeedbackReport{"digest-feedback-watcher": watchers, "digest-feedback-reply": replies} {
+		var rows []store.NotificationDigestEntry
+		for i, report := range reports {
+			row := feedbackRow(report, details)
+			if row.Failed != "" {
+				t.Fatalf("%s: a row fell back to the fixed copy", name)
+			}
+			rows = append(rows, entry("f"+itoa(i), "ffp", CategoryFeedback, SubjectFeedbackReport, report.ID, row.Title, row.Summary, InboxPath("ffp", "", report.ID)))
+		}
+		digest, err := renderDigest(router.digestView(t.Context(), rows, nil, due))
+		if err != nil {
+			t.Fatalf("%s: render failed", name)
+		}
+		write(name, digest)
+	}
 }
 
 // TestForumEmailLabelsAndPath proves the Forum category's fixed copy, its
@@ -765,6 +829,212 @@ func TestForumEmailLabelsAndPath(t *testing.T) {
 	} {
 		if got := ForumThreadPath(c.workspace, c.thread); got != c.want {
 			t.Errorf("ForumThreadPath(%q, %q) = %q, want %q", c.workspace, c.thread, got, c.want)
+		}
+	}
+}
+
+// TestFeedbackCopyTable proves the title and the line of a feedback email
+// and digest row for each kind of report, the count words, the cuts, and
+// each failure (component-operator-notifications v6 invariant 20).
+func TestFeedbackCopyTable(t *testing.T) {
+	long := func(word string, n int) string { return strings.Repeat(word, n) }
+	watcher := func(kind, summary, service string, count int64) store.FeedbackReport {
+		return testWatcherReport("rpt-1", kind, summary, service, count)
+	}
+	cases := []struct {
+		label       string
+		report      store.FeedbackReport
+		name        string
+		title, line string
+		failed      string
+	}{
+		{"an alert with a service seen twice", watcher(store.FeedbackReportAlert, "A pre-stop hook failed on a pod of edge.", "edge", 2), "Runtime production",
+			"A pre-stop hook failed on a pod of edge.", "Alert in Runtime production, service edge. Seen 2 times.", ""},
+		{"an error with no service seen once", watcher(store.FeedbackReportError, "Request failed", "", 1), "Runtime production",
+			"Request failed", "Error in Runtime production. Seen 1 time.", ""},
+		{"a watcher's message is no reply message", watcher(store.FeedbackReportMessage, "Disk at 91%", "db", 7), "Staging",
+			"Disk at 91%", "Message in Staging, service db. Seen 7 times.", ""},
+		{"a reply message of type problem", testReplyReport("rpt-1", store.ReplyMessageProblem, "The export button does nothing."), "Replies",
+			"The export button does nothing.", "Problem from a reply link for crate Replies.", ""},
+		{"a reply message of type request", testReplyReport("rpt-1", store.ReplyMessageRequest, "Please add a CSV export."), "Replies",
+			"Please add a CSV export.", "Request from a reply link for crate Replies.", ""},
+		{"text with markup and line breaks is one line", watcher(store.FeedbackReportError, "<b>Boom</b>\r\nat https://evil.example.test/x\tnext", "api\nweb", 3), "Prod\r\nEU",
+			"<b>Boom</b> at https://evil.example.test/x next", "Error in Prod EU, service api web. Seen 3 times.", ""},
+		{"a long summary is cut to the title bound", watcher(store.FeedbackReportError, long("ü", 300), "", 1), "Prod",
+			long("ü", 199) + "…", "Error in Prod. Seen 1 time.", ""},
+		{"long names share the line and the count stays", watcher(store.FeedbackReportAlert, "S", long("s", 700), 123456), long("é", 700),
+			"S", "Alert in " + long("é", 280) + "…, service " + long("s", 279) + "…. Seen 123456 times.", ""},
+		{"a short service leaves its space to the environment", watcher(store.FeedbackReportAlert, "S", "edge", 1), long("é", 700),
+			"S", "Alert in " + long("é", 600-len("Alert in ")-len(", service edge")-len(". Seen 1 time.")-1) + "…, service edge. Seen 1 time.", ""},
+		{"a short environment leaves its space to the service", watcher(store.FeedbackReportAlert, "S", long("s", 700), 1), "Prod",
+			"S", "Alert in Prod, service " + long("s", 600-len("Alert in Prod, service ")-len(". Seen 1 time.")-1) + "…. Seen 1 time.", ""},
+		{"a long environment with no service takes the line", watcher(store.FeedbackReportError, "S", "", 2), long("é", 700),
+			"S", "Error in " + long("é", 600-len("Error in ")-len(". Seen 2 times.")-1) + "…. Seen 2 times.", ""},
+		{"a long crate name is cut before the period", testReplyReport("rpt-1", store.ReplyMessageProblem, "S"), long("c", 700),
+			"S", "Problem from a reply link for crate " + long("c", 600-len("Problem from a reply link for crate ")-2) + "….", ""},
+		{"a blank summary cannot be named", watcher(store.FeedbackReportError, " \r\n ", "", 1), "Prod", "", "", "report"},
+		{"an unknown kind cannot be named", watcher("warning", "S", "", 1), "Prod", "", "", "report"},
+		{"a blank environment name", watcher(store.FeedbackReportError, "S", "", 1), " \t ", "", "", "environment_name"},
+		{"a reply message of an unknown type", testReplyReport("rpt-1", "praise", "S"), "Replies", "", "", "report"},
+		{"a blank crate name", testReplyReport("rpt-1", store.ReplyMessageRequest, "S"), "", "", "", "crate_name"},
+	}
+	for _, c := range cases {
+		title, line, _, failed := feedbackCopy(c.report, c.name)
+		if title != c.title || line != c.line || failed != c.failed {
+			t.Errorf("%s: copy = %q / %q / %q, want %q / %q / %q", c.label, title, line, failed, c.title, c.line, c.failed)
+		}
+		if utf8.RuneCountInString(title) > maxTitleRunes || utf8.RuneCountInString(line) > maxSummaryRunes || !utf8.ValidString(title+line) {
+			t.Errorf("%s: the copy is over its bound or not valid text", c.label)
+		}
+		event, eventFailed := FeedbackReportEvent("ws", c.report, c.name)
+		wantTitle, wantSummary := c.title, c.line
+		if c.failed != "" {
+			wantTitle, wantSummary = fixedFeedbackCopy(c.report.IsReplyMessage())
+		}
+		if eventFailed != c.failed || event.Title != wantTitle || event.Summary != wantSummary || event.Key != "feedback_report:rpt-1" ||
+			event.TargetPath != "/w/ws/inbox?selected=rpt-1" || (event.feedback == nil) != (c.failed != "") {
+			t.Errorf("%s: event = %q / %q failed %q", c.label, event.Title, event.Summary, eventFailed)
+		}
+		row := feedbackRow(c.report, store.FeedbackReportDetails{
+			Environments: map[string]store.FeedbackReportEnvironment{"env-1": {ID: "env-1", Name: c.name}},
+			Replies:      map[string]store.FeedbackReportReply{"rl-1": {LinkID: "rl-1", CrateName: c.name}},
+		})
+		if row.Title != wantTitle || row.Summary != wantSummary || row.Failed != c.failed || row.EnvironmentID != c.report.EnvironmentID {
+			t.Errorf("%s: digest row = %+v", c.label, row)
+		}
+	}
+}
+
+// TestFeedbackSubjectLineTable proves the subject line of an immediate
+// feedback email: the kind, the environment's name, and the summary for a
+// watcher's report, no text of the message for a reply message, and the
+// bounds that keep the workspace part whole (invariant 20).
+func TestFeedbackSubjectLineTable(t *testing.T) {
+	event := func(report store.FeedbackReport, name string) Event {
+		e, failed := FeedbackReportEvent("ws", report, name)
+		if failed != "" {
+			t.Fatalf("the event fell back to the fixed copy")
+		}
+		return e
+	}
+	longSummary := strings.Repeat("Ünïcödé summary ", 20)
+	longEnvironment := strings.Repeat("Envïronment ", 30)
+	longWorkspace := strings.Repeat("Wörkspace ", 10)
+	cutWorkspace := strings.TrimRight(string([]rune(longWorkspace)[:59]), " ") + "…"
+	budget := maxTitleRunes - len("New alert in ") - len(": ") - len(" (FunnelFlux Pro)")
+	cases := []struct {
+		label     string
+		event     Event
+		workspace string
+		want      string
+	}{
+		{"an alert", event(testWatcherReport("rpt-1", store.FeedbackReportAlert, "A pre-stop hook failed on a pod of edge.", "edge", 2), "Runtime production"),
+			"FunnelFlux Pro", "New alert in Runtime production: A pre-stop hook failed on a pod of edge. (FunnelFlux Pro)"},
+		{"an error", event(testWatcherReport("rpt-1", store.FeedbackReportError, "Request failed", "", 1), "Prod"),
+			"FunnelFlux Pro", "New error in Prod: Request failed (FunnelFlux Pro)"},
+		{"a watcher's message", event(testWatcherReport("rpt-1", store.FeedbackReportMessage, "Disk at 91%", "", 1), "Prod"),
+			"FunnelFlux Pro", "New message in Prod: Disk at 91% (FunnelFlux Pro)"},
+		{"a reply message holds no text of the message", event(testReplyReport("rpt-1", store.ReplyMessageProblem, "My password is hunter2"), "Replies"),
+			"FunnelFlux Pro", "New message from a reply link (FunnelFlux Pro)"},
+		{"line breaks are one line", event(testWatcherReport("rpt-1", store.FeedbackReportError, "First\r\nBcc: x@example.test", "", 1), "Prod\nEU"),
+			"Team\nCo", "New error in Prod EU: First Bcc: x@example.test (Team Co)"},
+		{"both long: the environment gets half and the summary the rest", event(testWatcherReport("rpt-1", store.FeedbackReportAlert, longSummary, "", 1), longEnvironment),
+			"FunnelFlux Pro", "New alert in " + cutRunes(strings.TrimSpace(longEnvironment), budget/2) + ": " + cutRunes(strings.TrimSpace(longSummary), budget-utf8.RuneCountInString(cutRunes(strings.TrimSpace(longEnvironment), budget/2))) + " (FunnelFlux Pro)"},
+		{"a short summary leaves its space to the environment", event(testWatcherReport("rpt-1", store.FeedbackReportAlert, "Boom", "", 1), longEnvironment),
+			"FunnelFlux Pro", "New alert in " + cutRunes(strings.TrimSpace(longEnvironment), budget-len("Boom")) + ": Boom (FunnelFlux Pro)"},
+		{"a long workspace name keeps its part", event(testWatcherReport("rpt-1", store.FeedbackReportAlert, longSummary, "", 1), "Prod"),
+			longWorkspace, "New alert in Prod: " + cutRunes(strings.TrimSpace(longSummary), maxTitleRunes-len("New alert in Prod: ")-len(" ()")-60) + " (" + cutWorkspace + ")"},
+	}
+	for _, c := range cases {
+		got := immediateSubject(c.event, c.workspace)
+		if got != c.want {
+			t.Errorf("%s: subject = %q, want %q", c.label, got, c.want)
+		}
+		if n := utf8.RuneCountInString(got); n > maxTitleRunes {
+			t.Errorf("%s: subject has %d runes", c.label, n)
+		}
+		if strings.ContainsAny(got, "\r\n") {
+			t.Errorf("%s: subject holds a line break", c.label)
+		}
+	}
+	if got := immediateSubject(cases[5].event, "FunnelFlux Pro"); utf8.RuneCountInString(got) != maxTitleRunes {
+		t.Errorf("a subject with two long parts has %d runes, want exactly %d", utf8.RuneCountInString(got), maxTitleRunes)
+	}
+}
+
+// TestFeedbackImmediateEmail renders a feedback email built from a report
+// that was read: both parts show the title and then the line, the HTML part
+// escapes report text and builds no link from it, the plain-text part prints
+// it as one line, and the email shows no station (invariants 12, 15, and 20).
+func TestFeedbackImmediateEmail(t *testing.T) {
+	hostile := "<script>alert(1)</script> \"x\" & <a href=\"https://evil.example.test/x\">link</a>\r\nsecond line https://evil.example.test/y"
+	e, failed := FeedbackReportEvent("ws", testWatcherReport("rpt-1", store.FeedbackReportError, hostile, "api", 4), "Prod <EU>")
+	if failed != "" {
+		t.Fatal("the event fell back to the fixed copy")
+	}
+	router := &Router{Logf: func(string, ...any) {}}
+	model := immediateView(e, "Team", "https://c.example.test")
+	model.Belt = router.eventBelt(t.Context(), e)
+	message, err := renderImmediate(model)
+	if err != nil || model.Belt != nil {
+		t.Fatal("render failed or the email has a station")
+	}
+	title := "<script>alert(1)</script> \"x\" & <a href=\"https://evil.example.test/x\">link</a> second line https://evil.example.test/y"
+	line := "Error in Prod <EU>, service api. Seen 4 times."
+	if message.Subject != "New error in Prod <EU>: "+title+" (Team)" {
+		t.Errorf("subject = %q", message.Subject)
+	}
+	wantText := title + "\n" + line + "\n\nWorkspace: Team\n\nOpen it in Conveyor:\nhttps://c.example.test/w/ws/inbox?selected=rpt-1\n\nYou get this email because of your notification settings in Conveyor.\nTo change these emails, go to Settings:\nhttps://c.example.test/w/ws/settings\n"
+	if message.Text != wantText {
+		t.Errorf("text part = %q, want %q", message.Text, wantText)
+	}
+	escTitle := "&lt;script&gt;alert(1)&lt;/script&gt; &#34;x&#34; &amp; &lt;a href=&#34;https://evil.example.test/x&#34;&gt;link&lt;/a&gt; second line https://evil.example.test/y"
+	escLine := "Error in Prod &lt;EU&gt;, service api. Seen 4 times."
+	for _, want := range []string{previewDivOpen + escTitle + " " + escLine + "‌", `color: #1d1f24;">` + escTitle + `</h1>`, `color: #33363d;">` + escLine + `</div>`} {
+		if !strings.Contains(message.HTML, want) {
+			t.Errorf("the HTML part lacks %q", want)
+		}
+	}
+	if strings.Contains(message.HTML, "<script") || strings.Contains(message.HTML, `href="https://evil`) || strings.Count(message.HTML, `href="`) != 2 ||
+		!strings.Contains(message.HTML, `href="https://c.example.test/w/ws/inbox?selected=rpt-1"`) || strings.Contains(message.HTML, "width: 18px; height: 8px;") {
+		t.Errorf("the HTML part holds markup or a link from report text, or a station")
+	}
+	if strings.Index(message.HTML, escTitle+`</h1>`) > strings.Index(message.HTML, escLine+`</div>`) {
+		t.Errorf("the HTML part does not show the title before the line")
+	}
+}
+
+// TestDigestRowCellsByStation proves that a digest row with no station has
+// one text cell across the whole row, and that a row with a station keeps
+// its text cell and its 112 px station cell (task body item 5).
+func TestDigestRowCellsByStation(t *testing.T) {
+	stationRow := "<tr>\n<td class=\"cv-rule\" valign=\"top\" style=\"padding: 10px 0;\">\n<div style=\"font-size: 14px; line-height: 21px; font-weight: 500;\"><span class=\"cv-text\" style=\"color: #1d1f24;\">Task one</span></div>\n<div class=\"cv-muted\" style=\"font-size: 13px; line-height: 20px; color: #5e636e;\">A plan waits for your approval.</div>\n</td>\n<td class=\"cv-rule\" valign=\"top\" align=\"right\" width=\"112\" style=\"width: 112px; padding: 15px 0 10px 12px;\">"
+	plainRow := "<tr>\n<td class=\"cv-rule\" valign=\"top\" colspan=\"2\" style=\"padding: 10px 0; border-top: 1px solid #e8e9ed;\">\n<div style=\"font-size: 14px; line-height: 21px; font-weight: 500;\"><span class=\"cv-text\" style=\"color: #1d1f24;\">A pre-stop hook failed on a pod of edge.</span></div>\n<div class=\"cv-muted\" style=\"font-size: 13px; line-height: 20px; color: #5e636e;\">Alert in Runtime production, service edge. Seen 2 times.</div>\n</td>\n</tr>"
+	stationed := digestItem{Title: "Task one", Summary: "A plan waits for your approval.", Belt: newBelt(CategoryApprovals, StationPlan)}
+	plain := digestItem{Title: "A pre-stop hook failed on a pod of edge.", Summary: "Alert in Runtime production, service edge. Seen 2 times."}
+	cases := []struct {
+		label              string
+		items              []digestItem
+		colspans, stations int
+	}{
+		{"a station row then a row with no station", []digestItem{stationed, plain}, 1, 1},
+		{"rows with no station only", []digestItem{plain, plain}, 2, 0},
+		{"station rows only", []digestItem{stationed, stationed}, 0, 2},
+	}
+	for _, c := range cases {
+		model := digestModel{Count: len(c.items), Workspaces: []digestWorkspace{{ID: "ws", Name: "Team", Groups: []digestGroup{{Category: CategoryApprovals, Label: "Approvals", Tone: toneFor(CategoryApprovals), Items: c.items}}}}}
+		message, err := renderDigest(model)
+		if err != nil {
+			t.Fatalf("%s: render failed", c.label)
+		}
+		if got := strings.Count(message.HTML, `colspan="2"`); got != c.colspans {
+			t.Errorf("%s: %d full-width cells, want %d", c.label, got, c.colspans)
+		}
+		if got := strings.Count(message.HTML, `width="112"`); got != c.stations {
+			t.Errorf("%s: %d station cells, want %d", c.label, got, c.stations)
+		}
+		if c.colspans > 0 && c.stations > 0 && (!strings.Contains(message.HTML, stationRow) || !strings.Contains(message.HTML, plainRow)) {
+			t.Errorf("%s: a row's cells are not as expected", c.label)
 		}
 	}
 }

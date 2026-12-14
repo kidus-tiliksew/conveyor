@@ -20,11 +20,11 @@
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
 {{- range $i, $item := .Items}}
 <tr>
-<td class="cv-rule" valign="top" style="padding: 10px 0;{{if $i}} border-top: 1px solid #e8e9ed;{{end}}">
+<td class="cv-rule" valign="top"{{if not .Belt}} colspan="2"{{end}} style="padding: 10px 0;{{if $i}} border-top: 1px solid #e8e9ed;{{end}}">
 <div style="font-size: 14px; line-height: 21px; font-weight: 500;">{{if .URL}}<a class="cv-link" href="{{.URL}}" style="color: #4453d6; text-decoration: none;">{{.Title}}</a>{{else}}<span class="cv-text" style="color: #1d1f24;">{{.Title}}</span>{{end}}</div>
 <div class="cv-muted" style="font-size: 13px; line-height: 20px; color: #5e636e;">{{.Summary}}</div>
-</td>
-<td class="cv-rule" valign="top" align="right" width="112" style="width: 112px; padding: 15px 0 10px 12px;{{if $i}} border-top: 1px solid #e8e9ed;{{end}}">{{if .Belt}}{{template "minibelt" .Belt}}{{end}}</td>
+</td>{{if .Belt}}
+<td class="cv-rule" valign="top" align="right" width="112" style="width: 112px; padding: 15px 0 10px 12px;{{if $i}} border-top: 1px solid #e8e9ed;{{end}}">{{template "minibelt" .Belt}}</td>{{end}}
 </tr>
 {{- end}}
 </table>
