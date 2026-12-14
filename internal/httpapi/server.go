@@ -3231,6 +3231,16 @@ func (s *Server) getTaskActivity(w http.ResponseWriter, r *http.Request) {
 			workOrders[index].Claimable = false
 		}
 	}
+	// The response orders carry the task's assignee and the caller's view of
+	// the assignment rule, as GET /v1/work-orders serves them. The task
+	// order read does not hydrate the assignee on every backend, so it comes
+	// from the task read. The next-action inputs were copied above and keep
+	// the stored orders (req-task-lifecycle-and-queue AC-2.6;
+	// component-work-orders invariant 10).
+	for index := range workOrders {
+		workOrders[index].Assignee = task.Assignee.Clone()
+	}
+	workOrders = projectAssigneeClaimability(r.Context(), workOrders)
 	decorateWorkOrderAgentActivity(workOrders, events)
 	checkoutCommand, checkoutAvailable, checkoutGuidance := checkoutStateFromHistory(id, events)
 	// One metadata read serves both the task context and the checkpoint
