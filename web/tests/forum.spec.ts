@@ -1470,6 +1470,10 @@ test('a moderator changes state and the people-only setting, and manages links w
 // Each row starts a fresh page, holds one send, does what the person does
 // next, and then lets the held answer arrive.
 test('each draft keeps its own text and send lock in every order of sends, switches, and answers', async ({ page }) => {
+  // One table of event orders in one test (plan "Done criteria"): each row
+  // opens a fresh page, so the table runs close to the default 30 seconds on
+  // CI (18 s at 23020f62).
+  test.setTimeout(90_000)
   await installQueryClientProbe(page)
   const server = await mockServer(page)
   const changes = await controlWorkspaceChanges(page)
