@@ -835,13 +835,30 @@ func assigneeRefusals(companion bool) []storeRefusal {
 // Both nonempty answer 400 before any write, and both empty clear
 // (component-task-lifecycle invariant 26).
 func (s *Server) setTaskAssignee(w http.ResponseWriter, r *http.Request) {
-	var request struct {
-		AssigneeUserID      string `json:"assignee_user_id"`
-		AssigneeCompanionID string `json:"assignee_companion_id"`
+	var raw struct {
+		AssigneeUserID      json.RawMessage `json:"assignee_user_id"`
+		AssigneeCompanionID json.RawMessage `json:"assignee_companion_id"`
 	}
-	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
+	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &raw); err != nil {
 		writeBodyDecodeError(w, err)
 		return
+	}
+	// A present ID must be a JSON string. An explicit null or any other
+	// type is refused before the write, never read as a clear; an omitted
+	// or empty ID is the clear (plan step 7).
+	var request struct{ AssigneeUserID, AssigneeCompanionID string }
+	for _, field := range []struct {
+		name  string
+		raw   json.RawMessage
+		value *string
+	}{{"assignee_user_id", raw.AssigneeUserID, &request.AssigneeUserID}, {"assignee_companion_id", raw.AssigneeCompanionID, &request.AssigneeCompanionID}} {
+		if len(field.raw) == 0 {
+			continue
+		}
+		if bytes.Equal(bytes.TrimSpace(field.raw), []byte("null")) || json.Unmarshal(field.raw, field.value) != nil {
+			http.Error(w, field.name+" must be a string", http.StatusBadRequest)
+			return
+		}
 	}
 	request.AssigneeUserID, request.AssigneeCompanionID = strings.TrimSpace(request.AssigneeUserID), strings.TrimSpace(request.AssigneeCompanionID)
 	if request.AssigneeUserID != "" && request.AssigneeCompanionID != "" {

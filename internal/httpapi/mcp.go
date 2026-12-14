@@ -371,13 +371,13 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		}
 		return added, nil
 	case "set_assignee":
-		// Each assignee argument is a string when present; a value of
-		// another type is refused, never read as a clear. Two nonempty
-		// values are refused in band before any write, with the REST text
-		// (component-task-lifecycle invariant 26; component-mcp-protocol
-		// invariant 2).
+		// Each assignee argument is a string when present; an explicit null
+		// or a value of another type is refused, never read as a clear. Two
+		// nonempty values are refused in band before any write, with the
+		// REST text (component-task-lifecycle invariant 26;
+		// component-mcp-protocol invariant 2).
 		for _, key := range []string{"assignee_user_id", "assignee_companion_id"} {
-			if value, present := args[key]; present && value != nil {
+			if value, present := args[key]; present {
 				if _, isString := value.(string); !isString {
 					return nil, fmt.Errorf("%s must be a string", key)
 				}

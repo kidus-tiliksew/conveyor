@@ -6940,8 +6940,32 @@ func TestTaskAssigneeConnectionRoutes(t *testing.T) {
 	if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &filtered) != nil || len(filtered) != 1 || filtered[0]["id"] != task.ID {
 		t.Fatalf("filter by connection status=%d body=%s", list.Code, list.Body)
 	}
+	// An explicit null is refused on an assigned task and writes nothing; it
+	// is never read as a clear.
+	eventsBefore, err := h.st.ListEvents(h.opCtx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"assignee_companion_id":null}`, `{"assignee_user_id":null}`, `{"assignee_user_id":null,"assignee_companion_id":""}`} {
+		response := h.do(maintainer, http.MethodPut, assignee, body)
+		if response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "must be a string") {
+			t.Fatalf("PUT %s status=%d body=%q", body, response.Code, response.Body)
+		}
+	}
+	eventsAfter, err := h.st.ListEvents(h.opCtx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := h.st.GetTask(h.opCtx, task.ID); err != nil || stored.Assignee.AssigneeID() != connectionID || len(eventsAfter) != len(eventsBefore) {
+		t.Fatalf("a refused null changed the task: assignee=%+v events %d -> %d err=%v", stored.Assignee, len(eventsBefore), len(eventsAfter), err)
+	}
 	cleared := h.want(http.StatusOK, maintainer, http.MethodPut, assignee, `{}`)
 	if _, has := cleared["assignee"]; has {
 		t.Fatalf("a clear kept the assignee: %v", cleared["assignee"])
+	}
+	// An empty or blank string still clears.
+	h.want(http.StatusOK, maintainer, http.MethodPut, assignee, `{"assignee_companion_id":"`+connectionID+`"}`)
+	if cleared = h.want(http.StatusOK, maintainer, http.MethodPut, assignee, `{"assignee_user_id":"","assignee_companion_id":"  "}`); cleared["assignee"] != nil {
+		t.Fatalf("an empty string did not clear: %v", cleared["assignee"])
 	}
 }

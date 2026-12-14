@@ -979,8 +979,28 @@ func TestMCPCompanionAssignedClaim(t *testing.T) {
 	if assignee, _ := set["assignee"].(map[string]any); assignee["companion_id"] != otherID || assignee["name"] != "Second" || len(assignee) != 2 {
 		t.Fatalf("set_assignee result assignee = %v", set["assignee"])
 	}
+	// An explicit null is refused on the assigned task, writes nothing, and
+	// is never read as a clear.
+	eventsBefore, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), fresh.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"assignee_companion_id", "assignee_user_id"} {
+		h.mcpRefused(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, key: nil}, key+" must be a string")
+	}
+	eventsAfter, err := h.st.ListEvents(store.WithWorkspace(h.system, "alpha"), fresh.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task, err := h.st.GetTask(store.WithWorkspace(h.system, "alpha"), fresh.TaskID); err != nil || task.Assignee.AssigneeID() != otherID || len(eventsAfter) != len(eventsBefore) {
+		t.Fatalf("a refused null changed the task: %+v events %d -> %d err=%v", task.Assignee, len(eventsBefore), len(eventsAfter), err)
+	}
 	cleared := h.mcpOK(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID})
 	if _, has := cleared["assignee"]; has {
 		t.Fatalf("a clear kept the assignee: %v", cleared["assignee"])
+	}
+	h.mcpOK(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, "assignee_companion_id": otherID})
+	if cleared = h.mcpOK(maintainer, "set_assignee", map[string]any{"workspace_id": "alpha", "task_id": fresh.TaskID, "assignee_user_id": "", "assignee_companion_id": " "}); cleared["assignee"] != nil {
+		t.Fatalf("an empty string did not clear: %v", cleared["assignee"])
 	}
 }
