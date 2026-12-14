@@ -943,7 +943,9 @@ func TestMCPCompanionAssignedClaim(t *testing.T) {
 	if listed.isError || json.Unmarshal([]byte(listed.text), &orders) != nil {
 		t.Fatalf("member list = %+v", listed)
 	}
+	found := map[string]bool{}
 	for _, listedOrder := range orders {
+		found[listedOrder.ID] = true
 		switch listedOrder.ID {
 		case reserved.ID:
 			if listedOrder.Claimable || listedOrder.ClaimRefusalReason != "task is assigned to "+otherID+"; only that assignee may claim its work orders" {
@@ -955,6 +957,9 @@ func TestMCPCompanionAssignedClaim(t *testing.T) {
 			}
 		}
 	}
+	if !found[reserved.ID] || !found[outside.ID] {
+		t.Fatalf("member list lacks the reserved order (%v) or the order outside the stages (%v)", found[reserved.ID], found[outside.ID])
+	}
 	h.mcpOK(h.operator(), "claim_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": outside.ID, "session_id": "owner-review", "client_token": "owner-review-secret", "agent": "person", "model": "person-model"})
 
 	// A reassignment to the sibling refuses the assigned connection's renewal.
@@ -963,6 +968,34 @@ func TestMCPCompanionAssignedClaim(t *testing.T) {
 	h.mcpRefused(h.companion, "renew_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": own.ID, "session_id": "own", "lease_seconds": 900}, "is assigned to "+otherID)
 	if got := h.order(own.ID); got.LeaseExpiresAt != before.LeaseExpiresAt {
 		t.Fatalf("a refused renewal moved the lease")
+	}
+	// get_work_order renews the lease while it assembles the contract, and
+	// that renewal is judged by the same rule: after the reassignment the
+	// connection gets no contract and the lease stays.
+	h.mcpRefused(h.companion, "get_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": own.ID, "session_id": "own"}, "is assigned to "+otherID)
+	if got := h.order(own.ID); got.LeaseExpiresAt != before.LeaseExpiresAt {
+		t.Fatalf("a refused get_work_order moved the lease")
+	}
+
+	// A submitted order is an observation under the existing session rule:
+	// after a reassignment the submitting connection still reads its
+	// submitted contract, which is never claimable.
+	submitted := h.queuedOrder(core.StageImplement, "")
+	h.assignToConnection(submitted, h.companionID)
+	h.mcpOK(h.companion, "claim_work_order", claimArgs(submitted, "submitted"))
+	claimedOrder := h.order(submitted.ID)
+	claimedOrder.State, claimedOrder.HeadSHA = core.WorkOrderSubmitted, "0123456789abcdef0123456789abcdef01234567"
+	ctx := store.WithWorkspace(h.system, "alpha")
+	if _, err := taskops.ExecuteWorkOrder(ctx, h.st, claimedOrder.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+		return h.st.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: claimedOrder, EndedAt: time.Now().UTC()})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.assignToConnection(submitted, otherID)
+	observed := h.mcpOK(h.companion, "get_work_order", map[string]any{"workspace_id": "alpha", "work_order_id": submitted.ID, "session_id": "submitted"})
+	if order := observed["work_order"].(map[string]any); order["state"] != string(core.WorkOrderSubmitted) || order["claimable"] != false ||
+		order["assignee"].(map[string]any)["companion_id"] != otherID {
+		t.Fatalf("submitted observation after reassignment = %v", order)
 	}
 
 	for _, tool := range []string{"list_work_orders", "set_assignee"} {

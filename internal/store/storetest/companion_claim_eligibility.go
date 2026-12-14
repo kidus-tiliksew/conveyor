@@ -1810,6 +1810,152 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 		}
 	})
 
+	// raceBounded runs two acts at once and fails when they do not both
+	// finish in time, so a lock cycle fails the test instead of hanging it.
+	raceBounded := func(t *testing.T, what string, first, second func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); first() }()
+			go func() { defer wg.Done(); second() }()
+			wg.Wait()
+		}()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s did not finish", what)
+		}
+	}
+	// eventIndex is the position of the first event of kind in the task's
+	// events, or -1.
+	eventIndex := func(t *testing.T, taskID, kind, jobID string) int {
+		t.Helper()
+		events, err := st.ListEvents(ctx, taskID)
+		requireOK(t, err)
+		for i, event := range events {
+			if event.Kind == kind && (jobID == "" || event.JobID == jobID) {
+				return i
+			}
+		}
+		return -1
+	}
+
+	t.Run("AssignmentClaimRace", func(t *testing.T) {
+		// An assignment of a task to a connection races a member's claim and
+		// another connection's claim of its implement order, which the
+		// connection allows. Each claim either commits before the
+		// assignment, so its claim event precedes the set event and a
+		// Companion renewal after it is refused, or is refused by the
+		// assignment. No claim commits after an assignment it did not see.
+		for attempt := range 4 {
+			for _, caller := range []string{"member", "connection"} {
+				order := newAggregateOrder(t, f.Fixture)
+				var claim core.WorkOrderClaim
+				if caller == "member" {
+					claim = memberClaim(memberA)
+				} else {
+					claim = connectionClaim(connectionD)
+				}
+				var claimed core.WorkOrder
+				var claimErr, assignErr error
+				raceBounded(t, fmt.Sprintf("attempt %d %s", attempt, caller), func() {
+					claimed, claimErr = ClaimWorkOrder(ctx, st, order.ID, claim)
+				}, func() {
+					_, assignErr = plane.SetAssignee(f.ctx, order.TaskID, "", connectionC.ID)
+				})
+				requireOK(t, assignErr)
+				setAt := eventIndex(t, order.TaskID, "task.assignee.set", "")
+				if claimErr != nil {
+					if !strings.Contains(claimErr.Error(), "is assigned to "+connectionC.ID) {
+						t.Fatalf("attempt %d %s: refusal = %v", attempt, caller, claimErr)
+					}
+					stored, err := st.GetWorkOrder(ctx, order.ID)
+					requireOK(t, err)
+					if stored.State != core.WorkOrderQueued || stored.SessionID != "" {
+						t.Fatalf("attempt %d %s: a refused claim wrote the order", attempt, caller)
+					}
+					continue
+				}
+				claimAt := eventIndex(t, order.TaskID, "work_order.claimed", order.JobID)
+				if claimAt < 0 || setAt < 0 || claimAt > setAt {
+					t.Fatalf("attempt %d %s: an accepted claim (event %d) did not precede the assignment (event %d)", attempt, caller, claimAt, setAt)
+				}
+				if caller == "connection" {
+					_, err := RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+					if !errors.Is(err, store.ErrCompanionClaimRefused) {
+						t.Fatalf("attempt %d: a renewal after the assignment = %v", attempt, err)
+					}
+				}
+			}
+		}
+	})
+
+	t.Run("StageEditClaimRace", func(t *testing.T) {
+		// An edit of the assigned connection's allowed_stages races a claim
+		// of the task's implement order. The member's claim is refused while
+		// the connection still reserves implement and admitted once the edit
+		// removing it committed. The connection's own claim is admitted
+		// while it allows implement, and a renewal after the edit is then
+		// refused, or it is refused by the edit. Every outcome is one of
+		// these, and both acts finish.
+		for attempt := range 4 {
+			for _, caller := range []string{"member", "connection"} {
+				edited := f.create(t, fmt.Sprintf("Stage race %s %d", caller, attempt), store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
+				order := newAggregateOrder(t, f.Fixture)
+				assign(t, order.TaskID, "", edited.ID)
+				var claim core.WorkOrderClaim
+				if caller == "member" {
+					claim = memberClaim(memberA)
+				} else {
+					claim = connectionClaim(edited)
+				}
+				stages := []string{"review"}
+				var claimed core.WorkOrder
+				var claimErr, editErr error
+				raceBounded(t, fmt.Sprintf("attempt %d %s", attempt, caller), func() {
+					claimed, claimErr = ClaimWorkOrder(ctx, st, order.ID, claim)
+				}, func() {
+					_, editErr = st.UpdateCompanionConnection(f.ctx, f.Workspace, edited.ID, store.CompanionConnectionUpdate{AllowedStages: &stages})
+				})
+				requireOK(t, editErr)
+				switch {
+				case caller == "member" && claimErr != nil:
+					if !strings.Contains(claimErr.Error(), "is assigned to "+edited.ID) {
+						t.Fatalf("attempt %d member: refusal = %v", attempt, claimErr)
+					}
+				case caller == "member":
+					if claimed.State != core.WorkOrderClaimed || claimed.CompanionID != "" {
+						t.Fatalf("attempt %d member: claim = %+v", attempt, claimed)
+					}
+				case claimErr != nil:
+					if !errors.Is(claimErr, store.ErrCompanionClaimRefused) || !strings.Contains(claimErr.Error(), "allowed stages") {
+						t.Fatalf("attempt %d connection: refusal = %v", attempt, claimErr)
+					}
+				default:
+					_, err := RenewWorkerClaim(ctx, st, order.ID, "worker", claimed.SessionID, 2*time.Minute)
+					if !errors.Is(err, store.ErrCompanionClaimRefused) || !strings.Contains(err.Error(), "allowed stages") {
+						t.Fatalf("attempt %d connection: a renewal after the edit = %v", attempt, err)
+					}
+				}
+				if claimErr != nil {
+					stored, err := st.GetWorkOrder(ctx, order.ID)
+					requireOK(t, err)
+					if stored.State != core.WorkOrderQueued || stored.SessionID != "" {
+						t.Fatalf("attempt %d %s: a refused claim wrote the order", attempt, caller)
+					}
+				}
+				// After the edit the member is always admitted.
+				if caller == "member" && claimErr != nil {
+					_, err := ClaimWorkOrder(ctx, st, order.ID, memberClaim(memberA))
+					requireOK(t, err)
+				}
+			}
+		}
+	})
+
 	t.Run("ReservationRead", func(t *testing.T) {
 		owner := f.member(t, f.Workspace, "reservation-owner", core.WorkspaceRoleOperator)
 		reserved := f.create(t, "Reservation", store.CompanionConnectionInput{OwnerUserID: owner, Capabilities: claimWork, AllowedStages: []string{"plan", "implement"}})
