@@ -20,9 +20,12 @@ import (
 var _ store.CompanionStore = (*Store)(nil)
 
 // Every Companion write runs in one transaction that locks the workspace's
-// companion_workspace_state row first, so name, roster, revocation, and
-// cursor writes of a workspace serialize, and a refusal rolls the whole
-// transaction back (component-companions; component-persistence).
+// companion_workspace_state row before any Companion row, so name, roster,
+// revocation, and cursor writes of a workspace serialize, and a refusal rolls
+// the whole transaction back (component-companions; component-persistence).
+// A revoke, and an update that can remove claim_work, first take the
+// task-operation locks and then the rows of the tasks assigned to the
+// connection, as the assignment cascade below describes.
 
 const companionTxAttempts = 3
 

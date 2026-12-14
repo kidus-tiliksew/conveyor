@@ -26,7 +26,10 @@ var companionClaimColumns = []nullableColumn{
 }
 
 // Every Companion write runs in one transaction that locks the workspace's
-// companion_workspace_state row first. All Companion rows of a workspace
+// companion_workspace_state row before any Companion row. A revoke, and an
+// update that can remove claim_work, first take the task-operation locks and
+// then the rows of the tasks assigned to the connection, as the assignment
+// cascade below describes. All Companion rows of a workspace
 // share its partition, so the lock serializes name, roster, revocation, and
 // cursor writes, and a refusal rolls the whole transaction back with no
 // savepoint and no compensating write (component-companions;

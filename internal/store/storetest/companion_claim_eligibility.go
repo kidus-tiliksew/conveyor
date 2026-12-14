@@ -1763,25 +1763,27 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 		if task, err := st.GetTask(ctx, order.TaskID); err != nil || task.Assignee != nil || len(assignmentEvents(t, order.TaskID)) != 0 {
 			t.Fatalf("a refused assignment wrote %+v, %v", task.Assignee, err)
 		}
-		// Assignment first: the assignment stays after the revoke until an
-		// operator clears it.
+		// Assignment first: the revoke clears the assignment in its own
+		// transaction, with one task.assignee.cleared that names the
+		// connection and the revoking operator (component-companions
+		// invariant 10).
 		assignedFirst := f.create(t, "Race assigned first", store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
 		assign(t, order.TaskID, "", assignedFirst.ID)
 		_, err = st.RevokeCompanionConnection(f.ctx, f.Workspace, assignedFirst.ID)
 		requireOK(t, err)
 		task, err := st.GetTask(ctx, order.TaskID)
 		requireOK(t, err)
-		if task.Assignee.CompanionID != assignedFirst.ID || task.Assignee.CompanionUnavailable == "" {
-			t.Fatalf("an assignment that committed first = %+v", task.Assignee)
+		if task.Assignee != nil {
+			t.Fatalf("an assignment that committed first stays after the revoke: %+v", task.Assignee)
 		}
-		assign(t, order.TaskID, "", "")
 		events := assignmentEvents(t, order.TaskID)
-		if len(events) != 2 || events[1].Kind != "task.assignee.cleared" || events[1].ActorID != store.UserActorID(f.operator) {
-			t.Fatalf("manual clear events = %+v", events)
+		if len(events) != 2 || events[0].Kind != "task.assignee.set" {
+			t.Fatalf("assignment-first events = %+v, want the set then one clear", events)
 		}
+		requireCascadeClear(t, "the revoke of an assigned connection", events[1], assignedFirst.ID, "Race assigned first", f.operator)
 		// Concurrently, either the assignment commits before the revoke and
-		// stays, or the revoke commits first and refuses it. No other result
-		// and no deadlock is accepted.
+		// the revoke clears it once, or the revoke commits first and refuses
+		// it. No other result and no deadlock is accepted.
 		for attempt := range 4 {
 			racing := f.create(t, fmt.Sprintf("Race concurrent %d", attempt), store.CompanionConnectionInput{Capabilities: claimWork, AllowedStages: []string{"implement"}})
 			raced := newAggregateOrder(t, f.Fixture)
@@ -1805,9 +1807,11 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 			requireOK(t, err)
 			switch {
 			case assignErr == nil:
-				if task.Assignee.CompanionID != racing.ID || len(assignmentEvents(t, raced.TaskID)) != 1 {
-					t.Fatalf("attempt %d: a committed assignment = %+v", attempt, task.Assignee)
+				events := assignmentEvents(t, raced.TaskID)
+				if task.Assignee != nil || len(events) != 2 || events[0].Kind != "task.assignee.set" {
+					t.Fatalf("attempt %d: a committed assignment = %+v with events %+v, want it cleared once", attempt, task.Assignee, events)
 				}
+				requireCascadeClear(t, fmt.Sprintf("attempt %d: the clear of a committed assignment", attempt), events[1], racing.ID, racing.Name, f.operator)
 			case errors.Is(assignErr, store.ErrAssigneeCompanionRevoked):
 				if task.Assignee != nil || len(assignmentEvents(t, raced.TaskID)) != 0 {
 					t.Fatalf("attempt %d: a refused assignment wrote %+v", attempt, task.Assignee)
