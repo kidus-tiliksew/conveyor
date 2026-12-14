@@ -85,11 +85,15 @@ type renderedEmail struct {
 }
 
 // immediateModel is what both parts of an immediate email render. The text
-// part reads only WorkspaceName, Title, Summary, SubjectURL, and
-// SettingsURL. Kicker, Tone, and Belt are for the HTML part only, and Belt
-// is nil when the email shows no station (invariant 15). subject is the
-// subject line, built from the uncut inputs (immediateSubject), so its
+// part reads only WorkspaceName, Title, Summary, SubjectURL, SettingsURL,
+// and TitleFirst. Kicker, Tone, and Belt are for the HTML part only, and
+// Belt is nil when the email shows no station (invariant 15). subject is
+// the subject line, built from the uncut inputs (immediateSubject), so its
 // bounds never change what the text part shows.
+//
+// TitleFirst is true only for a feedback email built from a report that was
+// read: both parts show the report's summary first and the line under it
+// next (invariant 20). Every other email shows Summary first, as before.
 type immediateModel struct {
 	WorkspaceName string
 	Title         string
@@ -99,6 +103,7 @@ type immediateModel struct {
 	Kicker        string
 	Tone          tone
 	Belt          *belt
+	TitleFirst    bool
 	subject       string
 }
 
@@ -231,6 +236,7 @@ func immediateView(e Event, workspaceName, publicURL string) immediateModel {
 		SettingsURL:   link(publicURL, settingsPath(e.WorkspaceID)),
 		Kicker:        kickerLabel(e.Category),
 		Tone:          toneFor(e.Category),
+		TitleFirst:    e.SubjectType == SubjectFeedbackReport && e.feedback != nil,
 		subject:       immediateSubject(e, workspaceName),
 	}
 }
@@ -251,16 +257,22 @@ func renderImmediate(model immediateModel) (renderedEmail, error) {
 const maxSubjectWorkspaceRunes = 60
 
 // immediateSubject is the subject line of an immediate email:
-// "<summary without its final period>: <title> (<workspace name>)". A
-// feedback email has no title part. Every part is one clean line. The
-// summary, which is fixed copy, is never cut. The workspace name is cut to
-// maxSubjectWorkspaceRunes runes, and the title takes the rest of the
-// maxTitleRunes bound. A cut part ends with "…", which counts toward its
-// bound. An empty title is the category label.
+// "<summary without its final period>: <title> (<workspace name>)". Every
+// part is one clean line. The summary, which is fixed copy, is never cut.
+// The workspace name is cut to maxSubjectWorkspaceRunes runes, and the title
+// takes the rest of the maxTitleRunes bound. A cut part ends with "…", which
+// counts toward its bound. An empty title is the category label.
+//
+// A feedback email has its own subject line (invariant 20; feedbackSubjectLine).
+// When its report could not be read, it is the fixed summary without its
+// final period and the workspace name.
 func immediateSubject(e Event, workspaceName string) string {
 	summary := strings.TrimSuffix(cleanLine(e.Summary, maxSummaryRunes), ".")
 	workspace := cutRunes(cleanLine(workspaceName, math.MaxInt), maxSubjectWorkspaceRunes)
 	if e.SubjectType == SubjectFeedbackReport {
+		if e.feedback != nil {
+			return feedbackSubjectLine(*e.feedback, cleanLine(e.Title, math.MaxInt), workspace)
+		}
 		return summary + " (" + workspace + ")"
 	}
 	title := cleanLine(e.Title, math.MaxInt)
@@ -270,6 +282,32 @@ func immediateSubject(e Event, workspaceName string) string {
 	const punctuation = len(": ") + len(" (") + len(")")
 	budget := maxTitleRunes - utf8.RuneCountInString(summary) - utf8.RuneCountInString(workspace) - punctuation
 	return summary + ": " + cutRunes(title, max(budget, 1)) + " (" + workspace + ")"
+}
+
+// feedbackSubjectLine is the subject line of a feedback email built from a
+// report that was read (invariant 20):
+//
+//   - A watcher's report: "New <kind> in <environment name>: <summary>
+//     (<workspace name>)", with the kind in lower case.
+//   - A reply message: "New message from a reply link (<workspace name>)",
+//     which holds no text of the message.
+//
+// workspace is already cut. The fixed words and the workspace part are kept
+// first, and the environment's name and the summary share the rest of the
+// maxTitleRunes bound: the environment gets at most half when both are long,
+// and the space a short summary leaves goes to the environment. The
+// environment is cut first and the summary takes the balance, so the whole
+// line is never cut.
+func feedbackSubjectLine(subject feedbackSubject, summary, workspace string) string {
+	suffix := " (" + workspace + ")"
+	if subject.reply {
+		return replyMessageSubjectPrefix + suffix
+	}
+	prefix := "New " + subject.kind + " in "
+	budget := maxTitleRunes - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(": ") - utf8.RuneCountInString(suffix)
+	environment := cutRunes(subject.environment, max(budget/2, budget-utf8.RuneCountInString(summary), 1))
+	rest := budget - utf8.RuneCountInString(environment)
+	return prefix + environment + ": " + cutRunes(summary, max(rest, 1)) + suffix
 }
 
 // cutRunes returns text when it has at most limit runes. Otherwise it
