@@ -1235,40 +1235,54 @@ func updateRequiresClaim(next, current core.WorkOrderState) bool {
 	return current != next && (next == core.WorkOrderSubmitted || next == core.WorkOrderCompleted)
 }
 
-// claimOwnerTx decides the claim's caller against the task's assignee. The
-// decisive assignee pair is read under the task row lock, after the
-// task-operation lock and the order lookup, so the claim waits for an
-// assignment that wrote the row rather than trusting cross-partition
-// visibility (component-persistence invariants 7 and 8). A Companion claim
-// takes that lock after its connection and owner locks: a membership
-// revocation locks the binding row before the task rows it clears, so the
-// claim locks the same rows in the same order.
+// claimOwnerTx decides the claim's caller against the task's assignee read
+// at claim entry. The decisive check runs again in
+// lockedClaimAssigneeTx under the task row lock right before the claim
+// writes (component-companions invariant 2; component-work-orders
+// invariant 10).
 func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOrderClaim, task core.Task, order core.WorkOrder) error {
 	if strings.TrimSpace(claim.CompanionID) != "" {
 		// A Companion claim is decided from the connection, its owner, and
 		// the task's assignee read in this transaction, never from the
 		// owner's capabilities (component-companions invariants 2 and 3).
-		if err := companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(documentWorkspace(ctx), *claim, order, task.Assignee)); err != nil {
-			return err
-		}
-		return lockedCompanionAssigneeRecheckTx(ctx, tx, task.ID, claim.CompanionID)
+		return companionClaimCheckTx(ctx, tx, store.CompanionClaimSubjectFor(documentWorkspace(ctx), *claim, order, task.Assignee))
 	}
 	if claim.OwnerUserID == "" {
 		if c, ok := store.CredentialFromContext(ctx); ok {
 			claim.OwnerUserID = c.OwnerUserID
 		}
 	}
-	locked, err := lockedTaskRow(ctx, tx, task.ID)
+	if task.Assignee.IsCompanion() {
+		// The connection's stages are read under its lock in
+		// lockedClaimAssigneeTx.
+		return nil
+	}
+	return store.MemberClaimRefusal(task.ID, task.Assignee, claim.OwnerUserID, order.Stage)
+}
+
+// lockedClaimAssigneeTx is the decisive assignee check of a claim. It reads
+// the assignee pair under the task row lock, after the task-operation lock,
+// the order lookup, and every check that can wait, and before the claim's
+// first write, so the claim waits for an assignment that wrote the row
+// rather than trusting cross-partition visibility, and no wait runs while it
+// holds the row (component-persistence invariants 7 and 8). A Companion
+// claim takes it after its connection and owner locks: a membership
+// revocation locks the binding row before the task rows it clears, so the
+// claim locks the same rows in the same order. A member's claim on a task
+// reserved to a connection then reads the connection's allowed_stages under
+// the Companion workspace lock and the connection row lock, the order an
+// assignment takes (component-companions invariant 2; component-work-orders
+// invariant 10).
+func lockedClaimAssigneeTx(ctx context.Context, tx *sql.Tx, claim core.WorkOrderClaim, order core.WorkOrder) error {
+	if strings.TrimSpace(claim.CompanionID) != "" {
+		return lockedCompanionAssigneeRecheckTx(ctx, tx, order.TaskID, claim.CompanionID)
+	}
+	locked, err := lockedTaskRow(ctx, tx, order.TaskID)
 	if err != nil {
 		return err
 	}
 	assignee := locked.Assignee.Clone()
 	if assignee.IsCompanion() {
-		// A member's claim on a task reserved to a connection reads the
-		// connection's allowed_stages under its row lock, after the
-		// Companion workspace lock, as every Companion writer orders them
-		// (component-persistence invariant 8; component-work-orders
-		// invariant 10).
 		if _, err := lockCompanionWorkspaceTx(ctx, tx, documentWorkspace(ctx)); err != nil {
 			return err
 		}
@@ -1282,7 +1296,7 @@ func (s *Store) claimOwnerTx(ctx context.Context, tx *sql.Tx, claim *core.WorkOr
 			assignee.CompanionStages = append([]string(nil), record.AllowedStages...)
 		}
 	}
-	return store.MemberClaimRefusal(task.ID, assignee, claim.OwnerUserID, order.Stage)
+	return store.MemberClaimRefusal(order.TaskID, assignee, claim.OwnerUserID, order.Stage)
 }
 
 // lockedCompanionAssigneeRecheckTx reads the task's assignee pair under the
@@ -1423,6 +1437,9 @@ func (s *Store) ClaimWorkOrderCommand(ctx context.Context, lease taskops.TaskLea
 		// AC-12.1). The refusal returns before any write.
 		tokenHistoryGaps, err := riskClaimCheckTx(ctx, tx, o, claim.SessionID, hash, siblings)
 		if err != nil {
+			return err
+		}
+		if err = lockedClaimAssigneeTx(ctx, tx, claim, o); err != nil {
 			return err
 		}
 		now := time.Now().UTC()

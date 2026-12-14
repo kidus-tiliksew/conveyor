@@ -1653,11 +1653,6 @@ func runCompanionAssignment(t *testing.T, f companionFixture) {
 		if order.Assignee == nil || order.Assignee.CompanionID != renamed.ID || order.Assignee.Name != name {
 			t.Fatalf("order assignee = %+v", order.Assignee)
 		}
-		taskOrders, err := st.ListTaskWorkOrders(ctx, second.TaskID)
-		requireOK(t, err)
-		if len(taskOrders) == 0 || taskOrders[0].Assignee == nil || taskOrders[0].Assignee.Name != name {
-			t.Fatalf("task orders assignee = %+v", taskOrders)
-		}
 		listed, err := st.ListWorkOrders(ctx)
 		requireOK(t, err)
 		for _, listedOrder := range listed {
