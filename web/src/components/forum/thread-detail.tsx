@@ -1,14 +1,14 @@
 import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Bell, BellOff, Bot, User } from 'lucide-react'
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ForumRequestError } from '../../lib/api'
 import {
   authorView,
   bodyParts,
+  type ForumRefusal,
   fetchForumSubscription,
   fetchForumThread,
-  type ForumRefusal,
   forumBounds,
   forumKeys,
   forumRefusal,
@@ -20,11 +20,13 @@ import {
   markForumThreadRead,
   mergeById,
   nextForumSequence,
+  pageMemory,
   pagingProgress,
   postForumComment,
   readAgainAfterLostAnswer,
   scoped,
   setForumSubscription,
+  threadMemoryKey,
 } from '../../lib/forum'
 import type {
   ForumAgent,
@@ -189,7 +191,7 @@ export function ThreadDetail({
   // Every draft and its send lock live here, above the reply and comment
   // boxes that mount and unmount, so moving the reply box never drops a lock
   // or lets a late answer touch another draft.
-  const drafts = useDrafts()
+  const drafts = useDrafts(threadMemoryKey(scope, threadId, 'drafts'))
   const [receipt, setReceipt] = useState('')
   const subscription = useSubscription(threadId, first?.subscription_state, first?.requestSeq ?? 0)
 
@@ -459,16 +461,34 @@ function draftKey(parentId?: string) {
   return parentId ? `reply:${parentId}` : 'root'
 }
 
-function useDrafts() {
-  const [slots, setSlots] = useState<Record<string, DraftSlot>>({})
-  // The latest slots, updated at once when a send starts, so a second click
-  // before the next render sees the lock.
-  const latest = useRef(slots)
-  latest.current = slots
+// The drafts of one caller, workspace and thread. They outlive the view only
+// while locked: a send still out or a lost answer not yet read again keeps
+// its slot when the person opens another thread and returns, so the return
+// does not unlock a new send before a read of the thread succeeds (Write then
+// fail: refresh before an explicit new send after uncertainty). Every other
+// draft resets on a thread change (Thread detail state).
+const draftMemory = pageMemory<Record<string, DraftSlot>>()
+const noSlots: Record<string, DraftSlot> = {}
+
+function lockedSlots(slots: Record<string, DraftSlot>) {
+  const kept = Object.entries(slots).filter(([, slot]) => slot.pending || slot.recovery !== undefined)
+  return kept.length > 0 ? Object.fromEntries(kept) : undefined
+}
+
+function useDrafts(memoryKey: string) {
+  const slots = useSyncExternalStore(draftMemory.subscribe, () => draftMemory.get(memoryKey)) ?? noSlots
+  useEffect(
+    () => () => {
+      const current = draftMemory.get(memoryKey)
+      if (current) draftMemory.set(memoryKey, lockedSlots(current))
+    },
+    [memoryKey],
+  )
+  // Read and written at once, so a second click before the next render sees
+  // the lock, and a late answer reaches the slot after the view has gone.
   const update = (key: string, change: (slot: DraftSlot) => DraftSlot) => {
-    const next = { ...latest.current, [key]: change(latest.current[key] ?? emptySlot) }
-    latest.current = next
-    setSlots(next)
+    const current = draftMemory.get(memoryKey) ?? noSlots
+    draftMemory.set(memoryKey, { ...current, [key]: change(current[key] ?? emptySlot) })
   }
   const recover = async (key: string, readAgain: ReadAgain) => {
     update(key, (current) => ({ ...current, pending: true, recovery: 'reading', readRefusal: undefined }))
@@ -493,7 +513,7 @@ function useDrafts() {
     // A slot whose answer was lost stays until a read succeeds.
     discard: (key: string) => update(key, (slot) => (slot.pending || slot.recovery ? slot : emptySlot)),
     send: async (key: string, post: (text: string) => Promise<void>, readAgain: ReadAgain) => {
-      const slot = latest.current[key] ?? emptySlot
+      const slot = (draftMemory.get(memoryKey) ?? noSlots)[key] ?? emptySlot
       if (slot.pending || slot.recovery) return
       update(key, (current) => ({ ...current, pending: true, refusal: undefined }))
       try {
@@ -518,7 +538,7 @@ type SubscriptionView = {
   reconcile: () => void
   // False while the caller's access is refused or being checked again.
   usable: boolean
-  // The last check of an unknown state failed, and its refusal.
+  // The newest check failed, and its refusal. A later read or a change ends it.
   checkFailed: boolean
   checkRefusal: ForumRefusal | undefined
 }
@@ -534,84 +554,120 @@ type SubscriptionView = {
 // and a read sent before the PUT completed never counts afterwards. When a
 // PUT completes, detail reads still in flight are cancelled, the cached
 // detail takes the confirmed value, and a fresh detail read follows.
+// The subscription record of one caller, workspace and thread. It outlives
+// the thread view, so a return to the thread keeps the sequence floor, the
+// confirmed or unknown state, and a change still out: a detail page read
+// before the last change never counts, even from the cache (plan
+// "Subscription state": discard older reads across a PUT; disable until a
+// confirmed value exists).
+type SubscriptionRecord = {
+  // The sequence number behind the shown value, or of the last change.
+  seq: number
+  state?: ForumSubscriptionState
+  pending: boolean
+  // The refusal of the last change, with its message and every field.
+  problem?: ForumRefusal
+  // The newest check, a check that waits for access, and the refusal of a
+  // failed check with its sequence number.
+  latestCheck: number
+  checkDue: boolean
+  check?: { seq: number; refusal: ForumRefusal }
+}
+const noSubscription: SubscriptionRecord = { seq: 0, pending: false, latestCheck: 0, checkDue: false }
+const subscriptions = pageMemory<SubscriptionRecord>()
+
+function subscriptionRecord(key: string) {
+  return subscriptions.get(key) ?? noSubscription
+}
+
+function updateSubscription(key: string, change: Partial<SubscriptionRecord>) {
+  subscriptions.set(key, { ...subscriptionRecord(key), ...change })
+}
+
+// A read counts only when it was sent after the shown value and no change is
+// out. A read sent after a failed check also ends that failure.
+function adoptSubscription(key: string, next: ForumSubscriptionState, readSeq: number) {
+  const current = subscriptionRecord(key)
+  if (current.pending || readSeq <= current.seq) return
+  updateSubscription(key, {
+    seq: readSeq,
+    state: next,
+    ...(current.check && readSeq > current.check.seq ? { check: undefined } : {}),
+  })
+}
+
 function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | undefined, detailSeq: number) {
   const access = useForumAccess()
   const { scope } = access
   const queryClient = useQueryClient()
-  const [state, setState] = useState<ForumSubscriptionState | undefined>(undefined)
-  const [pending, setPending] = useState(false)
-  const [problem, setProblem] = useState<ForumRefusal | undefined>(undefined)
-  // The sequence number behind the shown value.
-  const shownSeq = useRef(0)
-  const inFlight = useRef(false)
-  const adopt = (next: ForumSubscriptionState, readSeq: number) => {
-    if (inFlight.current || readSeq <= shownSeq.current) return
-    shownSeq.current = readSeq
-    setState(next)
-  }
-  const adoptRef = useRef(adopt)
-  adoptRef.current = adopt
+  const key = threadMemoryKey(scope, threadId, 'subscription')
+  const record = useSyncExternalStore(subscriptions.subscribe, () => subscriptions.get(key)) ?? noSubscription
   useEffect(() => {
-    if (fromDetail) adoptRef.current(fromDetail, detailSeq)
-  }, [fromDetail, detailSeq])
+    if (fromDetail) adoptSubscription(key, fromDetail, detailSeq)
+  }, [key, fromDetail, detailSeq])
   // Access at the latest render, read when a check is due: a check asked for
   // while access is paused waits until access returns.
   const viewRef = useRef(access.view)
   viewRef.current = access.view
-  const checkDue = useRef(false)
-  const [checkFailed, setCheckFailed] = useState(false)
-  const [checkRefusal, setCheckRefusal] = useState<ForumRefusal | undefined>(undefined)
-  // The newest check: only its answer may report a failure.
-  const latestCheck = useRef(0)
   const reconcile = () => {
     if (!viewRef.current) {
-      checkDue.current = true
+      updateSubscription(key, { checkDue: true })
       return
     }
-    checkDue.current = false
-    setCheckFailed(false)
-    setCheckRefusal(undefined)
     const readSeq = nextForumSequence()
-    latestCheck.current = readSeq
+    updateSubscription(key, { checkDue: false, latestCheck: readSeq, check: undefined })
     fetchForumSubscription(scope.workspace, threadId).then(
       (next) => {
-        if (isCurrentForumScope(queryClient, scope)) adoptRef.current(next, readSeq)
+        if (isCurrentForumScope(queryClient, scope)) adoptSubscription(key, next, readSeq)
       },
-      // A failed check offers Check again with the server's refusal (plan
-      // "Refusals in check order", GET T/subscription); an access refusal
-      // also reaches the page's access handler through the transport. An
-      // older check that fails after a newer one was sent reports nothing.
+      // A failed check shows the server's refusal beside the control, with
+      // Check again, whether or not a value is shown (plan "Refusals in check
+      // order", GET T/subscription); an access refusal also reaches the
+      // page's access handler through the transport. An older check that
+      // fails after a newer one was sent reports nothing.
       (error) => {
-        if (!isCurrentForumScope(queryClient, scope) || readSeq !== latestCheck.current) return
-        setCheckFailed(true)
-        setCheckRefusal(forumRefusal(error))
+        if (!isCurrentForumScope(queryClient, scope) || readSeq !== subscriptionRecord(key).latestCheck) return
+        updateSubscription(key, { check: { seq: readSeq, refusal: forumRefusal(error) } })
       },
     )
   }
   const reconcileRef = useRef(reconcile)
   reconcileRef.current = reconcile
   useEffect(() => {
-    if (access.view && checkDue.current) reconcileRef.current()
-  }, [access.view])
+    if (access.view && subscriptionRecord(key).checkDue) reconcileRef.current()
+  }, [key, access.view])
+  // On entry, a state left unknown by a change whose answer was lost is read
+  // again ("GET subscription for confirmation or recovery").
+  useEffect(() => {
+    const current = subscriptionRecord(key)
+    if (current.seq > 0 && current.state === undefined && !current.pending && !current.checkDue) {
+      reconcileRef.current()
+    }
+  }, [key])
   const detailLoaded = detailSeq > 0
   useEffect(() => {
     // A detail answer without a state is not a confirmed value: read it.
     if (detailLoaded && !fromDetail) reconcileRef.current()
   }, [detailLoaded, fromDetail])
   const toggle = () => {
-    if (!state || inFlight.current || !access.view) return
-    const target: ForumSubscriptionState = state === 'subscribed' ? 'unsubscribed' : 'subscribed'
-    inFlight.current = true
-    setPending(true)
-    setProblem(undefined)
+    const current = subscriptionRecord(key)
+    if (!current.state || current.pending || !access.view) return
+    const target: ForumSubscriptionState = current.state === 'subscribed' ? 'unsubscribed' : 'subscribed'
+    // A change supersedes the refusal of an earlier change or check.
+    updateSubscription(key, { pending: true, problem: undefined, check: undefined })
     setForumSubscription(scope.workspace, threadId, target).then(
       async (next) => {
         // Taken at completion: every read sent before now is older.
         const completedSeq = nextForumSequence()
-        if (!isCurrentForumScope(queryClient, scope)) return
-        const key = forumKeys.thread(scope, threadId)
-        await queryClient.cancelQueries({ queryKey: key, exact: true })
-        queryClient.setQueryData<InfiniteData<ForumThreadDetailView>>(key, (data) =>
+        if (!isCurrentForumScope(queryClient, scope)) {
+          // The answer belongs to a scope no longer shown: it is ignored, and
+          // the state is read again when the thread opens there.
+          updateSubscription(key, { pending: false, seq: completedSeq, state: undefined })
+          return
+        }
+        const threadKey = forumKeys.thread(scope, threadId)
+        await queryClient.cancelQueries({ queryKey: threadKey, exact: true })
+        queryClient.setQueryData<InfiniteData<ForumThreadDetailView>>(threadKey, (data) =>
           data
             ? {
                 ...data,
@@ -619,41 +675,49 @@ function useSubscription(threadId: string, fromDetail: ForumSubscriptionState | 
               }
             : data,
         )
-        shownSeq.current = Math.max(shownSeq.current, completedSeq)
-        inFlight.current = false
-        setState(next)
-        setPending(false)
-        void queryClient.invalidateQueries({ queryKey: key, exact: true })
+        updateSubscription(key, {
+          pending: false,
+          seq: Math.max(subscriptionRecord(key).seq, completedSeq),
+          state: next,
+          check: undefined,
+        })
+        void queryClient.invalidateQueries({ queryKey: threadKey, exact: true })
       },
       (error) => {
-        inFlight.current = false
-        if (!isCurrentForumScope(queryClient, scope)) return
+        if (!isCurrentForumScope(queryClient, scope)) {
+          updateSubscription(key, { pending: false, seq: nextForumSequence(), state: undefined })
+          return
+        }
         const refusal = forumRefusal(error, { write: true, fallback: 'Choose Subscribe or Unsubscribe.' })
-        setProblem(refusal)
-        setPending(false)
         // No answer: the stored state is unknown until a check confirms it
         // (plan "Subscription state": reconcile by GET after an uncertain
-        // result; disable until a confirmed value exists).
+        // result; disable until a confirmed value exists). The change may
+        // have happened, so every read sent before now is older than it
+        // ("Discard older reads across a PUT"); only the check below, or a
+        // later read, can confirm the state.
         if (refusal.uncertain) {
-          // The change may have happened, so every read sent before now is
-          // older than it ("Discard older reads across a PUT"); only the check
-          // below, or a later read, can confirm the state.
-          shownSeq.current = Math.max(shownSeq.current, nextForumSequence())
-          setState(undefined)
+          updateSubscription(key, {
+            pending: false,
+            problem: refusal,
+            seq: Math.max(subscriptionRecord(key).seq, nextForumSequence()),
+            state: undefined,
+          })
           reconcileRef.current()
+        } else {
+          updateSubscription(key, { pending: false, problem: refusal })
         }
       },
     )
   }
   return {
-    state,
-    pending,
-    problem,
+    state: record.state,
+    pending: record.pending,
+    problem: record.problem,
     toggle,
     reconcile: () => reconcileRef.current(),
     usable: access.view,
-    checkFailed,
-    checkRefusal,
+    checkFailed: record.check !== undefined,
+    checkRefusal: record.check?.refusal,
   } satisfies SubscriptionView
 }
 
@@ -677,7 +741,7 @@ function SubscriptionToggle({ subscription }: { subscription: SubscriptionView }
           <RefusalFields refusal={subscription.problem} />
         </span>
       )}
-      {subscription.state === undefined && subscription.checkFailed && subscription.usable && (
+      {subscription.checkFailed && subscription.usable && (
         <span role="alert" className="inline-flex flex-wrap items-center gap-2 text-xs text-muted">
           Conveyor could not read your subscription.
           {/* The server's own refusal of the check, when one arrived. */}

@@ -162,6 +162,44 @@ export async function readAgainAfterLostAnswer(
   }
 }
 
+// --- Page memory per thread ------------------------------------------------
+
+// State of the thread view that must outlive the view: a subscription that is
+// confirmed or unknown, a send still out, and a lock after a lost answer. It
+// is kept per caller, workspace and thread (and act), so opening another
+// thread and returning neither unlocks an act nor shows a value that a newer
+// change made old (plan "Subscription state"; "Write then fail"). Everything
+// else of the view still resets on a thread change (Thread detail state).
+export function threadMemoryKey(scope: ForumScope, threadId: string, part: string) {
+  return JSON.stringify([scope.workspace, scope.callerId, threadId, part])
+}
+
+export type PageMemory<T> = {
+  get: (key: string) => T | undefined
+  // An undefined value removes the entry.
+  set: (key: string, value: T | undefined) => void
+  subscribe: (listener: () => void) => () => void
+}
+
+export function pageMemory<T>(): PageMemory<T> {
+  const values = new Map<string, T>()
+  const listeners = new Set<() => void>()
+  return {
+    get: (key) => values.get(key),
+    set: (key, value) => {
+      if (value === undefined) values.delete(key)
+      else values.set(key, value)
+      for (const listener of listeners) listener()
+    },
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+  }
+}
+
 // --- Paging ----------------------------------------------------------------
 
 const threadPageSize = 50

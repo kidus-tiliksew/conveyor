@@ -1388,6 +1388,39 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0)
   followUp.release()
   expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(5)
+  // A lost answer, then another thread and back while every new read of the
+  // thread fails: the act stays locked with Refresh until a read succeeds
+  // (Thread detail state: lock that act; write then fail).
+  server.reply = undefined
+  server.threads.push(thread('t2'))
+  await changes.activity()
+  await expect(page.getByRole('link', { name: /Thread t2/ })).toBeVisible()
+  let awayLost = false
+  let awayFails = true
+  server.reply = (request) => {
+    if (request.method === 'PATCH') {
+      awayLost = true
+      server.threads[0].state = 'resolved'
+      return { abort: true }
+    }
+    if (awayLost && awayFails && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+      return { status: 500, json: { error: 'internal_error' } }
+    }
+    return undefined
+  }
+  await moderation.getByRole('button', { name: 'Resolve', exact: true }).click()
+  await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+  await page.getByRole('link', { name: /Thread t2/ }).click()
+  await expect(page.getByRole('heading', { name: 'Thread t2' })).toBeVisible()
+  await page.getByRole('link', { name: /Thread t1/ }).click()
+  await expect(page.getByRole('heading', { name: 'Thread t1' })).toBeVisible()
+  await page.waitForTimeout(300)
+  await expect(moderation.getByRole('button', { name: 'Resolve', exact: true })).toBeDisabled()
+  await expect(moderation.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+  awayFails = false
+  await moderation.getByRole('button', { name: 'Refresh', exact: true }).click()
+  await expect(moderation.getByRole('button', { name: 'Reopen' })).toBeEnabled()
+  expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(6)
   server.reply = undefined
 })
 
@@ -1665,6 +1698,35 @@ test('each draft keeps its own text and send lock in every order of sends, switc
         expect(posts()).toEqual([{ body: 'Root text' }])
       },
     },
+    {
+      name: 'root comment answer is lost and its read fails; another thread and back, with every new read failing, keeps the lock until a read succeeds',
+      run: async ({ release, also }) => {
+        server.threads.push(thread('t2'))
+        await changes.activity()
+        await expect(page.getByRole('link', { name: /Thread t2/ })).toBeVisible()
+        let readsFail = true
+        also((request) =>
+          readsFail && request.method === 'GET' && request.path === `${forum}/threads/t1`
+            ? { status: 500, json: { error: 'internal_error' } }
+            : undefined,
+        )
+        await rootBox.getByRole('combobox').fill('Root text')
+        await rootBox.getByRole('button', { name: 'Post comment' }).click()
+        release({ abort: true })
+        await expect(rootBox.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+        await page.getByRole('link', { name: /Thread t2/ }).click()
+        await expect(page.getByRole('heading', { name: 'Thread t2' })).toBeVisible()
+        await page.getByRole('link', { name: /Thread t1/ }).click()
+        await expect(page.getByRole('heading', { name: 'Thread t1' })).toBeVisible()
+        await page.waitForTimeout(300)
+        await expect(rootBox.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+        await expect(rootBox.getByRole('button', { name: 'Post comment' })).toBeDisabled()
+        readsFail = false
+        await rootBox.getByRole('button', { name: 'Refresh', exact: true }).click()
+        await expect(rootBox.getByRole('button', { name: 'Post comment' })).toBeEnabled()
+        expect(posts()).toEqual([{ body: 'Root text' }])
+      },
+    },
   ]
   for (const row of rows) {
     await test.step(row.name, async () => {
@@ -1757,6 +1819,15 @@ test('the subscription label follows only reads sent after the last confirmed ch
       },
       null,
     )
+  // A visit to the second thread and back: the thread view mounts again with
+  // only the cache and new reads.
+  const visitOtherAndReturn = async () => {
+    await page.getByRole('link', { name: /Thread t2/ }).click()
+    await expect(page.getByRole('heading', { name: 'Thread t2' })).toBeVisible()
+    await page.getByRole('link', { name: /Thread t1/ }).click()
+    await expect(page.getByRole('heading', { name: 'Thread t1' })).toBeVisible()
+    await page.waitForTimeout(300)
+  }
   type Row = { name: string; run: () => Promise<void> }
   const rows: Row[] = [
     {
@@ -1987,6 +2058,95 @@ test('the subscription label follows only reads sent after the last confirmed ch
         await expect(label('Subscribe')).toBeEnabled()
       },
     },
+    {
+      name: 'the change answer is lost and the check confirms it; another thread and back, with every new detail read failing, keeps the confirmed label',
+      run: async () => {
+        let lost = false
+        server.reply = (request) => {
+          if (request.method === 'PUT') {
+            lost = true
+            server.threads[0].subscription = 'subscribed'
+            return { abort: true }
+          }
+          if (lost && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+            return { status: 500, json: { error: 'internal_error' } }
+          }
+          return undefined
+        }
+        await label('Subscribe').click()
+        await expect(label('Unsubscribe')).toBeEnabled()
+        // The cache still holds the detail read before the change.
+        expect(await cachedState()).toBe('unsubscribed')
+        await visitOtherAndReturn()
+        await expect(label('Unsubscribe')).toBeEnabled()
+        expect(forumRequests(server, 'PUT', '/threads/t1/subscription')).toHaveLength(1)
+      },
+    },
+    {
+      name: 'the change answer is lost and the check fails; another thread and back, with every new read failing, keeps the state unknown',
+      run: async () => {
+        let lost = false
+        let failCheck = true
+        server.reply = (request) => {
+          if (request.method === 'PUT') {
+            lost = true
+            server.threads[0].subscription = 'subscribed'
+            return { abort: true }
+          }
+          if (lost && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+            return { status: 500, json: { error: 'internal_error' } }
+          }
+          if (failCheck && request.method === 'GET' && request.path.endsWith('/subscription')) {
+            return { status: 500, json: { error: 'internal_error' } }
+          }
+          return undefined
+        }
+        await label('Subscribe').click()
+        await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible()
+        const checks = forumRequests(server, 'GET', '/threads/t1/subscription').length
+        await visitOtherAndReturn()
+        // Entry reads the unknown state again; that check fails too.
+        await expect.poll(() => forumRequests(server, 'GET', '/threads/t1/subscription').length).toBeGreaterThan(checks)
+        await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Subscription', exact: true })).toBeDisabled()
+        failCheck = false
+        await page.getByRole('button', { name: 'Check again' }).click()
+        await expect(label('Unsubscribe')).toBeEnabled()
+        expect(forumRequests(server, 'PUT', '/threads/t1/subscription')).toHaveLength(1)
+      },
+    },
+    {
+      name: 'the check after your own comment is refused while the label is known; its message shows beside the label until a change',
+      run: async () => {
+        const detail = deferred()
+        let posted = false
+        const message = 'The subscription of this thread is not available.'
+        server.reply = async (request) => {
+          if (request.method === 'POST' && request.path.endsWith('/comments')) {
+            posted = true
+            return undefined
+          }
+          if (posted && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+            await detail.gate
+            return undefined
+          }
+          if (posted && request.method === 'GET' && request.path.endsWith('/subscription')) {
+            return { status: 404, json: { error: 'not_found', message } }
+          }
+          return undefined
+        }
+        await page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox').fill('Count me in')
+        await page.getByRole('button', { name: 'Post comment' }).click()
+        await expect(page.getByText(message)).toBeVisible()
+        await expect(page.getByRole('button', { name: 'Check again' })).toBeVisible()
+        await expect(label('Subscribe')).toBeEnabled()
+        // A change supersedes the failed check.
+        await label('Subscribe').click()
+        await expect(label('Unsubscribe')).toBeEnabled()
+        await expect(page.getByText(message)).toHaveCount(0)
+        detail.release()
+      },
+    },
   ]
   for (const row of rows) {
     await test.step(row.name, async () => {
@@ -1996,7 +2156,10 @@ test('the subscription label follows only reads sent after the last confirmed ch
       gates.check = undefined
       heldDetail.started = false
       const many = Array.from({ length: 130 }, (_, index) => comment(`m${index}`, 't1', null))
-      server.threads = [thread('t1', { comment_count: 130, comments: many, subscription: 'unsubscribed' })]
+      server.threads = [
+        thread('t1', { comment_count: 130, comments: many, subscription: 'unsubscribed' }),
+        thread('t2'),
+      ]
       install()
       await page.goto('/w/demo/forum/t1')
       await expect.poll(() => changes.open()).toBeGreaterThan(0)

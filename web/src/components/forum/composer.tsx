@@ -1,5 +1,5 @@
 import { type QueryKey, useQueryClient } from '@tanstack/react-query'
-import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import {
   bodyProblem,
   createForumThread,
@@ -9,6 +9,7 @@ import {
   forumRefusal,
   forumScopeKey,
   isCurrentForumScope,
+  pageMemory,
   readAgainAfterLostAnswer,
   titleProblem,
   utf8Bytes,
@@ -27,31 +28,45 @@ import type { Rosters } from './thread-detail'
 // while it is locked.
 // It also keeps the refusal that started it, so a form that closes and opens
 // again while locked shows why.
-export function useRecoveryLock() {
-  const queryClient = useQueryClient()
-  const [state, setState] = useState<'reading' | 'failed' | undefined>(undefined)
-  const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
+type RecoveryRecord = {
+  state: 'reading' | 'failed'
+  refusal?: ForumRefusal
   // The refusal of the recovery read that failed, shown with Refresh.
-  const [readRefusal, setReadRefusal] = useState<ForumRefusal | undefined>(undefined)
-  const keys = useRef<QueryKey[]>([])
+  readRefusal?: ForumRefusal
+  // The data to read again: Refresh reads the same keys.
+  keys: QueryKey[]
+}
+const recoveries = pageMemory<RecoveryRecord>()
+
+// A memory key keeps the lock when the view that holds it unmounts, such as
+// a moderation act when the person opens another thread and returns
+// (lib/forum.ts threadMemoryKey). Without one, the lock lives as long as the
+// component.
+export function useRecoveryLock(memoryKey?: string) {
+  const queryClient = useQueryClient()
+  const own = useId()
+  const key = memoryKey ?? own
+  useEffect(() => (memoryKey ? undefined : () => recoveries.set(own, undefined)), [memoryKey, own])
+  const record = useSyncExternalStore(recoveries.subscribe, () => recoveries.get(key))
   const read = async (next?: QueryKey[], cause?: ForumRefusal) => {
-    if (next) keys.current = next
-    if (cause) setRefusal(cause)
-    setState('reading')
-    setReadRefusal(undefined)
-    const result = await readAgainAfterLostAnswer(queryClient, keys.current)
-    setState(result.ok ? undefined : 'failed')
-    setReadRefusal(result.refusal)
-    if (result.ok) setRefusal(undefined)
+    const current = recoveries.get(key)
+    const keys = next ?? current?.keys ?? []
+    recoveries.set(key, { state: 'reading', refusal: cause ?? current?.refusal, keys })
+    const result = await readAgainAfterLostAnswer(queryClient, keys)
+    const latest = recoveries.get(key)
+    recoveries.set(
+      key,
+      result.ok ? undefined : { state: 'failed', refusal: latest?.refusal, readRefusal: result.refusal, keys },
+    )
     return result.ok
   }
   return {
-    state,
-    refusal: state === undefined ? undefined : refusal,
-    readRefusal: state === 'failed' ? readRefusal : undefined,
-    locked: state !== undefined,
+    state: record?.state,
+    refusal: record?.refusal,
+    readRefusal: record?.state === 'failed' ? record.readRefusal : undefined,
+    locked: record !== undefined,
     read,
-    refresh: state === 'failed' ? () => void read() : undefined,
+    refresh: record?.state === 'failed' ? () => void read() : undefined,
   }
 }
 

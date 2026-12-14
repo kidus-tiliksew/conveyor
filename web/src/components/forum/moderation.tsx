@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Archive, CheckCircle2, ClipboardCopy, FilePlus2, RotateCcw, X } from 'lucide-react'
-import { type FormEvent, useEffect, useRef, useState } from 'react'
+import { type FormEvent, useEffect, useState, useSyncExternalStore } from 'react'
 import {
   addForumLink,
   exportForumPlanningBrief,
@@ -12,7 +12,9 @@ import {
   forumScopeKey,
   isCurrentForumScope,
   linkKindLabels,
+  pageMemory,
   removeForumLink,
+  threadMemoryKey,
   updateForumThread,
   utf8Bytes,
 } from '../../lib/forum'
@@ -31,18 +33,22 @@ import { CreateTaskDialog, useGraduationAttempt } from './create-task-dialog'
 // and the list succeeds, with Refresh while that read fails (write then
 // fail: reconcile other ambiguous edits by GET first). The planning brief
 // writes nothing, so its lost answer needs no such read (readAgain false).
-function useAct({ readAgain = true }: { readAgain?: boolean } = {}) {
+// The send in flight and the lock are kept per caller, workspace, thread and
+// act, so opening another thread and returning does not unlock the act
+// (Thread detail state: lock that act; lib/forum.ts threadMemoryKey).
+const actsInFlight = pageMemory<true>()
+
+function useAct(threadId: string, name: string, { readAgain = true }: { readAgain?: boolean } = {}) {
   const access = useForumAccess()
   const queryClient = useQueryClient()
-  const [sending, setSending] = useState(false)
+  const memoryKey = threadMemoryKey(access.scope, threadId, name)
+  const sending = useSyncExternalStore(actsInFlight.subscribe, () => actsInFlight.get(memoryKey)) === true
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
-  const inFlight = useRef(false)
-  const recovery = useRecoveryLock()
+  const recovery = useRecoveryLock(memoryKey)
   // The act stays busy until done settles too, such as a clipboard write.
   const run = async <T,>(act: () => Promise<T>, threadId: string, done?: (value: T) => void | Promise<void>) => {
-    if (inFlight.current || recovery.locked) return
-    inFlight.current = true
-    setSending(true)
+    if (actsInFlight.get(memoryKey) || recovery.locked) return
+    actsInFlight.set(memoryKey, true)
     setRefusal(undefined)
     try {
       const value = await act()
@@ -59,19 +65,23 @@ function useAct({ readAgain = true }: { readAgain?: boolean } = {}) {
       // conflict; write then fail: reconcile other ambiguous edits by GET
       // first).
       if (next.uncertain && readAgain) {
-        await recovery.read([forumKeys.thread(access.scope, threadId), [...forumScopeKey(access.scope), 'threads']])
+        await recovery.read(
+          [forumKeys.thread(access.scope, threadId), [...forumScopeKey(access.scope), 'threads']],
+          next,
+        )
       } else if (next.status === 409 || next.uncertain) {
         void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
         void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
       }
     } finally {
-      inFlight.current = false
-      setSending(false)
+      actsInFlight.set(memoryKey, undefined)
     }
   }
   return {
     busy: sending || recovery.locked,
-    refusal,
+    // The lock keeps the refusal that started it, so a return to the thread
+    // still shows why the act is locked.
+    refusal: refusal ?? recovery.refusal,
     run,
     refresh: recovery.refresh,
     readRefusal: recovery.readRefusal,
@@ -81,7 +91,7 @@ function useAct({ readAgain = true }: { readAgain?: boolean } = {}) {
 
 export function LinkRemoveButton({ threadId, link }: { threadId: string; link: ForumLink }) {
   const { scope } = useForumAccess()
-  const act = useAct()
+  const act = useAct(threadId, `remove:${link.id}`)
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       <Button
@@ -111,10 +121,10 @@ const linkKinds = Object.keys(linkKindLabels) as ForumLinkKind[]
 export function ModerationBar({ thread, links }: { thread: ForumThread; links: ForumLink[] }) {
   const access = useForumAccess()
   const { scope } = access
-  const state = useAct()
-  const people = useAct()
-  const link = useAct()
-  const brief = useAct({ readAgain: false })
+  const state = useAct(thread.id, 'state')
+  const people = useAct(thread.id, 'people')
+  const link = useAct(thread.id, 'link')
+  const brief = useAct(thread.id, 'brief', { readAgain: false })
   const [kind, setKind] = useState<ForumLinkKind>('task')
   const [reference, setReference] = useState('')
   const [briefText, setBriefText] = useState<string | undefined>(undefined)
