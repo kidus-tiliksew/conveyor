@@ -766,44 +766,79 @@ func (s *Store) hydrateTaskAssignees(ctx context.Context, tasks []core.Task) err
 	return nil
 }
 
-func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
+func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "SetTaskAssigneeCommand")
 	if !lease.ValidForCommand(id, taskops.SetAssigneeCommand) {
 		return core.Task{}, fmt.Errorf("task assignment requires a valid taskops lease")
 	}
-	assigneeUserID = strings.TrimSpace(assigneeUserID)
+	target, err := store.NormalizeAssigneeTarget(assigneeUserID, assigneeCompanionID)
+	if err != nil {
+		return core.Task{}, err
+	}
 	changed := false
-	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
-		var current pgtype.Text
-		if err := tx.QueryRow(ctx, `SELECT assignee_user_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), id).Scan(&current); err != nil {
+	companionName := ""
+	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// Lock order: the task-operation lock, the task row, then the
+		// target connection row. A claim holds the same task-operation lock
+		// before it reads the assignee, and a revoke locks the connection
+		// row, so a revoke that commits first refuses the assignment
+		// (component-persistence invariant 7; component-companions
+		// invariant 10).
+		if err := lockTaskOperationTx(ctx, tx, workspace(ctx), id); err != nil {
+			return err
+		}
+		var currentUser, currentCompanion pgtype.Text
+		if err := tx.QueryRow(ctx, `SELECT assignee_user_id, assignee_companion_id FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), id).Scan(&currentUser, &currentCompanion); err != nil {
 			return notFound(err, "task %s", id)
 		}
-		if assigneeUserID != "" {
+		switch {
+		case target.IsCompanion():
+			record, err := lockedCompanionRecordTx(ctx, tx, workspace(ctx), target.CompanionID)
+			found := err == nil
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			if err := store.CompanionAssigneeRefusal(record.CompanionConnection, found, workspace(ctx), target.CompanionID); err != nil {
+				return err
+			}
+			// The event keeps the name the locked row holds now.
+			companionName = record.Name
+		case target != nil:
 			var active bool
 			var role core.WorkspaceRole
 			err := tx.QueryRow(ctx, `SELECT u.status='active',b.role FROM workspace_role_bindings b JOIN users u ON u.id=b.user_id
-				WHERE b.workspace_id=$1 AND b.user_id=$2`, workspace(ctx), assigneeUserID).Scan(&active, &role)
+				WHERE b.workspace_id=$1 AND b.user_id=$2`, workspace(ctx), target.UserID).Scan(&active, &role)
 			if errors.Is(err, pgx.ErrNoRows) || (err == nil && !active) {
-				return fmt.Errorf("assignee %s is not an active member of workspace %s: %w", assigneeUserID, workspace(ctx), store.ErrAssigneeNotMember)
+				return fmt.Errorf("assignee %s is not an active member of workspace %s: %w", target.UserID, workspace(ctx), store.ErrAssigneeNotMember)
 			}
 			if err != nil {
 				return err
 			}
 			if !core.RoleAllows(role, core.CapabilityClaimWork) {
-				return fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", assigneeUserID, role, core.CapabilityClaimWork, workspace(ctx), store.ErrAssigneeLacksCapability)
+				return fmt.Errorf("assignee %s role %s lacks %s capability in workspace %s: %w", target.UserID, role, core.CapabilityClaimWork, workspace(ctx), store.ErrAssigneeLacksCapability)
 			}
 		}
-		if current.String == assigneeUserID && current.Valid == (assigneeUserID != "") {
+		var current *core.TaskAssignee
+		switch {
+		case currentCompanion.Valid:
+			current = &core.TaskAssignee{CompanionID: currentCompanion.String}
+		case currentUser.Valid:
+			current = &core.TaskAssignee{UserID: currentUser.String}
+		}
+		if current.SameIdentity(target) {
 			return nil
 		}
-		if _, err := q.UpdateTaskAssignee(ctx, db.UpdateTaskAssigneeParams{ID: id, WorkspaceID: workspace(ctx), AssigneeUserID: nullableText(assigneeUserID)}); err != nil {
+		params := db.UpdateTaskAssigneeParams{ID: id, WorkspaceID: workspace(ctx)}
+		if target.IsCompanion() {
+			params.AssigneeCompanionID = nullableText(target.CompanionID)
+		} else if target != nil {
+			params.AssigneeUserID = nullableText(target.UserID)
+		}
+		if _, err := q.UpdateTaskAssignee(ctx, params); err != nil {
 			return err
 		}
-		kind := "task.assignee.set"
-		if assigneeUserID == "" {
-			kind = "task.assignee.cleared"
-		}
-		if err := insertEvent(ctx, q, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(map[string]any{"assignee_user_id": assigneeUserID})}); err != nil {
+		kind, payload := store.AssignmentEventPayload(target, companionName)
+		if err := insertEvent(ctx, q, core.Event{TaskID: id, Kind: kind, Payload: core.JSONPayload(payload)}); err != nil {
 			return err
 		}
 		changed = true
@@ -817,9 +852,9 @@ func (s *Store) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLe
 	// read itself can fail. The command plane subscribes the committed
 	// assignee either way (component-operator-notifications invariant 17;
 	// req-operator-notifications AC-5.3).
-	committed := core.Task{ID: id, Workspace: workspace(ctx)}
-	if assigneeUserID != "" {
-		committed.Assignee = &core.TaskAssignee{UserID: assigneeUserID}
+	committed := core.Task{ID: id, Workspace: workspace(ctx), Assignee: target.Clone()}
+	if committed.Assignee.IsCompanion() {
+		committed.Assignee.Name = companionName
 	}
 	if changed {
 		taskops.NoteCommittedAssignment(ctx, committed)

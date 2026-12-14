@@ -158,11 +158,11 @@ func (s *failingStore) ListCompactEvents(ctx context.Context, taskID string) ([]
 	return s.Store.ListCompactEvents(ctx, taskID)
 }
 
-func (s *failingStore) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assignee string) (core.Task, error) {
+func (s *failingStore) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assignee, companion string) (core.Task, error) {
 	if err := s.failure("SetTaskAssigneeCommand"); err != nil {
 		return core.Task{}, err
 	}
-	return s.Store.SetTaskAssigneeCommand(ctx, lease, id, assignee)
+	return s.Store.SetTaskAssigneeCommand(ctx, lease, id, assignee, companion)
 }
 
 func (s *failingStore) AddTaskDependency(ctx context.Context, request store.DependencyAdditionRequest) (store.DependencyAdditionResult, error) {

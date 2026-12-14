@@ -63,7 +63,7 @@ func (b *hookBackend) RequestChangesCommand(ctx context.Context, _ taskops.TaskL
 	b.note(ctx)
 	return core.Task{ID: r.TaskID}, b.fail
 }
-func (b *hookBackend) SetTaskAssigneeCommand(ctx context.Context, _ taskops.TaskLease, id, _ string) (core.Task, error) {
+func (b *hookBackend) SetTaskAssigneeCommand(ctx context.Context, _ taskops.TaskLease, id, _, _ string) (core.Task, error) {
 	b.note(ctx)
 	return core.Task{ID: id}, b.fail
 }
@@ -201,7 +201,7 @@ type committedAssignmentBackend struct {
 
 var errAssignmentRead = errors.New("read after commit failed")
 
-func (b *committedAssignmentBackend) SetTaskAssigneeCommand(_ context.Context, _ taskops.TaskLease, id, _ string) (core.Task, error) {
+func (b *committedAssignmentBackend) SetTaskAssigneeCommand(_ context.Context, _ taskops.TaskLease, id, _, _ string) (core.Task, error) {
 	committed := core.Task{ID: id, Workspace: "ws"}
 	if b.assignee != "" {
 		committed.Assignee = &core.TaskAssignee{UserID: b.assignee}
@@ -267,7 +267,7 @@ type interleavedAssignmentBackend struct {
 	snapshot string
 }
 
-func (b *interleavedAssignmentBackend) SetTaskAssigneeCommand(ctx context.Context, _ taskops.TaskLease, id, _ string) (core.Task, error) {
+func (b *interleavedAssignmentBackend) SetTaskAssigneeCommand(ctx context.Context, _ taskops.TaskLease, id, _, _ string) (core.Task, error) {
 	if b.note {
 		taskops.NoteCommittedAssignment(ctx, core.Task{ID: id, Workspace: "ws", Assignee: &core.TaskAssignee{UserID: "usr_a"}})
 	}
@@ -313,4 +313,16 @@ func TestSetAssigneeHookUsesTheCommittedAssignee(t *testing.T) {
 	}
 	// NoteCommittedAssignment outside a SetAssignee call does nothing.
 	taskops.NoteCommittedAssignment(t.Context(), core.Task{ID: "t1"})
+}
+
+// TestSetAssigneeTakesOneConnection proves the plane's connection argument:
+// more than one trailing connection ID is refused before the backend runs.
+func TestSetAssigneeTakesOneConnection(t *testing.T) {
+	backend := &hookBackend{}
+	if _, err := taskops.New(backend).SetAssignee(t.Context(), "t1", "", "cmp_1", "cmp_2"); err == nil {
+		t.Fatal("two connection IDs were accepted")
+	}
+	if _, err := taskops.New(backend).SetAssignee(t.Context(), "t1", "", "cmp_1"); err != nil {
+		t.Fatalf("one connection ID: %v", err)
+	}
 }

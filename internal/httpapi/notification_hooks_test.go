@@ -1059,13 +1059,13 @@ func (s *commitErrorStore) committed(ctx context.Context, taskID string) {
 	}
 }
 
-func (s *commitErrorStore) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
+func (s *commitErrorStore) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error) {
 	switch s.mode {
 	case "interleave-clear", "interleave-reassign":
 		// The assignment commits and is noted as the durable backends note
 		// it right after their commit. A concurrent request then clears or
 		// reassigns the task before this request's read.
-		task, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID)
+		task, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID, assigneeCompanionID)
 		if err != nil {
 			return task, err
 		}
@@ -1075,21 +1075,21 @@ func (s *commitErrorStore) SetTaskAssigneeCommand(ctx context.Context, lease tas
 		if s.mode == "interleave-reassign" {
 			concurrent = "usr_op"
 		}
-		if _, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, concurrent); err != nil {
+		if _, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, concurrent, ""); err != nil {
 			return core.Task{}, err
 		}
 		return s.crateBackend.GetTask(ctx, id)
 	case "precommit":
 		return core.Task{}, errReadAfterCommit
 	case "committed":
-		task, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID)
+		task, err := s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID, assigneeCompanionID)
 		if err != nil {
 			return task, err
 		}
 		s.committed(ctx, id)
 		return core.Task{}, &taskops.CommittedAssignmentError{Task: core.Task{ID: id, Workspace: task.Workspace, Assignee: task.Assignee}, Err: errReadAfterCommit}
 	}
-	return s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID)
+	return s.crateBackend.SetTaskAssigneeCommand(ctx, lease, id, assigneeUserID, assigneeCompanionID)
 }
 
 func (s *commitErrorStore) UpdateTaskContext(ctx context.Context, taskID string, change store.TaskContextChange) (core.TaskContext, error) {

@@ -166,12 +166,45 @@ func TestDisabledRoutingStillRecordsAssignments(t *testing.T) {
 	}
 }
 
-// assigningBackend answers SetTaskAssigneeCommand with the task assigned.
-type assigningBackend struct {
-	taskops.Backend
-	assignee string
+// An assignment to a Companion connection subscribes no one: the
+// subscription rule names a user, and neither the connection nor its owner
+// is the assignee (req-operator-notifications AC-5.3). A member assignment
+// that follows still subscribes the member.
+func TestConnectionAssignmentSubscribesNoOne(t *testing.T) {
+	st := newFakeStore()
+	service, _ := newTestService(st, &fakeQueue{})
+	service.MailEnabled = false
+	taskops.InstallWatch(service.WatchTasks)
+	t.Cleanup(func() { taskops.InstallWatch(nil) })
+	ctx := store.WithWorkspace(t.Context(), "ws")
+	connection := &assigningBackend{companion: "cmp_1"}
+	if _, err := taskops.New(connection).SetAssignee(ctx, "t1", "", "cmp_1"); err != nil {
+		t.Fatalf("assignment failed: %v", err)
+	}
+	for _, user := range []string{"", "cmp_1", "usr_owner"} {
+		if got := st.subscription("ws", "t1", user); got != "" {
+			t.Fatalf("a connection assignment subscribed %q: %q", user, got)
+		}
+	}
+	if _, err := taskops.New(&assigningBackend{assignee: "bob"}).SetAssignee(ctx, "t1", "bob"); err != nil {
+		t.Fatalf("assignment failed: %v", err)
+	}
+	if st.subscription("ws", "t1", "bob") != store.TaskSubscriptionSubscribed {
+		t.Fatalf("a member assignment after a connection did not subscribe the member")
+	}
 }
 
-func (b *assigningBackend) SetTaskAssigneeCommand(_ context.Context, _ taskops.TaskLease, id, _ string) (core.Task, error) {
+// assigningBackend answers SetTaskAssigneeCommand with the task assigned to
+// the member assignee, or to the connection companion when it is set.
+type assigningBackend struct {
+	taskops.Backend
+	assignee  string
+	companion string
+}
+
+func (b *assigningBackend) SetTaskAssigneeCommand(_ context.Context, _ taskops.TaskLease, id, _, _ string) (core.Task, error) {
+	if b.companion != "" {
+		return core.Task{ID: id, Workspace: "ws", Assignee: &core.TaskAssignee{CompanionID: b.companion, Name: "bot"}}, nil
+	}
 	return core.Task{ID: id, Workspace: "ws", Assignee: &core.TaskAssignee{UserID: b.assignee}}, nil
 }

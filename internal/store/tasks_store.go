@@ -1447,14 +1447,7 @@ func taskOperationsEventKind(kind string) bool {
 	}
 }
 
-func (m *memory) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error) {
-	if _, err := RequireActor(ctx); err != nil {
-		return core.Task{}, err
-	}
-	return m.setTaskAssignee(ctx, lease, id, assigneeUserID, "")
-}
-
-func (m *memory) setTaskAssignee(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error) {
+func (m *memory) SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.Task{}, err
 	}

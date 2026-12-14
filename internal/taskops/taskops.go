@@ -159,15 +159,27 @@ func (p *Plane) RequestChanges(ctx context.Context, request RequestChanges) (cor
 	return task, err
 }
 
-func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) (core.Task, error) {
+// SetAssignee sets, changes, or clears the task's one assignee: a member
+// in assigneeUserID, or a Companion connection in the optional trailing
+// assigneeCompanionID (component-task-lifecycle invariant 26). Both empty
+// clears. The backend refuses both nonempty; more than one trailing value is
+// refused here.
+func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string, assigneeCompanionID ...string) (core.Task, error) {
 	if p == nil || p.backend == nil {
 		return core.Task{}, fmt.Errorf("taskops plane requires a backend")
 	}
 	if taskID == "" {
 		return core.Task{}, fmt.Errorf("taskops task id is required")
 	}
+	if len(assigneeCompanionID) > 1 {
+		return core.Task{}, fmt.Errorf("taskops assignment takes at most one companion connection ID")
+	}
+	companionID := ""
+	if len(assigneeCompanionID) == 1 {
+		companionID = assigneeCompanionID[0]
+	}
 	backend, ok := p.backend.(interface {
-		SetTaskAssigneeCommand(context.Context, TaskLease, string, string) (core.Task, error)
+		SetTaskAssigneeCommand(context.Context, TaskLease, string, string, string) (core.Task, error)
 	})
 	if !ok {
 		return core.Task{}, fmt.Errorf("taskops backend does not support assignment")
@@ -175,7 +187,7 @@ func (p *Plane) SetAssignee(ctx context.Context, taskID, assigneeUserID string) 
 	ctx, done := watch(ctx, taskID)
 	note := &committedAssignmentNote{}
 	ctx = context.WithValue(ctx, committedAssignmentKey{}, note)
-	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID)
+	task, err := backend.SetTaskAssigneeCommand(ctx, TaskLease{taskID: taskID, command: SetAssigneeCommand, seal: &leaseSeal{}}, taskID, assigneeUserID, companionID)
 	// The assignment is committed when the write succeeded, and when only
 	// the backend's read after the commit failed (CommittedAssignmentError).
 	// Its hook runs before the watch ends, so the assignee's subscription is

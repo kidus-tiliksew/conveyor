@@ -219,7 +219,7 @@ type TaskStore interface {
 	// AttachTaskBranch remaps Task.Branch under WithTaskSideEffectLock.
 	// Same-name is a no-op. A collision names the other open task id.
 	AttachTaskBranch(ctx context.Context, taskID, branch string) (core.Task, error)
-	SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID string) (core.Task, error)
+	SetTaskAssigneeCommand(ctx context.Context, lease taskops.TaskLease, id, assigneeUserID, assigneeCompanionID string) (core.Task, error)
 	RequestChangesCommand(ctx context.Context, lease taskops.TaskLease, request taskops.RequestChanges) (core.Task, error)
 	// ChangeTaskPolicyCommand commits only the operator's frozen-policy
 	// exception (plan_state, verify_stage, stage_timeouts.verify, and
