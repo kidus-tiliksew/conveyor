@@ -955,10 +955,13 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
 
   // A fresh page for the same caller: a saved connection value and then a
   // linked one stay active, are sent unchanged, and read no connection list.
-  // A linked value that matches no task shows empty lanes.
+  // The linked value matches no card, not even the ID-only one, so every lane
+  // is empty.
+  const lanes = page.locator('section[data-lane]')
+  const boardCards = lanes.locator('a[href*="/tasks/"]')
   for (const scenario of [
-    { name: 'saved', value: 'cmp_relay', cards: 1 },
-    { name: 'linked', value: 'cmp_gone', cards: 0 },
+    { name: 'saved', value: 'cmp_relay', titles: ['Rotate the payment keys'] },
+    { name: 'linked', value: 'cmp_unmatched', titles: [] as string[] },
   ]) {
     const fresh = await mockBoard(page, {
       cards,
@@ -981,9 +984,16 @@ test('a Companion assignee shows on the card and the assignee filter sends membe
         assignee: scenario.value,
         offset: '0',
       })
-    await expect(page.getByRole('link', { name: /^Rotate the payment keys/ }), scenario.name).toHaveCount(
-      scenario.cards,
-    )
+    // The filtered result has rendered: the Board shows exactly these cards,
+    // and with none, every lane says it has no matching task.
+    await expect(lanes.first(), scenario.name).toBeVisible()
+    await expect(boardCards, scenario.name).toHaveCount(scenario.titles.length)
+    for (const title of scenario.titles) await expect(cardFor(page, title), scenario.name).toBeVisible()
+    if (scenario.titles.length === 0) {
+      const laneCount = await lanes.count()
+      expect(laneCount, scenario.name).toBeGreaterThan(0)
+      await expect(lanes.filter({ hasText: 'No matching tasks' }), scenario.name).toHaveCount(laneCount)
+    }
     await page.getByRole('button', { name: 'Filters', exact: true }).click()
     await page.getByRole('tab', { name: /Assignee/ }).click()
     await expect(page.getByRole('status').filter({ hasText: 'Assignee filter active' }), scenario.name).toBeVisible()
