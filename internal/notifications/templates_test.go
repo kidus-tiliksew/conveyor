@@ -7,8 +7,10 @@ package notifications
 import (
 	"context"
 	"errors"
+	"html"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -457,6 +459,197 @@ func TestEmailTonesAndHostileText(t *testing.T) {
 	}
 }
 
+// previewDivOpen is the start tag of the hidden preview element, the first
+// child of <body> in both HTML emails.
+const previewDivOpen = `<div style="display: none; max-height: 0; overflow: hidden; opacity: 0; color: transparent;">`
+
+// wantPreviewFiller is the filler after the preview text: 150 pairs of a
+// zero-width non-joiner and a no-break space, 300 characters.
+var wantPreviewFiller = strings.Repeat("\u200c\u00a0", 150)
+
+// testTagPattern matches one tag of the fixed email templates. It is not an
+// HTML parser and is fit only for these templates, whose attribute values
+// hold no ">".
+var testTagPattern = regexp.MustCompile(`<[^>]*>`)
+
+// asciiLayout is the whitespace the templates put between tags.
+const asciiLayout = " \t\r\n"
+
+// emailBody returns the HTML between the end of the opening <body> tag and
+// </body>.
+func emailBody(page string) (string, bool) {
+	start := strings.Index(page, "<body")
+	if start < 0 {
+		return "", false
+	}
+	open := strings.IndexByte(page[start:], '>')
+	end := strings.Index(page, "</body>")
+	if open < 0 || end < start+open+1 {
+		return "", false
+	}
+	return page[start+open+1 : end], true
+}
+
+// bodyText is the text of an email body in document order: tags removed,
+// then entities decoded once.
+func bodyText(body string) string {
+	return html.UnescapeString(testTagPattern.ReplaceAllString(body, ""))
+}
+
+// hiddenElement returns the decoded text of the hidden preview element when
+// it is the first element of the body, after only layout whitespace.
+func hiddenElement(page string) (string, bool) {
+	body, ok := emailBody(page)
+	if !ok {
+		return "", false
+	}
+	body = strings.TrimLeft(body, asciiLayout)
+	if !strings.HasPrefix(body, previewDivOpen) {
+		return "", false
+	}
+	inner := body[len(previewDivOpen):]
+	end := strings.Index(inner, "</div>")
+	if end < 0 {
+		return "", false
+	}
+	return html.UnescapeString(inner[:end]), true
+}
+
+// emailPreview returns the preview text of an HTML email without its filler,
+// as the inbox preview reads it from the hidden element.
+func emailPreview(page string) (string, bool) {
+	text, ok := hiddenElement(page)
+	if !ok || !strings.HasSuffix(text, wantPreviewFiller) {
+		return "", false
+	}
+	return strings.TrimSuffix(text, wantPreviewFiller), true
+}
+
+// The digest's preview text: one sentence for each workspace in the email's
+// order, a clean workspace name cut to maxSubjectWorkspaceRunes runes, the
+// whole text cut to 200 runes, and the headline sentence for a model with no
+// workspace (component-operator-notifications invariant 12;
+// req-operator-notifications AC-2.2).
+func TestDigestPreviewTable(t *testing.T) {
+	group := func(category string, items int) digestGroup {
+		return digestGroup{Category: category, Label: categoryLabel(category), Tone: toneFor(category), Items: make([]digestItem, items)}
+	}
+	workspace := func(name string, groups ...digestGroup) digestWorkspace {
+		return digestWorkspace{ID: "ws-" + name, Name: name, Groups: groups}
+	}
+	name60 := strings.Repeat("x", 60)
+	// Two 77-rune sentences, two joining spaces, and a third sentence of 44
+	// runes make exactly 200 runes. One more rune in the third name passes 200.
+	at200 := []digestWorkspace{workspace(name60, group(CategoryApprovals, 1)), workspace(strings.Repeat("y", 60), group(CategoryApprovals, 1)), workspace(strings.Repeat("z", 31), group(CategoryForum, 1))}
+	over200 := []digestWorkspace{at200[0], at200[1], workspace(strings.Repeat("z", 32), group(CategoryForum, 1))}
+	const hostile = `<b>Team</b> "Q" & 'Co'`
+	cases := []struct {
+		name  string
+		model digestModel
+		want  string
+	}{
+		{"one workspace with one group", digestModel{Count: 2, Workspaces: []digestWorkspace{workspace("FunnelFlux Pro", group(CategoryFeedback, 2))}}, "FunnelFlux Pro: 2 in Feedback."},
+		{"one item in a group", digestModel{Count: 1, Workspaces: []digestWorkspace{workspace("FunnelFlux Pro", group(CategoryApprovals, 1))}}, "FunnelFlux Pro: 1 in Approvals."},
+		{"two workspaces with several groups", digestModel{Count: 4, Workspaces: []digestWorkspace{workspace("FunnelFlux Pro", group(CategoryApprovals, 1), group(CategoryFeedback, 2)), workspace("Conveyor", group(CategoryFailures, 1))}}, "FunnelFlux Pro: 1 in Approvals, 2 in Feedback. Conveyor: 1 in Failures."},
+		{"a name with line breaks and runs of space", digestModel{Count: 1, Workspaces: []digestWorkspace{workspace(" Team\r\n\tOps  ", group(CategoryForum, 1))}}, "Team Ops: 1 in Forum."},
+		{"a multibyte name of 60 runes", digestModel{Count: 1, Workspaces: []digestWorkspace{workspace(strings.Repeat("é", 60), group(CategoryForum, 1))}}, strings.Repeat("é", 60) + ": 1 in Forum."},
+		{"a multibyte name of 61 runes", digestModel{Count: 1, Workspaces: []digestWorkspace{workspace(strings.Repeat("é", 61), group(CategoryForum, 1))}}, strings.Repeat("é", 59) + "…: 1 in Forum."},
+		{"a name longer than the workspace bound", digestModel{Count: 1, Workspaces: []digestWorkspace{workspace(strings.Repeat("a", 70), group(CategoryCompletions, 1))}}, strings.Repeat("a", 59) + "…: 1 in Completions."},
+		{"a cut name keeps its ellipsis after cleaning", digestModel{Count: 1, Workspaces: []digestWorkspace{workspace(strings.Repeat("a ", 40), group(CategoryCompletions, 1))}}, strings.TrimRight(strings.Repeat("a ", 30)[:59], " ") + "…: 1 in Completions."},
+		{"a text of exactly 200 runes", digestModel{Count: 3, Workspaces: at200}, name60 + ": 1 in Approvals. " + strings.Repeat("y", 60) + ": 1 in Approvals. " + strings.Repeat("z", 31) + ": 1 in Forum."},
+		{"a text that passes 200 runes", digestModel{Count: 3, Workspaces: over200}, name60 + ": 1 in Approvals. " + strings.Repeat("y", 60) + ": 1 in Approvals. " + strings.Repeat("z", 32) + ": 1 in Foru…"},
+		{"a hostile workspace name", digestModel{Count: 1, Workspaces: []digestWorkspace{workspace(hostile, group(CategoryApprovals, 1))}}, hostile + ": 1 in Approvals."},
+		{"no workspace and one item", digestModel{Count: 1}, "Your Conveyor digest has 1 item."},
+		{"no workspace and several items", digestModel{Count: 3}, "Your Conveyor digest has 3 items."},
+		{"no workspace and no item", digestModel{Count: 0}, "Your Conveyor digest has 0 items."},
+	}
+	for _, c := range cases {
+		got := digestPreview(c.model)
+		if got != c.want {
+			t.Errorf("%s: digestPreview = %q, want %q", c.name, got, c.want)
+		}
+		if n := utf8.RuneCountInString(got); n > maxPreviewRunes {
+			t.Errorf("%s: the preview text has %d runes", c.name, n)
+		}
+		message, err := renderDigest(c.model)
+		if err != nil {
+			t.Fatalf("%s: render failed", c.name)
+		}
+		if preview, ok := emailPreview(message.HTML); !ok || preview != c.want {
+			t.Errorf("%s: the rendered preview is %q (found %v), want %q", c.name, preview, ok, c.want)
+		}
+		if len(c.model.Workspaces) == 0 && !strings.Contains(message.HTML, ">"+c.want+"</h1>") {
+			t.Errorf("%s: the preview text differs from the headline", c.name)
+		}
+	}
+	if n := utf8.RuneCountInString(digestPreview(digestModel{Count: 3, Workspaces: at200})); n != maxPreviewRunes {
+		t.Errorf("the text of exactly 200 runes has %d runes", n)
+	}
+	if got := digestPreview(digestModel{Count: 3, Workspaces: over200}); utf8.RuneCountInString(got) != maxPreviewRunes || !strings.HasSuffix(got, "…") {
+		t.Errorf("the cut text %q is not 200 runes ending in an ellipsis", got)
+	}
+
+	message, err := renderDigest(digestModel{Count: 1, Workspaces: []digestWorkspace{workspace(hostile, group(CategoryApprovals, 1))}})
+	if err != nil {
+		t.Fatalf("hostile: render failed")
+	}
+	if strings.Contains(message.HTML, "<b>") || strings.Contains(message.HTML, "</b>") {
+		t.Errorf("the hostile workspace name reached the HTML as markup")
+	}
+	if !strings.Contains(message.HTML, previewDivOpen+`&lt;b&gt;Team&lt;/b&gt; &#34;Q&#34; &amp; &#39;Co&#39;: 1 in Approvals.`) {
+		t.Errorf("the hidden element does not hold the escaped workspace name")
+	}
+}
+
+// Both HTML emails open with the hidden preview element. Their body text in
+// document order starts with the preview text and 300 filler characters,
+// with only layout whitespace before the brand mark's "C"
+// (component-operator-notifications invariant 12; req-operator-notifications
+// AC-2.1, AC-2.2).
+func TestHTMLEmailsStartWithPreviewText(t *testing.T) {
+	event := Event{WorkspaceID: "ws", Category: CategoryApprovals, SubjectType: SubjectTask, Title: "Fix billing & tags", Summary: "A plan waits for your approval.", TargetPath: TaskPath("ws", "t1")}
+	immediate, err := renderImmediate(immediateView(event, "FunnelFlux Pro", "https://c.example.test"))
+	if err != nil {
+		t.Fatalf("immediate: render failed")
+	}
+	feedback := digestGroup{Category: CategoryFeedback, Label: categoryLabel(CategoryFeedback), Tone: toneFor(CategoryFeedback), Items: []digestItem{{Title: "New feedback report", Summary: "A new feedback report is in the Inbox."}, {Title: "New feedback report", Summary: "A new feedback report is in the Inbox."}}}
+	approvals := digestGroup{Category: CategoryApprovals, Label: categoryLabel(CategoryApprovals), Tone: toneFor(CategoryApprovals), Items: []digestItem{{Title: "Plan", Summary: "A plan waits for your approval."}}}
+	failures := digestGroup{Category: CategoryFailures, Label: categoryLabel(CategoryFailures), Tone: toneFor(CategoryFailures), Items: []digestItem{{Title: "Stuck", Summary: "A task is parked."}}}
+	digest, err := renderDigest(digestModel{Count: 4, Workspaces: []digestWorkspace{{ID: "ffp", Name: "FunnelFlux Pro", Groups: []digestGroup{approvals, feedback}}, {ID: "cv", Name: "Conveyor", Groups: []digestGroup{failures}}}})
+	if err != nil {
+		t.Fatalf("digest: render failed")
+	}
+	cases := []struct {
+		name, html, preview string
+	}{
+		{"immediate", immediate.HTML, "A plan waits for your approval. Fix billing & tags"},
+		{"digest", digest.HTML, "FunnelFlux Pro: 1 in Approvals, 2 in Feedback. Conveyor: 1 in Failures."},
+	}
+	for _, c := range cases {
+		body, ok := emailBody(c.html)
+		if !ok {
+			t.Fatalf("%s: the HTML has no body", c.name)
+		}
+		if !strings.HasPrefix(strings.TrimLeft(body, asciiLayout), previewDivOpen) {
+			t.Fatalf("%s: the first element of the body is not the hidden preview element", c.name)
+		}
+		if hidden, ok := hiddenElement(c.html); !ok || hidden != c.preview+wantPreviewFiller {
+			t.Errorf("%s: the hidden element holds %q, want the preview text and the filler", c.name, hidden)
+		}
+		text := strings.TrimLeft(bodyText(body), asciiLayout)
+		if !strings.HasPrefix(text, c.preview+wantPreviewFiller) {
+			t.Fatalf("%s: the body text does not start with the preview text and the filler: %q", c.name, cutRunes(text, 120))
+		}
+		if n := utf8.RuneCountInString(wantPreviewFiller); n < 300 {
+			t.Fatalf("the filler has %d characters", n)
+		}
+		rest := strings.TrimLeft(strings.TrimPrefix(text, c.preview+wantPreviewFiller), asciiLayout)
+		if !strings.HasPrefix(rest, "C") || !strings.HasPrefix(strings.TrimLeft(rest[1:], asciiLayout), "Conveyor") {
+			t.Errorf("%s: text other than layout whitespace comes between the filler and the brand mark: %q", c.name, cutRunes(rest, 40))
+		}
+	}
+}
+
 // TestWriteSampleEmails writes the sample emails of the task's visual check
 // from the real templates when CONVEYOR_EMAIL_RENDER_DIR names a directory.
 // It writes nothing otherwise.
@@ -494,6 +687,11 @@ func TestWriteSampleEmails(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, name+".txt"), []byte("Subject: "+message.Subject+"\n\n"+message.Text), 0o600); err != nil {
 			t.Fatalf("write %s failed", name)
 		}
+		preview, ok := emailPreview(message.HTML)
+		if !ok {
+			t.Fatalf("%s: the HTML has no hidden preview element", name)
+		}
+		t.Logf("%s preview text: %s", name, preview)
 	}
 	for _, sample := range samples {
 		event := router.taskEvent(sample.name, sample.state, sample.reason, sample.category, "event-1", "")

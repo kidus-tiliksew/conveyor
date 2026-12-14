@@ -2,7 +2,7 @@
 <html lang="en">
 {{template "head"}}
 <body class="cv-page" style="margin: 0; padding: 0; background: #f5f6f8;">
-<div style="display: none; max-height: 0; overflow: hidden; opacity: 0; color: transparent;">{{.Summary}} {{.Title}}</div>
+{{template "preview" (printf "%s %s" .Summary .Title)}}
 <table role="presentation" class="cv-page" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #f5f6f8;">
 <tr><td align="center" style="padding: 28px 12px;">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width: 560px;">
