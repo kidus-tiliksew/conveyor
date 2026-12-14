@@ -126,8 +126,11 @@ export function CreateTaskDialog({
       // order"). Otherwise no answer, or a store failure after intake, means
       // the task may exist, so the page says how to finish the link.
       const intakeRefused = next.code === 'task_intake_refused'
-      const unknown = !intakeRefused && (next.uncertain || next.status >= 500)
-      const refusal = unknown ? { ...next, message: linkFailure } : next
+      const unknownNow = !intakeRefused && (next.uncertain || next.status >= 500)
+      const refusal = unknownNow ? { ...next, message: linkFailure } : next
+      // A later refusal of the same key does not show that an earlier send
+      // with it made no task, so the attempt stays unknown once it was.
+      const unknown = current.unknown === true || unknownNow
       settleAttempt(key, current.key, { ...current, pending: false, refusal, unknown })
       // Thread detail state: refetch on conflict. A thread_archived refusal
       // reads the thread again, which closes this dialog; the attempt stays.

@@ -138,6 +138,9 @@ export async function readAgainAfterLostAnswer(
   })
   try {
     const answered = (query: { queryHash: string }) => read.has(query.queryHash)
+    // A read already out was sent before the answer was lost, so it cannot
+    // show the write: it is cancelled, and a new read is sent for each query.
+    await Promise.all(keys.map((queryKey) => queryClient.cancelQueries({ queryKey })))
     await Promise.all(keys.map((queryKey) => queryClient.refetchQueries({ queryKey, type: 'active' })))
     const waiting = {
       type: 'active' as const,

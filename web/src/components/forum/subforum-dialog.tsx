@@ -48,17 +48,6 @@ export function SubforumDialog({
   const [description, setDescription] = useState(original?.description ?? '')
   const [humansOnly, setHumansOnly] = useState(original?.humans_only ?? false)
   const [rounds, setRounds] = useState(String(original?.max_agent_rounds ?? 3))
-  // The fields the operator changed in this dialog. After a lost answer the
-  // read that reconciles the save also brings every other field up to the
-  // stored value, so the next save never sends an old value over a change
-  // someone else made.
-  const touched = useRef(new Set<string>())
-  const edit =
-    <T,>(field: string, set: (value: T) => void) =>
-    (value: T) => {
-      touched.current.add(field)
-      set(value)
-    }
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<ForumRefusal | undefined>(undefined)
   const inFlight = useRef(false)
@@ -137,11 +126,16 @@ export function SubforumDialog({
       .getQueryData<ForumSubforum[]>(forumKeys.subforums(access.scope))
       ?.find((item) => item.id === original.id)
     if (!stored) return
+    // Each field that holds no change from the earlier comparison (never
+    // edited, or edited and set back) takes the stored value, so the next
+    // save never sends an old value over a change someone else made. A field
+    // that still differs is the operator's change and stays.
+    const before = original
     setOriginal(stored)
-    if (!touched.current.has('name')) setName(stored.name)
-    if (!touched.current.has('description')) setDescription(stored.description)
-    if (!touched.current.has('humans_only')) setHumansOnly(stored.humans_only)
-    if (!touched.current.has('max_agent_rounds')) setRounds(String(stored.max_agent_rounds))
+    setName((current) => (current.trim() === before.name ? stored.name : current))
+    setDescription((current) => (current === before.description ? stored.description : current))
+    setHumansOnly((current) => (current === before.humans_only ? stored.humans_only : current))
+    setRounds((current) => (current === String(before.max_agent_rounds) ? String(stored.max_agent_rounds) : current))
   }
   const close = () => {
     if (!busy) onClose()
@@ -191,12 +185,7 @@ export function SubforumDialog({
             <Field label="Name">
               {(id) => (
                 <>
-                  <Input
-                    id={id}
-                    value={name}
-                    readOnly={busy}
-                    onChange={(event) => edit('name', setName)(event.target.value)}
-                  />
+                  <Input id={id} value={name} readOnly={busy} onChange={(event) => setName(event.target.value)} />
                   {problems.name && name && <span className="block text-xs text-failure">{problems.name}</span>}
                 </>
               )}
@@ -208,7 +197,7 @@ export function SubforumDialog({
                     id={id}
                     value={description}
                     readOnly={busy}
-                    onChange={(event) => edit('description', setDescription)(event.target.value)}
+                    onChange={(event) => setDescription(event.target.value)}
                   />
                   {problems.description && <span className="block text-xs text-failure">{problems.description}</span>}
                 </>
@@ -219,7 +208,7 @@ export function SubforumDialog({
                 type="checkbox"
                 checked={humansOnly}
                 disabled={busy}
-                onChange={(event) => edit('humans_only', setHumansOnly)(event.target.checked)}
+                onChange={(event) => setHumansOnly(event.target.checked)}
               />
               Only people can post in new threads
             </label>
@@ -231,7 +220,7 @@ export function SubforumDialog({
                     inputMode="numeric"
                     value={rounds}
                     readOnly={busy}
-                    onChange={(event) => edit('max_agent_rounds', setRounds)(event.target.value)}
+                    onChange={(event) => setRounds(event.target.value)}
                     className="w-24"
                   />
                   <span className="block text-xs text-faint">

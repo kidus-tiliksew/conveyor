@@ -1157,6 +1157,9 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
   }
   const railReads = forumRequests(server, 'GET', '/subforums').length
   await rail.getByRole('button', { name: 'Edit Design reviews' }).click()
+  // The name is edited and set back before the save, so it holds no change.
+  await edit.getByLabel('Name').fill('Edited then set back')
+  await edit.getByLabel('Name').fill('Design reviews')
   await edit.getByLabel('Description').fill('Lost answer')
   await edit.getByRole('button', { name: 'Save' }).click()
   await expect(edit.getByRole('alert')).toHaveText(
@@ -1336,6 +1339,7 @@ test('a moderator changes state and the people-only setting, and manages links w
 // Each row starts a fresh page, holds one send, does what the person does
 // next, and then lets the held answer arrive.
 test('each draft keeps its own text and send lock in every order of sends, switches, and answers', async ({ page }) => {
+  await installQueryClientProbe(page)
   const server = await mockServer(page)
   const changes = await controlWorkspaceChanges(page)
   const tree = page.getByRole('list', { name: 'Comment tree' })
@@ -1512,6 +1516,14 @@ test('each draft keeps its own text and send lock in every order of sends, switc
     {
       name: 'root comment answer is lost; a subscription change writes the thread while its read is out; only a server read of the thread unlocks',
       run: async ({ release, also }) => {
+        // The read mark from opening the thread, and the reads it starts,
+        // settle first, so the first held read is the recovery read.
+        await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBeGreaterThan(0)
+        await expect
+          .poll(() =>
+            withQueryClient(page, (client) => (client as unknown as { isFetching(): number }).isFetching(), null),
+          )
+          .toBe(0)
         await rootBox.getByRole('combobox').fill('Root text')
         await rootBox.getByRole('button', { name: 'Post comment' }).click()
         // Both recovery reads are held. A confirmed subscription change then
@@ -2165,6 +2177,51 @@ test('a refused read or write, or an archive, closes every act until access or t
     server.reply = undefined
   })
 
+  await test.step('a cache write after a failed identity recheck does not restore acts when the view mounts again', async () => {
+    server.requests = []
+    server.reply = undefined
+    server.threads = [thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] })]
+    await page.goto('/w/demo/forum/t1')
+    await expect.poll(() => changes.open()).toBeGreaterThan(0)
+    await changes.ready()
+    await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
+    let refused = false
+    let failIdentity = false
+    server.reply = (request) => {
+      if (request.path === '/v1/me' && failIdentity) return { status: 500, json: { error: 'internal_error' } }
+      if (!refused && request.method === 'PATCH') {
+        refused = true
+        failIdentity = true
+        return denied
+      }
+      return undefined
+    }
+    await page.getByRole('button', { name: 'Resolve', exact: true }).click()
+    await expect.poll(() => refused).toBe(true)
+    await expect(page.getByRole('heading', { name: 'You cannot open the Forum' })).toBeVisible()
+    // A display-name save writes the old identity back into the cache; the
+    // Forum view mounts again but shows no act until the server answers.
+    await withQueryClient(
+      page,
+      (client) => {
+        const current = client
+          .getQueryCache()
+          .getAll()
+          .find((query) => JSON.stringify(query.queryKey) === '["caller-identity","demo"]')?.state.data
+        client.setQueryData(['caller-identity', 'demo'], { ...(current as object), display_name: 'Ada L.' })
+      },
+      null,
+    )
+    await page.waitForTimeout(300)
+    await expect(page.getByRole('region', { name: 'Moderation' })).toHaveCount(0)
+    failIdentity = false
+    const tryAgain = page.getByRole('button', { name: 'Try again' })
+    await expect(tryAgain.or(page.getByRole('region', { name: 'Moderation' }))).toBeVisible()
+    if (await tryAgain.isVisible()) await tryAgain.click()
+    await expect(page.getByRole('region', { name: 'Moderation' })).toBeVisible()
+    server.reply = undefined
+  })
+
   await test.step("an earlier caller's late refusal does not hide the next caller's acts", async () => {
     server.requests = []
     server.threads = [thread('t1', { comment_count: 1, comments: [comment('c1', 't1', null)] })]
@@ -2369,6 +2426,26 @@ test('Create Task retries with the same key after a lost answer, and a new reque
       await dialog.getByRole('button', { name: 'Start a new request' }).click()
       await page.keyboard.press('Escape')
     }
+    server.reply = undefined
+  })
+
+  await test.step('a later definite refusal of the same key keeps the attempt unknown', async () => {
+    let answer: Reply = { status: 500, json: { error: 'internal_error' } }
+    server.reply = (request) => (request.path.endsWith('/graduate/task') ? answer : undefined)
+    await moderation.getByRole('button', { name: 'Create Task' }).click()
+    await dialog.getByRole('button', { name: 'Create Task' }).click()
+    await expect(dialog.getByRole('alert')).toHaveText(
+      'Check for an existing task. Retry this request to finish the link.',
+    )
+    await expect(dialog.getByText(/This makes another task/)).toHaveCount(0)
+    answer = { status: 503, json: { error: 'task_intake_refused', message: 'task title generation is unavailable' } }
+    await dialog.getByRole('button', { name: 'Retry' }).click()
+    await expect(dialog.getByRole('alert')).toHaveText('task title generation is unavailable')
+    // An earlier send with this key may have made a task, so Retry may
+    // return it: the dialog does not say that Retry makes another task.
+    await expect(dialog.getByText(/This makes another task/)).toHaveCount(0)
+    await dialog.getByRole('button', { name: 'Start a new request' }).click()
+    await page.keyboard.press('Escape')
     server.reply = undefined
   })
 
@@ -2636,6 +2713,39 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
   await expect(dialog.getByRole('alert')).toContainText('The text names more than 50 people or agents.')
   await expect(dialog.getByLabel('Text')).toBeFocused()
   await expect(dialog.getByLabel('Title')).toHaveValue('Too many mentions')
+  await page.keyboard.press('Escape')
+  server.reply = undefined
+  // A list read already out when the answer is lost was sent before the
+  // write, so it cannot end the lock; only a list read sent after it can.
+  const heldLists: ReturnType<typeof deferred>[] = []
+  let holdLists = true
+  let lostOnce = false
+  server.reply = async (request) => {
+    if (request.method === 'POST' && request.path === `${forum}/threads` && !lostOnce) {
+      lostOnce = true
+      return { abort: true }
+    }
+    if (holdLists && request.method === 'GET' && request.path === `${forum}/threads`) {
+      const held = deferred()
+      heldLists.push(held)
+      await held.gate
+    }
+    return undefined
+  }
+  await page.reload()
+  await expect.poll(() => heldLists.length).toBeGreaterThan(0)
+  await page.getByRole('button', { name: 'New thread' }).click()
+  await dialog.getByLabel('Title').fill('Sent while the list loads')
+  await dialog.getByLabel('Text').fill('Body')
+  const earlierLists = heldLists.length
+  await dialog.getByRole('button', { name: 'Post thread' }).click()
+  await expect.poll(() => heldLists.length).toBeGreaterThan(earlierLists)
+  for (const held of heldLists.slice(0, earlierLists)) held.release()
+  await page.waitForTimeout(300)
+  await expect(dialog.getByRole('button', { name: 'Posting…' })).toBeDisabled()
+  holdLists = false
+  for (const held of heldLists) held.release()
+  await expect(dialog.getByRole('button', { name: 'Post thread' })).toBeEnabled()
   await page.keyboard.press('Escape')
   server.reply = undefined
   server.identity = { id: 'usr_ada', display_name: 'Ada Lovelace', capabilities: [] }

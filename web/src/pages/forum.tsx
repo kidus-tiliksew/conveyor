@@ -1,7 +1,7 @@
 import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, MessagesSquare, Plus, Settings2 } from 'lucide-react'
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { callerIdentityQueryOptions, useWorkspaceSelection } from '../components/app-shell'
 import { NewThreadDialog, useRecoveryLock } from '../components/forum/composer'
 import { SubforumDialog, type SubforumDialogMode } from '../components/forum/subforum-dialog'
@@ -80,9 +80,58 @@ export function useForumAccess() {
   return access
 }
 
+// The access barrier after a refusal, kept outside the Forum view so it
+// survives the view unmounting (an identity error shows the page's error
+// state) and mounting again. A refusal for a caller in a workspace hides
+// every act until the server answers an identity read for that workspace
+// after the refusal; a value the page writes into the cache, such as a
+// display-name save, is not a read (plan "Approach": recheck identity
+// explicitly before restoring acts).
+const refusedAtByCaller = new Map<string, number>()
+const identityReadAt = new Map<string, number>()
+const barrierListeners = new Set<() => void>()
+let barrierVersion = 0
+
+function barrierChanged() {
+  barrierVersion += 1
+  for (const listener of barrierListeners) listener()
+}
+
+function subscribeBarrier(listener: () => void) {
+  barrierListeners.add(listener)
+  return () => {
+    barrierListeners.delete(listener)
+  }
+}
+
+function callerKey(scope: ForumScope) {
+  return JSON.stringify([scope.workspace, scope.callerId])
+}
+
+function accessBlocked(scope: ForumScope) {
+  const refusedAt = refusedAtByCaller.get(callerKey(scope))
+  return refusedAt !== undefined && (identityReadAt.get(scope.workspace) ?? 0) <= refusedAt
+}
+
+// Records every identity answer the server sent for the workspace.
+function useIdentityReads(workspace: string) {
+  const queryClient = useQueryClient()
+  useEffect(() => {
+    if (!workspace) return
+    const queryKey = JSON.stringify(callerIdentityQueryOptions(workspace).queryKey)
+    return queryClient.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
+      if (JSON.stringify(event.query.queryKey) !== queryKey) return
+      identityReadAt.set(workspace, event.query.state.dataUpdatedAt)
+      barrierChanged()
+    })
+  }, [queryClient, workspace])
+}
+
 export function ForumPage() {
   const { workspace } = useWorkspaceSelection()
   const identity = useQuery({ ...callerIdentityQueryOptions(workspace), enabled: Boolean(workspace) })
+  useIdentityReads(workspace)
   if (!workspace || identity.status === 'pending') {
     return (
       <ForumFrame>
@@ -154,23 +203,17 @@ function ForumScopeView({ scope }: { scope: ForumScope }) {
 function useScopedAccess(scope: ForumScope): ForumAccess {
   const queryClient = useQueryClient()
   const identity = useQuery({ ...callerIdentityQueryOptions(scope.workspace), enabled: true })
-  // The identity answer time at the last access refusal. Acts return only
-  // after a later successful identity read still serves the capability.
-  const [refusedAt, setRefusedAt] = useState<number | undefined>(undefined)
-  // The answer time of the newest identity read that the server answered. A
-  // value written into the cache by the page (such as a display-name save)
-  // is not a read, so it never restores acts after a refusal (plan
-  // "Approach": recheck identity explicitly before restoring them).
-  const [readAt, setReadAt] = useState(0)
+  // Acts return after a refusal only once the server answered an identity
+  // read sent after it (the barrier above). A view that mounts while the
+  // barrier holds reads the identity again at once.
+  useSyncExternalStore(subscribeBarrier, () => barrierVersion)
+  const blocked = accessBlocked(scope)
   useEffect(() => {
-    const queryKey = JSON.stringify(callerIdentityQueryOptions(scope.workspace).queryKey)
-    return queryClient.getQueryCache().subscribe((event) => {
-      if (event.type !== 'updated' || event.action.type !== 'success' || event.action.manual) return
-      if (JSON.stringify(event.query.queryKey) !== queryKey) return
-      setReadAt(event.query.state.dataUpdatedAt)
-    })
-  }, [queryClient, scope.workspace])
-  const fresh = refusedAt === undefined || readAt > refusedAt
+    if (accessBlocked(scope)) {
+      void queryClient.refetchQueries({ queryKey: callerIdentityQueryOptions(scope.workspace).queryKey, exact: true })
+    }
+  }, [queryClient, scope])
+  const fresh = !blocked
   const usable = identity.status === 'success' && identity.data.id === scope.callerId && fresh
   const capabilities = usable ? (identity.data.capabilities ?? []) : []
   const has = (capability: WorkspaceCapability) => capabilities.includes(capability)
@@ -188,7 +231,13 @@ function useScopedAccess(scope: ForumScope): ForumAccess {
       onForumAccessRefusal(scope, () => {
         if (!isCurrentForumScope(queryClient, scope)) return
         const queryKey = callerIdentityQueryOptions(scope.workspace).queryKey
-        setRefusedAt(queryClient.getQueryState(queryKey)?.dataUpdatedAt ?? 0)
+        // The newest identity answer in the cache; only a server answer after
+        // it, to a read sent after the refusal, restores acts.
+        refusedAtByCaller.set(
+          callerKey(scope),
+          Math.max(queryClient.getQueryState(queryKey)?.dataUpdatedAt ?? 0, identityReadAt.get(scope.workspace) ?? 0),
+        )
+        barrierChanged()
         void queryClient.refetchQueries({ queryKey, exact: true })
       }),
     [queryClient, scope],
