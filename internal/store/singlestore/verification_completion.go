@@ -32,7 +32,12 @@ func (s *Store) completeVerificationTx(ctx context.Context, tx *sql.Tx, c store.
 	if _, err = writeRow(ctx, tx, rowWrite{table: "jobs", operation: "UPDATE", values: jobValues(v.Job), where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": job.ID}}); err != nil {
 		return err
 	}
-	if err = taskWrite(ctx, tx, task.ID, map[string]any{"state": v.Task.State, "gate_kind": string(v.Task.GateKind), "next_stage": v.Task.NextStage, "recovery_stage": v.Task.RecoveryStage}); err != nil {
+	values := map[string]any{"state": v.Task.State, "gate_kind": string(v.Task.GateKind), "next_stage": v.Task.NextStage, "recovery_stage": v.Task.RecoveryStage}
+	if v.RefreshChanged {
+		values["reviewed_head_sha"], values["approved_head_sha"], values["approval_stale"] = v.Task.ReviewedHeadSHA, v.Task.ApprovedHeadSHA, v.Task.ApprovalStale
+		values["refresh_baseline_sha"], values["refresh_head_sha"], values["refresh_review_scope"] = v.Task.RefreshBaselineSHA, v.Task.RefreshHeadSHA, v.Task.RefreshReviewScope
+	}
+	if err = taskWrite(ctx, tx, task.ID, values); err != nil {
 		return err
 	}
 	if v.Intervention != nil {

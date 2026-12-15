@@ -190,6 +190,15 @@ func (d *Dispatcher) mergeAtCheckStatusDeadline(ctx context.Context, task core.T
 	if mergeErr != nil {
 		log.Printf("[task %s] merge after the check-status deadline: %v", task.ID, mergeErr)
 	}
+	// The merge can move the approval to a clean rebase whose own checks are
+	// pending. That head then recorded its own deadline, which stays.
+	current, err := d.Store.GetTask(ctx, task.ID)
+	if err != nil {
+		return err
+	}
+	if current.CheckStatusDeadlineHead != head {
+		return nil
+	}
 	return d.clearCheckDeadline(ctx, task)
 }
 

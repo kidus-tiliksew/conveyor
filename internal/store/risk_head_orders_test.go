@@ -60,6 +60,15 @@ func TestPlanHeadRiskOrder(t *testing.T) {
 			}
 		})
 	}
+	// A head that a proven clean rebase carries cancels like any other head
+	// and creates nothing, even where the need decision answers yes
+	// (req-risk-based-review AC-8.9).
+	carried := request
+	carried.ReviewCarried = true
+	got, err := PlanHeadRiskOrder(record, nil, []core.RiskOrder{headRiskOrder("task", "task-risk-1", "h1", core.WorkOrderQueued, "b.go")}, carried)
+	if err != nil || got.Create != nil || !slices.Equal(got.CancelIDs, []string{"task-risk-1"}) {
+		t.Fatalf("carried plan=%+v err=%v", got, err)
+	}
 	if _, err := PlanHeadRiskOrder(record, nil, nil, HeadRiskOrderRequest{TaskID: "task", Subject: core.RiskOrderSubject{PlanVersion: 1}}); err == nil {
 		t.Fatal("a plan subject was accepted as a head")
 	}

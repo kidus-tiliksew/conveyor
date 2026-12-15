@@ -133,6 +133,65 @@ func ApprovedExecutionDocument(ctx context.Context, st ExecutionDocumentReader, 
 	return approved, true, nil
 }
 
+// RefreshReasonCleanRebase is the reason_code of the two events that rest on a
+// proven clean rebase. approval.stale records it when the new head still needs
+// verification, and review.refresh_skipped records it when the approval moves
+// to the new head. Only this reason carries the approving round's reviews, so
+// nothing else may use it (req-review-gates-evidence AC-4.4;
+// req-risk-based-review AC-8.9).
+const RefreshReasonCleanRebase = "clean-rebase"
+
+// RefreshSkippedEvent is the event that records an approval rebound from
+// approvedHead to newHead without a review round. A direct skip and a
+// verified skip write the same payload.
+func RefreshSkippedEvent(workspace, taskID, reason, approvedHead, newHead string) core.Event {
+	return core.Event{TaskID: taskID, Kind: "review.refresh_skipped", Payload: core.JSONPayload(map[string]any{
+		"workspace": workspace, "task_id": taskID, "reason_code": reason, "approved_head": approvedHead, "new_head": newHead})}
+}
+
+// CleanRebaseRecorded reports whether the task's current refresh began with a
+// proven clean rebase: the newest approval.stale event names that reason and
+// the task's own baseline and refresh head. The none scope alone does not say
+// so, because a task filed under a legacy frozen none stores it without proof.
+func CleanRebaseRecorded(task core.Task, events []core.Event) bool {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind != "approval.stale" {
+			continue
+		}
+		var stale struct {
+			Reason       string `json:"reason_code"`
+			ApprovedHead string `json:"approved_head"`
+			NewHead      string `json:"new_head"`
+		}
+		return json.Unmarshal(events[i].Payload, &stale) == nil && stale.Reason == RefreshReasonCleanRebase &&
+			stale.ApprovedHead != "" && stale.ApprovedHead == task.RefreshBaselineSHA && stale.NewHead == task.RefreshHeadSHA
+	}
+	return false
+}
+
+// ClearedRefreshExemption is the refresh scope that a stale approval keeps
+// when its verification fails or an implementation order submits again. The
+// none scope is proof about one recorded head, so it becomes full and the next
+// head gets a full review. Every other scope stays (req-review-gates-evidence
+// AC-4.4).
+func ClearedRefreshExemption(scope string) string {
+	if scope == config.RefreshReviewNone {
+		return config.RefreshReviewFull
+	}
+	return scope
+}
+
+// WorkOrderRefreshScope is the review scope that a work order of a refresh
+// stores for the task's refresh scope. A work order names only a scope of
+// review: delta, full, or empty for none. The exemption itself stays on the
+// task, where verification completion reads it.
+func WorkOrderRefreshScope(scope string) string {
+	if scope == config.RefreshReviewNone {
+		return ""
+	}
+	return scope
+}
+
 type ConflictFixRequest struct {
 	TaskID       string
 	Job          core.Job
@@ -576,11 +635,12 @@ func (m *memory) AdvanceTaskRefreshHead(ctx context.Context, id, newHeadSHA stri
 	if !task.ApprovalStale {
 		return fmt.Errorf("task %s has no stale approval to refresh", id)
 	}
-	if task.RefreshHeadSHA == newHeadSHA {
+	scope := ClearedRefreshExemption(task.RefreshReviewScope)
+	if task.RefreshHeadSHA == newHeadSHA && task.RefreshReviewScope == scope {
 		return nil
 	}
 	prior := task.RefreshHeadSHA
-	task.RefreshHeadSHA, task.ReviewedHeadSHA = newHeadSHA, newHeadSHA
+	task.RefreshHeadSHA, task.ReviewedHeadSHA, task.RefreshReviewScope = newHeadSHA, newHeadSHA, scope
 	m.supersedeVerificationLocked(ctx, id, newHeadSHA)
 	m.tasks[id] = task
 	m.appendEventLocked(ctx, core.Event{TaskID: id, Kind: "review.refresh_head_advanced", Payload: core.JSONPayload(map[string]any{"workspace": task.Workspace, "task_id": id, "approved_head": task.RefreshBaselineSHA, "prior_head": prior, "new_head": newHeadSHA, "review_scope": task.RefreshReviewScope})})
@@ -604,6 +664,6 @@ func (m *memory) SkipTaskRefresh(ctx context.Context, id, newHeadSHA, reason str
 	task.ReviewedHeadSHA, task.ApprovedHeadSHA, task.ApprovalStale = newHeadSHA, newHeadSHA, false
 	task.RefreshBaselineSHA, task.RefreshHeadSHA, task.RefreshReviewScope = "", "", ""
 	m.tasks[id] = task
-	m.appendEventLocked(ctx, core.Event{TaskID: id, Kind: "review.refresh_skipped", Payload: core.JSONPayload(map[string]any{"workspace": task.Workspace, "task_id": id, "reason_code": reason, "approved_head": baseline, "new_head": newHeadSHA})})
+	m.appendEventLocked(ctx, RefreshSkippedEvent(task.Workspace, id, reason, baseline, newHeadSHA))
 	return nil
 }

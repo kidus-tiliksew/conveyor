@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -841,6 +842,7 @@ func normalizePull(raw []byte) ([]byte, error) {
 		} `json:"head"`
 		Base struct {
 			SHA string `json:"sha"`
+			Ref string `json:"ref"`
 		} `json:"base"`
 	}
 	if json.Unmarshal(raw, &pull) != nil {
@@ -854,7 +856,7 @@ func normalizePull(raw []byte) ([]byte, error) {
 			mergeable = "CONFLICTING"
 		}
 	}
-	return json.Marshal(map[string]any{"number": pull.Number, "url": pull.URL, "state": strings.ToUpper(pull.State), "mergedAt": pull.MergedAt, "mergedBy": strings.TrimSpace(pull.MergedBy.Login), "mergeCommit": strings.TrimSpace(pull.MergeCommitSHA), "mergeable": mergeable, "headRefOid": pull.Head.SHA, "headRefName": pull.Head.Ref, "baseRefOid": pull.Base.SHA, "body": pull.Body})
+	return json.Marshal(map[string]any{"number": pull.Number, "url": pull.URL, "state": strings.ToUpper(pull.State), "mergedAt": pull.MergedAt, "mergedBy": strings.TrimSpace(pull.MergedBy.Login), "mergeCommit": strings.TrimSpace(pull.MergeCommitSHA), "mergeable": mergeable, "mergeableState": pull.MergeableState, "headRefOid": pull.Head.SHA, "headRefName": pull.Head.Ref, "baseRefOid": pull.Base.SHA, "baseRefName": pull.Base.Ref, "body": pull.Body})
 }
 
 func normalizeIssues(raw []byte) ([]byte, error) {
@@ -1004,4 +1006,276 @@ func (c *restClient) readBranchRef(ctx context.Context, repo, escapedBranch stri
 		return "", false, forgeResponseError("branch ref of %s names no valid commit SHA", repo)
 	}
 	return ref.Object.SHA, true, nil
+}
+
+// compareFileLimit is the most files GitHub's comparison lists. A list that
+// reaches it can be cut, and GitHub states no total, so it proves nothing
+// about completeness (component-submission-merge invariant 9).
+const compareFileLimit = 300
+
+// comparedFile is one changed path of a three-dot comparison. The pointers
+// keep a field GitHub left out apart from a zero or empty value.
+type comparedFile struct {
+	SHA              string  `json:"sha"`
+	Filename         string  `json:"filename"`
+	PreviousFilename string  `json:"previous_filename"`
+	Status           string  `json:"status"`
+	Additions        *int    `json:"additions"`
+	Deletions        *int    `json:"deletions"`
+	Changes          *int    `json:"changes"`
+	Patch            *string `json:"patch"`
+}
+
+// headTreeEntry is one path of a commit's tree: the file mode and object that
+// GitHub's comparison does not state.
+type headTreeEntry struct {
+	Mode string
+	Type string
+	SHA  string
+}
+
+// IsCleanBaseRebase reports whether newHeadSHA changes exactly what oldHeadSHA
+// changes relative to baseBranch: the same paths, file contents, and file
+// modes (req-review-gates-evidence AC-4.4). It holds for a rebase onto the
+// base branch and for a merge of the base branch into the head. It is proof
+// about these two heads only.
+//
+// It reads the base branch once and pins both three-dot comparisons to that
+// commit, so a base that moves between the reads cannot mix two bases. The
+// comparison states no file mode, and it reports the same blob for a change
+// of mode alone. So every changed path, rename sources included, is also
+// read from the tree of each head, where mode, type, and object must match.
+//
+// The check fails closed. false with no error means that the heads differ or
+// that GitHub's answer cannot prove that they match, such as a file list at
+// compareFileLimit or a truncated tree. An error means that a read failed or
+// an input or answer is malformed. Neither one is proof.
+func IsCleanBaseRebase(ctx context.Context, repo, baseBranch, oldHeadSHA, newHeadSHA string) (bool, error) {
+	client, err := contextRESTClient(ctx)
+	if err != nil {
+		return false, err
+	}
+	return client.isCleanBaseRebase(ctx, repo, baseBranch, oldHeadSHA, newHeadSHA)
+}
+
+// contextRESTClient is the client of the credential WithCredential bound.
+func contextRESTClient(ctx context.Context) (*restClient, error) {
+	credential, ok := credentialFromContext(ctx)
+	if !ok {
+		return nil, PermissionError(errors.New("workspace forge token is required; add or replace it in workspace settings"))
+	}
+	return &restClient{http: defaultRESTHTTPClient, baseURL: strings.TrimRight(defaultRESTBaseURL, "/"), token: credential.Token, identity: credential.Identity}, nil
+}
+
+func validRepositorySlug(repo string) bool {
+	parts := strings.Split(repo, "/")
+	return len(parts) == 2 && parts[0] != "" && parts[1] != "" && !strings.ContainsAny(repo, "?#%\\ ")
+}
+
+func (c *restClient) isCleanBaseRebase(ctx context.Context, repo, baseBranch, oldHeadSHA, newHeadSHA string) (bool, error) {
+	if !validRepositorySlug(repo) {
+		return false, &Error{Category: ForgeRequest, Err: fmt.Errorf("compare rebase: invalid repository %q", repo)}
+	}
+	if !fullCommitID(oldHeadSHA) || !fullCommitID(newHeadSHA) || oldHeadSHA == newHeadSHA {
+		return false, &Error{Category: ForgeRequest, Err: errors.New("compare rebase: two distinct full commit IDs are required")}
+	}
+	basePath, err := branchRefPath(baseBranch)
+	if err != nil {
+		return false, err
+	}
+	baseSHA, found, err := c.readBranchRef(ctx, repo, basePath)
+	if err != nil {
+		return false, fmt.Errorf("compare rebase: read base branch %s: %w", baseBranch, err)
+	}
+	if !found {
+		return false, StatusError(http.StatusNotFound, fmt.Errorf("compare rebase on %s: base branch %s does not exist", repo, baseBranch))
+	}
+	oldFiles, oldComplete, err := c.readComparedFiles(ctx, repo, baseSHA, oldHeadSHA)
+	if err != nil {
+		return false, err
+	}
+	newFiles, newComplete, err := c.readComparedFiles(ctx, repo, baseSHA, newHeadSHA)
+	if err != nil {
+		return false, err
+	}
+	if !oldComplete || !newComplete || len(oldFiles) != len(newFiles) {
+		return false, nil
+	}
+	for name, before := range oldFiles {
+		after, ok := newFiles[name]
+		if !ok || !sameComparedFile(before, after) {
+			return false, nil
+		}
+	}
+	oldTree, oldWhole, err := c.readHeadTree(ctx, repo, oldHeadSHA)
+	if err != nil {
+		return false, err
+	}
+	newTree, newWhole, err := c.readHeadTree(ctx, repo, newHeadSHA)
+	if err != nil {
+		return false, err
+	}
+	// A truncated tree cannot tell a deleted path from one it left out.
+	if !oldWhole || !newWhole {
+		return false, nil
+	}
+	for name, file := range newFiles {
+		before, inOld := oldTree[name]
+		after, inNew := newTree[name]
+		if file.Status == "removed" {
+			if inOld || inNew {
+				return false, nil
+			}
+		} else if !inOld || !inNew || before != after || after.SHA != file.SHA {
+			// The object is compared even when both patches match: equal
+			// patches can stand on different file contents.
+			return false, nil
+		}
+		if file.PreviousFilename == "" {
+			continue
+		}
+		// A rename removes its source and a copy keeps it. Either way, both
+		// heads must hold the same entry, or both must hold none.
+		sourceBefore, sourceInOld := oldTree[file.PreviousFilename]
+		sourceAfter, sourceInNew := newTree[file.PreviousFilename]
+		if sourceInOld != sourceInNew || sourceBefore != sourceAfter {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// sameComparedFile compares every field that GitHub states for a changed
+// path, byte for byte. An unknown status is never proof. The blob must be
+// named and equal, which also covers a binary or oversized file whose patch
+// GitHub leaves out, and a patch that only one side carries is a difference.
+func sameComparedFile(a, b comparedFile) bool {
+	switch a.Status {
+	case "added", "removed", "modified", "renamed", "copied", "changed":
+	default:
+		return false
+	}
+	if a.Status != b.Status || a.PreviousFilename != b.PreviousFilename ||
+		*a.Additions != *b.Additions || *a.Deletions != *b.Deletions || *a.Changes != *b.Changes {
+		return false
+	}
+	if (a.Patch == nil) != (b.Patch == nil) || (a.Patch != nil && *a.Patch != *b.Patch) {
+		return false
+	}
+	return a.SHA != "" && a.SHA == b.SHA
+}
+
+// readComparedFiles reads the changed files of base...head by name. complete
+// is false when the list reaches compareFileLimit. An answer for another
+// base, without a file list, with a repeated or unsafe path, or with a count
+// left out is an error.
+func (c *restClient) readComparedFiles(ctx context.Context, repo, baseSHA, headSHA string) (files map[string]comparedFile, complete bool, err error) {
+	raw, _, _, err := c.request(ctx, http.MethodGet, "/repos/"+repo+"/compare/"+baseSHA+"..."+headSHA+"?per_page=1&page=1", "application/vnd.github+json", nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("compare head %s: %w", headSHA, err)
+	}
+	var comparison struct {
+		BaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"base_commit"`
+		MergeBaseCommit struct {
+			SHA string `json:"sha"`
+		} `json:"merge_base_commit"`
+		Files *[]comparedFile `json:"files"`
+	}
+	if json.Unmarshal(raw, &comparison) != nil || comparison.Files == nil || comparison.BaseCommit.SHA != baseSHA || comparison.MergeBaseCommit.SHA == "" {
+		return nil, false, fmt.Errorf("compare head %s: %w", headSHA, forgeResponseError("missing or malformed comparison"))
+	}
+	if len(*comparison.Files) >= compareFileLimit {
+		return nil, false, nil
+	}
+	files = make(map[string]comparedFile, len(*comparison.Files))
+	for _, file := range *comparison.Files {
+		_, repeated := files[file.Filename]
+		if repeated || !repositoryPath(file.Filename) || (file.PreviousFilename != "" && !repositoryPath(file.PreviousFilename)) ||
+			(file.Status == "renamed" && file.PreviousFilename == "") || file.Additions == nil || file.Deletions == nil || file.Changes == nil {
+			return nil, false, fmt.Errorf("compare head %s: %w", headSHA, forgeResponseError("malformed or repeated changed file"))
+		}
+		files[file.Filename] = file
+	}
+	return files, true, nil
+}
+
+// repositoryPath reports whether name is a clean repository-relative path.
+func repositoryPath(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, "/") && !strings.HasPrefix(name, "../") &&
+		!strings.Contains(name, "\x00") && path.Clean(name) == name
+}
+
+// readHeadTree reads every path of a commit's tree. complete is false when
+// GitHub truncated the tree.
+func (c *restClient) readHeadTree(ctx context.Context, repo, headSHA string) (entries map[string]headTreeEntry, complete bool, err error) {
+	raw, _, _, err := c.request(ctx, http.MethodGet, "/repos/"+repo+"/git/commits/"+headSHA, "application/vnd.github+json", nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("read commit %s: %w", headSHA, err)
+	}
+	var commit struct {
+		SHA  string `json:"sha"`
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if json.Unmarshal(raw, &commit) != nil || commit.SHA != headSHA || !fullCommitID(commit.Tree.SHA) {
+		return nil, false, fmt.Errorf("read commit %s: %w", headSHA, forgeResponseError("missing or malformed commit tree"))
+	}
+	raw, _, _, err = c.request(ctx, http.MethodGet, "/repos/"+repo+"/git/trees/"+commit.Tree.SHA+"?recursive=1", "application/vnd.github+json", nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("read tree of %s: %w", headSHA, err)
+	}
+	var tree struct {
+		SHA       string `json:"sha"`
+		Truncated *bool  `json:"truncated"`
+		Entries   *[]struct {
+			Path string `json:"path"`
+			Mode string `json:"mode"`
+			Type string `json:"type"`
+			SHA  string `json:"sha"`
+		} `json:"tree"`
+	}
+	if json.Unmarshal(raw, &tree) != nil || tree.SHA != commit.Tree.SHA || tree.Truncated == nil || tree.Entries == nil {
+		return nil, false, fmt.Errorf("read tree of %s: %w", headSHA, forgeResponseError("missing or malformed tree"))
+	}
+	if *tree.Truncated {
+		return nil, false, nil
+	}
+	entries = make(map[string]headTreeEntry, len(*tree.Entries))
+	for _, entry := range *tree.Entries {
+		if _, repeated := entries[entry.Path]; repeated || entry.Path == "" || entry.Mode == "" || entry.Type == "" || entry.SHA == "" {
+			return nil, false, fmt.Errorf("read tree of %s: %w", headSHA, forgeResponseError("malformed or repeated tree entry"))
+		}
+		entries[entry.Path] = headTreeEntry{Mode: entry.Mode, Type: entry.Type, SHA: entry.SHA}
+	}
+	return entries, true, nil
+}
+
+// UpdatePullRequestBranch asks GitHub to merge the base branch into a pull
+// request's head branch. expectedHeadSHA pins the request, so GitHub refuses
+// it when the head moved since it was read (req-review-gates-evidence
+// AC-4.5). GitHub answers 202 and updates the branch later: a nil error means
+// that GitHub accepted the request, not that the head moved.
+func UpdatePullRequestBranch(ctx context.Context, repo string, number int, expectedHeadSHA string) error {
+	client, err := contextRESTClient(ctx)
+	if err != nil {
+		return err
+	}
+	return client.updatePullRequestBranch(ctx, repo, number, expectedHeadSHA)
+}
+
+func (c *restClient) updatePullRequestBranch(ctx context.Context, repo string, number int, expectedHeadSHA string) error {
+	if !validRepositorySlug(repo) || number <= 0 || !fullCommitID(expectedHeadSHA) {
+		return &Error{Category: ForgeRequest, Err: fmt.Errorf("update pull request branch %s#%d: a repository, a pull request number, and a full head commit ID are required", repo, number)}
+	}
+	_, _, status, err := c.request(ctx, http.MethodPut, fmt.Sprintf("/repos/%s/pulls/%d/update-branch", repo, number), "application/vnd.github+json", map[string]string{"expected_head_sha": expectedHeadSHA})
+	if err != nil {
+		return fmt.Errorf("update pull request branch %s#%d: %w", repo, number, err)
+	}
+	if status != http.StatusAccepted {
+		return fmt.Errorf("update pull request branch %s#%d: %w", repo, number, forgeResponseError("GitHub answered HTTP %d, not 202", status))
+	}
+	return nil
 }

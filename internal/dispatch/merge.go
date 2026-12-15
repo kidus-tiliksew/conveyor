@@ -6,13 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/monitor"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	"github.com/kidus-tiliksew/conveyor/internal/trigger/github"
@@ -325,7 +330,179 @@ func (d *Dispatcher) refreshDocumentationEvidence(ctx context.Context, cfg *conf
 	return &evidence, nil
 }
 
-func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, observed github.PullRequest, reason string, conflict bool) error {
+// cleanRebaseCarries decides whether observed's head needs no new review: it
+// replaces the approved head of a crate-branch task, carries exactly the same
+// change, and needs no person's approval (req-review-gates-evidence AC-4.4;
+// req-risk-based-review AC-5.9, AC-8.9). The caller has already recorded the
+// new head's path minimums, so the requirements read here are the ones that
+// hold at that head.
+//
+// The answer is about this one pair of heads and is never a task setting. A
+// failed read, like a failed proof, answers false, and the refresh then
+// reviews the head as usual. Only a cancelled context is an error.
+func (d *Dispatcher) cleanRebaseCarries(ctx context.Context, cfg *config.Config, task core.Task, observed github.PullRequest, rated refreshPathRead) (bool, error) {
+	// The approval must stand now. A stale approval has a refresh or a fix in
+	// progress, which decides its own head.
+	if task.State != core.TaskApproved || task.ApprovalStale || task.ApprovedHeadSHA == "" || observed.Mergeable != "MERGEABLE" {
+		return false, nil
+	}
+	// A merge gate that is on always requires one person (REQ-8).
+	if task.MergeApproval || d.IsCleanBaseRebase == nil {
+		return false, nil
+	}
+	denied := func(step string, err error) (bool, error) {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		log.Printf("[task %s] clean-rebase check of head %s: %s: %v", task.ID, observed.HeadSHA, step, err)
+		return false, nil
+	}
+	crate, err := d.targetsCrateBranch(ctx, task, observed)
+	if err != nil {
+		return denied("read crate branches", err)
+	}
+	repo, ok := cfg.Repo(task.Repo)
+	if !crate || !ok || repo.GitHub == "" {
+		return false, nil
+	}
+	if task.SetupContract.Risk.Enforcing() {
+		carries, err := d.enforcedReviewCarries(ctx, cfg, task, repo.GitHub, observed, rated)
+		if err != nil {
+			return denied("read risk requirements", err)
+		}
+		if !carries {
+			return false, nil
+		}
+	}
+	clean, err := d.IsCleanBaseRebase(ctx, repo.GitHub, task.BaseBranch, task.ApprovedHeadSHA, observed.HeadSHA)
+	if err != nil {
+		return denied("compare heads", err)
+	}
+	return clean, nil
+}
+
+// enforcedReviewCarries reports whether an enforcing task's requirements at
+// the new head are already met by the reviews of its approved head: no person
+// is required, the approving round holds enough agent reviews, and the risk
+// order that rated the task covers every changed path. It reads the required
+// count and not the remaining one, so approvals already recorded never stand
+// in for a requirement (req-risk-based-review REQ-8, AC-5.9, AC-8.6, AC-8.9).
+// The path rules behind that count must rest on complete reads at every tier
+// (headPathMinimumProven).
+func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Config, task core.Task, githubRepo string, observed github.PullRequest, rated refreshPathRead) (bool, error) {
+	// The path rules in effect are the latest rated head's, so that head must
+	// be the new one. A branch that returned to a head rated earlier is not.
+	ratings, err := d.Store.ListTaskRiskRatings(ctx, task.ID)
+	if err != nil {
+		return false, err
+	}
+	if ratedHead(ratings) != observed.HeadSHA {
+		return false, nil
+	}
+	atNew, err := d.EvaluatePolicyAtHead(ctx, task, observed.HeadSHA, "")
+	if err != nil {
+		return false, err
+	}
+	if atNew.Approvals.Status.Required != 0 || !atNew.Approvals.Status.Satisfied {
+		return false, nil
+	}
+	events, err := d.Store.ListCompactEvents(ctx, task.ID)
+	if err != nil {
+		return false, err
+	}
+	if approvingAgentReviewsAt(events, task.ApprovedHeadSHA) < atNew.RequiredAgentReviews {
+		return false, nil
+	}
+	paths := rated.paths
+	if !rated.read {
+		if paths, err = d.refreshChangedPaths(ctx, cfg, task, observed); err != nil {
+			return false, err
+		}
+	}
+	if !d.headPathMinimumProven(ctx, githubRepo, observed, ratings, paths) {
+		return false, nil
+	}
+	orders, err := d.Store.ListTaskRiskOrders(ctx, task.ID)
+	if err != nil {
+		return false, err
+	}
+	return completedHeadRatingCovers(orders, paths), nil
+}
+
+// completedHeadRatingCovers reports whether the task's latest completed head
+// risk order rated every one of paths (req-risk-based-review AC-5.9). It
+// compares the paths itself at every tier: riskpolicy.NeedsRiskOrder answers
+// no at high before it compares any path, because a high tier asks for no
+// order (AC-12.3), and that no is not proof of coverage. A task with no
+// completed head risk order has no coverage.
+func completedHeadRatingCovers(orders []core.RiskOrder, paths []string) bool {
+	covered := store.LatestCompletedHeadRiskPaths(orders)
+	if covered == nil {
+		return false
+	}
+	for _, path := range paths {
+		if !slices.Contains(*covered, path) {
+			return false
+		}
+	}
+	return true
+}
+
+// headPathMinimumProven reports whether the recorded path rating of observed's
+// head states what its complete evidence gives. A rating whose changed paths
+// or declaration could not be read is high with the rules it missed left out,
+// so a person that a missed rule requires does not show in it. Nothing in the
+// record says that a read failed, and a later attempt reuses the record. So
+// the minimum is calculated again here, from the complete paths and a new read
+// of the declaration at the observed base, and the record must match it in
+// tier, human approvals, and matched rules. A fallback never does: high from
+// complete evidence always names the declared rule that set it
+// (req-risk-based-review AC-3.5, AC-5.4, REQ-8; component-risk-review
+// invariant 7).
+func (d *Dispatcher) headPathMinimumProven(ctx context.Context, githubRepo string, observed github.PullRequest, ratings []core.RiskRating, paths []string) bool {
+	if d.DiscoverRiskDeclaration == nil || observed.BaseSHA == "" {
+		return false
+	}
+	minimum := riskpolicy.PathMinimums(riskpolicy.PathInput{
+		Declaration:  d.DiscoverRiskDeclaration(ctx, githubRepo, observed.BaseSHA),
+		ChangedPaths: paths, ChangedPathsComplete: true,
+	})
+	if len(minimum.Reasons) != 0 {
+		return false
+	}
+	key := core.PathRiskKey(observed.HeadSHA)
+	for _, rating := range ratings {
+		if rating.Key == key {
+			return rating.Tier == minimum.Tier && rating.HumanApprovals == minimum.HumanApprovals &&
+				slices.EqualFunc(rating.MatchedRules, minimum.Matches, func(a, b riskpolicy.RuleMatch) bool { return reflect.DeepEqual(a, b) })
+		}
+	}
+	return false
+}
+
+// targetsCrateBranch reports whether pr merges into the task's base branch and
+// that branch is the configured branch of an open or closed crate. A crate can
+// name any branch, so the name's form says nothing (req-crates AC-7.1;
+// component-crates invariant 41). A pull request that a person retargeted on
+// GitHub, or whose base is unknown, does not: what holds against the crate
+// branch says nothing about another base.
+func (d *Dispatcher) targetsCrateBranch(ctx context.Context, task core.Task, pr github.PullRequest) (bool, error) {
+	if task.BaseBranch == "" || pr.BaseRef != task.BaseBranch {
+		return false, nil
+	}
+	crates, ok := d.Store.(store.CrateStore)
+	if !ok {
+		return false, errors.New("the store cannot read crate branches")
+	}
+	return crates.IsCrateBranch(ctx, task.BaseBranch)
+}
+
+// beginRefreshLocked answers a head that replaced the approved one. It starts
+// refresh review or verification of the new head, or rebinds the approval to
+// it directly. rebound is true only when a proven clean rebase rebound the
+// approval: the task is then approved at observed's head, and the caller can
+// go on with it.
+func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, observed github.PullRequest, reason string, conflict bool) (rebound bool, err error) {
 	// A refresh rates the new head and stales the old approval, so the
 	// policy status of both heads is evaluated again (req-risk-based-review
 	// AC-10.1).
@@ -336,35 +513,38 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 		baseline = task.ReviewedHeadSHA
 	}
 	if baseline == "" || newHead == "" || baseline == newHead {
-		return fmt.Errorf("task %s requires distinct approved and current heads for refresh", task.ID)
+		return false, fmt.Errorf("task %s requires distinct approved and current heads for refresh", task.ID)
 	}
 	scope := d.refreshScope(task, conflict)
-	// A refresh already engaged for this exact head pair and scope must not be
-	// re-marked: every re-mark re-runs the recover transition, demoting a task
-	// whose refresh round may hold a claimed, deliberating seat — observed
-	// live as a once-per-poll demotion loop that no completed verdict could
-	// survive. The store repeats this guard atomically for concurrent observers;
-	// only a changed head pair or a rebound approval starts a new episode.
-	if task.ApprovalStale && task.RefreshBaselineSHA == baseline && task.RefreshHeadSHA == newHead && task.RefreshReviewScope == scope {
-		return nil
+	// A refresh already engaged for this exact head pair must not be
+	// re-marked, whatever its scope: a raised, exempted, or cleared scope
+	// differs from the frozen one. Every re-mark re-runs the recover
+	// transition, demoting a task whose refresh round may hold a claimed,
+	// deliberating seat — observed live as a once-per-poll demotion loop that
+	// no completed verdict could survive. The store repeats this guard
+	// atomically for concurrent observers; only a changed head pair or a
+	// rebound approval starts a new episode.
+	if task.ApprovalStale && task.RefreshBaselineSHA == baseline && task.RefreshHeadSHA == newHead {
+		return false, nil
 	}
 	cfg, err := d.currentConfig(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if task.SetupContract.HasFrozenPolicy() {
 		cfg = cfg.WithPolicy(task.SetupContract)
 	}
 	evidence, err := d.refreshDocumentationEvidence(ctx, cfg, task, observed)
 	if err != nil {
-		return err
+		return false, err
 	}
+	documentationHold := evidence != nil && evidence.Status != ""
 	if evidence != nil {
-		if evidence.Status != "" && scope == config.RefreshReviewNone {
+		if documentationHold && scope == config.RefreshReviewNone {
 			scope = config.RefreshReviewDelta
 		}
 		if err := d.Store.RecordDocumentationGateEvidence(ctx, *evidence); err != nil {
-			return err
+			return false, err
 		}
 	}
 	// The refresh head's path minimums are recorded before its approval is
@@ -372,28 +552,57 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 	// (req-risk-based-review AC-5.1).
 	rated, err := d.recordRefreshPathRisk(ctx, cfg, task, observed)
 	if err != nil {
-		return err
+		return false, err
+	}
+	carried := false
+	if !conflict && !documentationHold {
+		if carried, err = d.cleanRebaseCarries(ctx, cfg, task, observed, rated); err != nil {
+			return false, err
+		}
 	}
 	// A refresh that reviews the head creates its risk order, and cancels
 	// earlier heads' open risk orders, before its approval is marked stale
 	// and its round is dispatched. Creation replays by subject, so a retry
 	// after a later failure finds the same order (component-submission-merge
 	// invariant 69; req-risk-based-review AC-5.8, AC-5.11).
-	skipped := scope == config.RefreshReviewNone && !conflict && !task.SetupContract.VerifyStage
-	if !skipped {
-		if err = d.ensureRefreshHeadRiskOrder(ctx, cfg, task, observed, rated); err != nil {
-			return err
+	skipped := false
+	if carried {
+		// The stale record names the proof in its reason. A verified refresh
+		// rebinds the approval only with that record and the none scope.
+		scope, reason = config.RefreshReviewNone, store.RefreshReasonCleanRebase
+		if err = d.cancelEarlierHeadRiskOrders(ctx, cfg, task, observed); err != nil {
+			return false, err
+		}
+		if !task.SetupContract.VerifyStage {
+			// One store act rebinds the approval and records the evidence, so a
+			// failure leaves the old approval for the next read to try again.
+			if err = d.Store.SkipTaskRefresh(ctx, task.ID, newHead, store.RefreshReasonCleanRebase); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	} else {
+		if scope == config.RefreshReviewNone && task.SetupContract.VerifyStage {
+			// A legacy frozen none is a policy value and proves nothing about
+			// this head, so its verified refresh still gets a delta review.
+			scope = config.RefreshReviewDelta
+		}
+		skipped = scope == config.RefreshReviewNone && !conflict
+		if !skipped {
+			if err = d.ensureRefreshHeadRiskOrder(ctx, cfg, task, observed, rated); err != nil {
+				return false, err
+			}
 		}
 	}
 	created, err := d.Store.MarkTaskApprovalStale(ctx, task.ID, baseline, newHead, scope, reason)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !created {
-		return nil
+		return false, nil
 	}
 	if skipped {
-		return d.Store.SkipTaskRefresh(ctx, task.ID, newHead, "clean-update")
+		return false, d.Store.SkipTaskRefresh(ctx, task.ID, newHead, "clean-update")
 	}
 	command := core.TaskRefreshReview
 	if task.State != core.TaskApproved {
@@ -404,18 +613,18 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 		nextStage = core.StageVerify
 	}
 	if err := d.transition(ctx, task.ID, command, nextStage, ""); err != nil {
-		return err
+		return false, err
 	}
 	current, err := d.Store.GetTask(ctx, task.ID)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if current.NextStage == core.StageVerify {
 		// Readiness has just observed this head and holds the task lock, so
 		// the pre-dispatch base check is skipped here.
-		return d.dispatchSnapshot(ctx, current, false)
+		return false, d.dispatchSnapshot(ctx, current, false)
 	}
-	return d.createReviewRound(ctx, cfg, current, cfg.Routing.Stages[string(core.StageReview)])
+	return false, d.createReviewRound(ctx, cfg, current, cfg.Routing.Stages[string(core.StageReview)])
 }
 
 // ReadMergeReadiness resolves the gate-facing PR state with bounded backoff.
@@ -519,10 +728,13 @@ func (d *Dispatcher) readMergeReadinessLocked(ctx context.Context, task core.Tas
 		return result, err
 	}
 	if approved != "" && pr.HeadSHA != "" && approved != pr.HeadSHA {
-		if err = d.beginRefreshLocked(ctx, current, pr, "head-changed", false); err != nil {
-			return result, err
+		rebound, refreshErr := d.beginRefreshLocked(ctx, current, pr, "head-changed", false)
+		if refreshErr != nil {
+			return result, refreshErr
 		}
-		result.State = "STALE"
+		if !rebound {
+			result.State = "STALE"
+		}
 	}
 	return result, nil
 }
@@ -1055,19 +1267,8 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	// component-submission-merge invariant 64; component-risk-review
 	// invariant 22). A pull request GitHub already
 	// merged is reconciled above, not merged.
-	var final *core.TaskApproval
-	if act.operator == nil {
-		if err := d.riskMergeRefusal(ctx, current, true); err != nil {
-			return err
-		}
-	} else if final, err = d.riskOperatorMergeLocked(ctx, current, *act.operator, pr); err != nil {
-		// An approval recorded before the failure is a committed merge act
-		// (component-operator-notifications invariant 17). A pending result
-		// keeps its own Recorded flag.
-		var recorded *ApprovalRecordedError
-		if errors.As(err, &recorded) {
-			return &MergeAttemptRecordedError{Err: err}
-		}
+	final, err := d.riskMergeGuardLocked(ctx, current, act, pr)
+	if err != nil {
 		return err
 	}
 	// A queued or claimed conflict-fix order defers conflict clearing,
@@ -1122,13 +1323,40 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 		return err
 	}
 	if approvedHead != "" && pr.HeadSHA != "" && approvedHead != pr.HeadSHA {
-		if err = d.beginRefreshLocked(ctx, current, pr, "head-changed", false); err != nil {
+		rebound, refreshErr := d.beginRefreshLocked(ctx, current, pr, "head-changed", false)
+		if refreshErr != nil {
+			return refreshErr
+		}
+		if !rebound {
+			return ineligibleMerge(fmt.Errorf("approval is stale: reviewed head %s differs from current head %s; refresh review dispatched", approvedHead, pr.HeadSHA))
+		}
+		// The approval now stands at the head just read, so the merge goes on
+		// with the task as rebound. Every later guard, the policy status
+		// included, reads that head (req-risk-based-review AC-8.9).
+		if current, err = d.Store.GetTask(ctx, task.ID); err != nil {
 			return err
 		}
-		return ineligibleMerge(fmt.Errorf("approval is stale: reviewed head %s differs from current head %s; refresh review dispatched", approvedHead, pr.HeadSHA))
+		if current.State != core.TaskApproved || current.ApprovalStale || current.ApprovedHeadSHA != pr.HeadSHA {
+			return ineligibleMerge(fmt.Errorf("task %s is no longer approved at head %s", task.ID, pr.HeadSHA))
+		}
+		approvedHead = current.ApprovedHeadSHA
+		// A check status that the caller read belongs to the replaced head, so
+		// this head's own checks are read below (AC-1.4).
+		act.checkStatus = ""
+		// The requirements are read again at the rebound head. A person's
+		// final approval then names the head that lands, never the one it
+		// replaced (req-risk-based-review AC-8.6, AC-8.7).
+		if final, err = d.riskMergeGuardLocked(ctx, current, act, pr); err != nil {
+			return err
+		}
 	}
 	if pr.Mergeable != "MERGEABLE" {
 		return d.recordIneligibleMerge(ctx, current, "pull_request_not_mergeable", fmt.Errorf("pull request %s#%d is not mergeable (%s); update the branch or resolve required checks and retry", repo.GitHub, pr.Number, pr.Mergeable), author)
+	}
+	if pr.MergeableState == "behind" && current.State == core.TaskApproved && !current.ApprovalStale && approvedHead == pr.HeadSHA {
+		if updating, updateErr := d.updateBehindCrateBranchLocked(ctx, current, repo.GitHub, pr, author); updateErr != nil || updating {
+			return updateErr
+		}
 	}
 	requestPayload := map[string]any{"repository": repo.GitHub, "pull_request": pr.Number, "url": pr.URL}
 	addForgeAuthor(requestPayload, author)
@@ -1215,6 +1443,156 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	}
 	d.deleteMergedTaskBranch(ctx, current, repo.GitHub, confirmed)
 	return nil
+}
+
+// riskMergeGuardLocked applies an enforcing task's human approval
+// requirements to one merge act at the task's reviewed head. An automatic
+// merge is refused while any person is required. A person's merge returns the
+// approval that the confirmed merge will record, or nil when none is due.
+func (d *Dispatcher) riskMergeGuardLocked(ctx context.Context, task core.Task, act mergeAct, pr github.PullRequest) (*core.TaskApproval, error) {
+	if act.operator == nil {
+		return nil, d.riskMergeRefusal(ctx, task, true)
+	}
+	final, err := d.riskOperatorMergeLocked(ctx, task, *act.operator, pr)
+	if err == nil {
+		return final, nil
+	}
+	// An approval recorded before the failure is a committed merge act
+	// (component-operator-notifications invariant 17). A pending result keeps
+	// its own Recorded flag.
+	var recorded *ApprovalRecordedError
+	if errors.As(err, &recorded) {
+		return nil, &MergeAttemptRecordedError{Err: err}
+	}
+	return nil, err
+}
+
+// updateBehindCrateBranchLocked asks GitHub to update an approved pull request
+// that is strictly behind its crate branch, instead of sending the task back
+// to an implementer (req-review-gates-evidence AC-4.5). updating is false, with
+// no error, only when the pull request does not merge into the task's crate
+// branch, and the merge then goes on as for any other branch. Otherwise the act ends here with an error and
+// never reaches the merge request:
+//
+//   - ErrMergeReadinessPending when GitHub accepted the update, now or within
+//     the cooldown. GitHub updates the branch later, and the next read meets
+//     the new head.
+//   - a recorded merge.failed when the update failed. GitHub's refusal is
+//     definitive; any other failure is retried.
+func (d *Dispatcher) updateBehindCrateBranchLocked(ctx context.Context, task core.Task, githubRepo string, pr github.PullRequest, author core.ForgeAuthoringIdentity) (updating bool, err error) {
+	crate, err := d.targetsCrateBranch(ctx, task, pr)
+	if err != nil {
+		return false, fmt.Errorf("read crate branches for pull request %s#%d: %w", githubRepo, pr.Number, err)
+	}
+	if !crate {
+		return false, nil
+	}
+	pending := fmt.Errorf("pull request %s#%d is behind crate branch %s, and GitHub accepted a request to update it: %w", githubRepo, pr.Number, task.BaseBranch, ErrMergeReadinessPending)
+	key := branchUpdateKey{workspace: task.Workspace, taskID: task.ID, headSHA: pr.HeadSHA}
+	now := time.Now()
+	if d.Now != nil {
+		now = d.Now()
+	}
+	if !d.branchUpdates.reserve(key, now) {
+		return true, pending
+	}
+	updateErr := errors.New("the branch update is not configured")
+	if d.UpdatePullRequestBranch != nil {
+		updateErr = d.UpdatePullRequestBranch(ctx, githubRepo, pr.Number, pr.HeadSHA)
+	}
+	if updateErr == nil {
+		return true, pending
+	}
+	d.branchUpdates.release(key)
+	if ctx.Err() != nil {
+		return true, ctx.Err()
+	}
+	failure := store.Refuse(fmt.Errorf("GitHub did not update pull request %s#%d, which is behind crate branch %s. Update the branch and then retry the merge: %w", githubRepo, pr.Number, task.BaseBranch, updateErr))
+	if github.MergeRefused(updateErr) {
+		return true, d.recordIneligibleMerge(ctx, task, "branch_update_failed", failure, author)
+	}
+	return true, d.recordMergeFailureWithAuthor(ctx, task, "branch_update_failed", failure, author)
+}
+
+const (
+	// branchUpdateCooldownWindow is how long one accepted update of a head
+	// holds back a second request. GitHub normally moves the head within
+	// seconds, so a head that is still behind afterwards is asked for again.
+	branchUpdateCooldownWindow = 5 * time.Minute
+	// maxBranchUpdateCooldowns bounds the remembered heads.
+	maxBranchUpdateCooldowns = 1024
+)
+
+type branchUpdateKey struct{ workspace, taskID, headSHA string }
+
+// branchUpdateCooldown remembers when each task's head was last asked to
+// update. It lives in one process and only saves requests: the expected head
+// pins every request, so a second one from another process is harmless. The
+// zero value is ready to use.
+type branchUpdateCooldown struct {
+	mu    sync.Mutex
+	asked map[branchUpdateKey]time.Time
+}
+
+// reserve records a request at now and reports whether it can be sent. It
+// answers false while an earlier request for the same key is inside the
+// window. At the bound, expired entries go first and then the oldest one.
+func (c *branchUpdateCooldown) reserve(key branchUpdateKey, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if at, ok := c.asked[key]; ok && now.Sub(at) < branchUpdateCooldownWindow {
+		return false
+	}
+	if c.asked == nil {
+		c.asked = map[branchUpdateKey]time.Time{}
+	}
+	delete(c.asked, key)
+	if len(c.asked) >= maxBranchUpdateCooldowns {
+		maps.DeleteFunc(c.asked, func(_ branchUpdateKey, at time.Time) bool { return now.Sub(at) >= branchUpdateCooldownWindow })
+	}
+	for len(c.asked) >= maxBranchUpdateCooldowns {
+		var oldest branchUpdateKey
+		first := true
+		for candidate, at := range c.asked {
+			if first || at.Before(c.asked[oldest]) {
+				oldest, first = candidate, false
+			}
+		}
+		delete(c.asked, oldest)
+	}
+	c.asked[key] = now
+	return true
+}
+
+// release forgets a request that GitHub did not accept.
+func (c *branchUpdateCooldown) release(key branchUpdateKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.asked, key)
+}
+
+// MergeVerifiedRefresh goes on with a task whose verification rebound its
+// approval to a clean rebase. That approval came from no verdict, so nothing
+// else evaluates the policy status or merges the task at that moment
+// (req-risk-based-review AC-8.9). Any other task is left alone. The sealed
+// result stands whatever happens here: a failure is recorded on the task or
+// logged, and the readiness sweep tries again.
+func (d *Dispatcher) MergeVerifiedRefresh(ctx context.Context, taskID string) {
+	task, err := d.Store.GetTask(ctx, taskID)
+	if err != nil {
+		log.Printf("[task %s] read task after verification: %v", taskID, err)
+		return
+	}
+	if task.State != core.TaskApproved {
+		return
+	}
+	d.syncReviewPolicyStatusAfter(ctx, task, false)
+	if task.MergeApproval {
+		return
+	}
+	if err := d.MergeApprovedTaskAutomatically(ctx, task); err != nil {
+		log.Printf("[task %s] automatic merge after verification: %v", taskID, err)
+	}
 }
 
 // readUncertainMerge reads the pull request once after a merge request failed
