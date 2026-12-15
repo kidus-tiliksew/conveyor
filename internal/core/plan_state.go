@@ -89,6 +89,9 @@ type IntakePlan struct {
 	Content    string
 	BaseCommit string
 	Approved   bool
+	// ReviewSeats is the plan's optional review seat count. Nil plans no
+	// count (req-task-plan-state AC-2.7; req-review-gates-evidence REQ-2).
+	ReviewSeats *int
 }
 
 // IntakePlanVersion is the plan version an intake plan becomes.
@@ -97,6 +100,11 @@ const IntakePlanVersion = 1
 // IntakePlanApprovalReasonCode is the reason code of the approve intervention
 // recorded for a plan its filer approved at intake.
 const IntakePlanApprovalReasonCode = "intake-plan-approved"
+
+// CratePlanApprovalReasonCode is the reason code of the approve intervention
+// that a batch plan approval of a crate records on each member
+// (req-task-plan-state AC-3.6).
+const CratePlanApprovalReasonCode = "crate-plans-approved"
 
 var fullCommitPattern = regexp.MustCompile(`^[0-9a-f]{40}$`)
 

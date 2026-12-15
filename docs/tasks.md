@@ -18,8 +18,9 @@ Every creation route funnels into one intake path, so a task made from the
 dashboard, the CLI, an agent's `create_task` call, the monitor, or a
 staleness follow-up all behaves identically:
 context is validated, the workspace pipeline policy is frozen onto the task,
-the plan state and merge gate are resolved, the title is generated, and triage
-is enqueued.
+the plan state and merge gate are resolved, the title is set, and triage is
+enqueued. A `title` in the request becomes the title. Without one, the server
+generates a title from the body.
 
 The routes:
 

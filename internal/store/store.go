@@ -287,6 +287,14 @@ type TaskStore interface {
 	GetLatestSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error)
 	GetApprovedSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error)
 	ApproveSpecVersion(ctx context.Context, taskID string, version int) error
+	// ApproveCratePlanCommand approves the plan of one task as a member of a
+	// crate, in one transaction under the task's operation lock. It reads
+	// membership, the plan state, the gate, and the latest plan version again
+	// there, and writes nothing for a task that no longer qualifies
+	// (req-task-plan-state AC-3.6). Under enforce it refuses with
+	// *PlanRiskRatingOpenError while the version's risk order is open
+	// (req-risk-based-review AC-4.8).
+	ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, request CratePlanApprovalRequest) (CratePlanApprovalResult, error)
 	ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error)
 	ValidateTaskDependencies(ctx context.Context, dependencyIDs []string) error
 	ListBlockingTaskIDs(ctx context.Context, taskID string) ([]string, error)

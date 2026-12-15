@@ -199,9 +199,9 @@ func recordIntakePlanStateTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task
 	}
 	spec := store.IntakePlanSpecVersion(task)
 	if _, err := tx.Exec(ctx, `INSERT INTO task_specs (task_id,version,content,acceptance_count,acceptance,decomposition,approved,created_at,approved_at,agent,model,review_seats,origin,base_commit)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'','',NULL,$10,$11)`,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'','',$10,$11,$12)`,
 		spec.TaskID, spec.Version, spec.Content, spec.AcceptanceCount, spec.Acceptance, spec.Decomposition,
-		spec.Approved, timestamp(spec.CreatedAt), nullableTimestamp(spec.ApprovedAt), string(spec.Origin), spec.BaseCommit); err != nil {
+		spec.Approved, timestamp(spec.CreatedAt), nullableTimestamp(spec.ApprovedAt), spec.ReviewSeats, string(spec.Origin), spec.BaseCommit); err != nil {
 		return err
 	}
 	if err := insertEvent(ctx, q, store.IntakePlanVersionCreatedEvent(spec)); err != nil {

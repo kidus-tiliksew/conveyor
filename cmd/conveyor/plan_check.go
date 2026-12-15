@@ -395,6 +395,11 @@ func (c *planChecker) checkTask(item PlanItem) {
 	if item.Task.Crate != nil && *item.Task.Crate == "" {
 		c.fail(item.ID, planRuleCrate, "crate must name one crate ID. Remove the field to create the task in no crate")
 	}
+	if item.Task.Title != nil {
+		if _, err := core.NormalizeTaskTitle(*item.Task.Title); err != nil {
+			c.fail(item.ID, planRuleTitle, "%v", err)
+		}
+	}
 	c.checkTaskBranch(item)
 	c.checkTaskPlan(item)
 }
@@ -437,6 +442,9 @@ const (
 	planRuleConsolidation = "req-crates AC-7.8"
 )
 
+// planRuleTitle labels the explicit title rules of a task item (DEC-176).
+const planRuleTitle = "req-intake-and-triage AC-1.3"
+
 // planRuleCrate labels the task item crate rules (component-crates
 // invariant 16).
 const planRuleCrate = "req-crates AC-6.4"
@@ -447,6 +455,7 @@ const (
 	planRulePlanContent    = "req-task-plan-state AC-2.2"
 	planRulePlanBaseCommit = "req-task-plan-state AC-2.5"
 	planRulePlanState      = "req-task-plan-state AC-2.6"
+	planRulePlanSeats      = "req-task-plan-state AC-2.7"
 )
 
 // checkOrphanPlans fails each plan file with no tasks/<name>.md beside it: a
@@ -491,6 +500,15 @@ func (c *planChecker) checkTaskPlan(item PlanItem) {
 			c.fail(item.ID, planRulePlanBaseCommit, "plan_base_commit must be a full commit ID of 40 lowercase hexadecimal characters, not %q", *task.PlanBaseCommit)
 		}
 	}
+	// The server compares the count with the task's minimum, which the draft
+	// does not know.
+	if task.PlanReviewSeats != nil {
+		if !task.HasPlan {
+			c.fail(item.ID, planRulePlanSeats, "plan_review_seats applies only with a plan file %s/%s%s", PlanLayerTasks, item.Name, planPlanSuffix)
+		} else if *task.PlanReviewSeats < 1 || *task.PlanReviewSeats > store.MaxReviewSeatCount {
+			c.fail(item.ID, planRulePlanSeats, "plan_review_seats must be an integer from 1 to %d, not %d", store.MaxReviewSeatCount, *task.PlanReviewSeats)
+		}
+	}
 }
 
 // planCitationText is every pushed field of an item that can cite another
@@ -501,6 +519,9 @@ func planCitationText(item PlanItem) string {
 		return strings.Join([]string{item.Decision.Statement, item.Decision.Context, item.Decision.AlternativesRejected}, "\n")
 	case PlanKindTask:
 		parts := append([]string{item.Content, item.Task.Plan}, item.Task.DependsOn...)
+		if item.Task.Title != nil {
+			parts = append(parts, *item.Task.Title)
+		}
 		parts = append(parts, item.Task.RequirementIDs...)
 		parts = append(parts, item.Task.SystemDesignIDs...)
 		return strings.Join(parts, "\n")

@@ -99,8 +99,9 @@ cites:
 
 - File via MCP `create_task`: `body`, `repo`, `idempotency_key`
   (required — kebab slug + date, e.g. `phase8-3-plan-stage-20260807`),
-  optional `depends_on: [task-ids]`, `plan_state`, `plan`,
-  `plan_base_commit`, `merge_approval`, `crate_id`. An omitted `plan_state` or
+  optional `title`, `depends_on: [task-ids]`, `plan_state`, `plan`,
+  `plan_base_commit`, `plan_review_seats`, `merge_approval`, `crate_id`. An
+  omitted `plan_state` or
   `merge_approval` takes the workspace default. A task carries no hold or
   other reservation (DEC-125); never send `hold`.
 - `crate_id` names an open crate of the workspace. The task joins that crate
@@ -160,7 +161,29 @@ cites:
   person's approval gets a risk order. A plan filed as approved gets none.
   The risk policy never changes a task's plan state: `plan_state` and the
   plan decide it, as below (`req-risk-based-review` REQ-4, AC-4.7).
-- The title is generated from the body; don't write one.
+- `title` is optional. Omit it, and Conveyor generates a title from the body.
+  - Send a title when you file a batch or when the operator gives one. Conveyor
+    then calls no model for that task, so the batch files faster.
+  - Write one line of at most 200 bytes. Conveyor trims and redacts the title.
+    It refuses an empty title, a title with a line break, and a longer title
+    with `invalid_title`, and records nothing (`req-intake-and-triage` AC-1.3).
+  - Send the same title on each retry with the same `idempotency_key`. Omit it
+    on each retry when the first call omitted it. Conveyor refuses any other
+    retry as different input.
+  - In a planning draft, write `title: <title>` in the front matter of the task
+    item. Conveyor never reads a heading in the body as a title (DEC-176).
+- `plan_review_seats` states how many review seats the plan asks for. Its alias
+  is `review_seats`.
+  - Send it only with a `plan`. Send only one of the two names.
+  - Conveyor refuses a count below the task's minimum with
+    `review_seats_below_minimum`, and records nothing.
+  - The count raises the number of review seats after a person approves the plan
+    (`req-task-plan-state` AC-2.7; `req-review-gates-evidence` REQ-2).
+  - In a planning draft, write `plan_review_seats: <count>` in the front matter
+    of a task item that has a plan file.
+- A person can approve every waiting plan of a crate in one act with
+  `conveyor crate approve-plans <crate-id>`. The act needs `operate_gates`. No
+  MCP tool does it (`req-task-plan-state` AC-3.6).
 - When tasks are filed out of order, use the human-only MCP
   `add_task_dependency` tool with `task_id`, `depends_on_task_id`, an audit
   `reason`, and a stable `request_id`. It applies the same open-task and
@@ -227,9 +250,8 @@ Structure that has survived contact with the agents:
 
 1. Open directly with one paragraph: what was observed or decided, with
    evidence (task/PR/review references) — the why. Do not open with a `#` or
-   `##` summary heading: the title is generated from the body (see Mechanics),
-   so a leading summary heading renders as a duplicate beneath the title in
-   the task view.
+   `##` summary heading. The task view shows the title above the body (see
+   Mechanics), so a summary heading at the start repeats the title.
 2. Numbered contract items, most important first. Each: the defect or
    goal, `file.go:line` anchors, a concrete failure scenario or behavior
    spec, and the fix **shape** (constrain the approach only where it

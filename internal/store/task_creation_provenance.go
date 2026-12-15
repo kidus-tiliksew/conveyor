@@ -56,6 +56,10 @@ type TaskCreatedEvent struct {
 	// Redactions counts what redaction removed from this task's title by
 	// class and never by value (req-security-boundaries AC-3.1).
 	Redactions *core.RedactionStats `json:"redactions,omitempty"`
+	// ExplicitTitle is true when the creation request supplied the title. It
+	// holds no title text. An older payload carries no value, which reads as
+	// a generated title (req-intake-and-triage AC-1.3, AC-2.2).
+	ExplicitTitle bool `json:"explicit_title,omitempty"`
 }
 
 type taskCreatedReference struct {
@@ -96,6 +100,7 @@ func TaskCreatedPayload(ctx context.Context, task core.Task) json.RawMessage {
 	if stats, ok := ctx.Value(taskTitleRedactionsKey{}).(core.RedactionStats); ok {
 		payload.Redactions = &stats
 	}
+	payload.ExplicitTitle, _ = ctx.Value(explicitTaskTitleKey{}).(bool)
 	return core.JSONPayload(payload)
 }
 

@@ -2001,29 +2001,7 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 			return err
 		}
 		if specGate {
-			var children []core.Task
-			if spec.LegacyGate {
-				children, err = d.Store.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
-			} else {
-				err = d.Store.ApproveSpecVersion(ctx, task.ID, spec.Version)
-			}
-			if err != nil {
-				return err
-			}
-			*committed = true
-			if err = d.queueApprovedIssue(ctx, task, spec); err != nil {
-				return err
-			}
-			// The approval recorded planning completed with the version; the
-			// command's move covers a legacy materializing approval and is a
-			// no-op otherwise (component-task-lifecycle invariant 54).
-			if err = d.transitionPlan(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}); err != nil {
-				return err
-			}
-			for _, child := range children {
-				d.Enqueue(ctx, child.ID)
-			}
-			return nil
+			return d.approvePlanAtGate(ctx, task, spec, committed)
 		}
 		return d.withTaskSideEffectLock(ctx, task.ID, func(lockedCtx context.Context) error {
 			current, err := d.Store.GetTask(lockedCtx, task.ID)
@@ -2112,6 +2090,36 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 		return d.transition(ctx, task.ID, core.TaskInterventionRedirect, target, "")
 	case core.InterventionPull:
 		return nil
+	}
+	return nil
+}
+
+// approvePlanAtGate approves spec, the version waiting at the task's
+// plan_approval gate, and leaves the gate for implementation. It reaches no
+// other gate.
+func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec core.SpecVersion, committed *bool) error {
+	var children []core.Task
+	var err error
+	if spec.LegacyGate {
+		children, err = d.Store.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
+	} else {
+		err = d.Store.ApproveSpecVersion(ctx, task.ID, spec.Version)
+	}
+	if err != nil {
+		return err
+	}
+	*committed = true
+	if err = d.queueApprovedIssue(ctx, task, spec); err != nil {
+		return err
+	}
+	// The approval recorded planning completed with the version; the
+	// command's move covers a legacy materializing approval and is a
+	// no-op otherwise (component-task-lifecycle invariant 54).
+	if err = d.transitionPlan(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}); err != nil {
+		return err
+	}
+	for _, child := range children {
+		d.Enqueue(ctx, child.ID)
 	}
 	return nil
 }

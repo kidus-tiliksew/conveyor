@@ -222,7 +222,7 @@ func TestCrateCommandsReportRouteRefusals(t *testing.T) {
 }
 
 // TestCrateCommandIsRegistered: the root command has the crate group with
-// its eight commands.
+// its nine commands.
 func TestCrateCommandIsRegistered(t *testing.T) {
 	root := newRootCmd()
 	command, _, err := root.Find([]string{"crate"})
@@ -233,8 +233,65 @@ func TestCrateCommandIsRegistered(t *testing.T) {
 	for _, sub := range command.Commands() {
 		names = append(names, sub.Name())
 	}
-	want := []string{"add", "close", "create", "edit", "list", "remove", "reopen", "show"}
+	want := []string{"add", "approve-plans", "close", "create", "edit", "list", "remove", "reopen", "show"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("crate commands = %v, want %v", names, want)
+	}
+}
+
+// TestCrateApprovePlans: approve-plans posts the reason to its route and
+// prints the approved tasks and the skip count. After a failure it still
+// prints the approvals that committed, names the failed task and the risk
+// order, and returns an error, with --json too (req-task-plan-state AC-3.6;
+// req-risk-based-review AC-4.8).
+func TestCrateApprovePlans(t *testing.T) {
+	const route = "/v1/crates/crate-1/approve-plans"
+	s := newCrateTestServer(t)
+	s.reply = `{"approved_task_ids":["261215-aaaaaa","261215-bbbbbb"],"skipped_count":3}`
+	out, err := s.run(t, "approve-plans", "crate-1", "--reason", "Reviewed together.")
+	call := s.only(t)
+	if err != nil || call.method != http.MethodPost || call.path != route || call.body["reason"] != "Reviewed together." {
+		t.Fatalf("err=%v call=%+v", err, call)
+	}
+	if out != "Approved plans: 2\n  261215-aaaaaa\n  261215-bbbbbb\nSkipped tasks with no plan to approve: 3\n" {
+		t.Fatalf("out=%q", out)
+	}
+	if _, err = s.run(t, "approve-plans", "crate-1"); err != nil {
+		t.Fatal(err)
+	}
+	if call = s.only(t); len(call.body) != 0 {
+		t.Fatalf("a call without a reason sent %v", call.body)
+	}
+	if out, err = s.run(t, "approve-plans", "crate-1", "--json"); err != nil || strings.TrimSpace(out) != s.reply {
+		t.Fatalf("json out=%q err=%v", out, err)
+	}
+
+	s.status = http.StatusConflict
+	s.reply = `{"error":"plan_risk_rating_open","message":"The plan cannot be approved yet.","risk_work_order_id":"261215-bbbbbb-risk-1","plan_version":1,"task_id":"261215-bbbbbb","approved_task_ids":["261215-aaaaaa"],"skipped_count":1}`
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"approve-plans", "crate-1"}
+		want := "Approved plans: 1\n  261215-aaaaaa\nSkipped tasks with no plan to approve: 1\n"
+		if asJSON {
+			args, want = append(args, "--json"), s.reply+"\n"
+		}
+		out, err := s.run(t, args...)
+		if err == nil || out != want {
+			t.Fatalf("json=%t: out=%q err=%v", asJSON, out, err)
+		}
+		for _, part := range []string{"261215-bbbbbb", "plan_risk_rating_open", "261215-bbbbbb-risk-1"} {
+			if !strings.Contains(err.Error(), part) {
+				t.Fatalf("error %q does not name %s", err, part)
+			}
+		}
+	}
+	// A batch that failed before its first approval still states its counts.
+	s.reply = `{"error":"internal_error","message":"internal server error","task_id":"261215-aaaaaa","approved_task_ids":[],"skipped_count":0}`
+	if out, err := s.run(t, "approve-plans", "crate-1"); err == nil || !strings.HasPrefix(out, "Approved plans: 0\n") {
+		t.Fatalf("out=%q err=%v", out, err)
+	}
+	// A refusal of the whole request prints no counts.
+	s.status, s.reply = http.StatusNotFound, `{"error":"crate_not_found","crate_id":"crate-1","message":"crate crate-1 was not found"}`
+	if out, err := s.run(t, "approve-plans", "crate-1"); err == nil || out != "" || !strings.Contains(err.Error(), "crate_not_found") {
+		t.Fatalf("out=%q err=%v", out, err)
 	}
 }

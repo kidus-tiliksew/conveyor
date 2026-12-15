@@ -321,6 +321,26 @@ branch. The `conveyor-file-tasks` skill describes how to file one.
   crate open. Later tasks can still target the crate's branch. Report the merge
   and leave the crate open until a person closes it (req-crates AC-8.1).
 
+### Plan approvals for a crate
+
+`conveyor crate approve-plans <crate-id> [--reason <reason>]` approves every
+plan of the crate that waits for approval (req-task-plan-state AC-3.6). It needs
+the operator's own user credential with `operate_gates`.
+
+- Use it only when the operator approved every waiting plan of the crate, or
+  when every one is a routine decision under
+  [Decisions within delegated scope](#decisions-within-delegated-scope). Read
+  each plan first. Otherwise approve each task alone.
+- It approves a plan at the plan approval gate. It also approves a plan that
+  waits before triage finishes. It skips every other task and never decides a
+  merge or a plan revision.
+- Conveyor approves one task at a time and stops at the first failure. The
+  approvals before the failure stay. The command prints the approved task IDs
+  and the skip count, then exits with an error.
+- Under the enforce risk mode, the failure `plan_risk_rating_open` names the
+  risk order that a plan waits for. Wait for that order. Then run the command
+  again. It skips the plans that it already approved.
+
 ### Risk orders
 
 A risk order rates one plan version or one head of a task. Conveyor creates

@@ -6,7 +6,9 @@ package main
 // open a listening port. Only push reaches the factory.
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"strings"
 	"text/tabwriter"
 
@@ -42,16 +44,9 @@ func planCheckCmd() *cobra.Command {
 			}
 			diagnostics = append(diagnostics, checked...)
 			out := cmd.OutOrStdout()
-			failures, warnings := 0, 0
-			for _, diagnostic := range diagnostics {
-				if diagnostic.Warning {
-					warnings++
-				} else {
-					failures++
-				}
-				if _, err := fmt.Fprintln(out, diagnostic.String()); err != nil {
-					return err
-				}
+			failures, warnings, err := printPlanDiagnostics(out, diagnostics)
+			if err != nil {
+				return err
 			}
 			if failures > 0 {
 				return fmt.Errorf("plan check: %d failure(s) in %d item(s)", failures, len(draft.Items))
@@ -63,23 +58,41 @@ func planCheckCmd() *cobra.Command {
 }
 
 func planApproveCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "approve <draft-dir> <item-id>@<digest>...",
+	var allTasks bool
+	command := &cobra.Command{
+		Use:   "approve <draft-dir> (<item-id>@<digest>... | --all-tasks)",
 		Short: "Record approval of draft items at their current digests, all or none",
 		Long: "Record approval of the named draft items at their current digests. The command records all named items or none.\n" +
+			"--all-tasks names no item. It runs the offline draft check first and then approves every task with an execution plan file at its current digest. One check failure records no approval.\n" +
 			"Push needs an approval only for a task with an execution plan file (tasks/<name>.plan.md). Push files that plan as approved.\n" +
 			"Requirements, decisions, System Design documents, and tasks without a plan file push without an approval.",
-		Args: cobra.MinimumNArgs(2),
+		Args: func(_ *cobra.Command, args []string) error {
+			switch {
+			case len(args) == 0:
+				return fmt.Errorf("plan approve: a draft directory is required")
+			case allTasks && len(args) > 1:
+				return fmt.Errorf("plan approve: --all-tasks takes no <item-id>@<digest> argument; no approval recorded")
+			case !allTasks && len(args) < 2:
+				return fmt.Errorf("plan approve: name at least one <item-id>@<digest>, or use --all-tasks")
+			}
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			draft, _, err := ReadPlanDraft(cmd.Context(), args[0])
+			draft, diagnostics, err := ReadPlanDraft(cmd.Context(), args[0])
 			if err != nil {
 				return err
 			}
-			approvals, failures, err := approvePlanItems(draft, args[1:])
+			out := cmd.OutOrStdout()
+			pairs := args[1:]
+			if allTasks {
+				if pairs, err = checkedPlanTaskPairs(cmd.Context(), out, draft, diagnostics); err != nil {
+					return err
+				}
+			}
+			approvals, failures, err := approvePlanItems(draft, pairs)
 			if err != nil {
 				return fmt.Errorf("plan approve: no approval recorded: %w", err)
 			}
-			out := cmd.OutOrStdout()
 			if len(failures) > 0 {
 				for _, failure := range failures {
 					if _, err := fmt.Fprintln(out, failure.String()); err != nil {
@@ -96,6 +109,33 @@ func planApproveCmd() *cobra.Command {
 			return nil
 		},
 	}
+	command.Flags().BoolVar(&allTasks, "all-tasks", false, "approve every task that has an execution plan file, after the draft check passes")
+	return command
+}
+
+// checkedPlanTaskPairs runs the offline draft check and returns the pairs
+// --all-tasks approves. A check failure, or a draft with no task plan, is an
+// error, so the caller records nothing (req-local-planning AC-2.6).
+func checkedPlanTaskPairs(ctx context.Context, out io.Writer, draft *PlanDraft, diagnostics []PlanDiagnostic) ([]string, error) {
+	checked, err := CheckPlanDraft(ctx, draft)
+	if err != nil {
+		return nil, fmt.Errorf("plan approve: no approval recorded: %w", err)
+	}
+	failures, _, err := printPlanDiagnostics(out, append(diagnostics, checked...))
+	if err != nil {
+		return nil, fmt.Errorf("plan approve: no approval recorded: %w", err)
+	}
+	if failures > 0 {
+		return nil, fmt.Errorf("plan approve: the draft check found %d failure(s); no approval recorded", failures)
+	}
+	pairs, err := planTaskPlanPairs(draft)
+	if err != nil {
+		return nil, fmt.Errorf("plan approve: no approval recorded: %w", err)
+	}
+	if len(pairs) == 0 {
+		return nil, fmt.Errorf("plan approve: no task has an execution plan file (%s/<name>%s); no approval recorded", PlanLayerTasks, planPlanSuffix)
+	}
+	return pairs, nil
 }
 
 func planStatusCmd() *cobra.Command {

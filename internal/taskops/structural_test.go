@@ -33,7 +33,7 @@ func TestProductionLifecycleWritersEnterTaskOps(t *testing.T) {
 		"RetryReviewRoundCommand": true, "RecoverInterruptedReviewRoundCommand": true,
 		"ClaimWorkOrderCommand": true, "RedispatchWorkOrderCommand": true, "RecoverWorkOrderCommand": true, "UpdateWorkOrderCommand": true,
 		"RenewWorkerClaimCommand": true, "ReleaseWorkerClaimCommand": true,
-		"SetTaskAssigneeCommand": true,
+		"SetTaskAssigneeCommand": true, "ApproveCratePlanCommand": true,
 	}
 	fset := token.NewFileSet()
 	for _, rel := range []string{
@@ -85,7 +85,8 @@ func TestProductionLifecycleWritersEnterTaskOps(t *testing.T) {
 		}
 		hasAdmission := strings.HasPrefix(rel, filepath.Join("internal", "taskops")+string(filepath.Separator)) ||
 			strings.Contains(string(source), "taskops.ExecuteWorkOrder") ||
-			strings.Contains(string(source), "taskops.ExecuteSetupChange")
+			strings.Contains(string(source), "taskops.ExecuteSetupChange") ||
+			strings.Contains(string(source), "taskops.ExecutePlanApproval")
 		ast.Inspect(parsed, func(node ast.Node) bool {
 			call, isCall := node.(*ast.CallExpr)
 			if !isCall {

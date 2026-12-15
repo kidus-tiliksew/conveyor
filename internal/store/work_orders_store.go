@@ -2721,6 +2721,11 @@ func (m *memory) ApproveSpecVersion(ctx context.Context, taskID string, version 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.approveSpecVersionLocked(ctx, taskID, version)
+}
+
+// approveSpecVersionLocked approves the latest plan version under m.mu.
+func (m *memory) approveSpecVersionLocked(ctx context.Context, taskID string, version int) error {
 	versions := m.specs[taskID]
 	if len(versions) == 0 || versions[len(versions)-1].Version != version {
 		return fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)

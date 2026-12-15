@@ -146,6 +146,11 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	if err := validateIntakeBranch(&req); err != nil {
 		return taskCreateResult{}, err
 	}
+	explicitTitle, titleErr := req.title.normalize()
+	if titleErr != nil {
+		return taskCreateResult{}, titleErr
+	}
+	req.title.Value = explicitTitle
 	originalReq := req
 	// The lookup runs before every read of a live crate or branch, so a retry
 	// returns its original task whatever the crate holds now.
@@ -171,6 +176,9 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	var selectedSetup config.PolicyContract
 	if current != nil {
 		selectedSetup = current.FreezePolicy()
+	}
+	if err := checkIntakePlanReviewSeats(current, selectedSetup, intakePlan); err != nil {
+		return taskCreateResult{}, err
 	}
 	// No mode axis, no reservation, and no intake-time health gating:
 	// serviceability is advisory and orders queue openly (DEC-125(2), DEC-125(3);
@@ -228,29 +236,10 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 			Message: fmt.Sprintf("invalid depends_on: %v", err),
 		}
 	}
-	if s.GenerateTaskTitle == nil {
-		return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "task title generation is unavailable"}
-	}
-	generated, err := s.GenerateTaskTitle(ctx, core.Task{Source: req.Source, Body: req.Body, Repo: req.Repo, SetupContract: selectedSetup})
+	title, titleStats, err := s.intakeTaskTitle(ctx, req, selectedSetup)
 	if err != nil {
-		return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: fmt.Sprintf("generate task title: %v", err)}
+		return taskCreateResult{}, err
 	}
-	title := strings.TrimSpace(generated)
-	if title == "" || len(title) > 200 {
-		return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "generate task title: AI returned an invalid title"}
-	}
-	// A model can echo a secret from the body. Only the body is exempt from
-	// redaction, and a failed secret read refuses creation as a failed
-	// generation does. Placeholders can lengthen a title, so the bound applies
-	// again, after the whole title is redacted (req-security-boundaries REQ-3;
-	// DEC-8; component-task-lifecycle invariant 13).
-	title, titleStats, err := redact.Text(ctx, s.redactionSecrets(), title)
-	if err != nil {
-		logged, _ := redact.New(nil).Redact(err.Error())
-		log.Printf("task title redaction unavailable: %s", logged)
-		return taskCreateResult{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "task title redaction is unavailable"}
-	}
-	title = core.TruncateUTF8Bytes(title, 200)
 
 	id := core.NewTaskID()
 	task := core.Task{
@@ -288,6 +277,9 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	task.Context = intakeTaskContext(attached)
 	var createErr error
 	createCtx := store.WithTaskTitleRedactions(ctx, titleStats)
+	if explicitTitle != nil {
+		createCtx = store.WithExplicitTaskTitle(createCtx)
+	}
 	// The creating transaction checks the branch choice again under its crate
 	// locks, links a consolidation task, and records the choice as the
 	// request stated it (req-crates AC-7.8).
@@ -357,6 +349,33 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	return taskCreateResult{Task: task, Created: true}, nil
 }
 
+// intakeTaskTitle returns the redacted title a creation stores. An explicit
+// title is used as normalized and calls no title generator. An omitted title
+// is generated, and a missing generator, a failed generation, or an invalid
+// generated title refuses the creation (req-intake-and-triage AC-1.1, AC-1.3;
+// DEC-176; component-task-lifecycle invariant 13).
+func (s *Server) intakeTaskTitle(ctx context.Context, req createTaskReq, setup config.PolicyContract) (string, core.RedactionStats, error) {
+	title := ""
+	if req.title.Value != nil {
+		title = *req.title.Value
+	} else {
+		if s.GenerateTaskTitle == nil {
+			return "", core.RedactionStats{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "task title generation is unavailable"}
+		}
+		generated, err := s.GenerateTaskTitle(ctx, core.Task{Source: req.Source, Body: req.Body, Repo: req.Repo, SetupContract: setup})
+		if err != nil {
+			return "", core.RedactionStats{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: fmt.Sprintf("generate task title: %v", err)}
+		}
+		title = strings.TrimSpace(generated)
+		if title == "" || len(title) > core.MaxTaskTitleBytes {
+			return "", core.RedactionStats{}, &taskCreateError{Status: http.StatusServiceUnavailable, Message: "generate task title: AI returned an invalid title"}
+		}
+	}
+	// A title can hold a secret, also when a model echoed it from the body.
+	// Only the body is exempt from redaction.
+	return s.redactIntakeTitle(ctx, title)
+}
+
 // replayIntake returns the task an earlier request with the same key created.
 // found is false when the key is empty or names no task. A key that holds
 // another input is a conflict error.
@@ -373,6 +392,9 @@ func (s *Server) replayIntake(ctx context.Context, intakeKey string, original cr
 		return taskCreateResult{}, false, err
 	}
 	existing.Context = active
+	if original.title.Value, err = s.retryTitle(ctx, existing.Title, original.title.Value); err != nil {
+		return taskCreateResult{}, false, err
+	}
 	if !sameIntakeRequest(existing, original, intake, record) {
 		return taskCreateResult{}, false, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task", keyConflict: true}
 	}
@@ -442,6 +464,9 @@ type taskIntakeRecord struct {
 	// task.created, never from the task's current branch or the crate's
 	// current link (req-crates AC-7.8; req-task-branch-assignment AC-2.13).
 	Branch store.TaskIntakeBranch
+	// ExplicitTitle is whether the creation request supplied the title. A
+	// task recorded before explicit titles reads as false (DEC-176).
+	ExplicitTitle bool
 }
 
 // sameIntakeRequest decides whether a keyed retry repeats the original
@@ -470,6 +495,12 @@ func sameIntakeRequest(task core.Task, req createTaskReq, intake store.TaskConte
 		return false
 	}
 	if !sameIntakePlan(req, record) {
+		return false
+	}
+	// A request that states a title and one that states none are different
+	// input, whatever the stored title is (req-intake-and-triage AC-1.3,
+	// AC-2.2).
+	if record.ExplicitTitle != (req.title.Value != nil) || (record.ExplicitTitle && task.Title != *req.title.Value) {
 		return false
 	}
 	if record.CrateID != req.CrateID || record.Branch != req.branch.choice() {
@@ -521,7 +552,7 @@ func (s *Server) taskContextsForRetry(ctx context.Context, taskID, requestedBase
 		// An older payload carries no plan state; its spec_approval is the
 		// intake decision the plan state replaces (component-task-lifecycle
 		// invariant 22).
-		record := taskIntakeRecord{PlanState: created.PlanState, CrateID: created.CrateID, BaseBranch: created.BaseBranch,
+		record := taskIntakeRecord{PlanState: created.PlanState, CrateID: created.CrateID, BaseBranch: created.BaseBranch, ExplicitTitle: created.ExplicitTitle,
 			Branch: store.TaskIntakeBranch{Branch: created.IntakeBranch, Consolidation: created.Consolidation}}
 		if requestedBase != "" && record.BaseBranch == "" {
 			// Before task.created included the base, only a crate adoption

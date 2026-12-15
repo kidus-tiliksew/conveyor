@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -10,7 +11,9 @@ import (
 
 	"github.com/go-chi/chi/v5/middleware"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/dispatch"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
@@ -26,7 +29,18 @@ const (
 
 // intakePlanFieldNames are the intake plan fields of component-plan-state's
 // public surfaces, in the order a refusal names them.
-var intakePlanFieldNames = []string{"plan_state", "plan", "plan_base_commit", "plan_approved"}
+var intakePlanFieldNames = []string{"plan_state", "plan", "plan_base_commit", "plan_approved", planReviewSeatsField, reviewSeatsField}
+
+const (
+	// planReviewSeatsField names the plan's review seat count at intake, and
+	// reviewSeatsField is its alias (req-task-plan-state AC-2.7).
+	planReviewSeatsField = "plan_review_seats"
+	reviewSeatsField     = "review_seats"
+	// planReviewSeatsBelowMinimum answers a count below the task's frozen
+	// minimum, the code submit_plan answers (req-review-gates-evidence
+	// AC-2.8).
+	planReviewSeatsBelowMinimum = "review_seats_below_minimum"
+)
 
 // intakePlanInput carries the plan fields a request supplied. A field a JSON
 // body supplied with the wrong type, null included, is kept as a refusal so
@@ -36,12 +50,15 @@ type intakePlanInput struct {
 	Plan           *string
 	PlanBaseCommit *string
 	PlanApproved   *bool
-	typeErr        string
+	// ReviewSeats is the one count plan_review_seats and its alias
+	// review_seats state (req-task-plan-state AC-2.7).
+	ReviewSeats *int
+	typeErr     string
 }
 
 // supplied reports whether the request carried any intake plan field.
 func (p intakePlanInput) supplied() bool {
-	return p.PlanState != nil || p.Plan != nil || p.PlanBaseCommit != nil || p.PlanApproved != nil || p.typeErr != ""
+	return p.PlanState != nil || p.Plan != nil || p.PlanBaseCommit != nil || p.PlanApproved != nil || p.ReviewSeats != nil || p.typeErr != ""
 }
 
 // decodeIntakePlanFields reads the plan fields from a task request object.
@@ -87,7 +104,40 @@ func decodeIntakePlanFields(fields map[string]json.RawMessage) intakePlanInput {
 			input.PlanApproved = value
 		}
 	}
+	for _, name := range []string{planReviewSeatsField, reviewSeatsField} {
+		for field, raw := range fields {
+			if !strings.EqualFold(field, name) {
+				continue
+			}
+			value, err := submitReviewSeatsValue(raw)
+			if err != nil {
+				value = nil
+			}
+			input.addReviewSeats(name, value)
+		}
+	}
 	return input
+}
+
+// addReviewSeats reads one supplied seat field. value must be a json.Number,
+// so the literal is judged before any rounding. A value that is not an
+// integer in range and a value that disagrees with the other field are kept
+// as a refusal (req-task-plan-state AC-2.7).
+func (p *intakePlanInput) addReviewSeats(field string, value any) {
+	number, ok := value.(json.Number)
+	seats := 0
+	if ok {
+		seats, ok = exactReviewSeats(string(number))
+	}
+	if !ok {
+		p.recordTypeErr(fmt.Sprintf("%s must be an integer from 1 to %d", field, maxReviewSeats))
+		return
+	}
+	if p.ReviewSeats != nil && *p.ReviewSeats != seats {
+		p.recordTypeErr(fmt.Sprintf("%s %d disagrees with %s %d. Send only %s", planReviewSeatsField, *p.ReviewSeats, reviewSeatsField, seats, planReviewSeatsField))
+		return
+	}
+	p.ReviewSeats = &seats
 }
 
 func (p *intakePlanInput) recordTypeErr(message string) {
@@ -124,6 +174,9 @@ func validateIntakePlan(req createTaskReq) (store.PlanStateRequest, *core.Intake
 		if input.PlanApproved != nil {
 			return request, nil, planIntakeError("plan_approved requires plan")
 		}
+		if input.ReviewSeats != nil {
+			return request, nil, planIntakeError("%s requires plan", planReviewSeatsField)
+		}
 		if request.PlanState != nil && req.SpecApproval != nil && store.PlanStateFromSpecApproval(*req.SpecApproval) != *request.PlanState {
 			return request, nil, planIntakeError("spec_approval %t disagrees with plan_state %s; send only plan_state", *req.SpecApproval, *request.PlanState)
 		}
@@ -148,8 +201,41 @@ func validateIntakePlan(req createTaskReq) (store.PlanStateRequest, *core.Intake
 	if input.PlanApproved != nil {
 		plan.Approved = *input.PlanApproved
 	}
+	if input.ReviewSeats != nil {
+		seats := *input.ReviewSeats
+		plan.ReviewSeats = &seats
+	}
 	request.HasPlan, request.PlanApproved = true, plan.Approved
 	return request, plan, nil
+}
+
+// checkIntakePlanReviewSeats refuses a filed seat count below the minimum that
+// setup, the policy the task will freeze, gives the task. submit_plan applies
+// the same check. It runs after the idempotency lookup, so a later policy edit
+// never refuses a matching retry (req-task-plan-state AC-2.7;
+// req-review-gates-evidence AC-2.8).
+func checkIntakePlanReviewSeats(current *config.Config, setup config.PolicyContract, plan *core.IntakePlan) *taskCreateError {
+	if plan == nil {
+		return nil
+	}
+	err := dispatch.CheckPlanReviewSeats(current, core.Task{SetupContract: setup}, plan.ReviewSeats)
+	var below *dispatch.PlanReviewSeatsBelowMinimumError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &below):
+		return &taskCreateError{Status: http.StatusBadRequest, Code: planReviewSeatsBelowMinimum,
+			Message: fmt.Sprintf("%s %d is below the task's minimum review seat count %d", planReviewSeatsField, below.ReviewSeats, below.MinimumSeatCount)}
+	}
+	return planIntakeError("%v", err)
+}
+
+// sameSeatCount compares two optional seat counts by value.
+func sameSeatCount(a, b *int) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 // authorizeIntakePlanApproval judges plan_approved true after admission, from
@@ -213,5 +299,6 @@ func sameIntakePlan(req createTaskReq, intake taskIntakeRecord) bool {
 		baseCommit = *intake.PlanVersion.BaseCommit
 	}
 	return intake.PlanVersion.Content == plan.Content && baseCommit == plan.BaseCommit &&
+		sameSeatCount(intake.PlanVersion.ReviewSeats, plan.ReviewSeats) &&
 		intake.PlanState == store.ResolveIntakePlanState(resolved, "")
 }
