@@ -1430,7 +1430,7 @@ func (d *Dispatcher) updateBehindCrateBranchLocked(ctx context.Context, task cor
 	if !crate {
 		return false, nil
 	}
-	pending := fmt.Errorf("pull request %s#%d is behind crate branch %s, and GitHub is updating it: %w", githubRepo, pr.Number, task.BaseBranch, ErrMergeReadinessPending)
+	pending := fmt.Errorf("pull request %s#%d is behind crate branch %s, and GitHub accepted a request to update it: %w", githubRepo, pr.Number, task.BaseBranch, ErrMergeReadinessPending)
 	key := branchUpdateKey{workspace: task.Workspace, taskID: task.ID, headSHA: pr.HeadSHA}
 	now := time.Now()
 	if d.Now != nil {
@@ -1450,7 +1450,7 @@ func (d *Dispatcher) updateBehindCrateBranchLocked(ctx context.Context, task cor
 	if ctx.Err() != nil {
 		return true, ctx.Err()
 	}
-	failure := store.Refuse(fmt.Errorf("GitHub did not update pull request %s#%d, which is behind crate branch %s; update the branch and retry: %w", githubRepo, pr.Number, task.BaseBranch, updateErr))
+	failure := store.Refuse(fmt.Errorf("GitHub did not update pull request %s#%d, which is behind crate branch %s. Update the branch and then retry the merge: %w", githubRepo, pr.Number, task.BaseBranch, updateErr))
 	if github.MergeRefused(updateErr) {
 		return true, d.recordIneligibleMerge(ctx, task, "branch_update_failed", failure, author)
 	}
