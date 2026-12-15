@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -70,7 +71,11 @@ type Crate struct {
 	OpenTaskCount   int        `json:"open_task_count"`
 	MergedTaskCount int        `json:"merged_task_count"`
 	TotalTaskCount  int        `json:"total_task_count"`
-	RequirementIDs  []string   `json:"-"`
+	// ConsolidationTaskID names the member task that merges the crate branch
+	// into the repository base branch, or is nil. When it is set, Shipped
+	// follows that task alone (req-crates AC-5.2, AC-7.8).
+	ConsolidationTaskID *string  `json:"consolidation_task_id"`
+	RequirementIDs      []string `json:"-"`
 }
 
 // CrateRecord is a crate with the IDs of its member tasks, ordered by
@@ -104,11 +109,15 @@ type CrateInput struct {
 	// (req-crates AC-7.5, AC-7.6; component-crates invariant 43; DEC-164(2)).
 	AutoBranch   bool
 	BaseBranches []string
+	// ConsolidationTaskID must be nil. A new crate has no member task, so
+	// NormalizeCrateInput refuses any value and creation never bypasses the
+	// membership rule (req-crates AC-7.8).
+	ConsolidationTaskID *string
 }
 
 // CratePatch is an edit request. A nil member leaves that field unchanged.
-// TargetDateSet and BranchSet distinguish an explicit null from an omitted
-// field.
+// TargetDateSet, BranchSet, and ConsolidationTaskIDSet distinguish an
+// explicit null from an omitted field.
 type CratePatch struct {
 	Name           *string
 	TargetDateSet  bool
@@ -117,6 +126,11 @@ type CratePatch struct {
 	Branch         *string
 	RequirementIDs *[]string
 	State          *CrateState
+	// ConsolidationTaskID names a current member of the crate, and the crate
+	// must be open after the edit. An explicit null clears the link
+	// (req-crates AC-7.8).
+	ConsolidationTaskIDSet bool
+	ConsolidationTaskID    *string
 	// RepoBases maps repository name to the configured base branch at the
 	// time of the edit. UpdateCrate uses it when a patch writes a non-null
 	// branch (req-crates AC-7.2; component-crates invariant 40; DEC-155(7)).
@@ -287,10 +301,17 @@ type CrateNotFoundError struct{ ID string }
 
 func (e *CrateNotFoundError) Error() string { return fmt.Sprintf("crate %s was not found", e.ID) }
 
-// CrateClosedError names a closed crate that a task would join.
-type CrateClosedError struct{ ID string }
+// CrateClosedError names a closed crate that a task would join, or that
+// would name a consolidation task when Consolidation is true.
+type CrateClosedError struct {
+	ID            string
+	Consolidation bool
+}
 
 func (e *CrateClosedError) Error() string {
+	if e.Consolidation {
+		return fmt.Sprintf("crate %s is closed, so it cannot name a consolidation task", e.ID)
+	}
 	return fmt.Sprintf("crate %s is closed, so no task can join it", e.ID)
 }
 
@@ -373,6 +394,20 @@ func NormalizeCrateBranch(value *string) (*string, error) {
 		return nil, &CrateFieldError{Field: "branch", Message: err.Error()}
 	}
 	return &name, nil
+}
+
+// NormalizeCrateConsolidationTaskID accepts nil, trims spaces, and refuses a
+// blank value or one that cannot be a task ID. UpdateCrate checks that the
+// task is a member of the crate (req-crates AC-7.8).
+func NormalizeCrateConsolidationTaskID(value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	id := strings.TrimSpace(*value)
+	if id == "" || !utf8.ValidString(id) || strings.ContainsFunc(id, unicode.IsControl) {
+		return nil, &CrateFieldError{Field: "consolidation_task_id", Message: "consolidation_task_id must name a task, or be null"}
+	}
+	return &id, nil
 }
 
 // AutoCrateBranchPrefix starts every generated crate branch (req-crates
@@ -497,6 +532,9 @@ func NormalizeCrateInput(input CrateInput) (CrateInput, error) {
 	if input.RequirementIDs, err = NormalizeCrateRequirementIDs(input.RequirementIDs); err != nil {
 		return CrateInput{}, err
 	}
+	if input.ConsolidationTaskID != nil {
+		return CrateInput{}, &CrateFieldError{Field: "consolidation_task_id", Message: "a new crate has no member task, so it cannot name a consolidation task"}
+	}
 	return input, nil
 }
 
@@ -533,6 +571,15 @@ func NormalizeCratePatch(patch CratePatch) (CratePatch, error) {
 			return CratePatch{}, err
 		}
 		patch.RequirementIDs = &ids
+	}
+	if patch.ConsolidationTaskIDSet {
+		id, err := NormalizeCrateConsolidationTaskID(patch.ConsolidationTaskID)
+		if err != nil {
+			return CratePatch{}, err
+		}
+		patch.ConsolidationTaskID = id
+	} else {
+		patch.ConsolidationTaskID = nil
 	}
 	if patch.State != nil && !patch.State.Valid() {
 		return CratePatch{}, &CrateFieldError{Field: "state", Message: "state must be open or closed"}
@@ -580,6 +627,8 @@ func CrateCreatedPayload(crate Crate) json.RawMessage {
 		"branch":          {Old: nil, New: crate.Branch},
 		"requirement_ids": {Old: nil, New: nonNilStrings(crate.RequirementIDs)},
 		"state":           {Old: nil, New: crate.State},
+
+		"consolidation_task_id": {Old: nil, New: crate.ConsolidationTaskID},
 	}})
 }
 
@@ -605,6 +654,10 @@ func ApplyCratePatch(current Crate, patch CratePatch, now time.Time) (Crate, str
 	if patch.RequirementIDs != nil && !slices.Equal(nonNilStrings(current.RequirementIDs), nonNilStrings(*patch.RequirementIDs)) {
 		changes["requirement_ids"] = CrateChange{Old: nonNilStrings(current.RequirementIDs), New: nonNilStrings(*patch.RequirementIDs)}
 		next.RequirementIDs = append([]string(nil), *patch.RequirementIDs...)
+	}
+	if patch.ConsolidationTaskIDSet && !sameOptionalString(current.ConsolidationTaskID, patch.ConsolidationTaskID) {
+		changes["consolidation_task_id"] = CrateChange{Old: current.ConsolidationTaskID, New: patch.ConsolidationTaskID}
+		next.ConsolidationTaskID = patch.ConsolidationTaskID
 	}
 	kind := CrateUpdatedEvent
 	if patch.State != nil && *patch.State != current.State {
@@ -751,19 +804,30 @@ func ChildFirstOrder(ids []string, parentOf map[string]string) []string {
 	return out
 }
 
-// CrateMember is the state of one member task, the input of the counts.
+// CrateMember is the ID and state of one member task, the input of the
+// counts and of shipped.
 type CrateMember struct {
 	CrateID string
+	TaskID  string
 	State   core.TaskState
 }
 
-// ApplyCrateCounts sets the counts and shipped from the member states
-// (component-crates invariant 9; req-crates AC-5.1, AC-5.2).
-func ApplyCrateCounts(crate *Crate, states []core.TaskState) {
+// ApplyCrateCounts sets the counts and shipped from the member tasks. The
+// counts never depend on the consolidation link. A closed crate is never
+// shipped. An open crate that names a consolidation task is shipped only when
+// that member is merged, and a link that matches no member is not shipped and
+// never falls back to the counts. An open crate with no link is shipped when
+// it has a member and every member is merged or closed (component-crates
+// invariant 9; req-crates AC-5.1, AC-5.2).
+func ApplyCrateCounts(crate *Crate, members []CrateMember) {
 	crate.TotalTaskCount, crate.MergedTaskCount, crate.OpenTaskCount = 0, 0, 0
-	for _, state := range states {
+	consolidated := false
+	for _, member := range members {
 		crate.TotalTaskCount++
-		switch state {
+		if crate.ConsolidationTaskID != nil && member.TaskID == *crate.ConsolidationTaskID {
+			consolidated = member.State == core.TaskMerged
+		}
+		switch member.State {
 		case core.TaskMerged:
 			crate.MergedTaskCount++
 		case core.TaskClosed:
@@ -771,15 +835,18 @@ func ApplyCrateCounts(crate *Crate, states []core.TaskState) {
 			crate.OpenTaskCount++
 		}
 	}
-	crate.Shipped = crate.State == CrateOpen && crate.TotalTaskCount > 0 && crate.OpenTaskCount == 0
+	if crate.ConsolidationTaskID == nil {
+		consolidated = crate.TotalTaskCount > 0 && crate.OpenTaskCount == 0
+	}
+	crate.Shipped = crate.State == CrateOpen && consolidated
 }
 
-// ApplyCrateMemberCounts groups member states by crate and applies the counts
-// to each crate.
+// ApplyCrateMemberCounts groups members by crate and applies the counts to
+// each crate.
 func ApplyCrateMemberCounts(crates []Crate, members []CrateMember) {
-	byCrate := map[string][]core.TaskState{}
+	byCrate := map[string][]CrateMember{}
 	for _, member := range members {
-		byCrate[member.CrateID] = append(byCrate[member.CrateID], member.State)
+		byCrate[member.CrateID] = append(byCrate[member.CrateID], member)
 	}
 	for i := range crates {
 		ApplyCrateCounts(&crates[i], byCrate[crates[i].ID])
@@ -1101,16 +1168,16 @@ func AssembleCrateInsightInputs(crate Crate, tasks []core.Task, dependencies []C
 		}
 		return members[i].ID < members[j].ID
 	})
-	states := make([]core.TaskState, len(members))
+	counted := make([]CrateMember, len(members))
 	byTask := make(map[string]int, len(members))
 	result := CrateInsightInputs{Members: make([]CrateInsightMember, len(members))}
 	for i, task := range members {
-		states[i] = task.State
+		counted[i] = CrateMember{CrateID: crate.ID, TaskID: task.ID, State: task.State}
 		byTask[task.ID] = i
 		task.CreatedAt = task.CreatedAt.UTC()
 		result.Members[i] = CrateInsightMember{Task: task, Dependencies: []CrateInsightDependency{}, Events: []CrateInsightEvent{}}
 	}
-	ApplyCrateCounts(&crate, states)
+	ApplyCrateCounts(&crate, counted)
 	result.Crate = CrateInsightRow(crate)
 	for _, row := range dependencies {
 		i, ok := byTask[row.TaskID]

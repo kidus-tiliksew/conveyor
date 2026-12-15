@@ -848,6 +848,7 @@ func TestCreateTaskRequestPolicyFieldsAreClassified(t *testing.T) {
 		"Hold":                     "retired (DEC-125(3)); shared intake refuses true after the idempotency lookup",
 		"SpecApproval":             "policy: type-checked",
 		"plan":                     "policy: plan_state, plan, plan_base_commit, and plan_approved, type-checked before the idempotency lookup",
+		"branch":                   "branch and consolidation, not policy: type-checked before the idempotency lookup (req-crates AC-7.8; req-task-branch-assignment AC-2.13)",
 		"MergeApproval":            "policy: type-checked",
 		"Setup":                    "retired; refused by MCP and REST decoders",
 		"DependsOn":                "ordering",

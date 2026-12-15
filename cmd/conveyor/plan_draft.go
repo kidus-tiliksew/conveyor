@@ -115,6 +115,13 @@ type PlanTaskFields struct {
 	// A stated empty, null, or non-scalar value is a pointer to "", which
 	// plan check refuses (component-crates invariant 16).
 	Crate *string
+	// Branch is the branch the item states for its task. Nil means the item
+	// states none, and a stated empty value is a pointer to "", which plan
+	// check refuses. Consolidation makes the task the consolidation task of
+	// its crate, and nil means the item does not state it (req-crates AC-7.8;
+	// req-task-branch-assignment AC-2.13).
+	Branch        *string
+	Consolidation *bool
 	// HasPlan reports that tasks/<name>.plan.md exists; Plan holds its text
 	// with CRLF normalized to LF.
 	HasPlan bool
@@ -200,6 +207,10 @@ type planTaskFrontMatter struct {
 	MergeApproval   *bool    `yaml:"merge_approval"`
 	// Crate is a node so a stated null stays apart from an omitted field.
 	Crate yaml.Node `yaml:"crate"`
+	// Branch and Consolidation are nodes so a stated null is refused and
+	// never reads as an omitted field.
+	Branch        yaml.Node `yaml:"branch"`
+	Consolidation yaml.Node `yaml:"consolidation"`
 }
 
 type planDecisionFile struct {
@@ -464,6 +475,23 @@ func parsePlanTaskItem(item *PlanItem, data []byte) error {
 		MergeApproval:   fields.MergeApproval,
 		Crate:           planTaskCrate(fields.Crate),
 	}
+	if fields.Branch.Kind != 0 {
+		if fields.Branch.Kind != yaml.ScalarNode || fields.Branch.ShortTag() != "!!str" {
+			return fmt.Errorf("front matter: branch must be a string. Put quotes around a number")
+		}
+		branch := strings.TrimSpace(fields.Branch.Value)
+		item.Task.Branch = &branch
+	}
+	if fields.Consolidation.Kind != 0 {
+		if fields.Consolidation.Kind != yaml.ScalarNode || fields.Consolidation.ShortTag() != "!!bool" {
+			return fmt.Errorf("front matter: consolidation must be true or false")
+		}
+		var consolidation bool
+		if err := fields.Consolidation.Decode(&consolidation); err != nil {
+			return fmt.Errorf("front matter: consolidation must be true or false")
+		}
+		item.Task.Consolidation = &consolidation
+	}
 	return nil
 }
 
@@ -593,6 +621,15 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 		// (component-crates invariant 16; req-crates AC-6.4).
 		if item.Task.Crate != nil && *item.Task.Crate != "" {
 			body["crate_id"] = *item.Task.Crate
+		}
+		// branch and consolidation travel only when the item states them, so
+		// every other item keeps the request and digest it had before them
+		// (req-crates AC-7.8; req-task-branch-assignment AC-2.13).
+		if item.Task.Branch != nil && *item.Task.Branch != "" {
+			body["branch"] = *item.Task.Branch
+		}
+		if item.Task.Consolidation != nil {
+			body["consolidation"] = *item.Task.Consolidation
 		}
 		// A plan file travels as approved under the operator's approval of
 		// this item at the digest that covers it (req-local-planning AC-4.7;
