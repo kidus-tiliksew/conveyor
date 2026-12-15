@@ -147,6 +147,7 @@ func TestUsageReportRefusesMalformedFiguresOverRESTAndMCP(t *testing.T) {
 		refusal{`"tokens_out":1`, "required"}, refusal{`"tokens_in":1`, "required"}, refusal{usageFields("tokens_in", `null`), "required"},
 		refusal{usageFields("rate_limit", `{"status":""}`), "rate_limit"}, refusal{usageFields("rate_limit", `{"unknown":1}`), "rate_limit"}, refusal{usageFields("rate_limit", `"limited"`), "rate_limit"},
 		refusal{usageFields("rate_limit", `{"status":"ok","limit":-1e-400}`), "rate_limit.limit cannot be negative"}, refusal{usageFields("rate_limit", `{"status":"ok","remaining":-1e-400}`), "rate_limit.remaining cannot be negative"},
+		refusal{usageFields("rate_limit", `{"status":"ok","Limit":-1e-400}`), "rate_limit.limit cannot be negative"}, refusal{usageFields("rate_limit", `{"status":"ok","REMAINING":-1e-400}`), "rate_limit.remaining cannot be negative"},
 	)
 	for _, channel := range []string{"rest", "mcp"} {
 		t.Run(channel, func(t *testing.T) {

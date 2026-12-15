@@ -119,8 +119,9 @@ func (r WorkOrderReport) OrderEvent(order core.WorkOrder) core.Event {
 
 // KeepReportedFields returns next with the progress and usage of current when
 // command is a lifecycle command. Such a command carries the order as its
-// caller read it, and a report can commit after that read, so a transition
-// never writes a reported field (req-usage-telemetry REQ-1, AC-2.4).
+// caller read it, and a report can commit after that read. current must be the
+// row read under its lock; SingleStore's update also names no reported column
+// (req-usage-telemetry REQ-1, AC-2.4).
 func KeepReportedFields(command core.WorkOrderCommand, next, current core.WorkOrder) core.WorkOrder {
 	if command == taskops.WorkOrderMetadataCommand {
 		return next

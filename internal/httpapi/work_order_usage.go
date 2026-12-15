@@ -172,10 +172,12 @@ func usageReportArg(args map[string]any) (workorder.UsageReport, error) {
 		report.Model = model
 	}
 	if value, ok := args["rate_limit"]; ok && value != nil {
+		// The decoder below matches field names in any letter case, so every
+		// field is judged, not only the two names as the schema spells them.
 		fields, _ := value.(map[string]any)
-		for _, name := range []string{"limit", "remaining"} {
-			if negativeLiteral(fields[name]) {
-				return report, fmt.Errorf("rate_limit.%s cannot be negative", name)
+		for name, field := range fields {
+			if negativeLiteral(field) {
+				return report, fmt.Errorf("rate_limit.%s cannot be negative", strings.ToLower(name))
 			}
 		}
 		data, marshalErr := json.Marshal(value)

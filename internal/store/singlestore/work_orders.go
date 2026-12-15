@@ -286,6 +286,10 @@ func orderWrite(ctx context.Context, tx *sql.Tx, o core.WorkOrder) error {
 	delete(values, "task_id")
 	delete(values, "job_id")
 	delete(values, "created_at")
+	// Every caller is a lifecycle transition of an order it read before this
+	// write, so none of them writes reported usage. A recovery clears progress,
+	// so that column stays.
+	dropUsageColumns(values)
 	if digest == "" {
 		delete(values, "governance_snapshot_digest")
 	}
@@ -1072,6 +1076,28 @@ func (s *Store) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 	return lifecycleErr
 }
 
+// reportedUsageColumns hold the usage that a session reports on its order.
+// Only a report or a metadata update writes them.
+var reportedUsageColumns = []string{"tokens_in", "tokens_out", "cost_usd", "cost_reported", "cache_read_tokens", "cache_write_tokens", "resolved_model", "usage_reported", "self_reported", "rate_limit", "rate_limit_observed_at"}
+
+// dropUsageColumns keeps a lifecycle write from naming a usage column.
+func dropUsageColumns(values map[string]any) {
+	for _, column := range reportedUsageColumns {
+		delete(values, column)
+	}
+}
+
+// lockedOrderRow locks the order row and then reads the order, so the read
+// returns the latest committed row. The task lock alone does not promise that
+// (component-persistence invariants 7 and 8).
+func lockedOrderRow(ctx context.Context, tx *sql.Tx, id string) (core.WorkOrder, error) {
+	var locked string
+	if err := documentRow(ctx, tx, `SELECT id FROM work_orders WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), id).Scan(&locked); err != nil {
+		return core.WorkOrder{}, notFound(err, "work order %s", id)
+	}
+	return getOrderRow(ctx, tx, id)
+}
+
 // ReportWorkOrderCommand locks the order row before it reads the order, and
 // the job row before it reads the job, so the report changes only its own
 // fields of the current rows. The task lock alone does not show a
@@ -1086,11 +1112,7 @@ func (s *Store) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 		return core.WorkOrder{}, notFound(err, "work order %s", report.WorkOrderID)
 	}
 	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
-		var locked string
-		if err := documentRow(ctx, tx, `SELECT id FROM work_orders WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), report.WorkOrderID).Scan(&locked); err != nil {
-			return notFound(err, "work order %s", report.WorkOrderID)
-		}
-		current, err := getOrderRow(ctx, tx, report.WorkOrderID)
+		current, err := lockedOrderRow(ctx, tx, report.WorkOrderID)
 		if err != nil {
 			return err
 		}
@@ -1299,6 +1321,14 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx *sql.Tx, cur
 			if !allowed[key] {
 				delete(values, key)
 			}
+		}
+		if command != taskops.WorkOrderMetadataCommand {
+			// current is not read under the row lock, so it can predate a
+			// report that has just committed. A transition therefore leaves
+			// the reported columns out of its update
+			// (component-persistence invariant 8).
+			dropUsageColumns(values)
+			delete(values, "progress")
 		}
 		values["updated_at"] = now
 		if store.KeepsWorkOrderUpdatedAt(command, current.State) {

@@ -363,7 +363,12 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 
 		var order core.WorkOrder
 		if decision.ClaimSession != "" {
-			order, err = getOrderRow(ctx, tx, decision.ReviewWorkOrderID)
+			// The settlement copies the order's usage to its job, so it reads the
+			// order under the row lock.
+			order, err = lockedOrderRow(ctx, tx, decision.ReviewWorkOrderID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
 			if err != nil || order.TaskID != decision.TaskID || order.JobID != decision.JobID || order.Stage != core.StageReview {
 				return fmt.Errorf("review work order %s does not belong to task %s in workspace %s", decision.ReviewWorkOrderID, decision.TaskID, documentWorkspace(ctx))
 			}
