@@ -148,34 +148,150 @@ func TestApproveCratePlanReportsACommittedApproval(t *testing.T) {
 	}
 }
 
-// TestApproveCratePlanMaterializesALegacyVersion proves a legacy materializing
-// version at the gate is approved through the path that creates its child
-// tasks, and records one intervention.
-func TestApproveCratePlanMaterializesALegacyVersion(t *testing.T) {
-	f := newCratePlanDispatch(t)
-	task := core.Task{ID: "legacy", Workspace: "demo", Repo: "api", State: core.TaskRunning, NextStage: core.StageSpec, PlanState: core.PlanNeeded, PolicyVersion: 1, CreatedAt: time.Now(), Crate: &core.TaskCrate{ID: f.crate}}
+// legacy files a member at the plan gate whose latest version is a legacy
+// materializing version with two children.
+func (f *cratePlanDispatch) legacy(t *testing.T, id string) core.Task {
+	t.Helper()
+	task := core.Task{ID: id, Workspace: "demo", Repo: "api", State: core.TaskRunning, NextStage: core.StageSpec, PlanState: core.PlanNeeded, PolicyVersion: 1, CreatedAt: time.Now(), Crate: &core.TaskCrate{ID: f.crate}}
 	if err := f.store.CreateTask(f.ctx, task); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.store.CreateSpecVersion(f.ctx, core.SpecVersion{TaskID: task.ID, Content: "## Intent\n\nLegacy.\n\n## Non-goals\n\nNone.", LegacyGate: true, AcceptanceCount: 1,
 		Acceptance:    core.JSONPayload([]pipeline.AcceptanceCriterion{{ID: "AC-1", Criterion: "Legacy promise completes", Verify: "test"}}),
-		Decomposition: core.JSONPayload([]core.BlueprintDecompositionItem{{ID: "SUB-1", Repo: "api", Summary: "Finish the promised child"}})}); err != nil {
+		Decomposition: core.JSONPayload([]core.BlueprintDecompositionItem{{ID: "SUB-1", Repo: "api", Summary: "Finish the first child"}, {ID: "SUB-2", Repo: "api", Summary: "Finish the second child"}})}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := taskops.New(f.store).Perform(f.ctx, task.ID, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true,
 		PlanState: &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []bool{true, false} {
-		if approved, err := f.d.ApproveCratePlan(f.ctx, f.crate, task.ID, "Batch."); err != nil || approved != want {
-			t.Fatalf("approved=%t err=%v, want %t", approved, err, want)
-		}
-	}
-	current, err := f.store.GetTask(f.ctx, task.ID)
-	if err != nil || len(current.Children) != 1 || current.PlanState != core.PlanCompleted {
+	return task
+}
+
+// requireLegacyApproved fails unless the parent left the gate with two
+// children, and returns the count of its events.
+func (f *cratePlanDispatch) requireLegacyApproved(t *testing.T, id string) int {
+	t.Helper()
+	current, err := f.store.GetTask(f.ctx, id)
+	if err != nil || len(current.Children) != 2 || current.PlanState != core.PlanCompleted || current.State != core.TaskQueued || current.NextStage != core.StageImplement || current.GateKind != "" {
 		t.Fatalf("task=%+v err=%v", current, err)
 	}
-	if interventions, err := f.store.ListInterventions(f.ctx, task.ID); err != nil || len(interventions) != 1 || interventions[0].ReasonCode != core.CratePlanApprovalReasonCode || interventions[0].Comment != "Batch." {
-		t.Fatalf("interventions=%+v err=%v", interventions, err)
+	events, err := f.store.ListEvents(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(events)
+}
+
+// failingChildReads is a store whose reads of child tasks fail, the failure a
+// durable store can meet after it committed a materializing approval.
+type failingChildReads struct {
+	store.Store
+	failure error
+}
+
+func (s failingChildReads) GetTask(ctx context.Context, id string) (core.Task, error) {
+	task, err := s.Store.GetTask(ctx, id)
+	if err == nil && task.ParentTaskID != "" {
+		return core.Task{}, s.failure
+	}
+	return task, err
+}
+
+func (s failingChildReads) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
+	children, err := s.Store.ApproveSpecVersionAndMaterialize(ctx, taskID, version)
+	if err != nil {
+		return nil, err
+	}
+	return store.HydrateMaterializedChildren(children, func(id string) (core.Task, error) { return s.GetTask(ctx, id) })
+}
+
+// TestApproveCratePlanLegacyFailuresAfterTheCommit proves a failed child read
+// or a failed publication after the commit neither hides the approval nor
+// keeps the task at the gate, that the parent and each child are queued once,
+// and that a retry approves nothing and creates no child or event
+// (req-task-plan-state AC-3.6).
+func TestApproveCratePlanLegacyFailuresAfterTheCommit(t *testing.T) {
+	failure := errors.New("unavailable")
+	for name, tc := range map[string]struct {
+		inject  func(*cratePlanDispatch)
+		wantErr bool
+	}{
+		"no failure":         {func(*cratePlanDispatch) {}, false},
+		"a child read fails": {func(f *cratePlanDispatch) { f.d.Store = failingChildReads{f.store, failure} }, false},
+		"the publication fails": {func(f *cratePlanDispatch) {
+			f.d.ConfigProvider = func(context.Context) (*config.Config, error) { return nil, failure }
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCratePlanDispatch(t)
+			task := f.legacy(t, "legacy")
+			f.queued()
+			tc.inject(f)
+			approved, err := f.d.ApproveCratePlan(f.ctx, f.crate, task.ID, "Batch.")
+			if !approved || (err != nil) != tc.wantErr || (tc.wantErr && !errors.Is(err, failure)) {
+				t.Fatalf("approved=%t err=%v", approved, err)
+			}
+			if queued := f.queued(); len(queued) != 3 || queued[0] != task.ID {
+				t.Fatalf("queued=%v, want the parent and its two children", queued)
+			}
+			events := f.requireLegacyApproved(t, task.ID)
+			if approved, err = f.d.ApproveCratePlan(f.ctx, f.crate, task.ID, "Again."); approved || err != nil || len(f.queued()) != 0 {
+				t.Fatalf("retry approved=%t err=%v", approved, err)
+			}
+			if after := f.requireLegacyApproved(t, task.ID); after != events {
+				t.Fatalf("the retry appended events: %d -> %d", events, after)
+			}
+			if interventions, err := f.store.ListInterventions(f.ctx, task.ID); err != nil || len(interventions) != 1 || interventions[0].ReasonCode != core.CratePlanApprovalReasonCode || interventions[0].Comment != "Batch." {
+				t.Fatalf("interventions=%+v err=%v", interventions, err)
+			}
+		})
+	}
+}
+
+// TestApproveCratePlanLegacySkipsARemovedMember proves a task that left the
+// crate before the write is not approved and gets no child.
+func TestApproveCratePlanLegacySkipsARemovedMember(t *testing.T) {
+	f := newCratePlanDispatch(t)
+	task := f.legacy(t, "removed")
+	f.queued()
+	if _, err := f.store.(store.CrateStore).ClearTaskCrate(f.ctx, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if approved, err := f.d.ApproveCratePlan(f.ctx, f.crate, task.ID, ""); approved || err != nil || len(f.queued()) != 0 {
+		t.Fatalf("approved=%t err=%v", approved, err)
+	}
+	current, err := f.store.GetTask(f.ctx, task.ID)
+	if err != nil || len(current.Children) != 0 || current.State != core.TaskAwaiting || current.PlanState != core.PlanAwaitingApproval {
+		t.Fatalf("task=%+v err=%v", current, err)
+	}
+}
+
+// TestSingleLegacyApprovalFailuresAfterTheCommit proves the single-task
+// approval also leaves the gate and queues the children when a child read or
+// the publication fails after the commit, and still reports the commit.
+func TestSingleLegacyApprovalFailuresAfterTheCommit(t *testing.T) {
+	failure := errors.New("unavailable")
+	for name, inject := range map[string]func(*cratePlanDispatch){
+		"a child read fails": func(f *cratePlanDispatch) { f.d.Store = failingChildReads{f.store, failure} },
+		"the publication fails": func(f *cratePlanDispatch) {
+			f.d.ConfigProvider = func(context.Context) (*config.Config, error) { return nil, failure }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newCratePlanDispatch(t)
+			task := f.legacy(t, "single")
+			f.queued()
+			inject(f)
+			err := f.d.HandleIntervention(f.ctx, task, core.Job{}, core.Intervention{TaskID: task.ID, Action: core.InterventionApprove, ReasonCode: "approved"})
+			var committed *InterventionCommittedError
+			if !errors.As(err, &committed) || !errors.Is(err, failure) {
+				t.Fatalf("err=%v, want the failure marked as after the commit", err)
+			}
+			f.requireLegacyApproved(t, task.ID)
+			if queued := f.queued(); len(queued) != 3 {
+				t.Fatalf("queued=%v, want the parent and its two children", queued)
+			}
+		})
 	}
 }

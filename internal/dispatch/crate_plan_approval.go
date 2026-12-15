@@ -12,7 +12,8 @@ import (
 // reason as the operator's comment (req-task-plan-state AC-3.6). The store
 // reads membership, the plan state, the gate, and the latest plan version
 // again in the approving transaction, so this act never reaches a merge or
-// plan-revision gate.
+// plan-revision gate. That transaction also leaves the gate, records the
+// intervention, and creates the children of a legacy version.
 //
 // approved is true once the approval committed, also when err reports a later
 // step that failed. approved false with a nil err is a member with no plan
@@ -36,42 +37,21 @@ func (d *Dispatcher) ApproveCratePlan(ctx context.Context, crateID, taskID, reas
 	if err != nil {
 		return false, err
 	}
-	if result.LegacyGate {
-		return d.approveLegacyCratePlan(ctx, request)
-	}
 	if !result.Approved {
 		return false, nil
 	}
-	if result.AtGate && !d.Store.IsDurable() {
-		// The durable backends committed the dispatch intent with the
-		// transition. A task that triage has not finished is already queued
+	if !d.Store.IsDurable() {
+		// The durable backends committed each dispatch intent with the
+		// approval. A task that triage has not finished is already queued
 		// for triage, so it needs no second intent.
-		d.Enqueue(ctx, taskID)
+		if result.AtGate {
+			d.Enqueue(ctx, taskID)
+		}
+		for _, childID := range result.CreatedChildIDs {
+			d.Enqueue(ctx, childID)
+		}
 	}
+	// Publication is the one step after the commit. Its failure never holds
+	// the approved task, and ReconcileGitHubLifecycles repairs it.
 	return true, d.queueApprovedIssue(ctx, result.Task, core.SpecVersion{TaskID: taskID, Version: result.Version})
-}
-
-// approveLegacyCratePlan approves a legacy materializing version at the
-// plan_approval gate through the single-task path, because only that path
-// creates the version's child tasks. It judges the member again under the
-// task's side-effect lock.
-func (d *Dispatcher) approveLegacyCratePlan(ctx context.Context, request store.CratePlanApprovalRequest) (approved bool, err error) {
-	err = d.withTaskSideEffectLock(ctx, request.TaskID, func(ctx context.Context) error {
-		task, err := d.Store.GetTask(ctx, request.TaskID)
-		if err != nil {
-			return err
-		}
-		spec, hasPlan, err := d.Store.GetLatestSpecVersion(ctx, request.TaskID)
-		if err != nil {
-			return err
-		}
-		if atGate, approve := store.CratePlanApprovalFor(task, request.CrateID, spec, hasPlan); !approve || !atGate {
-			return nil
-		}
-		if err := d.approvePlanAtGate(ctx, task, spec, &approved); err != nil {
-			return err
-		}
-		return d.Store.CreateIntervention(ctx, request.Intervention)
-	})
-	return approved, err
 }

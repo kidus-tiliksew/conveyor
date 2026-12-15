@@ -63,6 +63,7 @@ func runCrates(t *testing.T, factory Factory) {
 	t.Run("CrateConsolidationIntakeRollback", func(t *testing.T) { runCrateConsolidationIntakeRollback(t, factory.fresh(t, nil)) })
 	t.Run("CrateConsolidationIntakeRace", func(t *testing.T) { runCrateConsolidationIntakeRace(t, factory.fresh(t, nil)) })
 	t.Run("CratePlanApproval", func(t *testing.T) { runCratePlanApproval(t, factory.fresh(t, nil)) })
+	t.Run("CratePlanApprovalLegacyVersion", func(t *testing.T) { runCratePlanApprovalLegacyVersion(t, factory.fresh(t, nil)) })
 	t.Run("IntakePlanReviewSeats", func(t *testing.T) { runIntakePlanReviewSeats(t, factory.fresh(t, nil)) })
 	runCrateBriefings(t, factory)
 }

@@ -31,12 +31,39 @@ type CratePlanApprovalResult struct {
 	// task is queued for implementation. It is false when triage has not
 	// finished, and the task then stays where it stood.
 	AtGate bool
-	// LegacyGate is true when the version at the gate is a legacy
-	// materializing version. Nothing is written: that approval creates child
-	// tasks, and only ApproveSpecVersionAndMaterialize does that.
-	LegacyGate bool
-	Version    int
-	Task       core.Task
+	// CreatedChildIDs are the child tasks that a legacy materializing version
+	// created in the approving transaction, in decomposition order. A durable
+	// backend committed the dispatch intent of each one with the approval. A
+	// backend that is not durable leaves the dispatch to the caller.
+	CreatedChildIDs []string
+	Version         int
+	Task            core.Task
+}
+
+// SpecApprovalCommittedError reports a materializing plan approval that
+// committed, followed by a failed read of a child task after the commit. The
+// approval, the children, and their dispatch intents stand. The error text and
+// every errors.Is or errors.As match are those of Err.
+type SpecApprovalCommittedError struct {
+	Err error
+}
+
+func (e *SpecApprovalCommittedError) Error() string { return e.Err.Error() }
+func (e *SpecApprovalCommittedError) Unwrap() error { return e.Err }
+
+// HydrateMaterializedChildren reads each committed child again for its full
+// row. When a read fails it returns every child as the transaction wrote it,
+// with *SpecApprovalCommittedError, so the caller can still finish the act.
+func HydrateMaterializedChildren(children []core.Task, read func(id string) (core.Task, error)) ([]core.Task, error) {
+	hydrated := make([]core.Task, len(children))
+	for index, child := range children {
+		task, err := read(child.ID)
+		if err != nil {
+			return children, &SpecApprovalCommittedError{Err: fmt.Errorf("hydrate materialized child %s: %w", child.ID, err)}
+		}
+		hydrated[index] = task
+	}
+	return hydrated, nil
 }
 
 // PrepareCratePlanApproval validates a request under its lease and fills the
@@ -72,6 +99,8 @@ func PrepareCratePlanApproval(ctx context.Context, lease taskops.TaskLease, requ
 //     state moves, as for an operator's plan_state change there
 //     (component-plan-state invariant 4). Triage's proceed then selects
 //     implementation from the plan state (component-triage invariant 29).
+//   - A legacy materializing version is approved only at the gate, because its
+//     approval creates child tasks that start at implementation.
 //   - Everywhere else, every other gate included, the task is skipped.
 func CratePlanApprovalFor(task core.Task, crateID string, latest core.SpecVersion, hasPlan bool) (atGate, approve bool) {
 	if crateID == "" || task.TaskCrateID() != crateID || task.PlanState != core.PlanAwaitingApproval || !hasPlan || latest.Approved {
@@ -79,6 +108,9 @@ func CratePlanApprovalFor(task core.Task, crateID string, latest core.SpecVersio
 	}
 	if atPlanApprovalGate(task) {
 		return true, true
+	}
+	if latest.LegacyGate {
+		return false, false
 	}
 	switch task.State {
 	case core.TaskParked:
@@ -97,11 +129,25 @@ func CratePlanApprovalCommand() taskops.Command {
 }
 
 // ApproveCratePlanCommand is the memory backend's guarded crate plan
-// approval. Every check precedes the first write.
-func (m *memory) ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, raw CratePlanApprovalRequest) (CratePlanApprovalResult, error) {
+// approval. Membership, the gate, the version, and every write share one hold
+// of m.mu, and every check precedes the first write.
+func (m *memory) ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, request CratePlanApprovalRequest) (CratePlanApprovalResult, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return CratePlanApprovalResult{}, err
 	}
+	return m.approveCratePlan(ctx, lease, request, TaskTitleSecrets{})
+}
+
+// ApproveCratePlanCommand reads the stored secrets before the store lock, as
+// ApproveSpecVersionAndMaterialize does.
+func (m *volatileMemory) ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, request CratePlanApprovalRequest) (CratePlanApprovalResult, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return CratePlanApprovalResult{}, err
+	}
+	return m.memory.approveCratePlan(ctx, lease, request, ReadTaskTitleSecrets(ctx, m))
+}
+
+func (m *memory) approveCratePlan(ctx context.Context, lease taskops.TaskLease, raw CratePlanApprovalRequest, secrets TaskTitleSecrets) (CratePlanApprovalResult, error) {
 	request, err := PrepareCratePlanApproval(ctx, lease, raw)
 	if err != nil {
 		return CratePlanApprovalResult{}, err
@@ -120,8 +166,7 @@ func (m *memory) ApproveCratePlanCommand(ctx context.Context, lease taskops.Task
 	}
 	atGate, approve := CratePlanApprovalFor(task, request.CrateID, latest, len(versions) > 0)
 	result := CratePlanApprovalResult{AtGate: atGate, Version: latest.Version, Task: task}
-	if !approve || latest.LegacyGate {
-		result.LegacyGate = approve && latest.LegacyGate
+	if !approve {
 		return result, nil
 	}
 	if jobID := request.Intervention.JobID; jobID != "" {
@@ -129,7 +174,14 @@ func (m *memory) ApproveCratePlanCommand(ctx context.Context, lease taskops.Task
 			return CratePlanApprovalResult{}, fmt.Errorf("job %s does not belong to task %s", jobID, task.ID)
 		}
 	}
-	if err := m.approveSpecVersionLocked(ctx, task.ID, latest.Version); err != nil {
+	if latest.LegacyGate {
+		_, created, err := m.approveSpecVersionAndMaterializeLocked(ctx, task.ID, latest.Version, secrets)
+		if err != nil {
+			return CratePlanApprovalResult{}, err
+		}
+		result.CreatedChildIDs = created
+		m.finishSpecApprovalLocked(ctx, task.ID, time.Now().UTC())
+	} else if err := m.approveSpecVersionLocked(ctx, task.ID, latest.Version); err != nil {
 		return CratePlanApprovalResult{}, err
 	}
 	if atGate {

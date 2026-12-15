@@ -299,3 +299,47 @@ func TestCrateApprovePlansPartialFailure(t *testing.T) {
 		})
 	}
 }
+
+// TestCrateApprovePlansLegacyPublicationFailure proves the batch names a
+// legacy member once when the publication after its commit fails, and that a
+// second call finishes the rest and creates nothing again
+// (req-task-plan-state AC-3.6).
+func TestCrateApprovePlansLegacyPublicationFailure(t *testing.T) {
+	f := newCratePlanFixture(t)
+	st := store.NewMemoryWithConfig(&config.Config{Workspace: "alpha", Repos: f.cfg.Repos})
+	f.store, f.server.Store = st, st
+	crate := f.createCrate(t, f.editor, map[string]any{"name": "Legacy crate"})
+	created := time.Now().UTC().Add(-time.Hour)
+	legacy := core.Task{ID: "legacy-member", Workspace: "alpha", Repo: "api", Title: "Legacy", Body: "Legacy.", State: core.TaskRunning, NextStage: core.StageSpec, PlanState: core.PlanNeeded,
+		PolicyVersion: 1, CreatedAt: created, Crate: &core.TaskCrate{ID: crate.ID}}
+	if err := f.store.CreateTask(f.ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.store.CreateSpecVersion(f.ctx, core.SpecVersion{TaskID: legacy.ID, Content: "## Intent\n\nLegacy.", LegacyGate: true, Acceptance: []byte(`[]`),
+		Decomposition: core.JSONPayload([]core.BlueprintDecompositionItem{{ID: "SUB-1", Repo: "api", Summary: "Finish the child"}})}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskops.New(f.store).Perform(f.ctx, legacy.ID, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true,
+		PlanState: &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}}); err != nil {
+		t.Fatal(err)
+	}
+	last := f.plannedTask(t, crate.ID, true, "")
+	dispatcher := dispatch.New(f.store, &config.Config{Workspace: "alpha", Repos: f.cfg.Repos}, nil)
+	dispatcher.ConfigProvider = func(context.Context) (*config.Config, error) { return nil, errors.New("configuration unavailable") }
+	f.server.OnApproveCratePlan = dispatcher.ApproveCratePlan
+
+	status, body, raw := f.approvePlans(t, f.operator, crate.ID, nil)
+	if status != http.StatusInternalServerError || body.TaskID != legacy.ID || !reflect.DeepEqual(body.ApprovedTaskIDs, []string{legacy.ID}) {
+		t.Fatalf("status=%d body=%s", status, raw)
+	}
+	f.requireTask(t, "the legacy member", legacy.ID, core.TaskQueued, core.StageImplement, core.PlanCompleted)
+	dispatcher.ConfigProvider = nil
+	status, body, raw = f.approvePlans(t, f.operator, crate.ID, nil)
+	if status != http.StatusOK || !reflect.DeepEqual(body.ApprovedTaskIDs, []string{last.ID}) || *body.SkippedCount != 1 {
+		t.Fatalf("retry: status=%d body=%s", status, raw)
+	}
+	parent, err := f.store.GetTask(f.ctx, legacy.ID)
+	if err != nil || len(parent.Children) != 1 {
+		t.Fatalf("parent=%+v err=%v", parent, err)
+	}
+}

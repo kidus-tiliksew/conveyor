@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -15,12 +16,26 @@ import (
 // ApproveCratePlanCommand approves one crate member's plan in one task
 // transaction, matching the memory and PostgreSQL backends. A crate move takes
 // the same task-operation lock, so the membership the predicate judges holds
-// until the commit (req-task-plan-state AC-3.6; req-risk-based-review AC-4.8).
+// until the commit. A legacy version creates its children in the same
+// transaction, and nothing is read after the commit (req-task-plan-state
+// AC-3.6; req-risk-based-review AC-4.8).
 func (s *Store) ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, raw store.CratePlanApprovalRequest) (store.CratePlanApprovalResult, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApproveCratePlanCommand")
 	request, err := store.PrepareCratePlanApproval(ctx, lease, raw)
 	if err != nil {
 		return store.CratePlanApprovalResult{}, err
+	}
+	// Only a migration recorded legacy versions, so a version that is not
+	// legacy here is not legacy under the lock either. A legacy approval needs
+	// the stored secrets, which are read before the transaction.
+	before, found, err := s.GetLatestSpecVersion(ctx, request.TaskID)
+	if err != nil {
+		return store.CratePlanApprovalResult{}, err
+	}
+	materializes := found && before.LegacyGate
+	var titleSecrets store.TaskTitleSecrets
+	if materializes {
+		titleSecrets = store.ReadTaskTitleSecrets(ctx, s)
 	}
 	var result store.CratePlanApprovalResult
 	err = s.taskTx(ctx, request.TaskID, func(tx *sql.Tx) error {
@@ -45,11 +60,20 @@ func (s *Store) ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskL
 		}
 		atGate, approve := store.CratePlanApprovalFor(task, request.CrateID, latest, hasPlan)
 		result = store.CratePlanApprovalResult{AtGate: atGate, Version: latest.Version, Task: task}
-		if !approve || latest.LegacyGate {
-			result.LegacyGate = approve && latest.LegacyGate
+		if !approve {
 			return nil
 		}
-		if err := approveSpecVersionTx(ctx, tx, task.ID, latest.Version); err != nil {
+		if latest.LegacyGate && !materializes {
+			return fmt.Errorf("plan version %d of task %s became a legacy version during its approval", latest.Version, task.ID)
+		}
+		if latest.LegacyGate {
+			if _, result.CreatedChildIDs, err = s.approveAndMaterializeTx(ctx, tx, task.ID, latest.Version, titleSecrets); err != nil {
+				return err
+			}
+			if err := finishSpecApprovalTx(ctx, tx, task.ID); err != nil {
+				return err
+			}
+		} else if err := approveSpecVersionTx(ctx, tx, task.ID, latest.Version); err != nil {
 			return err
 		}
 		if atGate {

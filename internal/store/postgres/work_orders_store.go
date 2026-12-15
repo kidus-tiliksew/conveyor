@@ -144,6 +144,12 @@ func approveSpecVersionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID 
 	if err := insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
 		return err
 	}
+	return finishSpecApprovalTx(ctx, tx, q, taskID)
+}
+
+// finishSpecApprovalTx applies what every plan approval does after its version
+// is approved, in the approving transaction.
+func finishSpecApprovalTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID string) error {
 	if err := approvePlanStateTx(ctx, tx, q, taskID); err != nil {
 		return err
 	}

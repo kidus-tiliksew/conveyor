@@ -1184,185 +1184,191 @@ func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID str
 		if err := lockDependencyEdgesTx(ctx, tx, workspace(ctx)); err != nil {
 			return err
 		}
-		key := "conveyor:blueprint-approval:" + workspace(ctx) + ":" + taskID
-		if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", key); err != nil {
-			return err
-		}
-		parentRow, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
-		if err != nil {
-			return notFound(err, "task %s", taskID)
-		}
-		parent := taskFromDB(parentRow)
-		// A legacy materializing approval waits for the version's open risk
-		// order under enforce, as an ordinary approval does
-		// (req-risk-based-review AC-4.8). An open order only ever ends, so
-		// the read needs no task lock here.
-		if err = planApprovalRiskRefusalTx(ctx, tx, q, taskID, version); err != nil {
-			return err
-		}
-		var decompositionJSON []byte
-		if err = tx.QueryRow(ctx, `SELECT decomposition FROM task_specs
-			WHERE task_id=$1 AND version=$2
-			  AND version=(SELECT MAX(version) FROM task_specs WHERE task_id=$1)
-			FOR UPDATE`, taskID, version).Scan(&decompositionJSON); err != nil {
-			return fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
-		}
-		var decomposition []core.BlueprintDecompositionItem
-		if len(decompositionJSON) > 0 {
-			if err = json.Unmarshal(decompositionJSON, &decomposition); err != nil {
-				return fmt.Errorf("decode blueprint decomposition: %w", err)
-			}
-		}
-		if err = core.ValidateBlueprintDecomposition(decomposition); err != nil {
-			return err
-		}
-		baseBranches := make(map[string]string, len(decomposition))
-		for _, item := range decomposition {
-			var baseBranch string
-			if err = tx.QueryRow(ctx, `SELECT default_base FROM repos WHERE workspace_id=$1 AND name=$2`,
-				workspace(ctx), strings.TrimSpace(item.Repo)).Scan(&baseBranch); err != nil {
-				return fmt.Errorf("blueprint %s repository %q is not configured in workspace %s", item.ID, item.Repo, workspace(ctx))
-			}
-			baseBranches[item.ID] = baseBranch
-		}
-		childrenBySub := map[string]core.Task{}
-		rows, err := tx.Query(ctx, `SELECT id,origin_sub_id FROM tasks
-			WHERE workspace_id=$1 AND parent_task_id=$2 AND origin_sub_id<>''
-			ORDER BY origin_spec_version,created_at,id`, workspace(ctx), taskID)
-		if err != nil {
-			return err
-		}
-		existingIDs := map[string]string{}
-		for rows.Next() {
-			var id, originSubID string
-			if scanErr := rows.Scan(&id, &originSubID); scanErr != nil {
-				rows.Close()
-				return scanErr
-			}
-			if _, exists := existingIDs[originSubID]; !exists {
-				existingIDs[originSubID] = id
-			}
-		}
-		if err = rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-		for originSubID, id := range existingIDs {
-			childRow, getErr := q.GetTask(ctx, db.GetTaskParams{ID: id, WorkspaceID: workspace(ctx)})
-			if getErr != nil {
-				return getErr
-			}
-			childrenBySub[originSubID] = taskFromDB(childRow)
-		}
-		createdAt := time.Now().UTC()
-		childrenToCreate := 0
-		for _, item := range decomposition {
-			if _, exists := childrenBySub[item.ID]; !exists {
-				childrenToCreate++
-			}
-		}
-		var titleRedactor *redact.Redactor
-		if childrenToCreate > 0 {
-			if titleRedactor, err = titleSecrets.Redactor(); err != nil {
-				return err
-			}
-			_, err = insertEventWithID(ctx, q, core.Event{
-				TaskID: taskID, Kind: "blueprint.materialized", At: createdAt,
-				Payload: core.JSONPayload(map[string]any{
-					"version": version, "children_created": childrenToCreate, "children_total": len(decomposition),
-				}),
-			})
-			if err != nil {
-				return err
-			}
-		}
-		createdSubs := make(map[string]struct{}, len(decomposition))
-		for _, item := range decomposition {
-			if _, exists := childrenBySub[item.ID]; exists {
-				continue
-			}
-			id := core.NewTaskID()
-			title, titleStats := store.BlueprintChildTitle(titleRedactor, item.Summary)
-			child := core.Task{
-				ID: id, Workspace: parent.Workspace,
-				Source: fmt.Sprintf("blueprint:%s@v%d#%s", parent.ID, version, item.ID),
-				Title:  title,
-				Body:   fmt.Sprintf("%s\n\nDefined by blueprint task %s, spec version %d (%s).", strings.TrimSpace(item.Summary), parent.ID, version, item.ID),
-				Class:  parent.Class, Level: parent.Level,
-				SpecApproval: parent.SpecApproval, PlanState: parent.PlanState, MergeApproval: parent.MergeApproval,
-				PolicyVersion: parent.PolicyVersion,
-				SetupContract: parent.SetupContract, Repo: strings.TrimSpace(item.Repo),
-				BaseBranch: baseBranches[item.ID], Branch: gitx.BranchName(id),
-				State: core.TaskQueued, NextStage: core.StageImplement,
-				ParentTaskID: parent.ID, OriginSpecVersion: version, OriginSubID: item.ID,
-				CreatedAt: createdAt,
-			}
-			// A materialized legacy child copies its parent's plan state
-			// (component-task-lifecycle invariant 50).
-			if err = store.PrepareTaskPlanState(&child); err != nil {
-				return err
-			}
-			if _, err = q.InsertTask(ctx, taskInsertParams(child)); err != nil {
-				return fmt.Errorf("materialize %s: %w", item.ID, err)
-			}
-			if err = writeTaskPlanState(ctx, tx, child); err != nil {
-				return err
-			}
-			if err = insertEvent(ctx, q, core.Event{TaskID: child.ID, Kind: "task.created", Payload: store.TaskCreatedPayload(store.WithTaskTitleRedactions(ctx, titleStats), child), At: createdAt}); err != nil {
-				return err
-			}
-			if err = insertEvent(ctx, q, store.IntakePlanStateEvent(child)); err != nil {
-				return err
-			}
-			if _, err = s.enqueueTaskTx(ctx, tx, child.ID, child.Workspace); err != nil {
-				return err
-			}
-			childrenBySub[item.ID] = child
-			createdSubs[item.ID] = struct{}{}
-		}
-		for _, item := range decomposition {
-			if _, created := createdSubs[item.ID]; !created {
-				continue
-			}
-			child := childrenBySub[item.ID]
-			for _, dependencySubID := range item.DependsOn {
-				dependency := childrenBySub[dependencySubID]
-				if _, err = tx.Exec(ctx, `INSERT INTO task_dependencies
-					(workspace_id,task_id,depends_on_task_id) VALUES ($1,$2,$3)
-					ON CONFLICT DO NOTHING`, workspace(ctx), child.ID, dependency.ID); err != nil {
-					return fmt.Errorf("materialize dependency %s -> %s: %w", item.ID, dependencySubID, err)
-				}
-				if err = insertEvent(ctx, q, core.Event{TaskID: child.ID, Kind: "task.dependency_added", At: createdAt,
-					Payload: core.JSONPayload(map[string]string{"task_id": child.ID, "depends_on_task_id": dependency.ID})}); err != nil {
-					return err
-				}
-			}
-		}
-		if _, err = q.ApproveLatestSpecVersion(ctx, db.ApproveLatestSpecVersionParams{TaskID: taskID, Version: int32(version), WorkspaceID: workspace(ctx)}); err != nil {
-			return err
-		}
-		if err = insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
-			return err
-		}
-		children = children[:0]
-		for _, item := range decomposition {
-			children = append(children, childrenBySub[item.ID])
-		}
-		return nil
+		var err error
+		children, _, err = s.approveAndMaterializeTx(ctx, tx, q, taskID, version, titleSecrets)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	for index := range children {
-		id := children[index].ID
-		child, getErr := s.GetTask(ctx, id)
-		if getErr != nil {
-			return nil, fmt.Errorf("hydrate materialized child %s: %w", id, getErr)
-		}
-		children[index] = child
+	return store.HydrateMaterializedChildren(children, func(id string) (core.Task, error) { return s.GetTask(ctx, id) })
+}
+
+// approveAndMaterializeTx approves a materializing version and creates the
+// children it has none of yet, with their dispatch intents. It returns every
+// child of the decomposition as the transaction holds it and, in the same
+// order, the IDs of those this call created. The caller holds the
+// dependency-edges lock, which comes before every task lock.
+func (s *Store) approveAndMaterializeTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID string, version int, titleSecrets store.TaskTitleSecrets) (children []core.Task, created []string, err error) {
+	key := "conveyor:blueprint-approval:" + workspace(ctx) + ":" + taskID
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext($1))", key); err != nil {
+		return nil, nil, err
 	}
-	return children, nil
+	parentRow, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+	if err != nil {
+		return nil, nil, notFound(err, "task %s", taskID)
+	}
+	parent := taskFromDB(parentRow)
+	// A legacy materializing approval waits for the version's open risk
+	// order under enforce, as an ordinary approval does
+	// (req-risk-based-review AC-4.8). An open order only ever ends, so
+	// the read needs no task lock here.
+	if err = planApprovalRiskRefusalTx(ctx, tx, q, taskID, version); err != nil {
+		return nil, nil, err
+	}
+	var decompositionJSON []byte
+	if err = tx.QueryRow(ctx, `SELECT decomposition FROM task_specs
+		WHERE task_id=$1 AND version=$2
+		  AND version=(SELECT MAX(version) FROM task_specs WHERE task_id=$1)
+		FOR UPDATE`, taskID, version).Scan(&decompositionJSON); err != nil {
+		return nil, nil, fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
+	}
+	var decomposition []core.BlueprintDecompositionItem
+	if len(decompositionJSON) > 0 {
+		if err = json.Unmarshal(decompositionJSON, &decomposition); err != nil {
+			return nil, nil, fmt.Errorf("decode blueprint decomposition: %w", err)
+		}
+	}
+	if err = core.ValidateBlueprintDecomposition(decomposition); err != nil {
+		return nil, nil, err
+	}
+	baseBranches := make(map[string]string, len(decomposition))
+	for _, item := range decomposition {
+		var baseBranch string
+		if err = tx.QueryRow(ctx, `SELECT default_base FROM repos WHERE workspace_id=$1 AND name=$2`,
+			workspace(ctx), strings.TrimSpace(item.Repo)).Scan(&baseBranch); err != nil {
+			return nil, nil, fmt.Errorf("blueprint %s repository %q is not configured in workspace %s", item.ID, item.Repo, workspace(ctx))
+		}
+		baseBranches[item.ID] = baseBranch
+	}
+	childrenBySub := map[string]core.Task{}
+	rows, err := tx.Query(ctx, `SELECT id,origin_sub_id FROM tasks
+		WHERE workspace_id=$1 AND parent_task_id=$2 AND origin_sub_id<>''
+		ORDER BY origin_spec_version,created_at,id`, workspace(ctx), taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	existingIDs := map[string]string{}
+	for rows.Next() {
+		var id, originSubID string
+		if scanErr := rows.Scan(&id, &originSubID); scanErr != nil {
+			rows.Close()
+			return nil, nil, scanErr
+		}
+		if _, exists := existingIDs[originSubID]; !exists {
+			existingIDs[originSubID] = id
+		}
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
+	}
+	rows.Close()
+	for originSubID, id := range existingIDs {
+		childRow, getErr := q.GetTask(ctx, db.GetTaskParams{ID: id, WorkspaceID: workspace(ctx)})
+		if getErr != nil {
+			return nil, nil, getErr
+		}
+		childrenBySub[originSubID] = taskFromDB(childRow)
+	}
+	createdAt := time.Now().UTC()
+	childrenToCreate := 0
+	for _, item := range decomposition {
+		if _, exists := childrenBySub[item.ID]; !exists {
+			childrenToCreate++
+		}
+	}
+	var titleRedactor *redact.Redactor
+	if childrenToCreate > 0 {
+		if titleRedactor, err = titleSecrets.Redactor(); err != nil {
+			return nil, nil, err
+		}
+		_, err = insertEventWithID(ctx, q, core.Event{
+			TaskID: taskID, Kind: "blueprint.materialized", At: createdAt,
+			Payload: core.JSONPayload(map[string]any{
+				"version": version, "children_created": childrenToCreate, "children_total": len(decomposition),
+			}),
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	createdSubs := make(map[string]struct{}, len(decomposition))
+	for _, item := range decomposition {
+		if _, exists := childrenBySub[item.ID]; exists {
+			continue
+		}
+		id := core.NewTaskID()
+		title, titleStats := store.BlueprintChildTitle(titleRedactor, item.Summary)
+		child := core.Task{
+			ID: id, Workspace: parent.Workspace,
+			Source: fmt.Sprintf("blueprint:%s@v%d#%s", parent.ID, version, item.ID),
+			Title:  title,
+			Body:   fmt.Sprintf("%s\n\nDefined by blueprint task %s, spec version %d (%s).", strings.TrimSpace(item.Summary), parent.ID, version, item.ID),
+			Class:  parent.Class, Level: parent.Level,
+			SpecApproval: parent.SpecApproval, PlanState: parent.PlanState, MergeApproval: parent.MergeApproval,
+			PolicyVersion: parent.PolicyVersion,
+			SetupContract: parent.SetupContract, Repo: strings.TrimSpace(item.Repo),
+			BaseBranch: baseBranches[item.ID], Branch: gitx.BranchName(id),
+			State: core.TaskQueued, NextStage: core.StageImplement,
+			ParentTaskID: parent.ID, OriginSpecVersion: version, OriginSubID: item.ID,
+			CreatedAt: createdAt,
+		}
+		// A materialized legacy child copies its parent's plan state
+		// (component-task-lifecycle invariant 50).
+		if err = store.PrepareTaskPlanState(&child); err != nil {
+			return nil, nil, err
+		}
+		if _, err = q.InsertTask(ctx, taskInsertParams(child)); err != nil {
+			return nil, nil, fmt.Errorf("materialize %s: %w", item.ID, err)
+		}
+		if err = writeTaskPlanState(ctx, tx, child); err != nil {
+			return nil, nil, err
+		}
+		if err = insertEvent(ctx, q, core.Event{TaskID: child.ID, Kind: "task.created", Payload: store.TaskCreatedPayload(store.WithTaskTitleRedactions(ctx, titleStats), child), At: createdAt}); err != nil {
+			return nil, nil, err
+		}
+		if err = insertEvent(ctx, q, store.IntakePlanStateEvent(child)); err != nil {
+			return nil, nil, err
+		}
+		if _, err = s.enqueueTaskTx(ctx, tx, child.ID, child.Workspace); err != nil {
+			return nil, nil, err
+		}
+		childrenBySub[item.ID] = child
+		createdSubs[item.ID] = struct{}{}
+	}
+	for _, item := range decomposition {
+		if _, created := createdSubs[item.ID]; !created {
+			continue
+		}
+		child := childrenBySub[item.ID]
+		for _, dependencySubID := range item.DependsOn {
+			dependency := childrenBySub[dependencySubID]
+			if _, err = tx.Exec(ctx, `INSERT INTO task_dependencies
+				(workspace_id,task_id,depends_on_task_id) VALUES ($1,$2,$3)
+				ON CONFLICT DO NOTHING`, workspace(ctx), child.ID, dependency.ID); err != nil {
+				return nil, nil, fmt.Errorf("materialize dependency %s -> %s: %w", item.ID, dependencySubID, err)
+			}
+			if err = insertEvent(ctx, q, core.Event{TaskID: child.ID, Kind: "task.dependency_added", At: createdAt,
+				Payload: core.JSONPayload(map[string]string{"task_id": child.ID, "depends_on_task_id": dependency.ID})}); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if _, err = q.ApproveLatestSpecVersion(ctx, db.ApproveLatestSpecVersionParams{TaskID: taskID, Version: int32(version), WorkspaceID: workspace(ctx)}); err != nil {
+		return nil, nil, err
+	}
+	if err = insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+		return nil, nil, err
+	}
+	for _, item := range decomposition {
+		child := childrenBySub[item.ID]
+		children = append(children, child)
+		if _, isNew := createdSubs[item.ID]; isNew {
+			created = append(created, child.ID)
+		}
+	}
+	return children, created, nil
 }
 
 func (s *Store) ListBlockingTaskIDs(ctx context.Context, taskID string) ([]string, error) {

@@ -396,12 +396,43 @@ func (c *planChecker) checkTask(item PlanItem) {
 		c.fail(item.ID, planRuleCrate, "crate must name one crate ID. Remove the field to create the task in no crate")
 	}
 	if item.Task.Title != nil {
-		if _, err := core.NormalizeTaskTitle(*item.Task.Title); err != nil {
-			c.fail(item.ID, planRuleTitle, "%v", err)
+		resolved := c.pushedTitle(*item.Task.Title)
+		if _, err := core.NormalizeTaskTitle(resolved); err != nil {
+			suffix := ""
+			if resolved != *item.Task.Title {
+				suffix = " after push replaces its draft-local IDs"
+			}
+			c.fail(item.ID, planRuleTitle, "%v%s", err, suffix)
 		}
 	}
 	c.checkTaskBranch(item)
 	c.checkTaskPlan(item)
+}
+
+// Stand-ins for the server IDs that push puts in place of draft-local IDs. A
+// task ID always has the length of planTaskIDStandIn. planDecisionIDStandIn is
+// the shortest decision ID, so an unposted decision never refuses a title that
+// can still fit. The tasks layer posts after every decision has its real ID.
+const (
+	planTaskIDStandIn     = "000000-000000"
+	planDecisionIDStandIn = "DEC-1"
+)
+
+// pushedTitle is the title as push sends it: each draft-local ID is replaced
+// by its recorded server ID, else by a stand-in. The title bound applies to
+// this text, so a title that only a citation makes too long is refused before
+// the first post (req-intake-and-triage AC-1.3; req-local-planning AC-3.5).
+func (c *planChecker) pushedTitle(title string) string {
+	resolved, _ := planReplaceDraftLocal(title, func(token string) (string, bool) {
+		if record := c.draft.State.Pushes[token]; record.Phase == PlanPushPosted && record.ServerID != "" {
+			return record.ServerID, true
+		}
+		if strings.HasPrefix(token, planTaskIDPrefix) {
+			return planTaskIDStandIn, true
+		}
+		return planDecisionIDStandIn, true
+	})
+	return resolved
 }
 
 // checkTaskBranch applies the branch and consolidation rules that the draft

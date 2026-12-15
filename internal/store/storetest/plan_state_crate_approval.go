@@ -10,6 +10,8 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -100,7 +102,7 @@ func runCratePlanApproval(t *testing.T, x Fixture) {
 		t.Helper()
 		requireUntouched(t, label, id, func() {
 			result, err := approve(ctx, id, crateID)
-			if err != nil || result.Approved || result.LegacyGate {
+			if err != nil || result.Approved || len(result.CreatedChildIDs) != 0 {
 				t.Fatalf("%s: result=%+v err=%v, want skipped", label, result, err)
 			}
 		})
@@ -349,6 +351,195 @@ func runCratePlanApproval(t *testing.T, x Fixture) {
 				}
 			}
 		})
+	})
+}
+
+// runCratePlanApprovalLegacyVersion proves that the approval of a legacy
+// materializing version is one transaction on every backend: the approval, the
+// gate move, the intervention, the children, and their dispatch intents stand
+// or fall together, and membership, gate, and version are judged with the
+// write (req-task-plan-state AC-3.6; req-risk-based-review AC-4.8).
+func runCratePlanApprovalLegacyVersion(t *testing.T, x Fixture) {
+	st := x.Backend
+	if x.SeedLegacySpecGate == nil {
+		t.Fatal("conformance fixture must provide SeedLegacySpecGate for the legacy crate approval cases")
+	}
+	person := core.AuthenticatedCredential{ID: "pat_legacy_plans", OwnerUserID: "usr_legacy_plans", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}
+	actor := store.Actor{ID: store.UserActorID(person.OwnerUserID), Role: core.ActorUser}
+	ctx := store.WithActor(store.WithCredential(x.Context, person), actor)
+	crate, err := st.CreateCrate(ctx, store.CrateInput{Name: "Legacy plans " + core.NewTaskID()})
+	requireOK(t, err)
+	repo := x.Config.Repos[0].Name
+	// member files a parent at the plan gate whose latest version is a legacy
+	// version with two children, the second one after the first.
+	member := func(t *testing.T, childRepo string, mode riskpolicy.Mode) core.Task {
+		t.Helper()
+		id := fixtureTaskID()
+		task := core.Task{ID: id, Workspace: x.Workspace, Source: "api", Repo: repo, Title: id, Body: "Legacy plan " + id, BaseBranch: "main", Branch: "conveyor/task-" + id,
+			State: core.TaskRunning, NextStage: core.StageSpec, PlanState: core.PlanNeeded, PolicyVersion: 1, CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+			SetupContract: config.PolicyContract{MaxBounces: 3}, Crate: &core.TaskCrate{ID: crate.ID}}
+		if mode != "" {
+			task.SetupContract.Risk = &riskpolicy.Policy{Mode: mode, Tiers: riskpolicy.DefaultTable()}
+		}
+		requireOK(t, st.CreateTask(ctx, task))
+		_, err := taskops.New(st).Perform(ctx, id, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true,
+			PlanState: &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted},
+			PlanVersion: &core.SpecVersion{Content: "## Intent\n\nLegacy.", Acceptance: []byte(`[]`), Decomposition: core.JSONPayload([]core.BlueprintDecompositionItem{
+				{ID: "SUB-1", Repo: repo, Summary: "First child"}, {ID: "SUB-2", Repo: childRepo, Summary: "Second child", DependsOn: []string{"SUB-1"}}})}})
+		requireOK(t, err)
+		x.SeedLegacySpecGate(t, ctx, id, 1)
+		return task
+	}
+	approve := func(taskID string) (store.CratePlanApprovalResult, error) {
+		return taskops.ExecutePlanApproval(ctx, st, taskID, func(ctx context.Context, lease taskops.TaskLease) (store.CratePlanApprovalResult, error) {
+			return st.ApproveCratePlanCommand(ctx, lease, store.CratePlanApprovalRequest{TaskID: taskID, CrateID: crate.ID,
+				Intervention: core.Intervention{Action: core.InterventionApprove, ReasonCode: core.CratePlanApprovalReasonCode, Comment: "Batch approval."}})
+		})
+	}
+	childrenOf := func(t *testing.T, parentID string) map[string]core.Task {
+		t.Helper()
+		tasks, err := st.ListTasks(ctx)
+		requireOK(t, err)
+		out := map[string]core.Task{}
+		for _, task := range tasks {
+			if task.ParentTaskID == parentID {
+				out[task.OriginSubID] = task
+			}
+		}
+		return out
+	}
+	kindsOf := func(t *testing.T, id string) []string {
+		t.Helper()
+		var kinds []string
+		for _, event := range listEventsOK(t, st, ctx, id) {
+			kinds = append(kinds, event.Kind)
+		}
+		return kinds
+	}
+	requirePending := func(t *testing.T, label, id string, events []string) {
+		t.Helper()
+		task, err := st.GetTask(ctx, id)
+		requireOK(t, err)
+		_, approved, err := st.GetApprovedSpecVersion(ctx, id)
+		requireOK(t, err)
+		interventions, err := st.ListInterventions(ctx, id)
+		requireOK(t, err)
+		if approved || len(interventions) != 0 || task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval || task.PlanState != core.PlanAwaitingApproval ||
+			len(childrenOf(t, id)) != 0 || !reflect.DeepEqual(kindsOf(t, id), events) {
+			t.Fatalf("%s wrote something: task=%+v approved=%t interventions=%+v children=%v", label, task, approved, interventions, childrenOf(t, id))
+		}
+	}
+
+	t.Run("CommitsEverythingTogether", func(t *testing.T) {
+		task := member(t, repo, "")
+		before := len(kindsOf(t, task.ID))
+		result, err := approve(task.ID)
+		requireOK(t, err)
+		current, err := st.GetTask(ctx, task.ID)
+		requireOK(t, err)
+		if !result.Approved || !result.AtGate || result.Version != 1 || current.State != core.TaskQueued || current.GateKind != "" || current.NextStage != core.StageImplement || current.PlanState != core.PlanCompleted {
+			t.Fatalf("result=%+v task=%+v", result, current)
+		}
+		children := childrenOf(t, task.ID)
+		first, second := children["SUB-1"], children["SUB-2"]
+		if len(children) != 2 || !reflect.DeepEqual(result.CreatedChildIDs, []string{first.ID, second.ID}) || first.State != core.TaskQueued || second.State != core.TaskQueued {
+			t.Fatalf("created=%v children=%+v", result.CreatedChildIDs, children)
+		}
+		if blocking, err := st.ListBlockingTaskIDs(ctx, second.ID); err != nil || !reflect.DeepEqual(blocking, []string{first.ID}) {
+			t.Fatalf("second child waits for %v err=%v", blocking, err)
+		}
+		if st.IsDurable() {
+			for _, id := range []string{task.ID, first.ID, second.ID} {
+				job, err := logqueue.Load(ctx, st.Log(), x.Workspace, logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), id))
+				if err != nil || !job.Active() || job.Generation != 1 {
+					t.Fatalf("dispatch intent of %s=%+v err=%v", id, job, err)
+				}
+			}
+		}
+		interventions, err := st.ListInterventions(ctx, task.ID)
+		requireOK(t, err)
+		if len(interventions) != 1 || interventions[0].ActorID != actor.ID || interventions[0].ActorRole != actor.Role || interventions[0].ReasonCode != core.CratePlanApprovalReasonCode || interventions[0].Comment != "Batch approval." {
+			t.Fatalf("interventions=%+v", interventions)
+		}
+		counts := map[string]int{}
+		for _, kind := range kindsOf(t, task.ID)[before:] {
+			counts[kind]++
+		}
+		if want := map[string]int{"blueprint.materialized": 1, "spec.version_approved": 1, core.EventTaskPlanStateChanged: 1, "task.state_changed": 1, "pipeline.transition_decided": 1, "intervention.approve": 1}; !reflect.DeepEqual(counts, want) {
+			t.Fatalf("events=%v, want %v", counts, want)
+		}
+
+		events := kindsOf(t, task.ID)
+		repeat, err := approve(task.ID)
+		requireOK(t, err)
+		if repeat.Approved || len(repeat.CreatedChildIDs) != 0 || len(childrenOf(t, task.ID)) != 2 || !reflect.DeepEqual(kindsOf(t, task.ID), events) {
+			t.Fatalf("repeat=%+v children=%v events=%v", repeat, childrenOf(t, task.ID), kindsOf(t, task.ID))
+		}
+	})
+
+	t.Run("SkipsATaskThatLeftTheCrate", func(t *testing.T) {
+		task := member(t, repo, "")
+		_, err := st.ClearTaskCrate(ctx, task.ID)
+		requireOK(t, err)
+		events := kindsOf(t, task.ID)
+		result, err := approve(task.ID)
+		requireOK(t, err)
+		if result.Approved {
+			t.Fatalf("a task outside the crate was approved: %+v", result)
+		}
+		requirePending(t, "the skipped approval", task.ID, events)
+	})
+
+	// The removal and the approval race. Whichever commits first decides: an
+	// approval never follows the removal, and a skipped task has no child.
+	t.Run("RemovalRacesTheWrite", func(t *testing.T) {
+		for range 8 {
+			task := member(t, repo, "")
+			var result store.CratePlanApprovalResult
+			var approveErr, clearErr error
+			start := make(chan struct{})
+			var wait sync.WaitGroup
+			wait.Add(2)
+			go func() { defer wait.Done(); <-start; result, approveErr = approve(task.ID) }()
+			go func() { defer wait.Done(); <-start; _, clearErr = st.ClearTaskCrate(ctx, task.ID) }()
+			close(start)
+			wait.Wait()
+			requireOK(t, errors.Join(approveErr, clearErr))
+			approvedAt, clearedAt := int64(-1), int64(-1)
+			for _, event := range listEventsOK(t, st, ctx, task.ID) {
+				switch event.Kind {
+				case "spec.version_approved":
+					approvedAt = event.ID
+				case "task.crate_cleared":
+					clearedAt = event.ID
+				}
+			}
+			_, approved, err := st.GetApprovedSpecVersion(ctx, task.ID)
+			requireOK(t, err)
+			children := len(childrenOf(t, task.ID))
+			if approved != result.Approved || (approved && (children != 2 || approvedAt > clearedAt)) || (!approved && (children != 0 || approvedAt != -1)) {
+				t.Fatalf("result=%+v approved=%t children=%d approval event %d, removal event %d", result, approved, children, approvedAt, clearedAt)
+			}
+		}
+	})
+
+	t.Run("AFailureWritesNothing", func(t *testing.T) {
+		task := member(t, "missing-repository", "")
+		events := kindsOf(t, task.ID)
+		if result, err := approve(task.ID); err == nil || result.Approved {
+			t.Fatalf("result=%+v err=%v, want the unconfigured repository refused", result, err)
+		}
+		requirePending(t, "the failed approval", task.ID, events)
+	})
+
+	t.Run("EnforceWaitsForTheRiskOrder", func(t *testing.T) {
+		task := member(t, repo, riskpolicy.ModeEnforce)
+		events := kindsOf(t, task.ID)
+		var refusal *store.PlanRiskRatingOpenError
+		if _, err := approve(task.ID); !errors.As(err, &refusal) {
+			t.Fatalf("err=%v, want the open risk order", err)
+		}
+		requirePending(t, "the refused approval", task.ID, events)
 	})
 }
 

@@ -2135,12 +2135,18 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 
 // approvePlanAtGate approves spec, the version waiting at the task's
 // plan_approval gate, and leaves the gate for implementation. It reaches no
-// other gate.
+// other gate. Once the approval committed, a failed child read or publication
+// never keeps the task at the gate: the transition and the dispatch come
+// first, and the failure is returned after them.
 func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec core.SpecVersion, committed *bool) error {
 	var children []core.Task
-	var err error
+	var err, childRead error
 	if spec.LegacyGate {
 		children, err = d.Store.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
+		var approvalCommitted *store.SpecApprovalCommittedError
+		if errors.As(err, &approvalCommitted) {
+			childRead, err = err, nil
+		}
 	} else {
 		err = d.Store.ApproveSpecVersion(ctx, task.ID, spec.Version)
 	}
@@ -2148,19 +2154,22 @@ func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec
 		return err
 	}
 	*committed = true
-	if err = d.queueApprovedIssue(ctx, task, spec); err != nil {
-		return err
-	}
 	// The approval recorded planning completed with the version; the
 	// command's move covers a legacy materializing approval and is a
 	// no-op otherwise (component-task-lifecycle invariant 54).
 	if err = d.transitionPlan(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}); err != nil {
-		return err
+		if childRead == nil {
+			return err
+		}
+		return errors.Join(childRead, err)
 	}
 	for _, child := range children {
 		d.Enqueue(ctx, child.ID)
 	}
-	return nil
+	if err = d.queueApprovedIssue(ctx, task, spec); childRead == nil {
+		return err
+	}
+	return errors.Join(childRead, err)
 }
 
 func (d *Dispatcher) cancelContestedImplementationOrder(ctx context.Context, workOrderID, attemptID string) error {

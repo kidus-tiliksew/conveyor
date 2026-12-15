@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 // Planning draft task items with an explicit title and a plan review seat
@@ -144,6 +146,55 @@ func TestPlanTitleCitationIsResolved(t *testing.T) {
 	root := newPlanFixture(t)
 	writePlanFile(t, root, "tasks/train.md", "---\nrepo: conveyor\ntitle: Follow draft:dec/missing\n---\nShip req-demo AC-1.1.\n")
 	expectPlanFailure(t, root, "draft:task/train: AC-1.6: ", "draft:dec/missing")
+}
+
+// TestPlanTitleBoundCoversCitations: the bound applies to the title that push
+// sends. A task ID is 13 bytes, so a short draft-local ID grows and a long one
+// shrinks. A decision that has a server ID counts at that length. A refused
+// title stops the layer before its first post.
+func TestPlanTitleBoundCoversCitations(t *testing.T) {
+	if len(core.NewTaskID()) != len(planTaskIDStandIn) {
+		t.Fatalf("a task ID has %d bytes, the stand-in %d", len(core.NewTaskID()), len(planTaskIDStandIn))
+	}
+	for _, tc := range []struct {
+		name, title, decision string
+		refused               bool
+	}{
+		{"a task ID that fits", "draft:task/a " + strings.Repeat("x", 186), "", false},
+		{"a task ID that grows past the bound", "draft:task/a " + strings.Repeat("x", 187), "", true},
+		{"a long name that shrinks to the bound", "draft:task/" + strings.Repeat("n", 40) + " " + strings.Repeat("x", 186), "", false},
+		{"a long name that stays too long", "draft:task/" + strings.Repeat("n", 40) + " " + strings.Repeat("x", 187), "", true},
+		{"an unposted decision", "draft:dec/use-cli " + strings.Repeat("x", 194), "", false},
+		{"a posted decision that fits", "draft:dec/use-cli " + strings.Repeat("x", 192), "DEC-176", false},
+		{"a posted decision that is too long", "draft:dec/use-cli " + strings.Repeat("x", 193), "DEC-176", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := newPlanFixture(t)
+			for _, name := range []string{"a", strings.Repeat("n", 40)} {
+				writePlanFile(t, root, "tasks/"+name+".md", "---\nrepo: conveyor\n---\nShip req-demo AC-1.1.\n")
+			}
+			writePlanFile(t, root, "tasks/train.md", "---\nrepo: conveyor\ntitle: "+tc.title+"\n---\nShip req-demo AC-1.1.\n")
+			if tc.decision != "" {
+				if err := SavePlanState(root, PlanState{Pushes: map[string]PlanPushRecord{"draft:dec/use-cli": {Phase: PlanPushPosted, ServerID: tc.decision}}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lines, err := checkPlanLines(t, root)
+			refused := strings.Contains(strings.Join(lines, "\n"), "draft:task/train: "+planRuleTitle+": title must be at most 200 bytes, not 201 after push replaces its draft-local IDs")
+			if refused != tc.refused || (err != nil) != tc.refused {
+				t.Fatalf("err=%v lines=%v, want refused=%t", err, lines, tc.refused)
+			}
+		})
+	}
+
+	f := newPlanFakeFactory(t)
+	root := newPlanFixture(t)
+	writePlanFile(t, root, "tasks/a.md", "---\nrepo: conveyor\n---\nShip req-demo AC-1.1.\n")
+	pushPlanThrough(t, f, root, PlanLayerTasks)
+	writePlanFile(t, root, "tasks/train.md", "---\nrepo: conveyor\ntitle: draft:task/a "+strings.Repeat("x", 187)+"\n---\nShip req-demo AC-1.1.\n")
+	if out, err := pushPlan(t, root, PlanLayerTasks); err == nil || len(f.postsTo("/v1/tasks")) != 0 {
+		t.Fatalf("push err=%v posts=%d out=%s, want a refusal before the first post", err, len(f.postsTo("/v1/tasks")), out)
+	}
 }
 
 // TestPlanTitleAndSeatsPush: push sends both fields in the task request.
