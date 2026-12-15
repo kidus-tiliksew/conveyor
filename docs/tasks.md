@@ -639,6 +639,52 @@ Operators query the graph through three read-only surfaces, all bounded:
   `unrecorded` and never counted as outdated. The read covers at most 1000
   version-to-task links and pages them.
 
+A client that shows one record with its relationships reads
+`GET /v1/lineage/{type}/{id}/related`. The root is a `task`, `requirement`,
+`system_design`, or `decision`. `limit` caps the items of each group. It is 1
+to 50, and the default is 10. Another root type or limit answers 400, and a
+missing record answers 404.
+
+The response holds `root`, `limit`, and `groups`. Each group holds its
+`relation`, a `total`, `total_capped`, and its newest `items`. A relation with
+no record has no group. The relations come in this order:
+
+| Root | Relations |
+| --- | --- |
+| `task` | `depends_on`, `needed_by`, `succeeded_by`, `succeeds`, `requirements`, `designs`, `pull_requests`, `merged_ranges`, `plan`, `work_orders`, `evidence`, `origins`, `indirect_decisions`, `sibling_tasks` |
+| `requirement` | `tasks`, `blueprints`, `decisions`, `sources`, `origins` |
+| `system_design` | `tasks`, `decisions`, `paths`, `origins` |
+| `decision` | `superseded_by`, `supersedes`, `documents`, `verdicts`, `origins` |
+
+```json
+{"root":{"type":"requirement","id":"R","label":"Search","status":{"current_version":3,"archived":false}},"limit":10,"groups":[{"relation":"tasks","total":1,"total_capped":false,"items":[{"node":{"type":"task","id":"T","label":"Add search","status":{"state":"merged"}},"linked_at":"2026-12-01T10:00:00Z","version":2}]}]}
+```
+
+- **Counts.** `total` counts records, not links, over the newest 1000 links of
+  the relation. `total_capped` is true when older links exist, and `total` is
+  then a lower bound. A `limit` below `total` does not set it.
+- **Versions.** A document with many versions is one item. `version` is the
+  highest linked version, and an item with no recorded version has none.
+- **Current and historical links.** On a requirement or System Design,
+  `decisions`, `paths`, and `sources` come from the current confirmed version
+  only. `tasks` on a System Design comes from its newest 1024 confirmed
+  versions, and older versions also set `total_capped`.
+- **Indirect records.** `indirect_decisions` names the documents that cite each
+  decision in `through`. Each `sibling_tasks` group names its requirement in
+  `through`. A record that a direct group counts is not listed or counted
+  again there.
+- **Owners.** `owner` is the task of a work order or verdict, the session of a
+  planning bundle, or the System Design of a path.
+- **Omissions.** A `version`, `through` entry, or `owner` beyond the newest
+  1000 links of its own lookup is left out. A record whose row is missing keeps
+  its place, shows its ID as its label, and has no `status`. Links for a
+  consulted document, a merge judgment, a submitted range, or a document's own
+  versions form no group.
+
+Use the related read for lists and counts about one record. Use the walk for
+paths through the graph and for the links that form no group. Use the impact
+read to find the work that each version of a document delivered.
+
 Walk defaults are the agent context budget. The operator read budget
 (`execution_settings.control_plane.planning.context.operator_read_depth` and
 `operator_read_nodes`, at most 16 and 1024) raises only the caps an operator

@@ -80,6 +80,17 @@ direction:
   `system_design <id>`) lists merged tasks that a superseded version served or
   governed, with their merged commit ranges. The read is
   `GET /v1/lineage/{type}/{id}/impact?outdated=true`.
+- "What relates to this record, and how?"
+  `GET /v1/lineage/{type}/{id}/related` lists the records linked to one task,
+  requirement, System Design, or decision. It groups them by relationship, with
+  a count and the newest records first. `limit` sets the items per group, from
+  1 to 50, and the default is 10. `total_capped` marks a count that is a lower
+  bound. Decisions and code paths come from a document's current confirmed
+  version, and a System Design's tasks come from its older versions too. Use it
+  for lists about one record. Use the walk for paths through the graph and for
+  consulted documents, which form no group. Use the impact read to compare the
+  versions that merged work was built on. [Tasks](tasks.md) describes every
+  relation.
 
 The graph is a working memory. 
 
