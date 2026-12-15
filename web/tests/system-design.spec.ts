@@ -676,16 +676,13 @@ test('System Design activity loads only in History, pages from the first snapsho
     })),
   ]
   const eventReads: Array<{ offset: string | null; snapshot: string | null; limit: string | null }> = []
-  let graphReads = 0
-  // Walks that delivered a response. The explorer's read consumes its abort
-  // signal, so StrictMode's discarded first mount aborts a read the page never
-  // receives.
+  const lineageReads: string[] = []
   // Event reads that delivered a response. A read consumes its abort signal,
   // so StrictMode's discarded first mount aborts a read the page never
   // receives.
   page.on('requestfinished', (request) => {
     const url = new URL(request.url())
-    if (url.pathname === '/v1/lineage/system_design/design-dispatch') graphReads++
+    if (url.pathname.startsWith('/v1/lineage/')) lineageReads.push(`${url.pathname}${url.search}`)
     if (url.pathname === '/v1/system-designs/design-dispatch/events')
       eventReads.push({
         offset: url.searchParams.get('offset'),
@@ -709,14 +706,48 @@ test('System Design activity loads only in History, pages from the first snapsho
             : documentEventPage(events.slice(50), { total: 51, offset: 50, snapshot: 100 }),
       })
     }
-    if (url.pathname === '/v1/lineage/system_design/design-dispatch') {
-      expect(url.searchParams.get('workspace_id')).toBe('demo')
+    if (url.pathname === '/v1/lineage/system_design/design-dispatch/related') {
+      const linked_at = '2026-08-05T09:00:00Z'
+      const root = {
+        type: 'system_design',
+        id: 'design-dispatch',
+        label: 'Dispatch ownership',
+        status: { current_version: 1, archived: false },
+      }
       return route.fulfill({
         json: {
-          roots: [],
-          nodes: [{ type: 'system_design', id: 'design-dispatch', label: 'Dispatch ownership' }],
-          links: [],
-          truncated: false,
+          root,
+          limit: 50,
+          groups: [
+            {
+              relation: 'tasks',
+              total: 1,
+              total_capped: false,
+              items: [
+                {
+                  node: { type: 'task', id: '260813-delivery', label: 'Deliver dispatch', status: { state: 'merged' } },
+                  linked_at,
+                  version: 1,
+                },
+              ],
+            },
+            {
+              relation: 'paths',
+              total: 1,
+              total_capped: false,
+              items: [
+                {
+                  node: {
+                    type: 'repository_path',
+                    id: 'conveyor:internal/dispatch/**',
+                    label: 'conveyor:internal/dispatch/**',
+                  },
+                  linked_at,
+                  owner: root,
+                },
+              ],
+            },
+          ],
         },
       })
     }
@@ -735,7 +766,7 @@ test('System Design activity loads only in History, pages from the first snapsho
   const deliveryHistory = page.getByRole('region', { name: 'Delivery history' })
   await expect(deliveryHistory.getByText('Consulted at delivery — no revision warranted')).toHaveCount(49)
   await expect(page.getByRole('region', { name: 'Archive activity' })).toContainText('System Design document archived')
-  expect(graphReads).toBe(0)
+  expect(lineageReads).toEqual([])
   await page.getByRole('button', { name: 'Load older activity' }).click()
   await expect(page.getByText('oldest-delivery-task', { exact: true })).toBeVisible()
   await expect(deliveryHistory.getByText('Consulted at delivery — no revision warranted')).toHaveCount(50)
@@ -747,10 +778,11 @@ test('System Design activity loads only in History, pages from the first snapsho
       { offset: '0', snapshot: null, limit: '50' },
       { offset: '50', snapshot: '100', limit: '50' },
     ])
-  expect(graphReads).toBe(0)
+  expect(lineageReads).toEqual([])
   await page.getByRole('button', { name: 'Knowledge explorer' }).click()
-  await expect(page.getByRole('dialog', { name: 'Knowledge explorer' })).toBeVisible()
-  await expect.poll(() => graphReads).toBe(1)
+  const explorer = page.getByRole('dialog', { name: 'Knowledge explorer' })
+  await expect(explorer.getByRole('heading', { level: 3 })).toHaveText(['Tasks it governs', 'Code it governs'])
+  expect(lineageReads).toEqual(['/v1/lineage/system_design/design-dispatch/related?limit=50&workspace_id=demo'])
 })
 
 test('System Design pending attention revises through the shared dialog and refreshes the document', async ({

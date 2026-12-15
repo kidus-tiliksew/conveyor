@@ -617,8 +617,16 @@ orders, verdicts, pull requests, and ranges arrive ahead of the siblings
 reached through it. Each store reads only the links of the nodes the walk
 reaches and returns at most a fixed number per node, so a walk's cost does
 not grow with unrelated parts of the workspace. A review or verify order
-shows each served requirement at the version its claim pinned. The
-dashboard's knowledge explorer is the same bounded traversal, rendered.
+shows each served requirement at the version its claim pinned.
+
+The dashboard's Knowledge explorer does not walk the graph. It opens from a
+task, a requirement, a System Design document, or a decision. When it opens, it
+makes one related read with a limit of 50 records for each relation. It groups
+the records by how they relate to the displayed record. Each list shows its
+first six rows and a control for the other returned rows. A list that holds
+only part of its total says so. A task's work orders open from one line, oldest
+first. On a requirement or System Design document, the task list offers the
+impact read, which runs only when a person asks for it.
 
 Operators query the graph through three read-only surfaces, all bounded:
 
