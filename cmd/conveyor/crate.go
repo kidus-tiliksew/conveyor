@@ -20,16 +20,19 @@ import (
 // crateRow is the crate row of component-crates Public surfaces as the
 // commands print it.
 type crateRow struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	TargetDate      *string  `json:"target_date"`
-	Branch          *string  `json:"branch"`
-	State           string   `json:"state"`
-	Shipped         bool     `json:"shipped"`
-	OpenTaskCount   int      `json:"open_task_count"`
-	MergedTaskCount int      `json:"merged_task_count"`
-	TotalTaskCount  int      `json:"total_task_count"`
-	RequirementIDs  []string `json:"requirement_ids"`
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	TargetDate      *string `json:"target_date"`
+	Branch          *string `json:"branch"`
+	State           string  `json:"state"`
+	Shipped         bool    `json:"shipped"`
+	OpenTaskCount   int     `json:"open_task_count"`
+	MergedTaskCount int     `json:"merged_task_count"`
+	TotalTaskCount  int     `json:"total_task_count"`
+	// ConsolidationTaskID names the task that decides shipped when it is set
+	// (req-crates AC-5.2).
+	ConsolidationTaskID *string  `json:"consolidation_task_id"`
+	RequirementIDs      []string `json:"requirement_ids"`
 }
 
 // crateDetail is the crate read of GET /v1/crates/{id}.
@@ -298,7 +301,13 @@ func printCrateDetail(w io.Writer, body []byte, asJSON bool) error {
 	}
 	var out strings.Builder
 	fmt.Fprintln(&out, crateLine(detail.crateRow))
-	if detail.Shipped {
+	if detail.ConsolidationTaskID != nil {
+		fmt.Fprintf(&out, "Consolidation task: %s\n", *detail.ConsolidationTaskID)
+	}
+	switch {
+	case detail.Shipped && detail.ConsolidationTaskID != nil:
+		fmt.Fprintln(&out, "Shipped: the consolidation task is merged.")
+	case detail.Shipped:
 		fmt.Fprintln(&out, "Shipped: every task is merged or closed.")
 	}
 	fmt.Fprintln(&out, "Requirements:")

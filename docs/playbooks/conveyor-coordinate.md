@@ -306,6 +306,21 @@ and submits no verdict. It ends once the seat threads are started.
    Otherwise start a fresh implementer thread for it
    (req-agent-coordination AC-1.5).
 
+### Consolidation tasks
+
+A crate with a branch collects the merges of its member tasks on that branch. A
+consolidation task then merges the crate's branch into the repository's base
+branch. The `conveyor-file-tasks` skill describes how to file one.
+
+- Drive a consolidation task through the same loop and gates as every other
+  task.
+- Read the crate's `consolidation_task_id` and `shipped` with `get_crate`. When
+  the link is set, `shipped` is true only after that task merges. The merges of
+  the other member tasks do not change it (req-crates AC-5.2).
+- The merge of the consolidation task sets `shipped` to true and leaves the
+  crate open. Later tasks can still target the crate's branch. Report the merge
+  and leave the crate open until a person closes it (req-crates AC-8.1).
+
 ### Risk orders
 
 A risk order rates one plan version or one head of a task. Conveyor creates

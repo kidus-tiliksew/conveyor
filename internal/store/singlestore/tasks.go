@@ -228,13 +228,9 @@ func (s *Store) createTaskTx(ctx context.Context, tx *sql.Tx, t core.Task, ids [
 	// visibility witness before overwriting it with this task, so a concurrent
 	// crate edit sees every earlier member (component-persistence, SingleStore
 	// claimed records).
-	if crateID := t.TaskCrateID(); crateID != "" {
-		if _, err := lockJoinableCrateTx(ctx, tx, ws, crateID); err != nil {
-			return err
-		}
-		if err := claimCrateMembers(ctx, tx, ws, crateID); err != nil {
-			return err
-		}
+	consolidated, err := lockIntakeCrateTx(ctx, tx, ws, t)
+	if err != nil {
+		return err
 	}
 	if t.ParentTaskID != "" {
 		if err := documentParent(ctx, tx, "tasks", t.ParentTaskID); err != nil {
@@ -294,6 +290,11 @@ func (s *Store) createTaskTx(ctx context.Context, tx *sql.Tx, t core.Task, ids [
 	}
 	if err = taskEvent(ctx, tx, core.Event{TaskID: t.ID, Kind: "task.created", Payload: store.TaskCreatedPayload(ctx, t), At: t.CreatedAt}); err != nil {
 		return err
+	}
+	if consolidated != nil {
+		if err = linkCrateConsolidationTx(ctx, tx, ws, *consolidated, t.ID); err != nil {
+			return err
+		}
 	}
 	if err = s.recordIntakePlanStateTx(ctx, tx, t, approver); err != nil {
 		return err

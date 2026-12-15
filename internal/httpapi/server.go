@@ -1727,6 +1727,9 @@ type createTaskReq struct {
 	// plan holds the intake plan fields plan_state, plan, plan_base_commit,
 	// and plan_approved (component-plan-state, Public surfaces).
 	plan intakePlanInput
+	// branch holds the branch and consolidation fields (req-crates AC-7.8;
+	// req-task-branch-assignment AC-2.13).
+	branch intakeBranchInput
 
 	Body            string               `json:"body"`
 	Repo            string               `json:"repo"`
@@ -1768,6 +1771,7 @@ func (req *createTaskReq) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	req.plan = decodeIntakePlanFields(fields)
+	req.branch = decodeIntakeBranchFields(fields)
 	return nil
 }
 

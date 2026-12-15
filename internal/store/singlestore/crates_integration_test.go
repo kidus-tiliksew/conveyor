@@ -59,6 +59,8 @@ func TestCrateMigrationIntegration(t *testing.T) {
 	// Migration 0058 adds crates.branch. The replay recreates crates without
 	// it, so drop its ledger row too and the replay adds the column again.
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateBranchMigrationVersion)
+	// Migration 0067 adds crates.consolidation_task_id in the same way.
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateConsolidationMigrationVersion)
 	// Migration 0047's key covers crate_id. Drop the key and its ledger row
 	// first, so the replay adds the column and then the key again.
 	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateMemberKeyMigrationVersion)
@@ -155,6 +157,74 @@ func TestCrateBranchMigrationIntegration(t *testing.T) {
 	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='crates' AND column_name='branch'`).Scan(&columns); err != nil || columns != 1 {
 		t.Fatalf("crates.branch count=%d err=%v, want 1", columns, err)
 	}
+}
+
+// TestCrateConsolidationMigrationIntegration replays the version-67 Go step
+// that adds crates.consolidation_task_id over a crate stored before it. The
+// column arrives NULL, the crate keeps every field, and a rerun after an
+// interrupted startup adds nothing and keeps a stored link (req-crates
+// AC-7.8; component-crates; component-persistence).
+func TestCrateConsolidationMigrationIntegration(t *testing.T) {
+	st := integrationStore(t)
+	ctx, ws := seedCrateIntegrationWorkspace(t, st, "crate-consolidation")
+	exec := func(statement string, args ...any) {
+		t.Helper()
+		if _, err := st.db.ExecContext(ctx, statement, args...); err != nil {
+			t.Fatalf("%s: %v", statement, err)
+		}
+	}
+	t.Cleanup(func() {
+		if err := st.migrate(store.WithActor(context.Background(), store.SystemActor())); err != nil {
+			t.Errorf("restore migration 0067: %v", err)
+		}
+	})
+	branch := "crate/legacy"
+	crate, err := st.CreateCrate(ctx, store.CrateInput{Name: "Before the upgrade", Branch: &branch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	member := newCrateIntegrationTask(ws, crate.ID, "")
+	if err := st.CreateTask(ctx, member); err != nil {
+		t.Fatal(err)
+	}
+	requireCrate := func(label, link string) {
+		t.Helper()
+		var ledger, columns int
+		if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM conveyor_singlestore_migrations WHERE version=?`, crateConsolidationMigrationVersion).Scan(&ledger); err != nil || ledger != 1 {
+			t.Fatalf("%s: ledger rows = %d err=%v, want 1", label, ledger, err)
+		}
+		if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='crates' AND column_name='consolidation_task_id'`).Scan(&columns); err != nil || columns != 1 {
+			t.Fatalf("%s: column count = %d err=%v, want 1", label, columns, err)
+		}
+		record, err := st.GetCrate(ctx, crate.ID)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		got := ""
+		if record.ConsolidationTaskID != nil {
+			got = *record.ConsolidationTaskID
+		}
+		if got != link || record.Name != "Before the upgrade" || record.Branch == nil || *record.Branch != branch || !slices.Equal(record.TaskIDs, []string{member.ID}) {
+			t.Fatalf("%s: crate = %+v, want link %q", label, record, link)
+		}
+	}
+	requireCrate("fresh schema", "")
+	// The previous ledger version has neither the column nor the row.
+	exec(`ALTER TABLE crates DROP COLUMN consolidation_task_id`)
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateConsolidationMigrationVersion)
+	if err := st.migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	requireCrate("upgrade", "")
+	if _, err := st.UpdateCrate(ctx, crate.ID, store.CratePatch{ConsolidationTaskIDSet: true, ConsolidationTaskID: &member.ID}); err != nil {
+		t.Fatal(err)
+	}
+	// An interrupted startup leaves the column without its ledger row.
+	exec(`DELETE FROM conveyor_singlestore_migrations WHERE version=?`, crateConsolidationMigrationVersion)
+	if err := st.migrate(ctx); err != nil {
+		t.Fatalf("a second run of the step: %v", err)
+	}
+	requireCrate("rerun", member.ID)
 }
 
 func awaitCrateBlockedQuery(t *testing.T, ctx context.Context, st *Store, fragments ...string) {

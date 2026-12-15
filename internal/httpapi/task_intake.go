@@ -141,21 +141,16 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 			return taskCreateResult{}, err
 		}
 	}
+	// The branch fields are checked here as far as the request alone decides,
+	// so a malformed request has no side effect even when its key names a task.
+	if err := validateIntakeBranch(&req); err != nil {
+		return taskCreateResult{}, err
+	}
 	originalReq := req
-	if intakeKey != "" {
-		if existing, found, err := s.Store.GetTaskByIntakeKey(ctx, intakeKey); err != nil {
-			return taskCreateResult{}, err
-		} else if found {
-			active, intake, record, contextErr := s.taskContextsForRetry(ctx, existing.ID, originalReq.BaseBranch)
-			if contextErr != nil {
-				return taskCreateResult{}, contextErr
-			}
-			existing.Context = active
-			if !sameIntakeRequest(existing, originalReq, intake, record) {
-				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task", keyConflict: true}
-			}
-			return taskCreateResult{Task: existing}, nil
-		}
+	// The lookup runs before every read of a live crate or branch, so a retry
+	// returns its original task whatever the crate holds now.
+	if replayed, found, err := s.replayIntake(ctx, intakeKey, originalReq); err != nil || found {
+		return replayed, err
 	}
 	// Hold is retired: a task carries no worker reservation (DEC-125(3)). The
 	// refusal follows the idempotency lookup so a retry of a task stored with
@@ -184,6 +179,21 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	if repos != nil && !contains(repos, req.Repo) {
 		return taskCreateResult{}, &taskCreateError{Status: http.StatusBadRequest, Message: "unknown repo " + req.Repo}
 	}
+	taskBranch := ""
+	if req.branch.stated() {
+		// A consolidation task takes its base from the repository, never from
+		// the crate, so this runs before the ordinary base default.
+		resolved, branchErr := s.resolveIntakeBranch(ctx, &req, current)
+		if branchErr != nil {
+			// The same request may have committed since the lookup above, for
+			// example by linking this crate. It is then a retry.
+			if replayed, found, err := s.replayIntake(ctx, intakeKey, originalReq); err != nil || found {
+				return replayed, err
+			}
+			return taskCreateResult{}, branchErr
+		}
+		taskBranch = resolved
+	}
 	if req.BaseBranch == "" {
 		if req.CrateID != "" {
 			if crates, ok := s.Store.(store.CrateStore); ok {
@@ -208,6 +218,9 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 				}
 			}
 		}
+	}
+	if taskBranch != "" && taskBranch == req.BaseBranch {
+		return taskCreateResult{}, taskIntakeBranchCreateError(&store.TaskIntakeBranchError{Branch: taskBranch, Reason: "it is the base branch of the task"})
 	}
 	if err := s.Store.ValidateTaskDependencies(ctx, req.DependsOn); err != nil {
 		return taskCreateResult{}, &taskCreateError{
@@ -263,6 +276,9 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 		NextStage:     core.StageTriage,
 		CreatedAt:     time.Now().UTC(),
 	}
+	if taskBranch != "" {
+		task.Branch = taskBranch
+	}
 	if req.CrateID != "" {
 		task.Crate = &core.TaskCrate{ID: req.CrateID}
 	}
@@ -272,6 +288,10 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	task.Context = intakeTaskContext(attached)
 	var createErr error
 	createCtx := store.WithTaskTitleRedactions(ctx, titleStats)
+	// The creating transaction checks the branch choice again under its crate
+	// locks, links a consolidation task, and records the choice as the
+	// request stated it (req-crates AC-7.8).
+	createCtx = store.WithTaskIntakeBranch(createCtx, originalReq.branch.choice())
 	// A task created at its plan gate, with an inline plan, opens
 	// plan_approval. The watch reads nothing before the write, because the
 	// task does not exist yet, and notifies only after a fresh create: an
@@ -296,20 +316,8 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	if err := createErr; err != nil {
 		// A concurrent retry may win the unique intake-key race between the
 		// lookup and insert. Resolve that race as the same idempotent result.
-		if intakeKey != "" {
-			if existing, found, getErr := s.Store.GetTaskByIntakeKey(ctx, intakeKey); getErr != nil {
-				return taskCreateResult{}, getErr
-			} else if found {
-				active, intake, record, contextErr := s.taskContextsForRetry(ctx, existing.ID, originalReq.BaseBranch)
-				if contextErr != nil {
-					return taskCreateResult{}, contextErr
-				}
-				existing.Context = active
-				if sameIntakeRequest(existing, originalReq, intake, record) {
-					return taskCreateResult{Task: existing}, nil
-				}
-				return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task", keyConflict: true}
-			}
+		if replayed, found, replayErr := s.replayIntake(ctx, intakeKey, originalReq); replayErr != nil || found {
+			return replayed, replayErr
 		}
 		// A missing, foreign, or closed crate refuses the creation and names
 		// the crate. The store recorded no task (req-crates AC-2.1).
@@ -320,6 +328,9 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 		var crateClosed *store.CrateClosedError
 		if errors.As(err, &crateClosed) {
 			return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: "crate_closed", Message: crateClosed.Error()}
+		}
+		if branchErr := taskIntakeBranchCreateError(err); branchErr != nil {
+			return taskCreateResult{}, branchErr
 		}
 		if code := contextArchiveCode(err); code != "" {
 			return taskCreateResult{}, &taskCreateError{Status: http.StatusConflict, Code: code, Message: err.Error()}
@@ -344,6 +355,28 @@ func (s *Server) createTaskRecordWithOptions(ctx context.Context, req createTask
 	}
 	task.Context, _ = store.TaskContextForTask(ctx, s.Store, task.ID)
 	return taskCreateResult{Task: task, Created: true}, nil
+}
+
+// replayIntake returns the task an earlier request with the same key created.
+// found is false when the key is empty or names no task. A key that holds
+// another input is a conflict error.
+func (s *Server) replayIntake(ctx context.Context, intakeKey string, original createTaskReq) (taskCreateResult, bool, error) {
+	if intakeKey == "" {
+		return taskCreateResult{}, false, nil
+	}
+	existing, found, err := s.Store.GetTaskByIntakeKey(ctx, intakeKey)
+	if err != nil || !found {
+		return taskCreateResult{}, false, err
+	}
+	active, intake, record, err := s.taskContextsForRetry(ctx, existing.ID, original.BaseBranch)
+	if err != nil {
+		return taskCreateResult{}, false, err
+	}
+	existing.Context = active
+	if !sameIntakeRequest(existing, original, intake, record) {
+		return taskCreateResult{}, false, &taskCreateError{Status: http.StatusConflict, Message: "idempotency_key is already used by a different task", keyConflict: true}
+	}
+	return taskCreateResult{Task: existing}, true, nil
 }
 
 // redactionSecrets is the stored-secret source for an intake write: the daemon's
@@ -405,6 +438,10 @@ type taskIntakeRecord struct {
 	// invariant 7).
 	CrateID    string
 	BaseBranch string
+	// Branch is the branch choice the creation request stated, read from
+	// task.created, never from the task's current branch or the crate's
+	// current link (req-crates AC-7.8; req-task-branch-assignment AC-2.13).
+	Branch store.TaskIntakeBranch
 }
 
 // sameIntakeRequest decides whether a keyed retry repeats the original
@@ -435,7 +472,7 @@ func sameIntakeRequest(task core.Task, req createTaskReq, intake store.TaskConte
 	if !sameIntakePlan(req, record) {
 		return false
 	}
-	if record.CrateID != req.CrateID {
+	if record.CrateID != req.CrateID || record.Branch != req.branch.choice() {
 		return false
 	}
 	if req.MergeApproval != nil && task.MergeApproval != *req.MergeApproval {
@@ -484,7 +521,8 @@ func (s *Server) taskContextsForRetry(ctx context.Context, taskID, requestedBase
 		// An older payload carries no plan state; its spec_approval is the
 		// intake decision the plan state replaces (component-task-lifecycle
 		// invariant 22).
-		record := taskIntakeRecord{PlanState: created.PlanState, CrateID: created.CrateID, BaseBranch: created.BaseBranch}
+		record := taskIntakeRecord{PlanState: created.PlanState, CrateID: created.CrateID, BaseBranch: created.BaseBranch,
+			Branch: store.TaskIntakeBranch{Branch: created.IntakeBranch, Consolidation: created.Consolidation}}
 		if requestedBase != "" && record.BaseBranch == "" {
 			// Before task.created included the base, only a crate adoption
 			// could change it. Its first before-value is the filing base.

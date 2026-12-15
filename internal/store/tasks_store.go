@@ -704,7 +704,18 @@ func (m *memory) CreateTaskWithDependenciesAndContext(ctx context.Context, t cor
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.createTaskWithContextLocked(ctx, t, dependencyIDs, attached, nil)
+	if !TaskIntakeBranchFromContext(ctx).Consolidation {
+		return m.createTaskWithContextLocked(ctx, t, dependencyIDs, attached, nil)
+	}
+	// A consolidation task and its crate link are one act, so the creation
+	// runs on a staged copy and a failure publishes neither (req-crates
+	// AC-7.8).
+	staged := m.stageTaskCreationLocked()
+	if err := staged.createTaskWithContextLocked(ctx, t, dependencyIDs, attached, nil); err != nil {
+		return err
+	}
+	m.publishTaskCreationLocked(staged)
+	return nil
 }
 
 func (m *memory) createTaskWithContextLocked(ctx context.Context, t core.Task, dependencyIDs []string, attached TaskContextInput, pinned map[string]int) error {
@@ -736,6 +747,19 @@ func (m *memory) createTaskWithContextLocked(ctx context.Context, t core.Task, d
 			return err
 		}
 		t.Crate = &core.TaskCrate{ID: crateID}
+	}
+	intakeBranch := TaskIntakeBranchFromContext(ctx)
+	crateKey := memoryScopedKey{workspace: t.Workspace, id: crateID}
+	if intakeBranch.Stated() {
+		var joined *Crate
+		if crateID != "" {
+			crate := cloneCrate(m.crates[crateKey])
+			joined = &crate
+		}
+		held := m.crateBranchLocked(t.Workspace, t.Branch, intakeBranch.ConsolidatedCrateID(t))
+		if err := CheckTaskIntakeCrateBranch(intakeBranch, t, joined, held); err != nil {
+			return err
+		}
 	}
 	// The workspace-scoped intake key is unique, as PostgreSQL's
 	// tasks_workspace_intake_key_idx and SingleStore's lock-row claim plus
@@ -812,6 +836,15 @@ func (m *memory) createTaskWithContextLocked(ctx context.Context, t core.Task, d
 	}
 	t.IntakePlan = intakePlan
 	m.appendEventLocked(ctx, core.Event{TaskID: t.ID, Kind: "task.created", Payload: TaskCreatedPayload(ctx, t), At: t.CreatedAt})
+	if intakeBranch.Consolidation {
+		now := time.Now()
+		linked, kind, payload := LinkCrateConsolidationTask(cloneCrate(m.crates[crateKey]), t.ID, now)
+		m.crates[crateKey] = cloneCrate(linked)
+		m.appendEventLocked(ctx, core.Event{Kind: kind, At: CrateTime(now), Payload: payload})
+		if err := CrateConsolidationFault(ctx); err != nil {
+			return err
+		}
+	}
 	if err := m.recordIntakePlanStateLocked(ctx, t, approver); err != nil {
 		return err
 	}

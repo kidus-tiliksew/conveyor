@@ -36,8 +36,16 @@ type TaskCreatedEvent struct {
 	Assignee *core.TaskAssignee `json:"assignee,omitempty"`
 	// CrateID is the crate the creation request named, the immutable intake
 	// value an idempotent retry compares (component-crates invariants 7 and 8).
-	CrateID           string `json:"crate_id,omitempty"`
-	BaseBranch        string `json:"base_branch,omitempty"`
+	CrateID    string `json:"crate_id,omitempty"`
+	BaseBranch string `json:"base_branch,omitempty"`
+	// IntakeBranch is the branch the creation request stated, and
+	// Consolidation whether it asked for a consolidation task. Both keep the
+	// request before defaults, so a later branch attach or crate edit does not
+	// change what an idempotent retry compares. An older payload carries
+	// neither, which reads as omitted and false (req-crates AC-7.8;
+	// req-task-branch-assignment AC-2.13).
+	IntakeBranch      string `json:"intake_branch,omitempty"`
+	Consolidation     bool   `json:"consolidation,omitempty"`
 	ParentTaskID      string `json:"parent_task_id,omitempty"`
 	OriginSpecVersion int    `json:"origin_spec_version,omitempty"`
 	Context           struct {
@@ -71,6 +79,8 @@ func TaskCreatedPayload(ctx context.Context, task core.Task) json.RawMessage {
 	}
 	payload.CrateID = task.TaskCrateID()
 	payload.BaseBranch = task.BaseBranch
+	intakeBranch := TaskIntakeBranchFromContext(ctx)
+	payload.IntakeBranch, payload.Consolidation = intakeBranch.Branch, intakeBranch.Consolidation
 	if len(task.Context.Requirements) > 0 {
 		payload.Context.Requirements = make([]taskCreatedReference, len(task.Context.Requirements))
 		for i, reference := range task.Context.Requirements {

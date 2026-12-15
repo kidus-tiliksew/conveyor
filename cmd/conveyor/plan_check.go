@@ -21,6 +21,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/cmd/conveyor/localgit"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/pipeline"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
 var (
@@ -394,8 +395,47 @@ func (c *planChecker) checkTask(item PlanItem) {
 	if item.Task.Crate != nil && *item.Task.Crate == "" {
 		c.fail(item.ID, planRuleCrate, "crate must name one crate ID. Remove the field to create the task in no crate")
 	}
+	c.checkTaskBranch(item)
 	c.checkTaskPlan(item)
 }
+
+// checkTaskBranch applies the branch and consolidation rules that the draft
+// alone decides. The server checks the repository's base branch, the crates,
+// and the open tasks when it creates the task (req-crates AC-7.8;
+// req-task-branch-assignment AC-2.13).
+func (c *planChecker) checkTaskBranch(item PlanItem) {
+	if item.Task.Branch != nil {
+		branch := *item.Task.Branch
+		if branch == "" {
+			c.fail(item.ID, planRuleBranch, "branch must name one branch. Remove the field to take the default")
+		} else if err := store.CheckTaskIntakeBranchName(branch); err != nil {
+			c.fail(item.ID, planRuleBranch, "%v", err)
+		} else if branch == item.Task.BaseBranch {
+			c.fail(item.ID, planRuleBranch, "branch and base_branch are both %s. A task cannot merge a branch into itself", branch)
+		}
+	}
+	if item.Task.Consolidation == nil || !*item.Task.Consolidation {
+		return
+	}
+	if item.Task.Crate == nil {
+		c.fail(item.ID, planRuleConsolidation, "consolidation needs a crate. Add crate, or remove consolidation")
+		return
+	}
+	for _, other := range c.draft.Items {
+		// Each crate names one consolidation task. The later item by ID
+		// reports the pair once.
+		if other.Kind == PlanKindTask && other.ID < item.ID && other.Task.Consolidation != nil && *other.Task.Consolidation &&
+			other.Task.Crate != nil && *other.Task.Crate != "" && *other.Task.Crate == *item.Task.Crate {
+			c.fail(item.ID, planRuleConsolidation, "%s is already the consolidation task of crate %s in this draft", other.ID, *item.Task.Crate)
+		}
+	}
+}
+
+// Rule labels for a task item's branch and consolidation fields.
+const (
+	planRuleBranch        = "req-task-branch-assignment AC-2.13"
+	planRuleConsolidation = "req-crates AC-7.8"
+)
 
 // planRuleCrate labels the task item crate rules (component-crates
 // invariant 16).
