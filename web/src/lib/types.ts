@@ -874,44 +874,46 @@ export interface LineageNode {
   type: LineageNodeType
   id: string
   label?: string
-  // Present when the walk is read with include=depth,path,status
-  // (component-lineage). depth counts edges from the root; edge_path is the
-  // walk's links from the root to this node.
-  depth?: number
-  edge_path?: LineageLink[]
   status?: LineageNodeStatus
 }
-// The bounded status projection of one lineage node. Each field applies only
-// to the node types that carry it.
+// The status of one lineage node. Each field applies only to the node types
+// that carry it, and a record with no stored row carries no status.
 export interface LineageNodeStatus {
   state?: string
-  version_status?: 'current' | 'superseded' | 'proposed' | 'dismissed' | string
   current_version?: number
   archived?: boolean
   outcome?: string
   review_round?: number
   review_seat?: number
 }
-export interface LineageLink {
-  workspace: string
-  src_type: LineageNodeType
-  src_id: string
-  dst_type: LineageNodeType
-  dst_id: string
-  kind: string
-  created_by_event_id: number
-  created_at: string
+// The record kinds that GET /v1/lineage/{type}/{id}/related reads
+// (component-lineage invariant 40).
+export type RelatedRootType = 'task' | 'requirement' | 'system_design' | 'decision'
+// One related record. `linked_at` is the time of the newest link that relates
+// it, `version` is the highest linked version, and `owner` is the record a
+// work order, verdict, bundle, or path belongs to.
+export interface RelatedItem {
+  node: LineageNode
+  linked_at: string
+  version?: number
+  through?: LineageNode[]
+  owner?: LineageNode
+  stage?: string
+  verdict?: LineageNodeStatus
 }
-export interface LineageGraph {
-  roots: LineageNode[]
-  nodes: LineageNode[]
-  links: LineageLink[]
-  truncated: boolean
-  budget?: { max_depth: number; max_nodes: number; max_links?: number; max_fanout?: number }
-  omitted_nodes?: number
-  omitted_links?: number
-  exhaustion_reasons?: string[]
-  omissions?: { depth_nodes: number; node_cap_nodes: number; fanout_nodes: number; links: number }
+// One relation of the displayed record. `total` counts records, and it is a
+// lower bound when `total_capped` is true. `items` holds the newest ones.
+export interface RelatedGroup {
+  relation: string
+  through?: LineageNode
+  total: number
+  total_capped: boolean
+  items: RelatedItem[]
+}
+export interface RelatedLineage {
+  root: LineageNode
+  limit: number
+  groups: RelatedGroup[]
 }
 // One version-to-task edge of GET /v1/lineage/{type}/{id}/impact.
 export interface LineageImpactEntry {
