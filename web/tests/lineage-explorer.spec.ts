@@ -570,13 +570,13 @@ test('a running task groups its related records by relationship (AC-3.1, AC-3.3,
   await line.click()
   const orders = rows(panel.getByRole('list', { name: 'Work orders, oldest first' }))
   await expect(orders).toHaveText([
-    /^Plan.*Completed$/,
-    /^Risk check.*Completed$/,
-    /^Implement.*Completed$/,
-    /^ReviewRound 1, seat 1 · .*Changes requested$/,
-    /^Implement.*Completed$/,
-    /^ReviewRound 2, seat 1 · .*Changes requested$/,
-    /^Implement.*In progress$/,
+    /^PlanCompleted/,
+    /^Risk checkCompleted/,
+    /^ImplementCompleted/,
+    /^ReviewChanges requestedRound 1, seat 1 · /,
+    /^ImplementCompleted/,
+    /^ReviewChanges requestedRound 2, seat 1 · /,
+    /^ImplementIn progress/,
   ])
   await expect(orders.first().locator('time')).toHaveAttribute('datetime', '2026-12-15T05:40:00Z')
   await expect(orders.first().getByRole('link')).toHaveAttribute('href', `/w/demo/tasks/${running.id}/full`)
@@ -1035,7 +1035,7 @@ async function captureScreens(browser: Browser) {
         const hidden = await scroller.evaluate((element) => element.scrollHeight - element.clientHeight)
         if (hidden > 0) await page.setViewportSize({ width, height: height + hidden })
         await page.mouse.move(0, 0)
-        await page.screenshot({ path: `${shots}/${name}-${width}-${theme}.png` })
+        await page.screenshot({ path: `${shots}/${name}-${width}-${theme}.png`, animations: 'disabled' })
         await context.close()
       }
 }

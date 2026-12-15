@@ -627,16 +627,18 @@ function WorkOrderRow({ item, workspace }: { item: RelatedItem; workspace: strin
       workspace={workspace}
       className={cn(rowClassName, 'grid-cols-[minmax(0,1fr)_auto]')}
     >
-      <span className="min-w-0">
-        <span className="block [overflow-wrap:anywhere]">{orderStageText(item)}</span>
-        <span className="block text-xs text-faint">
+      <span className="min-w-0 [overflow-wrap:anywhere]">{orderStageText(item)}</span>
+      <span className="flex h-5 items-center whitespace-nowrap text-xs text-muted">{orderResultText(item)}</span>
+      {(place || time) && (
+        <span className="col-span-2 text-xs text-faint">
           {place}
           {place && time ? ' · ' : ''}
           {time && <time dateTime={time}>{fullTime(time)}</time>}
         </span>
-        {destination.type === 'unavailable' && <span className="block text-xs text-faint">{destination.reason}</span>}
-      </span>
-      <span className="flex h-5 items-center whitespace-nowrap text-xs text-muted">{orderResultText(item)}</span>
+      )}
+      {destination.type === 'unavailable' && (
+        <span className="col-span-2 text-xs text-faint">{destination.reason}</span>
+      )}
     </RowLink>
   )
 }
