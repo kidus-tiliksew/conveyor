@@ -395,6 +395,13 @@ func runCrateConsolidationIntakeRefusals(t *testing.T, x Fixture) {
 		return errors.As(err, &refusal) && refusal.OtherTaskID == occupant.ID
 	}
 
+	// An explicit crate branch is not unique, so two crates can share one. Only
+	// the consolidated crate itself is left out of the branch check.
+	sharedOpen, sharedOpenToo := create("Shared", "crate/shared"), create("Shared too", "crate/shared")
+	sharedClosed, closedToo := create("Shared with a closed crate", "crate/shared-closed"), create("Closed too", "crate/shared-closed")
+	_, err = x.Backend.UpdateCrate(x.Context, closedToo.ID, crateStatePatch(store.CrateClosed))
+	requireOK(t, err)
+
 	crates, events := crateSnapshot(t, x), len(crateEvents(t, x))
 	for _, tc := range []struct {
 		name, crateID, branch, stated string
@@ -410,6 +417,12 @@ func runCrateConsolidationIntakeRefusals(t *testing.T, x Fixture) {
 		{"the crate branch without consolidation", open.ID, "crate/open", "crate/open", false, intakeBranchRefusal},
 		{"a crate branch from no crate", "", "crate/other", "crate/other", false, intakeBranchRefusal},
 		{"consolidation without a crate", "", "release/b", "release/b", true, intakeBranchRefusal},
+		{"a default that a second open crate has", sharedOpen.ID, "crate/shared", "", true, intakeBranchRefusal},
+		{"a stated branch that a second open crate has", sharedOpen.ID, "crate/shared", "crate/shared", true, intakeBranchRefusal},
+		{"the same branch from the second crate", sharedOpenToo.ID, "crate/shared", "crate/shared", true, intakeBranchRefusal},
+		{"a default that a closed crate has too", sharedClosed.ID, "crate/shared-closed", "", true, intakeBranchRefusal},
+		{"a stated branch that a closed crate has too", sharedClosed.ID, "crate/shared-closed", "crate/shared-closed", true, intakeBranchRefusal},
+		{"a shared branch without consolidation", sharedOpen.ID, "crate/shared", "crate/shared", false, intakeBranchRefusal},
 		{"an occupied branch", open.ID, "release/occupied", "release/occupied", true, inUse},
 	} {
 		for _, attachments := range []bool{false, true} {
@@ -442,6 +455,13 @@ func runCrateConsolidationIntakeRefusals(t *testing.T, x Fixture) {
 	// A terminal task frees its branch for the next consolidation.
 	crateInsightPerform(t, x, occupant, core.TaskCancel)
 	requireOK(t, x.Backend.CreateTaskWithDependenciesAndContext(intakeBranchContext(x, "release/occupied", true), consolidationTask(x, open.ID, "release/occupied"), nil, store.TaskContextInput{}))
+	// A crate that is the only one with its branch takes it, also when it got
+	// there because the second crate gave the branch up.
+	_, err = x.Backend.UpdateCrate(x.Context, sharedOpenToo.ID, store.CratePatch{BranchSet: true})
+	requireOK(t, err)
+	sole := consolidationTask(x, sharedOpen.ID, "crate/shared")
+	requireOK(t, x.Backend.CreateTaskWithDependenciesAndContext(intakeBranchContext(x, "crate/shared", true), sole, nil, store.TaskContextInput{}))
+	requireCrateLink(t, x, "sole owner of the branch", sharedOpen.ID, sole.ID, false, store.CrateOpen)
 	// The other crate still takes its own branch.
 	requireOK(t, x.Backend.CreateTaskWithDependenciesAndContext(intakeBranchContext(x, "", true), consolidationTask(x, otherCrate.ID, "crate/other"), nil, store.TaskContextInput{}))
 }

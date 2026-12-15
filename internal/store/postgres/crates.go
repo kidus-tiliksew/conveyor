@@ -890,9 +890,11 @@ func lockIntakeCrateTx(ctx context.Context, tx pgx.Tx, task core.Task) (*store.C
 		return nil, err
 	}
 	// This statement starts after the lock, so it sees every crate branch a
-	// competitor committed.
+	// competitor committed. It leaves out only the crate a consolidation task
+	// consolidates. No crate has an empty ID, so an ordinary task matches
+	// every crate (req-task-branch-assignment AC-2.13).
 	var held bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM crates WHERE workspace_id=$1 AND branch=$2)`, task.Workspace, task.Branch).Scan(&held); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM crates WHERE workspace_id=$1 AND branch=$2 AND id<>$3)`, task.Workspace, task.Branch, intake.ConsolidatedCrateID(task)).Scan(&held); err != nil {
 		return nil, err
 	}
 	if err := store.CheckTaskIntakeCrateBranch(intake, task, consolidated, held); err != nil {

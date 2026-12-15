@@ -129,6 +129,8 @@ cites:
   - An omitted `branch` takes the crate's branch. A crate without a branch
     needs an explicit `branch`. An omitted `base_branch` takes the
     repository's configured base branch, not the crate's branch.
+  - The task can take its own crate's branch only when no other crate, open or
+    closed, has the same branch (`req-task-branch-assignment` AC-2.13).
   - Conveyor creates the task and sets the crate's `consolidation_task_id`
     together. A refused request records neither.
   - The crate must be open and must name no consolidation task. Intake never

@@ -199,6 +199,16 @@ func TestCrateConsolidationIntakeRefusals(t *testing.T) {
 	rebased := f.createCrate(t, f.editor, map[string]any{"name": "Rebased", "branch": "stable"})
 	reserved := f.createCrate(t, f.editor, map[string]any{"name": "Reserved", "branch": "conveyor/task-261118-aaaaaa"})
 
+	// Two crates can hold one explicit branch. The exception for a
+	// consolidation task covers its own crate alone.
+	shared := f.createCrate(t, f.editor, map[string]any{"name": "Shared", "branch": "crate/shared"})
+	sharedToo := f.createCrate(t, f.editor, map[string]any{"name": "Shared too", "branch": "crate/shared"})
+	sharedClosed := f.createCrate(t, f.editor, map[string]any{"name": "Shared with a closed crate", "branch": "crate/shared-closed"})
+	closedToo := f.createCrate(t, f.editor, map[string]any{"name": "Closed too", "branch": "crate/shared-closed"})
+	if status, raw := f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+closedToo.ID, `{"state":"closed"}`); status != http.StatusOK {
+		t.Fatalf("close status=%d body=%s", status, raw)
+	}
+
 	before, dispatched := f.recorded(t), f.notified.Load()
 	for _, tc := range []struct {
 		name, repo string
@@ -228,6 +238,11 @@ func TestCrateConsolidationIntakeRefusals(t *testing.T) {
 		{"a closed crate's branch", "api", map[string]any{"branch": "crate/closed"}, http.StatusConflict, invalidTaskBranch},
 		{"the task's own crate branch without consolidation", "api", map[string]any{"branch": "crate/open", "crate_id": open.ID, "base_branch": "main"}, http.StatusConflict, invalidTaskBranch},
 		{"another crate's branch for a consolidation", "api", map[string]any{"consolidation": true, "crate_id": open.ID, "branch": "crate/other"}, http.StatusConflict, invalidTaskBranch},
+		{"the crate's own branch when a second open crate has it", "api", map[string]any{"consolidation": true, "crate_id": shared.ID}, http.StatusConflict, invalidTaskBranch},
+		{"that branch stated", "api", map[string]any{"consolidation": true, "crate_id": shared.ID, "branch": "crate/shared"}, http.StatusConflict, invalidTaskBranch},
+		{"the crate's own branch when a closed crate has it too", "api", map[string]any{"consolidation": true, "crate_id": sharedClosed.ID}, http.StatusConflict, invalidTaskBranch},
+		{"that branch stated beside the closed crate", "api", map[string]any{"consolidation": true, "crate_id": sharedClosed.ID, "branch": "crate/shared-closed"}, http.StatusConflict, invalidTaskBranch},
+		{"a shared crate branch without consolidation", "api", map[string]any{"branch": "crate/shared"}, http.StatusConflict, invalidTaskBranch},
 		{"a branch an open task holds", "api", map[string]any{"branch": "release/held"}, http.StatusConflict, "branch_in_use"},
 		{"a held branch for a consolidation", "api", map[string]any{"consolidation": true, "crate_id": open.ID, "branch": "release/held"}, http.StatusConflict, "branch_in_use"},
 	} {
@@ -252,6 +267,20 @@ func TestCrateConsolidationIntakeRefusals(t *testing.T) {
 	if after := f.notified.Load(); after != dispatched {
 		t.Fatalf("refused intake dispatched %d tasks", after-dispatched)
 	}
+
+	// Each refusal left the crates unlinked, and the sole owner of a branch
+	// takes it once the second crate gives it up.
+	for _, id := range []string{shared.ID, sharedToo.ID, sharedClosed.ID} {
+		f.requireLink(t, "shared branch refused", id, "")
+	}
+	if status, raw := f.do(t, f.editor, http.MethodPatch, "/v1/crates/"+sharedToo.ID, `{"branch":null}`); status != http.StatusOK {
+		t.Fatalf("clear the second crate's branch status=%d body=%s", status, raw)
+	}
+	sole := f.postTaskJSON(t, f.editor, map[string]any{"body": "Sole owner.", "repo": "api", "crate_id": shared.ID, "consolidation": true, "branch": "crate/shared", "base_branch": "stage"})
+	if sole.status != http.StatusCreated || sole.task.Branch != "crate/shared" {
+		t.Fatalf("sole owner status=%d body=%s", sole.status, sole.body)
+	}
+	f.requireLink(t, "sole owner", shared.ID, sole.task.ID)
 
 	// The same branch is free in another repository, and in this one once the
 	// task that held it is closed.

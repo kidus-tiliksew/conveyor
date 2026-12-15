@@ -154,8 +154,12 @@ func (s *Server) resolveIntakeBranch(ctx context.Context, req *createTaskReq, cu
 	if branch == repoBase {
 		return "", taskIntakeBranchCreateError(&store.TaskIntakeBranchError{Branch: branch, Reason: "it is the base branch of repository " + req.Repo})
 	}
+	// IsCrateBranch does not say which crate has the branch. For the crate's
+	// own branch the creating transaction alone looks for a second crate with
+	// it, under the branch lock.
+	ownBranch := crate != nil && crate.Branch != nil && *crate.Branch == branch
 	held := false
-	if hasCrates {
+	if hasCrates && !ownBranch {
 		var err error
 		if held, err = crates.IsCrateBranch(ctx, branch); err != nil {
 			return "", err

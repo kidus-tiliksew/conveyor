@@ -756,7 +756,8 @@ func (m *memory) createTaskWithContextLocked(ctx context.Context, t core.Task, d
 			crate := cloneCrate(m.crates[crateKey])
 			joined = &crate
 		}
-		if err := CheckTaskIntakeCrateBranch(intakeBranch, t, joined, m.crateBranchLocked(t.Workspace, t.Branch)); err != nil {
+		held := m.crateBranchLocked(t.Workspace, t.Branch, intakeBranch.ConsolidatedCrateID(t))
+		if err := CheckTaskIntakeCrateBranch(intakeBranch, t, joined, held); err != nil {
 			return err
 		}
 	}

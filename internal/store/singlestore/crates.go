@@ -1127,8 +1127,11 @@ func lockIntakeCrateTx(ctx context.Context, tx *sql.Tx, ws string, t core.Task) 
 		if err := claimCrateBranches(ctx, tx, ws); err != nil {
 			return nil, err
 		}
+		// The read leaves out only the crate a consolidation task
+		// consolidates. No crate has an empty ID, so an ordinary task matches
+		// every crate (req-task-branch-assignment AC-2.13).
 		var held bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM crates WHERE workspace_id=? AND branch=?)`, ws, t.Branch).Scan(&held); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM crates WHERE workspace_id=? AND branch=? AND id<>?)`, ws, t.Branch, intake.ConsolidatedCrateID(t)).Scan(&held); err != nil {
 			return nil, err
 		}
 		if err := store.CheckTaskIntakeCrateBranch(intake, t, consolidated, held); err != nil {

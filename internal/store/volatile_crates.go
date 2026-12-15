@@ -137,15 +137,17 @@ func (m *memory) IsCrateBranch(ctx context.Context, branch string) (bool, error)
 	workspace := workspaceOrDefault(ctx, "")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.crateBranchLocked(workspace, branch), nil
+	return m.crateBranchLocked(workspace, branch, ""), nil
 }
 
-func (m *memory) crateBranchLocked(workspace, branch string) bool {
+// crateBranchLocked reports whether any open or closed crate of the workspace
+// other than exceptID has the branch.
+func (m *memory) crateBranchLocked(workspace, branch, exceptID string) bool {
 	if branch == "" {
 		return false
 	}
 	for _, crate := range m.crates {
-		if crate.Workspace == workspace && crate.Branch != nil && *crate.Branch == branch {
+		if crate.Workspace == workspace && crate.ID != exceptID && crate.Branch != nil && *crate.Branch == branch {
 			return true
 		}
 	}

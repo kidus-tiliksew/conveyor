@@ -82,17 +82,29 @@ func CheckTaskIntakeBranchName(branch string) error {
 	return nil
 }
 
+// ConsolidatedCrateID is the crate whose own branch this task can take: the
+// task's crate for a consolidation task, and empty for every other task. The
+// crate branch check leaves out exactly that crate, so a branch that any
+// second crate also has, open or closed, is refused
+// (req-task-branch-assignment AC-2.13).
+func (b TaskIntakeBranch) ConsolidatedCrateID(task core.Task) string {
+	if !b.Consolidation {
+		return ""
+	}
+	return task.TaskCrateID()
+}
+
 // CheckTaskIntakeCrateBranch applies the crate rules of a stated branch
 // choice. The HTTP intake runs it for an early answer, and every backend runs
 // it again under the locks that hold the crate row and the workspace's crate
 // branches. crate is the open crate the task joins, and nil when it joins
-// none. heldByCrate reports whether any crate of the workspace has the task's
-// branch (req-crates AC-7.8; req-task-branch-assignment AC-2.13).
+// none. heldByCrate reports whether any open or closed crate of the workspace
+// other than ConsolidatedCrateID has the task's branch (req-crates AC-7.8;
+// req-task-branch-assignment AC-2.13).
 func CheckTaskIntakeCrateBranch(intake TaskIntakeBranch, task core.Task, crate *Crate, heldByCrate bool) error {
 	if !intake.Stated() {
 		return nil
 	}
-	ownBranch := false
 	if intake.Consolidation {
 		if crate == nil {
 			return &TaskIntakeBranchError{Reason: "consolidation requires crate_id"}
@@ -100,14 +112,17 @@ func CheckTaskIntakeCrateBranch(intake TaskIntakeBranch, task core.Task, crate *
 		if crate.ConsolidationTaskID != nil {
 			return &CrateConsolidationError{CrateID: crate.ID, TaskID: *crate.ConsolidationTaskID}
 		}
-		ownBranch = crate.Branch != nil && *crate.Branch == task.Branch
-		if intake.Branch == "" && !ownBranch {
+		if intake.Branch == "" && (crate.Branch == nil || *crate.Branch != task.Branch) {
 			// The branch default came from a read before this check, and the
 			// crate's branch changed in between.
 			return &TaskIntakeBranchError{Branch: task.Branch, Reason: fmt.Sprintf("the branch of crate %s changed while the task was created; send the request again", crate.ID), Conflict: true}
 		}
+		if heldByCrate {
+			return &TaskIntakeBranchError{Branch: task.Branch, Reason: fmt.Sprintf("a crate other than %s has it", crate.ID), Conflict: true}
+		}
+		return nil
 	}
-	if heldByCrate && !ownBranch {
+	if heldByCrate {
 		return &TaskIntakeBranchError{Branch: task.Branch, Reason: "it is the branch of a crate, and only that crate's consolidation task can take it", Conflict: true}
 	}
 	return nil
