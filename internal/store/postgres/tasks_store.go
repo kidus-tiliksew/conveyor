@@ -66,10 +66,9 @@ func (s *Store) createTaskTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task
 	// and any existing-task lock, so a concurrent close waits or is seen
 	// and a closed crate never gains a task (component-crates invariants 6
 	// and 7; req-crates AC-2.1).
-	if crateID := task.TaskCrateID(); crateID != "" {
-		if _, err := lockJoinableCrateTx(ctx, tx, task.Workspace, crateID); err != nil {
-			return err
-		}
+	consolidated, err := lockIntakeCrateTx(ctx, tx, task)
+	if err != nil {
+		return err
 	}
 	if len(dependencyIDs) > 0 {
 		if err := lockDependencyEdgesTx(ctx, tx, task.Workspace); err != nil {
@@ -149,6 +148,11 @@ func (s *Store) createTaskTx(ctx context.Context, tx pgx.Tx, q *db.Queries, task
 	})
 	if err != nil {
 		return err
+	}
+	if consolidated != nil {
+		if err = linkCrateConsolidationTx(ctx, tx, q, *consolidated, task.ID); err != nil {
+			return err
+		}
 	}
 	if err = recordIntakePlanStateTx(ctx, tx, q, task, approver); err != nil {
 		return err

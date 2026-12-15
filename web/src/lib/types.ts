@@ -195,6 +195,8 @@ export interface Crate {
   open_task_count: number
   merged_task_count: number
   total_task_count: number
+  // The task that decides `shipped` when it is set (req-crates AC-5.2).
+  consolidation_task_id?: string | null
 }
 
 // The part of a stored briefing that GET /v1/crates serves: its headline and

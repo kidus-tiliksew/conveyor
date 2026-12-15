@@ -333,7 +333,9 @@ function HeaderFacts({
         {crate.shipped ? (
           <p data-shipped-statement className="mt-1.5 flex items-center gap-1.5 text-sm font-medium text-positive">
             <CircleCheck aria-hidden className="size-4 shrink-0" />
-            Shipped. Every task in this crate is merged or closed.
+            {crate.consolidation_task_id
+              ? 'Shipped. The consolidation task is merged.'
+              : 'Shipped. Every task in this crate is merged or closed.'}
           </p>
         ) : (
           !open && (

@@ -193,6 +193,27 @@ const shipped: CrateDetail = {
   ],
 }
 
+// An open crate whose consolidation task merged while another task is open.
+const consolidated: CrateDetail = {
+  ...crateRow({
+    id: 'crate-consolidated',
+    name: 'Checkout release',
+    branch: 'crate/checkout',
+    shipped: true,
+    consolidation_task_id: '261020-d02',
+    open_task_count: 1,
+    merged_task_count: 1,
+    total_task_count: 2,
+  }),
+  reply_link: null,
+  requirements: [],
+  undeclared_requirements: [],
+  tasks: [
+    member('261020-d01', 'Add a retry to the payment step', 'running', 'Agent working'),
+    member('261020-d02', 'Merge the checkout branch', 'merged', 'Merged'),
+  ],
+}
+
 const closed: CrateDetail = {
   ...closedCrates[0],
   reply_link: null,
@@ -644,6 +665,7 @@ async function serveCrates(
   const details: Record<string, CrateDetail> = {
     [billing.id]: structuredClone(billing),
     [shipped.id]: structuredClone(shipped),
+    [consolidated.id]: structuredClone(consolidated),
     [closed.id]: structuredClone(closed),
     [undated.id]: structuredClone(undated),
     [closedUndated.id]: structuredClone(closedUndated),
@@ -1025,6 +1047,9 @@ test('crates branch and Independent screenshots', async ({ page }, testInfo) => 
       page.getByRole('dialog', { name: 'Edit crate' }).getByRole('textbox', { name: 'Branch' }),
     ).toBeVisible()
     await shootSweep(page, testInfo, `crate-form-branch-${width}.png`)
+    await page.goto('/w/demo/crates/crate-consolidated')
+    await expect(page.locator('[data-shipped-statement]')).toBeVisible()
+    await shootSweep(page, testInfo, `crate-consolidated-${width}.png`)
     await page.goto('/w/demo/crates')
     await page.getByRole('button', { name: 'New crate' }).click()
     const create = page.getByRole('dialog', { name: 'New crate' })
@@ -1376,6 +1401,15 @@ test('crate page shows the header, requirements with the uncovered mark, verbati
   await page.goto('/w/demo/crates/crate-alpha')
   await expect(page.locator('[data-crate-title]')).toHaveText('Alpha cleanup')
   await expect(page.locator('[data-crate-branch]')).toHaveCount(0)
+
+  // The shipped statement names the rule that decided it (AC-5.2).
+  for (const [id, statement] of [
+    ['crate-shipped', 'Shipped. Every task in this crate is merged or closed.'],
+    ['crate-consolidated', 'Shipped. The consolidation task is merged.'],
+  ]) {
+    await page.goto(`/w/demo/crates/${id}`)
+    await expect(hero.locator('[data-shipped-statement]')).toHaveText(statement)
+  }
 })
 
 // AC-3.1 and AC-3.2: the form names the crate, lists its declared

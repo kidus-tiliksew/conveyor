@@ -56,6 +56,12 @@ func runCrates(t *testing.T, factory Factory) {
 	t.Run("CrateInsightInputsMemberLeavesMidRead", func(t *testing.T) {
 		runCrateInsightInputsMemberLeaves(t, factory.fresh(t, nil), factory.ProductionCapable)
 	})
+	t.Run("CrateConsolidationLink", func(t *testing.T) { runCrateConsolidationLink(t, factory.fresh(t, nil)) })
+	t.Run("CrateConsolidationShipped", func(t *testing.T) { runCrateConsolidationShipped(t, factory.fresh(t, nil)) })
+	t.Run("CrateConsolidationIntake", func(t *testing.T) { runCrateConsolidationIntake(t, factory.fresh(t, nil)) })
+	t.Run("CrateConsolidationIntakeRefusals", func(t *testing.T) { runCrateConsolidationIntakeRefusals(t, factory.fresh(t, nil)) })
+	t.Run("CrateConsolidationIntakeRollback", func(t *testing.T) { runCrateConsolidationIntakeRollback(t, factory.fresh(t, nil)) })
+	t.Run("CrateConsolidationIntakeRace", func(t *testing.T) { runCrateConsolidationIntakeRace(t, factory.fresh(t, nil)) })
 	runCrateBriefings(t, factory)
 }
 
