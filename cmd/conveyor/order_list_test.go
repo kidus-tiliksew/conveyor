@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,7 +110,7 @@ func TestOrderListPageAndLegacyRefusal(t *testing.T) {
 	if err := runOrderList(c, &out, query, false); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "o1  t1  verify  queued  claimable=true") || !strings.Contains(out.String(), "--limit 1 --offset 1") {
+	if !strings.Contains(out.String(), "o1  t1  verify  queued  claimable=true") || !strings.Contains(out.String(), "--stage verify --state queued --limit 1 --offset 1") {
 		t.Fatalf("output=%q", out.String())
 	}
 	out.Reset()
@@ -134,13 +136,40 @@ func TestOrderListPageAndLegacyRefusal(t *testing.T) {
 
 // case: WOL-008
 func TestOrderListRejectsInvalidFlags(t *testing.T) {
-	for _, args := range [][]string{{"--offset", "0"}, {"--limit", "0"}, {"--stage", ""}, {"--state", "stale"}, {"--stage", "verify", "--stage", "review"}, {"--limit", "1", "--limit", "2"}} {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, `{"items":[],"total":0,"limit":1,"offset":0}`)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("CONVEYOR_ADDR", srv.URL)
+	t.Setenv("CONVEYOR_API_TOKEN", "test-token")
+	for _, tc := range []struct {
+		args    []string
+		refusal string
+	}{
+		{[]string{"--offset", "0"}, "--offset requires --limit"},
+		{[]string{"--limit", "0"}, "--limit must be between"},
+		{[]string{"--stage", ""}, "invalid --stage"},
+		{[]string{"--state", "stale"}, "invalid --state"},
+		{[]string{"--stage", "verify", "--stage", "review"}, "flag must be supplied once"},
+		{[]string{"--limit", "1", "--limit", "2"}, "flag must be supplied once"},
+	} {
 		cmd := orderListCmd()
 		cmd.SetOut(&bytes.Buffer{})
 		cmd.SetErr(&bytes.Buffer{})
-		cmd.SetArgs(args)
-		if err := cmd.Execute(); err == nil {
-			t.Errorf("accepted %v", args)
+		cmd.SetArgs(tc.args)
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), tc.refusal) {
+			t.Errorf("args %v: error=%v, want %q", tc.args, err, tc.refusal)
 		}
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("invalid flags sent %d requests", requests.Load())
+	}
+	cmd := orderListCmd()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetArgs([]string{"--stage", "verify", "--state", "queued", "--limit", "1", "--offset", "0"})
+	if err := cmd.Execute(); err != nil || requests.Load() != 1 {
+		t.Fatalf("valid flags: requests=%d error=%v", requests.Load(), err)
 	}
 }

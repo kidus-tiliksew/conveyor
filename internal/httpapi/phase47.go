@@ -49,6 +49,7 @@ func (s *Server) listWorkOrders(w http.ResponseWriter, r *http.Request) {
 		}
 		page.Items, err = s.projectWorkOrderSessions(r.Context(), page.Items)
 		if err != nil {
+			log.Printf("project work order sessions: %v", err)
 			http.Error(w, "internal server error", http.StatusInternalServerError)
 			return
 		}

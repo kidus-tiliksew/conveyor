@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -540,6 +541,46 @@ func runLiveWorkOrderPages(t *testing.T, x Fixture) {
 	if total != 0 || len(foreign) != 0 {
 		t.Fatalf("foreign page=%v total=%d", foreign, total)
 	}
+	t.Run("CandidateKeysetTiedTimes", func(t *testing.T) {
+		at := time.Date(2025, 1, 2, 3, 4, 5, 123456000, time.UTC)
+		want := make([]string, 0, 4)
+		for range 4 {
+			task := newAggregateTask(t, x, core.StageVerify)
+			id := task.ID + "-verify-keyset"
+			job := core.Job{ID: id, TaskID: task.ID, Stage: core.StageVerify, State: core.JobPending}
+			order := core.WorkOrder{ID: id, TaskID: task.ID, JobID: id, Stage: core.StageVerify, State: core.WorkOrderQueued, CreatedAt: at, QueueEnteredAt: at, HeadSHA: task.ReviewedHeadSHA}
+			created, err := CreateStageWorkOrder(ctx, st, job, order)
+			requireOK(t, err)
+			if !created {
+				t.Fatal("order not created")
+			}
+			want = append(want, id)
+		}
+		sort.Strings(want)
+		var after *store.WorkOrderKey
+		var got []string
+		seen := map[string]bool{}
+		for {
+			items, _, err := st.ListLiveWorkOrderPage(ctx, store.LiveWorkOrderQuery{Stage: core.StageVerify, State: "claimable", Candidates: true, Now: time.Now().UTC().Truncate(time.Microsecond), Limit: 2, After: after})
+			requireOK(t, err)
+			if len(items) == 0 {
+				break
+			}
+			for _, item := range items {
+				if seen[item.ID] || after != nil && (item.CreatedAt.Before(after.CreatedAt) || item.CreatedAt.Equal(after.CreatedAt) && item.ID <= after.ID) {
+					t.Fatalf("repeated or unordered candidate: %+v after %+v", item, after)
+				}
+				seen[item.ID] = true
+				if item.CreatedAt.Equal(at) {
+					got = append(got, item.ID)
+				}
+				after = &store.WorkOrderKey{CreatedAt: item.CreatedAt, ID: item.ID}
+			}
+		}
+		if !equalStrings(got, want) {
+			t.Fatalf("tied candidates=%v want=%v", got, want)
+		}
+	})
 	measured := store.LiveWorkOrderQuery{Stage: core.StageVerify, State: "queued", Now: time.Now().UTC().Truncate(time.Microsecond), Limit: 1}
 	if x.DrainReadRows != nil {
 		x.DrainReadRows()

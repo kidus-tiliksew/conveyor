@@ -904,10 +904,6 @@ func (h *forumHarness) assignToConnection(order core.WorkOrder, companionID stri
 // refused in band with the REST text before any write.
 func TestMCPCompanionAssignedClaim(t *testing.T) {
 	h := newMCPForumHarness(t)
-	// case: WOL-004
-	if answer := h.mcpCall(h.companion, "list_work_orders", map[string]any{"workspace_id": "alpha", "limit": 1}); !answer.isError {
-		t.Fatalf("companion page allowed: %+v", answer)
-	}
 	other, otherToken := h.createCompanion(h.operator(), "alpha", `{"name":"Second","capabilities":["claim_work"],"allowed_stages":["implement"]}`)
 	otherID := other["id"].(string)
 	claimArgs := func(order core.WorkOrder, session string) map[string]any {

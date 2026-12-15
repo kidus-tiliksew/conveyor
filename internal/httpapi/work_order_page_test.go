@@ -13,6 +13,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
@@ -48,9 +49,68 @@ func TestWorkOrderPageCountDriftAndContinuationOverflow(t *testing.T) {
 	}
 	st.total = store.MaxTaskOperationsOffset + 2
 	server.WorkOrders.Store = st
+	w = request(store.MaxTaskOperationsOffset - 1)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &page) != nil || page.NextOffset == nil || *page.NextOffset != store.MaxTaskOperationsOffset {
+		t.Fatalf("boundary=%d %s", w.Code, w.Body)
+	}
 	w = request(store.MaxTaskOperationsOffset)
 	if w.Code != 400 || !strings.Contains(w.Body.String(), "continuation exceeds maximum offset") {
 		t.Fatalf("overflow=%d %s", w.Code, w.Body)
+	}
+}
+
+// case: WOL-007
+func TestClaimablePageExcludesAssignedAndPendingRevision(t *testing.T) {
+	ctx, st, server, _, pendingID := newPlanRevisionReviewServer(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, id := range []string{"assigned-page", "eligible-page"} {
+		task := core.Task{ID: id, Workspace: "demo", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: now}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		job := core.Job{ID: id + "-order", TaskID: id, Stage: core.StageImplement, State: core.JobPending}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: id, Stage: job.Stage, CreatedAt: now, QueueEnteredAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.SetMemoryWorkspaceMember(st, "demo", "usr-alice", true); err != nil {
+		t.Fatal(err)
+	}
+	operator := store.WithActor(ctx, store.Actor{ID: store.UserActorID("operator"), Role: core.ActorUser})
+	if _, err := taskops.New(st).SetAssignee(operator, "assigned-page", "usr-alice"); err != nil {
+		t.Fatal(err)
+	}
+	server.WorkOrders = &workorder.Service{Store: st}
+	bob := core.AuthenticatedCredential{ID: "pat-bob", OwnerUserID: "usr-bob", Kind: core.CredentialUser, Scope: core.CredentialScopeUser}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(withCredentialActor(store.WithActor(t.Context(), store.SystemActor()), bob))
+	list := func(state string) workorder.ListPage {
+		t.Helper()
+		result, err := server.callMCPTool(req, "list_work_orders", map[string]any{"workspace_id": "demo", "stage": "implement", "state": state, "limit": 100})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.(workorder.ListPage)
+	}
+	queued := list("queued")
+	if queued.Total != 3 {
+		t.Fatalf("queued=%+v", queued)
+	}
+	seen := map[string]core.WorkOrder{}
+	for _, order := range queued.Items {
+		seen[order.ID] = order
+	}
+	if order, ok := seen["assigned-page-order"]; !ok || order.Claimable || order.Assignee == nil || order.Assignee.UserID != "usr-alice" {
+		t.Fatalf("assigned=%+v present=%v", order, ok)
+	}
+	if order, ok := seen[pendingID]; !ok || order.Claimable {
+		t.Fatalf("pending=%+v present=%v", order, ok)
+	}
+	claimable := list("claimable")
+	if claimable.Total != 1 || len(claimable.Items) != 1 || claimable.Items[0].ID != "eligible-page-order" || !claimable.Items[0].Claimable {
+		t.Fatalf("claimable=%+v", claimable)
 	}
 }
 
@@ -198,6 +258,11 @@ func TestMCPWorkOrderPageValidationAndBudget(t *testing.T) {
 	page = workorder.ListPage{Items: []core.WorkOrder{{ID: "item"}}, Total: store.MaxTaskOperationsOffset + 2, Offset: store.MaxTaskOperationsOffset, Limit: 1}
 	if _, err := boundWorkOrderMCPPage([]byte(`"request"`), page); err == nil {
 		t.Fatal("unusable continuation accepted")
+	}
+	page.Offset = store.MaxTaskOperationsOffset - 1
+	bounded, err = boundWorkOrderMCPPage([]byte(`"request"`), page)
+	if err != nil || bounded.NextOffset == nil || *bounded.NextOffset != store.MaxTaskOperationsOffset {
+		t.Fatalf("maximum continuation: page=%+v err=%v", bounded, err)
 	}
 }
 

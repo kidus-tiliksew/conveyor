@@ -36,7 +36,9 @@ func orderListCmd() *cobra.Command {
 	var stage, state string
 	var limit, offset int
 	var asJSON bool
-	cmd := &cobra.Command{Use: "list", Short: "List live work orders", Args: cobra.NoArgs}
+	cmd := &cobra.Command{Use: "list", Short: "List live work orders", Args: cobra.NoArgs,
+		Long:    "List live work orders in pages. Repeat the same filters and limit with the next offset. Each page reads current data, so restart at zero and deduplicate by order ID on each poll.",
+		Example: "  conveyor order list --stage verify --state claimable --json"}
 	cmd.Flags().StringVar(&stage, "stage", "", "filter by stage")
 	cmd.Flags().StringVar(&state, "state", "", "filter by state or claimable")
 	cmd.Flags().IntVar(&limit, "limit", 50, "page size (1 to 200)")
@@ -131,7 +133,13 @@ func runOrderList(c *client, w io.Writer, query url.Values, asJSON bool) error {
 		return err
 	}
 	if page.NextOffset != nil {
-		_, err = fmt.Fprintf(w, "Next page: --limit %d --offset %d\n", page.Limit, *page.NextOffset)
+		filters := ""
+		for _, name := range []string{"stage", "state"} {
+			if value := query.Get(name); value != "" {
+				filters += " --" + name + " " + value
+			}
+		}
+		_, err = fmt.Fprintf(w, "Next page:%s --limit %d --offset %d\n", filters, page.Limit, *page.NextOffset)
 	}
 	return err
 }
