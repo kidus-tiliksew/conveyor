@@ -324,6 +324,24 @@ func TestIneligibleRebaseKeepsRefreshReview(t *testing.T) {
 		}},
 		{name: "tier needs more agent reviews", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: highRule}},
 		{name: "path outside the rated change", setup: rebaseCase{mode: riskpolicy.ModeEnforce, ratedPaths: []string{"docs/readme.md"}}},
+		// A failed read rates the head high and hides the rules it missed. The
+		// tier requires no person here, the reviews suffice, and every later
+		// read and the comparison succeed, so only the evidence check refuses.
+		{name: "risk read of the paths fails", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: workflowRule, approvedSeats: 2}, prepare: failFirstPathRead},
+		{name: "risk read of the paths fails with verification", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: workflowRule, approvedSeats: 2, verify: true}, prepare: failFirstPathRead},
+		{name: "risk read of the paths fails with no rule to miss", setup: rebaseCase{mode: riskpolicy.ModeEnforce, approvedSeats: 2}, prepare: failFirstPathRead},
+		{name: "every read of the paths fails", setup: rebaseCase{mode: riskpolicy.ModeEnforce, approvedSeats: 2}, prepare: func(_ *testing.T, f *rebaseFixture) {
+			f.d.ReviewChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
+				return nil, errors.New("bad gateway")
+			}
+		}},
+		{name: "risk read of the declaration fails", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: workflowRule, approvedSeats: 2}, prepare: failFirstDeclarationRead},
+		{name: "risk read of the declaration fails with verification", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: workflowRule, approvedSeats: 2, verify: true}, prepare: failFirstDeclarationRead},
+		{name: "malformed declaration", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: "schema_version: 2\n", approvedSeats: 2}},
+		// An earlier attempt recorded the fallback and then stopped. Every read
+		// of this attempt succeeds.
+		{name: "fallback rating from an earlier attempt", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: workflowRule, approvedSeats: 2}, prepare: recordFallbackRating},
+		{name: "fallback rating from an earlier attempt with verification", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: workflowRule, approvedSeats: 2, verify: true}, prepare: recordFallbackRating},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRebaseFixture(t, tc.setup)
@@ -354,8 +372,12 @@ func TestIneligibleRebaseKeepsRefreshReview(t *testing.T) {
 				}
 				task = f.current(t)
 			}
-			if !task.ApprovalStale || task.RefreshHeadSHA != rebasedHead || task.ApprovedHeadSHA != gateHead || task.RefreshReviewScope != config.RefreshReviewDelta || task.NextStage != core.StageReview {
-				t.Fatalf("task=%+v, want a delta refresh review", task)
+			stage := core.StageReview
+			if tc.setup.verify {
+				stage = core.StageVerify
+			}
+			if !task.ApprovalStale || task.RefreshHeadSHA != rebasedHead || task.ApprovedHeadSHA != gateHead || task.RefreshReviewScope != config.RefreshReviewDelta || task.NextStage != stage {
+				t.Fatalf("task=%+v, want a delta refresh at %s", task, stage)
 			}
 			if tc.setup.mode != riskpolicy.ModeEnforce {
 				if seats := f.orders(t, core.StageReview); len(seats) != 1 || seats[0].HeadSHA != rebasedHead || seats[0].ReviewKind != "refresh" {
@@ -368,6 +390,55 @@ func TestIneligibleRebaseKeepsRefreshReview(t *testing.T) {
 				t.Fatalf("unreviewed head evaluation=%+v err=%v", evaluation, evalErr)
 			}
 		})
+	}
+}
+
+// failFirstPathRead fails the changed-path read that rates the new head and
+// answers every later one.
+func failFirstPathRead(_ *testing.T, f *rebaseFixture) {
+	read, reads := f.d.ReviewChangedPaths, 0
+	f.d.ReviewChangedPaths = func(ctx context.Context, cfg *config.Config, task core.Task) ([]string, error) {
+		if reads++; reads == 1 {
+			return nil, errors.New("bad gateway")
+		}
+		return read(ctx, cfg, task)
+	}
+}
+
+// failFirstDeclarationRead does the same for the declaration.
+func failFirstDeclarationRead(_ *testing.T, f *rebaseFixture) {
+	read, reads := f.d.DiscoverRiskDeclaration, 0
+	f.d.DiscoverRiskDeclaration = func(ctx context.Context, repo, revision string) riskpolicy.DeclarationInput {
+		if reads++; reads == 1 {
+			return riskpolicy.DeclarationInput{State: riskpolicy.DeclarationUnavailable, Reason: "bad gateway"}
+		}
+		return read(ctx, repo, revision)
+	}
+}
+
+// recordFallbackRating rates the new head high from a failed path read, as an
+// attempt that stopped before the refresh began leaves it.
+func recordFallbackRating(t *testing.T, f *rebaseFixture) {
+	t.Helper()
+	rating, created, err := RecordHeadPathRisk(f.ctx, f.st, HeadPathRiskInput{Task: f.task, Repository: "acme/app", BaseSHA: rebaseBaseSHA, HeadSHA: rebasedHead,
+		Declaration:  f.d.DiscoverRiskDeclaration,
+		ChangedPaths: func(context.Context) ([]string, error) { return nil, errors.New("bad gateway") }})
+	if err != nil || !created || rating.Tier != riskpolicy.TierHigh || rating.HumanApprovals != 0 {
+		t.Fatalf("fallback rating=%+v created=%t err=%v", rating, created, err)
+	}
+}
+
+// A high tier still carries when complete evidence gives it: the recorded rules
+// match the ones read again, and the approving round holds both reviews.
+func TestCleanRebaseCarriesAtAProvenHighTier(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{mode: riskpolicy.ModeEnforce, approvedSeats: 2,
+		declaration: "schema_version: 1\nrules:\n  - paths: [\"app/**\"]\n    min_tier: high\n    description: app\n"})
+	f.pr.HeadSHA = rebasedHead
+	if err := f.merge(t); err != nil || !slices.Equal(f.merged, []string{rebasedHead}) || f.count(t, "review.refresh_skipped") != 1 {
+		t.Fatalf("err=%v merges=%v skips=%d", err, f.merged, f.count(t, "review.refresh_skipped"))
+	}
+	if evaluation, err := f.d.EvaluatePolicyAtHead(f.ctx, f.current(t), rebasedHead, ""); err != nil || evaluation.Tier != riskpolicy.TierHigh || !evaluation.Met {
+		t.Fatalf("evaluation=%+v err=%v", evaluation, err)
 	}
 }
 

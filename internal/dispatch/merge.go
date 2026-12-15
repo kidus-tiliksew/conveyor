@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -364,7 +366,7 @@ func (d *Dispatcher) cleanRebaseCarries(ctx context.Context, cfg *config.Config,
 		return false, nil
 	}
 	if task.SetupContract.Risk.Enforcing() {
-		carries, err := d.enforcedReviewCarries(ctx, cfg, task, observed, rated)
+		carries, err := d.enforcedReviewCarries(ctx, cfg, task, repo.GitHub, observed, rated)
 		if err != nil {
 			return denied("read risk requirements", err)
 		}
@@ -385,7 +387,9 @@ func (d *Dispatcher) cleanRebaseCarries(ctx context.Context, cfg *config.Config,
 // order that rated the task covers every changed path. It reads the required
 // count and not the remaining one, so approvals already recorded never stand
 // in for a requirement (req-risk-based-review REQ-8, AC-5.9, AC-8.6, AC-8.9).
-func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Config, task core.Task, observed github.PullRequest, rated refreshPathRead) (bool, error) {
+// The path rules behind that count must rest on complete reads at every tier
+// (headPathMinimumProven).
+func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Config, task core.Task, githubRepo string, observed github.PullRequest, rated refreshPathRead) (bool, error) {
 	// The path rules in effect are the latest rated head's, so that head must
 	// be the new one. A branch that returned to a head rated earlier is not.
 	ratings, err := d.Store.ListTaskRiskRatings(ctx, task.ID)
@@ -409,15 +413,14 @@ func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Conf
 	if approvingAgentReviewsAt(events, task.ApprovedHeadSHA) < atNew.RequiredAgentReviews {
 		return false, nil
 	}
-	if atNew.Tier == riskpolicy.TierHigh {
-		// A high tier asks for no risk order and cannot rise (AC-12.3).
-		return true, nil
-	}
 	paths := rated.paths
 	if !rated.read {
 		if paths, err = d.refreshChangedPaths(ctx, cfg, task, observed); err != nil {
 			return false, err
 		}
+	}
+	if !d.headPathMinimumProven(ctx, githubRepo, observed, ratings, paths) {
+		return false, nil
 	}
 	orders, err := d.Store.ListTaskRiskOrders(ctx, task.ID)
 	if err != nil {
@@ -427,6 +430,38 @@ func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Conf
 		Mode: task.SetupContract.Risk.Mode, Tier: atNew.Tier, SubjectKind: riskpolicy.RiskSubjectHead,
 		ChangedPaths: paths, LatestCompletedHeadPaths: store.LatestCompletedHeadRiskPaths(orders),
 	}), nil
+}
+
+// headPathMinimumProven reports whether the recorded path rating of observed's
+// head states what its complete evidence gives. A rating whose changed paths
+// or declaration could not be read is high with the rules it missed left out,
+// so a person that a missed rule requires does not show in it. Nothing in the
+// record says that a read failed, and a later attempt reuses the record. So
+// the minimum is calculated again here, from the complete paths and a new read
+// of the declaration at the observed base, and the record must match it in
+// tier, human approvals, and matched rules. A fallback never does: high from
+// complete evidence always names the declared rule that set it
+// (req-risk-based-review AC-3.5, AC-5.4, REQ-8; component-risk-review
+// invariant 7).
+func (d *Dispatcher) headPathMinimumProven(ctx context.Context, githubRepo string, observed github.PullRequest, ratings []core.RiskRating, paths []string) bool {
+	if d.DiscoverRiskDeclaration == nil || observed.BaseSHA == "" {
+		return false
+	}
+	minimum := riskpolicy.PathMinimums(riskpolicy.PathInput{
+		Declaration:  d.DiscoverRiskDeclaration(ctx, githubRepo, observed.BaseSHA),
+		ChangedPaths: paths, ChangedPathsComplete: true,
+	})
+	if len(minimum.Reasons) != 0 {
+		return false
+	}
+	key := core.PathRiskKey(observed.HeadSHA)
+	for _, rating := range ratings {
+		if rating.Key == key {
+			return rating.Tier == minimum.Tier && rating.HumanApprovals == minimum.HumanApprovals &&
+				slices.EqualFunc(rating.MatchedRules, minimum.Matches, func(a, b riskpolicy.RuleMatch) bool { return reflect.DeepEqual(a, b) })
+		}
+	}
+	return false
 }
 
 // targetsCrateBranch reports whether pr merges into the task's base branch and
