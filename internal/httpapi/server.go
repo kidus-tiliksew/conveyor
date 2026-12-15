@@ -527,6 +527,7 @@ func (s *Server) Handler() http.Handler {
 			r.Get("/tasks/{id}/audit/{kind}/{record_id}", s.getTaskAudit)
 			r.Get("/lineage/{type}/{id}", s.getLineage)
 			r.Get("/lineage/{type}/{id}/impact", s.getLineageImpact)
+			r.Get("/lineage/{type}/{id}/related", s.getLineageRelated)
 			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/lineage/rebuild", s.rebuildLineage)
 			r.Get("/tasks/{id}/interventions", s.listInterventions)
 			r.Get("/tasks/{id}/spec", s.getLatestSpec)

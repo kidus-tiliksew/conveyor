@@ -341,6 +341,8 @@ func assertDecisionCitationLineage(t *testing.T, fixture LineageFixture) {
 		t.Fatalf("uncited decision walk nodes=%v links=%v, want only the root", graph.Nodes, graph.Links)
 	}
 
+	assertRelatedDecisionHTTP(t, fixture, handler, cited, requirement.ID, design.ID, job.ID, task.ID)
+
 	rebuild := func(t *testing.T) core.LineageRebuildResult {
 		t.Helper()
 		result, err := st.RebuildLineage(ctx, core.LineageRebuildRequest{Reason: "decision lineage conformance", RequestID: core.NewTaskID()})
@@ -374,6 +376,69 @@ func assertDecisionCitationLineage(t *testing.T, fixture LineageFixture) {
 			t.Fatalf("rebuild key %q provenance=%d want %d", want, after[want].CreatedByEventID, before[want].CreatedByEventID)
 		}
 	}
+}
+
+// assertRelatedDecisionHTTP reads GET /v1/lineage/decision/{id}/related for a
+// decision that one requirement, one System Design, and one verdict cite. Every
+// backend returns the same groups (component-lineage invariants 40 to 46;
+// req-document-operating-surfaces AC-3.2 to AC-3.4).
+func assertRelatedDecisionHTTP(t *testing.T, fixture LineageFixture, handler http.Handler, cited core.Decision, requirementID, designID, orderID, taskID string) {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/v1/lineage/decision/"+cited.ID+"/related", nil)
+	request.Header.Set("Authorization", "Bearer "+LineageHTTPToken)
+	request.Header.Set("X-Workspace-ID", fixture.Workspace)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("related read status=%d body=%s", response.Code, response.Body)
+	}
+	var got struct {
+		Root   map[string]any   `json:"root"`
+		Limit  int              `json:"limit"`
+		Groups []map[string]any `json:"groups"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	type object = map[string]any
+	// Each link keeps its own recorded time, so only its form is checked.
+	for _, group := range got.Groups {
+		for _, raw := range group["items"].([]any) {
+			item := raw.(object)
+			linkedAt, _ := item["linked_at"].(string)
+			if at, err := time.Parse(time.RFC3339Nano, linkedAt); err != nil || at.IsZero() || !strings.HasSuffix(linkedAt, "Z") {
+				t.Fatalf("linked_at=%q err=%v, want a UTC time", linkedAt, err)
+			}
+			delete(item, "linked_at")
+		}
+	}
+	document := func(nodeType core.LineageNodeType, id, label string) object {
+		return object{"node": object{"type": string(nodeType), "id": id, "label": label, "status": object{"current_version": 1.0, "archived": false}}, "version": 1.0}
+	}
+	want := []map[string]any{
+		{"relation": "documents", "total": 2.0, "total_capped": false, "items": []any{
+			document(core.LineageSystemDesign, designID, "Decision-citing mechanism"),
+			document(core.LineageRequirement, requirementID, "Decision-citing intent"),
+		}},
+		{"relation": "verdicts", "total": 1.0, "total_capped": false, "items": []any{object{
+			"node": object{"type": "verdict", "id": core.VerdictLineageID(orderID), "label": "Review verdict " + orderID,
+				"status": object{"outcome": "changes_requested", "review_round": 1.0, "review_seat": 1.0}},
+			"owner": object{"type": "task", "id": taskID, "label": taskID, "status": object{"state": taskState(t, fixture, taskID)}},
+		}}},
+	}
+	root := object{"type": "decision", "id": cited.ID, "label": cited.Statement, "status": object{"state": string(core.DecisionConfirmed)}}
+	if !reflect.DeepEqual(got.Root, root) || got.Limit != 10 || !reflect.DeepEqual(got.Groups, want) {
+		t.Fatalf("related root=%v limit=%d groups=%v\nwant root=%v groups=%v", got.Root, got.Limit, got.Groups, root, want)
+	}
+}
+
+func taskState(t *testing.T, fixture LineageFixture, taskID string) string {
+	t.Helper()
+	task, err := fixture.Store.GetTask(fixture.Context, taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(task.State)
 }
 
 // assertDecisionHubKeepsRootOutcomes proves that a decision cited by 100
