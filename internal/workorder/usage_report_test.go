@@ -13,6 +13,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
 )
 
 func usageRef[T any](value T) *T { return &value }
@@ -241,37 +242,25 @@ func TestReportUsageValidatesBeforeWriting(t *testing.T) {
 	}
 }
 
-// failingJobReads fails one job read.
-type failingJobReads struct {
+// failingReports fails the store's report write.
+type failingReports struct {
 	store.Store
-	latest, list error
+	err error
 }
 
-func (s failingJobReads) GetLatestJob(ctx context.Context, taskID string) (core.Job, bool, error) {
-	if s.latest != nil {
-		return core.Job{}, false, s.latest
-	}
-	return core.Job{}, false, nil
+func (s failingReports) ReportWorkOrderCommand(context.Context, taskops.TaskLease, store.WorkOrderReport) (core.WorkOrder, error) {
+	return core.WorkOrder{}, s.err
 }
 
-func (s failingJobReads) ListJobs(ctx context.Context, taskID string) ([]core.Job, error) {
-	if s.list != nil {
-		return nil, s.list
-	}
-	return s.Store.ListJobs(ctx, taskID)
-}
-
-// A failed job read is returned and refuses the report before any write, so
-// the order and its job never drift apart silently.
-func TestReportUsageReturnsJobReadFailures(t *testing.T) {
+// A failed write is returned, never reported as success. The order, the job,
+// and the event are one store write, so no part of the report stays behind.
+func TestReportUsageReturnsStoreFailures(t *testing.T) {
 	t.Parallel()
-	ctx, st, service, claimed := claimedUsageOrder(t, "usage-reads")
-	failure := errors.New("job read failed")
-	for _, failing := range []failingJobReads{{Store: st, latest: failure}, {Store: st, list: failure}} {
-		broken := &Service{Store: failing, ConfigProvider: service.ConfigProvider}
-		if _, err := broken.ReportUsage(ctx, claimed.ID, "session", UsageReport{TokensIn: 1, TokensOut: 1}); !errors.Is(err, failure) {
-			t.Errorf("err = %v, want the read failure", err)
-		}
+	ctx, st, service, claimed := claimedUsageOrder(t, "usage-failure")
+	failure := errors.New("report write failed")
+	broken := &Service{Store: failingReports{Store: st, err: failure}, ConfigProvider: service.ConfigProvider}
+	if order, err := broken.ReportUsage(ctx, claimed.ID, "session", UsageReport{TokensIn: 1, TokensOut: 1}); !errors.Is(err, failure) || order.ID != "" {
+		t.Errorf("order = %q err = %v, want the write failure", order.ID, err)
 	}
 	requireNoUsage(t, ctx, st, claimed)
 }

@@ -145,8 +145,11 @@ func usageReportArg(args map[string]any) (workorder.UsageReport, error) {
 		return report, err
 	}
 	if value, ok := args["cost_usd"]; ok && value != nil {
+		// floatArg also reads a string, hexadecimal ones included, so a
+		// quoted figure is refused first.
+		_, quoted := value.(string)
 		cost, valid := floatArg(value)
-		if !valid {
+		if quoted || !valid {
 			return report, errors.New("cost_usd must be a number")
 		}
 		report.CostUSD = &cost
@@ -174,21 +177,19 @@ func usageReportArg(args map[string]any) (workorder.UsageReport, error) {
 	return report, report.Validate()
 }
 
-// usageCountArg reads one token count. Unlike numberArg alone, it refuses a
-// fraction and a value outside int64 instead of converting them.
+// usageCountArg reads one token count. Unlike numberArg, it refuses a string,
+// a fraction, and a value outside int64 instead of converting them.
 func usageCountArg(value any) (int64, bool) {
 	switch typed := value.(type) {
 	case int:
 		return int64(typed), true
 	case float64:
 		// -2^63 and 2^63 are exact float64 values; NaN fails both tests.
-		if math.Trunc(typed) != typed || !(typed >= -(1<<63) && typed < 1<<63) {
-			return 0, false
-		}
+		return int64(typed), math.Trunc(typed) == typed && typed >= -(1<<63) && typed < 1<<63
 	case json.Number:
 		return exactCount(typed.String())
 	}
-	return numberArg(value)
+	return 0, false
 }
 
 // exactCount reads a JSON number literal that denotes an int64 exactly, so

@@ -219,10 +219,11 @@ terminal lifecycle tool: `submit_plan`, `conveyor submit` or
 
 - Each report replaces the order's previous figures, so send running totals,
   not increments.
+- Each report needs both `tokens_in` and `tokens_out`.
 - Also report `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and the
-  resolved `model` when the harness exposes them. Omit a value that you do
-  not know, because the server keeps the stored value. Never send an unknown
-  cost as zero (req-usage-telemetry AC-2.1, AC-2.4).
+  resolved `model` when the harness exposes them. Omit one of these optional
+  values when you do not know it, because the server keeps the stored value.
+  Never send an unknown cost as zero (req-usage-telemetry AC-2.1, AC-2.4).
 - The resolved `model` is telemetry. It does not change the model that the
   claim named.
 - A harness can show its final counts after the submission. The session that

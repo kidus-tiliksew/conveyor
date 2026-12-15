@@ -1114,6 +1114,11 @@ func (c *taskDetailCountingStore) UpdateTaskContext(a0 context.Context, a1 strin
 	return c.Store.UpdateTaskContext(a0, a1, a2)
 }
 
+func (c *taskDetailCountingStore) ReportWorkOrderCommand(a0 context.Context, a1 taskops.TaskLease, a2 store.WorkOrderReport) (core.WorkOrder, error) {
+	c.count("ReportWorkOrderCommand")
+	return c.Store.ReportWorkOrderCommand(a0, a1, a2)
+}
+
 func (c *taskDetailCountingStore) UpdateWorkOrderCommand(a0 context.Context, a1 taskops.TaskLease, a2 core.WorkOrder, a3 ...core.WorkOrderCommand) error {
 	c.count("UpdateWorkOrderCommand")
 	return c.Store.UpdateWorkOrderCommand(a0, a1, a2, a3...)

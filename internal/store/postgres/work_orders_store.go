@@ -2154,6 +2154,58 @@ func (s *Store) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 	return lifecycleErr
 }
 
+// ReportWorkOrderCommand locks the order row before it reads the order, and
+// the job row before it reads the job, so the report changes only its own
+// fields of the current rows. A renewal or another report that committed
+// after the caller was admitted keeps what it wrote (component-persistence
+// invariants 5 and 7).
+func (s *Store) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, report store.WorkOrderReport) (core.WorkOrder, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReportWorkOrderCommand")
+	var updated core.WorkOrder
+	var lifecycleErr error
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		taskID, err := workOrderTaskIDTx(ctx, tx, workspace(ctx), report.WorkOrderID)
+		if err != nil {
+			return err
+		}
+		if err = lockWorkOrderTaskTx(ctx, tx, workspace(ctx), taskID); err != nil {
+			return err
+		}
+		current, err := scanWorkOrder(tx.QueryRow(ctx, "SELECT "+workOrderColumns+" FROM work_orders WHERE workspace_id=$1 AND id=$2 FOR UPDATE", workspace(ctx), report.WorkOrderID))
+		if err != nil {
+			return notFound(err, "work order %s", report.WorkOrderID)
+		}
+		if err = report.Refusal(ctx, current); err != nil {
+			return err
+		}
+		updated = report.ApplyOrder(current)
+		if lifecycleErr, err = s.updateWorkOrderCommandTx(ctx, tx, q, lease, updated); err != nil || lifecycleErr != nil {
+			return err
+		}
+		if report.Usage != nil {
+			if _, err = tx.Exec(ctx, `SELECT 1 FROM jobs WHERE id=$1 FOR UPDATE`, updated.JobID); err != nil {
+				return err
+			}
+			row, err := q.GetJob(ctx, db.GetJobParams{ID: updated.JobID, WorkspaceID: workspace(ctx)})
+			if err != nil {
+				return notFound(err, "job %s", updated.JobID)
+			}
+			job := report.ApplyJob(jobFromDB(row))
+			if _, err = q.UpdateJob(ctx, jobUpdateParams(job, workspace(ctx))); err != nil {
+				return notFound(err, "job %s", job.ID)
+			}
+			if err = insertEvent(ctx, q, core.Event{TaskID: job.TaskID, JobID: job.ID, Kind: "job.updated", Payload: core.JSONPayload(job)}); err != nil {
+				return err
+			}
+		}
+		return insertEvent(ctx, q, report.OrderEvent(updated))
+	})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	return updated, lifecycleErr
+}
+
 func (s *Store) updateWorkOrderCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries, lease taskops.TaskLease, order core.WorkOrder, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {
 	return s.updateWorkOrderSubmissionTx(ctx, tx, q, lease, order, store.SubmissionReviewSeats{}, nil, commands...)
 }

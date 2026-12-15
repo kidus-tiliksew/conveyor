@@ -468,11 +468,15 @@ func TestRolePromptsRequestUsageWithoutInventedValues(t *testing.T) {
 	}
 	for name, prompt := range prompts {
 		text := strings.Join(strings.Fields(prompt), " ")
-		for _, required := range []string{"`report_usage`", "`tokens_in`", "`tokens_out`", "`cache_read_tokens`", "`cache_write_tokens`", "`cost_usd`", "`model`", "omit an unknown value", "`conveyor order report-usage`"} {
+		for _, required := range []string{"`report_usage`", "`tokens_in`", "`tokens_out`", "`cache_read_tokens`", "`cache_write_tokens`", "`cost_usd`", "`model`", "omit an unknown", "`conveyor order report-usage`"} {
 			if !strings.Contains(strings.ToLower(text), required) {
 				t.Errorf("%s prompt does not name %s", name, required)
 			}
 		}
+	}
+	// The totals are required, so only an optional value can be left out.
+	if implement := strings.Join(strings.Fields(prompts["implement role"]), " "); !strings.Contains(implement, "`tokens_in` and `tokens_out` are both required") || !strings.Contains(implement, "are optional: omit an unknown one") {
+		t.Error("implement prompt does not state which usage values are required")
 	}
 	if !strings.Contains(prompts["review"], "missing usage must never") {
 		t.Error("review prompt lost best-effort usage language")

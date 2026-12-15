@@ -35,7 +35,9 @@ func usageCall(t *testing.T, handler http.Handler, channel, orderID, token, argu
 	if channel == "mcp" {
 		path = "/mcp"
 		body = fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"report_usage","arguments":{"work_order_id":%q,%s}}`, orderID, strings.TrimPrefix(arguments, "{"))
-		body += "}"
+	}
+	if !json.Valid([]byte(body)) {
+		t.Fatalf("the %s request is not valid JSON: %s", channel, body)
 	}
 	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer "+token)
@@ -124,19 +126,19 @@ func TestUsageReportStoresOptionalTelemetryOverRESTAndMCP(t *testing.T) {
 	}
 }
 
-// A malformed, fractional, out-of-range, negative, or nonfinite figure is
-// refused by name, and nothing is written (req-usage-telemetry AC-2.3,
-// AC-2.4).
+// A malformed, quoted, fractional, out-of-range, or negative figure is refused
+// by name, and the order, the job, and the events stay as they were
+// (req-usage-telemetry AC-2.3, AC-2.4).
 func TestUsageReportRefusesMalformedFiguresOverRESTAndMCP(t *testing.T) {
 	type refusal struct{ fields, message string }
 	var cases []refusal
 	for _, name := range []string{"tokens_in", "tokens_out", "cache_read_tokens", "cache_write_tokens"} {
-		for _, value := range []string{`true`, `"abc"`, `""`, `[1]`, `{}`, `1.5`, `"1.5"`, `1.00000000000000000001`, `9223372036854775808`, `1e300`} {
+		for _, value := range []string{`true`, `"abc"`, `""`, `"12"`, `"0"`, `"-1"`, `[1]`, `{}`, `1.5`, `"1.5"`, `1.00000000000000000001`, `9223372036854775808`, `1e300`} {
 			cases = append(cases, refusal{usageFields(name, value), name})
 		}
 		cases = append(cases, refusal{usageFields(name, `-1`), "negative"})
 	}
-	for value, message := range map[string]string{`true`: "cost_usd", `"abc"`: "cost_usd", `[]`: "cost_usd", `-0.01`: "negative", `"NaN"`: "finite", `"Inf"`: "finite", `"-Inf"`: "finite"} {
+	for value, message := range map[string]string{`true`: "cost_usd", `[]`: "cost_usd", `-0.01`: "negative", `"abc"`: "cost_usd", `""`: "cost_usd", `"0"`: "cost_usd", `"0.5"`: "cost_usd", `"0x1p2"`: "cost_usd", `"NaN"`: "cost_usd", `"Inf"`: "cost_usd", `"-Inf"`: "cost_usd"} {
 		cases = append(cases, refusal{usageFields("cost_usd", value), message})
 	}
 	cases = append(cases,
@@ -155,6 +157,10 @@ func TestUsageReportRefusesMalformedFiguresOverRESTAndMCP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			jobsBefore, err := st.ListJobs(ctx, before.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			for _, c := range cases {
 				status, text, refused := usageCall(t, handler, channel, orderID, "owner-pat", `{"workspace_id":"demo","session_id":"usage-session",`+c.fields+`}`)
 				if !refused || !strings.Contains(text, c.message) || (channel == "rest" && status != http.StatusBadRequest) {
@@ -169,8 +175,12 @@ func TestUsageReportRefusesMalformedFiguresOverRESTAndMCP(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !reflect.DeepEqual(before, after) || len(eventsBefore) != len(eventsAfter) {
-				t.Fatalf("a refused report wrote state: before %+v after %+v, events %d to %d", before, after, len(eventsBefore), len(eventsAfter))
+			jobsAfter, err := st.ListJobs(ctx, before.TaskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(jobsBefore, jobsAfter) || len(eventsBefore) != len(eventsAfter) {
+				t.Fatalf("a refused report wrote state: before %+v %+v after %+v %+v, events %d to %d", before, jobsBefore, after, jobsAfter, len(eventsBefore), len(eventsAfter))
 			}
 		})
 	}

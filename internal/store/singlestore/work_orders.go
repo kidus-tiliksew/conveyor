@@ -1071,6 +1071,58 @@ func (s *Store) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 	return lifecycleErr
 }
 
+// ReportWorkOrderCommand locks the order row before it reads the order, and
+// the job row before it reads the job, so the report changes only its own
+// fields of the current rows. The task lock alone does not show a
+// predecessor's rows, because a commit across partitions can release it first,
+// but a row's own lock does (component-persistence invariants 5, 7, and 8).
+func (s *Store) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, report store.WorkOrderReport) (core.WorkOrder, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReportWorkOrderCommand")
+	var updated core.WorkOrder
+	var lifecycleErr error
+	var taskID string
+	if err := documentRow(ctx, s.db, `SELECT task_id FROM work_orders WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), report.WorkOrderID).Scan(&taskID); err != nil {
+		return core.WorkOrder{}, notFound(err, "work order %s", report.WorkOrderID)
+	}
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		var locked string
+		if err := documentRow(ctx, tx, `SELECT id FROM work_orders WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), report.WorkOrderID).Scan(&locked); err != nil {
+			return notFound(err, "work order %s", report.WorkOrderID)
+		}
+		current, err := getOrderRow(ctx, tx, report.WorkOrderID)
+		if err != nil {
+			return err
+		}
+		if err = report.Refusal(ctx, current); err != nil {
+			return err
+		}
+		updated = report.ApplyOrder(current)
+		if lifecycleErr, err = s.updateWorkOrderCommandTx(ctx, tx, current, lease, updated); err != nil || lifecycleErr != nil {
+			return err
+		}
+		if report.Usage != nil {
+			job, err := scanJob(documentRow(ctx, tx, `SELECT `+jobColumns+` FROM jobs WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), updated.JobID))
+			if err != nil {
+				return notFound(err, "job %s", updated.JobID)
+			}
+			job = report.ApplyJob(job)
+			values := jobValues(job)
+			values["updated_at"] = time.Now().UTC()
+			if _, err = writeRow(ctx, tx, rowWrite{table: "jobs", operation: "UPDATE", values: values, where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": job.ID}}); err != nil {
+				return err
+			}
+			if err = taskEvent(ctx, tx, core.Event{TaskID: job.TaskID, JobID: job.ID, Kind: "job.updated", Payload: core.JSONPayload(job)}); err != nil {
+				return err
+			}
+		}
+		return taskEvent(ctx, tx, report.OrderEvent(updated))
+	})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	return updated, lifecycleErr
+}
+
 // SubmitImplementationCommand records the submitted implement order and
 // completes the job named by the order in one task transaction. A refused
 // order update, missing job, or non-running job rolls back every write

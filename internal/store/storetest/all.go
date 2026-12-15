@@ -236,6 +236,10 @@ type Factory struct {
 	// workorder: workorder tests import storetest. The claim-failure stall
 	// case requires it and never skips.
 	ClaimService ClaimServiceFunc
+	// UsageService is workorder.Service.ReportUsage and Progress over a
+	// store, for the same reason. The overlapping-report cases require it and
+	// never skip.
+	UsageService func(store.Store) UsageServiceFuncs
 }
 
 func (f Factory) fresh(t *testing.T, repos []config.Repo) Fixture {
@@ -320,6 +324,7 @@ func RunAll(t *testing.T, factory Factory) {
 		}
 		runNotifications(t, factory.fresh(t, nil))
 	})
+	run("OverlappingReports", func(t *testing.T) { runOverlappingReports(t, factory.fresh(t, nil), factory.UsageService) })
 	run("ClaimFailureStall", func(t *testing.T) { runClaimFailureStall(t, factory.fresh(t, nil), factory.ClaimService) })
 	run("TaskStartOver", func(t *testing.T) { runTaskStartOver(t, factory) })
 	run("MutationOutcomes", func(t *testing.T) { runMutationOutcomes(t, factory) })

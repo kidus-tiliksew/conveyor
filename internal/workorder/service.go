@@ -167,9 +167,6 @@ type PlanRevisionContext struct {
 
 func guardedUpdateWorkOrder(ctx context.Context, st store.Store, order core.WorkOrder, command core.WorkOrderCommand) error {
 	_, err := taskops.ExecuteWorkOrder(ctx, st, order.TaskID, command, func(lease taskops.TaskLease) (struct{}, error) {
-		if command == taskops.WorkOrderMetadataCommand {
-			return struct{}{}, st.UpdateWorkOrderCommand(ctx, lease, order)
-		}
 		return struct{}{}, st.UpdateWorkOrderCommand(ctx, lease, order, command)
 	})
 	return err
@@ -1673,27 +1670,35 @@ func (s *Service) Progress(ctx context.Context, id, session, message string) (co
 	if err != nil {
 		return core.WorkOrder{}, fmt.Errorf("resolve redaction credentials: %w", err)
 	}
-	order.Progress = clean
-	if len(order.Progress) > maxProgressBytes {
-		order.Progress = order.Progress[:maxProgressBytes]
+	if len(clean) > maxProgressBytes {
+		clean = clean[:maxProgressBytes]
 	}
-	// The update and its event carry the claim binding, so each store write
-	// judges the caller on the row it locks, in the submitted state too
-	// (component-mcp-protocol v48 invariant 8).
-	if err = guardedUpdateWorkOrder(bound, s.Store, order, taskops.WorkOrderMetadataCommand); err != nil {
-		return core.WorkOrder{}, err
-	}
-	payload := map[string]any{"work_order_id": order.ID, "message": order.Progress}
+	payload := map[string]any{"work_order_id": order.ID, "message": clean}
 	// A removal is recorded by count and class, never by value
 	// (req-security-boundaries AC-3.1).
 	if stats.Total() > 0 {
 		payload["redactions"] = stats
 	}
-	err = s.Store.AppendEvent(bound, core.Event{
-		TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.progress_reported",
-		Payload: core.JSONPayload(payload),
+	return s.report(bound, order, store.WorkOrderReport{
+		WorkOrderID: order.ID, Progress: &clean,
+		Event: core.Event{Kind: "work_order.progress_reported", Payload: core.JSONPayload(payload)},
 	})
-	return order, err
+}
+
+// report writes one progress or usage report on the order the caller was
+// admitted on. The store applies only the reported fields, to the rows it
+// locks, and judges the caller again there in every state, the submitted and
+// completed ones included, so nothing written after the admission read is put
+// back (component-mcp-protocol v48 invariant 8; req-usage-telemetry REQ-1).
+func (s *Service) report(bound context.Context, admitted core.WorkOrder, report store.WorkOrderReport) (core.WorkOrder, error) {
+	order, err := taskops.ExecuteWorkOrder(bound, s.Store, admitted.TaskID, taskops.WorkOrderMetadataCommand, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+		return s.Store.ReportWorkOrderCommand(bound, lease, report)
+	})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	order.Assignee = admitted.Assignee
+	return order, nil
 }
 
 // maxResolvedModelChars bounds a reported resolved model, which SingleStore
@@ -1780,84 +1785,32 @@ func (s *Service) ReportUsage(ctx context.Context, id, session string, report Us
 	if report, err = report.normalized(); err != nil {
 		return core.WorkOrder{}, err
 	}
-	// The job is read before the first write, so a failed read refuses the
-	// whole report instead of leaving the order and its job apart.
-	job, found, err := s.usageJob(ctx, order)
-	if err != nil {
-		return core.WorkOrder{}, err
-	}
 	event := map[string]any{
 		"work_order_id": order.ID, "tokens_in": report.TokensIn, "tokens_out": report.TokensOut,
 		"rate_limit": report.RateLimit, "self_reported": true,
 	}
-	order.TokensIn, order.TokensOut = report.TokensIn, report.TokensOut
-	job.TokensIn, job.TokensOut = report.TokensIn, report.TokensOut
 	if report.CacheReadTokens != nil {
-		order.CacheReadTokens, job.CacheReadTokens = *report.CacheReadTokens, *report.CacheReadTokens
 		event["cache_read_tokens"] = *report.CacheReadTokens
 	}
 	if report.CacheWriteTokens != nil {
-		order.CacheWriteTokens, job.CacheWriteTokens = *report.CacheWriteTokens, *report.CacheWriteTokens
 		event["cache_write_tokens"] = *report.CacheWriteTokens
 	}
 	if report.CostUSD != nil {
-		cost := *report.CostUSD
-		order.CostUSD, order.CostReported, job.CostUSD = cost, true, &cost
-		event["cost_usd"] = cost
+		event["cost_usd"] = *report.CostUSD
 	}
 	if report.Model != "" {
-		order.ResolvedModel = report.Model
 		event["resolved_model"] = report.Model
 	}
-	// Persist availability separately so an explicit zero remains distinguishable
-	// from a session that never reported usage.
-	order.UsageReported = true
-	order.SelfReported = true
-	if report.RateLimit != nil {
-		order.RateLimit = report.RateLimit
-		order.RateLimitObservedAt = time.Now().UTC()
-	}
-	// The update, the job's usage, and the event carry the claim binding
-	// (component-mcp-protocol v48 invariant 8). The counts are cumulative, so
-	// a caller whose report failed part way sends it again.
-	if err = guardedUpdateWorkOrder(bound, s.Store, order, taskops.WorkOrderMetadataCommand); err != nil {
-		return core.WorkOrder{}, err
-	}
-	if found {
-		if err = s.Store.UpdateJob(bound, job); err != nil {
-			return core.WorkOrder{}, err
-		}
-	}
-	if err = s.Store.AppendEvent(bound, core.Event{
-		TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.usage_reported",
-		Payload: core.JSONPayload(event),
-	}); err != nil {
-		return core.WorkOrder{}, err
-	}
-	return order, nil
-}
-
-// usageJob reads the order's own job. A late report can arrive after a
-// successor order created the task's latest job, so a latest job of another
-// order falls back to the task's job list.
-func (s *Service) usageJob(ctx context.Context, order core.WorkOrder) (core.Job, bool, error) {
-	latest, ok, err := s.Store.GetLatestJob(ctx, order.TaskID)
-	if err != nil {
-		return core.Job{}, false, err
-	}
-	if ok && latest.ID == order.JobID {
-		return latest, true, nil
-	}
-	jobs, err := s.Store.ListJobs(ctx, order.TaskID)
-	if err != nil {
-		return core.Job{}, false, err
-	}
-	for _, job := range jobs {
-		if job.ID == order.JobID {
-			return job, true, nil
-		}
-	}
-	return core.Job{}, false, nil
+	return s.report(bound, order, store.WorkOrderReport{
+		WorkOrderID: order.ID,
+		Usage: &store.WorkOrderUsage{
+			TokensIn: report.TokensIn, TokensOut: report.TokensOut,
+			CacheReadTokens: report.CacheReadTokens, CacheWriteTokens: report.CacheWriteTokens,
+			CostUSD: report.CostUSD, ResolvedModel: report.Model,
+			RateLimit: report.RateLimit, ObservedAt: time.Now().UTC(),
+		},
+		Event: core.Event{Kind: "work_order.usage_reported", Payload: core.JSONPayload(event)},
+	})
 }
 
 func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript string) (core.Artifact, error) {

@@ -23,6 +23,16 @@ func TestMemoryConformance(t *testing.T) {
 			service := &workorder.Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}
 			return service.Claim
 		},
+		UsageService: func(st store.Store) storetest.UsageServiceFuncs {
+			service := &workorder.Service{Store: st}
+			return storetest.UsageServiceFuncs{
+				Report: func(ctx context.Context, id, session string, usage store.WorkOrderUsage) (core.WorkOrder, error) {
+					return service.ReportUsage(ctx, id, session, workorder.UsageReport{TokensIn: usage.TokensIn, TokensOut: usage.TokensOut,
+						CacheReadTokens: usage.CacheReadTokens, CacheWriteTokens: usage.CacheWriteTokens, CostUSD: usage.CostUSD, Model: usage.ResolvedModel, RateLimit: usage.RateLimit})
+				},
+				Progress: service.Progress,
+			}
+		},
 		ReviewSweep: func(ctx context.Context, st store.Store, cfg *config.Config, head string, now time.Time) (int, error) {
 			service := &workorder.Service{
 				Store:          st,
