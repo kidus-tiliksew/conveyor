@@ -121,6 +121,27 @@ cites:
   reads each named crate before the first task of the layer posts. A missing
   or closed crate refuses the whole tasks layer, names the item, and posts no
   task (`req-crates` AC-6.4).
+- A consolidation task merges a crate's branch into the repository's base
+  branch. File one in a planning draft with `crate: <crate-id>` and
+  `consolidation: true`, or through `POST /v1/tasks` with `crate_id` and
+  `consolidation: true`. MCP `create_task` takes neither `consolidation` nor
+  `branch` (`req-crates` AC-7.8).
+  - An omitted `branch` takes the crate's branch. A crate without a branch
+    needs an explicit `branch`. An omitted `base_branch` takes the
+    repository's configured base branch, not the crate's branch.
+  - Conveyor creates the task and sets the crate's `consolidation_task_id`
+    together. A refused request records neither.
+  - The crate must be open and must name no consolidation task. Intake never
+    replaces one. To file another, first clear the link with
+    `PATCH /v1/crates/{id}` and `"consolidation_task_id": null`.
+  - When the consolidation task merges, the open crate reads `shipped` true,
+    also when other member tasks are open. The crate stays open and takes new
+    tasks until a person closes it (`req-crates` AC-5.2, AC-8.1).
+- An explicit `branch` also works for a task that is not a consolidation
+  task. It must be a legal git branch name. It must not be the task's
+  `base_branch`, the repository's base branch, a `conveyor/task-` name, a
+  crate's branch, or the branch of another open task of the repository
+  (`req-task-branch-assignment` AC-2.13).
 - No MCP tool creates or edits a crate, or adds a task to a crate or removes
   it. Read crates with `list_crates` and `get_crate`. To list only
   independent (uncrated) tasks, filter `list_tasks` with `no_crate=true`. A

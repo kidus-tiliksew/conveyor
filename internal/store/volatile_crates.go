@@ -89,6 +89,17 @@ func (m *memory) UpdateCrate(ctx context.Context, id string, patch CratePatch) (
 	}
 	now := time.Now()
 	next, kind, payload := ApplyCratePatch(cloneCrate(current), patch, now)
+	if patch.ConsolidationTaskID != nil {
+		// The store mutex holds the membership read and the write together
+		// (req-crates AC-7.8).
+		memberOf := ""
+		if task, ok := m.tasks[*patch.ConsolidationTaskID]; ok && task.Workspace == workspace {
+			memberOf = task.TaskCrateID()
+		}
+		if err := CheckCrateConsolidationTask(next, *patch.ConsolidationTaskID, memberOf); err != nil {
+			return Crate{}, err
+		}
+	}
 	if kind != "" {
 		if next.Branch != nil && !sameOptionalString(current.Branch, next.Branch) {
 			var retargets []CrateRetargetedTask
@@ -123,18 +134,22 @@ func (m *memory) UpdateCrate(ctx context.Context, id string, patch CratePatch) (
 // IsCrateBranch implements CrateStore (component-crates invariant 41;
 // DEC-155(7)).
 func (m *memory) IsCrateBranch(ctx context.Context, branch string) (bool, error) {
-	if branch == "" {
-		return false, nil
-	}
 	workspace := workspaceOrDefault(ctx, "")
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.crateBranchLocked(workspace, branch), nil
+}
+
+func (m *memory) crateBranchLocked(workspace, branch string) bool {
+	if branch == "" {
+		return false
+	}
 	for _, crate := range m.crates {
 		if crate.Workspace == workspace && crate.Branch != nil && *crate.Branch == branch {
-			return true, nil
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 // GetCrate implements CrateStore.
@@ -444,11 +459,11 @@ func (m *memory) crateMembersLocked(crate Crate) []core.Task {
 func (m *memory) crateWithCountsLocked(crate Crate) Crate {
 	crate = cloneCrate(crate)
 	members := m.crateMembersLocked(crate)
-	states := make([]core.TaskState, len(members))
+	counted := make([]CrateMember, len(members))
 	for i, member := range members {
-		states[i] = member.State
+		counted[i] = CrateMember{CrateID: crate.ID, TaskID: member.ID, State: member.State}
 	}
-	ApplyCrateCounts(&crate, states)
+	ApplyCrateCounts(&crate, counted)
 	return crate
 }
 
@@ -460,6 +475,10 @@ func cloneCrate(crate Crate) Crate {
 	if crate.Branch != nil {
 		value := *crate.Branch
 		crate.Branch = &value
+	}
+	if crate.ConsolidationTaskID != nil {
+		value := *crate.ConsolidationTaskID
+		crate.ConsolidationTaskID = &value
 	}
 	if crate.ClosedAt != nil {
 		closedAt := *crate.ClosedAt

@@ -152,6 +152,11 @@ func (s *Server) createCrate(w http.ResponseWriter, r *http.Request) {
 		writeCrateError(w, r, err)
 		return
 	}
+	// A new crate has no member, so CreateCrate refuses any value here.
+	if input.ConsolidationTaskID, _, err = crateStringField(fields, "consolidation_task_id", true); err != nil {
+		writeCrateError(w, r, err)
+		return
+	}
 	var branchPresent bool
 	if input.Branch, branchPresent, err = crateStringField(fields, "branch", true); err != nil {
 		writeCrateError(w, r, err)
@@ -188,8 +193,9 @@ func (s *Server) createCrate(w http.ResponseWriter, r *http.Request) {
 }
 
 // patchCrate serves PATCH /v1/crates/{id}. An omitted field stays unchanged,
-// and an explicit null target_date clears the date (req-crates AC-1.2,
-// AC-1.4).
+// and an explicit null target_date clears the date. consolidation_task_id
+// names a member task of the open crate, and an explicit null clears it
+// (req-crates AC-1.2, AC-1.4, AC-7.8).
 func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 	backend, ok := s.crateStore(w)
 	if !ok {
@@ -230,6 +236,10 @@ func (s *Server) patchCrate(w http.ResponseWriter, r *http.Request) {
 			}
 			patch.RepoBases = repoBases
 		}
+	}
+	if patch.ConsolidationTaskID, patch.ConsolidationTaskIDSet, err = crateStringField(fields, "consolidation_task_id", true); err != nil {
+		writeCrateError(w, r, err)
+		return
 	}
 	if ids, present, err := crateStringListField(fields, "requirement_ids"); err != nil {
 		writeCrateError(w, r, err)
