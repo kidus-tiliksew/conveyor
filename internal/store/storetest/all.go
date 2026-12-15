@@ -114,7 +114,8 @@ type Fixture struct {
 	// GrantSnapshot and a sealed missing_grant ground. No public writer writes
 	// either any more, so each test binary seeds them directly. The historical
 	// grant cases require it and never skip (DEC-175(4)).
-	SeedHistoricalVerification func(t *testing.T, ctx context.Context, seed HistoricalVerificationSeed)
+	SeedHistoricalVerification    func(t *testing.T, ctx context.Context, seed HistoricalVerificationSeed)
+	ReadVerificationOperationBody func(t *testing.T, ctx context.Context, id string) json.RawMessage
 	// SeedWorkspaceConfigYAML replaces the bound workspace's stored
 	// configuration document with raw YAML without changing its version,
 	// modelling a row an earlier release wrote, and WorkspaceConfigYAML

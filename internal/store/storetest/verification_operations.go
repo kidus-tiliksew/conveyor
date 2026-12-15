@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,18 @@ func verificationPublicState(t *testing.T, v *verificationFixture) any {
 		Events   []core.Event
 		Snapshot store.VerificationSnapshot
 	}{orders, task, order, jobs, events, snapshot}
+}
+
+// RunVerificationLegacyUpgrade verifies a retained unscoped operation remains
+// exclusive after a backend upgrades its schema.
+func RunVerificationLegacyUpgrade(t *testing.T, x Fixture, upgrade func()) {
+	t.Helper()
+	owner := newVerificationFixture(t, x)
+	owner.apply(t, boundContainerPrepare("before-upgrade-"+owner.runID, "fixture", map[string]json.RawMessage{}))
+	upgrade()
+	other := newVerificationFixture(t, x)
+	err := refuseUnchanged(t, &other, boundContainerPrepare("after-upgrade-"+other.runID, "fixture", map[string]json.RawMessage{}), store.ErrVerificationState)
+	requireOperationRefusal(t, err, store.VerificationCodeOperationHeldByAnotherTask, "step_id", owner.access.TaskID)
 }
 
 func runVerificationOperations(t *testing.T, x Fixture) {
@@ -2091,6 +2104,145 @@ func requireOperationRefusal(t *testing.T, err error, code, field string, values
 // operation once every earlier one is resolved.
 func runBoundContainerOperations(t *testing.T, x Fixture) {
 	empty := map[string]json.RawMessage{}
+	t.Run("ManyLocalResources", func(t *testing.T) {
+		v := newVerificationFixture(t, x, true)
+		obligation := recoveryFixtureObligation("many-"+v.access.TaskID, "safe_to_replay", "step")
+		obligation.Contract.Permissions = []verification.Permission{{Kind: "network", TargetBinding: "fixture"}}
+		v.subject = recoveryFixtureRegister(t, &v, obligation)
+		actions := make([]core.VerificationPermission, 0, 400)
+		for i := range 400 {
+			actions = append(actions, core.VerificationPermission{Kind: "network", Binding: "fixture", Target: fmt.Sprintf("http://127.0.0.1:%d", 10000+i)})
+		}
+		cmd := recoveryFixtureStart("many", "", v.subject)
+		cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
+		v.runID = v.apply(t, cmd).ID
+		v.apply(t, boundContainerPrepare("many-"+v.runID, "fixture", empty))
+	})
+	t.Run("PrepareObserveRace", func(t *testing.T) {
+		for round := range 20 {
+			t.Run(fmt.Sprint(round), func(t *testing.T) {
+				owner := newVerificationFixture(t, x, true)
+				obligation := recoveryFixtureObligation("race-"+owner.access.TaskID, "reconciliation_required", "step")
+				obligation.Contract.Permissions = []verification.Permission{{Kind: "network", TargetBinding: "fixture"}}
+				owner.subject = recoveryFixtureRegister(t, &owner, obligation)
+				start := func(v *verificationFixture, key string, ports ...string) {
+					actions := make([]core.VerificationPermission, 0, len(ports))
+					for _, port := range ports {
+						actions = append(actions, core.VerificationPermission{Kind: "network", Binding: "fixture", Target: "http://127.0.0.1:" + port})
+					}
+					cmd := recoveryFixtureStart(key, "", v.subject)
+					cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
+					v.runID = v.apply(t, cmd).ID
+				}
+				start(&owner, "first", "8001", "8002")
+				prepare := boundContainerPrepare("race-owner-"+owner.runID, "fixture", empty)
+				held := owner.apply(t, prepare)
+				owner.apply(t, boundContainerTerminate())
+				owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
+				start(&owner, "second", "8001", "8002")
+				owner.apply(t, prepare)
+				other := newVerificationFixture(t, x, true)
+				other.subject = recoveryFixtureRegister(t, &other, obligation)
+				start(&other, "other", "8002", "8003")
+				beforeOwner, _ := boundContainerOperation(t, &owner, held.ID)
+				beforeOwnerBody := x.ReadVerificationOperationBody(t, owner.ctx, held.ID)
+				beforeOther := other.snapshot(t).Operations
+				observe := owner.command(boundContainerObserve(held.ID, "dispatching"))
+				register := other.command(boundContainerPrepare("race-other-"+other.runID, "fixture", empty))
+				type result struct {
+					owner bool
+					err   error
+				}
+				ready := make(chan struct{})
+				results := make(chan result, 2)
+				apply := func(ctx context.Context, cmd store.VerificationCommand) error {
+					var err error
+					for range 3 {
+						_, err = x.Backend.ApplyVerification(ctx, cmd)
+						if !errors.Is(err, store.ErrRetryable) {
+							return err
+						}
+					}
+					return err
+				}
+				go func() {
+					<-ready
+					results <- result{true, apply(owner.ctx, observe)}
+				}()
+				go func() {
+					<-ready
+					results <- result{false, apply(other.ctx, register)}
+				}()
+				close(ready)
+				first, second := <-results, <-results
+				if (first.err == nil) == (second.err == nil) {
+					t.Fatalf("expected one success: %v, %v", first.err, second.err)
+				}
+				loser := first
+				if loser.err == nil {
+					loser = second
+				}
+				requireOperationRefusal(t, loser.err, store.VerificationCodeOperationHeldByAnotherTask, "step_id")
+				if loser.owner {
+					after, state := boundContainerOperation(t, &owner, held.ID)
+					if state != "not_applied" || !reflect.DeepEqual(beforeOwner, after) || !bytes.Equal(beforeOwnerBody, x.ReadVerificationOperationBody(t, owner.ctx, held.ID)) {
+						t.Fatal("refused observe changed retained operation")
+					}
+				} else if !reflect.DeepEqual(beforeOther, other.snapshot(t).Operations) {
+					t.Fatal("refused prepare changed operation rows")
+				}
+			})
+		}
+	})
+	t.Run("RevivalForeignOccupancy", func(t *testing.T) {
+		for _, mode := range []string{"prepare", "observe", "drift", "equal"} {
+			t.Run(mode, func(t *testing.T) {
+				owner := newVerificationFixture(t, x, true)
+				obligation := recoveryFixtureObligation("revival-"+owner.access.TaskID, "reconciliation_required", "step")
+				obligation.Contract.Permissions = []verification.Permission{{Kind: "network", TargetBinding: "fixture"}}
+				owner.subject = recoveryFixtureRegister(t, &owner, obligation)
+				start := func(v *verificationFixture, key, target string) {
+					actions := []core.VerificationPermission{{Kind: "network", Binding: "fixture", Target: target}}
+					cmd := recoveryFixtureStart(key, "", v.subject)
+					cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
+					v.runID = v.apply(t, cmd).ID
+				}
+				start(&owner, "first", "http://127.0.0.1:8001")
+				prepare := boundContainerPrepare("retained-"+owner.runID, "fixture", empty)
+				held := owner.apply(t, prepare)
+				owner.apply(t, boundContainerTerminate())
+				owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
+				target := "http://127.0.0.1:8001"
+				if mode == "drift" {
+					target = "http://127.0.0.1:8002"
+				}
+				start(&owner, "second", target)
+				if mode == "drift" {
+					err := refuseUnchanged(t, &owner, prepare, store.ErrVerificationConflict)
+					requireOperationRefusal(t, err, store.VerificationCodeOperationResourcesChanged, "key")
+					return
+				}
+				if mode != "prepare" {
+					owner.apply(t, prepare)
+				}
+				if mode == "equal" {
+					return
+				}
+				other := newVerificationFixture(t, x, true)
+				other.subject = recoveryFixtureRegister(t, &other, obligation)
+				start(&other, "other", "http://127.0.0.1:8001")
+				other.apply(t, boundContainerPrepare("foreign-"+other.runID, "fixture", empty))
+				var cmd store.VerificationCommand
+				if mode == "prepare" {
+					cmd = prepare
+				} else {
+					cmd = boundContainerObserve(held.ID, "dispatching")
+				}
+				err := refuseUnchanged(t, &owner, cmd, store.ErrVerificationState)
+				requireOperationRefusal(t, err, store.VerificationCodeOperationHeldByAnotherTask, "step_id", other.access.TaskID)
+			})
+		}
+	})
 	// BC-O1, BC-O2, BC-O3.
 	for _, resolution := range []string{"completed", "applied", "not_applied"} {
 		t.Run("SecondAttemptRegistersAfter_"+resolution, func(t *testing.T) {
@@ -2167,6 +2319,11 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 	}{
 		{"distinct loopback", "http://127.0.0.1:8001", "http://127.0.0.1:8002", false},
 		{"same loopback", "http://127.0.0.1:8001", "http://127.0.0.1:8001", true},
+		{"expanded IPv6", "http://[::1]:8080", "http://[0:0:0:0:0:0:0:1]:8080", true},
+		{"mapped IPv4", "http://[::1]:8080", "http://[::ffff:127.0.0.1]:8080", true},
+		{"IPv4", "http://[::1]:8080", "http://127.0.0.1:8080", true},
+		{"scheme and loopback", "http://[::1]:8080", "https://127.0.0.2:8080", true},
+		{"padded port", "http://127.0.0.1:08080", "http://127.0.0.1:8080", true},
 		{"external origin", "http://192.0.2.1:8001", "http://127.0.0.1:8002", true},
 	} {
 		t.Run("ForeignScope/"+tc.name, func(t *testing.T) {
@@ -2181,16 +2338,54 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 				v.runID = v.apply(t, cmd).ID
 			}
 			start(&owner, tc.first)
-			owner.apply(t, boundContainerPrepare("owner-"+owner.runID, "fixture", empty))
+			receipt := owner.apply(t, boundContainerPrepare("owner-"+owner.runID, "fixture", empty))
+			if tc.name == "external origin" {
+				// Memory holds the omitted field in its Go JSON body; PostgreSQL
+				// JSONB and SingleStore JSON preserve the same missing key.
+				body := x.ReadVerificationOperationBody(t, owner.ctx, receipt.ID)
+				var stored map[string]json.RawMessage
+				if err := json.Unmarshal(body, &stored); err != nil {
+					t.Fatal(err)
+				}
+				if _, exists := stored["TargetResources"]; exists {
+					t.Fatal("unscoped operation stored target resources")
+				}
+			}
 			other := newVerificationFixture(t, x, true)
 			other.subject = recoveryFixtureRegister(t, &other, obligation)
 			start(&other, tc.second)
 			prepare := boundContainerPrepare("other-"+other.runID, "fixture", empty)
 			if tc.conflict {
-				refuseUnchanged(t, &other, prepare, store.ErrVerificationState)
+				err := refuseUnchanged(t, &other, prepare, store.ErrVerificationState)
+				requireOperationRefusal(t, err, store.VerificationCodeOperationHeldByAnotherTask, "step_id", owner.access.TaskID)
 			} else {
 				other.apply(t, prepare)
 			}
+		})
+	}
+	for _, tc := range []struct{ name, resources, target string }{
+		{"raw origin", `["http://[::1]:8080"]`, "http://127.0.0.1:8080"},
+		{"invalid legacy identity", `["invalid"]`, "http://127.0.0.1:8081"},
+	} {
+		t.Run("ForeignScope/"+tc.name, func(t *testing.T) {
+			owner := newVerificationFixture(t, x, true)
+			obligation := recoveryFixtureObligation("legacy-resource-"+owner.access.TaskID, "safe_to_replay", "step")
+			obligation.Contract.Permissions = []verification.Permission{{Kind: "network", TargetBinding: "fixture"}}
+			owner.subject = recoveryFixtureRegister(t, &owner, obligation)
+			start := func(v *verificationFixture, target string) {
+				actions := []core.VerificationPermission{{Kind: "network", Binding: "fixture", Target: target}}
+				cmd := recoveryFixtureStart("start", "", v.subject)
+				cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
+				v.runID = v.apply(t, cmd).ID
+			}
+			start(&owner, "http://[::1]:8080")
+			receipt := owner.apply(t, boundContainerPrepare("legacy-"+owner.runID, "fixture", empty))
+			x.SeedHistoricalVerification(t, owner.ctx, HistoricalVerificationSeed{Table: "verification_operations", ID: receipt.ID, Set: []HistoricalVerificationValue{{Path: []string{"TargetResources"}, Value: json.RawMessage(tc.resources)}}})
+			other := newVerificationFixture(t, x, true)
+			other.subject = recoveryFixtureRegister(t, &other, obligation)
+			start(&other, tc.target)
+			err := refuseUnchanged(t, &other, boundContainerPrepare("other-"+other.runID, "fixture", empty), store.ErrVerificationState)
+			requireOperationRefusal(t, err, store.VerificationCodeOperationHeldByAnotherTask, "step_id", owner.access.TaskID)
 		})
 	}
 	t.Run("ForeignScope/container different database ports", func(t *testing.T) {

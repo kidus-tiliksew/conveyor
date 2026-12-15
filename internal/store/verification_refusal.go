@@ -95,6 +95,7 @@ const (
 	VerificationCodeRetryAuthorizationRequired = "verification_retry_authorization_required"
 	VerificationCodeOperationUnresolved        = "verification_operation_unresolved"
 	VerificationCodeOperationKeyChanged        = "verification_operation_key_changed"
+	VerificationCodeOperationResourcesChanged  = "verification_operation_resources_changed"
 	VerificationCodeOperationHeldByAnotherTask = "verification_operation_held_by_another_task"
 	VerificationCodeFeedbackTooLong            = "verification_feedback_too_long"
 	VerificationCodeFeedbackUngrounded         = "verification_feedback_ungrounded"
@@ -107,22 +108,23 @@ const (
 
 // Fixed remedies. They carry no record data.
 const (
-	verificationRemedyList             = "Send every required list, using [] for an empty list, and a non-blank text for every required text."
-	verificationRemedyCoverage         = "Rebuild coverage from get_verification_context: map every selected kit subject and registered obligation, cite every governing pin, and keep registered sources."
-	verificationRemedyCitation         = "Cite approved_plan at the approved version with a section ID its content holds (such as a done-criterion label), a statement or acceptance criterion ID of a served requirement version, or a section heading of a served design version."
-	verificationRemedySubject          = "Copy the subject, including its digest, from get_verification_context."
-	verificationRemedyAttempt          = "Finish or report the latest attempt with report_verification_outcome before starting another attempt or sealing."
-	verificationRemedyOutcome          = VerificationOutcomeMapping
-	verificationRemedyFeedback         = "Submit feedback only with a failed latest attempt, a declaration defect in the context, or at least one finding that cites the approved plan or a served requirement and appears in coverage.sources."
-	verificationRemedyConflict         = "Resubmit the original request unchanged, or read the sealed context with get_verification_context."
-	verificationRemedyAction           = "Send effective_actions that fill every slot of the subject's frozen contract and no other slot. Cover each network, container_use, database, and credential action with a matching local_actions entry from operator-selected kit_permissions outside the checkout."
-	verificationRemedyOperation        = "Reconcile each unresolved operation with reconcile_verification_operation, or submit operator_action_required."
-	verificationRemedyOperationKey     = "Resend the operation's original key. The runner derives the key from the task, subject, step, target, and revisions; a changed key means revisions or inputs changed."
-	verificationRemedyForeignOperation = "If the holder order is claimed and its retry policy is safe_to_replay or reconciliation_required, its verifier reconciles the operation with reconcile_verification_operation as applied or not_applied. An unknown outcome stays unresolved. If its policy is operator_action_required and the order is claimed, its verifier ends the attempt and submits operator_action_required. If the order is not claimed, a person with operate_gates recovers it with conveyor order recover <order-id> --disposition applied|not_applied --reason <text>, covering every unresolved operation. The next verifier claims the order and reconciles the operation; operator_action_required requires the matching authorization. Report this attempt blocked and submit operator_action_required, then recover this order after the holder's operation is resolved."
-	verificationRemedyRetry            = "The latest attempt's retry policy is operator_action_required: submit operator_action_required. The operator authorizes one retry with conveyor order recover <order-id> --disposition applied|not_applied. The next run uses that authorization and needs no flag."
-	verificationRemedyShape            = "Compare the call with the tool's input schema from tools/list: send every required property, use the listed JSON types and values, and omit properties the schema does not define."
-	verificationRemedyBinding          = "Copy each binding field exactly: workspace_id, task_id, work_order_id, work_order_attempt_id, context_id, revisions, and governing_pins from get_verification_context, and run_id and subject from the attempt that start_verification_attempt returned. Omit submitted_by; the service derives it from the authenticated caller."
-	verificationRemedyRun              = "Send the run_id that start_verification_attempt returned for this context, not the work-order attempt ID."
+	verificationRemedyList               = "Send every required list, using [] for an empty list, and a non-blank text for every required text."
+	verificationRemedyCoverage           = "Rebuild coverage from get_verification_context: map every selected kit subject and registered obligation, cite every governing pin, and keep registered sources."
+	verificationRemedyCitation           = "Cite approved_plan at the approved version with a section ID its content holds (such as a done-criterion label), a statement or acceptance criterion ID of a served requirement version, or a section heading of a served design version."
+	verificationRemedySubject            = "Copy the subject, including its digest, from get_verification_context."
+	verificationRemedyAttempt            = "Finish or report the latest attempt with report_verification_outcome before starting another attempt or sealing."
+	verificationRemedyOutcome            = VerificationOutcomeMapping
+	verificationRemedyFeedback           = "Submit feedback only with a failed latest attempt, a declaration defect in the context, or at least one finding that cites the approved plan or a served requirement and appears in coverage.sources."
+	verificationRemedyConflict           = "Resubmit the original request unchanged, or read the sealed context with get_verification_context."
+	verificationRemedyAction             = "Send effective_actions that fill every slot of the subject's frozen contract and no other slot. Cover each network, container_use, database, and credential action with a matching local_actions entry from operator-selected kit_permissions outside the checkout."
+	verificationRemedyOperation          = "Reconcile each unresolved operation with reconcile_verification_operation, or submit operator_action_required."
+	verificationRemedyOperationKey       = "Resend the operation's original key. The runner derives the key from the task, subject, step, target, and revisions; a changed key means revisions or inputs changed."
+	verificationRemedyOperationResources = "The successor attempt resolved this binding to different local resources. Run it under the original resources or let the operation's key change through new revisions."
+	verificationRemedyForeignOperation   = "If the holder order is claimed and its retry policy is safe_to_replay or reconciliation_required, its verifier reconciles the operation with reconcile_verification_operation as applied or not_applied. An unknown outcome stays unresolved. If its policy is operator_action_required and the order is claimed, its verifier ends the attempt and submits operator_action_required. If the order is not claimed, a person with operate_gates recovers it with conveyor order recover <order-id> --disposition applied|not_applied --reason <text>, covering every unresolved operation. The next verifier claims the order and reconciles the operation; operator_action_required requires the matching authorization. Report this attempt blocked and submit operator_action_required, then recover this order after the holder's operation is resolved."
+	verificationRemedyRetry              = "The latest attempt's retry policy is operator_action_required: submit operator_action_required. The operator authorizes one retry with conveyor order recover <order-id> --disposition applied|not_applied. The next run uses that authorization and needs no flag."
+	verificationRemedyShape              = "Compare the call with the tool's input schema from tools/list: send every required property, use the listed JSON types and values, and omit properties the schema does not define."
+	verificationRemedyBinding            = "Copy each binding field exactly: workspace_id, task_id, work_order_id, work_order_attempt_id, context_id, revisions, and governing_pins from get_verification_context, and run_id and subject from the attempt that start_verification_attempt returned. Omit submitted_by; the service derives it from the authenticated caller."
+	verificationRemedyRun                = "Send the run_id that start_verification_attempt returned for this context, not the work-order attempt ID."
 )
 
 // Evidence binding refusals (component-verification-service invariant 29).

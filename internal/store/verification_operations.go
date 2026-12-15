@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"encoding/hex"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,6 +124,12 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 						return nil
 					}
 				}
+				if !slices.Equal(old.TargetResources, v.TargetResources) {
+					return verificationRefusal(ErrVerificationConflict, VerificationCodeOperationResourcesChanged, "key", verificationRemedyOperationResources, "Subject %s, step %s, target %s resolves to different resources.", old.SubjectKey, old.StepID, old.Target)
+				}
+				if err := verificationForeignOperationConflicts(ctx, ops, c, old); err != nil {
+					return err
+				}
 				if old.RetryPolicy == "operator_action_required" && row.State == "not_applied" {
 					if err := consumeOperationAuthorization(&old, binding); err != nil {
 						return err
@@ -204,6 +212,11 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 		}
 		if !authorized {
 			return ErrVerificationState
+		}
+	}
+	if row.State == "not_applied" && obs.State == "dispatching" {
+		if err := verificationForeignOperationConflicts(ctx, ops, c, v); err != nil {
+			return err
 		}
 	}
 	return appendVerificationOperationObservation(c, row, v, obs, actor, now, redactor, out)
@@ -360,13 +373,14 @@ func verificationTargetResources(actions []core.VerificationPermission, binding 
 		if action.Binding != binding {
 			continue
 		}
-		if !verification.VerificationHostLocalTarget(action.Kind, action.Target) {
+		resource, ok := verification.VerificationHostLocalResource(action.Kind, action.Target)
+		if !ok {
 			return nil
 		}
 		if action.Kind == "container_use" {
-			containers = append(containers, action.Target)
+			containers = append(containers, resource)
 		} else {
-			resources = append(resources, action.Target)
+			resources = append(resources, resource)
 		}
 	}
 	if len(containers) != 0 {
@@ -380,8 +394,44 @@ func verificationResourcesOverlap(a, b []string) bool {
 	if len(a) == 0 || len(b) == 0 {
 		return true
 	}
-	for _, resource := range a {
-		if slices.Contains(b, resource) {
+	canonical := func(resources []string) ([]string, bool) {
+		out := make([]string, 0, len(resources))
+		for _, resource := range resources {
+			if port, ok := strings.CutPrefix(resource, "tcp-loopback:"); ok {
+				n, err := strconv.ParseUint(port, 10, 16)
+				if err != nil || n == 0 {
+					return nil, false
+				}
+				out = append(out, "tcp-loopback:"+strconv.FormatUint(n, 10))
+				continue
+			}
+			kind := "container_use"
+			if u, err := url.Parse(resource); err == nil {
+				switch u.Scheme {
+				case "http", "https":
+					kind = "network"
+				case "postgres", "mysql":
+					kind = "database"
+				}
+			}
+			value, ok := verification.VerificationHostLocalResource(kind, resource)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, value)
+		}
+		return out, true
+	}
+	left, ok := canonical(a)
+	if !ok {
+		return true
+	}
+	right, ok := canonical(b)
+	if !ok {
+		return true
+	}
+	for _, resource := range left {
+		if slices.Contains(right, resource) {
 			return true
 		}
 	}

@@ -76,6 +76,21 @@ func TestVerificationResourceScope(t *testing.T) {
 	}
 }
 
+func TestVerificationResourceLegacyAndMalformed(t *testing.T) {
+	for _, tc := range []struct {
+		a, b []string
+		want bool
+	}{
+		{[]string{"http://[::1]:8080"}, []string{"tcp-loopback:8080"}, true},
+		{[]string{"not-a-target"}, []string{"tcp-loopback:8081"}, true},
+		{[]string{"tcp-loopback:8080"}, []string{"tcp-loopback:8081"}, false},
+	} {
+		if got := verificationResourcesOverlap(tc.a, tc.b); got != tc.want {
+			t.Fatalf("%v %v: got %v", tc.a, tc.b, got)
+		}
+	}
+}
+
 type legacyOperationScope struct{ row VerificationRow }
 
 func (s legacyOperationScope) VerificationOperationByKey(context.Context, string) (VerificationRow, bool, error) {

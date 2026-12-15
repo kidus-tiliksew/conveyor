@@ -97,6 +97,8 @@ func TestMemoryConformance(t *testing.T) {
 					paths, values = append(paths, v.Path), append(values, v.Value)
 				}
 				store.SeedHistoricalVerificationForTest(t, st, ctx, seed.Table, seed.ID, paths, values, seed.OrderID, seed.Checkpoint)
+			}, ReadVerificationOperationBody: func(t *testing.T, ctx context.Context, id string) json.RawMessage {
+				return store.VerificationOperationBodyForTest(t, st, ctx, id)
 			}, SeedDashboardSessionTimes: func(t *testing.T, _ context.Context, sessionID string, lastUsedAgo, expiresIn time.Duration) {
 				store.SeedDashboardSessionTimesForTest(t, st, sessionID, lastUsedAgo, expiresIn)
 			}, DashboardSessionTimes: func(t *testing.T, _ context.Context, sessionID string) (time.Time, time.Time) {

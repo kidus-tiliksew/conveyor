@@ -85,9 +85,22 @@ func TestVerificationHostLocalTarget(t *testing.T) {
 		{"container_use", "docker-id:short", false},
 		{"credential", "handle", false},
 	} {
-		if got := VerificationHostLocalTarget(tc.kind, tc.target); got != tc.want {
+		if _, got := VerificationHostLocalResource(tc.kind, tc.target); got != tc.want {
 			t.Errorf("%s %s: got %v, want %v", tc.kind, tc.target, got, tc.want)
 		}
+	}
+}
+
+func TestVerificationHostLocalResourceIdentity(t *testing.T) {
+	for _, target := range []string{"http://[::1]:8080", "http://[0:0:0:0:0:0:0:1]:8080", "http://[::ffff:127.0.0.1]:8080", "http://127.0.0.2:8080", "https://127.0.0.1:8080", "http://127.0.0.1:08080"} {
+		got, ok := VerificationHostLocalResource("network", target)
+		if !ok || got != "tcp-loopback:8080" {
+			t.Errorf("%s = %q, %v", target, got, ok)
+		}
+	}
+	got, ok := VerificationHostLocalResource("database", "postgres://127.0.0.1:8080")
+	if !ok || got != "tcp-loopback:8080" {
+		t.Errorf("database = %q, %v", got, ok)
 	}
 }
 

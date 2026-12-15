@@ -361,9 +361,10 @@ declaration and claim loss are not refusals before start. They end the command
 at that subject.
 
 If preparation fails after the attempt starts, the runner reports `blocked`.
-No child starts, and each operation prepared earlier remains unresolved.
-Submit `operator_action_required` with the `attempt_blocked` ground.
-If an operation was prepared, include the `operation_unresolved` ground.
+No child starts, and earlier unresolved operations remain available for reconciliation.
+Submit `operator_action_required`.
+The server records `attempt_blocked` and, when an unresolved operation exists, `operation_unresolved`.
+For `verification_operation_resources_changed`, use the original resources or new revisions.
 For `verification_operation_held_by_another_task`, follow the refusal's recovery steps for the named task and verify order.
 After the holder's operation is reconciled, recover this verify order.
 If the runner reports that it could not confirm authority, it does not report an outcome.

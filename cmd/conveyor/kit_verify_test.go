@@ -38,6 +38,7 @@ type kitExecutionFixture struct {
 	refusePrepareAt int
 	prepareCount    int
 	prepareRefusal  string
+	prepareState    string
 	loseOnPrepare   bool
 	explanation     string
 	v               *kitVerifier
@@ -264,7 +265,14 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 				operationID = args.OperationID
 			}
 			if result == nil {
-				result = store.VerificationReceipt{ID: operationID, State: args.Action, DispatchAuthorized: args.Action == "dispatching" && !failed}
+				state := args.Action
+				if state == "prepare" {
+					state = "registered"
+					if f.prepareState != "" {
+						state = f.prepareState
+					}
+				}
+				result = store.VerificationReceipt{ID: operationID, State: state, DispatchAuthorized: args.Action == "dispatching" && !failed}
 			}
 			if args.Action != "prepare" {
 				f.signals = append(f.signals, args)
@@ -853,10 +861,12 @@ func TestKitRunnerPreparationRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
 		refuseAt                 int
+		prepareState             string
 		loseClaim, refuseOutcome bool
 	}{
 		{name: "first", refuseAt: 1},
 		{name: "after preparation", refuseAt: 2},
+		{name: "after resolved reuse", refuseAt: 2, prepareState: "not_applied"},
 		{name: "authority lost", refuseAt: 1, loseClaim: true},
 		{name: "outcome refused", refuseAt: 1, refuseOutcome: true},
 	} {
@@ -864,6 +874,7 @@ func TestKitRunnerPreparationRefusal(t *testing.T) {
 			e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"credential-secret-fixture"}, TimeoutSeconds: 5, Operations: []verification.Operation{{ID: "first", TargetBinding: "fixture"}, {ID: "second", TargetBinding: "fixture"}}}
 			f := newKitExecutionFixture(t, e)
 			f.refusePrepareAt, f.prepareRefusal, f.loseOnPrepare, f.refuseOutcome = tc.refuseAt, "verification_operation_held_by_another_task at step_id: reconcile the holder", tc.loseClaim, tc.refuseOutcome
+			f.prepareState = tc.prepareState
 			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, core.VerificationEnvironment{Attributes: map[string]string{}}, nil)
 			if err == nil || !strings.Contains(err.Error(), "prepare_verification_operation refused: verification_operation_held_by_another_task") {
 				t.Fatalf("missing preparation refusal: %v", err)
@@ -900,7 +911,7 @@ func TestKitRunnerPreparationRefusal(t *testing.T) {
 			if strings.Contains(guidance, "no attempt ran") {
 				t.Fatalf("guidance denies the started attempt: %s", guidance)
 			}
-			if (tc.refuseAt > 1) != strings.Contains(guidance, "operation_unresolved") {
+			if (tc.refuseAt > 1 && tc.prepareState != "not_applied") != strings.Contains(guidance, "operation_unresolved") {
 				t.Fatalf("wrong unresolved guidance: %s", guidance)
 			}
 		})

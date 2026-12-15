@@ -246,6 +246,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	accepting := true
 	operations := map[string]string{}
 	completed := map[string]bool{}
+	unresolvedPrepared := 0
 	origins := []string{}
 	if v.ui != nil {
 		origins = append(origins, fmt.Sprintf("http://127.0.0.1:%d", v.ui.Port))
@@ -381,20 +382,23 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			if errors.As(err, &refusal) && refusal.code != "" {
 				diagnostic += ": " + refusal.code
 			}
-			blocked, reported := v.reportPrelaunchBlocked(launchCtx, dir, runID, diagnostic, err)
+			reported, blocked := v.reportPrelaunchBlocked(launchCtx, dir, runID, diagnostic, err)
 			if reported {
-				_, _ = fmt.Fprintf(v.output, "Attempt %s started and is blocked. Submit submit_verification with outcome: \"operator_action_required\" and checkpoint ground attempt_blocked.\n", runID)
+				_, _ = fmt.Fprintf(v.output, "Attempt %s started and is blocked. Submit submit_verification with outcome: \"operator_action_required\". The server will record attempt_blocked.\n", runID)
 				if refusal != nil {
 					_, _ = fmt.Fprintln(v.output, refusal)
 				}
-				if len(operations) > len(completed) {
-					_, _ = fmt.Fprintln(v.output, "Include checkpoint ground operation_unresolved and reconcile the prepared operations.")
+				if unresolvedPrepared > 0 {
+					_, _ = fmt.Fprintln(v.output, "The server will record operation_unresolved; reconcile the prepared operations.")
 				}
 				_, _ = fmt.Fprintln(v.output, "Follow the refusal recovery steps, then recover this verify order.")
 			}
 			return blocked
 		}
 		operations[op.ID] = receipt.ID
+		if receipt.State == "registered" || receipt.State == "dispatching" {
+			unresolvedPrepared++
+		}
 		if receipt.State == "applied" || receipt.State == "completed" {
 			completed[op.ID] = true
 		}
@@ -671,11 +675,11 @@ func (v *kitVerifier) prelaunchBlocked(ctx context.Context, dir, runID, diagnost
 	if len(causes) > 0 {
 		cause = causes[0]
 	}
-	err, _ := v.reportPrelaunchBlocked(ctx, dir, runID, diagnostic, cause)
+	_, err := v.reportPrelaunchBlocked(ctx, dir, runID, diagnostic, cause)
 	return err
 }
 
-func (v *kitVerifier) reportPrelaunchBlocked(ctx context.Context, dir, runID, diagnostic string, cause error) (error, bool) {
+func (v *kitVerifier) reportPrelaunchBlocked(ctx context.Context, dir, runID, diagnostic string, cause error) (bool, error) {
 	withResult := func(result string, err error) error {
 		if cause != nil {
 			return fmt.Errorf("%w; %s: %v", cause, result, err)
@@ -684,27 +688,27 @@ func (v *kitVerifier) reportPrelaunchBlocked(ctx context.Context, dir, runID, di
 	}
 	// Callers supply fixed diagnostics, never raw paths, argv, or credentials.
 	if err := v.checkCheckout(ctx); err != nil {
-		return withResult("outcome not reported", err), false
+		return false, withResult("outcome not reported", err)
 	}
 	// A blocked outcome is reported only after a fixed-point renewal and
 	// reread (component-verification-runner invariant 26).
 	if err := v.liveForced(ctx); err != nil {
-		return withResult("outcome not reported", err), false
+		return false, withResult("outcome not reported", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return withResult("outcome not reported", err), false
+		return false, withResult("outcome not reported", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "prelaunch.json"), core.JSONPayload(map[string]string{"diagnostic": diagnostic}), 0600); err != nil {
-		return withResult("retain diagnostic", err), false
+		return false, withResult("retain diagnostic", err)
 	}
 	if err := v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: v.snapshot.Contexts[0].ID, RunID: runID, State: "blocked", Explanation: diagnostic}, nil); err != nil {
-		return withResult("outcome reporting failed", err), false
+		return false, withResult("outcome reporting failed", err)
 	}
 	_, _ = fmt.Fprintf(v.output, "%s: blocked (attempt %s)\n", diagnostic, runID)
 	if cause != nil {
-		return fmt.Errorf("%w; blocked (attempt %s)", cause, runID), true
+		return true, fmt.Errorf("%w; blocked (attempt %s)", cause, runID)
 	}
-	return fmt.Errorf("%s", diagnostic), true
+	return true, fmt.Errorf("%s", diagnostic)
 }
 
 func (v *kitVerifier) evidenceBatch(runID string, subject core.VerificationSubject, environment core.VerificationEnvironment, key, kind string, payload json.RawMessage, captured ...time.Time) ([]byte, error) {
