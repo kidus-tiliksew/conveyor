@@ -30,9 +30,11 @@ parallel workflow.
    Prefer a stable source key such as `github:owner/repo#123`; otherwise use a
    caller-scoped UUID. Reuse a key only for an exact retry.
 3. Include the issue body and source URL when available. Include a base branch
-   only when required. Titles are generated from the body; supply neither a
-   title nor an execution mode. Preserve workspace gate defaults unless the
-   user explicitly asks to change them.
+   only when required. `title` is optional. Omit it, and Conveyor generates
+   one from the body. Supply a title of one line and at most 200 bytes when the
+   user gives one. Send the same title on an exact retry. Never supply an
+   execution mode. Preserve workspace gate defaults unless the user explicitly
+   asks to change them.
 4. Report the returned task ID. Creation enqueues Conveyor's existing triage
    and specification pipeline; do not run a second triage path in Codex.
 5. If no task-status tool is available, direct the user to Conveyor's dashboard

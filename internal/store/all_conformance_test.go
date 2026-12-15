@@ -85,6 +85,8 @@ func TestMemoryConformance(t *testing.T) {
 				store.SeedForeignVerificationOperationForTest(t, st, taskID)
 			}, SeedStoredTaskHold: func(t *testing.T, _ context.Context, taskID string) {
 				store.SeedStoredTaskHoldForTest(t, st, taskID)
+			}, SeedLegacySpecGate: func(t *testing.T, _ context.Context, taskID string, version int) {
+				store.SeedLegacySpecGateForTest(t, st, taskID, version)
 			}, SeedStoredStaleWorkOrder: func(t *testing.T, _ context.Context, orderID string, exhausted bool, scheduledAt time.Time) {
 				store.SeedStoredStaleWorkOrderForTest(t, st, orderID, exhausted, scheduledAt)
 			}, SeedRiskRating: func(t *testing.T, ctx context.Context, rating core.RiskRating) {

@@ -244,27 +244,37 @@ func approveSpecTx(ctx context.Context, tx *sql.Tx, id string, version int) erro
 }
 func (s *Store) ApproveSpecVersion(ctx context.Context, id string, version int) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApproveSpecVersion")
-	return s.taskTx(ctx, id, func(tx *sql.Tx) error {
-		// Under enforce the approval waits for the version's open risk order
-		// and changes nothing; no plan text is read (req-risk-based-review
-		// AC-4.8; component-plan-state invariant 10).
-		if err := planApprovalRiskRefusalTx(ctx, tx, id, version); err != nil {
-			return err
-		}
-		if err := approveSpecTx(ctx, tx, id, version); err != nil {
-			return err
-		}
-		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
-			return err
-		}
-		if err := approvePlanStateTx(ctx, tx, id); err != nil {
-			return err
-		}
-		// An approval can make a risk agent rating of this version count, so
-		// a tier that reaches high cancels the open risk orders in the same
-		// transaction (req-risk-based-review AC-4.3, AC-12.3).
-		return cancelRiskOrdersIfHighTx(ctx, tx, id, time.Now().UTC())
-	})
+	return s.taskTx(ctx, id, func(tx *sql.Tx) error { return approveSpecVersionTx(ctx, tx, id, version) })
+}
+
+// approveSpecVersionTx approves the latest plan version in a transaction that
+// holds the task's operation lock.
+func approveSpecVersionTx(ctx context.Context, tx *sql.Tx, id string, version int) error {
+	// Under enforce the approval waits for the version's open risk order
+	// and changes nothing; no plan text is read (req-risk-based-review
+	// AC-4.8; component-plan-state invariant 10).
+	if err := planApprovalRiskRefusalTx(ctx, tx, id, version); err != nil {
+		return err
+	}
+	if err := approveSpecTx(ctx, tx, id, version); err != nil {
+		return err
+	}
+	if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+		return err
+	}
+	return finishSpecApprovalTx(ctx, tx, id)
+}
+
+// finishSpecApprovalTx applies what every plan approval does after its version
+// is approved, in the approving transaction.
+func finishSpecApprovalTx(ctx context.Context, tx *sql.Tx, id string) error {
+	if err := approvePlanStateTx(ctx, tx, id); err != nil {
+		return err
+	}
+	// An approval can make a risk agent rating of this version count, so
+	// a tier that reaches high cancels the open risk orders in the same
+	// transaction (req-risk-based-review AC-4.3, AC-12.3).
+	return cancelRiskOrdersIfHighTx(ctx, tx, id, time.Now().UTC())
 }
 
 // approvePlanStateTx sets planning completed with cause plan_approved in the

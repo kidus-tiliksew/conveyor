@@ -299,6 +299,7 @@ conveyor crate list [--state open|closed|all] [--json]
 conveyor crate show <crate-id> [--json]
 conveyor crate create --name <name> [--target-date YYYY-MM-DD] [--branch <name>] [--requirement <id>]... [--json]
 conveyor crate edit <crate-id> [--name <name>] [--target-date YYYY-MM-DD] [--branch <name> | --clear-branch] [--requirement <id>]... [--json]
+conveyor crate approve-plans <crate-id> [--reason <reason>] [--json]
 conveyor crate close <crate-id> [--json]
 conveyor crate reopen <crate-id> [--json]
 conveyor crate add <task-id> <crate-id> [--json]
@@ -320,6 +321,7 @@ server sent it (`component-crates` invariant 15; `req-crates` AC-6.3, AC-7.4).
 | `conveyor crate show <crate-id>` | `GET /v1/crates/{id}` | Prints the crate (including its branch or `no branch`), its declared requirements with the number of tasks that carry each, the requirements tasks carry that the crate does not declare, and each task with its state, title, and next action. |
 | `conveyor crate create` | `POST /v1/crates` | `--name` is required by the server. `--branch` sets an optional crate branch (must not match a configured repository base branch). Repeat `--requirement` for each declared requirement. Requires `create_tasks`. |
 | `conveyor crate edit <crate-id>` | `PATCH /v1/crates/{id}` | Sends only the fields you give. An empty `--target-date` removes the target date. `--branch` sets the crate branch and `--clear-branch` removes it; do not pass both. A list of `--requirement` values replaces the declared list, and one empty `--requirement` removes every declared requirement. Requires `create_tasks`. |
+| `conveyor crate approve-plans <crate-id>` | `POST /v1/crates/{id}/approve-plans` | Approves each plan of the crate that waits for approval, at the plan approval gate or before triage finishes, and skips every other task. The server approves one task at a time and stops at the first failure. The command prints the approved task IDs and the skip count, also after a failure, and then exits non-zero. A plan that waits for its risk order fails with `plan_risk_rating_open` and the order's ID. `--reason` is recorded with each approval. Requires `operate_gates`. |
 | `conveyor crate close <crate-id>` | `PATCH /v1/crates/{id}` with `state: closed` | A closed crate keeps its tasks and its page. No task can join it. Requires `create_tasks`. |
 | `conveyor crate reopen <crate-id>` | `PATCH /v1/crates/{id}` with `state: open` | Requires `create_tasks`. |
 | `conveyor crate add <task-id> <crate-id>` | `PUT /v1/tasks/{id}/crate` | The task joins the open crate and leaves the crate it was in. Prints the task's crate. Requires `create_tasks`. |

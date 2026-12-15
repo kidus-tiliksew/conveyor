@@ -1969,9 +1969,9 @@ func planReviewSeatPointer(value int) *int { return &value }
 // SDK's validation rejects — taking every tool down with it as a
 // "tools fetch failed" at connection time.
 // TestMCPCreateTaskToolDescribesItsRules keeps the published description in step
-// with DEC-116(5) and component-task-lifecycle invariant 16, and keeps the schema
-// title-less with the retired execution fields and the retired hold (DEC-125(3))
-// absent.
+// with DEC-116(5), DEC-176, and component-task-lifecycle invariant 16, publishes
+// the optional title and seat counts, and keeps the retired execution fields
+// and the retired hold (DEC-125(3)) absent.
 func TestMCPCreateTaskToolDescribesItsRules(t *testing.T) {
 	t.Parallel()
 	var tool map[string]any
@@ -1995,6 +1995,10 @@ func TestMCPCreateTaskToolDescribesItsRules(t *testing.T) {
 		"a supplied boolean applies",
 		"invalid_agent_gate_override",
 		"DEC-116(5)",
+		"title is optional",
+		"invalid_title",
+		"plan_review_seats, or its alias review_seats",
+		"review_seats_below_minimum",
 	} {
 		if !strings.Contains(description, phrase) {
 			t.Fatalf("create_task description lacks %q: %s", phrase, description)
@@ -2008,7 +2012,18 @@ func TestMCPCreateTaskToolDescribesItsRules(t *testing.T) {
 	if strings.Contains(strings.ToLower(description), "hold") {
 		t.Fatalf("create_task description still mentions hold: %s", description)
 	}
-	for _, field := range []string{"hold", "title", "mode", "setup", "setup_contract", "policy_contract", "execution_settings", "routing", "harness", "model", "effort", "argv", "verify_stage"} {
+	if required, _ := schema["required"].([]string); slices.Contains(required, "title") || slices.Contains(required, planReviewSeatsField) {
+		t.Fatalf("create_task requires an optional field: %v", required)
+	}
+	for field, kind := range map[string]string{"title": "string", planReviewSeatsField: "integer", reviewSeatsField: "integer"} {
+		if spec, _ := properties[field].(map[string]any); spec["type"] != kind {
+			t.Fatalf("%s schema = %#v", field, properties[field])
+		}
+	}
+	if _, present := properties["plan_approved"]; present {
+		t.Fatal("create_task publishes plan_approved")
+	}
+	for _, field := range []string{"hold", "mode", "setup", "setup_contract", "policy_contract", "execution_settings", "routing", "harness", "model", "effort", "argv", "verify_stage"} {
 		if _, present := properties[field]; present {
 			t.Fatalf("create_task publishes %s", field)
 		}
@@ -2033,9 +2048,6 @@ func TestMCPToolSchemasNeverEmitNullRequired(t *testing.T) {
 		if tool["name"] == "create_task" {
 			schema := tool["inputSchema"].(map[string]any)
 			properties := schema["properties"].(map[string]any)
-			if _, present := properties["title"]; present {
-				t.Fatalf("create_task still publishes a title field: %s", data)
-			}
 			if _, present := properties["mode"]; present {
 				t.Fatalf("create_task still publishes the retired execution-mode field: %s", data)
 			}
@@ -2377,9 +2389,11 @@ func TestMCPCreateTaskRetryUsesPersistedPolicyBeforeLiveHealth(t *testing.T) {
 		t.Fatalf("explicit conflicting gate error=%v", err)
 	}
 
+	// The first call stated no title, so a title under its key is different
+	// input (req-intake-and-triage AC-1.3, AC-2.2).
 	withTitle := maps.Clone(arguments)
 	withTitle["title"] = "Caller title"
-	if _, err = server.callMCPTool(request, "create_task", withTitle); err == nil || !strings.Contains(err.Error(), "must not be supplied") {
+	if _, err = server.callMCPTool(request, "create_task", withTitle); err == nil || !strings.Contains(err.Error(), "different task") {
 		t.Fatalf("title input error=%v", err)
 	}
 }
@@ -2639,10 +2653,10 @@ func TestMCPSubmitForReviewReviewSeatsArgumentValidation(t *testing.T) {
 	}
 }
 
-// TestMCPExactReviewSeatsArgument proves the tools/call re-read keeps
-// submit_for_review's raw review_seats literal and leaves other arguments as
-// the envelope decoded them (feature-review-seat-minimum RS-4).
-func TestMCPExactReviewSeatsArgument(t *testing.T) {
+// TestMCPExactReviewSeatsArguments proves the tools/call re-read keeps each
+// raw seat count literal and leaves other arguments as the envelope decoded
+// them (feature-review-seat-minimum RS-4; req-task-plan-state AC-2.7).
+func TestMCPExactReviewSeatsArguments(t *testing.T) {
 	params := json.RawMessage(`{"name":"submit_for_review","arguments":{"head_sha":"abc","lease_seconds":30,"review_seats":2.99999999999999999}}`)
 	var call mcpToolCallEnvelope
 	if err := core.DecodeVerificationRequest(params, &call); err != nil {
@@ -2651,18 +2665,25 @@ func TestMCPExactReviewSeatsArgument(t *testing.T) {
 	if call.Arguments["review_seats"] != float64(3) {
 		t.Fatalf("envelope decoding changed: %#v", call.Arguments["review_seats"])
 	}
-	if err := mcpExactReviewSeatsArgument(params, call.Arguments); err != nil {
+	if err := mcpExactReviewSeatsArguments(params, call.Arguments); err != nil {
 		t.Fatal(err)
 	}
 	if call.Arguments["review_seats"] != json.Number("2.99999999999999999") || call.Arguments["lease_seconds"] != float64(30) || call.Arguments["head_sha"] != "abc" {
 		t.Fatalf("arguments=%#v", call.Arguments)
 	}
+	both := map[string]any{"review_seats": float64(3), "plan_review_seats": float64(3)}
+	if err := mcpExactReviewSeatsArguments(json.RawMessage(`{"name":"create_task","arguments":{"review_seats":3,"plan_review_seats":2.99999999999999999}}`), both); err != nil {
+		t.Fatal(err)
+	}
+	if both["review_seats"] != json.Number("3") || both["plan_review_seats"] != json.Number("2.99999999999999999") {
+		t.Fatalf("both=%#v", both)
+	}
 	absent := map[string]any{"head_sha": "abc"}
-	if err := mcpExactReviewSeatsArgument(json.RawMessage(`{"name":"submit_for_review","arguments":{"head_sha":"abc"}}`), absent); err != nil || len(absent) != 1 {
+	if err := mcpExactReviewSeatsArguments(json.RawMessage(`{"name":"submit_for_review","arguments":{"head_sha":"abc"}}`), absent); err != nil || len(absent) != 1 {
 		t.Fatalf("absent=%#v err=%v", absent, err)
 	}
 	null := map[string]any{"review_seats": nil}
-	if err := mcpExactReviewSeatsArgument(json.RawMessage(`{"name":"submit_for_review","arguments":{"review_seats":null}}`), null); err != nil {
+	if err := mcpExactReviewSeatsArguments(json.RawMessage(`{"name":"submit_for_review","arguments":{"review_seats":null}}`), null); err != nil {
 		t.Fatal(err)
 	}
 	if value, present := null["review_seats"]; !present || value != nil {

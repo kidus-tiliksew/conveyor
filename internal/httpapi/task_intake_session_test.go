@@ -639,7 +639,7 @@ func TestMCPCreateTaskPreservesIntakeValidation(t *testing.T) {
 	if result := f.callMCP(t, token, "create_task", intakeArgs(strings.Repeat("k", 200), nil)); result.errText != "" || !result.created {
 		t.Fatalf("200-character key: %q", result.errText)
 	}
-	refuse("supplied title", intakeArgs("titled", map[string]any{"title": "Mine"}), "title is generated and must not be supplied")
+	refuse("blank title", intakeArgs("titled", map[string]any{"title": " "}), "invalid_title: title must not be empty")
 	refuse("blank body", intakeArgs("blank-body", map[string]any{"body": "  "}), "body is required")
 	refuse("unknown repository", intakeArgs("unknown-repo", map[string]any{"repo": "nope"}), "unknown repo nope")
 	titles := f.titles.Load()
@@ -847,7 +847,8 @@ func TestCreateTaskRequestPolicyFieldsAreClassified(t *testing.T) {
 		"Level":                    "policy: type-checked",
 		"Hold":                     "retired (DEC-125(3)); shared intake refuses true after the idempotency lookup",
 		"SpecApproval":             "policy: type-checked",
-		"plan":                     "policy: plan_state, plan, plan_base_commit, and plan_approved, type-checked before the idempotency lookup",
+		"title":                    "content: type-checked, trimmed, and bounded before the idempotency lookup (req-intake-and-triage AC-1.3)",
+		"plan":                     "policy: plan_state, plan, plan_base_commit, plan_approved, and plan_review_seats with its alias, type-checked before the idempotency lookup",
 		"branch":                   "branch and consolidation, not policy: type-checked before the idempotency lookup (req-crates AC-7.8; req-task-branch-assignment AC-2.13)",
 		"MergeApproval":            "policy: type-checked",
 		"Setup":                    "retired; refused by MCP and REST decoders",

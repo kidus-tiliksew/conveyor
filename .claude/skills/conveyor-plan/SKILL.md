@@ -20,7 +20,9 @@ design decisions are settled and `conveyor plan check` passes, push each ready
 layer directly. Do not stop for a local approval or a `--dry-run` go-ahead.
 Only a task item with an execution plan file (`tasks/<name>.plan.md`) needs
 `conveyor plan approve`. Record that approval only from the operator's own
-approval, at the digest the operator was shown (DEC-162(4)). Every push is a
+approval, at the digest the operator was shown (DEC-162(4)). Use
+`conveyor plan approve <draft-dir> --all-tasks` only when the operator approved
+every task item that has a plan file. Every push is a
 **proposal** — the operator confirms, in the UI or on their explicit word in
 this conversation, never you. Offer confirm or dismiss as message text, never
 through a question tool that blocks the turn. No

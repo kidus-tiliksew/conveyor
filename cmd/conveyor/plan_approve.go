@@ -279,3 +279,38 @@ func approvePlanItems(draft *PlanDraft, pairs []string) ([]planApproval, []planA
 	draft.State = next
 	return approvals, nil, nil
 }
+
+// printPlanDiagnostics prints every diagnostic of the offline draft
+// check, the reader's included, and returns the count of failures and
+// warnings (req-local-planning AC-1.1).
+func printPlanDiagnostics(out io.Writer, diagnostics []PlanDiagnostic) (failures, warnings int, err error) {
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Warning {
+			warnings++
+		} else {
+			failures++
+		}
+		if _, err := fmt.Fprintln(out, diagnostic.String()); err != nil {
+			return failures, warnings, err
+		}
+	}
+	return failures, warnings, nil
+}
+
+// planTaskPlanPairs returns the `<item-id>@<digest>` pair of every task item
+// that carries a plan file, at the digest of the draft as read, in draft
+// order (req-local-planning AC-2.6).
+func planTaskPlanPairs(draft *PlanDraft) ([]string, error) {
+	var pairs []string
+	for _, item := range draft.Items {
+		if item.Kind != PlanKindTask || !item.Task.HasPlan {
+			continue
+		}
+		digest, err := PlanItemDigest(item)
+		if err != nil {
+			return nil, err
+		}
+		pairs = append(pairs, item.ID+"@"+digest)
+	}
+	return pairs, nil
+}

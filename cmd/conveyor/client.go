@@ -485,7 +485,7 @@ func (c *client) send(method, path string, body []byte, headers map[string]strin
 		if resp.StatusCode == http.StatusUnauthorized {
 			return nil, &apiStatusError{Status: resp.StatusCode, message: fmt.Sprintf("%s: %s (%s)", resp.Status, bytes.TrimSpace(msg), c.credentialDiagnostic())}
 		}
-		return nil, &apiStatusError{Status: resp.StatusCode, message: fmt.Sprintf("%s: %s", resp.Status, bytes.TrimSpace(msg))}
+		return nil, &apiStatusError{Status: resp.StatusCode, Body: msg, message: fmt.Sprintf("%s: %s", resp.Status, bytes.TrimSpace(msg))}
 	}
 	return resp, nil
 }
@@ -494,7 +494,10 @@ func (c *client) send(method, path string, body []byte, headers map[string]strin
 // server's message; Status lets a caller branch on one status, such as a 404
 // from a server that predates a route.
 type apiStatusError struct {
-	Status  int
+	Status int
+	// Body is the response body as the server sent it, for a caller that
+	// reads a structured refusal. It is unset on a 401.
+	Body    []byte
 	message string
 }
 

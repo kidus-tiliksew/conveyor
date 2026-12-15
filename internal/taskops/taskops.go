@@ -123,6 +123,35 @@ const WorkOrderMetadataCommand core.WorkOrderCommand = "order.metadata"
 // this span is retired (DEC-56).
 const SetupChangeCommand = "task.setup.change"
 
+// PlanApprovalCommand identifies the guarded approval of one crate member's
+// plan. Its span records the version approval, the intervention, the
+// plan-state move, and, at the plan_approval gate, the
+// intervention.approve_spec transition in one transaction
+// (req-task-plan-state AC-3.6; component-plan-state invariant 3).
+const PlanApprovalCommand = "task.plan.approve"
+
+// ExecutePlanApproval admits one store-specific plan approval to the command
+// plane with a command-bound lease. It runs the same post-commit hooks as
+// Perform, because the write can leave the plan_approval gate.
+func ExecutePlanApproval[T any](ctx context.Context, backend Backend, taskID string, apply func(context.Context, TaskLease) (T, error)) (T, error) {
+	var zero T
+	if backend == nil {
+		return zero, fmt.Errorf("taskops plane requires a backend")
+	}
+	if taskID == "" {
+		return zero, fmt.Errorf("taskops plan-approval task id is required")
+	}
+	if apply == nil {
+		return zero, fmt.Errorf("taskops plan-approval command handler is required")
+	}
+	ctx, companionDone := companionWatch(ctx, CompanionPointGate, taskID)
+	ctx, done := watch(ctx, taskID)
+	result, err := apply(ctx, TaskLease{taskID: taskID, command: PlanApprovalCommand, seal: &leaseSeal{}})
+	done(err)
+	companionDone(err)
+	return result, err
+}
+
 // SetAssigneeCommand is the serialized, capability-protected task assignment
 // write. Assignment affects claim eligibility only and never task state.
 const SetAssigneeCommand = "task.assignee.set"

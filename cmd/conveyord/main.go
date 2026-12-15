@@ -371,6 +371,7 @@ func main() {
 	srv.OnCreate = d.Enqueue
 	srv.GenerateTaskTitle = d.GenerateTaskTitle
 	srv.OnIntervention = d.HandleIntervention
+	srv.OnApproveCratePlan = d.ApproveCratePlan
 	srv.OnMerge = d.MergeApprovedTask
 	srv.OnGateMerge = d.MergeAtGate
 	srv.OnRecordApproval = d.RecordApproval

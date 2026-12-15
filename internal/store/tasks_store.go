@@ -302,24 +302,32 @@ func (m *volatileMemory) ApproveSpecVersionAndMaterialize(ctx context.Context, t
 func (m *memory) approveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int, secrets TaskTitleSecrets) ([]core.Task, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	children, _, err := m.approveSpecVersionAndMaterializeLocked(ctx, taskID, version, secrets)
+	return children, err
+}
+
+// approveSpecVersionAndMaterializeLocked approves a materializing version
+// under m.mu. It returns every child of the decomposition and, in the same
+// order, the IDs of those this call created.
+func (m *memory) approveSpecVersionAndMaterializeLocked(ctx context.Context, taskID string, version int, secrets TaskTitleSecrets) ([]core.Task, []string, error) {
 	versions := m.specs[taskID]
 	if len(versions) == 0 || versions[len(versions)-1].Version != version {
-		return nil, fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
+		return nil, nil, fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
 	}
 	parent, ok := m.tasks[taskID]
 	if !ok {
-		return nil, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+		return nil, nil, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
 	}
 	// A legacy materializing approval waits for the version's open risk
 	// order under enforce, as an ordinary approval does
 	// (req-risk-based-review AC-4.8).
 	if err := m.planApprovalRiskRefusalLocked(ctx, taskID, version); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var decomposition []core.BlueprintDecompositionItem
 	if len(versions[len(versions)-1].Decomposition) > 0 {
 		if err := json.Unmarshal(versions[len(versions)-1].Decomposition, &decomposition); err != nil {
-			return nil, fmt.Errorf("decode blueprint decomposition: %w", err)
+			return nil, nil, fmt.Errorf("decode blueprint decomposition: %w", err)
 		}
 	}
 	if len(decomposition) == 0 {
@@ -327,17 +335,17 @@ func (m *memory) approveSpecVersionAndMaterialize(ctx context.Context, taskID st
 		versions[len(versions)-1].ApprovedAt = time.Now().UTC()
 		m.specs[taskID] = versions
 		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err := core.ValidateBlueprintDecomposition(decomposition); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	baseBranches := make(map[string]string, len(decomposition))
 	for _, item := range decomposition {
 		repo := strings.TrimSpace(item.Repo)
 		baseBranch, exists := m.repositories[parent.Workspace][repo]
 		if !exists {
-			return nil, fmt.Errorf("blueprint %s repository %q is not configured in workspace %s", item.ID, item.Repo, parent.Workspace)
+			return nil, nil, fmt.Errorf("blueprint %s repository %q is not configured in workspace %s", item.ID, item.Repo, parent.Workspace)
 		}
 		baseBranches[item.ID] = baseBranch
 	}
@@ -361,7 +369,7 @@ func (m *memory) approveSpecVersionAndMaterialize(ctx context.Context, taskID st
 	}) {
 		var err error
 		if titleRedactor, err = secrets.Redactor(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	createdSubs := make(map[string]struct{}, len(decomposition))
@@ -394,7 +402,7 @@ func (m *memory) approveSpecVersionAndMaterialize(ctx context.Context, taskID st
 		// A materialized legacy child copies its parent's plan state
 		// (component-task-lifecycle invariant 50).
 		if err := PrepareTaskPlanState(&child); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		m.tasks[id] = child
 		childrenBySub[item.ID] = child
@@ -427,10 +435,15 @@ func (m *memory) approveSpecVersionAndMaterialize(ctx context.Context, taskID st
 		})})
 	}
 	result := make([]core.Task, 0, len(childrenBySub))
+	var created []string
 	for _, item := range decomposition {
-		result = append(result, m.hydrateTaskLocked(childrenBySub[item.ID]))
+		child := childrenBySub[item.ID]
+		result = append(result, m.hydrateTaskLocked(child))
+		if _, isNew := createdSubs[item.ID]; isNew {
+			created = append(created, child.ID)
+		}
 	}
-	return result, nil
+	return result, created, nil
 }
 
 func blueprintChildPrecedes(candidate, current core.Task) bool {

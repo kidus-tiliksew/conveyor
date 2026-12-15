@@ -2721,6 +2721,11 @@ func (m *memory) ApproveSpecVersion(ctx context.Context, taskID string, version 
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.approveSpecVersionLocked(ctx, taskID, version)
+}
+
+// approveSpecVersionLocked approves the latest plan version under m.mu.
+func (m *memory) approveSpecVersionLocked(ctx context.Context, taskID string, version int) error {
 	versions := m.specs[taskID]
 	if len(versions) == 0 || versions[len(versions)-1].Version != version {
 		return fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
@@ -2735,11 +2740,18 @@ func (m *memory) ApproveSpecVersion(ctx context.Context, taskID string, version 
 	versions[len(versions)-1].ApprovedAt = time.Now().UTC()
 	m.specs[taskID] = versions
 	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+	m.finishSpecApprovalLocked(ctx, taskID, versions[len(versions)-1].ApprovedAt)
+	return nil
+}
+
+// finishSpecApprovalLocked applies what every plan approval does after its
+// version is approved, under m.mu.
+func (m *memory) finishSpecApprovalLocked(ctx context.Context, taskID string, at time.Time) {
 	// An approval can make a risk agent rating of this version count, so a
 	// tier that reaches high cancels the open risk orders in the same act
 	// (req-risk-based-review AC-4.3, AC-12.3).
 	if task, ok := m.tasks[taskID]; ok {
-		m.cancelRiskOrdersIfHighLocked(ctx, task, versions[len(versions)-1].ApprovedAt)
+		m.cancelRiskOrdersIfHighLocked(ctx, task, at)
 	}
 	// A person's plan approval sets planning completed in the transaction
 	// that records it (component-task-lifecycle invariant 54;
@@ -2751,7 +2763,6 @@ func (m *memory) ApproveSpecVersion(ctx context.Context, taskID string, version 
 			m.appendEventLocked(ctx, *move)
 		}
 	}
-	return nil
 }
 
 func (m *memory) firstOrderDirectionLocked(taskID, current string) string {

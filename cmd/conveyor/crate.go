@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -185,7 +186,26 @@ func crateCmdWith(connect func() *client) *cobra.Command {
 		},
 	}
 
-	command.AddCommand(list, show, create, edit,
+	var reason string
+	approvePlans := &cobra.Command{Use: "approve-plans <crate-id>", Short: "Approve every plan that awaits approval in a crate", Args: cobra.ExactArgs(1),
+		Long: "Approve the plan of every task in the crate that awaits plan approval. The server skips every other task.\n" +
+			"The server approves one task at a time and stops at the first failure. Approvals made before a failure stay. The command prints them and exits non-zero.\n" +
+			"When a plan waits for its risk order, approve it after the order finishes.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			fields := map[string]any{}
+			if strings.TrimSpace(reason) != "" {
+				fields["reason"] = reason
+			}
+			body, err := crateRequest(connect(), http.MethodPost, "/v1/crates/"+url.PathEscape(args[0])+"/approve-plans", fields)
+			if err != nil {
+				return printCratePlanFailure(cmd.OutOrStdout(), err, asJSON)
+			}
+			return printCratePlans(cmd.OutOrStdout(), body, asJSON)
+		},
+	}
+	approvePlans.Flags().StringVar(&reason, "reason", "", "reason to record with each approval")
+
+	command.AddCommand(list, show, create, edit, approvePlans,
 		stateCommand("close", "Close a crate", "closed", "Closed crate"),
 		stateCommand("reopen", "Reopen a closed crate", "open", "Reopened crate"),
 		add, remove)
@@ -349,4 +369,65 @@ func printCrateTask(w io.Writer, body []byte, asJSON bool) error {
 		_, err = fmt.Fprintf(w, "Task %s is in crate %s (%s).\n", task.ID, task.Crate.ID, task.Crate.Name)
 	}
 	return err
+}
+
+// cratePlanResult is the body of POST /v1/crates/{id}/approve-plans. A
+// failure holds the same two counts beside its error fields
+// (req-task-plan-state AC-3.6).
+type cratePlanResult struct {
+	ApprovedTaskIDs *[]string `json:"approved_task_ids"`
+	SkippedCount    int       `json:"skipped_count"`
+	Error           string    `json:"error"`
+	Message         string    `json:"message"`
+	TaskID          string    `json:"task_id"`
+	RiskWorkOrderID string    `json:"risk_work_order_id"`
+}
+
+func printCratePlans(w io.Writer, body []byte, asJSON bool) error {
+	if asJSON {
+		return printCrateJSON(w, body)
+	}
+	var result cratePlanResult
+	if err := json.Unmarshal(body, &result); err != nil {
+		return fmt.Errorf("decode plan approvals: %w", err)
+	}
+	return writeCratePlanResult(w, result)
+}
+
+func writeCratePlanResult(w io.Writer, result cratePlanResult) error {
+	var out strings.Builder
+	approved := []string{}
+	if result.ApprovedTaskIDs != nil {
+		approved = *result.ApprovedTaskIDs
+	}
+	fmt.Fprintf(&out, "Approved plans: %d\n", len(approved))
+	for _, id := range approved {
+		fmt.Fprintf(&out, "  %s\n", id)
+	}
+	fmt.Fprintf(&out, "Skipped tasks with no plan to approve: %d\n", result.SkippedCount)
+	_, err := io.WriteString(w, out.String())
+	return err
+}
+
+// printCratePlanFailure prints the approvals that committed before a batch
+// failed and returns the failure. A refusal that approved nothing because the
+// batch never started, such as a missing crate, is returned unchanged.
+func printCratePlanFailure(w io.Writer, failure error, asJSON bool) error {
+	var refused *apiStatusError
+	var result cratePlanResult
+	if !errors.As(failure, &refused) || json.Unmarshal(refused.Body, &result) != nil || result.ApprovedTaskIDs == nil {
+		return failure
+	}
+	if asJSON {
+		if err := printCrateJSON(w, refused.Body); err != nil {
+			return err
+		}
+	} else if err := writeCratePlanResult(w, result); err != nil {
+		return err
+	}
+	detail := result.Message
+	if result.RiskWorkOrderID != "" {
+		detail += " Risk order: " + result.RiskWorkOrderID + "."
+	}
+	return fmt.Errorf("approve-plans stopped at task %s with %s: %s", result.TaskID, result.Error, detail)
 }

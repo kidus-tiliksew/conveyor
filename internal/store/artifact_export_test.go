@@ -94,6 +94,22 @@ func SeedStoredTaskHoldForTest(t *testing.T, st Backend, taskID string) {
 	m.tasks[taskID] = task
 }
 
+// SeedLegacySpecGateForTest marks one plan version as a legacy materializing
+// version, which only a migration recorded.
+func SeedLegacySpecGateForTest(t *testing.T, st Backend, taskID string, version int) {
+	t.Helper()
+	m := st.(*volatileMemory).memory
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for index := range m.specs[taskID] {
+		if m.specs[taskID][index].Version == version {
+			m.specs[taskID][index].LegacyGate = true
+			return
+		}
+	}
+	t.Fatal("seed requires an existing plan version")
+}
+
 func RestoreSupersededDeliveriesForTest(t *testing.T, st Backend, taskID string) {
 	t.Helper()
 	m := st.(*volatileMemory).memory

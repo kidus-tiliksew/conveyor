@@ -339,6 +339,10 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err != nil || tag.RowsAffected() != 1 {
 					t.Fatalf("seed stored stale rows=%d err=%v", tag.RowsAffected(), err)
 				}
+			}, SeedLegacySpecGate: func(t *testing.T, ctx context.Context, taskID string, version int) {
+				if _, err := st.pool.Exec(ctx, `INSERT INTO legacy_spec_gate_versions (workspace_id,task_id,spec_version) VALUES ($1,$2,$3)`, workspace, taskID, version); err != nil {
+					t.Fatal(err)
+				}
 			}, SeedStoredTaskHold: func(t *testing.T, ctx context.Context, taskID string) {
 				// A row written before the hold retirement; no public writer
 				// sets the column (DEC-125(3); component-persistence).

@@ -134,13 +134,18 @@ type Server struct {
 	// OnCreate is invoked with each created task's ID (the dispatcher's
 	// Enqueue). Nil means tasks queue without dispatch (tests).
 	OnCreate func(context.Context, string)
-	// GenerateTaskTitle uses the trusted control-plane AI integration for every
-	// task intake. Nil fails closed instead of persisting an untitled task.
+	// GenerateTaskTitle uses the trusted control-plane AI integration for a
+	// task intake that states no title. Nil then fails closed instead of
+	// persisting an untitled task (req-intake-and-triage AC-1.1, AC-1.3).
 	GenerateTaskTitle func(context.Context, core.Task) (string, error)
 	// OnIntervention validates fresh authoritative state and advances the gate.
 	// Plan-revision decisions are committed first because their dispatched
 	// work-order context is derived from the durable intervention record.
 	OnIntervention func(context.Context, core.Task, core.Job, core.Intervention) error
+	// OnApproveCratePlan approves one crate member's plan, named by crate ID,
+	// task ID, and reason. It reports whether the approval committed, also
+	// when a later step failed (req-task-plan-state AC-3.6).
+	OnApproveCratePlan func(ctx context.Context, crateID, taskID, reason string) (bool, error)
 	// OnMerge performs and authoritatively confirms the final forge merge.
 	OnMerge func(context.Context, core.Task, core.Actor) error
 	// OnGateMerge is the one-act operator merge at the merge_approval gate,
@@ -609,6 +614,9 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates/{id}/briefing", s.generateCrateBriefing)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates", s.createCrate)
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Patch("/crates/{id}", s.patchCrate)
+			// Batch plan approval decides plan gates and changes no crate, so
+			// it needs operate_gates (req-task-plan-state AC-3.6).
+			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Post("/crates/{id}/approve-plans", s.approveCratePlans)
 			// A crate's reply link: both acts need create_tasks
 			// (component-reply-links invariants 2 and 4).
 			r.With(s.requireMutationCapability(core.CapabilityCreateTasks)).Post("/crates/{id}/reply-link", s.createReplyLink)
@@ -1557,12 +1565,16 @@ func (s *Server) reviewTask(w http.ResponseWriter, r *http.Request) {
 // changed no plan state (req-risk-based-review AC-4.8;
 // component-task-lifecycle invariant 54).
 func writePlanRiskRatingOpen(w http.ResponseWriter, refusal *store.PlanRiskRatingOpenError) {
-	writeJSON(w, http.StatusConflict, map[string]any{
+	writeJSON(w, http.StatusConflict, planRiskRatingOpenBody(refusal))
+}
+
+func planRiskRatingOpenBody(refusal *store.PlanRiskRatingOpenError) map[string]any {
+	return map[string]any{
 		"error":              store.PlanRiskRatingOpenCode,
 		"message":            "The plan cannot be approved yet. Its risk order must finish or be cancelled first.",
 		"risk_work_order_id": refusal.WorkOrderID,
 		"plan_version":       refusal.PlanVersion,
-	})
+	}
 }
 
 // writeApproveWithoutReview answers the refused approve at a gate no review
@@ -1725,8 +1737,11 @@ type createTaskReq struct {
 	repositoryInstallAttempt int
 	attachments              []store.ArtifactUpload
 	multipartIntake          bool
+	// title holds the optional explicit title (req-intake-and-triage AC-1.3).
+	title intakeTitleInput
 	// plan holds the intake plan fields plan_state, plan, plan_base_commit,
-	// and plan_approved (component-plan-state, Public surfaces).
+	// plan_approved, and plan_review_seats (component-plan-state, Public
+	// surfaces; req-task-plan-state AC-2.7).
 	plan intakePlanInput
 	// branch holds the branch and consolidation fields (req-crates AC-7.8;
 	// req-task-branch-assignment AC-2.13).
@@ -1756,9 +1771,6 @@ func (req *createTaskReq) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	for name := range fields {
-		if strings.EqualFold(name, "title") {
-			return fmt.Errorf("title is generated and must not be supplied")
-		}
 		if strings.EqualFold(name, "mode") {
 			return fmt.Errorf("mode is retired and must not be supplied")
 		}
@@ -1771,6 +1783,7 @@ func (req *createTaskReq) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, (*request)(req)); err != nil {
 		return err
 	}
+	req.title = decodeIntakeTitleField(fields)
 	req.plan = decodeIntakePlanFields(fields)
 	req.branch = decodeIntakeBranchFields(fields)
 	return nil

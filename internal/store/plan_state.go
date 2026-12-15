@@ -99,6 +99,9 @@ func PrepareTaskPlanState(task *core.Task) error {
 		if task.IntakePlan.BaseCommit != "" && !core.ValidPlanBaseCommit(task.IntakePlan.BaseCommit) {
 			return Refusef("plan_base_commit must be a full commit ID of 40 lowercase hex characters")
 		}
+		if seats := task.IntakePlan.ReviewSeats; seats != nil && (*seats < 1 || *seats > MaxReviewSeatCount) {
+			return Refusef("plan_review_seats must be an integer from 1 to %d", MaxReviewSeatCount)
+		}
 		task.PlanState = core.PlanAwaitingApproval
 		if task.IntakePlan.Approved {
 			task.PlanState = core.PlanCompleted
@@ -129,7 +132,8 @@ func IntakePlanStateEvent(task core.Task) core.Event {
 }
 
 // IntakePlanSpecVersion is plan version 1 of a task filed with a plan, with
-// origin intake and the filed base commit (component-plan-state invariant 2).
+// origin intake, the filed base commit, and the filed review seat count
+// (component-plan-state invariant 2; req-task-plan-state AC-2.7).
 func IntakePlanSpecVersion(task core.Task) core.SpecVersion {
 	spec := core.SpecVersion{
 		TaskID: task.ID, Version: core.IntakePlanVersion, Content: strings.TrimSpace(task.IntakePlan.Content),
@@ -139,6 +143,10 @@ func IntakePlanSpecVersion(task core.Task) core.SpecVersion {
 	if task.IntakePlan.BaseCommit != "" {
 		commit := task.IntakePlan.BaseCommit
 		spec.BaseCommit = &commit
+	}
+	if task.IntakePlan.ReviewSeats != nil {
+		seats := *task.IntakePlan.ReviewSeats
+		spec.ReviewSeats = &seats
 	}
 	if task.IntakePlan.Approved {
 		spec.Approved = true

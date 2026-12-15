@@ -84,6 +84,11 @@ type Fixture struct {
 	// No public writer can; each backend seeds it directly in its test
 	// binary. The hold-retirement cases require it and never skip.
 	SeedStoredTaskHold func(t *testing.T, ctx context.Context, taskID string)
+	// SeedLegacySpecGate marks one stored plan version as a legacy
+	// materializing version, as the migration that captured the versions then
+	// at the gate did. No public writer can; each backend seeds it directly in
+	// its test binary. The legacy crate approval cases require it.
+	SeedLegacySpecGate func(t *testing.T, ctx context.Context, taskID string, version int)
 	// SeedStoredStaleWorkOrder sets one stored order to the retired stale
 	// value, as a row the retired queue clock left would read. With exhausted
 	// it also stores the automatic-recovery exhaustion that clock could leave

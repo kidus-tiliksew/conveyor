@@ -102,6 +102,10 @@ type PlanDecisionFields struct {
 // (AC-3.7). PlanApproval is the legacy alias of PlanState
 // (component-cli-onboarding invariant 27).
 type PlanTaskFields struct {
+	// Title is the trimmed explicit title. Nil means the item states none,
+	// and the server generates one. A heading in the body is never read as a
+	// title (req-intake-and-triage AC-1.3; DEC-176).
+	Title           *string
 	Repo            string
 	BaseBranch      string
 	DependsOn       []string
@@ -126,6 +130,10 @@ type PlanTaskFields struct {
 	// with CRLF normalized to LF.
 	HasPlan bool
 	Plan    string
+	// PlanReviewSeats is the review seat count of the plan file, from
+	// plan_review_seats or its alias review_seats. Nil plans no count
+	// (req-task-plan-state AC-2.7).
+	PlanReviewSeats *int
 }
 
 // PlanItem is one draft item read from its LP-2 path.
@@ -205,6 +213,11 @@ type planTaskFrontMatter struct {
 	PlanApproval    *bool    `yaml:"plan_approval"`
 	PlanBaseCommit  *string  `yaml:"plan_base_commit"`
 	MergeApproval   *bool    `yaml:"merge_approval"`
+	// Title and the two seat fields are nodes so a stated null or a value of
+	// another type is refused and never reads as an omitted field.
+	Title           yaml.Node `yaml:"title"`
+	PlanReviewSeats yaml.Node `yaml:"plan_review_seats"`
+	ReviewSeats     yaml.Node `yaml:"review_seats"`
 	// Crate is a node so a stated null stays apart from an omitted field.
 	Crate yaml.Node `yaml:"crate"`
 	// Branch and Consolidation are nodes so a stated null is refused and
@@ -475,6 +488,16 @@ func parsePlanTaskItem(item *PlanItem, data []byte) error {
 		MergeApproval:   fields.MergeApproval,
 		Crate:           planTaskCrate(fields.Crate),
 	}
+	if fields.Title.Kind != 0 {
+		if fields.Title.Kind != yaml.ScalarNode || fields.Title.ShortTag() != "!!str" {
+			return fmt.Errorf("front matter: title must be a string. Put quotes around a number")
+		}
+		title := strings.TrimSpace(fields.Title.Value)
+		item.Task.Title = &title
+	}
+	if item.Task.PlanReviewSeats, err = planTaskReviewSeats(fields.PlanReviewSeats, fields.ReviewSeats); err != nil {
+		return fmt.Errorf("front matter: %w", err)
+	}
 	if fields.Branch.Kind != 0 {
 		if fields.Branch.Kind != yaml.ScalarNode || fields.Branch.ShortTag() != "!!str" {
 			return fmt.Errorf("front matter: branch must be a string. Put quotes around a number")
@@ -493,6 +516,30 @@ func parsePlanTaskItem(item *PlanItem, data []byte) error {
 		item.Task.Consolidation = &consolidation
 	}
 	return nil
+}
+
+// planTaskReviewSeats reads the plan's review seat count from
+// plan_review_seats or its alias review_seats. Two fields that agree are one
+// count, and two that differ are refused (req-task-plan-state AC-2.7).
+func planTaskReviewSeats(canonical, alias yaml.Node) (*int, error) {
+	var result *int
+	for _, field := range []struct {
+		name string
+		node yaml.Node
+	}{{"plan_review_seats", canonical}, {"review_seats", alias}} {
+		if field.node.Kind == 0 {
+			continue
+		}
+		var seats int
+		if field.node.Kind != yaml.ScalarNode || field.node.ShortTag() != "!!int" || field.node.Decode(&seats) != nil {
+			return nil, fmt.Errorf("%s must be an integer", field.name)
+		}
+		if result != nil && *result != seats {
+			return nil, fmt.Errorf("plan_review_seats %d disagrees with review_seats %d. Keep only plan_review_seats", *result, seats)
+		}
+		result = &seats
+	}
+	return result, nil
 }
 
 // planTaskCrate returns nil for an omitted crate field, the trimmed value of
@@ -610,6 +657,12 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 		if item.Task.BaseBranch != "" {
 			body["base_branch"] = item.Task.BaseBranch
 		}
+		// title travels only when the front matter states it, so an item
+		// without one keeps the request and digest it had before explicit
+		// titles, also when its body starts with a heading (DEC-176).
+		if item.Task.Title != nil {
+			body["title"] = *item.Task.Title
+		}
 		if state, stated := planTaskPlanState(item.Task); stated {
 			body["plan_state"] = state
 		}
@@ -638,6 +691,9 @@ func BuildPlanItemRequest(item PlanItem) (PlanItemRequest, error) {
 			body["plan"] = strings.TrimSpace(item.Task.Plan)
 			if item.Task.PlanBaseCommit != nil {
 				body["plan_base_commit"] = *item.Task.PlanBaseCommit
+			}
+			if item.Task.PlanReviewSeats != nil {
+				body["plan_review_seats"] = *item.Task.PlanReviewSeats
 			}
 			body["plan_approved"] = true
 		}

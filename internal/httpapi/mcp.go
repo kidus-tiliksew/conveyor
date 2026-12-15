@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -123,8 +122,8 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			response.Error = &rpcError{Code: -32602, Message: "invalid tool arguments"}
 			break
 		}
-		if call.Name == "submit_for_review" {
-			if err := mcpExactReviewSeatsArgument(request.Params, call.Arguments); err != nil {
+		if call.Name == "submit_for_review" || call.Name == "create_task" {
+			if err := mcpExactReviewSeatsArguments(request.Params, call.Arguments); err != nil {
 				response.Error = &rpcError{Code: -32602, Message: "invalid tool arguments"}
 				break
 			}
@@ -285,9 +284,6 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		if err := createTaskPolicyArgError(args); err != nil {
 			return nil, fmt.Errorf("%s: %s", err.Code, err.Message)
 		}
-		if _, supplied := args["title"]; supplied {
-			return nil, fmt.Errorf("title is generated and must not be supplied")
-		}
 		for _, field := range []string{"setup", "setup_contract", "policy_contract", "execution_settings", "routing", "harness", "model", "effort", "argv"} {
 			if _, supplied := args[field]; supplied {
 				return nil, fmt.Errorf("%s is retired execution detail and must not be supplied", field)
@@ -330,7 +326,13 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		if value, ok := args["plan_base_commit"].(string); ok {
 			plan.PlanBaseCommit = &value
 		}
+		for _, field := range []string{planReviewSeatsField, reviewSeatsField} {
+			if value, supplied := args[field]; supplied {
+				plan.addReviewSeats(field, value)
+			}
+		}
 		result, err := s.createTaskRecord(ctx, createTaskReq{
+			title:           intakeTitleArg(args),
 			plan:            plan,
 			Body:            stringArg("body"),
 			Repo:            stringArg("repo"),
@@ -1169,32 +1171,34 @@ func exactReviewSeats(literal string) (int, bool) {
 	return int(value), true
 }
 
-// mcpExactReviewSeatsArgument re-reads submit_for_review's raw review_seats
-// argument with UseNumber, because the tools/call envelope decodes arguments
-// as float64 and would round the literal before validation. Every other tool
-// and argument keeps the envelope's decoding (feature-review-seat-minimum
-// RS-4).
-func mcpExactReviewSeatsArgument(params json.RawMessage, arguments map[string]any) error {
-	if _, present := arguments["review_seats"]; !present {
-		return nil
-	}
+// mcpExactReviewSeatsArguments re-reads the raw seat count arguments of
+// submit_for_review and create_task with UseNumber, because the tools/call
+// envelope decodes arguments as float64 and would round a literal before
+// validation. Every other tool and argument keeps the envelope's decoding
+// (feature-review-seat-minimum RS-4; req-task-plan-state AC-2.7).
+func mcpExactReviewSeatsArguments(params json.RawMessage, arguments map[string]any) error {
 	var raw struct {
 		Arguments map[string]json.RawMessage `json:"arguments"`
 	}
-	if err := json.Unmarshal(params, &raw); err != nil {
-		return err
+	for _, name := range []string{reviewSeatsField, planReviewSeatsField} {
+		if _, present := arguments[name]; !present {
+			continue
+		}
+		if raw.Arguments == nil {
+			if err := json.Unmarshal(params, &raw); err != nil {
+				return err
+			}
+		}
+		literal, present := raw.Arguments[name]
+		if !present {
+			return fmt.Errorf("%s argument is unavailable", name)
+		}
+		value, err := submitReviewSeatsValue(literal)
+		if err != nil {
+			return err
+		}
+		arguments[name] = value
 	}
-	literal, present := raw.Arguments["review_seats"]
-	if !present {
-		return fmt.Errorf("review_seats argument is unavailable")
-	}
-	decoder := json.NewDecoder(bytes.NewReader(literal))
-	decoder.UseNumber()
-	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return err
-	}
-	arguments["review_seats"] = value
 	return nil
 }
 
@@ -1244,7 +1248,7 @@ func mcpTools() []map[string]any {
 	}
 	identity := map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str}
 	return append(append(append(mcpReadTools(), verificationMCPTools()...), []map[string]any{
-		{"name": "create_task", "description": "Create one durable task in an explicit workspace with optional desired-state context, generate its title from body, and enqueue triage. idempotency_key is required; reusing it returns the original task. The credential's owner needs create_tasks in the workspace; the task records MCP as its source and that person as its creator, enters triage like any other task, and grants the session no further capability (DEC-116(5)). An omitted plan_state or merge_approval takes the workspace default; a supplied plan_state of needed or not_required applies, and a supplied boolean applies. A plan, a Markdown execution plan with Approach, Files touched, Ordering, Risks, and Done criteria headings, becomes plan version 1 and leaves the task at plan awaiting approval for a person's decision; plan_base_commit names the full commit ID it was read against. plan_state with plan, an invalid plan, or plan_base_commit without plan or not 40 lowercase hex characters fails with invalid_plan_intake and records nothing. spec_approval is the legacy alias of plan_state, true as needed and false as not_required. A null or non-boolean gate, a non-string level, an unrecognized level, or any plan_approved argument fails with invalid_agent_gate_override and records nothing.", "inputSchema": object(map[string]any{"workspace_id": str, "body": map[string]any{"type": "string", "description": "Task description in GitHub-flavored Markdown. Structured descriptions using headings and lists are encouraged."}, "repo": str, "base_branch": str, "source": str, "depends_on": map[string]any{"type": "array", "items": str, "description": "Optional open task IDs in this workspace that must merge first."}, "requirement_ids": map[string]any{"type": "array", "items": str, "description": "Optional confirmed requirements this task serves."}, "system_design_ids": map[string]any{"type": "array", "items": str, "description": "Optional confirmed System Design documents governing this task."}, "crate_id": map[string]any{"type": "string", "description": "Optional ID of an open crate of this workspace. The task joins that crate when it is created. A closed, missing, or foreign crate fails with crate_closed or crate_not_found and records no task. A crate attaches no requirement: the task takes only the requirement_ids that this call names. A retry with the same idempotency_key and a different crate_id is refused."}, "plan_state": map[string]any{"type": "string", "enum": []string{string(core.PlanNeeded), string(core.PlanNotRequired)}, "description": "Optional plan state; omit it to take the workspace default."}, "plan": map[string]any{"type": "string", "description": "Optional Markdown execution plan; it leaves the task at plan awaiting approval. A plan states no risk tier. Under a risk mode of record or enforce, the plan gets a risk order."}, "plan_base_commit": map[string]any{"type": "string", "description": "Optional full commit ID the plan was read against; requires plan."}, "spec_approval": map[string]string{"type": "boolean", "description": "Legacy alias of plan_state: true as needed, false as not_required."}, "merge_approval": map[string]string{"type": "boolean"}, "idempotency_key": str}, "body", "repo", "idempotency_key")},
+		{"name": "create_task", "description": "Create one durable task in an explicit workspace with optional desired-state context, and enqueue triage. title is optional: omit it and the server generates one from body. A supplied title is trimmed, redacted, and stored with no generation. A title that is empty, has more than one line, is over 200 bytes, or is not a string fails with invalid_title and records nothing. A retry with the same idempotency_key must state the same title, or omit it as the first call did. idempotency_key is required; reusing it returns the original task. The credential's owner needs create_tasks in the workspace; the task records MCP as its source and that person as its creator, enters triage like any other task, and grants the session no further capability (DEC-116(5)). An omitted plan_state or merge_approval takes the workspace default; a supplied plan_state of needed or not_required applies, and a supplied boolean applies. A plan, a Markdown execution plan with Approach, Files touched, Ordering, Risks, and Done criteria headings, becomes plan version 1 and leaves the task at plan awaiting approval for a person's decision; plan_base_commit names the full commit ID it was read against. plan_review_seats, or its alias review_seats, states the review seat count the plan asks for. It requires plan. A count below the task's minimum fails with review_seats_below_minimum, and two aliases that disagree fail with invalid_plan_intake. plan_state with plan, an invalid plan, or plan_base_commit without plan or not 40 lowercase hex characters fails with invalid_plan_intake and records nothing. spec_approval is the legacy alias of plan_state, true as needed and false as not_required. A null or non-boolean gate, a non-string level, an unrecognized level, or any plan_approved argument fails with invalid_agent_gate_override and records nothing.", "inputSchema": object(map[string]any{"workspace_id": str, "title": map[string]any{"type": "string", "description": "Optional one-line title of at most 200 bytes. Omit it to have the server generate one."}, "body": map[string]any{"type": "string", "description": "Task description in GitHub-flavored Markdown. Structured descriptions using headings and lists are encouraged."}, "repo": str, "base_branch": str, "source": str, "depends_on": map[string]any{"type": "array", "items": str, "description": "Optional open task IDs in this workspace that must merge first."}, "requirement_ids": map[string]any{"type": "array", "items": str, "description": "Optional confirmed requirements this task serves."}, "system_design_ids": map[string]any{"type": "array", "items": str, "description": "Optional confirmed System Design documents governing this task."}, "crate_id": map[string]any{"type": "string", "description": "Optional ID of an open crate of this workspace. The task joins that crate when it is created. A closed, missing, or foreign crate fails with crate_closed or crate_not_found and records no task. A crate attaches no requirement: the task takes only the requirement_ids that this call names. A retry with the same idempotency_key and a different crate_id is refused."}, "plan_state": map[string]any{"type": "string", "enum": []string{string(core.PlanNeeded), string(core.PlanNotRequired)}, "description": "Optional plan state; omit it to take the workspace default."}, "plan": map[string]any{"type": "string", "description": "Optional Markdown execution plan; it leaves the task at plan awaiting approval. A plan states no risk tier. Under a risk mode of record or enforce, the plan gets a risk order."}, "plan_base_commit": map[string]any{"type": "string", "description": "Optional full commit ID the plan was read against; requires plan."}, planReviewSeatsField: map[string]any{"type": "integer", "minimum": 1, "description": "Optional review seat count of the plan, at least the task's minimum review seat count; requires plan."}, reviewSeatsField: map[string]any{"type": "integer", "minimum": 1, "description": "Alias of plan_review_seats. Send only one of them."}, "spec_approval": map[string]string{"type": "boolean", "description": "Legacy alias of plan_state: true as needed, false as not_required."}, "merge_approval": map[string]string{"type": "boolean"}, "idempotency_key": str}, "body", "repo", "idempotency_key")},
 		{"name": "add_task_dependency", "description": "Make one existing open task depend on another as an audited operator act. Existing dependencies are idempotent and cycles are rejected.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "depends_on_task_id": str, "reason": str, "request_id": str}, "task_id", "depends_on_task_id", "reason", "request_id")},
 		{"name": "set_assignee", "description": "Set or clear a task's one assignee as an audited operator act: a member in assignee_user_id or a Companion connection in assignee_companion_id, never both. Both empty clears. Assignment constrains claim eligibility and never queue order.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "assignee_user_id": str, "assignee_companion_id": str}, "task_id")},
 		{"name": "attach_task_branch", "description": "Replace a non-terminal task's assigned git branch name as an audited operator act. Same-name is a no-op. Refused when a pull request is recorded, a work order is claimed, the name is illegal, not attachable, or already held by another open task.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "branch": str}, "task_id", "branch", "workspace_id")},

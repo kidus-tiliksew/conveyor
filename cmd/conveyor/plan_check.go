@@ -395,8 +395,44 @@ func (c *planChecker) checkTask(item PlanItem) {
 	if item.Task.Crate != nil && *item.Task.Crate == "" {
 		c.fail(item.ID, planRuleCrate, "crate must name one crate ID. Remove the field to create the task in no crate")
 	}
+	if item.Task.Title != nil {
+		resolved := c.pushedTitle(*item.Task.Title)
+		if _, err := core.NormalizeTaskTitle(resolved); err != nil {
+			suffix := ""
+			if resolved != *item.Task.Title {
+				suffix = " after push replaces its draft-local IDs"
+			}
+			c.fail(item.ID, planRuleTitle, "%v%s", err, suffix)
+		}
+	}
 	c.checkTaskBranch(item)
 	c.checkTaskPlan(item)
+}
+
+// Stand-ins for the server IDs that push puts in place of draft-local IDs. A
+// task ID always has the length of planTaskIDStandIn. planDecisionIDStandIn is
+// the shortest decision ID, so an unposted decision never refuses a title that
+// can still fit. The tasks layer posts after every decision has its real ID.
+const (
+	planTaskIDStandIn     = "000000-000000"
+	planDecisionIDStandIn = "DEC-1"
+)
+
+// pushedTitle is the title as push sends it: each draft-local ID is replaced
+// by its recorded server ID, else by a stand-in. The title bound applies to
+// this text, so a title that only a citation makes too long is refused before
+// the first post (req-intake-and-triage AC-1.3; req-local-planning AC-3.5).
+func (c *planChecker) pushedTitle(title string) string {
+	resolved, _ := planReplaceDraftLocal(title, func(token string) (string, bool) {
+		if record := c.draft.State.Pushes[token]; record.Phase == PlanPushPosted && record.ServerID != "" {
+			return record.ServerID, true
+		}
+		if strings.HasPrefix(token, planTaskIDPrefix) {
+			return planTaskIDStandIn, true
+		}
+		return planDecisionIDStandIn, true
+	})
+	return resolved
 }
 
 // checkTaskBranch applies the branch and consolidation rules that the draft
@@ -437,6 +473,9 @@ const (
 	planRuleConsolidation = "req-crates AC-7.8"
 )
 
+// planRuleTitle labels the explicit title rules of a task item (DEC-176).
+const planRuleTitle = "req-intake-and-triage AC-1.3"
+
 // planRuleCrate labels the task item crate rules (component-crates
 // invariant 16).
 const planRuleCrate = "req-crates AC-6.4"
@@ -447,6 +486,7 @@ const (
 	planRulePlanContent    = "req-task-plan-state AC-2.2"
 	planRulePlanBaseCommit = "req-task-plan-state AC-2.5"
 	planRulePlanState      = "req-task-plan-state AC-2.6"
+	planRulePlanSeats      = "req-task-plan-state AC-2.7"
 )
 
 // checkOrphanPlans fails each plan file with no tasks/<name>.md beside it: a
@@ -491,6 +531,15 @@ func (c *planChecker) checkTaskPlan(item PlanItem) {
 			c.fail(item.ID, planRulePlanBaseCommit, "plan_base_commit must be a full commit ID of 40 lowercase hexadecimal characters, not %q", *task.PlanBaseCommit)
 		}
 	}
+	// The server compares the count with the task's minimum, which the draft
+	// does not know.
+	if task.PlanReviewSeats != nil {
+		if !task.HasPlan {
+			c.fail(item.ID, planRulePlanSeats, "plan_review_seats applies only with a plan file %s/%s%s", PlanLayerTasks, item.Name, planPlanSuffix)
+		} else if *task.PlanReviewSeats < 1 || *task.PlanReviewSeats > store.MaxReviewSeatCount {
+			c.fail(item.ID, planRulePlanSeats, "plan_review_seats must be an integer from 1 to %d, not %d", store.MaxReviewSeatCount, *task.PlanReviewSeats)
+		}
+	}
 }
 
 // planCitationText is every pushed field of an item that can cite another
@@ -501,6 +550,9 @@ func planCitationText(item PlanItem) string {
 		return strings.Join([]string{item.Decision.Statement, item.Decision.Context, item.Decision.AlternativesRejected}, "\n")
 	case PlanKindTask:
 		parts := append([]string{item.Content, item.Task.Plan}, item.Task.DependsOn...)
+		if item.Task.Title != nil {
+			parts = append(parts, *item.Task.Title)
+		}
 		parts = append(parts, item.Task.RequirementIDs...)
 		parts = append(parts, item.Task.SystemDesignIDs...)
 		return strings.Join(parts, "\n")

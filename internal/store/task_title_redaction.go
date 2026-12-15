@@ -22,6 +22,15 @@ func WithTaskTitleRedactions(ctx context.Context, stats core.RedactionStats) con
 	return context.WithValue(ctx, taskTitleRedactionsKey{}, stats)
 }
 
+type explicitTaskTitleKey struct{}
+
+// WithExplicitTaskTitle marks that the request supplied the title of the one
+// task about to be created, so TaskCreatedPayload records that choice for the
+// retry comparison (req-intake-and-triage AC-1.3, AC-2.2; DEC-176).
+func WithExplicitTaskTitle(ctx context.Context) context.Context {
+	return context.WithValue(ctx, explicitTaskTitleKey{}, true)
+}
+
 // TaskTitleSecrets is the stored-secret read a backend takes before its
 // transaction opens, because a command that holds the transaction's connection
 // must not wait on a second one. The read's failure is kept rather than
