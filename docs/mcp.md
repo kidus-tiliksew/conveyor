@@ -855,7 +855,7 @@ access token.
 
 | Tool | What it does |
 |---|---|
-| `list_work_orders` | List active, stale, or execution-timed-out spec, implement, verify, review, and risk orders, with their distinct queue, execution, and lease clocks, claimability, and refusal reasons. A risk order also carries `risk_subject`: the plan version, or the head and base, that it rates. |
+| `list_work_orders` | List queued, claimed, or execution-timed-out spec, implement, verify, review, and risk orders, with their clocks, claimability, and refusal reasons. A risk order also carries `risk_subject`: the plan version, or the head and base, that it rates. |
 | `claim_work_order` | Claim one order with a fresh `session_id` and secret `client_token`, optionally choosing a lease up to one hour. Claimant identity comes from the credential. Self-review is refused, as is any session or client token already used by the implementer or another seat. The response is the order without pinned bodies, plus `governance_references`; see [Work order delivery](#work-order-delivery). |
 | `get_work_order` | The stage context: role prompt with the served requirement statements and the design and decision lists, task, approved plan, triage brief, bounce history, lineage context, artifact references, and, for review, `change_summary`, `diff` only when `change_summary.diff_inline` is true, and the pull request description cut at 16 KiB with its truncation flag and SHA-256 digest. A risk order instead carries `risk_order`: its `subject` (one plan version, or one head with its base), the plan version itself in `plan` for a plan subject, the head's stored `changed_paths` and `matched_rules`, and the task's frozen risk `mode` and `tiers`; a head subject also gets the review order's `review_comparison`, `change_summary`, and `diff` for exactly that base and head when inline. A subject that cannot be read fails the call rather than delivering another one. It carries no document body; see [Work order delivery](#work-order-delivery). `authority_source` says whether authority is `pinned` (claim-time snapshot) or `live`. |
 | `get_task_status` | The task's next action exactly as `GET /v1/tasks/{id}/next-action` returns it: label, who acts next, kind, judgment, summary, question, choices with their effects, what happens if nobody acts, deadline, blockers, and the current order and attempt. For an agent question, `details` carries the checkpoint's decision request, `checkpoint_class`, `citations`, and the cited documents' `pending_proposals`; an `authority_conflict` checkpoint lists confirm and dismiss for each cited pending version before the answer choice. Any workspace member reads any task in the workspace. Read only: it never renews the lease or records an observation. |
@@ -864,6 +864,18 @@ access token.
 | `renew_work_order` | Renew the claim lease. Never extends the fixed execution deadline. The response adds `governance_references`, as a claim's does. Requires `claim_work`. |
 | `report_progress` | Report progress text for the operator's timeline. Requires `claim_work`. |
 | `release_work_order` | Release the claim with an outcome, reason, and cause. Also the vehicle for operator checkpoints: release with reason `operator checkpoint reached` and a structured `checkpoint` carrying the decision request (at most 1024 Unicode characters), `class: authority_conflict`, and document citations of the confirmed versions in conflict. No proposal needs to exist. A System Design clause may name a code-formatted heading. Requires `claim_work`. |
+
+`list_work_orders` returns the legacy array when only `workspace_id` is supplied.
+With `stage`, `state`, `limit`, or `offset` it returns a page with `items`, `total`, `limit`, `offset`, and an optional `next_offset`.
+The stage is one of `spec`, `implement`, `verify`, `review`, or `risk`.
+The state is `queued`, `claimed`, `timed_out`, or `claimable`.
+`claimable` selects queued orders claimable for the caller; `queued` also includes held orders.
+The default limit is 25 and the maximum is 100.
+Repeat the filters and limit with `next_offset` until it is absent.
+The page contains whole rows and can contain fewer rows than the limit.
+Pages read current data without a snapshot, so concurrent changes can skip or repeat orders.
+Deduplicate by order ID and restart at zero on each poll.
+The list does not grant a claim; only a claim decides admission.
 
 Every claim-bound tool requires `claim_work`, so a live claim never outlasts
 its holder's binding: a user demoted to viewer keeps the claim (demotion

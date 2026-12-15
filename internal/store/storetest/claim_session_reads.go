@@ -224,6 +224,12 @@ func (r *WorkOrderReadRecorder) ListLiveWorkOrders(ctx context.Context) ([]core.
 	return orders, err
 }
 
+func (r *WorkOrderReadRecorder) ListLiveWorkOrderPage(ctx context.Context, query store.LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
+	orders, total, err := r.Store.ListLiveWorkOrderPage(ctx, query)
+	r.record("ListLiveWorkOrderPage", orders)
+	return orders, total, err
+}
+
 func (r *WorkOrderReadRecorder) ListWorkOrdersForTasks(ctx context.Context, taskIDs []string) ([]core.WorkOrder, error) {
 	orders, err := r.Store.ListWorkOrdersForTasks(ctx, taskIDs)
 	r.record("ListWorkOrdersForTasks", orders)

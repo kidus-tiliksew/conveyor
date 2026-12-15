@@ -1693,6 +1693,36 @@ func (m *memory) ListLiveWorkOrders(ctx context.Context) ([]core.WorkOrder, erro
 	return orders, nil
 }
 
+func (m *memory) ListLiveWorkOrderPage(ctx context.Context, q LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	selected, scoped := WorkspaceFromContext(ctx)
+	orders := []core.WorkOrder{}
+	for _, order := range m.workOrders {
+		if !slices.Contains(LiveWorkOrderStates, order.State) || scoped && selected != "" && m.tasks[order.TaskID].Workspace != selected || q.Stage != "" && order.Stage != q.Stage {
+			continue
+		}
+		if q.After != nil && (order.CreatedAt.Before(q.After.CreatedAt) || order.CreatedAt.Equal(q.After.CreatedAt) && order.ID <= q.After.ID) {
+			continue
+		}
+		order = ProjectWorkOrderAt(order, q.Now)
+		state := q.State
+		if state == "claimable" {
+			state = "queued"
+		}
+		if state != "" && string(order.State) != state || q.Candidates && !order.Claimable {
+			continue
+		}
+		order.Assignee = m.taskAssigneeLocked(order.TaskID)
+		orders = append(orders, withoutAuthoritySnapshots(order))
+	}
+	sortWorkOrders(orders)
+	total := len(orders)
+	start := min(q.Offset, total)
+	end := min(start+q.Limit, total)
+	return orders[start:end], total, nil
+}
+
 // withoutAuthoritySnapshots clears the served-requirement and governance
 // snapshots on a copy, as the durable backends' activityWorkOrderColumns
 // leave them NULL, so a fold read returns the same order on every backend

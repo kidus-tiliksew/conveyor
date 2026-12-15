@@ -358,6 +358,47 @@ func TestListBatchesBlockersOnlyForQueuedImplementationOrders(t *testing.T) {
 	}
 }
 
+type candidatePageStore struct {
+	*dependencyBatchObservationStore
+}
+
+func (s *candidatePageStore) ListLiveWorkOrderPage(_ context.Context, q store.LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
+	var out []core.WorkOrder
+	for _, order := range s.orders {
+		if q.After != nil && (order.CreatedAt.Before(q.After.CreatedAt) || order.CreatedAt.Equal(q.After.CreatedAt) && order.ID <= q.After.ID) {
+			continue
+		}
+		out = append(out, order)
+		if len(out) == q.Limit {
+			break
+		}
+	}
+	return out, 0, nil
+}
+
+// case: WOL-001
+// case: WOL-002
+func TestClaimablePageAdvancesPastBlockedCandidateBatch(t *testing.T) {
+	base := &dependencyBatchObservationStore{blockers: map[string]store.DependencyBlockers{}}
+	created := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 105 {
+		id := fmt.Sprintf("order-%03d", i)
+		task := fmt.Sprintf("task-%03d", i)
+		base.orders = append(base.orders, core.WorkOrder{ID: id, TaskID: task, Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true, CreatedAt: created})
+		if i < 100 {
+			base.blockers[task] = store.DependencyBlockers{BlockingTaskIDs: []string{"blocked"}}
+		}
+	}
+	service := &Service{Store: &candidatePageStore{base}}
+	page, err := service.ListPage(store.WithActor(t.Context(), store.SystemActor()), store.LiveWorkOrderQuery{State: "claimable", Stage: core.StageImplement, Offset: 1, Limit: 2}, func(_ context.Context, orders []core.WorkOrder) []core.WorkOrder { return orders })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Total != 5 || len(page.Items) != 2 || page.Items[0].ID != "order-101" || page.Items[1].ID != "order-102" || page.NextOffset == nil || *page.NextOffset != 3 {
+		t.Fatalf("page=%+v", page)
+	}
+}
+
 // recoveryReadStore observes the task reads of List and Lookup. A nil override
 // passes through to the wrapped store.
 type recoveryReadStore struct {

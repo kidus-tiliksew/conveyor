@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 )
 
 const maxArtifactBytes = core.MaxArtifactBytes
@@ -26,8 +27,36 @@ const maxArtifactBytes = core.MaxArtifactBytes
 const maxMultipartTaskIntakeBytes int64 = 256 << 20
 
 func (s *Server) listWorkOrders(w http.ResponseWriter, r *http.Request) {
+	query, paged, err := restWorkOrderQuery(r.URL.RawQuery)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if paged {
+		if s.WorkOrders == nil {
+			http.Error(w, "work-order service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		page, err := s.WorkOrders.ListPage(r.Context(), query, projectAssigneeClaimability)
+		if err != nil {
+			if errors.Is(err, workorder.ErrPageContinuation) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			log.Printf("handle work order page: %v", err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		page.Items, err = s.projectWorkOrderSessions(r.Context(), page.Items)
+		if err != nil {
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		(listPage{Limit: page.Limit, Offset: page.Offset, Paged: true}).writeHeaders(w, page.Total)
+		writeJSON(w, http.StatusOK, page)
+		return
+	}
 	var orders []core.WorkOrder
-	var err error
 	if s.WorkOrders != nil {
 		orders, err = s.WorkOrders.List(r.Context())
 	} else {

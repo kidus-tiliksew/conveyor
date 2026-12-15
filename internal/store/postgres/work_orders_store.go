@@ -1079,6 +1079,39 @@ func liveWorkOrderStates() []string {
 	return states
 }
 
+func (s *Store) ListLiveWorkOrderPage(ctx context.Context, q store.LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListLiveWorkOrderPage")
+	where, args := store.LiveWorkOrderPredicate(workspace(ctx), q, true)
+	total := 0
+	if !q.Candidates {
+		if err := s.boundary.QueryRow(ctx, "SELECT count(*) FROM work_orders WHERE "+where, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	}
+	args = append(args, q.Limit, q.Offset)
+	query := fmt.Sprintf("SELECT %s FROM work_orders WHERE %s ORDER BY created_at,id LIMIT $%d OFFSET $%d", activityWorkOrderColumns, where, len(args)-1, len(args))
+	rows, err := s.boundary.Query(ctx, query, args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	orders := []core.WorkOrder{}
+	for rows.Next() {
+		order, err := scanWorkOrder(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		orders = append(orders, store.ProjectWorkOrderAt(order, q.Now))
+	}
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err = s.hydrateWorkOrderAssignees(ctx, orders); err != nil {
+		return nil, 0, err
+	}
+	return orders, total, nil
+}
+
 func (s *Store) hydrateWorkOrderAssignees(ctx context.Context, orders []core.WorkOrder) error {
 	return hydrateWorkOrderAssigneesWith(ctx, s.boundary, orders)
 }

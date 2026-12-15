@@ -47,6 +47,7 @@ func runWorkOrders(t *testing.T, x Fixture) {
 	t.Run("BaseConflictCheck", func(t *testing.T) { runBaseConflictCheck(t, x) })
 	t.Run("StoredReadKeepsExpiredClaimUnprojected", func(t *testing.T) { runStoredReadKeepsExpiredClaim(t, x) })
 	t.Run("LiveListing", func(t *testing.T) { runLiveWorkOrderListing(t, x) })
+	t.Run("LivePages", func(t *testing.T) { runLiveWorkOrderPages(t, x) })
 	t.Run("SnapshotFreeFoldReads", func(t *testing.T) { runSnapshotFreeFoldReads(t, x) })
 	t.Run("WorkOrderClockPins", func(t *testing.T) { runWorkOrderClockPins(t, x) })
 	t.Run("GovernanceSnapshotDedup", func(t *testing.T) { runGovernanceSnapshotDedup(t, x) })
@@ -492,6 +493,142 @@ func runLiveWorkOrderListing(t *testing.T, x Fixture) {
 	}
 }
 
+// case: WOL-007
+// case: WOL-009
+func runLiveWorkOrderPages(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	for range 4 {
+		newAggregateOrder(t, x, core.StageVerify)
+	}
+	newAggregateOrder(t, x, core.StageImplement)
+	all, err := st.ListLiveWorkOrders(ctx)
+	requireOK(t, err)
+	for _, filter := range []struct {
+		stage core.Stage
+		state string
+	}{{core.StageVerify, "queued"}, {core.StageVerify, ""}, {"", "queued"}, {"", ""}} {
+		var want []string
+		for _, item := range all {
+			if (filter.stage == "" || item.Stage == filter.stage) && (filter.state == "" || string(item.State) == filter.state) {
+				want = append(want, item.ID)
+			}
+		}
+		var got []string
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		for offset := 0; ; offset += 2 {
+			items, total, err := st.ListLiveWorkOrderPage(ctx, store.LiveWorkOrderQuery{Stage: filter.stage, State: filter.state, Now: now, Limit: 2, Offset: offset})
+			requireOK(t, err)
+			if total != len(want) {
+				t.Fatalf("filter %+v total=%d want=%d", filter, total, len(want))
+			}
+			for _, item := range items {
+				got = append(got, item.ID)
+				if item.GovernanceSnapshot != nil || item.ServedRequirementSnapshot != nil {
+					t.Fatal("page exposed snapshots")
+				}
+			}
+			if len(items) == 0 {
+				break
+			}
+		}
+		if !equalStrings(got, want) {
+			t.Fatalf("filter %+v got=%v want=%v", filter, got, want)
+		}
+	}
+	foreign, total, err := st.ListLiveWorkOrderPage(store.WithWorkspace(ctx, x.Workspace+"-pages-foreign"), store.LiveWorkOrderQuery{Now: time.Now(), Limit: 2})
+	requireOK(t, err)
+	if total != 0 || len(foreign) != 0 {
+		t.Fatalf("foreign page=%v total=%d", foreign, total)
+	}
+	measured := store.LiveWorkOrderQuery{Stage: core.StageVerify, State: "queued", Now: time.Now().UTC().Truncate(time.Microsecond), Limit: 1}
+	if x.DrainReadRows != nil {
+		x.DrainReadRows()
+		_, _, err = st.ListLiveWorkOrderPage(ctx, measured)
+		requireOK(t, err)
+		if rows := x.DrainReadRows()["ListLiveWorkOrderPage"]; rows > 4 {
+			t.Fatalf("page read %d database rows for one item", rows)
+		}
+	}
+	if x.DrainReadBytes != nil {
+		x.DrainReadBytes()
+		_, _, err = st.ListLiveWorkOrderPage(ctx, measured)
+		requireOK(t, err)
+		if size := x.DrainReadBytes()["ListLiveWorkOrderPage"]; size >= ClaimSessionSnapshotBytes {
+			t.Fatalf("page read %d database bytes", size)
+		}
+	}
+	order := newAggregateOrder(t, x)
+	claimed, err := ClaimWorkOrder(ctx, st, order.ID, core.WorkOrderClaim{ClaimantID: "run:page-test", SessionID: "page-clock", ClientToken: "page-clock", Lease: time.Minute, ExecutionTimeout: time.Hour})
+	requireOK(t, err)
+	items, _, err := st.ListLiveWorkOrderPage(ctx, store.LiveWorkOrderQuery{Stage: core.StageImplement, State: "queued", Now: claimed.LeaseExpiresAt, Limit: 200})
+	requireOK(t, err)
+	found := false
+	for _, item := range items {
+		if item.ID == order.ID {
+			found = item.State == core.WorkOrderQueued && item.Claimable
+		}
+	}
+	if !found {
+		t.Fatal("lease expiry at the bound instant did not queue the order")
+	}
+	// case: WOL-007
+	lookup := func(id, state string, at time.Time, candidates bool) (core.WorkOrder, bool) {
+		t.Helper()
+		for offset := 0; ; offset += 100 {
+			page, _, err := st.ListLiveWorkOrderPage(ctx, store.LiveWorkOrderQuery{Stage: core.StageImplement, State: state, Now: at, Limit: 100, Offset: offset, Candidates: candidates})
+			requireOK(t, err)
+			for _, item := range page {
+				if item.ID == id {
+					return item, true
+				}
+			}
+			if len(page) < 100 {
+				return core.WorkOrder{}, false
+			}
+		}
+	}
+	simultaneous := newAggregateOrder(t, x)
+	both, err := ClaimWorkOrder(ctx, st, simultaneous.ID, core.WorkOrderClaim{ClaimantID: "run:page-test", SessionID: "both", ClientToken: "both", Lease: time.Minute, ExecutionTimeout: time.Minute})
+	requireOK(t, err)
+	if item, ok := lookup(simultaneous.ID, "timed_out", both.ExecutionDeadline, false); !ok || item.State != core.WorkOrderTimedOut || item.Claimable {
+		t.Fatalf("simultaneous expiry=%+v present=%v", item, ok)
+	}
+	if _, ok := lookup(simultaneous.ID, "claimable", both.ExecutionDeadline, true); ok {
+		t.Fatal("execution-expired order was claimable")
+	}
+	nonUser := newAggregateOrder(t, x)
+	worker, err := ClaimWorkOrder(ctx, st, nonUser.ID, core.WorkOrderClaim{ClaimantID: "worker", SessionID: "non-user", ClientToken: "non-user", Lease: time.Minute, ExecutionTimeout: time.Hour})
+	requireOK(t, err)
+	if item, ok := lookup(nonUser.ID, "queued", worker.LeaseExpiresAt, false); !ok || item.Claimable {
+		t.Fatalf("non-user lease expiry=%+v present=%v", item, ok)
+	}
+	if _, ok := lookup(nonUser.ID, "claimable", worker.LeaseExpiresAt, true); ok {
+		t.Fatal("non-user expired lease was claimable")
+	}
+	retry := newAggregateOrder(t, x)
+	_, err = ClaimWorkOrder(ctx, st, retry.ID, core.WorkOrderClaim{ClaimantID: "run:page-test", SessionID: "retry", ClientToken: "retry", Lease: time.Minute, ExecutionTimeout: time.Hour})
+	requireOK(t, err)
+	released, err := ReleaseWorkerClaim(ctx, st, retry.ID, "", core.WorkOrderRelease{SessionID: "retry", Reason: "failure", Outcome: core.WorkOrderOutcomeChildFailure})
+	requireOK(t, err)
+	if released.NextRetryAt.IsZero() {
+		t.Fatal("failure did not schedule retry")
+	}
+	if _, ok := lookup(retry.ID, "claimable", released.NextRetryAt.Add(-time.Microsecond), true); ok {
+		t.Fatal("early retry was claimable")
+	}
+	if item, ok := lookup(retry.ID, "claimable", released.NextRetryAt, true); !ok || !item.Claimable {
+		t.Fatalf("due retry=%+v present=%v", item, ok)
+	}
+	stale := newAggregateOrder(t, x)
+	if x.SeedStoredStaleWorkOrder == nil {
+		t.Fatal("legacy stale fixture unavailable")
+	}
+	x.SeedStoredStaleWorkOrder(t, ctx, stale.ID, true, time.Time{})
+	if item, ok := lookup(stale.ID, "claimable", time.Now().UTC(), true); !ok || item.State != core.WorkOrderQueued || !item.Claimable {
+		t.Fatalf("legacy stale=%+v present=%v", item, ok)
+	}
+}
+
 // foldGovernanceBytes is the size of the design body each snapshot-bearing
 // fixture order pins. It dominates the encoded snapshot, so a read that
 // decodes even one snapshot reports at least this many bytes.
@@ -589,6 +726,40 @@ func runSnapshotFreeFoldReads(t *testing.T, x Fixture) {
 	live := pinned("live", false)
 	completed := pinned("completed", true)
 	foreign := pinned("foreign", false)
+	// case: WOL-005
+	// Locate the snapshot-bearing live order, then measure that exact row
+	// with separate reads because both drains consume the same ledger.
+	query := store.LiveWorkOrderQuery{Stage: core.StageVerify, State: "claimed", Now: time.Now().UTC().Truncate(time.Microsecond), Limit: 1}
+	for {
+		items, total, err := st.ListLiveWorkOrderPage(ctx, query)
+		requireOK(t, err)
+		if len(items) == 0 {
+			t.Fatalf("pinned order %s absent from %d claimed verify orders", live.ID, total)
+		}
+		if items[0].ID == live.ID {
+			break
+		}
+		query.Offset++
+	}
+	if x.DrainReadBytes != nil {
+		x.DrainReadBytes()
+		items, _, err := st.ListLiveWorkOrderPage(ctx, query)
+		requireOK(t, err)
+		if len(items) != 1 || items[0].ID != live.ID || snapshotBytes(t, items) != 0 {
+			t.Fatalf("snapshot page=%+v", items)
+		}
+		if n := x.DrainReadBytes()["ListLiveWorkOrderPage"]; n >= foldGovernanceBytes {
+			t.Fatalf("page read %d snapshot bytes", n)
+		}
+	}
+	if x.DrainReadRows != nil {
+		x.DrainReadRows()
+		_, _, err := st.ListLiveWorkOrderPage(ctx, query)
+		requireOK(t, err)
+		if n := x.DrainReadRows()["ListLiveWorkOrderPage"]; n > 4 {
+			t.Fatalf("page read %d rows", n)
+		}
+	}
 	pending := newVerificationFixture(t, x, true)
 	sealed := sealedVerifyFixture(t, x)
 	taskIDs := []string{live.TaskID, completed.TaskID, foreign.TaskID, pending.access.TaskID, sealed.access.TaskID}

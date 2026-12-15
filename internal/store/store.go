@@ -372,6 +372,7 @@ type WorkOrderStore interface {
 	// in its own read and returns no authority snapshot (component-work-orders,
 	// Listing).
 	ListLiveWorkOrders(ctx context.Context) ([]core.WorkOrder, error)
+	ListLiveWorkOrderPage(ctx context.Context, query LiveWorkOrderQuery) ([]core.WorkOrder, int, error)
 	// ListWorkOrdersForTasks returns the requested tasks' orders of the
 	// selected workspace, projected at read time, without the served-requirement
 	// and governance snapshots (component-work-orders invariant 23).
