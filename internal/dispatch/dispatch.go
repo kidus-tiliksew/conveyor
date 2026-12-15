@@ -787,7 +787,20 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 	}
 	if task.NextStage == core.StageVerify {
 		order.HeadSHA = core.VerifyStageHead(task)
-		order.ReviewScope, order.BaselineSHA = store.WorkOrderRefreshScope(task.RefreshReviewScope), task.RefreshBaselineSHA
+		scope := task.RefreshReviewScope
+		if task.ApprovalStale && scope == config.RefreshReviewNone {
+			events, err := d.Store.ListCompactEvents(ctx, task.ID)
+			if err != nil {
+				return err
+			}
+			if !store.CleanRebaseRecorded(task, events) {
+				// A legacy none has no proof, so a review follows. The sealed
+				// context fixes that review's scope, and delta covers every
+				// change since the approved head.
+				scope = config.RefreshReviewDelta
+			}
+		}
+		order.ReviewScope, order.BaselineSHA = store.WorkOrderRefreshScope(scope), task.RefreshBaselineSHA
 		if !task.ApprovalStale {
 			events, err := d.Store.ListCompactEvents(ctx, task.ID)
 			if err != nil {

@@ -539,6 +539,25 @@ func TestLegacyNoneNeverStoresTheExemption(t *testing.T) {
 	}
 }
 
+// A refresh that an earlier release stored as none, before any proof was
+// recorded, dispatches its verification at delta, so the review that follows
+// matches the context the verification seals.
+func TestLegacyNoneRefreshVerifiesAtDelta(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{verify: true, frozen: config.RefreshReviewNone})
+	if _, err := f.st.MarkTaskApprovalStale(f.ctx, f.task.ID, gateHead, rebasedHead, config.RefreshReviewNone, "head-changed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.transition(f.ctx, f.task.ID, core.TaskRefreshReview, core.StageVerify, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.d.DispatchNow(f.ctx, f.task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if orders := f.orders(t, core.StageVerify); len(orders) != 1 || orders[0].ReviewScope != config.RefreshReviewDelta || orders[0].BaselineSHA != gateHead || orders[0].HeadSHA != rebasedHead {
+		t.Fatalf("verify orders=%+v", orders)
+	}
+}
+
 // A failed success status holds the merge of a carried head. The next read
 // tries again without a second proof or a second piece of evidence.
 func TestCleanRebaseHoldsOnUnpublishedStatus(t *testing.T) {
@@ -655,6 +674,8 @@ func TestApprovingAgentReviewsFollowCleanRebaseEvidence(t *testing.T) {
 		{"gap between rebases", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), skip(clean, "x5", "x3")}, "x3", 0},
 		{"generic skip", []core.Event{round("x1", "approve", 1), skip("clean-update", "x1", "x2")}, "x2", 0},
 		{"generic skip inside the chain", []core.Event{round("x1", "approve", 1), skip("clean-update", "x1", "x2"), skip(clean, "x2", "x3")}, "x3", 0},
+		{"generic skips back to a carried head", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), skip("clean-update", "x2", "x3"), skip("clean-update", "x3", "x2")}, "x2", 0},
+		{"generic skip after a reviewed head", []core.Event{round("x1", "approve", 1), skip("clean-update", "x1", "x2")}, "x1", 1},
 		{"bounce inside the chain", []core.Event{round("x1", "approve", 1), bounce, skip(clean, "x1", "x2")}, "x2", 0},
 		{"bounce after the rebase", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), bounce}, "x2", 0},
 		{"bounce after a reviewed head", []core.Event{round("x1", "approve", 1), bounce}, "x1", 1},

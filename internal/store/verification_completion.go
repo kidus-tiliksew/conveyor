@@ -127,8 +127,9 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 		order.VerificationContextID = c.ContextID
 		if refreshExemptionVerified(task, order) && !CleanRebaseRecorded(task, events) {
 			// A refresh stored before this proof existed holds the legacy none.
-			// It gets the review it always got.
-			task.RefreshReviewScope, out.RefreshChanged = ClearedRefreshExemption(task.RefreshReviewScope), true
+			// It gets the review it always got, at the scope its sealed context
+			// binds: review acceptance refuses a round of any other scope.
+			task.RefreshReviewScope, out.RefreshChanged = order.ReviewScope, true
 		} else if refreshExemptionVerified(task, order) {
 			// The edge is the one a refresh approval takes. The skip event is
 			// the evidence that the approving round's reviews carry to this

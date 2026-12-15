@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -194,8 +195,27 @@ func runVerifiedCleanRebase(t *testing.T, x Fixture) {
 		next := verifyOrderAtHead(t, x, v, rebased)
 		next.apply(t, seal(t, &next, "succeeded"))
 		reviewed(t, v.access.TaskID, rebased)
-		if task := current(t, v.access.TaskID); task.RefreshReviewScope != config.RefreshReviewFull {
-			t.Fatalf("unproven refresh keeps scope %q", task.RefreshReviewScope)
+		// The round that dispatch builds from the task must be able to submit
+		// with the sealed context, so its scope is the verify order's.
+		task := current(t, v.access.TaskID)
+		verify, err := st.GetWorkOrder(ctx, next.access.WorkOrderID)
+		requireOK(t, err)
+		if task.RefreshReviewScope != verify.ReviewScope {
+			t.Fatalf("unproven refresh reviews at %q, but its context is sealed at %q", task.RefreshReviewScope, verify.ReviewScope)
+		}
+		jobs, orders := reviewRound(task.ID, 1)
+		jobs, orders = jobs[:1], orders[:1]
+		orders[0].ReviewKind, orders[0].HeadSHA, orders[0].BaselineSHA, orders[0].ReviewScope = "refresh", task.RefreshHeadSHA, task.RefreshBaselineSHA, task.RefreshReviewScope
+		requireOK(t, CreateReviewRound(ctx, st, task.ID, jobs, orders))
+		seat, err := ClaimWorkOrder(ctx, st, orders[0].ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("reviewer"), SessionID: "legacy-review", ClientToken: "legacy-review-token", Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: verify.ServedRequirementSnapshot})
+		requireOK(t, err)
+		reviewer := store.WithActor(ctx, store.Actor{ID: store.UserActorID("reviewer"), Role: core.ActorUser})
+		requireOK(t, taskops.New(st).AcceptReviewDecision(reviewer, core.ReviewDecision{TaskID: task.ID, JobID: seat.JobID, ReviewWorkOrderID: seat.ID, ClaimSession: "legacy-review", ReviewRound: 1, ReviewSeat: 1,
+			Verdict: "approve", ReasonCode: "approved", Summary: "The refreshed head is reviewed", ReviewedCommitSHA: rebased, HeadSHA: rebased, BaselineSHA: seat.BaselineSHA, ReviewKind: "refresh", ReviewScope: seat.ReviewScope, Reviewer: "user:reviewer", MaxBounces: 3,
+			VerificationAssessment: &core.VerificationAssessment{ContextIDs: []string{next.contextID}, RunIDs: []string{}, EvidenceIDs: []string{},
+				Mappings: []core.VerificationAssessmentMapping{{DocumentID: "req-fixture", Version: 1, AcceptanceCriterionID: "AC-1.1", EvidenceIDs: []string{}, Assessment: "The fixture has no executable requirement"}}}}))
+		if task = current(t, task.ID); task.State != core.TaskApproved || task.ApprovedHeadSHA != rebased || task.ApprovalStale {
+			t.Fatalf("the reviewed legacy refresh left task %+v", task)
 		}
 	})
 
