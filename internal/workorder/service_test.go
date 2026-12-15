@@ -399,6 +399,38 @@ func TestClaimablePageAdvancesPastBlockedCandidateBatch(t *testing.T) {
 	}
 }
 
+type ordinaryPageStore struct {
+	*dependencyBatchObservationStore
+	total int
+}
+
+func (s *ordinaryPageStore) ListLiveWorkOrderPage(context.Context, store.LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
+	return s.orders, s.total, nil
+}
+
+// case: WOL-009
+func TestListPageContinuationAtBoundaries(t *testing.T) {
+	order := core.WorkOrder{ID: "order", TaskID: "task", Stage: core.StageImplement, State: core.WorkOrderQueued, Claimable: true}
+	for _, tc := range []struct {
+		name          string
+		items         []core.WorkOrder
+		total, offset int
+		wantNext      *int
+	}{
+		{name: "empty fetch with stale count", total: 1},
+		{name: "last page", items: []core.WorkOrder{order}, total: 2, offset: 1},
+		{name: "maximum continuation", items: []core.WorkOrder{order}, total: store.MaxTaskOperationsOffset + 1, offset: store.MaxTaskOperationsOffset - 1, wantNext: func() *int { n := store.MaxTaskOperationsOffset; return &n }()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &ordinaryPageStore{dependencyBatchObservationStore: &dependencyBatchObservationStore{orders: tc.items, blockers: map[string]store.DependencyBlockers{}}, total: tc.total}
+			page, err := (&Service{Store: st}).ListPage(store.WithActor(t.Context(), store.SystemActor()), store.LiveWorkOrderQuery{State: "queued", Limit: 1, Offset: tc.offset}, func(_ context.Context, orders []core.WorkOrder) []core.WorkOrder { return orders })
+			if err != nil || !reflect.DeepEqual(page.NextOffset, tc.wantNext) {
+				t.Fatalf("continuation=%v want=%v err=%v", page.NextOffset, tc.wantNext, err)
+			}
+		})
+	}
+}
+
 // recoveryReadStore observes the task reads of List and Lookup. A nil override
 // passes through to the wrapped store.
 type recoveryReadStore struct {
