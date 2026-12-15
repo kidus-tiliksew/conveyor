@@ -156,6 +156,14 @@ record. An exercise with no action, with kit-relative `filesystem_read` or
 `filesystem_write` paths, or with `operator_interaction` alone needs no record
 (DEC-175(3)).
 
+Unresolved operations on different tasks with the same subject, step and
+binding can run in isolated lanes when every target is host-local and their
+resource identities differ. Loopback host names are not IP literals and keep
+binding-wide protection. A loopback port forwarded to a shared remote service
+must not be declared isolated. Container bindings use the container ID, even
+when database ports differ; the same loopback port on different hosts still
+conflicts. Older operations without resource identities remain binding-wide.
+
 A missing local binding, credential or service binding refuses the subject
 before start, and the runner names the operator act. Missing interaction
 during a run blocks the attempt with a required action. Never add or widen a

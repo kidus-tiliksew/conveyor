@@ -2161,6 +2161,51 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
 		v.apply(t, boundContainerPrepare("op-"+v.runID, "db", changed))
 	})
+	for _, tc := range []struct {
+		name, first, second string
+		conflict            bool
+	}{
+		{"distinct loopback", "http://127.0.0.1:8001", "http://127.0.0.1:8002", false},
+		{"same loopback", "http://127.0.0.1:8001", "http://127.0.0.1:8001", true},
+		{"external origin", "http://192.0.2.1:8001", "http://127.0.0.1:8002", true},
+	} {
+		t.Run("ForeignScope/"+tc.name, func(t *testing.T) {
+			owner := newVerificationFixture(t, x, true)
+			obligation := recoveryFixtureObligation("scoped-"+owner.access.TaskID, "safe_to_replay", "step")
+			obligation.Contract.Permissions = []verification.Permission{{Kind: "network", TargetBinding: "fixture"}}
+			owner.subject = recoveryFixtureRegister(t, &owner, obligation)
+			start := func(v *verificationFixture, target string) {
+				actions := []core.VerificationPermission{{Kind: "network", Binding: "fixture", Target: target}}
+				cmd := recoveryFixtureStart("start", "", v.subject)
+				cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
+				v.runID = v.apply(t, cmd).ID
+			}
+			start(&owner, tc.first)
+			owner.apply(t, boundContainerPrepare("owner-"+owner.runID, "fixture", empty))
+			other := newVerificationFixture(t, x, true)
+			other.subject = recoveryFixtureRegister(t, &other, obligation)
+			start(&other, tc.second)
+			prepare := boundContainerPrepare("other-"+other.runID, "fixture", empty)
+			if tc.conflict {
+				refuseUnchanged(t, &other, prepare, store.ErrVerificationState)
+			} else {
+				other.apply(t, prepare)
+			}
+		})
+	}
+	t.Run("ForeignScope/container different database ports", func(t *testing.T) {
+		owner := newBoundContainerFixture(t, x, "")
+		shared := "bound-" + owner.access.TaskID
+		owner.runID = owner.apply(t, boundContainerStart("first", owner.subject, empty)).ID
+		owner.apply(t, boundContainerPrepare("owner-"+owner.runID, "db", empty))
+		other := newBoundContainerFixture(t, x, shared)
+		cmd := boundContainerStart("first", other.subject, empty)
+		actions := append([]core.VerificationPermission(nil), boundContainerActions...)
+		actions[1].Target = "postgres://127.0.0.1:5433"
+		cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
+		other.runID = other.apply(t, cmd).ID
+		refuseUnchanged(t, &other, boundContainerPrepare("other-"+other.runID, "db", empty), store.ErrVerificationState)
+	})
 	// BC-O5: same-run replay returns the first receipt; an earlier attempt's
 	// key from a later attempt conflicts.
 	for _, policy := range []string{"safe_to_replay", "operator_action_required"} {

@@ -204,6 +204,27 @@ func RequireVerificationPermissions(requested, local []VerificationPermission) (
 	return r, nil
 }
 
+// VerificationHostLocalTarget reports whether a normalized action names a
+// resource on the verifying host, without resolving host names.
+func VerificationHostLocalTarget(kind, target string) bool {
+	switch kind {
+	case "network":
+		u, err := url.Parse(target)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return false
+		}
+		ip := net.ParseIP(u.Hostname())
+		return ip != nil && ip.IsLoopback()
+	case "database":
+		_, ok := loopbackDatabaseTarget(target)
+		return ok
+	case "container_use":
+		return dockerContainerID(target)
+	default:
+		return false
+	}
+}
+
 // VerificationLocalBindingKind reports whether an action kind takes its target
 // from operator-selected local kit_permissions (DEC-175(3)).
 func VerificationLocalBindingKind(kind string) bool {

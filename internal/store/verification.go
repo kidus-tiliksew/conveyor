@@ -163,6 +163,7 @@ type VerificationOperationObservation struct {
 	CapturedAt                              time.Time
 }
 type VerificationOperation struct {
+	TargetResources       []string                             `json:"TargetResources,omitempty"`
 	IdempotencyScope      string                               `json:"IdempotencyScope,omitempty"`
 	IdempotencyValidUntil time.Time                            `json:"IdempotencyValidUntil,omitzero"`
 	Original              core.VerificationBinding             `json:"Original,omitzero"`

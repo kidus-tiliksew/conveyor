@@ -70,6 +70,27 @@ func TestKitPermissionLocalCoverage(t *testing.T) {
 	}
 }
 
+func TestVerificationHostLocalTarget(t *testing.T) {
+	for _, tc := range []struct {
+		kind, target string
+		want         bool
+	}{
+		{"network", "http://127.0.0.2:8080", true},
+		{"network", "http://[::1]:8080", true},
+		{"network", "http://localhost:8080", false},
+		{"network", "https://192.0.2.1:443", false},
+		{"database", "postgres://127.0.0.1:5432", true},
+		{"database", "postgres://localhost:5432", false},
+		{"container_use", testDockerID, true},
+		{"container_use", "docker-id:short", false},
+		{"credential", "handle", false},
+	} {
+		if got := VerificationHostLocalTarget(tc.kind, tc.target); got != tc.want {
+			t.Errorf("%s %s: got %v, want %v", tc.kind, tc.target, got, tc.want)
+		}
+	}
+}
+
 func TestKitPermissionCanonicalOriginsAndHandles(t *testing.T) {
 	for _, target := range []string{"https://*.example.test", "https://user:secret@example.test", "https://example.test/path", "https://example.test?token=value"} {
 		if _, err := NormalizeVerificationPermissions([]VerificationPermission{{Kind: "network", Binding: "api", Target: target}}); err == nil {

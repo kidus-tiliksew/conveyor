@@ -3,11 +3,13 @@ package store
 import (
 	"context"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 // req-verification-kits REQ-3/REQ-7; component-verification-service (DEC-43).
@@ -64,6 +66,7 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 			return err
 		}
 		v.RetryPolicy = contract.RetryPolicy
+		v.TargetResources = verificationTargetResources(attempt.LocalActions, v.Target)
 		// An operation on a bound container belongs to one attempt, decided by
 		// the frozen contract only, never by request fields
 		// (component-verification-service invariant 23).
@@ -337,7 +340,7 @@ func verificationForeignOperationConflicts(ctx context.Context, ops Verification
 			continue
 		}
 		old := verificationDecode[VerificationOperation](row)
-		if old.SubjectKey != v.SubjectKey || old.StepID != v.StepID || old.Target != v.Target {
+		if old.SubjectKey != v.SubjectKey || old.StepID != v.StepID || old.Target != v.Target || !verificationResourcesOverlap(old.TargetResources, v.TargetResources) {
 			continue
 		}
 		class := ErrVerificationState
@@ -347,4 +350,40 @@ func verificationForeignOperationConflicts(ctx context.Context, ops Verification
 		return verificationRefusal(class, VerificationCodeOperationHeldByAnotherTask, "step_id", verificationRemedyForeignOperation, "Subject %s, step %s, target %s is held by task %s and verify order %s with retry policy %s.", v.SubjectKey, v.StepID, v.Target, row.TaskID, old.Original.WorkOrderID, old.RetryPolicy)
 	}
 	return nil
+}
+
+// verificationTargetResources scopes only wholly host-local bindings. Empty
+// means the binding-wide guard must be retained, including for legacy rows.
+func verificationTargetResources(actions []core.VerificationPermission, binding string) []string {
+	var resources, containers []string
+	for _, action := range actions {
+		if action.Binding != binding {
+			continue
+		}
+		if !verification.VerificationHostLocalTarget(action.Kind, action.Target) {
+			return nil
+		}
+		if action.Kind == "container_use" {
+			containers = append(containers, action.Target)
+		} else {
+			resources = append(resources, action.Target)
+		}
+	}
+	if len(containers) != 0 {
+		resources = containers
+	}
+	slices.Sort(resources)
+	return slices.Compact(resources)
+}
+
+func verificationResourcesOverlap(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	for _, resource := range a {
+		if slices.Contains(b, resource) {
+			return true
+		}
+	}
+	return false
 }
