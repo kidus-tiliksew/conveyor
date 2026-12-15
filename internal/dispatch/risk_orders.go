@@ -113,3 +113,20 @@ func (d *Dispatcher) ensureRefreshHeadRiskOrder(ctx context.Context, cfg *config
 	})
 	return err
 }
+
+// cancelEarlierHeadRiskOrders cancels the open risk orders of earlier heads
+// for a refresh head that a proven clean rebase carries without review. The
+// head gets no risk order of its own, in either verification mode: the tier
+// carries and no round would wait for the rating (req-risk-based-review
+// AC-5.9, AC-5.11, AC-8.9).
+func (d *Dispatcher) cancelEarlierHeadRiskOrders(ctx context.Context, cfg *config.Config, task core.Task, observed github.PullRequest) error {
+	request, err := HeadRiskOrderRequest(ctx, d.Store, cfg, task, observed.HeadSHA, observed.BaseSHA, nil)
+	if err != nil || request == nil {
+		return err
+	}
+	request.ReviewCarried = true
+	_, err = taskops.ExecuteWorkOrder(ctx, d.Store, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (store.HeadRiskOrderResult, error) {
+		return d.Store.EnsureHeadRiskOrderCommand(ctx, lease, *request)
+	})
+	return err
+}

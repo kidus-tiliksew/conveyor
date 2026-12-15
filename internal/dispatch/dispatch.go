@@ -55,6 +55,13 @@ type Dispatcher struct {
 	// the workspace App (component-git-delivery invariant 37).
 	PublishPolicyStatus func(context.Context, github.PolicyStatusPublication) (github.PolicyStatusResult, error)
 	ViewPullRequest     func(context.Context, string, string) (github.PullRequest, error)
+	// IsCleanBaseRebase proves that two heads change the same paths, contents,
+	// and file modes relative to a base branch (req-review-gates-evidence
+	// AC-4.4). Nil proves nothing, so every refresh then gets its review.
+	IsCleanBaseRebase func(ctx context.Context, repo, baseBranch, oldHeadSHA, newHeadSHA string) (bool, error)
+	// UpdatePullRequestBranch asks GitHub to merge the base branch into a pull
+	// request's head branch, pinned to the expected head (AC-4.5).
+	UpdatePullRequestBranch func(ctx context.Context, repo string, number int, expectedHeadSHA string) error
 	// ReadCommitChecks reads every check of a commit for the automatic merge
 	// (req-review-gates-evidence AC-1.4). A fixture stubbing the forge gets
 	// NoChecksReportedForTest, so it never calls a real reader.
@@ -108,8 +115,11 @@ type Dispatcher struct {
 	Companions        *companions.Hooks
 	CompanionWebhooks *companions.Deliverer
 	Now               func() time.Time
-	memoryQueue       chan queuedTask
-	durableQueue      bool
+	// branchUpdates remembers the branch updates GitHub accepted, so that a
+	// tight retry does not ask again for the same head (AC-4.5).
+	branchUpdates branchUpdateCooldown
+	memoryQueue   chan queuedTask
+	durableQueue  bool
 	// emailLogf receives the email_send worker's process log lines; nil
 	// selects log.Printf. Tests capture it.
 	emailLogf func(string, ...any)
@@ -208,6 +218,20 @@ func New(st store.Store, cfg *config.Config, agent inprocess.Agent) *Dispatcher 
 			return github.PullRequest{}, err
 		}
 		return github.PullRequestForBranch(forgeCtx, repo, branch)
+	}
+	d.IsCleanBaseRebase = func(ctx context.Context, repo, baseBranch, oldHeadSHA, newHeadSHA string) (bool, error) {
+		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
+		if err != nil {
+			return false, err
+		}
+		return github.IsCleanBaseRebase(forgeCtx, repo, baseBranch, oldHeadSHA, newHeadSHA)
+	}
+	d.UpdatePullRequestBranch = func(ctx context.Context, repo string, number int, expectedHeadSHA string) error {
+		forgeCtx, err := d.workspaceForgeContext(ctx, repo)
+		if err != nil {
+			return err
+		}
+		return github.UpdatePullRequestBranch(forgeCtx, repo, number, expectedHeadSHA)
 	}
 	d.ReadCommitChecks = newCommitChecksReader(d)
 	d.RequestMerge = func(ctx context.Context, repo string, number int) error {
@@ -763,7 +787,20 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 	}
 	if task.NextStage == core.StageVerify {
 		order.HeadSHA = core.VerifyStageHead(task)
-		order.ReviewScope, order.BaselineSHA = task.RefreshReviewScope, task.RefreshBaselineSHA
+		scope := task.RefreshReviewScope
+		if task.ApprovalStale && scope == config.RefreshReviewNone {
+			events, err := d.Store.ListCompactEvents(ctx, task.ID)
+			if err != nil {
+				return err
+			}
+			if !store.CleanRebaseRecorded(task, events) {
+				// A legacy none has no proof, so a review follows. The sealed
+				// context fixes that review's scope, and delta covers every
+				// change since the approved head.
+				scope = config.RefreshReviewDelta
+			}
+		}
+		order.ReviewScope, order.BaselineSHA = store.WorkOrderRefreshScope(scope), task.RefreshBaselineSHA
 		if !task.ApprovalStale {
 			events, err := d.Store.ListCompactEvents(ctx, task.ID)
 			if err != nil {
@@ -1676,8 +1713,10 @@ func (d *Dispatcher) applyReview(ctx context.Context, cfg *config.Config, task c
 		// and an unanswered read has its retry job; none of them is a failure of
 		// the verdict its caller could act on (AC-1.10; DEC-118(2)).
 		// An unpublished policy status leaves the task approved for a later
-		// readiness read (component-submission-merge invariant 65).
-		if err := d.MergeApprovedTaskAutomatically(ctx, current); err != nil && !checkStatusDeferred(err) && !errors.Is(err, store.ErrRiskApprovalsRequired) && !errors.Is(err, ErrPolicyStatusUnpublished) {
+		// readiness read (component-submission-merge invariant 65). A crate
+		// branch update that GitHub accepted leaves readiness pending until the
+		// new head arrives (AC-4.5).
+		if err := d.MergeApprovedTaskAutomatically(ctx, current); err != nil && !checkStatusDeferred(err) && !errors.Is(err, store.ErrRiskApprovalsRequired) && !errors.Is(err, ErrPolicyStatusUnpublished) && !errors.Is(err, ErrMergeReadinessPending) {
 			return err
 		} else if err != nil {
 			log.Printf("[task %s] automatic merge after approval: %v", task.ID, err)

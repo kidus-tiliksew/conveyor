@@ -35,6 +35,11 @@ type HeadRiskOrderRequest struct {
 	MatchedRules []riskpolicy.RuleMatch
 	QueueTimeout time.Duration
 	Now          time.Time
+	// ReviewCarried is true for a head that a proven clean rebase rebinds
+	// without a review round. Open risk orders of other heads are still
+	// cancelled, and the head gets none, because no round would wait for it
+	// (req-risk-based-review AC-8.9).
+	ReviewCarried bool
 }
 
 // Validate refuses a request that names no head subject.
@@ -92,6 +97,9 @@ func PlanHeadRiskOrder(task core.Task, counted []core.RiskRating, orders []core.
 	tier := riskpolicy.Tier("")
 	if setter, ok := core.RiskTierOf(counted); ok {
 		tier = setter.Tier
+	}
+	if request.ReviewCarried {
+		return plan, nil
 	}
 	need := riskpolicy.NeedsRiskOrder(riskpolicy.RiskOrderNeedInput{
 		Mode: task.SetupContract.Risk.Mode, Tier: tier, SubjectKind: riskpolicy.RiskSubjectHead,

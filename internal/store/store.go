@@ -252,8 +252,10 @@ type TaskStore interface {
 	// AdvanceTaskRefreshHead moves a stale approval's refresh target to the
 	// head most recently submitted for review, so the next refresh round
 	// contracts the pushed fix rather than the head recorded when the
-	// approval went stale. Re-advancing to the current refresh
-	// head is an idempotent no-op.
+	// approval went stale. The same write clears a clean-rebase exemption,
+	// which belongs to the recorded head alone (ClearedRefreshExemption;
+	// req-review-gates-evidence AC-4.4). Re-advancing to the current refresh
+	// head with no exemption is an idempotent no-op.
 	AdvanceTaskRefreshHead(ctx context.Context, id, newHeadSHA string) error
 	SkipTaskRefresh(ctx context.Context, id, newHeadSHA, reason string) error
 	UpdateTaskClassification(ctx context.Context, id, class string) error
