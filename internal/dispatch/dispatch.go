@@ -787,7 +787,7 @@ func (d *Dispatcher) createWorkOrder(ctx context.Context, cfg *config.Config, ta
 	}
 	if task.NextStage == core.StageVerify {
 		order.HeadSHA = core.VerifyStageHead(task)
-		order.ReviewScope, order.BaselineSHA = task.RefreshReviewScope, task.RefreshBaselineSHA
+		order.ReviewScope, order.BaselineSHA = store.WorkOrderRefreshScope(task.RefreshReviewScope), task.RefreshBaselineSHA
 		if !task.ApprovalStale {
 			events, err := d.Store.ListCompactEvents(ctx, task.ID)
 			if err != nil {

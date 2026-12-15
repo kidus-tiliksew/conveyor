@@ -435,7 +435,7 @@ func TestCleanRebaseStillVerifies(t *testing.T) {
 		t.Fatalf("task=%+v", task)
 	}
 	verify := f.orders(t, core.StageVerify)
-	if len(verify) != 1 || verify[0].HeadSHA != rebasedHead || verify[0].BaselineSHA != gateHead {
+	if len(verify) != 1 || verify[0].HeadSHA != rebasedHead || verify[0].BaselineSHA != gateHead || verify[0].ReviewScope != "" {
 		t.Fatalf("verify orders=%+v", verify)
 	}
 	if _, ok := f.riskOrderOf(t, rebasedHead); ok || len(f.proofs) != 1 || f.count(t, "approval.stale") != 1 || f.count(t, "review.refresh_skipped") != 0 {

@@ -160,6 +160,17 @@ func ClearedRefreshExemption(scope string) string {
 	return scope
 }
 
+// WorkOrderRefreshScope is the review scope that a work order of a refresh
+// stores for the task's refresh scope. A work order names only a scope of
+// review: delta, full, or empty for none. The exemption itself stays on the
+// task, where verification completion reads it.
+func WorkOrderRefreshScope(scope string) string {
+	if scope == config.RefreshReviewNone {
+		return ""
+	}
+	return scope
+}
+
 type ConflictFixRequest struct {
 	TaskID       string
 	Job          core.Job

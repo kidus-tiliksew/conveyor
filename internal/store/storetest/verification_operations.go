@@ -1250,7 +1250,7 @@ func verifyOrderAtHead(t *testing.T, x Fixture, v verificationFixture, head stri
 		session = fmt.Sprintf("later-verify-%d", attempt)
 	}
 	job := core.Job{ID: fmt.Sprintf("%s-verify-%d", task.ID, attempt), TaskID: task.ID, Stage: core.StageVerify, State: core.JobPending}
-	o := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: task.ID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: head, ReviewScope: task.RefreshReviewScope, BaselineSHA: task.RefreshBaselineSHA, QueueEnteredAt: time.Now().UTC(), QueueDeadline: time.Now().UTC().Add(time.Hour), CreatedAt: time.Now().UTC()}
+	o := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: task.ID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: head, ReviewScope: store.WorkOrderRefreshScope(task.RefreshReviewScope), BaselineSHA: task.RefreshBaselineSHA, QueueEnteredAt: time.Now().UTC(), QueueDeadline: time.Now().UTC().Add(time.Hour), CreatedAt: time.Now().UTC()}
 	_, err = CreateStageWorkOrder(ctx, st, job, o)
 	requireOK(t, err)
 	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("worker"), SessionID: session, ClientToken: session + "-token", Lease: time.Hour, ExecutionTimeout: time.Hour}
