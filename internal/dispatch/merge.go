@@ -426,10 +426,26 @@ func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Conf
 	if err != nil {
 		return false, err
 	}
-	return !riskpolicy.NeedsRiskOrder(riskpolicy.RiskOrderNeedInput{
-		Mode: task.SetupContract.Risk.Mode, Tier: atNew.Tier, SubjectKind: riskpolicy.RiskSubjectHead,
-		ChangedPaths: paths, LatestCompletedHeadPaths: store.LatestCompletedHeadRiskPaths(orders),
-	}), nil
+	return completedHeadRatingCovers(orders, paths), nil
+}
+
+// completedHeadRatingCovers reports whether the task's latest completed head
+// risk order rated every one of paths (req-risk-based-review AC-5.9). It
+// compares the paths itself at every tier: riskpolicy.NeedsRiskOrder answers
+// no at high before it compares any path, because a high tier asks for no
+// order (AC-12.3), and that no is not proof of coverage. A task with no
+// completed head risk order has no coverage.
+func completedHeadRatingCovers(orders []core.RiskOrder, paths []string) bool {
+	covered := store.LatestCompletedHeadRiskPaths(orders)
+	if covered == nil {
+		return false
+	}
+	for _, path := range paths {
+		if !slices.Contains(*covered, path) {
+			return false
+		}
+	}
+	return true
 }
 
 // headPathMinimumProven reports whether the recorded path rating of observed's

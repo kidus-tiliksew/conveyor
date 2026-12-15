@@ -57,6 +57,7 @@ type rebaseCase struct {
 	mediumHumans   int
 	approvedSeats  int
 	ratedPaths     []string
+	unrated        bool
 	crateErr       error
 	declaration    string
 	documentation  string
@@ -125,7 +126,9 @@ func newRebaseFixture(t *testing.T, tc rebaseCase) *rebaseFixture {
 	openPullRequest(t, memory, ctx, id, 7, gateHead)
 	if tc.mode != "" {
 		recordPathRating(t, memory, ctx, id, riskMergeCase{tc.mode, riskpolicy.TierLow, 0})
-		f.rateHead(t, gateHead, tc.ratedPaths)
+		if !tc.unrated {
+			f.rateHead(t, gateHead, tc.ratedPaths)
+		}
 	}
 	settleReviewRound(t, memory, ctx, id, 1, gateHead, tc.approvedSeats)
 
@@ -324,6 +327,12 @@ func TestIneligibleRebaseKeepsRefreshReview(t *testing.T) {
 		}},
 		{name: "tier needs more agent reviews", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: highRule}},
 		{name: "path outside the rated change", setup: rebaseCase{mode: riskpolicy.ModeEnforce, ratedPaths: []string{"docs/readme.md"}}},
+		// High asks for no risk order, and that is not coverage. The minimum is
+		// proven and the reviews suffice, so only the path comparison refuses.
+		{name: "path outside the rated change at high", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: highRule, approvedSeats: 2, ratedPaths: []string{"docs/readme.md"}}},
+		{name: "path outside the rated change at high with verification", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: highRule, approvedSeats: 2, ratedPaths: []string{"docs/readme.md"}, verify: true}},
+		{name: "no completed head rating at high", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: highRule, approvedSeats: 2, unrated: true}},
+		{name: "no completed head rating at high with verification", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: highRule, approvedSeats: 2, unrated: true, verify: true}},
 		// A failed read rates the head high and hides the rules it missed. The
 		// tier requires no person here, the reviews suffice, and every later
 		// read and the comparison succeed, so only the evidence check refuses.
@@ -388,6 +397,12 @@ func TestIneligibleRebaseKeepsRefreshReview(t *testing.T) {
 			evaluation, evalErr := f.d.EvaluatePolicyAtHead(f.ctx, task, rebasedHead, "")
 			if evalErr != nil || evaluation.Met || evaluation.RecordedAgentReviews != 0 || evaluation.Approvals.Status.Recorded != 0 {
 				t.Fatalf("unreviewed head evaluation=%+v err=%v", evaluation, evalErr)
+			}
+			if tc.setup.declaration == highRule && evaluation.Tier != riskpolicy.TierHigh {
+				t.Fatalf("tier=%q, want high kept", evaluation.Tier)
+			}
+			if order, ok := f.riskOrderOf(t, rebasedHead); ok && evaluation.Tier == riskpolicy.TierHigh {
+				t.Fatalf("a high tier got risk order %+v", order)
 			}
 		})
 	}

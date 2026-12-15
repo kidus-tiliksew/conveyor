@@ -58,9 +58,26 @@ func newCleanRebaseService(t *testing.T) *cleanRebaseService {
 	if err := b.CreateTask(f.ctx, task); err != nil {
 		t.Fatal(err)
 	}
-	// The plan's risk agent rated the task high, so no head needs a risk order.
-	if _, _, err := b.RecordRiskRating(f.ctx, core.RiskRating{TaskID: task.ID, Key: core.PathRiskKey(cleanRebaseApproved), Source: core.RiskSourcePathRule, Tier: riskpolicy.TierHigh,
+	// The approved head has its path minimum and a completed risk order that
+	// covers the changed path.
+	if _, _, err := b.RecordRiskRating(f.ctx, core.RiskRating{TaskID: task.ID, Key: core.PathRiskKey(cleanRebaseApproved), Source: core.RiskSourcePathRule, Tier: riskpolicy.TierLow,
 		HeadSHA: cleanRebaseApproved, BaseSHA: "base", DeclarationState: riskpolicy.DeclarationAbsent, Reason: "path rule"}); err != nil {
+		t.Fatal(err)
+	}
+	rating, err := taskops.ExecuteWorkOrder(f.ctx, b, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+		order, _, err := b.CreateRiskOrderCommand(f.ctx, lease, store.RiskOrderCreateRequest{TaskID: task.ID, Subject: core.RiskOrderSubject{HeadSHA: cleanRebaseApproved, BaseSHA: "base"}, ChangedPaths: []string{"app/main.go"}})
+		return order, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	riskClaim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("risk"), SessionID: "risk", ClientToken: "risk-token", Lease: time.Hour, ExecutionTimeout: time.Hour}
+	if _, err = storetest.ClaimWorkOrder(f.ctx, b, rating.ID, riskClaim); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = taskops.ExecuteWorkOrder(f.ctx, b, task.ID, core.WorkOrderCmdSubmitRiskRating, func(lease taskops.TaskLease) (core.RiskRating, error) {
+		return b.CompleteRiskOrderCommand(f.ctx, lease, store.RiskOrderCompleteRequest{WorkOrderID: rating.ID, Claim: core.WorkOrderClaimIdentity{ClaimantID: riskClaim.ClaimantID, SessionID: riskClaim.SessionID}, Tier: riskpolicy.TierLow, Reason: "small change"})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := b.AppendEvent(f.ctx, core.Event{TaskID: task.ID, Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{
@@ -173,7 +190,7 @@ func TestVerifiedCleanRebasePublishesAndMerges(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, order := range orders {
-		if order.Stage != core.StageVerify {
+		if order.Stage != core.StageVerify && order.HeadSHA != cleanRebaseApproved {
 			t.Fatalf("the carried head opened %s order %s", order.Stage, order.ID)
 		}
 	}
