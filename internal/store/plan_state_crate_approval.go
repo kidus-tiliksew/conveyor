@@ -99,6 +99,9 @@ func CratePlanApprovalCommand() taskops.Command {
 // ApproveCratePlanCommand is the memory backend's guarded crate plan
 // approval. Every check precedes the first write.
 func (m *memory) ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, raw CratePlanApprovalRequest) (CratePlanApprovalResult, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return CratePlanApprovalResult{}, err
+	}
 	request, err := PrepareCratePlanApproval(ctx, lease, raw)
 	if err != nil {
 		return CratePlanApprovalResult{}, err
