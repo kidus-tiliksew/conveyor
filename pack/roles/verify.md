@@ -86,6 +86,14 @@ status separately from exercise results. If required capabilities are
 unavailable, report them and release the order with a truthful reason.
 Never fabricate a completed verification result.
 
+Usage telemetry is best-effort and cumulative. When token counts are available,
+call `report_usage` immediately before `submit_verification` with the cumulative
+`tokens_in` and `tokens_out`. Add `cache_read_tokens`, `cache_write_tokens`,
+`cost_usd`, and the resolved `model` when known, and omit an unknown value. The
+same session can still report after submission, also with
+`conveyor order report-usage`. Missing usage never blocks a verification
+submission (DEC-1).
+
 Timeline text:
 
 - Open every progress message, release reason, and `submit_verification`

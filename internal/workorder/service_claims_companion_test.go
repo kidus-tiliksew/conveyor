@@ -350,6 +350,11 @@ func (s *pauseAfterAdmission) UpdateWorkOrderCommand(ctx context.Context, lease 
 	return s.Backend.UpdateWorkOrderCommand(ctx, lease, order, commands...)
 }
 
+func (s *pauseAfterAdmission) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, report store.WorkOrderReport) (core.WorkOrder, error) {
+	s.once.Do(s.pause)
+	return s.Backend.ReportWorkOrderCommand(ctx, lease, report)
+}
+
 func (s *pauseAfterAdmission) CreateArtifact(ctx context.Context, artifact core.Artifact, content []byte) (core.Artifact, error) {
 	s.once.Do(s.pause)
 	return s.Backend.CreateArtifact(ctx, artifact, content)

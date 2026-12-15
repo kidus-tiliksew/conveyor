@@ -350,6 +350,9 @@ Usage telemetry is best-effort and cumulative. When current token counts are
 available, call ` + "`report_usage`" + ` at natural checkpoints during a long
 review and immediately before ` + "`submit_review_verdict`" + `, using the
 cumulative ` + "`tokens_in`" + ` and ` + "`tokens_out`" + ` for this work order.
+Add ` + "`cache_read_tokens`, `cache_write_tokens`, `cost_usd`" + `, and the resolved
+` + "`model`" + ` when known, and omit an unknown value. The same session can still
+report after the verdict, also with ` + "`conveyor order report-usage`" + `.
 If those counts are unavailable, continue normally: missing usage must never
 block a review verdict (DEC-1).`
 }

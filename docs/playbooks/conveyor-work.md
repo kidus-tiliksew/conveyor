@@ -219,8 +219,19 @@ terminal lifecycle tool: `submit_plan`, `conveyor submit` or
 
 - Each report replaces the order's previous figures, so send running totals,
   not increments.
-- Report tokens only. Omit `cost_usd`: the server ignores it, and an unknown
-  cost is never recorded as zero (req-usage-telemetry AC-2.1).
+- Each report needs both `tokens_in` and `tokens_out`.
+- Also report `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and the
+  resolved `model` when the harness exposes them. Omit one of these optional
+  values when you do not know it, because the server keeps the stored value.
+  Never send an unknown cost as zero (req-usage-telemetry AC-2.1, AC-2.4).
+- The resolved `model` is telemetry. It does not change the model that the
+  claim named.
+- A harness can show its final counts after the submission. The session that
+  claimed the order can still report while the order is submitted or
+  completed. Call `report_usage`, or run
+  `conveyor order report-usage <order-id> --session-id <session-id>
+  --tokens-in <count> --tokens-out <count>`. Its optional flags are
+  `--cache-read`, `--cache-write`, `--cost-usd`, `--model`, and `--json`.
 - Leave `source` unset or `self_reported`; the server refuses the retired
   `worker_fallback` value.
 - A session without figures skips the call and invents none.

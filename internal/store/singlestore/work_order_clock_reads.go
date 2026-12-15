@@ -81,6 +81,7 @@ func orderLifecycleWrite(ctx context.Context, tx *sql.Tx, o core.WorkOrder) erro
 	for _, key := range []string{"id", "task_id", "job_id", "created_at", "served_requirement_snapshot", "governance_snapshot_digest"} {
 		delete(values, key)
 	}
+	dropUsageColumns(values)
 	_, err := writeRow(ctx, tx, rowWrite{table: "work_orders", operation: "UPDATE", values: values, where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": o.ID}})
 	return err
 }

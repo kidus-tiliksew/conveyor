@@ -398,21 +398,25 @@ func NewWorkOrderAttemptID() string {
 
 // Job is one execution of one pipeline stage.
 type Job struct {
-	ID          string    `json:"id"`
-	TaskID      string    `json:"task_id"`
-	Stage       Stage     `json:"stage"`
-	Harness     string    `json:"harness"`
-	ModelTier   string    `json:"model_tier"`
-	AuthMode    string    `json:"auth_mode,omitempty"`
-	Runner      string    `json:"runner"`
-	PackVersion string    `json:"pack_version,omitempty"`
-	Confinement string    `json:"confinement"`
-	CostUSD     *float64  `json:"cost_usd,omitempty"`
-	TokensIn    int64     `json:"tokens_in"`
-	TokensOut   int64     `json:"tokens_out"`
-	State       JobState  `json:"state"`
-	StartedAt   time.Time `json:"started_at"`
-	EndedAt     time.Time `json:"ended_at,omitempty"`
+	ID          string   `json:"id"`
+	TaskID      string   `json:"task_id"`
+	Stage       Stage    `json:"stage"`
+	Harness     string   `json:"harness"`
+	ModelTier   string   `json:"model_tier"`
+	AuthMode    string   `json:"auth_mode,omitempty"`
+	Runner      string   `json:"runner"`
+	PackVersion string   `json:"pack_version,omitempty"`
+	Confinement string   `json:"confinement"`
+	CostUSD     *float64 `json:"cost_usd,omitempty"`
+	TokensIn    int64    `json:"tokens_in"`
+	TokensOut   int64    `json:"tokens_out"`
+	// CacheReadTokens and CacheWriteTokens are the self-reported cumulative
+	// prompt-cache counts (req-usage-telemetry AC-2.4).
+	CacheReadTokens  int64     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64     `json:"cache_write_tokens,omitempty"`
+	State            JobState  `json:"state"`
+	StartedAt        time.Time `json:"started_at"`
+	EndedAt          time.Time `json:"ended_at,omitempty"`
 }
 
 // MarshalJSON makes the wire contract honor ended_at's optionality. The
@@ -806,14 +810,28 @@ type WorkOrder struct {
 	CostUSD                          float64              `json:"cost_usd,omitempty"`
 	TokensIn                         int64                `json:"tokens_in"`
 	TokensOut                        int64                `json:"tokens_out"`
-	UsageReported                    bool                 `json:"usage_reported"`
-	SelfReported                     bool                 `json:"self_reported"`
-	RateLimit                        *RateLimitStatus     `json:"rate_limit,omitempty"`
-	RateLimitObservedAt              time.Time            `json:"rate_limit_observed_at,omitempty"`
-	LastAgentActivityAt              time.Time            `json:"last_agent_activity_at,omitempty"`
-	LastAgentActivityLabel           string               `json:"last_agent_activity_label,omitempty"`
-	CreatedAt                        time.Time            `json:"created_at"`
-	UpdatedAt                        time.Time            `json:"updated_at"`
+	// CostReported tells a reported zero cost from an unknown one, because
+	// CostUSD is a plain number whose zero is also its unset value. A nonzero
+	// CostUSD is known without it: historical rows predate the marker
+	// (req-usage-telemetry AC-2.1, AC-2.4). Read cost through KnownCostUSD.
+	CostReported bool `json:"cost_reported,omitempty"`
+	// CacheReadTokens and CacheWriteTokens are the self-reported cumulative
+	// prompt-cache counts (req-usage-telemetry AC-2.4).
+	CacheReadTokens  int64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64 `json:"cache_write_tokens,omitempty"`
+	// ResolvedModel is the model a usage report names. It is telemetry only:
+	// Model stays the claim's model, which review-seat distinctness and model
+	// enforcement read (req-usage-telemetry AC-2.4;
+	// req-review-gates-evidence AC-2.10).
+	ResolvedModel          string           `json:"resolved_model,omitempty"`
+	UsageReported          bool             `json:"usage_reported"`
+	SelfReported           bool             `json:"self_reported"`
+	RateLimit              *RateLimitStatus `json:"rate_limit,omitempty"`
+	RateLimitObservedAt    time.Time        `json:"rate_limit_observed_at,omitempty"`
+	LastAgentActivityAt    time.Time        `json:"last_agent_activity_at,omitempty"`
+	LastAgentActivityLabel string           `json:"last_agent_activity_label,omitempty"`
+	CreatedAt              time.Time        `json:"created_at"`
+	UpdatedAt              time.Time        `json:"updated_at"`
 	// ServedRequirementSnapshot is the citation authority rendered for this
 	// review order. A non-nil empty slice means the task had no served
 	// requirements; nil is reserved for pre-snapshot compatibility handling.
@@ -850,7 +868,8 @@ func (w *WorkOrder) ClearExecutionPins() {
 
 // MarshalJSON keeps the three work-order clocks distinct on the wire and
 // omits clocks that have not started. A queued order must not look as though
-// execution or a claim lease has begun.
+// execution or a claim lease has begun. It writes cost_usd exactly when a cost
+// is known, a reported zero included (req-usage-telemetry AC-2.1).
 func (w WorkOrder) MarshalJSON() ([]byte, error) {
 	type workOrderAlias WorkOrder
 	wired := struct {
@@ -863,7 +882,8 @@ func (w WorkOrder) MarshalJSON() ([]byte, error) {
 		NextRetryAt         *time.Time `json:"next_retry_at,omitempty"`
 		RateLimitObservedAt *time.Time `json:"rate_limit_observed_at,omitempty"`
 		LastAgentActivityAt *time.Time `json:"last_agent_activity_at,omitempty"`
-	}{workOrderAlias: workOrderAlias(w)}
+		CostUSD             *float64   `json:"cost_usd,omitempty"`
+	}{workOrderAlias: workOrderAlias(w), CostUSD: w.KnownCostUSD()}
 	if !w.LeaseExpiresAt.IsZero() {
 		wired.LeaseExpiresAt = &w.LeaseExpiresAt
 	}
@@ -891,13 +911,13 @@ func (w WorkOrder) MarshalJSON() ([]byte, error) {
 	return json.Marshal(wired)
 }
 
-// HistoricalCostUSD returns the order's retained historical reported cost for
-// its job, or nil when the order carries none. Usage reports no longer carry
-// cost, so a zero order cost is absent rather than measured: the wire omits it
-// and a completed job never gains an invented zero (req-usage-telemetry
-// AC-2.1; DEC-1).
-func (w WorkOrder) HistoricalCostUSD() *float64 {
-	if w.CostUSD == 0 {
+// KnownCostUSD returns the order's cost, or nil when none is known. A
+// reported cost is known even at zero; without a report only a retained
+// nonzero historical value is. An unknown cost is therefore omitted from the
+// wire and never completes a job with an invented zero (req-usage-telemetry
+// AC-2.1, AC-2.4; DEC-1).
+func (w WorkOrder) KnownCostUSD() *float64 {
+	if !w.CostReported && w.CostUSD == 0 {
 		return nil
 	}
 	cost := w.CostUSD

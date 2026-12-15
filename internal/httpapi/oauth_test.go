@@ -1922,6 +1922,7 @@ func TestOAuthAccessTokenIsRefusedOnEveryNonMCPRoute(t *testing.T) {
 		{http.MethodGet, "/v1/work-orders"},
 		{http.MethodPost, "/v1/work-orders/wo-1/submit-for-review"},
 		{http.MethodPost, "/v1/work-orders/wo-1/context-refresh"},
+		{http.MethodPost, "/v1/work-orders/wo-1/usage"},
 		{http.MethodGet, "/v1/work-orders/wo-1/pull-request-template"},
 		{http.MethodPost, "/v1/work-orders/wo-1/verification/attempts"},
 		{http.MethodPost, "/v1/sign-in/password"},

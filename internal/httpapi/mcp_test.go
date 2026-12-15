@@ -481,10 +481,10 @@ func TestMCPUsageSurfacesForImplementationAndReviewOrders(t *testing.T) {
 	}
 }
 
-// report_usage is token telemetry only: the schema neither lists nor requires
-// cost, and a legacy cost_usd argument is accepted and ignored, including a
-// negative or malformed value (req-usage-telemetry REQ-2, AC-2.1; DEC-1).
-func TestMCPUsageSchemaOmitsCost(t *testing.T) {
+// report_usage lists its optional usage fields and requires only the token
+// totals, so an unknown cost is omitted rather than sent as zero
+// (req-usage-telemetry REQ-2, AC-2.1, AC-2.4; DEC-1).
+func TestMCPUsageSchemaListsOptionalTelemetry(t *testing.T) {
 	t.Parallel()
 	for _, tool := range mcpTools() {
 		if tool["name"] != "report_usage" {
@@ -492,81 +492,17 @@ func TestMCPUsageSchemaOmitsCost(t *testing.T) {
 		}
 		schema := tool["inputSchema"].(map[string]any)
 		properties := schema["properties"].(map[string]any)
-		if _, ok := properties["cost_usd"]; ok {
-			t.Fatalf("report_usage still lists cost_usd: %+v", properties)
+		for _, name := range []string{"cache_read_tokens", "cache_write_tokens", "cost_usd", "model"} {
+			if _, ok := properties[name]; !ok {
+				t.Errorf("report_usage does not list %s: %+v", name, properties)
+			}
 		}
 		if required := schema["required"]; !slices.Equal(required.([]string), []string{"work_order_id", "session_id", "tokens_in", "tokens_out"}) {
 			t.Fatalf("report_usage required = %v", required)
 		}
-		if description, _ := tool["description"].(string); strings.Contains(strings.ToLower(description), "cost") {
-			t.Fatalf("report_usage description still asks for cost: %s", description)
-		}
 		return
 	}
 	t.Fatal("report_usage tool not found")
-}
-
-func TestMCPUsageAcceptsAndIgnoresLegacyCost(t *testing.T) {
-	t.Parallel()
-	for name, cost := range map[string]any{"positive": 1.5, "negative": -2.0, "malformed": "free"} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor()), "demo")
-			st := store.NewMemory()
-			task := core.Task{ID: "legacy-cost-" + name, Workspace: "demo", State: core.TaskRunning, CreatedAt: time.Now()}
-			job := core.Job{ID: task.ID + "-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
-			if err := st.CreateTask(ctx, task); err != nil {
-				t.Fatal(err)
-			}
-			if err := st.CreateJob(ctx, job); err != nil {
-				t.Fatal(err)
-			}
-			if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{SessionID: "session", ClientToken: "secret", ClaimantID: core.TaskRunClaimantID("owner"), Lease: time.Minute}); err != nil {
-				t.Fatal(err)
-			}
-			server := NewServer(st)
-			server.Workspace = "demo"
-			server.WorkOrders = &workorder.Service{Store: st}
-			request := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-			request = request.WithContext(withCredentialActor(request.Context(), core.AuthenticatedCredential{ID: "owner-token", OwnerUserID: "owner", Kind: core.CredentialUser}))
-			result, err := server.callMCPTool(request, "report_usage", map[string]any{
-				"workspace_id": "demo", "work_order_id": job.ID, "session_id": "session",
-				"tokens_in": 70.0, "tokens_out": 11.0, "cost_usd": cost,
-			})
-			if err != nil {
-				t.Fatalf("legacy cost_usd rejected: %v", err)
-			}
-			if reported := result.(core.WorkOrder); reported.CostUSD != 0 || reported.TokensIn != 70 || reported.TokensOut != 11 || !reported.UsageReported {
-				t.Fatalf("reported=%+v", reported)
-			}
-			stored, err := st.GetWorkOrder(ctx, job.ID)
-			if err != nil || stored.CostUSD != 0 {
-				t.Fatalf("stored order cost=%v err=%v", stored.CostUSD, err)
-			}
-			storedJob, ok, err := st.GetLatestJob(ctx, task.ID)
-			if err != nil || !ok || storedJob.CostUSD != nil || storedJob.TokensIn != 70 {
-				t.Fatalf("stored job=%+v ok=%v err=%v", storedJob, ok, err)
-			}
-			events, err := st.ListEvents(ctx, task.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, event := range events {
-				if event.Kind == "work_order.usage_reported" && strings.Contains(string(event.Payload), "cost_usd") {
-					t.Fatalf("usage event carries cost: %s", event.Payload)
-				}
-			}
-			if _, err = server.callMCPTool(request, "report_usage", map[string]any{
-				"workspace_id": "demo", "work_order_id": job.ID, "session_id": "session",
-				"tokens_in": -1.0, "tokens_out": 11.0, "cost_usd": cost,
-			}); err == nil || !strings.Contains(err.Error(), "negative") {
-				t.Fatalf("negative tokens error=%v", err)
-			}
-		})
-	}
 }
 
 func TestMCPUsageToolDescribesBestEffortObservationalPosture(t *testing.T) {

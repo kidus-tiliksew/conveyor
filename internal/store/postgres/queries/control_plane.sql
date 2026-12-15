@@ -442,6 +442,9 @@ WHERE id = sqlc.arg(id)
 RETURNING *;
 
 -- name: InsertJob :one
+-- The column and RETURNING lists stay at the baseline job columns, because
+-- migration fixtures insert jobs into older schemas. insertJob writes newer
+-- columns beside this insert.
 INSERT INTO jobs (
     id, task_id, stage, harness, model_tier, auth_mode, runner,
     pack_version, confinement_tier, cost_usd, tokens_in,
@@ -451,7 +454,7 @@ INSERT INTO jobs (
     $8, $9, $10, $11,
     $12, $13, $14, $15
 )
-RETURNING *;
+RETURNING id, task_id, stage, harness, model_tier, runner, pack_version, confinement_tier, cost_usd, tokens_in, tokens_out, state, started_at, ended_at, updated_at, auth_mode;
 
 -- name: UpdateJob :one
 UPDATE jobs
@@ -468,6 +471,8 @@ SET stage = $2,
     state = $12,
     started_at = $13,
     ended_at = $14,
+    cache_read_tokens = $16,
+    cache_write_tokens = $17,
     updated_at = now()
 WHERE jobs.id = $1
   AND EXISTS (

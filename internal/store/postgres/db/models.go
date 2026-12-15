@@ -115,22 +115,24 @@ type Intervention struct {
 }
 
 type Job struct {
-	ID              string             `json:"id"`
-	TaskID          string             `json:"task_id"`
-	Stage           string             `json:"stage"`
-	Harness         string             `json:"harness"`
-	ModelTier       string             `json:"model_tier"`
-	Runner          string             `json:"runner"`
-	PackVersion     string             `json:"pack_version"`
-	ConfinementTier string             `json:"confinement_tier"`
-	CostUsd         pgtype.Float8      `json:"cost_usd"`
-	TokensIn        int64              `json:"tokens_in"`
-	TokensOut       int64              `json:"tokens_out"`
-	State           string             `json:"state"`
-	StartedAt       pgtype.Timestamptz `json:"started_at"`
-	EndedAt         pgtype.Timestamptz `json:"ended_at"`
-	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
-	AuthMode        string             `json:"auth_mode"`
+	ID               string             `json:"id"`
+	TaskID           string             `json:"task_id"`
+	Stage            string             `json:"stage"`
+	Harness          string             `json:"harness"`
+	ModelTier        string             `json:"model_tier"`
+	Runner           string             `json:"runner"`
+	PackVersion      string             `json:"pack_version"`
+	ConfinementTier  string             `json:"confinement_tier"`
+	CostUsd          pgtype.Float8      `json:"cost_usd"`
+	TokensIn         int64              `json:"tokens_in"`
+	TokensOut        int64              `json:"tokens_out"`
+	State            string             `json:"state"`
+	StartedAt        pgtype.Timestamptz `json:"started_at"`
+	EndedAt          pgtype.Timestamptz `json:"ended_at"`
+	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	AuthMode         string             `json:"auth_mode"`
+	CacheReadTokens  int64              `json:"cache_read_tokens"`
+	CacheWriteTokens int64              `json:"cache_write_tokens"`
 }
 
 type Link struct {
@@ -447,6 +449,10 @@ type WorkOrder struct {
 	QueueBlockedAt            pgtype.Timestamptz `json:"queue_blocked_at"`
 	ServedRequirementSnapshot []byte             `json:"served_requirement_snapshot"`
 	GovernanceSnapshot        []byte             `json:"governance_snapshot"`
+	CostReported              bool               `json:"cost_reported"`
+	CacheReadTokens           int64              `json:"cache_read_tokens"`
+	CacheWriteTokens          int64              `json:"cache_write_tokens"`
+	ResolvedModel             string             `json:"resolved_model"`
 }
 
 type WorkOrderRecovery struct {

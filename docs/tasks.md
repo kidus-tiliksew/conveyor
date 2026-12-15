@@ -712,11 +712,13 @@ in-process stages persist their full model transcript content-addressed. The
 control plane captures no harness output of its own (DEC-98).
 Redaction counts are recorded alongside.
 
-Agents self-report cumulative token usage through `report_usage`. Usage is
-observational telemetry only: it never gates claims, progress, or
-submissions, and a reported zero is distinguishable from a session that
-never reported. Conveyor collects no cost; a legacy `cost_usd` argument is
-accepted and ignored. In-process stages record exact token counts.
+Agents self-report cumulative token usage through `report_usage`,
+`POST /v1/work-orders/{id}/usage`, or `conveyor order report-usage`. A report
+can also carry prompt-cache counts, a cost, and the model the harness
+resolved. Usage is observational telemetry only: it never gates claims,
+progress, or submissions, and a reported zero is distinguishable from a
+session that never reported. Conveyor stores a cost only when a report carries one, and
+shows an unknown cost as absent. In-process stages record exact token counts.
 The task timeline rolls all of it up per attempt and per task.
 
 The substrate under all of this is the append-only event ledger, on the

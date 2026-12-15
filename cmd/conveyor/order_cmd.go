@@ -22,8 +22,8 @@ import (
 // recover_work; the CLI grants nothing and passes refusals through unchanged.
 
 func orderCmd() *cobra.Command {
-	cmd := &cobra.Command{Use: "order", Short: "List, recover, redispatch, or retire work orders"}
-	cmd.AddCommand(orderListCmd(), orderRecoverCmd(), orderRedispatchCmd(), orderRetireCmd())
+	cmd := &cobra.Command{Use: "order", Short: "List, recover, redispatch, or retire work orders, or report usage"}
+	cmd.AddCommand(orderListCmd(), orderRecoverCmd(), orderRedispatchCmd(), orderRetireCmd(), orderReportUsageCmd())
 	return cmd
 }
 

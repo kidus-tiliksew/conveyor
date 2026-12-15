@@ -56,8 +56,11 @@ remaining lease. Do not edit files, commit, or push. Do not record a gate or
 proposal decision (DEC-84).
 
 Usage telemetry is best-effort and cumulative. When token counts are
-available, call `report_usage` immediately before `submit_risk_rating`. Missing
-usage never blocks a rating (DEC-1).
+available, call `report_usage` immediately before `submit_risk_rating` with the
+cumulative `tokens_in` and `tokens_out`. Add `cache_read_tokens`,
+`cache_write_tokens`, `cost_usd`, and the resolved `model` when known, and omit
+an unknown value. The same session can still report after the rating, also with
+`conveyor order report-usage`. Missing usage never blocks a rating (DEC-1).
 
 Timeline text:
 

@@ -31,7 +31,7 @@ func TestProductionLifecycleWritersEnterTaskOps(t *testing.T) {
 		"CancelTaskCommand": true, "AcceptReviewDecisionCommand": true, "ChangeTaskPolicyCommand": true,
 		"CreateWorkOrderCommand": true, "CreateStageWorkOrderCommand": true, "CreateReviewRoundCommand": true,
 		"RetryReviewRoundCommand": true, "RecoverInterruptedReviewRoundCommand": true,
-		"ClaimWorkOrderCommand": true, "RedispatchWorkOrderCommand": true, "RecoverWorkOrderCommand": true, "UpdateWorkOrderCommand": true,
+		"ClaimWorkOrderCommand": true, "RedispatchWorkOrderCommand": true, "RecoverWorkOrderCommand": true, "UpdateWorkOrderCommand": true, "ReportWorkOrderCommand": true,
 		"RenewWorkerClaimCommand": true, "ReleaseWorkerClaimCommand": true,
 		"SetTaskAssigneeCommand": true, "ApproveCratePlanCommand": true,
 	}

@@ -7,12 +7,13 @@ execution setups (DEC-104; DEC-97).
 
 ## External work-order usage is self-reported
 
-Operator-owned MCP agents report cumulative token usage through
-`report_usage`. Conveyor persists it with `self_reported: true` as
+Operator-owned agents report cumulative token usage, and optional cache counts,
+cost, and resolved model, through `report_usage`, the REST usage route, or
+`conveyor order report-usage`. Conveyor persists it with `self_reported: true` as
 observational audit data; it does not gate claims, progress updates, or
 submissions from those values. Wall-clock timeouts remain enforced
-independently. Conveyor collects no cost and cannot independently verify an
-external provider's token counts.
+independently. Conveyor cannot independently verify an external provider's token
+counts or a reported cost.
 
 In-process stages record exact input/output/cached token counts returned by the
 Responses API. Their transcripts pass through the normal redaction path.

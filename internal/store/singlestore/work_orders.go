@@ -30,7 +30,7 @@ queue_entered_at, queue_deadline, queue_blocked_at, execution_started_at, execut
 last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_message, last_failure_detail, last_failure_exit_status, last_failure_at,
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
-redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, usage_reported, self_reported,
+redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, cost_reported, cache_read_tokens, cache_write_tokens, resolved_model, usage_reported, self_reported,
 rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats,
 companion_id, owner_user_id, agent_handle`
 
@@ -73,6 +73,8 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 	// The claim attribution is NULL for every claim by a person and for every
 	// row written before it existed (component-companions).
 	var companionID, ownerUserID, agentHandle sql.NullString
+	// resolved_model is NULL until a usage report names a model.
+	var resolvedModel sql.NullString
 	var lease, queueEntered, queueDeadline, queueBlockedAt, executionStarted, executionDeadline, lastFailureAt, nextRetryAt, recoveryWindow, nextAutomaticRecovery, baseConflictChecked, rateLimitObservedAt sql.NullTime
 	err := row.Scan(&order.ID, &order.TaskID, &order.JobID, &stage, &state, &order.ClaimantID,
 		&order.SessionID, &order.AttemptID, &order.ClientTokenHash, &order.Agent, &order.Model, &order.WorkerID, &lease,
@@ -83,9 +85,10 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 		&order.AutomaticRetryCount, &nextRetryAt, &order.RetrySuppressed, &order.RetrySuppressionReason,
 		&order.AutomaticRecoveryCount, &recoveryWindow, &nextAutomaticRecovery, &baseConflictChecked,
 		&order.RedispatchCount, &order.OperatorDirection, &checkpoint, &order.Progress, &order.CostUSD, &order.TokensIn,
-		&order.TokensOut, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
+		&order.TokensOut, &order.CostReported, &order.CacheReadTokens, &order.CacheWriteTokens, &resolvedModel, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
 		&order.DeclaredReviewSeats, &companionID, &ownerUserID, &agentHandle)
 	order.CompanionID, order.OwnerUserID, order.AgentHandle = companionID.String, ownerUserID.String, agentHandle.String
+	order.ResolvedModel = resolvedModel.String
 
 	order.Stage, order.State = core.Stage(stage), core.WorkOrderState(state)
 	if len(checkpoint) > 0 && string(checkpoint) != "{}" {
@@ -245,9 +248,14 @@ func orderValues(o core.WorkOrder) map[string]any {
 		"redispatch_count":                     o.RedispatchCount,
 		"operator_direction":                   o.OperatorDirection,
 		"checkpoint":                           checkpointJSON(o.Checkpoint),
+		"progress":                             o.Progress,
 		"cost_usd":                             o.CostUSD,
 		"tokens_in":                            o.TokensIn,
 		"tokens_out":                           o.TokensOut,
+		"cost_reported":                        o.CostReported,
+		"cache_read_tokens":                    o.CacheReadTokens,
+		"cache_write_tokens":                   o.CacheWriteTokens,
+		"resolved_model":                       nullableText(o.ResolvedModel),
 		"usage_reported":                       o.UsageReported,
 		"self_reported":                        o.SelfReported,
 		"rate_limit":                           rateLimitJSON(o.RateLimit),
@@ -278,6 +286,10 @@ func orderWrite(ctx context.Context, tx *sql.Tx, o core.WorkOrder) error {
 	delete(values, "task_id")
 	delete(values, "job_id")
 	delete(values, "created_at")
+	// Every caller is a lifecycle transition of an order it read before this
+	// write, so none of them writes reported usage. A recovery clears progress,
+	// so that column stays.
+	dropUsageColumns(values)
 	if digest == "" {
 		delete(values, "governance_snapshot_digest")
 	}
@@ -663,8 +675,14 @@ func (s *Store) insertOrderTx(ctx context.Context, tx *sql.Tx, o core.WorkOrder,
 	}
 	values := orderValues(o)
 	values["workspace_id"] = documentWorkspace(ctx)
+	usage := takeUsageTelemetry(values, "cost_reported", "cache_read_tokens", "cache_write_tokens", "resolved_model")
 	if _, err := writeRow(ctx, tx, rowWrite{table: "work_orders", operation: "INSERT", values: values}); err != nil {
 		return err
+	}
+	if o.CostReported || o.CacheReadTokens != 0 || o.CacheWriteTokens != 0 || o.ResolvedModel != "" {
+		if _, err := writeRow(ctx, tx, rowWrite{table: "work_orders", operation: "UPDATE", values: usage, where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": o.ID}}); err != nil {
+			return err
+		}
 	}
 	o.Claimable = o.ClaimableAt(time.Now().UTC())
 	return taskEvent(ctx, tx, core.Event{TaskID: o.TaskID, JobID: o.JobID, Kind: "work_order.created", Payload: store.WorkOrderEventPayload(o)})
@@ -1058,6 +1076,76 @@ func (s *Store) UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 	return lifecycleErr
 }
 
+// reportedUsageColumns hold the usage that a session reports on its order.
+// Only a report or a metadata update writes them.
+var reportedUsageColumns = []string{"tokens_in", "tokens_out", "cost_usd", "cost_reported", "cache_read_tokens", "cache_write_tokens", "resolved_model", "usage_reported", "self_reported", "rate_limit", "rate_limit_observed_at"}
+
+// dropUsageColumns keeps a lifecycle write from naming a usage column.
+func dropUsageColumns(values map[string]any) {
+	for _, column := range reportedUsageColumns {
+		delete(values, column)
+	}
+}
+
+// lockedOrderRow locks the order row and then reads the order, so the read
+// returns the latest committed row. The task lock alone does not promise that
+// (component-persistence invariants 7 and 8).
+func lockedOrderRow(ctx context.Context, tx *sql.Tx, id string) (core.WorkOrder, error) {
+	var locked string
+	if err := documentRow(ctx, tx, `SELECT id FROM work_orders WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), id).Scan(&locked); err != nil {
+		return core.WorkOrder{}, notFound(err, "work order %s", id)
+	}
+	return getOrderRow(ctx, tx, id)
+}
+
+// ReportWorkOrderCommand locks the order row before it reads the order, and
+// the job row before it reads the job, so the report changes only its own
+// fields of the current rows. The task lock alone does not show a
+// predecessor's rows, because a commit across partitions can release it first,
+// but a row's own lock does (component-persistence invariants 5, 7, and 8).
+func (s *Store) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, report store.WorkOrderReport) (core.WorkOrder, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ReportWorkOrderCommand")
+	var updated core.WorkOrder
+	var lifecycleErr error
+	var taskID string
+	if err := documentRow(ctx, s.db, `SELECT task_id FROM work_orders WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), report.WorkOrderID).Scan(&taskID); err != nil {
+		return core.WorkOrder{}, notFound(err, "work order %s", report.WorkOrderID)
+	}
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		current, err := lockedOrderRow(ctx, tx, report.WorkOrderID)
+		if err != nil {
+			return err
+		}
+		if err = report.Refusal(ctx, current); err != nil {
+			return err
+		}
+		updated = report.ApplyOrder(current)
+		if lifecycleErr, err = s.updateWorkOrderCommandTx(ctx, tx, current, lease, updated); err != nil || lifecycleErr != nil {
+			return err
+		}
+		if report.Usage != nil {
+			job, err := scanJob(documentRow(ctx, tx, `SELECT `+jobColumns+` FROM jobs WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), updated.JobID))
+			if err != nil {
+				return notFound(err, "job %s", updated.JobID)
+			}
+			job = report.ApplyJob(job)
+			values := jobValues(job)
+			values["updated_at"] = time.Now().UTC()
+			if _, err = writeRow(ctx, tx, rowWrite{table: "jobs", operation: "UPDATE", values: values, where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": job.ID}}); err != nil {
+				return err
+			}
+			if err = taskEvent(ctx, tx, core.Event{TaskID: job.TaskID, JobID: job.ID, Kind: "job.updated", Payload: core.JSONPayload(job)}); err != nil {
+				return err
+			}
+		}
+		return taskEvent(ctx, tx, report.OrderEvent(updated))
+	})
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	return updated, lifecycleErr
+}
+
 // SubmitImplementationCommand records the submitted implement order and
 // completes the job named by the order in one task transaction. A refused
 // order update, missing job, or non-running job rolls back every write
@@ -1226,14 +1314,26 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx *sql.Tx, cur
 				return err
 			}
 		}
+		order = store.KeepReportedFields(command, order, current)
 		values := orderValues(order)
-		allowed := map[string]bool{"state": true, "claimant_id": true, "session_id": true, "attempt_id": true, "client_token_hash": true, "agent": true, "model": true, "lease_expires_at": true, "model_enforcement": true, "queue_entered_at": true, "queue_deadline": true, "execution_started_at": true, "execution_deadline": true, "last_attempt_id": true, "last_attempt_outcome": true, "last_failure_category": true, "last_failure_message": true, "last_failure_detail": true, "last_failure_exit_status": true, "last_failure_at": true, "automatic_retry_count": true, "next_retry_at": true, "retry_suppressed": true, "retry_suppression_reason": true, "redispatch_count": true, "progress": true, "cost_usd": true, "tokens_in": true, "tokens_out": true, "usage_reported": true, "self_reported": true, "operator_direction": true, "rate_limit": true, "rate_limit_observed_at": true, "updated_at": true}
+		allowed := map[string]bool{"state": true, "claimant_id": true, "session_id": true, "attempt_id": true, "client_token_hash": true, "agent": true, "model": true, "lease_expires_at": true, "model_enforcement": true, "queue_entered_at": true, "queue_deadline": true, "execution_started_at": true, "execution_deadline": true, "last_attempt_id": true, "last_attempt_outcome": true, "last_failure_category": true, "last_failure_message": true, "last_failure_detail": true, "last_failure_exit_status": true, "last_failure_at": true, "automatic_retry_count": true, "next_retry_at": true, "retry_suppressed": true, "retry_suppression_reason": true, "redispatch_count": true, "progress": true, "cost_usd": true, "tokens_in": true, "tokens_out": true, "cost_reported": true, "cache_read_tokens": true, "cache_write_tokens": true, "resolved_model": true, "usage_reported": true, "self_reported": true, "operator_direction": true, "rate_limit": true, "rate_limit_observed_at": true, "updated_at": true}
 		for key := range values {
 			if !allowed[key] {
 				delete(values, key)
 			}
 		}
+		if command != taskops.WorkOrderMetadataCommand {
+			// current is not read under the row lock, so it can predate a
+			// report that has just committed. A transition therefore leaves
+			// the reported columns out of its update
+			// (component-persistence invariant 8).
+			dropUsageColumns(values)
+			delete(values, "progress")
+		}
 		values["updated_at"] = now
+		if store.KeepsWorkOrderUpdatedAt(command, current.State) {
+			delete(values, "updated_at")
+		}
 		if _, err = writeRow(ctx, tx, rowWrite{table: "work_orders", operation: "UPDATE", values: values, where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": current.ID}}); err != nil {
 			return err
 		}

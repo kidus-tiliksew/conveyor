@@ -410,6 +410,11 @@ type WorkOrderStore interface {
 	PreemptWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, request WorkOrderPreemptRequest) (WorkOrderPreemptResult, error)
 	RecoverWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, id, requestID, direction string, queueTimeout time.Duration, refreeze ...*RecoveryRefreeze) (core.WorkOrder, error)
 	UpdateWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, order core.WorkOrder, command ...core.WorkOrderCommand) error
+	// ReportWorkOrderCommand applies a progress or usage report to the order
+	// and its job as they are under the lock, and records the report's event
+	// in the same write. It returns the updated order (component-work-orders
+	// invariant 15).
+	ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, report WorkOrderReport) (core.WorkOrder, error)
 	// SubmitImplementationCommand records an implementation submission and
 	// completes the order's own job in one atomic write (component-work-orders).
 	SubmitImplementationCommand(ctx context.Context, lease taskops.TaskLease, request ImplementationSubmission) (core.Job, error)

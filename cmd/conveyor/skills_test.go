@@ -948,7 +948,9 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 			"claim exactly this work order with agent set to your harness name and model set to your runtime's model ID or its reported value such as auto",
 			"call `report_usage` with the order, its session, and the cumulative `tokens_in` and `tokens_out` for this work order",
 			"Report at each progress milestone and immediately before the stage's terminal lifecycle tool",
-			"Omit `cost_usd`",
+			"Also report `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and the resolved `model` when the harness exposes them",
+			"Omit one of these optional values when you do not know it",
+			"conveyor order report-usage",
 			"A session without figures skips the call and invents none",
 			"Missing usage never delays or blocks a lifecycle submission",
 			// Seats under a frozen distinct-models policy (DEC-132(4)).
@@ -977,7 +979,9 @@ func TestClaimingSkillsShipClaimIdentityAndUsageReporting(t *testing.T) {
 		"conveyor-kit-verify/conveyor-kit-verify.md": append([]string{
 			"## Claim identity and usage",
 			"call `report_usage` with the cumulative `tokens_in` and `tokens_out` for the verify order at natural checkpoints and immediately before `submit_verification` or `release_work_order`",
-			"Omit `cost_usd`",
+			"Also report `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and the resolved `model` when the harness exposes them",
+			"Omit one of these optional values when you do not know it",
+			"conveyor order report-usage",
 			"A session without figures skips the call and invents none",
 			"Missing usage never delays or blocks a verification submission",
 			// The verifier's usage source rule matches conveyor-work.
