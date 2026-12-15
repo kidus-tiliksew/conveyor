@@ -18,9 +18,7 @@ import type {
   BlueprintView,
   InboxBand,
   InterventionAction,
-  LineageGraph,
   LineageImpact,
-  LineageNodeType,
   MonitorDriftOutcome,
   MonitorStatus,
   NextAction,
@@ -32,6 +30,8 @@ import type {
   PlanningMessagePart,
   PlanningSession,
   PlanningSessionGoal,
+  RelatedLineage,
+  RelatedRootType,
   RepositoryDrift,
   RepositoryInstallResult,
   RepositoryInstallTask,
@@ -1726,19 +1726,13 @@ export async function streamPlanningMessage(
 export function fetchLifecycleDiagram(workspace: string) {
   return getJSON<{ mermaid: string }>(workspaceURL('/v1/lifecycle-diagram', workspace))
 }
-// The canonical bounded lineage walk. It is the only source the
-// related-records panel reads (AC-3.2): the panel groups what this returns and
-// never derives a relationship of its own, so it inherits the server's
-// traversal budget and its truncation report unchanged. The walk includes each
-// node's depth, edge path, and status (component-lineage). The workspace is
-// the caller's explicit context, the one its query key names, never the
-// stored selection.
-export function fetchLineage(workspace: string, type: LineageNodeType, id: string, signal?: AbortSignal) {
-  return getJSON<LineageGraph>(
-    workspaceURL(
-      `/v1/lineage/${encodeURIComponent(type)}/${encodeURIComponent(id)}?include=depth,path,status`,
-      workspace,
-    ),
+// The related read: one record's recorded relationships, grouped and counted
+// by the server (component-lineage invariants 40 to 46). It is the only source
+// of the Knowledge explorer's lists (req-document-operating-surfaces AC-3.2).
+// The workspace is the caller's explicit context, never the stored selection.
+export function fetchRelatedLineage(workspace: string, type: RelatedRootType, id: string, signal?: AbortSignal) {
+  return getJSON<RelatedLineage>(
+    workspaceURL(`/v1/lineage/${encodeURIComponent(type)}/${encodeURIComponent(id)}/related?limit=50`, workspace),
     signal,
   )
 }
@@ -2120,10 +2114,12 @@ export async function downloadArtifact(workspace: string, artifact: Artifact) {
 // The lineage explorer downloads an evidence artifact it only knows by ID. The
 // workspace is passed explicitly, so the read is bound to the workspace whose
 // lineage listed it rather than whatever the stored selection is by then.
-export async function downloadLineageEvidence(workspace: string, artifactId: string) {
-  const response = await fetch(workspaceURL(`/v1/artifacts/${encodeURIComponent(artifactId)}`, workspace))
+export async function downloadLineageEvidence(workspace: string, artifactId: string, signal?: AbortSignal) {
+  const response = await fetch(workspaceURL(`/v1/artifacts/${encodeURIComponent(artifactId)}`, workspace), { signal })
   if (!response.ok) throw new Error(apiErrorMessage(await response.text(), response.statusText))
   const blob = await response.blob()
+  // A download that the reader left behind saves no file.
+  signal?.throwIfAborted()
   const url = URL.createObjectURL(blob)
   const anchor = document.createElement('a')
   anchor.href = url
