@@ -219,7 +219,14 @@ func resealAtHead(t *testing.T, x Fixture, v verificationFixture, head string) v
 // the only path that sets the verify order's verification_context_id.
 func sealedVerifyFixture(t *testing.T, x Fixture) verificationFixture {
 	t.Helper()
-	v := newVerificationFixture(t, x, true)
+	return sealedVerifyFixtureTask(t, x, nil)
+}
+
+// sealedVerifyFixtureTask is sealedVerifyFixture with a hook that adjusts the
+// task before it is created.
+func sealedVerifyFixtureTask(t *testing.T, x Fixture, setup func(*core.Task)) verificationFixture {
+	t.Helper()
+	v := newVerificationFixtureTask(t, x, []core.VerificationRevision{{Repository: "conveyor", RemoteIdentity: "https://example.test/conveyor", SHA: strings.Repeat("a", 40)}}, setup, true)
 	v.contextID, v.runID = "", ""
 	r := v.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "review-admission", Context: &store.VerificationContext{Revisions: v.revisions, GoverningPins: v.pins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": "conveyor", "revision": v.revisions[0].SHA, "state": "no_manifest"})}}})
 	v.contextID = r.ID

@@ -947,16 +947,19 @@ func (s *Store) AdvanceTaskRefreshHead(ctx context.Context, id, head string) err
 		if !t.ApprovalStale {
 			return fmt.Errorf("task %s has no stale approval to refresh", id)
 		}
-		if t.RefreshHeadSHA == head {
+		// The clean-rebase exemption belongs to the recorded head alone
+		// (req-review-gates-evidence AC-4.4).
+		scope := store.ClearedRefreshExemption(t.RefreshReviewScope)
+		if t.RefreshHeadSHA == head && t.RefreshReviewScope == scope {
 			return nil
 		}
-		if err = taskWrite(ctx, tx, id, map[string]any{"refresh_head_sha": head, "reviewed_head_sha": head}); err != nil {
+		if err = taskWrite(ctx, tx, id, map[string]any{"refresh_head_sha": head, "reviewed_head_sha": head, "refresh_review_scope": scope}); err != nil {
 			return err
 		}
 		if err = s.supersedeVerificationTx(ctx, tx, id, head); err != nil {
 			return err
 		}
-		return taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "review.refresh_head_advanced", Payload: core.JSONPayload(map[string]any{"workspace": t.Workspace, "task_id": id, "approved_head": t.RefreshBaselineSHA, "prior_head": t.RefreshHeadSHA, "new_head": head, "review_scope": t.RefreshReviewScope})})
+		return taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "review.refresh_head_advanced", Payload: core.JSONPayload(map[string]any{"workspace": t.Workspace, "task_id": id, "approved_head": t.RefreshBaselineSHA, "prior_head": t.RefreshHeadSHA, "new_head": head, "review_scope": scope})})
 	})
 }
 func (s *Store) SkipTaskRefresh(ctx context.Context, id, head, reason string) error {
@@ -972,7 +975,7 @@ func (s *Store) SkipTaskRefresh(ctx context.Context, id, head, reason string) er
 		if err = taskWrite(ctx, tx, id, approvalValues(head)); err != nil {
 			return err
 		}
-		return taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "review.refresh_skipped", Payload: core.JSONPayload(map[string]any{"workspace": t.Workspace, "task_id": id, "reason_code": reason, "approved_head": t.ApprovedHeadSHA, "new_head": head})})
+		return taskEvent(ctx, tx, store.RefreshSkippedEvent(t.Workspace, id, reason, t.ApprovedHeadSHA, head))
 	})
 }
 

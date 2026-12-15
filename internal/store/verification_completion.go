@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
@@ -15,6 +16,18 @@ type VerificationCompletion struct {
 	Job          core.Job
 	Events       []core.Event
 	Intervention *core.Intervention
+	// RefreshChanged is true when Task holds new approval or refresh fields.
+	// The backend then writes them in the same transaction as the rest.
+	RefreshChanged bool
+}
+
+// refreshExemptionVerified reports whether a succeeded verification rebinds a
+// stale approval to the verified head with no review round. It does so only for
+// the exact head whose clean rebase the refresh recorded. A missing, moved, or
+// replaced refresh head never qualifies (req-review-gates-evidence AC-4.4).
+func refreshExemptionVerified(task core.Task, order core.WorkOrder) bool {
+	return task.ApprovalStale && task.RefreshReviewScope == config.RefreshReviewNone &&
+		task.RefreshHeadSHA != "" && order.HeadSHA == task.RefreshHeadSHA
 }
 
 // PrepareVerificationCompletion returns the entire lifecycle write set. Backend
@@ -77,6 +90,12 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 		command, next, recovery = plan.Command, plan.NextStage, plan.Recovery
 		out.Events = append(out.Events, plan.Events...)
 		out.Intervention = &plan.Intervention
+		// A failed verification ends the clean-rebase exemption, so the next
+		// submission gets a full review, also at this same head
+		// (req-review-gates-evidence AC-4.4).
+		if scope := ClearedRefreshExemption(task.RefreshReviewScope); task.ApprovalStale && scope != task.RefreshReviewScope {
+			task.RefreshReviewScope, out.RefreshChanged = scope, true
+		}
 	case "operator_action_required":
 		// Ordinary checkpoint release preserves the verify route and suppresses
 		// redispatch until authenticated recovery; it does not create review.
@@ -106,6 +125,18 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 		order.ClearExecutionPins()
 	case "succeeded":
 		order.VerificationContextID = c.ContextID
+		if refreshExemptionVerified(task, order) {
+			// The edge is the one a refresh approval takes. The skip event is
+			// the evidence that the approving round's reviews carry to this
+			// head; no review is invented.
+			command, next = core.TaskReviewAccept, core.Stage("")
+			skipped := RefreshSkippedEvent(task.Workspace, task.ID, RefreshSkipCleanRebase, task.RefreshBaselineSHA, order.HeadSHA)
+			skipped.JobID = job.ID
+			out.Events = append(out.Events, skipped)
+			task.ReviewedHeadSHA, task.ApprovedHeadSHA, task.ApprovalStale = order.HeadSHA, order.HeadSHA, false
+			task.RefreshBaselineSHA, task.RefreshHeadSHA, task.RefreshReviewScope = "", "", ""
+			out.RefreshChanged = true
+		}
 	default:
 		return out, ErrVerificationInvalid
 	}

@@ -344,12 +344,14 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if _, err = s.Store.MarkTaskApprovalStale(ctx, task.ID, task.ApprovedHeadSHA, reviewedHead, conflictRefreshScope(task), "merge-conflict"); err != nil {
 			return nil, err
 		}
-	} else if task.ApprovalStale && reviewedHead != "" && reviewedHead != task.RefreshHeadSHA {
+	} else if task.ApprovalStale && reviewedHead != "" && (reviewedHead != task.RefreshHeadSHA || task.RefreshReviewScope == config.RefreshReviewNone) {
 		// A fix submitted while the approval is stale must retarget the
 		// refresh review to the pushed head; each refresh seat order
 		// contracts the baseline and the new head (component-work-orders), so leaving
 		// the recorded head behind would review a snapshot that predates
-		// the fix on every subsequent round.
+		// the fix on every subsequent round. Any implementation submission
+		// also ends a clean-rebase exemption, so the act runs for an unchanged
+		// head too (req-review-gates-evidence AC-4.4).
 		if err = s.Store.AdvanceTaskRefreshHead(ctx, task.ID, reviewedHead); err != nil {
 			return nil, err
 		}

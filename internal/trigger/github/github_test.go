@@ -315,7 +315,7 @@ func TestPublishIssueReusesExplicitSourceIssue(t *testing.T) {
 
 func TestPullRequestForBranchReturnsAuthoritativeMergeState(t *testing.T) {
 	pr, err := pullRequestForBranch(context.Background(), "acme/api", "conveyor/task-1", func(_ context.Context, args ...string) ([]byte, error) {
-		if got := strings.Join(args, " "); got != "pr view conveyor/task-1 --repo acme/api --json number,url,state,mergedAt,mergeable,headRefOid,headRefName,baseRefOid,mergedBy,mergeCommit" {
+		if got := strings.Join(args, " "); got != "pr view conveyor/task-1 --repo acme/api --json number,url,state,mergedAt,mergeable,mergeableState,headRefOid,headRefName,baseRefOid,mergedBy,mergeCommit" {
 			t.Fatalf("args = %s", got)
 		}
 		return []byte(`{"number":12,"url":"https://github.com/acme/api/pull/12","state":"CLOSED","mergedAt":"2026-07-15T10:00:00Z","mergeable":"UNKNOWN","headRefOid":"abc123","headRefName":"conveyor/task-1","baseRefOid":"base123","mergedBy":"merger","mergeCommit":"landed"}`), nil

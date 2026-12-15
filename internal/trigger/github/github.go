@@ -404,6 +404,9 @@ type ReviewFeedbackPage struct {
 
 // PullRequest is the authoritative forge view used by the final merge gate.
 // Mergeable mirrors GitHub's MERGEABLE, CONFLICTING, and UNKNOWN values.
+// MergeableState is GitHub's own lower-case mergeable_state, such as clean,
+// blocked, or behind, and is empty when GitHub states none. It is a separate
+// answer: a pull request can be MERGEABLE and behind at once.
 type PullRequest struct {
 	MergedBy       string
 	MergeCommitSHA string
@@ -411,6 +414,7 @@ type PullRequest struct {
 	URL            string
 	State          string
 	Mergeable      string
+	MergeableState string
 	Merged         bool
 	HeadSHA        string
 	HeadRef        string
@@ -465,7 +469,7 @@ func PullRequestForBranch(ctx context.Context, repo, branch string) (PullRequest
 }
 
 func pullRequestForBranch(ctx context.Context, repo, branch string, run ghRunner) (PullRequest, error) {
-	out, err := run(ctx, "pr", "view", branch, "--repo", repo, "--json", "number,url,state,mergedAt,mergeable,headRefOid,headRefName,baseRefOid,mergedBy,mergeCommit")
+	out, err := run(ctx, "pr", "view", branch, "--repo", repo, "--json", "number,url,state,mergedAt,mergeable,mergeableState,headRefOid,headRefName,baseRefOid,mergedBy,mergeCommit")
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "no pull requests found") || strings.Contains(strings.ToLower(err.Error()), "could not resolve to a pullrequest") {
 			return PullRequest{}, &Error{Category: ForgeStatus, Err: fmt.Errorf("%w for branch %s: %v", ErrPullRequestNotFound, branch, err)}
@@ -515,6 +519,7 @@ func decodeViewedPullRequest(out []byte) (PullRequest, error) {
 		State          string     `json:"state"`
 		MergedAt       *time.Time `json:"mergedAt"`
 		Mergeable      string     `json:"mergeable"`
+		MergeableState string     `json:"mergeableState"`
 		HeadSHA        string     `json:"headRefOid"`
 		HeadRef        string     `json:"headRefName"`
 		BaseSHA        string     `json:"baseRefOid"`
@@ -525,7 +530,8 @@ func decodeViewedPullRequest(out []byte) (PullRequest, error) {
 	return PullRequest{
 		MergedBy: strings.TrimSpace(view.MergedBy), MergeCommitSHA: strings.TrimSpace(view.MergeCommitSHA),
 		Number: view.Number, URL: view.URL, State: strings.ToLower(view.State),
-		Mergeable: strings.ToUpper(view.Mergeable), Merged: view.MergedAt != nil,
+		Mergeable: strings.ToUpper(view.Mergeable), MergeableState: strings.ToLower(strings.TrimSpace(view.MergeableState)),
+		Merged:  view.MergedAt != nil,
 		HeadSHA: strings.TrimSpace(view.HeadSHA), HeadRef: strings.TrimSpace(view.HeadRef),
 		BaseSHA: strings.TrimSpace(view.BaseSHA),
 	}, nil

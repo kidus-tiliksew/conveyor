@@ -49,6 +49,11 @@ func (s *Store) completeVerificationTx(ctx context.Context, tx pgx.Tx, q *db.Que
 	if _, err = q.UpdateTaskTransition(ctx, db.UpdateTaskTransitionParams{ID: v.Task.ID, WorkspaceID: workspace(ctx), ExpectedState: task.State, State: string(v.Task.State), NextStage: string(v.Task.NextStage), RecoveryStage: string(v.Task.RecoveryStage), GateKind: string(v.Task.GateKind)}); err != nil {
 		return taskStateGuardError(ctx, q, v.Task.ID, string(core.WorkOrderCmdSubmitVerification), err)
 	}
+	if v.RefreshChanged {
+		if _, err = tx.Exec(ctx, `UPDATE tasks SET reviewed_head_sha=$1, approved_head_sha=$2, approval_stale=$3, refresh_baseline_sha=$4, refresh_head_sha=$5, refresh_review_scope=$6, updated_at=now() WHERE id=$7 AND workspace_id=$8`, v.Task.ReviewedHeadSHA, v.Task.ApprovedHeadSHA, v.Task.ApprovalStale, v.Task.RefreshBaselineSHA, v.Task.RefreshHeadSHA, v.Task.RefreshReviewScope, v.Task.ID, workspace(ctx)); err != nil {
+			return err
+		}
+	}
 	if v.Intervention != nil {
 		if _, err = q.InsertIntervention(ctx, interventionInsertParams(*v.Intervention)); err != nil {
 			return err
