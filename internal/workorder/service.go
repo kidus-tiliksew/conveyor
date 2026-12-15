@@ -1734,6 +1734,10 @@ func (r UsageReport) normalized() (UsageReport, error) {
 		if *r.CostUSD < 0 {
 			return UsageReport{}, fmt.Errorf("cost_usd cannot be negative")
 		}
+		// Negative zero is zero, and is stored and shown as plain zero.
+		if *r.CostUSD == 0 {
+			r.CostUSD = new(float64)
+		}
 	}
 	r.Model = strings.TrimSpace(r.Model)
 	if utf8.RuneCountInString(r.Model) > maxResolvedModelChars || strings.ContainsFunc(r.Model, unicode.IsControl) {

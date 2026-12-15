@@ -117,11 +117,38 @@ func (r WorkOrderReport) OrderEvent(order core.WorkOrder) core.Event {
 	return event
 }
 
-// ReportWorkOrderCommand applies report to the stored order and job.
+// KeepReportedFields returns next with the progress and usage of current when
+// command is a lifecycle command. Such a command carries the order as its
+// caller read it, and a report can commit after that read, so a transition
+// never writes a reported field (req-usage-telemetry REQ-1, AC-2.4).
+func KeepReportedFields(command core.WorkOrderCommand, next, current core.WorkOrder) core.WorkOrder {
+	if command == taskops.WorkOrderMetadataCommand {
+		return next
+	}
+	next.Progress = current.Progress
+	next.TokensIn, next.TokensOut = current.TokensIn, current.TokensOut
+	next.CacheReadTokens, next.CacheWriteTokens = current.CacheReadTokens, current.CacheWriteTokens
+	next.CostUSD, next.CostReported, next.ResolvedModel = current.CostUSD, current.CostReported, current.ResolvedModel
+	next.UsageReported, next.SelfReported = current.UsageReported, current.SelfReported
+	next.RateLimit, next.RateLimitObservedAt = current.RateLimit, current.RateLimitObservedAt
+	return next
+}
+
+// ReportWorkOrderCommand applies report to the stored order and job. It waits
+// for the task's side-effect lock, as both SQL stores' task-operation lock
+// makes it wait, so a report never lands between the reads and the writes of a
+// plan or implementation submission, which run under that lock
+// (component-persistence invariants 3 and 6).
 func (m *memory) ReportWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, report WorkOrderReport) (core.WorkOrder, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return core.WorkOrder{}, err
 	}
+	return m.claimUnderTaskLock(ctx, report.WorkOrderID, func(locked context.Context) (core.WorkOrder, error) {
+		return m.reportWorkOrder(locked, lease, report)
+	})
+}
+
+func (m *memory) reportWorkOrder(ctx context.Context, lease taskops.TaskLease, report WorkOrderReport) (core.WorkOrder, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	current, ok := m.workOrders[report.WorkOrderID]

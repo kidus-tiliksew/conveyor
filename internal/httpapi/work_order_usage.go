@@ -106,6 +106,13 @@ func mcpExactUsageArguments(params json.RawMessage, arguments map[string]any) er
 			arguments[name] = json.Number(strings.TrimSpace(string(raw.Arguments[name])))
 		}
 	}
+	if _, object := arguments["rate_limit"].(map[string]any); object {
+		value, err := exactJSONValue(raw.Arguments["rate_limit"])
+		if err != nil {
+			return err
+		}
+		arguments["rate_limit"] = value
+	}
 	return nil
 }
 
@@ -152,6 +159,9 @@ func usageReportArg(args map[string]any) (workorder.UsageReport, error) {
 		if quoted || !valid {
 			return report, errors.New("cost_usd must be a number")
 		}
+		if negativeLiteral(value) {
+			return report, errors.New("cost_usd cannot be negative")
+		}
 		report.CostUSD = &cost
 	}
 	if value, ok := args["model"]; ok && value != nil {
@@ -162,6 +172,12 @@ func usageReportArg(args map[string]any) (workorder.UsageReport, error) {
 		report.Model = model
 	}
 	if value, ok := args["rate_limit"]; ok && value != nil {
+		fields, _ := value.(map[string]any)
+		for _, name := range []string{"limit", "remaining"} {
+			if negativeLiteral(fields[name]) {
+				return report, fmt.Errorf("rate_limit.%s cannot be negative", name)
+			}
+		}
 		data, marshalErr := json.Marshal(value)
 		if marshalErr != nil {
 			return report, fmt.Errorf("invalid rate_limit: %w", marshalErr)
@@ -175,6 +191,13 @@ func usageReportArg(args map[string]any) (workorder.UsageReport, error) {
 		report.RateLimit = &status
 	}
 	return report, report.Validate()
+}
+
+// negativeLiteral reports a number whose request literal is below zero, even
+// when it is too small for float64 and converts to zero.
+func negativeLiteral(value any) bool {
+	literal, ok := value.(json.Number)
+	return ok && core.NegativeNumberLiteral(literal.String())
 }
 
 // usageCountArg reads one token count. Unlike numberArg, it refuses a string,

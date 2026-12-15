@@ -2,14 +2,18 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 // orderUsageInput is one usage report. A nil field was not given on the
@@ -25,10 +29,28 @@ type orderUsageInput struct {
 	Model            string   `json:"model,omitempty"`
 }
 
+// orderCostFlag is the --cost-usd value, nil until the flag is given. It
+// checks the text of the flag, because a tiny negative number converts to
+// negative zero and then passes a check of the converted value.
+type orderCostFlag struct{ value **float64 }
+
+func (f orderCostFlag) String() string { return "" }
+
+func (f orderCostFlag) Type() string { return "float" }
+
+func (f orderCostFlag) Set(text string) error {
+	cost, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(cost) || math.IsInf(cost, 0) || cost < 0 || core.NegativeNumberLiteral(text) {
+		return errors.New("must be a finite number that is not negative")
+	}
+	cost = math.Abs(cost) // negative zero is zero
+	*f.value = &cost
+	return nil
+}
+
 func orderReportUsageCmd() *cobra.Command {
 	var in orderUsageInput
 	var cacheRead, cacheWrite int64
-	var cost float64
 	asJSON := false
 	cmd := &cobra.Command{
 		Use:   "report-usage <order-id>",
@@ -44,9 +66,6 @@ func orderReportUsageCmd() *cobra.Command {
 			if flags.Changed("cache-write") {
 				in.CacheWriteTokens = &cacheWrite
 			}
-			if flags.Changed("cost-usd") {
-				in.CostUSD = &cost
-			}
 			return runOrderReportUsage(newClient(), cmd.OutOrStdout(), args[0], in, asJSON)
 		},
 	}
@@ -55,7 +74,7 @@ func orderReportUsageCmd() *cobra.Command {
 	cmd.Flags().Int64Var(&in.TokensOut, "tokens-out", 0, "cumulative output tokens (required)")
 	cmd.Flags().Int64Var(&cacheRead, "cache-read", 0, "cumulative tokens read from the prompt cache")
 	cmd.Flags().Int64Var(&cacheWrite, "cache-write", 0, "cumulative tokens written to the prompt cache")
-	cmd.Flags().Float64Var(&cost, "cost-usd", 0, "cumulative cost in US dollars (omit it when the cost is unknown)")
+	cmd.Flags().Var(orderCostFlag{&in.CostUSD}, "cost-usd", "cumulative cost in US dollars (omit it when the cost is unknown)")
 	cmd.Flags().StringVar(&in.Model, "model", "", "model that the harness resolved")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the server body verbatim")
 	for _, name := range []string{"session-id", "tokens-in", "tokens-out"} {
@@ -81,10 +100,6 @@ func runOrderReportUsage(c *client, w io.Writer, orderID string, in orderUsageIn
 		if count.value != nil && *count.value < 0 {
 			return fmt.Errorf("%s cannot be negative", count.flag)
 		}
-	}
-	// JSON has no form for NaN or an infinity, so the command refuses them.
-	if in.CostUSD != nil && (math.IsNaN(*in.CostUSD) || math.IsInf(*in.CostUSD, 0) || *in.CostUSD < 0) {
-		return fmt.Errorf("--cost-usd must be a finite number that is not negative")
 	}
 	in.Model = strings.TrimSpace(in.Model)
 	body, err := json.Marshal(in)

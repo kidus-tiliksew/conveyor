@@ -127,7 +127,8 @@ func TestUsageReportStoresOptionalTelemetryOverRESTAndMCP(t *testing.T) {
 }
 
 // A malformed, quoted, fractional, out-of-range, or negative figure is refused
-// by name, and the order, the job, and the events stay as they were
+// by name. The order, the job, and the events stay as an earlier report with
+// a cost left them, also for a negative cost that float64 rounds to zero
 // (req-usage-telemetry AC-2.3, AC-2.4).
 func TestUsageReportRefusesMalformedFiguresOverRESTAndMCP(t *testing.T) {
 	type refusal struct{ fields, message string }
@@ -138,20 +139,24 @@ func TestUsageReportRefusesMalformedFiguresOverRESTAndMCP(t *testing.T) {
 		}
 		cases = append(cases, refusal{usageFields(name, `-1`), "negative"})
 	}
-	for value, message := range map[string]string{`true`: "cost_usd", `[]`: "cost_usd", `-0.01`: "negative", `"abc"`: "cost_usd", `""`: "cost_usd", `"0"`: "cost_usd", `"0.5"`: "cost_usd", `"0x1p2"`: "cost_usd", `"NaN"`: "cost_usd", `"Inf"`: "cost_usd", `"-Inf"`: "cost_usd"} {
+	for value, message := range map[string]string{`true`: "cost_usd", `[]`: "cost_usd", `-0.01`: "negative", `-1e-400`: "negative", `-0.0000001E-999`: "negative", `"abc"`: "cost_usd", `""`: "cost_usd", `"0"`: "cost_usd", `"0.5"`: "cost_usd", `"0x1p2"`: "cost_usd", `"NaN"`: "cost_usd", `"Inf"`: "cost_usd", `"-Inf"`: "cost_usd"} {
 		cases = append(cases, refusal{usageFields("cost_usd", value), message})
 	}
 	cases = append(cases,
 		refusal{usageFields("model", `7`), "model"}, refusal{usageFields("model", `"`+strings.Repeat("m", 257)+`"`), "model"}, refusal{usageFields("model", `"a\u0000b"`), "model"},
 		refusal{`"tokens_out":1`, "required"}, refusal{`"tokens_in":1`, "required"}, refusal{usageFields("tokens_in", `null`), "required"},
 		refusal{usageFields("rate_limit", `{"status":""}`), "rate_limit"}, refusal{usageFields("rate_limit", `{"unknown":1}`), "rate_limit"}, refusal{usageFields("rate_limit", `"limited"`), "rate_limit"},
+		refusal{usageFields("rate_limit", `{"status":"ok","limit":-1e-400}`), "rate_limit.limit cannot be negative"}, refusal{usageFields("rate_limit", `{"status":"ok","remaining":-1e-400}`), "rate_limit.remaining cannot be negative"},
 	)
 	for _, channel := range []string{"rest", "mcp"} {
 		t.Run(channel, func(t *testing.T) {
 			handler, st, ctx, orderID := usageRouteFixture(t)
+			if _, text, refused := usageCall(t, handler, channel, orderID, "owner-pat", `{"workspace_id":"demo","session_id":"usage-session","tokens_in":5,"tokens_out":6,"cost_usd":1.25}`); refused {
+				t.Fatalf("the earlier report: %s", text)
+			}
 			before, err := st.GetWorkOrder(ctx, orderID)
-			if err != nil {
-				t.Fatal(err)
+			if err != nil || before.CostUSD != 1.25 {
+				t.Fatalf("stored cost = %v err=%v", before.CostUSD, err)
 			}
 			eventsBefore, err := st.ListEvents(ctx, before.TaskID)
 			if err != nil {

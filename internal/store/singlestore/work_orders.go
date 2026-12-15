@@ -1292,6 +1292,7 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx *sql.Tx, cur
 				return err
 			}
 		}
+		order = store.KeepReportedFields(command, order, current)
 		values := orderValues(order)
 		allowed := map[string]bool{"state": true, "claimant_id": true, "session_id": true, "attempt_id": true, "client_token_hash": true, "agent": true, "model": true, "lease_expires_at": true, "model_enforcement": true, "queue_entered_at": true, "queue_deadline": true, "execution_started_at": true, "execution_deadline": true, "last_attempt_id": true, "last_attempt_outcome": true, "last_failure_category": true, "last_failure_message": true, "last_failure_detail": true, "last_failure_exit_status": true, "last_failure_at": true, "automatic_retry_count": true, "next_retry_at": true, "retry_suppressed": true, "retry_suppression_reason": true, "redispatch_count": true, "progress": true, "cost_usd": true, "tokens_in": true, "tokens_out": true, "cost_reported": true, "cache_read_tokens": true, "cache_write_tokens": true, "resolved_model": true, "usage_reported": true, "self_reported": true, "operator_direction": true, "rate_limit": true, "rate_limit_observed_at": true, "updated_at": true}
 		for key := range values {

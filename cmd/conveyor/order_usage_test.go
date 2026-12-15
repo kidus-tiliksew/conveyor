@@ -46,6 +46,7 @@ func TestOrderReportUsageMapsFlags(t *testing.T) {
 		{"explicit zeros", []string{"--cache-read", "0", "--cache-write", "0", "--cost-usd", "0"},
 			map[string]any{"cache_read_tokens": 0.0, "cache_write_tokens": 0.0, "cost_usd": 0.0},
 			"reported usage for work order o-1: 10 tokens in, 4 tokens out, 0 cache tokens read, 0 cache tokens written, cost $0\n"},
+		{"negative zero is zero", []string{"--cost-usd", "-0.0"}, map[string]any{"cost_usd": 0.0}, "reported usage for work order o-1: 10 tokens in, 4 tokens out, cost $0\n"},
 		{"json", []string{"--json"}, map[string]any{}, response + "\n"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -97,6 +98,9 @@ func TestOrderReportUsageRefusals(t *testing.T) {
 		{"negative cache read", with("--cache-read", "-1"), "--cache-read"},
 		{"negative cache write", with("--cache-write", "-1"), "--cache-write"},
 		{"negative cost", with("--cost-usd", "-0.5"), "--cost-usd"},
+		{"negative cost below float64", with("--cost-usd", "-1e-400"), "--cost-usd"},
+		{"negative hexadecimal cost below float64", with("--cost-usd", "-0x1p-2000"), "--cost-usd"},
+		{"word as a cost", with("--cost-usd", "abc"), "--cost-usd"},
 		{"NaN cost", with("--cost-usd", "NaN"), "--cost-usd"},
 		{"infinite cost", with("--cost-usd", "Inf"), "--cost-usd"},
 		{"no order", []string{"--session-id=s", "--tokens-in=1", "--tokens-out=1"}, "arg"},

@@ -170,6 +170,80 @@ func runOverlappingReports(t *testing.T, x Fixture, usageService func(store.Stor
 			}
 		}
 	})
+	// The submission reads the order and the job first. The report of the same
+	// session starts while the submission holds the task lock that the service
+	// submits under, and the submission then writes what it read. The report
+	// waits for the lock on every store, so nothing it stores is lost, from the
+	// order or from the job.
+	for name, submit := range map[string]func(locked context.Context, order core.WorkOrder, job core.Job) error{
+		"AnImplementationSubmissionThatReadFirst": func(locked context.Context, order core.WorkOrder, _ core.Job) error {
+			order.State, order.HeadSHA = core.WorkOrderSubmitted, "submitted-head"
+			_, err := taskops.ExecuteWorkOrder(locked, st, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+				return st.SubmitImplementationCommand(locked, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC()})
+			})
+			return err
+		},
+		"APlanSubmissionThatReadFirst": func(locked context.Context, order core.WorkOrder, job core.Job) error {
+			order.State = core.WorkOrderCompleted
+			if err := UpdateWorkOrder(locked, st, order, core.WorkOrderCmdSubmitSpec); err != nil {
+				return err
+			}
+			job.State, job.EndedAt = core.JobDone, time.Now().UTC()
+			return st.UpdateJob(locked, job)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			order, session := claim(t)
+			reported := make(chan error, 1)
+			requireOK(t, st.WithTaskSideEffectLock(ctx, order.TaskID, func(locked context.Context) error {
+				read, err := st.GetWorkOrder(locked, order.ID)
+				if err != nil {
+					return err
+				}
+				jobs, err := st.ListJobs(locked, order.TaskID)
+				if err != nil {
+					return err
+				}
+				go func() {
+					_, err := direct.Report(ctx, order.ID, session, full)
+					reported <- err
+				}()
+				select {
+				case err := <-reported:
+					t.Errorf("the report finished inside the submission: err=%v", err)
+					reported <- err
+				case <-time.After(150 * time.Millisecond):
+				}
+				return submit(locked, read, jobs[0])
+			}))
+			requireOK(t, <-reported)
+			requireStoredUsage(t, x, "a report during a submission", order, usageFigures{in: 10, out: 2, read: 900, write: 30, cost: cost(1.5)}, "resolved-model")
+			if stored := ffOrder(t, x, order.ID); stored.State != core.WorkOrderSubmitted && stored.State != core.WorkOrderCompleted {
+				t.Fatalf("order state = %s", stored.State)
+			}
+			if jobs, err := st.ListJobs(ctx, order.TaskID); err != nil || jobs[0].State != core.JobDone {
+				t.Fatalf("jobs = %+v err=%v", jobs, err)
+			}
+		})
+	}
+	// A lifecycle command given an order read before a report, with no lock
+	// held between, also leaves the reported fields of the stored row alone.
+	t.Run("AStaleSubmissionKeepsTheReport", func(t *testing.T) {
+		stale, session := claim(t)
+		_, err := direct.Report(ctx, stale.ID, session, full)
+		requireOK(t, err)
+		_, err = direct.Progress(ctx, stale.ID, session, "Working.")
+		requireOK(t, err)
+		stale.State, stale.HeadSHA = core.WorkOrderSubmitted, "submitted-head"
+		_, err = taskops.ExecuteWorkOrder(ctx, st, stale.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+			return st.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: stale, EndedAt: time.Now().UTC()})
+		})
+		requireOK(t, err)
+		requireStoredUsage(t, x, "a stale submission", stale, usageFigures{in: 10, out: 2, read: 900, write: 30, cost: cost(1.5)}, "resolved-model")
+		if stored := ffOrder(t, x, stale.ID); stored.State != core.WorkOrderSubmitted || stored.HeadSHA != "submitted-head" || stored.Progress != "Working." || stored.RateLimit == nil || !stored.UsageReported {
+			t.Fatalf("stored order = %+v", stored)
+		}
+	})
 	// Reports of different fields run at once through the real locks. Every
 	// field survives, and the order and its job agree.
 	t.Run("ParallelReportsLoseNothing", func(t *testing.T) {

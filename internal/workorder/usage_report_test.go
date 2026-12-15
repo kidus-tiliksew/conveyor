@@ -240,6 +240,10 @@ func TestReportUsageValidatesBeforeWriting(t *testing.T) {
 	if _, err := service.ReportUsage(ctx, claimed.ID, "session", UsageReport{Model: strings.Repeat("é", maxResolvedModelChars)}); err != nil {
 		t.Errorf("a model at the limit: %v", err)
 	}
+	order, err := service.ReportUsage(ctx, claimed.ID, "session", UsageReport{CostUSD: usageRef(math.Copysign(0, -1))})
+	if cost := order.KnownCostUSD(); err != nil || cost == nil || *cost != 0 || math.Signbit(*cost) {
+		t.Errorf("a negative zero cost stored %v err=%v, want plain zero", cost, err)
+	}
 }
 
 // failingReports fails the store's report write.

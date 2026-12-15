@@ -2053,8 +2053,8 @@ func (m *memory) ClaimWorkOrderCommand(ctx context.Context, lifecycleLease tasko
 	})
 }
 
-// claimUnderTaskLock serializes a memory claim with the task's side-effect
-// lock, as PostgreSQL lockWorkOrderTaskTx and SingleStore orderTx → taskTx
+// claimUnderTaskLock serializes a memory claim, or a report on one, with the
+// task's side-effect lock, as PostgreSQL lockWorkOrderTaskTx and SingleStore orderTx → taskTx
 // do, so a reclaim never interleaves with plan or implementation submission
 // work done under that lock (component-mcp-protocol v48 invariant 8). It
 // resolves the task ID under a read hold it releases first, takes the
@@ -2611,6 +2611,7 @@ func (m *memory) updateWorkOrderSubmissionLocked(ctx context.Context, lease task
 		m.supersedeVerificationLocked(ctx, task.ID, order.HeadSHA)
 		m.tasks[order.TaskID] = task
 	}
+	order = KeepReportedFields(command, order, current)
 	// The declared review seat count has no ordinary update writer
 	// (feature-review-seat-minimum RS-2); the stored value is kept, and only
 	// the implementation submission writes an admitted declaration (RS-4).

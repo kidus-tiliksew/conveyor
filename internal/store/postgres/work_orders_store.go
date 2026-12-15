@@ -2315,6 +2315,7 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *d
 				return err
 			}
 		}
+		order = store.KeepReportedFields(command, order, current)
 		tag, err := tx.Exec(ctx, `UPDATE work_orders SET state=$1, claimant_id=$2, session_id=$3, attempt_id=$4,
 			client_token_hash=$5, agent=$6, model=$7, lease_expires_at=$8,
 			model_enforcement=$9, queue_entered_at=$10, queue_deadline=$11, execution_started_at=$12,
