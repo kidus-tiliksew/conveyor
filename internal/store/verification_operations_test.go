@@ -1,0 +1,114 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
+)
+
+// The public lifecycle cannot start a second attempt for this subject while
+// an operation is unresolved. Seed that defensive collision directly to check
+// its refusal class without weakening the start or frozen-input checks.
+func TestUnresolvedOperationDigestRefusal(t *testing.T) {
+	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "fixture", ContractDigest: "digest"}
+	inputs := map[string]json.RawMessage{}
+	digest := verificationHash(verificationJSON(inputs))
+	cases := []struct {
+		name      string
+		oldDigest string
+		want      error
+	}{
+		{name: "same digest", oldDigest: digest, want: ErrVerificationState},
+		{name: "changed digest", oldDigest: strings.Repeat("a", 64), want: ErrVerificationConflict},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			vc := VerificationContext{ID: "context", TaskID: "task", WorkOrderID: "verify", WorkOrderAttemptID: "claim"}
+			contract := verification.Exercise{RetryPolicy: "reconciliation_required", Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}}}
+			obligation := VerificationObligation{ID: "fixture", ContextID: vc.ID, Digest: subject.ContractDigest, Contract: contract}
+			attempt := VerificationAttempt{ID: "run", ContextID: vc.ID, WorkOrderAttemptID: "claim", Subject: subject, SafeInputs: inputs, State: "running"}
+			old := VerificationOperation{ID: "held", Key: "old-key", SubjectKey: verificationSubjectKey(subject), StepID: "step", Target: "fixture", InputDigest: tc.oldDigest}
+			rows := []VerificationRow{
+				verificationRow("verification_contexts", vc.ID, "task", vc.ID, "", "", "open", vc),
+				verificationRow("verification_obligations", vc.ID+":fixture", "task", vc.ID, "", "", "", obligation),
+				verificationRow("verification_attempts", attempt.ID, "task", vc.ID, attempt.ID, "", "running", attempt),
+				verificationRow("verification_operations", old.ID, "task", vc.ID, "old-run", old.Key, "registered", old),
+			}
+			command := VerificationCommand{Kind: VerificationPrepareOperation, ContextID: vc.ID, RunID: attempt.ID, Key: "new-key", Access: VerificationAccess{TaskID: "task", WorkOrderID: "verify", WorkOrderAttemptID: "claim"}, Operation: &VerificationOperation{StepID: "step", Target: "fixture", InputDigest: digest}}
+			var mutation VerificationMutation
+			err := verificationOperationMutation(context.Background(), nil, command, rows, "claim:worker", time.Now(), redact.New(nil), &mutation)
+			var refusal *VerificationRefusal
+			if !errors.Is(err, tc.want) || !errors.As(err, &refusal) || refusal.Code != VerificationCodeOperationUnresolved || refusal.Field != "step_id" || refusal.Rule == "" || refusal.Remedy == "" {
+				t.Fatalf("refusal = %v; want %v and an unresolved-operation remedy", err, tc.want)
+			}
+			if len(mutation.Rows) != 0 {
+				t.Fatalf("refusal staged rows: %+v", mutation.Rows)
+			}
+		})
+	}
+}
+
+func TestVerificationResourceScope(t *testing.T) {
+	container := "docker-id:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name string
+		a, b []core.VerificationPermission
+		want bool
+	}{
+		{"distinct loopback", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, false},
+		{"same loopback", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}}, true},
+		{"external", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://192.0.2.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, true},
+		{"mixed external and loopback", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}, {Kind: "network", Binding: "api", Target: "http://192.0.2.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, true},
+		{"legacy", nil, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, true},
+		{"container ports", []core.VerificationPermission{{Kind: "container_use", Binding: "api", Target: container}, {Kind: "database", Binding: "api", Target: "postgres://127.0.0.1:5432"}}, []core.VerificationPermission{{Kind: "container_use", Binding: "api", Target: container}, {Kind: "database", Binding: "api", Target: "postgres://127.0.0.1:5433"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := verificationResourcesOverlap(verificationTargetResources(tc.a, "api"), verificationTargetResources(tc.b, "api")); got != tc.want {
+				t.Fatalf("overlap = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerificationResourceLegacyAndMalformed(t *testing.T) {
+	for _, tc := range []struct {
+		a, b []string
+		want bool
+	}{
+		{[]string{"http://[::1]:8080"}, []string{"tcp-loopback:8080"}, true},
+		{[]string{"not-a-target"}, []string{"tcp-loopback:8081"}, true},
+		{[]string{"tcp-loopback:8080"}, []string{"tcp-loopback:8081"}, false},
+	} {
+		if got := verificationResourcesOverlap(tc.a, tc.b); got != tc.want {
+			t.Fatalf("%v %v: got %v", tc.a, tc.b, got)
+		}
+	}
+}
+
+type legacyOperationScope struct{ row VerificationRow }
+
+func (s legacyOperationScope) VerificationOperationByKey(context.Context, string) (VerificationRow, bool, error) {
+	return VerificationRow{}, false, nil
+}
+
+func (s legacyOperationScope) UnresolvedVerificationOperations(context.Context, string, string, string) ([]VerificationRow, error) {
+	return []VerificationRow{s.row}, nil
+}
+
+func TestForeignLegacyOperationBlocksScopedTarget(t *testing.T) {
+	old := VerificationOperation{SubjectKey: "ordinary:fixture", StepID: "step", Target: "api", InputDigest: "digest"}
+	row := verificationRow("verification_operations", "legacy", "holder", "context", "run", "old", "registered", old)
+	current := VerificationOperation{SubjectKey: old.SubjectKey, StepID: old.StepID, Target: old.Target, InputDigest: old.InputDigest, TargetResources: []string{"http://127.0.0.1:8002"}}
+	err := verificationForeignOperationConflicts(context.Background(), legacyOperationScope{row}, VerificationCommand{Key: "new", Access: VerificationAccess{TaskID: "other"}}, current)
+	var refusal *VerificationRefusal
+	if !errors.Is(err, ErrVerificationState) || !errors.As(err, &refusal) || refusal.Code != VerificationCodeOperationHeldByAnotherTask {
+		t.Fatalf("legacy operation refusal = %v", err)
+	}
+}

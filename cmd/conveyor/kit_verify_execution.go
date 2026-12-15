@@ -246,6 +246,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	accepting := true
 	operations := map[string]string{}
 	completed := map[string]bool{}
+	unresolvedPrepared := 0
 	origins := []string{}
 	if v.ui != nil {
 		origins = append(origins, fmt.Sprintf("http://127.0.0.1:%d", v.ui.Port))
@@ -357,14 +358,14 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		return receipt, nil
 	})
 	if err != nil {
-		return err
+		return v.prelaunchBlocked(launchCtx, dir, runID, "operation relay channel could not start", err)
 	}
 	defer channel.Close()
 	// Register the entire closed operation set before any child starts (component-verification-runner).
 	// A child that exits without signalling must still leave durable uncertainty.
 	for _, op := range e.Operations {
 		if err := v.liveFresh(launchCtx); err != nil {
-			return err
+			return v.prelaunchBlocked(launchCtx, dir, runID, "verification authority could not be confirmed before operation preparation", err)
 		}
 		parts := []any{v.task.ID, core.VerificationOperationSubject(subject), op.ID, op.TargetBinding, vc.Revisions}
 		// An operation on a bound container belongs to one attempt, so its
@@ -376,9 +377,28 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		key := fmt.Sprintf("%x", sha256.Sum256(core.JSONPayload(parts)))
 		var receipt store.VerificationReceipt
 		if err := v.rpc.call(launchCtx, "prepare_verification_operation", workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: runID, Action: "prepare", Key: key, StepID: op.ID, Target: op.TargetBinding, InputDigest: store.VerificationSafeInputDigest(v.safeInputValues())}, &receipt); err != nil {
-			return err
+			diagnostic := "declared operation " + op.ID + " could not be prepared"
+			var refusal *kitRPCRefusal
+			if errors.As(err, &refusal) && refusal.code != "" {
+				diagnostic += ": " + refusal.code
+			}
+			reported, blocked := v.reportPrelaunchBlocked(launchCtx, dir, runID, diagnostic, err)
+			if reported {
+				_, _ = fmt.Fprintf(v.output, "Attempt %s started and is blocked. Submit submit_verification with outcome: \"operator_action_required\". The server will record attempt_blocked.\n", runID)
+				if refusal != nil {
+					_, _ = fmt.Fprintln(v.output, refusal)
+				}
+				if unresolvedPrepared > 0 {
+					_, _ = fmt.Fprintln(v.output, "The server will record operation_unresolved; reconcile the prepared operations.")
+				}
+				_, _ = fmt.Fprintln(v.output, "Follow the refusal recovery steps, then recover this verify order.")
+			}
+			return blocked
 		}
 		operations[op.ID] = receipt.ID
+		if receipt.State == "registered" || receipt.State == "dispatching" {
+			unresolvedPrepared++
+		}
 		if receipt.State == "applied" || receipt.State == "completed" {
 			completed[op.ID] = true
 		}
@@ -650,27 +670,45 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 // component-verification-runner: an authorized attempt that cannot launch stays missing
 // execution evidence. Report only while the original authority remains valid;
 // leave prepared operations untouched for the server's reconciliation rules.
-func (v *kitVerifier) prelaunchBlocked(ctx context.Context, dir, runID, diagnostic string) error {
+func (v *kitVerifier) prelaunchBlocked(ctx context.Context, dir, runID, diagnostic string, causes ...error) error {
+	var cause error
+	if len(causes) > 0 {
+		cause = causes[0]
+	}
+	_, err := v.reportPrelaunchBlocked(ctx, dir, runID, diagnostic, cause)
+	return err
+}
+
+func (v *kitVerifier) reportPrelaunchBlocked(ctx context.Context, dir, runID, diagnostic string, cause error) (bool, error) {
+	withResult := func(result string, err error) error {
+		if cause != nil {
+			return fmt.Errorf("%w; %s: %v", cause, result, err)
+		}
+		return fmt.Errorf("%s; %s: %w", diagnostic, result, err)
+	}
 	// Callers supply fixed diagnostics, never raw paths, argv, or credentials.
 	if err := v.checkCheckout(ctx); err != nil {
-		return fmt.Errorf("%s; outcome not reported: %w", diagnostic, err)
+		return false, withResult("outcome not reported", err)
 	}
 	// A blocked outcome is reported only after a fixed-point renewal and
 	// reread (component-verification-runner invariant 26).
 	if err := v.liveForced(ctx); err != nil {
-		return fmt.Errorf("%s; outcome not reported: %w", diagnostic, err)
+		return false, withResult("outcome not reported", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%s; outcome not reported: %w", diagnostic, err)
+		return false, withResult("outcome not reported", err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "prelaunch.json"), core.JSONPayload(map[string]string{"diagnostic": diagnostic}), 0600); err != nil {
-		return fmt.Errorf("%s; retain diagnostic: %w", diagnostic, err)
+		return false, withResult("retain diagnostic", err)
 	}
 	if err := v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: v.snapshot.Contexts[0].ID, RunID: runID, State: "blocked", Explanation: diagnostic}, nil); err != nil {
-		return fmt.Errorf("%s; outcome reporting failed: %w", diagnostic, err)
+		return false, withResult("outcome reporting failed", err)
 	}
 	_, _ = fmt.Fprintf(v.output, "%s: blocked (attempt %s)\n", diagnostic, runID)
-	return fmt.Errorf("%s", diagnostic)
+	if cause != nil {
+		return true, fmt.Errorf("%w; blocked (attempt %s)", cause, runID)
+	}
+	return true, fmt.Errorf("%s", diagnostic)
 }
 
 func (v *kitVerifier) evidenceBatch(runID string, subject core.VerificationSubject, environment core.VerificationEnvironment, key, kind string, payload json.RawMessage, captured ...time.Time) ([]byte, error) {

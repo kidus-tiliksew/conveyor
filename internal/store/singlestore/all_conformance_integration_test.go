@@ -507,7 +507,7 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 			}, SeedHistoricalVerification: func(t *testing.T, ctx context.Context, seed storetest.HistoricalVerificationSeed) {
 				// Records an earlier release wrote while server grants
 				// existed; no public writer writes them (DEC-175(4)).
-				if seed.Table != "verification_attempts" && seed.Table != "verification_contexts" {
+				if seed.Table != "verification_attempts" && seed.Table != "verification_contexts" && seed.Table != "verification_operations" {
 					t.Fatalf("seed table %q is not a historical verification table", seed.Table)
 				}
 				for _, value := range seed.Set {
@@ -535,6 +535,12 @@ func TestSingleStoreConformanceIntegration(t *testing.T) {
 						t.Fatalf("seed historical checkpoint rows=%d err=%v", rows, err)
 					}
 				}
+			}, ReadVerificationOperationBody: func(t *testing.T, ctx context.Context, id string) json.RawMessage {
+				var body []byte
+				if err := st.db.QueryRowContext(ctx, `SELECT body FROM verification_operations WHERE workspace_id=? AND id=?`, ws, id).Scan(&body); err != nil {
+					t.Fatal(err)
+				}
+				return body
 			}, SeedDashboardSessionTimes: func(t *testing.T, ctx context.Context, sessionID string, lastUsedAgo, expiresIn time.Duration) {
 				// No public writer sets a session's stored times
 				// (component-identity-membership).

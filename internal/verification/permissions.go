@@ -3,9 +3,11 @@ package verification
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -202,6 +204,53 @@ func RequireVerificationPermissions(requested, local []VerificationPermission) (
 		}
 	}
 	return r, nil
+}
+
+// VerificationHostLocalResource returns a conservative identity without resolving host names.
+func VerificationHostLocalResource(kind, target string) (string, bool) {
+	switch kind {
+	case "network", "database":
+		if kind == "database" {
+			if _, ok := loopbackDatabaseTarget(target); !ok {
+				return "", false
+			}
+		}
+		u, err := url.Parse(target)
+		if err != nil || (kind == "network" && u.Scheme != "http" && u.Scheme != "https") {
+			return "", false
+		}
+		if kind == "network" && (u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || strings.ContainsAny(u.Host, "*%\\")) {
+			return "", false
+		}
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !ip.Unmap().IsLoopback() {
+			return "", false
+		}
+		port := u.Port()
+		if port == "" {
+			if u.Scheme == "https" {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			value, e := net.LookupPort("tcp", port)
+			if e != nil || value < 1 || value > 65535 {
+				return "", false
+			}
+			n = uint64(value)
+		}
+		if n == 0 {
+			return "", false
+		}
+		return "tcp-loopback:" + strconv.FormatUint(n, 10), true
+	case "container_use":
+		return target, dockerContainerID(target)
+	default:
+		return "", false
+	}
 }
 
 // VerificationLocalBindingKind reports whether an action kind takes its target

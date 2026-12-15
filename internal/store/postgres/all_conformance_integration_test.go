@@ -375,7 +375,7 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				// existed. The retention guard refuses ordinary updates, so
 				// only this isolated transaction changes its trigger mode
 				// (DEC-175(4)).
-				if seed.Table != "verification_attempts" && seed.Table != "verification_contexts" {
+				if seed.Table != "verification_attempts" && seed.Table != "verification_contexts" && seed.Table != "verification_operations" {
 					t.Fatalf("seed table %q is not a historical verification table", seed.Table)
 				}
 				tx, err := st.pool.Begin(ctx)
@@ -401,6 +401,12 @@ func TestPostgresConformanceIntegration(t *testing.T) {
 				if err = tx.Commit(ctx); err != nil {
 					t.Fatal(err)
 				}
+			}, ReadVerificationOperationBody: func(t *testing.T, ctx context.Context, id string) json.RawMessage {
+				var body json.RawMessage
+				if err := st.pool.QueryRow(ctx, `SELECT body FROM verification_operations WHERE workspace_id=$1 AND id=$2`, workspace, id).Scan(&body); err != nil {
+					t.Fatal(err)
+				}
+				return body
 			}, SeedDashboardSessionTimes: func(t *testing.T, ctx context.Context, sessionID string, lastUsedAgo, expiresIn time.Duration) {
 				// No public writer sets a session's stored times
 				// (component-identity-membership).

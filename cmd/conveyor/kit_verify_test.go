@@ -35,6 +35,12 @@ type kitExecutionFixture struct {
 	operations      []string
 	mutations       int
 	refuseDispatch  bool
+	refusePrepareAt int
+	prepareCount    int
+	prepareRefusal  string
+	prepareState    string
+	loseOnPrepare   bool
+	explanation     string
 	v               *kitVerifier
 	mu              sync.Mutex
 	snapshot        store.VerificationSnapshot
@@ -224,6 +230,14 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 		case "prepare_verification_operation":
 			var args workorder.VerificationOperationRequest
 			_ = json.Unmarshal(request.Params.Arguments, &args)
+			if args.Action == "prepare" {
+				f.prepareCount++
+				if f.prepareCount == f.refusePrepareAt {
+					f.loseClaim = f.loseOnPrepare
+					_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": f.prepareRefusal}}}})
+					return
+				}
+			}
 			f.operations = append(f.operations, args.Action)
 			failed = args.Action == "dispatching" && f.refuseDispatch
 			operationID := "operation"
@@ -251,7 +265,14 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 				operationID = args.OperationID
 			}
 			if result == nil {
-				result = store.VerificationReceipt{ID: operationID, State: args.Action, DispatchAuthorized: args.Action == "dispatching" && !failed}
+				state := args.Action
+				if state == "prepare" {
+					state = "registered"
+					if f.prepareState != "" {
+						state = f.prepareState
+					}
+				}
+				result = store.VerificationReceipt{ID: operationID, State: state, DispatchAuthorized: args.Action == "dispatching" && !failed}
 			}
 			if args.Action != "prepare" {
 				f.signals = append(f.signals, args)
@@ -283,6 +304,12 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 				break
 			}
 			f.outcome = args.State
+			f.explanation = args.Explanation
+			for i := range f.snapshot.Attempts {
+				if f.snapshot.Attempts[i].ID == args.RunID {
+					f.snapshot.Attempts[i].State = args.State
+				}
+			}
 			completed := map[string]bool{}
 			for _, s := range f.signals {
 				completed[s.OperationID] = completed[s.OperationID] || s.Action == "completed"
@@ -825,6 +852,67 @@ func TestKitRunnerPrelaunchBlocked(t *testing.T) {
 			}
 			if f.uploads != 0 || f.mutations != 0 || len(f.operations) != before {
 				t.Fatal("replay performed work")
+			}
+		})
+	}
+}
+
+func TestKitRunnerPreparationRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		refuseAt                 int
+		prepareState             string
+		loseClaim, refuseOutcome bool
+	}{
+		{name: "first", refuseAt: 1},
+		{name: "after preparation", refuseAt: 2},
+		{name: "after resolved reuse", refuseAt: 2, prepareState: "not_applied"},
+		{name: "authority lost", refuseAt: 1, loseClaim: true},
+		{name: "outcome refused", refuseAt: 1, refuseOutcome: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"credential-secret-fixture"}, TimeoutSeconds: 5, Operations: []verification.Operation{{ID: "first", TargetBinding: "fixture"}, {ID: "second", TargetBinding: "fixture"}}}
+			f := newKitExecutionFixture(t, e)
+			f.refusePrepareAt, f.prepareRefusal, f.loseOnPrepare, f.refuseOutcome = tc.refuseAt, "verification_operation_held_by_another_task at step_id: reconcile the holder", tc.loseClaim, tc.refuseOutcome
+			f.prepareState = tc.prepareState
+			err := f.v.launch(t.Context(), e, f.v.root, t.TempDir(), "run", f.snapshot.Attempts[0].Subject, core.VerificationEnvironment{Attributes: map[string]string{}}, nil)
+			if err == nil || !strings.Contains(err.Error(), "prepare_verification_operation refused: verification_operation_held_by_another_task") {
+				t.Fatalf("missing preparation refusal: %v", err)
+			}
+			for _, secret := range []string{"credential-secret-fixture", "claim-secret-fixture", "factory-secret-fixture"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error exposed a secret or argv: %v", err)
+				}
+			}
+			if f.uploads != 0 || f.mutations != 0 || len(f.signals) != 0 || len(f.operations) != tc.refuseAt-1 {
+				t.Fatalf("prelaunch side effects: %+v", f.operations)
+			}
+			if tc.loseClaim {
+				if f.outcome != "" || !strings.Contains(err.Error(), "outcome not reported") {
+					t.Fatalf("lost authority: %q %v", f.outcome, err)
+				}
+				return
+			}
+			if tc.refuseOutcome {
+				if f.outcome != "" || !strings.Contains(err.Error(), "outcome reporting failed") {
+					t.Fatalf("report failure: %q %v", f.outcome, err)
+				}
+				return
+			}
+			if f.outcome != "blocked" || f.snapshot.Attempts[0].State != "blocked" || !strings.Contains(f.explanation, "verification_operation_held_by_another_task") {
+				t.Fatalf("blocked outcome: %q %q", f.outcome, f.explanation)
+			}
+			guidance := f.output.String()
+			for _, want := range []string{"run", "attempt_blocked", "operator_action_required", "reconcile the holder"} {
+				if !strings.Contains(guidance, want) {
+					t.Fatalf("guidance missing %s: %s", want, guidance)
+				}
+			}
+			if strings.Contains(guidance, "no attempt ran") {
+				t.Fatalf("guidance denies the started attempt: %s", guidance)
+			}
+			if (tc.refuseAt > 1 && tc.prepareState != "not_applied") != strings.Contains(guidance, "operation_unresolved") {
+				t.Fatalf("wrong unresolved guidance: %s", guidance)
 			}
 		})
 	}

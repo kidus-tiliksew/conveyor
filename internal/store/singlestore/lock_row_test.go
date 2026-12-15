@@ -33,6 +33,22 @@ type lockConnector struct {
 	queryFailure error
 }
 
+func TestVerificationWorkspaceLocked(t *testing.T) {
+	for _, tc := range []struct {
+		kind string
+		want bool
+	}{
+		{store.VerificationPrepareOperation, true},
+		{store.VerificationObserveOperation, true},
+		{store.VerificationReconcileOperation, false},
+		{store.VerificationSeal, false},
+	} {
+		if got := verificationWorkspaceLocked(tc.kind); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.kind, got, tc.want)
+		}
+	}
+}
+
 func (c *lockConnector) record(query string, args []driver.NamedValue) ([][]driver.Value, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

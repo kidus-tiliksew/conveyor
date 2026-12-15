@@ -3,11 +3,15 @@ package store
 import (
 	"context"
 	"encoding/hex"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 // req-verification-kits REQ-3/REQ-7; component-verification-service (DEC-43).
@@ -64,6 +68,7 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 			return err
 		}
 		v.RetryPolicy = contract.RetryPolicy
+		v.TargetResources = verificationTargetResources(attempt.LocalActions, v.Target)
 		// An operation on a bound container belongs to one attempt, decided by
 		// the frozen contract only, never by request fields
 		// (component-verification-service invariant 23).
@@ -119,6 +124,14 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 						return nil
 					}
 				}
+				if len(old.TargetResources) != 0 && !slices.Equal(old.TargetResources, v.TargetResources) {
+					return verificationRefusal(ErrVerificationConflict, VerificationCodeOperationResourcesChanged, "key", verificationRemedyOperationResources, "Subject %s, step %s, target %s resolves to different resources.", old.SubjectKey, old.StepID, old.Target)
+				}
+				if row.State == "not_applied" {
+					if err := verificationForeignOperationConflicts(ctx, ops, c, old); err != nil {
+						return err
+					}
+				}
 				if old.RetryPolicy == "operator_action_required" && row.State == "not_applied" {
 					if err := consumeOperationAuthorization(&old, binding); err != nil {
 						return err
@@ -136,11 +149,17 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 				continue
 			}
 			old := verificationDecode[VerificationOperation](row)
-			if old.SubjectKey == v.SubjectKey && old.StepID == v.StepID && old.Target == v.Target && (!verificationOperationResolved(row.State) || (!attemptScoped && row.TaskID == c.Access.TaskID && sameVerificationAuthority(old.Original, binding) && old.InputDigest == v.InputDigest)) {
+			if old.SubjectKey == v.SubjectKey && old.StepID == v.StepID && old.Target == v.Target {
+				class := ErrVerificationState
 				if old.InputDigest != v.InputDigest {
-					return ErrVerificationConflict
+					class = ErrVerificationConflict
 				}
-				return ErrVerificationState
+				if !verificationOperationResolved(row.State) {
+					return verificationRefusal(class, VerificationCodeOperationUnresolved, "step_id", verificationRemedyOperation, "Subject %s, step %s, target %s is held by operation %s in state %s.", v.SubjectKey, v.StepID, v.Target, old.ID, row.State)
+				}
+				if !attemptScoped && row.TaskID == c.Access.TaskID && sameVerificationAuthority(old.Original, binding) && old.InputDigest == v.InputDigest {
+					return verificationRefusal(class, VerificationCodeOperationKeyChanged, "key", verificationRemedyOperationKey, "Subject %s, step %s, target %s already has resolved operation %s under another key.", v.SubjectKey, v.StepID, v.Target, old.ID)
+				}
 			}
 		}
 		if err := verificationForeignOperationConflicts(ctx, ops, c, v); err != nil {
@@ -195,6 +214,11 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 		}
 		if !authorized {
 			return ErrVerificationState
+		}
+	}
+	if row.State == "not_applied" && obs.State == "dispatching" {
+		if err := verificationForeignOperationConflicts(ctx, ops, c, v); err != nil {
+			return err
 		}
 	}
 	return appendVerificationOperationObservation(c, row, v, obs, actor, now, redactor, out)
@@ -331,13 +355,87 @@ func verificationForeignOperationConflicts(ctx context.Context, ops Verification
 			continue
 		}
 		old := verificationDecode[VerificationOperation](row)
-		if old.SubjectKey != v.SubjectKey || old.StepID != v.StepID || old.Target != v.Target {
+		if old.SubjectKey != v.SubjectKey || old.StepID != v.StepID || old.Target != v.Target || !verificationResourcesOverlap(old.TargetResources, v.TargetResources) {
 			continue
 		}
+		class := ErrVerificationState
 		if old.InputDigest != v.InputDigest {
-			return ErrVerificationConflict
+			class = ErrVerificationConflict
 		}
-		return ErrVerificationState
+		return verificationRefusal(class, VerificationCodeOperationHeldByAnotherTask, "step_id", verificationRemedyForeignOperation, "Subject %s, step %s, target %s is held by task %s and verify order %s with retry policy %s.", v.SubjectKey, v.StepID, v.Target, row.TaskID, old.Original.WorkOrderID, old.RetryPolicy)
 	}
 	return nil
+}
+
+// verificationTargetResources scopes only wholly host-local bindings. Empty
+// means the binding-wide guard must be retained, including for legacy rows.
+func verificationTargetResources(actions []core.VerificationPermission, binding string) []string {
+	var resources, containers []string
+	for _, action := range actions {
+		if action.Binding != binding {
+			continue
+		}
+		resource, ok := verification.VerificationHostLocalResource(action.Kind, action.Target)
+		if !ok {
+			return nil
+		}
+		if action.Kind == "container_use" {
+			containers = append(containers, resource)
+		} else {
+			resources = append(resources, resource)
+		}
+	}
+	if len(containers) != 0 {
+		resources = containers
+	}
+	slices.Sort(resources)
+	return slices.Compact(resources)
+}
+
+func verificationResourcesOverlap(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	canonical := func(resources []string) ([]string, bool) {
+		out := make([]string, 0, len(resources))
+		for _, resource := range resources {
+			if port, ok := strings.CutPrefix(resource, "tcp-loopback:"); ok {
+				n, err := strconv.ParseUint(port, 10, 16)
+				if err != nil || n == 0 {
+					return nil, false
+				}
+				out = append(out, "tcp-loopback:"+strconv.FormatUint(n, 10))
+				continue
+			}
+			kind := "container_use"
+			if u, err := url.Parse(resource); err == nil {
+				switch u.Scheme {
+				case "http", "https":
+					kind = "network"
+				case "postgres", "mysql":
+					kind = "database"
+				}
+			}
+			value, ok := verification.VerificationHostLocalResource(kind, resource)
+			if !ok {
+				return nil, false
+			}
+			out = append(out, value)
+		}
+		return out, true
+	}
+	left, ok := canonical(a)
+	if !ok {
+		return true
+	}
+	right, ok := canonical(b)
+	if !ok {
+		return true
+	}
+	for _, resource := range left {
+		if slices.Contains(right, resource) {
+			return true
+		}
+	}
+	return false
 }

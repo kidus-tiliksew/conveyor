@@ -138,18 +138,10 @@ func (s *Store) verificationScopeTx(ctx context.Context, tx *sql.Tx, a store.Ver
 	return s.verificationCommandScopeTx(ctx, tx, a, write, false, len(reconcile) == 1 && reconcile[0])
 }
 
-// verificationCommandScopeTx is verificationScopeTx for a command that may
-// register an operation. A registration reads other tasks' operations through
-// verificationOperationScope, so registers also takes the workspace
-// verification lock. It takes that lock after the task command lock and before
-// the task row, in the order chunk expiry uses. Registrations then serialize
-// across the workspace, and every other command waits only on its own task.
-// Only a registration adds an operation row or a logical key. A command of
-// another task changes only the state of that task's operations, and a
-// registration reads each foreign row once, so it sees the state from before
-// or after that change, as either serial order would give
-// (component-verification-service; component-persistence).
-func (s *Store) verificationCommandScopeTx(ctx context.Context, tx *sql.Tx, a store.VerificationAccess, write, registers, reconcile bool) (core.WorkOrder, error) {
+// Prepare and observe take the workspace lock before reading foreign operations:
+// either can make a resolved operation unresolved. The lock follows the task
+// command lock and precedes the task row, matching chunk expiry's order.
+func (s *Store) verificationCommandScopeTx(ctx context.Context, tx *sql.Tx, a store.VerificationAccess, write, workspaceLock, reconcile bool) (core.WorkOrder, error) {
 	ws, err := workspace(ctx)
 	if err != nil {
 		return core.WorkOrder{}, store.ErrVerificationAccess
@@ -157,7 +149,7 @@ func (s *Store) verificationCommandScopeTx(ctx context.Context, tx *sql.Tx, a st
 	if err = s.lockTaskOperation(ctx, tx, ws, a.TaskID); err != nil {
 		return core.WorkOrder{}, err
 	}
-	if registers {
+	if workspaceLock {
 		if err = lockKey(ctx, tx, "verification:"+ws); err != nil {
 			return core.WorkOrder{}, err
 		}
@@ -190,6 +182,10 @@ func (s *Store) verificationCommandScopeTx(ctx context.Context, tx *sql.Tx, a st
 
 type verificationSecretSnapshot []string
 
+func verificationWorkspaceLocked(kind string) bool {
+	return kind == store.VerificationPrepareOperation || kind == store.VerificationObserveOperation
+}
+
 func (s verificationSecretSnapshot) ListGitHubAppKeysForRedaction(context.Context) ([]string, error) {
 	return s, nil
 }
@@ -217,7 +213,7 @@ func (s *Store) applyVerification(ctx context.Context, lease taskops.TaskLease, 
 	}
 	var result store.VerificationReceipt
 	err = s.withTx(ctx, func(tx *sql.Tx) error {
-		order, err := s.verificationCommandScopeTx(ctx, tx, c.Access, c.Kind != store.VerificationSeal, c.Kind == store.VerificationPrepareOperation, c.Kind == store.VerificationReconcileClaimLoss)
+		order, err := s.verificationCommandScopeTx(ctx, tx, c.Access, c.Kind != store.VerificationSeal, verificationWorkspaceLocked(c.Kind), c.Kind == store.VerificationReconcileClaimLoss)
 		if err != nil && c.Kind == store.VerificationSeal && order.ID != "" {
 			// component-verification-service: only the exact retained checkpoint claim may replay.
 			task, e := getTaskRow(ctx, tx, c.Access.TaskID)

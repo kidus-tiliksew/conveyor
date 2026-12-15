@@ -283,7 +283,7 @@ func SeedHistoricalVerificationForTest(t *testing.T, st Backend, ctx context.Con
 	if !ok {
 		t.Fatal("seed requires a workspace context")
 	}
-	if table != "verification_attempts" && table != "verification_contexts" {
+	if table != "verification_attempts" && table != "verification_contexts" && table != "verification_operations" {
 		t.Fatalf("seed table %q is not a historical verification table", table)
 	}
 	m := st.(*volatileMemory).memory
@@ -335,6 +335,22 @@ func SeedHistoricalVerificationForTest(t *testing.T, st Backend, ctx context.Con
 		order.Checkpoint = &stored
 		m.workOrders[orderID] = order
 	}
+}
+
+func VerificationOperationBodyForTest(t *testing.T, st Backend, ctx context.Context, id string) json.RawMessage {
+	t.Helper()
+	ws, ok := WorkspaceFromContext(ctx)
+	if !ok {
+		t.Fatal("read requires a workspace context")
+	}
+	m := st.(*volatileMemory).memory
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.verificationRows[ws+"\x00verification_operations\x00"+id]
+	if !ok {
+		t.Fatal("operation not found")
+	}
+	return append(json.RawMessage(nil), row.Body...)
 }
 
 // SeedVerificationAttemptAuthorizationForTest sets one stored attempt's

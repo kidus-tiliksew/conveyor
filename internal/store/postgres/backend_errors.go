@@ -31,6 +31,7 @@ import (
 // uniqueConstraintErrors maps the unique constraints whose violation is a
 // domain conflict. Callers that report an entity ID wrap the sentinel again.
 var uniqueConstraintErrors = map[string]error{
+	"verification_operations_unresolved_unscoped": store.ErrVerificationConflict,
 	"jobs_pkey":                                 store.ErrDispatchJobConflict,
 	"reference_documents_live_name_idx":         store.ErrReferenceDocumentNameConflict,
 	"tasks_open_repo_branch_idx":                store.ErrTaskBranchConflict,
