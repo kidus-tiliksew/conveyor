@@ -4,6 +4,7 @@ import {
   furtherOutText,
   idleRead,
   isPending,
+  listRows,
   nextRead,
   orderItems,
   orderResultText,
@@ -711,6 +712,7 @@ test('a requirement lists its tasks with versions, a partial total, and an impac
   await tasks.getByRole('button', { name: 'Show work merged on an older version' }).click()
   await expect(impact).toContainText('No merged work was built on an older version.')
   await context.close()
+  await checkLongWords(browser)
 })
 
 test('a failed read keeps its message through Retry, and a late answer changes nothing (AC-3.2)', async ({ page }) => {
@@ -925,15 +927,27 @@ function checkValues() {
         total_capped,
       },
     )
-  for (const [list, count, partial] of [
-    [tasks(1), '1 task', ''],
-    [tasks(6), '6 tasks', ''],
-    [tasks(9), '9 tasks', ''],
-    [tasks(50, 87), '87 tasks', 'This list shows 50 of 87 tasks.'],
-    [tasks(50, 87, true), 'at least 87 tasks', 'This list shows 50 of at least 87 tasks.'],
-    [tasks(4, 4, true), 'at least 4 tasks', ''],
+  // The rows and the control are those of the list before it is opened.
+  const closed = (list: RelatedGroup) => [listRows(list, false).rows.length, listRows(list, false).control]
+  for (const [list, count, partial, shown, control] of [
+    [tasks(1), '1 task', '', 1, ''],
+    [tasks(6), '6 tasks', '', 6, ''],
+    [tasks(7), '7 tasks', '', 6, 'Show 1 more'],
+    [tasks(9), '9 tasks', '', 6, 'Show 3 more'],
+    [tasks(50, 87), '87 tasks', 'This list shows 50 of 87 tasks.', 6, 'Show 44 more'],
+    [tasks(50, 87, true), 'at least 87 tasks', 'This list shows 50 of at least 87 tasks.', 6, 'Show 44 more'],
+    [tasks(4, 4, true), 'at least 4 tasks', '', 4, ''],
   ] as const)
-    cases.push([`count ${count}`, [countText(list), partialText(list)], [count, partial]])
+    cases.push([
+      `count ${count}`,
+      [countText(list), partialText(list), ...closed(list)],
+      [count, partial, shown, control],
+    ])
+  cases.push([
+    'seven, opened',
+    [listRows(tasks(7), true).rows.length, listRows(tasks(7), true).control],
+    [7, 'Show fewer'],
+  ])
   // Work orders.
   const owner = taskNode('t', 'T', 'running')
   const when = '2026-12-01T10:00:00Z'
@@ -998,6 +1012,157 @@ function checkValues() {
     ],
   )
   for (const [name, actual, expected] of cases) expect(actual, name).toEqual(expected)
+}
+
+// Every place of the panel that prints text from a record or from the server,
+// with one 80-letter word in it at 375 px, before and after its list opens.
+// The inner element scrolls, so its width is the one that counts. Headings and
+// the sentences about a missing destination are fixed text, and a count holds
+// only a number, so those rows take the longest value they can show.
+async function checkLongWords(browser: Browser) {
+  const shots = process.env.CONVEYOR_SCREENSHOT_DIR
+  const word = 'W'.repeat(80)
+  const most = Number.MAX_SAFE_INTEGER
+  const when = '2026-12-01T10:00:00Z'
+  const short = taskNode('t-short', 'Short', 'merged')
+  const through = requirement('req-long', word)
+  const seven = Array.from({ length: 7 }, (_, index) => item(taskNode(`t${index}`, `Task ${index}`, 'merged')))
+  const impactOf = (rest: object) => ({
+    json: {
+      items: [{ version: 7, relation: 'serves', task: short, task_state: 'merged', created_by_event_id: 1, ...rest }],
+      total: 1,
+      truncated: false,
+    },
+  })
+  const offline = { status: 503, json: { error: word } }
+  interface Place {
+    groups?: RelatedGroup[]
+    root?: LineageNode
+    related?: Parameters<Route['fulfill']>[0]
+    other?: Parameters<Route['fulfill']>[0]
+    open?: RegExp
+    shows: string | RegExp
+  }
+  const impact = { root: crates, groups: [group('tasks', [item(short)])], open: /^Show work merged/ }
+  const places: Record<string, Place> = {
+    'section-count': {
+      groups: [group('needed_by', seven, { total: most, total_capped: true })],
+      open: /^Show 1 more$/,
+      shows: `This list shows 7 of at least ${most} tasks.`,
+    },
+    'row-title': { groups: [group('needed_by', [item(taskNode('t', word, 'merged'))])], shows: word },
+    'row-state-badge': {
+      groups: [group('needed_by', [item(taskNode('t', 'Short', word), { version: 8 })])],
+      shows: `v8${word}`,
+    },
+    'row-state-plain': {
+      groups: [group('plan', [item(node('blueprint', 't', 'Short', { state: word }), { version: 2 })])],
+      shows: `v2${word}`,
+    },
+    'row-detail-document': {
+      groups: [group('indirect_decisions', [item(decision('DEC-1', 'Short.'), { through: [through] })])],
+      open: /^1 decision behind/,
+      shows: `Cited by ${word}`,
+    },
+    'row-detail-task': {
+      root: decisionRoot,
+      groups: [
+        group('verdicts', [
+          item(node('verdict', 'v', 'v', { outcome: 'approve', review_round: 1 }), { owner: taskNode('t', word) }),
+        ]),
+      ],
+      open: /^1 verdict/,
+      shows: `Round 1 · ${word}`,
+    },
+    'disclosure-line': {
+      groups: [group('sibling_tasks', [item(short)], { through })],
+      open: /^1 other task/,
+      shows: `1 other task also serves ${word}`,
+    },
+    'work-order-result': {
+      groups: [group('work_orders', [order(running, 'o', 'review', word, when)])],
+      open: /^1 work order/,
+      shows: `Review${word}`,
+    },
+    'work-order-stage': {
+      groups: [group('work_orders', [order(running, 'o', word, 'completed', when)])],
+      open: /^1 work order/,
+      shows: `${word}Completed`,
+    },
+    'evidence-name': { groups: [group('evidence', [item(node('evidence', 'a', word))])], shows: word },
+    'evidence-error': {
+      groups: [group('evidence', [item(node('evidence', 'a', 'run.log'))])],
+      other: offline,
+      open: /^run\.log/,
+      shows: word,
+    },
+    'read-failure': { related: offline, shows: word },
+    'impact-failure': { ...impact, other: offline, shows: word },
+    'impact-title': { ...impact, other: impactOf({ task: taskNode('t', word) }), shows: word },
+    'impact-version-status': { ...impact, other: impactOf({ version_status: word }), shows: `v7 ${word}` },
+    'impact-task-state': { ...impact, other: impactOf({ task_state: word }), shows: ` · ${word}` },
+    'impact-reason': {
+      ...impact,
+      other: { json: { items: [], total: 0, truncated: true, exhaustion_reasons: [word] } },
+      shows: `bounded by ${word}.`,
+    },
+    'no-destination': {
+      groups: [group('origins', [item(node('planning_bundle', 'b', 'Short'))])],
+      shows: 'The response did not name the planning session.',
+    },
+  }
+  let place: Place = { shows: '' }
+  const context = await browser.newContext({ viewport: { width: 375, height: 812 } })
+  const page = await context.newPage()
+  await serve(
+    page,
+    (route, url) =>
+      route.fulfill(
+        url.pathname.endsWith('/impact')
+          ? place.other
+          : (place.related ?? { json: { root: place.root ?? running, limit: 50, groups: place.groups } }),
+      ),
+    (route) => route.fulfill(place.other),
+  )
+  await page.goto(`/w/demo/tasks/${running.id}/full`)
+  const panel = page.getByRole('dialog', { name: 'Knowledge explorer' })
+  const scroller = panel.locator('div.overflow-y-auto').first()
+  // Only a title may stop after two lines. Any other text shows in full.
+  const cut = () =>
+    scroller.evaluate((element) =>
+      [...element.querySelectorAll('*')].some(
+        (part) =>
+          part.clientWidth > 1 &&
+          part.scrollHeight > part.clientHeight &&
+          getComputedStyle(part).overflowY === 'hidden',
+      ),
+    )
+  const cutPlaces: string[] = []
+  const beyond = () => scroller.evaluate((element) => element.scrollWidth - element.clientWidth)
+  const wide: Record<string, number[]> = {}
+  for (const [name, entry] of Object.entries(places)) {
+    place = entry
+    await page.getByRole('button', { name: 'Knowledge explorer' }).click()
+    await expect(scroller.locator('h3, [role=alert]').first(), name).toBeVisible()
+    const widths = [await beyond()]
+    // Seven returned tasks show six rows and one control until the list opens.
+    if (name === 'section-count')
+      await expect(rows(panel.getByRole('list', { name: 'Waiting on this' }))).toHaveCount(6)
+    if (entry.open) await panel.getByRole('button', { name: entry.open }).click()
+    await expect(scroller, name).toContainText(entry.shows)
+    if (entry.open) widths.push(await beyond())
+    if (widths.some((width) => width > 0)) wide[name] = widths
+    if (await cut()) cutPlaces.push(name)
+    if (shots) {
+      await waitForSheetSettled(panel)
+      await page.screenshot({ path: `${shots}/long-word-${name}-375-light.png`, animations: 'disabled' })
+    }
+    await page.keyboard.press('Escape')
+    await expect(panel).toHaveCount(0)
+  }
+  expect(wide, 'places that scroll sideways, in px before and after opening').toEqual({})
+  expect(cutPlaces, 'places that cut a long word').toEqual(['row-title', 'evidence-name', 'impact-title'])
+  await context.close()
 }
 
 // ---- Screenshots ---------------------------------------------------------------

@@ -216,7 +216,18 @@ function isUnfinished(node: LineageNode) {
 
 // ---- Counts ----------------------------------------------------------------
 
-export const firstRows = 6
+const firstRows = 6
+
+// The rows a list shows, and the words of the control that shows the other
+// returned rows. A list with no other rows has no control (invariant 36).
+export function listRows(group: RelatedGroup, all: boolean) {
+  const items = orderItems(group.items)
+  const hidden = items.length - firstRows
+  if (hidden <= 0) return { rows: items, control: '' }
+  return all
+    ? { rows: items, control: 'Show fewer' }
+    : { rows: items.slice(0, firstRows), control: `Show ${hidden} more` }
+}
 
 // "6 tasks", or "at least 6 tasks" when the server stopped the count.
 export function countText(group: RelatedGroup) {

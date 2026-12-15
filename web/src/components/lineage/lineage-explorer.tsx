@@ -42,13 +42,12 @@ import { Skeleton } from '../ui/skeleton'
 import {
   countText,
   type Destination,
-  firstRows,
   furtherOutText,
   idleRead,
   isPending,
+  listRows,
   nextRead,
   nodeKey,
-  orderItems,
   orderResultText,
   orderStageText,
   ordersText,
@@ -229,7 +228,7 @@ function ReadFailure({
 }) {
   return (
     <div className="space-y-2">
-      <p role="alert" className="text-sm text-failure">
+      <p role="alert" className="text-sm text-failure [overflow-wrap:anywhere]">
         {message}
       </p>
       <Button variant="secondary" size="sm" className={touchHeight} disabled={retrying} onClick={onRetry}>
@@ -321,20 +320,19 @@ function DeliveryPart({ group, root, workspace }: { group: RelatedGroup; root: L
 // (invariant 36).
 function RowList({ group, label, workspace }: { group: RelatedGroup; label: string; workspace: string }) {
   const [all, setAll] = useState(false)
-  const items = orderItems(group.items)
-  const hidden = items.length - firstRows
-  const partial = all || hidden <= 0 ? partialText(group) : ''
+  const { rows, control } = listRows(group, all)
+  const partial = all || !control ? partialText(group) : ''
   return (
     <>
       <ul aria-label={label} className="mt-1">
-        {(all ? items : items.slice(0, firstRows)).map((item) => (
+        {rows.map((item) => (
           <li key={nodeKey(item.node)}>
             <RelatedRow relation={group.relation} item={item} workspace={workspace} />
           </li>
         ))}
       </ul>
       {partial && <p className="mt-1 text-xs text-muted">{partial}</p>}
-      {hidden > 0 && (
+      {control && (
         <Button
           variant="ghost"
           size="sm"
@@ -342,7 +340,7 @@ function RowList({ group, label, workspace }: { group: RelatedGroup; label: stri
           aria-expanded={all}
           onClick={() => setAll(!all)}
         >
-          {all ? 'Show fewer' : `Show ${hidden} more`}
+          {control}
         </Button>
       )}
     </>
@@ -367,8 +365,11 @@ const kindIcons: Partial<Record<LineageNodeType, LucideIcon>> = {
   evidence: FileBadge,
 }
 
+// The last column is as wide as its text needs, so a version and a state stay on
+// one line. Only text wider than 60% of the row, such as a long unknown state,
+// wraps there.
 const rowClassName = cn(
-  '-mx-2 grid w-[calc(100%+1rem)] grid-cols-[auto_minmax(0,1fr)_auto] gap-x-2.5 rounded-md px-2 py-1.5 text-left text-sm',
+  '-mx-2 grid w-[calc(100%+1rem)] grid-cols-[auto_minmax(0,1fr)_fit-content(60%)] gap-x-2.5 rounded-md px-2 py-1.5 text-left text-sm',
   touchHeight,
 )
 const linkClassName = 'transition-colors hover:bg-raised focus-visible:-outline-offset-2'
@@ -391,13 +392,21 @@ function RelatedRow({ relation, item, workspace }: { relation: string; item: Rel
           {title.text}
           {title.rest && <span className="text-muted">{title.rest}</span>}
         </span>
-        {detail && <span className="block text-xs text-faint">{detail}</span>}
+        {detail && <span className="block text-xs text-faint [overflow-wrap:anywhere]">{detail}</span>}
         {destination.type === 'unavailable' && <span className="block text-xs text-faint">{destination.reason}</span>}
       </span>
-      <span className="flex h-5 items-center gap-2 whitespace-nowrap text-xs text-faint">
-        {version && <span>{version}</span>}
+      <span className="flex min-h-5 items-center self-start gap-2 text-xs text-faint">
+        {version && <span className="shrink-0 whitespace-nowrap">{version}</span>}
         {state &&
-          (state.badge ? <Badge variant={state.badge}>{state.text}</Badge> : <span data-state>{state.text}</span>)}
+          (state.badge ? (
+            <Badge variant={state.badge} className="whitespace-normal [overflow-wrap:anywhere]">
+              {state.text}
+            </Badge>
+          ) : (
+            <span className="[overflow-wrap:anywhere]" data-state>
+              {state.text}
+            </span>
+          ))}
         {destination.type === 'external' && (
           <>
             <ExternalLink className="size-3" aria-hidden="true" />
@@ -545,7 +554,7 @@ function EvidenceRow({
         </span>
       </button>
       {state.status === 'failed' && (
-        <p role="alert" className="pb-1 pl-6 text-xs text-failure">
+        <p role="alert" className="pb-1 pl-6 text-xs text-failure [overflow-wrap:anywhere]">
           {state.error}
         </p>
       )}
@@ -571,8 +580,12 @@ function Disclosure({ line, result, children }: { line: ReactNode; result?: stri
           className={cn('mt-[3px] size-3.5 text-faint transition-transform', open && 'rotate-90')}
           aria-hidden="true"
         />
-        <span className="min-w-0">{line}</span>
-        {result && <span className="flex h-5 items-center whitespace-nowrap text-xs text-faint">{result}</span>}
+        <span className="min-w-0 [overflow-wrap:anywhere]">{line}</span>
+        {result && (
+          <span className="flex min-h-5 items-center self-start text-xs text-faint [overflow-wrap:anywhere]">
+            {result}
+          </span>
+        )}
       </button>
       {open && (
         <div id={contentId} className="mb-2 ml-1.5 border-l border-border pl-4">
@@ -625,10 +638,12 @@ function WorkOrderRow({ item, workspace }: { item: RelatedItem; workspace: strin
     <RowLink
       destination={destination}
       workspace={workspace}
-      className={cn(rowClassName, 'grid-cols-[minmax(0,1fr)_auto]')}
+      className={cn(rowClassName, 'grid-cols-[minmax(0,1fr)_fit-content(60%)]')}
     >
       <span className="min-w-0 [overflow-wrap:anywhere]">{orderStageText(item)}</span>
-      <span className="flex h-5 items-center whitespace-nowrap text-xs text-muted">{orderResultText(item)}</span>
+      <span className="flex min-h-5 items-center self-start text-xs text-muted [overflow-wrap:anywhere]">
+        {orderResultText(item)}
+      </span>
       {(place || time) && (
         <span className="col-span-2 text-xs text-faint">
           {place}
@@ -714,7 +729,7 @@ function ImpactItems({ impact, workspace }: { impact: LineageImpact; workspace: 
                 <span className="line-clamp-2 [overflow-wrap:anywhere]" title={item.task.label?.trim() || item.task.id}>
                   {item.task.label?.trim() || item.task.id}
                 </span>
-                <span className="block text-faint">
+                <span className="block text-faint [overflow-wrap:anywhere]">
                   {item.version ? `v${item.version} ${versionStatusText(item.version_status)}` : 'version not recorded'}
                   {' · '}
                   {taskStateText(item.task_state)}
@@ -728,7 +743,7 @@ function ImpactItems({ impact, workspace }: { impact: LineageImpact; workspace: 
         <p className="mt-1 text-muted">{`Showing ${impact.items.length} of ${impact.total}.`}</p>
       )}
       {impact.truncated && (
-        <p className="mt-1 text-muted">
+        <p className="mt-1 text-muted [overflow-wrap:anywhere]">
           {`The impact read was bounded by ${
             reasons.length > 0
               ? reasons.map((reason) => impactReasonLabels[reason] ?? reason).join(' and ')
