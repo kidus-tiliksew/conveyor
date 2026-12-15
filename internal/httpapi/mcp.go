@@ -128,6 +128,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		if call.Name == "list_work_orders" {
+			if err := mcpExactWorkOrderPageArguments(request.Params, call.Arguments); err != nil {
+				response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, invalidToolArgument(err))
+				break
+			}
+		}
 		result, err := s.callMCPTool(r.WithContext(withRPCID(r.Context(), request.ID)), call.Name, call.Arguments)
 		if err == nil {
 			result, err = boundMCPResult(request.ID, call.Name, result)
@@ -1191,7 +1197,8 @@ func exactReviewSeats(literal string) (int, bool) {
 // mcpExactReviewSeatsArguments re-reads the raw seat count arguments of
 // submit_for_review and create_task with UseNumber, because the tools/call
 // envelope decodes arguments as float64 and would round a literal before
-// validation. Every other tool and argument keeps the envelope's decoding
+// validation. Other arguments keep the envelope's decoding, except the
+// work-order page bounds, which also require exact number validation
 // (feature-review-seat-minimum RS-4; req-task-plan-state AC-2.7).
 func mcpExactReviewSeatsArguments(params json.RawMessage, arguments map[string]any) error {
 	var raw struct {
@@ -1213,6 +1220,36 @@ func mcpExactReviewSeatsArguments(params json.RawMessage, arguments map[string]a
 		value, err := submitReviewSeatsValue(literal)
 		if err != nil {
 			return err
+		}
+		arguments[name] = value
+	}
+	return nil
+}
+
+// mcpExactWorkOrderPageArguments keeps fractional literals from rounding to
+// integers before the page bounds are validated.
+func mcpExactWorkOrderPageArguments(params json.RawMessage, arguments map[string]any) error {
+	var raw struct {
+		Arguments map[string]json.RawMessage `json:"arguments"`
+	}
+	for _, name := range []string{"limit", "offset"} {
+		if _, present := arguments[name]; !present {
+			continue
+		}
+		if raw.Arguments == nil {
+			if err := json.Unmarshal(params, &raw); err != nil {
+				return err
+			}
+		}
+		literal := string(raw.Arguments[name])
+		value, ok := exactReviewSeats(literal)
+		if !ok && name == "offset" {
+			parts := exactReviewSeatsLiteral.FindStringSubmatch(literal)
+			ok = parts != nil && strings.Trim(parts[2], "0") == "" && strings.Trim(parts[3], "0") == ""
+			value = 0
+		}
+		if !ok || name == "limit" && value > 100 {
+			return fmt.Errorf("%s must be an integer in range", name)
 		}
 		arguments[name] = value
 	}

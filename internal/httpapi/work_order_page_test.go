@@ -201,6 +201,37 @@ func TestMCPWorkOrderPageValidationAndBudget(t *testing.T) {
 	}
 }
 
+// case: WOL-008
+func TestMCPWorkOrderPageRejectsRoundedFractions(t *testing.T) {
+	counter, _, _, _ := workOrderListFixture(t, 0)
+	server := NewServer(counter)
+	server.Workspace, server.BearerToken = "demo", "token"
+	server.WorkOrders = &workorder.Service{Store: counter}
+	for _, tc := range []struct {
+		args    string
+		invalid bool
+	}{
+		{`"limit":1.0000000000000001`, true},
+		{`"offset":1.0000000000000001`, true},
+		{`"offset":2147483647.00000000001`, true},
+		{`"limit":1.0,"offset":0e3`, false},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_work_orders","arguments":{`+tc.args+`}}}`))
+		r.Header.Set("Authorization", "Bearer token")
+		w := httptest.NewRecorder()
+		server.Handler().ServeHTTP(w, r)
+		var response struct {
+			Error  *rpcError `json:"error"`
+			Result struct {
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || response.Error != nil || response.Result.IsError != tc.invalid {
+			t.Fatalf("args=%s response=%d %s", tc.args, w.Code, w.Body)
+		}
+	}
+}
+
 // case: WOL-009
 func TestWorkOrderPageRequiresService(t *testing.T) {
 	server := NewServer(store.NewMemory())
