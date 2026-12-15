@@ -65,6 +65,7 @@ func TestVerificationResourceScope(t *testing.T) {
 		{"distinct loopback", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, false},
 		{"same loopback", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}}, true},
 		{"external", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://192.0.2.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, true},
+		{"mixed external and loopback", []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8001"}, {Kind: "network", Binding: "api", Target: "http://192.0.2.1:8001"}}, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, true},
 		{"legacy", nil, []core.VerificationPermission{{Kind: "network", Binding: "api", Target: "http://127.0.0.1:8002"}}, true},
 		{"container ports", []core.VerificationPermission{{Kind: "container_use", Binding: "api", Target: container}, {Kind: "database", Binding: "api", Target: "postgres://127.0.0.1:5432"}}, []core.VerificationPermission{{Kind: "container_use", Binding: "api", Target: container}, {Kind: "database", Binding: "api", Target: "postgres://127.0.0.1:5433"}}, true},
 	} {

@@ -124,11 +124,13 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 						return nil
 					}
 				}
-				if !slices.Equal(old.TargetResources, v.TargetResources) {
+				if len(old.TargetResources) != 0 && !slices.Equal(old.TargetResources, v.TargetResources) {
 					return verificationRefusal(ErrVerificationConflict, VerificationCodeOperationResourcesChanged, "key", verificationRemedyOperationResources, "Subject %s, step %s, target %s resolves to different resources.", old.SubjectKey, old.StepID, old.Target)
 				}
-				if err := verificationForeignOperationConflicts(ctx, ops, c, old); err != nil {
-					return err
+				if row.State == "not_applied" {
+					if err := verificationForeignOperationConflicts(ctx, ops, c, old); err != nil {
+						return err
+					}
 				}
 				if old.RetryPolicy == "operator_action_required" && row.State == "not_applied" {
 					if err := consumeOperationAuthorization(&old, binding); err != nil {

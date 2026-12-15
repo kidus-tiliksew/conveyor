@@ -2195,13 +2195,16 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		}
 	})
 	t.Run("RevivalForeignOccupancy", func(t *testing.T) {
-		for _, mode := range []string{"prepare", "observe", "drift", "equal"} {
+		for _, mode := range []string{"prepare", "observe", "drift", "equal", "legacy", "completed", "applied"} {
 			t.Run(mode, func(t *testing.T) {
 				owner := newVerificationFixture(t, x, true)
 				obligation := recoveryFixtureObligation("revival-"+owner.access.TaskID, "reconciliation_required", "step")
 				obligation.Contract.Permissions = []verification.Permission{{Kind: "network", TargetBinding: "fixture"}}
 				owner.subject = recoveryFixtureRegister(t, &owner, obligation)
 				start := func(v *verificationFixture, key, target string) {
+					if mode == "legacy" && key == "first" {
+						target = "http://192.0.2.1:8001"
+					}
 					actions := []core.VerificationPermission{{Kind: "network", Binding: "fixture", Target: target}}
 					cmd := recoveryFixtureStart(key, "", v.subject)
 					cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
@@ -2210,8 +2213,18 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 				start(&owner, "first", "http://127.0.0.1:8001")
 				prepare := boundContainerPrepare("retained-"+owner.runID, "fixture", empty)
 				held := owner.apply(t, prepare)
+				if mode == "completed" {
+					owner.apply(t, boundContainerObserve(held.ID, "dispatching"))
+					owner.apply(t, boundContainerObserve(held.ID, "completed"))
+				}
 				owner.apply(t, boundContainerTerminate())
-				owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
+				if mode != "completed" {
+					state := "not_applied"
+					if mode == "applied" {
+						state = "applied"
+					}
+					owner.apply(t, boundContainerReconcile(held.ID, state))
+				}
 				target := "http://127.0.0.1:8001"
 				if mode == "drift" {
 					target = "http://127.0.0.1:8002"
@@ -2222,16 +2235,22 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 					requireOperationRefusal(t, err, store.VerificationCodeOperationResourcesChanged, "key")
 					return
 				}
-				if mode != "prepare" {
+				if mode != "prepare" && mode != "completed" && mode != "applied" {
 					owner.apply(t, prepare)
 				}
-				if mode == "equal" {
+				if mode == "equal" || mode == "legacy" {
 					return
 				}
 				other := newVerificationFixture(t, x, true)
 				other.subject = recoveryFixtureRegister(t, &other, obligation)
 				start(&other, "other", "http://127.0.0.1:8001")
 				other.apply(t, boundContainerPrepare("foreign-"+other.runID, "fixture", empty))
+				if mode == "completed" || mode == "applied" {
+					if got := owner.apply(t, prepare); got.ID != held.ID || got.State != mode {
+						t.Fatalf("terminal reuse = %+v, want %s in %s", got, held.ID, mode)
+					}
+					return
+				}
 				var cmd store.VerificationCommand
 				if mode == "prepare" {
 					cmd = prepare
@@ -2325,6 +2344,7 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		{"scheme and loopback", "http://[::1]:8080", "https://127.0.0.2:8080", true},
 		{"padded port", "http://127.0.0.1:08080", "http://127.0.0.1:8080", true},
 		{"external origin", "http://192.0.2.1:8001", "http://127.0.0.1:8002", true},
+		{"mixed origin", "http://127.0.0.1:8001", "http://127.0.0.1:8002", true},
 	} {
 		t.Run("ForeignScope/"+tc.name, func(t *testing.T) {
 			owner := newVerificationFixture(t, x, true)
@@ -2333,6 +2353,9 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 			owner.subject = recoveryFixtureRegister(t, &owner, obligation)
 			start := func(v *verificationFixture, target string) {
 				actions := []core.VerificationPermission{{Kind: "network", Binding: "fixture", Target: target}}
+				if tc.name == "mixed origin" {
+					actions = append(actions, core.VerificationPermission{Kind: "network", Binding: "fixture", Target: "http://192.0.2.1:8001"})
+				}
 				cmd := recoveryFixtureStart("start", "", v.subject)
 				cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
 				v.runID = v.apply(t, cmd).ID
