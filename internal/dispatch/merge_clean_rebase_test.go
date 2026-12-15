@@ -1,0 +1,670 @@
+package dispatch
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/config"
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/storetest"
+	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+	githubtrigger "github.com/kidus-tiliksew/conveyor/internal/trigger/github"
+)
+
+// Tests for clean rebases and strictly-behind pull requests of crate-branch
+// tasks (req-review-gates-evidence AC-4.4, AC-4.5; req-risk-based-review
+// AC-5.9, AC-8.6, AC-8.9).
+
+const (
+	// rebaseCrateBranch has no crate/ prefix: a crate can name any branch.
+	rebaseCrateBranch = "feature/wave-3"
+	rebasedHead       = "4e34e34e34e34e34e34e34e34e34e34e34e34e34"
+	rebasedAgainHead  = "5e35e35e35e35e35e35e35e35e35e35e35e35e35"
+	rebaseBaseSHA     = "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e"
+)
+
+// crateIdentityStore is mergeIdentityStore with the crate reads that every
+// production backend also implements.
+type crateIdentityStore struct {
+	mergeIdentityStore
+	store.CrateStore
+	crateErr error
+}
+
+func (s crateIdentityStore) IsCrateBranch(ctx context.Context, branch string) (bool, error) {
+	if s.crateErr != nil {
+		return false, s.crateErr
+	}
+	return s.CrateStore.IsCrateBranch(ctx, branch)
+}
+
+// rebaseCase is a task approved at gateHead on a crate branch, whose pull
+// request then shows another head.
+type rebaseCase struct {
+	mode           riskpolicy.Mode
+	verify         bool
+	frozen         string
+	base           string
+	mergeApproval  bool
+	mediumHumans   int
+	approvedSeats  int
+	ratedPaths     []string
+	crateErr       error
+	declaration    string
+	documentation  string
+	mergeableState string
+}
+
+type rebaseFixture struct {
+	ctx    context.Context
+	st     crateIdentityStore
+	task   core.Task
+	d      *Dispatcher
+	policy *policyForge
+	pr     githubtrigger.PullRequest
+	// clean and cleanErr are the next answer of the proof, and proofs records
+	// the head pairs it was asked about.
+	clean    bool
+	cleanErr error
+	proofs   []string
+	// merged names the heads that merge requests pinned.
+	merged []string
+	// updates records branch update requests, and updateErr answers them.
+	updates   []string
+	updateErr error
+}
+
+func newRebaseFixture(t *testing.T, tc rebaseCase) *rebaseFixture {
+	t.Helper()
+	ctx := store.WithActor(forgeReconcileCtx(), gateOperator)
+	memory := store.NewMemory()
+	crates, ok := memory.(store.CrateStore)
+	if !ok {
+		t.Fatal("the memory store keeps no crates")
+	}
+	if tc.base == "" {
+		tc.base = rebaseCrateBranch
+	}
+	if tc.frozen == "" {
+		tc.frozen = config.RefreshReviewDelta
+	}
+	if tc.approvedSeats == 0 {
+		tc.approvedSeats = 1
+	}
+	if tc.ratedPaths == nil {
+		tc.ratedPaths = []string{"app/main.go"}
+	}
+	f := &rebaseFixture{ctx: ctx, st: crateIdentityStore{mergeIdentityStore{memory}, crates, tc.crateErr}, clean: true}
+	branch := rebaseCrateBranch
+	if _, err := crates.CreateCrate(ctx, store.CrateInput{Name: "Wave 3", Branch: &branch}); err != nil {
+		t.Fatal(err)
+	}
+	contract := config.PolicyContract{RefreshReview: tc.frozen, VerifyStage: tc.verify}
+	if tc.mode != "" {
+		contract.Risk = &riskpolicy.Policy{Mode: tc.mode, Tiers: riskpolicy.Table{
+			Low: riskpolicy.Requirement{AgentReviews: 1}, Medium: riskpolicy.Requirement{AgentReviews: 1, HumanApprovals: tc.mediumHumans},
+			High: riskpolicy.Requirement{AgentReviews: 2, HumanApprovals: tc.mediumHumans}}}
+	}
+	id := "rebase-task"
+	f.task = core.Task{ID: id, Workspace: "test", Repo: "app", BaseBranch: tc.base, Branch: "conveyor/" + id, State: core.TaskApproved, MergeApproval: tc.mergeApproval,
+		ReviewedHeadSHA: gateHead, ApprovedHeadSHA: gateHead, PolicyVersion: 1, CreatedAt: time.Now().UTC(), SetupContract: contract}
+	if err := memory.CreateTask(ctx, f.task); err != nil {
+		t.Fatal(err)
+	}
+	openPullRequest(t, memory, ctx, id, 7, gateHead)
+	if tc.mode != "" {
+		recordPathRating(t, memory, ctx, id, riskMergeCase{tc.mode, riskpolicy.TierLow, 0})
+		f.rateHead(t, gateHead, tc.ratedPaths)
+	}
+	settleReviewRound(t, memory, ctx, id, 1, gateHead, tc.approvedSeats)
+
+	f.d = newForgeDispatcher(f.st)
+	f.d.DisableMemoryQueueForTest()
+	f.d.Cfg.Routing = config.Routing{Stages: map[string]config.StageRoute{
+		"review": {Execution: config.ExecutionMCP, Timeout: time.Hour, TimeoutText: "1h"},
+		"verify": {Execution: config.ExecutionMCP, Timeout: time.Hour, TimeoutText: "1h"}}}
+	f.policy = &policyForge{}
+	f.d.PublishPolicyStatus = f.policy.publish
+	f.d.DiscoverDocumentationPolicy = func(_ context.Context, _, revision string) githubtrigger.DocumentationPolicyDiscovery {
+		state := tc.documentation
+		if state == "" {
+			state = "absent"
+		}
+		return githubtrigger.DocumentationPolicyDiscovery{Revision: revision, State: state}
+	}
+	f.d.DiscoverRiskDeclaration = func(context.Context, string, string) riskpolicy.DeclarationInput {
+		if tc.declaration == "" {
+			return riskpolicy.DeclarationInput{State: riskpolicy.DeclarationAbsent}
+		}
+		return riskpolicy.DeclarationInput{State: riskpolicy.DeclarationPresent, Bytes: []byte(tc.declaration)}
+	}
+	f.d.ReviewChangedPaths = func(context.Context, *config.Config, core.Task) ([]string, error) {
+		return []string{"app/main.go"}, nil
+	}
+	f.d.IsCleanBaseRebase = func(_ context.Context, repo, base, oldHead, newHead string) (bool, error) {
+		f.proofs = append(f.proofs, fmt.Sprintf("%s %s %s->%s", repo, base, oldHead, newHead))
+		return f.clean, f.cleanErr
+	}
+	f.d.UpdatePullRequestBranch = func(_ context.Context, repo string, number int, head string) error {
+		f.updates = append(f.updates, fmt.Sprintf("%s#%d@%s", repo, number, head))
+		return f.updateErr
+	}
+	f.pr = githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", MergeableState: tc.mergeableState, BaseSHA: rebaseBaseSHA, HeadSHA: gateHead, HeadRef: f.task.Branch, URL: "https://github.test/acme/app/pull/7"}
+	f.d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) { return f.pr, nil }
+	f.d.RequestMerge = func(ctx context.Context, _ string, _ int) error {
+		f.policy.steps = append(f.policy.steps, "merge")
+		f.merged = append(f.merged, githubtrigger.ExpectedHead(ctx))
+		f.pr.Merged, f.pr.State, f.pr.MergeCommitSHA = true, "closed", "landed"
+		return nil
+	}
+	return f
+}
+
+// rateHead completes a low risk order for head over paths, as a risk agent
+// does before the head's round opens.
+func (f *rebaseFixture) rateHead(t *testing.T, head string, paths []string) {
+	t.Helper()
+	order := f.openRiskOrder(t, head, paths)
+	claim := core.WorkOrderClaim{ClaimantID: "run:risk-" + head, SessionID: "risk-" + head, ClientToken: "risk-token", Lease: time.Hour, ExecutionTimeout: time.Hour}
+	if _, err := storetest.For(f.st.mergeIdentityStore.Store).ClaimWorkOrder(f.ctx, order.ID, claim); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := taskops.ExecuteWorkOrder(f.ctx, f.st, f.task.ID, core.WorkOrderCmdSubmitRiskRating, func(lease taskops.TaskLease) (core.RiskRating, error) {
+		return f.st.CompleteRiskOrderCommand(f.ctx, lease, store.RiskOrderCompleteRequest{WorkOrderID: order.ID,
+			Claim: core.WorkOrderClaimIdentity{ClaimantID: claim.ClaimantID, SessionID: claim.SessionID}, Tier: riskpolicy.TierLow, Reason: "small change"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *rebaseFixture) openRiskOrder(t *testing.T, head string, paths []string) core.WorkOrder {
+	t.Helper()
+	order, err := taskops.ExecuteWorkOrder(f.ctx, f.st, f.task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+		order, _, err := f.st.CreateRiskOrderCommand(f.ctx, lease, store.RiskOrderCreateRequest{TaskID: f.task.ID,
+			Subject: core.RiskOrderSubject{HeadSHA: head, BaseSHA: strings.Repeat("c", 40)}, ChangedPaths: paths})
+		return order, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return order
+}
+
+func (f *rebaseFixture) merge(t *testing.T) error {
+	t.Helper()
+	return f.d.MergeApprovedTaskAutomatically(f.ctx, f.current(t))
+}
+
+func (f *rebaseFixture) current(t *testing.T) core.Task {
+	t.Helper()
+	task, err := f.st.GetTask(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return task
+}
+
+func (f *rebaseFixture) count(t *testing.T, kind string) int {
+	t.Helper()
+	return countKind(eventKinds(t, f.st, f.ctx, f.task.ID), kind)
+}
+
+func (f *rebaseFixture) orders(t *testing.T, stage core.Stage) []core.WorkOrder {
+	t.Helper()
+	all, err := f.st.ListTaskWorkOrders(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return slices.DeleteFunc(all, func(order core.WorkOrder) bool { return order.Stage != stage })
+}
+
+func (f *rebaseFixture) riskOrderOf(t *testing.T, head string) (core.RiskOrder, bool) {
+	t.Helper()
+	orders, err := f.st.ListTaskRiskOrders(f.ctx, f.task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store.HeadRiskOrderFor(orders, head)
+}
+
+// A proven clean rebase merges in the same act: the approval moves to the new
+// head with one piece of evidence, no approval goes stale, no review or risk
+// order opens, and an enforcing task gets its success status on the new head
+// before the merge request.
+func TestCleanRebaseMergesWithoutReview(t *testing.T) {
+	for _, mode := range []riskpolicy.Mode{"", riskpolicy.ModeRecord, riskpolicy.ModeEnforce} {
+		t.Run("mode="+string(mode), func(t *testing.T) {
+			f := newRebaseFixture(t, rebaseCase{mode: mode})
+			f.pr.HeadSHA = rebasedHead
+			if err := f.merge(t); err != nil {
+				t.Fatal(err)
+			}
+			task := f.current(t)
+			if task.State != core.TaskMerged || task.ApprovedHeadSHA != rebasedHead || task.ReviewedHeadSHA != rebasedHead || task.ApprovalStale {
+				t.Fatalf("task=%+v", task)
+			}
+			if want := "acme/app " + rebaseCrateBranch + " " + gateHead + "->" + rebasedHead; len(f.proofs) != 1 || f.proofs[0] != want {
+				t.Fatalf("proofs=%v, want %q", f.proofs, want)
+			}
+			skip := lastPayload(t, f.st, f.ctx, task.ID, "review.refresh_skipped")
+			if f.count(t, "review.refresh_skipped") != 1 || f.count(t, "approval.stale") != 0 ||
+				skip["reason_code"] != store.RefreshSkipCleanRebase || skip["approved_head"] != gateHead || skip["new_head"] != rebasedHead {
+				t.Fatalf("skip evidence=%v", skip)
+			}
+			if _, ok := f.riskOrderOf(t, rebasedHead); ok || len(f.orders(t, core.StageReview)) != 0 {
+				t.Fatal("a carried head opened a risk order or a review seat")
+			}
+			if !slices.Equal(f.merged, []string{rebasedHead}) {
+				t.Fatalf("merge requests=%v", f.merged)
+			}
+			if mode != riskpolicy.ModeEnforce {
+				return
+			}
+			if got := f.policy.states(); !slices.Equal(got, []string{rebasedHead + "=success"}) || !slices.Equal(f.policy.steps, []string{"status:success", "merge"}) {
+				t.Fatalf("status writes=%v steps=%v", got, f.policy.steps)
+			}
+			ratings, err := f.st.ListTaskRiskRatings(f.ctx, task.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tier, _ := core.RiskTierOf(ratings); tier.Tier != riskpolicy.TierLow {
+				t.Fatalf("tier=%q, want low carried", tier.Tier)
+			}
+		})
+	}
+}
+
+// Every condition of the exemption is needed. A head that misses one gets its
+// ordinary refresh review, and the old approval stops counting.
+func TestIneligibleRebaseKeepsRefreshReview(t *testing.T) {
+	workflowRule := "schema_version: 1\nrules:\n  - paths: [\"app/**\"]\n    min_tier: low\n    description: app\n    min_human_approvals: 1\n"
+	highRule := "schema_version: 1\nrules:\n  - paths: [\"app/**\"]\n    min_tier: high\n    description: app\n"
+	for _, tc := range []struct {
+		name  string
+		setup rebaseCase
+		// prepare adjusts the fixture before the new head shows.
+		prepare func(*testing.T, *rebaseFixture)
+		proofs  int
+	}{
+		{name: "ordinary base branch", setup: rebaseCase{base: "main"}},
+		{name: "unregistered crate-like branch", setup: rebaseCase{base: "crate/unknown"}},
+		{name: "crate read fails", setup: rebaseCase{crateErr: errors.New("crates unavailable")}},
+		{name: "heads differ", prepare: func(_ *testing.T, f *rebaseFixture) { f.clean = false }, proofs: 1},
+		{name: "proof fails", prepare: func(_ *testing.T, f *rebaseFixture) { f.cleanErr = errors.New("bad gateway") }, proofs: 1},
+		{name: "proof and error together", prepare: func(_ *testing.T, f *rebaseFixture) { f.clean, f.cleanErr = true, errors.New("cut short") }, proofs: 1},
+		{name: "no proof reader", prepare: func(_ *testing.T, f *rebaseFixture) { f.d.IsCleanBaseRebase = nil }},
+		{name: "documentation hold", setup: rebaseCase{documentation: "malformed"}},
+		{name: "merge gate on", setup: rebaseCase{mergeApproval: true}},
+		{name: "merge gate on under enforce", setup: rebaseCase{mode: riskpolicy.ModeEnforce, mergeApproval: true}},
+		{name: "tier needs a person", setup: rebaseCase{mode: riskpolicy.ModeEnforce, mediumHumans: 1}, prepare: func(t *testing.T, f *rebaseFixture) {
+			raiseTier(t, f.ctx, f.st, f.task.ID, riskpolicy.TierMedium)
+		}},
+		// The base branch can bring a new declaration, so the count is the new
+		// head's own.
+		{name: "path rule needs a person", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: workflowRule}},
+		{name: "untrusted author", setup: rebaseCase{mode: riskpolicy.ModeEnforce}, prepare: func(t *testing.T, f *rebaseFixture) {
+			claimImplementation(t, f.st, f.ctx, f.task.ID, "usr-outsider")
+			f.d.Cfg.Repos[0].TrustedAuthors = []string{"usr-other"}
+		}},
+		{name: "tier needs more agent reviews", setup: rebaseCase{mode: riskpolicy.ModeEnforce, declaration: highRule}},
+		{name: "path outside the rated change", setup: rebaseCase{mode: riskpolicy.ModeEnforce, ratedPaths: []string{"docs/readme.md"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRebaseFixture(t, tc.setup)
+			if tc.prepare != nil {
+				tc.prepare(t, f)
+			}
+			f.pr.HeadSHA = rebasedHead
+			var err error
+			if tc.setup.mergeApproval {
+				_, err = f.d.ReadMergeReadiness(f.ctx, f.current(t))
+			} else if err = f.merge(t); err == nil {
+				t.Fatal("an unproven head merged")
+			} else {
+				err = nil
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(f.merged) != 0 || len(f.proofs) != tc.proofs || f.count(t, "review.refresh_skipped") != 0 {
+				t.Fatalf("merges=%v proofs=%v skips=%d", f.merged, f.proofs, f.count(t, "review.refresh_skipped"))
+			}
+			task := f.current(t)
+			// A task that needs a person is held before its refresh begins on
+			// the automatic path, so drive the refresh itself there.
+			if !task.ApprovalStale {
+				if rebound, refreshErr := f.d.beginRefreshLocked(f.ctx, task, f.pr, "head-changed", false); refreshErr != nil || rebound {
+					t.Fatalf("rebound=%t err=%v", rebound, refreshErr)
+				}
+				task = f.current(t)
+			}
+			if !task.ApprovalStale || task.RefreshHeadSHA != rebasedHead || task.ApprovedHeadSHA != gateHead || task.RefreshReviewScope != config.RefreshReviewDelta || task.NextStage != core.StageReview {
+				t.Fatalf("task=%+v, want a delta refresh review", task)
+			}
+			if tc.setup.mode != riskpolicy.ModeEnforce {
+				if seats := f.orders(t, core.StageReview); len(seats) != 1 || seats[0].HeadSHA != rebasedHead || seats[0].ReviewKind != "refresh" {
+					t.Fatalf("refresh seats=%+v", seats)
+				}
+				return
+			}
+			evaluation, evalErr := f.d.EvaluatePolicyAtHead(f.ctx, task, rebasedHead, "")
+			if evalErr != nil || evaluation.Met || evaluation.RecordedAgentReviews != 0 || evaluation.Approvals.Status.Recorded != 0 {
+				t.Fatalf("unreviewed head evaluation=%+v err=%v", evaluation, evalErr)
+			}
+		})
+	}
+}
+
+// A person's approval of the old head never carries, whatever the proof says.
+func TestRebaseClearsRecordedApprovals(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{mode: riskpolicy.ModeEnforce, mediumHumans: 1})
+	raiseTier(t, f.ctx, f.st, f.task.ID, riskpolicy.TierMedium)
+	createReviewRound(t, f.st.mergeIdentityStore.Store, f.ctx, f.task.ID, 2)
+	result, err := f.d.RecordApproval(f.ctx, f.current(t), gateOperator, gateHead)
+	if err != nil {
+		t.Fatalf("approval=%+v err=%v", result, err)
+	}
+	if status := approvalCount(t, f.d, f.ctx, f.st, f.task.ID); status.Recorded != 1 || status.Remaining != 0 {
+		t.Fatalf("approved head status=%+v", status)
+	}
+	f.pr.HeadSHA = rebasedHead
+	if rebound, err := f.d.beginRefreshLocked(f.ctx, f.current(t), f.pr, "head-changed", false); err != nil || rebound {
+		t.Fatalf("rebound=%t err=%v", rebound, err)
+	}
+	if status := approvalCount(t, f.d, f.ctx, f.st, f.task.ID); status.Recorded != 0 || status.Remaining != 1 || len(f.proofs) != 0 {
+		t.Fatalf("new head status=%+v proofs=%v", status, f.proofs)
+	}
+}
+
+// A carried head cancels an earlier head's open risk order and gets none, also
+// in record mode where the need decision would ask for one.
+func TestCleanRebaseLeavesNoOpenRiskOrder(t *testing.T) {
+	for _, verify := range []bool{false, true} {
+		t.Run(fmt.Sprintf("verify=%t", verify), func(t *testing.T) {
+			f := newRebaseFixture(t, rebaseCase{mode: riskpolicy.ModeRecord, verify: verify, ratedPaths: []string{"docs/readme.md"}})
+			earlier := f.openRiskOrder(t, "earlier-head", []string{"app/main.go"})
+			f.pr.HeadSHA = rebasedHead
+			_ = f.merge(t)
+			order, err := f.st.GetWorkOrder(f.ctx, earlier.ID)
+			if err != nil || order.State != core.WorkOrderCancelled {
+				t.Fatalf("earlier risk order=%+v err=%v", order, err)
+			}
+			if order, ok := f.riskOrderOf(t, rebasedHead); ok {
+				t.Fatalf("the carried head got risk order %+v", order)
+			}
+		})
+	}
+}
+
+// With verification on, the new head is still verified. The refresh stores the
+// exemption for that head, opens one verify order and no risk order, and a
+// repeated read changes nothing.
+func TestCleanRebaseStillVerifies(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{mode: riskpolicy.ModeEnforce, verify: true})
+	f.pr.HeadSHA = rebasedHead
+	for range 3 {
+		if err := f.merge(t); err == nil || len(f.merged) != 0 {
+			t.Fatalf("an unverified head merged: %v", f.merged)
+		}
+	}
+	task := f.current(t)
+	if task.State != core.TaskQueued || task.NextStage != core.StageVerify || !task.ApprovalStale || task.RefreshBaselineSHA != gateHead || task.RefreshHeadSHA != rebasedHead || task.RefreshReviewScope != config.RefreshReviewNone {
+		t.Fatalf("task=%+v", task)
+	}
+	verify := f.orders(t, core.StageVerify)
+	if len(verify) != 1 || verify[0].HeadSHA != rebasedHead || verify[0].BaselineSHA != gateHead {
+		t.Fatalf("verify orders=%+v", verify)
+	}
+	if _, ok := f.riskOrderOf(t, rebasedHead); ok || len(f.proofs) != 1 || f.count(t, "approval.stale") != 1 || f.count(t, "review.refresh_skipped") != 0 {
+		t.Fatalf("risk order=%t proofs=%v stale=%d skips=%d", ok, f.proofs, f.count(t, "approval.stale"), f.count(t, "review.refresh_skipped"))
+	}
+	if row := policyRow(t, f.st, f.ctx, task.ID, rebasedHead); row.Desired != core.PolicyStatusPending {
+		t.Fatalf("an unverified head's status row=%+v", row)
+	}
+}
+
+// A legacy frozen none proves nothing about a head. Without proof, its
+// verified refresh stores delta, so verification cannot skip the review.
+func TestLegacyNoneNeverStoresTheExemption(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{verify: true, frozen: config.RefreshReviewNone})
+	f.clean = false
+	f.pr.HeadSHA = rebasedHead
+	if err := f.merge(t); err == nil {
+		t.Fatal("an unverified head merged")
+	}
+	if task := f.current(t); task.NextStage != core.StageVerify || task.RefreshReviewScope != config.RefreshReviewDelta {
+		t.Fatalf("task=%+v, want a delta refresh", task)
+	}
+}
+
+// A failed success status holds the merge of a carried head. The next read
+// tries again without a second proof or a second piece of evidence.
+func TestCleanRebaseHoldsOnUnpublishedStatus(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{mode: riskpolicy.ModeEnforce})
+	f.policy.fail = githubtrigger.StatusError(502, errors.New("bad gateway"))
+	f.pr.HeadSHA = rebasedHead
+	if err := f.merge(t); !errors.Is(err, ErrPolicyStatusUnpublished) || len(f.merged) != 0 {
+		t.Fatalf("err=%v merges=%v", err, f.merged)
+	}
+	if task := f.current(t); task.State != core.TaskApproved || task.ApprovedHeadSHA != rebasedHead {
+		t.Fatalf("task=%+v", task)
+	}
+	f.policy.fail = nil
+	if err := f.merge(t); err != nil || !slices.Equal(f.merged, []string{rebasedHead}) {
+		t.Fatalf("retry err=%v merges=%v", err, f.merged)
+	}
+	if len(f.proofs) != 1 || f.count(t, "review.refresh_skipped") != 1 {
+		t.Fatalf("proofs=%v skips=%d", f.proofs, f.count(t, "review.refresh_skipped"))
+	}
+}
+
+// A second clean rebase carries again: the evidence chain leads back to the
+// round that approved the first head.
+func TestRepeatedCleanRebasesCarryTheSameRound(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{mode: riskpolicy.ModeEnforce})
+	f.pr.HeadSHA = rebasedHead
+	if readiness, err := f.d.ReadMergeReadiness(f.ctx, f.current(t)); err != nil || readiness.State != "MERGEABLE" || readiness.HeadSHA != rebasedHead {
+		t.Fatalf("readiness=%+v err=%v", readiness, err)
+	}
+	f.pr.HeadSHA = rebasedAgainHead
+	if err := f.merge(t); err != nil {
+		t.Fatal(err)
+	}
+	if f.count(t, "review.refresh_skipped") != 2 || !slices.Equal(f.merged, []string{rebasedAgainHead}) || !strings.HasSuffix(f.proofs[1], rebasedHead+"->"+rebasedAgainHead) {
+		t.Fatalf("skips=%d merges=%v proofs=%v", f.count(t, "review.refresh_skipped"), f.merged, f.proofs)
+	}
+	if row := policyRow(t, f.st, f.ctx, f.task.ID, rebasedHead); row.Desired != core.PolicyStatusPending {
+		t.Fatalf("the replaced head kept row=%+v", row)
+	}
+}
+
+// The agent review count follows only explicit clean-rebase evidence, through
+// an unbroken chain, to the seats of a real approving round.
+func TestApprovingAgentReviewsFollowCleanRebaseEvidence(t *testing.T) {
+	event := func(kind string, payload any) core.Event {
+		return core.Event{Kind: kind, Payload: core.JSONPayload(payload)}
+	}
+	round := func(head, verdict string, seats int) core.Event {
+		reviews := []map[string]any{}
+		for range seats {
+			reviews = append(reviews, map[string]any{"verdict": verdict, "reviewed_commit_sha": head})
+		}
+		return event("review.round_completed", map[string]any{"verdict": verdict, "approved_head_sha": head, "reviews": reviews})
+	}
+	skip := func(reason, from, to string) core.Event {
+		return store.RefreshSkippedEvent("test", "task", reason, from, to)
+	}
+	clean := store.RefreshSkipCleanRebase
+	malformed := core.Event{Kind: "review.refresh_skipped", Payload: json.RawMessage(`[]`)}
+	bounce := event("pipeline.bounced", map[string]any{})
+	for _, tc := range []struct {
+		name   string
+		events []core.Event
+		head   string
+		want   int
+	}{
+		{"reviewed head", []core.Event{round("x1", "approve", 2)}, "x1", 2},
+		{"one rebase", []core.Event{round("x1", "approve", 2), skip(clean, "x1", "x2")}, "x2", 2},
+		{"two rebases", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), skip(clean, "x2", "x3")}, "x3", 1},
+		{"replaced head", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2")}, "x1", 0},
+		{"middle of the chain", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), skip(clean, "x2", "x3")}, "x2", 0},
+		{"unrelated head", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2")}, "x9", 0},
+		{"broken chain", []core.Event{round("x1", "approve", 1), skip(clean, "x0", "x2")}, "x2", 0},
+		{"gap between rebases", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), skip(clean, "x5", "x3")}, "x3", 0},
+		{"generic skip", []core.Event{round("x1", "approve", 1), skip("clean-update", "x1", "x2")}, "x2", 0},
+		{"generic skip inside the chain", []core.Event{round("x1", "approve", 1), skip("clean-update", "x1", "x2"), skip(clean, "x2", "x3")}, "x3", 0},
+		{"bounce inside the chain", []core.Event{round("x1", "approve", 1), bounce, skip(clean, "x1", "x2")}, "x2", 0},
+		{"bounce before the round", []core.Event{bounce, round("x1", "approve", 1), skip(clean, "x1", "x2")}, "x2", 1},
+		{"changes requested after the rebase", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), round("x2", "changes_requested", 1)}, "x2", 0},
+		{"no approving round", []core.Event{skip(clean, "x1", "x2")}, "x2", 0},
+		{"no approved head named", []core.Event{round("x1", "approve", 1), skip(clean, "", "x2")}, "x2", 0},
+		{"malformed evidence", []core.Event{round("x1", "approve", 1), malformed}, "x1", 0},
+		{"empty head", []core.Event{round("", "approve", 1)}, "", 0},
+	} {
+		if got := approvingAgentReviewsAt(tc.events, tc.head); got != tc.want {
+			t.Errorf("%s: reviews at %q = %d, want %d", tc.name, tc.head, got, tc.want)
+		}
+	}
+}
+
+// An approved crate pull request that is strictly behind asks GitHub once per
+// head and cooldown, stays pending, and never reaches a merge request or an
+// implementer.
+func TestBehindCratePullRequestUpdatesItsBranch(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{mergeableState: "behind"})
+	now := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	f.d.Now = func() time.Time { return now }
+	pending := func(wantUpdates ...string) {
+		t.Helper()
+		if err := f.merge(t); !errors.Is(err, ErrMergeReadinessPending) || !retryableMergeError(err) {
+			t.Fatalf("err=%v, want pending readiness", err)
+		}
+		if !slices.Equal(f.updates, wantUpdates) || len(f.merged) != 0 {
+			t.Fatalf("updates=%v merges=%v, want %v", f.updates, f.merged, wantUpdates)
+		}
+	}
+	first := "acme/app#7@" + gateHead
+	pending(first)
+	now = now.Add(branchUpdateCooldownWindow - time.Second)
+	pending(first)
+	now = now.Add(time.Second)
+	pending(first, first)
+	if task := f.current(t); task.State != core.TaskApproved || task.ApprovalStale || len(f.orders(t, core.StageImplement)) != 0 || f.count(t, "merge.failed") != 0 || f.count(t, "merge.requested") != 0 {
+		t.Fatalf("task=%+v", task)
+	}
+	// The updated head arrives, still behind: it is a new head with its own
+	// request, after its approval carried.
+	f.pr.HeadSHA = rebasedHead
+	pending(first, first, "acme/app#7@"+rebasedHead)
+	f.pr.MergeableState = "clean"
+	if err := f.merge(t); err != nil || !slices.Equal(f.merged, []string{rebasedHead}) {
+		t.Fatalf("updated head err=%v merges=%v", err, f.merged)
+	}
+}
+
+// A failed update is recorded and returned. It never falls through to a merge
+// request, and it leaves no cooldown behind.
+func TestBehindBranchUpdateFailureIsVisible(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		retryable bool
+	}{
+		{"refused", githubtrigger.StatusError(422, errors.New("expected head sha didn't match")), false},
+		{"unavailable", githubtrigger.StatusError(502, errors.New("bad gateway")), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRebaseFixture(t, rebaseCase{mergeableState: "behind"})
+			f.updateErr = tc.err
+			for attempt := 1; attempt <= 2; attempt++ {
+				err := f.merge(t)
+				if err == nil || errors.Is(err, ErrMergeReadinessPending) || retryableMergeError(err) != tc.retryable || errors.Is(err, errMergeIneligible) == tc.retryable || !MergeRouteRefusal(err) {
+					t.Fatalf("err=%v", err)
+				}
+				if len(f.updates) != attempt || len(f.merged) != 0 || f.count(t, "merge.requested") != 0 || f.count(t, "merge.failed") != attempt {
+					t.Fatalf("updates=%v merges=%v failures=%d", f.updates, f.merged, f.count(t, "merge.failed"))
+				}
+			}
+			if payload := lastPayload(t, f.st, f.ctx, f.task.ID, "merge.failed"); payload["reason_code"] != "branch_update_failed" || payload["error"] == "" {
+				t.Fatalf("merge.failed=%v", payload)
+			}
+			if task := f.current(t); task.State != core.TaskApproved {
+				t.Fatalf("task=%+v", task)
+			}
+		})
+	}
+}
+
+// Only the exact behind state of a mergeable crate pull request asks for an
+// update. Every other state and base keeps the route it had.
+func TestBranchUpdateKeepsOtherRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		setup   rebaseCase
+		prepare func(*rebaseFixture)
+		merges  int
+	}{
+		{name: "clean", setup: rebaseCase{mergeableState: "clean"}, merges: 1},
+		{name: "blocked", setup: rebaseCase{mergeableState: "blocked"}, merges: 1},
+		{name: "no state", merges: 1},
+		{name: "behind an ordinary branch", setup: rebaseCase{mergeableState: "behind", base: "main"}, merges: 1},
+		{name: "crate read fails", setup: rebaseCase{mergeableState: "behind", crateErr: errors.New("crates unavailable")}},
+		{name: "unknown mergeability", setup: rebaseCase{mergeableState: "behind"}, prepare: func(f *rebaseFixture) { f.pr.Mergeable = "UNKNOWN" }},
+		{name: "conflicting", setup: rebaseCase{mergeableState: "behind"}, prepare: func(f *rebaseFixture) { f.pr.Mergeable = "CONFLICTING" }},
+		{name: "closed", setup: rebaseCase{mergeableState: "behind"}, prepare: func(f *rebaseFixture) { f.pr.State = "closed" }},
+		{name: "changed head", setup: rebaseCase{mergeableState: "behind"}, prepare: func(f *rebaseFixture) { f.pr.HeadSHA, f.clean = rebasedHead, false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRebaseFixture(t, tc.setup)
+			if tc.prepare != nil {
+				tc.prepare(f)
+			}
+			err := f.merge(t)
+			if len(f.updates) != 0 || len(f.merged) != tc.merges || (tc.merges == 1 && err != nil) {
+				t.Fatalf("updates=%v merges=%v err=%v", f.updates, f.merged, err)
+			}
+			if tc.setup.crateErr != nil && !retryableMergeError(err) {
+				t.Fatalf("a failed crate read is not retried: %v", err)
+			}
+		})
+	}
+}
+
+// The cooldown keeps tasks and heads apart and never outgrows its bound.
+func TestBranchUpdateCooldownIsBounded(t *testing.T) {
+	var cooldown branchUpdateCooldown
+	at := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	key := func(task, head string) branchUpdateKey {
+		return branchUpdateKey{workspace: "test", taskID: task, headSHA: head}
+	}
+	for _, k := range []branchUpdateKey{key("a", "h1"), key("a", "h2"), key("b", "h1"), {workspace: "other", taskID: "a", headSHA: "h1"}} {
+		if !cooldown.reserve(k, at) || cooldown.reserve(k, at) {
+			t.Fatalf("key %+v is not independent", k)
+		}
+	}
+	for i := range 2 * maxBranchUpdateCooldowns {
+		if !cooldown.reserve(key("bulk", fmt.Sprint(i)), at.Add(time.Duration(i)*time.Millisecond)) {
+			t.Fatalf("entry %d was held back", i)
+		}
+	}
+	if len(cooldown.asked) != maxBranchUpdateCooldowns {
+		t.Fatalf("entries=%d, want %d", len(cooldown.asked), maxBranchUpdateCooldowns)
+	}
+	// The oldest entries went first, and the newest still hold.
+	newest := key("bulk", fmt.Sprint(2*maxBranchUpdateCooldowns-1))
+	if cooldown.reserve(newest, at.Add(time.Minute)) || !cooldown.reserve(key("a", "h1"), at.Add(time.Minute)) {
+		t.Fatal("the bound dropped the newest entry or kept the oldest")
+	}
+	cooldown.release(newest)
+	if !cooldown.reserve(newest, at.Add(time.Minute)) {
+		t.Fatal("a released entry still holds")
+	}
+}
