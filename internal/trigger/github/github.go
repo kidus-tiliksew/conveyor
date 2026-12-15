@@ -406,7 +406,9 @@ type ReviewFeedbackPage struct {
 // Mergeable mirrors GitHub's MERGEABLE, CONFLICTING, and UNKNOWN values.
 // MergeableState is GitHub's own lower-case mergeable_state, such as clean,
 // blocked, or behind, and is empty when GitHub states none. It is a separate
-// answer: a pull request can be MERGEABLE and behind at once.
+// answer: a pull request can be MERGEABLE and behind at once. BaseRef is the
+// branch the pull request merges into now, which a person can change on GitHub
+// after submission.
 type PullRequest struct {
 	MergedBy       string
 	MergeCommitSHA string
@@ -419,6 +421,7 @@ type PullRequest struct {
 	HeadSHA        string
 	HeadRef        string
 	BaseSHA        string
+	BaseRef        string
 }
 
 // PullRequestFiles returns GitHub's authoritative repository-relative file
@@ -469,7 +472,7 @@ func PullRequestForBranch(ctx context.Context, repo, branch string) (PullRequest
 }
 
 func pullRequestForBranch(ctx context.Context, repo, branch string, run ghRunner) (PullRequest, error) {
-	out, err := run(ctx, "pr", "view", branch, "--repo", repo, "--json", "number,url,state,mergedAt,mergeable,mergeableState,headRefOid,headRefName,baseRefOid,mergedBy,mergeCommit")
+	out, err := run(ctx, "pr", "view", branch, "--repo", repo, "--json", "number,url,state,mergedAt,mergeable,mergeableState,headRefOid,headRefName,baseRefOid,baseRefName,mergedBy,mergeCommit")
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "no pull requests found") || strings.Contains(strings.ToLower(err.Error()), "could not resolve to a pullrequest") {
 			return PullRequest{}, &Error{Category: ForgeStatus, Err: fmt.Errorf("%w for branch %s: %v", ErrPullRequestNotFound, branch, err)}
@@ -523,6 +526,7 @@ func decodeViewedPullRequest(out []byte) (PullRequest, error) {
 		HeadSHA        string     `json:"headRefOid"`
 		HeadRef        string     `json:"headRefName"`
 		BaseSHA        string     `json:"baseRefOid"`
+		BaseRef        string     `json:"baseRefName"`
 	}
 	if err := json.Unmarshal(out, &view); err != nil || view.Number == 0 || view.URL == "" || view.State == "" || view.Mergeable == "" || view.HeadSHA == "" {
 		return PullRequest{}, fmt.Errorf("incomplete pull request view")
@@ -533,7 +537,7 @@ func decodeViewedPullRequest(out []byte) (PullRequest, error) {
 		Mergeable: strings.ToUpper(view.Mergeable), MergeableState: strings.ToLower(strings.TrimSpace(view.MergeableState)),
 		Merged:  view.MergedAt != nil,
 		HeadSHA: strings.TrimSpace(view.HeadSHA), HeadRef: strings.TrimSpace(view.HeadRef),
-		BaseSHA: strings.TrimSpace(view.BaseSHA),
+		BaseSHA: strings.TrimSpace(view.BaseSHA), BaseRef: strings.TrimSpace(view.BaseRef),
 	}, nil
 }
 

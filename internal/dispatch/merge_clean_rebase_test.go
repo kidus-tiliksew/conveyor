@@ -61,6 +61,9 @@ type rebaseCase struct {
 	declaration    string
 	documentation  string
 	mergeableState string
+	// retargeted is the base the pull request shows on GitHub, when a person
+	// moved it off the task's own base.
+	retargeted string
 }
 
 type rebaseFixture struct {
@@ -157,7 +160,10 @@ func newRebaseFixture(t *testing.T, tc rebaseCase) *rebaseFixture {
 		f.updates = append(f.updates, fmt.Sprintf("%s#%d@%s", repo, number, head))
 		return f.updateErr
 	}
-	f.pr = githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", MergeableState: tc.mergeableState, BaseSHA: rebaseBaseSHA, HeadSHA: gateHead, HeadRef: f.task.Branch, URL: "https://github.test/acme/app/pull/7"}
+	f.pr = githubtrigger.PullRequest{Number: 7, State: "open", Mergeable: "MERGEABLE", MergeableState: tc.mergeableState, BaseSHA: rebaseBaseSHA, BaseRef: tc.base, HeadSHA: gateHead, HeadRef: f.task.Branch, URL: "https://github.test/acme/app/pull/7"}
+	if tc.retargeted != "" {
+		f.pr.BaseRef = tc.retargeted
+	}
 	f.d.ViewPullRequest = func(context.Context, string, string) (githubtrigger.PullRequest, error) { return f.pr, nil }
 	f.d.RequestMerge = func(ctx context.Context, _ string, _ int) error {
 		f.policy.steps = append(f.policy.steps, "merge")
@@ -256,7 +262,7 @@ func TestCleanRebaseMergesWithoutReview(t *testing.T) {
 			}
 			skip := lastPayload(t, f.st, f.ctx, task.ID, "review.refresh_skipped")
 			if f.count(t, "review.refresh_skipped") != 1 || f.count(t, "approval.stale") != 0 ||
-				skip["reason_code"] != store.RefreshSkipCleanRebase || skip["approved_head"] != gateHead || skip["new_head"] != rebasedHead {
+				skip["reason_code"] != store.RefreshReasonCleanRebase || skip["approved_head"] != gateHead || skip["new_head"] != rebasedHead {
 				t.Fatalf("skip evidence=%v", skip)
 			}
 			if _, ok := f.riskOrderOf(t, rebasedHead); ok || len(f.orders(t, core.StageReview)) != 0 {
@@ -296,6 +302,8 @@ func TestIneligibleRebaseKeepsRefreshReview(t *testing.T) {
 	}{
 		{name: "ordinary base branch", setup: rebaseCase{base: "main"}},
 		{name: "unregistered crate-like branch", setup: rebaseCase{base: "crate/unknown"}},
+		{name: "retargeted pull request", setup: rebaseCase{retargeted: "main"}},
+		{name: "pull request with no known base", prepare: func(_ *testing.T, f *rebaseFixture) { f.pr.BaseRef = "" }},
 		{name: "crate read fails", setup: rebaseCase{crateErr: errors.New("crates unavailable")}},
 		{name: "heads differ", prepare: func(_ *testing.T, f *rebaseFixture) { f.clean = false }, proofs: 1},
 		{name: "proof fails", prepare: func(_ *testing.T, f *rebaseFixture) { f.cleanErr = errors.New("bad gateway") }, proofs: 1},
@@ -481,6 +489,46 @@ func TestCleanRebaseHoldsOnUnpublishedStatus(t *testing.T) {
 	}
 }
 
+// A check-status deadline read the checks of the replaced head. The carried head
+// needs its own read, and a check pending there keeps its own new deadline.
+func TestDeadlineMergeReadsTheCarriedHeadsChecks(t *testing.T) {
+	for _, tc := range []struct {
+		state  string
+		merges int
+	}{{githubtrigger.CheckFailed, 0}, {githubtrigger.CheckPending, 0}, {githubtrigger.CheckPassed, 1}} {
+		t.Run(tc.state, func(t *testing.T) {
+			f := newRebaseFixture(t, rebaseCase{})
+			now := time.Now().UTC()
+			f.d.Now = func() time.Time { return now }
+			event := core.Event{TaskID: f.task.ID, Kind: store.EventCheckPending, Payload: core.JSONPayload(map[string]any{"head_sha": gateHead, "reason": "pending"})}
+			if _, err := f.st.RecordCheckStatusDeadline(f.ctx, f.task.ID, gateHead, now.Add(-time.Minute), event); err != nil {
+				t.Fatal(err)
+			}
+			var reads []string
+			f.d.ReadCommitChecks = func(_ context.Context, _, sha string) (githubtrigger.CheckStatus, error) {
+				reads = append(reads, sha)
+				state := githubtrigger.CheckPassed
+				if sha == rebasedHead {
+					state = tc.state
+				}
+				return githubtrigger.CheckStatus{Checks: []githubtrigger.Check{{Name: "deploy", State: state}}}, nil
+			}
+			f.pr.HeadSHA = rebasedHead
+			if err := f.d.fireCheckStatusDeadline(f.ctx, f.task.ID, now); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(reads, []string{gateHead, rebasedHead}) || len(f.merged) != tc.merges {
+				t.Fatalf("reads=%v merges=%v, want %d merge", reads, f.merged, tc.merges)
+			}
+			task := f.current(t)
+			waiting := task.CheckStatusDeadline != nil && task.CheckStatusDeadline.After(now) && task.CheckStatusDeadlineHead == rebasedHead
+			if waiting != (tc.state == githubtrigger.CheckPending) {
+				t.Fatalf("deadline=%v head=%s", task.CheckStatusDeadline, task.CheckStatusDeadlineHead)
+			}
+		})
+	}
+}
+
 // A second clean rebase carries again: the evidence chain leads back to the
 // round that approved the first head.
 func TestRepeatedCleanRebasesCarryTheSameRound(t *testing.T) {
@@ -517,7 +565,7 @@ func TestApprovingAgentReviewsFollowCleanRebaseEvidence(t *testing.T) {
 	skip := func(reason, from, to string) core.Event {
 		return store.RefreshSkippedEvent("test", "task", reason, from, to)
 	}
-	clean := store.RefreshSkipCleanRebase
+	clean := store.RefreshReasonCleanRebase
 	malformed := core.Event{Kind: "review.refresh_skipped", Payload: json.RawMessage(`[]`)}
 	bounce := event("pipeline.bounced", map[string]any{})
 	for _, tc := range []struct {
@@ -537,6 +585,8 @@ func TestApprovingAgentReviewsFollowCleanRebaseEvidence(t *testing.T) {
 		{"generic skip", []core.Event{round("x1", "approve", 1), skip("clean-update", "x1", "x2")}, "x2", 0},
 		{"generic skip inside the chain", []core.Event{round("x1", "approve", 1), skip("clean-update", "x1", "x2"), skip(clean, "x2", "x3")}, "x3", 0},
 		{"bounce inside the chain", []core.Event{round("x1", "approve", 1), bounce, skip(clean, "x1", "x2")}, "x2", 0},
+		{"bounce after the rebase", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), bounce}, "x2", 0},
+		{"bounce after a reviewed head", []core.Event{round("x1", "approve", 1), bounce}, "x1", 1},
 		{"bounce before the round", []core.Event{bounce, round("x1", "approve", 1), skip(clean, "x1", "x2")}, "x2", 1},
 		{"changes requested after the rebase", []core.Event{round("x1", "approve", 1), skip(clean, "x1", "x2"), round("x2", "changes_requested", 1)}, "x2", 0},
 		{"no approving round", []core.Event{skip(clean, "x1", "x2")}, "x2", 0},
@@ -631,6 +681,7 @@ func TestBranchUpdateKeepsOtherRoutes(t *testing.T) {
 		{name: "blocked", setup: rebaseCase{mergeableState: "blocked"}, merges: 1},
 		{name: "no state", merges: 1},
 		{name: "behind an ordinary branch", setup: rebaseCase{mergeableState: "behind", base: "main"}, merges: 1},
+		{name: "retargeted off the crate branch", setup: rebaseCase{mergeableState: "behind", retargeted: "main"}, merges: 1},
 		{name: "crate read fails", setup: rebaseCase{mergeableState: "behind", crateErr: errors.New("crates unavailable")}},
 		{name: "unknown mergeability", setup: rebaseCase{mergeableState: "behind"}, prepare: func(f *rebaseFixture) { f.pr.Mergeable = "UNKNOWN" }},
 		{name: "conflicting", setup: rebaseCase{mergeableState: "behind"}, prepare: func(f *rebaseFixture) { f.pr.Mergeable = "CONFLICTING" }},

@@ -355,7 +355,7 @@ func (d *Dispatcher) cleanRebaseCarries(ctx context.Context, cfg *config.Config,
 		log.Printf("[task %s] clean-rebase check of head %s: %s: %v", task.ID, observed.HeadSHA, step, err)
 		return false, nil
 	}
-	crate, err := d.crateBranch(ctx, task.BaseBranch)
+	crate, err := d.targetsCrateBranch(ctx, task, observed)
 	if err != nil {
 		return denied("read crate branches", err)
 	}
@@ -429,18 +429,21 @@ func (d *Dispatcher) enforcedReviewCarries(ctx context.Context, cfg *config.Conf
 	}), nil
 }
 
-// crateBranch reports whether branch is the configured branch of an open or
-// closed crate. A crate can name any branch, so the name's form says nothing
-// (req-crates AC-7.1; component-crates invariant 41).
-func (d *Dispatcher) crateBranch(ctx context.Context, branch string) (bool, error) {
-	if branch == "" {
+// targetsCrateBranch reports whether pr merges into the task's base branch and
+// that branch is the configured branch of an open or closed crate. A crate can
+// name any branch, so the name's form says nothing (req-crates AC-7.1;
+// component-crates invariant 41). A pull request that a person retargeted on
+// GitHub, or whose base is unknown, does not: what holds against the crate
+// branch says nothing about another base.
+func (d *Dispatcher) targetsCrateBranch(ctx context.Context, task core.Task, pr github.PullRequest) (bool, error) {
+	if task.BaseBranch == "" || pr.BaseRef != task.BaseBranch {
 		return false, nil
 	}
 	crates, ok := d.Store.(store.CrateStore)
 	if !ok {
 		return false, errors.New("the store cannot read crate branches")
 	}
-	return crates.IsCrateBranch(ctx, branch)
+	return crates.IsCrateBranch(ctx, task.BaseBranch)
 }
 
 // beginRefreshLocked answers a head that replaced the approved one. It starts
@@ -513,16 +516,16 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 	// invariant 69; req-risk-based-review AC-5.8, AC-5.11).
 	skipped := false
 	if carried {
-		// Only this branch stores the none scope for a verified refresh, which
-		// is what lets its verification rebind the approval.
-		scope = config.RefreshReviewNone
+		// The stale record names the proof in its reason. A verified refresh
+		// rebinds the approval only with that record and the none scope.
+		scope, reason = config.RefreshReviewNone, store.RefreshReasonCleanRebase
 		if err = d.cancelEarlierHeadRiskOrders(ctx, cfg, task, observed); err != nil {
 			return false, err
 		}
 		if !task.SetupContract.VerifyStage {
 			// One store act rebinds the approval and records the evidence, so a
 			// failure leaves the old approval for the next read to try again.
-			if err = d.Store.SkipTaskRefresh(ctx, task.ID, newHead, store.RefreshSkipCleanRebase); err != nil {
+			if err = d.Store.SkipTaskRefresh(ctx, task.ID, newHead, store.RefreshReasonCleanRebase); err != nil {
 				return false, err
 			}
 			return true, nil
@@ -1286,6 +1289,9 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return ineligibleMerge(fmt.Errorf("task %s is no longer approved at head %s", task.ID, pr.HeadSHA))
 		}
 		approvedHead = current.ApprovedHeadSHA
+		// A check status that the caller read belongs to the replaced head, so
+		// this head's own checks are read below (AC-1.4).
+		act.checkStatus = ""
 		// The requirements are read again at the rebound head. A person's
 		// final approval then names the head that lands, never the one it
 		// replaced (req-risk-based-review AC-8.6, AC-8.7).
@@ -1413,8 +1419,8 @@ func (d *Dispatcher) riskMergeGuardLocked(ctx context.Context, task core.Task, a
 // updateBehindCrateBranchLocked asks GitHub to update an approved pull request
 // that is strictly behind its crate branch, instead of sending the task back
 // to an implementer (req-review-gates-evidence AC-4.5). updating is false, with
-// no error, only when the base is not a crate branch, and the merge then goes
-// on as for any other branch. Otherwise the act ends here with an error and
+// no error, only when the pull request does not merge into the task's crate
+// branch, and the merge then goes on as for any other branch. Otherwise the act ends here with an error and
 // never reaches the merge request:
 //
 //   - ErrMergeReadinessPending when GitHub accepted the update, now or within
@@ -1423,7 +1429,7 @@ func (d *Dispatcher) riskMergeGuardLocked(ctx context.Context, task core.Task, a
 //   - a recorded merge.failed when the update failed. GitHub's refusal is
 //     definitive; any other failure is retried.
 func (d *Dispatcher) updateBehindCrateBranchLocked(ctx context.Context, task core.Task, githubRepo string, pr github.PullRequest, author core.ForgeAuthoringIdentity) (updating bool, err error) {
-	crate, err := d.crateBranch(ctx, task.BaseBranch)
+	crate, err := d.targetsCrateBranch(ctx, task, pr)
 	if err != nil {
 		return false, fmt.Errorf("read crate branches for pull request %s#%d: %w", githubRepo, pr.Number, err)
 	}

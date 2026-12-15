@@ -788,15 +788,21 @@ func TestPreReviewConflictFixSubmissionKeepsRefreshBaseline(t *testing.T) {
 // TestSubmissionEndsCleanRebaseExemption submits an implementation while the
 // refresh still holds a clean-rebase exemption. The exemption is proof about
 // the recorded rebase alone, so every submission ends it, for a new head and
-// for the recorded head submitted again, with or without earlier feedback
-// (req-review-gates-evidence AC-4.4).
+// for the recorded head submitted again, from an ordinary order and from a
+// conflict fix of the approved head (req-review-gates-evidence AC-4.4).
 func TestSubmissionEndsCleanRebaseExemption(t *testing.T) {
 	t.Parallel()
-	for _, head := range []string{"fix-head", "rebased-head"} {
-		t.Run(head, func(t *testing.T) {
+	for _, tc := range []struct{ name, head, reason, baseline, scope string }{
+		{"new head", "fix-head", "", "", config.RefreshReviewFull},
+		{"same head", "rebased-head", "", "", config.RefreshReviewFull},
+		{"conflict fix at a new head", "fix-head", "merge-conflict", "approved-head", config.RefreshReviewDelta},
+		{"conflict fix at the same head", "rebased-head", "merge-conflict", "approved-head", config.RefreshReviewFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := tc.head
 			ctx := store.WithActor(context.Background(), store.SystemActor())
 			st := store.NewMemory()
-			task := core.Task{ID: "exempt-" + head, Workspace: "test", Repo: "app", Title: "Fix", Branch: "conveyor/exempt", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now()}
+			task := core.Task{ID: "exempt-" + strings.ReplaceAll(tc.name, " ", "-"), Workspace: "test", Repo: "app", Title: "Fix", Branch: "conveyor/exempt", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now()}
 			task.SetupContract.RefreshReview = config.RefreshReviewDelta
 			if err := st.CreateTask(ctx, task); err != nil {
 				t.Fatal(err)
@@ -808,7 +814,7 @@ func TestSubmissionEndsCleanRebaseExemption(t *testing.T) {
 			if err := st.CreateJob(ctx, core.Job{ID: id, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
 				t.Fatal(err)
 			}
-			if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: id, TaskID: task.ID, JobID: id, Stage: core.StageImplement}); err != nil {
+			if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: id, TaskID: task.ID, JobID: id, Stage: core.StageImplement, ReasonCode: tc.reason, BaselineSHA: tc.baseline}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := storetest.For(st).ClaimWorkOrder(ctx, id, core.WorkOrderClaim{SessionID: "fixer", ClientToken: "secret", ClaimantID: core.TaskRunClaimantID("usr-fixer"), OwnerUserID: "usr-fixer", Lease: time.Minute}); err != nil {
@@ -826,8 +832,8 @@ func TestSubmissionEndsCleanRebaseExemption(t *testing.T) {
 				t.Fatal(err)
 			}
 			updated, err := st.GetTask(ctx, task.ID)
-			if err != nil || !updated.ApprovalStale || updated.NextStage != core.StageReview || updated.ApprovedHeadSHA != "approved-head" || updated.RefreshHeadSHA != head || updated.RefreshReviewScope != config.RefreshReviewFull {
-				t.Fatalf("task=%+v err=%v, want %s at full review", updated, err, head)
+			if err != nil || !updated.ApprovalStale || updated.NextStage != core.StageReview || updated.ApprovedHeadSHA != "approved-head" || updated.RefreshHeadSHA != head || updated.RefreshReviewScope != tc.scope {
+				t.Fatalf("task=%+v err=%v, want %s at %s review", updated, err, head, tc.scope)
 			}
 		})
 	}

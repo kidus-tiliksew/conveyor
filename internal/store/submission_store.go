@@ -133,12 +133,13 @@ func ApprovedExecutionDocument(ctx context.Context, st ExecutionDocumentReader, 
 	return approved, true, nil
 }
 
-// RefreshSkipCleanRebase is the reason_code of a review.refresh_skipped event
-// that rebinds an approval to a proven clean rebase of its head. Only this
-// reason carries the approving round's reviews to the new head, so no other
-// skip may use it (req-review-gates-evidence AC-4.4; req-risk-based-review
-// AC-8.9).
-const RefreshSkipCleanRebase = "clean-rebase"
+// RefreshReasonCleanRebase is the reason_code of the two events that rest on a
+// proven clean rebase. approval.stale records it when the new head still needs
+// verification, and review.refresh_skipped records it when the approval moves
+// to the new head. Only this reason carries the approving round's reviews, so
+// nothing else may use it (req-review-gates-evidence AC-4.4;
+// req-risk-based-review AC-8.9).
+const RefreshReasonCleanRebase = "clean-rebase"
 
 // RefreshSkippedEvent is the event that records an approval rebound from
 // approvedHead to newHead without a review round. A direct skip and a
@@ -146,6 +147,26 @@ const RefreshSkipCleanRebase = "clean-rebase"
 func RefreshSkippedEvent(workspace, taskID, reason, approvedHead, newHead string) core.Event {
 	return core.Event{TaskID: taskID, Kind: "review.refresh_skipped", Payload: core.JSONPayload(map[string]any{
 		"workspace": workspace, "task_id": taskID, "reason_code": reason, "approved_head": approvedHead, "new_head": newHead})}
+}
+
+// CleanRebaseRecorded reports whether the task's current refresh began with a
+// proven clean rebase: the newest approval.stale event names that reason and
+// the task's own baseline and refresh head. The none scope alone does not say
+// so, because a task filed under a legacy frozen none stores it without proof.
+func CleanRebaseRecorded(task core.Task, events []core.Event) bool {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind != "approval.stale" {
+			continue
+		}
+		var stale struct {
+			Reason       string `json:"reason_code"`
+			ApprovedHead string `json:"approved_head"`
+			NewHead      string `json:"new_head"`
+		}
+		return json.Unmarshal(events[i].Payload, &stale) == nil && stale.Reason == RefreshReasonCleanRebase &&
+			stale.ApprovedHead != "" && stale.ApprovedHead == task.RefreshBaselineSHA && stale.NewHead == task.RefreshHeadSHA
+	}
+	return false
 }
 
 // ClearedRefreshExemption is the refresh scope that a stale approval keeps

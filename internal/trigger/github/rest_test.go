@@ -728,7 +728,7 @@ func TestPullRequestMergeableStateIsSeparate(t *testing.T) {
 		{"null", `"unknown"`, "UNKNOWN", "unknown"},
 		{"true", "null", "MERGEABLE", ""},
 	} {
-		pull := `{"number":12,"html_url":"https://example.test/12","state":"open","mergeable":` + tc.mergeable + `,"mergeable_state":` + tc.state + `,"head":{"sha":"head","ref":"task"},"base":{"sha":"base"}}`
+		pull := `{"number":12,"html_url":"https://example.test/12","state":"open","mergeable":` + tc.mergeable + `,"mergeable_state":` + tc.state + `,"head":{"sha":"head","ref":"task"},"base":{"sha":"base","ref":"feature/wave-3"}}`
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/repos/acme/app/pulls" {
 				_, _ = w.Write([]byte("[" + pull + "]"))
@@ -744,7 +744,7 @@ func TestPullRequestMergeableStateIsSeparate(t *testing.T) {
 			t.Fatalf("%s: %v, %v", tc.state, branchErr, numberErr)
 		}
 		for _, pr := range []PullRequest{byBranch, byNumber} {
-			if pr.Mergeable != tc.want || pr.MergeableState != tc.wantState {
+			if pr.Mergeable != tc.want || pr.MergeableState != tc.wantState || pr.BaseRef != "feature/wave-3" {
 				t.Errorf("mergeable=%s state=%s: got %q and %q", tc.mergeable, tc.state, pr.Mergeable, pr.MergeableState)
 			}
 		}

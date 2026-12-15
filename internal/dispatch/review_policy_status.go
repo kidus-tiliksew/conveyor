@@ -142,15 +142,16 @@ func (d *Dispatcher) observedMergeBypass(ctx context.Context, task core.Task, gi
 // Its review.refresh_skipped event names both heads, and the count follows
 // such events back, newest first, to the round that approved the first head of
 // the chain (req-risk-based-review AC-8.9). The chain must be unbroken: an
-// event for another head, a malformed one, or a bounce between the round and
-// the rebase answers 0. A skip with any other reason is no evidence. Only the
+// event for another head, a malformed one, or any bounce after the round
+// answers 0. A bounce newer than the rebase counts too, because feedback ends
+// what the rebase carried. A skip with any other reason is no evidence. Only the
 // seats of a real round are counted, and no human approval is read here, so
 // none carries (AC-8.6).
 func approvingAgentReviewsAt(events []core.Event, head string) int {
 	if head == "" {
 		return 0
 	}
-	followed := false
+	followed, bounced := false, false
 	for i := len(events) - 1; i >= 0; i-- {
 		switch events[i].Kind {
 		case "review.refresh_skipped":
@@ -162,10 +163,10 @@ func approvingAgentReviewsAt(events []core.Event, head string) int {
 			if json.Unmarshal(events[i].Payload, &skip) != nil {
 				return 0
 			}
-			if skip.Reason != store.RefreshSkipCleanRebase {
+			if skip.Reason != store.RefreshReasonCleanRebase {
 				continue
 			}
-			if skip.NewHead != head || skip.ApprovedHead == "" || skip.ApprovedHead == head {
+			if bounced || skip.NewHead != head || skip.ApprovedHead == "" || skip.ApprovedHead == head {
 				return 0
 			}
 			head, followed = skip.ApprovedHead, true
@@ -173,6 +174,7 @@ func approvingAgentReviewsAt(events []core.Event, head string) int {
 			if followed {
 				return 0
 			}
+			bounced = true
 		case "review.round_completed":
 			var round struct {
 				Verdict         string `json:"verdict"`

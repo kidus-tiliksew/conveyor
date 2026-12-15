@@ -20,18 +20,25 @@ import (
 func runVerifiedCleanRebase(t *testing.T, x Fixture) {
 	st, ctx := x.Backend, x.Context
 	rebased, replacement := strings.Repeat("c", 40), strings.Repeat("e", 40)
-	// refresh marks the fixture's approval stale at scope and routes the task
-	// to verify at the new head, as dispatch does.
-	refresh := func(t *testing.T, scope string) verificationFixture {
+	// refreshFor marks the fixture's approval stale at scope for reason, as
+	// dispatch does. refresh names the reason that fits the scope.
+	refreshFor := func(t *testing.T, scope, reason string) verificationFixture {
 		t.Helper()
 		v := sealedVerifyFixtureTask(t, x, func(task *core.Task) { task.SetupContract.MaxBounces = 3 })
 		requireOK(t, st.BindTaskApproval(ctx, v.access.TaskID, v.revisions[0].SHA))
-		changed, err := st.MarkTaskApprovalStale(ctx, v.access.TaskID, v.revisions[0].SHA, rebased, scope, "head-changed")
+		changed, err := st.MarkTaskApprovalStale(ctx, v.access.TaskID, v.revisions[0].SHA, rebased, scope, reason)
 		requireOK(t, err)
 		if !changed {
 			t.Fatal("the new head did not stale the approval")
 		}
 		return v
+	}
+	refresh := func(t *testing.T, scope string) verificationFixture {
+		t.Helper()
+		if scope == config.RefreshReviewNone {
+			return refreshFor(t, scope, store.RefreshReasonCleanRebase)
+		}
+		return refreshFor(t, scope, "head-changed")
 	}
 	toVerify := func(t *testing.T, taskID string) {
 		t.Helper()
@@ -103,7 +110,7 @@ func runVerifiedCleanRebase(t *testing.T, x Fixture) {
 			t.Fatalf("verify order=%+v, want completed with its context", order)
 		}
 		got := skips(t, task.ID)
-		if len(got) != 1 || got[0]["reason_code"] != store.RefreshSkipCleanRebase || got[0]["approved_head"] != approved || got[0]["new_head"] != rebased {
+		if len(got) != 1 || got[0]["reason_code"] != store.RefreshReasonCleanRebase || got[0]["approved_head"] != approved || got[0]["new_head"] != rebased {
 			t.Fatalf("skip evidence=%v", got)
 		}
 		orders, err := st.ListTaskWorkOrders(ctx, task.ID)
@@ -120,19 +127,52 @@ func runVerifiedCleanRebase(t *testing.T, x Fixture) {
 		toVerify(t, v.access.TaskID)
 		next := verifyOrderAtHead(t, x, v, rebased)
 		before := current(t, v.access.TaskID)
+		type rest struct {
+			order  core.WorkOrderState
+			job    core.JobState
+			events int
+			sealed bool
+		}
+		observe := func() rest {
+			t.Helper()
+			order, err := st.GetWorkOrder(ctx, next.access.WorkOrderID)
+			requireOK(t, err)
+			jobs, err := st.ListJobs(ctx, v.access.TaskID)
+			requireOK(t, err)
+			events, err := st.ListEvents(ctx, v.access.TaskID)
+			requireOK(t, err)
+			out := rest{order: order.State, events: len(events), sealed: next.snapshot(t).Contexts[0].SealedAt != nil}
+			for _, job := range jobs {
+				if job.ID == order.JobID {
+					out.job = job.State
+				}
+			}
+			return out
+		}
+		unsealed := observe()
+		reached := false
 		fault := errors.New("injected queue fault")
 		_, err := st.ApplyVerification(store.WithVerificationFault(next.ctx, func(step string) error {
 			if step == "queue" {
+				reached = true
 				return fault
 			}
 			return nil
 		}), next.command(seal(t, &next, "succeeded")))
-		if err == nil {
-			t.Fatal("the injected fault was ignored")
+		if err == nil || !reached {
+			t.Fatalf("err=%v reached=%t, want the injected queue fault", err, reached)
 		}
 		after := current(t, v.access.TaskID)
 		if after.State != before.State || !after.ApprovalStale || after.ApprovedHeadSHA != before.ApprovedHeadSHA || after.RefreshReviewScope != config.RefreshReviewNone || len(skips(t, after.ID)) != 0 {
 			t.Fatalf("a failed seal left part of the rebind: %+v", after)
+		}
+		if got := observe(); got != unsealed {
+			t.Fatalf("a failed seal left order, job, events, or context at %+v, want %+v", got, unsealed)
+		}
+		// The same seal succeeds once the fault is gone.
+		next.apply(t, seal(t, &next, "succeeded"))
+		if after = current(t, v.access.TaskID); after.State != core.TaskApproved || after.ApprovedHeadSHA != rebased || len(skips(t, after.ID)) != 1 {
+			t.Fatalf("the retried seal left task %+v", after)
 		}
 	})
 
@@ -145,6 +185,19 @@ func runVerifiedCleanRebase(t *testing.T, x Fixture) {
 			reviewed(t, v.access.TaskID, rebased)
 		})
 	}
+
+	// A none scope without the recorded proof comes from a legacy frozen
+	// policy. It keeps the review it always had.
+	t.Run("LegacyNoneIsReviewed", func(t *testing.T) {
+		v := refreshFor(t, config.RefreshReviewNone, "head-changed")
+		toVerify(t, v.access.TaskID)
+		next := verifyOrderAtHead(t, x, v, rebased)
+		next.apply(t, seal(t, &next, "succeeded"))
+		reviewed(t, v.access.TaskID, rebased)
+		if task := current(t, v.access.TaskID); task.RefreshReviewScope != config.RefreshReviewFull {
+			t.Fatalf("unproven refresh keeps scope %q", task.RefreshReviewScope)
+		}
+	})
 
 	// A failed verification ends the exemption for a fix and for the same
 	// head alike.

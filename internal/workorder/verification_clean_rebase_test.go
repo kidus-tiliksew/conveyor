@@ -82,7 +82,7 @@ func newCleanRebaseService(t *testing.T) *cleanRebaseService {
 		return []string{"app/main.go"}, nil
 	}
 	d.IsCleanBaseRebase = func(context.Context, string, string, string, string) (bool, error) { return true, nil }
-	pr := github.PullRequest{Number: 7, URL: "https://github.test/org/repo/pull/7", State: "open", Mergeable: "MERGEABLE", BaseSHA: "base", HeadSHA: cleanRebaseHead, HeadRef: task.Branch}
+	pr := github.PullRequest{Number: 7, URL: "https://github.test/org/repo/pull/7", State: "open", Mergeable: "MERGEABLE", BaseSHA: "base", BaseRef: branch, HeadSHA: cleanRebaseHead, HeadRef: task.Branch}
 	d.ViewPullRequest = func(context.Context, string, string) (github.PullRequest, error) { return pr, nil }
 	d.PublishPolicyStatus = func(_ context.Context, publication github.PolicyStatusPublication) (github.PolicyStatusResult, error) {
 		f.steps = append(f.steps, publication.State+"@"+publication.HeadSHA[:1])

@@ -125,12 +125,16 @@ func PrepareVerificationCompletion(ctx context.Context, task core.Task, order co
 		order.ClearExecutionPins()
 	case "succeeded":
 		order.VerificationContextID = c.ContextID
-		if refreshExemptionVerified(task, order) {
+		if refreshExemptionVerified(task, order) && !CleanRebaseRecorded(task, events) {
+			// A refresh stored before this proof existed holds the legacy none.
+			// It gets the review it always got.
+			task.RefreshReviewScope, out.RefreshChanged = ClearedRefreshExemption(task.RefreshReviewScope), true
+		} else if refreshExemptionVerified(task, order) {
 			// The edge is the one a refresh approval takes. The skip event is
 			// the evidence that the approving round's reviews carry to this
 			// head; no review is invented.
 			command, next = core.TaskReviewAccept, core.Stage("")
-			skipped := RefreshSkippedEvent(task.Workspace, task.ID, RefreshSkipCleanRebase, task.RefreshBaselineSHA, order.HeadSHA)
+			skipped := RefreshSkippedEvent(task.Workspace, task.ID, RefreshReasonCleanRebase, task.RefreshBaselineSHA, order.HeadSHA)
 			skipped.JobID = job.ID
 			out.Events = append(out.Events, skipped)
 			task.ReviewedHeadSHA, task.ApprovedHeadSHA, task.ApprovalStale = order.HeadSHA, order.HeadSHA, false

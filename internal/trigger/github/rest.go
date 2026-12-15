@@ -842,6 +842,7 @@ func normalizePull(raw []byte) ([]byte, error) {
 		} `json:"head"`
 		Base struct {
 			SHA string `json:"sha"`
+			Ref string `json:"ref"`
 		} `json:"base"`
 	}
 	if json.Unmarshal(raw, &pull) != nil {
@@ -855,7 +856,7 @@ func normalizePull(raw []byte) ([]byte, error) {
 			mergeable = "CONFLICTING"
 		}
 	}
-	return json.Marshal(map[string]any{"number": pull.Number, "url": pull.URL, "state": strings.ToUpper(pull.State), "mergedAt": pull.MergedAt, "mergedBy": strings.TrimSpace(pull.MergedBy.Login), "mergeCommit": strings.TrimSpace(pull.MergeCommitSHA), "mergeable": mergeable, "mergeableState": pull.MergeableState, "headRefOid": pull.Head.SHA, "headRefName": pull.Head.Ref, "baseRefOid": pull.Base.SHA, "body": pull.Body})
+	return json.Marshal(map[string]any{"number": pull.Number, "url": pull.URL, "state": strings.ToUpper(pull.State), "mergedAt": pull.MergedAt, "mergedBy": strings.TrimSpace(pull.MergedBy.Login), "mergeCommit": strings.TrimSpace(pull.MergeCommitSHA), "mergeable": mergeable, "mergeableState": pull.MergeableState, "headRefOid": pull.Head.SHA, "headRefName": pull.Head.Ref, "baseRefOid": pull.Base.SHA, "baseRefName": pull.Base.Ref, "body": pull.Body})
 }
 
 func normalizeIssues(raw []byte) ([]byte, error) {
