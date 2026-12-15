@@ -384,6 +384,21 @@ func TestRebaseClearsRecordedApprovals(t *testing.T) {
 	}
 }
 
+// A person's merge act on a carried head records that person's approval at the
+// head that lands, not at the head it replaced.
+func TestOperatorMergeOfCarriedHeadCreditsThatHead(t *testing.T) {
+	f := newRebaseFixture(t, rebaseCase{mode: riskpolicy.ModeEnforce})
+	createReviewRound(t, f.st.mergeIdentityStore.Store, f.ctx, f.task.ID, 2)
+	f.pr.HeadSHA = rebasedHead
+	if err := f.d.MergeApprovedTask(f.ctx, f.current(t), gateOperator); err != nil {
+		t.Fatal(err)
+	}
+	approvals, err := f.st.ListTaskApprovals(f.ctx, f.task.ID)
+	if err != nil || len(approvals) != 1 || approvals[0].HeadSHA != rebasedHead || !slices.Equal(f.merged, []string{rebasedHead}) {
+		t.Fatalf("approvals=%+v merges=%v err=%v", approvals, f.merged, err)
+	}
+}
+
 // A carried head cancels an earlier head's open risk order and gets none, also
 // in record mode where the need decision would ask for one.
 func TestCleanRebaseLeavesNoOpenRiskOrder(t *testing.T) {

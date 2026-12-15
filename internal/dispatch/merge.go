@@ -467,8 +467,9 @@ func (d *Dispatcher) beginRefreshLocked(ctx context.Context, task core.Task, obs
 	// differs from the frozen one. Every re-mark re-runs the recover
 	// transition, demoting a task whose refresh round may hold a claimed,
 	// deliberating seat — observed live as a once-per-poll demotion loop that
-	// no completed verdict could survive. The store repeats this guard atomically for concurrent observers;
-	// only a changed head pair or a rebound approval starts a new episode.
+	// no completed verdict could survive. The store repeats this guard
+	// atomically for concurrent observers; only a changed head pair or a
+	// rebound approval starts a new episode.
 	if task.ApprovalStale && task.RefreshBaselineSHA == baseline && task.RefreshHeadSHA == newHead {
 		return false, nil
 	}
@@ -1212,19 +1213,8 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	// component-submission-merge invariant 64; component-risk-review
 	// invariant 22). A pull request GitHub already
 	// merged is reconciled above, not merged.
-	var final *core.TaskApproval
-	if act.operator == nil {
-		if err := d.riskMergeRefusal(ctx, current, true); err != nil {
-			return err
-		}
-	} else if final, err = d.riskOperatorMergeLocked(ctx, current, *act.operator, pr); err != nil {
-		// An approval recorded before the failure is a committed merge act
-		// (component-operator-notifications invariant 17). A pending result
-		// keeps its own Recorded flag.
-		var recorded *ApprovalRecordedError
-		if errors.As(err, &recorded) {
-			return &MergeAttemptRecordedError{Err: err}
-		}
+	final, err := d.riskMergeGuardLocked(ctx, current, act, pr)
+	if err != nil {
 		return err
 	}
 	// A queued or claimed conflict-fix order defers conflict clearing,
@@ -1296,6 +1286,12 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 			return ineligibleMerge(fmt.Errorf("task %s is no longer approved at head %s", task.ID, pr.HeadSHA))
 		}
 		approvedHead = current.ApprovedHeadSHA
+		// The requirements are read again at the rebound head. A person's
+		// final approval then names the head that lands, never the one it
+		// replaced (req-risk-based-review AC-8.6, AC-8.7).
+		if final, err = d.riskMergeGuardLocked(ctx, current, act, pr); err != nil {
+			return err
+		}
 	}
 	if pr.Mergeable != "MERGEABLE" {
 		return d.recordIneligibleMerge(ctx, current, "pull_request_not_mergeable", fmt.Errorf("pull request %s#%d is not mergeable (%s); update the branch or resolve required checks and retry", repo.GitHub, pr.Number, pr.Mergeable), author)
@@ -1390,6 +1386,28 @@ func (d *Dispatcher) mergeApprovedTaskLocked(ctx context.Context, task core.Task
 	}
 	d.deleteMergedTaskBranch(ctx, current, repo.GitHub, confirmed)
 	return nil
+}
+
+// riskMergeGuardLocked applies an enforcing task's human approval
+// requirements to one merge act at the task's reviewed head. An automatic
+// merge is refused while any person is required. A person's merge returns the
+// approval that the confirmed merge will record, or nil when none is due.
+func (d *Dispatcher) riskMergeGuardLocked(ctx context.Context, task core.Task, act mergeAct, pr github.PullRequest) (*core.TaskApproval, error) {
+	if act.operator == nil {
+		return nil, d.riskMergeRefusal(ctx, task, true)
+	}
+	final, err := d.riskOperatorMergeLocked(ctx, task, *act.operator, pr)
+	if err == nil {
+		return final, nil
+	}
+	// An approval recorded before the failure is a committed merge act
+	// (component-operator-notifications invariant 17). A pending result keeps
+	// its own Recorded flag.
+	var recorded *ApprovalRecordedError
+	if errors.As(err, &recorded) {
+		return nil, &MergeAttemptRecordedError{Err: err}
+	}
+	return nil, err
 }
 
 // updateBehindCrateBranchLocked asks GitHub to update an approved pull request
