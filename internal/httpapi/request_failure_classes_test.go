@@ -159,6 +159,7 @@ func failingOperationRoutes() []failureRoute {
 		}},
 		{name: "writeWorkOrderToolError submit", method: http.MethodPost, path: "/v1/work-orders/failure-order/submit-for-review", body: `{"session_id":"s","head_sha":"h","workspace_id":"demo"}`, failing: []string{"GetWorkOrderWithoutSnapshots"}},
 		{name: "writeWorkOrderToolError template", method: http.MethodGet, path: "/v1/work-orders/failure-order/pull-request-template?session_id=s", failing: []string{"GetWorkOrderWithoutSnapshots"}},
+		{name: "writeWorkOrderToolError usage", method: http.MethodPost, path: "/v1/work-orders/failure-order/usage", body: `{"session_id":"s","tokens_in":1,"tokens_out":1}`, failing: []string{"GetWorkOrderWithoutSnapshots"}},
 		{name: "writeWorkOrderToolError context refresh", method: http.MethodPost, path: "/v1/work-orders/failure-order/context-refresh", body: `{"session_id":"s","workspace_id":"demo"}`, failing: []string{"GetWorkOrderWithoutSnapshots"}},
 		// Owned routes whose failure answer was already generic now log the cause
 		// redacted, with the request ID.
@@ -311,6 +312,7 @@ func TestTaskRoutesKeepNamedRefusals(t *testing.T) {
 		{"submit claim lost", http.MethodPost, "/v1/work-orders/failure-order/submit-for-review", `{"session_id":"s","head_sha":"h","workspace_id":"demo"}`, "", nil, http.StatusConflict, "no longer held"},
 		{"template claim lost", http.MethodGet, "/v1/work-orders/failure-order/pull-request-template?session_id=s", "", "", nil, http.StatusConflict, "no longer held"},
 		{"context refresh claim lost", http.MethodPost, "/v1/work-orders/failure-order/context-refresh", `{"session_id":"s","workspace_id":"demo"}`, "", nil, http.StatusConflict, "no longer held"},
+		{"usage claim lost", http.MethodPost, "/v1/work-orders/failure-order/usage", `{"session_id":"s","tokens_in":1,"tokens_out":1}`, "", nil, http.StatusConflict, "no longer held"},
 		{"submit missing order", http.MethodPost, "/v1/work-orders/absent/submit-for-review", `{"session_id":"s","head_sha":"h","workspace_id":"demo"}`, "", nil, http.StatusConflict, "no longer held"},
 		{"context refresh invalid argument", http.MethodPost, "/v1/work-orders/failure-order/context-refresh", `{"workspace_id":"demo"}`, "", nil, http.StatusBadRequest, "required"},
 		{"recover state refusal", http.MethodPost, "/v1/work-orders/failure-order/recover", `{"request_id":"q"}`, "", nil, http.StatusConflict, "retry-suppressed"},
@@ -529,6 +531,7 @@ func TestTaskRoutesBoundBodies(t *testing.T) {
 		{name: "rebuildLineage", method: http.MethodPost, path: "/v1/lineage/rebuild", limit: taskRouteBodyLimit},
 		{name: "retryReviewRound", method: http.MethodPost, path: "/v1/tasks/failure-task/review-round/retry", limit: taskRouteBodyLimit},
 		{name: "recoverInterruptedReviewRound", method: http.MethodPost, path: "/v1/tasks/failure-task/review-round/recover", limit: taskRouteBodyLimit},
+		{name: "reportWorkOrderUsage", method: http.MethodPost, path: "/v1/work-orders/failure-order/usage", limit: usageRouteBodyLimit},
 		{name: "submitWorkOrderReview", method: http.MethodPost, path: "/v1/work-orders/failure-order/submit-for-review", limit: taskRouteBodyLimit},
 		{name: "attachTaskBranch", method: http.MethodPost, path: "/v1/tasks/failure-task/branch", limit: taskRouteBodyLimit},
 		{name: "updateTaskContext", method: http.MethodPost, path: "/v1/tasks/failure-task/context", limit: taskRouteBodyLimit},

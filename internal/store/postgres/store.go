@@ -1080,7 +1080,7 @@ queue_entered_at, queue_deadline, queue_blocked_at, execution_started_at, execut
 last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_message, last_failure_detail, last_failure_exit_status, last_failure_at,
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
-redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, usage_reported, self_reported,
+redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, cost_reported, cache_read_tokens, cache_write_tokens, resolved_model, usage_reported, self_reported,
 rate_limit, rate_limit_observed_at, created_at, updated_at, NULL::jsonb, NULL, NULL::jsonb, declared_review_seats,
 companion_id, owner_user_id, agent_handle`
 

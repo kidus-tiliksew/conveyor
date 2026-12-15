@@ -50,9 +50,9 @@ func TestJobJSONKeepsMissingCostDistinctFromReportedZero(t *testing.T) {
 	}
 }
 
-// A work order exposes cost only when it retains a historical reported value
-// (req-usage-telemetry AC-2.1).
-func TestWorkOrderJSONExposesOnlyHistoricalCost(t *testing.T) {
+// A work order exposes cost only when one is known: a retained historical
+// value, or a reported one, zero included (req-usage-telemetry AC-2.1).
+func TestWorkOrderJSONExposesOnlyKnownCost(t *testing.T) {
 	fresh, err := json.Marshal(WorkOrder{ID: "fresh", TokensIn: 5, UsageReported: true})
 	if err != nil {
 		t.Fatal(err)
@@ -60,7 +60,7 @@ func TestWorkOrderJSONExposesOnlyHistoricalCost(t *testing.T) {
 	if strings.Contains(string(fresh), "cost_usd") || !strings.Contains(string(fresh), `"tokens_in":5`) {
 		t.Fatalf("fresh work-order wire contract = %s", fresh)
 	}
-	if (WorkOrder{}).HistoricalCostUSD() != nil {
+	if (WorkOrder{}).KnownCostUSD() != nil {
 		t.Fatal("zero order cost produced a job cost")
 	}
 	historical, err := json.Marshal(WorkOrder{ID: "historical", CostUSD: 1.25})
@@ -74,8 +74,22 @@ func TestWorkOrderJSONExposesOnlyHistoricalCost(t *testing.T) {
 	if err = json.Unmarshal(historical, &decoded); err != nil || decoded.CostUSD != 1.25 {
 		t.Fatalf("historical decode cost=%v err=%v", decoded.CostUSD, err)
 	}
-	if cost := decoded.HistoricalCostUSD(); cost == nil || *cost != 1.25 {
+	if cost := decoded.KnownCostUSD(); cost == nil || *cost != 1.25 {
 		t.Fatalf("historical job cost = %v", cost)
+	}
+	reportedZero, err := json.Marshal(WorkOrder{ID: "zero", CostReported: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(reportedZero), `"cost_usd":0`) {
+		t.Fatalf("work order omitted a reported zero cost: %s", reportedZero)
+	}
+	decoded = WorkOrder{}
+	if err = json.Unmarshal(reportedZero, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if cost := decoded.KnownCostUSD(); cost == nil || *cost != 0 {
+		t.Fatalf("a reported zero cost decoded as %v", cost)
 	}
 }
 

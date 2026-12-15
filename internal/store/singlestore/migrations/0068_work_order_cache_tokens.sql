@@ -1,0 +1,11 @@
+-- req-usage-telemetry AC-2.1 and AC-2.4, component-persistence, DEC-1.
+-- migrate.go runs the Go step of this version when it applies this file.
+-- SingleStore DDL commits implicitly and has no ADD COLUMN IF NOT EXISTS, so
+-- the adds live in Go behind an information_schema check, and an interrupted
+-- startup can run them again. The step adds cache_read_tokens and
+-- cache_write_tokens to work_orders and jobs, and cost_reported and the
+-- nullable resolved_model to work_orders. cost_reported tells a reported zero
+-- cost from an unknown one. The Go writer keeps counts and costs at zero or
+-- above. No backfill: an existing row reads as zero counts, no reported cost,
+-- and no resolved model.
+SELECT 1;

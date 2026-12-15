@@ -134,6 +134,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		if call.Name == "report_usage" {
+			if err := mcpExactUsageArguments(request.Params, call.Arguments); err != nil {
+				response.Error = &rpcError{Code: -32602, Message: "invalid tool arguments"}
+				break
+			}
+		}
 		result, err := s.callMCPTool(r.WithContext(withRPCID(r.Context(), request.ID)), call.Name, call.Arguments)
 		if err == nil {
 			result, err = boundMCPResult(request.ID, call.Name, result)
@@ -426,7 +432,7 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		// Worker usage fallback reports are retired with workers; usage stored
 		// earlier with that provenance keeps it (req-usage-telemetry REQ-2;
 		// DEC-97(1)).
-		return nil, fmt.Errorf("worker_fallback usage reports are retired (DEC-97)")
+		return nil, invalidToolArgument(errors.New("worker_fallback usage reports are retired (DEC-97)"))
 	}
 	if claimantBoundMCPTools[name] {
 		if _, err := s.authorizeClaimantSession(ctx, stringArg("work_order_id"), session); err != nil {
@@ -563,25 +569,13 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 	case "report_progress":
 		return outboundWorkOrderResult(s.WorkOrders.Progress(ctx, stringArg("work_order_id"), session, stringArg("message")))
 	case "report_usage":
-		in, _ := numberArg(args["tokens_in"])
-		out, _ := numberArg(args["tokens_out"])
-		// A legacy cost_usd argument from older clients is accepted and ignored:
-		// usage is token telemetry only (req-usage-telemetry REQ-2; DEC-1).
-		var rateLimit *core.RateLimitStatus
-		if raw, ok := args["rate_limit"]; ok && raw != nil {
-			data, marshalErr := json.Marshal(raw)
-			if marshalErr != nil {
-				return nil, fmt.Errorf("invalid rate_limit: %w", marshalErr)
-			}
-			var status core.RateLimitStatus
-			decoder := json.NewDecoder(strings.NewReader(string(data)))
-			decoder.DisallowUnknownFields()
-			if decodeErr := decoder.Decode(&status); decodeErr != nil {
-				return nil, fmt.Errorf("invalid rate_limit: %w", decodeErr)
-			}
-			rateLimit = &status
+		// Arguments are judged after the workspace and claim admission above,
+		// like submit_for_review's, and before any write.
+		report, err := usageReportArg(args)
+		if err != nil {
+			return nil, invalidToolArgument(err)
 		}
-		return outboundWorkOrderResult(s.WorkOrders.UsageWithRateLimit(ctx, stringArg("work_order_id"), session, in, out, rateLimit))
+		return outboundWorkOrderResult(s.WorkOrders.ReportUsage(ctx, stringArg("work_order_id"), session, report))
 	case "upload_transcript":
 		return s.WorkOrders.UploadTranscript(ctx, stringArg("work_order_id"), session, stringArg("transcript"))
 	case "submit_plan":
@@ -1268,6 +1262,7 @@ func mcpTools() []map[string]any {
 	}
 	str := map[string]string{"type": "string"}
 	num := map[string]string{"type": "number"}
+	usageCount := map[string]any{"type": "integer", "minimum": 0}
 	rateLimit := object(map[string]any{
 		"status":    str,
 		"limit":     num,
@@ -1317,7 +1312,7 @@ func mcpTools() []map[string]any {
 		{"name": "read_artifact", "description": "Read one artifact authorized for the claimed work order. The workspace, work order, session, and artifact ownership must all match; content is returned as base64.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "artifact_id": str}, "workspace_id", "work_order_id", "session_id", "artifact_id")},
 		{"name": "read_review_material", "description": "Read one page of a review order's change text or pull request description under the caller's own live claim. Serves a review order, or a risk order that rates a head; refuses every other stage, a plan subject, and a foreign or expired claim, and returns no text on refusal. part is diff or pull_request_description. For diff, an optional path limits the read to one change_summary entry's patch, matched by path or by a unique previous_path. Each page names byte_offset, next_byte_offset until the text ends, total_bytes, and the two compared commits; follow next_byte_offset until it is absent. A description read passes pull_request_description_sha256, and a description that changed is refused with 'pull request description changed: restart read'. Every page's encoded result is at most 65,536 bytes. A comparison over 25 MiB fails and is not paged. A read records no observation and changes no claim.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "part": map[string]any{"type": "string", "enum": []string{"diff", "pull_request_description"}, "description": "diff reads the comparison text; pull_request_description reads the pull request description."}, "path": map[string]any{"type": "string", "description": "Optional changed path for a diff read: selects the change_summary entry whose path equals it, or else the one entry whose previous_path equals it."}, "byte_offset": map[string]any{"type": "integer", "minimum": 0, "description": "Byte offset of the first page. Omit or pass 0 to start."}, "pull_request_description_sha256": map[string]any{"type": "string", "pattern": "^([0-9a-f]{64})$", "description": "Required for a description read: the digest the order delivered. A mismatch means the description changed; restart the read."}}, "workspace_id", "work_order_id", "session_id", "part")},
 		{"name": "report_progress", "description": "Record self-reported progress for a claimed order.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "message": timelineTextSchema()}, "work_order_id", "session_id", "message")},
-		{"name": "report_usage", "description": "Record best-effort cumulative self-reported token and optional provider rate-limit status as observational audit telemetry. Report at natural checkpoints and immediately before the stage's terminal lifecycle tool when figures are available; missing usage never blocks lifecycle progress (DEC-1).", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "tokens_in": num, "tokens_out": num, "rate_limit": rateLimit, "source": map[string]any{"type": "string", "enum": []string{"self_reported"}, "description": "Reserved worker provenance; agents omit this or use self_reported."}}, "work_order_id", "session_id", "tokens_in", "tokens_out")},
+		{"name": "report_usage", "description": "Record best-effort cumulative self-reported token usage, with optional prompt-cache counts, cost_usd, resolved model, and provider rate-limit status, as observational audit telemetry. Report at natural checkpoints and immediately before the stage's terminal lifecycle tool when figures are available; the same session can also report after its order is submitted or completed. An omitted optional field keeps its stored value, and missing usage never blocks lifecycle progress (DEC-1).", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "tokens_in": num, "tokens_out": num, "cache_read_tokens": usageCount, "cache_write_tokens": usageCount, "cost_usd": map[string]any{"type": "number", "minimum": 0, "description": "Cumulative cost in US dollars. Omit it when the cost is unknown; 0 records a known zero."}, "model": map[string]any{"type": "string", "maxLength": 256, "description": "The model the harness resolved. Stored as resolved_model; it never changes the model the claim named."}, "rate_limit": rateLimit, "source": map[string]any{"type": "string", "enum": []string{"self_reported"}, "description": "Reserved worker provenance; agents omit this or use self_reported."}}, "work_order_id", "session_id", "tokens_in", "tokens_out")},
 		{"name": "upload_transcript", "description": "Upload an optional self-reported transcript through Conveyor redaction.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "transcript": str}, "work_order_id", "session_id", "transcript")},
 		{"name": "submit_plan", "description": "Validate and submit a Markdown execution plan for a claimed plan-stage order. Include Approach, Files touched, Ordering, Risks, and Done criteria headings. A plan states no risk tier. Under a task risk mode of record or enforce, the result names the plan version's risk order as risk_work_order_id. Plans never create child tasks; decomposition must be empty. Optional review_seats states the planned review seat count; a count below the task's minimum is refused with review_seats_below_minimum. Optional base_commit is your checkout's HEAD, the commit the plan was read against. Validation errors leave the order claimed for correction and record no plan version. A submitted plan waits for a person's approval.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "base_commit": map[string]any{"type": "string", "pattern": "^[0-9a-f]{40}$", "description": "Optional full commit ID of the planner checkout's HEAD: 40 lowercase hexadecimal characters. Omit it to record none."}, "review_seats": map[string]any{"type": "integer", "minimum": 1, "description": "Optional planned review seat count, at least the task's minimum review seat count. Omit it to plan no count."}, "markdown": map[string]any{"type": "string", "description": "Example: ## Approach\\nImplement the shared handler.\\n\\n## Files touched\\n- internal/httpapi/mcp.go\\n\\n## Ordering\\n1. Validate, then persist.\\n\\n## Risks\\n- Preserve gate events.\\n\\n## Done criteria\\n- submit_plan persists the task execution plan."}, "decomposition": map[string]any{"type": "array", "description": "Must be empty; plans cannot fan out tasks.", "items": map[string]any{"type": "object", "properties": map[string]any{"id": str, "repo": str, "summary": str, "depends_on": map[string]any{"type": "array", "items": str}}, "required": []string{"id", "repo", "summary", "depends_on"}, "additionalProperties": false}}}, "work_order_id", "session_id", "markdown", "decomposition")},
 		{"name": "submit_for_review", "description": "Validate the existing pull request at head_sha, record it, and dispatch independent review. Optional review_seats declares the next round's review seat count; a count below the task's seat floor is refused with review_seats_below_floor and the order stays claimed. Optional governance_preview lists unattached governs-matched designs without submitting. Optional governance_dispositions attach or skip those candidates; skip requires a reason.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "head_sha": str, "review_seats": reviewSeatsSchema, "governance_preview": map[string]any{"type": "boolean"}, "governance_dispositions": governanceDispositionsSchema}, "work_order_id", "session_id", "head_sha")},

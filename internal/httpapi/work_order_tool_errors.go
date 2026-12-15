@@ -29,7 +29,7 @@ func invalidToolArgument(err error) error {
 }
 
 // writeWorkOrderToolError answers the agent work-order routes
-// (pull-request-template, submit-for-review, context-refresh). Only typed
+// (pull-request-template, submit-for-review, context-refresh, usage). Only typed
 // categories are classified, never error text: a workspace-visibility refusal
 // answers the canonical 404 workspace_not_found, an invalid argument answers
 // 400, a declared review seat count below the task's floor answers 422 with

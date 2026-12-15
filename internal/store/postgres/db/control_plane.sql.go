@@ -286,7 +286,7 @@ func (q *Queries) CountEventsSinceHumanIntervention(ctx context.Context, arg Cou
 }
 
 const getJob = `-- name: GetJob :one
-SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode FROM jobs j
+SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode, j.cache_read_tokens, j.cache_write_tokens FROM jobs j
 JOIN tasks t ON t.id = j.task_id
 WHERE j.id = $1 AND t.workspace_id = $2
 `
@@ -316,12 +316,14 @@ func (q *Queries) GetJob(ctx context.Context, arg GetJobParams) (Job, error) {
 		&i.EndedAt,
 		&i.UpdatedAt,
 		&i.AuthMode,
+		&i.CacheReadTokens,
+		&i.CacheWriteTokens,
 	)
 	return i, err
 }
 
 const getLatestJob = `-- name: GetLatestJob :one
-SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode FROM jobs j
+SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode, j.cache_read_tokens, j.cache_write_tokens FROM jobs j
 JOIN tasks t ON t.id = j.task_id
 LEFT JOIN work_orders wo ON wo.job_id = j.id
 WHERE j.task_id = $1 AND t.workspace_id = $2
@@ -354,6 +356,8 @@ func (q *Queries) GetLatestJob(ctx context.Context, arg GetLatestJobParams) (Job
 		&i.EndedAt,
 		&i.UpdatedAt,
 		&i.AuthMode,
+		&i.CacheReadTokens,
+		&i.CacheWriteTokens,
 	)
 	return i, err
 }
@@ -1345,7 +1349,7 @@ func (q *Queries) ListInterventions(ctx context.Context, arg ListInterventionsPa
 }
 
 const listJobs = `-- name: ListJobs :many
-SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode FROM jobs j
+SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode, j.cache_read_tokens, j.cache_write_tokens FROM jobs j
 JOIN tasks t ON t.id = j.task_id
 LEFT JOIN work_orders wo ON wo.job_id = j.id
 WHERE j.task_id = $1 AND t.workspace_id = $2
@@ -1383,6 +1387,8 @@ func (q *Queries) ListJobs(ctx context.Context, arg ListJobsParams) ([]Job, erro
 			&i.EndedAt,
 			&i.UpdatedAt,
 			&i.AuthMode,
+			&i.CacheReadTokens,
+			&i.CacheWriteTokens,
 		); err != nil {
 			return nil, err
 		}
@@ -1999,31 +2005,35 @@ SET stage = $2,
     state = $12,
     started_at = $13,
     ended_at = $14,
+    cache_read_tokens = $16,
+    cache_write_tokens = $17,
     updated_at = now()
 WHERE jobs.id = $1
   AND EXISTS (
       SELECT 1 FROM tasks t
       WHERE t.id = jobs.task_id AND t.workspace_id = $15
   )
-RETURNING jobs.id, jobs.task_id, jobs.stage, jobs.harness, jobs.model_tier, jobs.runner, jobs.pack_version, jobs.confinement_tier, jobs.cost_usd, jobs.tokens_in, jobs.tokens_out, jobs.state, jobs.started_at, jobs.ended_at, jobs.updated_at, jobs.auth_mode
+RETURNING jobs.id, jobs.task_id, jobs.stage, jobs.harness, jobs.model_tier, jobs.runner, jobs.pack_version, jobs.confinement_tier, jobs.cost_usd, jobs.tokens_in, jobs.tokens_out, jobs.state, jobs.started_at, jobs.ended_at, jobs.updated_at, jobs.auth_mode, jobs.cache_read_tokens, jobs.cache_write_tokens
 `
 
 type UpdateJobParams struct {
-	ID              string             `json:"id"`
-	Stage           string             `json:"stage"`
-	Harness         string             `json:"harness"`
-	ModelTier       string             `json:"model_tier"`
-	AuthMode        string             `json:"auth_mode"`
-	Runner          string             `json:"runner"`
-	PackVersion     string             `json:"pack_version"`
-	ConfinementTier string             `json:"confinement_tier"`
-	CostUsd         pgtype.Float8      `json:"cost_usd"`
-	TokensIn        int64              `json:"tokens_in"`
-	TokensOut       int64              `json:"tokens_out"`
-	State           string             `json:"state"`
-	StartedAt       pgtype.Timestamptz `json:"started_at"`
-	EndedAt         pgtype.Timestamptz `json:"ended_at"`
-	WorkspaceID     string             `json:"workspace_id"`
+	ID               string             `json:"id"`
+	Stage            string             `json:"stage"`
+	Harness          string             `json:"harness"`
+	ModelTier        string             `json:"model_tier"`
+	AuthMode         string             `json:"auth_mode"`
+	Runner           string             `json:"runner"`
+	PackVersion      string             `json:"pack_version"`
+	ConfinementTier  string             `json:"confinement_tier"`
+	CostUsd          pgtype.Float8      `json:"cost_usd"`
+	TokensIn         int64              `json:"tokens_in"`
+	TokensOut        int64              `json:"tokens_out"`
+	State            string             `json:"state"`
+	StartedAt        pgtype.Timestamptz `json:"started_at"`
+	EndedAt          pgtype.Timestamptz `json:"ended_at"`
+	WorkspaceID      string             `json:"workspace_id"`
+	CacheReadTokens  int64              `json:"cache_read_tokens"`
+	CacheWriteTokens int64              `json:"cache_write_tokens"`
 }
 
 func (q *Queries) UpdateJob(ctx context.Context, arg UpdateJobParams) (Job, error) {
@@ -2043,6 +2053,8 @@ func (q *Queries) UpdateJob(ctx context.Context, arg UpdateJobParams) (Job, erro
 		arg.StartedAt,
 		arg.EndedAt,
 		arg.WorkspaceID,
+		arg.CacheReadTokens,
+		arg.CacheWriteTokens,
 	)
 	var i Job
 	err := row.Scan(
@@ -2062,6 +2074,8 @@ func (q *Queries) UpdateJob(ctx context.Context, arg UpdateJobParams) (Job, erro
 		&i.EndedAt,
 		&i.UpdatedAt,
 		&i.AuthMode,
+		&i.CacheReadTokens,
+		&i.CacheWriteTokens,
 	)
 	return i, err
 }

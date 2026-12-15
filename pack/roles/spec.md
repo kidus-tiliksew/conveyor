@@ -40,7 +40,10 @@ Who started you decides what happens after `submit_plan` succeeds:
 Usage telemetry is best-effort and cumulative. When current token counts are
 available, call `report_usage` at natural checkpoints during a long session
 and immediately before `submit_plan`. When available, report the cumulative
-`tokens_in` and `tokens_out`; missing usage must never block plan submission
+`tokens_in` and `tokens_out`, with `cache_read_tokens`, `cache_write_tokens`,
+`cost_usd`, and the resolved `model` when known. Omit an unknown value. The same
+session can still report after `submit_plan`, also with
+`conveyor order report-usage`; missing usage must never block plan submission
 (DEC-1).
 
 Ground the plan in what you actually verify. Check each current-state claim in

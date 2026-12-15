@@ -696,6 +696,7 @@ func (s *Server) Handler() http.Handler {
 	r.With(compressAPIJSON, s.requireMCPAuth).Get("/v1/work-orders/{id}/pull-request-template", s.getSubmissionTemplate)
 	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/submit-for-review", s.submitWorkOrderReview)
 	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/context-refresh", s.refreshWorkOrderContext)
+	r.With(compressAPIJSON, s.requireMCPAuth).Post("/v1/work-orders/{id}/usage", s.reportWorkOrderUsage)
 	r.Get("/", serveDashboard)
 	// The SPA router owns all non-API paths; adding a client route no longer
 	// requires duplicating it in the Go server.

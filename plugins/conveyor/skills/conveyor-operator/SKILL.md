@@ -68,7 +68,10 @@ parallel workflow.
    assigned branch. Implement the approved specification and run the
    repository's required validation there.
 8. Use `report_progress` for meaningful milestones and `report_usage` with
-   cumulative, truthful usage. Also call `report_progress` at least once in
+   cumulative, truthful usage. Report cache tokens, `cost_usd`, and the
+   resolved `model` when they are known, and omit an unknown value. The same
+   session can still report after the order is submitted or completed, also
+   with `conveyor order report-usage`. Also call `report_progress` at least once in
    each progress report interval while the claim is live. Read the interval
    from `progress_report_interval_seconds` in `get_work_order`. Use 10 minutes
    when the field is absent. When the field is 0, no interval applies. Respect the lease and fixed execution deadline;

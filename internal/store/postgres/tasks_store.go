@@ -1141,7 +1141,7 @@ func (s *Store) ListJobPage(ctx context.Context, taskID string, page store.PageQ
 		return store.JobPage{}, err
 	}
 	rows, err := s.boundary.Query(ctx, `
-		SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode FROM jobs j
+		SELECT j.id, j.task_id, j.stage, j.harness, j.model_tier, j.runner, j.pack_version, j.confinement_tier, j.cost_usd, j.tokens_in, j.tokens_out, j.state, j.started_at, j.ended_at, j.updated_at, j.auth_mode, j.cache_read_tokens, j.cache_write_tokens FROM jobs j
 		JOIN tasks t ON t.id = j.task_id
 		LEFT JOIN work_orders wo ON wo.job_id = j.id
 		WHERE j.task_id = $1 AND t.workspace_id = $2
@@ -2080,6 +2080,14 @@ func insertJob(ctx context.Context, q *db.Queries, job core.Job) error {
 	if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
 		return err
 	}
+	// The cache counts of migration 198 are written beside the insert, and
+	// only when set, so the insert names no column newer than the oldest
+	// schema a migration fixture creates a job in (component-persistence).
+	if job.CacheReadTokens != 0 || job.CacheWriteTokens != 0 {
+		if _, err := q.DB().Exec(ctx, `UPDATE jobs SET cache_read_tokens=$2, cache_write_tokens=$3 WHERE id=$1`, job.ID, job.CacheReadTokens, job.CacheWriteTokens); err != nil {
+			return err
+		}
+	}
 	return refreshTaskActivityColumns(ctx, q.DB(), job.TaskID)
 }
 
@@ -2091,7 +2099,7 @@ func jobUpdateParams(job core.Job, workspace string) db.UpdateJobParams {
 		CostUsd: nullableFloat(job.CostUSD), TokensIn: job.TokensIn,
 		TokensOut: job.TokensOut, State: string(job.State),
 		StartedAt: nullableTimestamp(job.StartedAt), EndedAt: nullableTimestamp(job.EndedAt),
-		WorkspaceID: workspace,
+		WorkspaceID: workspace, CacheReadTokens: job.CacheReadTokens, CacheWriteTokens: job.CacheWriteTokens,
 	}
 }
 
@@ -2103,6 +2111,7 @@ func jobFromDB(job db.Job) core.Job {
 		CostUSD: floatPointer(job.CostUsd), TokensIn: job.TokensIn,
 		TokensOut: job.TokensOut, State: core.JobState(job.State),
 		StartedAt: job.StartedAt.Time, EndedAt: nullableTime(job.EndedAt),
+		CacheReadTokens: job.CacheReadTokens, CacheWriteTokens: job.CacheWriteTokens,
 	}
 }
 

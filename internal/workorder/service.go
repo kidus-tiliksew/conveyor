@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/changes"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -1693,71 +1696,168 @@ func (s *Service) Progress(ctx context.Context, id, session, message string) (co
 	return order, err
 }
 
+// maxResolvedModelChars bounds a reported resolved model, which SingleStore
+// stores as VARCHAR(256).
+const maxResolvedModelChars = 256
+
+// UsageReport is one cumulative self-reported usage record of a work order
+// (req-usage-telemetry REQ-2, AC-2.4). TokensIn and TokensOut replace the
+// stored totals. A nil or empty optional field was not reported, and its
+// stored value stays, so an unknown cost never becomes a zero (AC-2.1).
+type UsageReport struct {
+	TokensIn         int64
+	TokensOut        int64
+	CacheReadTokens  *int64
+	CacheWriteTokens *int64
+	CostUSD          *float64
+	// Model is the model the harness resolved. It is stored as the order's
+	// ResolvedModel and never replaces the claim's Model.
+	Model     string
+	RateLimit *core.RateLimitStatus
+}
+
+// normalized checks the whole report and returns it with its text trimmed, so
+// a refused report writes nothing (req-usage-telemetry AC-2.3, AC-2.4).
+func (r UsageReport) normalized() (UsageReport, error) {
+	if r.TokensIn < 0 || r.TokensOut < 0 || (r.CacheReadTokens != nil && *r.CacheReadTokens < 0) || (r.CacheWriteTokens != nil && *r.CacheWriteTokens < 0) {
+		return UsageReport{}, fmt.Errorf("usage values cannot be negative")
+	}
+	if r.CostUSD != nil {
+		if math.IsNaN(*r.CostUSD) || math.IsInf(*r.CostUSD, 0) {
+			return UsageReport{}, fmt.Errorf("cost_usd must be a finite number")
+		}
+		if *r.CostUSD < 0 {
+			return UsageReport{}, fmt.Errorf("cost_usd cannot be negative")
+		}
+	}
+	r.Model = strings.TrimSpace(r.Model)
+	if utf8.RuneCountInString(r.Model) > maxResolvedModelChars || strings.ContainsFunc(r.Model, unicode.IsControl) {
+		return UsageReport{}, fmt.Errorf("model must be at most %d characters with no control characters", maxResolvedModelChars)
+	}
+	if r.RateLimit != nil {
+		status := *r.RateLimit
+		status.Status = strings.TrimSpace(status.Status)
+		if status.Status == "" || len(status.Status) > 200 {
+			return UsageReport{}, fmt.Errorf("rate_limit.status is required and must be at most 200 characters")
+		}
+		if status.Limit != nil && *status.Limit < 0 {
+			return UsageReport{}, fmt.Errorf("rate_limit.limit cannot be negative")
+		}
+		if status.Remaining != nil && *status.Remaining < 0 {
+			return UsageReport{}, fmt.Errorf("rate_limit.remaining cannot be negative")
+		}
+		r.RateLimit = &status
+	}
+	return r, nil
+}
+
+// Validate reports the first problem of a usage report without reading or
+// writing anything.
+func (r UsageReport) Validate() error {
+	_, err := r.normalized()
+	return err
+}
+
 func (s *Service) Usage(ctx context.Context, id, session string, tokensIn, tokensOut int64) (core.WorkOrder, error) {
 	return s.UsageWithRateLimit(ctx, id, session, tokensIn, tokensOut, nil)
 }
 
 func (s *Service) UsageWithRateLimit(ctx context.Context, id, session string, tokensIn, tokensOut int64, rateLimit *core.RateLimitStatus) (core.WorkOrder, error) {
-	return s.usageWithRateLimit(ctx, id, session, tokensIn, tokensOut, rateLimit)
+	return s.ReportUsage(ctx, id, session, UsageReport{TokensIn: tokensIn, TokensOut: tokensOut, RateLimit: rateLimit})
 }
 
-// usageWithRateLimit records cumulative token telemetry. Reports carry no
-// cost: the order and job keep any historical cost unchanged, and new events
-// omit it (req-usage-telemetry REQ-2; DEC-1).
-func (s *Service) usageWithRateLimit(ctx context.Context, id, session string, tokensIn, tokensOut int64, rateLimit *core.RateLimitStatus) (core.WorkOrder, error) {
-	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnObserved)
+// ReportUsage records a cumulative usage report on the caller's own claimed,
+// submitted, or completed order and on that order's job
+// (req-usage-telemetry REQ-2, AC-2.4). Usage is observational telemetry only
+// and never lifecycle authority: the report changes no state, deadline,
+// policy, or claim-time model, and nothing gates on it (DEC-1;
+// req-review-gates-evidence AC-2.10).
+func (s *Service) ReportUsage(ctx context.Context, id, session string, report UsageReport) (core.WorkOrder, error) {
+	order, bound, err := s.claimBoundOrder(ctx, id, session, claimOwnUsage)
 	if err != nil {
 		return core.WorkOrder{}, err
 	}
-	if tokensIn < 0 || tokensOut < 0 {
-		return core.WorkOrder{}, fmt.Errorf("usage values cannot be negative")
+	if report, err = report.normalized(); err != nil {
+		return core.WorkOrder{}, err
 	}
-	order.TokensIn = tokensIn
-	order.TokensOut = tokensOut
-	// Usage is observational telemetry only and never lifecycle authority (DEC-1).
+	// The job is read before the first write, so a failed read refuses the
+	// whole report instead of leaving the order and its job apart.
+	job, found, err := s.usageJob(ctx, order)
+	if err != nil {
+		return core.WorkOrder{}, err
+	}
+	event := map[string]any{
+		"work_order_id": order.ID, "tokens_in": report.TokensIn, "tokens_out": report.TokensOut,
+		"rate_limit": report.RateLimit, "self_reported": true,
+	}
+	order.TokensIn, order.TokensOut = report.TokensIn, report.TokensOut
+	job.TokensIn, job.TokensOut = report.TokensIn, report.TokensOut
+	if report.CacheReadTokens != nil {
+		order.CacheReadTokens, job.CacheReadTokens = *report.CacheReadTokens, *report.CacheReadTokens
+		event["cache_read_tokens"] = *report.CacheReadTokens
+	}
+	if report.CacheWriteTokens != nil {
+		order.CacheWriteTokens, job.CacheWriteTokens = *report.CacheWriteTokens, *report.CacheWriteTokens
+		event["cache_write_tokens"] = *report.CacheWriteTokens
+	}
+	if report.CostUSD != nil {
+		cost := *report.CostUSD
+		order.CostUSD, order.CostReported, job.CostUSD = cost, true, &cost
+		event["cost_usd"] = cost
+	}
+	if report.Model != "" {
+		order.ResolvedModel = report.Model
+		event["resolved_model"] = report.Model
+	}
 	// Persist availability separately so an explicit zero remains distinguishable
 	// from a session that never reported usage.
 	order.UsageReported = true
 	order.SelfReported = true
-	if rateLimit != nil {
-		status := *rateLimit
-		status.Status = strings.TrimSpace(status.Status)
-		if status.Status == "" || len(status.Status) > 200 {
-			return core.WorkOrder{}, fmt.Errorf("rate_limit.status is required and must be at most 200 characters")
-		}
-		if status.Limit != nil && *status.Limit < 0 {
-			return core.WorkOrder{}, fmt.Errorf("rate_limit.limit cannot be negative")
-		}
-		if status.Remaining != nil && *status.Remaining < 0 {
-			return core.WorkOrder{}, fmt.Errorf("rate_limit.remaining cannot be negative")
-		}
-		order.RateLimit = &status
+	if report.RateLimit != nil {
+		order.RateLimit = report.RateLimit
 		order.RateLimitObservedAt = time.Now().UTC()
 	}
-	// The update, the job's tokens, and the event carry the claim binding
-	// (component-mcp-protocol v48 invariant 8). The job write stays best
-	// effort except for a claim refusal, which is returned.
+	// The update, the job's usage, and the event carry the claim binding
+	// (component-mcp-protocol v48 invariant 8). The counts are cumulative, so
+	// a caller whose report failed part way sends it again.
 	if err = guardedUpdateWorkOrder(bound, s.Store, order, taskops.WorkOrderMetadataCommand); err != nil {
 		return core.WorkOrder{}, err
 	}
-	job, ok, _ := s.Store.GetLatestJob(ctx, order.TaskID)
-	if ok && job.ID == order.JobID {
-		job.TokensIn = tokensIn
-		job.TokensOut = tokensOut
-		if jobErr := s.Store.UpdateJob(bound, job); errors.Is(jobErr, store.ErrWorkOrderClaimUnauthorized) {
-			return core.WorkOrder{}, jobErr
+	if found {
+		if err = s.Store.UpdateJob(bound, job); err != nil {
+			return core.WorkOrder{}, err
 		}
 	}
 	if err = s.Store.AppendEvent(bound, core.Event{
 		TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.usage_reported",
-		Payload: core.JSONPayload(map[string]any{
-			"work_order_id": order.ID, "tokens_in": tokensIn, "tokens_out": tokensOut,
-			"rate_limit": rateLimit, "self_reported": true,
-		}),
+		Payload: core.JSONPayload(event),
 	}); err != nil {
 		return core.WorkOrder{}, err
 	}
 	return order, nil
+}
+
+// usageJob reads the order's own job. A late report can arrive after a
+// successor order created the task's latest job, so a latest job of another
+// order falls back to the task's job list.
+func (s *Service) usageJob(ctx context.Context, order core.WorkOrder) (core.Job, bool, error) {
+	latest, ok, err := s.Store.GetLatestJob(ctx, order.TaskID)
+	if err != nil {
+		return core.Job{}, false, err
+	}
+	if ok && latest.ID == order.JobID {
+		return latest, true, nil
+	}
+	jobs, err := s.Store.ListJobs(ctx, order.TaskID)
+	if err != nil {
+		return core.Job{}, false, err
+	}
+	for _, job := range jobs {
+		if job.ID == order.JobID {
+			return job, true, nil
+		}
+	}
+	return core.Job{}, false, nil
 }
 
 func (s *Service) UploadTranscript(ctx context.Context, id, session, transcript string) (core.Artifact, error) {
@@ -1889,11 +1989,13 @@ func (s *Service) submitStageDocumentLocked(ctx context.Context, id, session str
 	}
 	job.State = core.JobDone
 	job.EndedAt = time.Now().UTC()
-	if cost := order.HistoricalCostUSD(); cost != nil {
+	if cost := order.KnownCostUSD(); cost != nil {
 		job.CostUSD = cost
 	}
 	job.TokensIn = order.TokensIn
 	job.TokensOut = order.TokensOut
+	job.CacheReadTokens = order.CacheReadTokens
+	job.CacheWriteTokens = order.CacheWriteTokens
 	if err = s.Store.UpdateJob(ctx, job); err != nil {
 		return nil, err
 	}
@@ -2132,6 +2234,17 @@ var (
 	claimOwnObserved = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
 		return authorizedSession(ctx, order, id, session, true)
 	}}
+	// claimOwnUsage is report_usage's check alone. It also admits the
+	// completed order its own session and claimant held, because a harness
+	// often learns its final counts after the submission that completed the
+	// order (req-usage-telemetry AC-2.4). Progress, transcripts, and every
+	// other claim act keep claimOwnObserved.
+	claimOwnUsage = claimMode{ownClaim: true, check: func(ctx context.Context, order core.WorkOrder, id, session string) error {
+		if order.State != core.WorkOrderCompleted {
+			return authorizedSession(ctx, order, id, session, true)
+		}
+		return concludedSession(ctx, order, id, session)
+	}}
 	// claimObserved is get_work_order's observation rule: it compares the
 	// session on a claimed or submitted order, and the claim attribution,
 	// but not the claimant (component-mcp-protocol v48 invariant 8).
@@ -2209,12 +2322,7 @@ func authorizedSession(ctx context.Context, order core.WorkOrder, id, session st
 		return store.ErrWorkOrderCancelled
 	}
 	if allowSubmitted && order.State == core.WorkOrderSubmitted {
-		if session == "" || order.SessionID != session {
-			return store.Refusef("work order %s belongs to another session", id)
-		}
-		// The caller is judged against this read, the one the contract is
-		// built from (component-mcp-protocol v48 invariant 8).
-		return store.ClaimCallerRefusal(ctx, order)
+		return concludedSession(ctx, order, id, session)
 	}
 	if order.State != core.WorkOrderClaimed {
 		return store.Refusef("work order %s is not claimed", id)
@@ -2233,6 +2341,17 @@ func authorizedSession(ctx context.Context, order core.WorkOrder, id, session st
 		return store.Refusef("work order lease expired")
 	}
 	return nil
+}
+
+// concludedSession admits the same nonempty session and the same caller on an
+// order that holds no live lease any more. The caller is judged against this
+// read, the one the contract is built from (component-mcp-protocol v48
+// invariant 8).
+func concludedSession(ctx context.Context, order core.WorkOrder, id, session string) error {
+	if session == "" || order.SessionID != session {
+		return store.Refusef("work order %s belongs to another session", id)
+	}
+	return store.ClaimCallerRefusal(ctx, order)
 }
 
 func (s *Service) latestReviewResult(ctx context.Context, taskID string, after time.Time) (map[string]any, error) {

@@ -13,13 +13,13 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store/dbmetrics"
 )
 
-const joinedJobColumns = `j.id,j.task_id,j.stage,j.harness,j.model_tier,j.auth_mode,j.runner,j.pack_version,j.confinement_tier,j.cost_usd,j.tokens_in,j.tokens_out,j.state,j.started_at,j.ended_at`
-const jobColumns = `id,task_id,stage,harness,model_tier,auth_mode,runner,pack_version,confinement_tier,cost_usd,tokens_in,tokens_out,state,started_at,ended_at`
+const joinedJobColumns = `j.id,j.task_id,j.stage,j.harness,j.model_tier,j.auth_mode,j.runner,j.pack_version,j.confinement_tier,j.cost_usd,j.tokens_in,j.tokens_out,j.cache_read_tokens,j.cache_write_tokens,j.state,j.started_at,j.ended_at`
+const jobColumns = `id,task_id,stage,harness,model_tier,auth_mode,runner,pack_version,confinement_tier,cost_usd,tokens_in,tokens_out,cache_read_tokens,cache_write_tokens,state,started_at,ended_at`
 
 func scanJob(row interface{ Scan(...any) error }) (core.Job, error) {
 	var j core.Job
 	var start, end *time.Time
-	err := row.Scan(&j.ID, &j.TaskID, &j.Stage, &j.Harness, &j.ModelTier, &j.AuthMode, &j.Runner, &j.PackVersion, &j.Confinement, &j.CostUSD, &j.TokensIn, &j.TokensOut, &j.State, &start, &end)
+	err := row.Scan(&j.ID, &j.TaskID, &j.Stage, &j.Harness, &j.ModelTier, &j.AuthMode, &j.Runner, &j.PackVersion, &j.Confinement, &j.CostUSD, &j.TokensIn, &j.TokensOut, &j.CacheReadTokens, &j.CacheWriteTokens, &j.State, &start, &end)
 	if start != nil {
 		j.StartedAt = *start
 	}
@@ -30,21 +30,38 @@ func scanJob(row interface{ Scan(...any) error }) (core.Job, error) {
 }
 func jobValues(j core.Job) map[string]any {
 	return map[string]any{
-		"stage":            j.Stage,
-		"harness":          j.Harness,
-		"model_tier":       j.ModelTier,
-		"auth_mode":        j.AuthMode,
-		"runner":           j.Runner,
-		"pack_version":     j.PackVersion,
-		"confinement_tier": j.Confinement,
-		"cost_usd":         j.CostUSD,
-		"tokens_in":        j.TokensIn,
-		"tokens_out":       j.TokensOut,
-		"state":            j.State,
-		"started_at":       nullableTimeValue(j.StartedAt),
-		"ended_at":         nullableTimeValue(j.EndedAt),
+		"stage":              j.Stage,
+		"harness":            j.Harness,
+		"model_tier":         j.ModelTier,
+		"auth_mode":          j.AuthMode,
+		"runner":             j.Runner,
+		"pack_version":       j.PackVersion,
+		"confinement_tier":   j.Confinement,
+		"cost_usd":           j.CostUSD,
+		"tokens_in":          j.TokensIn,
+		"tokens_out":         j.TokensOut,
+		"cache_read_tokens":  j.CacheReadTokens,
+		"cache_write_tokens": j.CacheWriteTokens,
+		"state":              j.State,
+		"started_at":         nullableTimeValue(j.StartedAt),
+		"ended_at":           nullableTimeValue(j.EndedAt),
 	}
 }
+
+// takeUsageTelemetry removes the migration 0068 usage columns from an insert's
+// values and returns them for the update that follows when one is set. A new
+// row normally carries none, so the insert names no column newer than the
+// oldest schema a migration fixture creates a row in, while every update map
+// keeps them and can reset a count to zero (component-persistence).
+func takeUsageTelemetry(values map[string]any, columns ...string) map[string]any {
+	taken := make(map[string]any, len(columns))
+	for _, column := range columns {
+		taken[column] = values[column]
+		delete(values, column)
+	}
+	return taken
+}
+
 func insertJobRow(ctx context.Context, tx *sql.Tx, j core.Job) error {
 	if _, err := getTaskRow(ctx, tx, j.TaskID); err != nil {
 		return err
@@ -63,8 +80,14 @@ func insertJobRow(ctx context.Context, tx *sql.Tx, j core.Job) error {
 	values["id"] = j.ID
 	values["task_id"] = j.TaskID
 	values["workspace_id"] = documentWorkspace(ctx)
+	usage := takeUsageTelemetry(values, "cache_read_tokens", "cache_write_tokens")
 	if _, err := writeRow(ctx, tx, rowWrite{table: "jobs", operation: "INSERT", values: values}); err != nil {
 		return err
+	}
+	if j.CacheReadTokens != 0 || j.CacheWriteTokens != 0 {
+		if _, err := writeRow(ctx, tx, rowWrite{table: "jobs", operation: "UPDATE", values: usage, where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": j.ID}}); err != nil {
+			return err
+		}
 	}
 	return refreshTaskActivityColumns(ctx, tx, j.TaskID)
 }

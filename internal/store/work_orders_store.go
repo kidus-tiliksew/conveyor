@@ -1008,7 +1008,8 @@ func (m *memory) settleAcceptedReviewLocked(ctx context.Context, decision core.R
 		}
 		job.State, job.EndedAt = core.JobDone, now
 		job.TokensIn, job.TokensOut = order.TokensIn, order.TokensOut
-		if cost := order.HistoricalCostUSD(); cost != nil {
+		job.CacheReadTokens, job.CacheWriteTokens = order.CacheReadTokens, order.CacheWriteTokens
+		if cost := order.KnownCostUSD(); cost != nil {
 			job.CostUSD = cost
 		}
 		_, index, _ := m.findJobLocked(job.ID)
@@ -2618,6 +2619,9 @@ func (m *memory) updateWorkOrderSubmissionLocked(ctx context.Context, lease task
 		order.DeclaredReviewSeats = copySeatCount(seats.Declared)
 	}
 	order.UpdatedAt = time.Now().UTC()
+	if KeepsWorkOrderUpdatedAt(command, current.State) {
+		order.UpdatedAt = current.UpdatedAt
+	}
 	m.workOrders[order.ID] = order
 	m.appendEventLocked(ctx, core.Event{TaskID: order.TaskID, JobID: order.JobID, Kind: "work_order.updated", Payload: SubmissionWorkOrderEventPayload(order, seats, governance)})
 	if current.State != core.WorkOrderCompleted && order.State == core.WorkOrderCompleted {
@@ -2631,6 +2635,16 @@ func updateRequiresClaim(next, current core.WorkOrderState) bool {
 		return true
 	}
 	return current != next && (next == core.WorkOrderSubmitted || next == core.WorkOrderCompleted)
+}
+
+// KeepsWorkOrderUpdatedAt reports a metadata update of an order whose session
+// already submitted it, which is telemetry arriving late. updated_at then
+// stays the time of the last lifecycle change, because lifecycle reads order
+// by it: await_review takes only a verdict recorded at or after it, and a
+// review round takes the sealed context of the completed verify order updated
+// last. A usage report must move neither (DEC-1; req-usage-telemetry REQ-1).
+func KeepsWorkOrderUpdatedAt(command core.WorkOrderCommand, current core.WorkOrderState) bool {
+	return command == taskops.WorkOrderMetadataCommand && (current == core.WorkOrderSubmitted || current == core.WorkOrderCompleted)
 }
 
 // InferWorkOrderUpdateCommand preserves the legacy whole-record update API

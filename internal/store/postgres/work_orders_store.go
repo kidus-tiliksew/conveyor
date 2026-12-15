@@ -182,7 +182,7 @@ queue_entered_at, queue_deadline, queue_blocked_at, execution_started_at, execut
 last_attempt_id, last_attempt_outcome, last_failure_category, last_failure_message, last_failure_detail, last_failure_exit_status, last_failure_at,
 automatic_retry_count, next_retry_at, retry_suppressed, retry_suppression_reason,
 COALESCE(automatic_recovery_count, 0), automatic_recovery_window_started_at, next_automatic_recovery_at, base_conflict_checked_at,
-redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, usage_reported, self_reported,
+redispatch_count, operator_direction, checkpoint, progress, cost_usd, tokens_in, tokens_out, cost_reported, cache_read_tokens, cache_write_tokens, resolved_model, usage_reported, self_reported,
 rate_limit, rate_limit_observed_at, created_at, updated_at, served_requirement_snapshot, governance_snapshot_digest, ` + governanceSnapshotContentSQL + ` AS governance_snapshot, declared_review_seats,
 companion_id, owner_user_id, agent_handle`
 
@@ -210,6 +210,19 @@ func checkpointJSON(checkpoint *core.WorkOrderCheckpoint) any {
 		return json.RawMessage(`{}`)
 	}
 	return core.JSONPayload(checkpoint)
+}
+
+// writeOrderUsageTelemetryTx writes the migration 198 usage columns beside a
+// created order's insert, and only when one is set. A new order normally
+// carries none, so the insert names no column newer than the oldest schema a
+// migration fixture creates an order in (component-persistence).
+func writeOrderUsageTelemetryTx(ctx context.Context, tx pgx.Tx, order core.WorkOrder) error {
+	if !order.CostReported && order.CacheReadTokens == 0 && order.CacheWriteTokens == 0 && order.ResolvedModel == "" {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `UPDATE work_orders SET cost_reported=$3, cache_read_tokens=$4, cache_write_tokens=$5, resolved_model=$6 WHERE workspace_id=$1 AND id=$2`,
+		workspace(ctx), order.ID, order.CostReported, order.CacheReadTokens, order.CacheWriteTokens, order.ResolvedModel)
+	return err
 }
 
 func (s *Store) CreateWorkOrderCommand(ctx context.Context, lease taskops.TaskLease, order core.WorkOrder) error {
@@ -310,6 +323,9 @@ func (s *Store) CreateWorkOrderCommand(ctx context.Context, lease taskops.TaskLe
 			order.RedispatchCount, order.Progress, order.CostUSD, order.TokensIn,
 			order.TokensOut, order.CreatedAt, servedRequirementSnapshotJSON(order.ServedRequirementSnapshot), digest)
 		if err != nil {
+			return err
+		}
+		if err := writeOrderUsageTelemetryTx(ctx, tx, order); err != nil {
 			return err
 		}
 		if err := firstOrderDirectionTx(ctx, tx, &order); err != nil {
@@ -2255,8 +2271,10 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *d
 			next_retry_at=$22, retry_suppressed=$23, retry_suppression_reason=$24, redispatch_count=$25, progress=$26,
 			cost_usd=$27, tokens_in=$28, tokens_out=$29, usage_reported=$30, self_reported=$31,
 			operator_direction=$32,
-			rate_limit=$33, rate_limit_observed_at=$34, updated_at=now()
-			WHERE workspace_id=$35 AND id=$36`, order.State, order.ClaimantID, order.SessionID, order.AttemptID,
+			rate_limit=$33, rate_limit_observed_at=$34,
+			cost_reported=$35, cache_read_tokens=$36, cache_write_tokens=$37, resolved_model=$38,
+			updated_at=CASE WHEN $39 THEN updated_at ELSE now() END
+			WHERE workspace_id=$40 AND id=$41`, order.State, order.ClaimantID, order.SessionID, order.AttemptID,
 			order.ClientTokenHash, order.Agent, order.Model, nullableTimeValue(order.LeaseExpiresAt),
 			order.ModelEnforcement,
 			order.QueueEnteredAt, order.QueueDeadline, nullableTimeValue(order.ExecutionStartedAt),
@@ -2265,7 +2283,9 @@ func (s *Store) updateWorkOrderSubmissionTx(ctx context.Context, tx pgx.Tx, q *d
 			nullableTimeValue(order.NextRetryAt), order.RetrySuppressed, order.RetrySuppressionReason, order.RedispatchCount, order.Progress,
 			order.CostUSD, order.TokensIn, order.TokensOut, order.UsageReported, order.SelfReported,
 			order.OperatorDirection,
-			rateLimitJSON(order.RateLimit), nullableTimeValue(order.RateLimitObservedAt), workspace(ctx), order.ID)
+			rateLimitJSON(order.RateLimit), nullableTimeValue(order.RateLimitObservedAt),
+			order.CostReported, order.CacheReadTokens, order.CacheWriteTokens, order.ResolvedModel,
+			store.KeepsWorkOrderUpdatedAt(command, current.State), workspace(ctx), order.ID)
 		if err != nil {
 			return err
 		}
@@ -2588,7 +2608,8 @@ func (s *Store) settleAcceptedReviewTx(ctx context.Context, tx pgx.Tx, q *db.Que
 		}
 		job.State, job.EndedAt = core.JobDone, now
 		job.TokensIn, job.TokensOut = order.TokensIn, order.TokensOut
-		if cost := order.HistoricalCostUSD(); cost != nil {
+		job.CacheReadTokens, job.CacheWriteTokens = order.CacheReadTokens, order.CacheWriteTokens
+		if cost := order.KnownCostUSD(); cost != nil {
 			job.CostUSD = cost
 		}
 		if _, err := q.UpdateJob(ctx, jobUpdateParams(job, workspace(ctx))); err != nil {
@@ -2767,7 +2788,7 @@ func scanWorkOrder(row interface{ Scan(...any) error }) (core.WorkOrder, error) 
 		&order.AutomaticRetryCount, &nextRetryAt, &order.RetrySuppressed, &order.RetrySuppressionReason,
 		&order.AutomaticRecoveryCount, &recoveryWindow, &nextAutomaticRecovery, &baseConflictChecked,
 		&order.RedispatchCount, &order.OperatorDirection, &checkpoint, &order.Progress, &order.CostUSD, &order.TokensIn,
-		&order.TokensOut, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
+		&order.TokensOut, &order.CostReported, &order.CacheReadTokens, &order.CacheWriteTokens, &order.ResolvedModel, &order.UsageReported, &order.SelfReported, &rateLimit, &rateLimitObservedAt, &order.CreatedAt, &order.UpdatedAt, &servedRequirementSnapshot, &digest, &governanceSnapshot,
 		&order.DeclaredReviewSeats, &companionID, &ownerUserID, &agentHandle)
 	order.CompanionID, order.OwnerUserID, order.AgentHandle = companionID.String, ownerUserID.String, agentHandle.String
 

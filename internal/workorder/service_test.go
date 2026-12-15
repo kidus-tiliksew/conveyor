@@ -2596,10 +2596,10 @@ func TestUsagePersistsHighReportWithoutGating(t *testing.T) {
 	}
 }
 
-// Usage reports carry tokens only: a fresh order and job gain no cost, a
-// historical cost stays untouched, and new events omit cost
+// A usage report with no cost gives a fresh order and job none, leaves a
+// historical cost untouched, and records an event with no cost
 // (req-usage-telemetry REQ-2, AC-2.1; DEC-1).
-func TestUsageStoresNoCostAndPreservesHistoricalCost(t *testing.T) {
+func TestUsageWithoutCostStoresNoneAndPreservesHistoricalCost(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name       string

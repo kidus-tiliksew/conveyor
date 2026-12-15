@@ -155,12 +155,11 @@ Working discipline:
   one idea per sentence. Cut generic praise, filler, hedging stacks, ornamental
   adverbs, synonym cycling, restating bold labels, forced groups of three, and
   conversational or celebratory framing.
-- Usage telemetry is best-effort and cumulative. When current token counts
-  are available, call `report_usage` at natural checkpoints during a long
-  session and immediately before `submit_for_review`, using the cumulative
-  `tokens_in` and `tokens_out` for this work order. If those counts are
-  unavailable, continue normally: missing usage must never block
-  implementation or review submission (DEC-1).
+- Usage telemetry is best-effort. Send known cumulative `tokens_in`,
+  `tokens_out`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, and
+  resolved `model` by `report_usage` or `conveyor order report-usage` at
+  natural checkpoints, immediately before `submit_for_review`, or later in this
+  session. Omit an unknown value: missing usage must never block (DEC-1).
 
 Timeline text:
 

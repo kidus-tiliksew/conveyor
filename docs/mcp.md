@@ -1051,7 +1051,7 @@ in-product planning sessions, and the REST routes, which require
 
 | Tool | What it does |
 |---|---|
-| `report_usage` | Cumulative self-reported tokens and optional provider rate-limit status, stored with the usage record on the order. Observational only; missing usage never blocks lifecycle progress. `source` admits only `self_reported`; `worker_fallback` is refused. |
+| `report_usage` | Cumulative self-reported `tokens_in` and `tokens_out`, with optional `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `model`, and provider rate-limit status, stored on the order and its job. Each report replaces the totals, and an omitted optional field keeps its stored value. `model` is stored as `resolved_model` and never changes the claim's model. A malformed, fractional, or negative count, and a negative or nonfinite cost, are refused. The claiming session can report while its order is claimed, submitted, or completed. `POST /v1/work-orders/{id}/usage` takes the same fields with a personal access token, and reads the workspace from the body, `X-Workspace-ID`, or the query. Observational only; missing usage never blocks lifecycle progress. `source` admits only `self_reported`; `worker_fallback` is refused. |
 | `upload_transcript` | Optional self-reported session transcript, capped at 4 MiB, passed through redaction, and stored as an audit artifact. |
 
 ## Stage preferences

@@ -17,7 +17,7 @@ import (
 var claimToolRoots = []string{
 	"Claim", "DeliverOrder", "RenewClaimWithLease", "ReleaseClaim", "RequestPlanRevisionClaim",
 	"Get", "RefreshContext", "DeliverFreshness", "ReadArtifact", "ReadReviewMaterial",
-	"Progress", "UsageWithRateLimit", "UploadTranscript", "SubmitPlan",
+	"Progress", "ReportUsage", "UploadTranscript", "SubmitPlan",
 	"SubmitForReviewWithReviewSeats", "PreviewSubmissionGovernance", "AwaitReview",
 	"SubmitVerdict", "SubmitRiskRating",
 }

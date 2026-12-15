@@ -193,11 +193,13 @@ func (s *Store) settleAcceptedReviewTx(ctx context.Context, tx *sql.Tx, o core.W
 		}
 		j.State = core.JobDone
 		j.EndedAt = now
-		if cost := o.HistoricalCostUSD(); cost != nil {
+		if cost := o.KnownCostUSD(); cost != nil {
 			j.CostUSD = cost
 		}
 		j.TokensIn = o.TokensIn
 		j.TokensOut = o.TokensOut
+		j.CacheReadTokens = o.CacheReadTokens
+		j.CacheWriteTokens = o.CacheWriteTokens
 		values := jobValues(j)
 		values["updated_at"] = now
 		if _, err := writeRow(ctx, tx, rowWrite{table: "jobs", operation: "UPDATE", values: values, where: map[string]any{"workspace_id": documentWorkspace(ctx), "id": j.ID}}); err != nil {

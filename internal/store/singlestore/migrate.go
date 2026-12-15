@@ -347,6 +347,11 @@ func (s *Store) migrateFiles(ctx context.Context, files []migration) error {
 				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
 			}
 		}
+		if file.version == usageTelemetryMigrationVersion {
+			if err := s.addNullableColumns(ctx, usageTelemetryColumns...); err != nil {
+				return fmt.Errorf("SingleStore migration %s: %w", file.name, err)
+			}
+		}
 		if file.version == forumMigrationVersion {
 			// After every 0064 statement and before the ledger row, so a stop
 			// in between replays both the DDL and this seed step.
@@ -586,6 +591,23 @@ type nullableColumn struct{ table, name, definition string }
 const taskCompanionAssigneeMigrationVersion = 66
 
 var taskCompanionAssigneeColumn = nullableColumn{"tasks", "assignee_companion_id", "VARCHAR(128) NULL"}
+
+// usageTelemetryMigrationVersion adds the cache token counts of a usage report
+// to work_orders and jobs, and its cost marker and resolved model to
+// work_orders (req-usage-telemetry AC-2.4).
+const usageTelemetryMigrationVersion = 68
+
+// usageTelemetryColumns hold a safe default or NULL on every row stored before
+// them, so there is no backfill. resolved_model is nullable, and a read
+// returns NULL as empty.
+var usageTelemetryColumns = []nullableColumn{
+	{"work_orders", "cost_reported", "BOOLEAN NOT NULL DEFAULT false"},
+	{"work_orders", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
+	{"work_orders", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
+	{"work_orders", "resolved_model", "VARCHAR(256) NULL"},
+	{"jobs", "cache_read_tokens", "BIGINT NOT NULL DEFAULT 0"},
+	{"jobs", "cache_write_tokens", "BIGINT NOT NULL DEFAULT 0"},
+}
 
 // addNullableColumns adds each missing column behind an information_schema
 // check, because SingleStore DDL commits implicitly and has no ADD COLUMN IF
