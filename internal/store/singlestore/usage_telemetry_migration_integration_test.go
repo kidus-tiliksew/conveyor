@@ -2,6 +2,7 @@ package singlestore
 
 import (
 	"context"
+	"database/sql"
 	"testing"
 	"time"
 
@@ -46,7 +47,10 @@ func TestUsageTelemetryMigrationIntegration(t *testing.T) {
 		if err := st.CreateJob(ctx, core.Job{ID: order.JobID, TaskID: task.ID, Stage: order.Stage, State: core.JobPending, TokensIn: tokens}); err != nil {
 			t.Fatalf("create a job before migration 0068: %v", err)
 		}
-		if err := storetest.CreateWorkOrder(ctx, st, order); err != nil {
+		// The insert every order creation shares. The command around it also
+		// reads the task's other orders with the current column list, which
+		// no older schema serves.
+		if err := st.taskTx(ctx, task.ID, func(tx *sql.Tx) error { return st.insertOrderTx(ctx, tx, orderDefaults(order), true) }); err != nil {
 			t.Fatalf("create an order before migration 0068: %v", err)
 		}
 		return order
