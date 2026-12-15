@@ -436,6 +436,38 @@ func (s *Store) ListLiveWorkOrders(ctx context.Context) ([]core.WorkOrder, error
 	return orders, s.hydrateWorkOrderAssignees(ctx, orders)
 }
 
+func (s *Store) ListLiveWorkOrderPage(ctx context.Context, q store.LiveWorkOrderQuery) ([]core.WorkOrder, int, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "ListLiveWorkOrderPage")
+	where, args := store.LiveWorkOrderPredicate(documentWorkspace(ctx), q, false)
+	total := 0
+	if !q.Candidates {
+		if err := documentRow(ctx, s.db, "SELECT count(*) FROM work_orders WHERE "+where, args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	}
+	args = append(args, q.Limit, q.Offset)
+	rows, err := documentRows(ctx, s.db, "SELECT "+activityWorkOrderColumns+" FROM work_orders WHERE "+where+" ORDER BY created_at,id LIMIT ? OFFSET ?", args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	orders := []core.WorkOrder{}
+	for rows.Next() {
+		order, err := scanWorkOrder(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		orders = append(orders, store.ProjectWorkOrderAt(order, q.Now))
+	}
+	if err = rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if err = s.hydrateWorkOrderAssignees(ctx, orders); err != nil {
+		return nil, 0, err
+	}
+	return orders, total, nil
+}
+
 // ListWorkOrdersForTasks is the batch projection read of activity, markers,
 // and next actions. Like PostgreSQL's, it omits the authority snapshots.
 func (s *Store) ListWorkOrdersForTasks(ctx context.Context, ids []string) ([]core.WorkOrder, error) {

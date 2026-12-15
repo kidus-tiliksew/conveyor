@@ -637,7 +637,21 @@ func TestSubmitRiskRatingRecordsTheRatingOnEveryTaskRead(t *testing.T) {
 	}
 	var restOrders []core.WorkOrder
 	requireOKHTTP(t, json.Unmarshal(response.Body.Bytes(), &restOrders))
-	for name, list := range map[string][]core.WorkOrder{"MCP": orders, "REST": restOrders} {
+	// case: WOL-005
+	pagedMCP := mcpToolText(t, f.handler, "operator-token", "list_work_orders", map[string]any{"workspace_id": "alpha", "limit": 100})
+	var mcpPage struct {
+		Items []core.WorkOrder `json:"items"`
+	}
+	requireOKHTTP(t, json.Unmarshal([]byte(pagedMCP), &mcpPage))
+	pagedREST := riskRequest(f.handler, http.MethodGet, "operator-token", "/v1/work-orders?workspace_id=alpha&limit=100", "")
+	if pagedREST.Code != http.StatusOK {
+		t.Fatalf("paged REST status=%d body=%s", pagedREST.Code, pagedREST.Body)
+	}
+	var restPage struct {
+		Items []core.WorkOrder `json:"items"`
+	}
+	requireOKHTTP(t, json.Unmarshal(pagedREST.Body.Bytes(), &restPage))
+	for name, list := range map[string][]core.WorkOrder{"MCP": orders, "REST": restOrders, "MCP page": mcpPage.Items, "REST page": restPage.Items} {
 		seen := map[string]core.WorkOrder{}
 		for _, order := range list {
 			seen[order.ID] = order

@@ -1,0 +1,682 @@
+{
+  "area": "work-order-list",
+  "machines": {},
+  "cases": [
+    {
+      "id": "WOL-001",
+      "title": "Find claimable verification work without hiding held orders",
+      "tier": "high",
+      "given": "A workspace has queued verification orders including a released checkpoint that blocks work and a later eligible order. It also has review seats and work in other stages.",
+      "when": "A runner lists queued verification work, then lists claimable verification work.",
+      "then": "The queued list includes the blocked order with claimable false and the eligible order with claimable true. The claimable list includes the eligible order but excludes the blocked order and review seats. Returned states remain queued.",
+      "why": "Operators need diagnostic visibility while runners need actionable candidates.",
+      "source": "Approved plan Done criteria; component-work-orders v98 invariant 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "dictated: operator approved plan v1 and confirmed component-work-orders v98 / component-mcp-protocol v51, which fix this behavior",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "runner",
+            "label": "Runner"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "A blocked verification order precedes an eligible one."
+          }
+        ],
+        "steps": [
+          {
+            "from": "runner",
+            "to": "list",
+            "text": "List queued and then claimable verification work.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "runner",
+            "text": "Return diagnostic queued work and the narrower claimable selection.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "The queued list shows both orders and their claimability.",
+            "polarity": "must"
+          },
+          {
+            "text": "The claimable list includes the later eligible order in queued state.",
+            "polarity": "must"
+          },
+          {
+            "text": "The claimable list excludes the blocked order and review seats.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-002",
+      "title": "Traverse every matching order on stable data",
+      "tier": "high",
+      "given": "A stable workspace has several pages of matching orders, including equal creation times, plus more unrelated orders than fit on one page.",
+      "when": "A reader follows every continuation using the same filters and limit on REST, MCP, and the CLI.",
+      "then": "Each surface returns the same complete matching set in creation-time and ID order. Each ID appears once, totals agree, and the final page has no continuation.",
+      "why": "A runner must not silently miss or repeat stable work.",
+      "source": "Approved plan Done criteria; component-work-orders v98 invariant 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "dictated: operator approved plan v1 and confirmed component-work-orders v98 / component-mcp-protocol v51, which fix this behavior",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "reader",
+            "label": "Reader"
+          },
+          {
+            "id": "list",
+            "label": "List surfaces"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "Stable matching and unrelated orders span several pages."
+          }
+        ],
+        "steps": [
+          {
+            "from": "reader",
+            "to": "list",
+            "text": "Follow every continuation on each surface.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "reader",
+            "text": "Return ordered pages and a total.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Each surface returns every matching ID exactly once in the same order.",
+            "polarity": "must"
+          },
+          {
+            "text": "Totals agree and the final page has no continuation.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-003",
+      "title": "Keep existing unfiltered callers working",
+      "tier": "high",
+      "given": "Existing REST and MCP clients consume a full list of live orders without list filters or page arguments.",
+      "when": "The clients list with no arguments or select only a workspace.",
+      "then": "Both clients still receive the full array of live orders with the existing projections. The new CLI instead requests and displays a page.",
+      "why": "Existing integrations should not break when paging is introduced.",
+      "source": "Approved plan Approach and Done criteria; component-work-orders v98 invariant 59; component-mcp-protocol v51 Public surfaces; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "dictated: operator approved plan v1 and confirmed component-work-orders v98 / component-mcp-protocol v51, which fix this behavior",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "client",
+            "label": "Existing client"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "Live orders span more than one new page."
+          }
+        ],
+        "steps": [
+          {
+            "from": "client",
+            "to": "list",
+            "text": "List without filters, with and without workspace selection.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "client",
+            "text": "Return the existing full array.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Both existing transports return the full array with existing projections.",
+            "polarity": "must"
+          },
+          {
+            "text": "The new CLI returns a page.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-004",
+      "title": "Respect workspace access on every page",
+      "tier": "high",
+      "given": "A viewer can see one workspace but not another. A second reader loses workspace access after receiving a first page.",
+      "when": "They list work and attempt continuations. A Companion also attempts the MCP list.",
+      "then": "The viewer sees only the authorized workspace. The revoked reader cannot continue, and the Companion is refused. Session IDs remain visible only to their claim owner.",
+      "why": "Listing and continuation must not disclose another workspace or another claim's session.",
+      "source": "Approved plan Done criteria; component-work-orders v98 invariants 2 and 59; component-mcp-protocol v51 Public surfaces; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "dictated: operator approved plan v1 and confirmed component-work-orders v98 / component-mcp-protocol v51, which fix this behavior",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "reader",
+            "label": "Reader"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "reader",
+            "text": "Workspace access differs and can be revoked."
+          }
+        ],
+        "steps": [
+          {
+            "from": "reader",
+            "to": "list",
+            "text": "Read and continue after access changes.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "reader",
+            "text": "Apply current workspace and credential permissions.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Authorized viewers see only their workspace.",
+            "polarity": "must"
+          },
+          {
+            "text": "Revoked and Companion readers are refused.",
+            "polarity": "must"
+          },
+          {
+            "text": "Only the claim owner sees its session ID.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-005",
+      "title": "Listing work does not claim it",
+      "tier": "high",
+      "given": "A workspace has claimable and held orders, including a risk order with a subject.",
+      "when": "A viewer lists them through each surface without claiming work.",
+      "then": "The list preserves their state, claimability, reasons, assignees, dependencies, clocks, and risk subject. It does not change or claim any order. A later claim still applies its own admission checks.",
+      "why": "Seeing a candidate must not grant or consume work.",
+      "source": "Approved plan Approach and Done criteria; component-work-orders v98 invariants 2 and 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "dictated: operator approved plan v1 and confirmed component-work-orders v98 / component-mcp-protocol v51, which fix this behavior",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "viewer",
+            "label": "Viewer"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "Orders include held and risk work."
+          }
+        ],
+        "steps": [
+          {
+            "from": "viewer",
+            "to": "list",
+            "text": "List orders on each surface.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "viewer",
+            "text": "Return projected details without claiming work.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Projected reasons, dependencies, assignees, clocks, and risk subject remain visible.",
+            "polarity": "must"
+          },
+          {
+            "text": "Listing leaves order and claim state unchanged.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-006",
+      "title": "Recovery makes eligible work visible again",
+      "tier": "high",
+      "given": "A queued verification order is blocked by a released checkpoint and has historical checkpoint information after recovery.",
+      "when": "A runner lists claimable work before and after the order is recovered.",
+      "then": "The order is excluded while blocked and included after recovery when otherwise eligible. Historical checkpoint information alone does not exclude it.",
+      "why": "Resolved checkpoints must not hide work from runners forever.",
+      "source": "Approved plan Done criteria; component-work-orders v98 invariants 41 and 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "dictated: operator approved plan v1 and confirmed component-work-orders v98 / component-mcp-protocol v51, which fix this behavior",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "runner",
+            "label": "Runner"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "A checkpoint blocks a queued order."
+          }
+        ],
+        "steps": [
+          {
+            "from": "runner",
+            "to": "list",
+            "text": "List claimable work before and after recovery.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "runner",
+            "text": "Return the order after its block is resolved.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "The blocked order is excluded before recovery and included after recovery.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-007",
+      "title": "Apply projected clocks and claimability consistently",
+      "tier": "medium",
+      "given": "Orders include expired leases, execution deadlines, due retries, legacy stale entries, non-user lease owners, suppressed retries, dependencies, pending revisions, and assignee restrictions. Some boundaries coincide exactly.",
+      "when": "A reader filters each projected live state and claimable work at a controlled instant across supported stores and surfaces.",
+      "then": "Execution expiry wins over lease expiry. Due retries and eligible expired run leases become claimable when other admission projections permit. Non-user expired leases, genuine failure suppression, blocked dependencies, pending revisions, and assignee restrictions are respected. Legacy stale is normalized, terminal orders are absent, and no result has state claimable.",
+      "why": "A caller needs consistent current state and eligibility at time boundaries.",
+      "source": "Approved plan Approach and Done criteria; component-work-orders v98 invariant 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "reader",
+            "label": "Reader"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "Clock boundaries and blocked candidates are fixed at a controlled instant."
+          }
+        ],
+        "steps": [
+          {
+            "from": "reader",
+            "to": "list",
+            "text": "Read projected states and claimable work.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "reader",
+            "text": "Return consistent clock and eligibility projections.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Deadline, lease, retry, and legacy cases project to the intended live states.",
+            "polarity": "must"
+          },
+          {
+            "text": "Blocked or suppressed candidates are excluded from claimable results.",
+            "polarity": "must"
+          },
+          {
+            "text": "Terminal and claimable states are absent from returned rows.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-008",
+      "title": "Reject invalid selection rather than broadening it",
+      "tier": "medium",
+      "given": "A client supplies malformed, empty, unknown, repeated, wrongly typed, stale, or terminal filter values, unknown arguments, or an MCP snapshot.",
+      "when": "The client submits the list request through REST, MCP, or CLI as applicable.",
+      "then": "The request fails on that surface rather than returning a broader list. REST reports a client error, MCP reports an in-band error, and the CLI exits nonzero.",
+      "why": "A typo must not make an agent act on unintended work.",
+      "source": "Approved plan Approach and Done criteria; component-work-orders v98 invariant 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "client",
+            "label": "Client"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "client",
+            "text": "The request contains an invalid selection or argument."
+          }
+        ],
+        "steps": [
+          {
+            "from": "client",
+            "to": "list",
+            "text": "Submit the invalid list request.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "client",
+            "text": "Return the surface's error.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Each invalid request is refused without returning a broader list.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-009",
+      "title": "Pages report correct bounds and endings",
+      "tier": "medium",
+      "given": "A stable filtered set has known matches, and requests include normal, empty, and past-end offsets.",
+      "when": "Clients request pages at valid boundaries and try invalid limits or offsets.",
+      "then": "Pages report the total before slicing and the requested or default limit. A nonempty page advances by rows returned; empty and final pages omit continuation. REST headers match its page. REST and CLI default to 50, MCP to 25, and each enforces its own bounds and offset rules.",
+      "why": "Clients need reliable totals and continuation hints to finish a read.",
+      "source": "Approved plan Approach and Done criteria; component-work-orders v98 invariant 59; component-mcp-protocol v51 invariant 19; DEC-105(4); req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "client",
+            "label": "Client"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "A known matching set has a final page and a past-end offset."
+          }
+        ],
+        "steps": [
+          {
+            "from": "client",
+            "to": "list",
+            "text": "Request valid and invalid page boundaries.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "client",
+            "text": "Return accurate page metadata or a boundary error.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Totals, limits, offsets, headers, and continuation match the page contract.",
+            "polarity": "must"
+          },
+          {
+            "text": "Final and empty pages have no continuation.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-010",
+      "title": "Continue after a short MCP page without dropping rows",
+      "tier": "medium",
+      "given": "A stable matching set has large rows and a request ID that require a page shorter than the requested limit. Another request has one row too large to fit.",
+      "when": "An MCP client follows each continuation and then requests the oversized row.",
+      "then": "Each successful response fits the full envelope limit and contains whole rows. The short page advances by the rows returned and later pages complete the set. An oversized single row or unusable continuation produces an in-band error, not a partial result.",
+      "why": "Byte limits must not silently hide work.",
+      "source": "Approved plan Approach and Done criteria; component-mcp-protocol v51 invariant 19; component-work-orders v98 invariant 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "client",
+            "label": "MCP client"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "Large rows force a short page and an oversized single-row case."
+          }
+        ],
+        "steps": [
+          {
+            "from": "client",
+            "to": "list",
+            "text": "Follow short-page continuations and request the oversized row.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "client",
+            "text": "Return whole-row pages or an explicit error.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Successful envelopes fit 65,536 bytes and traversal returns every matching row.",
+            "polarity": "must"
+          },
+          {
+            "text": "An oversized row or unusable continuation returns an error without partial results.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-011",
+      "title": "CLI presents useful pages and rejects incompatible replies",
+      "tier": "medium",
+      "given": "A server has more matching orders than one CLI page, or an older server responds with an unfiltered array.",
+      "when": "An operator lists work in text and JSON modes, then requests work from the older server.",
+      "then": "Text identifies orders, task, stage, state, claimability, total, and the next limit and offset when needed. JSON contains the page. An incompatible array or invalid request exits nonzero without presenting a successful list.",
+      "why": "Operators need a usable continuation and must not mistake an old response for filtered work.",
+      "source": "Approved plan Ordering and Done criteria; component-work-orders v98 invariants 2 and 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "operator",
+            "label": "Operator"
+          },
+          {
+            "id": "cli",
+            "label": "Conveyor CLI"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "cli",
+            "text": "The server has multiple pages or returns an old-style array."
+          }
+        ],
+        "steps": [
+          {
+            "from": "operator",
+            "to": "cli",
+            "text": "List work in text and JSON modes.",
+            "kind": "action"
+          },
+          {
+            "from": "cli",
+            "to": "operator",
+            "text": "Show a page and continuation or report an incompatible response.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "Text shows identifying fields, claimability, total, and a usable next-page hint.",
+            "polarity": "must"
+          },
+          {
+            "text": "JSON presents a validated page and rejects an old array with a nonzero exit.",
+            "polarity": "must"
+          }
+        ]
+      }
+    },
+    {
+      "id": "WOL-012",
+      "title": "A poll restarts after work changes",
+      "tier": "medium",
+      "given": "Orders can change between page requests and no snapshot is retained.",
+      "when": "A runner collects pages, deduplicates order IDs, and starts the next poll at the beginning.",
+      "then": "Each page reflects current data rather than a frozen snapshot. The next poll can discover current eligible work even if an earlier traversal skipped or repeated an order.",
+      "why": "Callers need the right recovery pattern for a changing queue.",
+      "source": "Approved plan Approach; component-work-orders v98 invariant 59; req-task-lifecycle-and-queue v20 AC-2.3, AC-2.6, AC-4.4, AC-9.5 preservation",
+      "status": "approved",
+      "approved_at": "2026-12-15",
+      "comment": "auto: agent-owned",
+      "visual": {
+        "kind": "sequence",
+        "actors": [
+          {
+            "id": "runner",
+            "label": "Runner"
+          },
+          {
+            "id": "list",
+            "label": "Work-order list"
+          }
+        ],
+        "setup": [
+          {
+            "actor": "list",
+            "text": "An order changes between page requests."
+          }
+        ],
+        "steps": [
+          {
+            "from": "runner",
+            "to": "list",
+            "text": "Collect pages and restart the next poll at zero.",
+            "kind": "call"
+          },
+          {
+            "from": "list",
+            "to": "runner",
+            "text": "Return current work on each request.",
+            "kind": "return"
+          }
+        ],
+        "asserts": [
+          {
+            "text": "A restarted poll sees the current eligible set.",
+            "polarity": "must"
+          },
+          {
+            "text": "The caller deduplicates IDs within a poll.",
+            "polarity": "must"
+          }
+        ]
+      }
+    }
+  ]
+}

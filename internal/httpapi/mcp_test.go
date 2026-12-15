@@ -1191,6 +1191,21 @@ func TestWorkOrderListSurfacesRedactForeignSessionIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertProjection(t, restOrders)
+	// case: WOL-004
+	paged, err := server.callMCPTool(ownerRequest, "list_work_orders", map[string]any{"workspace_id": "demo", "limit": 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertProjection(t, paged.(workorder.ListPage).Items)
+	pagedRequest := httptest.NewRequest(http.MethodGet, "/v1/work-orders?workspace_id=demo&limit=10", nil)
+	pagedRequest = pagedRequest.WithContext(withCredentialActor(store.WithWorkspace(pagedRequest.Context(), "demo"), core.AuthenticatedCredential{ID: "owner", OwnerUserID: "owner", Kind: core.CredentialUser}))
+	pagedResponse := httptest.NewRecorder()
+	server.listWorkOrders(pagedResponse, pagedRequest)
+	var page workorder.ListPage
+	if pagedResponse.Code != 200 || json.Unmarshal(pagedResponse.Body.Bytes(), &page) != nil {
+		t.Fatalf("REST page=%d %s", pagedResponse.Code, pagedResponse.Body)
+	}
+	assertProjection(t, page.Items)
 }
 
 func TestMCPRequestPlanRevisionEndToEnd(t *testing.T) {

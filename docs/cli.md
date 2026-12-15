@@ -395,11 +395,22 @@ snapshot waits until the first ends. The lock ends when its process exits. A
 
 | Command | What it does |
 |---|---|
+| `conveyor order list` | List a page of live orders. Optional `--stage`, `--state`, `--limit`, `--offset`, and `--json`. |
 | `conveyor order recover <order-id>` | Post `{request_id, direction}` to `POST /v1/work-orders/{id}/recover`. Optional `--direction <text>`, `--request-id <id>`, and `--json`. `--disposition applied\|not_applied\|unknown --reason <text>` reads the disposition set from the next action of the order's task and adds a `verification` object with one entry for each attempt in the set. A repeatable `--run <run-id>=<disposition>` gives one attempt a different answer. The command sends nothing when the next action states no set or when `--run` names an attempt outside the set. On success it prints each run with its disposition. |
 | `conveyor order redispatch <order-id>` | Resolve the order's task from `GET /v1/work-orders/{id}`, which serves an order in any state, then post to `POST /v1/tasks/{task_id}/redispatch`. On a 404 the command searches `GET /v1/work-orders` once, so a server without the exact read still resolves a live order. An order found by neither read exits `1` with `work order <id> not found`. Optional `--request-id <id>` and `--json`. |
 | `conveyor order retire <order-id> --reason <text>` | Read the order from `GET /v1/work-orders/{id}`, with the same list fallback on a 404, then post `{reason, request_id}` to `POST /v1/work-orders/{id}/preempt`, which retires a queued or stale order to `cancelled`, except a review seat, which the command and the route both refuse. Prints `retired work order <id>: state cancelled (request <id>)`. Optional `--request-id <id>` and `--json`. |
 
-Every order command generates a 32-hex request ID unless `--request-id` is
+`order list` accepts stages `spec`, `implement`, `verify`, `review`, and `risk`.
+Its states are `queued`, `claimed`, `timed_out`, and `claimable`.
+The `claimable` selector includes queued orders claimable for this caller; `queued` also includes held orders.
+The command defaults to 50 rows and requires `--limit` with an explicit `--offset`.
+JSON output contains `items`, `total`, `limit`, `offset`, and an optional `next_offset`.
+Repeat the filters and limit with that offset until it is absent.
+Pages read current data without a snapshot, so concurrent changes can skip or repeat orders.
+Deduplicate by order ID and restart at zero on each poll.
+The list does not grant a claim; only a claim decides admission.
+
+Each mutating order command generates a 32-hex request ID unless `--request-id` is
 given and sends it as body `request_id` and as `X-Request-Id` and
 `X-Idempotency-Key` headers. The server enforces the `recover_work`
 capability; a refusal prints the server's status and message unchanged and

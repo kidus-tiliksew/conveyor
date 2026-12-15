@@ -205,6 +205,72 @@ func (s *Service) List(ctx context.Context) ([]core.WorkOrder, error) {
 	return liveOrders(orders), err
 }
 
+type ListPage struct {
+	Items      []core.WorkOrder `json:"items"`
+	Total      int              `json:"total"`
+	Limit      int              `json:"limit"`
+	Offset     int              `json:"offset"`
+	NextOffset *int             `json:"next_offset,omitempty"`
+}
+
+var ErrPageContinuation = errors.New("work-order continuation exceeds maximum offset")
+
+func (s *Service) ListPage(ctx context.Context, q store.LiveWorkOrderQuery, callerProjection func(context.Context, []core.WorkOrder) []core.WorkOrder) (ListPage, error) {
+	page := ListPage{Items: []core.WorkOrder{}, Limit: q.Limit, Offset: q.Offset}
+	q.Now = time.Now().UTC().Truncate(time.Microsecond)
+	if q.State != "claimable" {
+		items, total, err := s.Store.ListLiveWorkOrderPage(ctx, q)
+		if err != nil {
+			return page, err
+		}
+		items, err = s.projectList(ctx, items, s.Store.ListWorkOrdersForTasks)
+		if err != nil {
+			return page, err
+		}
+		page.Items = callerProjection(ctx, items)
+		page.Total = total
+		if len(items) > 0 {
+			page.Total = max(total, q.Offset+len(items))
+		}
+	} else {
+		batch := q
+		batch.Candidates, batch.Offset, batch.Limit = true, 0, 100
+		for {
+			items, _, err := s.Store.ListLiveWorkOrderPage(ctx, batch)
+			if err != nil {
+				return page, err
+			}
+			if len(items) == 0 {
+				break
+			}
+			last := items[len(items)-1]
+			batch.After = &store.WorkOrderKey{CreatedAt: last.CreatedAt, ID: last.ID}
+			items, err = s.projectList(ctx, items, s.Store.ListWorkOrdersForTasks)
+			if err != nil {
+				return page, err
+			}
+			for _, item := range callerProjection(ctx, items) {
+				if !item.Claimable {
+					continue
+				}
+				if page.Total >= q.Offset && len(page.Items) < q.Limit {
+					page.Items = append(page.Items, item)
+				}
+				page.Total++
+			}
+		}
+	}
+	if len(page.Items) > 0 && int64(q.Offset)+int64(len(page.Items)) < int64(page.Total) {
+		next := int64(q.Offset) + int64(len(page.Items))
+		if next > store.MaxTaskOperationsOffset {
+			return page, ErrPageContinuation
+		}
+		n := int(next)
+		page.NextOffset = &n
+	}
+	return page, nil
+}
+
 // Lookup reads one order of the workspace by ID, in any state, through the
 // list's projection. GET /v1/work-orders/{id} serves it so a client resolves a
 // terminal order without widening the list (component-work-orders invariant

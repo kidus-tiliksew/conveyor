@@ -128,6 +128,12 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
+		if call.Name == "list_work_orders" {
+			if err := mcpExactWorkOrderPageArguments(request.Params, call.Arguments); err != nil {
+				response.Result = mcpToolErrorResult(middleware.GetReqID(r.Context()), call.Name, invalidToolArgument(err))
+				break
+			}
+		}
 		result, err := s.callMCPTool(r.WithContext(withRPCID(r.Context(), request.ID)), call.Name, call.Arguments)
 		if err == nil {
 			result, err = boundMCPResult(request.ID, call.Name, result)
@@ -195,6 +201,11 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 	}
 	if isMCPForumTool(name) {
 		return s.callMCPForum(r, name, args)
+	}
+	if name == "list_work_orders" {
+		if _, _, err := mcpWorkOrderQuery(args); err != nil {
+			return nil, invalidToolArgument(err)
+		}
 	}
 	if retiredProposalTools[name] {
 		return nil, retiredProposalToolError(name)
@@ -431,6 +442,18 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 	}
 	switch name {
 	case "list_work_orders":
+		query, paged, _ := mcpWorkOrderQuery(args)
+		if paged {
+			page, err := s.WorkOrders.ListPage(ctx, query, projectAssigneeClaimability)
+			if err != nil {
+				return nil, err
+			}
+			page.Items, err = s.projectWorkOrderSessions(ctx, page.Items)
+			if err != nil {
+				return nil, err
+			}
+			return boundWorkOrderMCPPage(rpcIDFromContext(ctx), page)
+		}
 		orders, listErr := s.WorkOrders.List(ctx)
 		if listErr != nil {
 			return nil, listErr
@@ -1174,7 +1197,8 @@ func exactReviewSeats(literal string) (int, bool) {
 // mcpExactReviewSeatsArguments re-reads the raw seat count arguments of
 // submit_for_review and create_task with UseNumber, because the tools/call
 // envelope decodes arguments as float64 and would round a literal before
-// validation. Every other tool and argument keeps the envelope's decoding
+// validation. Other arguments keep the envelope's decoding, except the
+// work-order page bounds, which also require exact number validation
 // (feature-review-seat-minimum RS-4; req-task-plan-state AC-2.7).
 func mcpExactReviewSeatsArguments(params json.RawMessage, arguments map[string]any) error {
 	var raw struct {
@@ -1196,6 +1220,36 @@ func mcpExactReviewSeatsArguments(params json.RawMessage, arguments map[string]a
 		value, err := submitReviewSeatsValue(literal)
 		if err != nil {
 			return err
+		}
+		arguments[name] = value
+	}
+	return nil
+}
+
+// mcpExactWorkOrderPageArguments keeps fractional literals from rounding to
+// integers before the page bounds are validated.
+func mcpExactWorkOrderPageArguments(params json.RawMessage, arguments map[string]any) error {
+	var raw struct {
+		Arguments map[string]json.RawMessage `json:"arguments"`
+	}
+	for _, name := range []string{"limit", "offset"} {
+		if _, present := arguments[name]; !present {
+			continue
+		}
+		if raw.Arguments == nil {
+			if err := json.Unmarshal(params, &raw); err != nil {
+				return err
+			}
+		}
+		literal := string(raw.Arguments[name])
+		value, ok := exactReviewSeats(literal)
+		if !ok && name == "offset" {
+			parts := exactReviewSeatsLiteral.FindStringSubmatch(literal)
+			ok = parts != nil && strings.Trim(parts[2], "0") == "" && strings.Trim(parts[3], "0") == ""
+			value = 0
+		}
+		if !ok || name == "limit" && value > 100 {
+			return fmt.Errorf("%s must be an integer in range", name)
 		}
 		arguments[name] = value
 	}
@@ -1253,7 +1307,7 @@ func mcpTools() []map[string]any {
 		{"name": "set_assignee", "description": "Set or clear a task's one assignee as an audited operator act: a member in assignee_user_id or a Companion connection in assignee_companion_id, never both. Both empty clears. Assignment constrains claim eligibility and never queue order.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "assignee_user_id": str, "assignee_companion_id": str}, "task_id")},
 		{"name": "attach_task_branch", "description": "Replace a non-terminal task's assigned git branch name as an audited operator act. Same-name is a no-op. Refused when a pull request is recorded, a work order is claimed, the name is illegal, not attachable, or already held by another open task.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str, "branch": str}, "task_id", "branch", "workspace_id")},
 		{"name": "get_task_status", "description": "Read one task's server-stated next action: its label, who acts next, the kind, whether operator judgment is needed, the summary, the question, each choice with its effect, what happens if nobody acts, the deadline, blockers, and the current order and attempt. Any workspace member reads any task in the workspace. Read-only; it never renews a claim.", "inputSchema": object(map[string]any{"workspace_id": str, "task_id": str}, "task_id")},
-		{"name": "list_work_orders", "description": "List the spec, implement, verify, review, and risk orders of one workspace that are active, stale, or timed out in execution. Each order shows its queue, execution, and lease clocks. A risk order also carries risk_subject: the plan version, or the head and base commit, that it rates.", "inputSchema": object(map[string]any{"workspace_id": str})},
+		{"name": "list_work_orders", "description": "List the spec, implement, verify, review, and risk orders of one workspace that are queued, claimed, or timed out. A risk order also carries risk_subject. Filter by stage or state and follow next_offset for pages.", "inputSchema": object(map[string]any{"workspace_id": str, "stage": str, "state": str, "limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100}, "offset": map[string]any{"type": "integer", "minimum": 0, "maximum": 2147483647}})},
 		{"name": "claim_work_order", "description": "Claim a work order with a bounded lease. Conveyor refuses a review claim from the session that implemented the task. Conveyor refuses a risk order claim from a session ID or client token that claimed a plan, implementation, or review order of the task. A refused risk order stays claimable. Conveyor accepts claimant_id for wire compatibility and ignores it. The claimant identity comes from the authenticated credential. For implement, review, and verify claims, the response names governing documents in governance_references without their bodies.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "client_token": str, "claimant_id": str, "agent": str, "model": str, "lease_seconds": num}, "work_order_id", "session_id", "client_token", "agent", "model")},
 		{"name": "renew_work_order", "description": "Renew the exact execution child session lease without extending its fixed attempt deadline. Pass the claim's lease_seconds on every renewal to keep that lease; an absent value, or one outside 1-3600, renews for the five-minute default. The renewed lease never passes the execution deadline.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "lease_seconds": map[string]string{"type": "integer"}}, "work_order_id", "session_id")},
 		{"name": "release_work_order", "description": "Release the exact execution child session without allowing a stale child to alter a newer claim. Operator checkpoints require checkpoint.decision_request.", "inputSchema": object(map[string]any{"workspace_id": str, "work_order_id": str, "session_id": str, "reason": timelineTextSchema(), "checkpoint": object(map[string]any{"decision_request": decisionRequestSchema, "class": map[string]any{"type": "string", "enum": []string{core.WorkOrderCheckpointClassAuthorityConflict}}, "citations": map[string]any{"type": "array", "items": object(map[string]any{"document_id": str, "cited_version": citedVersionSchema, "statement_or_section_id": str}, "document_id", "cited_version")}})}, "work_order_id", "session_id")},
