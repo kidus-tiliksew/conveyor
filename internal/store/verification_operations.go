@@ -136,11 +136,17 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 				continue
 			}
 			old := verificationDecode[VerificationOperation](row)
-			if old.SubjectKey == v.SubjectKey && old.StepID == v.StepID && old.Target == v.Target && (!verificationOperationResolved(row.State) || (!attemptScoped && row.TaskID == c.Access.TaskID && sameVerificationAuthority(old.Original, binding) && old.InputDigest == v.InputDigest)) {
+			if old.SubjectKey == v.SubjectKey && old.StepID == v.StepID && old.Target == v.Target {
+				class := ErrVerificationState
 				if old.InputDigest != v.InputDigest {
-					return ErrVerificationConflict
+					class = ErrVerificationConflict
 				}
-				return ErrVerificationState
+				if !verificationOperationResolved(row.State) {
+					return verificationRefusal(class, VerificationCodeOperationUnresolved, "step_id", verificationRemedyOperation, "Subject %s, step %s, target %s is held by operation %s in state %s.", v.SubjectKey, v.StepID, v.Target, old.ID, row.State)
+				}
+				if !attemptScoped && row.TaskID == c.Access.TaskID && sameVerificationAuthority(old.Original, binding) && old.InputDigest == v.InputDigest {
+					return verificationRefusal(class, VerificationCodeOperationKeyChanged, "key", verificationRemedyOperationKey, "Subject %s, step %s, target %s already has resolved operation %s under another key.", v.SubjectKey, v.StepID, v.Target, old.ID)
+				}
 			}
 		}
 		if err := verificationForeignOperationConflicts(ctx, ops, c, v); err != nil {
@@ -334,10 +340,11 @@ func verificationForeignOperationConflicts(ctx context.Context, ops Verification
 		if old.SubjectKey != v.SubjectKey || old.StepID != v.StepID || old.Target != v.Target {
 			continue
 		}
+		class := ErrVerificationState
 		if old.InputDigest != v.InputDigest {
-			return ErrVerificationConflict
+			class = ErrVerificationConflict
 		}
-		return ErrVerificationState
+		return verificationRefusal(class, VerificationCodeOperationHeldByAnotherTask, "step_id", verificationRemedyForeignOperation, "Subject %s, step %s, target %s is held by task %s and verify order %s with retry policy %s.", v.SubjectKey, v.StepID, v.Target, row.TaskID, old.Original.WorkOrderID, old.RetryPolicy)
 	}
 	return nil
 }

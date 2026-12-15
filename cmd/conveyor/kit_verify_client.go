@@ -101,6 +101,13 @@ func (k kitRPC) call(ctx context.Context, name string, input any, result any) er
 // (component-verification-runner).
 const kitRefusalLimit = 4096
 
+type kitRPCRefusal struct {
+	message string
+	code    string
+}
+
+func (e *kitRPCRefusal) Error() string { return e.message }
+
 // refused carries the server's refusal text, such as
 // "<code> at <field>: <rule> <remedy>", so a verifier can correct the call.
 // The text passes the runner's exact-value redactor before it leaves the
@@ -125,5 +132,9 @@ func (k kitRPC) refused(name, text string) error {
 		}
 		clean = clean[:cut] + "..."
 	}
-	return fmt.Errorf("%s refused: %s", name, clean)
+	code, _, _ := strings.Cut(clean, " ")
+	if !strings.HasPrefix(code, "verification_") || strings.Trim(code, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
+		code = ""
+	}
+	return &kitRPCRefusal{message: fmt.Sprintf("%s refused: %s", name, clean), code: code}
 }

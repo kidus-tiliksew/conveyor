@@ -2059,14 +2059,29 @@ func boundContainerOperation(t *testing.T, v *verificationFixture, id string) (s
 }
 
 // refuseUnchanged applies c and requires err and an unchanged aggregate.
-func refuseUnchanged(t *testing.T, v *verificationFixture, c store.VerificationCommand, want error) {
+func refuseUnchanged(t *testing.T, v *verificationFixture, c store.VerificationCommand, want error) error {
 	t.Helper()
 	before := verificationPublicState(t, v)
-	if _, err := v.x.Backend.ApplyVerification(v.ctx, v.command(c)); !errors.Is(err, want) {
+	_, err := v.x.Backend.ApplyVerification(v.ctx, v.command(c))
+	if !errors.Is(err, want) {
 		t.Fatalf("got %v, want %v", err, want)
 	}
 	if !reflect.DeepEqual(before, verificationPublicState(t, v)) {
 		t.Fatal("refusal changed the aggregate")
+	}
+	return err
+}
+
+func requireOperationRefusal(t *testing.T, err error, code, field string, values ...string) {
+	t.Helper()
+	var refusal *store.VerificationRefusal
+	if !errors.As(err, &refusal) || refusal.Code != code || refusal.Field != field || refusal.Rule == "" || refusal.Remedy == "" {
+		t.Fatalf("unexpected refusal: %v", err)
+	}
+	for _, value := range values {
+		if !strings.Contains(refusal.Rule, value) {
+			t.Fatalf("rule %q lacks %q", refusal.Rule, value)
+		}
 	}
 }
 
@@ -2133,14 +2148,51 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		owner.apply(t, boundContainerObserve(held.ID, "dispatching"))
 		v := newBoundContainerFixture(t, x, shared)
 		v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
-		refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "db", empty), store.ErrVerificationState)
+		err := refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "db", empty), store.ErrVerificationState)
+		requireOperationRefusal(t, err, store.VerificationCodeOperationHeldByAnotherTask, "step_id", owner.access.TaskID, owner.access.WorkOrderID, "reconciliation_required")
+		if strings.Contains(err.Error(), held.ID) || strings.Contains(err.Error(), owner.runID) {
+			t.Fatalf("foreign refusal exposed operation or run: %v", err)
+		}
 		v.apply(t, boundContainerTerminate())
 		changed := map[string]json.RawMessage{"case_id": json.RawMessage(`"b"`)}
 		v.runID = v.apply(t, boundContainerStart("changed", v.subject, changed)).ID
-		refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "db", changed), store.ErrVerificationConflict)
+		err = refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "db", changed), store.ErrVerificationConflict)
+		requireOperationRefusal(t, err, store.VerificationCodeOperationHeldByAnotherTask, "step_id", owner.access.TaskID)
+		owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
+		v.apply(t, boundContainerPrepare("op-"+v.runID, "db", changed))
 	})
 	// BC-O5: same-run replay returns the first receipt; an earlier attempt's
 	// key from a later attempt conflicts.
+	for _, policy := range []string{"safe_to_replay", "operator_action_required"} {
+		t.Run("ForeignHolder_"+policy, func(t *testing.T) {
+			owner := newVerificationFixture(t, x, true)
+			obligation := recoveryFixtureObligation("shared-"+owner.access.TaskID, policy, "step")
+			owner.subject = recoveryFixtureRegister(t, &owner, obligation)
+			owner.start(t, "owner")
+			held := owner.apply(t, boundContainerPrepare("owner-"+owner.runID, "fixture", empty))
+			owner.apply(t, boundContainerObserve(held.ID, "dispatching"))
+			other := newVerificationFixture(t, x, true)
+			other.subject = recoveryFixtureRegister(t, &other, obligation)
+			other.start(t, "other")
+			prepare := boundContainerPrepare("other-"+other.runID, "fixture", empty)
+			err := refuseUnchanged(t, &other, prepare, store.ErrVerificationState)
+			requireOperationRefusal(t, err, store.VerificationCodeOperationHeldByAnotherTask, "step_id", owner.access.TaskID, policy)
+			if policy == "operator_action_required" {
+				refuseUnchanged(t, &owner, boundContainerReconcile(held.ID, "not_applied"), store.ErrVerificationState)
+				refuseUnchanged(t, &other, prepare, store.ErrVerificationState)
+				owner.apply(t, store.VerificationCommand{Kind: store.VerificationTerminateAttempt, Attempt: &store.VerificationAttempt{State: "blocked", Explanation: "Provider state requires inspection"}})
+				owner.apply(t, store.VerificationCommand{Kind: store.VerificationSeal, Submission: &store.VerificationSubmission{Outcome: "operator_action_required", Coverage: verificationFixtureCoverage(owner.snapshot(t)), Feedback: "Provider state requires inspection", RequiredAction: "Inspect the provider and authorize reconciliation"}})
+				operator, person := bootstrapOwner(t, x)
+				operator = store.WithActor(operator, store.Actor{ID: store.UserActorID(person.ID), Role: core.ActorUser})
+				recovery := &store.VerificationRecovery{Reason: "Provider state was inspected", Dispositions: []store.VerificationRecoveryDisposition{{ContextID: owner.contextID, RunID: owner.runID, OperationIDs: []string{held.ID}, InputDigest: verificationSHA([]byte("{}")), Disposition: "not_applied"}}}
+				_, err := RecoverWorkOrder(store.WithVerificationRecovery(operator, recovery), x.Backend, owner.access.WorkOrderID, "foreign-holder-recovery", time.Hour)
+				requireOK(t, err)
+				recoveryFixtureReclaim(t, x, &owner, "holder-successor")
+			}
+			owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
+			other.apply(t, prepare)
+		})
+	}
 	t.Run("KeyReplayIsRunScoped", func(t *testing.T) {
 		v := newBoundContainerFixture(t, x, "")
 		v.runID = v.apply(t, boundContainerStart("first", v.subject, empty)).ID
@@ -2181,11 +2233,14 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		v.start(t, "first")
 		firstKey := "op-" + v.runID
 		first := v.apply(t, boundContainerPrepare(firstKey, "fixture", empty))
+		unresolved := refuseUnchanged(t, &v, boundContainerPrepare("other-"+v.runID, "fixture", empty), store.ErrVerificationState)
+		requireOperationRefusal(t, unresolved, store.VerificationCodeOperationUnresolved, "step_id", first.ID, "registered", "fixture")
 		v.apply(t, boundContainerObserve(first.ID, "dispatching"))
 		v.apply(t, boundContainerObserve(first.ID, "completed"))
 		v.apply(t, boundContainerTerminate())
 		v.start(t, "second")
-		refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "fixture", empty), store.ErrVerificationState)
+		err := refuseUnchanged(t, &v, boundContainerPrepare("op-"+v.runID, "fixture", empty), store.ErrVerificationState)
+		requireOperationRefusal(t, err, store.VerificationCodeOperationKeyChanged, "key", first.ID, "step", "fixture")
 		if reused := v.apply(t, boundContainerPrepare(firstKey, "fixture", empty)); reused.ID != first.ID {
 			t.Fatalf("same key on a shared target registered %s", reused.ID)
 		}

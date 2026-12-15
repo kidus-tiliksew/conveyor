@@ -180,7 +180,7 @@ func (s *Server) verificationOrder(w http.ResponseWriter, r *http.Request) {
 		var refusal *store.VerificationRefusal
 		if errors.As(err, &refusal) {
 			// component-verification-service: a correctable refusal follows scope
-			// authentication; its rule and remedy carry no record data.
+			// authentication; its rule can name records in the caller's workspace.
 			status := refusal.HTTPStatus()
 			message := "invalid verification request"
 			if status == http.StatusConflict {
