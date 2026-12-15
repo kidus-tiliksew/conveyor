@@ -248,6 +248,7 @@ func orderValues(o core.WorkOrder) map[string]any {
 		"redispatch_count":                     o.RedispatchCount,
 		"operator_direction":                   o.OperatorDirection,
 		"checkpoint":                           checkpointJSON(o.Checkpoint),
+		"progress":                             o.Progress,
 		"cost_usd":                             o.CostUSD,
 		"tokens_in":                            o.TokensIn,
 		"tokens_out":                           o.TokensOut,
