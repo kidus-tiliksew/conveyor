@@ -785,6 +785,60 @@ func TestPreReviewConflictFixSubmissionKeepsRefreshBaseline(t *testing.T) {
 	}
 }
 
+// TestSubmissionEndsCleanRebaseExemption submits an implementation while the
+// refresh still holds a clean-rebase exemption. The exemption is proof about
+// the recorded rebase alone, so every submission ends it, for a new head and
+// for the recorded head submitted again, from an ordinary order and from a
+// conflict fix of the approved head (req-review-gates-evidence AC-4.4).
+func TestSubmissionEndsCleanRebaseExemption(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, head, reason, baseline, scope string }{
+		{"new head", "fix-head", "", "", config.RefreshReviewFull},
+		{"same head", "rebased-head", "", "", config.RefreshReviewFull},
+		{"conflict fix at a new head", "fix-head", "merge-conflict", "approved-head", config.RefreshReviewDelta},
+		{"conflict fix at the same head", "rebased-head", "merge-conflict", "approved-head", config.RefreshReviewFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := tc.head
+			ctx := store.WithActor(context.Background(), store.SystemActor())
+			st := store.NewMemory()
+			task := core.Task{ID: "exempt-" + strings.ReplaceAll(tc.name, " ", "-"), Workspace: "test", Repo: "app", Title: "Fix", Branch: "conveyor/exempt", BaseBranch: "main", State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now()}
+			task.SetupContract.RefreshReview = config.RefreshReviewDelta
+			if err := st.CreateTask(ctx, task); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.MarkTaskApprovalStale(ctx, task.ID, "approved-head", "rebased-head", config.RefreshReviewNone, "head-changed"); err != nil {
+				t.Fatal(err)
+			}
+			id := task.ID + "-implement"
+			if err := st.CreateJob(ctx, core.Job{ID: id, TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}); err != nil {
+				t.Fatal(err)
+			}
+			if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: id, TaskID: task.ID, JobID: id, Stage: core.StageImplement, ReasonCode: tc.reason, BaselineSHA: tc.baseline}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := storetest.For(st).ClaimWorkOrder(ctx, id, core.WorkOrderClaim{SessionID: "fixer", ClientToken: "secret", ClaimantID: core.TaskRunClaimantID("usr-fixer"), OwnerUserID: "usr-fixer", Lease: time.Minute}); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main", GitHub: "acme/app"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{"review": {Execution: config.ExecutionMCP}}}}
+			dispatcher := dispatch.New(st, cfg, nil)
+			dispatcher.DisableMemoryQueueForTest()
+			service := &Service{Store: st, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
+				ReviewTarget: func(context.Context, string, string) (githubtrigger.ReviewTarget, error) {
+					return githubtrigger.ReviewTarget{Number: 7, HeadSHA: head}, nil
+				}}
+			prepareSubmissionTest(service)
+			if _, err := service.SubmitForReview(ctx, id, "fixer", submissionTestHead(service)); err != nil {
+				t.Fatal(err)
+			}
+			updated, err := st.GetTask(ctx, task.ID)
+			if err != nil || !updated.ApprovalStale || updated.NextStage != core.StageReview || updated.ApprovedHeadSHA != "approved-head" || updated.RefreshHeadSHA != head || updated.RefreshReviewScope != tc.scope {
+				t.Fatalf("task=%+v err=%v, want %s at %s review", updated, err, head, tc.scope)
+			}
+		})
+	}
+}
+
 // conflictSubmission is a ReasonCode merge-conflict implement order claimed
 // for a task with an older approved round, an unresolved conflict episode,
 // its own running implement job, and a newer job that is not the order's.

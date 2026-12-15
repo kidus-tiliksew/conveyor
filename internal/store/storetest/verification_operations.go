@@ -1222,7 +1222,7 @@ func verifyOrderAfterResubmission(t *testing.T, x Fixture, v verificationFixture
 	return verifyOrderAtHead(t, x, v, head)
 }
 
-// verifyOrderAtHead mints and claims the task's second verify order at head,
+// verifyOrderAtHead mints and claims the task's next verify order at head,
 // which must be the task's verify head, and prepares one no-kit context there.
 func verifyOrderAtHead(t *testing.T, x Fixture, v verificationFixture, head string) verificationFixture {
 	t.Helper()
@@ -1238,11 +1238,22 @@ func verifyOrderAtHead(t *testing.T, x Fixture, v verificationFixture, head stri
 	if task.NextStage != core.StageVerify || core.VerifyStageHead(task) != head {
 		t.Fatalf("task did not reach verify at the new head: next=%s head=%s", task.NextStage, core.VerifyStageHead(task))
 	}
-	job := core.Job{ID: task.ID + "-verify-2", TaskID: task.ID, Stage: core.StageVerify, State: core.JobPending}
-	o := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: task.ID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: head, ReviewScope: task.RefreshReviewScope, BaselineSHA: task.RefreshBaselineSHA, QueueEnteredAt: time.Now().UTC(), QueueDeadline: time.Now().UTC().Add(time.Hour), CreatedAt: time.Now().UTC()}
+	jobs, err := st.ListJobs(ctx, task.ID)
+	requireOK(t, err)
+	attempt, session := 1, "later-verify"
+	for _, prior := range jobs {
+		if prior.Stage == core.StageVerify {
+			attempt++
+		}
+	}
+	if attempt > 2 {
+		session = fmt.Sprintf("later-verify-%d", attempt)
+	}
+	job := core.Job{ID: fmt.Sprintf("%s-verify-%d", task.ID, attempt), TaskID: task.ID, Stage: core.StageVerify, State: core.JobPending}
+	o := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: task.ID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: head, ReviewScope: store.WorkOrderRefreshScope(task.RefreshReviewScope), BaselineSHA: task.RefreshBaselineSHA, QueueEnteredAt: time.Now().UTC(), QueueDeadline: time.Now().UTC().Add(time.Hour), CreatedAt: time.Now().UTC()}
 	_, err = CreateStageWorkOrder(ctx, st, job, o)
 	requireOK(t, err)
-	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("worker"), SessionID: "later-verify", ClientToken: "later-verify-token", Lease: time.Hour, ExecutionTimeout: time.Hour}
+	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("worker"), SessionID: session, ClientToken: session + "-token", Lease: time.Hour, ExecutionTimeout: time.Hour}
 	claim.Requirements = []core.ServedRequirementContext{{ID: "req-fixture", Version: 1, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Observe the state", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "Retain the observation"}}}}}}
 	o, err = ClaimWorkOrder(ctx, st, o.ID, claim)
 	requireOK(t, err)
@@ -1250,7 +1261,7 @@ func verifyOrderAtHead(t *testing.T, x Fixture, v verificationFixture, head stri
 	next.access = store.VerificationAccess{TaskID: o.TaskID, WorkOrderID: o.ID, WorkOrderAttemptID: o.AttemptID, ClientToken: claim.ClientToken, Claim: core.WorkOrderClaimIdentity{ClaimantID: claim.ClaimantID, SessionID: claim.SessionID}}
 	next.revisions = []core.VerificationRevision{{Repository: v.revisions[0].Repository, RemoteIdentity: v.revisions[0].RemoteIdentity, SHA: head}}
 	next.contextID, next.runID = "", ""
-	next.contextID = next.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "later-verify", Context: &store.VerificationContext{ReviewScope: o.ReviewScope, BaselineSHA: o.BaselineSHA, Revisions: next.revisions, GoverningPins: next.pins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": next.revisions[0].Repository, "revision": head, "state": "no_manifest"})}}}).ID
+	next.contextID = next.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: session, Context: &store.VerificationContext{ReviewScope: o.ReviewScope, BaselineSHA: o.BaselineSHA, Revisions: next.revisions, GoverningPins: next.pins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": next.revisions[0].Repository, "revision": head, "state": "no_manifest"})}}}).ID
 	next.apply(t, store.VerificationCommand{Kind: store.VerificationRecordSelection, Selection: &store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}}, Kits: []verification.KitReceipt{}}, Subjects: []store.VerificationSubjectContract{}}})
 	return next
 }

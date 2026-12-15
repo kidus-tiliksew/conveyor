@@ -63,8 +63,10 @@ func (s *Store) MarkTaskApprovalStale(ctx context.Context, id, approvedHeadSHA, 
 // AdvanceTaskRefreshHead moves a stale approval's refresh target to the head
 // most recently submitted for review, so the next refresh round contracts the
 // pushed fix rather than the head recorded when the approval went stale
-// . Re-advancing to the current refresh head is an idempotent
-// no-op.
+// . A clean-rebase exemption belongs to the recorded head alone, so the same
+// update clears it, also for a head submitted again (req-review-gates-evidence
+// AC-4.4). Re-advancing to the current refresh head with no exemption is an
+// idempotent no-op.
 func (s *Store) AdvanceTaskRefreshHead(ctx context.Context, id, newHeadSHA string) error {
 	ctx = dbmetrics.WithReadLabel(ctx, "AdvanceTaskRefreshHead")
 	newHeadSHA = strings.TrimSpace(newHeadSHA)
@@ -82,16 +84,17 @@ func (s *Store) AdvanceTaskRefreshHead(ctx context.Context, id, newHeadSHA strin
 		if !task.ApprovalStale {
 			return fmt.Errorf("task %s has no stale approval to refresh", id)
 		}
-		if task.RefreshHeadSha == newHeadSHA {
+		scope := store.ClearedRefreshExemption(task.RefreshReviewScope)
+		if task.RefreshHeadSha == newHeadSHA && task.RefreshReviewScope == scope {
 			return nil
 		}
-		if _, err = tx.Exec(ctx, `UPDATE tasks SET refresh_head_sha=$1, reviewed_head_sha=$1, updated_at=now() WHERE id=$2 AND workspace_id=$3`, newHeadSHA, id, workspace(ctx)); err != nil {
+		if _, err = tx.Exec(ctx, `UPDATE tasks SET refresh_head_sha=$1, reviewed_head_sha=$1, refresh_review_scope=$4, updated_at=now() WHERE id=$2 AND workspace_id=$3`, newHeadSHA, id, workspace(ctx), scope); err != nil {
 			return err
 		}
 		if err = s.supersedeVerificationTx(ctx, tx, id, newHeadSHA); err != nil {
 			return err
 		}
-		return insertEvent(ctx, q, core.Event{TaskID: id, Kind: "review.refresh_head_advanced", Payload: core.JSONPayload(map[string]any{"workspace": task.WorkspaceID, "task_id": id, "approved_head": task.RefreshBaselineSha, "prior_head": task.RefreshHeadSha, "new_head": newHeadSHA, "review_scope": task.RefreshReviewScope})})
+		return insertEvent(ctx, q, core.Event{TaskID: id, Kind: "review.refresh_head_advanced", Payload: core.JSONPayload(map[string]any{"workspace": task.WorkspaceID, "task_id": id, "approved_head": task.RefreshBaselineSha, "prior_head": task.RefreshHeadSha, "new_head": newHeadSHA, "review_scope": scope})})
 	})
 }
 
@@ -108,7 +111,7 @@ func (s *Store) SkipTaskRefresh(ctx context.Context, id, newHeadSHA, reason stri
 		if _, err = q.SkipTaskRefresh(ctx, db.SkipTaskRefreshParams{ID: id, WorkspaceID: workspace(ctx), HeadSha: newHeadSHA}); err != nil {
 			return err
 		}
-		return insertEvent(ctx, q, core.Event{TaskID: id, Kind: "review.refresh_skipped", Payload: core.JSONPayload(map[string]any{"workspace": before.WorkspaceID, "task_id": id, "reason_code": reason, "approved_head": before.ApprovedHeadSha, "new_head": newHeadSHA})})
+		return insertEvent(ctx, q, store.RefreshSkippedEvent(before.WorkspaceID, id, reason, before.ApprovedHeadSha, newHeadSHA))
 	})
 }
 

@@ -181,6 +181,7 @@ func runVerification(t *testing.T, x Fixture) {
 	runVerificationTerminalRace(t, x)
 	t.Run("AssertionTiming", func(t *testing.T) { runVerificationAssertionTiming(t, x) })
 	t.Run("VerifyReviewRoundAdmission", func(t *testing.T) { runVerifyReviewRoundAdmission(t, x) })
+	t.Run("VerifiedCleanRebase", func(t *testing.T) { runVerifiedCleanRebase(t, x) })
 	t.Run("VerificationChunkExpiry", func(t *testing.T) { runVerificationChunkExpiry(t, x) })
 	v := newVerificationFixture(t, x)
 	t.Run("NestedTaskLock", func(t *testing.T) {

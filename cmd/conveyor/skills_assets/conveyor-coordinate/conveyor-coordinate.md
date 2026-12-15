@@ -534,6 +534,15 @@ Use these outcomes when reporting queue progress:
 - **Changed head:** bind an approval to the reviewed head. If the pull request
   head moves, do not reuse the approval; follow the existing refresh-review or
   conflict-fix path and obtain a decision for the new exact head when required.
+  Conveyor makes one exception, for a clean rebase on a crate branch. It keeps
+  the approval when the new head carries exactly the approved change and the
+  task requires no human approval. With `verify_stage` on, the new head must
+  pass verification first. `review.refresh_skipped` with the reason
+  `clean-rebase` records both heads. Never make this judgment yourself.
+- **Behind its crate branch:** Conveyor asks GitHub to update an approved pull
+  request that is `behind` its crate branch with no conflict. Report the merge
+  as pending, and start no implementer for it. When `merge.failed` names
+  `branch_update_failed`, escalate the GitHub error to the operator.
 - **Missing evidence:** report the required evidence as missing and keep it
   distinct from an observed command failure. Never infer success from absence.
 - **Unavailable environment:** report a required validation environment as a

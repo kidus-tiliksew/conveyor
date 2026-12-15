@@ -137,29 +137,68 @@ func (d *Dispatcher) observedMergeBypass(ctx context.Context, task core.Task, gi
 // approvingAgentReviewsAt counts the approving seats of the latest settled
 // review round when that round approved head, and 0 otherwise: a round that
 // requested changes, or approved another head, leaves head without review.
+//
+// A proven clean rebase moves an approval to a head that no round reviewed.
+// Its review.refresh_skipped event names both heads, and the count follows
+// such events back, newest first, to the round that approved the first head of
+// the chain (req-risk-based-review AC-8.9). The chain must be unbroken: an
+// event for another head, a malformed one, or any bounce or other skip after
+// the round answers 0. One newer than the rebase counts too, because it ends
+// what the rebase carried. A skip with any other reason is no evidence. Only the
+// seats of a real round are counted, and no human approval is read here, so
+// none carries (AC-8.6).
 func approvingAgentReviewsAt(events []core.Event, head string) int {
+	if head == "" {
+		return 0
+	}
+	followed, broken := false, false
 	for i := len(events) - 1; i >= 0; i-- {
-		if events[i].Kind != "review.round_completed" {
-			continue
-		}
-		var round struct {
-			Verdict         string `json:"verdict"`
-			ApprovedHeadSHA string `json:"approved_head_sha"`
-			Reviews         []struct {
-				Verdict           string `json:"verdict"`
-				ReviewedCommitSHA string `json:"reviewed_commit_sha"`
-			} `json:"reviews"`
-		}
-		if json.Unmarshal(events[i].Payload, &round) != nil || round.Verdict != "approve" || head == "" || round.ApprovedHeadSHA != head {
-			return 0
-		}
-		count := 0
-		for _, review := range round.Reviews {
-			if review.Verdict == "approve" && (review.ReviewedCommitSHA == "" || review.ReviewedCommitSHA == head) {
-				count++
+		switch events[i].Kind {
+		case "review.refresh_skipped":
+			var skip struct {
+				Reason       string `json:"reason_code"`
+				ApprovedHead string `json:"approved_head"`
+				NewHead      string `json:"new_head"`
 			}
+			if json.Unmarshal(events[i].Payload, &skip) != nil {
+				return 0
+			}
+			if skip.Reason != store.RefreshReasonCleanRebase {
+				if followed {
+					return 0
+				}
+				broken = true
+				continue
+			}
+			if broken || skip.NewHead != head || skip.ApprovedHead == "" || skip.ApprovedHead == head {
+				return 0
+			}
+			head, followed = skip.ApprovedHead, true
+		case "pipeline.bounced":
+			if followed {
+				return 0
+			}
+			broken = true
+		case "review.round_completed":
+			var round struct {
+				Verdict         string `json:"verdict"`
+				ApprovedHeadSHA string `json:"approved_head_sha"`
+				Reviews         []struct {
+					Verdict           string `json:"verdict"`
+					ReviewedCommitSHA string `json:"reviewed_commit_sha"`
+				} `json:"reviews"`
+			}
+			if json.Unmarshal(events[i].Payload, &round) != nil || round.Verdict != "approve" || round.ApprovedHeadSHA != head {
+				return 0
+			}
+			count := 0
+			for _, review := range round.Reviews {
+				if review.Verdict == "approve" && (review.ReviewedCommitSHA == "" || review.ReviewedCommitSHA == head) {
+					count++
+				}
+			}
+			return count
 		}
-		return count
 	}
 	return 0
 }

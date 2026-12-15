@@ -1183,6 +1183,32 @@ that submitted it. Each call waits up to `timeout_seconds`, at most 600.
 Never apply feedback through an already submitted order or outside a live
 successor claim.
 
+### Crate branch updates
+
+The base branch of a crate task can move after the review approves the task.
+Conveyor handles two cases without an implementation order
+(req-review-gates-evidence AC-4.4, AC-4.5):
+
+- **Behind its crate branch.** GitHub reports the approved pull request as
+  `behind` with no conflict. Conveyor asks GitHub to update that exact head.
+  The merge stays pending until the new head arrives.
+- **Clean rebase.** The new head has the same paths, file contents, and file
+  modes as the approved change. Conveyor keeps the approval and opens no review
+  round. With `verify_stage` on, the new head must pass verification first.
+
+A clean rebase keeps the approval only when the task requires no human
+approval. In every other case, the new head gets a refresh review, and each
+earlier human approval stops.
+
+- Do not merge the crate branch into the task branch yourself while the task
+  waits. Act only on a successor order.
+- Start a verifier for the new head when `list_work_orders` shows a claimable
+  verification order. Start no reviewer until a review order is claimable.
+- After a failed verification, claim the successor implementation order. Its
+  next head always gets a full review.
+- When `merge.failed` names `branch_update_failed`, report the GitHub error to
+  the operator.
+
 ### Approval
 
 Report the outcome of the task's frozen merge policy. With

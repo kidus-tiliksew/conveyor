@@ -419,6 +419,12 @@ func (s *Service) Verification(ctx context.Context, id, session, token, operatio
 		watched, done := s.watchTasks(ctx, a.TaskID)
 		result, err := backend.ApplyVerification(watched, command)
 		done(err)
+		if err == nil && command.Submission.Outcome == "succeeded" && s.Dispatcher != nil {
+			// The seal can rebind an approval to a clean rebase, and then no
+			// review verdict follows to publish the policy status and merge
+			// (req-review-gates-evidence AC-4.4; req-risk-based-review AC-8.9).
+			s.Dispatcher.MergeVerifiedRefresh(ctx, a.TaskID)
+		}
 		return result, err
 	}
 	return backend.ApplyVerification(ctx, command)

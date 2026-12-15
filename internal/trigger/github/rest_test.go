@@ -431,3 +431,322 @@ func TestEnsureBranchNeedsABoundCredential(t *testing.T) {
 		t.Fatalf("EnsureBranch without credential = %v", err)
 	}
 }
+
+const (
+	rebaseBaseSHA    = "ba5eba5eba5eba5eba5eba5eba5eba5eba5eba5e"
+	rebaseOldHead    = "01d01d01d01d01d01d01d01d01d01d01d01d01d0"
+	rebaseNewHead    = "4e34e34e34e34e34e34e34e34e34e34e34e34e34"
+	rebaseOldTree    = "0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	rebaseNewTree    = "0bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	rebaseBaseBranch = "feature/wave-3"
+)
+
+// rebaseForge answers the reads IsCleanBaseRebase makes for two heads that
+// carry the same change: an edit, a rename, a deletion, and a binary file.
+// The trees also hold a path the base branch changed. A case mutates the new
+// head's side, or overrides one endpoint's answer.
+type rebaseForge struct {
+	files    map[string][]map[string]any
+	trees    map[string][]map[string]any
+	override map[string]func(http.ResponseWriter)
+	requests []string
+}
+
+func newRebaseForge() *rebaseForge {
+	files := func() []map[string]any {
+		return []map[string]any{
+			{"filename": "app/main.go", "status": "modified", "sha": "blob-main", "additions": 1, "deletions": 1, "changes": 2, "patch": "@@ -1 +1 @@\n-a\n+b"},
+			{"filename": "app/new.go", "previous_filename": "app/old.go", "status": "renamed", "sha": "blob-moved", "additions": 0, "deletions": 0, "changes": 0},
+			{"filename": "app/gone.go", "status": "removed", "sha": "blob-gone", "additions": 0, "deletions": 1, "changes": 1, "patch": "@@ -1 +0,0 @@\n-x"},
+			{"filename": "logo.png", "status": "added", "sha": "blob-logo", "additions": 0, "deletions": 0, "changes": 0},
+		}
+	}
+	tree := func(unrelated string) []map[string]any {
+		return []map[string]any{
+			{"path": "app", "mode": "040000", "type": "tree", "sha": "tree-app-" + unrelated},
+			{"path": "app/main.go", "mode": "100644", "type": "blob", "sha": "blob-main"},
+			{"path": "app/new.go", "mode": "100644", "type": "blob", "sha": "blob-moved"},
+			{"path": "logo.png", "mode": "100644", "type": "blob", "sha": "blob-logo"},
+			{"path": "base-only.go", "mode": "100644", "type": "blob", "sha": unrelated},
+		}
+	}
+	return &rebaseForge{
+		files:    map[string][]map[string]any{rebaseOldHead: files(), rebaseNewHead: files()},
+		trees:    map[string][]map[string]any{rebaseOldTree: tree("before"), rebaseNewTree: tree("after")},
+		override: map[string]func(http.ResponseWriter){},
+	}
+}
+
+func rebaseComparePath(head string) string {
+	return "/repos/acme/app/compare/" + rebaseBaseSHA + "..." + head
+}
+
+func (f *rebaseForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+	if answer, ok := f.override[r.URL.Path]; ok {
+		answer(w)
+		return
+	}
+	write := func(value any) { _ = json.NewEncoder(w).Encode(value) }
+	switch r.URL.Path {
+	case "/repos/acme/app/git/ref/heads/" + rebaseBaseBranch:
+		write(map[string]any{"object": map[string]any{"sha": rebaseBaseSHA, "type": "commit"}})
+	case rebaseComparePath(rebaseOldHead), rebaseComparePath(rebaseNewHead):
+		head := r.URL.Path[strings.LastIndex(r.URL.Path, "...")+3:]
+		write(map[string]any{"base_commit": map[string]any{"sha": rebaseBaseSHA}, "merge_base_commit": map[string]any{"sha": rebaseBaseSHA}, "files": f.files[head]})
+	case "/repos/acme/app/git/commits/" + rebaseOldHead:
+		write(map[string]any{"sha": rebaseOldHead, "tree": map[string]any{"sha": rebaseOldTree}})
+	case "/repos/acme/app/git/commits/" + rebaseNewHead:
+		write(map[string]any{"sha": rebaseNewHead, "tree": map[string]any{"sha": rebaseNewTree}})
+	case "/repos/acme/app/git/trees/" + rebaseOldTree, "/repos/acme/app/git/trees/" + rebaseNewTree:
+		sha := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		write(map[string]any{"sha": sha, "truncated": false, "tree": f.trees[sha]})
+	default:
+		http.Error(w, `{"message":"unexpected read"}`, http.StatusNotFound)
+	}
+}
+
+func (f *rebaseForge) start(t *testing.T) {
+	t.Helper()
+	server := httptest.NewServer(f)
+	t.Cleanup(server.Close)
+	oldClient, oldURL := defaultRESTHTTPClient, defaultRESTBaseURL
+	defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+	t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = oldClient, oldURL })
+}
+
+// TestIsCleanBaseRebase proves that two heads count as equal only when their
+// paths, contents, and file modes all match against one pinned base commit,
+// and that every difference, cut list, and failed or malformed read gives no
+// proof (req-review-gates-evidence AC-4.4).
+func TestIsCleanBaseRebase(t *testing.T) {
+	newFile := func(f *rebaseForge, index int) map[string]any { return f.files[rebaseNewHead][index] }
+	newEntry := func(f *rebaseForge, index int) map[string]any { return f.trees[rebaseNewTree][index] }
+	status := func(code int) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) { http.Error(w, `{"message":"refused"}`, code) }
+	}
+	body := func(text string) func(http.ResponseWriter) {
+		return func(w http.ResponseWriter) { _, _ = w.Write([]byte(text)) }
+	}
+	many := func(n int) []map[string]any {
+		files := make([]map[string]any, n)
+		for i := range files {
+			files[i] = map[string]any{"filename": fmt.Sprintf("f%03d", i), "status": "modified", "sha": "b", "additions": 1, "deletions": 0, "changes": 1, "patch": "p"}
+		}
+		return files
+	}
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*rebaseForge)
+		clean   bool
+		failure bool
+	}{
+		{name: "equal changes on a moved base", clean: true},
+		{name: "files in another order", clean: true, mutate: func(f *rebaseForge) { slices.Reverse(f.files[rebaseNewHead]) }},
+		{name: "both heads change nothing", clean: true, mutate: func(f *rebaseForge) {
+			f.files[rebaseOldHead], f.files[rebaseNewHead] = []map[string]any{}, []map[string]any{}
+		}},
+		{name: "path added", mutate: func(f *rebaseForge) {
+			f.files[rebaseNewHead] = append(f.files[rebaseNewHead], map[string]any{"filename": "extra.go", "status": "added", "sha": "blob-x", "additions": 1, "deletions": 0, "changes": 1, "patch": "p"})
+		}},
+		{name: "path dropped", mutate: func(f *rebaseForge) { f.files[rebaseNewHead] = f.files[rebaseNewHead][:3] }},
+		{name: "path replaced", mutate: func(f *rebaseForge) { newFile(f, 0)["filename"] = "app/other.go" }},
+		{name: "status differs", mutate: func(f *rebaseForge) { newFile(f, 0)["status"] = "added" }},
+		{name: "unknown status on both heads", mutate: func(f *rebaseForge) {
+			f.files[rebaseOldHead][0]["status"], newFile(f, 0)["status"] = "unchanged", "unchanged"
+		}},
+		{name: "rename source differs", mutate: func(f *rebaseForge) { newFile(f, 1)["previous_filename"] = "app/older.go" }},
+		{name: "additions differ", mutate: func(f *rebaseForge) { newFile(f, 0)["additions"] = 2 }},
+		{name: "deletions differ", mutate: func(f *rebaseForge) { newFile(f, 0)["deletions"] = 2 }},
+		{name: "changes differ", mutate: func(f *rebaseForge) { newFile(f, 0)["changes"] = 3 }},
+		{name: "patch differs only in trailing space", mutate: func(f *rebaseForge) { newFile(f, 0)["patch"] = "@@ -1 +1 @@\n-a\n+b " }},
+		{name: "patch on one side only", mutate: func(f *rebaseForge) { delete(newFile(f, 0), "patch") }},
+		{name: "binary blob differs", mutate: func(f *rebaseForge) {
+			newFile(f, 3)["sha"], newEntry(f, 3)["sha"] = "blob-logo-2", "blob-logo-2"
+		}},
+		{name: "omitted patch without a blob", mutate: func(f *rebaseForge) {
+			f.files[rebaseOldHead][3]["sha"], newFile(f, 3)["sha"] = nil, nil
+		}},
+		{name: "deleted blob differs", mutate: func(f *rebaseForge) { newFile(f, 2)["sha"] = "blob-gone-2" }},
+		// GitHub reports the same blob, patch, and counts for both of these.
+		{name: "mode only", mutate: func(f *rebaseForge) { newEntry(f, 1)["mode"] = "100755" }},
+		{name: "symbolic link with the same blob", mutate: func(f *rebaseForge) { newEntry(f, 3)["mode"] = "120000" }},
+		{name: "content and mode", mutate: func(f *rebaseForge) {
+			newFile(f, 0)["patch"], newFile(f, 0)["sha"] = "@@ -1 +1 @@\n-a\n+c", "blob-main-2"
+			newEntry(f, 1)["sha"], newEntry(f, 1)["mode"] = "blob-main-2", "100755"
+		}},
+		{name: "equal patch hides other content", mutate: func(f *rebaseForge) { newEntry(f, 1)["sha"] = "blob-main-2" }},
+		{name: "tree disagrees with the comparison on both heads", mutate: func(f *rebaseForge) {
+			f.trees[rebaseOldTree][1]["sha"], newEntry(f, 1)["sha"] = "blob-main-2", "blob-main-2"
+		}},
+		{name: "changed path missing from one tree", mutate: func(f *rebaseForge) { newEntry(f, 1)["path"] = "app/elsewhere.go" }},
+		{name: "deleted path present in a tree", mutate: func(f *rebaseForge) { newEntry(f, 4)["path"] = "app/gone.go" }},
+		{name: "rename source present on one head", mutate: func(f *rebaseForge) { newEntry(f, 4)["path"] = "app/old.go" }},
+		{name: "file list at the limit", mutate: func(f *rebaseForge) {
+			f.files[rebaseOldHead], f.files[rebaseNewHead] = many(compareFileLimit), many(compareFileLimit)
+		}},
+		{name: "truncated tree", mutate: func(f *rebaseForge) {
+			f.override["/repos/acme/app/git/trees/"+rebaseNewTree] = body(`{"sha":"` + rebaseNewTree + `","truncated":true,"tree":[]}`)
+		}},
+		{name: "base branch missing", failure: true, mutate: func(f *rebaseForge) {
+			f.override["/repos/acme/app/git/ref/heads/"+rebaseBaseBranch] = status(http.StatusNotFound)
+		}},
+		{name: "old comparison fails", failure: true, mutate: func(f *rebaseForge) {
+			f.override[rebaseComparePath(rebaseOldHead)] = status(http.StatusNotFound)
+		}},
+		{name: "new comparison fails", failure: true, mutate: func(f *rebaseForge) {
+			f.override[rebaseComparePath(rebaseNewHead)] = status(http.StatusBadGateway)
+		}},
+		{name: "comparison without a file list", failure: true, mutate: func(f *rebaseForge) {
+			f.override[rebaseComparePath(rebaseNewHead)] = body(`{"base_commit":{"sha":"` + rebaseBaseSHA + `"},"merge_base_commit":{"sha":"x"}}`)
+		}},
+		{name: "comparison of another base", failure: true, mutate: func(f *rebaseForge) {
+			f.override[rebaseComparePath(rebaseNewHead)] = body(`{"base_commit":{"sha":"other"},"merge_base_commit":{"sha":"x"},"files":[]}`)
+		}},
+		{name: "repeated path", failure: true, mutate: func(f *rebaseForge) {
+			f.files[rebaseNewHead] = append(f.files[rebaseNewHead], newFile(f, 0))
+		}},
+		{name: "count left out", failure: true, mutate: func(f *rebaseForge) { delete(newFile(f, 0), "changes") }},
+		{name: "rename without a source", failure: true, mutate: func(f *rebaseForge) { delete(newFile(f, 1), "previous_filename") }},
+		{name: "commit read fails", failure: true, mutate: func(f *rebaseForge) {
+			f.override["/repos/acme/app/git/commits/"+rebaseOldHead] = status(http.StatusBadGateway)
+		}},
+		{name: "tree read fails", failure: true, mutate: func(f *rebaseForge) {
+			f.override["/repos/acme/app/git/trees/"+rebaseNewTree] = status(http.StatusForbidden)
+		}},
+		{name: "tree that does not state truncation", failure: true, mutate: func(f *rebaseForge) {
+			f.override["/repos/acme/app/git/trees/"+rebaseNewTree] = body(`{"sha":"` + rebaseNewTree + `","tree":[]}`)
+		}},
+		{name: "tree entry without a mode", failure: true, mutate: func(f *rebaseForge) { delete(newEntry(f, 1), "mode") }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forge := newRebaseForge()
+			if tc.mutate != nil {
+				tc.mutate(forge)
+			}
+			forge.start(t)
+			clean, err := IsCleanBaseRebase(WithCredential(t.Context(), "app-token", "workspace demo GitHub App"), "acme/app", rebaseBaseBranch, rebaseOldHead, rebaseNewHead)
+			if clean != tc.clean || (err != nil) != tc.failure {
+				t.Fatalf("IsCleanBaseRebase = %v, %v; want %v, failure %v", clean, err, tc.clean, tc.failure)
+			}
+			refs := 0
+			for _, request := range forge.requests {
+				if strings.Contains(request, "/git/ref/heads/") {
+					refs++
+				}
+			}
+			if refs != 1 {
+				t.Fatalf("base branch reads = %d in %v, want 1", refs, forge.requests)
+			}
+		})
+	}
+}
+
+// TestIsCleanBaseRebaseRefusesInvalidInput proves that a malformed input
+// reaches no forge read and is never proof.
+func TestIsCleanBaseRebaseRefusesInvalidInput(t *testing.T) {
+	forge := newRebaseForge()
+	forge.start(t)
+	ctx := WithCredential(t.Context(), "app-token", "workspace demo GitHub App")
+	for name, in := range map[string][4]string{
+		"repository":       {"acme", rebaseBaseBranch, rebaseOldHead, rebaseNewHead},
+		"empty base":       {"acme/app", "", rebaseOldHead, rebaseNewHead},
+		"unsafe base":      {"acme/app", "feature/../main", rebaseOldHead, rebaseNewHead},
+		"empty old head":   {"acme/app", rebaseBaseBranch, "", rebaseNewHead},
+		"branch as a head": {"acme/app", rebaseBaseBranch, rebaseOldHead, "main"},
+		"short new head":   {"acme/app", rebaseBaseBranch, rebaseOldHead, rebaseNewHead[:12]},
+		"one head twice":   {"acme/app", rebaseBaseBranch, rebaseOldHead, rebaseOldHead},
+	} {
+		if clean, err := IsCleanBaseRebase(ctx, in[0], in[1], in[2], in[3]); clean || err == nil {
+			t.Errorf("%s: IsCleanBaseRebase = %v, %v", name, clean, err)
+		}
+	}
+	if clean, err := IsCleanBaseRebase(t.Context(), "acme/app", rebaseBaseBranch, rebaseOldHead, rebaseNewHead); clean || ErrorCategory(err) != ForgePermission {
+		t.Errorf("missing credential: IsCleanBaseRebase = %v, %v", clean, err)
+	}
+	if len(forge.requests) != 0 {
+		t.Fatalf("invalid input reached the forge: %v", forge.requests)
+	}
+}
+
+// TestUpdatePullRequestBranch proves that the branch update is pinned to the
+// expected head and that only HTTP 202 counts as accepted
+// (req-review-gates-evidence AC-4.5).
+func TestUpdatePullRequestBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		category ForgeErrorCategory
+		refused  bool
+	}{
+		{name: "accepted", status: http.StatusAccepted},
+		{name: "unexpected success", status: http.StatusOK, category: ForgeResponse},
+		{name: "head moved", status: http.StatusUnprocessableEntity, category: ForgeStatus, refused: true},
+		{name: "forbidden", status: http.StatusForbidden, category: ForgePermission, refused: true},
+		{name: "unavailable", status: http.StatusBadGateway, category: ForgeStatus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				got = append(got, r.Method+" "+r.URL.Path+" "+string(raw))
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"message":"Updating pull request branch."}`))
+			}))
+			defer server.Close()
+			oldClient, oldURL := defaultRESTHTTPClient, defaultRESTBaseURL
+			defaultRESTHTTPClient, defaultRESTBaseURL = server.Client(), server.URL
+			t.Cleanup(func() { defaultRESTHTTPClient, defaultRESTBaseURL = oldClient, oldURL })
+			ctx := WithCredential(t.Context(), "app-token", "workspace demo GitHub App")
+			err := UpdatePullRequestBranch(ctx, "acme/app", 12, rebaseOldHead)
+			if ErrorCategory(err) != tc.category || (err == nil) != (tc.category == "") || MergeRefused(err) != tc.refused {
+				t.Fatalf("UpdatePullRequestBranch = %v (category %q, refused %v)", err, ErrorCategory(err), MergeRefused(err))
+			}
+			want := `PUT /repos/acme/app/pulls/12/update-branch {"expected_head_sha":"` + rebaseOldHead + `"}`
+			if len(got) != 1 || got[0] != want {
+				t.Fatalf("requests = %q, want %q", got, want)
+			}
+			for _, head := range []string{"", "main"} {
+				if err := UpdatePullRequestBranch(ctx, "acme/app", 12, head); ErrorCategory(err) != ForgeRequest {
+					t.Fatalf("head %q: %v", head, err)
+				}
+			}
+			if len(got) != 1 {
+				t.Fatalf("an unpinned update reached the forge: %q", got)
+			}
+		})
+	}
+}
+
+// TestPullRequestMergeableStateIsSeparate proves that mergeable_state reaches
+// both pull request readers and never changes Mergeable.
+func TestPullRequestMergeableStateIsSeparate(t *testing.T) {
+	for _, tc := range []struct{ mergeable, state, want, wantState string }{
+		{"true", `"behind"`, "MERGEABLE", "behind"},
+		{"true", `"clean"`, "MERGEABLE", "clean"},
+		{"false", `"dirty"`, "CONFLICTING", "dirty"},
+		{"null", `"unknown"`, "UNKNOWN", "unknown"},
+		{"true", "null", "MERGEABLE", ""},
+	} {
+		pull := `{"number":12,"html_url":"https://example.test/12","state":"open","mergeable":` + tc.mergeable + `,"mergeable_state":` + tc.state + `,"head":{"sha":"head","ref":"task"},"base":{"sha":"base","ref":"feature/wave-3"}}`
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/repos/acme/app/pulls" {
+				_, _ = w.Write([]byte("[" + pull + "]"))
+				return
+			}
+			_, _ = w.Write([]byte(pull))
+		}))
+		run := newRESTRunner(server.Client(), server.URL, "token", "workspace demo GitHub App")
+		byBranch, branchErr := pullRequestForBranch(t.Context(), "acme/app", "task", run)
+		byNumber, numberErr := pullRequestForNumber(t.Context(), "acme/app", 12, run)
+		server.Close()
+		if branchErr != nil || numberErr != nil {
+			t.Fatalf("%s: %v, %v", tc.state, branchErr, numberErr)
+		}
+		for _, pr := range []PullRequest{byBranch, byNumber} {
+			if pr.Mergeable != tc.want || pr.MergeableState != tc.wantState || pr.BaseRef != "feature/wave-3" {
+				t.Errorf("mergeable=%s state=%s: got %q and %q", tc.mergeable, tc.state, pr.Mergeable, pr.MergeableState)
+			}
+		}
+	}
+}
