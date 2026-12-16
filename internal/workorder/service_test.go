@@ -418,14 +418,15 @@ func TestListPageContinuationAtBoundaries(t *testing.T) {
 		wantNext      *int
 	}{
 		{name: "empty fetch with stale count", total: 1},
+		{name: "past end preserves total", total: 2, offset: 10},
 		{name: "last page", items: []core.WorkOrder{order}, total: 2, offset: 1},
 		{name: "maximum continuation", items: []core.WorkOrder{order}, total: store.MaxTaskOperationsOffset + 1, offset: store.MaxTaskOperationsOffset - 1, wantNext: func() *int { n := store.MaxTaskOperationsOffset; return &n }()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := &ordinaryPageStore{dependencyBatchObservationStore: &dependencyBatchObservationStore{orders: tc.items, blockers: map[string]store.DependencyBlockers{}}, total: tc.total}
 			page, err := (&Service{Store: st}).ListPage(store.WithActor(t.Context(), store.SystemActor()), store.LiveWorkOrderQuery{State: "queued", Limit: 1, Offset: tc.offset}, func(_ context.Context, orders []core.WorkOrder) []core.WorkOrder { return orders })
-			if err != nil || !reflect.DeepEqual(page.NextOffset, tc.wantNext) {
-				t.Fatalf("continuation=%v want=%v err=%v", page.NextOffset, tc.wantNext, err)
+			if err != nil || page.Total != tc.total || !reflect.DeepEqual(page.NextOffset, tc.wantNext) {
+				t.Fatalf("total=%d want=%d continuation=%v want=%v err=%v", page.Total, tc.total, page.NextOffset, tc.wantNext, err)
 			}
 		})
 	}
