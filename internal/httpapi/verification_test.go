@@ -377,9 +377,8 @@ func TestVerificationOperationPrepareMismatchSurfaces(t *testing.T) {
 	}
 	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "mutate", ContractDigest: out.(store.VerificationReceipt).Digest}
 	coverage := store.VerificationCoverage{ObligationIDs: []string{"mutate"}, Justification: "Fixture source is covered", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Declared fixture action", Subjects: []core.VerificationSubject{subject}}}}
-	grantID := storetest.GrantVerificationFixture(t, s.Store.(store.Backend), ctx, "verification-http", id, vc.ID, "grant", subject, nil)
 	emptyDigest := fmt.Sprintf("%x", sha256.Sum256([]byte("{}")))
-	out, _, err = invoke("start_verification_attempt", workorder.VerificationStartRequest{GrantID: grantID, EffectiveActions: []core.VerificationPermission{}, ContextID: vc.ID, StartKey: "mismatch-run", Subject: subject, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage})
+	out, _, err = invoke("start_verification_attempt", workorder.VerificationStartRequest{EffectiveActions: []core.VerificationPermission{}, ContextID: vc.ID, StartKey: "mismatch-run", Subject: subject, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage})
 	if err != nil {
 		t.Fatal(err)
 	}

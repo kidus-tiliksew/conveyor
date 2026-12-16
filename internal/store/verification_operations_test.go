@@ -114,3 +114,44 @@ func TestForeignLegacyOperationBlocksScopedTarget(t *testing.T) {
 		t.Fatalf("legacy operation refusal = %v", err)
 	}
 }
+
+func TestOperationReplayAcrossGoverningVersions(t *testing.T) {
+	binding := func(id string, version int) core.VerificationBinding {
+		return core.VerificationBinding{
+			ContextID:     id,
+			Revisions:     []core.VerificationRevision{{Repository: "fixture", SHA: strings.Repeat("a", 40)}},
+			GoverningPins: []core.VerificationPin{{Kind: "requirement", DocumentID: "req-fixture", Version: version}},
+		}
+	}
+	for _, tc := range []struct {
+		name, contextID, digest, state, code, field string
+		version                                     int
+	}{
+		{"unchanged", "prior", "original", "completed", "", "", 2},
+		{"pins", "prior", "original", "completed", "verification_operation_authority_changed", "context_id", 3},
+		{"inputs", "prior", "changed", "completed", "verification_operation_inputs_changed", "input_digest", 2},
+		{"both", "prior", "changed", "completed", "verification_operation_authority_and_inputs_changed", "context_id", 3},
+		{"missing", "", "changed", "completed", "verification_operation_binding_missing", "context_id", 3},
+		{"uncertain", "prior", "original", "outcome_unknown", "verification_operation_outcome_unresolved", "key", 2},
+		{"uncertain drift", "prior", "original", "unknown", "verification_operation_authority_changed", "context_id", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := VerificationOperation{Original: binding(tc.contextID, 2), InputDigest: "original"}
+			next := VerificationOperation{Original: binding("current", tc.version), InputDigest: tc.digest}
+			err := checkOperationReplay(old, next, tc.state, false)
+			if tc.code == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var refusal *VerificationRefusal
+			if !errors.As(err, &refusal) || refusal.Code != tc.code || refusal.Field != tc.field || refusal.HTTPStatus() != 409 {
+				t.Fatalf("got %v, want conflict %s at %s", err, tc.code, tc.field)
+			}
+			if tc.state != "completed" && !strings.Contains(strings.ToLower(refusal.Remedy), "reconcile") {
+				t.Fatalf("missing reconciliation guidance: %v", err)
+			}
+		})
+	}
+}

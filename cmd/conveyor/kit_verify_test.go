@@ -918,6 +918,24 @@ func TestKitRunnerPreparationRefusal(t *testing.T) {
 	}
 }
 
+func TestKitRunnerPrepareMismatchLaunchesNoChild(t *testing.T) {
+	refusal := &store.VerificationRefusal{Code: store.VerificationCodeOperationAuthorityChanged, Field: "context_id", Rule: "The verification authority changed.", Remedy: "Compare the governing context."}
+	e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"sh", "-c", `touch "$CONVEYOR_KIT_ATTEMPT_DIR/started"`}, TimeoutSeconds: 5, Operations: []verification.Operation{{ID: "create", TargetBinding: "fixture"}}}
+	f := newKitExecutionFixture(t, e)
+	f.refusePrepareAt, f.prepareRefusal = 1, refusal.Error()
+	root := t.TempDir()
+	err := f.v.launch(t.Context(), e, f.v.root, root, "run", f.snapshot.Attempts[0].Subject, core.VerificationEnvironment{Attributes: map[string]string{}}, nil)
+	if err == nil || !strings.Contains(err.Error(), refusal.Code+" at "+refusal.Field) || !strings.Contains(err.Error(), refusal.Remedy) {
+		t.Fatalf("prepare refusal not surfaced: %v", err)
+	}
+	if f.mutations != 0 || len(f.operations) != 0 {
+		t.Fatalf("refused prepare launched work: operations=%v mutations=%d", f.operations, f.mutations)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "run", "started")); !os.IsNotExist(statErr) {
+		t.Fatal("refused prepare started a child")
+	}
+}
+
 // TestKitMissingLocalBindingGuidance requires that an exercise whose declared
 // external target has no local kit_permissions binding is refused before any
 // start, and that the printed checkpoint guidance names the local correction

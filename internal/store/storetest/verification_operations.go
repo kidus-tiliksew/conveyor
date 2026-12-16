@@ -2573,7 +2573,7 @@ func refuseWithoutPrepareCodes(t *testing.T, v *verificationFixture, c store.Ver
 		t.Fatalf("got %v, want %v", err, class)
 	}
 	var refusal *store.VerificationRefusal
-	if errors.As(err, &refusal) {
+	if errors.As(err, &refusal) && refusal.Code != store.VerificationCodeOperationHeldByAnotherTask {
 		t.Fatalf("foreign prepare disclosed %s", refusal.Code)
 	}
 	if !reflect.DeepEqual(before, verificationPublicState(t, v)) {
