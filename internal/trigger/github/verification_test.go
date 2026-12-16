@@ -245,16 +245,18 @@ kits:
 		extraEntries []map[string]string
 		wantState    string
 		wantDiagPath string
+		wantDigest   string
 	}{
 		{
 			name: "valid committed script",
-			argv: `["./scripts/fallback.sh"]`,
+			argv: `[./scripts/fallback.sh, --changed]`,
 			cwd:  ".",
 			extraEntries: []map[string]string{
 				{"path": "scripts", "mode": "040000", "type": "tree", "sha": treeSHA},
 				{"path": "scripts/fallback.sh", "mode": "100755", "type": "blob", "sha": fileBlobSHA},
 			},
-			wantState: "present",
+			wantState:  "present",
+			wantDigest: "e76b0d30c83b5d0ab504a7d039da3677f46c9b04328bc4e9075e2981bc9023a5", // TestFallbackDigestGolden
 		},
 		{
 			name: "valid PATH invocation in committed dir",
@@ -346,7 +348,16 @@ kits:
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			manifest := baseV2 + fmt.Sprintf("fallback:\n  description: Runs fallback check.\n  argv: %s\n  cwd: %q\n  timeout_seconds: 60\n", tc.argv, tc.cwd)
+			manifest := baseV2 + fmt.Sprintf(`fallback:
+  description: Runs the repository's unit tests for the changed packages.
+  argv: %s
+  cwd: %s
+  timeout_seconds: 600
+  prerequisites:
+    - id: go
+      kind: executable
+      environment_binding: GO
+`, tc.argv, tc.cwd)
 			entries := []map[string]string{
 				{"path": ".conveyor/kits/manifest.yaml", "mode": "100644", "type": "blob", "sha": manifestBlobSHA},
 				{"path": ".conveyor/kits/fixture", "mode": "040000", "type": "tree", "sha": treeSHA},
@@ -402,8 +413,11 @@ kits:
 					t.Fatalf("unexpected fallback diagnostics: %+v", got.Manifest.Fallback.Diagnostics)
 				}
 				receipt := verification.Evaluate(got.Manifest, verification.SelectionContext{Stage: "verify", Pins: []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}}, ManifestRevision: sha}, got.Trees)
-				if receipt.Invalid() || receipt.Fallback == nil || receipt.Fallback.State != verification.FallbackStandby || receipt.Fallback.Digest != verification.FallbackDigest(*got.Manifest.Fallback) {
+				if receipt.Invalid() || receipt.Fallback == nil || receipt.Fallback.State != verification.FallbackStandby || len(receipt.Fallback.Digest) != 64 {
 					t.Fatalf("receipt = %+v", receipt)
+				}
+				if tc.wantDigest != "" && receipt.Fallback.Digest != tc.wantDigest {
+					t.Fatalf("digest = %s, want %s", receipt.Fallback.Digest, tc.wantDigest)
 				}
 			} else {
 				if len(got.Manifest.Fallback.Diagnostics) == 0 {

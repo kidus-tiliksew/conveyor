@@ -283,6 +283,28 @@ func TestKitValidateFallback(t *testing.T) {
 		}
 	}
 
+	t.Run("same digest as TestFallbackDigestGolden", func(t *testing.T) {
+		root, manifest, _ := setup(t)
+		const fallback = `fallback:
+  description: Runs the repository's unit tests for the changed packages.
+  argv: [./scripts/fallback.sh, --changed]
+  cwd: .
+  timeout_seconds: 600
+  prerequisites:
+    - id: go
+      kind: executable
+      environment_binding: GO
+`
+		if err := os.WriteFile(manifest, []byte(baseV2+fallback), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const want = "e76b0d30c83b5d0ab504a7d039da3677f46c9b04328bc4e9075e2981bc9023a5"
+		r, err := runKitCLI(t, root)
+		if err != nil || r.Invalid() || r.Fallback == nil || r.Fallback.Digest != want {
+			t.Fatalf("fallback = %+v, want digest %s; error = %v", r.Fallback, want, err)
+		}
+	})
+
 	t.Run("valid script and PATH invocations", func(t *testing.T) {
 		root, manifest, kitDigest := setup(t)
 		for _, tc := range []struct {
