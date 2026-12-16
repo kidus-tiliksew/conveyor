@@ -368,7 +368,7 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 		}
 		// component-verification-service: the context is now authenticated as the
 		// claim's own, so citation detail may be returned.
-		if c.Kind == VerificationSeal || c.Kind == VerificationStartAttempt {
+		if c.Kind == VerificationSeal {
 			if err := verifyVerificationCitations(c, vc.Coverage); err != nil {
 				return out, err
 			}
@@ -459,6 +459,7 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 			}
 			// Only an identical digest can replay an older obligation. A new
 			// obligation must resolve every citation, even for registered coverage.
+			c.Obligation = &v
 			if err := verifyVerificationCitations(c, nil); err != nil {
 				return out, err
 			}
@@ -481,13 +482,6 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 				if c.Coverage == nil {
 					return out, ErrVerificationInvalid
 				}
-				snapshot, err := VerificationSnapshotFromRows(rows, c.ContextID)
-				if err != nil {
-					return out, err
-				}
-				if err := ValidateVerificationCoverage(*c.Coverage, snapshot); err != nil {
-					return out, err
-				}
 				data, stats, err := clean(c.Coverage)
 				if err != nil {
 					return out, err
@@ -497,6 +491,16 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 					return out, ErrVerificationInvalid
 				}
 				c.Coverage = &coverage
+				if err := verifyVerificationCitations(c, vc.Coverage); err != nil {
+					return out, err
+				}
+				snapshot, err := VerificationSnapshotFromRows(rows, c.ContextID)
+				if err != nil {
+					return out, err
+				}
+				if err := ValidateVerificationCoverage(coverage, snapshot); err != nil {
+					return out, err
+				}
 				if vc.Coverage == nil || !verificationEqual(*vc.Coverage, coverage) {
 					vc.Coverage = &coverage
 					r.Body = verificationJSON(vc)

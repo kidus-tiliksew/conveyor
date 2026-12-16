@@ -11,6 +11,7 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/docsection"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
@@ -183,6 +184,11 @@ type preUpgradeDesignCitationFixture struct {
 
 func newPreUpgradeDesignCitationFixture(t *testing.T, taskID string, withPersistedAttempt bool) preUpgradeDesignCitationFixture {
 	t.Helper()
+	return designCitationFixture(t, taskID, withPersistedAttempt, "unique-body-phrase")
+}
+
+func designCitationFixture(t *testing.T, taskID string, withPersistedAttempt bool, section string) preUpgradeDesignCitationFixture {
+	t.Helper()
 	backend := NewVolatileBackend().(*volatileMemory)
 	now := time.Now().UTC()
 	head := strings.Repeat("a", 40)
@@ -243,7 +249,7 @@ func newPreUpgradeDesignCitationFixture(t *testing.T, taskID string, withPersist
 			Designs: []core.GovernanceDesignContext{{
 				ID:      "component-citation",
 				Version: 8,
-				Content: "## Cutover\nThe body phrase unique-body-phrase is not a heading.\n",
+				Content: "## " + syntheticHeadingToken + "\nThe body phrase unique-body-phrase is not a heading.\n",
 			}},
 		},
 	}
@@ -300,7 +306,7 @@ func newPreUpgradeDesignCitationFixture(t *testing.T, taskID string, withPersist
 		t.Fatalf("VerificationRecordSelection: %v", err)
 	}
 
-	invalidRef := VerificationCoverageReference{DocumentID: "component-citation", Version: 8, SectionID: "unique-body-phrase"}
+	invalidRef := VerificationCoverageReference{DocumentID: "component-citation", Version: 8, SectionID: section}
 	invalidCitation := VerificationCitation(invalidRef)
 	obligation := VerificationObligation{
 		ID:          "ordinary",
@@ -398,106 +404,11 @@ func assertCitationUnresolvedRefusal(t *testing.T, err error) {
 }
 
 func TestPreUpgradeInvalidDesignReferenceCompatibility(t *testing.T) {
-	t.Run("identical start retry, later start, and seal succeed", func(t *testing.T) {
-		f := newPreUpgradeDesignCitationFixture(t, "task-preupgrade-ok", true)
-
-		retryReceipt, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
-			Kind:      VerificationStartAttempt,
-			Access:    f.access,
-			ContextID: f.contextID,
-			Key:       "start-1",
-			Coverage:  &f.coverage,
-			Attempt:   &VerificationAttempt{Subject: f.subject, SafeInputs: map[string]json.RawMessage{}, EffectiveActions: []core.VerificationPermission{}},
+	for _, section := range []string{"unique-body-phrase", syntheticHeadingToken, "s0"} {
+		t.Run("retry later start and seal with "+section, func(t *testing.T) {
+			checkCitationLifecycle(t, section)
 		})
-		if err != nil {
-			t.Fatalf("identical start retry failed: %v", err)
-		}
-		if retryReceipt.ID != f.persistedRunID {
-			t.Fatalf("retry receipt ID=%q, want %q", retryReceipt.ID, f.persistedRunID)
-		}
-
-		laterReceipt, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
-			Kind:      VerificationStartAttempt,
-			Access:    f.access,
-			ContextID: f.contextID,
-			Key:       "start-2",
-			Coverage:  &f.coverage,
-			Attempt:   &VerificationAttempt{Subject: f.subject, SafeInputs: map[string]json.RawMessage{}, EffectiveActions: []core.VerificationPermission{}},
-		})
-		if err != nil {
-			t.Fatalf("later start failed: %v", err)
-		}
-		if laterReceipt.ID == "" || laterReceipt.ID == f.persistedRunID {
-			t.Fatalf("later start receipt ID=%q, want new ID distinct from %q", laterReceipt.ID, f.persistedRunID)
-		}
-
-		exit := 0
-		no := false
-		at := time.Now().UTC().Format(time.RFC3339Nano)
-		head := strings.Repeat("a", 40)
-		report := core.VerificationEvidence{
-			SchemaVersion:      1,
-			ID:                 "report-start-2",
-			SubmissionKey:      "report-start-2",
-			Type:               "execution_report",
-			CapturedAt:         at,
-			ReceivedAt:         at,
-			SubmittedBy:        UserActorID("worker"),
-			CapturedBy:         core.VerificationCaptureActor{Identity: "fixture-tool", Kind: "tool", Version: "1", Attribution: "self_reported"},
-			WorkspaceID:        "demo",
-			TaskID:             "task-preupgrade-ok",
-			WorkOrderID:        f.access.WorkOrderID,
-			WorkOrderAttemptID: f.access.WorkOrderAttemptID,
-			ContextID:          f.contextID,
-			RunID:              laterReceipt.ID,
-			Subject:            f.subject,
-			Revisions:          []core.VerificationRevision{{Repository: "conveyor", RemoteIdentity: "https://example.test/conveyor", SHA: head}},
-			GoverningPins:      []core.VerificationPin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}, {Kind: "system_design", DocumentID: "component-citation", Version: 8}},
-			SafeInputs:         map[string]json.RawMessage{},
-			Environment:        core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"},
-			Payload:            core.JSONPayload(core.ExecutionReportPayload{Argv: []string{"true"}, Tool: "true", ToolVersion: "1", Runtime: "fixture", StartedAt: at, EndedAt: at, ExitCode: &exit, TimedOut: &no, Cancelled: &no, StdoutSHA256: strings.Repeat("a", 64), StderrSHA256: strings.Repeat("b", 64), StdoutTruncated: &no, StderrTruncated: &no}),
-		}
-		reportBytes, err := json.Marshal(report)
-		if err != nil {
-			t.Fatalf("marshal report: %v", err)
-		}
-		if _, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
-			Kind:      VerificationWriteEvidence,
-			Access:    f.access,
-			ContextID: f.contextID,
-			RunID:     laterReceipt.ID,
-			Key:       report.SubmissionKey,
-			Evidence:  []json.RawMessage{reportBytes},
-		}); err != nil {
-			t.Fatalf("write execution report for later start failed: %v", err)
-		}
-
-		if _, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
-			Kind:      VerificationTerminateAttempt,
-			Access:    f.access,
-			ContextID: f.contextID,
-			RunID:     laterReceipt.ID,
-			Attempt:   &VerificationAttempt{State: "succeeded", ExitCode: &exit},
-		}); err != nil {
-			t.Fatalf("terminate later start failed: %v", err)
-		}
-
-		sealReceipt, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
-			Kind:      VerificationSeal,
-			Access:    f.access,
-			ContextID: f.contextID,
-			Submission: &VerificationSubmission{
-				Outcome:  "succeeded",
-				Coverage: f.coverage,
-			},
-		})
-		if err != nil {
-			t.Fatalf("seal failed: %v", err)
-		}
-		if sealReceipt.State != "succeeded" {
-			t.Fatalf("seal receipt state=%q, want succeeded", sealReceipt.State)
-		}
-	})
+	}
 
 	t.Run("reject new invalid tuple in open context and seal without attempts", func(t *testing.T) {
 		f := newPreUpgradeDesignCitationFixture(t, "task-preupgrade-new-invalid", true)
@@ -569,4 +480,149 @@ func TestPreUpgradeInvalidDesignReferenceCompatibility(t *testing.T) {
 		})
 		assertCitationUnresolvedRefusal(t, err)
 	})
+}
+
+const syntheticHeadingToken = "ghp_" + "Conformance0123456789abcdefABCDEF"
+
+func checkCitationLifecycle(t *testing.T, section string) {
+	t.Helper()
+	stored, _ := redact.New(nil).Redact(section)
+	f := designCitationFixture(t, "task-preupgrade-ok", section != "s0", stored)
+	f.coverage.Sources[1].Source.SectionID = section
+	if section == "s0" {
+		registered, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
+			Kind: VerificationRegisterObligation, Access: f.access, ContextID: f.contextID, Obligation: &f.obligation,
+		})
+		if err != nil || registered.Digest != f.subject.ContractDigest {
+			t.Fatalf("register outline citation: %+v, %v", registered, err)
+		}
+		first, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
+			Kind: VerificationStartAttempt, Access: f.access, ContextID: f.contextID, Key: "start-1", Coverage: &f.coverage,
+			Attempt: &VerificationAttempt{Subject: f.subject, SafeInputs: map[string]json.RawMessage{}, EffectiveActions: []core.VerificationPermission{}},
+		})
+		if err != nil {
+			t.Fatalf("start with outline citation: %v", err)
+		}
+		f.persistedRunID = first.ID
+		f.finishRun(t, first.ID, "report-start-1")
+	}
+
+	retryReceipt, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
+		Kind:      VerificationStartAttempt,
+		Access:    f.access,
+		ContextID: f.contextID,
+		Key:       "start-1",
+		Coverage:  &f.coverage,
+		Attempt:   &VerificationAttempt{Subject: f.subject, SafeInputs: map[string]json.RawMessage{}, EffectiveActions: []core.VerificationPermission{}},
+	})
+	if err != nil {
+		t.Fatalf("identical start retry failed: %v", err)
+	}
+	if retryReceipt.ID != f.persistedRunID {
+		t.Fatalf("retry receipt ID=%q, want %q", retryReceipt.ID, f.persistedRunID)
+	}
+
+	laterReceipt, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
+		Kind:      VerificationStartAttempt,
+		Access:    f.access,
+		ContextID: f.contextID,
+		Key:       "start-2",
+		Coverage:  &f.coverage,
+		Attempt:   &VerificationAttempt{Subject: f.subject, SafeInputs: map[string]json.RawMessage{}, EffectiveActions: []core.VerificationPermission{}},
+	})
+	if err != nil {
+		t.Fatalf("later start failed: %v", err)
+	}
+	if laterReceipt.ID == "" || laterReceipt.ID == f.persistedRunID {
+		t.Fatalf("later start receipt ID=%q, want new ID distinct from %q", laterReceipt.ID, f.persistedRunID)
+	}
+
+	f.finishRun(t, laterReceipt.ID, "report-start-2")
+
+	sealReceipt, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
+		Kind:      VerificationSeal,
+		Access:    f.access,
+		ContextID: f.contextID,
+		Submission: &VerificationSubmission{
+			Outcome:  "succeeded",
+			Coverage: f.coverage,
+		},
+	})
+	if err != nil {
+		t.Fatalf("seal failed: %v", err)
+	}
+	if sealReceipt.State != "succeeded" {
+		t.Fatalf("seal receipt state=%q, want succeeded", sealReceipt.State)
+	}
+}
+
+func (f preUpgradeDesignCitationFixture) finishRun(t *testing.T, runID, reportID string) {
+	t.Helper()
+	exit := 0
+	no := false
+	at := time.Now().UTC().Format(time.RFC3339Nano)
+	head := strings.Repeat("a", 40)
+	report := core.VerificationEvidence{
+		SchemaVersion:      1,
+		ID:                 reportID,
+		SubmissionKey:      reportID,
+		Type:               "execution_report",
+		CapturedAt:         at,
+		ReceivedAt:         at,
+		SubmittedBy:        UserActorID("worker"),
+		CapturedBy:         core.VerificationCaptureActor{Identity: "fixture-tool", Kind: "tool", Version: "1", Attribution: "self_reported"},
+		WorkspaceID:        "demo",
+		TaskID:             f.access.TaskID,
+		WorkOrderID:        f.access.WorkOrderID,
+		WorkOrderAttemptID: f.access.WorkOrderAttemptID,
+		ContextID:          f.contextID,
+		RunID:              runID,
+		Subject:            f.subject,
+		Revisions:          []core.VerificationRevision{{Repository: "conveyor", RemoteIdentity: "https://example.test/conveyor", SHA: head}},
+		GoverningPins:      []core.VerificationPin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}, {Kind: "system_design", DocumentID: "component-citation", Version: 8}},
+		SafeInputs:         map[string]json.RawMessage{},
+		Environment:        core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"},
+		Payload:            core.JSONPayload(core.ExecutionReportPayload{Argv: []string{"true"}, Tool: "true", ToolVersion: "1", Runtime: "fixture", StartedAt: at, EndedAt: at, ExitCode: &exit, TimedOut: &no, Cancelled: &no, StdoutSHA256: strings.Repeat("a", 64), StderrSHA256: strings.Repeat("b", 64), StdoutTruncated: &no, StderrTruncated: &no}),
+	}
+	reportBytes, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	if _, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
+		Kind:      VerificationWriteEvidence,
+		Access:    f.access,
+		ContextID: f.contextID,
+		RunID:     runID,
+		Key:       report.SubmissionKey,
+		Evidence:  []json.RawMessage{reportBytes},
+	}); err != nil {
+		t.Fatalf("write execution report for later start failed: %v", err)
+	}
+
+	if _, err := f.backend.ApplyVerification(f.ctx, VerificationCommand{
+		Kind:      VerificationTerminateAttempt,
+		Access:    f.access,
+		ContextID: f.contextID,
+		RunID:     runID,
+		Attempt:   &VerificationAttempt{State: "succeeded", ExitCode: &exit},
+	}); err != nil {
+		t.Fatalf("terminate later start failed: %v", err)
+	}
+}
+
+func TestRedactedHeadingRefusedBeforeRegistration(t *testing.T) {
+	f := designCitationFixture(t, "task-raw-heading", false, syntheticHeadingToken)
+	before := len(f.backend.verificationRows)
+	for _, cmd := range []VerificationCommand{
+		{Kind: VerificationRegisterObligation, Obligation: &f.obligation},
+		{Kind: VerificationStartAttempt, Key: "start-1", Coverage: &f.coverage, Attempt: &VerificationAttempt{Subject: f.subject}},
+		{Kind: VerificationSeal, Submission: &VerificationSubmission{Outcome: "succeeded", Coverage: f.coverage}},
+	} {
+		cmd.Access, cmd.ContextID = f.access, f.contextID
+		_, err := f.backend.ApplyVerification(f.ctx, cmd)
+		assertCitationUnresolvedRefusal(t, err)
+		if len(f.backend.verificationRows) != before {
+			t.Fatalf("%s wrote rows after refusing the heading", cmd.Kind)
+		}
+	}
 }
