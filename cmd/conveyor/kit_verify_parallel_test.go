@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -245,16 +246,22 @@ func TestKitParallelAdmissionRefusal(t *testing.T) {
 }
 
 // TestKitParallelFailureStopsNewStarts: a failed exercise starts no further
-// subject, a sibling already running reports its own outcome, and the error
-// names the failed exercise.
+// subject (queued or later isolated), each unstarted subject prints its
+// not-started line once with no attempt, a sibling already running reports its
+// own outcome, and the error names the failed exercise.
 func TestKitParallelFailureStopsNewStarts(t *testing.T) {
+	isolated := func(e verification.Exercise) verification.Exercise {
+		e.RunIsolated = true
+		return e
+	}
 	marker := filepath.Join(t.TempDir(), "slow-running")
 	f, subjects := newKitParallelFixture(t,
 		kitShellExercise("fail", fmt.Sprintf("i=0; while [ ! -e %s ] && [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05; done; exit 1", marker)),
 		kitShellExercise("slow", fmt.Sprintf("touch %s; sleep 1", marker)),
-		kitShellExercise("queued1", "exit 0"), kitShellExercise("queued2", "exit 0"))
+		kitShellExercise("queued1", "exit 0"), kitShellExercise("queued2", "exit 0"),
+		isolated(kitShellExercise("iso1", "exit 0")), isolated(kitShellExercise("iso2", "exit 0")))
 	_, _, err := f.v.runSubjects(t.Context(), 2, subjects, t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "exercise fail: failed") || strings.Contains(err.Error(), "slow") {
+	if err == nil || !strings.Contains(err.Error(), "exercise fail: failed") || strings.Contains(err.Error(), "slow") || errors.Is(err, errKitNotStarted) {
 		t.Fatalf("err = %v", err)
 	}
 	started := f.startedSubjects()
@@ -264,6 +271,12 @@ func TestKitParallelFailureStopsNewStarts(t *testing.T) {
 	}
 	if !slices.Contains(f.eventLog(), "outcome:slow") || !strings.Contains(f.output.String(), "slow: succeeded") {
 		t.Fatalf("running sibling did not report its own outcome: %v\n%s", f.eventLog(), f.output.String())
+	}
+	for _, id := range []string{"queued1", "queued2", "iso1", "iso2"} {
+		line := id + ": not started after an earlier failure"
+		if got := strings.Count(f.output.String(), line); got != 1 {
+			t.Fatalf("count(%q) = %d, want 1:\n%s", line, got, f.output.String())
+		}
 	}
 }
 
@@ -380,6 +393,39 @@ func TestKitParallelClaimLossStopsEverySibling(t *testing.T) {
 		if name == "report_verification_outcome" || name == "submit_verification_evidence" || name == "start_verification_attempt" {
 			t.Fatalf("%s sent after the loss: %v", name, after)
 		}
+	}
+}
+
+func TestKitParallelClaimLossCancelsProgress(t *testing.T) {
+	refused := kitShellExercise("refused", "exit 0")
+	refused.Prerequisites = []verification.Prerequisite{{ID: "api", Kind: "credential", EnvironmentBinding: "api"}}
+	f, subjects := newKitParallelFixture(t, refused, kitShellExercise("sibling", "exit 0"))
+	inFlight := make(chan struct{})
+	var reports atomic.Int32
+	f.onProgressArrival = func(ctx context.Context) {
+		if reports.Add(1) != 1 {
+			return
+		}
+		close(inFlight)
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+			t.Error("progress request was not canceled")
+		}
+	}
+	var lostAt time.Time
+	f.v.beforeOutcome = func() {
+		select {
+		case <-inFlight:
+		case <-time.After(10 * time.Second):
+			t.Error("no progress report before claim loss")
+		}
+		lostAt = time.Now()
+		f.v.markLost()
+	}
+	_, _, err := f.v.runSubjects(t.Context(), 2, subjects, t.TempDir())
+	if err == nil || lostAt.IsZero() || time.Since(lostAt) > kitTeardownTimeout || reports.Load() != 1 {
+		t.Fatalf("claim loss at %v, returned at %v, progress reports %d, error %v", lostAt, time.Now(), reports.Load(), err)
 	}
 }
 
