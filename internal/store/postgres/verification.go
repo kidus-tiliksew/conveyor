@@ -122,6 +122,10 @@ func (s *Store) applyVerification(ctx context.Context, lease taskops.TaskLease, 
 	}
 	var result store.VerificationReceipt
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// A waiter must take a fresh snapshot after the workspace lock is granted.
+		if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+			return err
+		}
 		order, err := s.verificationScopeTx(ctx, tx, c.Access, c.Kind != store.VerificationSeal, c.Kind == store.VerificationReconcileClaimLoss)
 		if err != nil && c.Kind == store.VerificationSeal && order.ID != "" {
 			// component-verification-service: only the exact retained checkpoint claim may replay.
