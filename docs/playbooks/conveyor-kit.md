@@ -71,6 +71,7 @@ readable `version` alone does not identify the bytes or replace the source SHA.
 | `required_assertions` | Explicit list with unique IDs, including `[]` when none are required. Schema 2 entries are `{id, description}` with a description of 1 to 500 characters; schema 1 entries are bare ID strings. |
 | `retry_policy` | `safe_to_replay`, `reconciliation_required`, or `operator_action_required`. An exercise that declares a bound container cannot use `safe_to_replay`. |
 | `safety_basis` | Required nonempty explanation for `safe_to_replay`. |
+| `run_isolated` | Optional boolean, default `false`. Set `true` when the exercise must not overlap any other exercise, for example because it binds a fixed port or resets shared state. Under `kit verify --parallel N` the runner starts isolated exercises only after every other subject has reported, one at a time in selection order. Omit it otherwise: `false` is not written, so existing contracts keep their digests. |
 | `operations` | Explicit list of every external mutation, or `[]` for none. |
 | `evidence_outputs` | `{type, schema_version: 1, minimum_items}` entries; manifest minima are nonnegative. |
 | `supports` | `{document_id, version, acceptance_criterion_id}` references to ACs in declared requirement pins. |

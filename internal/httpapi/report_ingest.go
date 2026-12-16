@@ -99,18 +99,25 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "too many reports", http.StatusTooManyRequests)
 		return
 	}
-	accepted := false
-	defer func() { limiter.settle(key, accepted) }()
-	// A failed write recorded nothing, and the deferred settle releases the
-	// reservation and opens no window, so an immediate resend is admitted
-	// (component-feedback-reports, Refusals; component-persistence invariant
-	// 8).
-	created, err := backend.RecordFeedbackReports(r.Context(), batch)
+	created, err := func() ([]string, error) {
+		accepted := false
+		defer func() { limiter.settle(key, accepted) }()
+		// A failed write recorded nothing, and the deferred settle releases the
+		// reservation and opens no window, so an immediate resend is admitted
+		// (component-feedback-reports, Refusals; component-persistence invariant
+		// 8). Settling here ends the reservation once the write commits, before
+		// the handler writes the answer or starts later work
+		// (component-production-feedback v9 invariant 27).
+		created, err := backend.RecordFeedbackReports(r.Context(), batch)
+		if err == nil {
+			accepted = true
+		}
+		return created, err
+	}()
 	if err != nil {
 		writeFeedbackReportError(w, r, err)
 		return
 	}
-	accepted = true
 	// The answer states the arrival at the stored precision, as the signal
 	// route does. The store decided on the exact arrival.
 	writeJSON(w, http.StatusAccepted, map[string]time.Time{"accepted_at": store.EnvironmentTime(batch.ArrivedAt)})
@@ -128,14 +135,13 @@ func (s *Server) receiveFeedbackReports(w http.ResponseWriter, r *http.Request) 
 	// feedback category; an updated or reopened report does not
 	// (component-operator-notifications, Category mapping; invariants 13 and
 	// 14). An environment key is no person, so no recipient is suppressed.
-	// The hook reads the created reports once, after the commit, and names
-	// each one with its stored, redacted summary, never with the request's
-	// text (component-operator-notifications v6 invariant 20;
-	// component-feedback-reports invariant 5). With mail disabled it reads
-	// nothing (invariant 11).
-	if s.Notifier.Enabled() && len(created) > 0 {
-		s.Notifier.NotifyFeedbackReports(context.WithoutCancel(r.Context()), backend, scope.key.Workspace, scope.key.EnvironmentID, created)
-	}
+	// The hook runs off the request on bounded slots, reads the created
+	// reports once after the commit, and names each one with its stored,
+	// redacted summary, never with the request's text
+	// (component-operator-notifications v6 invariant 20;
+	// component-feedback-reports invariant 5). With mail disabled no job
+	// starts and nothing is read (invariant 11).
+	s.dispatchFeedbackReportNotifications(backend, scope.key.Workspace, scope.key.EnvironmentID, created)
 }
 
 // checkFeedbackReportsBeforeReservation runs every check that can refuse a

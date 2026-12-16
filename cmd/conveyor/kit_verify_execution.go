@@ -472,6 +472,9 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		if checkErr := v.liveForced(ctx); checkErr != nil {
 			return fmt.Errorf("exercise executable could not start; outcome not reported: %w", checkErr)
 		}
+		if checkErr := v.outcomeLive(); checkErr != nil {
+			return fmt.Errorf("exercise executable could not start; outcome not reported: %w", checkErr)
+		}
 		_ = v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: vc.ID, RunID: runID, State: "blocked", Explanation: "exercise executable could not start"}, nil)
 		return fmt.Errorf("exercise executable could not start")
 	}
@@ -657,6 +660,9 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			}
 		}
 	}
+	if err = v.outcomeLive(); err != nil {
+		return fmt.Errorf("exercise %s: outcome not reported: %w", e.ID, err)
+	}
 	if err = v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: vc.ID, RunID: runID, State: state, Explanation: explanation, ExitCode: &exit}, nil); err != nil {
 		return err
 	}
@@ -700,6 +706,9 @@ func (v *kitVerifier) reportPrelaunchBlocked(ctx context.Context, dir, runID, di
 	}
 	if err := os.WriteFile(filepath.Join(dir, "prelaunch.json"), core.JSONPayload(map[string]string{"diagnostic": diagnostic}), 0600); err != nil {
 		return false, withResult("retain diagnostic", err)
+	}
+	if err := v.outcomeLive(); err != nil {
+		return false, withResult("outcome not reported", err)
 	}
 	if err := v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: v.snapshot.Contexts[0].ID, RunID: runID, State: "blocked", Explanation: diagnostic}, nil); err != nil {
 		return false, withResult("outcome reporting failed", err)

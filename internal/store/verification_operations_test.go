@@ -25,9 +25,11 @@ func TestUnresolvedOperationDigestRefusal(t *testing.T) {
 		name      string
 		oldDigest string
 		want      error
+		code      string
+		field     string
 	}{
-		{name: "same digest", oldDigest: digest, want: ErrVerificationState},
-		{name: "changed digest", oldDigest: strings.Repeat("a", 64), want: ErrVerificationConflict},
+		{name: "same digest", oldDigest: digest, want: ErrVerificationState, code: VerificationCodeOperationUnresolved, field: "step_id"},
+		{name: "changed digest", oldDigest: strings.Repeat("a", 64), want: ErrVerificationConflict, code: VerificationCodeOperationUnresolved, field: "step_id"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -46,7 +48,7 @@ func TestUnresolvedOperationDigestRefusal(t *testing.T) {
 			var mutation VerificationMutation
 			err := verificationOperationMutation(context.Background(), nil, command, rows, "claim:worker", time.Now(), redact.New(nil), &mutation)
 			var refusal *VerificationRefusal
-			if !errors.Is(err, tc.want) || !errors.As(err, &refusal) || refusal.Code != VerificationCodeOperationUnresolved || refusal.Field != "step_id" || refusal.Rule == "" || refusal.Remedy == "" {
+			if !errors.Is(err, tc.want) || !errors.As(err, &refusal) || refusal.Code != tc.code || refusal.Field != tc.field || refusal.Rule == "" || refusal.Remedy == "" {
 				t.Fatalf("refusal = %v; want %v and an unresolved-operation remedy", err, tc.want)
 			}
 			if len(mutation.Rows) != 0 {
@@ -155,5 +157,98 @@ func TestForeignLegacyOperationBlocksScopedTarget(t *testing.T) {
 	var refusal *VerificationRefusal
 	if !errors.Is(err, ErrVerificationState) || !errors.As(err, &refusal) || refusal.Code != VerificationCodeOperationHeldByAnotherTask {
 		t.Fatalf("legacy operation refusal = %v", err)
+	}
+}
+
+func TestOperationReplayAcrossGoverningVersions(t *testing.T) {
+	binding := func(id string, version int) core.VerificationBinding {
+		return core.VerificationBinding{
+			ContextID:     id,
+			Revisions:     []core.VerificationRevision{{Repository: "fixture", SHA: strings.Repeat("a", 40)}},
+			GoverningPins: []core.VerificationPin{{Kind: "requirement", DocumentID: "req-fixture", Version: version}},
+		}
+	}
+	for _, tc := range []struct {
+		name, contextID, digest, state, code, field string
+		version                                     int
+	}{
+		{"unchanged", "prior", "original", "completed", "", "", 2},
+		{"pins", "prior", "original", "completed", "verification_operation_authority_changed", "context_id", 3},
+		{"inputs", "prior", "changed", "completed", "verification_operation_inputs_changed", "input_digest", 2},
+		{"both", "prior", "changed", "completed", "verification_operation_authority_and_inputs_changed", "context_id", 3},
+		{"missing", "", "changed", "completed", "verification_operation_binding_missing", "context_id", 3},
+		{"uncertain", "prior", "original", "outcome_unknown", "verification_operation_outcome_unresolved", "key", 2},
+		{"uncertain drift", "prior", "original", "unknown", "verification_operation_authority_changed", "context_id", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old := VerificationOperation{Original: binding(tc.contextID, 2), InputDigest: "original"}
+			next := VerificationOperation{Original: binding("current", tc.version), InputDigest: tc.digest}
+			err := checkOperationReplay(old, next, tc.state, false)
+			if tc.code == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var refusal *VerificationRefusal
+			if !errors.As(err, &refusal) || refusal.Code != tc.code || refusal.Field != tc.field || refusal.HTTPStatus() != 409 {
+				t.Fatalf("got %v, want conflict %s at %s", err, tc.code, tc.field)
+			}
+			if tc.state != "completed" && !strings.Contains(strings.ToLower(refusal.Remedy), "reconcile") {
+				t.Fatalf("missing reconciliation guidance: %v", err)
+			}
+		})
+	}
+}
+
+// The lifecycle normally blocks unresolved attempts before prepare. Synthetic
+// rows exercise the defensive ordering without relaxing that admission rule.
+func TestPrepareSameKeyRefusalPrecedence(t *testing.T) {
+	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "fixture", ContractDigest: "digest"}
+	inputs := map[string]json.RawMessage{}
+	digest := verificationHash(verificationJSON(inputs))
+	for _, tc := range []struct {
+		name, code, field, state string
+		change                   func(*VerificationOperation)
+	}{
+		{"identity before policy and inputs", VerificationCodeOperationIdentityMismatch, "key", "completed", func(o *VerificationOperation) { o.StepID = "other"; o.RetryPolicy = "other"; o.InputDigest = "changed" }},
+		{"policy before missing binding and inputs", VerificationCodeOperationPolicyMismatch, "key", "completed", func(o *VerificationOperation) {
+			o.RetryPolicy = "other"
+			o.Original.ContextID = ""
+			o.InputDigest = "changed"
+		}},
+		{"missing binding before changed inputs", VerificationCodeOperationBindingMissing, "context_id", "completed", func(o *VerificationOperation) { o.Original.ContextID = ""; o.InputDigest = "changed" }},
+		{"authority and inputs before unresolved", VerificationCodeOperationAuthorityAndInputsChanged, "context_id", "outcome_unknown", func(o *VerificationOperation) { o.Original.BaselineSHA = "different"; o.InputDigest = "changed" }},
+		{"authority before unresolved", VerificationCodeOperationAuthorityChanged, "context_id", "outcome_unknown", func(o *VerificationOperation) { o.Original.BaselineSHA = "different" }},
+		{"inputs before unresolved", VerificationCodeOperationInputsChanged, "input_digest", "outcome_unknown", func(o *VerificationOperation) { o.InputDigest = "changed" }},
+		{"unresolved blocks successor", VerificationCodeOperationOutcomeUnresolved, "key", "outcome_unknown", func(*VerificationOperation) {}},
+		{"registered blocks successor", VerificationCodeOperationOutcomeUnresolved, "key", "registered", func(*VerificationOperation) {}},
+		{"dispatching blocks successor", VerificationCodeOperationOutcomeUnresolved, "key", "dispatching", func(*VerificationOperation) {}},
+		{"unknown blocks successor", VerificationCodeOperationOutcomeUnresolved, "key", "unknown", func(*VerificationOperation) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vc := VerificationContext{ID: "context", TaskID: "task", WorkOrderID: "verify", WorkOrderAttemptID: "claim"}
+			contract := verification.Exercise{RetryPolicy: "reconciliation_required", Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}}}
+			obligation := VerificationObligation{ID: "fixture", ContextID: vc.ID, Digest: subject.ContractDigest, Contract: contract}
+			attempt := VerificationAttempt{ID: "run", ContextID: vc.ID, WorkOrderAttemptID: "claim", Subject: subject, SafeInputs: inputs, State: "running"}
+			old := VerificationOperation{ID: "old", ContextID: vc.ID, RunID: "old-run", Key: "key", SubjectKey: verificationSubjectKey(subject), StepID: "step", Target: "fixture", InputDigest: digest, RetryPolicy: contract.RetryPolicy, Original: core.VerificationBinding{ContextID: "old-context"}}
+			tc.change(&old)
+			rows := []VerificationRow{
+				verificationRow("verification_contexts", vc.ID, "task", vc.ID, "", "", "open", vc),
+				verificationRow("verification_obligations", vc.ID+":fixture", "task", vc.ID, "", "", "", obligation),
+				verificationRow("verification_attempts", attempt.ID, "task", vc.ID, attempt.ID, "", "running", attempt),
+				verificationRow("verification_operations", old.ID, "task", vc.ID, old.RunID, old.Key, tc.state, old),
+			}
+			command := VerificationCommand{Kind: VerificationPrepareOperation, ContextID: vc.ID, RunID: attempt.ID, Key: old.Key, Access: VerificationAccess{TaskID: "task", WorkOrderID: "verify", WorkOrderAttemptID: "claim"}, Operation: &VerificationOperation{StepID: "step", Target: "fixture", InputDigest: digest}}
+			var mutation VerificationMutation
+			err := verificationOperationMutation(context.Background(), nil, command, rows, "claim:worker", time.Now(), redact.New(nil), &mutation)
+			var refusal *VerificationRefusal
+			if !errors.As(err, &refusal) || refusal.Code != tc.code || refusal.Field != tc.field || !errors.Is(err, ErrVerificationConflict) && !errors.Is(err, ErrVerificationState) {
+				t.Fatalf("prepare = %v, want %s at %s", err, tc.code, tc.field)
+			}
+			if len(mutation.Rows) != 0 || mutation.Receipt.DispatchAuthorized {
+				t.Fatalf("refusal staged a successor or dispatch: %+v", mutation)
+			}
+		})
 	}
 }

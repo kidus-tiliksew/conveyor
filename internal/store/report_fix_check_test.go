@@ -358,34 +358,43 @@ func TestFeedbackFixCheckContendedClaimAndSave(t *testing.T) {
 	m.events["fix-1"] = []core.Event{{ID: 1, TaskID: "fix-1", Kind: "merge.confirmed", At: fixCheckBase, Payload: core.JSONPayload(map[string]any{"merge_commit_sha": merge})}}
 	m.mu.Unlock()
 	const held = 200 * time.Millisecond
-	contended := func(call func()) {
+	contended := func(call func()) time.Time {
 		t.Helper()
+		started := make(chan time.Time, 1)
+		m.feedbackFixWaitStart = func() time.Time {
+			at := time.Now()
+			started <- at
+			return at
+		}
 		m.mu.Lock()
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
 			call()
 		}()
+		waited := <-started
 		time.Sleep(held)
+		least := fixCheckBase.Add(time.Since(waited))
 		m.mu.Unlock()
 		<-done
+		return least
 	}
 	now := fixCheckBase
 	var claimed FeedbackReport
 	var ok bool
 	var claimErr error
-	contended(func() {
+	claimLeast := contended(func() {
 		claimed, ok, claimErr = m.ClaimFeedbackFixCheck(ctx, FeedbackFixCheckClaim{ReportID: report.ID, FixTaskID: "fix-1", MergeCommit: merge, Now: now})
 	})
 	if claimErr != nil || !ok || claimed.FixCheckNextAttemptAt == nil {
 		t.Fatalf("contended claim=%+v ok=%v err=%v", claimed.FixCheckNextAttemptAt, ok, claimErr)
 	}
-	if least := now.Add(time.Minute + held); claimed.FixCheckNextAttemptAt.Before(least) {
+	if least := claimLeast.Add(time.Minute); claimed.FixCheckNextAttemptAt.Before(least) {
 		t.Fatalf("next attempt %v is earlier than a minute after the end of the wait (%v): the claim read its time before the lock", claimed.FixCheckNextAttemptAt, least)
 	}
 	var applied bool
 	var saveErr error
-	contended(func() {
+	saveLeast := contended(func() {
 		applied, saveErr = m.SaveFeedbackFixCheck(ctx, FeedbackFixCheckSave{ReportID: report.ID, Latest: latest, FixTaskID: "fix-1", MergeCommit: merge, Reason: "forge_status", At: now})
 	})
 	if saveErr != nil || !applied {
@@ -394,7 +403,7 @@ func TestFeedbackFixCheckContendedClaimAndSave(t *testing.T) {
 	m.mu.RLock()
 	stored := cloneFeedbackReport(m.feedbackReportState.reports[scope][report.Key])
 	m.mu.RUnlock()
-	if stored.FixCheck == nil || len(stored.FixCheck.Entries) != 1 || stored.FixCheck.Entries[0].At.Before(EnvironmentTime(now.Add(held))) {
-		t.Fatalf("saved entry=%+v, want a time no earlier than the end of the wait %v", stored.FixCheck, now.Add(held))
+	if stored.FixCheck == nil || len(stored.FixCheck.Entries) != 1 || stored.FixCheck.Entries[0].At.Before(EnvironmentTime(saveLeast)) {
+		t.Fatalf("saved entry=%+v, want a time no earlier than the end of the wait %v", stored.FixCheck, saveLeast)
 	}
 }

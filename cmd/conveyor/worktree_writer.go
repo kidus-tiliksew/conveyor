@@ -25,6 +25,15 @@ func worktreeWriterPath(ctx context.Context, root, branch, repo, repoURL string)
 	if err := localgit.VerifyRepositoryIdentity(ctx, root, repo, repoURL); err != nil {
 		return "", err
 	}
+	primary, err := primaryWorktreeRoot(ctx, root)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Clean(primary) != filepath.Clean(root) {
+		if err := localgit.VerifyRepositoryIdentity(ctx, primary, repo, repoURL); err != nil {
+			return "", err
+		}
+	}
 	common, err := gitOutput(ctx, root, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", err

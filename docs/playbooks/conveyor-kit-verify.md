@@ -223,9 +223,11 @@ A `covered` mapping has one or more exact subjects copied from the server
 context. A `not_applicable` mapping has `subjects: []` and an explanation.
 `sources`, `obligation_ids` and each mapping's `subjects` are required lists:
 send `[]`, never `null` or an omitted field. Every source resolves like an
-obligation citation, so a governing pin's source names a `section_id`: a
-statement or acceptance criterion ID of the served requirement version, or a
-section heading of the served design version. When the task has an approved
+obligation citation. A governing pin source names a `section_id`. Use a
+statement or acceptance criterion ID of the served requirement version. For a
+design, copy `section_id` from the outline of the served version. A full
+heading of that version also resolves. Do not copy a truncated heading. Do
+not use a phrase from the body. When the task has an approved
 plan, include an `approved_plan` source at its version.
 Every selected kit subject and registered ordinary subject must be covered;
 every governing pin needs a source mapping. Map the approved plan's done
@@ -511,6 +513,20 @@ The claim still bounds every call: renewals and context reads end at the
 lease or the execution deadline, whichever comes first. When the runner itself
 is interrupted, its remaining outcome report gets a short 5 s bound so child
 teardown never waits on the server (`component-verification-runner`).
+
+By default the runner runs one subject at a time. Pass `--parallel N`, from
+1 to 8, to run up to N kit exercises and ordinary obligations at once under the
+same claim; any other value refuses before the runner calls the server.
+`--ui` runs one exercise at a time, so `--ui` with `--parallel` above 1 refuses.
+Exercises that declare `run_isolated: true` run after every other subject has
+reported, one at a time. Each attempt keeps its own inputs, sensitive values,
+evidence channel and attempt directory, and output lines never interleave.
+The first failed exercise stops new starts: subjects already running report
+their own outcomes, and queued subjects print `not started after an earlier
+failure`. A lost or expired claim, SIGINT or SIGTERM stops every running child
+at once, and no outcome is reported after a claim loss. Use `--parallel` only
+when the selected exercises can share the host without interfering; mark the
+ones that cannot with `run_isolated`.
 
 Without `--context-id`, the CLI prepares the current claim's context. Without
 `--coverage`, it prints that context and exits with a request to register

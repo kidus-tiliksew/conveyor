@@ -502,15 +502,16 @@ func (p *replyLinkPublic) message(w http.ResponseWriter, r *http.Request) {
 		logReplyLink(r.Context(), admission.link.CrateID, admission.link.ID, "message_stored")
 		writeJSON(w, http.StatusAccepted, struct{}{})
 		// The stored message enters the Inbox and notifies the feedback
-		// category by its report ID. A link is no person. The event names
-		// the message with the stored report's redacted summary, never with
-		// the text as it arrived, and never carries the link secret
-		// (component-operator-notifications v6 invariants 13, 14, and 20;
-		// component-feedback-reports invariant 35). The hook reads the
-		// crate's name once, and nothing with mail disabled (invariant 11).
+		// category by its report ID off the request on bounded slots. A link
+		// is no person. The event names the message with the stored report's
+		// redacted summary, never with the text as it arrived, and never
+		// carries the link secret (component-operator-notifications v6
+		// invariants 13, 14, and 20; component-feedback-reports invariant 35).
+		// The hook reads the crate's name once, and with mail disabled no job
+		// starts and nothing is read (invariant 11).
 		if workspace, ok := store.WorkspaceFromContext(r.Context()); ok && p.server.Notifier.Enabled() && report.ID != "" {
 			crates, _ := p.server.Store.(store.CrateStore)
-			p.server.Notifier.NotifyReplyMessage(context.WithoutCancel(r.Context()), crates, workspace, report, admission.link.CrateID)
+			p.server.dispatchReplyMessageNotification(crates, workspace, report, admission.link.CrateID)
 		}
 	case errors.Is(err, store.ErrReplyLinkRevoked), errors.Is(err, store.ErrNotFound):
 		// The link was revoked after the first check (invariants 5 and 10).
