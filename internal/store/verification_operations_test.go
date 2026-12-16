@@ -98,15 +98,15 @@ func (s legacyOperationScope) VerificationOperationByKey(context.Context, string
 	return VerificationRow{}, false, nil
 }
 
-func (s legacyOperationScope) UnresolvedVerificationOperations(context.Context, string, string, string) ([]VerificationRow, error) {
-	return []VerificationRow{s.row}, nil
+func (s legacyOperationScope) UnresolvedVerificationOperations(context.Context, string, string, string) ([]ForeignVerificationOperation, error) {
+	return []ForeignVerificationOperation{{Row: s.row, OwnerState: core.TaskRunning}}, nil
 }
 
 func TestForeignLegacyOperationBlocksScopedTarget(t *testing.T) {
 	old := VerificationOperation{SubjectKey: "ordinary:fixture", StepID: "step", Target: "api", InputDigest: "digest"}
 	row := verificationRow("verification_operations", "legacy", "holder", "context", "run", "old", "registered", old)
 	current := VerificationOperation{SubjectKey: old.SubjectKey, StepID: old.StepID, Target: old.Target, InputDigest: old.InputDigest, TargetResources: []string{"http://127.0.0.1:8002"}}
-	err := verificationForeignOperationConflicts(context.Background(), legacyOperationScope{row}, VerificationCommand{Key: "new", Access: VerificationAccess{TaskID: "other"}}, current)
+	err := verificationForeignOperationConflicts(context.Background(), legacyOperationScope{row}, VerificationCommand{Key: "new", Access: VerificationAccess{TaskID: "other"}}, current, nil)
 	var refusal *VerificationRefusal
 	if !errors.Is(err, ErrVerificationState) || !errors.As(err, &refusal) || refusal.Code != VerificationCodeOperationHeldByAnotherTask {
 		t.Fatalf("legacy operation refusal = %v", err)

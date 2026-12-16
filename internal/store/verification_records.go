@@ -45,6 +45,9 @@ type VerificationMutation struct {
 	// It reaches the write's event by class and never by value, and a replay
 	// that writes nothing records nothing (req-security-boundaries AC-3.1).
 	Redactions core.RedactionStats
+	// PassedOverOperations lists the unresolved operations of merged or closed
+	// tasks this write passed over. They reach the write's event as audit.
+	PassedOverOperations []VerificationPassedOverOperation
 }
 type VerificationRetainedArtifact struct {
 	Artifact core.Artifact
@@ -582,22 +585,32 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 		if eventKind == VerificationFinalizeArtifact {
 			eventKind = VerificationWriteEvidence
 		}
-		out.Event = core.Event{TaskID: c.Access.TaskID, Kind: "verification." + eventKind, ActorID: actor, ActorRole: ActorFromContext(ctx).Role, Payload: verificationEventPayload(out.Receipt, out.Redactions)}
+		out.Event = core.Event{TaskID: c.Access.TaskID, Kind: "verification." + eventKind, ActorID: actor, ActorRole: ActorFromContext(ctx).Role, Payload: verificationEventPayload(out.Receipt, out.Redactions, out.PassedOverOperations)}
 	}
 	return out, nil
 }
 
 // verificationEventPayload is the receipt the event has always carried, plus a
 // redactions field only when this write removed something, in the shape
-// work_order.progress_reported uses (req-security-boundaries AC-3.1).
-func verificationEventPayload(receipt VerificationReceipt, stats core.RedactionStats) []byte {
-	if stats.Total() == 0 {
+// work_order.progress_reported uses (req-security-boundaries AC-3.1), and a
+// passed_over_operations field only when the write passed over a merged or
+// closed task's unresolved operation (component-verification-service).
+func verificationEventPayload(receipt VerificationReceipt, stats core.RedactionStats, passed []VerificationPassedOverOperation) []byte {
+	if stats.Total() == 0 && len(passed) == 0 {
 		return verificationJSON(receipt)
 	}
 	return verificationJSON(struct {
 		VerificationReceipt
-		Redactions core.RedactionStats `json:"redactions"`
-	}{receipt, stats})
+		Redactions           *core.RedactionStats              `json:"redactions,omitempty"`
+		PassedOverOperations []VerificationPassedOverOperation `json:"passed_over_operations,omitempty"`
+	}{receipt, verificationRedactionsField(stats), passed})
+}
+
+func verificationRedactionsField(stats core.RedactionStats) *core.RedactionStats {
+	if stats.Total() == 0 {
+		return nil
+	}
+	return &stats
 }
 
 func verificationSanitizeJSON(r *redact.Redactor, b []byte) ([]byte, core.RedactionStats, error) {

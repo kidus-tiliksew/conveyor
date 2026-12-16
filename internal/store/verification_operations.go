@@ -128,7 +128,7 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 					return verificationRefusal(ErrVerificationConflict, VerificationCodeOperationResourcesChanged, "key", verificationRemedyOperationResources, "Subject %s, step %s, target %s resolves to different resources.", old.SubjectKey, old.StepID, old.Target)
 				}
 				if row.State == "not_applied" {
-					if err := verificationForeignOperationConflicts(ctx, ops, c, old); err != nil {
+					if err := verificationForeignOperationConflicts(ctx, ops, c, old, out); err != nil {
 						return err
 					}
 				}
@@ -162,11 +162,15 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 				}
 			}
 		}
-		if err := verificationForeignOperationConflicts(ctx, ops, c, v); err != nil {
+		if err := verificationForeignOperationConflicts(ctx, ops, c, v, out); err != nil {
 			return err
 		}
 		v.ID, v.CreatedAt = verificationID(), now
-		v.History = []VerificationOperationObservation{{State: "registered", Actor: actor, Source: "operation.prepare", CapturedAt: now, ContextID: c.ContextID, RunID: c.RunID, WorkOrderAttemptID: c.Access.WorkOrderAttemptID}}
+		registered := VerificationOperationObservation{State: "registered", Actor: actor, Source: "operation.prepare", CapturedAt: now, ContextID: c.ContextID, RunID: c.RunID, WorkOrderAttemptID: c.Access.WorkOrderAttemptID}
+		for _, p := range out.PassedOverOperations {
+			registered.PassedOverOperationIDs = append(registered.PassedOverOperationIDs, p.OperationID)
+		}
+		v.History = []VerificationOperationObservation{registered}
 		out.Rows = append(out.Rows, verificationRow("verification_operations", v.ID, c.Access.TaskID, c.ContextID, c.RunID, c.Key, "registered", v))
 		out.Redactions.Add(scopeStats)
 		out.Receipt = VerificationReceipt{ID: v.ID, State: "registered"}
@@ -217,7 +221,7 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 		}
 	}
 	if row.State == "not_applied" && obs.State == "dispatching" {
-		if err := verificationForeignOperationConflicts(ctx, ops, c, v); err != nil {
+		if err := verificationForeignOperationConflicts(ctx, ops, c, v, out); err != nil {
 			return err
 		}
 	}
@@ -331,8 +335,12 @@ func verificationOperationRun(row VerificationRow) string {
 // registration keeps after a store reads only the task's own operation rows: a
 // logical key another task owns is refused, and another task's unresolved
 // operation for the same subject, step, and target blocks this registration
-// (component-verification-service).
-func verificationForeignOperationConflicts(ctx context.Context, ops VerificationOperationScope, c VerificationCommand, v VerificationOperation) error {
+// (component-verification-service). An operation whose owning task is merged
+// or closed is passed over instead: that task can never dispatch, reconcile,
+// or recover it again, so it guards nothing. The passed-over operation stays
+// unchanged, and out records it on this task's event. A live owner's operation
+// still refuses, whatever its position among the rows.
+func verificationForeignOperationConflicts(ctx context.Context, ops VerificationOperationScope, c VerificationCommand, v VerificationOperation, out *VerificationMutation) error {
 	if ops == nil {
 		return nil
 	}
@@ -350,7 +358,9 @@ func verificationForeignOperationConflicts(ctx context.Context, ops Verification
 		return err
 	}
 	noteVerificationReadTask(ctx, VerificationReadWorkspace, c.Access.TaskID, len(foreign))
-	for _, row := range foreign {
+	var passed []VerificationPassedOverOperation
+	for _, f := range foreign {
+		row := f.Row
 		if row.TaskID == c.Access.TaskID || verificationOperationResolved(row.State) {
 			continue
 		}
@@ -358,11 +368,18 @@ func verificationForeignOperationConflicts(ctx context.Context, ops Verification
 		if old.SubjectKey != v.SubjectKey || old.StepID != v.StepID || old.Target != v.Target || !verificationResourcesOverlap(old.TargetResources, v.TargetResources) {
 			continue
 		}
+		if core.TaskTerminal(f.OwnerState) {
+			passed = append(passed, VerificationPassedOverOperation{OperationID: row.ID, OwnerTaskID: row.TaskID, OwnerTaskState: f.OwnerState, OperationState: row.State})
+			continue
+		}
 		class := ErrVerificationState
 		if old.InputDigest != v.InputDigest {
 			class = ErrVerificationConflict
 		}
 		return verificationRefusal(class, VerificationCodeOperationHeldByAnotherTask, "step_id", verificationRemedyForeignOperation, "Subject %s, step %s, target %s is held by task %s and verify order %s with retry policy %s.", v.SubjectKey, v.StepID, v.Target, row.TaskID, old.Original.WorkOrderID, old.RetryPolicy)
+	}
+	if out != nil {
+		out.PassedOverOperations = append(out.PassedOverOperations, passed...)
 	}
 	return nil
 }

@@ -158,9 +158,23 @@ type VerificationOperationObservation struct {
 	ContextID          string `json:"ContextID,omitempty"`
 	WorkOrderAttemptID string `json:"WorkOrderAttemptID,omitempty"`
 	RunID              string `json:"RunID,omitempty"`
+	// PassedOverOperationIDs names, on a registration only, the unresolved
+	// operations of merged or closed tasks that this registration passed over
+	// (component-verification-service).
+	PassedOverOperationIDs []string `json:"PassedOverOperationIDs,omitempty"`
 
 	State, Actor, Source, ProviderReference string
 	CapturedAt                              time.Time
+}
+
+// VerificationPassedOverOperation is another task's unresolved operation that
+// a command passed over because its owning task is merged or closed. The
+// operation itself stays unchanged; its external outcome remains unknown.
+type VerificationPassedOverOperation struct {
+	OperationID    string         `json:"operation_id"`
+	OwnerTaskID    string         `json:"owner_task_id"`
+	OwnerTaskState core.TaskState `json:"owner_task_state"`
+	OperationState string         `json:"operation_state"`
 }
 type VerificationOperation struct {
 	TargetResources       []string                             `json:"TargetResources,omitempty"`

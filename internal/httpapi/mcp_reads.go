@@ -717,6 +717,17 @@ func mcpReadEvents(events []core.Event, kind string) []any {
 				}
 			}
 		}
+		// A verification operation write that passed over a merged or closed
+		// task's unresolved operation records which one, as typed identifiers
+		// and states only (component-verification-service).
+		if value, ok := source["passed_over_operations"]; ok && strings.HasPrefix(v.Kind, "verification.operation.") {
+			var passed []store.VerificationPassedOverOperation
+			if json.Unmarshal(value, &passed) == nil && len(passed) > 0 {
+				if projected, err := json.Marshal(passed); err == nil {
+					payload["passed_over_operations"] = projected
+				}
+			}
+		}
 		item := map[string]any{"id": v.ID, "task_id": v.TaskID, "job_id": v.JobID, "kind": v.Kind, "actor_id": v.ActorID, "actor_role": v.ActorRole, "at": v.At, "payload": payload, "payload_projection": "allowlisted; omitted fields are not evidence of absence"}
 		if v.ActorOwnerUserID != "" {
 			item["actor_owner_user_id"] = v.ActorOwnerUserID

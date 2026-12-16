@@ -2343,6 +2343,7 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
 		v.apply(t, boundContainerPrepare("op-"+v.runID, "db", changed))
 	})
+	runTerminalOwnerOperations(t, x)
 	for _, tc := range []struct {
 		name, first, second string
 		conflict            bool

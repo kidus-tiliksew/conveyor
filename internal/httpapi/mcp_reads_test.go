@@ -538,6 +538,21 @@ func TestMCPReadChronologicalTieBreakAndUnknownActor(t *testing.T) {
 	}
 }
 
+// A verification operation event that passed over a merged or closed task's
+// operation shows it in list_task_events as typed fields only; another event
+// kind carrying the same field shows nothing (component-verification-service).
+func TestMCPReadEventsProjectPassedOverOperations(t *testing.T) {
+	payload := []byte(`{"State":"registered","passed_over_operations":[{"operation_id":"op-1","owner_task_id":"task-a","owner_task_state":"closed","operation_state":"dispatching","secret":"leak"}]}`)
+	events := mcpReadEvents([]core.Event{{ID: 1, Kind: "verification.operation.prepare", Payload: payload}, {ID: 2, Kind: "task.note", Payload: payload}}, "")
+	got := events[0].(map[string]any)["payload"].(map[string]json.RawMessage)["passed_over_operations"]
+	if string(got) != `[{"operation_id":"op-1","owner_task_id":"task-a","owner_task_state":"closed","operation_state":"dispatching"}]` {
+		t.Fatalf("projected passed_over_operations = %s", got)
+	}
+	if _, ok := events[1].(map[string]any)["payload"].(map[string]json.RawMessage)["passed_over_operations"]; ok {
+		t.Fatal("a non-operation event projected passed_over_operations")
+	}
+}
+
 func TestMCPReadDismissalArchive(t *testing.T) {
 	for _, tier := range []string{"requirement", "system_design"} {
 		t.Run(tier, func(t *testing.T) {
