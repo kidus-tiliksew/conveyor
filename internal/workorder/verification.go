@@ -477,6 +477,12 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 	selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ContextPins: selectionPins, Stage: "verify", ManifestRevision: o.HeadSHA, SourceRevision: o.HeadSHA, Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{}}
 	vc := store.VerificationContext{ReviewScope: o.ReviewScope, BaselineSHA: o.BaselineSHA, RequestDigest: scopeHash, GoverningPins: pins, Discovery: []json.RawMessage{}}
 	seenRepos, seenKits := map[string]bool{}, map[string]bool{}
+	// Only the task repository's fallback can freeze, and only when no
+	// receipt of the context holds an eligible kit
+	// (component-verification-service invariant 56).
+	var taskReceipt verification.SelectionReceipt
+	var taskManifest *verification.Manifest
+	taskDiscovery, anyEligible := "", false
 	for _, source := range scope {
 		repo, ok := cfg.Repo(source.Repository)
 		if !ok || seenRepos[source.Repository] {
@@ -495,7 +501,11 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 				receipt.Diagnostics = append(receipt.Diagnostics, verificationDeclarationDiagnostics(source.Repository, d.Manifest)...)
 			}
 		}
+		if source.Repository == task.Repo {
+			taskReceipt, taskManifest, taskDiscovery = receipt, d.Manifest, d.State
+		}
 		for _, selected := range receipt.Kits {
+			anyEligible = anyEligible || selected.Eligibility == "eligible"
 			if seenKits[selected.KitID] {
 				return nil, fmt.Errorf("%w: duplicate scoped kit identity", store.ErrVerificationInvalid)
 			}
@@ -528,6 +538,12 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 		vc.Discovery = append(vc.Discovery, discovery)
 		vc.Revisions = append(vc.Revisions, core.VerificationRevision{Repository: source.Repository, RemoteIdentity: repo.URL, SHA: source.SHA})
 	}
+	subject, fallbackReceipt, notFrozen := verificationFallback(taskReceipt, taskManifest, taskDiscovery, anyEligible, o.BaselineSHA)
+	selection.Receipt.Fallback = fallbackReceipt
+	selection.FallbackNotFrozen = notFrozen
+	if subject != nil {
+		selection.Subjects = append(selection.Subjects, *subject)
+	}
 	result, err := b.ApplyVerification(ctx, store.VerificationCommand{Access: a, Kind: store.VerificationCreateContext, Key: r.RequestKey, Context: &vc, Selection: &selection})
 	if errors.Is(err, store.ErrVerificationConflict) {
 		snapshot, readErr := b.ReadVerification(ctx, a, "request:"+r.RequestKey)
@@ -545,13 +561,44 @@ func (s *Service) prepareVerification(ctx context.Context, b store.VerificationS
 	return b.ReadVerification(ctx, a, result.ID)
 }
 
+// verificationFallback decides the task repository's fallback for one
+// preparation (component-verification-service invariant 56). It returns no
+// receipt field when the repository declares none, so the aggregated receipt
+// keeps its bytes (AC-11.8). A selected fallback becomes standby when any
+// receipt of the context holds an eligible kit. It freezes only when discovery
+// is present, the state is selected, and the context has a baseline; a
+// selected fallback without a baseline returns the no_baseline reason.
+func verificationFallback(receipt verification.SelectionReceipt, manifest *verification.Manifest, discoveryState string, anyEligible bool, baselineSHA string) (*store.VerificationSubjectContract, *verification.FallbackReceipt, string) {
+	if receipt.Fallback == nil {
+		return nil, nil, ""
+	}
+	fr := *receipt.Fallback
+	fr.Reasons = append([]verification.SelectionReason{}, fr.Reasons...)
+	if fr.State == verification.FallbackSelected && anyEligible {
+		fr.State = verification.FallbackStandby
+	}
+	if fr.State != verification.FallbackSelected || discoveryState != "present" || manifest == nil || manifest.Fallback == nil {
+		return nil, &fr, ""
+	}
+	if baselineSHA == "" {
+		return nil, &fr, store.VerificationFallbackNoBaseline
+	}
+	declaration := *manifest.Fallback
+	declaration.Diagnostics = nil
+	return &store.VerificationSubjectContract{
+		Subject:  core.VerificationSubject{Kind: "fallback", ContractDigest: fr.Digest},
+		Contract: declaration.Exercise(),
+		Fallback: &declaration,
+	}, &fr, ""
+}
+
 // Request-shape rule sentences (component-verification-service "Correctable
 // refusals"). They are server constants and quote no caller value.
 const (
 	verificationRuleJSON     = "the request must be one JSON object with unique property names and no trailing value."
 	verificationRuleDecode   = "the request does not decode into the tool's input type; check number ranges and base64 content."
 	verificationRuleWithheld = "an object at this path carries a property the tool's input schema does not define; its name is withheld because it holds characters other than letters, digits, '_' and '-'."
-	verificationRuleSubject  = "subject must be a kit subject with kit_id, kit_version, exercise_id and a 64-character content_digest, or an ordinary subject with obligation_id and a 64-character contract_digest, with no field of the other kind."
+	verificationRuleSubject  = "subject must be a kit subject with kit_id, kit_version, exercise_id and a 64-character content_digest, an ordinary subject with obligation_id and a 64-character contract_digest, or a fallback subject with only a 64-character contract_digest, with no field of another kind."
 )
 
 // verificationPropertyName admits an unknown property's name into a refusal
@@ -638,6 +685,9 @@ func validVerificationSubject(s core.VerificationSubject) bool {
 	if s.Kind == "ordinary" {
 		return s.ObligationID != "" && len(s.ContractDigest) == 64 && s.KitID == "" && s.KitVersion == "" && s.ContentDigest == "" && s.ExerciseID == ""
 	}
+	if s.Kind == "fallback" {
+		return len(s.ContractDigest) == 64 && s.ObligationID == "" && s.KitID == "" && s.KitVersion == "" && s.ContentDigest == "" && s.ExerciseID == ""
+	}
 	return s.Kind == "kit" && s.KitID != "" && s.KitVersion != "" && len(s.ContentDigest) == 64 && s.ExerciseID != "" && s.ObligationID == "" && s.ContractDigest == ""
 }
 
@@ -664,6 +714,9 @@ func verificationDeclarationDiagnostics(repository string, m *verification.Manif
 	all := append([]verification.Diagnostic{}, m.Diagnostics...)
 	for _, kit := range m.Kits {
 		all = append(all, kit.Diagnostics...)
+	}
+	if m.Fallback != nil {
+		all = append(all, m.Fallback.Diagnostics...)
 	}
 	out := []verification.Diagnostic{}
 	seen := map[verification.Diagnostic]bool{}

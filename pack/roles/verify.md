@@ -75,7 +75,8 @@ unavailable discovery and unresolved operations to
 operator_action_required, with feedback stating the reason and
 required_action stating the exact operator act
 (component-verification-service). Include each unstarted subject in the
-registered coverage. The required act corrects the item on the verifier host
+registered coverage, except a fallback subject, which needs no coverage
+source. The required act corrects the item on the verifier host
 outside the checkout, then recovers the verify order. The server records an
 unstarted subject as admission_refused, verifier-reported. Once a context
 exists, submit that checkpoint rather than calling release_work_order; an identical retry from the same claim returns the

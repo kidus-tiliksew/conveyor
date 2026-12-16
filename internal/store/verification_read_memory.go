@@ -106,7 +106,13 @@ func (m *volatileMemory) ReadVerificationPage(ctx context.Context, a Verificatio
 						Eligibility string          `json:"eligibility"`
 						Reasons     json.RawMessage `json:"reasons"`
 					} `json:"kits"`
+					Fallback *struct {
+						Digest  string          `json:"digest"`
+						State   string          `json:"state"`
+						Reasons json.RawMessage `json:"reasons"`
+					} `json:"fallback"`
 				}
+				FallbackNotFrozen string `json:"fallback_not_frozen"`
 			}
 			if err = json.Unmarshal(row.Body, &selected); err != nil {
 				return VerificationReadPage{}, err
@@ -120,7 +126,19 @@ func (m *volatileMemory) ReadVerificationPage(ctx context.Context, a Verificatio
 				truncated = truncated || idTruncated || digestTruncated || eligibilityTruncated
 				// Receipt order is immutable; kit IDs may be oversized or duplicated.
 				item.ID = fmt.Sprintf("%s:%010d", row.ID, index)
-				item.Metadata = verificationJSON(map[string]string{"kit_id": kitID, "digest": digest, "eligibility": eligibility, "reasons": reasons, "truncated": strconv.FormatBool(truncated)})
+				item.Metadata = verificationJSON(map[string]string{"kind": "kit", "kit_id": kitID, "digest": digest, "eligibility": eligibility, "reasons": reasons, "truncated": strconv.FormatBool(truncated)})
+				add(item)
+			}
+			// The fallback row follows the kit rows (component-verification-service
+			// invariant 59); its eligibility is the fallback state.
+			if f := selected.Receipt.Fallback; f != nil {
+				reasons, truncated := verificationReadBound(string(f.Reasons))
+				digest, digestTruncated := verificationReadBound(f.Digest)
+				state, stateTruncated := verificationReadBound(f.State)
+				notFrozen, notFrozenTruncated := verificationReadBound(selected.FallbackNotFrozen)
+				truncated = truncated || digestTruncated || stateTruncated || notFrozenTruncated
+				item.ID = fmt.Sprintf("%s:%010d", row.ID, len(selected.Receipt.Kits))
+				item.Metadata = verificationJSON(map[string]string{"kind": "fallback", "kit_id": "", "digest": digest, "eligibility": state, "reasons": reasons, "fallback_not_frozen": notFrozen, "truncated": strconv.FormatBool(truncated)})
 				add(item)
 			}
 			continue

@@ -63,6 +63,15 @@ func newVerificationFixtureServing(t *testing.T, x Fixture, scope []core.Verific
 // whose submission fixed a delta scope (feature-delta-review-rounds DR-4).
 func newVerificationFixtureBound(t *testing.T, x Fixture, scope []core.VerificationRevision, setup func(*core.Task), served int, reviewScope, baseline string, empty ...bool) verificationFixture {
 	t.Helper()
+	return newVerificationFixtureSelecting(t, x, scope, setup, served, reviewScope, baseline, nil, empty...)
+}
+
+// newVerificationFixtureSelecting is newVerificationFixtureBound whose
+// recorded selection is adjusted by selecting before it is recorded, such as
+// to freeze a fallback subject. When selecting returns false the fixture
+// returns before recording any selection.
+func newVerificationFixtureSelecting(t *testing.T, x Fixture, scope []core.VerificationRevision, setup func(*core.Task), served int, reviewScope, baseline string, selecting func(*store.VerificationSelection) bool, empty ...bool) verificationFixture {
+	t.Helper()
 	revisions := append([]core.VerificationRevision{}, scope...)
 	sort.SliceStable(revisions, func(i, j int) bool { return revisions[i].Repository < revisions[j].Repository })
 	id := fixtureTaskID()
@@ -94,6 +103,9 @@ func newVerificationFixtureBound(t *testing.T, x Fixture, scope []core.Verificat
 	}
 
 	selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ManifestRevision: task.ReviewedHeadSHA, SourceRevision: task.ReviewedHeadSHA, ContextPins: []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: served}}, Stage: "verify", Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{}}
+	if selecting != nil && !selecting(&selection) {
+		return v
+	}
 	selected := v.apply(t, store.VerificationCommand{Kind: store.VerificationRecordSelection, Selection: &selection})
 	replayed := v.apply(t, store.VerificationCommand{Kind: store.VerificationRecordSelection, Selection: &selection})
 	if selected.ID != replayed.ID {
@@ -170,6 +182,7 @@ func runVerification(t *testing.T, x Fixture) {
 	runVerificationPublicationLegacyAndRace(t, x)
 	runVerificationOperations(t, x)
 	runVerificationOperationKeyScope(t, x)
+	t.Run("Fallback", func(t *testing.T) { runVerificationFallback(t, x) })
 	runVerificationReadVolume(t, x)
 	runVerificationDeliveryRecovery(t, x)
 	runVerificationScope(t, x)

@@ -358,6 +358,11 @@ func ValidateVerificationSeal(c VerificationCommand, rows []VerificationRow, now
 	if len(selection.Subjects) == 0 {
 		disposition = "no_selected_kits"
 	}
+	for _, subject := range selection.Subjects {
+		if subject.Subject.Kind == "fallback" {
+			disposition = verificationFallbackDisposition(snapshot, subject.Subject)
+		}
+	}
 	if len(failedDiscovery) > 0 {
 		disposition = "discovery_failed"
 	}
@@ -460,14 +465,47 @@ func verificationOperationSubject(snapshot VerificationSnapshot, op Verification
 	return core.VerificationSubject{}
 }
 
+// verificationFallbackDisposition is fallback_skipped when the fallback's
+// latest attempt succeeded with a recorded skip reason, and fallback otherwise
+// (component-verification-service invariant 58).
+func verificationFallbackDisposition(snapshot VerificationSnapshot, subject core.VerificationSubject) string {
+	var latest *VerificationAttempt
+	for i := range snapshot.Attempts {
+		a := &snapshot.Attempts[i]
+		if a.Subject == subject && (latest == nil || a.Ordinal > latest.Ordinal) {
+			latest = a
+		}
+	}
+	if latest == nil || latest.State != "succeeded" {
+		return "fallback"
+	}
+	for _, record := range snapshot.Evidence {
+		e := record.Envelope
+		if e.RunID != latest.ID || e.Type != "state_observation" {
+			continue
+		}
+		var p core.StateObservationPayload
+		if json.Unmarshal(e.Payload, &p) != nil || p.Target != core.FallbackResultTarget || p.Method != core.FallbackResultMethod {
+			continue
+		}
+		if result, err := core.ParseFallbackResult(p.Value); err == nil && result.SkipReason != nil {
+			return "fallback_skipped"
+		}
+	}
+	return "fallback"
+}
+
 func verificationCheckpointSummary(grounds []VerificationCheckpointGround) string {
 	parts := []string{}
 	for _, g := range grounds {
-		name := g.Subject.ObligationID
-		if g.Subject.Kind == "kit" {
-			name = g.Subject.KitID + "/" + g.Subject.ExerciseID
+		name := g.Subject.Kind + ":" + g.Subject.ObligationID
+		switch g.Subject.Kind {
+		case "kit":
+			name = verificationSubjectDisplay(g.Subject)
+		case "fallback":
+			name = "fallback"
 		}
-		part := g.Kind + " " + g.Subject.Kind + ":" + name
+		part := g.Kind + " " + name
 		switch {
 		case g.Kind == VerificationGroundOperationUnresolved:
 			part += " (operations " + strings.Join(g.OperationIDs, ",") + ")"

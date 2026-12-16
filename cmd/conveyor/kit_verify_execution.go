@@ -22,6 +22,7 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
+	"golang.org/x/sys/unix"
 )
 
 // kitExerciseActions resolves the exercise's local actions. Refusals that an
@@ -216,6 +217,15 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	if err := os.Mkdir(spoolDir, 0700); err != nil {
 		return err
 	}
+	fallback := subject.Kind == "fallback"
+	resultDir, resultFD := "", -1
+	if fallback {
+		var err error
+		if resultDir, resultFD, err = kitFallbackResultDirectory(attemptRoot, runID); err != nil {
+			return v.prelaunchBlocked(ctx, dir, runID, "fallback result directory could not be prepared", err)
+		}
+		defer unix.Close(resultFD)
+	}
 	// The barrier is the cached claim state, so a spool write never waits on
 	// a control-plane call (component-verification-runner).
 	barrier := func(context.Context) error {
@@ -298,6 +308,9 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			}
 			if signal.CapturedAt.IsZero() || signal.EvidenceType == "operator_observation" || signal.EvidenceType == "execution_report" || !verification.VerificationBindingName(signal.Key) {
 				return nil, fmt.Errorf("evidence attribution refused")
+			}
+			if kitFallbackRelayReserved(signal.Key, signal.EvidenceType, signal.Payload) {
+				return nil, fmt.Errorf("evidence attribution refused: the fallback result is recorded only by the runner")
 			}
 			batch, err := v.evidenceBatch(runID, subject, environment, signal.Key, signal.EvidenceType, signal.Payload, signal.CapturedAt)
 			if err != nil {
@@ -412,6 +425,11 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 		// one the runner checked; a parent DOCKER_HOST or DOCKER_CONTEXT never
 		// reaches the child (component-verification-runner invariant 42).
 		runnerKeys = append(runnerKeys, "DOCKER_HOST="+toolchain.dockerEndpoint())
+	}
+	if fallback {
+		// Only the fallback child receives these keys
+		// (component-verification-runner "Fallback result").
+		runnerKeys = append(runnerKeys, "CONVEYOR_FALLBACK_BASE="+vc.BaselineSHA, "CONVEYOR_FALLBACK_HEAD="+v.order.HeadSHA, "CONVEYOR_FALLBACK_RESULT="+filepath.Join(resultDir, core.FallbackResultFile))
 	}
 	env, err = kitMergeEnvironment(toolchain.environment(dir), env, runnerKeys)
 	if err != nil {
@@ -600,6 +618,18 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			return e
 		}
 	}
+	// The fallback result uploads before the outcome; a missing, invalid or
+	// too-large file records nothing (component-verification-runner
+	// invariant 46).
+	var fallbackResult kitFallbackResult
+	if fallback {
+		fallbackResult = v.readFallbackResult(resultFD, runID, subject, environment, ended)
+		if fallbackResult.batch != nil {
+			if err = spool.Put(ctx, core.FallbackResultKey, fallbackResult.batch); err != nil {
+				return fmt.Errorf("fallback result upload refused after authority loss: %w", err)
+			}
+		}
+	}
 	if err = spool.Flush(ctx, v.uploadEvidence); err != nil {
 		return fmt.Errorf("evidence retained in %s; upload unavailable: %w", spoolDir, err)
 	}
@@ -636,6 +666,12 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	if sourceErr != nil || hashErr != nil || after != before || toolErr != nil {
 		state = "blocked"
 		explanation = "source checkout, resolved tool or configured toolchain location changed during execution"
+	}
+	// The existing rules and a nonzero exit keep precedence; only a run they
+	// left succeeded reads the fallback result (component-verification-runner
+	// invariant 47).
+	if fallback && state == "succeeded" {
+		state, explanation = kitFallbackOutcome(fallbackResult)
 	}
 	if state == "succeeded" {
 		var snapshot store.VerificationSnapshot

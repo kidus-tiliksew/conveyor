@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -18,6 +19,10 @@ import (
 // and media limits. Stored ownership, reference resolution and batch acyclicity
 // belong to the verification service, not this structural validator.
 const MaxVerificationEvidenceBytes = 256 << 10
+
+// ErrVerificationEvidenceTooLarge is the refusal of an envelope above
+// MaxVerificationEvidenceBytes, so a caller can tell size from shape.
+var ErrVerificationEvidenceTooLarge = errors.New("evidence: exceeds 256 KiB")
 
 type VerificationPin struct {
 	Kind       string `json:"kind"`
@@ -197,7 +202,7 @@ func (e VerificationEvidence) Validate(authority VerificationEvidenceAuthority) 
 		return fmt.Errorf("evidence: %w", err)
 	}
 	if len(data) > MaxVerificationEvidenceBytes {
-		return fmt.Errorf("evidence: exceeds 256 KiB")
+		return ErrVerificationEvidenceTooLarge
 	}
 	if e.SchemaVersion != 1 {
 		return fmt.Errorf("evidence.schema_version: unsupported schema")
@@ -255,8 +260,15 @@ func (e VerificationEvidence) Validate(authority VerificationEvidenceAuthority) 
 		if s.KitID != "" || s.KitVersion != "" || s.ContentDigest != "" || s.ExerciseID != "" {
 			return fmt.Errorf("evidence.subject: ordinary forbids kit/exercise fields")
 		}
+	case "fallback":
+		if !verificationHash(s.ContractDigest) {
+			return fmt.Errorf("evidence.subject: fallback contract digest required")
+		}
+		if s.KitID != "" || s.KitVersion != "" || s.ContentDigest != "" || s.ExerciseID != "" || s.ObligationID != "" {
+			return fmt.Errorf("evidence.subject: fallback forbids kit and obligation fields")
+		}
 	default:
-		return fmt.Errorf("evidence.subject.kind: expected kit or ordinary")
+		return fmt.Errorf("evidence.subject.kind: expected kit, ordinary, or fallback")
 	}
 	if len(e.Revisions) == 0 {
 		return fmt.Errorf("evidence.revisions: required")

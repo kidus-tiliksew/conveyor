@@ -123,6 +123,7 @@ func walkVerificationSuccess(snapshot VerificationSnapshot, runID string, exit *
 	assertions := map[string]core.AssertionResultPayload{}
 	evidence := map[string]core.VerificationEvidence{}
 	execution, interaction := false, false
+	var fallbackResults []json.RawMessage
 	for _, record := range snapshot.Evidence {
 		e := record.Envelope
 		if e.RunID != runID || e.Subject != attempt.Subject {
@@ -149,10 +150,26 @@ func walkVerificationSuccess(snapshot VerificationSnapshot, runID string, exit *
 			}
 		case "operator_observation":
 			interaction = true
+		case "state_observation":
+			var p core.StateObservationPayload
+			if json.Unmarshal(e.Payload, &p) == nil && p.Target == core.FallbackResultTarget && p.Method == core.FallbackResultMethod {
+				fallbackResults = append(fallbackResults, p.Value)
+			}
 		}
 	}
 	if (contract.Kind == "script" || contract.Kind == "hybrid") && !execution {
 		unnamed(ErrVerificationState)
+	}
+	// A fallback attempt also needs exactly one valid result with no failing
+	// or erroring item (component-verification-service invariant 58).
+	if attempt.Subject.Kind == "fallback" {
+		if len(fallbackResults) != 1 {
+			unnamed(ErrVerificationState)
+		} else if result, err := core.ParseFallbackResult(fallbackResults[0]); err != nil {
+			unnamed(ErrVerificationState)
+		} else if _, failed := result.Failed(); failed {
+			unnamed(ErrVerificationState)
+		}
 	}
 	if (contract.Kind == "interactive" || contract.Kind == "hybrid") && !interaction {
 		fail(verificationSuccessFailure{kind: verificationGapOperatorObservation, err: ErrVerificationState})

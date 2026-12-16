@@ -56,6 +56,64 @@ The content digest binds the normalized kit contract and the sorted committed
 Git tree entries under its root, including modes, paths and blob IDs. A
 readable `version` alone does not identify the bytes or replace the source SHA.
 
+### Fallback command
+
+A schema-2 manifest may declare one top-level `fallback`: a command the
+verify stage runs when no kit in the verification context is eligible
+(`req-verification-kits` REQ-11). Schema 1 refuses the field. The fallback is
+not a kit: it declares no permission, input, operation, assertion, evidence
+output, UI, stage, kind or retry policy, and the parser refuses those keys.
+
+| Field | Contract |
+| --- | --- |
+| `description` | Required plain text of 1 to 1000 characters after trimming. |
+| `argv` | Nonempty command. An entrypoint holding a slash is resolved from `cwd` and must be a committed regular file, not a symlink, gitlink or directory. |
+| `cwd` | Repository-relative committed directory; `.` is the repository root. |
+| `timeout_seconds` | Positive child timeout. |
+| `prerequisites` | Optional list of `{id, kind: executable, environment_binding}` with unique IDs; no other kind. |
+
+An invalid fallback makes only the fallback `invalid` in the receipt and adds
+a repository diagnostic at `manifest.fallback...`; every kit keeps its own
+eligibility and digest. A valid fallback is `selected` when no receipt kit is
+eligible and `standby` beside an eligible kit. The service freezes only the
+task repository's selected fallback, and only when the context has a
+baseline commit; otherwise the selection records `fallback_not_frozen:
+no_baseline`. The fallback digest is the SHA-256 of the declaration fields in
+table order, so `conveyor kit validate` and forge discovery agree.
+
+The child receives three keys:
+
+| Key | Value |
+| --- | --- |
+| `CONVEYOR_FALLBACK_BASE` | The context baseline commit. The runner checks it is in the checkout without fetching; a missing commit refuses the subject before start. |
+| `CONVEYOR_FALLBACK_HEAD` | The verified head commit. |
+| `CONVEYOR_FALLBACK_RESULT` | The path the child writes its result file to, in a private directory outside every spool. |
+
+Write one JSON object, with no duplicate or extra key, to the result path:
+
+```json
+{"schema_version": 1, "skip_reason": null,
+ "items": [{"kind": "package", "id": "./internal/core", "status": "pass", "summary": "ok"}]}
+```
+
+- `skip_reason` is required: `null` with 1 to 200 items, or a nonblank string
+  of at most 1024 characters with `"items": []` when nothing applied.
+- Each item has exactly `kind` (lowercase, `[a-z][a-z0-9_]{0,31}`), `id` (1 to
+  256 characters, no control character, unique per kind), `status` (`pass`,
+  `fail`, `error` or `skipped`) and `summary` (a string of at most 512
+  characters, `""` allowed).
+- The result file must be a regular file of at most 256 KiB, and the recorded
+  evidence envelope, after redaction and JSON escaping, must also fit
+  256 KiB. A larger result blocks the attempt with `result_too_large`; it is
+  never truncated or split.
+- A missing, symlinked, non-regular or malformed result blocks the attempt
+  with `fallback_result_invalid`. A `fail` or `error` item fails it after a
+  zero exit. A nonzero exit, a timeout, a cancellation or a source change keeps
+  its own outcome.
+- Only the runner records the result. The evidence relay refuses the key
+  `fallback-result` and a `state_observation` with target `fallback` and method
+  `fallback_result`.
+
 ## Exercise fields
 
 | Field | Contract |

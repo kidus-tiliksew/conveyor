@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -863,11 +864,27 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	vc := v.snapshot.Contexts[0]
 	kitRoot := v.root
 	v.ui, v.toolchain, v.tools = nil, nil, nil
-	if subject.Subject.Kind == "kit" {
-		pins := []verification.Pin{}
-		for _, p := range vc.GoverningPins {
-			pins = append(pins, verification.Pin{Kind: p.Kind, DocumentID: p.DocumentID, Version: p.Version})
+	pins := []verification.Pin{}
+	for _, p := range vc.GoverningPins {
+		pins = append(pins, verification.Pin{Kind: p.Kind, DocumentID: p.DocumentID, Version: p.Version})
+	}
+	fallback := subject.Subject.Kind == "fallback"
+	if fallback {
+		// The checkout must still declare the frozen fallback, selected at the
+		// frozen pins; the checkout root stays the working root
+		// (component-verification-runner invariant 44).
+		receipt, err := validateLocalKits(ctx, v.root, "verify", pins)
+		if err != nil {
+			return err
 		}
+		if receipt.Fallback == nil || receipt.Fallback.State != verification.FallbackSelected || receipt.Fallback.Digest != subject.Subject.ContractDigest {
+			return fmt.Errorf("fallback digest differs from server receipt")
+		}
+		if err := kitBaselineProbe(ctx, v.root, vc.BaselineSHA); err != nil {
+			return kitAdmissionActions(err, e)
+		}
+	}
+	if subject.Subject.Kind == "kit" {
 		receipt, err := validateLocalKits(ctx, v.root, "verify", pins)
 		if err != nil {
 			return err
@@ -913,12 +930,18 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	// Checkout content cannot supply local authority: kit_permissions from a
 	// configuration source that is not operator-selected, or that resolves
 	// inside a checkout input, are refused before any action is resolved.
-	if err := kitPermissionsSourceRefusal(v.config, v.configPath, v.configSource, v.configRefusal); err != nil {
-		return kitAdmissionActions(&kitAdmissionError{err}, e)
-	}
-	local, err := v.config.KitActions(v.rpc.client.base, v.rpc.client.workspace, v.task.Repo)
-	if err != nil {
-		return kitAdmissionActions(&kitAdmissionError{err}, e)
+	// The fallback declares no permission, so it needs no kit_permissions
+	// record and starts with empty local and effective actions.
+	local := []verification.VerificationPermission{}
+	if !fallback {
+		if err := kitPermissionsSourceRefusal(v.config, v.configPath, v.configSource, v.configRefusal); err != nil {
+			return kitAdmissionActions(&kitAdmissionError{err}, e)
+		}
+		var err error
+		local, err = v.config.KitActions(v.rpc.client.base, v.rpc.client.workspace, v.task.Repo)
+		if err != nil {
+			return kitAdmissionActions(&kitAdmissionError{err}, e)
+		}
 	}
 	actions, env, secrets, err := kitExerciseActions(e, kitRoot, v.task.Repo, local)
 	if err != nil {
@@ -1031,6 +1054,31 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		return v.observe(ctx, e, receipt.ID)
 	}
 	return v.launch(ctx, e, cwd, attemptRoot, receipt.ID, subject.Subject, environment, env)
+}
+
+// kitBaselineProbe proves the context baseline commit is in the checkout
+// before the fallback starts, without fetching: the runner never asks a
+// promisor remote (component-verification-runner invariant 31). A missing
+// commit is an admission refusal, so no attempt starts and the other subjects
+// still run. Git before 2.44 has no lazy-fetch switch, so a partial clone is
+// then refused rather than probed.
+func kitBaselineProbe(ctx context.Context, root, sha string) error {
+	git := func(args ...string) ([]byte, error) {
+		command := exec.CommandContext(ctx, "git", args...)
+		command.Dir = root
+		command.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+		return command.Output()
+	}
+	probe := []string{"cat-file", "-e", sha + "^{commit}"}
+	if _, err := git("--no-lazy-fetch", "version"); err == nil {
+		probe = append([]string{"--no-lazy-fetch"}, probe...)
+	} else if partial, _ := git("config", "--get", "extensions.partialClone"); strings.TrimSpace(string(partial)) != "" {
+		return kitAdmission("baseline commit %s cannot be checked without a lazy fetch in this partial clone; install Git 2.44 or later, or run git fetch origin %s in a full clone, then rerun", sha, sha)
+	}
+	if _, err := git(probe...); err != nil {
+		return kitAdmission("baseline commit %s is not in this checkout; run git fetch origin %s, then rerun", sha, sha)
+	}
+	return nil
 }
 
 // kitMatchingLocalActions returns the local actions that cover an effective

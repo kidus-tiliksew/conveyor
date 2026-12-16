@@ -30,6 +30,10 @@ const MaxAssertionDescription = 500
 type Manifest struct {
 	SchemaVersion int   `yaml:"schema_version" json:"schema_version"`
 	Kits          []Kit `yaml:"kits" json:"kits"`
+	// Fallback is the optional schema-2 fallback declaration
+	// (component-verification-kit-contract invariant 28). A manifest without
+	// one keeps its bytes and its JSON.
+	Fallback *Fallback `yaml:"fallback,omitempty" json:"fallback,omitempty"`
 	// Diagnostics are derived, never accepted from repository YAML.
 	Diagnostics []Diagnostic `yaml:"-" json:"diagnostics,omitempty"`
 }
@@ -264,6 +268,17 @@ func Parse(r io.Reader, check PathCheck) (*Manifest, error) {
 	for i := 0; i < len(root.Content); i += 2 {
 		k, v := root.Content[i], root.Content[i+1]
 		p := "manifest." + k.Value
+		if k.Kind == yaml.ScalarNode && k.Tag == "!!str" && k.Value == "fallback" {
+			// Route the fallback before the generic key guards: under schema 2
+			// every refusal stays on the fallback, so no kit entry changes
+			// (component-verification-kit-contract invariants 28 and 29).
+			if schema != 2 {
+				m.Diagnostics = append(m.Diagnostics, Diagnostic{p, "fallback requires schema_version 2"})
+				continue
+			}
+			m.Fallback = parseFallback(k, v, m.Fallback, check)
+			continue
+		}
 		if k.Kind != yaml.ScalarNode || k.Tag != "!!str" || k.Anchor != "" {
 			m.Diagnostics = append(m.Diagnostics, Diagnostic{p, "expected string key"})
 			continue
@@ -353,7 +368,38 @@ func Parse(r io.Reader, check PathCheck) (*Manifest, error) {
 			errs = append(errs, d)
 		}
 	}
+	if m.Fallback != nil {
+		for _, d := range m.Fallback.Diagnostics {
+			errs = append(errs, d)
+		}
+	}
 	return m, errors.Join(errs...)
+}
+
+// parseFallback reads one schema-2 fallback key. A repeated key, an alias, or
+// an anchor makes the declaration an empty one holding that refusal, and every
+// other refusal also stays in its Diagnostics.
+func parseFallback(k, v *yaml.Node, prior *Fallback, check PathCheck) *Fallback {
+	const p = "manifest.fallback"
+	if prior != nil {
+		prior.Diagnostics = append(prior.Diagnostics, Diagnostic{p, "duplicate key"})
+		return prior
+	}
+	f := &Fallback{}
+	if k.Anchor != "" || v.Kind == yaml.AliasNode || v.Anchor != "" {
+		f.Diagnostics = []Diagnostic{{p, "aliases and anchors are forbidden"}}
+		return f
+	}
+	if ds := validateNode(v, reflect.TypeOf(Fallback{}), p); len(ds) > 0 {
+		f.Diagnostics = ds
+		return f
+	}
+	if err := v.Decode(f); err != nil {
+		f.Diagnostics = []Diagnostic{{p, err.Error()}}
+		return f
+	}
+	f.Diagnostics = validateFallback(*f, check)
+	return f
 }
 
 // SupportedSchema reports whether a manifest schema version is accepted.
@@ -575,14 +621,8 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 		}
 	}
 	ref := func(field, boundary, relative string) {
-		if err := safePath(relative); err != nil {
+		if err := pathRule(check, boundary, relative); err != nil {
 			add(field, err.Error())
-			return
-		}
-		if check != nil {
-			if err := check(boundary, relative); err != nil {
-				add(field, err.Error())
-			}
 		}
 	}
 	required("id", k.ID)
@@ -597,11 +637,8 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 			}
 			return
 		}
-		n := utf8.RuneCountInString(strings.TrimSpace(s))
-		if n == 0 {
-			add(field, "required description")
-		} else if n > limit {
-			add(field, fmt.Sprintf("description exceeds %d characters", limit))
+		if msg := descriptionRule(s, limit); msg != "" {
+			add(field, msg)
 		}
 	}
 	describe("description", k.Description, MaxDescription)
@@ -646,14 +683,8 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 			add(ep+".kind", "unknown exercise kind")
 		}
 		argvCheck := func(field string, argv []string, cwd string) {
-			if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
-				add(field, "entrypoint required")
-				return
-			}
-			if err := safePath(argv[0]); err != nil {
+			if err := entrypointRule(argv, k.Path, cwd, check); err != nil {
 				add(field, err.Error())
-			} else if strings.Contains(argv[0], "/") {
-				ref(field, k.Path, path.Join(k.Path, cwd, argv[0]))
 			}
 		}
 		argvCheck(ep+".argv", e.Argv, e.Cwd)
@@ -863,6 +894,47 @@ func validateKit(k Kit, p string, check PathCheck) []Diagnostic {
 	sort.SliceStable(ds, func(i, j int) bool { return ds[i].Path < ds[j].Path })
 	return ds
 }
+
+// pathRule checks a repository-relative reference lexically and, with a
+// checker, against its boundary. Kits and the fallback share it.
+func pathRule(check PathCheck, boundary, relative string) error {
+	if err := safePath(relative); err != nil {
+		return err
+	}
+	if check != nil {
+		return check(boundary, relative)
+	}
+	return nil
+}
+
+// entrypointRule requires a nonblank entrypoint; one holding a slash resolves
+// against cwd under root and must exist inside the boundary root.
+func entrypointRule(argv []string, root, cwd string, check PathCheck) error {
+	if len(argv) == 0 || strings.TrimSpace(argv[0]) == "" {
+		return errors.New("entrypoint required")
+	}
+	if err := safePath(argv[0]); err != nil {
+		return err
+	}
+	if strings.Contains(argv[0], "/") {
+		return pathRule(check, root, path.Join(root, cwd, argv[0]))
+	}
+	return nil
+}
+
+// descriptionRule is the schema-2 description rule of invariant 5: required,
+// and at most limit code points after trimming. It returns the refusal or "".
+func descriptionRule(s string, limit int) string {
+	n := utf8.RuneCountInString(strings.TrimSpace(s))
+	if n == 0 {
+		return "required description"
+	}
+	if n > limit {
+		return fmt.Sprintf("description exceeds %d characters", limit)
+	}
+	return ""
+}
+
 func evidenceType(t string) bool {
 	switch t {
 	case "api_exchange", "state_observation", "assertion_result", "execution_report", "visual_capture", "operator_observation":
