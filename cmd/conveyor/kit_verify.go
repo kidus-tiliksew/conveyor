@@ -413,6 +413,9 @@ func (v *kitVerifier) runSubjects(ctx context.Context, parallel int, subjects []
 	}()
 	results := make([]kitSubjectResult, len(subjects))
 	sched := &kitScheduler{}
+	printNotStarted := func(i int) {
+		_, _ = fmt.Fprintf(v.output, "%s: %v\n", subjects[i].Contract.ID, errKitNotStarted)
+	}
 	handle := func(i int, admit func() bool) kitSubjectResult {
 		f := v.fork()
 		f.admit = admit
@@ -422,7 +425,7 @@ func (v *kitVerifier) runSubjects(ctx context.Context, parallel int, subjects []
 			return kitSubjectResult{}
 		}
 		if errors.Is(err, errKitNotStarted) {
-			_, _ = fmt.Fprintf(v.output, "%s: %v\n", subject.Contract.ID, errKitNotStarted)
+			printNotStarted(i)
 			return kitSubjectResult{err: err}
 		}
 		lost := v.isLost()
@@ -435,7 +438,7 @@ func (v *kitVerifier) runSubjects(ctx context.Context, parallel int, subjects []
 		}
 		message, _ := f.redactor.Redact("Verification blocked for " + subject.Contract.ID + ": " + err.Error())
 		if !lost {
-			_ = v.rpc.call(ctx, "report_progress", map[string]string{"message": message}, nil)
+			_ = v.rpc.call(runCtx, "report_progress", map[string]string{"message": message}, nil)
 		}
 		return kitSubjectResult{message: message, err: err, failure: failure}
 	}
@@ -469,9 +472,20 @@ func (v *kitVerifier) runSubjects(ctx context.Context, parallel int, subjects []
 			}()
 		}
 		wg.Wait()
-		for _, i := range isolated {
-			if runCtx.Err() != nil || !sched.admitStart() {
+		// After the workers join, only untouched subjects remain in the queue.
+		for _, i := range sched.queue {
+			if runCtx.Err() != nil {
 				break
+			}
+			printNotStarted(i)
+		}
+		for _, i := range isolated {
+			if runCtx.Err() != nil {
+				break
+			}
+			if !sched.admitStart() {
+				printNotStarted(i)
+				continue
 			}
 			results[i] = handle(i, sched.admitStart)
 		}

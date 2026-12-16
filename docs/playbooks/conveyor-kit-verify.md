@@ -223,9 +223,11 @@ A `covered` mapping has one or more exact subjects copied from the server
 context. A `not_applicable` mapping has `subjects: []` and an explanation.
 `sources`, `obligation_ids` and each mapping's `subjects` are required lists:
 send `[]`, never `null` or an omitted field. Every source resolves like an
-obligation citation, so a governing pin's source names a `section_id`: a
-statement or acceptance criterion ID of the served requirement version, or a
-section heading of the served design version. When the task has an approved
+obligation citation. A governing pin source names a `section_id`. Use a
+statement or acceptance criterion ID of the served requirement version. For a
+design, copy `section_id` from the outline of the served version. A full
+heading of that version also resolves. Do not copy a truncated heading. Do
+not use a phrase from the body. When the task has an approved
 plan, include an `approved_plan` source at its version.
 Every selected kit subject and registered ordinary subject must be covered;
 every governing pin needs a source mapping. Map the approved plan's done

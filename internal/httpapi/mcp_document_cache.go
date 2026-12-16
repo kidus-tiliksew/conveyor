@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kidus-tiliksew/conveyor/internal/docsection"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
@@ -50,8 +51,8 @@ type parsedDocumentVersion struct {
 }
 
 func newParsedDocumentVersion(content string, status documentVersionStatus, settled bool) *parsedDocumentVersion {
-	content = strings.ToValidUTF8(content, "�")
-	parsed := &parsedDocumentVersion{content: content, sections: parseDocumentSections(content), status: status, settled: settled}
+	content, sections := docsection.Parse(content)
+	parsed := &parsedDocumentVersion{content: content, sections: sections, status: status, settled: settled}
 	parsed.lowered = make([]string, len(parsed.sections))
 	parsed.cost = int64(len(content)) + mcpDocumentCacheOverhead
 	for i, section := range parsed.sections {

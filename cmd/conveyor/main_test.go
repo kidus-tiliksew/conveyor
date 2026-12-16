@@ -699,7 +699,21 @@ func TestMaybeAttachOperatorCheckoutFromNonPrimaryThenAdopt(t *testing.T) {
 	}
 }
 
-func TestMaybeAttachOperatorCheckoutSkipsPrimaryAndMatchingHead(t *testing.T) {
+func TestMaybeAttachOperatorCheckoutRefusesPrimary(t *testing.T) {
+	fixture := newGitFixture(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected attach request %s %s", r.Method, r.URL.Path)
+	}))
+	defer server.Close()
+	c := &client{base: server.URL, token: "secret-token", workspace: "demo"}
+	assigned := "conveyor/task-primary-refuse"
+	got, err := maybeAttachOperatorCheckout(context.Background(), c, "primary-refuse", assigned, "conveyor", fixture.origin)
+	if err == nil || !strings.Contains(err.Error(), "primary checkout") || got != assigned {
+		t.Fatalf("primary attach = %q err=%v", got, err)
+	}
+}
+
+func TestMaybeAttachOperatorCheckoutSkipsMatchingHead(t *testing.T) {
 	fixture := newGitFixture(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("unexpected attach request %s %s", r.Method, r.URL.Path)
@@ -707,15 +721,10 @@ func TestMaybeAttachOperatorCheckoutSkipsPrimaryAndMatchingHead(t *testing.T) {
 	defer server.Close()
 	c := &client{base: server.URL, token: "secret-token", workspace: "demo"}
 	assigned := "conveyor/task-head-eq"
-	got, err := maybeAttachOperatorCheckout(context.Background(), c, "head-eq", assigned, "conveyor", fixture.origin)
-	if err != nil || got != assigned {
-		t.Fatalf("primary skip = %q err=%v", got, err)
-	}
-
 	path := filepath.Join(fixture.tmp, "matching-head")
 	mustGit(t, fixture.primary, "worktree", "add", "-b", assigned, path, "origin/main")
 	t.Chdir(path)
-	got, err = maybeAttachOperatorCheckout(context.Background(), c, "head-eq", assigned, "conveyor", fixture.origin)
+	got, err := maybeAttachOperatorCheckout(context.Background(), c, "head-eq", assigned, "conveyor", fixture.origin)
 	if err != nil || got != assigned {
 		t.Fatalf("matching HEAD skip = %q err=%v", got, err)
 	}
@@ -831,6 +840,28 @@ func TestMaybeAttachOperatorCheckoutRefusalsPreserveAssignment(t *testing.T) {
 		got, err := maybeAttachOperatorCheckout(context.Background(), &client{token: "secret-token"}, "refuse", assigned, "conveyor", fixture.origin)
 		if err == nil || !strings.Contains(err.Error(), "detached HEAD") || got != assigned {
 			t.Fatalf("detached = %q err=%v", got, err)
+		}
+	})
+	t.Run("missing branch", func(t *testing.T) {
+		unborn := filepath.Join(fixture.tmp, "unborn-tree")
+		mustGit(t, fixture.primary, "worktree", "add", "--orphan", "-b", "feature/unborn", unborn)
+		t.Chdir(unborn)
+		got, err := maybeAttachOperatorCheckout(context.Background(), &client{token: "secret-token"}, "refuse", assigned, "conveyor", fixture.origin)
+		if err == nil || !strings.Contains(err.Error(), "does not exist") || got != assigned {
+			t.Fatalf("missing branch = %q err=%v", got, err)
+		}
+	})
+	t.Run("in-progress operation", func(t *testing.T) {
+		t.Chdir(path)
+		mergeHead := mustGitOutput(t, path, "rev-parse", "--git-path", "MERGE_HEAD")
+		if !filepath.IsAbs(mergeHead) {
+			mergeHead = filepath.Join(path, mergeHead)
+		}
+		writeFile(t, mergeHead, mustGitOutput(t, path, "rev-parse", "HEAD")+"\n")
+		t.Cleanup(func() { _ = os.Remove(mergeHead) })
+		got, err := maybeAttachOperatorCheckout(context.Background(), &client{token: "secret-token"}, "refuse", assigned, "conveyor", fixture.origin)
+		if err == nil || !strings.Contains(err.Error(), "in progress") || got != assigned {
+			t.Fatalf("in-progress operation = %q err=%v", got, err)
 		}
 	})
 	t.Run("server refusal", func(t *testing.T) {
@@ -1362,5 +1393,565 @@ func TestRetiredLauncherCommandsAreUnknown(t *testing.T) {
 	}
 	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
 		t.Fatalf("a refused config act wrote %s: %v", configPath, err)
+	}
+}
+
+type checkoutTestServer struct {
+	server         *httptest.Server
+	task           core.Task
+	attachRequests int
+	events         []core.Event
+	attachErr      func(w http.ResponseWriter, r *http.Request)
+}
+
+func newCheckoutTestServer(t *testing.T, origin string, task core.Task) *checkoutTestServer {
+	t.Helper()
+	ts := &checkoutTestServer{task: task}
+	ts.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/tasks/"+ts.task.ID:
+			_ = json.NewEncoder(w).Encode(ts.task)
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/workspace/config":
+			_ = json.NewEncoder(w).Encode(config.VersionedDocument{
+				Document: config.WorkspaceDocument{
+					Repos: []config.Repo{{Name: ts.task.Repo, URL: origin}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/tasks/"+ts.task.ID+"/branch":
+			ts.attachRequests++
+			if ts.attachErr != nil {
+				ts.attachErr(w, r)
+				return
+			}
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode attach body: %v", err)
+				http.Error(w, "bad body", http.StatusBadRequest)
+				return
+			}
+			previous := ts.task.Branch
+			ts.task.Branch = body["branch"]
+			ts.events = append(ts.events, core.Event{
+				TaskID:  ts.task.ID,
+				Kind:    "task.branch_attached",
+				Payload: core.JSONPayload(map[string]string{"previous": previous, "branch": ts.task.Branch}),
+			})
+			_ = json.NewEncoder(w).Encode(ts.task)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.server.Close)
+	t.Setenv("CONVEYOR_ADDR", ts.server.URL)
+	t.Setenv("CONVEYOR_API_TOKEN", "checkout-token")
+	t.Setenv("CONVEYOR_WORKSPACE", "demo")
+	return ts
+}
+
+func runCheckoutCmd(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	var stdout strings.Builder
+	cmd := checkoutCmd()
+	cmd.SilenceUsage = true
+	cmd.SilenceErrors = true
+	cmd.SetOut(&stdout)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(args)
+	err := cmd.Execute()
+	return strings.TrimSpace(stdout.String()), err
+}
+
+func TestCheckoutFromSiblingWorktreeCreatesTaskWorktreeUnderPrimary(t *testing.T) {
+	fixture := newGitFixture(t)
+	configPath := worktreeLocationTestConfig(t, "  mode: repository\n")
+	t.Setenv("CONVEYOR_CONFIG", configPath)
+
+	cratePath := filepath.Join(fixture.primary, "_worktrees", "crate-123")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", "crate/123", cratePath, "origin/main")
+
+	taskID := "sibling-task"
+	assigned := "conveyor/task-" + taskID
+	ts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         taskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     assigned,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+
+	// Plain checkout from clean crate sibling creates the task worktree under primary.
+	t.Chdir(cratePath)
+	out, err := runCheckoutCmd(t, taskID)
+	if err != nil {
+		t.Fatalf("checkout from sibling worktree: %v", err)
+	}
+	wantPath := filepath.Join(fixture.primary, "_worktrees", "conveyor-task-"+taskID)
+	if ts.attachRequests != 0 {
+		t.Fatalf("attach requests = %d, want 0", ts.attachRequests)
+	}
+	if ts.task.Branch != assigned {
+		t.Fatalf("task branch = %q, want %q", ts.task.Branch, assigned)
+	}
+	for _, ev := range ts.events {
+		if ev.Kind == "task.branch_attached" {
+			t.Fatalf("unexpected task.branch_attached event: %+v", ev)
+		}
+	}
+	if out != wantPath {
+		t.Fatalf("stdout = %q, want %q", out, wantPath)
+	}
+	assertBranch(t, wantPath, assigned)
+	assertBranch(t, cratePath, "crate/123")
+	if diff := mustGitOutput(t, fixture.primary, "diff", "--name-only"); diff != "" {
+		t.Fatalf("primary tracked files changed: %q", diff)
+	}
+
+	// Repeating checkout inside the task worktree reuses it without extra registration or writes.
+	t.Chdir(wantPath)
+	reusedInTask, err := runCheckoutCmd(t, taskID)
+	if err != nil {
+		t.Fatalf("repeat checkout inside task worktree: %v", err)
+	}
+	if reusedInTask != wantPath {
+		t.Fatalf("repeat inside task worktree = %q, want %q", reusedInTask, wantPath)
+	}
+
+	// Repeating checkout from the sibling worktree (even when dirty or detached) reuses the same path.
+	t.Chdir(cratePath)
+	writeFile(t, filepath.Join(cratePath, "scratch.txt"), "dirty sibling\n")
+	reusedFromDirtySibling, err := runCheckoutCmd(t, taskID)
+	if err != nil {
+		t.Fatalf("repeat checkout from dirty sibling worktree: %v", err)
+	}
+	if reusedFromDirtySibling != wantPath {
+		t.Fatalf("repeat from dirty sibling = %q, want %q", reusedFromDirtySibling, wantPath)
+	}
+	if err := os.Remove(filepath.Join(cratePath, "scratch.txt")); err != nil {
+		t.Fatal(err)
+	}
+	mustGit(t, cratePath, "checkout", "--detach")
+	reusedFromDetachedSibling, err := runCheckoutCmd(t, taskID)
+	if err != nil {
+		t.Fatalf("repeat checkout from detached sibling worktree: %v", err)
+	}
+	if reusedFromDetachedSibling != wantPath {
+		t.Fatalf("repeat from detached sibling = %q, want %q", reusedFromDetachedSibling, wantPath)
+	}
+	mustGit(t, cratePath, "checkout", "crate/123")
+
+	worktrees, err := listRegisteredWorktrees(context.Background(), fixture.primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := 0
+	for _, entry := range worktrees {
+		if entry.Branch == "refs/heads/"+assigned {
+			matches++
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("registered worktrees for %s = %d, want 1", assigned, matches)
+	}
+	if ts.attachRequests != 0 || len(ts.events) != 0 {
+		t.Fatalf("attach requests = %d events = %d, want 0", ts.attachRequests, len(ts.events))
+	}
+
+	// Creating a new worktree for a custom assignment from a dirty sibling resolves the custom branch.
+	customTaskID := "custom-sibling"
+	customBranch := "feature/custom-assigned"
+	customTS := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         customTaskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     customBranch,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+	writeFile(t, filepath.Join(cratePath, "dirty.txt"), "unrelated\n")
+	t.Chdir(cratePath)
+	customPath, err := runCheckoutCmd(t, customTaskID)
+	if err != nil {
+		t.Fatalf("custom checkout from dirty sibling: %v", err)
+	}
+	wantCustomPath := filepath.Join(fixture.primary, "_worktrees", "conveyor-task-"+customTaskID+"-feature-custom-assigned")
+	if customPath != wantCustomPath {
+		t.Fatalf("custom path = %q, want %q", customPath, wantCustomPath)
+	}
+	assertBranch(t, customPath, customBranch)
+	if customTS.attachRequests != 0 || customTS.task.Branch != customBranch {
+		t.Fatalf("custom attach requests = %d branch = %q", customTS.attachRequests, customTS.task.Branch)
+	}
+	if gitRefExists(context.Background(), fixture.primary, "refs/heads/conveyor/task-"+customTaskID) {
+		t.Fatal("custom checkout created default branch ref")
+	}
+}
+
+func TestCheckoutExplicitAttachFlagAndRefusals(t *testing.T) {
+	fixture := newGitFixture(t)
+	configPath := worktreeLocationTestConfig(t, "  mode: repository\n")
+	t.Setenv("CONVEYOR_CONFIG", configPath)
+
+	adoptPath := filepath.Join(fixture.tmp, "operator-adopt")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", "feature/adopt-cmd", adoptPath, "origin/main")
+
+	taskID := "attach-cmd"
+	initialBranch := "conveyor/task-" + taskID
+	ts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         taskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     initialBranch,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+
+	// Explicit --attach with an unresolvable --path refuses before mutating assignment.
+	t.Chdir(adoptPath)
+	if got, err := runCheckoutCmd(t, "--attach", "--path", "missing/child", taskID); err == nil || got != "" || ts.attachRequests != 0 || len(ts.events) != 0 || ts.task.Branch != initialBranch {
+		t.Fatalf("missing destination parent refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, ts.attachRequests, len(ts.events), ts.task.Branch)
+	}
+
+	// Explicit --attach from a clean linked branch attaches once and adopts the worktree.
+	t.Chdir(adoptPath)
+	out, err := runCheckoutCmd(t, "--attach", taskID)
+	if err != nil {
+		t.Fatalf("checkout --attach: %v", err)
+	}
+	if out != adoptPath {
+		t.Fatalf("stdout = %q, want %q", out, adoptPath)
+	}
+	if ts.attachRequests != 1 || ts.task.Branch != "feature/adopt-cmd" || len(ts.events) != 1 || ts.events[0].Kind != "task.branch_attached" {
+		t.Fatalf("attach state: requests=%d branch=%q events=%+v", ts.attachRequests, ts.task.Branch, ts.events)
+	}
+	if _, statErr := os.Stat(filepath.Join(fixture.primary, "_worktrees", "conveyor-task-"+taskID)); !os.IsNotExist(statErr) {
+		t.Fatalf("unexpected default-name worktree created: %v", statErr)
+	}
+
+	// Repeating --attach when HEAD already matches the assignment sends no mutation.
+	outAgain, err := runCheckoutCmd(t, "--attach", taskID)
+	if err != nil {
+		t.Fatalf("repeat checkout --attach on matching HEAD: %v", err)
+	}
+	if outAgain != adoptPath {
+		t.Fatalf("repeat stdout = %q, want %q", outAgain, adoptPath)
+	}
+	if ts.attachRequests != 1 || len(ts.events) != 1 {
+		t.Fatalf("matching HEAD sent mutation: requests=%d events=%d", ts.attachRequests, len(ts.events))
+	}
+
+	// Refusal cases leave assignment unchanged and print no path.
+	refuseID := "attach-refuse"
+	refuseBranch := "conveyor/task-" + refuseID
+	refusePath := filepath.Join(fixture.tmp, "attach-refuse-tree")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", "feature/refuse-cmd", refusePath, "origin/main")
+
+	t.Run("primary checkout", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(fixture.primary)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "primary checkout") || got != "" || rts.attachRequests != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("primary refusal: out=%q err=%v reqs=%d branch=%q", got, err, rts.attachRequests, rts.task.Branch)
+		}
+	})
+
+	t.Run("detached head", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(refusePath)
+		mustGit(t, refusePath, "checkout", "--detach")
+		t.Cleanup(func() { mustGit(t, refusePath, "checkout", "feature/refuse-cmd") })
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "detached HEAD") || got != "" || rts.attachRequests != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("detached refusal: out=%q err=%v reqs=%d branch=%q", got, err, rts.attachRequests, rts.task.Branch)
+		}
+	})
+
+	t.Run("missing branch", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		unborn := filepath.Join(fixture.tmp, "attach-unborn-cmd")
+		mustGit(t, fixture.primary, "worktree", "add", "--orphan", "-b", "feature/unborn-cmd", unborn)
+		t.Chdir(unborn)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "does not exist") || got != "" || rts.attachRequests != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("missing branch refusal: out=%q err=%v reqs=%d branch=%q", got, err, rts.attachRequests, rts.task.Branch)
+		}
+	})
+
+	t.Run("dirty tree", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(refusePath)
+		writeFile(t, filepath.Join(refusePath, "dirty.txt"), "dirty\n")
+		t.Cleanup(func() { _ = os.Remove(filepath.Join(refusePath, "dirty.txt")) })
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "uncommitted") || got != "" || rts.attachRequests != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("dirty refusal: out=%q err=%v reqs=%d branch=%q", got, err, rts.attachRequests, rts.task.Branch)
+		}
+	})
+
+	t.Run("in-progress operation", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(refusePath)
+		mergeHead := mustGitOutput(t, refusePath, "rev-parse", "--git-path", "MERGE_HEAD")
+		if !filepath.IsAbs(mergeHead) {
+			mergeHead = filepath.Join(refusePath, mergeHead)
+		}
+		writeFile(t, mergeHead, mustGitOutput(t, refusePath, "rev-parse", "HEAD")+"\n")
+		t.Cleanup(func() { _ = os.Remove(mergeHead) })
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "in progress") || got != "" || rts.attachRequests != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("busy refusal: out=%q err=%v reqs=%d branch=%q", got, err, rts.attachRequests, rts.task.Branch)
+		}
+	})
+
+	t.Run("wrong origin", func(t *testing.T) {
+		otherOrigin := filepath.Join(fixture.tmp, "wrong-origin-cmd.git")
+		mustGit(t, "", "init", "--bare", "--initial-branch=main", otherOrigin)
+		rts := newCheckoutTestServer(t, otherOrigin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(refusePath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "repository identity mismatch") || got != "" || rts.attachRequests != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("wrong origin refusal: out=%q err=%v reqs=%d branch=%q", got, err, rts.attachRequests, rts.task.Branch)
+		}
+	})
+
+	t.Run("mismatched primary origin", func(t *testing.T) {
+		mismatchFixture := newGitFixture(t)
+		localCfg := worktreeLocationTestConfig(t, "  mode: repository\n")
+		t.Setenv("CONVEYOR_CONFIG", localCfg)
+		otherOrigin := filepath.Join(mismatchFixture.tmp, "other-primary-attach.git")
+		mustGit(t, "", "init", "--bare", "--initial-branch=main", otherOrigin)
+		linked := filepath.Join(mismatchFixture.primary, "_worktrees", "crate-attach-mismatch")
+		mustGit(t, mismatchFixture.primary, "worktree", "add", "-b", "crate/attach-mismatch", linked, "origin/main")
+		mustGit(t, mismatchFixture.primary, "config", "extensions.worktreeConfig", "true")
+		mustGit(t, linked, "config", "--worktree", "remote.origin.url", mismatchFixture.origin)
+		mustGit(t, mismatchFixture.primary, "remote", "set-url", "origin", otherOrigin)
+		rts := newCheckoutTestServer(t, mismatchFixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(linked)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "repository identity mismatch") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("mismatched primary origin attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+		writersDir := filepath.Join(mismatchFixture.primary, ".git", "conveyor-writers")
+		if entries, statErr := os.ReadDir(writersDir); statErr == nil && len(entries) > 0 {
+			t.Fatalf("writer lock created despite mismatched primary origin on --attach: %v", entries)
+		} else if statErr != nil && !os.IsNotExist(statErr) {
+			t.Fatalf("read writers dir: %v", statErr)
+		}
+	})
+
+	t.Run("busy primary", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		primaryMergeHead := mustGitOutput(t, fixture.primary, "rev-parse", "--git-path", "MERGE_HEAD")
+		if !filepath.IsAbs(primaryMergeHead) {
+			primaryMergeHead = filepath.Join(fixture.primary, primaryMergeHead)
+		}
+		writeFile(t, primaryMergeHead, mustGitOutput(t, fixture.primary, "rev-parse", "HEAD")+"\n")
+		t.Cleanup(func() { _ = os.Remove(primaryMergeHead) })
+		t.Chdir(refusePath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "primary checkout is unsafe") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("busy primary attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+	})
+
+	t.Run("locked worktree", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		mustGit(t, fixture.primary, "worktree", "lock", refusePath)
+		t.Cleanup(func() { mustGit(t, fixture.primary, "worktree", "unlock", refusePath) })
+		t.Chdir(refusePath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "unavailable worktree") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("locked worktree attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+	})
+
+	t.Run("diverged history", func(t *testing.T) {
+		divergedBranch := "feature/diverged-attach-cmd"
+		divergedPath := filepath.Join(fixture.tmp, "diverged-attach-tree")
+		mustGit(t, fixture.primary, "worktree", "add", "-b", divergedBranch, divergedPath, "origin/main")
+		mustGit(t, divergedPath, "push", "-u", "origin", divergedBranch)
+
+		remoteClone := filepath.Join(fixture.tmp, "diverged-remote-clone")
+		mustGit(t, "", "clone", fixture.origin, remoteClone)
+		mustGit(t, remoteClone, "config", "user.name", "Test")
+		mustGit(t, remoteClone, "config", "user.email", "test@example.com")
+		mustGit(t, remoteClone, "checkout", divergedBranch)
+		writeFile(t, filepath.Join(remoteClone, "remote.txt"), "remote tip\n")
+		mustGit(t, remoteClone, "add", "remote.txt")
+		mustGit(t, remoteClone, "commit", "-m", "remote tip")
+		mustGit(t, remoteClone, "push", "origin", divergedBranch)
+
+		writeFile(t, filepath.Join(divergedPath, "local.txt"), "local tip\n")
+		mustGit(t, divergedPath, "add", "local.txt")
+		mustGit(t, divergedPath, "commit", "-m", "local tip")
+
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(divergedPath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "diverged between the local clone and origin") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("diverged history attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+	})
+
+	t.Run("server refusal", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		rts.attachErr = func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "pull_request_recorded", "message": "pull request recorded"})
+		}
+		t.Chdir(refusePath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "pull_request_recorded") || got != "" || rts.task.Branch != refuseBranch || len(rts.events) != 0 {
+			t.Fatalf("server refusal: out=%q err=%v branch=%q events=%+v", got, err, rts.task.Branch, rts.events)
+		}
+	})
+}
+
+func TestCheckoutFromSiblingRefusesMismatchedPrimaryOrigin(t *testing.T) {
+	fixture := newGitFixture(t)
+	configPath := worktreeLocationTestConfig(t, "  mode: repository\n")
+	t.Setenv("CONVEYOR_CONFIG", configPath)
+
+	otherOrigin := filepath.Join(fixture.tmp, "other-primary-origin.git")
+	mustGit(t, "", "init", "--bare", "--initial-branch=main", otherOrigin)
+
+	cratePath := filepath.Join(fixture.primary, "_worktrees", "crate-mismatch")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", "crate/mismatch", cratePath, "origin/main")
+	mustGit(t, fixture.primary, "config", "extensions.worktreeConfig", "true")
+	mustGit(t, cratePath, "config", "--worktree", "remote.origin.url", fixture.origin)
+	mustGit(t, fixture.primary, "remote", "set-url", "origin", otherOrigin)
+
+	taskID := "primary-origin-mismatch"
+	assigned := "conveyor/task-" + taskID
+	ts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         taskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     assigned,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+
+	t.Chdir(cratePath)
+	got, err := runCheckoutCmd(t, taskID)
+	if err == nil || !strings.Contains(err.Error(), "repository identity mismatch") || got != "" {
+		t.Fatalf("mismatched primary origin: out=%q err=%v", got, err)
+	}
+	if ts.attachRequests != 0 || ts.task.Branch != assigned {
+		t.Fatalf("attach requests=%d branch=%q", ts.attachRequests, ts.task.Branch)
+	}
+	if gitRefExists(context.Background(), fixture.primary, "refs/heads/"+assigned) {
+		t.Fatal("task branch created despite mismatched primary origin")
+	}
+	writersDir := filepath.Join(fixture.primary, ".git", "conveyor-writers")
+	if entries, statErr := os.ReadDir(writersDir); statErr == nil && len(entries) > 0 {
+		t.Fatalf("writer lock created despite mismatched primary origin: %v", entries)
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		t.Fatalf("read writers dir: %v", statErr)
+	}
+}
+
+func TestCheckoutAttachWithSameNameTagAndBranch(t *testing.T) {
+	fixture := newGitFixture(t)
+	configPath := worktreeLocationTestConfig(t, "  mode: repository\n")
+	t.Setenv("CONVEYOR_CONFIG", configPath)
+
+	branch := "release"
+	releasePath := filepath.Join(fixture.tmp, "release-tree")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", branch, releasePath, "origin/main")
+	canonicalReleasePath, err := canonicalWorktreePath(releasePath)
+	if err != nil {
+		t.Fatalf("canonicalWorktreePath: %v", err)
+	}
+
+	// Push a new commit on origin/main tagged with the same name as the branch.
+	// Without --no-tags, fetching origin/main would auto-follow refs/tags/release
+	// into the local repository.
+	remoteClone := filepath.Join(fixture.tmp, "remote-tag-clone")
+	mustGit(t, "", "clone", fixture.origin, remoteClone)
+	mustGit(t, remoteClone, "config", "user.name", "Test")
+	mustGit(t, remoteClone, "config", "user.email", "test@example.com")
+	mustGit(t, remoteClone, "checkout", "main")
+	writeFile(t, filepath.Join(remoteClone, "tagged.txt"), "tagged base\n")
+	mustGit(t, remoteClone, "add", "tagged.txt")
+	mustGit(t, remoteClone, "commit", "-m", "tagged base commit")
+	mustGit(t, remoteClone, "tag", branch)
+	mustGit(t, remoteClone, "push", "origin", "main", "refs/tags/"+branch)
+
+	taskID := "attach-same-name-remote-tag"
+	ts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         taskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     "conveyor/task-" + taskID,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+	t.Chdir(releasePath)
+	got, err := runCheckoutCmd(t, "--attach", taskID)
+	if err != nil {
+		t.Fatalf("checkout --attach with remote same-name tag: %v", err)
+	}
+	if got != canonicalReleasePath {
+		t.Fatalf("stdout = %q, want %q", got, canonicalReleasePath)
+	}
+	if ts.attachRequests != 1 || ts.task.Branch != branch || len(ts.events) != 1 || ts.events[0].Kind != "task.branch_attached" {
+		t.Fatalf("attach state after remote tag: reqs=%d branch=%q events=%+v", ts.attachRequests, ts.task.Branch, ts.events)
+	}
+	if gitRefExists(context.Background(), fixture.primary, "refs/tags/"+branch) {
+		t.Fatalf("checkout fetch auto-followed remote tag refs/tags/%s", branch)
+	}
+
+	repeat, err := runCheckoutCmd(t, "--attach", taskID)
+	if err != nil {
+		t.Fatalf("repeat checkout --attach with remote same-name tag: %v", err)
+	}
+	if repeat != canonicalReleasePath || ts.attachRequests != 1 || len(ts.events) != 1 {
+		t.Fatalf("repeat attach state: out=%q reqs=%d events=%+v", repeat, ts.attachRequests, ts.events)
+	}
+
+	// With a pre-existing local tag of the same name, git symbolic-ref --short
+	// outputs heads/release; checkout --attach and reuse must still read release.
+	mustGit(t, fixture.primary, "tag", branch, "origin/main")
+
+	localTagTaskID := "attach-same-name-local-tag"
+	lts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         localTagTaskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     "conveyor/task-" + localTagTaskID,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+	t.Chdir(releasePath)
+	gotLocal, err := runCheckoutCmd(t, "--attach", localTagTaskID)
+	if err != nil {
+		t.Fatalf("checkout --attach with pre-existing local same-name tag: %v", err)
+	}
+	if gotLocal != canonicalReleasePath {
+		t.Fatalf("local tag stdout = %q, want %q", gotLocal, canonicalReleasePath)
+	}
+	if lts.attachRequests != 1 || lts.task.Branch != branch || len(lts.events) != 1 || lts.events[0].Kind != "task.branch_attached" {
+		t.Fatalf("attach state with local tag: reqs=%d branch=%q events=%+v", lts.attachRequests, lts.task.Branch, lts.events)
+	}
+
+	repeatLocal, err := runCheckoutCmd(t, "--attach", localTagTaskID)
+	if err != nil {
+		t.Fatalf("repeat checkout --attach with local same-name tag: %v", err)
+	}
+	if repeatLocal != canonicalReleasePath || lts.attachRequests != 1 || len(lts.events) != 1 {
+		t.Fatalf("repeat local tag attach state: out=%q reqs=%d events=%+v", repeatLocal, lts.attachRequests, lts.events)
+	}
+
+	// Plain checkout from the primary checkout must also reuse the linked worktree
+	// when both refs/heads/release and refs/tags/release exist locally.
+	t.Chdir(fixture.primary)
+	reusedFromPrimary, err := runCheckoutCmd(t, localTagTaskID)
+	if err != nil {
+		t.Fatalf("plain checkout reuse with local same-name tag: %v", err)
+	}
+	if reusedFromPrimary != canonicalReleasePath || lts.attachRequests != 1 || len(lts.events) != 1 {
+		t.Fatalf("plain reuse state: out=%q reqs=%d events=%+v", reusedFromPrimary, lts.attachRequests, lts.events)
 	}
 }

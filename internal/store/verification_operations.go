@@ -79,7 +79,8 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 		var scopeStats core.RedactionStats
 		v.IdempotencyScope, scopeStats = redactor.Redact(v.IdempotencyScope)
 		if v.InputDigest != verificationHash(verificationJSON(attempt.SafeInputs)) {
-			return ErrVerificationConflict
+			return verificationRefusal(ErrVerificationConflict, VerificationCodeOperationAttemptInputMismatch, "input_digest",
+				"Check the safe inputs recorded for this attempt.", "The input digest does not match the current attempt.")
 		}
 		declared := false
 		for _, op := range contract.Operations {
@@ -100,11 +101,12 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 				if row.TaskID != c.Access.TaskID {
 					return ErrVerificationAccess
 				}
-				if old.SubjectKey != v.SubjectKey || old.StepID != v.StepID || old.Target != v.Target || old.InputDigest != v.InputDigest || old.RetryPolicy != v.RetryPolicy || old.IdempotencyScope != v.IdempotencyScope || !old.IdempotencyValidUntil.Equal(v.IdempotencyValidUntil) {
-					return ErrVerificationConflict
+				sameRun := old.ContextID == c.ContextID && old.RunID == c.RunID
+				if err := checkOperationReplay(old, v, row.State, sameRun || attemptScoped); err != nil {
+					return err
 				}
 				out.Receipt = VerificationReceipt{ID: old.ID, State: row.State}
-				if old.ContextID == c.ContextID && old.RunID == c.RunID {
+				if sameRun {
 					return nil
 				}
 				// A later attempt resending an earlier attempt's key is a changed
@@ -113,18 +115,12 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 				if attemptScoped {
 					return ErrVerificationConflict
 				}
-				if old.Original.ContextID == "" || !sameVerificationAuthority(old.Original, binding) {
-					return ErrVerificationConflict
-				}
-				if !verificationOperationResolved(row.State) {
-					return ErrVerificationState
-				}
 				for _, b := range old.Successors {
 					if verificationEqual(b, binding) {
 						return nil
 					}
 				}
-				if len(old.TargetResources) != 0 && !slices.Equal(old.TargetResources, v.TargetResources) {
+				if row.State == "not_applied" && len(old.TargetResources) != 0 && !slices.Equal(old.TargetResources, v.TargetResources) {
 					return verificationRefusal(ErrVerificationConflict, VerificationCodeOperationResourcesChanged, "key", verificationRemedyOperationResources, "Subject %s, step %s, target %s resolves to different resources.", old.SubjectKey, old.StepID, old.Target)
 				}
 				if row.State == "not_applied" {
@@ -222,6 +218,59 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 		}
 	}
 	return appendVerificationOperationObservation(c, row, v, obs, actor, now, redactor, out)
+}
+
+const unresolvedOperationRemedy = "Do not repeat the operation. Reconcile the outcome only under the original authority with a live verify claim and any required operator authorization. Otherwise ask an operator to investigate."
+
+func operationOutcomeUnresolved() error {
+	return verificationRefusal(ErrVerificationState, VerificationCodeOperationOutcomeUnresolved, "key",
+		unresolvedOperationRemedy, "The earlier operation has no confirmed outcome.")
+}
+
+func operationConflict(state, code, field, remedy, rule string) error {
+	if !verificationOperationResolved(state) {
+		remedy += " The earlier outcome is unresolved. " + unresolvedOperationRemedy
+	}
+	return verificationRefusal(ErrVerificationConflict, code, field, remedy, rule)
+}
+
+func operationInputsChanged(state string) error {
+	return operationConflict(state, VerificationCodeOperationInputsChanged, "input_digest",
+		"Compare the safe inputs with the original attempt before proceeding.", "The inputs differ from the earlier operation.")
+}
+
+// A changed digest must not hide a change in the authority required for reuse.
+func checkOperationReplay(old, next VerificationOperation, state string, attemptOnly bool) error {
+	if old.SubjectKey != next.SubjectKey || old.StepID != next.StepID || old.Target != next.Target {
+		return operationConflict(state, VerificationCodeOperationIdentityMismatch, "key",
+			"Check the original subject, step and target.", "The key identifies a different operation.")
+	}
+	if old.RetryPolicy != next.RetryPolicy || old.IdempotencyScope != next.IdempotencyScope || !old.IdempotencyValidUntil.Equal(next.IdempotencyValidUntil) {
+		return operationConflict(state, VerificationCodeOperationPolicyMismatch, "key",
+			"Check the original operation contract.", "The retry policy, idempotency scope or expiry changed.")
+	}
+	inputsChanged := old.InputDigest != next.InputDigest
+	if !attemptOnly {
+		if old.Original.ContextID == "" {
+			return operationConflict(state, VerificationCodeOperationBindingMissing, "context_id",
+				"Stop and ask an operator to investigate the missing record.", "The original verification context is missing.")
+		}
+		if !sameVerificationAuthority(old.Original, next.Original) {
+			if inputsChanged {
+				return operationConflict(state, VerificationCodeOperationAuthorityAndInputsChanged, "context_id",
+					"Stop and compare the governing context and safe inputs with the original attempt.", "Both verification authority and operation inputs changed.")
+			}
+			return operationConflict(state, VerificationCodeOperationAuthorityChanged, "context_id",
+				"Stop and compare the review scope, baseline, revisions and governing pins with the original context.", "The verification authority changed.")
+		}
+	}
+	if inputsChanged {
+		return operationInputsChanged(state)
+	}
+	if !attemptOnly && !verificationOperationResolved(state) {
+		return operationOutcomeUnresolved()
+	}
+	return nil
 }
 
 // consumeOperationAuthorization binds the operation's own earliest unused

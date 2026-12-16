@@ -19,6 +19,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/docsection"
 )
 
 func TestParseDocumentSections(t *testing.T) {
@@ -101,11 +102,11 @@ func TestParseDocumentSections(t *testing.T) {
 		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sections := parseDocumentSections(tc.content)
+			cleaned, sections := docsection.Parse(tc.content)
 			got := []want{}
 			joined := ""
 			for _, section := range sections {
-				text := tc.content[section.Start:section.End]
+				text := cleaned[section.Start:section.End]
 				got = append(got, want{section.ID, section.Heading, section.Level, text})
 				joined += text
 			}
@@ -492,7 +493,7 @@ func TestMCPDocumentSectionPagesReconstructLargeDocument(t *testing.T) {
 		t.Fatal(err)
 	}
 	body = stored.Content
-	sections := parseDocumentSections(body)
+	_, sections := docsection.Parse(body)
 	for _, caller := range f.callers() {
 		t.Run(caller.name, func(t *testing.T) {
 			outline := outlineEntries(t, f.readItem(caller, "get_document", documentReadArgs("design-large", "outline", true)))

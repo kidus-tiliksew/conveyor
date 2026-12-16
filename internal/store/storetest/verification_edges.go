@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/docsection"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 func runVerificationEdges(t *testing.T, v *verificationFixture) {
+	t.Run("DesignOutlineCitation", func(t *testing.T) { runDesignOutlineCitation(t, v.x) })
 	t.Run("LinksAndDuplicateJSON", func(t *testing.T) {
 		a := v.envelope("cycle-a", "cycle", "unused")
 		b := v.envelope("cycle-b", "cycle", "unused")
@@ -420,4 +422,76 @@ func runVerificationEvidenceBinding(t *testing.T, x Fixture) {
 			}
 		}
 	})
+}
+
+func runDesignOutlineCitation(t *testing.T, x Fixture) {
+	raw := "## Cutover\nThe body phrase unique-body-phrase is not a heading.\n## Same\none\n## Same\ntwo\n"
+	raw += strings.Repeat("## Later\npage\n", 12)
+	long := strings.Repeat("H", 4<<10+1)
+	raw += "## " + long + "\nbeyond the outline heading limit\n"
+	_, sections := docsection.Parse(raw)
+	later := ""
+	seen := 0
+	for _, section := range sections {
+		if section.Heading == "Later" {
+			if seen == 11 {
+				later = section.ID
+				break
+			}
+			seen++
+		}
+	}
+	if later == "" {
+		t.Fatal("later section id missing")
+	}
+	governance := &core.GovernanceSnapshot{Designs: []core.GovernanceDesignContext{{
+		ID: "component-citation", Title: "Citation", Category: "component", Version: 8, Content: raw,
+	}}}
+	v := newVerificationFixtureBound(t, x, []core.VerificationRevision{{
+		Repository: "conveyor", RemoteIdentity: "https://example.test/conveyor", SHA: strings.Repeat("a", 40),
+	}}, nil, 1, "", "", governance, true)
+	obligation := store.VerificationObligation{
+		ID: "ordinary", Description: "Observe the test state",
+		Sources:  []store.VerificationCitation{{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}},
+		Contract: verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "safe_to_replay", SafetyBasis: "read-only observation", Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}}},
+	}
+	registered := v.apply(t, store.VerificationCommand{Kind: store.VerificationRegisterObligation, Obligation: &obligation})
+	v.subject = core.VerificationSubject{Kind: "ordinary", ObligationID: "ordinary", ContractDigest: registered.Digest}
+	attempt := &store.VerificationAttempt{Subject: v.subject, SafeInputs: map[string]json.RawMessage{}, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}
+	cover := func(version int, sectionID string) store.VerificationCoverage {
+		return store.VerificationCoverage{
+			Sources: []store.VerificationCoverageSource{
+				{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}, Disposition: "not_applicable", Subjects: []core.VerificationSubject{}, Explanation: "The requirement pin is not the design citation under test."},
+				{Source: store.VerificationCoverageReference{DocumentID: "component-citation", Version: version, SectionID: sectionID}, Disposition: "covered", Subjects: []core.VerificationSubject{v.subject}, Explanation: "The design citation is the section under test."},
+			},
+			ObligationIDs: []string{"ordinary"},
+			Justification: "The design citation is the only behavior under test.",
+		}
+	}
+	refuse := func(key string, coverage store.VerificationCoverage) {
+		t.Helper()
+		before := v.snapshot(t)
+		_, err := x.Backend.ApplyVerification(v.ctx, v.command(store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: key, Coverage: &coverage, Attempt: attempt}))
+		var refusal *store.VerificationRefusal
+		if !errors.As(err, &refusal) || refusal.Code != store.VerificationCodeCitationUnresolved || !errors.Is(err, store.ErrVerificationInvalid) {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if !strings.Contains(refusal.Remedy, "section_id") || !strings.Contains(refusal.Remedy, "body") {
+			t.Fatalf("%s remedy: %s", key, refusal.Remedy)
+		}
+		if len(v.snapshot(t).Attempts) != len(before.Attempts) {
+			t.Fatalf("%s wrote an attempt", key)
+		}
+	}
+	refuse("body-phrase", cover(8, "unique-body-phrase"))
+	refuse("truncated-heading", cover(8, long[:4<<10]))
+	refuse("wrong-version", cover(9, later))
+	started := v.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "outline-id", Coverage: ptrCoverage(cover(8, later)), Attempt: attempt})
+	if started.ID == "" || len(v.snapshot(t).Attempts) != 1 {
+		t.Fatalf("outline id start: %+v attempts %d", started, len(v.snapshot(t).Attempts))
+	}
+}
+
+func ptrCoverage(coverage store.VerificationCoverage) *store.VerificationCoverage {
+	return &coverage
 }

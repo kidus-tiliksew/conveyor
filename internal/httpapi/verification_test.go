@@ -353,6 +353,80 @@ func TestVerificationOperationToolsAndSealing(t *testing.T) {
 	}
 }
 
+func TestVerificationOperationPrepareMismatchSurfaces(t *testing.T) {
+	s, ctx, id := verificationHTTPFixture(t)
+	request := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(ctx)
+	invoke := func(name string, input any) (any, map[string]any, error) {
+		args := map[string]any{}
+		if err := json.Unmarshal(core.JSONPayload(input), &args); err != nil {
+			t.Fatal(err)
+		}
+		args["workspace_id"], args["work_order_id"], args["session_id"], args["client_token"] = "demo", id, "session", "token"
+		out, err := s.callMCPTool(request, name, args)
+		return out, args, err
+	}
+	out, _, err := invoke("prepare_verification", workorder.VerificationPrepareRequest{RequestKey: "mismatch"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vc := out.(store.VerificationSnapshot).Contexts[0]
+	contract := verification.Exercise{ID: "mutate", Kind: "script", Argv: []string{"fixture"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "reconciliation_required", Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}, {ID: "other", TargetBinding: "fixture"}}}
+	out, _, err = invoke("register_verification_obligation", workorder.VerificationObligationRequest{ContextID: vc.ID, ObligationID: "mutate", Description: "Fixture action", Sources: []workorder.VerificationSource{{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}}, Contract: contract})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: "mutate", ContractDigest: out.(store.VerificationReceipt).Digest}
+	coverage := store.VerificationCoverage{ObligationIDs: []string{"mutate"}, Justification: "Fixture source is covered", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Declared fixture action", Subjects: []core.VerificationSubject{subject}}}}
+	emptyDigest := fmt.Sprintf("%x", sha256.Sum256([]byte("{}")))
+	out, _, err = invoke("start_verification_attempt", workorder.VerificationStartRequest{EffectiveActions: []core.VerificationPermission{}, ContextID: vc.ID, StartKey: "mismatch-run", Subject: subject, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}, EffectivePermissions: []verification.Permission{}, SafeInputs: map[string]json.RawMessage{}, Coverage: coverage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := out.(store.VerificationReceipt).ID
+	if _, _, err = invoke("prepare_verification_operation", workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: run, Action: "prepare", Key: "owned-key", StepID: "step", Target: "fixture", InputDigest: emptyDigest}); err != nil {
+		t.Fatal(err)
+	}
+	order, err := s.Store.GetWorkOrder(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refuse := func(input workorder.VerificationOperationRequest, code, field string, class error) {
+		t.Helper()
+		before, listErr := s.Store.ListEvents(ctx, order.TaskID)
+		if listErr != nil {
+			t.Fatal(listErr)
+		}
+		_, args, mcpErr := invoke("prepare_verification_operation", input)
+		var refusal *store.VerificationRefusal
+		if !errors.As(mcpErr, &refusal) || refusal.Code != code || refusal.Field != field || refusal.Rule == "" || refusal.Remedy == "" || !errors.Is(mcpErr, class) || !strings.Contains(mcpErr.Error(), code+" at "+field+": ") {
+			t.Fatalf("MCP %s: %v, want %s at %s", code, mcpErr, code, field)
+		}
+		response := verificationRESTCall(s, ctx, id, "prepare_verification_operation", args)
+		var body map[string]string
+		if response.Code != http.StatusConflict || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["code"] != code || body["field"] != field || body["rule"] != refusal.Rule || body["remedy"] != refusal.Remedy {
+			t.Fatalf("REST %s: %d %s", code, response.Code, response.Body)
+		}
+		after, listErr := s.Store.ListEvents(ctx, order.TaskID)
+		if listErr != nil || !reflect.DeepEqual(before, after) {
+			t.Fatalf("%s refusal wrote events", code)
+		}
+	}
+	refuse(workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: run, Action: "prepare", Key: "digest-key", StepID: "step", Target: "fixture", InputDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(`{"note":true}`)))}, store.VerificationCodeOperationAttemptInputMismatch, "input_digest", store.ErrVerificationConflict)
+	refuse(workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: run, Action: "prepare", Key: "owned-key", StepID: "other", Target: "fixture", InputDigest: emptyDigest}, store.VerificationCodeOperationIdentityMismatch, "key", store.ErrVerificationConflict)
+	refuse(workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: run, Action: "prepare", Key: "owned-key", StepID: "step", Target: "fixture", InputDigest: emptyDigest, IdempotencyScope: "changed-scope", IdempotencyValidUntil: time.Now().UTC().Add(time.Hour)}, store.VerificationCodeOperationPolicyMismatch, "key", store.ErrVerificationConflict)
+	refuse(workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: run, Action: "prepare", Key: "other-key", StepID: "step", Target: "fixture", InputDigest: emptyDigest}, store.VerificationCodeOperationUnresolved, "step_id", store.ErrVerificationState)
+	wrongRun := workorder.VerificationOperationRequest{ContextID: vc.ID, RunID: "missing-run", Action: "prepare", Key: "owned-key", StepID: "step", Target: "fixture", InputDigest: emptyDigest}
+	_, args, mcpErr := invoke("prepare_verification_operation", wrongRun)
+	var refusal *store.VerificationRefusal
+	if !errors.Is(mcpErr, store.ErrVerificationAccess) || errors.As(mcpErr, &refusal) {
+		t.Fatalf("wrong run MCP: %v", mcpErr)
+	}
+	response := verificationRESTCall(s, ctx, id, "prepare_verification_operation", args)
+	if response.Code != http.StatusNotFound || strings.TrimSpace(response.Body.String()) != "verification access refused" || strings.Contains(response.Body.String(), "verification_operation_") {
+		t.Fatalf("wrong run REST: %d %s", response.Code, response.Body)
+	}
+}
+
 func TestVerificationNoKitSubmissionSurface(t *testing.T) {
 	s, ctx, id := verificationHTTPFixture(t)
 	order, err := s.Store.GetWorkOrder(ctx, id)

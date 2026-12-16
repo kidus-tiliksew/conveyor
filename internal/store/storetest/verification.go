@@ -55,22 +55,22 @@ func newVerificationFixtureTask(t *testing.T, x Fixture, scope []core.Verificati
 // authoritative pin.
 func newVerificationFixtureServing(t *testing.T, x Fixture, scope []core.VerificationRevision, setup func(*core.Task), served int, empty ...bool) verificationFixture {
 	t.Helper()
-	return newVerificationFixtureBound(t, x, scope, setup, served, "", "", empty...)
+	return newVerificationFixtureBound(t, x, scope, setup, served, "", "", nil, empty...)
 }
 
 // newVerificationFixtureBound is newVerificationFixtureServing whose verify
 // order and context bind reviewScope and baseline, as dispatch binds a head
 // whose submission fixed a delta scope (feature-delta-review-rounds DR-4).
-func newVerificationFixtureBound(t *testing.T, x Fixture, scope []core.VerificationRevision, setup func(*core.Task), served int, reviewScope, baseline string, empty ...bool) verificationFixture {
+func newVerificationFixtureBound(t *testing.T, x Fixture, scope []core.VerificationRevision, setup func(*core.Task), served int, reviewScope, baseline string, governance *core.GovernanceSnapshot, empty ...bool) verificationFixture {
 	t.Helper()
-	return newVerificationFixtureSelecting(t, x, scope, setup, served, reviewScope, baseline, nil, empty...)
+	return newVerificationFixtureSelecting(t, x, scope, setup, served, reviewScope, baseline, governance, nil, empty...)
 }
 
 // newVerificationFixtureSelecting is newVerificationFixtureBound whose
 // recorded selection is adjusted by selecting before it is recorded, such as
 // to freeze a fallback subject. When selecting returns false the fixture
 // returns before recording any selection.
-func newVerificationFixtureSelecting(t *testing.T, x Fixture, scope []core.VerificationRevision, setup func(*core.Task), served int, reviewScope, baseline string, selecting func(*store.VerificationSelection) bool, empty ...bool) verificationFixture {
+func newVerificationFixtureSelecting(t *testing.T, x Fixture, scope []core.VerificationRevision, setup func(*core.Task), served int, reviewScope, baseline string, governance *core.GovernanceSnapshot, selecting func(*store.VerificationSelection) bool, empty ...bool) verificationFixture {
 	t.Helper()
 	revisions := append([]core.VerificationRevision{}, scope...)
 	sort.SliceStable(revisions, func(i, j int) bool { return revisions[i].Repository < revisions[j].Repository })
@@ -85,11 +85,17 @@ func newVerificationFixtureSelecting(t *testing.T, x Fixture, scope []core.Verif
 	o := core.WorkOrder{ID: job.ID, JobID: job.ID, TaskID: id, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: task.ReviewedHeadSHA, ReviewScope: reviewScope, BaselineSHA: baseline, QueueEnteredAt: task.CreatedAt, QueueDeadline: task.CreatedAt.Add(time.Hour), CreatedAt: task.CreatedAt}
 	_, err := CreateStageWorkOrder(x.Context, x.Backend, job, o)
 	requireOK(t, err)
-	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("worker"), SessionID: "verification", ClientToken: "verification-fixture-token", Lease: time.Hour, ExecutionTimeout: time.Hour}
+	claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("worker"), SessionID: "verification", ClientToken: "verification-fixture-token", Lease: time.Hour, ExecutionTimeout: time.Hour, Governance: governance}
 	claim.Requirements = []core.ServedRequirementContext{{ID: "req-fixture", Version: served, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Observe the state", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "Retain the observation"}}}}}}
 	o, err = ClaimWorkOrder(x.Context, x.Backend, o.ID, claim)
 	requireOK(t, err)
-	v := verificationFixture{x: x, ctx: store.WithActor(x.Context, store.Actor{ID: store.UserActorID("worker"), Role: core.ActorUser}), access: store.VerificationAccess{TaskID: o.TaskID, WorkOrderID: o.ID, WorkOrderAttemptID: o.AttemptID, ClientToken: claim.ClientToken, Claim: core.WorkOrderClaimIdentity{ClaimantID: claim.ClaimantID, SessionID: claim.SessionID}}, revisions: append([]core.VerificationRevision{}, revisions...), pins: []core.VerificationPin{{Kind: "requirement", DocumentID: "req-fixture", Version: served}}}
+	pins := []core.VerificationPin{{Kind: "requirement", DocumentID: "req-fixture", Version: served}}
+	if governance != nil {
+		for _, design := range governance.Designs {
+			pins = append(pins, core.VerificationPin{Kind: "system_design", DocumentID: design.ID, Version: design.Version})
+		}
+	}
+	v := verificationFixture{x: x, ctx: store.WithActor(x.Context, store.Actor{ID: store.UserActorID("worker"), Role: core.ActorUser}), access: store.VerificationAccess{TaskID: o.TaskID, WorkOrderID: o.ID, WorkOrderAttemptID: o.AttemptID, ClientToken: claim.ClientToken, Claim: core.WorkOrderClaimIdentity{ClaimantID: claim.ClaimantID, SessionID: claim.SessionID}}, revisions: append([]core.VerificationRevision{}, revisions...), pins: pins}
 	discovery := []json.RawMessage{}
 	for _, r := range revisions {
 		discovery = append(discovery, core.JSONPayload(map[string]any{"repository": r.Repository, "revision": r.SHA, "state": "no_manifest"}))
@@ -102,7 +108,11 @@ func newVerificationFixtureSelecting(t *testing.T, x Fixture, scope []core.Verif
 		t.Fatal("context replay changed identity")
 	}
 
-	selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ManifestRevision: task.ReviewedHeadSHA, SourceRevision: task.ReviewedHeadSHA, ContextPins: []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: served}}, Stage: "verify", Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{}}
+	selectionPins := make([]verification.Pin, len(v.pins))
+	for i, pin := range v.pins {
+		selectionPins[i] = verification.Pin{Kind: pin.Kind, DocumentID: pin.DocumentID, Version: pin.Version}
+	}
+	selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, ManifestRevision: task.ReviewedHeadSHA, SourceRevision: task.ReviewedHeadSHA, ContextPins: selectionPins, Stage: "verify", Kits: []verification.KitReceipt{}, Diagnostics: []verification.Diagnostic{}}, Subjects: []store.VerificationSubjectContract{}}
 	if selecting != nil && !selecting(&selection) {
 		return v
 	}

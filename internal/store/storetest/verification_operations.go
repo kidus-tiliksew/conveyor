@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,6 +70,8 @@ func runVerificationOperations(t *testing.T, x Fixture) {
 	t.Run("SealedCheckpointOffersDispositionsFirst", func(t *testing.T) { runSealedCheckpointOffersDispositionsFirst(t, x) })
 	t.Run("SealedCheckpointCompactParity", func(t *testing.T) { runSealedCheckpointCompactParity(t, x) })
 	t.Run("BoundContainerOperationsAreAttemptScoped", func(t *testing.T) { runBoundContainerOperations(t, x) })
+	t.Run("PrepareOperationClassification", func(t *testing.T) { runPrepareOperationClassification(t, x) })
+	t.Run("PrepareOperationConcurrencyAndLostReply", func(t *testing.T) { runPrepareOperationConcurrencyAndLostReply(t, x) })
 	t.Run("OperatorRecoveryBindsSuccessorAndConsumesAuthorization", func(t *testing.T) {
 		v := newVerificationFixture(t, x)
 		obligation := store.VerificationObligation{ID: "recovery-" + v.access.TaskID, Description: "Recover one external mutation", Sources: []store.VerificationCitation{{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}}, Contract: verification.Exercise{ID: "recovery", Kind: "script", Argv: []string{"fixture"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "operator_action_required", Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}}}}
@@ -2206,7 +2209,7 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		}
 	})
 	t.Run("RevivalForeignOccupancy", func(t *testing.T) {
-		for _, mode := range []string{"prepare", "observe", "drift", "equal", "legacy", "completed", "applied"} {
+		for _, mode := range []string{"prepare", "observe", "drift", "mixed-drift", "equal", "legacy", "completed", "applied"} {
 			t.Run(mode, func(t *testing.T) {
 				owner := newVerificationFixture(t, x, true)
 				obligation := recoveryFixtureObligation("revival-"+owner.access.TaskID, "reconciliation_required", "step")
@@ -2217,6 +2220,9 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 						target = "http://192.0.2.1:8001"
 					}
 					actions := []core.VerificationPermission{{Kind: "network", Binding: "fixture", Target: target}}
+					if mode == "mixed-drift" && key == "second" {
+						actions = append(actions, core.VerificationPermission{Kind: "network", Binding: "fixture", Target: "http://192.0.2.1:8001"})
+					}
 					cmd := recoveryFixtureStart(key, "", v.subject)
 					cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
 					v.runID = v.apply(t, cmd).ID
@@ -2237,11 +2243,11 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 					owner.apply(t, boundContainerReconcile(held.ID, state))
 				}
 				target := "http://127.0.0.1:8001"
-				if mode == "drift" {
+				if mode == "drift" || mode == "mixed-drift" || mode == "completed" || mode == "applied" {
 					target = "http://127.0.0.1:8002"
 				}
 				start(&owner, "second", target)
-				if mode == "drift" {
+				if mode == "drift" || mode == "mixed-drift" {
 					err := refuseUnchanged(t, &owner, prepare, store.ErrVerificationConflict)
 					requireOperationRefusal(t, err, store.VerificationCodeOperationResourcesChanged, "key")
 					return
@@ -2542,5 +2548,233 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 				t.Fatalf("state = %s, want %s", state, observed)
 			}
 		})
+	}
+}
+
+func ordinaryPrepare(key, digest string) store.VerificationCommand {
+	return store.VerificationCommand{Kind: store.VerificationPrepareOperation, Key: key, Operation: &store.VerificationOperation{StepID: "step", Target: "fixture", InputDigest: digest}}
+}
+
+func refusePrepare(t *testing.T, v *verificationFixture, c store.VerificationCommand, class error, code, field string) {
+	t.Helper()
+	before := verificationPublicState(t, v)
+	_, err := v.x.Backend.ApplyVerification(v.ctx, v.command(c))
+	var refusal *store.VerificationRefusal
+	if !errors.As(err, &refusal) || refusal.Code != code || refusal.Field != field || !errors.Is(err, class) || refusal.Rule == "" || refusal.Remedy == "" {
+		t.Fatalf("prepare err = %v, want %s on %s (%v)", err, code, field, class)
+	}
+	if !reflect.DeepEqual(before, verificationPublicState(t, v)) {
+		t.Fatalf("%s refusal wrote", code)
+	}
+}
+
+func refuseWithoutPrepareCodes(t *testing.T, v *verificationFixture, c store.VerificationCommand, class error) {
+	t.Helper()
+	before := verificationPublicState(t, v)
+	_, err := v.x.Backend.ApplyVerification(v.ctx, v.command(c))
+	if !errors.Is(err, class) {
+		t.Fatalf("got %v, want %v", err, class)
+	}
+	var refusal *store.VerificationRefusal
+	if errors.As(err, &refusal) && refusal.Code != store.VerificationCodeOperationHeldByAnotherTask {
+		t.Fatalf("foreign prepare disclosed %s", refusal.Code)
+	}
+	if !reflect.DeepEqual(before, verificationPublicState(t, v)) {
+		t.Fatal("foreign prepare refusal wrote")
+	}
+}
+
+func completeOrdinaryOperation(t *testing.T, v *verificationFixture, id string) {
+	t.Helper()
+	v.apply(t, store.VerificationCommand{Kind: store.VerificationObserveOperation, Operation: &store.VerificationOperation{ID: id}, Observation: &store.VerificationOperationObservation{State: "dispatching", Source: "fixture", CapturedAt: time.Now().UTC()}})
+	v.apply(t, store.VerificationCommand{Kind: store.VerificationObserveOperation, Operation: &store.VerificationOperation{ID: id}, Observation: &store.VerificationOperationObservation{State: "completed", Source: "fixture", CapturedAt: time.Now().UTC()}})
+	v.apply(t, store.VerificationCommand{Kind: store.VerificationTerminateAttempt, Attempt: &store.VerificationAttempt{State: "failed", Explanation: "fixture ended"}})
+}
+
+func prepareFixture(t *testing.T, x Fixture, subjectID string) verificationFixture {
+	t.Helper()
+	v := newVerificationFixture(t, x, true)
+	// Unresolved operations occupy their subject across the entire workspace.
+	if subjectID == "" {
+		subjectID = "prepare-" + v.access.TaskID
+	}
+	obligation := store.VerificationObligation{
+		ID: subjectID, Description: "Two declared steps",
+		Sources: []store.VerificationCitation{{DocumentID: "req-fixture", Version: 1, SectionID: "AC-1.1"}},
+		Contract: verification.Exercise{
+			ID: "prepare", Kind: "script", Argv: []string{"true"}, TimeoutSeconds: 30,
+			RequiredAssertions: []verification.Assertion{}, RetryPolicy: "safe_to_replay", SafetyBasis: "read-only observation",
+			Operations: []verification.Operation{{ID: "step", TargetBinding: "fixture"}, {ID: "other", TargetBinding: "fixture"}},
+		},
+	}
+	registered := v.apply(t, store.VerificationCommand{Kind: store.VerificationRegisterObligation, Obligation: &obligation})
+	v.subject = core.VerificationSubject{Kind: "ordinary", ObligationID: subjectID, ContractDigest: registered.Digest}
+	v.start(t, "prepare-start")
+	return v
+}
+
+func runPrepareOperationClassification(t *testing.T, x Fixture) {
+	emptyDigest := verificationSHA([]byte("{}"))
+	t.Run("AttemptInputMismatch", func(t *testing.T) {
+		v := newVerificationFixture(t, x)
+		refusePrepare(t, &v, ordinaryPrepare("attempt-digest", verificationSHA([]byte(`{"other":true}`))), store.ErrVerificationConflict, store.VerificationCodeOperationAttemptInputMismatch, "input_digest")
+	})
+	t.Run("IdentityMismatch", func(t *testing.T) {
+		v := prepareFixture(t, x, "")
+		key := "identity-" + v.access.TaskID
+		v.apply(t, ordinaryPrepare(key, emptyDigest))
+		c := ordinaryPrepare(key, emptyDigest)
+		c.Operation.StepID = "other"
+		refusePrepare(t, &v, c, store.ErrVerificationConflict, store.VerificationCodeOperationIdentityMismatch, "key")
+	})
+	t.Run("PolicyMismatch", func(t *testing.T) {
+		v := prepareFixture(t, x, "")
+		key := "policy-" + v.access.TaskID
+		v.apply(t, ordinaryPrepare(key, emptyDigest))
+		c := ordinaryPrepare(key, emptyDigest)
+		c.Operation.IdempotencyScope = "changed-scope"
+		c.Operation.IdempotencyValidUntil = time.Now().UTC().Add(time.Hour)
+		refusePrepare(t, &v, c, store.ErrVerificationConflict, store.VerificationCodeOperationPolicyMismatch, "key")
+	})
+	t.Run("InputsChanged", func(t *testing.T) {
+		v := prepareFixture(t, x, "")
+		key := "inputs-" + v.access.TaskID
+		first := v.apply(t, ordinaryPrepare(key, emptyDigest))
+		completeOrdinaryOperation(t, &v, first.ID)
+		changed := map[string]json.RawMessage{"changed": json.RawMessage("true")}
+		changedDigest := verificationSHA([]byte(`{"changed":true}`))
+		v.runID = v.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "inputs-second", Attempt: &store.VerificationAttempt{Subject: v.subject, SafeInputs: changed, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}}).ID
+		refusePrepare(t, &v, ordinaryPrepare(key, changedDigest), store.ErrVerificationConflict, store.VerificationCodeOperationInputsChanged, "input_digest")
+	})
+	for _, tc := range []struct {
+		name, code, field     string
+		pins, inputs, missing bool
+	}{
+		{"pins", store.VerificationCodeOperationAuthorityChanged, "context_id", true, false, false},
+		{"pins and inputs", store.VerificationCodeOperationAuthorityAndInputsChanged, "context_id", true, true, false},
+		{"missing binding and inputs", store.VerificationCodeOperationBindingMissing, "context_id", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := prepareFixture(t, x, "")
+			key := "authority-" + v.access.TaskID
+			first := v.apply(t, ordinaryPrepare(key, emptyDigest))
+			completeOrdinaryOperation(t, &v, first.ID)
+			var changes []HistoricalVerificationValue
+			if tc.pins {
+				changes = append(changes, HistoricalVerificationValue{Path: []string{"Original", "governing_pins"}, Value: json.RawMessage(`[{"kind":"requirement","document_id":"req-fixture","version":2}]`)})
+			}
+			if tc.missing {
+				changes = append(changes, HistoricalVerificationValue{Path: []string{"Original", "context_id"}, Value: json.RawMessage(`""`)})
+			}
+			x.SeedHistoricalVerification(t, v.ctx, HistoricalVerificationSeed{Table: "verification_operations", ID: first.ID, Set: changes})
+			inputs := map[string]json.RawMessage{}
+			digest := emptyDigest
+			if tc.inputs {
+				inputs["changed"] = json.RawMessage("true")
+				digest = verificationSHA([]byte(`{"changed":true}`))
+			}
+			v.runID = v.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "authority-second", Attempt: &store.VerificationAttempt{Subject: v.subject, SafeInputs: inputs, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}}).ID
+			refusePrepare(t, &v, ordinaryPrepare(key, digest), store.ErrVerificationConflict, tc.code, tc.field)
+		})
+	}
+	t.Run("OutcomeUnresolvedOtherKey", func(t *testing.T) {
+		v := prepareFixture(t, x, "")
+		v.apply(t, ordinaryPrepare("unresolved-a-"+v.access.TaskID, emptyDigest))
+		refusePrepare(t, &v, ordinaryPrepare("unresolved-b-"+v.access.TaskID, emptyDigest), store.ErrVerificationState, store.VerificationCodeOperationUnresolved, "step_id")
+	})
+	t.Run("ForeignScopeHidesPrepareCodes", func(t *testing.T) {
+		owner := prepareFixture(t, x, "")
+		key := "foreign-key-" + owner.access.TaskID
+		owner.apply(t, ordinaryPrepare(key, emptyDigest))
+		other := prepareFixture(t, x, owner.subject.ObligationID)
+		refuseWithoutPrepareCodes(t, &other, ordinaryPrepare("other-"+other.access.TaskID, emptyDigest), store.ErrVerificationState)
+		changed := prepareFixture(t, x, owner.subject.ObligationID)
+		changed.apply(t, store.VerificationCommand{Kind: store.VerificationTerminateAttempt, Attempt: &store.VerificationAttempt{State: "failed", Explanation: "restart with other inputs"}})
+		changed.runID = changed.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "start-changed", Attempt: &store.VerificationAttempt{Subject: changed.subject, SafeInputs: map[string]json.RawMessage{"changed": json.RawMessage("true")}, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}}).ID
+		refuseWithoutPrepareCodes(t, &changed, ordinaryPrepare("other-"+changed.access.TaskID, verificationSHA([]byte(`{"changed":true}`))), store.ErrVerificationConflict)
+		refuseWithoutPrepareCodes(t, &other, ordinaryPrepare(key, emptyDigest), store.ErrVerificationAccess)
+		refuseWithoutPrepareCodes(t, &changed, ordinaryPrepare(key, verificationSHA([]byte(`{"changed":true}`))), store.ErrVerificationAccess)
+	})
+}
+
+func runPrepareOperationConcurrencyAndLostReply(t *testing.T, x Fixture) {
+	v := prepareFixture(t, x, "")
+	emptyDigest := verificationSHA([]byte("{}"))
+	const callers = 8
+	cmds := make([]store.VerificationCommand, callers)
+	for i := range cmds {
+		cmds[i] = v.command(ordinaryPrepare(fmt.Sprintf("race-%s-%d", v.access.TaskID, i), emptyDigest))
+	}
+	receipts := make([]store.VerificationReceipt, callers)
+	errs := make([]error, callers)
+	var wg sync.WaitGroup
+	for i := range callers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			receipts[i], errs[i] = x.Backend.ApplyVerification(v.ctx, cmds[i])
+		}(i)
+	}
+	wg.Wait()
+	registered := 0
+	var winner store.VerificationReceipt
+	var winnerCmd store.VerificationCommand
+	for i, err := range errs {
+		if err == nil {
+			registered++
+			winner, winnerCmd = receipts[i], cmds[i]
+			continue
+		}
+		var refusal *store.VerificationRefusal
+		if !errors.As(err, &refusal) || refusal.Code != store.VerificationCodeOperationUnresolved || !errors.Is(err, store.ErrVerificationState) {
+			t.Fatalf("loser %d: %v", i, err)
+		}
+	}
+	if registered != 1 {
+		t.Fatalf("registered %d operations, want 1", registered)
+	}
+	ops := v.snapshot(t).Operations
+	if len(ops) != 1 || ops[0].ID != winner.ID || ops[0].History[0].State != "registered" {
+		t.Fatalf("durable history = %+v", ops)
+	}
+	dispatch := make([]store.VerificationReceipt, callers)
+	dispatchErr := make([]error, callers)
+	observeCmds := make([]store.VerificationCommand, callers)
+	captured := time.Now().UTC()
+	for i := range callers {
+		obs := store.VerificationOperationObservation{State: "dispatching", Source: "fixture", CapturedAt: captured}
+		observeCmds[i] = v.command(store.VerificationCommand{Kind: store.VerificationObserveOperation, Operation: &store.VerificationOperation{ID: winner.ID}, Observation: &obs})
+	}
+	for i := range callers {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			dispatch[i], dispatchErr[i] = x.Backend.ApplyVerification(v.ctx, observeCmds[i])
+		}(i)
+	}
+	wg.Wait()
+	authorized := 0
+	for i, err := range dispatchErr {
+		if err != nil {
+			if !errors.Is(err, store.ErrVerificationState) {
+				t.Fatalf("dispatch %d: %v", i, err)
+			}
+			continue
+		}
+		if dispatch[i].DispatchAuthorized {
+			authorized++
+		}
+	}
+	if authorized != 1 {
+		t.Fatalf("authorized %d dispatches, want 1", authorized)
+	}
+	before := verificationPublicState(t, &v)
+	replay, err := x.Backend.ApplyVerification(v.ctx, winnerCmd)
+	requireOK(t, err)
+	if replay.ID != winner.ID || replay.DispatchAuthorized {
+		t.Fatalf("lost-reply replay = %+v, want %+v", replay, winner)
+	}
+	if !reflect.DeepEqual(before, verificationPublicState(t, &v)) {
+		t.Fatal("lost-reply replay wrote")
 	}
 }

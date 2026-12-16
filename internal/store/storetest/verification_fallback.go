@@ -45,7 +45,7 @@ func newFallbackFixture(t *testing.T, x Fixture, baseline string, selecting func
 	if baseline != "" {
 		reviewScope = store.ReviewScopeDelta
 	}
-	return newVerificationFixtureSelecting(t, x, scope, func(task *core.Task) { task.SetupContract.LaterRoundReview = config.LaterRoundReviewDelta }, 1, reviewScope, baseline, selecting, true)
+	return newVerificationFixtureSelecting(t, x, scope, func(task *core.Task) { task.SetupContract.LaterRoundReview = config.LaterRoundReviewDelta }, 1, reviewScope, baseline, nil, selecting, true)
 }
 
 // fallbackRun starts the fallback attempt under coverage, or the fixture
