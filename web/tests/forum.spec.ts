@@ -647,7 +647,12 @@ test('the comment tree nests replies: Show more waits for a notice refresh', asy
   server.reply = undefined
 })
 
-test.describe('the comment tree nests replies: incomplete pages', () => {
+// Exercise paging against the shipped bundle. Losing one of the dev server's
+// module requests during a network change otherwise prevents startup entirely.
+test.describe('the comment tree nests replies: incomplete pages', { tag: '@built-dashboard' }, () => {
+  // Startup, the read mark, paging and Refresh each render up to 100 comments.
+  test.describe.configure({ timeout: 90_000 })
+
   // Paging answers the plan says stop on (Layout and interaction: stop on
   // empty pages or invalid headers and offer refresh rather than loop;
   // Thread list state: stop at total or no progress).
@@ -711,7 +716,6 @@ test.describe('the comment tree nests replies: incomplete pages', () => {
         return undefined
       }
       await page.goto('/w/demo/forum/t1')
-      // Let the first 100 comments render within the test deadline, including cold startup.
       await tree.locator('#comment-p99').waitFor({ state: 'visible' })
       // Finish the opening read mark and its refetch before testing paging.
       await expect.poll(() => markSeen).toBe(true)
