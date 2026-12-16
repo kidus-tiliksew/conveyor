@@ -1,5 +1,5 @@
 import type { Element, ElementContent, Root as HtmlRoot, RootContent } from 'hast'
-import type { Nodes, PhrasingContent, Root } from 'mdast'
+import type { Nodes, Paragraph, PhrasingContent, Root } from 'mdast'
 import type { CompileContext, Token } from 'mdast-util-from-markdown'
 import type { Code, Construct, Effects, State, TokenizeContext } from 'micromark-util-types'
 import { Component, type ReactNode } from 'react'
@@ -99,6 +99,12 @@ function mentionChip(mention: BodyMention): NonNullable<ForumMentionNode['data']
   }
 }
 
+// Markdown also ends a line at a carriage return. The parser keeps it in its
+// text, and a browser shows it as a space.
+function lineFeeds(text: string) {
+  return text.replace(/\r\n?/g, '\n')
+}
+
 // Splits the text of a list item or a heading at its line breaks. A paragraph
 // keeps its breaks by its own whitespace style, but a tight list item shows
 // its text without a paragraph.
@@ -116,6 +122,19 @@ function keepLineBreaks(nodes: PhrasingContent[]): PhrasingContent[] {
         ...(value ? [{ type: 'text' as const, value }] : []),
       ])
   })
+}
+
+// A browser lays out nested elements by recursion, and some thousands of
+// levels stop the whole tab. No person nests a post this deep.
+const deepestPost = 100
+
+function nestsTooDeep(tree: Root) {
+  let level: Nodes[] = [tree]
+  for (let depth = 0; level.length > 0; depth++) {
+    if (depth > deepestPost) return true
+    level = level.flatMap((node): Nodes[] => ('children' in node ? node.children : []))
+  }
+  return false
 }
 
 function remarkForumPost(this: { data: () => unknown }, { body, mentions }: { body: string; mentions: BodyMention[] }) {
@@ -148,6 +167,7 @@ function remarkForumPost(this: { data: () => unknown }, { body, mentions }: { bo
         if (mention && !within) child.data = mentionChip(mention)
         else node.children[index] = { type: 'text', value: child.value }
       } else {
+        if (child.type === 'text' || child.type === 'code') child.value = lineFeeds(child.value)
         visit(child, within)
         if (child.type === 'heading' || (node.type === 'listItem' && child.type === 'paragraph')) {
           child.children = keepLineBreaks(child.children)
@@ -155,7 +175,14 @@ function remarkForumPost(this: { data: () => unknown }, { body, mentions }: { bo
       }
     }
   }
-  return (tree: Root) => visit(tree, false)
+  return (tree: Root) => {
+    if (!nestsTooDeep(tree)) return visit(tree, false)
+    // The post as it was written. An error here would make React parse the
+    // same text a second time.
+    const hChildren = [{ type: 'text', value: lineFeeds(body) }]
+    const data = { hName: 'div', hProperties: { className: ['whitespace-pre-wrap'] }, hChildren }
+    tree.children = [{ type: 'paragraph', children: [], data } as Paragraph]
+  }
 }
 
 // --- Links and images ------------------------------------------------------
@@ -268,7 +295,7 @@ const refusedSyntax: RegExp[] = [
   // Style statements. One also counts after `end` on the same line.
   /(?:^|[\n;{}]|\bend\b)[^\S\n]*style\s+\S/i,
   /\bstyle\b[^\n]*:/i,
-  /\b(?:classDef|linkStyle)\b|\bupdate\w*style\b/i,
+  /\b(?:classDef|linkStyle|todayMarker)\b|\bupdate\w*style\b/i,
   // Icon sources.
   /::\s*icon\b|\$sprite|\bfa[a-z]?:/i,
   // Click acts other than a plain link.
@@ -276,14 +303,36 @@ const refusedSyntax: RegExp[] = [
   /(?:^|[\n;]|\bend\b)[^\S\n]*(?:click\b[^\n]*\bcall\b|callback\s)/i,
 ]
 
+// The only blank characters a fence may hold are the space, the tab, and the
+// line feed. JavaScript, Mermaid's own clean-up, and the grammar of each
+// diagram type do not agree on the others: one reads a word break or a line
+// end where another reads text. A control or an invisible format character
+// hides text in the same way. The two joiners stay, because Persian, Hindi,
+// and many emoji need them and no reader takes them for a blank.
+const ambiguousBlank = /(?![ \t\n\u200C\u200D])[\s\p{Z}\p{Cc}\p{Cf}]/u
+
 // The same reading of `<<interface>>` in class and state diagrams as Mermaid.
 const annotation = /<<\s*\w+\s*>>/g
 
+// The comment lines that Mermaid takes out before it reads a diagram
+// (cleanupComments in mermaid.core.mjs), so no comment hides a construct.
+const commentLine = /^\s*%%(?!\{)[^\n]+\n?/gm
+
+// The text of one plain message. Its line holds nothing that ends a message
+// or a block, so Mermaid reads the rest of the line as text.
+const messageText = /^([\p{L}\p{N}_ \t]+-{1,2}(?:>>|>|x|\))[+-]?[\p{L}\p{N}_ \t]+):[^#;:{}\n]*$/gmu
+
 function drawable(source: string) {
-  const text = source.replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(annotation, ' ')
+  const text = lineFeeds(source)
+  return !ambiguousBlank.test(text) && [text, text.replace(commentLine, '')].every(readsSafe)
+}
+
+function readsSafe(source: string) {
+  const text = source.replace(annotation, ' ')
   if (refusedSyntax.some((pattern) => pattern.test(text))) return false
-  // Actor properties and details name icons, and details read the page.
-  if (/sequenceDiagram/i.test(text) && /\b(?:properties|details)\b[^\n]*:/i.test(text)) return false
+  // Actor properties and details name icons, and details read the page. The
+  // two words are refused wherever they stand, except in a message's text.
+  if (/sequenceDiagram/i.test(text) && /properties|details/i.test(text.replace(messageText, '$1'))) return false
   // A class diagram turns a pair of `~` into `<` and `>`. Only a tag with an
   // attribute can load something. A flowchart draws `~~~` as a hidden link.
   return !(text.includes('~') && text.includes('=') && !/^\s*(?:flowchart|graph)\b/.test(text))
@@ -316,9 +365,12 @@ function loadsFromCss(css: string) {
 // missed something, so the fence shows as source. A C4 person is a small
 // picture that Mermaid ships inside its own code.
 function cleanDrawing(svg: string) {
-  // Mermaid writes xlink:href without its namespace and &nbsp; without an
-  // entity, which HTML accepts and XML does not.
-  const xml = svg.replace(/^<svg(?![^>]*xmlns:xlink)/, `<svg xmlns:xlink="${xlink}"`).replace(/&nbsp;/g, '&#160;')
+  // Mermaid returns HTML text: xlink:href without its namespace, &nbsp;, and
+  // an open <br> where a label has two lines. XML needs each one in its form.
+  const xml = svg
+    .replace(/^<svg(?![^>]*xmlns:xlink)/, `<svg xmlns:xlink="${xlink}"`)
+    .replace(/&nbsp;/g, '&#160;')
+    .replace(/<br>/g, '<br/>')
   const drawing = new DOMParser().parseFromString(xml, 'image/svg+xml')
   const refuse = (reason: string): never => {
     throw new Error(`Refused a diagram in a Forum post: ${reason}`)
@@ -375,9 +427,35 @@ const components: Components = {
   ),
 }
 
-// The parser runs out of stack on a post that nests thousands of levels. Such
-// a post shows as its raw text, so it never takes the thread and its
-// moderation controls off the page.
+// The parser compares each mark that can open or close emphasis, a link, a
+// quote, a list item, or a table cell with the marks before it, and it fills
+// every row of a table up to the width of its header. So a post of 32 KiB can
+// hold a browser for many seconds. The weight of a post bounds that work
+// before the parser starts: each line counts one, each mark in it counts one,
+// and it counts the cell borders of the widest line of its block so far.
+const heaviestPost = 3000
+
+function tooHeavy(body: string) {
+  let weight = 0
+  let widest = 0
+  for (const line of body.split(/\r\n?|\n/)) {
+    const borders = line.split('|').length - 1
+    // A line of spaces and tabs ends a table.
+    widest = /[^ \t]/.test(line) ? Math.max(widest, borders) : 0
+    weight += 1 + (line.match(/[*_~[\]>|+.)-]/g)?.length ?? 0) + widest
+    if (weight > heaviestPost) return true
+  }
+  return false
+}
+
+// A post as it was written, for a post that the page does not read as
+// Markdown.
+function RawPost({ body }: { body: string }) {
+  return <p className="whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{lineFeeds(body)}</p>
+}
+
+// The last resort: whatever the parser throws, such as a stack overflow, the
+// thread and its moderation controls stay on the page.
 class RawOnFailure extends Component<{ body: string; children: ReactNode }, { failed: boolean }> {
   state = { failed: false }
 
@@ -386,12 +464,12 @@ class RawOnFailure extends Component<{ body: string; children: ReactNode }, { fa
   }
 
   render() {
-    if (!this.state.failed) return this.props.children
-    return <p className="whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{this.props.body}</p>
+    return this.state.failed ? <RawPost body={this.props.body} /> : this.props.children
   }
 }
 
 export function PostMarkdown({ body, mentions }: { body: string; mentions: BodyMention[] }) {
+  if (tooHeavy(body)) return <RawPost body={body} />
   return (
     <RawOnFailure key={body} body={body}>
       <MarkdownProse

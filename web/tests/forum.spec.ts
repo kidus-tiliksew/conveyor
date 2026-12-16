@@ -586,15 +586,30 @@ const mentionRows: { body: string; chips: string[]; text?: string; emphasis?: st
   { body: '> one\n> @reviewer\r\n> @usr_bo', chips: ['@reviewer', '@Bo Builder'], text: 'one\n@reviewer\n@Bo Builder' },
   { body: '-\t@reviewer\n\n\t@usr_bo', chips: ['@reviewer', '@Bo Builder'] },
   { body: '| a |\n| - |\n| @reviewer |', chips: ['@reviewer'] },
+  // A carriage return alone also ends a line.
+  { body: '- one\r  two @reviewer\r\n  three', chips: ['@reviewer'], text: 'one\ntwo @reviewer\nthree' },
+  { body: 'one\rtwo\r\nthree @reviewer', chips: ['@reviewer'], text: 'one\ntwo\nthree @reviewer' },
   { body: '## @reviewer', chips: ['@reviewer'], text: '@reviewer' },
   // U+0085 is whitespace for the server, and U+FEFF is not.
   { body: 'a\u0085@reviewer', chips: ['@reviewer'] },
-  { body: 'a﻿@reviewer', chips: [] },
-  { body: '﻿😀 @reviewer', chips: ['@reviewer'] },
+  { body: 'a\uFEFF@reviewer', chips: [] },
+  { body: '\uFEFF😀 @reviewer', chips: ['@reviewer'] },
 ]
 
-// The parser cannot finish this post, so its raw text shows.
-const nestedTooDeep = `${'>'.repeat(12_000)} end`
+// Posts that show as they were written: more marks than the parser gets, a
+// table whose missing cells would fill the page, and nesting without end.
+const rawPosts = [
+  `${'*'.repeat(16_000)}x${'*'.repeat(16_000)}`,
+  ']'.repeat(16_000),
+  `|${'a|'.repeat(120)}\n|${'-|'.repeat(120)}\n${'a\n'.repeat(400)}end`,
+  `${'>'.repeat(12_000)} end`,
+  `${'>'.repeat(150)} end`,
+]
+// A long post of ordinary Markdown, close to 32 KiB.
+const longPost = Array.from(
+  { length: 400 },
+  (_, index) => `- Item ${index} has \`code\`, **bold text**, and some plain words to fill the line.`,
+).join('\n')
 
 const longWord = 'abcdefghij'.repeat(12)
 const wideDiagram = `flowchart LR\n${Array.from({ length: 14 }, (_, index) => `  N${index}[Step number ${index}] --> N${index + 1}[Step number ${index + 1}]`).join('\n')}`
@@ -635,7 +650,11 @@ ${wideDiagram}
 // or could hide one. Each address names its form, so a request names it too.
 const drawnFences = [
   'flowchart LR\n  A[Start] --> B{Ready?}\n  B -->|yes| C\n  C <--> A\n  A ~~~ C',
+  // Letters of other scripts, with the joiners that Persian, Hindi, and emoji
+  // need.
+  'flowchart LR\n  A[ሰላም ዓለም] --> B[می\u200cخواهم] --> C[क्\u200dष] --> D[受付済み] --> E[👩\u200d💻 Прывітанне é]',
   'sequenceDiagram\n  participant A as Ada\n  A->>B: GET /x?a=1&b=2\n  B-->>A: fill the details',
+  'flowchart LR\n  A["two\nlines"] --> B',
   'stateDiagram-v2\n  [*] --> Open\n  Open --> Closed: done\n  Closed --> [*]',
   'classDiagram\n  class Box~T~ {\n    +List~int~ items\n  }\n  <<interface>> Box\n  Box <|-- Crate',
   'C4Context\n  Person(a, "Ada", "Reads")\n  System(b, "Forum")\n  Rel(a, b, "uses")',
@@ -653,6 +672,15 @@ const refusedFences = [
   `sequenceDiagram\n  participant A\n  properties A: {"icon": "${probe}/actor-properties"}\n  A->>A: hi`,
   `sequenceDiagram\n  participant A\n  loop x\n  A->>A: hi\n  end PROPERTIES A: {"icon": "//probe.test/actor-properties-end"}`,
   'sequenceDiagram\n  participant A\n  details A: probe-details\n  A->>A: hi',
+  // No colon or line end decides what an actor construct is, and no comment
+  // hides one.
+  `sequenceDiagram\n  participant A\n  properties\tA: {"icon": "${probe}/actor-tab"}\n  A->>A: hi`,
+  `sequenceDiagram\n  participant A\n  properties\r  A: {"icon": "${probe}/actor-return"}\n  A->>A: hi`,
+  `sequenceDiagram\n  participant A\n  properties\n%% a: b\n  A: {"icon": "${probe}/actor-comment"}\n  A->>A: hi`,
+  `sequenceDiagram\n  accDescr { A->>B: x\n  } properties A: {"icon": "${probe}/actor-after-block"}\n  A->>A: hi`,
+  'sequenceDiagram\n  participant A\n  Note over A: properties of A\n  A->>A: hi',
+  'flowchart LR\n  A["image\n%% note\n(x)"] --> B',
+  'gantt\n  dateFormat YYYY-MM-DD\n  todayMarker stroke:#f00\n  T1 :a1, 2024-01-01, 3d',
   `flowchart LR\n  A["<img src='${probe}/html-label'/>"]`,
   'flowchart LR\n  A["<IMG src=/probe/html-label-relative>"]',
   'erDiagram\n  A {\n    string n "<img src=//probe.test/html-comment>"\n  }',
@@ -681,6 +709,23 @@ const refusedFences = [
   'flowchart LR\n  A --> B\n  click A callback "Run"',
   'flowchart LR\n  A --> B\n  click A call run()',
 ]
+// Blank, control, and invisible characters that JavaScript, Mermaid, and its
+// grammars do not read in the same way. Each one stands where the grammar of a
+// sequence diagram takes a blank, with an address that names it.
+const ambiguousBlanks = [
+  0x01, 0x0b, 0x0c, 0x1c, 0x1f, 0x7f, 0x85, 0xa0, 0xad, 0x1680, 0x180e, 0x2000, 0x2007, 0x200a, 0x200b, 0x200e, 0x2028,
+  0x2029, 0x202f, 0x205f, 0x2060, 0x2066, 0x3000, 0xfeff,
+]
+for (const code of ambiguousBlanks) {
+  const blank = String.fromCodePoint(code)
+  const address = `${probe}/blank-${code.toString(16)}`
+  refusedFences.push(
+    `sequenceDiagram\n  participant A\n  properties${blank}A: {"icon": "${address}"}\n  A->>A: hi`,
+    `sequenceDiagram${blank}participant A${blank}properties A: {"icon": "${address}-lines"}${blank}A->>A: hi`,
+    // Nothing but the character itself makes this one unsafe.
+    `flowchart LR\n  A[x${blank}y] --> B`,
+  )
+}
 const fence = (source: string) => `\`\`\`mermaid\n${source}\n\`\`\``
 const visible = (text: string) => text.replace(/\s+/g, ' ').trim()
 
@@ -709,6 +754,14 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     ],
   })
   await page.route(/probe/, (route) => route.abort())
+  await page.addInitScript(() => {
+    const tasks: number[] = []
+    ;(window as unknown as { __longTasks: number[] }).__longTasks = tasks
+    new PerformanceObserver((list) => tasks.push(...list.getEntries().map((entry) => entry.duration))).observe({
+      type: 'longtask',
+      buffered: true,
+    })
+  })
   await openForum(page, server, '/w/demo/forum/t1')
   const header = page.getByRole('article')
   await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('Agent')
@@ -762,7 +815,8 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
         comment('n2', 't2', 'n1'),
         comment('n3', 't2', 'n2'),
         comment('n4', 't2', 'n3', { body: postBody }),
-        comment('deep', 't2', null, { body: nestedTooDeep }),
+        comment('long', 't2', null, { body: longPost }),
+        ...rawPosts.map((body, index) => comment(`raw${index}`, 't2', null, { body })),
         ...mentionRows.map((row, index) => comment(`m${index}`, 't2', null, { body: row.body, ...mentioned })),
       ],
     }),
@@ -787,7 +841,14 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     }),
   )
   expect(shown).toEqual(mentionRows)
-  expect(await tree.locator('#comment-deep p').textContent()).toBe(nestedTooDeep)
+  for (const [index, body] of rawPosts.entries()) {
+    expect(await tree.locator(`#comment-raw${index} .whitespace-pre-wrap`).textContent()).toBe(body)
+  }
+  await expect(tree.locator('#comment-long .markdown > ul > li strong')).toHaveCount(400)
+  // The first raw post alone held Chrome for 9 seconds before the limit.
+  expect(
+    await page.evaluate(() => Math.max(0, ...(window as unknown as { __longTasks: number[] }).__longTasks)),
+  ).toBeLessThan(4000)
   await expect(tree.locator('#comment-m0 [data-mention="person"]')).toHaveAttribute('title', 'usr_bo')
   await expect(tree.locator('#comment-m0 [data-mention="agent"]')).toHaveAttribute('title', 'Agent @reviewer')
 
@@ -1687,7 +1748,7 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect(links.getByText('rep_42')).toBeVisible()
   await expect(links.getByRole('button', { name: 'Copy report reference' })).toBeVisible()
   await expect(links.getByRole('button', { name: 'Copy file reference' })).toBeVisible()
-  await links.getByRole('button', { name: 'Remove link rep_42' }).click()
+  await links.getByRole('button', { name: 'Remove report link rep_42' }).click()
   await expect(links.getByText('rep_42')).toHaveCount(0)
   expect(forumRequests(server, 'DELETE', '/threads/t1/links/l3')).toHaveLength(1)
   const moderation = page.getByRole('region', { name: 'Moderation' })
@@ -1892,7 +1953,8 @@ test('a moderator changes state and the people-only setting, and manages links w
   // One row for each link target (component-forum invariants 5 and 12). Each
   // case opens the thread again with its own stored links.
   const row = (ref: string) => links.getByRole('listitem').filter({ hasText: ref })
-  const remove = (ref: string) => links.getByRole('button', { name: `Remove link ${ref}` })
+  const remove = (ref: string, kind = 'task') =>
+    links.getByRole('button', { name: `Remove ${kind} link ${ref}`, exact: true })
   const deletes = () =>
     forumRequests(server, 'DELETE', /\/links\//).map((request) => request.path.slice(request.path.lastIndexOf('/') + 1))
   const threadReads = () => forumRequests(server, 'GET', '/threads/t1').length
@@ -1933,16 +1995,17 @@ test('a moderator changes state and the people-only setting, and manages links w
     )
     // One link sends one DELETE, and the focus goes to the heading after the
     // last remove control.
-    await remove('DEC-1').click()
+    await remove('DEC-1', 'decision').click()
     await expect(row('DEC-1')).toHaveCount(0)
     expect(deletes()).toEqual(['e1'])
     await expect(links.getByRole('heading', { name: 'Links' })).toBeFocused()
     // The same reference of another kind stays.
     const reads = [threadReads(), listReads()]
-    await remove('T-1').first().click()
+    await expect(remove('T-1', 'requirement')).toBeVisible()
+    await remove('T-1').click()
     await expect.poll(rows).toEqual([`File ${file}`, 'Requirement T-1', 'Task T-2 Origin Created task'])
     expect(deletes()).toEqual(['e1', 'a1', 'a2'])
-    await expect(remove(file)).toBeFocused()
+    await expect(remove(file, 'file')).toBeFocused()
     await expect.poll(() => threadReads() > reads[0] && listReads() > reads[1]).toBe(true)
     await remove('T-2').click()
     await expect.poll(rows).toEqual([`File ${file}`, 'Requirement T-1'])
@@ -2104,9 +2167,12 @@ test('a moderator changes state and the people-only setting, and manages links w
     server.identity.capabilities = executorCaps
     await changes.activity()
     await expect(remove('T-1')).toHaveCount(0)
+    // The page reads the thread and the list again only after the whole act
+    // has ended, so a second DELETE is on record by then.
+    const reads = [threadReads(), listReads()]
     held.release()
+    await expect.poll(() => threadReads() > reads[0] && listReads() > reads[1]).toBe(true)
     await expect.poll(rows).toEqual(['Task T-1 Origin'])
-    await page.waitForTimeout(300)
     expect(deletes()).toEqual(['a1'])
     expect(server.threads[0].links.map((item) => item.id)).toEqual(['a2'])
   })

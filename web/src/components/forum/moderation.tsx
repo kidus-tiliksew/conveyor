@@ -199,6 +199,7 @@ export function LinkRemoveButton({
 }) {
   const holder = useRef<HTMLSpanElement>(null)
   const { key } = target
+  const kind = linkKindLabels[target.first.target_kind] ?? target.first.target_kind
   useLayoutEffect(() => {
     const element = holder.current?.querySelector('button')
     if (!element) return
@@ -213,7 +214,7 @@ export function LinkRemoveButton({
       <Button
         variant="ghost"
         size="icon"
-        aria-label={`Remove link ${target.first.target_ref}`}
+        aria-label={`Remove ${kind.toLowerCase()} link ${target.first.target_ref}`}
         aria-disabled={busy}
         aria-busy={busy}
         className={busy ? 'cursor-default opacity-50 hover:bg-transparent hover:text-muted' : undefined}
