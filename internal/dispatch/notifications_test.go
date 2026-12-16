@@ -609,10 +609,15 @@ func TestNotificationHookExecutionTimeoutNotifiesTheStall(t *testing.T) {
 	if err := storetest.For(st).CreateWorkOrder(ctx, order); err != nil {
 		t.Fatal("create order failed")
 	}
-	if _, err := storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{ClaimantID: "agent", SessionID: "s1", ClientToken: "token", Lease: 72 * time.Hour, ExecutionTimeout: time.Millisecond}); err != nil {
+	claimed, err := storetest.For(st).ClaimWorkOrder(ctx, order.ID, core.WorkOrderClaim{ClaimantID: "agent", SessionID: "s1", ClientToken: "token", Lease: 72 * time.Hour, ExecutionTimeout: time.Millisecond})
+	if err != nil {
 		t.Fatal("claim failed")
 	}
 	time.Sleep(20 * time.Millisecond)
+	atClaim, err := notifications.StoreTaskStates(st, nil)(ctx, task.ID, claimed.ExecutionStartedAt)
+	if err != nil || atClaim.Reason == "stalled" {
+		t.Fatalf("the task stalled at the claim clock: state=%+v err=%v", atClaim, err)
+	}
 	before, err := notifications.StoreTaskStates(st, nil)(ctx, task.ID, time.Now().UTC())
 	if err != nil || before.Reason != "stalled" || !before.StallByClock {
 		t.Fatalf("the read before the clock write does not already project the stall by the clock")
