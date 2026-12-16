@@ -17,14 +17,13 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-// waitFeedbackNotifications waits for all admitted off-request feedback
-// notification jobs on s to finish and release their slots, bounded by a test
-// deadline so a stuck worker fails the test instead of hanging.
-func waitFeedbackNotifications(t *testing.T, s *Server) {
+// waitRunner waits for all admitted jobs on r to finish and release their
+// slots, bounded by a test deadline so a stuck worker fails instead of hanging.
+func waitRunner(t *testing.T, r *feedbackNotificationRunner) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
-		s.feedbackNotifier().wait()
+		r.wait()
 		close(done)
 	}()
 	timer := time.NewTimer(5 * time.Second)
@@ -33,6 +32,36 @@ func waitFeedbackNotifications(t *testing.T, s *Server) {
 	case <-done:
 	case <-timer.C:
 		t.Fatal("timed out waiting for feedback notification workers to finish")
+	}
+}
+
+// waitFeedbackNotifications waits for all admitted off-request feedback
+// notification jobs on s to finish and release their slots, bounded by a test
+// deadline so a stuck worker fails the test instead of hanging.
+func waitFeedbackNotifications(t *testing.T, s *Server) {
+	t.Helper()
+	waitRunner(t, s.feedbackNotifier())
+}
+
+func waitRecorder(t *testing.T, ch <-chan *httptest.ResponseRecorder, limit time.Duration, label string) *httptest.ResponseRecorder {
+	t.Helper()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case rec := <-ch:
+		return rec
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", label)
+		return nil
+	}
+}
+
+func drainRecorder(ch <-chan *httptest.ResponseRecorder, limit time.Duration) {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-ch:
+	case <-timer.C:
 	}
 }
 
@@ -78,8 +107,12 @@ func (s *blockingFeedbackNotificationStore) blockIfNeeded(ctx context.Context) e
 	s.once.Do(func() { close(s.entered) })
 	s.enteredCh <- struct{}{}
 	if s.ignoreCancel {
-		<-ctx.Done()
-		s.ctxDoneCh <- struct{}{}
+		select {
+		case <-ctx.Done():
+			s.ctxDoneCh <- struct{}{}
+		case <-s.release:
+			return nil
+		}
 		<-s.release
 		return nil
 	}
@@ -184,12 +217,12 @@ func TestFeedbackReportReservationSettledWhileNotificationReadBlocked(t *testing
 		case second = <-secondDone:
 		case <-timer.C:
 			unlock()
-			<-firstDone
+			drainRecorder(firstDone, waitLimit)
 			t.Fatal("outside-window report request waited for blocked notification read")
 		}
 		if second.Code != http.StatusAccepted {
 			unlock()
-			<-firstDone
+			drainRecorder(firstDone, waitLimit)
 			t.Fatalf("second status=%d body=%s, want 202", second.Code, second.Body)
 		}
 		if got := h.reportByKey("second-outside"); got.Key != "second-outside" {
@@ -197,7 +230,7 @@ func TestFeedbackReportReservationSettledWhileNotificationReadBlocked(t *testing
 		}
 
 		unlock()
-		first := <-firstDone
+		first := waitRecorder(t, firstDone, waitLimit, "first outside-window report response")
 		if first.Code != http.StatusAccepted {
 			t.Fatalf("first status=%d body=%s, want 202", first.Code, first.Body)
 		}
@@ -243,18 +276,18 @@ func TestFeedbackReportReservationSettledWhileNotificationReadBlocked(t *testing
 		case second = <-secondDone:
 		case <-timer.C:
 			unlock()
-			<-firstDone
+			drainRecorder(firstDone, waitLimit)
 			t.Fatal("inside-window report request waited for blocked notification read")
 		}
 		retryAfter, err := strconv.Atoi(second.Header().Get("Retry-After"))
 		if second.Code != http.StatusTooManyRequests || err != nil || retryAfter < 1 || retryAfter > 5 {
 			unlock()
-			<-firstDone
+			drainRecorder(firstDone, waitLimit)
 			t.Fatalf("second status=%d Retry-After=%q body=%s, want 429 with Retry-After 1..5", second.Code, second.Header().Get("Retry-After"), second.Body)
 		}
 
 		unlock()
-		first := <-firstDone
+		first := waitRecorder(t, firstDone, waitLimit, "first inside-window report response")
 		if first.Code != http.StatusAccepted {
 			t.Fatalf("first status=%d body=%s, want 202", first.Code, first.Body)
 		}
@@ -711,7 +744,7 @@ func TestFeedbackNotificationsSlotReuseAfterTimeoutAndPanic(t *testing.T) {
 		) {
 			t.Fatal("runner failed to start first job")
 		}
-		runner.wait()
+		waitRunner(t, runner)
 		wantFault := "Conveyor stopped feedback report notifications after an internal fault. workspace=alpha environment_id=env-1 report_id=rpt-1"
 		if got := runnerLogs.all(); len(got) != 1 || got[0] != wantFault {
 			t.Fatalf("runner panic logs = %q, want [%q]", got, wantFault)
@@ -723,7 +756,7 @@ func TestFeedbackNotificationsSlotReuseAfterTimeoutAndPanic(t *testing.T) {
 		if !runner.start(runnerLogs.logf, "skip", nil, "fault", nil, func(context.Context) { ran.Store(true) }) {
 			t.Fatal("runner slot was not freed after panic")
 		}
-		runner.wait()
+		waitRunner(t, runner)
 		if !ran.Load() {
 			t.Fatal("second runner job did not run")
 		}

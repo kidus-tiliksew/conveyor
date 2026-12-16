@@ -1117,6 +1117,20 @@ func TestFeedbackWriteFailuresLogNoErrorText(t *testing.T) {
 	}
 }
 
+func waitProbeContextDone(ctx context.Context, limit time.Duration) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("probe context has no deadline")
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errors.New("deadline probe timed out waiting for context expiry")
+	}
+}
+
 type deadlineBatchReader struct {
 	sawDeadline bool
 	reports     []store.FeedbackReport
@@ -1127,8 +1141,7 @@ type deadlineBatchReader struct {
 func (r *deadlineBatchReader) ReadFeedbackReports(ctx context.Context, _ []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
 	_, r.sawDeadline = ctx.Deadline()
 	if r.block {
-		<-ctx.Done()
-		return nil, store.FeedbackReportDetails{}, ctx.Err()
+		return nil, store.FeedbackReportDetails{}, waitProbeContextDone(ctx, time.Second)
 	}
 	return r.reports, r.details, nil
 }
@@ -1142,8 +1155,7 @@ type deadlineCrateReader struct {
 func (r *deadlineCrateReader) CrateNames(ctx context.Context, _ []string) (map[string]string, error) {
 	_, r.sawDeadline = ctx.Deadline()
 	if r.block {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		return nil, waitProbeContextDone(ctx, time.Second)
 	}
 	return r.names, nil
 }
@@ -1190,8 +1202,7 @@ func (w *deadlineStoreWrapper) record(ctx context.Context, name string) error {
 		if cancel != nil {
 			cancel()
 		}
-		<-ctx.Done()
-		return ctx.Err()
+		return waitProbeContextDone(ctx, time.Second)
 	}
 	return nil
 }
@@ -1307,8 +1318,7 @@ func TestNotifyFeedbackPreservesDeadline(t *testing.T) {
 				_, enqueueSawDeadline = ectx.Deadline()
 				if stage == "enqueue" {
 					cancel()
-					<-ectx.Done()
-					return false, ectx.Err()
+					return false, waitProbeContextDone(ectx, time.Second)
 				}
 				return q.enqueue(ectx, workspace, kind, key, args, maxAttempts, now, scheduledAt)
 			}
