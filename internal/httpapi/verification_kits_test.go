@@ -190,7 +190,13 @@ func kitManifest(schema int, kits ...[2]string) string {
 		} else {
 			b.WriteString("        required_assertions: [observed]\n")
 		}
-		b.WriteString("        retry_policy: safe_to_replay\n        safety_basis: read-only\n        operations: []\n        evidence_outputs: []\n        supports: []\n")
+		b.WriteString("        retry_policy: safe_to_replay\n        safety_basis: read-only\n")
+		// k-current declares an isolated exercise; every other kit omits
+		// the field (component-verification-kit-contract invariant 25).
+		if k[0] == "k-current" {
+			b.WriteString("        run_isolated: true\n")
+		}
+		b.WriteString("        operations: []\n        evidence_outputs: []\n        supports: []\n")
 	}
 	return b.String()
 }
@@ -513,6 +519,11 @@ func TestWorkspaceVerificationKits(t *testing.T) {
 		ex := current.Exercises[0]
 		if ex.Description != "Runs the fixture check." || len(ex.RequiredAssertions) != 1 || ex.RequiredAssertions[0] != (kitRegistryAssertion{ID: "observed", Description: "The fixture state is observed."}) {
 			t.Fatalf("exercise projection: %+v", ex)
+		}
+		// The inventory carries run_isolated as the manifest sets it, and
+		// false when the manifest omits it.
+		if !ex.RunIsolated || kits["k-behind"].Exercises[0].RunIsolated || !strings.Contains(w.Body.String(), `"safety_basis":"read-only","run_isolated":false,"operations"`) {
+			t.Fatalf("run_isolated projection: k-current %t, k-behind %t", ex.RunIsolated, kits["k-behind"].Exercises[0].RunIsolated)
 		}
 		if strings.Contains(w.Body.String(), `"ui"`) {
 			t.Fatal("ui launch fields were returned")

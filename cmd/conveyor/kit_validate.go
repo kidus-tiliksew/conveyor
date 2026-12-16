@@ -72,7 +72,9 @@ func parseKitPins(raw []string) ([]verification.Pin, error) {
 	return pins, nil
 }
 func localKitGit(ctx context.Context, root string, args ...string) ([]byte, error) {
-	argv := append([]string{"--literal-pathspecs", "-c", "core.fsmonitor=false", "-C", root}, args...)
+	// --no-optional-locks keeps the monitor's status reads from taking
+	// index.lock, which a parallel attempt's own Git command may need.
+	argv := append([]string{"--literal-pathspecs", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root}, args...)
 	cmd := exec.CommandContext(ctx, "git", argv...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

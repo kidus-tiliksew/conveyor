@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -32,11 +34,17 @@ type kitVerifyOptions struct {
 	configSource string
 	withUI       bool
 	rpcTimeout   time.Duration
+	// parallel is the most subjects run at once; 0 and 1 both run them in
+	// order, one at a time (component-verification-runner "Parallel mode").
+	parallel int
 }
 
 func kitVerifyCmd() *cobra.Command {
 	o := kitVerifyOptions{}
 	c := &cobra.Command{Use: "verify <task-id>", Short: "Run exact-revision verification under the current claim", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		if err := validateKitParallel(o.parallel, o.withUI); err != nil {
+			return err
+		}
 		if err := validateKitRPCTimeout(o.rpcTimeout); err != nil {
 			return err
 		}
@@ -49,7 +57,11 @@ func kitVerifyCmd() *cobra.Command {
 			return err
 		}
 		o.configPath, o.configSource = selected.Path, selected.Source
-		return verifyKits(cmd.Context(), kitRPC{client: newClient(), order: os.Getenv("CONVEYOR_WORK_ORDER_ID"), session: os.Getenv("CONVEYOR_SESSION_ID"), claimToken: os.Getenv("CONVEYOR_CLIENT_TOKEN"), timeout: o.rpcTimeout}, root, args[0], o, cmd.OutOrStdout())
+		// Each child runs in its own process group, so an interrupt must
+		// reach the runner's context for teardown to stop the children.
+		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return verifyKits(ctx, kitRPC{client: newClient(), order: os.Getenv("CONVEYOR_WORK_ORDER_ID"), session: os.Getenv("CONVEYOR_SESSION_ID"), claimToken: os.Getenv("CONVEYOR_CLIENT_TOKEN"), timeout: o.rpcTimeout}, root, args[0], o, cmd.OutOrStdout())
 	}}
 	c.Flags().StringVar(&o.inputsPath, "inputs", "", "JSON safe input maps keyed by kit:<id>:<exercise> or ordinary:<id>")
 	c.Flags().StringVar(&o.retryKey, "retry-key", "", "explicit new attempt key after replay admission")
@@ -59,6 +71,7 @@ func kitVerifyCmd() *cobra.Command {
 	c.Flags().StringVar(&o.coveragePath, "coverage", "", "JSON coverage mapping for registered ordinary obligations and selected kits")
 	c.Flags().StringVar(&o.attemptRoot, "attempt-root", "", "private output directory outside the checkout (defaults to the task cache)")
 	c.Flags().DurationVar(&o.rpcTimeout, "rpc-timeout", kitDefaultRPCTimeout, "transport ceiling for each control-plane call (1s to 10m)")
+	c.Flags().IntVar(&o.parallel, "parallel", 1, "run up to N subjects at once; run_isolated exercises still run alone (1 to 8)")
 	return c
 }
 
@@ -88,6 +101,18 @@ type kitVerifier struct {
 	// operation relay's checkout and liveness checks (kit_verify_execution.go).
 	relayCheckout func(context.Context) error
 	relayLive     func(context.Context) error
+	// beforeStart, when set by a test, runs just before the start gate, and
+	// beforeOutcome just before the last claim check ahead of an outcome.
+	beforeStart   func(store.VerificationSubjectContract)
+	beforeOutcome func()
+	// shared is the verifier that owns the claim state. A fork made for one
+	// subject routes every claim-state method to it; the owner's is nil.
+	shared *kitVerifier
+	// admit is the scheduler's start gate on a fork; nil admits every start.
+	admit func() bool
+	// cancelRun, on the owner and guarded by mu, cancels every running
+	// subject with errKitClaimLost the moment a claim loss is recorded.
+	cancelRun context.CancelCauseFunc
 	// mu guards order bounds and lost; liveMu serializes live checks so a
 	// slow control-plane call never holds mu (component-verification-runner).
 	mu     sync.Mutex
@@ -113,7 +138,9 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 	if rpc.order == "" || rpc.session == "" || rpc.claimToken == "" || rpc.client.workspace == "" {
 		return fmt.Errorf("kit verify requires the exact launcher work order, session, claim token and workspace")
 	}
-	v := &kitVerifier{retryKey: o.retryKey, inputs: map[string]map[string]json.RawMessage{}, withUI: o.withUI, rpc: rpc, root: root, output: output, redactor: redact.New(append(kitParentSecrets(), rpc.client.token, rpc.claimToken))}
+	// Parallel attempts share the output; each runner line is one Write.
+	output = &kitLockedWriter{w: output}
+	v := &kitVerifier{retryKey: o.retryKey, inputs: map[string]map[string]json.RawMessage{}, withUI: o.withUI, rpc: rpc, root: root, output: output, redactor: kitBaseRedactor(rpc)}
 	var contract struct {
 		Order core.WorkOrder `json:"work_order"`
 		Task  core.Task      `json:"task"`
@@ -237,26 +264,9 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 			}
 		}
 	}
-	var refused []string
-	var causes []error
-	for _, subject := range subjects {
-		if err = v.run(ctx, subject, attemptRoot); err != nil {
-			message, _ := v.redactor.Redact("Verification blocked for " + subject.Contract.ID + ": " + err.Error())
-			v.mu.Lock()
-			lost := v.lost
-			v.mu.Unlock()
-			if !lost {
-				_ = rpc.call(ctx, "report_progress", map[string]string{"message": message}, nil)
-			}
-			var admission *kitAdmissionError
-			if lost || !errors.As(err, &admission) {
-				return err
-			}
-			// component-verification-runner: admission refused before start creates no attempt; keep
-			// the subject for the grounded checkpoint and continue the others.
-			refused = append(refused, message)
-			causes = append(causes, err)
-		}
+	refused, causes, err := v.runSubjects(ctx, o.parallel, subjects, attemptRoot)
+	if err != nil {
+		return err
 	}
 	if len(refused) > 0 {
 		return kitCheckpointGuidance(output, v.order.ID, vc.ID, refused, causes)
@@ -289,6 +299,207 @@ func kitCheckpointGuidance(output io.Writer, orderID, contextID string, refused 
 	// The causes stay inspectable, so a toolchain preflight refusal keeps its
 	// typed diagnostic and remedy.
 	return errors.Join(append([]error{fmt.Errorf("verification blocked: %d subject(s) not admitted before start", len(refused))}, causes...)...)
+}
+
+// errKitClaimLost is the cause that cancels every running subject once the
+// claim is lost or expired; errKitNotStarted marks a subject the start gate
+// refused after another subject failed.
+var (
+	errKitClaimLost  = errors.New("verification claim lost or expired")
+	errKitNotStarted = errors.New("not started after an earlier failure")
+)
+
+// kitLockedWriter serializes writes, so lines from concurrent attempts never
+// interleave inside a line.
+type kitLockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *kitLockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func kitBaseRedactor(rpc kitRPC) *redact.Redactor {
+	return redact.New(append(kitParentSecrets(), rpc.client.token, rpc.claimToken))
+}
+
+// fork returns a verifier for one subject. It shares the setup fields and
+// routes claim state to the owner, so subjects never share per-attempt state:
+// inputs, redactor, UI, or toolchain. The order is copied under mu because
+// renew writes its lease; a fork reads only the order's fixed fields.
+func (v *kitVerifier) fork() *kitVerifier {
+	v.mu.Lock()
+	order := v.order
+	v.mu.Unlock()
+	return &kitVerifier{retryKey: v.retryKey, inputs: v.inputs, withUI: v.withUI, rpc: v.rpc, root: v.root, order: order, task: v.task, snapshot: v.snapshot,
+		config: v.config, configPath: v.configPath, configSource: v.configSource, configRefusal: v.configRefusal, coverage: v.coverage, output: v.output,
+		redactor: kitBaseRedactor(v.rpc), onDrain: v.onDrain, relayCheckout: v.relayCheckout, relayLive: v.relayLive, observationWait: v.observationWait,
+		beforeStart: v.beforeStart, beforeOutcome: v.beforeOutcome, shared: v}
+}
+
+// isLost reports whether the owner recorded a claim loss.
+func (v *kitVerifier) isLost() bool {
+	if v.shared != nil {
+		return v.shared.isLost()
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.lost
+}
+
+// kitScheduler hands out subjects and holds the stop that the first failure
+// publishes. The start gate reads the stop under the same mutex, so a start
+// either passed the gate before the stop or is refused after it.
+type kitScheduler struct {
+	mu      sync.Mutex
+	queue   []int
+	stopped bool
+}
+
+func (s *kitScheduler) next() (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped || len(s.queue) == 0 {
+		return 0, false
+	}
+	i := s.queue[0]
+	s.queue = s.queue[1:]
+	return i, true
+}
+
+func (s *kitScheduler) stop() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+}
+
+func (s *kitScheduler) admitStart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.stopped
+}
+
+// kitSubjectResult is one subject's result; failure marks an error that ends
+// the command rather than an admission refusal kept for the checkpoint.
+type kitSubjectResult struct {
+	message string
+	err     error
+	failure bool
+}
+
+// runSubjects runs every subject on its own fork and returns, in subject
+// order, the admission refusals with their causes, or the failure of the
+// lowest-indexed failing subject joined with any later ones. With parallel at
+// most 1 the subjects run in order, one at a time, and the first failure
+// returns at once. Above 1, at most parallel subjects whose run_isolated is
+// false run at once, then each isolated subject runs alone. A failure stops
+// new starts and skips the isolated phase; attempts already past the start
+// gate run to their own outcomes (component-verification-runner "Parallel
+// mode", invariant 32).
+func (v *kitVerifier) runSubjects(ctx context.Context, parallel int, subjects []store.VerificationSubjectContract, attemptRoot string) ([]string, []error, error) {
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	v.mu.Lock()
+	v.cancelRun = cancel
+	v.mu.Unlock()
+	defer func() {
+		v.mu.Lock()
+		v.cancelRun = nil
+		v.mu.Unlock()
+	}()
+	results := make([]kitSubjectResult, len(subjects))
+	sched := &kitScheduler{}
+	handle := func(i int, admit func() bool) kitSubjectResult {
+		f := v.fork()
+		f.admit = admit
+		subject := subjects[i]
+		err := f.run(runCtx, subject, attemptRoot)
+		if err == nil {
+			return kitSubjectResult{}
+		}
+		if errors.Is(err, errKitNotStarted) {
+			_, _ = fmt.Fprintf(v.output, "%s: %v\n", subject.Contract.ID, errKitNotStarted)
+			return kitSubjectResult{err: err}
+		}
+		lost := v.isLost()
+		var admission *kitAdmissionError
+		failure := lost || !errors.As(err, &admission)
+		if failure {
+			// Publish the stop before the progress call, so no sibling
+			// passes the start gate while the report is in flight.
+			sched.stop()
+		}
+		message, _ := f.redactor.Redact("Verification blocked for " + subject.Contract.ID + ": " + err.Error())
+		if !lost {
+			_ = v.rpc.call(ctx, "report_progress", map[string]string{"message": message}, nil)
+		}
+		return kitSubjectResult{message: message, err: err, failure: failure}
+	}
+	if parallel <= 1 {
+		for i := range subjects {
+			if results[i] = handle(i, nil); results[i].failure {
+				return nil, nil, results[i].err
+			}
+		}
+	} else {
+		var isolated []int
+		for i, s := range subjects {
+			if s.Contract.RunIsolated {
+				isolated = append(isolated, i)
+			} else {
+				sched.queue = append(sched.queue, i)
+			}
+		}
+		var wg sync.WaitGroup
+		for range min(parallel, len(sched.queue)) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for runCtx.Err() == nil {
+					i, ok := sched.next()
+					if !ok {
+						return
+					}
+					results[i] = handle(i, sched.admitStart)
+				}
+			}()
+		}
+		wg.Wait()
+		for _, i := range isolated {
+			if runCtx.Err() != nil || !sched.admitStart() {
+				break
+			}
+			results[i] = handle(i, sched.admitStart)
+		}
+	}
+	var refused []string
+	var causes, failures []error
+	for _, r := range results {
+		switch {
+		case r.failure:
+			failures = append(failures, r.err)
+		case r.err != nil && !errors.Is(r.err, errKitNotStarted):
+			// component-verification-runner: admission refused before start
+			// creates no attempt; keep the subject for the grounded
+			// checkpoint and continue the others.
+			refused = append(refused, r.message)
+			causes = append(causes, r.err)
+		}
+	}
+	if len(failures) == 0 && runCtx.Err() != nil {
+		failures = append(failures, context.Cause(runCtx))
+	}
+	switch len(failures) {
+	case 0:
+		return refused, causes, nil
+	case 1:
+		return nil, nil, failures[0]
+	default:
+		return nil, nil, errors.Join(failures...)
+	}
 }
 
 func (v *kitVerifier) checkCheckout(ctx context.Context) error {
@@ -382,6 +593,9 @@ func (v *kitVerifier) liveForced(ctx context.Context) error {
 }
 
 func (v *kitVerifier) checkLive(ctx context.Context, mode kitLiveMode) error {
+	if v.shared != nil {
+		return v.shared.checkLive(ctx, mode)
+	}
 	v.liveMu.Lock()
 	defer v.liveMu.Unlock()
 	if err := ctx.Err(); err != nil {
@@ -413,6 +627,9 @@ func (v *kitVerifier) checkLive(ctx context.Context, mode kitLiveMode) error {
 // clock is the verifier's time source; a test replaces it to advance the
 // polling schedule without waiting.
 func (v *kitVerifier) clock() time.Time {
+	if v.shared != nil {
+		return v.shared.clock()
+	}
 	if v.now != nil {
 		return v.now()
 	}
@@ -423,6 +640,9 @@ func (v *kitVerifier) clock() time.Time {
 // successful renewal. The first check always renews, which also learns the
 // lease length.
 func (v *kitVerifier) renewDue(now time.Time) bool {
+	if v.shared != nil {
+		return v.shared.renewDue(now)
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.lastRenew.IsZero() || v.renewInterval <= 0 {
@@ -433,12 +653,18 @@ func (v *kitVerifier) renewDue(now time.Time) bool {
 
 // contextDue is the earliest time the next verification-context read is due.
 func (v *kitVerifier) contextDue() time.Time {
+	if v.shared != nil {
+		return v.shared.contextDue()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.nextContext
 }
 
 func (v *kitVerifier) renew(ctx context.Context, now time.Time) error {
+	if v.shared != nil {
+		return v.shared.renew(ctx, now)
+	}
 	var order core.WorkOrder
 	if err := v.rpc.call(ctx, "renew_work_order", nil, &order); err != nil {
 		if ctx.Err() == nil && !transientWorkerError(err) {
@@ -474,6 +700,9 @@ func leaseRenewInterval(lease time.Duration) time.Duration {
 }
 
 func (v *kitVerifier) readContext(ctx context.Context, now time.Time) error {
+	if v.shared != nil {
+		return v.shared.readContext(ctx, now)
+	}
 	var snapshot store.VerificationSnapshot
 	if err := v.rpc.call(ctx, "get_verification_context", workorder.VerificationContextRequest{ContextID: v.snapshot.Contexts[0].ID}, &snapshot); err != nil {
 		if ctx.Err() == nil && !transientWorkerError(err) {
@@ -489,6 +718,10 @@ func (v *kitVerifier) readContext(ctx context.Context, now time.Time) error {
 // schedules the next read: unchanged content doubles the interval up to the
 // maximum, a change resets it to the start.
 func (v *kitVerifier) recordContext(snapshot store.VerificationSnapshot, now time.Time) {
+	if v.shared != nil {
+		v.shared.recordContext(snapshot, now)
+		return
+	}
 	digest := sha256.Sum256(core.JSONPayload(snapshot))
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -509,6 +742,9 @@ func (v *kitVerifier) recordContext(snapshot store.VerificationSnapshot, now tim
 // freshContext is the last verification context this verifier read, so the
 // observation loop never repeats the read its own liveness check just made.
 func (v *kitVerifier) freshContext() (store.VerificationSnapshot, bool) {
+	if v.shared != nil {
+		return v.shared.freshContext()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.lastContext, v.hasContext
@@ -517,26 +753,53 @@ func (v *kitVerifier) freshContext() (store.VerificationSnapshot, bool) {
 // cachedLive is the claim state known without a server call: no recorded
 // authority loss, an unexpired lease and an unpassed execution deadline. It
 // is the spool barrier and the evidence relay's liveness check
-// (component-verification-runner).
+// (component-verification-runner). Finding the claim lost records the loss.
 func (v *kitVerifier) cachedLive() error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	now := time.Now()
-	if v.lost || !v.order.LeaseExpiresAt.After(now) || (!v.order.ExecutionDeadline.IsZero() && !v.order.ExecutionDeadline.After(now)) {
-		v.lost = true
-		return fmt.Errorf("verification claim lost or expired")
+	if v.shared != nil {
+		return v.shared.cachedLive()
 	}
-	return nil
+	v.mu.Lock()
+	now := time.Now()
+	if !v.lost && v.order.LeaseExpiresAt.After(now) && (v.order.ExecutionDeadline.IsZero() || v.order.ExecutionDeadline.After(now)) {
+		v.mu.Unlock()
+		return nil
+	}
+	v.mu.Unlock()
+	v.markLost()
+	return errKitClaimLost
 }
 
+// markLost records the loss and cancels every running subject at once, so no
+// sibling waits for its own monitor tick to stop its child.
 func (v *kitVerifier) markLost() {
+	if v.shared != nil {
+		v.shared.markLost()
+		return
+	}
 	v.mu.Lock()
 	v.lost = true
+	cancel := v.cancelRun
 	v.mu.Unlock()
+	if cancel != nil {
+		cancel(errKitClaimLost)
+	}
+}
+
+// outcomeLive is the last claim check before report_verification_outcome,
+// after the fixed-point liveForced: a loss a sibling recorded since then
+// sends no outcome.
+func (v *kitVerifier) outcomeLive() error {
+	if v.beforeOutcome != nil {
+		v.beforeOutcome()
+	}
+	return v.cachedLive()
 }
 
 // claimDeadline is the earlier of the lease and the execution deadline.
 func (v *kitVerifier) claimDeadline() time.Time {
+	if v.shared != nil {
+		return v.shared.claimDeadline()
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	deadline := v.order.LeaseExpiresAt
@@ -550,9 +813,16 @@ func (v *kitVerifier) claimDeadline() time.Time {
 // the execution deadline, with each call under the transport ceiling. When
 // the runner's own context is cancelled, before or after this call, every
 // remaining call shares one teardown budget that starts at the cancellation
-// (component-verification-runner).
+// (component-verification-runner). A claim loss gets no budget: the finish
+// context ends at once, because nothing may be reported after the loss.
 func (v *kitVerifier) finishContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	detached := context.WithoutCancel(ctx)
+	lostClaim := func() bool { return errors.Is(context.Cause(ctx), errKitClaimLost) }
+	if lostClaim() {
+		finish, cancel := context.WithCancel(detached)
+		cancel()
+		return finish, cancel
+	}
 	if ctx.Err() != nil {
 		return context.WithTimeout(detached, kitTeardownTimeout)
 	}
@@ -564,6 +834,10 @@ func (v *kitVerifier) finishContext(ctx context.Context) (context.Context, conte
 	var mu sync.Mutex
 	var budget *time.Timer
 	stopWatching := context.AfterFunc(ctx, func() {
+		if lostClaim() {
+			cancel()
+			return
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		budget = time.AfterFunc(kitTeardownTimeout, cancel)
@@ -737,6 +1011,15 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		environment.Attributes["docker_endpoint"] = endpoint
 	}
 	v.toolchain, v.tools = &toolchain, &tools
+	if v.beforeStart != nil {
+		v.beforeStart(subject)
+	}
+	// The scheduler's gate: after another subject failed, a subject still
+	// in preflight starts no attempt (component-verification-runner
+	// invariant 32).
+	if v.admit != nil && !v.admit() {
+		return errKitNotStarted
+	}
 	var receipt store.VerificationReceipt
 	if err = v.rpc.call(ctx, "start_verification_attempt", workorder.VerificationStartRequest{ContextID: vc.ID, StartKey: startKey, Subject: subject.Subject, LocalActions: localActions, EffectiveActions: effective, EffectivePermissions: e.Permissions, SafeInputs: v.safeInputs, Environment: environment, Coverage: v.coverage}, &receipt); err != nil {
 		return err

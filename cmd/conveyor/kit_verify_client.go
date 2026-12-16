@@ -40,6 +40,24 @@ func validateKitRPCTimeout(d time.Duration) error {
 	return nil
 }
 
+// kitMaxParallel is the most subjects one kit verify runs at once
+// (component-verification-runner "Parallel mode").
+const kitMaxParallel = 8
+
+// validateKitParallel refuses a --parallel value outside 1 through 8, and
+// --ui with --parallel above 1: the kit UI listens on the manifest's fixed
+// port, so two exercises of one kit would collide on it (operator decision,
+// task 261215-8aaa96).
+func validateKitParallel(n int, withUI bool) error {
+	if n < 1 || n > kitMaxParallel {
+		return fmt.Errorf("--parallel must be between 1 and %d", kitMaxParallel)
+	}
+	if withUI && n > 1 {
+		return fmt.Errorf("--ui runs one exercise at a time; omit --parallel or set it to 1")
+	}
+	return nil
+}
+
 func (k kitRPC) call(ctx context.Context, name string, input any, result any) error {
 	// The caller bounds a claim-bound call by the lease or execution deadline;
 	// the transport ceiling bounds it when the caller's bound is later.

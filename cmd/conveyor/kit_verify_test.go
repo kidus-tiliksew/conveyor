@@ -95,6 +95,10 @@ type kitExecutionFixture struct {
 	// records each reconcile_verification_operation outcome by operation.
 	unknown    []string
 	reconciled map[string]string
+	// events lists "start:<subject>" and "outcome:<subject>" in arrival
+	// order, so a test can prove how attempts overlap
+	// (kit_verify_parallel_test.go).
+	events []string
 }
 
 func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecutionFixture {
@@ -188,6 +192,7 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			_ = json.Unmarshal(request.Params.Arguments, &args)
 			f.starts++
 			f.started = append(f.started, args)
+			f.events = append(f.events, "start:"+args.Subject.ObligationID)
 			runID := "run"
 			if f.uniqueRuns {
 				runID = fmt.Sprintf("run-%d", f.starts)
@@ -308,6 +313,7 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			for i := range f.snapshot.Attempts {
 				if f.snapshot.Attempts[i].ID == args.RunID {
 					f.snapshot.Attempts[i].State = args.State
+					f.events = append(f.events, "outcome:"+f.snapshot.Attempts[i].Subject.ObligationID)
 				}
 			}
 			completed := map[string]bool{}
