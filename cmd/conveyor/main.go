@@ -682,23 +682,25 @@ func checkoutCmd() *cobra.Command {
 			// Task.Branch to the current linked non-primary worktree HEAD
 			// (req-task-branch-assignment AC-2.2; component-git-delivery).
 			branch := task.Branch
+			var exclusive *worktreeWriter
 			if attach {
-				branch, err = maybeAttachOperatorCheckout(cmd.Context(), client, args[0], task.Branch, repo, repoURL)
+				branch, exclusive, err = attachOperatorCheckoutWithLock(cmd.Context(), client, args[0], task.Branch, base, repo, repoURL)
 				if err != nil {
 					return err
 				}
-			}
-			root, err := repositoryRoot(cmd.Context())
-			if err != nil {
-				return fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
-			}
-			writerPath, err := worktreeWriterPath(cmd.Context(), root, branch, repo, repoURL)
-			if err != nil {
-				return err
-			}
-			exclusive, err := acquireWorktreeWriter(cmd.Context(), writerPath)
-			if err != nil {
-				return err
+			} else {
+				root, err := repositoryRoot(cmd.Context())
+				if err != nil {
+					return fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
+				}
+				writerPath, err := worktreeWriterPath(cmd.Context(), root, branch, repo, repoURL)
+				if err != nil {
+					return err
+				}
+				exclusive, err = acquireWorktreeWriter(cmd.Context(), writerPath)
+				if err != nil {
+					return err
+				}
 			}
 			defer exclusive.close()
 			path, err := checkoutTaskWithPlacement(cmd.Context(), branch, base, repo, repoURL, args[0], destination, placement)

@@ -1725,6 +1725,12 @@ func TestCheckoutExplicitAttachFlagAndRefusals(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "repository identity mismatch") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
 			t.Fatalf("mismatched primary origin attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
 		}
+		writersDir := filepath.Join(mismatchFixture.primary, ".git", "conveyor-writers")
+		if entries, statErr := os.ReadDir(writersDir); statErr == nil && len(entries) > 0 {
+			t.Fatalf("writer lock created despite mismatched primary origin on --attach: %v", entries)
+		} else if statErr != nil && !os.IsNotExist(statErr) {
+			t.Fatalf("read writers dir: %v", statErr)
+		}
 	})
 
 	t.Run("busy primary", func(t *testing.T) {
@@ -1750,6 +1756,34 @@ func TestCheckoutExplicitAttachFlagAndRefusals(t *testing.T) {
 		got, err := runCheckoutCmd(t, "--attach", refuseID)
 		if err == nil || !strings.Contains(err.Error(), "unavailable worktree") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
 			t.Fatalf("locked worktree attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+	})
+
+	t.Run("diverged history", func(t *testing.T) {
+		divergedBranch := "feature/diverged-attach-cmd"
+		divergedPath := filepath.Join(fixture.tmp, "diverged-attach-tree")
+		mustGit(t, fixture.primary, "worktree", "add", "-b", divergedBranch, divergedPath, "origin/main")
+		mustGit(t, divergedPath, "push", "-u", "origin", divergedBranch)
+
+		remoteClone := filepath.Join(fixture.tmp, "diverged-remote-clone")
+		mustGit(t, "", "clone", fixture.origin, remoteClone)
+		mustGit(t, remoteClone, "config", "user.name", "Test")
+		mustGit(t, remoteClone, "config", "user.email", "test@example.com")
+		mustGit(t, remoteClone, "checkout", divergedBranch)
+		writeFile(t, filepath.Join(remoteClone, "remote.txt"), "remote tip\n")
+		mustGit(t, remoteClone, "add", "remote.txt")
+		mustGit(t, remoteClone, "commit", "-m", "remote tip")
+		mustGit(t, remoteClone, "push", "origin", divergedBranch)
+
+		writeFile(t, filepath.Join(divergedPath, "local.txt"), "local tip\n")
+		mustGit(t, divergedPath, "add", "local.txt")
+		mustGit(t, divergedPath, "commit", "-m", "local tip")
+
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(divergedPath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "diverged between the local clone and origin") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("diverged history attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
 		}
 	})
 
@@ -1803,5 +1837,11 @@ func TestCheckoutFromSiblingRefusesMismatchedPrimaryOrigin(t *testing.T) {
 	}
 	if gitRefExists(context.Background(), fixture.primary, "refs/heads/"+assigned) {
 		t.Fatal("task branch created despite mismatched primary origin")
+	}
+	writersDir := filepath.Join(fixture.primary, ".git", "conveyor-writers")
+	if entries, statErr := os.ReadDir(writersDir); statErr == nil && len(entries) > 0 {
+		t.Fatalf("writer lock created despite mismatched primary origin: %v", entries)
+	} else if statErr != nil && !os.IsNotExist(statErr) {
+		t.Fatalf("read writers dir: %v", statErr)
 	}
 }

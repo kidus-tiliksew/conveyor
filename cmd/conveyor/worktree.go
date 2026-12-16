@@ -279,59 +279,82 @@ func worktreeBranch(ctx context.Context, path string) (string, error) {
 // named HEAD for explicit `conveyor checkout --attach` when it differs, then
 // leaves checkout to adopt that worktree (req-task-branch-assignment AC-2.2 to
 // AC-2.6; component-git-delivery). Primary checkouts, detached or missing local
-// branches, and dirty or busy worktrees are refused; HEAD matching the current
-// assignment skips attach (AC-2.3).
+// branches, divergent history, and dirty or busy worktrees are refused before
+// any attach request; HEAD matching the current assignment skips attach
+// (AC-2.3).
 func maybeAttachOperatorCheckout(ctx context.Context, c *client, taskID, assignment, repo, repoURL string) (string, error) {
+	branch, lock, err := attachOperatorCheckoutWithLock(ctx, c, taskID, assignment, "", repo, repoURL)
+	if lock != nil {
+		lock.close()
+	}
+	return branch, err
+}
+
+// attachOperatorCheckoutWithLock validates origins, acquires the candidate
+// branch writer lock, preflights primary operation state, worktree registration,
+// cleanliness, and remote/local branch history before calling attachTaskBranch,
+// and returns the held writer lock for checkoutTaskWithPlacement
+// (component-git-delivery invariants 8, 10, 12, 16, 17).
+func attachOperatorCheckoutWithLock(ctx context.Context, c *client, taskID, assignment, base, repo, repoURL string) (string, *worktreeWriter, error) {
 	if c == nil {
-		return assignment, fmt.Errorf("a credential is required to attach a task branch; run `conveyor auth login`")
+		return assignment, nil, fmt.Errorf("a credential is required to attach a task branch; run `conveyor auth login`")
 	}
 	root, err := repositoryRoot(ctx)
 	if err != nil {
-		return assignment, fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
+		return assignment, nil, fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
 	}
 	if err := localgit.VerifyRepositoryIdentity(ctx, root, repo, repoURL); err != nil {
-		return assignment, err
+		return assignment, nil, err
 	}
 	primary, err := primaryWorktreeRoot(ctx, root)
 	if err != nil {
-		return assignment, err
+		return assignment, nil, err
 	}
 	current, err := canonicalWorktreePath(root)
 	if err != nil {
-		return assignment, err
+		return assignment, nil, err
 	}
 	canonicalPrimary, err := canonicalWorktreePath(primary)
 	if err != nil {
-		return assignment, err
+		return assignment, nil, err
 	}
 	if current == canonicalPrimary {
-		return assignment, fmt.Errorf("refusing to attach from the primary checkout %s; run `conveyor checkout --attach` from a linked non-primary worktree", primary)
+		return assignment, nil, fmt.Errorf("refusing to attach from the primary checkout %s; run `conveyor checkout --attach` from a linked non-primary worktree", primary)
 	}
 	if err := localgit.VerifyRepositoryIdentity(ctx, primary, repo, repoURL); err != nil {
-		return assignment, err
+		return assignment, nil, err
 	}
 	head, err := gitOutput(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
-		return assignment, fmt.Errorf("detached HEAD or unreadable branch")
+		return assignment, nil, fmt.Errorf("detached HEAD or unreadable branch")
 	}
 	head = strings.TrimSpace(head)
 	if head == "" {
-		return assignment, fmt.Errorf("detached HEAD or unreadable branch")
+		return assignment, nil, fmt.Errorf("detached HEAD or unreadable branch")
 	}
 	if !gitRefExists(ctx, primary, "refs/heads/"+head) {
-		return assignment, fmt.Errorf("branch %s does not exist in this repository", head)
+		return assignment, nil, fmt.Errorf("branch %s does not exist in this repository", head)
 	}
-	// Preflight primary operation state and linked worktree registration
-	// eligibility before posting attach so a checkout refusal never mutates
-	// Task.Branch (component-git-delivery invariants 8, 12, 16).
+	writerPath, err := worktreeWriterPath(ctx, root, head, repo, repoURL)
+	if err != nil {
+		return assignment, nil, err
+	}
+	exclusive, err := acquireWorktreeWriter(ctx, writerPath)
+	if err != nil {
+		return assignment, nil, err
+	}
+	fail := func(err error) (string, *worktreeWriter, error) {
+		exclusive.close()
+		return assignment, nil, err
+	}
 	if operation, err := inProgressGitOperation(ctx, primary); err != nil {
-		return assignment, err
+		return fail(err)
 	} else if operation != "" {
-		return assignment, fmt.Errorf("primary checkout is unsafe: Git operation %s is in progress", operation)
+		return fail(fmt.Errorf("primary checkout is unsafe: Git operation %s is in progress", operation))
 	}
 	worktrees, err := listRegisteredWorktrees(ctx, primary)
 	if err != nil {
-		return assignment, err
+		return fail(err)
 	}
 	var registered *registeredWorktree
 	for i := range worktrees {
@@ -340,49 +363,94 @@ func maybeAttachOperatorCheckout(ctx context.Context, c *client, taskID, assignm
 			continue
 		}
 		if registered != nil {
-			return assignment, fmt.Errorf("task branch %s is registered in multiple worktrees", head)
+			return fail(fmt.Errorf("task branch %s is registered in multiple worktrees", head))
 		}
 		registered = entry
 	}
 	if registered == nil {
-		return assignment, fmt.Errorf("task branch %s is not registered in a linked worktree", head)
+		return fail(fmt.Errorf("task branch %s is not registered in a linked worktree", head))
 	}
 	canonicalRegistered, err := canonicalWorktreePath(registered.Path)
 	if err != nil {
-		return assignment, err
+		return fail(err)
 	}
 	if canonicalRegistered == canonicalPrimary {
-		return assignment, fmt.Errorf("task branch %s is checked out in the shared primary checkout %s", head, primary)
+		return fail(fmt.Errorf("task branch %s is checked out in the shared primary checkout %s", head, primary))
 	}
 	if canonicalRegistered != current {
-		return assignment, fmt.Errorf("task branch %s is registered in another worktree at %s", head, registered.Path)
+		return fail(fmt.Errorf("task branch %s is registered in another worktree at %s", head, registered.Path))
 	}
 	if registered.Locked || registered.Prunable {
-		return assignment, fmt.Errorf("task branch %s is registered in an unavailable worktree at %s", head, registered.Path)
+		return fail(fmt.Errorf("task branch %s is registered in an unavailable worktree at %s", head, registered.Path))
 	}
 	if head == assignment {
-		return assignment, nil
+		return assignment, exclusive, nil
 	}
 	if operation, err := inProgressGitOperation(ctx, root); err != nil {
-		return assignment, err
+		return fail(err)
 	} else if operation != "" {
-		return assignment, fmt.Errorf("Git operation %s is in progress", operation)
+		return fail(fmt.Errorf("Git operation %s is in progress", operation))
 	}
 	status, err := gitOutput(ctx, root, "status", "--porcelain", "--untracked-files=normal")
 	if err != nil {
-		return assignment, err
+		return fail(err)
 	}
 	if strings.TrimSpace(status) != "" {
-		return assignment, fmt.Errorf("worktree has uncommitted or untracked changes")
+		return fail(fmt.Errorf("worktree has uncommitted or untracked changes"))
+	}
+	if err := checkBranchHistoryForAttach(ctx, primary, base, head); err != nil {
+		return fail(err)
 	}
 	task, err := c.attachTaskBranch(taskID, head)
 	if err != nil {
-		return assignment, err
+		return fail(err)
 	}
+	resolved := head
 	if strings.TrimSpace(task.Branch) != "" {
-		return task.Branch, nil
+		resolved = strings.TrimSpace(task.Branch)
 	}
-	return head, nil
+	if resolved != head {
+		exclusive.close()
+		resolvedPath, err := worktreeWriterPath(ctx, root, resolved, repo, repoURL)
+		if err != nil {
+			return resolved, nil, err
+		}
+		exclusive, err = acquireWorktreeWriter(ctx, resolvedPath)
+		if err != nil {
+			return resolved, nil, err
+		}
+	}
+	return resolved, exclusive, nil
+}
+
+func checkBranchHistoryForAttach(ctx context.Context, primary, base, branch string) error {
+	if strings.TrimSpace(base) != "" {
+		baseRef := "refs/remotes/origin/" + base
+		if _, err := gitOutput(ctx, primary, "fetch", "origin", "refs/heads/"+base+":"+baseRef); err != nil {
+			return fmt.Errorf("fetch assigned base %s: %w", base, err)
+		}
+		if !gitRefExists(ctx, primary, baseRef) {
+			return fmt.Errorf("assigned base origin/%s is unavailable", base)
+		}
+	}
+	localRef := "refs/heads/" + branch
+	remoteRef := "refs/remotes/origin/" + branch
+	remoteListing, err := gitOutput(ctx, primary, "ls-remote", "--heads", "origin", localRef)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(remoteListing) == "" {
+		return nil
+	}
+	if _, err := gitOutput(ctx, primary, "fetch", "origin", localRef+":"+remoteRef); err != nil {
+		return fmt.Errorf("fetch assigned task branch %s: %w", branch, err)
+	}
+	if gitRefExists(ctx, primary, localRef) {
+		if !gitIsAncestor(ctx, primary, localRef, remoteRef) && !gitIsAncestor(ctx, primary, remoteRef, localRef) {
+			return fmt.Errorf("task branch %s diverged between the local clone and origin", branch)
+		}
+	}
+	return nil
 }
 
 func otherOpenTaskHoldingBranch(tasks []core.Task, taskID, repo, branch string) (string, bool) {
