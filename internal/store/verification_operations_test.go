@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +101,52 @@ func (s legacyOperationScope) VerificationOperationByKey(context.Context, string
 
 func (s legacyOperationScope) UnresolvedVerificationOperations(context.Context, string, string, string) ([]ForeignVerificationOperation, error) {
 	return []ForeignVerificationOperation{{Row: s.row, OwnerState: core.TaskRunning}}, nil
+}
+
+type ownerStateOperationScope struct{ foreign ForeignVerificationOperation }
+
+func (s ownerStateOperationScope) VerificationOperationByKey(context.Context, string) (VerificationRow, bool, error) {
+	return VerificationRow{}, false, nil
+}
+
+func (s ownerStateOperationScope) UnresolvedVerificationOperations(context.Context, string, string, string) ([]ForeignVerificationOperation, error) {
+	return []ForeignVerificationOperation{s.foreign}, nil
+}
+
+// TestTerminalOwnerStates checks every owner state against the cross-task
+// guard (DEC-177). A merged or closed owner is passed over and recorded; a
+// live owner and an owner row that is missing still refuse. The conformance
+// suite covers a closed owner on every backend; a merged owner with an
+// unresolved operation cannot be built there because merge needs completed
+// verification first.
+func TestTerminalOwnerStates(t *testing.T) {
+	old := VerificationOperation{SubjectKey: "ordinary:fixture", StepID: "step", Target: "api", InputDigest: "digest"}
+	row := verificationRow("verification_operations", "held", "owner", "context", "run", "old", "dispatching", old)
+	for _, tc := range []struct {
+		state      core.TaskState
+		passedOver bool
+	}{
+		{core.TaskMerged, true},
+		{core.TaskClosed, true},
+		{core.TaskRunning, false},
+		{core.TaskParked, false},
+		{"", false},
+	} {
+		var out VerificationMutation
+		scope := ownerStateOperationScope{ForeignVerificationOperation{Row: row, OwnerState: tc.state}}
+		err := verificationForeignOperationConflicts(context.Background(), scope, VerificationCommand{Key: "new", Access: VerificationAccess{TaskID: "other"}}, old, &out)
+		if tc.passedOver {
+			want := []VerificationPassedOverOperation{{OperationID: row.ID, OwnerTaskID: "owner", OwnerTaskState: tc.state, OperationState: "dispatching"}}
+			if err != nil || !reflect.DeepEqual(out.PassedOverOperations, want) {
+				t.Fatalf("owner %q: err=%v passed=%+v, want %+v", tc.state, err, out.PassedOverOperations, want)
+			}
+			continue
+		}
+		var refusal *VerificationRefusal
+		if !errors.Is(err, ErrVerificationState) || !errors.As(err, &refusal) || refusal.Code != VerificationCodeOperationHeldByAnotherTask || len(out.PassedOverOperations) != 0 {
+			t.Fatalf("owner %q: err=%v passed=%+v, want held-by-another-task refusal", tc.state, err, out.PassedOverOperations)
+		}
+	}
 }
 
 func TestForeignLegacyOperationBlocksScopedTarget(t *testing.T) {

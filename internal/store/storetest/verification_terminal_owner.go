@@ -12,11 +12,14 @@ import (
 
 // runTerminalOwnerOperations covers the cross-task operation guard when the
 // owning task can no longer act (component-verification-service; task
-// 261215-4a0a58). An unresolved operation of a merged or closed task is passed
+// 261215-4a0a58; DEC-177). An unresolved operation of a closed task is passed
 // over: another task prepares the same subject, step, and target, the owner's
 // operation stays unchanged, and the preparing task's event records what it
 // passed over. A live owner, running or parked, still refuses, and the
-// logical-key guard still refuses a terminal owner's key.
+// logical-key guard still refuses a terminal owner's key. A merge needs a
+// completed verification that no fixture here can reach with the operation
+// still unresolved; TestTerminalOwnerStates covers a merged owner's state
+// through the same check.
 func runTerminalOwnerOperations(t *testing.T, x Fixture) {
 	empty := map[string]json.RawMessage{}
 	// holdOperation leaves a dispatching operation on a new task's bound
@@ -27,18 +30,6 @@ func runTerminalOwnerOperations(t *testing.T, x Fixture) {
 		owner.runID = owner.apply(t, boundContainerStart("first", owner.subject, empty)).ID
 		held := owner.apply(t, boundContainerPrepare("op-"+owner.runID, "db", empty))
 		owner.apply(t, boundContainerObserve(held.ID, "dispatching"))
-		if command == core.TaskMergeRecover {
-			// A merge needs a completed verify order at the head. Recording one
-			// stands for a verification that passed while this operation stayed
-			// unresolved, as it does when its runner died.
-			order, err := x.Backend.GetWorkOrder(x.Context, owner.access.WorkOrderID)
-			requireOK(t, err)
-			order.State = core.WorkOrderCompleted
-			if order.VerificationContextID == "" {
-				order.VerificationContextID = owner.contextID
-			}
-			requireOK(t, UpdateWorkOrder(x.Context, x.Backend, order))
-		}
 		if command != "" {
 			_, err := taskops.New(x.Backend).Perform(x.Context, owner.access.TaskID, taskops.Command{Kind: command})
 			requireOK(t, err)
@@ -56,7 +47,6 @@ func runTerminalOwnerOperations(t *testing.T, x Fixture) {
 			state   core.TaskState
 		}{
 			{core.TaskCancel, core.TaskClosed},
-			{core.TaskMergeRecover, core.TaskMerged},
 		} {
 			owner, held := holdOperation(t, "", tc.command, tc.state)
 			before := x.ReadVerificationOperationBody(t, owner.ctx, held.ID)
