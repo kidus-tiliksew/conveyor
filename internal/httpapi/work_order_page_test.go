@@ -105,7 +105,7 @@ func TestClaimablePageExcludesAssignedAndPendingRevision(t *testing.T) {
 	if order, ok := seen["assigned-page-order"]; !ok || order.Claimable || order.Assignee == nil || order.Assignee.UserID != "usr-alice" {
 		t.Fatalf("assigned=%+v present=%v", order, ok)
 	}
-	if order, ok := seen[pendingID]; !ok || order.Claimable {
+	if order, ok := seen[pendingID]; !ok || order.Claimable || !strings.Contains(order.RecoveryRefusal, "awaits the pending plan-revision decision") {
 		t.Fatalf("pending=%+v present=%v", order, ok)
 	}
 	claimable := list("claimable")
@@ -176,10 +176,10 @@ func TestWorkOrderPagesAndValidation(t *testing.T) {
 	if bad.Code != 400 {
 		t.Fatalf("malformed query: %d %s", bad.Code, bad.Body)
 	}
-	w := get("/v1/work-orders?stage=verify&limit=2&offset=100")
+	w := get("/v1/work-orders?stage=implement&state=queued&limit=2&offset=100")
 	var empty workorder.ListPage
-	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &empty) != nil || empty.Items == nil || len(empty.Items) != 0 || empty.NextOffset != nil {
-		t.Fatalf("past end: %d %s", w.Code, w.Body)
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &empty) != nil || empty.Items == nil || len(empty.Items) != 0 || empty.NextOffset != nil || empty.Total != 2 || w.Header().Get("X-Conveyor-Total") != "2" {
+		t.Fatalf("past end: %d %s headers=%v", w.Code, w.Body, w.Header())
 	}
 }
 
@@ -263,6 +263,29 @@ func TestMCPWorkOrderPageValidationAndBudget(t *testing.T) {
 	bounded, err = boundWorkOrderMCPPage([]byte(`"request"`), page)
 	if err != nil || bounded.NextOffset == nil || *bounded.NextOffset != store.MaxTaskOperationsOffset {
 		t.Fatalf("maximum continuation: page=%+v err=%v", bounded, err)
+	}
+}
+
+// case: WOL-010
+func TestMCPWorkOrderPageExactResponseBound(t *testing.T) {
+	id := []byte(`"request"`)
+	page := workorder.ListPage{Items: []core.WorkOrder{{ID: "first"}, {ID: ""}}, Total: 2, Limit: 2}
+	base := mcpToolCallBodyBytes(id, page)
+	page.Items[1].ID = strings.Repeat("x", mcpResponseBound-base)
+	if size := mcpToolCallBodyBytes(id, page); size != mcpResponseBound {
+		t.Fatalf("fixture size=%d, want %d", size, mcpResponseBound)
+	}
+	bounded, err := boundWorkOrderMCPPage(id, page)
+	if err != nil || len(bounded.Items) != 2 || bounded.NextOffset != nil {
+		t.Fatalf("exact bound: items=%d next=%v err=%v", len(bounded.Items), bounded.NextOffset, err)
+	}
+	page.Items[1].ID += "x"
+	if size := mcpToolCallBodyBytes(id, page); size != mcpResponseBound+1 {
+		t.Fatalf("oversized fixture size=%d, want %d", size, mcpResponseBound+1)
+	}
+	bounded, err = boundWorkOrderMCPPage(id, page)
+	if err != nil || len(bounded.Items) != 1 || bounded.Items[0].ID != page.Items[0].ID || bounded.NextOffset == nil || *bounded.NextOffset != 1 {
+		t.Fatalf("one byte over: items=%d next=%v err=%v", len(bounded.Items), bounded.NextOffset, err)
 	}
 }
 

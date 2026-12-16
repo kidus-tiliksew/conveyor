@@ -1003,6 +1003,7 @@ func TestMCPCompanionAssignedClaim(t *testing.T) {
 		t.Fatalf("submitted observation after reassignment = %v", order)
 	}
 
+	// case: WOL-004
 	for _, tool := range []string{"list_work_orders", "set_assignee"} {
 		h.mcpRefused(otherToken, tool, map[string]any{"workspace_id": "alpha", "task_id": own.TaskID, "assignee_companion_id": otherID}, errMCPCompanionToolRefused.Error())
 	}
