@@ -59,6 +59,7 @@ type kitExecutionFixture struct {
 	// evidenceUnavailable answers submit_verification_evidence with 503;
 	// onEvidence runs under the fixture lock before each evidence answer.
 	evidenceUnavailable bool
+	evidenceActor       string
 	onEvidence          func()
 	// evidenceDelay delays only submit_verification_evidence, before the
 	// fixture lock; renewExtends makes each renewal extend the lease.
@@ -224,7 +225,16 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			_ = json.Unmarshal(request.Params.Arguments, &args)
 			for _, item := range args.Evidence {
 				item.SubmittedBy = "worker:test"
+				if f.evidenceActor != "" {
+					item.SubmittedBy = f.evidenceActor
+					item.ReceivedAt = "2026-12-16T07:01:00.123456789Z"
+				}
 				if err := item.Validate(core.VerificationEvidenceAuthority{SubmittedBy: item.SubmittedBy}); err != nil {
+					if errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
+						refusal := &store.VerificationRefusal{Code: store.VerificationCodeEvidenceTooLarge, Field: "evidence[0]"}
+						_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": refusal.Error()}}}})
+						return
+					}
 					t.Errorf("invalid runner evidence: %v", err)
 					failed = true
 				}

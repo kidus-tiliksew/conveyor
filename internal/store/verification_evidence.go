@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -49,6 +50,10 @@ type verificationAcceptedUpload struct {
 	Reference core.VerificationArtifactReference
 }
 
+func verificationEvidenceSizeRefusal(index int) error {
+	return verificationRefusal(ErrVerificationInvalid, VerificationCodeEvidenceTooLarge, fmt.Sprintf("evidence[%d]", index), "Submit a smaller item.", "The evidence item exceeds 256 KiB after server attribution.")
+}
+
 func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow, vc VerificationContext, actor string, now time.Time, r *redact.Redactor, out *VerificationMutation) error {
 	standalone := c.Kind == VerificationFinalizeArtifact
 	if c.Key == "" || (!standalone && len(c.Evidence) == 0) || len(c.Evidence) > 100 || (standalone && (len(c.Artifacts) != 1 || len(c.Evidence) != 0 || len(c.Links) != 0 || c.Publication != nil)) {
@@ -74,7 +79,10 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 	authority.SubmittedBy = actor
 	for index, raw := range c.Evidence {
 		total += len(raw)
-		if len(raw) > core.MaxVerificationEvidenceBytes || total > 8<<20 {
+		if len(raw) > core.MaxVerificationEvidenceBytes {
+			return verificationEvidenceSizeRefusal(index)
+		}
+		if total > 8<<20 {
 			return ErrVerificationInvalid
 		}
 		b, stats, err := verificationSanitizeJSON(r, raw)
@@ -99,6 +107,9 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 			return ErrVerificationInvalid
 		}
 		if _, err = core.DecodeVerificationEvidence(b, authority); err != nil {
+			if len(b) > core.MaxVerificationEvidenceBytes || errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
+				return verificationEvidenceSizeRefusal(index)
+			}
 			return fmt.Errorf("%w: %v", ErrVerificationInvalid, err)
 		}
 		ids[submitted.ID] = true
@@ -275,6 +286,9 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 		}
 		e.ReceivedAt = now.UTC().Format(time.RFC3339Nano)
 		if err := e.Validate(authority); err != nil {
+			if errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
+				return verificationEvidenceSizeRefusal(i)
+			}
 			return fmt.Errorf("%w: %v", ErrVerificationInvalid, err)
 		}
 		e.ReceivedAt = ""

@@ -137,7 +137,8 @@ func (m *volatileMemory) ReadVerificationPage(ctx context.Context, a Verificatio
 				state, stateTruncated := verificationReadBound(f.State)
 				notFrozen, notFrozenTruncated := verificationReadBound(selected.FallbackNotFrozen)
 				truncated = truncated || digestTruncated || stateTruncated || notFrozenTruncated
-				item.ID = fmt.Sprintf("%s:%010d", row.ID, len(selected.Receipt.Kits))
+				// The descending cursor places ! below every kit ID.
+				item.ID = "!" + row.ID
 				item.Metadata = verificationJSON(map[string]string{"kind": "fallback", "kit_id": "", "digest": digest, "eligibility": state, "reasons": reasons, "fallback_not_frozen": notFrozen, "truncated": strconv.FormatBool(truncated)})
 				add(item)
 			}

@@ -71,7 +71,7 @@ func ParseFallbackResult(data []byte) (FallbackResult, error) {
 	var out FallbackResult
 	d := json.NewDecoder(bytes.NewReader(data))
 	if err := uniqueVerificationJSON(d); err != nil {
-		return out, fmt.Errorf("result must be one JSON value without duplicate keys: %v", err)
+		return out, fmt.Errorf("result must be one JSON value without duplicate keys")
 	}
 	if _, err := d.Token(); err != io.EOF {
 		return out, fmt.Errorf("result must be one JSON value")
@@ -125,7 +125,7 @@ func ParseFallbackResult(data []byte) (FallbackResult, error) {
 		}
 		key := [2]string{item.Kind, item.ID}
 		if seen[key] {
-			return out, fmt.Errorf("%s repeats kind %s and id %s", field, item.Kind, item.ID)
+			return out, fmt.Errorf("%s repeats kind %s", field, item.Kind)
 		}
 		seen[key] = true
 		switch item.Status {

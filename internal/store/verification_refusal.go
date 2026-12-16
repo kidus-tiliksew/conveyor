@@ -104,6 +104,7 @@ const (
 	VerificationCodeRequestShape               = "verification_request_shape"
 	VerificationCodeEvidenceBindingMismatch    = "verification_evidence_binding_mismatch"
 	VerificationCodeEvidenceRunUnknown         = "verification_evidence_run_unknown"
+	VerificationCodeEvidenceTooLarge           = "verification_evidence_too_large"
 )
 
 // Fixed remedies. They carry no record data.

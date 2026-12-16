@@ -8,9 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/redact"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
 	"golang.org/x/sys/unix"
 )
@@ -41,8 +44,26 @@ type kitFallbackResult struct {
 	failure string
 }
 
-func kitFallbackInvalid(rule string) kitFallbackResult {
-	return kitFallbackResult{failure: "fallback_result_invalid: " + rule}
+func (v *kitVerifier) sanitizeFallbackFailure(failure string) string {
+	if failure == "" || failure == core.FallbackResultTooLarge {
+		return failure
+	}
+	clean := kitSanitizeText(failure)
+	redactor := v.redactor
+	if redactor == nil {
+		redactor = redact.New(nil)
+	}
+	clean, _ = redactor.Redact(clean)
+	return strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, clean))
+}
+
+func (v *kitVerifier) fallbackInvalid(rule string) kitFallbackResult {
+	return kitFallbackResult{failure: v.sanitizeFallbackFailure("fallback_result_invalid: " + rule)}
 }
 
 // readKitFallbackFile reads the result file relative to the held directory
@@ -52,22 +73,22 @@ func readKitFallbackFile(dirFD int) ([]byte, kitFallbackResult, bool) {
 	fd, err := unix.Openat(dirFD, core.FallbackResultFile, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
-			return nil, kitFallbackInvalid("the result file is missing"), false
+			return nil, kitFallbackResult{failure: "fallback_result_invalid: the result file is missing"}, false
 		}
-		return nil, kitFallbackInvalid("the result file must be a regular file the runner can open"), false
+		return nil, kitFallbackResult{failure: "fallback_result_invalid: the result file must be a regular file the runner can open"}, false
 	}
 	file := os.NewFile(uintptr(fd), core.FallbackResultFile)
 	defer file.Close()
 	var stat unix.Stat_t
 	if err = unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, kitFallbackInvalid("the result file must be a regular file"), false
+		return nil, kitFallbackResult{failure: "fallback_result_invalid: the result file must be a regular file"}, false
 	}
 	if stat.Size > core.MaxFallbackResultBytes {
 		return nil, kitFallbackResult{failure: core.FallbackResultTooLarge}, false
 	}
 	data, err := io.ReadAll(io.LimitReader(file, core.MaxFallbackResultBytes+1))
 	if err != nil {
-		return nil, kitFallbackInvalid("the result file could not be read"), false
+		return nil, kitFallbackResult{failure: "fallback_result_invalid: the result file could not be read"}, false
 	}
 	if len(data) > core.MaxFallbackResultBytes {
 		return nil, kitFallbackResult{failure: core.FallbackResultTooLarge}, false
@@ -84,10 +105,11 @@ func readKitFallbackFile(dirFD int) ([]byte, kitFallbackResult, bool) {
 func (v *kitVerifier) readFallbackResult(dirFD int, runID string, subject core.VerificationSubject, environment core.VerificationEnvironment, captured time.Time) kitFallbackResult {
 	data, out, ok := readKitFallbackFile(dirFD)
 	if !ok {
+		out.failure = v.sanitizeFallbackFailure(out.failure)
 		return out
 	}
 	if _, err := core.ParseFallbackResult(data); err != nil {
-		return kitFallbackInvalid(err.Error())
+		return v.fallbackInvalid(err.Error())
 	}
 	payload := core.JSONPayload(core.StateObservationPayload{Target: core.FallbackResultTarget, Method: core.FallbackResultMethod, CapturedAt: captured.UTC().Format(time.RFC3339Nano), Value: json.RawMessage(data)})
 	batch, err := v.evidenceBatch(runID, subject, environment, core.FallbackResultKey, "state_observation", payload, captured)
@@ -95,29 +117,48 @@ func (v *kitVerifier) readFallbackResult(dirFD int, runID string, subject core.V
 		return kitFallbackResult{failure: core.FallbackResultTooLarge}
 	}
 	if err != nil {
-		return kitFallbackInvalid("the result could not be recorded as evidence: " + err.Error())
+		return v.fallbackInvalid("the result could not be recorded as evidence: " + err.Error())
 	}
 	var request workorder.VerificationEvidenceRequest
 	if err = json.Unmarshal(batch, &request); err != nil || len(request.Evidence) != 1 {
-		return kitFallbackInvalid("the result could not be recorded as evidence")
+		return v.fallbackInvalid("the result could not be recorded as evidence")
 	}
 	var envelope core.VerificationEvidence
 	var observation core.StateObservationPayload
 	if err = json.Unmarshal(request.Evidence[0], &envelope); err != nil || json.Unmarshal(envelope.Payload, &observation) != nil {
-		return kitFallbackInvalid("the result could not be recorded as evidence")
+		return v.fallbackInvalid("the result could not be recorded as evidence")
 	}
 	result, err := core.ParseFallbackResult(observation.Value)
 	if err != nil {
-		return kitFallbackInvalid("after sanitizing, " + err.Error())
+		return v.fallbackInvalid("after sanitizing, " + err.Error())
 	}
 	return kitFallbackResult{batch: batch, result: result}
 }
 
+// canonicalFallbackRelayKey returns a canonical representative for the rune's
+// Unicode simple-case-folding equivalence class so case collisions match
+// encoding/json's case-insensitive struct field matching.
+func canonicalFallbackRelayKey(key string) string {
+	var b strings.Builder
+	b.Grow(len(key))
+	for _, r := range key {
+		best := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < best {
+				best = f
+			}
+		}
+		b.WriteRune(best)
+	}
+	return b.String()
+}
+
 // kitFallbackRelayReserved reports whether a relayed evidence signal claims
 // the runner's own fallback result: its key, or a state_observation with the
-// fallback target and method. The relay refuses it on every attempt, so only
-// the runner's capture records a result (component-verification-runner
-// invariant 46).
+// fallback target and method or any case-colliding top-level payload keys. The
+// token scan runs on raw payload bytes before map unmarshaling sorts keys, and
+// the relay refuses it on every attempt so only the runner's capture records a
+// result (component-verification-runner invariant 46).
 func kitFallbackRelayReserved(key, evidenceType string, payload json.RawMessage) bool {
 	if key == core.FallbackResultKey {
 		return true
@@ -125,15 +166,49 @@ func kitFallbackRelayReserved(key, evidenceType string, payload json.RawMessage)
 	if evidenceType != "state_observation" {
 		return false
 	}
-	var p struct {
-		Target string `json:"target"`
-		Method string `json:"method"`
-	}
 	d := json.NewDecoder(bytes.NewReader(payload))
-	if d.Decode(&p) != nil {
+	tok, err := d.Token()
+	if err != nil {
 		return false
 	}
-	return p.Target == core.FallbackResultTarget && p.Method == core.FallbackResultMethod
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return false
+	}
+	seen := map[string]bool{}
+	var target, method string
+	for d.More() {
+		tok, err := d.Token()
+		if err != nil {
+			return false
+		}
+		field, ok := tok.(string)
+		if !ok {
+			return false
+		}
+		canon := canonicalFallbackRelayKey(field)
+		if seen[canon] {
+			return true
+		}
+		seen[canon] = true
+		var raw json.RawMessage
+		if err := d.Decode(&raw); err != nil {
+			return false
+		}
+		switch {
+		case strings.EqualFold(field, "target"):
+			_ = json.Unmarshal(raw, &target)
+		case strings.EqualFold(field, "method"):
+			_ = json.Unmarshal(raw, &method)
+		}
+	}
+	if _, err := d.Token(); err != nil {
+		return false
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return false
+	}
+	return target == core.FallbackResultTarget && method == core.FallbackResultMethod
 }
 
 // kitFallbackOutcome applies the fallback rules after the existing rules left

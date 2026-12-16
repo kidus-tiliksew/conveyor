@@ -3,8 +3,8 @@
 -- a context whose only subject is the fallback still returns a selection row.
 -- Kit rows gain kind 'kit'. The fallback row has kind 'fallback', an empty
 -- kit_id, the fallback state as eligibility, and the selection's
--- fallback_not_frozen reason, under the same 2048-character caps. Its ordinal
--- follows the last kit, so receipt order stays the row order. Selection
+-- fallback_not_frozen reason, under the same 2048-character caps. The ! prefix
+-- sorts below kit IDs in descending cursor order. Selection
 -- bodies are unchanged; old rows without a fallback list as before.
 CREATE OR REPLACE VIEW verification_read_selections AS
 SELECT r.workspace_id,r.task_id,CONCAT(r.id,':',LPAD((k.ordinality-1)::text,10,'0')) AS id,r.context_id,r.run_id,r.state,c.read_at,jsonb_build_object('kit_id',LEFT(COALESCE(k.value #>> '{kit_id}',''),2048),
@@ -15,7 +15,7 @@ SELECT r.workspace_id,r.task_id,CONCAT(r.id,':',LPAD((k.ordinality-1)::text,10,'
   'kind','kit') AS metadata
  FROM verification_selections r JOIN verification_contexts c ON c.workspace_id=r.workspace_id AND c.task_id=r.task_id AND c.id=r.context_id CROSS JOIN LATERAL jsonb_array_elements(r.body #> '{Receipt,kits}') WITH ORDINALITY k(value,ordinality)
 UNION ALL
-SELECT r.workspace_id,r.task_id,CONCAT(r.id,':',LPAD(COALESCE(jsonb_array_length(r.body #> '{Receipt,kits}'),0)::text,10,'0')) AS id,r.context_id,r.run_id,r.state,c.read_at,jsonb_build_object('kit_id','',
+SELECT r.workspace_id,r.task_id,CONCAT('!',r.id) AS id,r.context_id,r.run_id,r.state,c.read_at,jsonb_build_object('kit_id','',
   'digest',LEFT(COALESCE(f.value #>> '{digest}',''),2048),
   'eligibility',LEFT(COALESCE(f.value #>> '{state}',''),2048),
   'reasons',LEFT(COALESCE((f.value->'reasons')::text,'[]'),2048),

@@ -630,7 +630,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			}
 		}
 	}
-	if err = spool.Flush(ctx, v.uploadEvidence); err != nil {
+	if err = spool.Flush(ctx, v.fallbackAwareUpload(&fallbackResult)); err != nil {
 		return fmt.Errorf("evidence retained in %s; upload unavailable: %w", spoolDir, err)
 	}
 	stopMonitoring()
@@ -756,6 +756,23 @@ func (v *kitVerifier) reportPrelaunchBlocked(ctx context.Context, dir, runID, di
 	return true, fmt.Errorf("%s", diagnostic)
 }
 
+// Only an explicit size refusal for this exact result is terminal. Other
+// upload failures must leave the spool pending for recovery.
+func (v *kitVerifier) fallbackAwareUpload(result *kitFallbackResult) func(context.Context, []byte) error {
+	if result.batch == nil {
+		return v.uploadEvidence
+	}
+	return func(ctx context.Context, data []byte) error {
+		err := v.uploadEvidence(ctx, data)
+		var refusal *kitRPCRefusal
+		if errors.As(err, &refusal) && refusal.code == store.VerificationCodeEvidenceTooLarge && bytes.Equal(data, result.batch) {
+			*result = kitFallbackResult{failure: core.FallbackResultTooLarge}
+			return nil
+		}
+		return err
+	}
+}
+
 func (v *kitVerifier) evidenceBatch(runID string, subject core.VerificationSubject, environment core.VerificationEnvironment, key, kind string, payload json.RawMessage, captured ...time.Time) ([]byte, error) {
 	vc := v.snapshot.Contexts[0]
 	at := time.Now().UTC().Format(time.RFC3339Nano)
@@ -812,6 +829,12 @@ func (v *kitVerifier) evidenceBatch(runID string, subject core.VerificationSubje
 		// The server replaces submission attribution from its authenticated
 		// context. This local identity is used only to validate the envelope.
 		check.SubmittedBy = "runner-local-validation"
+		if subject.Kind == "fallback" && key == core.FallbackResultKey {
+			// Validate the smallest possible attribution. Only the server knows
+			// the actual actor and fractional precision of the receipt time.
+			check.SubmittedBy = "x"
+			check.ReceivedAt = time.Now().UTC().Format(time.RFC3339)
+		}
 		if err := check.Validate(core.VerificationEvidenceAuthority{SubmittedBy: check.SubmittedBy}); err != nil {
 			return nil, err
 		}

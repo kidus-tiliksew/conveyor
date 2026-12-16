@@ -161,6 +161,17 @@ func localFallbackTree(ctx context.Context, root, sha string, f *verification.Fa
 	if f == nil || len(f.Diagnostics) > 0 {
 		return nil
 	}
+	// A PATH executable still depends on the committed working directory.
+	// Ignore unrelated build outputs; check the script itself separately.
+	if cwd := path.Clean(f.Cwd); cwd != "." {
+		status, err := localKitGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=no", "--", cwd)
+		if err != nil {
+			return err
+		}
+		if len(status) != 0 {
+			return fmt.Errorf("fallback working directory %s has uncommitted changes; commit them first", cwd)
+		}
+	}
 	if strings.Contains(f.Argv[0], "/") {
 		entrypoint := path.Join(f.Cwd, f.Argv[0])
 		status, err := localKitGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--", entrypoint)

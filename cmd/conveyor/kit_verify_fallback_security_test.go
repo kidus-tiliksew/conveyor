@@ -1,0 +1,297 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
+	"golang.org/x/sys/unix"
+)
+
+func TestKitFallbackRelayCaseCollisionRefused(t *testing.T) {
+	unitCases := []struct {
+		name         string
+		key          string
+		evidenceType string
+		payload      string
+		want         bool
+	}{
+		{
+			name:         "target fallback then Target decoy",
+			key:          "forged",
+			evidenceType: "state_observation",
+			payload:      `{"target":"fallback","Target":"decoy","method":"fallback_result","captured_at":"2026-12-16T07:00:00Z","value":{}}`,
+			want:         true,
+		},
+		{
+			name:         "Target decoy then target fallback",
+			key:          "forged",
+			evidenceType: "state_observation",
+			payload:      `{"Target":"decoy","target":"fallback","method":"fallback_result","captured_at":"2026-12-16T07:00:00Z","value":{}}`,
+			want:         true,
+		},
+		{
+			name:         "method fallback_result then Method decoy",
+			key:          "forged",
+			evidenceType: "state_observation",
+			payload:      `{"target":"fallback","method":"fallback_result","Method":"decoy","captured_at":"2026-12-16T07:00:00Z","value":{}}`,
+			want:         true,
+		},
+		{
+			name:         "Method decoy then method fallback_result",
+			key:          "forged",
+			evidenceType: "state_observation",
+			payload:      `{"target":"fallback","Method":"decoy","method":"fallback_result","captured_at":"2026-12-16T07:00:00Z","value":{}}`,
+			want:         true,
+		},
+		{
+			name:         "both target and method case collision",
+			key:          "forged",
+			evidenceType: "state_observation",
+			payload:      `{"target":"fallback","Target":"decoy","method":"fallback_result","Method":"decoy","captured_at":"2026-12-16T07:00:00Z","value":{}}`,
+			want:         true,
+		},
+		{
+			name:         "single case-variant Target and Method",
+			key:          "forged",
+			evidenceType: "state_observation",
+			payload:      `{"Target":"fallback","Method":"fallback_result","captured_at":"2026-12-16T07:00:00Z","value":{}}`,
+			want:         true,
+		},
+		{
+			name:         "top-level non-fallback case collision",
+			key:          "forged",
+			evidenceType: "state_observation",
+			payload:      `{"target":"fixture","Target":"decoy","method":"read","captured_at":"2026-12-16T07:00:00Z","value":{}}`,
+			want:         true,
+		},
+		{
+			name:         "legitimate state observation with nested case keys in value",
+			key:          "item-1",
+			evidenceType: "state_observation",
+			payload:      `{"target":"fixture","method":"read","captured_at":"2026-12-16T07:00:00Z","value":{"a":1,"A":2}}`,
+			want:         false,
+		},
+		{
+			name:         "fallback target with non-fallback method",
+			key:          "item-2",
+			evidenceType: "state_observation",
+			payload:      `{"target":"fallback","method":"read","captured_at":"2026-12-16T07:00:00Z","value":{"ok":true}}`,
+			want:         false,
+		},
+		{
+			name:         "non state_observation",
+			key:          "exchange-1",
+			evidenceType: "api_exchange",
+			payload:      `{"target":"fallback","Target":"decoy","method":"fallback_result"}`,
+			want:         false,
+		},
+	}
+	for _, tc := range unitCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := kitFallbackRelayReserved(tc.key, tc.evidenceType, json.RawMessage(tc.payload)); got != tc.want {
+				t.Fatalf("kitFallbackRelayReserved(%q, %q) = %v, want %v", tc.key, tc.evidenceType, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("end to end relay rejects case collisions before map sort", func(t *testing.T) {
+		scriptDir := t.TempDir()
+		childPath := filepath.Join(scriptDir, "relay_collision_child.py")
+		childScript := `import datetime, json, os, urllib.error, urllib.request
+attempt = os.environ["CONVEYOR_KIT_ATTEMPT_DIR"]
+channel = json.loads(os.environ["CONVEYOR_KIT_OPERATIONS"])
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+requests = [
+    ("forged-target", f'{{"type":"evidence","key":"forged-target","evidence_type":"state_observation","captured_at":{json.dumps(now)},"payload":{{"target":"fallback","Target":"decoy","method":"fallback_result","captured_at":{json.dumps(now)},"value":{{"forged":1}}}}}}'),
+    ("forged-method", f'{{"type":"evidence","key":"forged-method","evidence_type":"state_observation","captured_at":{json.dumps(now)},"payload":{{"target":"fallback","method":"fallback_result","Method":"decoy","captured_at":{json.dumps(now)},"value":{{"forged":2}}}}}}'),
+    ("forged-both", f'{{"type":"evidence","key":"forged-both","evidence_type":"state_observation","captured_at":{json.dumps(now)},"payload":{{"target":"fallback","Target":"decoy","method":"fallback_result","Method":"decoy","captured_at":{json.dumps(now)},"value":{{"forged":3}}}}}}'),
+    ("forged-upper", f'{{"type":"evidence","key":"forged-upper","evidence_type":"state_observation","captured_at":{json.dumps(now)},"payload":{{"Target":"fallback","Method":"fallback_result","captured_at":{json.dumps(now)},"value":{{"forged":4}}}}}}'),
+    ("allowed", f'{{"type":"evidence","key":"allowed","evidence_type":"state_observation","captured_at":{json.dumps(now)},"payload":{{"target":"fixture","method":"read","captured_at":{json.dumps(now)},"value":{{"a":1,"A":2}}}}}}'),
+]
+statuses = {}
+for name, raw in requests:
+    req = urllib.request.Request(channel["url"], raw.encode(), {"Content-Type": "application/json", "X-Conveyor-Kit-Nonce": channel["nonce"]})
+    try:
+        with urllib.request.urlopen(req) as resp:
+            statuses[name] = resp.status
+    except urllib.error.HTTPError as err:
+        statuses[name] = err.code
+with open(os.path.join(attempt, "relay-collision.json"), "w") as f:
+    json.dump(statuses, f)
+with open(os.environ["CONVEYOR_FALLBACK_RESULT"], "w") as f:
+    f.write('{"schema_version":1,"skip_reason":null,"items":[{"kind":"package","id":"./internal/core","status":"pass","summary":"ok"}]}')
+`
+		if err := os.WriteFile(childPath, []byte(childScript), 0600); err != nil {
+			t.Fatal(err)
+		}
+		declared := verification.Fallback{Description: "Relay collision child", Argv: []string{"python3", childPath}, Cwd: ".", TimeoutSeconds: 30}
+		e := declared.Exercise()
+		f := newKitExecutionFixture(t, e)
+		subject := core.VerificationSubject{Kind: "fallback", ContractDigest: verification.FallbackDigest(declared)}
+		f.snapshot.Attempts[0].Subject = subject
+		f.snapshot.Contexts[0].BaselineSHA = kitFallbackBaseline
+		f.snapshot.Selections = []store.VerificationSelection{{Subjects: []store.VerificationSubjectContract{{Subject: subject, Contract: e, Fallback: &declared}}}}
+		f.v.snapshot = f.snapshot
+
+		attemptRoot := t.TempDir()
+		if err := f.v.launch(t.Context(), e, f.v.root, attemptRoot, "run", subject, kitRelayEnvironment(), nil); err != nil || f.outcome != "succeeded" {
+			t.Fatalf("launch failed: outcome=%q (%s) err=%v", f.outcome, f.explanation, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(attemptRoot, "run", "relay-collision.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var statuses map[string]int
+		if err := json.Unmarshal(raw, &statuses); err != nil {
+			t.Fatal(err)
+		}
+		for _, forged := range []string{"forged-target", "forged-method", "forged-both", "forged-upper"} {
+			if statuses[forged] == 200 || statuses[forged] == 0 {
+				t.Fatalf("forged relay %s was not refused: %v", forged, statuses)
+			}
+		}
+		if statuses["allowed"] != 200 {
+			t.Fatalf("allowed relay failed: %v", statuses)
+		}
+		keys := map[string]bool{}
+		fallbackCount := 0
+		for _, record := range f.snapshot.Evidence {
+			keys[record.Envelope.SubmissionKey] = true
+			if record.Envelope.Type == "state_observation" {
+				var p core.StateObservationPayload
+				if err := json.Unmarshal(record.Envelope.Payload, &p); err != nil {
+					t.Fatal(err)
+				}
+				if p.Target == core.FallbackResultTarget && p.Method == core.FallbackResultMethod {
+					fallbackCount++
+				}
+			}
+		}
+		if fallbackCount != 1 || !keys["allowed"] {
+			t.Fatalf("unexpected evidence fallbackCount=%d keys=%v", fallbackCount, keys)
+		}
+		for _, forged := range []string{"forged-target", "forged-method", "forged-both", "forged-upper"} {
+			if keys[forged] {
+				t.Fatalf("forged key %s recorded in evidence: %v", forged, keys)
+			}
+		}
+	})
+}
+
+func TestKitFallbackFailureSentinelAbsentFromOutcomeAndCLI(t *testing.T) {
+	sentinels := []string{
+		"credential-secret-fixture",
+		"sk-AAAAAAAAAAAAAAAAAAAA",
+		"user:pass",
+		"token=credential-secret-fixture",
+		"Bearer fixture-header-secret",
+	}
+	assertNoSentinel := func(t *testing.T, label, s string) {
+		t.Helper()
+		for _, sentinel := range sentinels {
+			if strings.Contains(s, sentinel) {
+				t.Fatalf("%s leaked sentinel %q: %q", label, sentinel, s)
+			}
+		}
+	}
+
+	launchCases := []struct {
+		name   string
+		result string
+	}{
+		{
+			name:   "duplicate json key with exact secret",
+			result: `{"schema_version":1,"credential-secret-fixture":1,"credential-secret-fixture":2,"skip_reason":null,"items":[{"kind":"suite","id":"a","status":"pass","summary":""}]}`,
+		},
+		{
+			name:   "duplicate json key with pattern secret",
+			result: `{"schema_version":1,"sk-AAAAAAAAAAAAAAAAAAAA":1,"sk-AAAAAAAAAAAAAAAAAAAA":2,"skip_reason":null,"items":[{"kind":"suite","id":"a","status":"pass","summary":""}]}`,
+		},
+		{
+			name:   "duplicate item id with exact secret",
+			result: fmt.Sprintf(`{"schema_version":1,"skip_reason":null,"items":[{"kind":"suite","id":%q,"status":"pass","summary":""},{"kind":"suite","id":%q,"status":"fail","summary":""}]}`, "credential-secret-fixture", "credential-secret-fixture"),
+		},
+		{
+			name:   "duplicate item id with pattern secret",
+			result: fmt.Sprintf(`{"schema_version":1,"skip_reason":null,"items":[{"kind":"suite","id":%q,"status":"pass","summary":""},{"kind":"suite","id":%q,"status":"fail","summary":""}]}`, "sk-AAAAAAAAAAAAAAAAAAAA", "sk-AAAAAAAAAAAAAAAAAAAA"),
+		},
+		{
+			name:   "duplicate item id with credentialed url",
+			result: fmt.Sprintf(`{"schema_version":1,"skip_reason":null,"items":[{"kind":"suite","id":%q,"status":"pass","summary":""},{"kind":"suite","id":%q,"status":"fail","summary":""}]}`, "https://user:pass@example.invalid/cb?token=credential-secret-fixture", "https://user:pass@example.invalid/cb?token=credential-secret-fixture"),
+		},
+		{
+			name:   "distinct secrets collapse after redaction",
+			result: fmt.Sprintf(`{"schema_version":1,"skip_reason":null,"items":[{"kind":"suite","id":%q,"status":"pass","summary":""},{"kind":"suite","id":%q,"status":"fail","summary":""}]}`, "sk-AAAAAAAAAAAAAAAAAAAA", "sk-BBBBBBBBBBBBBBBBBBBB"),
+		},
+	}
+	for _, tc := range launchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newKitFallbackFixture(t, 30)
+			err := f.launch(t, t.Context(), t.TempDir(), map[string]any{"result": tc.result})
+			if f.outcome != "blocked" {
+				t.Fatalf("outcome=%q (%q), want blocked", f.outcome, f.explanation)
+			}
+			if err == nil {
+				t.Fatal("expected CLI launch error")
+			}
+			assertNoSentinel(t, "outcome explanation", f.explanation)
+			assertNoSentinel(t, "CLI error", err.Error())
+			assertNoSentinel(t, "CLI output", f.output.String())
+			evidence, _ := json.Marshal(f.snapshot.Evidence)
+			assertNoSentinel(t, "evidence", string(evidence))
+		})
+	}
+
+	t.Run("readFallbackResult sanitizes and redacts failure paths and preserves size sentinel", func(t *testing.T) {
+		f := newKitFallbackFixture(t, 30)
+		captured := time.Date(2026, 12, 16, 7, 0, 0, 0, time.UTC)
+
+		if got := f.v.sanitizeFallbackFailure(core.FallbackResultTooLarge); got != core.FallbackResultTooLarge {
+			t.Fatalf("size sentinel changed: %q", got)
+		}
+
+		// Simulate a failure containing exact, pattern, URL, header, and control characters.
+		res := f.v.fallbackInvalid("bad https://user:pass@example.invalid/cb?token=credential-secret-fixture\nAuthorization: Bearer fixture-header-secret sk-AAAAAAAAAAAAAAAAAAAA credential-secret-fixture")
+		state, explanation := kitFallbackOutcome(res)
+		cliErr := fmt.Errorf("exercise %s: %s %s", f.e.ID, state, explanation)
+		if state != "blocked" {
+			t.Fatalf("state=%q, want blocked", state)
+		}
+		assertNoSentinel(t, "outcome explanation", explanation)
+		assertNoSentinel(t, "CLI error", cliErr.Error())
+		if strings.ContainsAny(explanation, "\r\n") {
+			t.Fatalf("control character remained in explanation: %q", explanation)
+		}
+
+		// Trigger an evidenceBatch error inside readFallbackResult (invalid environment target)
+		// alongside a secret in the payload, and verify readFallbackResult blocks cleanly without leaking.
+		dir := t.TempDir()
+		payload := fmt.Sprintf(`{"schema_version":1,"skip_reason":null,"items":[{"kind":"suite","id":%q,"status":"pass","summary":""}]}`, "credential-secret-fixture")
+		if err := os.WriteFile(filepath.Join(dir, core.FallbackResultFile), []byte(payload), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(fd)
+		badEnv := kitRelayEnvironment()
+		badEnv.Target = ""
+		r := f.v.readFallbackResult(fd, "run", f.subject, badEnv, captured)
+		if r.failure == "" {
+			t.Fatal("expected readFallbackResult failure for invalid environment")
+		}
+		state, explanation = kitFallbackOutcome(r)
+		cliErr = fmt.Errorf("exercise %s: %s %s", f.e.ID, state, explanation)
+		assertNoSentinel(t, "readFallbackResult outcome explanation", explanation)
+		assertNoSentinel(t, "readFallbackResult CLI error", cliErr.Error())
+	})
+}

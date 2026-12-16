@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,7 @@ type fixture struct {
 	b                                            store.Backend
 	ctx                                          context.Context
 	ws, token, claimToken, root, head, base, cli string
+	repoRoots                                    map[string]string
 	cfg                                          *config.Config
 	d                                            *dispatch.Dispatcher
 	s                                            *workorder.Service
@@ -153,14 +155,23 @@ func repository(t *testing.T, mode string) (string, string, string) {
 
 func newFixture(t *testing.T, b store.Backend, mode string) *fixture {
 	t.Helper()
-	f := &fixture{t: t, b: b, ws: "vk10-" + core.NewTaskID(), token: "fixture-pat-" + core.NewTaskID(), cli: os.Getenv("CONVEYOR_VK10_CLI")}
-	if !filepath.IsAbs(f.cli) {
+	cli := os.Getenv("CONVEYOR_VK10_CLI")
+	if !filepath.IsAbs(cli) {
 		t.Fatal("missing evidence: exact-source CLI prerequisite was not supplied")
 	}
+	root, base, head := repository(t, mode)
+	cfg := &config.Config{Repos: []config.Repo{{Name: "conveyor", URL: "https://github.com/fixture/conveyor", GitHub: "fixture/conveyor", Base: "main"}}}
+	f := initFixture(t, b, cfg, map[string]string{"fixture/conveyor": root}, root, base, head, mode != "toggle-off")
+	f.cli = cli
+	return f
+}
+
+func initFixture(t *testing.T, b store.Backend, cfg *config.Config, repoRoots map[string]string, root, base, head string, verifyStage bool) *fixture {
+	t.Helper()
+	f := &fixture{t: t, b: b, ws: "vk10-" + core.NewTaskID(), token: "fixture-pat-" + core.NewTaskID(), root: root, base: base, head: head, repoRoots: repoRoots}
 	f.ctx = store.WithWorkspace(t.Context(), f.ws)
-	f.root, f.base, f.head = repository(t, mode)
-	f.cfg = &config.Config{Workspace: f.ws, Repos: []config.Repo{{Name: "conveyor", URL: "https://github.com/fixture/conveyor", GitHub: "fixture/conveyor", Base: "main"}}, Routing: config.Routing{Stages: map[string]config.StageRoute{}}}
-	f.cfg.Execution.VerifyStage = mode != "toggle-off"
+	f.cfg = &config.Config{Workspace: f.ws, Repos: append([]config.Repo{}, cfg.Repos...), Routing: config.Routing{Stages: map[string]config.StageRoute{}}}
+	f.cfg.Execution.VerifyStage = verifyStage
 	f.cfg.MaxBounces = 3
 	for _, stage := range []string{"implement", "verify", "review"} {
 		f.cfg.Routing.Stages[stage] = config.StageRoute{Execution: config.ExecutionMCP, Timeout: time.Hour, TimeoutText: "1h"}
@@ -279,7 +290,7 @@ func newFixture(t *testing.T, b store.Backend, mode string) *fixture {
 	f.api = httptest.NewServer(server.Handler())
 	t.Cleanup(f.api.Close)
 	f.task = core.Task{ID: core.NewTaskID(), Workspace: f.ws, Repo: "conveyor", Title: "VK-10 disposable fixture", Branch: "conveyor/fixture", BaseBranch: "main", State: core.TaskQueued, NextStage: core.StageImplement, MergeApproval: true, CreatedAt: time.Now().UTC()}
-	f.task.SetupContract.VerifyStage = mode != "toggle-off"
+	f.task.SetupContract.VerifyStage = verifyStage
 	f.task.SetupContract.MaxBounces = 3
 	must(t, b.CreateTaskWithDependenciesAndContext(f.ctx, f.task, nil, store.TaskContextInput{RequirementIDs: []string{"req-verification-kits"}, DesignIDs: []string{"feature-verification-kit-execution"}}))
 	f.pr.Number, f.pr.URL, f.pr.Head.Ref, f.pr.Head.SHA, f.pr.Base.Ref, f.pr.Base.SHA = 42, "https://github.com/fixture/conveyor/pull/42", f.task.Branch, f.head, "main", f.base
@@ -312,37 +323,78 @@ func (f *fixture) serveForge(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/app/installations/12/access_tokens":
 		value = map[string]any{"token": "fixture-installation-token", "expires_at": time.Now().Add(time.Hour).Truncate(time.Second)}
 	case r.URL.Path == "/installation/repositories":
-		value = map[string]any{"repositories": []any{map[string]string{"full_name": "fixture/conveyor"}}}
-	case strings.HasPrefix(r.URL.Path, "/repos/fixture/conveyor/git/commits/"):
-		sha := strings.TrimPrefix(r.URL.Path, "/repos/fixture/conveyor/git/commits/")
-		value = map[string]any{"sha": sha, "tree": map[string]string{"sha": strings.TrimSpace(string(git(f.t, f.root, "rev-parse", sha+"^{tree}")))}}
-	case strings.HasPrefix(r.URL.Path, "/repos/fixture/conveyor/git/trees/"):
-		f.mu.Lock()
-		denied := f.discoveryDenied
-		f.mu.Unlock()
-		if denied {
-			http.Error(w, "fixture App lacks access", 403)
+		slugs := []string{"fixture/conveyor"}
+		if len(f.repoRoots) > 0 {
+			slugs = make([]string, 0, len(f.repoRoots))
+			for slug := range f.repoRoots {
+				slugs = append(slugs, slug)
+			}
+			sort.Strings(slugs)
+		}
+		repos := make([]map[string]string, 0, len(slugs))
+		for _, slug := range slugs {
+			repos = append(repos, map[string]string{"full_name": slug})
+		}
+		value = map[string]any{"repositories": repos}
+	default:
+		repoRoot, kind, arg, ok := f.forgeGitRepo(r.URL.Path)
+		if !ok {
+			http.NotFound(w, r)
 			return
 		}
-		sha := strings.TrimPrefix(r.URL.Path, "/repos/fixture/conveyor/git/trees/")
-		entries := []map[string]string{}
-		for _, line := range strings.Split(strings.TrimSpace(string(git(f.t, f.root, "ls-tree", "-r", "-t", sha))), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) != 4 {
-				http.Error(w, "invalid tree", 500)
+		switch kind {
+		case "commits":
+			value = map[string]any{"sha": arg, "tree": map[string]string{"sha": strings.TrimSpace(string(git(f.t, repoRoot, "rev-parse", arg+"^{tree}")))}}
+		case "trees":
+			f.mu.Lock()
+			denied := f.discoveryDenied
+			f.mu.Unlock()
+			if denied {
+				http.Error(w, "fixture App lacks access", 403)
 				return
 			}
-			entries = append(entries, map[string]string{"mode": fields[0], "type": fields[1], "sha": fields[2], "path": fields[3]})
+			entries := []map[string]string{}
+			for _, line := range strings.Split(strings.TrimSpace(string(git(f.t, repoRoot, "ls-tree", "-r", "-t", arg))), "\n") {
+				if line == "" {
+					continue
+				}
+				fields := strings.Fields(line)
+				if len(fields) != 4 {
+					http.Error(w, "invalid tree", 500)
+					return
+				}
+				entries = append(entries, map[string]string{"mode": fields[0], "type": fields[1], "sha": fields[2], "path": fields[3]})
+			}
+			value = map[string]any{"sha": arg, "truncated": false, "tree": entries}
+		case "blobs":
+			b := git(f.t, repoRoot, "cat-file", "blob", arg)
+			value = map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString(b), "size": len(b)}
+		default:
+			http.NotFound(w, r)
+			return
 		}
-		value = map[string]any{"sha": sha, "truncated": false, "tree": entries}
-	case strings.HasPrefix(r.URL.Path, "/repos/fixture/conveyor/git/blobs/"):
-		b := git(f.t, f.root, "cat-file", "blob", strings.TrimPrefix(r.URL.Path, "/repos/fixture/conveyor/git/blobs/"))
-		value = map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString(b), "size": len(b)}
-	default:
-		http.NotFound(w, r)
-		return
 	}
 	_ = json.NewEncoder(w).Encode(value)
+}
+
+func (f *fixture) forgeGitRepo(urlPath string) (repoRoot, kind, arg string, ok bool) {
+	trimmed, found := strings.CutPrefix(urlPath, "/repos/")
+	if !found {
+		return "", "", "", false
+	}
+	parts := strings.SplitN(trimmed, "/", 5)
+	if len(parts) != 5 || parts[2] != "git" {
+		return "", "", "", false
+	}
+	slug := parts[0] + "/" + parts[1]
+	if len(f.repoRoots) > 0 {
+		repoRoot, ok = f.repoRoots[slug]
+		return repoRoot, parts[3], parts[4], ok
+	}
+	if slug == "fixture/conveyor" {
+		return f.root, parts[3], parts[4], true
+	}
+	return "", "", "", false
 }
 
 func (f *fixture) rpc(name string, input any, out any) error {

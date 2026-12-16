@@ -246,7 +246,14 @@ func TestKitFallbackRelayReserved(t *testing.T) {
 // core.MaxVerificationEvidenceBytes records, one byte more gives
 // result_too_large, and the limit is reached only through JSON escaping.
 func TestKitFallbackResultSizeBoundary(t *testing.T) {
+	for _, actor := range []string{"worker:test", "worker:longer-than-local-validation"} {
+		t.Run(actor, func(t *testing.T) { testKitFallbackResultSize(t, actor) })
+	}
+}
+
+func testKitFallbackResultSize(t *testing.T, actor string) {
 	f := newKitFallbackFixture(t, 30)
+	f.evidenceActor = actor
 	captured := time.Date(2026, 12, 16, 7, 0, 0, 123456789, time.UTC)
 	// cost adds k bytes to the envelope: '<' encodes as six bytes and 'x'
 	// as one, spread over 200 items of at most 512 characters.
@@ -285,13 +292,12 @@ func TestKitFallbackResultSizeBoundary(t *testing.T) {
 		if err := json.Unmarshal(r.batch, &request); err != nil || len(request.Evidence) != 1 {
 			t.Fatalf("batch: %v", err)
 		}
-		// The limit applies to the envelope as validated, with the
-		// submission attribution the runner validates under.
+		// Measure the authenticated envelope, not the runner's placeholder.
 		var e core.VerificationEvidence
 		if err := json.Unmarshal(request.Evidence[0], &e); err != nil {
 			t.Fatal(err)
 		}
-		e.SubmittedBy = "runner-local-validation"
+		e.SubmittedBy = actor
 		return len(core.JSONPayload(e))
 	}
 	base, _ := read(0)
@@ -306,8 +312,21 @@ func TestKitFallbackResultSizeBoundary(t *testing.T) {
 	if fileSize > core.MaxFallbackResultBytes/2 {
 		t.Fatalf("file of %d bytes reaches the limit without escaping", fileSize)
 	}
-	if over, _ := read(k + 1); over.failure != core.FallbackResultTooLarge {
-		t.Fatalf("one byte over: %q", over.failure)
+	for i := range 2 {
+		r, _ := read(k + i)
+		if r.failure != "" || envelope(r) != core.MaxVerificationEvidenceBytes+i {
+			t.Fatalf("before upload (+%d): %q", i, r.failure)
+		}
+		if err := f.v.fallbackAwareUpload(&r)(context.Background(), r.batch); err != nil {
+			t.Fatal(err)
+		}
+		state, reason := kitFallbackOutcome(r)
+		if i == 0 && state != "succeeded" || i == 1 && (state != "blocked" || reason != core.FallbackResultTooLarge) {
+			t.Fatalf("after upload (+%d): %s %s", i, state, reason)
+		}
+		if values, _ := f.observations(t); len(values) != 1 {
+			t.Fatalf("after upload (+%d): got %d observations, want only the exact-limit item", i, len(values))
+		}
 	}
 }
 
