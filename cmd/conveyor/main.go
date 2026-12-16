@@ -684,7 +684,7 @@ func checkoutCmd() *cobra.Command {
 			branch := task.Branch
 			var exclusive *worktreeWriter
 			if attach {
-				branch, exclusive, err = attachOperatorCheckoutWithLock(cmd.Context(), client, args[0], task.Branch, base, repo, repoURL)
+				branch, destination, exclusive, err = attachOperatorCheckoutWithLock(cmd.Context(), client, args[0], task.Branch, base, destination, repo, repoURL)
 				if err != nil {
 					return err
 				}

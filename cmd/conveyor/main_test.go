@@ -1606,6 +1606,12 @@ func TestCheckoutExplicitAttachFlagAndRefusals(t *testing.T) {
 		State:      core.TaskRunning,
 	})
 
+	// Explicit --attach with an unresolvable --path refuses before mutating assignment.
+	t.Chdir(adoptPath)
+	if got, err := runCheckoutCmd(t, "--attach", "--path", "missing/child", taskID); err == nil || got != "" || ts.attachRequests != 0 || len(ts.events) != 0 || ts.task.Branch != initialBranch {
+		t.Fatalf("missing destination parent refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, ts.attachRequests, len(ts.events), ts.task.Branch)
+	}
+
 	// Explicit --attach from a clean linked branch attaches once and adopts the worktree.
 	t.Chdir(adoptPath)
 	out, err := runCheckoutCmd(t, "--attach", taskID)
