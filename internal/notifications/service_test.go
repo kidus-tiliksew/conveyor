@@ -1116,3 +1116,259 @@ func TestFeedbackWriteFailuresLogNoErrorText(t *testing.T) {
 		}
 	}
 }
+
+func waitProbeContextDone(ctx context.Context, limit time.Duration) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("probe context has no deadline")
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return errors.New("deadline probe timed out waiting for context expiry")
+	}
+}
+
+type deadlineBatchReader struct {
+	sawDeadline bool
+	reports     []store.FeedbackReport
+	details     store.FeedbackReportDetails
+	block       bool
+}
+
+func (r *deadlineBatchReader) ReadFeedbackReports(ctx context.Context, _ []string) ([]store.FeedbackReport, store.FeedbackReportDetails, error) {
+	_, r.sawDeadline = ctx.Deadline()
+	if r.block {
+		return nil, store.FeedbackReportDetails{}, waitProbeContextDone(ctx, time.Second)
+	}
+	return r.reports, r.details, nil
+}
+
+type deadlineCrateReader struct {
+	sawDeadline bool
+	names       map[string]string
+	block       bool
+}
+
+func (r *deadlineCrateReader) CrateNames(ctx context.Context, _ []string) (map[string]string, error) {
+	_, r.sawDeadline = ctx.Deadline()
+	if r.block {
+		return nil, waitProbeContextDone(ctx, time.Second)
+	}
+	return r.names, nil
+}
+
+type deadlineStoreWrapper struct {
+	*fakeStore
+	mu             sync.Mutex
+	recipientCalls int
+	prefCalls      int
+	workspaceCalls int
+	insertCalls    int
+	sawDeadlines   map[string]bool
+	blockOn        string
+	cancelAfter    context.CancelFunc
+}
+
+func newDeadlineStoreWrapper(inner *fakeStore, blockOn string, cancelAfter context.CancelFunc) *deadlineStoreWrapper {
+	return &deadlineStoreWrapper{
+		fakeStore:    inner,
+		sawDeadlines: map[string]bool{},
+		blockOn:      blockOn,
+		cancelAfter:  cancelAfter,
+	}
+}
+
+func (w *deadlineStoreWrapper) record(ctx context.Context, name string) error {
+	_, hasDeadline := ctx.Deadline()
+	w.mu.Lock()
+	w.sawDeadlines[name] = hasDeadline
+	switch name {
+	case "recipients":
+		w.recipientCalls++
+	case "prefs":
+		w.prefCalls++
+	case "workspace":
+		w.workspaceCalls++
+	case "insert":
+		w.insertCalls++
+	}
+	shouldBlock := w.blockOn == name
+	cancel := w.cancelAfter
+	w.mu.Unlock()
+	if shouldBlock {
+		if cancel != nil {
+			cancel()
+		}
+		return waitProbeContextDone(ctx, time.Second)
+	}
+	return nil
+}
+
+func (w *deadlineStoreWrapper) ListNotificationRecipients(ctx context.Context, workspaceID string) ([]store.NotificationRecipient, error) {
+	if err := w.record(ctx, "recipients"); err != nil {
+		return nil, err
+	}
+	return w.fakeStore.ListNotificationRecipients(ctx, workspaceID)
+}
+
+func (w *deadlineStoreWrapper) GetNotificationPreferences(ctx context.Context, userID string) (store.NotificationPreferences, error) {
+	if err := w.record(ctx, "prefs"); err != nil {
+		return store.NotificationPreferences{}, err
+	}
+	return w.fakeStore.GetNotificationPreferences(ctx, userID)
+}
+
+func (w *deadlineStoreWrapper) GetWorkspace(ctx context.Context, workspaceID string) (core.Workspace, error) {
+	if err := w.record(ctx, "workspace"); err != nil {
+		return core.Workspace{}, err
+	}
+	return w.fakeStore.GetWorkspace(ctx, workspaceID)
+}
+
+func (w *deadlineStoreWrapper) InsertNotificationDigestEntry(ctx context.Context, entry store.NotificationDigestEntry) (bool, error) {
+	if err := w.record(ctx, "insert"); err != nil {
+		return false, err
+	}
+	return w.fakeStore.InsertNotificationDigestEntry(ctx, entry)
+}
+
+// TestNotifyFeedbackPreservesDeadline proves that NotifyFeedbackReports and
+// NotifyReplyMessage preserve ctx's deadline through the initial hook read and
+// every downstream store read, digest write, and enqueue call, stop starting
+// remaining events and recipients on expiry, emit one plain-English IDs-only
+// log line, and leave ordinary Notify cancellation detachment intact.
+func TestNotifyFeedbackPreservesDeadline(t *testing.T) {
+	t.Run("initial report batch read honors deadline and skips fallback", func(t *testing.T) {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "op1", "op1@example.test", core.WorkspaceRoleOperator)
+		wrapped := newDeadlineStoreWrapper(st, "", nil)
+		service, _ := newTestService(st, q)
+		service.Store = wrapped
+		service.Identities = wrapped
+		var logs []string
+		service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+		reader := &deadlineBatchReader{block: true}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		service.NotifyFeedbackReports(ctx, reader, "ws", "env-1", []string{"rpt-1", "rpt-2"})
+
+		if !reader.sawDeadline {
+			t.Fatal("ReadFeedbackReports did not receive a deadline context")
+		}
+		if wrapped.recipientCalls != 0 || len(q.jobs) != 0 || len(st.entries) != 0 {
+			t.Fatalf("after expired batch read: recipients=%d jobs=%d entries=%d, want all 0", wrapped.recipientCalls, len(q.jobs), len(st.entries))
+		}
+		want := "Conveyor stopped feedback report notifications because the time limit passed. workspace=ws environment_id=env-1 report_id=rpt-1,rpt-2"
+		if len(logs) != 1 || logs[0] != want {
+			t.Fatalf("logs = %q, want [%q]", logs, want)
+		}
+	})
+
+	t.Run("initial reply crate read honors deadline and skips fallback", func(t *testing.T) {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "op1", "op1@example.test", core.WorkspaceRoleOperator)
+		wrapped := newDeadlineStoreWrapper(st, "", nil)
+		service, _ := newTestService(st, q)
+		service.Store = wrapped
+		service.Identities = wrapped
+		var logs []string
+		service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+		reader := &deadlineCrateReader{block: true}
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer cancel()
+		service.NotifyReplyMessage(ctx, reader, "ws", testReplyReport("rpt-9", store.ReplyMessageProblem, "Secret message"), "cr-1")
+
+		if !reader.sawDeadline {
+			t.Fatal("CrateNames did not receive a deadline context")
+		}
+		if wrapped.recipientCalls != 0 || len(q.jobs) != 0 || len(st.entries) != 0 {
+			t.Fatalf("after expired crate read: recipients=%d jobs=%d entries=%d, want all 0", wrapped.recipientCalls, len(q.jobs), len(st.entries))
+		}
+		want := "Conveyor stopped reply message notifications because the time limit passed. workspace=ws crate_id=cr-1 report_id=rpt-9"
+		if len(logs) != 1 || logs[0] != want {
+			t.Fatalf("logs = %q, want [%q]", logs, want)
+		}
+	})
+
+	for _, stage := range []string{"recipients", "prefs", "workspace", "insert", "enqueue"} {
+		t.Run("downstream expiry at "+stage+" stops remaining recipients and events", func(t *testing.T) {
+			st, q := newFakeStore(), &fakeQueue{}
+			st.member("ws", "op1", "op1@example.test", core.WorkspaceRoleOperator)
+			st.member("ws", "op2", "op2@example.test", core.WorkspaceRoleOperator)
+			if stage == "enqueue" {
+				st.prefs["op1"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+				st.prefs["op2"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			wrapped := newDeadlineStoreWrapper(st, stage, cancel)
+			service, _ := newTestService(st, q)
+			service.Store = wrapped
+			service.Identities = wrapped
+			var enqueueCalls int
+			var enqueueSawDeadline bool
+			service.Enqueue = func(ectx context.Context, workspace, kind, key string, args any, maxAttempts int, now, scheduledAt time.Time) (bool, error) {
+				enqueueCalls++
+				_, enqueueSawDeadline = ectx.Deadline()
+				if stage == "enqueue" {
+					cancel()
+					return false, waitProbeContextDone(ectx, time.Second)
+				}
+				return q.enqueue(ectx, workspace, kind, key, args, maxAttempts, now, scheduledAt)
+			}
+			var logs []string
+			service.Logf = func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+			reader := &deadlineBatchReader{
+				reports: []store.FeedbackReport{
+					testWatcherReport("rpt-1", store.FeedbackReportError, "Secret failure one", "api", 1),
+					testWatcherReport("rpt-2", store.FeedbackReportError, "Secret failure two", "api", 1),
+				},
+				details: store.FeedbackReportDetails{Environments: map[string]store.FeedbackReportEnvironment{"env-1": {ID: "env-1", Name: "Prod"}}},
+			}
+			service.NotifyFeedbackReports(ctx, reader, "ws", "env-1", []string{"rpt-1", "rpt-2"})
+
+			if !reader.sawDeadline {
+				t.Fatal("initial batch read did not see deadline")
+			}
+			if stage == "enqueue" {
+				if !enqueueSawDeadline || enqueueCalls != 1 {
+					t.Fatalf("enqueueSawDeadline=%v enqueueCalls=%d, want true and 1 (stopped before second recipient and second event)", enqueueSawDeadline, enqueueCalls)
+				}
+			} else if !wrapped.sawDeadlines[stage] {
+				t.Fatalf("stage %s did not receive a deadline context", stage)
+			}
+			if wrapped.recipientCalls != 1 {
+				t.Fatalf("recipientCalls=%d, want 1 (stopped before starting second event)", wrapped.recipientCalls)
+			}
+			if stage != "recipients" && wrapped.prefCalls != 1 {
+				t.Fatalf("prefCalls=%d, want 1 (stopped before starting second recipient)", wrapped.prefCalls)
+			}
+			want := "Conveyor stopped feedback report notifications because the time limit passed. workspace=ws environment_id=env-1 report_id=rpt-1,rpt-2"
+			if len(logs) != 1 || logs[0] != want {
+				t.Fatalf("logs = %q, want [%q]", logs, want)
+			}
+		})
+	}
+
+	t.Run("ordinary Notify still detaches caller cancellation", func(t *testing.T) {
+		st, q := newFakeStore(), &fakeQueue{}
+		st.member("ws", "op1", "op1@example.test", core.WorkspaceRoleOperator)
+		st.prefs["op1"] = savedPrefs(allModes(ModeImmediate), ScopeAll, nil)
+		st.subscribe("ws", "t1", "op1", store.TaskSubscriptionSubscribed)
+		service, _ := newTestService(st, q)
+
+		cancelled, cancel := context.WithCancel(t.Context())
+		cancel()
+		service.Notify(cancelled, taskApproval("ws"))
+		if got := len(q.ofKind("email_send")); got != 1 {
+			t.Fatalf("ordinary Notify with cancelled ctx sent %d emails, want 1", got)
+		}
+	})
+}
