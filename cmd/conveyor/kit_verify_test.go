@@ -67,6 +67,7 @@ type kitExecutionFixture struct {
 	// onEvidenceArrival runs when an evidence request arrives, before any
 	// delay and outside the fixture lock.
 	onEvidenceArrival func()
+	onProgressArrival func(context.Context)
 	// startRefusal, when set, refuses start_verification_attempt with this
 	// raw MCP error text.
 	startRefusal string
@@ -95,6 +96,10 @@ type kitExecutionFixture struct {
 	// records each reconcile_verification_operation outcome by operation.
 	unknown    []string
 	reconciled map[string]string
+	// events lists "start:<subject>" and "outcome:<subject>" in arrival
+	// order, so a test can prove how attempts overlap
+	// (kit_verify_parallel_test.go).
+	events []string
 }
 
 func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecutionFixture {
@@ -121,6 +126,9 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			delay := time.Duration(f.responseDelay.Load())
 			if jitter := f.responseJitter.Load(); jitter > 0 {
 				delay += time.Duration(rand.Int64N(jitter))
+			}
+			if f.onProgressArrival != nil && bytes.Contains(body, []byte(`"name":"report_progress"`)) {
+				f.onProgressArrival(r.Context())
 			}
 			if bytes.Contains(body, []byte(`"name":"submit_verification_evidence"`)) {
 				if f.onEvidenceArrival != nil {
@@ -188,6 +196,7 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			_ = json.Unmarshal(request.Params.Arguments, &args)
 			f.starts++
 			f.started = append(f.started, args)
+			f.events = append(f.events, "start:"+args.Subject.ObligationID)
 			runID := "run"
 			if f.uniqueRuns {
 				runID = fmt.Sprintf("run-%d", f.starts)
@@ -308,6 +317,7 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			for i := range f.snapshot.Attempts {
 				if f.snapshot.Attempts[i].ID == args.RunID {
 					f.snapshot.Attempts[i].State = args.State
+					f.events = append(f.events, "outcome:"+f.snapshot.Attempts[i].Subject.ObligationID)
 				}
 			}
 			completed := map[string]bool{}
