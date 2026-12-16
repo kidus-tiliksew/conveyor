@@ -67,7 +67,10 @@ func (s *Router) route(ctx context.Context, e Event, recipient store.Notificatio
 	}
 	prefs, err := s.Store.GetNotificationPreferences(ctx, recipient.UserID)
 	if err != nil {
-		s.logf("notification not routed for one recipient: the preference read failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
+		if ctx.Err() != nil {
+			return "", store.NotificationPreferences{}, false
+		}
+		s.logf("notification not routed for one recipient: the preference read failed. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
 		return "", store.NotificationPreferences{}, false
 	}
 	// Task scope applies to task categories only (invariant 6; AC-3.2).

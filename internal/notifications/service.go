@@ -246,15 +246,37 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 	if deferRouting(ctx, func() { s.Notify(context.WithoutCancel(ctx), e) }) {
 		return
 	}
+	// The event is committed: routing keeps the caller's values but not its
+	// cancellation, so a caller that ends early does not drop the routing.
+	s.deliverProtected(context.WithoutCancel(ctx), e)
+}
+
+// notifyFeedback routes one committed feedback event under ctx without
+// stripping ctx's deadline or cancellation, while keeping panic containment
+// and HoldRouting support intact.
+func (s *Router) notifyFeedback(ctx context.Context, e Event) {
+	if !s.enabled() {
+		return
+	}
+	if deferRouting(ctx, func() { s.deliverProtected(ctx, e) }) {
+		return
+	}
+	s.deliverProtected(ctx, e)
+}
+
+// deliverProtected runs deliver under panic recovery so a routing fault never
+// reaches the caller's write path or crashes a background worker.
+func (s *Router) deliverProtected(ctx context.Context, e Event) {
+	if !s.enabled() {
+		return
+	}
 	defer func() {
 		// A routing fault must never reach the caller's write path.
 		if recovered := recover(); recovered != nil {
 			s.logf("notification not routed: routing stopped on an internal fault. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		}
 	}()
-	// The event is committed: routing keeps the caller's values but not its
-	// cancellation, so a caller that ends early does not drop the routing.
-	s.deliver(context.WithoutCancel(ctx), e)
+	s.deliver(ctx, e)
 }
 
 // deliver routes one committed event under ctx, which the caller has
@@ -267,6 +289,9 @@ func (s *Router) Notify(ctx context.Context, e Event) {
 // with no audience, from Notify or any other caller, is malformed and fails
 // closed before any store read: it never reaches the whole workspace.
 func (s *Router) deliver(ctx context.Context, e Event) {
+	if ctx.Err() != nil {
+		return
+	}
 	if e.WorkspaceID == "" || e.Key == "" || !knownCategory(e.Category) {
 		s.logf("notification not routed: the event has no workspace, key, or known category. workspace=%s category=%s", e.WorkspaceID, e.Category)
 		return
@@ -278,12 +303,21 @@ func (s *Router) deliver(ctx context.Context, e Event) {
 	ctx = store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), e.WorkspaceID)
 	recipients, err := s.Store.ListNotificationRecipients(ctx, e.WorkspaceID)
 	if err != nil {
-		s.logf("notification not routed: the recipient read failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
+		if ctx.Err() != nil {
+			return
+		}
+		s.logf("notification not routed: the recipient read failed. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
 		return
 	}
 	var subscriptions map[string]string
 	if taskScoped(e.Category) && len(recipients) > 0 {
+		if ctx.Err() != nil {
+			return
+		}
 		if subscriptions, err = s.taskSubscriptions(ctx, e); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.logf("notification not routed: the task subscription read failed. workspace=%s category=%s error=%q", e.WorkspaceID, e.Category, logText(err))
 			return
 		}
@@ -294,18 +328,34 @@ func (s *Router) deliver(ctx context.Context, e Event) {
 	var eventBelt *belt
 	var rendered renderOnce
 	for _, recipient := range recipients {
+		if ctx.Err() != nil {
+			return
+		}
 		if e.audience != nil && !e.audience[recipient.UserID] {
 			continue
 		}
 		mode, prefs, ok := s.route(ctx, e, recipient, subscriptions)
+		if ctx.Err() != nil {
+			return
+		}
 		if !ok || mode == ModeOff {
 			continue
 		}
 		if !nameRead {
+			if ctx.Err() != nil {
+				return
+			}
 			nameRead = true
-			if workspace, err := s.Identities.GetWorkspace(ctx, e.WorkspaceID); err == nil && workspace.Name != "" {
+			workspace, err := s.Identities.GetWorkspace(ctx, e.WorkspaceID)
+			if err != nil && ctx.Err() != nil {
+				return
+			}
+			if err == nil && workspace.Name != "" {
 				workspaceName = workspace.Name
 			}
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		switch mode {
 		case ModeImmediate:
@@ -315,6 +365,9 @@ func (s *Router) deliver(ctx context.Context, e Event) {
 			if !stationRead {
 				stationRead = true
 				eventBelt = s.eventBelt(ctx, e)
+				if ctx.Err() != nil {
+					return
+				}
 			}
 			s.enqueueImmediate(ctx, e, workspaceName, eventBelt, &rendered, recipient, now)
 		case ModeDigest:
@@ -392,6 +445,9 @@ func (s *Router) enqueueImmediate(ctx context.Context, e Event, workspaceName st
 		RecipientWorkspaceIDs: []string{e.WorkspaceID},
 	}
 	if _, err := s.Enqueue(ctx, e.WorkspaceID, args.Kind(), args.UniqueKey(), args, queue.EmailSendMaxAttempts, now, time.Time{}); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		// Nothing repairs a missed enqueue (invariant 11).
 		s.logf("notification not sent: the email job was not queued. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
 	}
@@ -416,6 +472,9 @@ func (s *Router) recordDigest(ctx context.Context, e Event, recipient store.Noti
 		CreatedAt: now, DeliverAfter: deliverAfter,
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		s.logf("notification not recorded: the digest entry write failed. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
 		return
 	}
@@ -423,8 +482,14 @@ func (s *Router) recordDigest(ctx context.Context, e Event, recipient store.Noti
 		// A hook that ran again for the same occurrence (invariant 8).
 		return
 	}
+	if ctx.Err() != nil {
+		return
+	}
 	args := queue.NotificationDigestArgs{WorkspaceID: e.WorkspaceID, UserID: recipient.UserID, WindowKey: windowKey, DeliverAfter: deliverAfter}
 	if _, err := s.Enqueue(ctx, e.WorkspaceID, args.Kind(), args.UniqueKey(), args, notificationDigestMaxAttempts, now, deliverAfter); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
 		// The entry stays pending for the person's next digest job
 		// (invariants 10 and 11).
 		s.logf("notification digest not scheduled: the digest job was not queued, so the entry waits for the next digest. workspace=%s category=%s%s", e.WorkspaceID, e.Category, errorField(e.Category, err))
@@ -777,6 +842,10 @@ func (s *Router) NotifyFeedbackReports(ctx context.Context, reader FeedbackRepor
 	}
 	defer s.recoverFeedback(workspaceID)
 	ctx = feedbackReadContext(ctx, workspaceID)
+	if ctx.Err() != nil {
+		s.logFeedbackExpired(workspaceID, environmentID, "", reportIDs)
+		return
+	}
 	var (
 		reports map[string]store.FeedbackReport
 		details store.FeedbackReportDetails
@@ -784,6 +853,10 @@ func (s *Router) NotifyFeedbackReports(ctx context.Context, reader FeedbackRepor
 	)
 	if reader != nil {
 		list, answered, err := reader.ReadFeedbackReports(ctx, reportIDs)
+		if ctx.Err() != nil {
+			s.logFeedbackExpired(workspaceID, environmentID, "", reportIDs)
+			return
+		}
 		if err == nil {
 			read, details = true, answered
 			reports = make(map[string]store.FeedbackReport, len(list))
@@ -812,8 +885,16 @@ func (s *Router) NotifyFeedbackReports(ctx context.Context, reader FeedbackRepor
 			s.logFeedbackFailure(workspaceID, environmentID, ids, field)
 		}
 	}
-	for _, event := range events {
-		s.Notify(ctx, event)
+	for i, event := range events {
+		if ctx.Err() != nil {
+			s.logFeedbackExpired(workspaceID, environmentID, "", reportIDs[i:])
+			return
+		}
+		s.notifyFeedback(ctx, event)
+		if ctx.Err() != nil {
+			s.logFeedbackExpired(workspaceID, environmentID, "", reportIDs[i:])
+			return
+		}
 	}
 }
 
@@ -830,14 +911,26 @@ func (s *Router) NotifyReplyMessage(ctx context.Context, crates CrateNameReader,
 	}
 	defer s.recoverFeedback(workspaceID)
 	ctx = feedbackReadContext(ctx, workspaceID)
+	if ctx.Err() != nil {
+		s.logFeedbackExpired(workspaceID, "", crateID, []string{report.ID})
+		return
+	}
 	if !report.IsReplyMessage() {
 		s.logFeedbackFailure(workspaceID, report.EnvironmentID, []string{report.ID}, feedbackFailedReport)
-		s.Notify(ctx, fixedFeedbackEvent(workspaceID, report.ID, true))
+		s.notifyFeedback(ctx, fixedFeedbackEvent(workspaceID, report.ID, true))
+		if ctx.Err() != nil {
+			s.logFeedbackExpired(workspaceID, report.EnvironmentID, crateID, []string{report.ID})
+		}
 		return
 	}
 	var name string
 	if crates != nil && crateID != "" {
-		if names, err := crates.CrateNames(ctx, []string{crateID}); err == nil {
+		names, err := crates.CrateNames(ctx, []string{crateID})
+		if ctx.Err() != nil {
+			s.logFeedbackExpired(workspaceID, "", crateID, []string{report.ID})
+			return
+		}
+		if err == nil {
 			name = names[crateID]
 		}
 	}
@@ -845,14 +938,21 @@ func (s *Router) NotifyReplyMessage(ctx context.Context, crates CrateNameReader,
 	if failed != "" {
 		s.logFeedbackFailure(workspaceID, report.EnvironmentID, []string{report.ID}, failed)
 	}
-	s.Notify(ctx, event)
+	s.notifyFeedback(ctx, event)
+	if ctx.Err() != nil {
+		s.logFeedbackExpired(workspaceID, "", crateID, []string{report.ID})
+	}
 }
 
 // feedbackReadContext scopes a feedback hook's reads to the workspace and
-// the notifications system actor, without the caller's cancellation: the
-// write it notifies is committed.
+// the notifications system actor while preserving ctx's deadline and
+// cancellation. Independent feedback jobs supply their own bounded background
+// context so HTTP request cancellation never reaches them.
 func feedbackReadContext(ctx context.Context, workspaceID string) context.Context {
-	return store.WithWorkspace(store.WithActor(context.WithoutCancel(ctx), store.SystemActor("notifications")), workspaceID)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return store.WithWorkspace(store.WithActor(ctx, store.SystemActor("notifications")), workspaceID)
 }
 
 // recoverFeedback keeps a fault of a feedback hook from the caller's write
@@ -870,6 +970,20 @@ func (s *Router) recoverFeedback(workspaceID string) {
 func (s *Router) logFeedbackFailure(workspaceID, environmentID string, reportIDs []string, field string) {
 	s.logf("Feedback email uses fixed text. workspace=%s environment_id=%s report_id=%s outcome=read_failed field=%s",
 		workspaceID, environmentID, strings.Join(reportIDs, ","), field)
+}
+
+// logFeedbackExpired logs one plain-English line when feedback notification
+// work stops on context expiry or cancellation. It holds IDs only: never an
+// error, a name, report text, a link value, or a rendered part (invariant 20;
+// DEC-126).
+func (s *Router) logFeedbackExpired(workspaceID, environmentID, crateID string, reportIDs []string) {
+	if crateID != "" {
+		s.logf("Conveyor stopped reply message notifications because the time limit passed. workspace=%s crate_id=%s report_id=%s",
+			workspaceID, crateID, strings.Join(reportIDs, ","))
+		return
+	}
+	s.logf("Conveyor stopped feedback report notifications because the time limit passed. workspace=%s environment_id=%s report_id=%s",
+		workspaceID, environmentID, strings.Join(reportIDs, ","))
 }
 
 // Forum post event keys (component-operator-notifications v5 invariants 8

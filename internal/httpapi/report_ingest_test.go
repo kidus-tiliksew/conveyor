@@ -1057,3 +1057,196 @@ func TestFeedbackReportObservesOnly(t *testing.T) {
 		t.Fatalf("a report changed an observed read:\nbefore %s\nafter  %s", before, after)
 	}
 }
+
+type limiterStateSnapshot struct {
+	entryExists bool
+	pendingNil  bool
+	doneClosed  bool
+	accepted    int
+}
+
+type observeOnWriteRecorder struct {
+	*httptest.ResponseRecorder
+	onHeader func()
+	observed bool
+}
+
+func (w *observeOnWriteRecorder) WriteHeader(code int) {
+	if !w.observed {
+		w.observed = true
+		if w.onHeader != nil {
+			w.onHeader()
+		}
+	}
+	w.ResponseRecorder.WriteHeader(code)
+}
+
+func (w *observeOnWriteRecorder) Write(b []byte) (int, error) {
+	if !w.observed {
+		w.observed = true
+		if w.onHeader != nil {
+			w.onHeader()
+		}
+	}
+	return w.ResponseRecorder.Write(b)
+}
+
+func inspectLimiterState(limiter *feedbackLimiter, key feedbackLimiterKey, done <-chan struct{}) limiterStateSnapshot {
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	snap := limiterStateSnapshot{pendingNil: true}
+	if done != nil {
+		select {
+		case <-done:
+			snap.doneClosed = true
+		default:
+		}
+	}
+	if entry := limiter.entries[key]; entry != nil {
+		snap.entryExists = true
+		snap.pendingNil = entry.pending == nil
+		snap.accepted = len(entry.accepted)
+	}
+	return snap
+}
+
+// TestFeedbackReportReservationSettlementLifecycle observes pending state,
+// pending-channel closure, and accepted arrivals under the limiter lock at
+// response write and across failure, immediate retry, success, and panic
+// (component-production-feedback v9 invariant 27; component-feedback-reports
+// v12 invariant 10).
+func TestFeedbackReportReservationSettlementLifecycle(t *testing.T) {
+	t.Parallel()
+
+	t.Run("failure settles once with zero arrivals and admits immediate retry", func(t *testing.T) {
+		t.Parallel()
+		h := newFeedbackHarness(t)
+		h.advance(feedbackSignalWindow)
+		limiter, key := h.server.feedbackReports(), feedbackLimiterKey{workspace: "alpha", keyID: h.key.ID}
+
+		var pendingDone <-chan struct{}
+		h.use(feedbackReportStore{Backend: h.st, record: func(context.Context, store.FeedbackReportBatch) error {
+			limiter.mu.Lock()
+			if entry := limiter.entries[key]; entry != nil && entry.pending != nil {
+				pendingDone = entry.pending.done
+			}
+			limiter.mu.Unlock()
+			return errors.New("write failed")
+		}})
+
+		var atWrite limiterStateSnapshot
+		rec := &observeOnWriteRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			onHeader: func() {
+				atWrite = inspectLimiterState(limiter, key, pendingDone)
+			},
+		}
+		req := httptest.NewRequest(http.MethodPost, environmentReportPath, strings.NewReader(feedbackMinimalReport))
+		req.Header.Set("Authorization", "Bearer "+h.key.Value)
+		h.handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusInternalServerError {
+			t.Fatalf("failed write status=%d body=%s, want 500", rec.Code, rec.Body)
+		}
+		if pendingDone == nil || !atWrite.doneClosed || !atWrite.pendingNil || atWrite.accepted != 0 || atWrite.entryExists {
+			t.Fatalf("state at error response write=%+v (pendingCaptured=%v), want closed pending channel, cleared pending, and zero arrivals", atWrite, pendingDone != nil)
+		}
+
+		// Immediate retry at the same clock time is admitted and persists.
+		h.use(h.st)
+		retry := h.sendReport(h.key.Value, feedbackMinimalReport)
+		if retry.Code != http.StatusAccepted {
+			t.Fatalf("immediate retry status=%d body=%s, want 202", retry.Code, retry.Body)
+		}
+		after := inspectLimiterState(limiter, key, pendingDone)
+		if !after.entryExists || !after.pendingNil || after.accepted != 1 {
+			t.Fatalf("state after retry=%+v, want cleared pending and 1 accepted arrival", after)
+		}
+	})
+
+	t.Run("success settles once before response write with one arrival", func(t *testing.T) {
+		t.Parallel()
+		h := newFeedbackHarness(t)
+		h.advance(feedbackSignalWindow)
+		limiter, key := h.server.feedbackReports(), feedbackLimiterKey{workspace: "alpha", keyID: h.key.ID}
+
+		var pendingDone <-chan struct{}
+		h.use(feedbackReportStore{Backend: h.st, record: func(ctx context.Context, batch store.FeedbackReportBatch) error {
+			limiter.mu.Lock()
+			if entry := limiter.entries[key]; entry != nil && entry.pending != nil {
+				pendingDone = entry.pending.done
+			}
+			limiter.mu.Unlock()
+			return ingestErr(h.st.RecordFeedbackReports(ctx, batch))
+		}})
+
+		var atWrite limiterStateSnapshot
+		rec := &observeOnWriteRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			onHeader: func() {
+				atWrite = inspectLimiterState(limiter, key, pendingDone)
+			},
+		}
+		req := httptest.NewRequest(http.MethodPost, environmentReportPath, strings.NewReader(feedbackMinimalReport))
+		req.Header.Set("Authorization", "Bearer "+h.key.Value)
+		h.handler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("status=%d body=%s, want 202", rec.Code, rec.Body)
+		}
+		if pendingDone == nil || !atWrite.doneClosed || !atWrite.pendingNil || !atWrite.entryExists || atWrite.accepted != 1 {
+			t.Fatalf("state at 202 write=%+v (pendingCaptured=%v), want closed pending channel, cleared pending, and 1 arrival", atWrite, pendingDone != nil)
+		}
+		after := inspectLimiterState(limiter, key, pendingDone)
+		if !after.pendingNil || after.accepted != 1 {
+			t.Fatalf("state after handler return=%+v, want 1 accepted arrival (settle ran once)", after)
+		}
+	})
+
+	t.Run("panic settles once without swallowing panic and admits immediate retry", func(t *testing.T) {
+		t.Parallel()
+		h := newFeedbackHarness(t)
+		h.advance(feedbackSignalWindow)
+		limiter, key := h.server.feedbackReports(), feedbackLimiterKey{workspace: "alpha", keyID: h.key.ID}
+
+		var pendingDone <-chan struct{}
+		h.use(feedbackReportStore{Backend: h.st, record: func(context.Context, store.FeedbackReportBatch) error {
+			limiter.mu.Lock()
+			if entry := limiter.entries[key]; entry != nil && entry.pending != nil {
+				pendingDone = entry.pending.done
+			}
+			limiter.mu.Unlock()
+			panic("write panic")
+		}})
+
+		verified := store.VerifiedEnvironmentKey{
+			Workspace:     "alpha",
+			EnvironmentID: h.environment.ID,
+			KeyID:         h.key.ID,
+			Label:         h.key.Label,
+		}
+		scope := feedbackScope{key: verified, arrived: h.clock()}
+		req := httptest.NewRequest(http.MethodPost, environmentReportPath, strings.NewReader(feedbackMinimalReport))
+		req = req.WithContext(context.WithValue(store.WithWorkspace(store.WithActor(req.Context(), store.SystemActor()), "alpha"), feedbackScopeKey{}, scope))
+
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			h.server.receiveFeedbackReports(httptest.NewRecorder(), req)
+		}()
+		if recovered != "write panic" {
+			t.Fatalf("recovered=%v, want unswallowed panic %q", recovered, "write panic")
+		}
+		afterPanic := inspectLimiterState(limiter, key, pendingDone)
+		if pendingDone == nil || !afterPanic.doneClosed || !afterPanic.pendingNil || afterPanic.accepted != 0 || afterPanic.entryExists {
+			t.Fatalf("state after panic=%+v (pendingCaptured=%v), want closed pending channel, cleared pending, and zero arrivals", afterPanic, pendingDone != nil)
+		}
+
+		// Immediate retry at the same clock time is admitted.
+		h.use(h.st)
+		retry := h.sendReport(h.key.Value, feedbackMinimalReport)
+		if retry.Code != http.StatusAccepted {
+			t.Fatalf("retry after panic status=%d body=%s, want 202", retry.Code, retry.Body)
+		}
+	})
+}

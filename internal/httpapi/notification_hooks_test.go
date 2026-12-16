@@ -304,6 +304,7 @@ func TestNotificationHookReportIngestNotifiesCreatedReportsOnly(t *testing.T) {
 	workspace := hookWorkspaceName(t, h.environmentHarness)
 	arrived := "Request failed with token " + hookSecret
 	h.acceptReport(reportBody(`"kind":"error","key":"hook-first","summary":"` + arrived + `"`))
+	waitFeedbackNotifications(t, h.server)
 	report := h.reportByKey("hook-first")
 	if report.Summary == arrived || strings.Contains(report.Summary, hookSecret) || !strings.Contains(report.Summary, "[REDACTED:") {
 		t.Fatalf("the stored summary %q is not the redacted text", report.Summary)
@@ -316,11 +317,13 @@ func TestNotificationHookReportIngestNotifiesCreatedReportsOnly(t *testing.T) {
 	}
 	// A second request for the same key updates the report: nothing new.
 	h.acceptReport(reportBody(`"kind":"error","key":"hook-first","summary":"` + arrived + `"`))
+	waitFeedbackNotifications(t, h.server)
 	if again := entriesWith(pendingDigestEntries(t, h.st, h.ctx), ":feedback_report:"); again != created || recorder.count() != created+1 {
 		t.Fatalf("an updated report notified again (%d entries)", again)
 	}
 	// A request with an update and a new report notifies only the new one.
 	h.acceptReport(reportBody(`"kind":"error","key":"hook-first","summary":"`+arrived+`"`, reportEntryJSON("hook-second", `"service":"checkout"`)))
+	waitFeedbackNotifications(t, h.server)
 	second := h.reportByKey("hook-second")
 	after := pendingDigestEntries(t, h.st, h.ctx)
 	if entriesWith(after, ":feedback_report:"+second.ID) != created || entriesWith(after, ":feedback_report:") != 2*created || recorder.ofKind("email_send") != 2 {
@@ -409,6 +412,7 @@ func TestNotificationHookReplyLinkMessage(t *testing.T) {
 	workspace := hookWorkspaceName(t, h.environmentHarness)
 	arrived := "The checkout page shows an error.\nMy token is " + hookSecret
 	requireReplyStatus(t, "message", h.send(h.link.Value, "", arrived), http.StatusAccepted)
+	waitFeedbackNotifications(t, h.server)
 	stored := h.stored()
 	if len(stored) != 1 {
 		t.Fatalf("stored messages = %d, want 1", len(stored))
@@ -554,6 +558,7 @@ func TestNotificationHookFeedbackEmailsRedactAtEachRoute(t *testing.T) {
 		r.h.server.Notifier = notifier
 		feedbackImmediate(t, r.h, hookOperator(t, r.h))
 		r.send()
+		waitFeedbackNotifications(t, r.h.server)
 		if batch, ids, one, names := r.counter.reads(); (route == "report" && (batch != 1 || ids != 1 || names != 0)) || (route == "reply" && (batch != 0 || one != 0 || names != 1)) {
 			t.Fatalf("%s: batch reads=%d ids=%d single reads=%d name reads=%d", route, batch, ids, one, names)
 		}
@@ -577,6 +582,7 @@ func TestNotificationHookFeedbackEmailsRedactAtEachRoute(t *testing.T) {
 		// count it holds then.
 		if r.again != nil {
 			r.again()
+			waitFeedbackNotifications(t, r.h.server)
 		}
 		var digestUser string
 		for user, list := range pendingDigestEntries(t, r.h.st, r.h.ctx) {
@@ -615,13 +621,16 @@ func TestNotificationHookFeedbackEmailsRedactAtEachRoute(t *testing.T) {
 // a copy of what had happened, so a test can prove that the route answered
 // before any notification work began.
 type hookOrder struct {
-	mu       sync.Mutex
-	events   []string
-	status   int
-	body     bytes.Buffer
-	flushes  int
-	atRead   *hookOrderSnapshot
-	readSeen int
+	mu           sync.Mutex
+	events       []string
+	status       int
+	body         bytes.Buffer
+	flushes      int
+	atRead       *hookOrderSnapshot
+	readSeen     int
+	observeState func() limiterStateSnapshot
+	atWrite      *limiterStateSnapshot
+	atFirstRead  *limiterStateSnapshot
 }
 
 // hookOrderSnapshot is what had happened when the first notification read
@@ -642,11 +651,17 @@ func (o *hookOrder) add(event string) {
 // notificationRead records a notification read and, at the first one, keeps
 // what had happened before it.
 func (o *hookOrder) notificationRead(name string) {
+	var state *limiterStateSnapshot
+	if o.observeState != nil {
+		snap := o.observeState()
+		state = &snap
+	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.readSeen++
 	if o.atRead == nil {
 		o.atRead = &hookOrderSnapshot{events: slices.Clone(o.events), status: o.status, body: o.body.String(), flushes: o.flushes}
+		o.atFirstRead = state
 	}
 	o.events = append(o.events, "read:"+name)
 }
@@ -657,6 +672,12 @@ func (o *hookOrder) snapshot() (*hookOrderSnapshot, int) {
 	return o.atRead, o.readSeen
 }
 
+func (o *hookOrder) limiterStates() (atWrite, atFirstRead *limiterStateSnapshot) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.atWrite, o.atFirstRead
+}
+
 // hookOrderWriter is the response writer of an order test. It records the
 // status, the body, and each flush in the order's log.
 type hookOrderWriter struct {
@@ -665,10 +686,16 @@ type hookOrderWriter struct {
 }
 
 func (w *hookOrderWriter) WriteHeader(code int) {
+	var state *limiterStateSnapshot
+	if w.order.observeState != nil {
+		snap := w.order.observeState()
+		state = &snap
+	}
 	w.order.mu.Lock()
 	if w.order.status == 0 {
 		w.order.status = code
 		w.order.events = append(w.order.events, "response:"+strconv.Itoa(code))
+		w.order.atWrite = state
 	}
 	w.order.mu.Unlock()
 	w.ResponseRecorder.WriteHeader(code)
@@ -728,14 +755,21 @@ func (s *hookOrderStore) CrateNames(ctx context.Context, ids []string) (map[stri
 }
 
 // TestNotificationHookReportAnswersBeforeTheRead proves the report route's
-// order: the store write returns, the handler writes and flushes the 202
-// whose body holds only accepted_at, and only then does the hook make its
-// first notification read (component-feedback-reports, report route;
+// order: the store write returns, the reservation settles before the answer
+// is written, the handler writes and flushes the 202 whose body holds only
+// accepted_at, and only then does the off-request notification worker make
+// its first read (component-feedback-reports, report route;
+// component-production-feedback v9 invariant 27;
 // component-operator-notifications invariant 11).
 func TestNotificationHookReportAnswersBeforeTheRead(t *testing.T) {
 	h := newFeedbackHarness(t)
 	notifier, recorder := hookNotifier(h.st)
-	order := &hookOrder{}
+	limiter, key := h.server.feedbackReports(), feedbackLimiterKey{workspace: "alpha", keyID: h.key.ID}
+	order := &hookOrder{
+		observeState: func() limiterStateSnapshot {
+			return inspectLimiterState(limiter, key, nil)
+		},
+	}
 	h.server.Store = &hookOrderStore{Backend: h.st, order: order}
 	h.server.Notifier = notifier
 	h.advance(feedbackSignalWindow)
@@ -744,6 +778,7 @@ func TestNotificationHookReportAnswersBeforeTheRead(t *testing.T) {
 	request.Header.Set("X-Workspace-ID", "alpha")
 	writer := &hookOrderWriter{ResponseRecorder: httptest.NewRecorder(), order: order}
 	h.handler.ServeHTTP(writer, request)
+	waitFeedbackNotifications(t, h.server)
 	if writer.Code != http.StatusAccepted {
 		t.Fatalf("status=%d body=%s, want 202", writer.Code, writer.Body)
 	}
@@ -758,12 +793,20 @@ func TestNotificationHookReportAnswersBeforeTheRead(t *testing.T) {
 	if err := json.Unmarshal([]byte(at.body), &answer); err != nil || len(answer) != 1 || answer["accepted_at"] == nil || at.status != http.StatusAccepted || at.flushes != 1 {
 		t.Fatalf("at the first notification read: status=%d flushes=%d body=%q, want a flushed 202 with only accepted_at", at.status, at.flushes, at.body)
 	}
+	atWrite, atFirstRead := order.limiterStates()
+	if atWrite == nil || !atWrite.entryExists || !atWrite.pendingNil || atWrite.accepted != 1 {
+		t.Fatalf("limiter state at 202 response write = %+v, want settled reservation with 1 accepted arrival", atWrite)
+	}
+	if atFirstRead == nil || !atFirstRead.entryExists || !atFirstRead.pendingNil || atFirstRead.accepted != 1 {
+		t.Fatalf("limiter state at first notification read = %+v, want settled reservation with 1 accepted arrival", atFirstRead)
+	}
 }
 
 // TestNotificationHookReplyAnswersBeforeTheRead proves the reply route's
 // order: RecordReplyMessage returns and the handler writes the 202 with an
-// empty JSON object before the hook reads the crate's name. The route
-// flushes nothing, as at the base commit.
+// empty JSON object before the off-request notification worker reads the
+// crate's name. Returning from the handler lets net/http complete the
+// response without flushing or waiting for notification work.
 func TestNotificationHookReplyAnswersBeforeTheRead(t *testing.T) {
 	h := newReplyPublicHarness(t, 0, roomy)
 	notifier, recorder := hookNotifier(h.st)
@@ -774,6 +817,7 @@ func TestNotificationHookReplyAnswersBeforeTheRead(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	writer := &hookOrderWriter{ResponseRecorder: httptest.NewRecorder(), order: order}
 	h.handler.ServeHTTP(writer, request)
+	waitFeedbackNotifications(t, h.server)
 	if writer.Code != http.StatusAccepted {
 		t.Fatalf("status=%d body=%s, want 202", writer.Code, writer.Body)
 	}
@@ -811,6 +855,7 @@ func TestNotificationHookReportReadsOncePerRequest(t *testing.T) {
 			entries = entries[1:]
 		}
 		h.acceptReport(reportBody(entries...))
+		waitFeedbackNotifications(t, h.server)
 		batch, ids, one, names := counter.reads()
 		wantBatch := 0
 		if n > 0 {
@@ -871,6 +916,7 @@ func TestNotificationHookReportReadFailures(t *testing.T) {
 		// counter when the hook's read names them.
 		counter.onRead = func(created []string) { ids = created; edit(counter, created) }
 		h.acceptReport(reportBody(reportEntryJSON("first"), reportEntryJSON("second")))
+		waitFeedbackNotifications(t, h.server)
 		if len(ids) != 2 {
 			t.Fatalf("%s: the hook read %d IDs, want 2", c.name, len(ids))
 		}
@@ -930,6 +976,7 @@ func TestNotificationHookReplyCrateReadFailures(t *testing.T) {
 		feedbackImmediate(t, h.environmentHarness, hookOperator(t, h.environmentHarness))
 		c.edit(h.double)
 		requireReplyStatus(t, c.name, h.send(h.link.Value, "", "The checkout page shows an error."), http.StatusAccepted)
+		waitFeedbackNotifications(t, h.server)
 		if batch, _, one, names := counter.reads(); batch != 0 || one != 0 || names != 1 {
 			t.Fatalf("%s: batch reads=%d single reads=%d name reads=%d, want one name read", c.name, batch, one, names)
 		}

@@ -106,7 +106,15 @@ type Server struct {
 	// feedbackForge replaces the workspace App's GitHub reads in tests.
 	feedbackWorkOnce sync.Once
 	feedbackWork     *feedbackWorker
-	feedbackForge    feedback.Forge
+	// feedbackNotifications runs off-request feedback report and reply-link
+	// notifications on eight shared nonblocking slots with no backlog
+	// (component-operator-notifications v6 invariants 11, 14, and 20;
+	// DEC-171(4)). feedbackNotificationTimeout replaces the 30-second job
+	// deadline in tests.
+	feedbackNotificationsOnce   sync.Once
+	feedbackNotifications       *feedbackNotificationRunner
+	feedbackNotificationTimeout time.Duration
+	feedbackForge               feedback.Forge
 	// feedbackForgeFor replaces the token-bound GitHub reads in tests that
 	// exercise the installation token request.
 	feedbackForgeFor func(token, identity string) feedback.Forge
