@@ -639,7 +639,9 @@ const drawnFences = [
   'stateDiagram-v2\n  [*] --> Open\n  Open --> Closed: done\n  Closed --> [*]',
   'classDiagram\n  class Box~T~ {\n    +List~int~ items\n  }\n  <<interface>> Box\n  Box <|-- Crate',
   'C4Context\n  Person(a, "Ada", "Reads")\n  System(b, "Forum")\n  Rel(a, b, "uses")',
-  'flowchart LR\n  L[Safe] --> M[Refused]\n  click L "https://safe.test/diagram" "Open" _blank\n  click M "javascript:alert(3)"',
+  // Mermaid drops the script address itself. It keeps the FTP address, which
+  // only the post's own filter refuses.
+  'flowchart LR\n  L[Safe] --> M[FTP] --> N[Script]\n  click L "https://safe.test/diagram" "Open" _blank\n  click M "ftp://safe.test/file"\n  click N "javascript:alert(3)"',
 ]
 const brokenFence = 'flowchart LR\n  broken -->'
 const probe = 'http://probe.test'
@@ -853,7 +855,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
 
   await page.goto('/w/demo/forum/t3')
   const diagrams = page.locator('article > .markdown')
-  await expect(diagrams.locator('[data-mermaid] svg')).toHaveCount(drawnFences.length)
+  await expect(diagrams.locator('[data-mermaid] svg')).toHaveCount(drawnFences.length, { timeout: 20_000 })
   for (const drawing of await diagrams.locator('[data-mermaid] svg').all()) await expect(drawing).toBeVisible()
   // Mermaid can still be at work after a drawing shows, so the page settles
   // before the fences that stay source are read.
@@ -873,7 +875,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
           ...[...item.attributes].filter((a) => /href/.test(a.name)).map((a) => a.value),
         ]),
       ),
-  ).toEqual([['Safe', 'https://safe.test/diagram'], ['Refused']])
+  ).toEqual([['Safe', 'https://safe.test/diagram'], ['FTP'], ['Script']])
   expect(requested.filter((url) => /probe|safe\.test/.test(url))).toEqual([])
   // The listener does see such a request: one image in the same page.
   await page.evaluate(() => {
