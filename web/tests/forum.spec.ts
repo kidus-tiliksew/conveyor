@@ -104,6 +104,15 @@ function comment(id: string, threadId: string, parent: string | null, overrides:
   } satisfies ForumComment
 }
 
+function link(
+  id: string,
+  target_kind: ForumLink['target_kind'],
+  target_ref: string,
+  relation: ForumLink['relation'] = 'related',
+): ForumLink {
+  return { id, thread_id: 't1', target_kind, target_ref, relation, created_at: now }
+}
+
 type Reply = { status?: number; json?: unknown; body?: string; abort?: boolean; headers?: Record<string, string> }
 type Recorded = { method: string; path: string; search: URLSearchParams; body: unknown }
 
@@ -349,6 +358,8 @@ function forumAnswer(server: Server, request: Recorded) {
   }
   const linkMatch = /^\/links\/([^/]+)$/.exec(act)
   if (linkMatch && method === 'DELETE') {
+    if (!target.links.some((link) => link.id === decodeURIComponent(linkMatch[1])))
+      return { status: 404, json: { error: 'not_found', message: 'No such link on this thread.' } }
     target.links = target.links.filter((link) => link.id !== decodeURIComponent(linkMatch[1]))
     return { status: 204, body: '' }
   }
@@ -549,9 +560,135 @@ test('the rail lists sub-forums in order and each filter reads the list again fr
   await expect(rail.getByRole('alert')).toHaveCount(0)
 })
 
+// The raw bodies of the mention table (component-forum invariant 10): where a
+// mention stands is judged in the raw body, and code and links stay literal.
+const mentionRows: { body: string; chips: string[]; text?: string; emphasis?: string[] }[] = [
+  { body: '@usr_bo (@reviewer)', chips: ['@Bo Builder', '@reviewer'], text: '@Bo Builder (@reviewer)' },
+  { body: '@usr_ab-_cd_-', chips: ['@Ada _L_'], text: '@Ada _L_', emphasis: [] },
+  { body: 'x _y_ @usr_ab-_cd_- _z_', chips: ['@Ada _L_'], text: 'x y @Ada _L_ z', emphasis: ['y', 'z'] },
+  { body: '**ok**@reviewer', chips: [], text: 'ok@reviewer', emphasis: ['ok'] },
+  { body: '**@reviewer**', chips: [], text: '@reviewer', emphasis: ['@reviewer'] },
+  { body: '** @reviewer', chips: ['@reviewer'] },
+  { body: '- @reviewer', chips: ['@reviewer'], text: '@reviewer' },
+  { body: '-@reviewer', chips: [], text: '-@reviewer' },
+  { body: '@usr_bo @reviewer', chips: ['@Bo Builder', '@reviewer'] },
+  { body: '@usr_bo@reviewer', chips: ['@Bo Builder'], text: '@Bo Builder@reviewer' },
+  { body: '@unknown', chips: [], text: '@unknown' },
+  { body: 'mail@reviewer', chips: [], text: 'mail@reviewer' },
+  { body: '@reviewers @Reviewer', chips: [], text: '@reviewers @Reviewer' },
+  { body: '`see @reviewer` `@usr_bo`', chips: [], text: 'see @reviewer @usr_bo' },
+  { body: '```\n@reviewer\n```', chips: [], text: '@reviewer' },
+  { body: 'code\n\n    @reviewer', chips: [], text: 'code\n\n@reviewer' },
+  { body: '[see @usr_ab-_cd_-](/x)', chips: [], text: 'see @usr_ab-_cd_-', emphasis: [] },
+  { body: '[see @reviewer][r] @reviewer\n\n[r]: /x', chips: ['@reviewer'], text: 'see @reviewer @reviewer' },
+  { body: '![see @reviewer](/x.png)', chips: [], text: 'see @reviewer' },
+  { body: 'https://safe.test/(@reviewer', chips: [] },
+  { body: '> one\n> @reviewer\r\n> @usr_bo', chips: ['@reviewer', '@Bo Builder'], text: 'one\n@reviewer\n@Bo Builder' },
+  { body: '-\t@reviewer\n\n\t@usr_bo', chips: ['@reviewer', '@Bo Builder'] },
+  { body: '| a |\n| - |\n| @reviewer |', chips: ['@reviewer'] },
+  { body: '## @reviewer', chips: ['@reviewer'], text: '@reviewer' },
+  // U+0085 is whitespace for the server, and U+FEFF is not.
+  { body: 'a\u0085@reviewer', chips: ['@reviewer'] },
+  { body: 'a﻿@reviewer', chips: [] },
+  { body: '﻿😀 @reviewer', chips: ['@reviewer'] },
+]
+
+// The parser cannot finish this post, so its raw text shows.
+const nestedTooDeep = `${'>'.repeat(12_000)} end`
+
+const longWord = 'abcdefghij'.repeat(12)
+const wideDiagram = `flowchart LR\n${Array.from({ length: 14 }, (_, index) => `  N${index}[Step number ${index}] --> N${index + 1}[Step number ${index + 1}]`).join('\n')}`
+const postBody = `# Big heading
+
+First line
+second line${'  '}
+third line
+
+- item one
+  still item one
+- item two with \`inline code\`
+
+\`\`\`go
+func main() { println("${'wide '.repeat(40)}") }
+\`\`\`
+
+[safe](https://safe.test/page) [script](javascript:alert(1)) [data](data:text/html,x)
+
+<b onclick="window.__ran = true">raw</b> <script>window.__ran = true</script> <img src="http://probe.test/html">
+
+![inline](http://probe.test/inline.png) ![by reference][pic] [before ![linked](//probe.test/linked.png) after](https://safe.test/outer) ![](/probe/relative.png) ![refused](javascript:alert(2))
+
+${longWord}
+
+| ${Array.from({ length: 12 }, (_, index) => `Column${index}`).join(' | ')} |
+| ${Array.from({ length: 12 }, () => '-').join(' | ')} |
+| ${Array.from({ length: 12 }, (_, index) => `value${index}`).join(' | ')} |
+
+\`\`\`mermaid
+${wideDiagram}
+\`\`\`
+
+[pic]: http://probe.test/reference.png`
+
+// Fences that Mermaid draws in a post, and fences that stay source: one that
+// Mermaid cannot read, and each form of Mermaid 11.12.2 that loads an address
+// or could hide one. Each address names its form, so a request names it too.
+const drawnFences = [
+  'flowchart LR\n  A[Start] --> B{Ready?}\n  B -->|yes| C\n  C <--> A\n  A ~~~ C',
+  'sequenceDiagram\n  participant A as Ada\n  A->>B: GET /x?a=1&b=2\n  B-->>A: fill the details',
+  'stateDiagram-v2\n  [*] --> Open\n  Open --> Closed: done\n  Closed --> [*]',
+  'classDiagram\n  class Box~T~ {\n    +List~int~ items\n  }\n  <<interface>> Box\n  Box <|-- Crate',
+  'C4Context\n  Person(a, "Ada", "Reads")\n  System(b, "Forum")\n  Rel(a, b, "uses")',
+  'flowchart LR\n  L[Safe] --> M[Refused]\n  click L "https://safe.test/diagram" "Open" _blank\n  click M "javascript:alert(3)"',
+]
+const brokenFence = 'flowchart LR\n  broken -->'
+const probe = 'http://probe.test'
+const refusedFences = [
+  `flowchart LR\n  A@{ img: "${probe}/image-square", w: 60, h: 60 }`,
+  `flowchart LR\n  A@{\n    img: "//probe.test/image-square-lines",\n    h: 60 }`,
+  'flowchart LR\n  A@{ img: "/probe/image-square-relative", w: 60, h: 60 }',
+  `flowchart LR\n  A@{ icon: "fa:user", form: "square", label: "x" }`,
+  `sequenceDiagram\n  participant A\n  properties A: {"icon": "${probe}/actor-properties"}\n  A->>A: hi`,
+  `sequenceDiagram\n  participant A\n  loop x\n  A->>A: hi\n  end PROPERTIES A: {"icon": "//probe.test/actor-properties-end"}`,
+  'sequenceDiagram\n  participant A\n  details A: probe-details\n  A->>A: hi',
+  `flowchart LR\n  A["<img src='${probe}/html-label'/>"]`,
+  'flowchart LR\n  A["<IMG src=/probe/html-label-relative>"]',
+  'erDiagram\n  A {\n    string n "<img src=//probe.test/html-comment>"\n  }',
+  `flowchart LR\n  A["#lt;img src=${probe}/mermaid-entity#gt;"]`,
+  `flowchart LR\n  A["&#60;img src=${probe}/html-entity&#62;"]`,
+  `flowchart LR\n  A["ﬂ°lt¶ßimg src=${probe}/placeholder-entityﬂ°gt¶ß"]`,
+  `flowchart LR\n  A["\`![x](${probe}/markdown-label)\`"]`,
+  `flowchart LR\n  A["$$\\includegraphics{${probe}/math-label}$$"]`,
+  `classDiagram\n  class A {\n    ~img src=${probe}/generic-label~ x\n  }`,
+  `C4Context\n  Person(a, "Ada", "x", $sprite="${probe}/c4-sprite")`,
+  'mindmap\n  root\n    A\n    ::icon(fa fa-book)',
+  'flowchart LR\n  A["x<br/>y"]',
+  `sequenceDiagram\n  rect url(${probe}/rect-fill)\n  A->>B: hi\n  end`,
+  'sequenceDiagram\n  rect URL (//probe.test/rect-fill-relative)\n  A->>B: hi\n  end',
+  'sequenceDiagram\n  rect u\\72l(/probe/rect-fill-escape)\n  A->>B: hi\n  end',
+  'stateDiagram-v2\n  A --> B\n  classDef x background:url(//probe.test/class-def)\n  class A x',
+  'stateDiagram-v2\n  A --> B\n  classDef x background:image-set("/probe/image-set" 1x)\n  class A x',
+  'flowchart LR\n  A --> B; STYLE A fill:#f00',
+  'flowchart LR\n  subgraph s\n  A\n  end style A fill:#f00',
+  'flowchart LR\n  A --> B\n  linkStyle 0 stroke:#f00',
+  `%%{init: {"themeCSS": "rect { background: url(${probe}/theme-css) }"}}%%\nflowchart LR\n  A --> B`,
+  '%%{ init: {"theme": "dark"} }%%\nflowchart LR\n  A --> B',
+  '%% note\n%%{init: {"themeVariables": {"primaryColor": "#f00"}}}%%\nflowchart LR\n  A --> B',
+  `---\nconfig:\n  themeCSS: "@import '${probe}/front-matter';"\n---\nflowchart LR\n  A --> B`,
+  `---\nconfig:\n  fontFamily: "x;} @font-face { src: url(${probe}/font-face) }"\n---\nflowchart LR\n  A --> B`,
+  'flowchart LR\n  A --> B\n  click A callback "Run"',
+  'flowchart LR\n  A --> B\n  click A call run()',
+]
+const fence = (source: string) => `\`\`\`mermaid\n${source}\n\`\`\``
+const visible = (text: string) => text.replace(/\s+/g, ' ').trim()
+
 test('the comment tree nests replies, tells members from agents, stops at 32 levels, and loads the next page', async ({
   page,
 }) => {
+  // Two more page loads, two more threads, and the drawings of three posts.
+  test.setTimeout(90_000)
+  const requested: string[] = []
+  page.on('request', (request) => requested.push(request.url()))
   const chain = Array.from({ length: 32 }, (_, index) =>
     comment(`d${index + 1}`, 't1', index === 0 ? null : `d${index}`, { body: `Depth ${index + 1}` }),
   )
@@ -569,6 +706,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
       }),
     ],
   })
+  await page.route(/probe/, (route) => route.abort())
   await openForum(page, server, '/w/demo/forum/t1')
   const header = page.getByRole('article')
   await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('Agent')
@@ -603,6 +741,146 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     'limit=100&offset=0',
     'limit=100&offset=100',
   ])
+
+  // Posts read as Markdown. A post never makes the browser call an address,
+  // so every request since the first page is checked at the end.
+  const mentioned = {
+    mentioned_users: [
+      { user_id: 'usr_bo', display_name: 'Bo Builder' },
+      { user_id: 'usr_ab-_cd_-', display_name: 'Ada _L_' },
+    ],
+    mentioned_handles: ['reviewer'],
+  }
+  server.threads.push(
+    thread('t2', {
+      title: 'Markdown thread',
+      body: postBody,
+      comments: [
+        comment('n1', 't2', null),
+        comment('n2', 't2', 'n1'),
+        comment('n3', 't2', 'n2'),
+        comment('n4', 't2', 'n3', { body: postBody }),
+        comment('deep', 't2', null, { body: nestedTooDeep }),
+        ...mentionRows.map((row, index) => comment(`m${index}`, 't2', null, { body: row.body, ...mentioned })),
+      ],
+    }),
+    // The fence that Mermaid cannot read comes first. Mermaid draws one fence
+    // at a time, so it has failed by the time a later drawing shows.
+    thread('t3', {
+      title: 'Diagram thread',
+      body: [brokenFence, ...refusedFences, ...drawnFences].map(fence).join('\n\n'),
+    }),
+  )
+  await page.goto('/w/demo/forum/t2')
+  const shown = await Promise.all(
+    mentionRows.map(async (row, index) => {
+      const post = tree.locator(`#comment-m${index} .markdown`)
+      await post.waitFor()
+      return {
+        body: row.body,
+        chips: await post.locator('[data-mention]').allTextContents(),
+        ...(row.text === undefined ? {} : { text: (await post.innerText()).trim() }),
+        ...(row.emphasis === undefined ? {} : { emphasis: await post.locator('em, strong').allTextContents() }),
+      }
+    }),
+  )
+  expect(shown).toEqual(mentionRows)
+  expect(await tree.locator('#comment-deep p').textContent()).toBe(nestedTooDeep)
+  await expect(tree.locator('#comment-m0 [data-mention="person"]')).toHaveAttribute('title', 'usr_bo')
+  await expect(tree.locator('#comment-m0 [data-mention="agent"]')).toHaveAttribute('title', 'Agent @reviewer')
+
+  for (const post of [page.locator('article > .markdown'), tree.locator('#comment-n4 .markdown')]) {
+    expect(await post.locator('p').first().innerText()).toBe('First line\nsecond line\nthird line')
+    expect((await post.locator('li').first().innerText()).trim()).toBe('item one\nstill item one')
+    await expect(post.locator('li code')).toHaveText('inline code')
+    await expect(post.locator('pre code.language-go')).toContainText('func main()')
+    const sizes = await page.evaluate(
+      ([title, heading]) =>
+        [title, heading].map((node) => Number.parseFloat(getComputedStyle(node as Element).fontSize)),
+      [
+        await page.locator('#forum-thread-title').elementHandle(),
+        await post.getByRole('heading', { name: 'Big heading' }).elementHandle(),
+      ],
+    )
+    expect(sizes[1]).toBeLessThan(sizes[0])
+    // Each link of the post, in order. A refused address leaves plain text,
+    // an image is a link to its address, and no link stands inside another.
+    expect(
+      await post
+        .locator('a')
+        .evaluateAll((links) => links.map((item) => [item.textContent?.trim(), item.getAttribute('href')])),
+    ).toEqual([
+      ['safe', 'https://safe.test/page'],
+      ['inline', 'http://probe.test/inline.png'],
+      ['by reference', 'http://probe.test/reference.png'],
+      ['before', 'https://safe.test/outer'],
+      ['linked', '//probe.test/linked.png'],
+      ['after', 'https://safe.test/outer'],
+      ['/probe/relative.png', '/probe/relative.png'],
+    ])
+    await expect(post.locator('a a, img, script, b, [onclick]')).toHaveCount(0)
+    await expect(post).toContainText('script data')
+    await expect(post).toContainText('refused')
+    await expect(post).toContainText('<script>window.__ran = true</script>')
+    await expect(post.locator('[data-mermaid] svg')).toBeVisible()
+  }
+  expect(await page.evaluate(() => '__ran' in window)).toBe(false)
+
+  // At phone width only the code, the table, and the drawing scroll sideways,
+  // in the thread's post and in a nested comment.
+  await page.setViewportSize({ width: 375, height: 812 })
+  for (const post of [page.locator('article > .markdown'), tree.locator('#comment-n4 .markdown')]) {
+    const layout = () =>
+      post.evaluate((root) => {
+        const scrollers = [...root.querySelectorAll('pre:not(:has([data-mermaid])), table, [data-mermaid]')].map(
+          (node) => (node.tagName === 'TABLE' ? (node.parentElement as Element) : node),
+        )
+        return {
+          scrolls: scrollers.map((node) => node.scrollWidth > node.clientWidth),
+          inside: scrollers.every((node) => node.getBoundingClientRect().right <= innerWidth),
+          others: [root, ...root.querySelectorAll('*')].filter(
+            (node) =>
+              !scrollers.some((scroller) => scroller.contains(node)) && node.getBoundingClientRect().right > innerWidth,
+          ).length,
+          page: document.documentElement.scrollWidth,
+        }
+      })
+    await expect.poll(layout).toEqual({ scrolls: [true, true, true], inside: true, others: 0, page: 375 })
+    const word = post.locator('p', { hasText: longWord })
+    expect((await word.boundingBox())?.height).toBeGreaterThan(40)
+  }
+  await page.setViewportSize({ width: 1280, height: 720 })
+
+  await page.goto('/w/demo/forum/t3')
+  const diagrams = page.locator('article > .markdown')
+  await expect(diagrams.locator('[data-mermaid] svg')).toHaveCount(drawnFences.length)
+  for (const drawing of await diagrams.locator('[data-mermaid] svg').all()) await expect(drawing).toBeVisible()
+  // Mermaid can still be at work after a drawing shows, so the page settles
+  // before the fences that stay source are read.
+  await page.waitForTimeout(500)
+  await expect(diagrams.locator('[data-mermaid]')).toHaveCount(drawnFences.length)
+  expect((await diagrams.locator('pre > code.language-mermaid').allTextContents()).map(visible)).toEqual(
+    [brokenFence, ...refusedFences].map(visible),
+  )
+  // A failed drawing leaves nothing of Mermaid behind in the page.
+  await expect(page.locator('body > [id^="dmermaid"]')).toHaveCount(0)
+  expect(
+    await diagrams
+      .locator('[data-mermaid] a')
+      .evaluateAll((links) =>
+        links.map((item) => [
+          item.textContent?.trim(),
+          ...[...item.attributes].filter((a) => /href/.test(a.name)).map((a) => a.value),
+        ]),
+      ),
+  ).toEqual([['Safe', 'https://safe.test/diagram'], ['Refused']])
+  expect(requested.filter((url) => /probe|safe\.test/.test(url))).toEqual([])
+  // The listener does see such a request: one image in the same page.
+  await page.evaluate(() => {
+    new Image().src = 'http://probe.test/control'
+    new Image().src = '/probe/control'
+  })
+  await expect.poll(() => requested.filter((url) => /probe/.test(url)).length).toBe(2)
 })
 
 test('the comment tree nests replies: Show more waits for a notice refresh', async ({ page }) => {
@@ -649,9 +927,12 @@ test('the comment tree nests replies: Show more waits for a notice refresh', asy
 
 // Exercise paging against the shipped bundle. Losing one of the dev server's
 // module requests during a network change otherwise prevents startup entirely.
-test.describe('the comment tree nests replies: incomplete pages', { tag: '@built-dashboard' }, () => {
-  // Startup, the read mark, paging and Refresh each render up to 100 comments.
-  test.describe.configure({ timeout: 90_000 })
+// One table of answers in one test: each row is a step with its own browser
+// context, page, and fake server.
+test('the comment tree nests replies: incomplete pages', { tag: '@built-dashboard' }, async ({ browser }) => {
+  // Startup, the read mark, paging and Refresh each render up to 100 comments
+  // in each of the five rows.
+  test.setTimeout(240_000)
 
   // Paging answers the plan says stop on (Layout and interaction: stop on
   // empty pages or invalid headers and offer refresh rather than loop;
@@ -681,7 +962,9 @@ test.describe('the comment tree nests replies: incomplete pages', { tag: '@built
     },
   ]
   for (const entry of cases) {
-    test(entry.name, async ({ page }) => {
+    await test.step(entry.name, async () => {
+      const context = await browser.newContext()
+      const page = await context.newPage()
       const server = await mockServer(page, {
         threads: [thread('t1', { title: 'Paged', comment_count: 250, comments: many })],
       })
@@ -748,6 +1031,7 @@ test.describe('the comment tree nests replies: incomplete pages', { tag: '@built
       refreshPage.release()
       await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled()
       server.reply = undefined
+      await context.close()
     })
   }
 })
@@ -1354,6 +1638,8 @@ test('an operator adds, edits, and archives a sub-forum with the exact bodies th
 test('a moderator changes state and the people-only setting, and manages links with workspace destinations', async ({
   page,
 }) => {
+  // The link cases at the end open the thread six more times.
+  test.setTimeout(90_000)
   const server = await mockServer(page, {
     threads: [
       thread('t1', {
@@ -1600,6 +1886,228 @@ test('a moderator changes state and the people-only setting, and manages links w
   await expect(moderation.getByRole('alert')).toHaveText('This thread is archived. Reopen it first.')
   await expect(toggle).toBeDisabled()
   expect(forumRequests(server, 'PATCH', '/threads/t1')).toHaveLength(7)
+
+  // One row for each link target (component-forum invariants 5 and 12). Each
+  // case opens the thread again with its own stored links.
+  const row = (ref: string) => links.getByRole('listitem').filter({ hasText: ref })
+  const remove = (ref: string) => links.getByRole('button', { name: `Remove link ${ref}` })
+  const deletes = () =>
+    forumRequests(server, 'DELETE', /\/links\//).map((request) => request.path.slice(request.path.lastIndexOf('/') + 1))
+  const threadReads = () => forumRequests(server, 'GET', '/threads/t1').length
+  const listReads = () => forumRequests(server, 'GET', '/threads').length
+  const rows = async () =>
+    (await links.getByRole('listitem').allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim())
+  const openWith = async (stored: ForumLink[], expected: string[]) => {
+    server.reply = undefined
+    server.requests = []
+    server.threads[0].state = 'open'
+    server.threads[0].links = stored
+    await page.goto('/w/demo/forum/t1')
+    await expect.poll(rows).toEqual(expected)
+    await expect.poll(() => changes.open()).toBeGreaterThan(0)
+    await changes.ready()
+    await page.waitForTimeout(200)
+  }
+  const file = 'conveyor:web/a.ts'
+
+  await test.step('links of one target share a row at the first one, with each label once', async () => {
+    await openWith(
+      [
+        link('a1', 'task', 'T-1'),
+        link('b1', 'repo_path', file),
+        link('a2', 'task', 'T-1', 'origin'),
+        link('c1', 'requirement', 'T-1'),
+        link('d1', 'task', 'T-2', 'origin'),
+        link('d2', 'task', 'T-2', 'graduated_task'),
+        link('d3', 'task', 'T-2', 'graduated_task'),
+        link('e1', 'decision', 'DEC-1'),
+      ],
+      ['Task T-1 Origin', `File ${file}`, 'Requirement T-1', 'Task T-2 Origin Created task', 'Decision DEC-1'],
+    )
+    await expect(row('T-1').getByRole('link', { name: 'T-1' }).first()).toHaveAttribute('href', '/w/demo/tasks/T-1')
+    await expect(row('Requirement').getByRole('link', { name: 'T-1' })).toHaveAttribute(
+      'href',
+      '/w/demo/requirements?requirement=T-1',
+    )
+    // One link sends one DELETE, and the focus goes to the heading after the
+    // last remove control.
+    await remove('DEC-1').click()
+    await expect(row('DEC-1')).toHaveCount(0)
+    expect(deletes()).toEqual(['e1'])
+    await expect(links.getByRole('heading', { name: 'Links' })).toBeFocused()
+    // The same reference of another kind stays.
+    const reads = [threadReads(), listReads()]
+    await remove('T-1').first().click()
+    await expect.poll(rows).toEqual([`File ${file}`, 'Requirement T-1', 'Task T-2 Origin Created task'])
+    expect(deletes()).toEqual(['e1', 'a1', 'a2'])
+    await expect(remove(file)).toBeFocused()
+    await expect.poll(() => threadReads() > reads[0] && listReads() > reads[1]).toBe(true)
+    await remove('T-2').click()
+    await expect.poll(rows).toEqual([`File ${file}`, 'Requirement T-1'])
+    expect(deletes()).toEqual(['e1', 'a1', 'a2', 'd1', 'd2', 'd3'])
+  })
+
+  await test.step('a refused second removal keeps the rest of the row, and a new click sends only that', async () => {
+    await openWith(
+      [
+        link('a1', 'task', 'T-1', 'origin'),
+        link('a2', 'task', 'T-1', 'graduated_task'),
+        link('b1', 'decision', 'DEC-1'),
+      ],
+      ['Task T-1 Origin Created task', 'Decision DEC-1'],
+    )
+    const second = deferred()
+    const stale = deferred()
+    let staleSent = false
+    server.reply = async (request) => {
+      if (request.method === 'DELETE' && request.path.endsWith('/a2')) {
+        await second.gate
+        return { status: 503, json: { error: 'store_unavailable', message: 'The store did not answer.' } }
+      }
+      // A read that the server answered before the first removal, and that
+      // arrives after it.
+      if (!staleSent && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+        staleSent = true
+        const old = forumAnswer(server, request)
+        await stale.gate
+        return old as Reply
+      }
+      return undefined
+    }
+    await changes.activity()
+    await expect.poll(() => staleSent).toBe(true)
+    await remove('T-1').click()
+    await expect.poll(rows).toEqual(['Task T-1 Created task', 'Decision DEC-1'])
+    stale.release()
+    await page.waitForTimeout(300)
+    expect(await rows()).toEqual(['Task T-1 Created task', 'Decision DEC-1'])
+    await expect(remove('T-1')).toHaveAttribute('aria-busy', 'true')
+    await expect(remove('T-1')).toHaveAttribute('aria-disabled', 'true')
+    await expect(remove('T-1')).toBeFocused()
+    await page.keyboard.press('Enter')
+    await remove('T-1').click({ force: true })
+    const reads = [threadReads(), listReads()]
+    second.release()
+    await expect(row('T-1').getByRole('alert')).toHaveText('The store did not answer.')
+    await expect.poll(() => threadReads() > reads[0] && listReads() > reads[1]).toBe(true)
+    await expect(remove('T-1')).toHaveAttribute('aria-busy', 'false')
+    await expect(remove('T-1')).toBeFocused()
+    expect(deletes()).toEqual(['a1', 'a2'])
+    server.reply = undefined
+    await page.keyboard.press('Enter')
+    await expect.poll(rows).toEqual(['Decision DEC-1'])
+    expect(deletes()).toEqual(['a1', 'a2', 'a2'])
+    await expect(links.getByRole('alert')).toHaveCount(0)
+  })
+
+  await test.step('a lost answer stops the act, and the row stays busy until both reads succeed', async () => {
+    await openWith(
+      [link('a1', 'task', 'T-1'), link('a2', 'task', 'T-1', 'origin'), link('a3', 'task', 'T-1', 'graduated_task')],
+      ['Task T-1 Origin Created task'],
+    )
+    let lost = false
+    let readsFail = true
+    server.reply = (request) => {
+      if (request.method === 'DELETE' && request.path.endsWith('/a2')) {
+        lost = true
+        server.threads[0].links = server.threads[0].links.filter((item) => item.id !== 'a2')
+        return { abort: true }
+      }
+      if (lost && readsFail && request.method === 'GET' && request.path === `${forum}/threads`)
+        return { status: 500, json: { error: 'internal_error', message: 'The list is not available.' } }
+      return undefined
+    }
+    await remove('T-1').click()
+    await expect(row('T-1').getByRole('alert')).toContainText('The server did not confirm the change.')
+    await expect(row('T-1').getByRole('alert')).toContainText('The list is not available.')
+    await expect(remove('T-1')).toHaveAttribute('aria-busy', 'true')
+    await remove('T-1').click({ force: true })
+    // Another thread and back: the row is still locked, and Refresh is there.
+    await page.getByRole('link', { name: /Thread t2/ }).click()
+    await expect(page.getByRole('heading', { name: 'Thread t2' })).toBeVisible()
+    await page.getByRole('link', { name: /Thread t1/ }).click()
+    await expect(remove('T-1')).toHaveAttribute('aria-busy', 'true')
+    readsFail = false
+    await links.getByRole('button', { name: 'Refresh' }).click()
+    await expect(remove('T-1')).toHaveAttribute('aria-busy', 'false')
+    await expect.poll(rows).toEqual(['Task T-1 Created task'])
+    expect(deletes()).toEqual(['a1', 'a2'])
+  })
+
+  await test.step('a notice between two removals keeps the act to the links the person saw', async () => {
+    await openWith(
+      [link('a1', 'task', 'T-1'), link('a2', 'task', 'T-1', 'origin'), link('a3', 'task', 'T-1', 'graduated_task')],
+      ['Task T-1 Origin Created task'],
+    )
+    const held = deferred()
+    server.reply = async (request) => {
+      if (request.method === 'DELETE' && request.path.endsWith('/a1')) await held.gate
+      return undefined
+    }
+    await remove('T-1').click()
+    await expect.poll(deletes).toEqual(['a1'])
+    // Someone else removes the second link and adds a new one.
+    server.threads[0].links = [
+      link('a1', 'task', 'T-1'),
+      link('a3', 'task', 'T-1', 'graduated_task'),
+      link('a4', 'task', 'T-1'),
+    ]
+    const reads = threadReads()
+    await changes.activity()
+    await expect.poll(threadReads).toBeGreaterThan(reads)
+    await expect.poll(rows).toEqual(['Task T-1 Created task'])
+    await expect(remove('T-1')).toHaveAttribute('aria-busy', 'true')
+    held.release()
+    await expect.poll(rows).toEqual(['Task T-1'])
+    await expect(remove('T-1')).toHaveAttribute('aria-busy', 'false')
+    expect(deletes()).toEqual(['a1', 'a3'])
+    expect(server.threads[0].links.map((item) => item.id)).toEqual(['a4'])
+  })
+
+  await test.step('a refusal stays on the page after a notice took its row, and the focus is not taken back', async () => {
+    await openWith([link('a1', 'task', 'T-1'), link('a2', 'task', 'T-1', 'origin')], ['Task T-1 Origin'])
+    const held = deferred()
+    server.reply = async (request) => {
+      if (request.method === 'DELETE') await held.gate
+      return undefined
+    }
+    await remove('T-1').click()
+    await expect.poll(deletes).toEqual(['a1'])
+    const box = page.getByRole('form', { name: 'Add a comment' }).getByRole('combobox')
+    await box.focus()
+    server.threads[0].links = []
+    await changes.activity()
+    await expect(links.getByText('No links yet.')).toBeVisible()
+    held.release()
+    await expect(links.getByRole('alert')).toHaveText('No such link on this thread.')
+    await expect(links.getByText('T-1')).toBeVisible()
+    await expect(box).toBeFocused()
+    expect(deletes()).toEqual(['a1'])
+  })
+
+  await test.step('the act stops when the caller may no longer moderate', async () => {
+    await openWith([link('a1', 'task', 'T-1'), link('a2', 'task', 'T-1', 'origin')], ['Task T-1 Origin'])
+    const held = deferred()
+    let refused = false
+    server.reply = async (request) => {
+      if (request.method === 'DELETE') await held.gate
+      if (!refused && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+        refused = true
+        return { status: 404, json: { error: 'workspace_not_found' } }
+      }
+      return undefined
+    }
+    await remove('T-1').click()
+    await expect.poll(deletes).toEqual(['a1'])
+    server.identity.capabilities = executorCaps
+    await changes.activity()
+    await expect(remove('T-1')).toHaveCount(0)
+    held.release()
+    await expect.poll(rows).toEqual(['Task T-1 Origin'])
+    await page.waitForTimeout(300)
+    expect(deletes()).toEqual(['a1'])
+    expect(server.threads[0].links.map((item) => item.id)).toEqual(['a2'])
+  })
   server.reply = undefined
 })
 
@@ -3268,6 +3776,36 @@ test('empty, failed, and missing Forum reads each say what happened', async ({ p
 // scratch directory. They are never committed.
 const screenshotDir = process.env.CONVEYOR_SCREENSHOT_DIR
 
+const screenshotBody = `I read the board code. @usr_bo, the card already has room for a small bar. @reviewer can check the cost.
+
+## What I found
+
+- \`board-card.tsx\` renders **one card** for each task
+- the crate read returns \`task_counts\`
+  and needs no new route
+
+1. Read the crate list once.
+2. Pass the counts to each card.
+
+\`\`\`ts
+const progress = counts.total === 0 ? 0 : Math.round((counts.merged / counts.total) * 100) // whole percent
+\`\`\`
+
+\`\`\`mermaid
+sequenceDiagram
+  participant Board
+  participant API
+  Board->>API: GET /v1/crates
+  API-->>Board: task counts
+\`\`\`
+
+| Option | Reads | Where the bar shows | Cost for a person |
+| --- | --- | --- | --- |
+| Bar on the card | one for the page | under the title | none |
+| Bar on the crate page | none | the crate header | one more click |
+
+See [the crate reference](https://example.com/crates) and ![a sketch of the card](https://example.com/card.png).`
+
 test('Forum screenshots at phone and desktop widths', async ({ page }) => {
   test.skip(!screenshotDir, 'CONVEYOR_SCREENSHOT_DIR is not set')
   const dir = join(screenshotDir as string, 'forum')
@@ -3278,34 +3816,24 @@ test('Forum screenshots at phone and desktop widths', async ({ page }) => {
         title: 'Should the board show crate progress on each card?',
         has_unread: true,
         author: companion('reviewer'),
-        body: 'I read the board code. @usr_bo, the card already has room for a small bar. @reviewer can check the cost.',
+        body: screenshotBody,
         mentioned_users: [{ user_id: 'usr_bo', display_name: 'Bo Builder' }],
         mentioned_handles: ['reviewer'],
         comment_count: 4,
         links: [
-          {
-            id: 'l1',
-            thread_id: 't1',
-            target_kind: 'task',
-            target_ref: '261212-65993c',
-            relation: 'origin',
-            created_at: now,
-          },
-          {
-            id: 'l2',
-            thread_id: 't1',
-            target_kind: 'repo_path',
-            target_ref: 'conveyor:web/src/components/board/board-card.tsx',
-            relation: 'related',
-            created_at: now,
-          },
+          link('l1', 'task', '261212-65993c'),
+          link('l2', 'task', '261212-65993c', 'origin'),
+          link('l3', 'repo_path', 'conveyor:web/src/components/board/board-card.tsx'),
         ],
         comments: [
           comment('c1', 't1', null, { body: 'A bar would help. Keep it quiet so the state badge stays first.' }),
-          comment('c2', 't1', 'c1', { author: companion('reviewer'), body: 'The bar adds one read per card.' }),
+          comment('c2', 't1', 'c1', {
+            author: companion('reviewer'),
+            body: 'The bar adds **one read** per card:\n\n```mermaid\nflowchart LR\n  Board[Board page] --> Cards[Card list] --> Crate[Crate progress] --> Bar[Progress bar]\n```',
+          }),
           comment('c3', 't1', 'c2', {
             author: person('usr_ada', 'Ada Lovelace'),
-            body: 'Then read it from the crate list.',
+            body: 'Then read it from the crate list:\n- one read for the page\n- no read for a card',
           }),
           comment('c4', 't1', null, {
             body: 'Agreed with a long unbroken token: abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz',
@@ -3331,6 +3859,12 @@ test('Forum screenshots at phone and desktop widths', async ({ page }) => {
     await expect(page.getByRole('list', { name: 'Comment tree' })).toBeVisible()
     await settle()
     await page.screenshot({ path: join(dir, `forum-thread-${width}.png`) })
+    await expect(page.locator('[data-mermaid] svg')).toHaveCount(2)
+    // The whole thread in one tall window.
+    await page.setViewportSize({ width, height: width === 375 ? 2500 : 1900 })
+    await settle()
+    await page.screenshot({ path: join(dir, `forum-thread-whole-${width}.png`) })
+    await page.setViewportSize({ width, height: width === 375 ? 812 : 800 })
     const scrollWidth = await page.evaluate(() => document.documentElement.scrollWidth)
     expect(scrollWidth).toBeLessThanOrEqual(width)
     // Scroll the way a person does, so only the page's own scroll area moves.

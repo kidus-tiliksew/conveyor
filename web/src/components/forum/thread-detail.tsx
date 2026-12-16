@@ -1,11 +1,11 @@
 import { type InfiniteData, useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Bell, BellOff, Bot, User } from 'lucide-react'
-import { type ReactNode, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ForumRequestError } from '../../lib/api'
 import {
   authorView,
-  bodyParts,
+  bodyMentions,
   type ForumRefusal,
   fetchForumSubscription,
   fetchForumThread,
@@ -38,7 +38,6 @@ import type {
   ForumSubscriptionState,
   ForumThreadState,
 } from '../../lib/types'
-import { cn } from '../../lib/utils'
 import { useForumAccess } from '../../pages/forum'
 import { Badge } from '../ui/badge'
 import { Button } from '../ui/button'
@@ -46,8 +45,16 @@ import { CopyButton } from '../ui/copy-button'
 import { ErrorState } from '../ui/error-state'
 import { Skeleton } from '../ui/skeleton'
 import { CommentTree } from './comment-tree'
-import { Composer, RefusalFields } from './composer'
-import { LinkRemoveButton, ModerationBar } from './moderation'
+import { Composer, RefusalFields, RefusalNote } from './composer'
+import {
+  type LinkFocus,
+  LinkRemoveButton,
+  type LinkTarget,
+  ModerationBar,
+  useLinkRemoval,
+  useLinkTargets,
+} from './moderation'
+import { PostMarkdown } from './post-markdown'
 
 export const stateLabels: Record<ForumThreadState, string> = {
   open: 'Open',
@@ -89,9 +96,10 @@ export function AuthorBadge({ author }: { author: ForumAuthor }) {
   )
 }
 
-// A post body as escaped text with the mentions the server resolved. React
-// escapes every string, and nothing here renders Markdown or HTML.
-export function PostBody({
+// A post body as Markdown with the mentions the server resolved. The text box
+// above a long thread renders on each key, so a post whose record did not
+// change is not parsed again.
+export const PostBody = memo(function PostBody({
   body,
   mentionedUsers,
   mentionedHandles,
@@ -100,37 +108,105 @@ export function PostBody({
   mentionedUsers: ForumMention[]
   mentionedHandles: string[]
 }) {
-  const parts = bodyParts(body, mentionedUsers ?? [], mentionedHandles ?? [])
+  const mentions = useMemo(
+    () => bodyMentions(body, mentionedUsers ?? [], mentionedHandles ?? []),
+    [body, mentionedUsers, mentionedHandles],
+  )
+  return <PostMarkdown body={body} mentions={mentions} />
+})
+
+// The Links section: one row for each target, whatever number of stored links
+// name it. It stays mounted while its thread is open, so it can hold the
+// refusal of a removal whose row is gone and move the focus when a row goes.
+function ThreadLinks({
+  threadId,
+  links,
+  requestSeq,
+  archived,
+}: {
+  threadId: string
+  links: ForumLink[]
+  requestSeq: number
+  archived: boolean
+}) {
+  const { moderate } = useForumAccess()
+  const targets = useLinkTargets(threadId, links, requestSeq)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const [focus] = useState<LinkFocus>(() => ({ buttons: new Map() }))
+  const order = useRef<string[]>([])
+  // When the focused remove control goes away with its row, the focus moves to
+  // the next remove control, or to the heading. Focus that the person already
+  // moved stays where it is.
+  useLayoutEffect(() => {
+    if (focus.lostFocus !== undefined) {
+      const after = order.current.slice(order.current.indexOf(focus.lostFocus) + 1)
+      focus.lostFocus = undefined
+      const next = after.find((key) => focus.buttons.has(key))
+      ;(next === undefined ? heading.current : focus.buttons.get(next))?.focus()
+    }
+    order.current = targets.map((target) => target.key)
+  })
+  if (targets.length === 0 && !moderate) return null
   return (
-    <p className="whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">
-      {parts.map((part, index) =>
-        part.kind === 'text' ? (
-          <span key={index}>{part.text}</span>
-        ) : (
-          <span
-            key={index}
-            data-mention={part.kind}
-            title={part.kind === 'person' ? part.token : `Agent @${part.token}`}
-            className={cn(
-              'rounded px-0.5 font-medium',
-              part.kind === 'person' ? 'bg-raised text-foreground' : 'bg-primary-soft text-primary',
-            )}
-          >
-            @{part.kind === 'person' ? part.name : part.token}
-          </span>
-        ),
+    <section aria-label="Links" className="min-w-0">
+      <h3 ref={heading} tabIndex={-1} className="text-xs font-medium uppercase tracking-wide text-faint">
+        Links
+      </h3>
+      {!targets.some((target) => target.group) && <p className="py-1 text-sm text-muted">No links yet.</p>}
+      {targets.length > 0 && (
+        <ul className="divide-y divide-border">
+          {targets.map((target) => (
+            <LinkRow
+              key={target.key}
+              threadId={threadId}
+              target={target}
+              removable={moderate && !archived}
+              focus={focus}
+            />
+          ))}
+        </ul>
       )}
-    </p>
+    </section>
   )
 }
 
-// One link of a thread. A task, document, or decision opens its page in the
-// same workspace. A report or a file shows its type and its exact reference
-// to copy, with no destination (plan approval answer 3).
-export function LinkRow({ link, action }: { link: ForumLink; action?: ReactNode }) {
+// One target of a thread's links. A task, document, or decision opens its page
+// in the same workspace. A report or a file shows its type and its exact
+// reference to copy, with no destination (plan approval answer 3).
+function LinkRow({
+  threadId,
+  target,
+  removable,
+  focus,
+}: {
+  threadId: string
+  target: LinkTarget
+  removable: boolean
+  focus: LinkFocus
+}) {
   const { scope } = useForumAccess()
+  const removal = useLinkRemoval(threadId, target)
+  const { first: link, group } = target
   const destination = linkDestination(link)
   const label = linkKindLabels[link.target_kind] ?? link.target_kind
+  const note = (
+    <RefusalNote
+      refusal={removal.refusal}
+      onRefresh={removal.refresh}
+      refreshing={removal.refreshing}
+      readRefusal={removal.readRefusal}
+    />
+  )
+  // The links are gone and only the answer of their removal is left to show.
+  if (!group) {
+    if (!removal.refusal) return null
+    return (
+      <li className="flex min-w-0 flex-wrap items-center gap-2 py-1 text-sm">
+        <code className="min-w-0 font-mono text-xs [overflow-wrap:anywhere]">{link.target_ref}</code>
+        {note}
+      </li>
+    )
+  }
   return (
     <li className="flex min-w-0 flex-wrap items-center gap-2 py-1 text-sm">
       <Badge variant="outline">{label}</Badge>
@@ -150,10 +226,13 @@ export function LinkRow({ link, action }: { link: ForumLink; action?: ReactNode 
           <CopyButton value={link.target_ref} label={`Copy ${label.toLowerCase()} reference`} />
         </span>
       )}
-      {link.relation !== 'related' && (
-        <span className="text-xs text-faint">{linkRelationLabels[link.relation] ?? link.relation}</span>
-      )}
-      {action}
+      {group.relations.map((relation) => (
+        <span key={relation} className="text-xs text-faint">
+          {linkRelationLabels[relation] ?? relation}
+        </span>
+      ))}
+      {removable && <LinkRemoveButton target={target} busy={removal.busy} onRemove={removal.remove} focus={focus} />}
+      {note}
     </li>
   )
 }
@@ -308,26 +387,7 @@ export function ThreadDetail({
           </span>
         )}
       </div>
-      {(first.links.length > 0 || access.moderate) && (
-        <section aria-label="Links" className="min-w-0">
-          <h3 className="text-xs font-medium uppercase tracking-wide text-faint">Links</h3>
-          {first.links.length === 0 ? (
-            <p className="py-1 text-sm text-muted">No links yet.</p>
-          ) : (
-            <ul className="divide-y divide-border">
-              {first.links.map((link) => (
-                <LinkRow
-                  key={link.id}
-                  link={link}
-                  action={
-                    access.moderate && !archived ? <LinkRemoveButton threadId={threadId} link={link} /> : undefined
-                  }
-                />
-              ))}
-            </ul>
-          )}
-        </section>
-      )}
+      <ThreadLinks threadId={threadId} links={first.links} requestSeq={first.requestSeq} archived={archived} />
       {access.moderate && <ModerationBar thread={thread} links={first.links} />}
       <section aria-label="Comments" className="min-w-0 space-y-3 border-t border-border pt-4">
         <h3 className="text-sm font-semibold">

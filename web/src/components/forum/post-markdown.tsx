@@ -1,0 +1,408 @@
+import type { Element, ElementContent, Root as HtmlRoot, RootContent } from 'hast'
+import type { Nodes, PhrasingContent, Root } from 'mdast'
+import type { CompileContext, Token } from 'mdast-util-from-markdown'
+import type { Code, Construct, Effects, State, TokenizeContext } from 'micromark-util-types'
+import { Component, type ReactNode } from 'react'
+import { type Components, defaultUrlTransform } from 'react-markdown'
+import type { BodyMention } from '../../lib/forum'
+import { MarkdownProse, type MermaidPolicy } from '../ui/markdown-prose'
+
+// How a Forum post reads as Markdown. Any member and any Companion agent can
+// post, so a post never makes the reader's browser call an address by itself:
+// an image shows as a link, and a Mermaid fence that could load something
+// shows as source (component-forum invariant 10; req-forum AC-6.3).
+
+// --- Mentions --------------------------------------------------------------
+
+const at = 64
+
+function tokenCode(code: Code) {
+  return (
+    code !== null &&
+    ((code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122) ||
+      code === 95 ||
+      code === 45)
+  )
+}
+
+// Reads each resolved mention as one token while the post is parsed, so
+// emphasis never splits a user ID that holds `_` or `-`. The raw body decides
+// where a mention starts (lib/forum.ts bodyMentions): only an `@` at one of
+// those offsets is read here. Code spans, code blocks, and link addresses
+// are other constructs, so their text never reaches this one.
+function mentionConstruct(starts: Map<number, BodyMention>): Construct {
+  return {
+    name: 'forumMention',
+    tokenize(this: TokenizeContext, effects: Effects, ok: State, nok: State): State {
+      const mention = starts.get(this.now().offset)
+      let left = mention ? mention.end - mention.start : 0
+      const inside: State = (code) => {
+        if (left === 0) {
+          if (tokenCode(code)) return nok(code)
+          effects.exit('forumMention')
+          return ok(code)
+        }
+        if (!tokenCode(code)) return nok(code)
+        left--
+        effects.consume(code)
+        return inside
+      }
+      return (code) => {
+        if (!mention || code !== at) return nok(code)
+        effects.enter('forumMention')
+        left--
+        effects.consume(code)
+        return inside
+      }
+    },
+  }
+}
+
+declare module 'micromark-util-types' {
+  interface TokenTypeMap {
+    forumMention: 'forumMention'
+  }
+}
+
+// A mention in the parsed post, with its raw text and its place.
+interface ForumMentionNode {
+  type: 'forumMention'
+  value: string
+  position?: { start: { offset?: number } }
+  data?: { hName: string; hProperties: Record<string, string | string[]>; hChildren: ElementContent[] }
+}
+
+declare module 'mdast' {
+  interface PhrasingContentMap {
+    forumMention: ForumMentionNode
+  }
+  interface RootContentMap {
+    forumMention: ForumMentionNode
+  }
+}
+
+type ParserData = { micromarkExtensions?: unknown[]; fromMarkdownExtensions?: unknown[] }
+
+function mentionChip(mention: BodyMention): NonNullable<ForumMentionNode['data']> {
+  const person = mention.kind === 'person'
+  return {
+    hName: 'span',
+    hProperties: {
+      dataMention: mention.kind,
+      title: person ? mention.token : `Agent @${mention.token}`,
+      className: ['rounded px-0.5 font-medium', person ? 'bg-raised text-foreground' : 'bg-primary-soft text-primary'],
+    },
+    // A text node: the display name is never read as Markdown or HTML.
+    hChildren: [{ type: 'text', value: `@${mention.kind === 'person' ? mention.name : mention.token}` }],
+  }
+}
+
+// Splits the text of a list item or a heading at its line breaks. A paragraph
+// keeps its breaks by its own whitespace style, but a tight list item shows
+// its text without a paragraph.
+function keepLineBreaks(nodes: PhrasingContent[]): PhrasingContent[] {
+  return nodes.flatMap((node): PhrasingContent[] => {
+    if ('children' in node) {
+      node.children = keepLineBreaks(node.children) as typeof node.children
+      return [node]
+    }
+    if (node.type !== 'text' || !node.value.includes('\n')) return [node]
+    return node.value
+      .split('\n')
+      .flatMap((value, index): PhrasingContent[] => [
+        ...(index > 0 ? [{ type: 'break' as const }] : []),
+        ...(value ? [{ type: 'text' as const, value }] : []),
+      ])
+  })
+}
+
+function remarkForumPost(this: { data: () => unknown }, { body, mentions }: { body: string; mentions: BodyMention[] }) {
+  const data = this.data() as ParserData
+  // The parser drops a leading byte order mark and counts from the next unit.
+  const shift = body.startsWith('\uFEFF') ? 1 : 0
+  const starts = new Map(mentions.map((mention) => [mention.start - shift, mention]))
+  data.micromarkExtensions = [...(data.micromarkExtensions ?? []), { text: { [at]: mentionConstruct(starts) } }]
+  data.fromMarkdownExtensions = [
+    ...(data.fromMarkdownExtensions ?? []),
+    {
+      enter: {
+        forumMention(this: CompileContext, token: Token) {
+          this.enter({ type: 'forumMention', value: this.sliceSerialize(token) }, token)
+        },
+      },
+      exit: {
+        forumMention(this: CompileContext, token: Token) {
+          this.exit(token)
+        },
+      },
+    },
+  ]
+  const visit = (node: Nodes, linked: boolean) => {
+    if (!('children' in node)) return
+    const within = linked || node.type === 'link' || node.type === 'linkReference'
+    for (const [index, child] of node.children.entries()) {
+      if (child.type === 'forumMention') {
+        const mention = starts.get(child.position?.start.offset ?? -1)
+        if (mention && !within) child.data = mentionChip(mention)
+        else node.children[index] = { type: 'text', value: child.value }
+      } else {
+        visit(child, within)
+        if (child.type === 'heading' || (node.type === 'listItem' && child.type === 'paragraph')) {
+          child.children = keepLineBreaks(child.children)
+        }
+      }
+    }
+  }
+  return (tree: Root) => visit(tree, false)
+}
+
+// --- Links and images ------------------------------------------------------
+
+type Piece = { image: boolean; nodes: ElementContent[] }
+
+function hasImage(node: ElementContent): boolean {
+  return node.type === 'element' && (node.tagName === 'img' || node.children.some(hasImage))
+}
+
+// A link to the image's address with its description, or the address when it
+// has none. The browser requests nothing until a person opens the link.
+function imageLink(image: Element): Element {
+  const address = String(image.properties.src ?? '')
+  const label = String(image.properties.alt ?? '').trim() || address
+  return { type: 'element', tagName: 'a', properties: { href: address }, children: [{ type: 'text', value: label }] }
+}
+
+// Cuts a link's content at its images, so an image's own link never stands
+// inside another link.
+function splitAtImages(nodes: ElementContent[]): Piece[] {
+  const pieces: Piece[] = []
+  const add = (piece: Piece) => {
+    const last = pieces.at(-1)
+    if (last && !last.image && !piece.image) last.nodes.push(...piece.nodes)
+    else pieces.push({ ...piece, nodes: [...piece.nodes] })
+  }
+  for (const node of nodes) {
+    if (node.type !== 'element' || !hasImage(node)) add({ image: false, nodes: [node] })
+    else if (node.tagName === 'img') add({ image: true, nodes: [imageLink(node)] })
+    else {
+      for (const piece of splitAtImages(node.children)) add({ ...piece, nodes: [{ ...node, children: piece.nodes }] })
+    }
+  }
+  return pieces
+}
+
+function withoutContent(node: ElementContent): boolean {
+  if (node.type === 'element') return node.tagName !== 'input' && node.children.every(withoutContent)
+  return node.type !== 'text' || node.value.trim() === ''
+}
+
+// Shows each image as a link, and each link whose address react-markdown's
+// filter refuses as its plain text.
+function openLinks(nodes: ElementContent[]): ElementContent[] {
+  return nodes.flatMap((node): ElementContent[] => {
+    if (node.type !== 'element') return [node]
+    if (node.tagName === 'img') return openLinks([imageLink(node)])
+    if (node.tagName !== 'a') return [{ ...node, children: openLinks(node.children) }]
+    if (hasImage(node)) {
+      return splitAtImages(node.children).flatMap((piece) => {
+        if (piece.image || piece.nodes.every(withoutContent)) return openLinks(piece.nodes)
+        return openLinks([{ ...node, children: piece.nodes }])
+      })
+    }
+    return defaultUrlTransform(String(node.properties.href ?? '')) ? [node] : node.children
+  })
+}
+
+// remark-rehype writes a line feed after a break. A paragraph that keeps line
+// feeds would show that break twice.
+function singleBreaks(nodes: ElementContent[]) {
+  for (const [index, node] of nodes.entries()) {
+    const previous = nodes[index - 1]
+    if (node.type === 'element') singleBreaks(node.children)
+    else if (node.type === 'text' && previous?.type === 'element' && previous.tagName === 'br') {
+      node.value = node.value.replace(/^\n/, '')
+    }
+  }
+}
+
+function rehypeForumPost() {
+  return (tree: HtmlRoot) => {
+    const nodes = tree.children as ElementContent[]
+    singleBreaks(nodes)
+    tree.children = openLinks(nodes) as RootContent[]
+  }
+}
+
+// --- Diagrams --------------------------------------------------------------
+
+// Text that lets Mermaid 11.12.2 load an address, style a drawing, or run
+// code, judged on the whole fence before Mermaid sees it. A pattern refuses
+// the construct and not the address in it, so a relative, protocol-relative,
+// or data address is refused too. When a pattern also matches harmless text,
+// the fence shows as source, which is the safe answer.
+const refusedSyntax: RegExp[] = [
+  // CSS and string escapes, and Markdown labels.
+  /[\\`]/,
+  // Directives such as %%{init: …}%%, and YAML front matter.
+  /%%\s*\{/,
+  /^[^\S\n]*-{3,}[^\S\n]*$/m,
+  // Node and actor metadata: image and icon shapes.
+  /@\s*\{/,
+  // HTML and SVG tags. An arrowhead has no letter after `<`.
+  /<\s*[a-z/!?]/i,
+  // Text that Mermaid or the browser decodes to a tag: HTML entities,
+  // Mermaid's own #name; form, and the placeholders it uses for that form.
+  /&(?:#|lt|gt|amp|quot|[a-z][a-z0-9]*;)/i,
+  /#\w+;|#br#/i,
+  /ﬂ°|¶ß/,
+  // Math and image labels.
+  /\$\$/,
+  /!\s*\[/,
+  // CSS that loads or hides something.
+  /(?:url|src|image|image-set|cross-fade)\s*\(/i,
+  /@(?:import|font-face|charset|namespace)/i,
+  /\/\*|\*\//,
+  /theme(?:CSS|Variables)|font-?family/i,
+  // Style statements. One also counts after `end` on the same line.
+  /(?:^|[\n;{}]|\bend\b)[^\S\n]*style\s+\S/i,
+  /\bstyle\b[^\n]*:/i,
+  /\b(?:classDef|linkStyle)\b|\bupdate\w*style\b/i,
+  // Icon sources.
+  /::\s*icon\b|\$sprite|\bfa[a-z]?:/i,
+  // Click acts other than a plain link.
+  /(?:^|[\n;]|\bend\b)[^\S\n]*click\s+[^\s"]+\s+(?!(?:href\s+)?")/i,
+  /(?:^|[\n;]|\bend\b)[^\S\n]*(?:click\b[^\n]*\bcall\b|callback\s)/i,
+]
+
+// The same reading of `<<interface>>` in class and state diagrams as Mermaid.
+const annotation = /<<\s*\w+\s*>>/g
+
+function drawable(source: string) {
+  const text = source.replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(annotation, ' ')
+  if (refusedSyntax.some((pattern) => pattern.test(text))) return false
+  // Actor properties and details name icons, and details read the page.
+  if (/sequenceDiagram/i.test(text) && /\b(?:properties|details)\b[^\n]*:/i.test(text)) return false
+  // A class diagram turns a pair of `~` into `<` and `>`. Only a tag with an
+  // attribute can load something. A flowchart draws `~~~` as a hidden link.
+  return !(text.includes('~') && text.includes('=') && !/^\s*(?:flowchart|graph)\b/.test(text))
+}
+
+const xlink = 'http://www.w3.org/1999/xlink'
+const refusedElements = new Set([
+  'script',
+  'iframe',
+  'object',
+  'embed',
+  'link',
+  'meta',
+  'base',
+  'img',
+  'video',
+  'audio',
+])
+// Attributes that name something to load.
+const addressAttributes = new Set(['href', 'src', 'srcset', 'data', 'poster', 'background', 'action', 'formaction'])
+
+// CSS that still names something to load once its local references are gone.
+function loadsFromCss(css: string) {
+  return /url\s*\(|image-set|@import|@font-face/i.test(css.replace(/url\(\s*(['"]?)#[^)'"]*\1\s*\)/gi, ''))
+}
+
+// Checks a finished drawing as detached XML, which loads nothing. A link
+// keeps its address only when a link in the post could have it too. Any other
+// address that is not a place inside the drawing means the source check
+// missed something, so the fence shows as source. A C4 person is a small
+// picture that Mermaid ships inside its own code.
+function cleanDrawing(svg: string) {
+  // Mermaid writes xlink:href without its namespace and &nbsp; without an
+  // entity, which HTML accepts and XML does not.
+  const xml = svg.replace(/^<svg(?![^>]*xmlns:xlink)/, `<svg xmlns:xlink="${xlink}"`).replace(/&nbsp;/g, '&#160;')
+  const drawing = new DOMParser().parseFromString(xml, 'image/svg+xml')
+  const refuse = (reason: string): never => {
+    throw new Error(`Refused a diagram in a Forum post: ${reason}`)
+  }
+  if (drawing.getElementsByTagName('parsererror').length > 0 || drawing.documentElement.localName !== 'svg') {
+    refuse('it is not one SVG drawing')
+  }
+  for (const element of [drawing.documentElement, ...drawing.querySelectorAll('*')]) {
+    const name = element.localName.toLowerCase()
+    if (refusedElements.has(name)) refuse(name)
+    if (name === 'style' && loadsFromCss(element.textContent ?? '')) refuse('a style loads an address')
+    const links: Attr[] = []
+    for (const attribute of [...element.attributes]) {
+      const key = attribute.localName.toLowerCase()
+      if (key.startsWith('on')) refuse(key)
+      if (loadsFromCss(attribute.value)) refuse(key)
+      if (!addressAttributes.has(key)) continue
+      if (name === 'a' && key === 'href') links.push(attribute)
+      else if (name === 'image' && /^data:image\/png;base64,[A-Za-z0-9+/=\s]+$/.test(attribute.value)) continue
+      else if (!attribute.value.startsWith('#')) refuse(key)
+    }
+    if (links.length === 0) continue
+    // A browser follows href before xlink:href, so only that one counts.
+    const address = defaultUrlTransform((links.find((link) => !link.namespaceURI) ?? links[0]).value)
+    for (const link of links) element.removeAttributeNode(link)
+    if (address) element.setAttribute('href', address)
+  }
+  // Mermaid shrinks a wide drawing to its box, whatever its size. Below two
+  // thirds of its own width the words are hard to read, so the box scrolls.
+  const root = drawing.documentElement
+  const width = Number(
+    root
+      .getAttribute('viewBox')
+      ?.trim()
+      .split(/[\s,]+/)[2],
+  )
+  if (width > 0)
+    root.setAttribute('style', `${root.getAttribute('style') ?? ''}; min-width: ${Math.round(width * 0.66)}px;`)
+  return new XMLSerializer().serializeToString(drawing.documentElement)
+}
+
+const forumMermaidPolicy: MermaidPolicy = { allows: drawable, clean: cleanDrawing }
+
+// --- The post --------------------------------------------------------------
+
+const components: Components = {
+  p: ({ children }) => <p className="whitespace-pre-line">{children}</p>,
+  // A wide table scrolls in its own box. Its cells break no word, so the box
+  // gets a scroll bar instead of columns one letter wide.
+  table: ({ children }) => (
+    <div className="max-w-full overflow-x-auto">
+      <table className="[overflow-wrap:break-word]">{children}</table>
+    </div>
+  ),
+}
+
+// The parser runs out of stack on a post that nests thousands of levels. Such
+// a post shows as its raw text, so it never takes the thread and its
+// moderation controls off the page.
+class RawOnFailure extends Component<{ body: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children
+    return <p className="whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{this.props.body}</p>
+  }
+}
+
+export function PostMarkdown({ body, mentions }: { body: string; mentions: BodyMention[] }) {
+  return (
+    <RawOnFailure key={body} body={body}>
+      <MarkdownProse
+        className="markdown-demoted min-w-0 max-w-full leading-6 [overflow-wrap:anywhere]"
+        components={components}
+        remarkPlugins={[[remarkForumPost, { body, mentions }]]}
+        rehypePlugins={[rehypeForumPost]}
+        mermaidPolicy={forumMermaidPolicy}
+      >
+        {body}
+      </MarkdownProse>
+    </RawOnFailure>
+  )
+}

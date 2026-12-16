@@ -649,39 +649,38 @@ export function titleProblem(title: string) {
 
 // A mention is `@` and the longest run of A-Z, a-z, 0-9, `_`, and `-`, where
 // the `@` starts the text or follows whitespace or `(` (component-forum
-// invariant 10).
-const mentionPattern = /(^|[\s(])@([A-Za-z0-9_-]+)/g
+// invariant 10). Whitespace is Unicode White_Space, as the server reads it
+// (internal/forum/mentions.go); JavaScript's \s differs from it.
+const mentionPattern = /(^|[\p{White_Space}(])@([A-Za-z0-9_-]+)/gu
 
-type BodyPart =
-  | { kind: 'text'; text: string }
-  | { kind: 'person'; token: string; name: string }
-  | { kind: 'agent'; token: string }
+// One place in a returned body where a resolved mention stands. `start` is
+// the UTF-16 offset of the `@` and `end` the offset after the token.
+export type BodyMention = { start: number; end: number; token: string } & (
+  | { kind: 'person'; name: string }
+  | { kind: 'agent' }
+)
 
-// Splits a returned body into text and the mentions the server resolved.
+// Finds the mentions the server resolved, in the raw body as it was returned.
 // A person is shown by the display name the server returned for that user
 // ID; an agent by its handle. Any other token stays plain text. Only the
 // server resolves mentions; this never adds one.
-export function bodyParts(
+export function bodyMentions(
   body: string,
   mentionedUsers: { user_id: string; display_name: string }[],
   handles: string[],
 ) {
   const people = new Map(mentionedUsers.map((user) => [user.user_id, user.display_name]))
   const agents = new Set(handles)
-  const parts: BodyPart[] = []
-  let last = 0
+  const mentions: BodyMention[] = []
   for (const match of body.matchAll(mentionPattern)) {
     const token = match[2]
-    const start = (match.index ?? 0) + match[1].length
-    const person = people.get(token)
-    const kind = person !== undefined ? 'person' : agents.has(token) ? 'agent' : undefined
-    if (!kind) continue
-    if (start > last) parts.push({ kind: 'text', text: body.slice(last, start) })
-    parts.push(kind === 'person' ? { kind, token, name: person || token } : { kind, token })
-    last = start + 1 + token.length
+    const start = match.index + match[1].length
+    const end = start + 1 + token.length
+    const name = people.get(token)
+    if (name !== undefined) mentions.push({ kind: 'person', start, end, token, name: name || token })
+    else if (agents.has(token)) mentions.push({ kind: 'agent', start, end, token })
   }
-  if (last < body.length) parts.push({ kind: 'text', text: body.slice(last) })
-  return parts
+  return mentions
 }
 
 // The mention token the caret is in, if any: its start (the `@`) and the
@@ -731,6 +730,30 @@ export function insertMention(text: string, token: { start: number; end: number 
   const inserted = `@${value} `
   const next = text.slice(0, token.start) + inserted + text.slice(token.end).replace(/^ /, '')
   return { text: next, caret: token.start + inserted.length }
+}
+
+// --- Links -----------------------------------------------------------------
+
+// The stored links of one thread that name the same target. `relations` holds
+// each relation other than `related` once, in the order of the links.
+export type ForumLinkGroup = { key: string; links: [ForumLink, ...ForumLink[]]; relations: string[] }
+
+// Groups links by kind and reference. A group stands where its first link
+// stood. Two links of different kinds never share a group, whatever their
+// references hold, because the key is the JSON of the pair.
+export function linkGroups(links: ForumLink[]) {
+  const groups = new Map<string, ForumLinkGroup>()
+  for (const link of links) {
+    const key = JSON.stringify([link.target_kind, link.target_ref])
+    const group = groups.get(key)
+    if (!group) {
+      groups.set(key, { key, links: [link], relations: link.relation === 'related' ? [] : [link.relation] })
+      continue
+    }
+    group.links.push(link)
+    if (link.relation !== 'related' && !group.relations.includes(link.relation)) group.relations.push(link.relation)
+  }
+  return [...groups.values()]
 }
 
 // --- Comment tree ----------------------------------------------------------
