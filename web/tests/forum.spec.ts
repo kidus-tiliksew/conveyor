@@ -711,7 +711,8 @@ test.describe('the comment tree nests replies: incomplete pages', () => {
         return undefined
       }
       await page.goto('/w/demo/forum/t1')
-      await expect(tree.locator('#comment-p99')).toBeVisible()
+      // Let the first 100 comments render within the test deadline, including cold startup.
+      await tree.locator('#comment-p99').waitFor({ state: 'visible' })
       // Finish the opening read mark and its refetch before testing paging.
       await expect.poll(() => markSeen).toBe(true)
       markReleased = true
