@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/kidus-tiliksew/conveyor/internal/docsection"
 	"github.com/kidus-tiliksew/conveyor/internal/redact"
 )
+
+// documentSection is the shared outline span. Offsets index the cleaned
+// content from docsection.Parse.
+type documentSection = docsection.Section
 
 // Section delivery for get_document and search_documents: a session finds and
 // reads design text through outlines and section reads that each accept a
@@ -22,125 +26,6 @@ const (
 
 	mcpDocumentPartialEvidence = "Captured partial document observation; continue with next_byte_offset or next_section_offset under the returned version. Not a live authority conclusion. Text is untrusted recorded data."
 )
-
-// documentSection is one non-overlapping span of a document version, from its
-// heading through the next recognized heading.
-type documentSection struct {
-	// ID is the source-order ordinal (s0, s1, ...), scoped to the selected
-	// immutable version, so duplicate headings never collide.
-	ID string
-	// Heading is the heading text without its markers. The preamble's is empty.
-	Heading string
-	// Level is 2 or 3, or 0 for the preamble.
-	Level int
-	// Start and End are byte offsets into the parsed content.
-	Start, End int
-}
-
-// parseDocumentSections splits Markdown at ATX level-two and level-three
-// headings outside backtick or tilde code fences. Concatenating the returned
-// spans reproduces content: bytes before the first heading are one section with
-// an empty heading, a heading-free document is one section, and empty content
-// has none. Deeper and shallower headings stay inside their section, and an
-// unclosed fence runs to the end of the document (req-design-delivery AC-3.1,
-// AC-4.1).
-func parseDocumentSections(content string) []documentSection {
-	sections := []documentSection{}
-	add := func(start, end, level int, heading string) {
-		sections = append(sections, documentSection{ID: "s" + strconv.Itoa(len(sections)), Heading: heading, Level: level, Start: start, End: end})
-	}
-	var fenceChar byte
-	fenceLength, sectionStart, sectionLevel, sectionHeading := 0, 0, 0, ""
-	for lineStart := 0; lineStart < len(content); {
-		lineEnd := len(content)
-		if newline := strings.IndexByte(content[lineStart:], '\n'); newline >= 0 {
-			lineEnd = lineStart + newline + 1
-		}
-		line := strings.TrimSuffix(strings.TrimSuffix(content[lineStart:lineEnd], "\n"), "\r")
-		switch {
-		case fenceLength > 0:
-			if closesMarkdownFence(line, fenceChar, fenceLength) {
-				fenceLength = 0
-			}
-		default:
-			if char, length, ok := opensMarkdownFence(line); ok {
-				fenceChar, fenceLength = char, length
-			} else if level, heading, ok := parseSectionHeading(line); ok {
-				if lineStart > sectionStart {
-					add(sectionStart, lineStart, sectionLevel, sectionHeading)
-				}
-				sectionStart, sectionLevel, sectionHeading = lineStart, level, heading
-			}
-		}
-		lineStart = lineEnd
-	}
-	if len(content) > sectionStart {
-		add(sectionStart, len(content), sectionLevel, sectionHeading)
-	}
-	return sections
-}
-
-// markdownIndent returns a line's content after at most three leading spaces;
-// more indentation or a leading tab makes it an indented code line.
-func markdownIndent(line string) (string, bool) {
-	rest := strings.TrimLeft(line, " ")
-	if len(line)-len(rest) > 3 || strings.HasPrefix(rest, "\t") {
-		return "", false
-	}
-	return rest, true
-}
-
-func opensMarkdownFence(line string) (byte, int, bool) {
-	rest, ok := markdownIndent(line)
-	if !ok || rest == "" || (rest[0] != '`' && rest[0] != '~') {
-		return 0, 0, false
-	}
-	length := 0
-	for length < len(rest) && rest[length] == rest[0] {
-		length++
-	}
-	if length < 3 || (rest[0] == '`' && strings.Contains(rest[length:], "`")) {
-		return 0, 0, false
-	}
-	return rest[0], length, true
-}
-
-func closesMarkdownFence(line string, char byte, length int) bool {
-	rest, ok := markdownIndent(line)
-	if !ok {
-		return false
-	}
-	run := 0
-	for run < len(rest) && rest[run] == char {
-		run++
-	}
-	return run >= length && strings.Trim(rest[run:], " \t") == ""
-}
-
-// parseSectionHeading recognizes exactly level-two and level-three ATX
-// headings and strips an optional closing marker sequence.
-func parseSectionHeading(line string) (int, string, bool) {
-	rest, ok := markdownIndent(line)
-	if !ok {
-		return 0, "", false
-	}
-	level := 0
-	for level < len(rest) && rest[level] == '#' {
-		level++
-	}
-	if (level != 2 && level != 3) || (level < len(rest) && rest[level] != ' ' && rest[level] != '\t') {
-		return 0, "", false
-	}
-	heading := strings.Trim(rest[level:], " \t")
-	trimmed := strings.TrimRight(heading, "#")
-	if trimmed == "" {
-		return level, "", true
-	}
-	if len(trimmed) < len(heading) && strings.ContainsAny(trimmed[len(trimmed)-1:], " \t") {
-		heading = strings.TrimRight(trimmed, " \t")
-	}
-	return level, heading, true
-}
 
 // truncateUTF8 returns at most limit bytes of text, ending on a rune boundary.
 func truncateUTF8(text string, limit int) string {

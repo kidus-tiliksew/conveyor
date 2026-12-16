@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/docsection"
 )
 
 type VerificationAuthoritySnapshot struct {
@@ -111,7 +112,7 @@ func BindVerificationAuthority(c *VerificationCommand, a VerificationAuthoritySn
 // authenticated as the claim's own, so its detail never reaches an unknown,
 // foreign, or stale scope. Rules name field indices and authority values, never
 // caller text (component-verification-service "Correctable refusals").
-func verifyVerificationCitations(c VerificationCommand) error {
+func verifyVerificationCitations(c VerificationCommand, registered *VerificationCoverage) error {
 	if c.BoundAuthority == nil {
 		return ErrVerificationInvalid
 	}
@@ -129,7 +130,7 @@ func verifyVerificationCitations(c VerificationCommand) error {
 			if mapping.Source.DocumentID == "approved_plan" {
 				planCovered = true
 			}
-			if !verificationCitationResolves(VerificationCitation(mapping.Source), a, o, true) {
+			if !verificationCitationResolves(VerificationCitation(mapping.Source), a, o, true) && !registeredDesignSource(mapping.Source, registered, o) {
 				return verificationRefusal(ErrVerificationInvalid, VerificationCodeCitationUnresolved, fmt.Sprintf("coverage.sources[%d].source", i), verificationRemedyCitation, "the citation resolves to no approved-plan section, served requirement statement or acceptance criterion, or served design section.")
 			}
 		}
@@ -155,11 +156,30 @@ func verifyVerificationCitations(c VerificationCommand) error {
 	return nil
 }
 
+// Coverage cannot drop a source once an attempt starts. Keep exact design
+// references accepted before outline validation, only in their own context.
+func registeredDesignSource(source VerificationCoverageReference, registered *VerificationCoverage, o core.WorkOrder) bool {
+	if registered == nil || o.GovernanceSnapshot == nil {
+		return false
+	}
+	for _, design := range o.GovernanceSnapshot.Designs {
+		if design.ID == source.DocumentID && design.Version == source.Version {
+			for _, prior := range registered.Sources {
+				if prior.Source == source {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
+}
+
 // verificationCitationResolves applies the citation rule of
 // component-verification-service: the approved plan at its version with a
 // section ID its content holds, a statement or acceptance criterion of a
-// served requirement version, or (when designs are allowed) a section of a
-// served design version.
+// served requirement version, or (when designs are allowed) an outline
+// section id or exact heading of a served design version.
 func verificationCitationResolves(citation VerificationCitation, a VerificationAuthoritySnapshot, o core.WorkOrder, designs bool) bool {
 	if citation.DocumentID == "approved_plan" && a.Plan != nil && a.Plan.Version == citation.Version && citation.SectionID != "" && strings.Contains(a.Plan.Content, citation.SectionID) {
 		return true
@@ -181,9 +201,31 @@ func verificationCitationResolves(citation VerificationCitation, a VerificationA
 	}
 	if designs && o.GovernanceSnapshot != nil {
 		for _, d := range o.GovernanceSnapshot.Designs {
-			if d.ID == citation.DocumentID && d.Version == citation.Version && citation.SectionID != "" && strings.Contains(d.Content, citation.SectionID) {
+			if d.ID == citation.DocumentID && d.Version == citation.Version && designSectionResolves(d.Content, citation.SectionID) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// designSectionResolves reports whether sectionID is an outline id of content
+// or the exact non-empty heading of one of its sections. It parses the same
+// cleaned text the outline returns, so a copied section_id resolves and a
+// body phrase does not.
+func designSectionResolves(content, sectionID string) bool {
+	if sectionID == "" {
+		return false
+	}
+	_, sections := docsection.Parse(content)
+	for _, section := range sections {
+		if section.ID == sectionID {
+			return true
+		}
+	}
+	for _, section := range sections {
+		if section.Heading == sectionID {
+			return true
 		}
 	}
 	return false

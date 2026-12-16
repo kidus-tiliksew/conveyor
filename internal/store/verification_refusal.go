@@ -121,7 +121,7 @@ const (
 const (
 	verificationRemedyList               = "Send every required list, using [] for an empty list, and a non-blank text for every required text."
 	verificationRemedyCoverage           = "Rebuild coverage from get_verification_context: map every selected kit subject and registered obligation, cite every governing pin, and keep registered sources."
-	verificationRemedyCitation           = "Cite approved_plan at the approved version with a section ID its content holds (such as a done-criterion label), a statement or acceptance criterion ID of a served requirement version, or a section heading of a served design version."
+	verificationRemedyCitation           = "Cite approved_plan at its approved version with a section ID its content holds. Cite a statement ID or an acceptance criterion ID of the served requirement. For a design, copy section_id from the outline of the served version. A full heading of that version also resolves. Do not copy a truncated heading. Do not use a phrase from the body."
 	verificationRemedySubject            = "Copy the subject, including its digest, from get_verification_context."
 	verificationRemedyAttempt            = "Finish or report the latest attempt with report_verification_outcome before starting another attempt or sealing."
 	verificationRemedyOutcome            = VerificationOutcomeMapping
