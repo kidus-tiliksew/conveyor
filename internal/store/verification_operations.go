@@ -147,12 +147,6 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 			old := verificationDecode[VerificationOperation](row)
 			if old.SubjectKey == v.SubjectKey && old.StepID == v.StepID && old.Target == v.Target {
 				class := ErrVerificationState
-				if row.TaskID == c.Access.TaskID && !verificationOperationResolved(row.State) {
-					if old.InputDigest != v.InputDigest {
-						return operationInputsChanged(row.State)
-					}
-					return operationOutcomeUnresolved()
-				}
 				if old.InputDigest != v.InputDigest {
 					class = ErrVerificationConflict
 				}
@@ -226,7 +220,7 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 	return appendVerificationOperationObservation(c, row, v, obs, actor, now, redactor, out)
 }
 
-const unresolvedOperationRemedy = "Do not repeat the operation. Reconcile the outcome only under the original authority with a live grant and any required operator authorization. Otherwise ask an operator to investigate."
+const unresolvedOperationRemedy = "Do not repeat the operation. Reconcile the outcome only under the original authority with a live verify claim and any required operator authorization. Otherwise ask an operator to investigate."
 
 func operationOutcomeUnresolved() error {
 	return verificationRefusal(ErrVerificationState, VerificationCodeOperationOutcomeUnresolved, "key",

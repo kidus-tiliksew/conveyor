@@ -2643,10 +2643,41 @@ func runPrepareOperationClassification(t *testing.T, x Fixture) {
 		v.runID = v.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "inputs-second", Attempt: &store.VerificationAttempt{Subject: v.subject, SafeInputs: changed, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}}).ID
 		refusePrepare(t, &v, ordinaryPrepare(key, changedDigest), store.ErrVerificationConflict, store.VerificationCodeOperationInputsChanged, "input_digest")
 	})
+	for _, tc := range []struct {
+		name, code, field     string
+		pins, inputs, missing bool
+	}{
+		{"pins", store.VerificationCodeOperationAuthorityChanged, "context_id", true, false, false},
+		{"pins and inputs", store.VerificationCodeOperationAuthorityAndInputsChanged, "context_id", true, true, false},
+		{"missing binding and inputs", store.VerificationCodeOperationBindingMissing, "context_id", false, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := prepareFixture(t, x, "")
+			key := "authority-" + v.access.TaskID
+			first := v.apply(t, ordinaryPrepare(key, emptyDigest))
+			completeOrdinaryOperation(t, &v, first.ID)
+			var changes []HistoricalVerificationValue
+			if tc.pins {
+				changes = append(changes, HistoricalVerificationValue{Path: []string{"Original", "governing_pins"}, Value: json.RawMessage(`[{"kind":"requirement","document_id":"req-fixture","version":2}]`)})
+			}
+			if tc.missing {
+				changes = append(changes, HistoricalVerificationValue{Path: []string{"Original", "context_id"}, Value: json.RawMessage(`""`)})
+			}
+			x.SeedHistoricalVerification(t, v.ctx, HistoricalVerificationSeed{Table: "verification_operations", ID: first.ID, Set: changes})
+			inputs := map[string]json.RawMessage{}
+			digest := emptyDigest
+			if tc.inputs {
+				inputs["changed"] = json.RawMessage("true")
+				digest = verificationSHA([]byte(`{"changed":true}`))
+			}
+			v.runID = v.apply(t, store.VerificationCommand{Kind: store.VerificationStartAttempt, Key: "authority-second", Attempt: &store.VerificationAttempt{Subject: v.subject, SafeInputs: inputs, Environment: core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"}}}).ID
+			refusePrepare(t, &v, ordinaryPrepare(key, digest), store.ErrVerificationConflict, tc.code, tc.field)
+		})
+	}
 	t.Run("OutcomeUnresolvedOtherKey", func(t *testing.T) {
 		v := prepareFixture(t, x, "")
 		v.apply(t, ordinaryPrepare("unresolved-a-"+v.access.TaskID, emptyDigest))
-		refusePrepare(t, &v, ordinaryPrepare("unresolved-b-"+v.access.TaskID, emptyDigest), store.ErrVerificationState, store.VerificationCodeOperationOutcomeUnresolved, "key")
+		refusePrepare(t, &v, ordinaryPrepare("unresolved-b-"+v.access.TaskID, emptyDigest), store.ErrVerificationState, store.VerificationCodeOperationUnresolved, "step_id")
 	})
 	t.Run("ForeignScopeHidesPrepareCodes", func(t *testing.T) {
 		owner := prepareFixture(t, x, "")
@@ -2692,7 +2723,7 @@ func runPrepareOperationConcurrencyAndLostReply(t *testing.T, x Fixture) {
 			continue
 		}
 		var refusal *store.VerificationRefusal
-		if !errors.As(err, &refusal) || refusal.Code != store.VerificationCodeOperationOutcomeUnresolved || !errors.Is(err, store.ErrVerificationState) {
+		if !errors.As(err, &refusal) || refusal.Code != store.VerificationCodeOperationUnresolved || !errors.Is(err, store.ErrVerificationState) {
 			t.Fatalf("loser %d: %v", i, err)
 		}
 	}
