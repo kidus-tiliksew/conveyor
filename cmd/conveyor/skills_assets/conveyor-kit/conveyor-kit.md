@@ -96,12 +96,13 @@ Write one JSON object, with no duplicate or extra key, to the result path:
  "items": [{"kind": "package", "id": "./internal/core", "status": "pass", "summary": "ok"}]}
 ```
 
-- `skip_reason` is required: `null` with 1 to 200 items, or a nonblank string
-  of at most 1024 characters with `"items": []` when nothing applied.
+- `skip_reason` is required. Use `null` with 1 to 200 items. If nothing applied,
+  use `"items": []` and give a reason of 1 to 1024 UTF-8 bytes after trimming
+  leading and trailing whitespace.
 - Each item has exactly `kind` (lowercase, `[a-z][a-z0-9_]{0,31}`), `id` (1 to
-  256 characters, no control character, unique per kind), `status` (`pass`,
-  `fail`, `error` or `skipped`) and `summary` (a string of at most 512
-  characters, `""` allowed).
+  256 UTF-8 bytes, no control characters, unique per kind), `status` (`pass`,
+  `fail`, `error` or `skipped`) and `summary` (at most 512 UTF-8 bytes,
+  `""` allowed).
 - The result file must be a regular file of at most 256 KiB, and the recorded
   evidence envelope, after redaction and JSON escaping, must also fit
   256 KiB. A larger result blocks the attempt with `result_too_large`; it is

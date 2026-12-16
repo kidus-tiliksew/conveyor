@@ -894,9 +894,6 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		if receipt.Fallback == nil || receipt.Fallback.State != verification.FallbackSelected || receipt.Fallback.Digest != subject.Subject.ContractDigest {
 			return fmt.Errorf("fallback digest differs from server receipt")
 		}
-		if err := kitBaselineProbe(ctx, v.root, vc.BaselineSHA); err != nil {
-			return kitAdmissionActions(err, e)
-		}
 	}
 	if subject.Subject.Kind == "kit" {
 		receipt, err := validateLocalKits(ctx, v.root, "verify", pins)
@@ -944,13 +941,13 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	// Checkout content cannot supply local authority: kit_permissions from a
 	// configuration source that is not operator-selected, or that resolves
 	// inside a checkout input, are refused before any action is resolved.
-	// The fallback declares no permission, so it needs no kit_permissions
-	// record and starts with empty local and effective actions.
+	// The fallback resolves no local actions, but the source check still
+	// applies to every subject.
+	if err := kitPermissionsSourceRefusal(v.config, v.configPath, v.configSource, v.configRefusal); err != nil {
+		return kitAdmissionActions(&kitAdmissionError{err}, e)
+	}
 	local := []verification.VerificationPermission{}
 	if !fallback {
-		if err := kitPermissionsSourceRefusal(v.config, v.configPath, v.configSource, v.configRefusal); err != nil {
-			return kitAdmissionActions(&kitAdmissionError{err}, e)
-		}
 		var err error
 		local, err = v.config.KitActions(v.rpc.client.base, v.rpc.client.workspace, v.task.Repo)
 		if err != nil {
@@ -1008,6 +1005,14 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 				return err
 			}
 			return fmt.Errorf("attempt %s already exists (%s); retained evidence retried without relaunch; reconcile or supply an authorized --retry-key", a.ID, a.State)
+		}
+	}
+	// The baseline probe guards a new launch only: retained evidence recovery
+	// runs before it, so a checkout at the same head that lacks the old delta
+	// base still uploads its spooled evidence without launching a child.
+	if fallback {
+		if err := kitBaselineProbe(ctx, v.root, vc.BaselineSHA); err != nil {
+			return kitAdmissionActions(err, e)
 		}
 	}
 	// Toolchain preflight runs before start_verification_attempt and operation
@@ -1074,8 +1079,8 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 // before the fallback starts, without fetching: the runner never asks a
 // promisor remote (component-verification-runner invariant 31). A missing
 // commit is an admission refusal, so no attempt starts and the other subjects
-// still run. Git before 2.44 has no lazy-fetch switch, so a partial clone is
-// then refused rather than probed.
+// still run. A Git without the lazy-fetch switch refuses a partial clone or a
+// promisor remote rather than probing.
 func kitBaselineProbe(ctx context.Context, root, sha string) error {
 	git := func(args ...string) ([]byte, error) {
 		command := exec.CommandContext(ctx, "git", args...)
@@ -1086,8 +1091,17 @@ func kitBaselineProbe(ctx context.Context, root, sha string) error {
 	probe := []string{"cat-file", "-e", sha + "^{commit}"}
 	if _, err := git("--no-lazy-fetch", "version"); err == nil {
 		probe = append([]string{"--no-lazy-fetch"}, probe...)
-	} else if partial, _ := git("config", "--get", "extensions.partialClone"); strings.TrimSpace(string(partial)) != "" {
-		return kitAdmission("baseline commit %s cannot be checked without a lazy fetch in this partial clone; install Git 2.44 or later, or run git fetch origin %s in a full clone, then rerun", sha, sha)
+	} else {
+		partial, _ := git("config", "--get", "extensions.partialClone")
+		promisor, err := git("config", "--bool", "--get-regexp", `^remote\..*\.promisor$`)
+		// Git exits 1 when no key matches. Refuse if it cannot read the settings.
+		var exit *exec.ExitError
+		if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+			return kitAdmission("cannot check promisor remotes; check Git configuration or use Git with --no-lazy-fetch support")
+		}
+		if strings.TrimSpace(string(partial)) != "" || strings.Contains(string(promisor), " true\n") {
+			return kitAdmission("baseline commit %s cannot be checked without a lazy fetch in this partial or promisor repository; use Git with --no-lazy-fetch support, or run git fetch origin %s in a full clone, then rerun", sha, sha)
+		}
 	}
 	if _, err := git(probe...); err != nil {
 		return kitAdmission("baseline commit %s is not in this checkout; run git fetch origin %s, then rerun", sha, sha)

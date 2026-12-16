@@ -25,6 +25,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// kitExecutionEnvironmentChangeExplanation is the blocked outcome reported
+// when the recorded execution environment changed, on launch and replay alike.
+const kitExecutionEnvironmentChangeExplanation = "source checkout, resolved tool or configured toolchain location changed during execution"
+
 // kitExerciseActions resolves the exercise's local actions. Refusals that an
 // operator resolves on this host (local bindings, credential handles and
 // values, service prerequisites) are pre-start admission refusals for the
@@ -630,7 +634,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 			}
 		}
 	}
-	if err = spool.Flush(ctx, v.fallbackAwareUpload(&fallbackResult)); err != nil {
+	if err = spool.Flush(ctx, v.fallbackAwareUploadAt(dir, &fallbackResult)); err != nil {
 		return fmt.Errorf("evidence retained in %s; upload unavailable: %w", spoolDir, err)
 	}
 	stopMonitoring()
@@ -665,7 +669,7 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	}
 	if sourceErr != nil || hashErr != nil || after != before || toolErr != nil {
 		state = "blocked"
-		explanation = "source checkout, resolved tool or configured toolchain location changed during execution"
+		explanation = kitExecutionEnvironmentChangeExplanation
 	}
 	// The existing rules and a nonzero exit keep precedence; only a run they
 	// left succeeded reads the fallback result (component-verification-runner
@@ -701,6 +705,9 @@ func (v *kitVerifier) launch(ctx context.Context, e verification.Exercise, cwd, 
 	}
 	if err = v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: vc.ID, RunID: runID, State: state, Explanation: explanation, ExitCode: &exit}, nil); err != nil {
 		return err
+	}
+	if fallback {
+		_ = clearFallbackResultTooLarge(dir)
 	}
 	_, _ = fmt.Fprintf(v.output, "%s: %s (attempt %s)\n", e.ID, state, runID)
 	if state != "succeeded" {
@@ -758,7 +765,7 @@ func (v *kitVerifier) reportPrelaunchBlocked(ctx context.Context, dir, runID, di
 
 // Only an explicit size refusal for this exact result is terminal. Other
 // upload failures must leave the spool pending for recovery.
-func (v *kitVerifier) fallbackAwareUpload(result *kitFallbackResult) func(context.Context, []byte) error {
+func (v *kitVerifier) fallbackAwareUploadAt(dir string, result *kitFallbackResult) func(context.Context, []byte) error {
 	if result.batch == nil {
 		return v.uploadEvidence
 	}
@@ -766,6 +773,9 @@ func (v *kitVerifier) fallbackAwareUpload(result *kitFallbackResult) func(contex
 		err := v.uploadEvidence(ctx, data)
 		var refusal *kitRPCRefusal
 		if errors.As(err, &refusal) && refusal.code == store.VerificationCodeEvidenceTooLarge && bytes.Equal(data, result.batch) {
+			if err := retainFallbackResultTooLarge(dir); err != nil {
+				return fmt.Errorf("retain fallback result refusal: %w", err)
+			}
 			*result = kitFallbackResult{failure: core.FallbackResultTooLarge}
 			return nil
 		}

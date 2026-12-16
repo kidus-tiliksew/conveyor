@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -136,33 +137,104 @@ func (v *kitVerifier) safeInputValues() map[string]json.RawMessage {
 	return v.safeInputs
 }
 
-func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt store.VerificationAttempt) error {
-	dir := filepath.Join(root, attempt.ID, "spool")
-	if _, err := os.Stat(dir); os.IsNotExist(err) {
-		return nil
-	} else if err != nil {
-		return err
-	}
-	var fallbackTooLarge bool
-	spool := verification.EvidenceSpool{Directory: dir, Limit: 8 << 20, Check: func(ctx context.Context) error { return v.liveFresh(ctx) }}
-	err := spool.Flush(ctx, func(ctx context.Context, b []byte) error {
-		var batch workorder.VerificationEvidenceRequest
-		if err := json.Unmarshal(b, &batch); err != nil {
-			return err
-		}
-		if batch.ContextID != attempt.ContextID || batch.RunID != attempt.ID {
-			return fmt.Errorf("spool ownership differs from attempt")
-		}
-		err := v.uploadEvidence(ctx, b)
-		var refusal *kitRPCRefusal
-		if errors.As(err, &refusal) && refusal.code == store.VerificationCodeEvidenceTooLarge && isRetainedFallbackResultBatch(attempt, batch) {
-			fallbackTooLarge = true
-			return nil
-		}
-		return err
-	})
+const kitFallbackRefusalFile = "fallback-result-too-large"
+
+// retainFallbackResultTooLarge durably records a terminal server refusal of
+// the fallback result outside the evidence spool. The result batch can then be
+// removed from the spool without losing the pending blocked outcome across an
+// interrupted context read or outcome call.
+func retainFallbackResultTooLarge(dir string) error {
+	path := filepath.Join(dir, kitFallbackRefusalFile)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
+	}
+	err = file.Sync()
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	return dirFile.Sync()
+}
+
+func fallbackResultTooLargePending(dir string) (bool, error) {
+	info, err := os.Lstat(filepath.Join(dir, kitFallbackRefusalFile))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("fallback refusal marker is not a regular file")
+	}
+	return true, nil
+}
+
+func clearFallbackResultTooLarge(dir string) error {
+	err := os.Remove(filepath.Join(dir, kitFallbackRefusalFile))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer dirFile.Close()
+	return dirFile.Sync()
+}
+
+func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt store.VerificationAttempt) error {
+	attemptDir := filepath.Join(root, attempt.ID)
+	spoolDir := filepath.Join(attemptDir, "spool")
+	var fallbackTooLarge bool
+	if attempt.Subject.Kind == "fallback" {
+		var err error
+		fallbackTooLarge, err = fallbackResultTooLargePending(attemptDir)
+		if err != nil {
+			return err
+		}
+	}
+	if _, statErr := os.Stat(spoolDir); os.IsNotExist(statErr) {
+		if !fallbackTooLarge {
+			return nil
+		}
+	} else if statErr != nil {
+		return statErr
+	} else {
+		spool := verification.EvidenceSpool{Directory: spoolDir, Limit: 8 << 20, Check: func(ctx context.Context) error { return v.liveFresh(ctx) }}
+		err := spool.Flush(ctx, func(ctx context.Context, b []byte) error {
+			var batch workorder.VerificationEvidenceRequest
+			if err := json.Unmarshal(b, &batch); err != nil {
+				return err
+			}
+			if batch.ContextID != attempt.ContextID || batch.RunID != attempt.ID {
+				return fmt.Errorf("spool ownership differs from attempt")
+			}
+			err := v.uploadEvidence(ctx, b)
+			var refusal *kitRPCRefusal
+			if errors.As(err, &refusal) && refusal.code == store.VerificationCodeEvidenceTooLarge && isRetainedFallbackResultBatch(attempt, batch) {
+				if err := retainFallbackResultTooLarge(attemptDir); err != nil {
+					return fmt.Errorf("retain fallback result refusal: %w", err)
+				}
+				fallbackTooLarge = true
+				return nil
+			}
+			return err
+		})
+		if err != nil {
+			return err
+		}
 	}
 	if !fallbackTooLarge {
 		return nil
@@ -171,19 +243,20 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 		return err
 	}
 	snapshot, _ := v.freshContext()
-	report := fallbackCompletedNormally(snapshot, attempt.ID)
+	report, explanation := fallbackRecoveryRefusalOutcome(snapshot, attempt.ID)
 	if report == nil {
 		return nil
 	}
 	if err := v.outcomeLive(); err != nil {
 		return fmt.Errorf("outcome not reported: %w", err)
 	}
-	if err := v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: attempt.ContextID, RunID: attempt.ID, State: "blocked", Explanation: core.FallbackResultTooLarge, ExitCode: report.ExitCode}, nil); err != nil {
+	if err := v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: attempt.ContextID, RunID: attempt.ID, State: "blocked", Explanation: explanation, ExitCode: report.ExitCode}, nil); err != nil {
 		return err
 	}
+	_ = clearFallbackResultTooLarge(attemptDir)
 	subjectName := core.VerificationOperationSubject(attempt.Subject)
 	_, _ = fmt.Fprintf(v.output, "%s: blocked (attempt %s)\n", subjectName, attempt.ID)
-	return fmt.Errorf("exercise %s: blocked %s", subjectName, core.FallbackResultTooLarge)
+	return fmt.Errorf("exercise %s: blocked %s", subjectName, explanation)
 }
 
 func isRetainedFallbackResultBatch(attempt store.VerificationAttempt, batch workorder.VerificationEvidenceRequest) bool {
@@ -206,8 +279,11 @@ func isRetainedFallbackResultBatch(attempt store.VerificationAttempt, batch work
 
 // The forced read includes any execution report just replayed, as well as
 // one accepted before the transport failure. Never override a terminal run
-// or let a result refusal outrank a process failure.
-func fallbackCompletedNormally(snapshot store.VerificationSnapshot, runID string) *core.ExecutionReportPayload {
+// or let a result refusal outrank a process failure or recorded environment
+// change.
+
+func fallbackRecoveryRefusalOutcome(snapshot store.VerificationSnapshot, runID string) (*core.ExecutionReportPayload, string) {
+	var normal *core.ExecutionReportPayload
 	for _, attempt := range snapshot.Attempts {
 		if attempt.ID != runID || attempt.State != "running" {
 			continue
@@ -218,13 +294,45 @@ func fallbackCompletedNormally(snapshot store.VerificationSnapshot, runID string
 				continue
 			}
 			var report core.ExecutionReportPayload
-			if json.Unmarshal(env.Payload, &report) == nil && report.ExitCode != nil && *report.ExitCode == 0 &&
+			if json.Unmarshal(env.Payload, &report) != nil || report.ExitCode == nil {
+				continue
+			}
+			if fallbackRecordedEnvironmentChanged(env.Environment, report) {
+				return &report, kitExecutionEnvironmentChangeExplanation
+			}
+			if normal == nil && *report.ExitCode == 0 &&
 				(report.Cancelled == nil || !*report.Cancelled) && (report.TimedOut == nil || !*report.TimedOut) {
-				return &report
+				copy := report
+				normal = &copy
 			}
 		}
 	}
-	return nil
+	if normal != nil {
+		return normal, core.FallbackResultTooLarge
+	}
+	return nil, ""
+}
+
+func fallbackRecordedEnvironmentChanged(environment core.VerificationEnvironment, report core.ExecutionReportPayload) bool {
+	attributes := environment.Attributes
+	if attributes["source_state"] == "changed" || attributes["toolchain_after"] == "changed" {
+		return true
+	}
+	after, recorded := attributes["tool_sha256_after"]
+	if !recorded {
+		return false
+	}
+	if after == "" || after == "unknown" {
+		return true
+	}
+	before := attributes["tool_sha256_before"]
+	if before == "" {
+		before = strings.TrimPrefix(report.ToolVersion, "sha256:")
+		if before == report.ToolVersion {
+			before = ""
+		}
+	}
+	return before != "" && after != before
 }
 
 func (v *kitVerifier) observe(ctx context.Context, e verification.Exercise, runID string) error {

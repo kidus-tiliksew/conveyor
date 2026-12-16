@@ -320,7 +320,7 @@ func testKitFallbackResultSize(t *testing.T, actor string) {
 		if r.failure != "" || envelope(r) != core.MaxVerificationEvidenceBytes+i {
 			t.Fatalf("before upload (+%d): %q", i, r.failure)
 		}
-		if err := f.v.fallbackAwareUpload(&r)(context.Background(), r.batch); err != nil {
+		if err := f.v.fallbackAwareUploadAt(t.TempDir(), &r)(context.Background(), r.batch); err != nil {
 			t.Fatal(err)
 		}
 		state, reason := kitFallbackOutcome(r)
@@ -379,6 +379,32 @@ func TestKitBaselineProbe(t *testing.T) {
 	if n := requests.Load(); n != 0 {
 		t.Fatalf("probe made %d remote requests", n)
 	}
+	t.Run("promisor remote without lazy-fetch switch", func(t *testing.T) {
+		promisor := t.TempDir()
+		git(promisor, "clone", "-q", "file://"+remote, ".")
+		git(promisor, "config", "remote.origin.promisor", "true")
+		git(promisor, "remote", "set-url", "origin", origin.URL)
+		if partial := git(promisor, "config", "--default", "", "--get", "extensions.partialClone"); partial != "" {
+			t.Fatalf("promisor fixture is a partial clone: %q", partial)
+		}
+		realGit, err := exec.LookPath("git")
+		if err != nil {
+			t.Fatal(err)
+		}
+		shimDir := t.TempDir()
+		shim := "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"--no-lazy-fetch\" ]; then\n    echo 'unknown option: --no-lazy-fetch' >&2\n    exit 129\n  fi\ndone\nexec '" + strings.ReplaceAll(realGit, "'", "'\\''") + "' \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(shim), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		requests.Store(0)
+		if err := kitBaselineProbe(t.Context(), promisor, unfetched); !errors.As(err, &admission) || !strings.Contains(err.Error(), "--no-lazy-fetch") || !strings.Contains(err.Error(), "git fetch origin "+unfetched) {
+			t.Fatalf("promisor-only clone missing baseline: %v", err)
+		}
+		if n := requests.Load(); n != 0 {
+			t.Fatalf("promisor probe made %d remote requests", n)
+		}
+	})
 
 	f := newKitFallbackRecoveryFixture(t)
 	root := f.v.root
