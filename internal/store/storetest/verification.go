@@ -289,6 +289,95 @@ func runVerification(t *testing.T, x Fixture) {
 			t.Fatalf("foreign workspace: %v", err)
 		}
 	})
+	t.Run("ReplayLostReplyReceivedAtWidth", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 16, 14, 16, 0, 0, time.UTC)
+		t1 := time.Date(2026, 12, 16, 14, 16, 0, 123456789, time.UTC)
+		makeAt := func(id, key, receivedAt, value string) core.VerificationEvidence {
+			e := v.envelope(id, key, value)
+			e.CapturedAt = t0.Format(time.RFC3339Nano)
+			e.ReceivedAt = receivedAt
+			e.Payload = core.JSONPayload(core.StateObservationPayload{Target: "fixture", Method: "read", CapturedAt: e.CapturedAt, Value: core.JSONPayload(value)})
+			return e
+		}
+		base := makeAt("boundary-item", "boundary-batch", t0.Format(time.RFC3339Nano), "")
+		pad := core.MaxVerificationEvidenceBytes - len(verificationBytes(base))
+		if pad <= 0 {
+			t.Fatalf("unexpected base size %d", len(verificationBytes(base)))
+		}
+		exact := makeAt("boundary-item", "boundary-batch", t0.Format(time.RFC3339Nano), strings.Repeat("x", pad))
+		if got := len(verificationBytes(exact)); got != core.MaxVerificationEvidenceBytes {
+			t.Fatalf("boundary item size = %d, want %d", got, core.MaxVerificationEvidenceBytes)
+		}
+		ctx0 := store.WithVerificationClockForTest(v.ctx, func() time.Time { return t0 })
+		cmd0 := v.command(store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: exact.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(exact)}})
+		first, err := x.Backend.ApplyVerification(ctx0, cmd0)
+		requireOK(t, err)
+		events, err := x.Backend.ListEvents(v.ctx, v.access.TaskID)
+		requireOK(t, err)
+
+		// Lost reply followed by an identical retry under a wider nanosecond
+		// server receive time (>262144 bytes after attribution) must return
+		// the first receipt and preserve the original received_at.
+		ctx1 := store.WithVerificationClockForTest(v.ctx, func() time.Time { return t1 })
+		again, err := x.Backend.ApplyVerification(ctx1, cmd0)
+		requireOK(t, err)
+		if !reflect.DeepEqual(first, again) {
+			t.Fatalf("lost-reply retry changed receipt: %+v vs %+v", again, first)
+		}
+
+		// Identical retry whose own received_at carries the wider timestamp
+		// (>262144 bytes) must also return the first receipt and receive time.
+		wider := makeAt("boundary-item", "boundary-batch", t1.Format(time.RFC3339Nano), strings.Repeat("x", pad))
+		if len(verificationBytes(wider)) <= core.MaxVerificationEvidenceBytes {
+			t.Fatalf("expected wider retry over %d bytes, got %d", core.MaxVerificationEvidenceBytes, len(verificationBytes(wider)))
+		}
+		cmdWider := v.command(store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: wider.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(wider)}})
+		againWider, err := x.Backend.ApplyVerification(ctx1, cmdWider)
+		requireOK(t, err)
+		if !reflect.DeepEqual(first, againWider) {
+			t.Fatalf("wider lost-reply retry changed receipt: %+v vs %+v", againWider, first)
+		}
+		after, err := x.Backend.ListEvents(v.ctx, v.access.TaskID)
+		requireOK(t, err)
+		if len(after) != len(events) {
+			t.Fatal("lost-reply replay duplicated audit event")
+		}
+		snap := v.snapshot(t)
+		var retained *store.VerificationEvidenceRecord
+		for i := range snap.Evidence {
+			if snap.Evidence[i].Envelope.ID == exact.ID {
+				r := snap.Evidence[i]
+				retained = &r
+				break
+			}
+		}
+		if retained == nil || retained.Envelope.ReceivedAt != t0.Format(time.RFC3339Nano) {
+			t.Fatalf("original received_at overwritten: %+v", retained)
+		}
+
+		// Changed content under the same submission key must still conflict.
+		changed := makeAt("boundary-item", "boundary-batch", t0.Format(time.RFC3339Nano), "y"+strings.Repeat("x", pad-1))
+		if _, err := x.Backend.ApplyVerification(ctx1, v.command(store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: changed.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(changed)}})); !errors.Is(err, store.ErrVerificationConflict) {
+			t.Fatalf("changed content at boundary: %v", err)
+		}
+		changedWider := makeAt("boundary-item", "boundary-batch", t1.Format(time.RFC3339Nano), "y"+strings.Repeat("x", pad-1))
+		if _, err := x.Backend.ApplyVerification(ctx1, v.command(store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: changedWider.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(changedWider)}})); !errors.Is(err, store.ErrVerificationConflict) {
+			t.Fatalf("changed content with wider received_at: %v", err)
+		}
+
+		// New writes that exceed 262144 bytes on wire or after server
+		// attribution remain refused with verification_evidence_too_large.
+		for name, newEnv := range map[string]core.VerificationEvidence{
+			"after attribution": makeAt("boundary-new-1", "boundary-new-1", t0.Format(time.RFC3339Nano), strings.Repeat("x", pad)),
+			"wire size":         makeAt("boundary-new-2", "boundary-new-2", t1.Format(time.RFC3339Nano), strings.Repeat("x", pad)),
+		} {
+			var refusal *store.VerificationRefusal
+			_, err := x.Backend.ApplyVerification(ctx1, v.command(store.VerificationCommand{Kind: store.VerificationWriteEvidence, Key: newEnv.SubmissionKey, Evidence: []json.RawMessage{verificationBytes(newEnv)}}))
+			if !errors.Is(err, store.ErrVerificationInvalid) || !errors.As(err, &refusal) || refusal.Code != store.VerificationCodeEvidenceTooLarge {
+				t.Fatalf("new oversized write (%s): %v", name, err)
+			}
+		}
+	})
 	t.Run("ChunkArtifactAtomicity", func(t *testing.T) {
 		data := []byte("sanitized fixture artifact")
 		chunk := store.VerificationUploadChunk{UploadID: "upload", Index: 0, Content: data[:10]}

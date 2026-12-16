@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -363,12 +366,41 @@ func TestKitBaselineProbe(t *testing.T) {
 	}
 	partial := t.TempDir()
 	git(partial, "clone", "-q", "--filter=blob:none", "file://"+remote, ".")
-	before := git(partial, "count-objects", "-v")
+	var requests atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer origin.Close()
+	git(partial, "remote", "set-url", "origin", origin.URL)
 	if err := kitBaselineProbe(t.Context(), partial, unfetched); !errors.As(err, &admission) {
 		t.Fatalf("partial clone missing baseline: %v", err)
 	}
-	if after := git(partial, "count-objects", "-v"); after != before {
-		t.Fatalf("probe fetched into the partial clone:\n%s\n%s", before, after)
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("probe made %d remote requests", n)
+	}
+
+	f := newKitFallbackRecoveryFixture(t)
+	root := f.v.root
+	f.snapshot.Contexts[0].BaselineSHA = unfetched
+	f.snapshot.Obligations = nil
+	dir := t.TempDir()
+	options := kitVerifyOptions{contextID: "context", configSource: "flag", configPath: filepath.Join(dir, "config.yaml"), coveragePath: filepath.Join(dir, "coverage.json"), attemptRoot: filepath.Join(dir, "attempts")}
+	if err := os.WriteFile(options.configPath, []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	coverage := store.VerificationCoverage{Sources: []store.VerificationCoverageSource{}, ObligationIDs: []string{}, Justification: "Only the fallback applies"}
+	if err := os.WriteFile(options.coveragePath, core.JSONPayload(coverage), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var progress atomic.Int32
+	f.onProgressArrival = func(context.Context) { progress.Add(1) }
+	err := verifyKits(t.Context(), f.v.rpc, root, "task", options, &f.output)
+	if progress.Load() != 1 || f.starts != 0 || f.uploads != 0 || f.outcome != "" {
+		t.Fatalf("progress=%d starts=%d uploads=%d outcome=%q err=%v", progress.Load(), f.starts, f.uploads, f.outcome, err)
+	}
+	if !errors.As(err, &admission) || !strings.Contains(f.output.String(), "git fetch origin "+unfetched) || !strings.Contains(f.output.String(), `outcome "operator_action_required"`) {
+		t.Fatalf("missing baseline checkpoint: %v\n%s", err, f.output.String())
 	}
 }
 

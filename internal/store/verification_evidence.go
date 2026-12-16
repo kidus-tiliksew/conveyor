@@ -70,6 +70,15 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 	if attempt.WorkOrderAttemptID != c.Access.WorkOrderAttemptID {
 		return ErrVerificationAccess
 	}
+	batchID := "submission:" + c.RunID + ":" + c.Key
+	if standalone {
+		batchID = "finalization:" + c.RunID + ":" + c.Artifacts[0].UploadID
+	}
+	var prior *verificationBatch
+	if old, ok := verificationFind(rows, "verification_evidence", batchID); ok {
+		value := verificationDecode[verificationBatch](old)
+		prior = &value
+	}
 	// Normalize submitted material without received_at so retry after a lost
 	// response returns the first server receipt and original receive time.
 	items := make([]core.VerificationEvidence, 0, len(c.Evidence))
@@ -79,7 +88,7 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 	authority.SubmittedBy = actor
 	for index, raw := range c.Evidence {
 		total += len(raw)
-		if len(raw) > core.MaxVerificationEvidenceBytes {
+		if prior == nil && len(raw) > core.MaxVerificationEvidenceBytes {
 			return verificationEvidenceSizeRefusal(index)
 		}
 		if total > 8<<20 {
@@ -106,8 +115,23 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 		if !verificationIdentifier(submitted.ID) || submitted.SubmissionKey != c.Key || ids[submitted.ID] {
 			return ErrVerificationInvalid
 		}
-		if _, err = core.DecodeVerificationEvidence(b, authority); err != nil {
-			if len(b) > core.MaxVerificationEvidenceBytes || errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
+		decodeInput := b
+		if prior != nil && len(b) > core.MaxVerificationEvidenceBytes {
+			// The service stamps each request anew. Validate a retry at its
+			// original width without dropping unknown fields before decoding.
+			row, ok := verificationFind(rows, "verification_evidence", submitted.ID)
+			if !ok || row.State != "evidence" || row.RunID != c.RunID || row.ContextID != c.ContextID {
+				return ErrVerificationConflict
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(b, &fields); err != nil || fields["received_at"] == nil {
+				return ErrVerificationInvalid
+			}
+			fields["received_at"] = verificationJSON(verificationDecode[VerificationEvidenceRecord](row).Envelope.ReceivedAt)
+			decodeInput = verificationJSON(fields)
+		}
+		if _, err = core.DecodeVerificationEvidence(decodeInput, authority); err != nil {
+			if len(decodeInput) > core.MaxVerificationEvidenceBytes || errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
 				return verificationEvidenceSizeRefusal(index)
 			}
 			return fmt.Errorf("%w: %v", ErrVerificationInvalid, err)
@@ -115,15 +139,6 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 		ids[submitted.ID] = true
 		submitted.ReceivedAt = ""
 		items = append(items, submitted)
-	}
-	batchID := "submission:" + c.RunID + ":" + c.Key
-	if standalone {
-		batchID = "finalization:" + c.RunID + ":" + c.Artifacts[0].UploadID
-	}
-	var prior *verificationBatch
-	if old, ok := verificationFind(rows, "verification_evidence", batchID); ok {
-		value := verificationDecode[verificationBatch](old)
-		prior = &value
 	}
 	out.Receipt = VerificationReceipt{ID: verificationID(), EvidenceIDs: []string{}, ArtifactIDs: []string{}}
 	var uploads []verificationAcceptedUpload
@@ -284,14 +299,6 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 				}
 			}
 		}
-		e.ReceivedAt = now.UTC().Format(time.RFC3339Nano)
-		if err := e.Validate(authority); err != nil {
-			if errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
-				return verificationEvidenceSizeRefusal(i)
-			}
-			return fmt.Errorf("%w: %v", ErrVerificationInvalid, err)
-		}
-		e.ReceivedAt = ""
 		for _, id := range verificationPayloadReferences(e.Payload) {
 			links = append(links, VerificationEvidenceLink{e.ID, id})
 		}
@@ -310,6 +317,15 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 		*out = VerificationMutation{Receipt: prior.Receipt}
 		return nil
 	}
+	for i := range items {
+		items[i].ReceivedAt = now.UTC().Format(time.RFC3339Nano)
+		if err := items[i].Validate(authority); err != nil {
+			if errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
+				return verificationEvidenceSizeRefusal(i)
+			}
+			return fmt.Errorf("%w: %v", ErrVerificationInvalid, err)
+		}
+	}
 	if _, err := verificationWritableRun(c, rows); err != nil {
 		return err
 	}
@@ -318,7 +334,6 @@ func verificationEvidenceMutation(c VerificationCommand, rows []VerificationRow,
 		if _, exists := verificationFind(rows, "verification_evidence", items[i].ID); exists {
 			return ErrVerificationConflict
 		}
-		items[i].ReceivedAt = now.UTC().Format(time.RFC3339Nano)
 	}
 	// Validate all links as a graph before writing any item. Existing envelopes
 	// cannot acquire new outgoing links through a later batch.

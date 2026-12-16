@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -141,6 +142,9 @@ func runVerificationFallback(t *testing.T, x Fixture) {
 		if row := fallbackSelectionRow(t, x, &v); row["kind"] != "fallback" || row["fallback_not_frozen"] != store.VerificationFallbackNoBaseline {
 			t.Fatalf("no-baseline selections page row = %v", row)
 		}
+		if ctxRow := fallbackContextRow(t, x, &v); ctxRow["disposition"] != "no_selected_kits" {
+			t.Fatalf("no-baseline contexts page row = %v", ctxRow)
+		}
 	})
 
 	t.Run("SuccessRule", func(t *testing.T) {
@@ -184,9 +188,9 @@ func runVerificationFallback(t *testing.T, x Fixture) {
 		}
 	})
 
-	for _, tc := range []struct{ name, result, disposition string }{
-		{"Items", fallbackPassing, "fallback"},
-		{"Skip", fallbackSkip, "fallback_skipped"},
+	for _, tc := range []struct{ name, result, disposition, skipReason string }{
+		{"Items", fallbackPassing, "fallback", ""},
+		{"Skip", fallbackSkip, "fallback_skipped", "no Go file changed"},
 	} {
 		t.Run("Seal"+tc.name, func(t *testing.T) {
 			v := newFallbackFixture(t, x, fallbackFixtureBaseline, selectFallback(f, verification.FallbackSelected))
@@ -214,24 +218,9 @@ func runVerificationFallback(t *testing.T, x Fixture) {
 			if s.Receipt.Fallback == nil || s.Receipt.Fallback.State != verification.FallbackSelected || len(s.Subjects) != 1 || s.Subjects[0].Fallback == nil || s.Subjects[0].Fallback.Description != f.Description {
 				t.Fatalf("inspected selection = %+v", s)
 			}
-			found := false
-			for _, record := range snapshot.Evidence {
-				var p core.StateObservationPayload
-				if record.Envelope.Type == "state_observation" && json.Unmarshal(record.Envelope.Payload, &p) == nil && p.Method == core.FallbackResultMethod {
-					var got, want any
-					found = json.Unmarshal(p.Value, &got) == nil && json.Unmarshal([]byte(tc.result), &want) == nil && reflect.DeepEqual(got, want)
-				}
-			}
-			if !found {
-				t.Fatal("observation value not inspectable")
-			}
-			row := fallbackSelectionRow(t, x, &v)
-			if row["kind"] != "fallback" || row["eligibility"] != verification.FallbackSelected || row["digest"] != verification.FallbackDigest(f) || row["fallback_not_frozen"] != "" {
-				t.Fatalf("selections page row = %v", row)
-			}
-			if tc.name == "Items" {
-				fallbackReviewRunMissing(t, x, &v)
-			}
+			fallbackVerifyResult(t, snapshot.Evidence, tc.result, tc.skipReason)
+			evidenceID := fallbackVerifyPagedAndDetail(t, x, &v, f, tc.disposition, tc.result, tc.skipReason)
+			fallbackReviewFallback(t, x, &v, tc.disposition, tc.result, tc.skipReason, evidenceID)
 		})
 	}
 
@@ -255,16 +244,38 @@ func runVerificationFallback(t *testing.T, x Fixture) {
 		if d := v.snapshot(t).Contexts[0].Result.Disposition; d != "no_selected_kits" {
 			t.Fatalf("disposition = %q", d)
 		}
+		if ctxRow := fallbackContextRow(t, x, &v); ctxRow["disposition"] != "no_selected_kits" {
+			t.Fatalf("no-declaration contexts page row = %v", ctxRow)
+		}
 	})
+}
+
+func fallbackReader(t *testing.T, x Fixture, v *verificationFixture) (context.Context, store.VerificationAccess, store.VerificationReader) {
+	t.Helper()
+	operator, owner := bootstrapOwner(t, x)
+	operator = store.WithActor(operator, store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	return operator, store.VerificationAccess{TaskID: v.access.TaskID, UserID: owner.ID}, x.Backend.(store.VerificationReader)
+}
+
+func fallbackContextRow(t *testing.T, x Fixture, v *verificationFixture) map[string]string {
+	t.Helper()
+	operator, access, reader := fallbackReader(t, x, v)
+	page, err := reader.ReadVerificationPage(operator, access, store.VerificationPageRequest{Kind: "contexts", ContextID: v.contextID, Limit: store.VerificationPageLimit})
+	requireOK(t, err)
+	if len(page.Items) != 1 || page.Items[0].ID != v.contextID {
+		t.Fatalf("contexts page = %+v", page)
+	}
+	row := map[string]string{}
+	requireOK(t, json.Unmarshal(page.Items[0].Metadata, &row))
+	return row
 }
 
 // fallbackSelectionRow reads the operator's paged selections and returns the
 // metadata of the fallback row, which follows every kit row.
 func fallbackSelectionRow(t *testing.T, x Fixture, v *verificationFixture) map[string]string {
 	t.Helper()
-	operator, owner := bootstrapOwner(t, x)
-	operator = store.WithActor(operator, store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
-	page, err := x.Backend.(store.VerificationReader).ReadVerificationPage(operator, store.VerificationAccess{TaskID: v.access.TaskID, UserID: owner.ID}, store.VerificationPageRequest{Kind: "selections", ContextID: v.contextID, Limit: store.VerificationPageLimit})
+	operator, access, reader := fallbackReader(t, x, v)
+	page, err := reader.ReadVerificationPage(operator, access, store.VerificationPageRequest{Kind: "selections", ContextID: v.contextID, Limit: store.VerificationPageLimit})
 	requireOK(t, err)
 	if len(page.Items) == 0 {
 		t.Fatal("selections page is empty")
@@ -274,9 +285,90 @@ func fallbackSelectionRow(t *testing.T, x Fixture, v *verificationFixture) map[s
 	return row
 }
 
-// fallbackReviewRunMissing refuses review acceptance that omits the
-// fallback's latest attempt from run_ids and accepts the one that names it.
-func fallbackReviewRunMissing(t *testing.T, x Fixture, v *verificationFixture) {
+func fallbackVerifyResult(t *testing.T, records []store.VerificationEvidenceRecord, wantResult, wantSkipReason string) {
+	t.Helper()
+	for _, record := range records {
+		var p core.StateObservationPayload
+		if record.Envelope.Type == "state_observation" && json.Unmarshal(record.Envelope.Payload, &p) == nil && p.Method == core.FallbackResultMethod {
+			var got, want any
+			if json.Unmarshal(p.Value, &got) != nil || json.Unmarshal([]byte(wantResult), &want) != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("observation value = %s, want %s", p.Value, wantResult)
+			}
+			var decoded struct {
+				SkipReason *string `json:"skip_reason"`
+			}
+			requireOK(t, json.Unmarshal(p.Value, &decoded))
+			if wantSkipReason == "" && decoded.SkipReason != nil {
+				t.Fatalf("unexpected skip_reason = %q", *decoded.SkipReason)
+			}
+			if wantSkipReason != "" && (decoded.SkipReason == nil || *decoded.SkipReason != wantSkipReason) {
+				t.Fatalf("skip_reason = %v, want %q", decoded.SkipReason, wantSkipReason)
+			}
+			return
+		}
+	}
+	t.Fatal("observation value not inspectable")
+}
+
+// fallbackVerifyPagedAndDetail checks the bounded paged views (selections,
+// contexts, attempts, evidence) and explicit evidence detail for a sealed
+// fallback context across every backend (AC-11.6).
+func fallbackVerifyPagedAndDetail(t *testing.T, x Fixture, v *verificationFixture, f verification.Fallback, disposition, wantResult, wantSkipReason string) string {
+	t.Helper()
+	row := fallbackSelectionRow(t, x, v)
+	if row["kind"] != "fallback" || row["eligibility"] != verification.FallbackSelected || row["digest"] != verification.FallbackDigest(f) || row["fallback_not_frozen"] != "" {
+		t.Fatalf("selections page row = %v", row)
+	}
+	ctxRow := fallbackContextRow(t, x, v)
+	if ctxRow["disposition"] != disposition || ctxRow["outcome"] != "succeeded" {
+		t.Fatalf("contexts page row = %v, want disposition %q", ctxRow, disposition)
+	}
+	operator, access, reader := fallbackReader(t, x, v)
+	attempts, err := reader.ReadVerificationPage(operator, access, store.VerificationPageRequest{Kind: "attempts", ContextID: v.contextID, Limit: store.VerificationPageLimit})
+	requireOK(t, err)
+	if len(attempts.Items) != 1 || attempts.Items[0].ID != v.runID {
+		t.Fatalf("attempts page = %+v", attempts)
+	}
+	attRow := map[string]string{}
+	requireOK(t, json.Unmarshal(attempts.Items[0].Metadata, &attRow))
+	if attRow["kind"] != "fallback" || attRow["contract_digest"] != verification.FallbackDigest(f) || attRow["outcome"] != "succeeded" {
+		t.Fatalf("attempts page row = %v", attRow)
+	}
+	evidence, err := reader.ReadVerificationPage(operator, access, store.VerificationPageRequest{Kind: "evidence", ContextID: v.contextID, Limit: store.VerificationPageLimit})
+	requireOK(t, err)
+	if len(evidence.Items) != 2 {
+		t.Fatalf("evidence page = %+v", evidence)
+	}
+	encodedPage := string(verificationBytes(evidence))
+	if strings.Contains(encodedPage, "no Go file changed") || strings.Contains(encodedPage, "./internal/core") {
+		t.Fatalf("evidence page disclosed retained payload: %s", encodedPage)
+	}
+	obsID := ""
+	for _, item := range evidence.Items {
+		evRow := map[string]string{}
+		requireOK(t, json.Unmarshal(item.Metadata, &evRow))
+		if evRow["type"] == "state_observation" {
+			obsID = item.ID
+			break
+		}
+	}
+	if obsID == "" {
+		t.Fatalf("state_observation missing from evidence page: %+v", evidence)
+	}
+	detail, err := reader.ReadVerificationDetail(operator, access, v.contextID, obsID)
+	requireOK(t, err)
+	if detail.Envelope.Subject.Kind != "fallback" || detail.Envelope.Subject.ContractDigest != verification.FallbackDigest(f) {
+		t.Fatalf("evidence detail subject = %+v", detail.Envelope.Subject)
+	}
+	fallbackVerifyResult(t, []store.VerificationEvidenceRecord{detail}, wantResult, wantSkipReason)
+	return obsID
+}
+
+// fallbackReviewFallback verifies the claimed reviewer sees the fallback
+// attempt kind, context disposition, and observation (including skip_reason)
+// in ReadVerification, refuses review acceptance omitting the fallback's latest
+// attempt from run_ids, and accepts when it cites the attempt and evidence.
+func fallbackReviewFallback(t *testing.T, x Fixture, v *verificationFixture, disposition, wantResult, wantSkipReason, evidenceID string) {
 	t.Helper()
 	verify, err := x.Backend.GetWorkOrder(v.ctx, v.access.WorkOrderID)
 	requireOK(t, err)
@@ -286,6 +378,17 @@ func fallbackReviewRunMissing(t *testing.T, x Fixture, v *verificationFixture) {
 	order, err = ClaimWorkOrder(x.Context, x.Backend, order.ID, core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("reviewer"), SessionID: "fallback-reviewer", ClientToken: "fallback-review-token", Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: verify.ServedRequirementSnapshot})
 	requireOK(t, err)
 	ctx := store.WithActor(x.Context, store.Actor{ID: store.UserActorID("reviewer"), Role: core.ActorUser})
+	reviewAccess := store.VerificationAccess{TaskID: order.TaskID, WorkOrderID: order.ID, WorkOrderAttemptID: order.AttemptID, ClientToken: "fallback-review-token", Claim: core.WorkOrderClaimIdentity{WorkerID: order.WorkerID, ClaimantID: order.ClaimantID, SessionID: order.SessionID}}
+	reviewSnapshot, err := x.Backend.ReadVerification(ctx, reviewAccess, v.contextID)
+	requireOK(t, err)
+	if len(reviewSnapshot.Contexts) != 1 || reviewSnapshot.Contexts[0].Result == nil || reviewSnapshot.Contexts[0].Result.Disposition != disposition {
+		t.Fatalf("reviewer contexts = %+v, want disposition %q", reviewSnapshot.Contexts, disposition)
+	}
+	if len(reviewSnapshot.Attempts) != 1 || reviewSnapshot.Attempts[0].Subject.Kind != "fallback" || reviewSnapshot.Attempts[0].State != "succeeded" {
+		t.Fatalf("reviewer attempts = %+v", reviewSnapshot.Attempts)
+	}
+	fallbackVerifyResult(t, reviewSnapshot.Evidence, wantResult, wantSkipReason)
+
 	decision := core.ReviewDecision{TaskID: order.TaskID, JobID: order.JobID, ReviewWorkOrderID: order.ID, ClaimSession: "fallback-reviewer", ReviewRound: 1, ReviewSeat: 1, Verdict: "approve", ReasonCode: "verified", Summary: "Fallback context assessed", ReviewedCommitSHA: verify.HeadSHA, HeadSHA: verify.HeadSHA, ReviewScope: order.ReviewScope, BaselineSHA: order.BaselineSHA, MaxBounces: 3,
 		VerificationAssessment: &core.VerificationAssessment{ContextIDs: []string{v.contextID}, RunIDs: []string{}, EvidenceIDs: []string{}, Mappings: []core.VerificationAssessmentMapping{{DocumentID: "req-fixture", Version: 1, AcceptanceCriterionID: "AC-1.1", EvidenceIDs: []string{}, Assessment: "The fallback ran the changed packages' tests"}}}}
 	var refusal *store.VerificationRefusal
@@ -293,5 +396,7 @@ func fallbackReviewRunMissing(t *testing.T, x Fixture, v *verificationFixture) {
 		t.Fatalf("omitted fallback run: %v", err)
 	}
 	decision.VerificationAssessment.RunIDs = []string{v.runID}
+	decision.VerificationAssessment.EvidenceIDs = []string{evidenceID}
+	decision.VerificationAssessment.Mappings[0].EvidenceIDs = []string{evidenceID}
 	requireOK(t, taskops.New(x.Backend).AcceptReviewDecision(ctx, decision))
 }

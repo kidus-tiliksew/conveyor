@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
 	"github.com/kidus-tiliksew/conveyor/internal/workorder"
@@ -141,8 +143,9 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 	} else if err != nil {
 		return err
 	}
+	var fallbackTooLarge bool
 	spool := verification.EvidenceSpool{Directory: dir, Limit: 8 << 20, Check: func(ctx context.Context) error { return v.liveFresh(ctx) }}
-	return spool.Flush(ctx, func(ctx context.Context, b []byte) error {
+	err := spool.Flush(ctx, func(ctx context.Context, b []byte) error {
 		var batch workorder.VerificationEvidenceRequest
 		if err := json.Unmarshal(b, &batch); err != nil {
 			return err
@@ -150,8 +153,78 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 		if batch.ContextID != attempt.ContextID || batch.RunID != attempt.ID {
 			return fmt.Errorf("spool ownership differs from attempt")
 		}
-		return v.uploadEvidence(ctx, b)
+		err := v.uploadEvidence(ctx, b)
+		var refusal *kitRPCRefusal
+		if errors.As(err, &refusal) && refusal.code == store.VerificationCodeEvidenceTooLarge && isRetainedFallbackResultBatch(attempt, batch) {
+			fallbackTooLarge = true
+			return nil
+		}
+		return err
 	})
+	if err != nil {
+		return err
+	}
+	if !fallbackTooLarge {
+		return nil
+	}
+	if err := v.liveForced(ctx); err != nil {
+		return err
+	}
+	snapshot, _ := v.freshContext()
+	report := fallbackCompletedNormally(snapshot, attempt.ID)
+	if report == nil {
+		return nil
+	}
+	if err := v.outcomeLive(); err != nil {
+		return fmt.Errorf("outcome not reported: %w", err)
+	}
+	if err := v.rpc.call(ctx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: attempt.ContextID, RunID: attempt.ID, State: "blocked", Explanation: core.FallbackResultTooLarge, ExitCode: report.ExitCode}, nil); err != nil {
+		return err
+	}
+	subjectName := core.VerificationOperationSubject(attempt.Subject)
+	_, _ = fmt.Fprintf(v.output, "%s: blocked (attempt %s)\n", subjectName, attempt.ID)
+	return fmt.Errorf("exercise %s: blocked %s", subjectName, core.FallbackResultTooLarge)
+}
+
+func isRetainedFallbackResultBatch(attempt store.VerificationAttempt, batch workorder.VerificationEvidenceRequest) bool {
+	if attempt.Subject.Kind != "fallback" || batch.SubmissionKey != core.FallbackResultKey || len(batch.Evidence) != 1 {
+		return false
+	}
+	var env core.VerificationEvidence
+	if err := json.Unmarshal(batch.Evidence[0], &env); err != nil {
+		return false
+	}
+	if env.RunID != attempt.ID || env.ContextID != attempt.ContextID || env.SubmissionKey != core.FallbackResultKey || env.Type != "state_observation" || env.Subject != attempt.Subject {
+		return false
+	}
+	var obs core.StateObservationPayload
+	if err := json.Unmarshal(env.Payload, &obs); err != nil {
+		return false
+	}
+	return obs.Target == core.FallbackResultTarget && obs.Method == core.FallbackResultMethod
+}
+
+// The forced read includes any execution report just replayed, as well as
+// one accepted before the transport failure. Never override a terminal run
+// or let a result refusal outrank a process failure.
+func fallbackCompletedNormally(snapshot store.VerificationSnapshot, runID string) *core.ExecutionReportPayload {
+	for _, attempt := range snapshot.Attempts {
+		if attempt.ID != runID || attempt.State != "running" {
+			continue
+		}
+		for _, record := range snapshot.Evidence {
+			env := record.Envelope
+			if env.RunID != runID || env.Type != "execution_report" {
+				continue
+			}
+			var report core.ExecutionReportPayload
+			if json.Unmarshal(env.Payload, &report) == nil && report.ExitCode != nil && *report.ExitCode == 0 &&
+				(report.Cancelled == nil || !*report.Cancelled) && (report.TimedOut == nil || !*report.TimedOut) {
+				return &report
+			}
+		}
+	}
+	return nil
 }
 
 func (v *kitVerifier) observe(ctx context.Context, e verification.Exercise, runID string) error {
