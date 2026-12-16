@@ -638,7 +638,7 @@ func runFailFastDistinctModelRefusal(t *testing.T, x Fixture) {
 func runFailFastDeltaRetryKeepsPair(t *testing.T, x Fixture) {
 	const judged = "judged-head"
 	v := newVerificationFixtureBound(t, x, []core.VerificationRevision{{Repository: "conveyor", RemoteIdentity: "https://example.test/conveyor", SHA: strings.Repeat("d", 40)}},
-		func(task *core.Task) { task.SetupContract.LaterRoundReview = config.LaterRoundReviewDelta }, 1, store.ReviewScopeDelta, judged, true)
+		func(task *core.Task) { task.SetupContract.LaterRoundReview = config.LaterRoundReviewDelta }, 1, store.ReviewScopeDelta, judged, nil, true)
 	v.apply(t, store.VerificationCommand{Kind: store.VerificationSeal, Submission: &store.VerificationSubmission{Outcome: "succeeded", Coverage: verificationFixtureCoverage(v.snapshot(t))}})
 	verify, err := x.Backend.GetWorkOrder(v.ctx, v.access.WorkOrderID)
 	requireOK(t, err)

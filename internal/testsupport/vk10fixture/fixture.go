@@ -489,7 +489,8 @@ func (f *fixture) prepareRunner() (string, string, string) {
 		f.coverage.Justification = "No eligible kits; the sourced ordinary API check remains required."
 	}
 	for _, p := range vc.GoverningPins {
-		section := "VK-10"
+		// The fixture design has no level-two heading, so its outline id is s0.
+		section := "s0"
 		if p.Kind == "requirement" {
 			section = "AC-3.1"
 		}
@@ -1113,7 +1114,7 @@ func Run(t *testing.T, factory func(*testing.T) store.Backend) {
 	notApplicable := func(f *fixture) store.VerificationCoverage {
 		c := store.VerificationCoverage{ObligationIDs: []string{}, Justification: "No eligible kit and no executable ordinary check apply.", Sources: []store.VerificationCoverageSource{}}
 		for _, p := range f.snapshot.Contexts[0].GoverningPins {
-			section := "VK-10"
+			section := "s0"
 			if p.Kind == "requirement" {
 				section = "AC-3.1"
 			}

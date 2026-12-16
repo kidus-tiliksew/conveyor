@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/docsection"
 )
 
 type VerificationAuthoritySnapshot struct {
@@ -158,8 +159,8 @@ func verifyVerificationCitations(c VerificationCommand) error {
 // verificationCitationResolves applies the citation rule of
 // component-verification-service: the approved plan at its version with a
 // section ID its content holds, a statement or acceptance criterion of a
-// served requirement version, or (when designs are allowed) a section of a
-// served design version.
+// served requirement version, or (when designs are allowed) an outline
+// section id or exact heading of a served design version.
 func verificationCitationResolves(citation VerificationCitation, a VerificationAuthoritySnapshot, o core.WorkOrder, designs bool) bool {
 	if citation.DocumentID == "approved_plan" && a.Plan != nil && a.Plan.Version == citation.Version && citation.SectionID != "" && strings.Contains(a.Plan.Content, citation.SectionID) {
 		return true
@@ -181,9 +182,31 @@ func verificationCitationResolves(citation VerificationCitation, a VerificationA
 	}
 	if designs && o.GovernanceSnapshot != nil {
 		for _, d := range o.GovernanceSnapshot.Designs {
-			if d.ID == citation.DocumentID && d.Version == citation.Version && citation.SectionID != "" && strings.Contains(d.Content, citation.SectionID) {
+			if d.ID == citation.DocumentID && d.Version == citation.Version && designSectionResolves(d.Content, citation.SectionID) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+// designSectionResolves reports whether sectionID is an outline id of content
+// or the exact non-empty heading of one of its sections. It parses the same
+// cleaned text the outline returns, so a copied section_id resolves and a
+// body phrase does not.
+func designSectionResolves(content, sectionID string) bool {
+	if sectionID == "" {
+		return false
+	}
+	_, sections := docsection.Parse(content)
+	for _, section := range sections {
+		if section.ID == sectionID {
+			return true
+		}
+	}
+	for _, section := range sections {
+		if section.Heading == sectionID {
+			return true
 		}
 	}
 	return false
