@@ -307,6 +307,9 @@ func maybeAttachOperatorCheckout(ctx context.Context, c *client, taskID, assignm
 	if current == canonicalPrimary {
 		return assignment, fmt.Errorf("refusing to attach from the primary checkout %s; run `conveyor checkout --attach` from a linked non-primary worktree", primary)
 	}
+	if err := localgit.VerifyRepositoryIdentity(ctx, primary, repo, repoURL); err != nil {
+		return assignment, err
+	}
 	head, err := gitOutput(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
 		return assignment, fmt.Errorf("detached HEAD or unreadable branch")
@@ -315,8 +318,47 @@ func maybeAttachOperatorCheckout(ctx context.Context, c *client, taskID, assignm
 	if head == "" {
 		return assignment, fmt.Errorf("detached HEAD or unreadable branch")
 	}
-	if !gitRefExists(ctx, root, "refs/heads/"+head) {
+	if !gitRefExists(ctx, primary, "refs/heads/"+head) {
 		return assignment, fmt.Errorf("branch %s does not exist in this repository", head)
+	}
+	// Preflight primary operation state and linked worktree registration
+	// eligibility before posting attach so a checkout refusal never mutates
+	// Task.Branch (component-git-delivery invariants 8, 12, 16).
+	if operation, err := inProgressGitOperation(ctx, primary); err != nil {
+		return assignment, err
+	} else if operation != "" {
+		return assignment, fmt.Errorf("primary checkout is unsafe: Git operation %s is in progress", operation)
+	}
+	worktrees, err := listRegisteredWorktrees(ctx, primary)
+	if err != nil {
+		return assignment, err
+	}
+	var registered *registeredWorktree
+	for i := range worktrees {
+		entry := &worktrees[i]
+		if entry.Branch != "refs/heads/"+head {
+			continue
+		}
+		if registered != nil {
+			return assignment, fmt.Errorf("task branch %s is registered in multiple worktrees", head)
+		}
+		registered = entry
+	}
+	if registered == nil {
+		return assignment, fmt.Errorf("task branch %s is not registered in a linked worktree", head)
+	}
+	canonicalRegistered, err := canonicalWorktreePath(registered.Path)
+	if err != nil {
+		return assignment, err
+	}
+	if canonicalRegistered == canonicalPrimary {
+		return assignment, fmt.Errorf("task branch %s is checked out in the shared primary checkout %s", head, primary)
+	}
+	if canonicalRegistered != current {
+		return assignment, fmt.Errorf("task branch %s is registered in another worktree at %s", head, registered.Path)
+	}
+	if registered.Locked || registered.Prunable {
+		return assignment, fmt.Errorf("task branch %s is registered in an unavailable worktree at %s", head, registered.Path)
 	}
 	if head == assignment {
 		return assignment, nil

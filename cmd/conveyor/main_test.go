@@ -1708,6 +1708,51 @@ func TestCheckoutExplicitAttachFlagAndRefusals(t *testing.T) {
 		}
 	})
 
+	t.Run("mismatched primary origin", func(t *testing.T) {
+		mismatchFixture := newGitFixture(t)
+		localCfg := worktreeLocationTestConfig(t, "  mode: repository\n")
+		t.Setenv("CONVEYOR_CONFIG", localCfg)
+		otherOrigin := filepath.Join(mismatchFixture.tmp, "other-primary-attach.git")
+		mustGit(t, "", "init", "--bare", "--initial-branch=main", otherOrigin)
+		linked := filepath.Join(mismatchFixture.primary, "_worktrees", "crate-attach-mismatch")
+		mustGit(t, mismatchFixture.primary, "worktree", "add", "-b", "crate/attach-mismatch", linked, "origin/main")
+		mustGit(t, mismatchFixture.primary, "config", "extensions.worktreeConfig", "true")
+		mustGit(t, linked, "config", "--worktree", "remote.origin.url", mismatchFixture.origin)
+		mustGit(t, mismatchFixture.primary, "remote", "set-url", "origin", otherOrigin)
+		rts := newCheckoutTestServer(t, mismatchFixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		t.Chdir(linked)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "repository identity mismatch") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("mismatched primary origin attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+	})
+
+	t.Run("busy primary", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		primaryMergeHead := mustGitOutput(t, fixture.primary, "rev-parse", "--git-path", "MERGE_HEAD")
+		if !filepath.IsAbs(primaryMergeHead) {
+			primaryMergeHead = filepath.Join(fixture.primary, primaryMergeHead)
+		}
+		writeFile(t, primaryMergeHead, mustGitOutput(t, fixture.primary, "rev-parse", "HEAD")+"\n")
+		t.Cleanup(func() { _ = os.Remove(primaryMergeHead) })
+		t.Chdir(refusePath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "primary checkout is unsafe") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("busy primary attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+	})
+
+	t.Run("locked worktree", func(t *testing.T) {
+		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
+		mustGit(t, fixture.primary, "worktree", "lock", refusePath)
+		t.Cleanup(func() { mustGit(t, fixture.primary, "worktree", "unlock", refusePath) })
+		t.Chdir(refusePath)
+		got, err := runCheckoutCmd(t, "--attach", refuseID)
+		if err == nil || !strings.Contains(err.Error(), "unavailable worktree") || got != "" || rts.attachRequests != 0 || len(rts.events) != 0 || rts.task.Branch != refuseBranch {
+			t.Fatalf("locked worktree attach refusal: out=%q err=%v reqs=%d events=%d branch=%q", got, err, rts.attachRequests, len(rts.events), rts.task.Branch)
+		}
+	})
+
 	t.Run("server refusal", func(t *testing.T) {
 		rts := newCheckoutTestServer(t, fixture.origin, core.Task{ID: refuseID, Workspace: "demo", Repo: "conveyor", Branch: refuseBranch, BaseBranch: "main", State: core.TaskRunning})
 		rts.attachErr = func(w http.ResponseWriter, _ *http.Request) {
