@@ -85,7 +85,7 @@ func (s *Store) AttachTaskPlanCommand(ctx context.Context, lease taskops.TaskLea
 		if err != sql.ErrNoRows {
 			return err
 		}
-		task, err := getTaskRow(ctx, tx, request.TaskID)
+		task, err := lockedTaskRow(ctx, tx, request.TaskID)
 		if err != nil {
 			return notFound(err, "task %s", request.TaskID)
 		}
