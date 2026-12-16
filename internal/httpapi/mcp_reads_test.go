@@ -542,15 +542,27 @@ func TestMCPReadChronologicalTieBreakAndUnknownActor(t *testing.T) {
 // operation shows it in list_task_events as typed fields only; another event
 // kind carrying the same field shows nothing (component-verification-service).
 func TestMCPReadEventsProjectPassedOverOperations(t *testing.T) {
-	payload := []byte(`{"State":"registered","passed_over_operations":[{"operation_id":"op-1","owner_task_id":"task-a","owner_task_state":"closed","operation_state":"dispatching","secret":"leak"}]}`)
-	events := mcpReadEvents([]core.Event{{ID: 1, Kind: "verification.operation.prepare", Payload: payload}, {ID: 2, Kind: "task.note", Payload: payload}, {ID: 3, Kind: "verification.operation.observe", Payload: payload}}, "")
-	got := events[0].(map[string]any)["payload"].(map[string]json.RawMessage)["passed_over_operations"]
-	if string(got) != `[{"operation_id":"op-1","owner_task_id":"task-a","owner_task_state":"closed","operation_state":"dispatching"}]` {
-		t.Fatalf("projected passed_over_operations = %s", got)
+	s, ctx := newMCPReadFixture(t)
+	if err := s.Store.CreateTask(ctx, core.Task{ID: "audit", Workspace: "demo", State: core.TaskClosed}); err != nil {
+		t.Fatal(err)
 	}
-	for _, event := range events[1:] {
-		if _, ok := event.(map[string]any)["payload"].(map[string]json.RawMessage)["passed_over_operations"]; ok {
-			t.Fatal("a non-prepare event projected passed_over_operations")
+	payload := []byte(`{"State":"registered","passed_over_operations":[{"operation_id":"op-1","owner_task_id":"task-a","owner_task_state":"closed","operation_state":"dispatching","secret":"leak"}]}`)
+	for _, kind := range []string{"verification.operation.prepare", "verification.operation.observe", "task.note"} {
+		if err := s.Store.AppendEvent(ctx, core.Event{TaskID: "audit", Kind: kind, Payload: payload}); err != nil {
+			t.Fatal(err)
+		}
+		page := mustRead(t, s, "list_task_events", map[string]any{"workspace_id": "demo", "task_id": "audit", "event_kind": kind})
+		projected := readItem(t, page, 0)["payload"].(map[string]any)
+		got, ok := projected["passed_over_operations"]
+		if kind == "task.note" {
+			if ok {
+				t.Fatal("an unrelated event projected passed_over_operations")
+			}
+			continue
+		}
+		want := []any{map[string]any{"operation_id": "op-1", "owner_task_id": "task-a", "owner_task_state": "closed", "operation_state": "dispatching"}}
+		if !ok || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s projected passed_over_operations = %#v", kind, got)
 		}
 	}
 }

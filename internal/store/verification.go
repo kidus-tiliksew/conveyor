@@ -158,10 +158,8 @@ type VerificationOperationObservation struct {
 	ContextID          string `json:"ContextID,omitempty"`
 	WorkOrderAttemptID string `json:"WorkOrderAttemptID,omitempty"`
 	RunID              string `json:"RunID,omitempty"`
-	// PassedOverOperationIDs names, on a registration only, the unresolved
-	// operations of merged or closed tasks that this registration passed over
-	// (component-verification-service).
-	PassedOverOperationIDs []string `json:"PassedOverOperationIDs,omitempty"`
+	// PassedOverOperations records terminal owners passed over at registration.
+	PassedOverOperations []VerificationPassedOverOperation `json:"passed_over_operations,omitempty"`
 
 	State, Actor, Source, ProviderReference string
 	CapturedAt                              time.Time

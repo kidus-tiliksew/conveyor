@@ -88,7 +88,7 @@ func runTerminalOwnerOperations(t *testing.T, x Fixture) {
 				t.Fatalf("%s: event passed_over_operations = %+v, want %+v", tc.state, got, want)
 			}
 			op, state := boundContainerOperation(t, &v, receipt.ID)
-			if state != "registered" || !reflect.DeepEqual(op.History[0].PassedOverOperationIDs, []string{held.ID}) {
+			if state != "registered" || !reflect.DeepEqual(op.History[0].PassedOverOperations, want) {
 				t.Fatalf("%s: registration history = %+v", tc.state, op.History)
 			}
 		}
@@ -137,17 +137,21 @@ func runTerminalOwnerOperations(t *testing.T, x Fixture) {
 // passedOverInPrepareEvent returns the passed_over_operations of the task's
 // latest verification.operation.prepare event.
 func passedOverInPrepareEvent(t *testing.T, x Fixture, taskID string) []store.VerificationPassedOverOperation {
+	return passedOverInEvent(t, x, taskID, "verification.operation.prepare")
+}
+
+func passedOverInEvent(t *testing.T, x Fixture, taskID, kind string) []store.VerificationPassedOverOperation {
 	t.Helper()
 	events, err := x.Backend.ListEvents(x.Context, taskID)
 	requireOK(t, err)
 	var payload json.RawMessage
 	for _, e := range events {
-		if e.Kind == "verification.operation.prepare" {
+		if e.Kind == kind {
 			payload = e.Payload
 		}
 	}
 	if payload == nil {
-		t.Fatal("no verification.operation.prepare event")
+		t.Fatalf("no %s event", kind)
 	}
 	var body struct {
 		Passed []store.VerificationPassedOverOperation `json:"passed_over_operations"`

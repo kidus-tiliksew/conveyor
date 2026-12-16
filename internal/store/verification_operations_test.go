@@ -116,9 +116,7 @@ func (s ownerStateOperationScope) UnresolvedVerificationOperations(context.Conte
 // TestTerminalOwnerStates checks every owner state against the cross-task
 // guard (DEC-177). A merged or closed owner is passed over and recorded; a
 // live owner and an owner row that is missing still refuse. The conformance
-// suite covers a closed owner on every backend; a merged owner with an
-// unresolved operation cannot be built there because merge needs completed
-// verification first.
+// suite covers both terminal states on every backend.
 func TestTerminalOwnerStates(t *testing.T) {
 	old := VerificationOperation{SubjectKey: "ordinary:fixture", StepID: "step", Target: "api", InputDigest: "digest"}
 	row := verificationRow("verification_operations", "held", "owner", "context", "run", "old", "dispatching", old)

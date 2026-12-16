@@ -167,9 +167,7 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 		}
 		v.ID, v.CreatedAt = verificationID(), now
 		registered := VerificationOperationObservation{State: "registered", Actor: actor, Source: "operation.prepare", CapturedAt: now, ContextID: c.ContextID, RunID: c.RunID, WorkOrderAttemptID: c.Access.WorkOrderAttemptID}
-		for _, p := range out.PassedOverOperations {
-			registered.PassedOverOperationIDs = append(registered.PassedOverOperationIDs, p.OperationID)
-		}
+		registered.PassedOverOperations = out.PassedOverOperations
 		v.History = []VerificationOperationObservation{registered}
 		out.Rows = append(out.Rows, verificationRow("verification_operations", v.ID, c.Access.TaskID, c.ContextID, c.RunID, c.Key, "registered", v))
 		out.Redactions.Add(scopeStats)
@@ -299,6 +297,7 @@ func reconcileVerificationOperation(c VerificationCommand, rows []VerificationRo
 }
 
 func appendVerificationOperationObservation(c VerificationCommand, row VerificationRow, op VerificationOperation, obs VerificationOperationObservation, actor string, now time.Time, redactor *redact.Redactor, out *VerificationMutation) error {
+	obs.PassedOverOperations = nil
 	obs.Actor = actor
 	obs.ContextID, obs.WorkOrderAttemptID, obs.RunID = c.ContextID, c.Access.WorkOrderAttemptID, c.RunID
 	if obs.Source == "" || obs.CapturedAt.IsZero() || obs.CapturedAt.After(now.Add(time.Minute)) {

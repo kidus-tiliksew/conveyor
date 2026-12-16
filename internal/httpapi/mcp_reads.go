@@ -720,7 +720,7 @@ func mcpReadEvents(events []core.Event, kind string) []any {
 		// A verification operation write that passed over a merged or closed
 		// task's unresolved operation records which one, as typed identifiers
 		// and states only (component-verification-service).
-		if value, ok := source["passed_over_operations"]; ok && v.Kind == "verification.operation.prepare" {
+		if value, ok := source["passed_over_operations"]; ok && (v.Kind == "verification.operation.prepare" || v.Kind == "verification.operation.observe") {
 			var passed []store.VerificationPassedOverOperation
 			if json.Unmarshal(value, &passed) == nil && len(passed) > 0 {
 				if projected, err := json.Marshal(passed); err == nil {
