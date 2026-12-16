@@ -643,6 +643,7 @@ func reviewTaskCmd(action core.InterventionAction) *cobra.Command {
 
 func checkoutCmd() *cobra.Command {
 	var destination string
+	var attach bool
 	configPath := defaultLocalConfigPath()
 	cmd := &cobra.Command{
 		Use:   "checkout <task-id>",
@@ -677,13 +678,19 @@ func checkoutCmd() *cobra.Command {
 				return fmt.Errorf("assigned repository %q is missing from workspace configuration", task.Repo)
 			}
 			base, repo := task.BaseBranch, task.Repo
-			branch, err := maybeAttachOperatorCheckout(cmd.Context(), client, args[0], task.Branch, repo, repoURL)
-			if err != nil {
-				return err
+			// Plain checkout never attaches implicitly; only --attach remaps
+			// Task.Branch to the current linked non-primary worktree HEAD
+			// (req-task-branch-assignment AC-2.2; component-git-delivery).
+			branch := task.Branch
+			if attach {
+				branch, err = maybeAttachOperatorCheckout(cmd.Context(), client, args[0], task.Branch, repo, repoURL)
+				if err != nil {
+					return err
+				}
 			}
 			root, err := repositoryRoot(cmd.Context())
 			if err != nil {
-				return err
+				return fmt.Errorf("checkout must run from inside the target repository; change into its primary checkout: %w", err)
 			}
 			writerPath, err := worktreeWriterPath(cmd.Context(), root, branch, repo, repoURL)
 			if err != nil {
@@ -698,10 +705,11 @@ func checkoutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			fmt.Println(path)
+			fmt.Fprintln(cmd.OutOrStdout(), path)
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&attach, "attach", false, "attach the current linked non-primary worktree branch to the task before checkout")
 	cmd.Flags().StringVar(&destination, "path", "", "destination path (default: <worktree location container>/<repo>-task-<id>)")
 	cmd.Flags().StringVar(&configPath, "config", configPath, "local configuration file")
 	return cmd
