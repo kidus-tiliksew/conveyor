@@ -164,7 +164,7 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 		return "", fmt.Errorf("refusing to use the primary checkout %s as the task worktree", primary)
 	}
 	baseRef := "refs/remotes/origin/" + base
-	if _, err := gitOutput(ctx, primary, "fetch", "origin", "refs/heads/"+base+":"+baseRef); err != nil {
+	if _, err := gitOutput(ctx, primary, "fetch", "--no-tags", "origin", "refs/heads/"+base+":"+baseRef); err != nil {
 		return "", fmt.Errorf("fetch assigned base %s: %w", base, err)
 	}
 	if !gitRefExists(ctx, primary, baseRef) {
@@ -179,7 +179,7 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 	}
 	remoteExists := strings.TrimSpace(remoteListing) != ""
 	if remoteExists {
-		if _, err := gitOutput(ctx, primary, "fetch", "origin", localRef+":"+remoteRef); err != nil {
+		if _, err := gitOutput(ctx, primary, "fetch", "--no-tags", "origin", localRef+":"+remoteRef); err != nil {
 			return "", fmt.Errorf("fetch assigned task branch %s: %w", branch, err)
 		}
 	}
@@ -262,11 +262,15 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 }
 
 func worktreeBranch(ctx context.Context, path string) (string, error) {
-	branch, err := gitOutput(ctx, path, "symbolic-ref", "--quiet", "--short", "HEAD")
+	ref, err := gitOutput(ctx, path, "symbolic-ref", "--quiet", "HEAD")
 	if err != nil {
 		return "", fmt.Errorf("detached HEAD or unreadable branch")
 	}
-	return strings.TrimSpace(branch), nil
+	branch, ok := strings.CutPrefix(strings.TrimSpace(ref), "refs/heads/")
+	if !ok || branch == "" {
+		return "", fmt.Errorf("detached HEAD or unreadable branch")
+	}
+	return branch, nil
 }
 
 // maybeAttachOperatorCheckout remaps Task.Branch to the current non-primary
@@ -325,13 +329,9 @@ func attachOperatorCheckoutWithLock(ctx context.Context, c *client, taskID, assi
 			return assignment, destination, nil, err
 		}
 	}
-	head, err := gitOutput(ctx, root, "symbolic-ref", "--quiet", "--short", "HEAD")
+	head, err := worktreeBranch(ctx, root)
 	if err != nil {
-		return assignment, destination, nil, fmt.Errorf("detached HEAD or unreadable branch")
-	}
-	head = strings.TrimSpace(head)
-	if head == "" {
-		return assignment, destination, nil, fmt.Errorf("detached HEAD or unreadable branch")
+		return assignment, destination, nil, err
 	}
 	if !gitRefExists(ctx, primary, "refs/heads/"+head) {
 		return assignment, destination, nil, fmt.Errorf("branch %s does not exist in this repository", head)
@@ -441,7 +441,7 @@ func resolveExplicitDestination(destination string) (string, error) {
 func checkBranchHistoryForAttach(ctx context.Context, primary, base, branch string) error {
 	if strings.TrimSpace(base) != "" {
 		baseRef := "refs/remotes/origin/" + base
-		if _, err := gitOutput(ctx, primary, "fetch", "origin", "refs/heads/"+base+":"+baseRef); err != nil {
+		if _, err := gitOutput(ctx, primary, "fetch", "--no-tags", "origin", "refs/heads/"+base+":"+baseRef); err != nil {
 			return fmt.Errorf("fetch assigned base %s: %w", base, err)
 		}
 		if !gitRefExists(ctx, primary, baseRef) {
@@ -457,7 +457,7 @@ func checkBranchHistoryForAttach(ctx context.Context, primary, base, branch stri
 	if strings.TrimSpace(remoteListing) == "" {
 		return nil
 	}
-	if _, err := gitOutput(ctx, primary, "fetch", "origin", localRef+":"+remoteRef); err != nil {
+	if _, err := gitOutput(ctx, primary, "fetch", "--no-tags", "origin", localRef+":"+remoteRef); err != nil {
 		return fmt.Errorf("fetch assigned task branch %s: %w", branch, err)
 	}
 	if gitRefExists(ctx, primary, localRef) {
@@ -682,9 +682,9 @@ func listRegisteredWorktrees(ctx context.Context, root string) ([]registeredWork
 }
 
 func requireSafeWorktree(ctx context.Context, path string) (string, error) {
-	branch, err := gitOutput(ctx, path, "symbolic-ref", "--quiet", "--short", "HEAD")
+	branch, err := worktreeBranch(ctx, path)
 	if err != nil {
-		return "", fmt.Errorf("detached HEAD or unreadable branch")
+		return "", err
 	}
 	status, err := gitOutput(ctx, path, "status", "--porcelain", "--untracked-files=normal")
 	if err != nil {
@@ -698,7 +698,7 @@ func requireSafeWorktree(ctx context.Context, path string) (string, error) {
 	} else if operation != "" {
 		return "", fmt.Errorf("Git operation %s is in progress", operation)
 	}
-	return strings.TrimSpace(branch), nil
+	return branch, nil
 }
 
 func inProgressGitOperation(ctx context.Context, path string) (string, error) {

@@ -1851,3 +1851,107 @@ func TestCheckoutFromSiblingRefusesMismatchedPrimaryOrigin(t *testing.T) {
 		t.Fatalf("read writers dir: %v", statErr)
 	}
 }
+
+func TestCheckoutAttachWithSameNameTagAndBranch(t *testing.T) {
+	fixture := newGitFixture(t)
+	configPath := worktreeLocationTestConfig(t, "  mode: repository\n")
+	t.Setenv("CONVEYOR_CONFIG", configPath)
+
+	branch := "release"
+	releasePath := filepath.Join(fixture.tmp, "release-tree")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", branch, releasePath, "origin/main")
+	canonicalReleasePath, err := canonicalWorktreePath(releasePath)
+	if err != nil {
+		t.Fatalf("canonicalWorktreePath: %v", err)
+	}
+
+	// Push a new commit on origin/main tagged with the same name as the branch.
+	// Without --no-tags, fetching origin/main would auto-follow refs/tags/release
+	// into the local repository.
+	remoteClone := filepath.Join(fixture.tmp, "remote-tag-clone")
+	mustGit(t, "", "clone", fixture.origin, remoteClone)
+	mustGit(t, remoteClone, "config", "user.name", "Test")
+	mustGit(t, remoteClone, "config", "user.email", "test@example.com")
+	mustGit(t, remoteClone, "checkout", "main")
+	writeFile(t, filepath.Join(remoteClone, "tagged.txt"), "tagged base\n")
+	mustGit(t, remoteClone, "add", "tagged.txt")
+	mustGit(t, remoteClone, "commit", "-m", "tagged base commit")
+	mustGit(t, remoteClone, "tag", branch)
+	mustGit(t, remoteClone, "push", "origin", "main", "refs/tags/"+branch)
+
+	taskID := "attach-same-name-remote-tag"
+	ts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         taskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     "conveyor/task-" + taskID,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+	t.Chdir(releasePath)
+	got, err := runCheckoutCmd(t, "--attach", taskID)
+	if err != nil {
+		t.Fatalf("checkout --attach with remote same-name tag: %v", err)
+	}
+	if got != canonicalReleasePath {
+		t.Fatalf("stdout = %q, want %q", got, canonicalReleasePath)
+	}
+	if ts.attachRequests != 1 || ts.task.Branch != branch || len(ts.events) != 1 || ts.events[0].Kind != "task.branch_attached" {
+		t.Fatalf("attach state after remote tag: reqs=%d branch=%q events=%+v", ts.attachRequests, ts.task.Branch, ts.events)
+	}
+	if gitRefExists(context.Background(), fixture.primary, "refs/tags/"+branch) {
+		t.Fatalf("checkout fetch auto-followed remote tag refs/tags/%s", branch)
+	}
+
+	repeat, err := runCheckoutCmd(t, "--attach", taskID)
+	if err != nil {
+		t.Fatalf("repeat checkout --attach with remote same-name tag: %v", err)
+	}
+	if repeat != canonicalReleasePath || ts.attachRequests != 1 || len(ts.events) != 1 {
+		t.Fatalf("repeat attach state: out=%q reqs=%d events=%+v", repeat, ts.attachRequests, ts.events)
+	}
+
+	// With a pre-existing local tag of the same name, git symbolic-ref --short
+	// outputs heads/release; checkout --attach and reuse must still read release.
+	mustGit(t, fixture.primary, "tag", branch, "origin/main")
+
+	localTagTaskID := "attach-same-name-local-tag"
+	lts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         localTagTaskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     "conveyor/task-" + localTagTaskID,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+	t.Chdir(releasePath)
+	gotLocal, err := runCheckoutCmd(t, "--attach", localTagTaskID)
+	if err != nil {
+		t.Fatalf("checkout --attach with pre-existing local same-name tag: %v", err)
+	}
+	if gotLocal != canonicalReleasePath {
+		t.Fatalf("local tag stdout = %q, want %q", gotLocal, canonicalReleasePath)
+	}
+	if lts.attachRequests != 1 || lts.task.Branch != branch || len(lts.events) != 1 || lts.events[0].Kind != "task.branch_attached" {
+		t.Fatalf("attach state with local tag: reqs=%d branch=%q events=%+v", lts.attachRequests, lts.task.Branch, lts.events)
+	}
+
+	repeatLocal, err := runCheckoutCmd(t, "--attach", localTagTaskID)
+	if err != nil {
+		t.Fatalf("repeat checkout --attach with local same-name tag: %v", err)
+	}
+	if repeatLocal != canonicalReleasePath || lts.attachRequests != 1 || len(lts.events) != 1 {
+		t.Fatalf("repeat local tag attach state: out=%q reqs=%d events=%+v", repeatLocal, lts.attachRequests, lts.events)
+	}
+
+	// Plain checkout from the primary checkout must also reuse the linked worktree
+	// when both refs/heads/release and refs/tags/release exist locally.
+	t.Chdir(fixture.primary)
+	reusedFromPrimary, err := runCheckoutCmd(t, localTagTaskID)
+	if err != nil {
+		t.Fatalf("plain checkout reuse with local same-name tag: %v", err)
+	}
+	if reusedFromPrimary != canonicalReleasePath || lts.attachRequests != 1 || len(lts.events) != 1 {
+		t.Fatalf("plain reuse state: out=%q reqs=%d events=%+v", reusedFromPrimary, lts.attachRequests, lts.events)
+	}
+}
