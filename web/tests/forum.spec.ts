@@ -569,7 +569,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
       }),
     ],
   })
-  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
+  await openForum(page, server, '/w/demo/forum/t1')
   const header = page.getByRole('article')
   await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('Agent')
   await expect(header.locator('[data-author-kind="agent"]').first()).toContainText('@reviewer')
@@ -603,74 +603,19 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     'limit=100&offset=0',
     'limit=100&offset=100',
   ])
+})
 
-  // Paging answers the plan says stop on (Layout and interaction: stop on
-  // empty pages or invalid headers and offer refresh rather than loop;
-  // Thread list state: stop at total or no progress).
+test('the comment tree nests replies: Show more waits for a notice refresh', async ({ page }) => {
   const many = Array.from({ length: 250 }, (_, index) => comment(`p${index}`, 't1', null))
-  const headers = (offset: number) => ({
-    'X-Conveyor-Total': '250',
-    'X-Conveyor-Limit': '100',
-    'X-Conveyor-Offset': String(offset),
+  const server = await mockServer(page, {
+    threads: [thread('t1', { title: 'Paged', comment_count: 250, comments: many })],
   })
-  const pageRows = (offset: number) => many.slice(offset, offset + 100)
-  const body = (rows: ForumComment[]) => ({
-    thread: { ...listRow(server.threads[0]), body: server.threads[0].body },
-    links: [],
-    comments: rows,
-    subscription_state: 'unsubscribed',
-  })
-  const cases: { name: string; second: Reply }[] = [
-    { name: 'the second page answers offset 0 again', second: { json: body(pageRows(0)), headers: headers(0) } },
-    { name: 'the second page has no paging headers', second: { json: body(pageRows(100)) } },
-    { name: 'the second page is empty before the total', second: { json: body([]), headers: headers(100) } },
-    { name: 'the second page brings no new rows', second: { json: body(pageRows(0)), headers: headers(100) } },
-    {
-      name: 'the second page is empty and its total has dropped to its offset',
-      second: { json: body([]), headers: { ...headers(100), 'X-Conveyor-Total': '100' } },
-    },
-  ]
-  for (const entry of cases) {
-    await test.step(entry.name, async () => {
-      server.requests = []
-      server.threads = [thread('t1', { title: 'Paged', comment_count: 250, comments: many })]
-      server.reply = (request) =>
-        request.method === 'GET' && request.path === `${forum}/threads/t1` && request.search.get('offset') === '100'
-          ? entry.second
-          : undefined
-      await page.goto('/w/demo/forum/t1')
-      await expect(tree.locator('#comment-p99')).toBeVisible()
-      await page.getByRole('button', { name: 'Show more comments' }).click()
-      await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
-      await expect(page.getByRole('button', { name: 'Show more comments' })).toHaveCount(0)
-      await page.waitForTimeout(300)
-      expect(distinctSearches(forumRequests(server, 'GET', '/threads/t1'))).toEqual([
-        'limit=100&offset=0',
-        'limit=100&offset=100',
-      ])
-      const before = forumRequests(server, 'GET', '/threads/t1').length
-      await page.getByRole('button', { name: 'Refresh', exact: true }).click()
-      // Refresh reads the loaded pages again in order; the row ends after the
-      // second one so no late read lands in the next row.
-      await expect
-        .poll(() =>
-          forumRequests(server, 'GET', '/threads/t1')
-            .slice(before)
-            .map((request) => request.search.get('offset')),
-        )
-        .toContain('100')
-      await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled()
-      server.reply = undefined
-    })
-  }
-
+  const { changes } = await openForum(page, server, '/w/demo/forum/t1')
+  const tree = page.getByRole('list', { name: 'Comment tree' })
   // Show more comments never cancels a notice's refresh of the first page:
   // the thread was archived elsewhere and the refresh is held, so the button
   // waits; the first page then shows the archive and only then does the next
   // page load. No second notice comes.
-  server.reply = undefined
-  server.threads = [thread('t1', { title: 'Paged', comment_count: 250, comments: many })]
-  await page.goto('/w/demo/forum/t1')
   await expect.poll(() => changes.open()).toBeGreaterThan(0)
   await changes.ready()
   await expect(tree.locator('#comment-p99')).toBeVisible()
@@ -700,6 +645,106 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
   await page.getByRole('button', { name: 'Show more comments' }).click()
   await expect(tree.locator('#comment-p199')).toBeVisible()
   server.reply = undefined
+})
+
+test.describe('the comment tree nests replies: incomplete pages', () => {
+  // Paging answers the plan says stop on (Layout and interaction: stop on
+  // empty pages or invalid headers and offer refresh rather than loop;
+  // Thread list state: stop at total or no progress).
+  const many = Array.from({ length: 250 }, (_, index) => comment(`p${index}`, 't1', null))
+  const headers = (offset: number) => ({
+    'X-Conveyor-Total': '250',
+    'X-Conveyor-Limit': '100',
+    'X-Conveyor-Offset': String(offset),
+  })
+  const pageRows = (offset: number) => many.slice(offset, offset + 100)
+  const pagedThread = thread('t1', { title: 'Paged', comment_count: 250, comments: many })
+  const body = (rows: ForumComment[]) => ({
+    thread: { ...listRow(pagedThread), body: pagedThread.body },
+    links: [],
+    comments: rows,
+    subscription_state: 'unsubscribed',
+  })
+  const cases: { name: string; second: Reply }[] = [
+    { name: 'the second page answers offset 0 again', second: { json: body(pageRows(0)), headers: headers(0) } },
+    { name: 'the second page has no paging headers', second: { json: body(pageRows(100)) } },
+    { name: 'the second page is empty before the total', second: { json: body([]), headers: headers(100) } },
+    { name: 'the second page brings no new rows', second: { json: body(pageRows(0)), headers: headers(100) } },
+    {
+      name: 'the second page is empty and its total has dropped to its offset',
+      second: { json: body([]), headers: { ...headers(100), 'X-Conveyor-Total': '100' } },
+    },
+  ]
+  for (const entry of cases) {
+    test(entry.name, async ({ page }) => {
+      const server = await mockServer(page, {
+        threads: [thread('t1', { title: 'Paged', comment_count: 250, comments: many })],
+      })
+      await controlWorkspaceChanges(page)
+      const tree = page.getByRole('list', { name: 'Comment tree' })
+      const mark = deferred()
+      const markRefresh = deferred()
+      const refreshPage = deferred()
+      let markSeen = false
+      let markReleased = false
+      let markRefreshHeld = false
+      let holdRefreshPage = false
+      let refreshPageHeld = false
+      server.reply = async (request) => {
+        if (request.method === 'POST' && request.path === `${forum}/threads/t1/read`) {
+          markSeen = true
+          await mark.gate
+        }
+        if (request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+          if (request.search.get('offset') === '0' && markReleased && !markRefreshHeld) {
+            markRefreshHeld = true
+            await markRefresh.gate
+          }
+          if (request.search.get('offset') === '100') {
+            if (holdRefreshPage) {
+              refreshPageHeld = true
+              await refreshPage.gate
+            }
+            return entry.second
+          }
+        }
+        return undefined
+      }
+      await page.goto('/w/demo/forum/t1')
+      await expect(tree.locator('#comment-p99')).toBeVisible()
+      // Finish the opening read mark and its refetch before testing paging.
+      await expect.poll(() => markSeen).toBe(true)
+      markReleased = true
+      mark.release()
+      await expect.poll(() => markRefreshHeld).toBe(true)
+      await expect(page.getByRole('button', { name: 'Show more comments' })).toBeDisabled()
+      markRefresh.release()
+      await expect(page.getByRole('button', { name: 'Show more comments' })).toBeEnabled()
+      await page.getByRole('button', { name: 'Show more comments' }).click()
+      await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Show more comments' })).toHaveCount(0)
+      await page.waitForTimeout(300)
+      expect(distinctSearches(forumRequests(server, 'GET', '/threads/t1'))).toEqual([
+        'limit=100&offset=0',
+        'limit=100&offset=100',
+      ])
+      const before = forumRequests(server, 'GET', '/threads/t1').length
+      holdRefreshPage = true
+      await page.getByRole('button', { name: 'Refresh', exact: true }).click()
+      // Hold the second read so this row waits for this Refresh, not an
+      // earlier background read or an enabled state from before the click.
+      await expect.poll(() => refreshPageHeld).toBe(true)
+      await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeDisabled()
+      expect(
+        forumRequests(server, 'GET', '/threads/t1')
+          .slice(before)
+          .map((request) => request.search.get('offset')),
+      ).toEqual(['0', '100'])
+      refreshPage.release()
+      await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled()
+      server.reply = undefined
+    })
+  }
 })
 
 test('a reply goes to its branch once, keeps its draft through a notice, and counts bytes', async ({ page }) => {

@@ -64,5 +64,8 @@ else:
             self.wfile.write(content)
         def log_message(self, *_):
             pass
-    http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["CONVEYOR_KIT_UI_PORT"])), Handler).serve_forever()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", int(os.environ["CONVEYOR_KIT_UI_PORT"])), Handler)
+    with urllib.request.urlopen(api + "/ui-ready", timeout=10):
+        pass
+    server.serve_forever()
 PY
