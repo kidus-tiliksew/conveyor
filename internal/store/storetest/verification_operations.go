@@ -2209,7 +2209,7 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		}
 	})
 	t.Run("RevivalForeignOccupancy", func(t *testing.T) {
-		for _, mode := range []string{"prepare", "observe", "drift", "equal", "legacy", "completed", "applied"} {
+		for _, mode := range []string{"prepare", "observe", "drift", "mixed-drift", "equal", "legacy", "completed", "applied"} {
 			t.Run(mode, func(t *testing.T) {
 				owner := newVerificationFixture(t, x, true)
 				obligation := recoveryFixtureObligation("revival-"+owner.access.TaskID, "reconciliation_required", "step")
@@ -2220,6 +2220,9 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 						target = "http://192.0.2.1:8001"
 					}
 					actions := []core.VerificationPermission{{Kind: "network", Binding: "fixture", Target: target}}
+					if mode == "mixed-drift" && key == "second" {
+						actions = append(actions, core.VerificationPermission{Kind: "network", Binding: "fixture", Target: "http://192.0.2.1:8001"})
+					}
 					cmd := recoveryFixtureStart(key, "", v.subject)
 					cmd.Attempt.LocalActions, cmd.Attempt.EffectiveActions = actions, actions
 					v.runID = v.apply(t, cmd).ID
@@ -2240,11 +2243,11 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 					owner.apply(t, boundContainerReconcile(held.ID, state))
 				}
 				target := "http://127.0.0.1:8001"
-				if mode == "drift" {
+				if mode == "drift" || mode == "mixed-drift" || mode == "completed" || mode == "applied" {
 					target = "http://127.0.0.1:8002"
 				}
 				start(&owner, "second", target)
-				if mode == "drift" {
+				if mode == "drift" || mode == "mixed-drift" {
 					err := refuseUnchanged(t, &owner, prepare, store.ErrVerificationConflict)
 					requireOperationRefusal(t, err, store.VerificationCodeOperationResourcesChanged, "key")
 					return
