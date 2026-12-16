@@ -54,6 +54,11 @@ func checkoutTaskWithPlacement(ctx context.Context, branch, base, repo, repoURL,
 	if err != nil {
 		return "", err
 	}
+	if filepath.Clean(primary) != filepath.Clean(root) {
+		if err := localgit.VerifyRepositoryIdentity(ctx, primary, repo, repoURL); err != nil {
+			return "", err
+		}
+	}
 	var assigned *registeredWorktree
 	for i := range worktrees {
 		entry := &worktrees[i]

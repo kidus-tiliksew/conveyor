@@ -1722,3 +1722,41 @@ func TestCheckoutExplicitAttachFlagAndRefusals(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckoutFromSiblingRefusesMismatchedPrimaryOrigin(t *testing.T) {
+	fixture := newGitFixture(t)
+	configPath := worktreeLocationTestConfig(t, "  mode: repository\n")
+	t.Setenv("CONVEYOR_CONFIG", configPath)
+
+	otherOrigin := filepath.Join(fixture.tmp, "other-primary-origin.git")
+	mustGit(t, "", "init", "--bare", "--initial-branch=main", otherOrigin)
+
+	cratePath := filepath.Join(fixture.primary, "_worktrees", "crate-mismatch")
+	mustGit(t, fixture.primary, "worktree", "add", "-b", "crate/mismatch", cratePath, "origin/main")
+	mustGit(t, fixture.primary, "config", "extensions.worktreeConfig", "true")
+	mustGit(t, cratePath, "config", "--worktree", "remote.origin.url", fixture.origin)
+	mustGit(t, fixture.primary, "remote", "set-url", "origin", otherOrigin)
+
+	taskID := "primary-origin-mismatch"
+	assigned := "conveyor/task-" + taskID
+	ts := newCheckoutTestServer(t, fixture.origin, core.Task{
+		ID:         taskID,
+		Workspace:  "demo",
+		Repo:       "conveyor",
+		Branch:     assigned,
+		BaseBranch: "main",
+		State:      core.TaskRunning,
+	})
+
+	t.Chdir(cratePath)
+	got, err := runCheckoutCmd(t, taskID)
+	if err == nil || !strings.Contains(err.Error(), "repository identity mismatch") || got != "" {
+		t.Fatalf("mismatched primary origin: out=%q err=%v", got, err)
+	}
+	if ts.attachRequests != 0 || ts.task.Branch != assigned {
+		t.Fatalf("attach requests=%d branch=%q", ts.attachRequests, ts.task.Branch)
+	}
+	if gitRefExists(context.Background(), fixture.primary, "refs/heads/"+assigned) {
+		t.Fatal("task branch created despite mismatched primary origin")
+	}
+}
