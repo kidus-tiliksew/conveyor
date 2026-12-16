@@ -368,8 +368,8 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 		}
 		// component-verification-service: the context is now authenticated as the
 		// claim's own, so citation detail may be returned.
-		if c.Kind == VerificationSeal || c.Kind == VerificationStartAttempt || c.Kind == VerificationRegisterObligation {
-			if err := verifyVerificationCitations(c); err != nil {
+		if c.Kind == VerificationSeal || c.Kind == VerificationStartAttempt {
+			if err := verifyVerificationCitations(c, vc.Coverage); err != nil {
 				return out, err
 			}
 		}
@@ -433,17 +433,6 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 			if !verificationIdentifier(v.ID) || v.Description == "" || len(v.Sources) == 0 || v.Contract.TimeoutSeconds <= 0 || v.Contract.RequiredAssertions == nil {
 				return out, ErrVerificationInvalid
 			}
-			for _, citation := range v.Sources {
-				found := citation.DocumentID == "approved_plan"
-				for _, pin := range vc.GoverningPins {
-					if pin.DocumentID == citation.DocumentID && pin.Version == citation.Version && citation.SectionID != "" {
-						found = true
-					}
-				}
-				if !found {
-					return out, ErrVerificationInvalid
-				}
-			}
 			if err := validateVerificationObligation(v); err != nil {
 				return out, err
 			}
@@ -467,6 +456,22 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 				}
 				out.Receipt = VerificationReceipt{ID: prior.ID, Digest: prior.Digest}
 				return out, nil
+			}
+			// Only an identical digest can replay an older obligation. A new
+			// obligation must resolve every citation, even for registered coverage.
+			if err := verifyVerificationCitations(c, nil); err != nil {
+				return out, err
+			}
+			for _, citation := range v.Sources {
+				found := citation.DocumentID == "approved_plan"
+				for _, pin := range vc.GoverningPins {
+					if pin.DocumentID == citation.DocumentID && pin.Version == citation.Version && citation.SectionID != "" {
+						found = true
+					}
+				}
+				if !found {
+					return out, ErrVerificationInvalid
+				}
 			}
 			v.CreatedAt = now
 			put(verificationRow("verification_obligations", id, c.Access.TaskID, c.ContextID, "", id, "", v))

@@ -112,7 +112,7 @@ func BindVerificationAuthority(c *VerificationCommand, a VerificationAuthoritySn
 // authenticated as the claim's own, so its detail never reaches an unknown,
 // foreign, or stale scope. Rules name field indices and authority values, never
 // caller text (component-verification-service "Correctable refusals").
-func verifyVerificationCitations(c VerificationCommand) error {
+func verifyVerificationCitations(c VerificationCommand, registered *VerificationCoverage) error {
 	if c.BoundAuthority == nil {
 		return ErrVerificationInvalid
 	}
@@ -130,7 +130,7 @@ func verifyVerificationCitations(c VerificationCommand) error {
 			if mapping.Source.DocumentID == "approved_plan" {
 				planCovered = true
 			}
-			if !verificationCitationResolves(VerificationCitation(mapping.Source), a, o, true) {
+			if !verificationCitationResolves(VerificationCitation(mapping.Source), a, o, true) && !registeredDesignSource(mapping.Source, registered, o) {
 				return verificationRefusal(ErrVerificationInvalid, VerificationCodeCitationUnresolved, fmt.Sprintf("coverage.sources[%d].source", i), verificationRemedyCitation, "the citation resolves to no approved-plan section, served requirement statement or acceptance criterion, or served design section.")
 			}
 		}
@@ -154,6 +154,25 @@ func verifyVerificationCitations(c VerificationCommand) error {
 		}
 	}
 	return nil
+}
+
+// Coverage cannot drop a source once an attempt starts. Keep exact design
+// references accepted before outline validation, only in their own context.
+func registeredDesignSource(source VerificationCoverageReference, registered *VerificationCoverage, o core.WorkOrder) bool {
+	if registered == nil || o.GovernanceSnapshot == nil {
+		return false
+	}
+	for _, design := range o.GovernanceSnapshot.Designs {
+		if design.ID == source.DocumentID && design.Version == source.Version {
+			for _, prior := range registered.Sources {
+				if prior.Source == source {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	return false
 }
 
 // verificationCitationResolves applies the citation rule of
