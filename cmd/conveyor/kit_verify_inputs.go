@@ -272,10 +272,10 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 	return fmt.Errorf("exercise %s: blocked %s", subjectName, explanation)
 }
 
-// The flush barrier refreshed the server record. Only reconcile standalone
-// fallback envelopes: a snapshot cannot prove the links or order of a batch.
+// Match standalone envelopes before retry redaction can change their content.
+// The refreshed snapshot cannot prove the links or order of a batch.
 func spooledBatchRecorded(snapshot store.VerificationSnapshot, attempt store.VerificationAttempt, batch workorder.VerificationEvidenceRequest) bool {
-	if attempt.Subject.Kind != "fallback" || len(batch.Evidence) != 1 || len(batch.Links) != 0 || batch.SubmissionKey == "" {
+	if len(batch.Evidence) != 1 || len(batch.Links) != 0 || batch.SubmissionKey == "" {
 		return false
 	}
 	var item core.VerificationEvidence

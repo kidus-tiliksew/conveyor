@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/verification"
@@ -477,6 +478,11 @@ func TestKitFallbackSizeRefusalMarkerFIFO(t *testing.T) {
 
 func wrapFallbackEvidenceServer(t *testing.T, f *kitFallbackFixture, drop func(workorder.VerificationEvidenceRequest) bool) (*[]string, *[]string, func(string, string)) {
 	t.Helper()
+	return wrapEvidenceServer(t, f.kitExecutionFixture, drop)
+}
+
+func wrapEvidenceServer(t *testing.T, f *kitExecutionFixture, drop func(workorder.VerificationEvidenceRequest) bool) (*[]string, *[]string, func(string, string)) {
+	t.Helper()
 	upstream := f.v.rpc.client.base
 	var mu sync.Mutex
 	var submittedKeys, submittedBodies []string
@@ -752,4 +758,80 @@ func TestKitFallbackRecoveryReconcilesLostResponseAndPreservesConflict(t *testin
 			t.Fatalf("conflicting spooled batch was removed: %v", statErr)
 		}
 	})
+
+	for _, kind := range []string{"ordinary", "kit"} {
+		for _, mismatch := range []bool{false, true} {
+			name := kind + " accepted"
+			if mismatch {
+				name = kind + " conflicting content"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Setenv("CONVEYOR_KIT_SECRET_SECOND", "")
+				var f *kitExecutionFixture
+				var subject store.VerificationSubjectContract
+				var h toolchainHost
+				if kind == "kit" {
+					h = newToolchainHost(t)
+					h.observed = filepath.Join(h.observed, later)
+					if err := os.Mkdir(h.observed, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					f, subject = newToolchainKitFixture(t, h)
+				} else {
+					e := verification.Exercise{ID: "check", Kind: "script", Argv: []string{"echo", later}, Cwd: ".", TimeoutSeconds: 20}
+					f = newKitExecutionFixture(t, e)
+					subject = store.VerificationSubjectContract{
+						Subject:  core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: f.snapshot.Obligations[0].Digest},
+						Contract: e,
+					}
+				}
+				f.snapshot.Attempts = nil
+				f.v.snapshot = f.snapshot
+				drop := true
+				keys, bodies, _ := wrapEvidenceServer(t, f, func(req workorder.VerificationEvidenceRequest) bool {
+					return drop && req.SubmissionKey == "execution"
+				})
+				if kind == "kit" {
+					toolchainSubject(f, []config.VerificationToolchain{h.record(f.v.rpc.client.base)})
+				}
+				root := t.TempDir()
+				first := f.v.run(t.Context(), subject, root)
+				if first == nil || !strings.Contains(first.Error(), "retained") || len(f.snapshot.Evidence) != 1 {
+					t.Fatalf("expected accepted evidence with lost reply: %v, records=%d", first, len(f.snapshot.Evidence))
+				}
+				env := &f.snapshot.Evidence[0].Envelope
+				if !strings.Contains(string(env.Payload), later) {
+					t.Fatal("execution did not record the future credential")
+				}
+				if mismatch {
+					env.Payload = json.RawMessage(strings.Replace(string(env.Payload), later, "cherry", 1))
+				}
+				drop = false
+				*keys, *bodies = nil, nil
+				t.Setenv("CONVEYOR_KIT_SECRET_SECOND", later)
+				f.v.snapshot = f.snapshot
+				f.v.snapshot.Attempts = slices.Clone(f.snapshot.Attempts)
+				retry := f.v.run(t.Context(), subject, root)
+				if f.starts != 1 {
+					t.Fatalf("starts=%d, want one", f.starts)
+				}
+				spool := filepath.Join(root, "run", "spool")
+				if mismatch {
+					if retry == nil || !strings.Contains(retry.Error(), "409") || !slices.Equal(*keys, []string{"execution"}) || strings.Contains((*bodies)[0], later) {
+						t.Fatalf("expected redacted retry and conflict, got %v, submissions=%v", retry, *keys)
+					}
+					if _, err := os.Stat(filepath.Join(spool, "execution.json")); err != nil {
+						t.Fatalf("conflicting batch not retained: %v", err)
+					}
+					return
+				}
+				if retry == nil || !strings.Contains(retry.Error(), "already exists") || len(*keys) != 0 {
+					t.Fatalf("expected reconciliation without upload, got %v, submissions=%v", retry, *keys)
+				}
+				if entries, err := os.ReadDir(spool); err != nil || len(entries) != 0 {
+					t.Fatalf("spool not empty: %v, %v", entries, err)
+				}
+			})
+		}
+	}
 }
