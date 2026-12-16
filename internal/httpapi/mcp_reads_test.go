@@ -543,13 +543,15 @@ func TestMCPReadChronologicalTieBreakAndUnknownActor(t *testing.T) {
 // kind carrying the same field shows nothing (component-verification-service).
 func TestMCPReadEventsProjectPassedOverOperations(t *testing.T) {
 	payload := []byte(`{"State":"registered","passed_over_operations":[{"operation_id":"op-1","owner_task_id":"task-a","owner_task_state":"closed","operation_state":"dispatching","secret":"leak"}]}`)
-	events := mcpReadEvents([]core.Event{{ID: 1, Kind: "verification.operation.prepare", Payload: payload}, {ID: 2, Kind: "task.note", Payload: payload}}, "")
+	events := mcpReadEvents([]core.Event{{ID: 1, Kind: "verification.operation.prepare", Payload: payload}, {ID: 2, Kind: "task.note", Payload: payload}, {ID: 3, Kind: "verification.operation.observe", Payload: payload}}, "")
 	got := events[0].(map[string]any)["payload"].(map[string]json.RawMessage)["passed_over_operations"]
 	if string(got) != `[{"operation_id":"op-1","owner_task_id":"task-a","owner_task_state":"closed","operation_state":"dispatching"}]` {
 		t.Fatalf("projected passed_over_operations = %s", got)
 	}
-	if _, ok := events[1].(map[string]any)["payload"].(map[string]json.RawMessage)["passed_over_operations"]; ok {
-		t.Fatal("a non-operation event projected passed_over_operations")
+	for _, event := range events[1:] {
+		if _, ok := event.(map[string]any)["payload"].(map[string]json.RawMessage)["passed_over_operations"]; ok {
+			t.Fatal("a non-prepare event projected passed_over_operations")
+		}
 	}
 }
 

@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
+	"github.com/kidus-tiliksew/conveyor/internal/verification"
 )
 
 // runTerminalOwnerOperations covers the cross-task operation guard when the
@@ -16,17 +18,36 @@ import (
 // over: another task prepares the same subject, step, and target, the owner's
 // operation stays unchanged, and the preparing task's event records what it
 // passed over. A live owner, running or parked, still refuses, and the
-// logical-key guard still refuses a terminal owner's key. A merge needs a
-// completed verification that no fixture here can reach with the operation
-// still unresolved; TestTerminalOwnerStates covers a merged owner's state
-// through the same check.
+// logical-key guard still refuses a terminal owner's key.
 func runTerminalOwnerOperations(t *testing.T, x Fixture) {
 	empty := map[string]json.RawMessage{}
 	// holdOperation leaves a dispatching operation on a new task's bound
 	// target, then moves that task with command unless command is empty.
 	holdOperation := func(t *testing.T, shared string, command core.TaskCommand, want core.TaskState) (verificationFixture, store.VerificationReceipt) {
 		t.Helper()
-		owner := newBoundContainerFixture(t, x, shared)
+		var owner verificationFixture
+		if command == core.TaskMergeRecover {
+			owner = newVerificationFixture(t, x, true)
+			owner.apply(t, store.VerificationCommand{Kind: store.VerificationSeal, Submission: &store.VerificationSubmission{Outcome: "succeeded", Coverage: verificationFixtureCoverage(owner.snapshot(t))}})
+			requireOK(t, ProjectTaskNextStage(x.Context, x.Backend, owner.access.TaskID, core.StageVerify))
+			now := time.Now().UTC()
+			id := owner.access.TaskID + "-verify-2"
+			job := core.Job{ID: id, TaskID: owner.access.TaskID, Stage: core.StageVerify, State: core.JobPending}
+			order := core.WorkOrder{ID: id, JobID: id, TaskID: owner.access.TaskID, Stage: core.StageVerify, State: core.WorkOrderQueued, HeadSHA: owner.revisions[0].SHA, QueueEnteredAt: now, QueueDeadline: now.Add(time.Hour), CreatedAt: now}
+			_, err := CreateStageWorkOrder(x.Context, x.Backend, job, order)
+			requireOK(t, err)
+			claim := core.WorkOrderClaim{ClaimantID: core.TaskRunClaimantID("worker"), SessionID: "verification-2", ClientToken: "verification-fixture-token-2", Lease: time.Hour, ExecutionTimeout: time.Hour, Requirements: []core.ServedRequirementContext{{ID: "req-fixture", Version: 1, Statements: []core.RequirementStatement{{ID: "REQ-1", Statement: "Observe the state", AcceptanceCriteria: []core.AcceptanceCriterion{{ID: "AC-1.1", Statement: "Retain the observation"}}}}}}}
+			order, err = ClaimWorkOrder(x.Context, x.Backend, id, claim)
+			requireOK(t, err)
+			owner.access = store.VerificationAccess{TaskID: order.TaskID, WorkOrderID: order.ID, WorkOrderAttemptID: order.AttemptID, ClientToken: claim.ClientToken, Claim: core.WorkOrderClaimIdentity{ClaimantID: claim.ClaimantID, SessionID: claim.SessionID}}
+			owner.contextID = ""
+			context := owner.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "prepare", Context: &store.VerificationContext{Revisions: owner.revisions, GoverningPins: owner.pins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": owner.revisions[0].Repository, "revision": owner.revisions[0].SHA, "state": "no_manifest"})}}})
+			owner.contextID = context.ID
+			owner.apply(t, store.VerificationCommand{Kind: store.VerificationRecordSelection, Selection: &store.VerificationSelection{Receipt: verification.SelectionReceipt{SchemaVersion: 1, Stage: "verify", ContextPins: []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}}, Kits: []verification.KitReceipt{}}, Subjects: []store.VerificationSubjectContract{}}})
+			owner.subject = recoveryFixtureRegister(t, &owner, boundContainerObligation("bound-"+owner.access.TaskID))
+		} else {
+			owner = newBoundContainerFixture(t, x, shared)
+		}
 		owner.runID = owner.apply(t, boundContainerStart("first", owner.subject, empty)).ID
 		held := owner.apply(t, boundContainerPrepare("op-"+owner.runID, "db", empty))
 		owner.apply(t, boundContainerObserve(held.ID, "dispatching"))
@@ -47,6 +68,7 @@ func runTerminalOwnerOperations(t *testing.T, x Fixture) {
 			state   core.TaskState
 		}{
 			{core.TaskCancel, core.TaskClosed},
+			{core.TaskMergeRecover, core.TaskMerged},
 		} {
 			owner, held := holdOperation(t, "", tc.command, tc.state)
 			before := x.ReadVerificationOperationBody(t, owner.ctx, held.ID)
