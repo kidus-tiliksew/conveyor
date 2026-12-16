@@ -16,6 +16,7 @@ import (
 // request a Backend. NewMemory retains its existing Store and fixture behavior.
 type volatileMemory struct {
 	*memory
+	feedbackFixWaitStart    func() time.Time
 	memberships             map[memoryScopedKey]workspaceBinding
 	invitations             map[memoryScopedKey]workspaceInvitation
 	workspaces              map[string]workspaceRecord
@@ -59,14 +60,15 @@ var _ Backend = (*volatileMemory)(nil)
 func NewVolatileBackend() Backend {
 	mem := NewMemory().(*memory)
 	backend := &volatileMemory{
-		memory:      mem,
-		memberships: map[memoryScopedKey]workspaceBinding{},
-		invitations: map[memoryScopedKey]workspaceInvitation{},
-		workspaces:  map[string]workspaceRecord{},
-		users:       map[string]identityUser{},
-		credentials: map[string]identityCredential{},
-		signInLinks: map[string]signInLink{},
-		sessions:    map[string]dashboardSession{},
+		memory:               mem,
+		feedbackFixWaitStart: time.Now,
+		memberships:          map[memoryScopedKey]workspaceBinding{},
+		invitations:          map[memoryScopedKey]workspaceInvitation{},
+		workspaces:           map[string]workspaceRecord{},
+		users:                map[string]identityUser{},
+		credentials:          map[string]identityCredential{},
+		signInLinks:          map[string]signInLink{},
+		sessions:             map[string]dashboardSession{},
 		// stagePreferences is keyed by user ID (component-stage-preferences).
 		stagePreferences:  map[string]StagePreferences{},
 		notificationState: newNotificationState(),

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
@@ -50,7 +49,7 @@ func (m *volatileMemory) ClaimFeedbackFixCheck(ctx context.Context, claim Feedba
 		return FeedbackReport{}, false, err
 	}
 	workspace := workspaceOrDefault(ctx, "")
-	waited := time.Now()
+	waited := m.feedbackFixWaitStart()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// The claim decides and records at the moment it holds the lock.
@@ -80,7 +79,7 @@ func (m *volatileMemory) SaveFeedbackFixCheck(ctx context.Context, save Feedback
 		return false, err
 	}
 	workspace := workspaceOrDefault(ctx, "")
-	waited := time.Now()
+	waited := m.feedbackFixWaitStart()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// The save records and drops expired reasons at the moment it holds
