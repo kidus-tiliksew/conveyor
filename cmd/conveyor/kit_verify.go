@@ -981,7 +981,12 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		return err
 	}
 	localActions := kitMatchingLocalActions(effective, local)
-	v.redactor = redact.New(append(append(secrets, kitParentSecrets()...), v.rpc.client.token, v.rpc.claimToken))
+	// Evidence can contain an approved value even when the child receives
+	// no credentials. Protect retained evidence before the recovery branch.
+	credentials := append(secrets, kitParentSecrets()...)
+	credentials = append(credentials, kitApprovedSecrets()...)
+	credentials = append(credentials, v.rpc.client.token, v.rpc.claimToken)
+	v.redactor = redact.New(credentials)
 
 	cwd, err := verification.ResolvePermissionPath(kitRoot, e.Cwd)
 	if err != nil {
@@ -1019,8 +1024,6 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	// registration. A predictable failure starts no attempt, registers no
 	// operation, launches no child and reports no execution
 	// (component-verification-runner).
-	credentials := append(append(append([]string{}, secrets...), kitParentSecrets()...), kitApprovedSecrets()...)
-	credentials = append(credentials, v.rpc.client.token, v.rpc.claimToken)
 	toolchain, err := resolveKitToolchain(v.config, v.configPath, v.configRefusal, v.rpc.client.base, v.rpc.client.workspace, v.task.Repo, credentials)
 	if err != nil {
 		return err
@@ -1028,7 +1031,7 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	if err = toolchain.checkEnvironmentKeys(env); err != nil {
 		return err
 	}
-	tools, err := toolchain.preflight(core.VerificationOperationSubject(subject.Subject), e, cwd, v.ui, v.uiRoot, redact.New(credentials))
+	tools, err := toolchain.preflight(core.VerificationOperationSubject(subject.Subject), e, cwd, v.ui, v.uiRoot, v.redactor)
 	if err != nil {
 		// component-verification-runner: an unavailable entrypoint, executable prerequisite or
 		// configured location starts no attempt and its remedy is an operator

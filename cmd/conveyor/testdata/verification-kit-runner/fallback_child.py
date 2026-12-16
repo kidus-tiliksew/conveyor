@@ -16,6 +16,8 @@ import urllib.request
 # "touch" (file to create in the checkout), "sleep" (seconds), "exit" (code).
 with open(sys.argv[1]) as handle:
     mode = json.load(handle)
+if "forbidden_handle" in mode and mode["forbidden_handle"] in os.environ:
+    sys.exit("unexpected credential handle")
 attempt = os.environ["CONVEYOR_KIT_ATTEMPT_DIR"]
 seen = {key: os.environ.get(key) for key in ("CONVEYOR_FALLBACK_BASE", "CONVEYOR_FALLBACK_HEAD", "CONVEYOR_FALLBACK_RESULT")}
 seen["cwd"] = os.getcwd()

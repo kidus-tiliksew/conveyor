@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -294,4 +295,70 @@ func TestKitFallbackFailureSentinelAbsentFromOutcomeAndCLI(t *testing.T) {
 		assertNoSentinel(t, "readFallbackResult outcome explanation", explanation)
 		assertNoSentinel(t, "readFallbackResult CLI error", cliErr.Error())
 	})
+}
+
+func TestKitFallbackApprovedCredentialsOnSpoolAndRecovery(t *testing.T) {
+	backoff := kitUploadBackoff
+	kitUploadBackoff = 10 * time.Millisecond
+	t.Cleanup(func() { kitUploadBackoff = backoff })
+
+	const secret = "apricot"
+	const later = "plum"
+	t.Setenv("CONVEYOR_KIT_SECRET_FRUIT", secret)
+	for name, result := range map[string]string{
+		"summary": strings.Replace(kitFallbackPassing, `"ok"`, `"observed apricot and plum"`, 1),
+		"skip":    strings.Replace(kitFallbackSkip, "no Go file changed", "observed apricot and plum", 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newKitFallbackRecoveryFixture(t)
+			mode := map[string]any{"result": result, "forbidden_handle": "CONVEYOR_KIT_SECRET_FRUIT"}
+			if err := os.WriteFile(f.modePath, core.JSONPayload(mode), 0600); err != nil {
+				t.Fatal(err)
+			}
+			root := t.TempDir()
+			subject := f.snapshot.Selections[0].Subjects[0]
+			f.evidenceUnavailable = true
+			first := f.v.run(t.Context(), subject, root)
+			if first == nil || !strings.Contains(first.Error(), "retained") {
+				t.Fatalf("expected retained evidence: %v", first)
+			}
+			spool := filepath.Join(root, "run", "spool")
+			entries, err := os.ReadDir(spool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var found bool
+			for _, entry := range entries {
+				data, err := os.ReadFile(filepath.Join(spool, entry.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(data), secret) {
+					t.Fatal("approved credential reached the spool")
+				}
+				found = found || strings.Contains(string(data), "observed [REDACTED:exact] and plum")
+			}
+			if !found {
+				t.Fatal("missing sanitized fallback result in spool")
+			}
+
+			// A newly approved value proves replay protects even older records.
+			t.Setenv("CONVEYOR_KIT_SECRET_SECOND", later)
+			f.evidenceUnavailable = false
+			f.v.snapshot = f.snapshot
+			f.v.snapshot.Attempts = slices.Clone(f.snapshot.Attempts)
+			retry := f.v.run(t.Context(), subject, root)
+			if retry == nil || f.starts != 1 {
+				t.Fatalf("expected recovery without relaunch: starts=%d err=%v", f.starts, retry)
+			}
+			evidence := string(core.JSONPayload(f.snapshot.Evidence))
+			if !strings.Contains(evidence, "observed [REDACTED:exact] and [REDACTED:exact]") {
+				t.Fatal("missing sanitized result after recovery")
+			}
+			output := f.output.String() + first.Error() + retry.Error() + evidence
+			if strings.Contains(output, secret) || strings.Contains(output, later) {
+				t.Fatal("approved credential reached output or uploaded evidence")
+			}
+		})
+	}
 }
