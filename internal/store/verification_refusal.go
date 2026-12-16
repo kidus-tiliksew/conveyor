@@ -106,6 +106,17 @@ const (
 	VerificationCodeEvidenceRunUnknown         = "verification_evidence_run_unknown"
 )
 
+const (
+	VerificationCodeOperationAttemptInputMismatch      = "verification_operation_attempt_input_mismatch"
+	VerificationCodeOperationIdentityMismatch          = "verification_operation_identity_mismatch"
+	VerificationCodeOperationPolicyMismatch            = "verification_operation_policy_mismatch"
+	VerificationCodeOperationBindingMissing            = "verification_operation_binding_missing"
+	VerificationCodeOperationAuthorityChanged          = "verification_operation_authority_changed"
+	VerificationCodeOperationInputsChanged             = "verification_operation_inputs_changed"
+	VerificationCodeOperationAuthorityAndInputsChanged = "verification_operation_authority_and_inputs_changed"
+	VerificationCodeOperationOutcomeUnresolved         = "verification_operation_outcome_unresolved"
+)
+
 // Fixed remedies. They carry no record data.
 const (
 	verificationRemedyList               = "Send every required list, using [] for an empty list, and a non-blank text for every required text."
