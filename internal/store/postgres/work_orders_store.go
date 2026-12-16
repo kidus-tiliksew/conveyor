@@ -212,7 +212,7 @@ func checkpointJSON(checkpoint *core.WorkOrderCheckpoint) any {
 	return core.JSONPayload(checkpoint)
 }
 
-// writeOrderUsageTelemetryTx writes the migration 198 usage columns beside a
+// writeOrderUsageTelemetryTx writes the migration 199 usage columns beside a
 // created order's insert, and only when one is set. A new order normally
 // carries none, so the insert names no column newer than the oldest schema a
 // migration fixture creates an order in (component-persistence).

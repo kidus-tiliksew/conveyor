@@ -2080,7 +2080,7 @@ func insertJob(ctx context.Context, q *db.Queries, job core.Job) error {
 	if _, err := q.InsertJob(ctx, jobInsertParams(job)); err != nil {
 		return err
 	}
-	// The cache counts of migration 198 are written beside the insert, and
+	// The cache counts of migration 199 are written beside the insert, and
 	// only when set, so the insert names no column newer than the oldest
 	// schema a migration fixture creates a job in (component-persistence).
 	if job.CacheReadTokens != 0 || job.CacheWriteTokens != 0 {
