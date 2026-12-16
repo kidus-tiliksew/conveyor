@@ -211,6 +211,9 @@ func (v *kitVerifier) observe(ctx context.Context, e verification.Exercise, runI
 			state, explanation = "succeeded", ""
 		}
 	}
+	if err := v.outcomeLive(); err != nil {
+		return fmt.Errorf("outcome not reported: %w", err)
+	}
 	if err := v.rpc.call(finishCtx, "report_verification_outcome", workorder.VerificationOutcomeRequest{ContextID: v.snapshot.Contexts[0].ID, RunID: runID, State: state, Explanation: explanation}, nil); err != nil {
 		return err
 	}

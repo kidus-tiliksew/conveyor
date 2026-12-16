@@ -64,6 +64,11 @@ type Kit struct {
 	// validation applies that schema's description rules. Zero means schema 1.
 	SchemaVersion int `yaml:"-" json:"-"`
 }
+
+// Exercise is one exercise contract. RunIsolated asks an opted-in parallel
+// runner to run the exercise with no other exercise overlapping it; false is
+// omitted, so contracts that never set it keep their bytes and digests
+// (component-verification-kit-contract invariant 9).
 type Exercise struct {
 	ID                 string           `yaml:"id" json:"id"`
 	Description        string           `yaml:"description,omitempty" json:"description,omitempty"`
@@ -78,6 +83,7 @@ type Exercise struct {
 	RequiredAssertions []Assertion      `yaml:"required_assertions" json:"required_assertions"`
 	RetryPolicy        string           `yaml:"retry_policy" json:"retry_policy"`
 	SafetyBasis        string           `yaml:"safety_basis,omitempty" json:"safety_basis,omitempty"`
+	RunIsolated        bool             `yaml:"run_isolated,omitempty" json:"run_isolated,omitempty"`
 	Operations         []Operation      `yaml:"operations" json:"operations"`
 	EvidenceOutputs    []EvidenceOutput `yaml:"evidence_outputs" json:"evidence_outputs"`
 	Supports           []Support        `yaml:"supports" json:"supports"`

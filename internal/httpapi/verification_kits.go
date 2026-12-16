@@ -84,6 +84,7 @@ type kitRegistryExercise struct {
 	RequiredAssertions []kitRegistryAssertion        `json:"required_assertions"`
 	RetryPolicy        string                        `json:"retry_policy"`
 	SafetyBasis        string                        `json:"safety_basis"`
+	RunIsolated        bool                          `json:"run_isolated"`
 	Operations         []verification.Operation      `json:"operations"`
 	EvidenceOutputs    []verification.EvidenceOutput `json:"evidence_outputs"`
 	Supports           []verification.Support        `json:"supports"`
@@ -261,7 +262,7 @@ func projectKit(k verification.Kit) kitRegistryKit {
 		}
 		ex := kitRegistryExercise{ID: e.ID, Description: e.Description, Stages: nonNil(e.Stages), Kind: e.Kind, Argv: nonNil(e.Argv), Cwd: e.Cwd, TimeoutSeconds: e.TimeoutSeconds,
 			Prerequisites: nonNil(e.Prerequisites), Permissions: nonNil(e.Permissions), Inputs: nonNil(e.Inputs), RequiredAssertions: []kitRegistryAssertion{},
-			RetryPolicy: e.RetryPolicy, SafetyBasis: e.SafetyBasis, Operations: nonNil(e.Operations), EvidenceOutputs: nonNil(e.EvidenceOutputs), Supports: nonNil(e.Supports)}
+			RetryPolicy: e.RetryPolicy, SafetyBasis: e.SafetyBasis, RunIsolated: e.RunIsolated, Operations: nonNil(e.Operations), EvidenceOutputs: nonNil(e.EvidenceOutputs), Supports: nonNil(e.Supports)}
 		for _, a := range e.RequiredAssertions {
 			ex.RequiredAssertions = append(ex.RequiredAssertions, kitRegistryAssertion{ID: a.ID, Description: a.Description})
 		}

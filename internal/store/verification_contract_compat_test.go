@@ -39,6 +39,28 @@ func TestPreSchema2StoredContractsKeepBytesAndDigests(t *testing.T) {
 	}
 }
 
+// TestRunIsolatedContractRoundTrip: the pre-schema-2 contracts above carry no
+// run_isolated and keep their bytes; a stored contract with run_isolated true
+// keeps it and its digest through a decode and re-encode.
+func TestRunIsolatedContractRoundTrip(t *testing.T) {
+	var absent verification.Exercise
+	if err := json.Unmarshal([]byte(preSchema2ObligationContract), &absent); err != nil {
+		t.Fatal(err)
+	}
+	if absent.RunIsolated {
+		t.Fatal("a stored contract without run_isolated decoded as isolated")
+	}
+	absent.RunIsolated = true
+	raw := verificationJSON(absent)
+	var again verification.Exercise
+	if err := json.Unmarshal(raw, &again); err != nil {
+		t.Fatal(err)
+	}
+	if !again.RunIsolated || verificationHash(verificationJSON(again)) != verificationHash(raw) || verificationHash(raw) == preSchema2ObligationHash {
+		t.Fatalf("isolated contract did not round-trip: %s", raw)
+	}
+}
+
 func TestDescribedContractRoundTrip(t *testing.T) {
 	contract := verification.Exercise{ID: "described", RequiredAssertions: []verification.Assertion{{ID: "bare"}, {ID: "described", Description: "The observed state matches."}}}
 	raw := verificationJSON(contract)
