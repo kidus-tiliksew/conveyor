@@ -62,6 +62,7 @@ type fixture struct {
 	mu                                           sync.Mutex
 	uiObserved                                   bool
 	uiComplete                                   bool
+	uiReady                                      chan struct{}
 	fail                                         bool
 	pr                                           github.SubmissionPullRequest
 }
@@ -168,7 +169,7 @@ func newFixture(t *testing.T, b store.Backend, mode string) *fixture {
 
 func initFixture(t *testing.T, b store.Backend, cfg *config.Config, repoRoots map[string]string, root, base, head string, verifyStage bool) *fixture {
 	t.Helper()
-	f := &fixture{t: t, b: b, ws: "vk10-" + core.NewTaskID(), token: "fixture-pat-" + core.NewTaskID(), root: root, base: base, head: head, repoRoots: repoRoots}
+	f := &fixture{t: t, b: b, ws: "vk10-" + core.NewTaskID(), token: "fixture-pat-" + core.NewTaskID(), root: root, base: base, head: head, repoRoots: repoRoots, uiReady: make(chan struct{}, 1)}
 	f.ctx = store.WithWorkspace(t.Context(), f.ws)
 	f.cfg = &config.Config{Workspace: f.ws, Repos: append([]config.Repo{}, cfg.Repos...), Routing: config.Routing{Stages: map[string]config.StageRoute{}}}
 	f.cfg.Execution.VerifyStage = verifyStage
@@ -207,6 +208,9 @@ func initFixture(t *testing.T, b store.Backend, cfg *config.Config, repoRoots ma
 	f.provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.URL.Path == "/ui-ready" {
+			f.uiReady <- struct{}{}
+		}
 		if r.URL.Path == "/ui-done" {
 			f.uiObserved = !f.fail
 		}
@@ -220,7 +224,7 @@ func initFixture(t *testing.T, b store.Backend, cfg *config.Config, repoRoots ma
 		if r.URL.Path == "/ui-complete" {
 			observed = f.uiComplete
 		}
-		if r.URL.Path != "/observe" && r.URL.Path != "/ui-observe" && r.URL.Path != "/ui-status" && r.URL.Path != "/ui-done" && r.URL.Path != "/ui-release" && r.URL.Path != "/ui-complete" {
+		if r.URL.Path != "/observe" && r.URL.Path != "/ui-observe" && r.URL.Path != "/ui-status" && r.URL.Path != "/ui-done" && r.URL.Path != "/ui-release" && r.URL.Path != "/ui-complete" && r.URL.Path != "/ui-ready" {
 			http.NotFound(w, r)
 			return
 		}
@@ -637,8 +641,7 @@ func (f *fixture) browser() []byte {
 (async()=>{ const browser=await chromium.launch({headless:true}); try {
 const page=await browser.newPage();
 const url=process.argv[1];
-let ready=false;for(let i=0;i<200;i++){try{await page.goto(url);ready=true;break}catch{await new Promise(r=>setTimeout(r,100))}}
-if(!ready)throw Error('missing evidence: loopback UI unavailable');
+await page.goto(url);
 for(const expected of ['conveyor','vk10-loopback-ui','req-verification-kits v1','feature-verification-kit-execution v5',process.argv[4]])
  if(!(await page.locator('body').innerText()).includes(expected))throw Error('missing UI identity '+expected);
 await page.keyboard.press('Tab');
@@ -911,6 +914,13 @@ func (f *fixture) runUI(coverage, inputs, cfg string) {
 			t.Logf("CLI output: %s", output.String())
 		}
 	})
+	select {
+	case <-f.uiReady:
+	case <-time.After(30 * time.Second):
+		t.Fatal("loopback UI did not start")
+	case <-t.Context().Done():
+		t.Fatal("loopback UI startup cancelled")
+	}
 	capture := f.browser()
 	f.addCaptures(capture)
 	f.mu.Lock()

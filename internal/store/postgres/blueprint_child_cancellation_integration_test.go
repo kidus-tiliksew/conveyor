@@ -222,7 +222,8 @@ func awaitChildCancelBlocked(t *testing.T, ctx context.Context, pool *pgxpool.Po
 			FROM pg_stat_activity WHERE pid=$1::integer`, int64(waiter), int64(holder)).Scan(&blocked, &waitType, &waitEvent); err != nil {
 			t.Fatalf("observe B: %v", err)
 		}
-		if blocked {
+		// The activity snapshot can precede pg_blocking_pids observing the lock.
+		if blocked && waitType != "" && waitEvent != "" {
 			return waitType + "/" + waitEvent
 		}
 		time.Sleep(time.Millisecond)

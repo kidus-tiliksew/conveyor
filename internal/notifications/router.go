@@ -1511,7 +1511,17 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 		ctx = store.WithWorkspace(ctx, task.Workspace)
 		opts := inputs(ctx)
 		opts.Now, opts.CompactOnly = now.UTC(), true
-		action, err := store.ReadNextAction(ctx, st, taskID, opts)
+		// Project stored orders at the hook clock, not the later read clock, so
+		// crossing a deadline during this read cannot send a duplicate stall.
+		storedOrders, err := st.ListTaskWorkOrdersStored(ctx, taskID)
+		if err != nil {
+			return TaskState{}, err
+		}
+		orders := make([]core.WorkOrder, len(storedOrders))
+		for i, order := range storedOrders {
+			orders[i] = store.ProjectWorkOrderAt(order, opts.Now)
+		}
+		action, err := store.ReadNextActionForTask(ctx, st, task, orders, opts)
 		if err != nil {
 			return TaskState{}, err
 		}
@@ -1534,13 +1544,12 @@ func StoreTaskStatesWith(st store.Store, inputs NextActionInputs) TaskStateReade
 			return TaskState{}, err
 		}
 		if reason == ReasonStalled {
-			if state.OrderID != "" {
-				order, err := st.GetWorkOrder(ctx, state.OrderID)
-				if err != nil {
-					return TaskState{}, err
+			for _, order := range storedOrders {
+				if order.ID == state.OrderID {
+					recoveryDue := !order.NextAutomaticRecoveryAt.IsZero() && !order.NextAutomaticRecoveryAt.After(now)
+					state.StallByClock = order.ClaimExpiryUnpersisted || order.State == core.WorkOrderClaimed || recoveryDue
+					break
 				}
-				recoveryDue := !order.NextAutomaticRecoveryAt.IsZero() && !order.NextAutomaticRecoveryAt.After(now)
-				state.StallByClock = order.ClaimExpiryUnpersisted || order.State == core.WorkOrderClaimed || recoveryDue
 			}
 			state.Occurrence = liveStall(state.OrderID)
 			return state, nil
