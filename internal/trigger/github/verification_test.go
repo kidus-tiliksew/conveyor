@@ -202,3 +202,237 @@ func TestResolveBranchHead(t *testing.T) {
 		t.Fatalf("slug state %s", state)
 	}
 }
+
+func TestVerificationDiscoveryFallback(t *testing.T) {
+	_, private := appTestKey(t)
+	sha, treeSHA := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	manifestBlobSHA := strings.Repeat("c", 40)
+	fileBlobSHA := strings.Repeat("d", 40)
+	linkFileBlobSHA := strings.Repeat("e", 40)
+	linkDirBlobSHA := strings.Repeat("f", 40)
+	const baseV2 = `schema_version: 2
+kits:
+  - id: fixture
+    name: Fixture
+    description: Runs fixture check.
+    version: "1"
+    path: .conveyor/kits/fixture
+    governing_pins:
+      requirements: [{document_id: req-fixture, version: 1}]
+      system_designs: []
+    exercises:
+      - id: check
+        description: Runs check script.
+        stages: [verify]
+        kind: script
+        argv: ["./check.sh"]
+        cwd: "."
+        timeout_seconds: 30
+        prerequisites: []
+        permissions: []
+        inputs: []
+        required_assertions: [{id: ok, description: Exits cleanly.}]
+        retry_policy: safe_to_replay
+        safety_basis: read-only
+        operations: []
+        evidence_outputs: []
+        supports: []
+`
+	cases := []struct {
+		name         string
+		argv         string
+		cwd          string
+		extraEntries []map[string]string
+		wantState    string
+		wantDiagPath string
+		wantDigest   string
+	}{
+		{
+			name: "valid committed script",
+			argv: `[./scripts/fallback.sh, --changed]`,
+			cwd:  ".",
+			extraEntries: []map[string]string{
+				{"path": "scripts", "mode": "040000", "type": "tree", "sha": treeSHA},
+				{"path": "scripts/fallback.sh", "mode": "100755", "type": "blob", "sha": fileBlobSHA},
+			},
+			wantState:  "present",
+			wantDigest: "e76b0d30c83b5d0ab504a7d039da3677f46c9b04328bc4e9075e2981bc9023a5", // TestFallbackDigestGolden
+		},
+		{
+			name: "valid PATH invocation in committed dir",
+			argv: `["go", "test"]`,
+			cwd:  "tools",
+			extraEntries: []map[string]string{
+				{"path": "tools", "mode": "040000", "type": "tree", "sha": treeSHA},
+			},
+			wantState: "present",
+		},
+		{
+			name: "uncommitted or ignored script absent from tree",
+			argv: `["./scripts/missing.sh"]`,
+			cwd:  ".",
+			extraEntries: []map[string]string{
+				{"path": "scripts", "mode": "040000", "type": "tree", "sha": treeSHA},
+			},
+			wantState:    "malformed",
+			wantDiagPath: "manifest.fallback.argv",
+		},
+		{
+			name: "symlink script",
+			argv: `["./scripts/link.sh"]`,
+			cwd:  ".",
+			extraEntries: []map[string]string{
+				{"path": "scripts", "mode": "040000", "type": "tree", "sha": treeSHA},
+				{"path": "scripts/real.sh", "mode": "100755", "type": "blob", "sha": fileBlobSHA},
+				{"path": "scripts/link.sh", "mode": "120000", "type": "blob", "sha": linkFileBlobSHA},
+			},
+			wantState:    "malformed",
+			wantDiagPath: "manifest.fallback.argv",
+		},
+		{
+			name: "symlink parent dir of script",
+			argv: `["./linkdir/fallback.sh"]`,
+			cwd:  ".",
+			extraEntries: []map[string]string{
+				{"path": "scripts", "mode": "040000", "type": "tree", "sha": treeSHA},
+				{"path": "scripts/fallback.sh", "mode": "100755", "type": "blob", "sha": fileBlobSHA},
+				{"path": "linkdir", "mode": "120000", "type": "blob", "sha": linkDirBlobSHA},
+			},
+			wantState:    "malformed",
+			wantDiagPath: "manifest.fallback.argv",
+		},
+		{
+			name: "symlink cwd with PATH invocation",
+			argv: `["go", "test"]`,
+			cwd:  "linkdir",
+			extraEntries: []map[string]string{
+				{"path": "scripts", "mode": "040000", "type": "tree", "sha": treeSHA},
+				{"path": "linkdir", "mode": "120000", "type": "blob", "sha": linkDirBlobSHA},
+			},
+			wantState:    "malformed",
+			wantDiagPath: "manifest.fallback.cwd",
+		},
+		{
+			name: "symlink cwd with script invocation",
+			argv: `["./fallback.sh"]`,
+			cwd:  "linkdir",
+			extraEntries: []map[string]string{
+				{"path": "scripts", "mode": "040000", "type": "tree", "sha": treeSHA},
+				{"path": "scripts/fallback.sh", "mode": "100755", "type": "blob", "sha": fileBlobSHA},
+				{"path": "linkdir", "mode": "120000", "type": "blob", "sha": linkDirBlobSHA},
+			},
+			wantState:    "malformed",
+			wantDiagPath: "manifest.fallback.cwd",
+		},
+		{
+			name: "file cwd with PATH invocation",
+			argv: `["go", "test"]`,
+			cwd:  "filecwd",
+			extraEntries: []map[string]string{
+				{"path": "filecwd", "mode": "100644", "type": "blob", "sha": fileBlobSHA},
+			},
+			wantState:    "malformed",
+			wantDiagPath: "manifest.fallback.cwd",
+		},
+		{
+			name: "file cwd with script invocation",
+			argv: `["./fallback.sh"]`,
+			cwd:  "filecwd",
+			extraEntries: []map[string]string{
+				{"path": "filecwd", "mode": "100644", "type": "blob", "sha": fileBlobSHA},
+			},
+			wantState:    "malformed",
+			wantDiagPath: "manifest.fallback.argv",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := baseV2 + fmt.Sprintf(`fallback:
+  description: Runs the repository's unit tests for the changed packages.
+  argv: %s
+  cwd: %s
+  timeout_seconds: 600
+  prerequisites:
+    - id: go
+      kind: executable
+      environment_binding: GO
+`, tc.argv, tc.cwd)
+			entries := []map[string]string{
+				{"path": ".conveyor/kits/manifest.yaml", "mode": "100644", "type": "blob", "sha": manifestBlobSHA},
+				{"path": ".conveyor/kits/fixture", "mode": "040000", "type": "tree", "sha": treeSHA},
+				{"path": ".conveyor/kits/fixture/check.sh", "mode": "100755", "type": "blob", "sha": fileBlobSHA},
+			}
+			entries = append(entries, tc.extraEntries...)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/app/installations/12":
+					fmt.Fprint(w, `{"id":12,"app_id":41,"account":{"login":"org"},"suspended_at":null}`)
+				case "/app/installations/12/access_tokens":
+					json.NewEncoder(w).Encode(map[string]any{"token": "fixture-secret", "expires_at": time.Now().Add(time.Hour)})
+				case "/installation/repositories":
+					fmt.Fprint(w, `{"repositories":[{"full_name":"org/repo"}]}`)
+				case "/repos/org/repo/git/commits/" + sha:
+					json.NewEncoder(w).Encode(map[string]any{"sha": sha, "tree": map[string]string{"sha": treeSHA}})
+				case "/repos/org/repo/git/trees/" + treeSHA:
+					json.NewEncoder(w).Encode(map[string]any{"sha": treeSHA, "truncated": false, "tree": entries})
+				case "/repos/org/repo/git/blobs/" + manifestBlobSHA:
+					json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(manifest)), "size": len(manifest)})
+				case "/repos/org/repo/git/blobs/" + linkFileBlobSHA:
+					target := "real.sh"
+					json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(target)), "size": len(target)})
+				case "/repos/org/repo/git/blobs/" + linkDirBlobSHA:
+					target := "scripts"
+					json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte(target)), "size": len(target)})
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					w.WriteHeader(404)
+				}
+			}))
+			defer server.Close()
+
+			client := NewAppClient(server.Client(), server.URL)
+			app := verificationAppFixture{core.WorkspaceGitHubAppCredential{PrivateKey: private}}
+			app.credential.AppID = 41
+			app.credential.InstallationID = 12
+			app.credential.WorkspaceID = "demo"
+			app.credential.Connected = true
+
+			got := client.DiscoverVerification(t.Context(), app, "demo", "org/repo", sha)
+			if got.State != tc.wantState {
+				t.Fatalf("state = %q, want %q (manifest=%+v)", got.State, tc.wantState, got.Manifest)
+			}
+			if got.Manifest == nil || got.Manifest.Fallback == nil {
+				t.Fatalf("missing parsed manifest or fallback: %+v", got)
+			}
+			if len(got.Manifest.Kits) != 1 || len(got.Manifest.Kits[0].Diagnostics) != 0 {
+				t.Fatalf("kit diagnostics affected by fallback: %+v", got.Manifest.Kits)
+			}
+			if tc.wantState == "present" {
+				if len(got.Manifest.Fallback.Diagnostics) != 0 {
+					t.Fatalf("unexpected fallback diagnostics: %+v", got.Manifest.Fallback.Diagnostics)
+				}
+				receipt := verification.Evaluate(got.Manifest, verification.SelectionContext{Stage: "verify", Pins: []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}}, ManifestRevision: sha}, got.Trees)
+				if receipt.Invalid() || receipt.Fallback == nil || receipt.Fallback.State != verification.FallbackStandby || len(receipt.Fallback.Digest) != 64 {
+					t.Fatalf("receipt = %+v", receipt)
+				}
+				if tc.wantDigest != "" && receipt.Fallback.Digest != tc.wantDigest {
+					t.Fatalf("digest = %s, want %s", receipt.Fallback.Digest, tc.wantDigest)
+				}
+			} else {
+				if len(got.Manifest.Fallback.Diagnostics) == 0 {
+					t.Fatalf("expected fallback diagnostic, got none")
+				}
+				found := false
+				for _, d := range got.Manifest.Fallback.Diagnostics {
+					if d.Path == tc.wantDiagPath {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("diagnostics = %+v, want path %q", got.Manifest.Fallback.Diagnostics, tc.wantDiagPath)
+				}
+			}
+		})
+	}
+}

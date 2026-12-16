@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -877,11 +878,24 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	vc := v.snapshot.Contexts[0]
 	kitRoot := v.root
 	v.ui, v.toolchain, v.tools = nil, nil, nil
-	if subject.Subject.Kind == "kit" {
-		pins := []verification.Pin{}
-		for _, p := range vc.GoverningPins {
-			pins = append(pins, verification.Pin{Kind: p.Kind, DocumentID: p.DocumentID, Version: p.Version})
+	pins := []verification.Pin{}
+	for _, p := range vc.GoverningPins {
+		pins = append(pins, verification.Pin{Kind: p.Kind, DocumentID: p.DocumentID, Version: p.Version})
+	}
+	fallback := subject.Subject.Kind == "fallback"
+	if fallback {
+		// The checkout must still declare the frozen fallback, selected at the
+		// frozen pins; the checkout root stays the working root
+		// (component-verification-runner invariant 44).
+		receipt, err := validateLocalKits(ctx, v.root, "verify", pins)
+		if err != nil {
+			return err
 		}
+		if receipt.Fallback == nil || receipt.Fallback.State != verification.FallbackSelected || receipt.Fallback.Digest != subject.Subject.ContractDigest {
+			return fmt.Errorf("fallback digest differs from server receipt")
+		}
+	}
+	if subject.Subject.Kind == "kit" {
 		receipt, err := validateLocalKits(ctx, v.root, "verify", pins)
 		if err != nil {
 			return err
@@ -927,12 +941,18 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	// Checkout content cannot supply local authority: kit_permissions from a
 	// configuration source that is not operator-selected, or that resolves
 	// inside a checkout input, are refused before any action is resolved.
+	// The fallback resolves no local actions, but the source check still
+	// applies to every subject.
 	if err := kitPermissionsSourceRefusal(v.config, v.configPath, v.configSource, v.configRefusal); err != nil {
 		return kitAdmissionActions(&kitAdmissionError{err}, e)
 	}
-	local, err := v.config.KitActions(v.rpc.client.base, v.rpc.client.workspace, v.task.Repo)
-	if err != nil {
-		return kitAdmissionActions(&kitAdmissionError{err}, e)
+	local := []verification.VerificationPermission{}
+	if !fallback {
+		var err error
+		local, err = v.config.KitActions(v.rpc.client.base, v.rpc.client.workspace, v.task.Repo)
+		if err != nil {
+			return kitAdmissionActions(&kitAdmissionError{err}, e)
+		}
 	}
 	actions, env, secrets, err := kitExerciseActions(e, kitRoot, v.task.Repo, local)
 	if err != nil {
@@ -961,7 +981,12 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		return err
 	}
 	localActions := kitMatchingLocalActions(effective, local)
-	v.redactor = redact.New(append(append(secrets, kitParentSecrets()...), v.rpc.client.token, v.rpc.claimToken))
+	// Evidence can contain an approved value even when the child receives
+	// no credentials. Protect retained evidence before the recovery branch.
+	credentials := append(secrets, kitParentSecrets()...)
+	credentials = append(credentials, kitApprovedSecrets()...)
+	credentials = append(credentials, v.rpc.client.token, v.rpc.claimToken)
+	v.redactor = redact.New(credentials)
 
 	cwd, err := verification.ResolvePermissionPath(kitRoot, e.Cwd)
 	if err != nil {
@@ -987,12 +1012,18 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 			return fmt.Errorf("attempt %s already exists (%s); retained evidence retried without relaunch; reconcile or supply an authorized --retry-key", a.ID, a.State)
 		}
 	}
+	// The baseline probe guards a new launch only: retained evidence recovery
+	// runs before it, so a checkout at the same head that lacks the old delta
+	// base still uploads its spooled evidence without launching a child.
+	if fallback {
+		if err := kitBaselineProbe(ctx, v.root, vc.BaselineSHA); err != nil {
+			return kitAdmissionActions(err, e)
+		}
+	}
 	// Toolchain preflight runs before start_verification_attempt and operation
 	// registration. A predictable failure starts no attempt, registers no
 	// operation, launches no child and reports no execution
 	// (component-verification-runner).
-	credentials := append(append(append([]string{}, secrets...), kitParentSecrets()...), kitApprovedSecrets()...)
-	credentials = append(credentials, v.rpc.client.token, v.rpc.claimToken)
 	toolchain, err := resolveKitToolchain(v.config, v.configPath, v.configRefusal, v.rpc.client.base, v.rpc.client.workspace, v.task.Repo, credentials)
 	if err != nil {
 		return err
@@ -1000,7 +1031,7 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	if err = toolchain.checkEnvironmentKeys(env); err != nil {
 		return err
 	}
-	tools, err := toolchain.preflight(core.VerificationOperationSubject(subject.Subject), e, cwd, v.ui, v.uiRoot, redact.New(credentials))
+	tools, err := toolchain.preflight(core.VerificationOperationSubject(subject.Subject), e, cwd, v.ui, v.uiRoot, v.redactor)
 	if err != nil {
 		// component-verification-runner: an unavailable entrypoint, executable prerequisite or
 		// configured location starts no attempt and its remedy is an operator
@@ -1045,6 +1076,40 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		return v.observe(ctx, e, receipt.ID)
 	}
 	return v.launch(ctx, e, cwd, attemptRoot, receipt.ID, subject.Subject, environment, env)
+}
+
+// kitBaselineProbe proves the context baseline commit is in the checkout
+// before the fallback starts, without fetching: the runner never asks a
+// promisor remote (component-verification-runner invariant 31). A missing
+// commit is an admission refusal, so no attempt starts and the other subjects
+// still run. A Git without the lazy-fetch switch refuses a partial clone or a
+// promisor remote rather than probing.
+func kitBaselineProbe(ctx context.Context, root, sha string) error {
+	git := func(args ...string) ([]byte, error) {
+		command := exec.CommandContext(ctx, "git", args...)
+		command.Dir = root
+		command.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
+		return command.Output()
+	}
+	probe := []string{"cat-file", "-e", sha + "^{commit}"}
+	if _, err := git("--no-lazy-fetch", "version"); err == nil {
+		probe = append([]string{"--no-lazy-fetch"}, probe...)
+	} else {
+		partial, _ := git("config", "--get", "extensions.partialClone")
+		promisor, err := git("config", "--bool", "--get-regexp", `^remote\..*\.promisor$`)
+		// Git exits 1 when no key matches. Refuse if it cannot read the settings.
+		var exit *exec.ExitError
+		if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+			return kitAdmission("cannot check promisor remotes; check Git configuration or use Git with --no-lazy-fetch support")
+		}
+		if strings.TrimSpace(string(partial)) != "" || strings.Contains(string(promisor), " true\n") {
+			return kitAdmission("baseline commit %s cannot be checked without a lazy fetch in this partial or promisor repository; use Git with --no-lazy-fetch support, or run git fetch origin %s in a full clone, then rerun", sha, sha)
+		}
+	}
+	if _, err := git(probe...); err != nil {
+		return kitAdmission("baseline commit %s is not in this checkout; run git fetch origin %s, then rerun", sha, sha)
+	}
+	return nil
 }
 
 // kitMatchingLocalActions returns the local actions that cover an effective

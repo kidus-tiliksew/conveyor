@@ -388,7 +388,7 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 		}
 		switch c.Kind {
 		case VerificationRecordSelection:
-			if c.Selection == nil {
+			if c.Selection == nil || (c.Selection.FallbackNotFrozen != "" && c.Selection.FallbackNotFrozen != VerificationFallbackNoBaseline) {
 				return out, ErrVerificationInvalid
 			}
 			v := *c.Selection
@@ -397,8 +397,16 @@ func prepareVerificationMutation(ctx context.Context, source redact.SecretSource
 			if v.Receipt.SchemaVersion != 1 || v.Receipt.Stage != "verify" || !verificationEqual(v.Receipt.ContextPins, vc.GoverningPins) {
 				return out, ErrVerificationInvalid
 			}
+			fallbacks := 0
 			for _, subject := range v.Subjects {
-				if subject.Subject.Kind != "kit" || subject.Subject.ExerciseID != subject.Contract.ID {
+				if subject.Subject.Kind == "fallback" {
+					fallbacks++
+					if fallbacks > 1 || !verificationFallbackAdmissible(subject, v.Receipt, vc.BaselineSHA) {
+						return out, ErrVerificationInvalid
+					}
+					continue
+				}
+				if subject.Fallback != nil || subject.Subject.Kind != "kit" || subject.Subject.ExerciseID != subject.Contract.ID {
 					return out, ErrVerificationInvalid
 				}
 				selected := false

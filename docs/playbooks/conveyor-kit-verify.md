@@ -751,9 +751,21 @@ declaration still has a sealable verify stage (`component-verification-service`)
 The examples use an approved plan v1 whose done criteria include `DC-2`, and a
 served requirement `req-example` v3 with `AC-1.1`.
 
+**Fallback.** When the context's selection holds a frozen `fallback` subject
+(`get_verification_context` shows it in `selections`), run
+`conveyor kit verify` even if the justified ordinary set is empty: the
+fallback is a separate attempt, and an unstarted fallback fails the seal with
+`verification_subject_unstarted`. Coverage needs no governing source for the
+fallback; a `covered` source may still name it. A recorded skip (a
+`skip_reason` in the fallback result) is a run that found nothing to check and
+seals with disposition `fallback_skipped`; a run with items seals `fallback`;
+no frozen fallback seals `no_selected_kits` as before. A fallback refused
+before start, such as a baseline commit missing from the checkout, is an
+unstarted subject for an `operator_action_required` checkpoint.
+
 **Success.** Register each applicable ordinary obligation, run it with
 `conveyor kit verify`, and submit the registered coverage. A justified empty
-set needs no run:
+ordinary set needs no ordinary run:
 
 ```json
 {"context_id": "<context-id>", "outcome": "succeeded",

@@ -214,3 +214,279 @@ func TestKitValidateIgnoredFilesAndDraftIdentity(t *testing.T) {
 		t.Fatalf("ignored file admitted: %+v %v", receipt, err)
 	}
 }
+
+func TestKitValidateFallback(t *testing.T) {
+	baseV2 := strings.NewReplacer(
+		"schema_version: 1", "schema_version: 2",
+		"    name: Sample\n", "    name: Sample\n    description: Runs the sample check script.\n",
+		"      - id: observe\n", "      - id: observe\n        description: Exits with the fixture status.\n",
+		"required_assertions: []", "required_assertions: [{id: exits-cleanly, description: The check script exits with status zero.}]",
+	).Replace(cliKitManifest)
+
+	git := func(t *testing.T, root string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s %v", args, out, err)
+		}
+	}
+	setup := func(t *testing.T) (string, string, string) {
+		t.Helper()
+		root, manifest := kitCLIRepo(t)
+		for _, dir := range []string{"scripts", "tools/sub", "real_tools/sub"} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, file := range []string{"scripts/fallback.sh", "tools/run.sh", "tools/sub/keep.txt", "real_tools/run.sh", "real_tools/sub/keep.txt", "filecwd"} {
+			if err := os.WriteFile(filepath.Join(root, file), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink("fallback.sh", filepath.Join(root, "scripts/committed-link.sh")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("tools", filepath.Join(root, "committed-linkdir")); err != nil {
+			t.Fatal(err)
+		}
+		git(t, root, "add", "scripts", "tools", "real_tools", "filecwd")
+		git(t, root, "commit", "-qm", "fallback fixtures")
+		// Ignored build outputs in root and subdir must not break valid fallback validation.
+		if err := os.WriteFile(filepath.Join(root, ".git/info/exclude"), []byte("build/\ntools/*.out\nignored_dir/\nscripts/ignored.sh\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{"build", "ignored_dir"} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, file := range []string{"build/out.bin", "tools/ignored.out", "ignored_dir/run.sh", "scripts/ignored.sh"} {
+			if err := os.WriteFile(filepath.Join(root, file), []byte("#!/bin/sh\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(manifest, []byte(baseV2), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		baseReceipt, err := runKitCLI(t, root, "--pin", "requirement:req-sample:1")
+		if err != nil || len(baseReceipt.Kits) != 1 || baseReceipt.Kits[0].Eligibility != "eligible" {
+			t.Fatalf("base receipt: %+v %v", baseReceipt, err)
+		}
+		return root, manifest, baseReceipt.Kits[0].Digest
+	}
+	writeFallback := func(t *testing.T, manifest, argv, cwd string) {
+		t.Helper()
+		content := baseV2 + fmt.Sprintf("fallback:\n  description: Runs fallback check.\n  argv: %s\n  cwd: %s\n  timeout_seconds: 60\n", argv, cwd)
+		if err := os.WriteFile(manifest, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("same digest as TestFallbackDigestGolden", func(t *testing.T) {
+		root, manifest, _ := setup(t)
+		const fallback = `fallback:
+  description: Runs the repository's unit tests for the changed packages.
+  argv: [./scripts/fallback.sh, --changed]
+  cwd: .
+  timeout_seconds: 600
+  prerequisites:
+    - id: go
+      kind: executable
+      environment_binding: GO
+`
+		if err := os.WriteFile(manifest, []byte(baseV2+fallback), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const want = "e76b0d30c83b5d0ab504a7d039da3677f46c9b04328bc4e9075e2981bc9023a5"
+		r, err := runKitCLI(t, root)
+		if err != nil || r.Invalid() || r.Fallback == nil || r.Fallback.Digest != want {
+			t.Fatalf("fallback = %+v, want digest %s; error = %v", r.Fallback, want, err)
+		}
+	})
+
+	t.Run("valid script and PATH invocations", func(t *testing.T) {
+		root, manifest, kitDigest := setup(t)
+		for _, tc := range []struct {
+			name, argv, cwd string
+		}{
+			{"committed script at root", "[./scripts/fallback.sh]", "."},
+			{"committed script in subdir", "[./run.sh]", "tools"},
+			{"PATH at root", "[go, test, ./...]", "."},
+			{"PATH in committed subdir", "[go, test, ./...]", "tools"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				writeFallback(t, manifest, tc.argv, tc.cwd)
+				r, err := runKitCLI(t, root)
+				if err != nil || r.Invalid() || r.Fallback == nil || r.Fallback.State != verification.FallbackSelected || len(r.Fallback.Digest) != 64 {
+					t.Fatalf("selected: %+v %v", r, err)
+				}
+				r, err = runKitCLI(t, root, "--pin", "requirement:req-sample:1")
+				if err != nil || r.Invalid() || r.Fallback == nil || r.Fallback.State != verification.FallbackStandby || r.Kits[0].Digest != kitDigest {
+					t.Fatalf("standby: %+v %v", r, err)
+				}
+			})
+		}
+	})
+
+	t.Run("refusals keep kit digest intact", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			argv    string
+			cwd     string
+			prepare func(t *testing.T, root string)
+		}{
+			{
+				name: "ignored script",
+				argv: "[./scripts/ignored.sh]",
+				cwd:  ".",
+			},
+			{
+				name: "script inside ignored directory",
+				argv: "[./ignored_dir/run.sh]",
+				cwd:  ".",
+			},
+			{
+				name: "untracked script",
+				argv: "[./scripts/untracked.sh]",
+				cwd:  ".",
+				prepare: func(t *testing.T, root string) {
+					if err := os.WriteFile(filepath.Join(root, "scripts/untracked.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "staged uncommitted script",
+				argv: "[./scripts/staged.sh]",
+				cwd:  ".",
+				prepare: func(t *testing.T, root string) {
+					if err := os.WriteFile(filepath.Join(root, "scripts/staged.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					git(t, root, "add", "scripts/staged.sh")
+				},
+			},
+			{
+				name: "modified committed script",
+				argv: "[./scripts/fallback.sh]",
+				cwd:  ".",
+				prepare: func(t *testing.T, root string) {
+					if err := os.WriteFile(filepath.Join(root, "scripts/fallback.sh"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "committed symlink script",
+				argv: "[./scripts/committed-link.sh]",
+				cwd:  ".",
+			},
+			{
+				name: "uncommitted symlink script",
+				argv: "[./scripts/uncommitted-link.sh]",
+				cwd:  ".",
+				prepare: func(t *testing.T, root string) {
+					if err := os.Symlink("fallback.sh", filepath.Join(root, "scripts/uncommitted-link.sh")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "committed symlink parent of script",
+				argv: "[./committed-linkdir/run.sh]",
+				cwd:  ".",
+			},
+			{
+				name: "committed symlink cwd with script",
+				argv: "[./run.sh]",
+				cwd:  "committed-linkdir",
+			},
+			{
+				name: "committed symlink cwd with PATH",
+				argv: "[go, test]",
+				cwd:  "committed-linkdir",
+			},
+			{
+				name: "working-tree symlink replacing committed dir cwd with PATH",
+				argv: "[go, test]",
+				cwd:  "tools",
+				prepare: func(t *testing.T, root string) {
+					if err := os.RemoveAll(filepath.Join(root, "tools")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink("real_tools", filepath.Join(root, "tools")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "working-tree symlink ancestor of cwd with PATH",
+				argv: "[go, test]",
+				cwd:  "tools/sub",
+				prepare: func(t *testing.T, root string) {
+					if err := os.RemoveAll(filepath.Join(root, "tools")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink("real_tools", filepath.Join(root, "tools")); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "committed file cwd with PATH",
+				argv: "[go, test]",
+				cwd:  "filecwd",
+			},
+			{
+				name: "committed file cwd with script",
+				argv: "[./run.sh]",
+				cwd:  "filecwd",
+			},
+			{
+				name: "working-tree file replacing committed dir cwd with PATH",
+				argv: "[go, test]",
+				cwd:  "tools",
+				prepare: func(t *testing.T, root string) {
+					if err := os.RemoveAll(filepath.Join(root, "tools")); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(root, "tools"), []byte("not a dir"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+			{
+				name: "ignored dir cwd with PATH",
+				argv: "[go, test]",
+				cwd:  "ignored_dir",
+			},
+			{
+				name: "uncommitted dir cwd with PATH",
+				argv: "[go, test]",
+				cwd:  "untracked_dir",
+				prepare: func(t *testing.T, root string) {
+					if err := os.MkdirAll(filepath.Join(root, "untracked_dir"), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				root, manifest, kitDigest := setup(t)
+				if tc.prepare != nil {
+					tc.prepare(t, root)
+				}
+				writeFallback(t, manifest, tc.argv, tc.cwd)
+				r, err := runKitCLI(t, root, "--pin", "requirement:req-sample:1")
+				if err == nil || !r.Invalid() || r.Fallback == nil || r.Fallback.State != verification.FallbackInvalid {
+					t.Fatalf("expected invalid fallback: %+v %v", r, err)
+				}
+				if len(r.Kits) != 1 || r.Kits[0].Eligibility != "eligible" || r.Kits[0].Digest != kitDigest {
+					t.Fatalf("kit receipt changed under invalid fallback: %+v", r.Kits)
+				}
+			})
+		}
+	})
+}

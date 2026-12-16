@@ -59,6 +59,7 @@ type kitExecutionFixture struct {
 	// evidenceUnavailable answers submit_verification_evidence with 503;
 	// onEvidence runs under the fixture lock before each evidence answer.
 	evidenceUnavailable bool
+	evidenceActor       string
 	onEvidence          func()
 	// evidenceDelay delays only submit_verification_evidence, before the
 	// fixture lock; renewExtends makes each renewal extend the lease.
@@ -228,7 +229,16 @@ func newKitExecutionFixture(t *testing.T, e verification.Exercise) *kitExecution
 			_ = json.Unmarshal(request.Params.Arguments, &args)
 			for _, item := range args.Evidence {
 				item.SubmittedBy = "worker:test"
+				if f.evidenceActor != "" {
+					item.SubmittedBy = f.evidenceActor
+					item.ReceivedAt = "2026-12-16T07:01:00.123456789Z"
+				}
 				if err := item.Validate(core.VerificationEvidenceAuthority{SubmittedBy: item.SubmittedBy}); err != nil {
+					if errors.Is(err, core.ErrVerificationEvidenceTooLarge) {
+						refusal := &store.VerificationRefusal{Code: store.VerificationCodeEvidenceTooLarge, Field: "evidence[0]"}
+						_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": refusal.Error()}}}})
+						return
+					}
 					t.Errorf("invalid runner evidence: %v", err)
 					failed = true
 				}
@@ -1151,6 +1161,49 @@ func TestKitPermissionsUntrustedSourceRefused(t *testing.T) {
 		}
 		if f.starts != 1 || f.outcome != "succeeded" {
 			t.Fatalf("trusted kit subject: starts=%d outcome=%q", f.starts, f.outcome)
+		}
+	})
+	t.Run("frozen fallback", func(t *testing.T) {
+		f := newKitFallbackRecoveryFixture(t)
+		f.snapshot.Obligations = nil
+		record := untrustedRecord
+		record.Server, record.Workspace, record.Repository = f.v.rpc.client.base, "demo", "repo"
+		cfgData, err := yaml.Marshal(config.Config{KitPermissions: []config.KitPermissionGrant{record}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inside := filepath.Join(f.v.root, localConfigName)
+		if err = os.WriteFile(inside, cfgData, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"add", localConfigName}, {"commit", "-qm", "repository kit_permissions"}} {
+			if _, err := localKitGit(t.Context(), f.v.root, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		head, err := localKitGit(t.Context(), f.v.root, "rev-parse", "HEAD")
+		if err != nil {
+			t.Fatal(err)
+		}
+		headSHA := strings.TrimSpace(string(head))
+		f.order.HeadSHA = headSHA
+		f.v.order.HeadSHA = headSHA
+		f.snapshot.Contexts[0].Revisions[0].SHA = headSHA
+		f.snapshot.Contexts[0].BaselineSHA = headSHA
+		f.v.snapshot = f.snapshot
+		dir := t.TempDir()
+		options := kitVerifyOptions{contextID: "context", configSource: "flag", configPath: inside, coveragePath: filepath.Join(dir, "coverage.json"), attemptRoot: filepath.Join(dir, "attempts")}
+		coverage := store.VerificationCoverage{Sources: []store.VerificationCoverageSource{}, ObligationIDs: []string{}, Justification: "Only the fallback applies"}
+		if err = os.WriteFile(options.coveragePath, core.JSONPayload(coverage), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refusedRun(t, f.kitExecutionFixture, options, "repository content inside the verified checkout")
+		entries, err := os.ReadDir(options.attemptRoot)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("frozen fallback refusal created attempt work: %v", entries)
 		}
 	})
 }

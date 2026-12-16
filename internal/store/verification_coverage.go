@@ -96,7 +96,9 @@ func ValidateVerificationCoverage(coverage VerificationCoverage, snapshot Verifi
 		}
 	}
 	for subject, covered := range subjects {
-		if !covered {
+		// The fallback needs no governing source; a covered mapping may still
+		// name it (component-verification-service invariant 57).
+		if !covered && subject.Kind != "fallback" {
 			return verificationRefusal(ErrVerificationState, VerificationCodeSubjectUnmapped, "coverage.sources", verificationRemedyCoverage, "%s appears in no covered source.", verificationSubjectName(subject))
 		}
 	}
@@ -140,6 +142,9 @@ func ValidateVerificationCoverage(coverage VerificationCoverage, snapshot Verifi
 func verificationSubjectName(s core.VerificationSubject) string {
 	if s.Kind == "kit" {
 		return fmt.Sprintf("kit subject %s/%s (version %s, digest %s)", s.KitID, s.ExerciseID, s.KitVersion, s.ContentDigest)
+	}
+	if s.Kind == "fallback" {
+		return fmt.Sprintf("fallback (digest %s)", s.ContractDigest)
 	}
 	return fmt.Sprintf("ordinary obligation %s (digest %s)", s.ObligationID, s.ContractDigest)
 }

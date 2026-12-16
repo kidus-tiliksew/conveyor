@@ -219,6 +219,16 @@ func projectRepositoryKits(repo config.Repo, sha string, d github.VerificationDi
 	// carries only manifest-level ones, and each kit is invalid only through its
 	// own receipt, which Evaluate also marks for manifest-level diagnostics.
 	out.Diagnostics = append(out.Diagnostics, receipt.Diagnostics...)
+	// An invalid fallback is a repository defect; kits keep their own status,
+	// and a valid fallback projects nothing (component-verification-kit-contract
+	// invariant 25).
+	if receipt.Fallback != nil {
+		for _, reason := range receipt.Fallback.Reasons {
+			if reason.Code == "invalid_entry" {
+				out.Diagnostics = append(out.Diagnostics, verification.Diagnostic{Path: reason.Path, Message: reason.Message})
+			}
+		}
+	}
 	out.State = "ok"
 	if d.State == "malformed" || len(out.Diagnostics) > 0 {
 		out.State = "invalid"

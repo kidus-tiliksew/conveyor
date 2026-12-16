@@ -1951,6 +1951,11 @@ func TestVerificationEvidenceBindingRefusals(t *testing.T) {
 		f.refused("submit_verification_evidence", tc.input, tc.code, tc.field, http.StatusConflict)
 		hidden(tc.name, tc.input, contextID, run, f.order.AttemptID, f.order.TaskID)
 	}
+	oversized := envelope(func(e *core.VerificationEvidence) {
+		e.SubmittedBy = ""
+		e.Environment.Target = strings.Repeat("x", core.MaxVerificationEvidenceBytes)
+	})
+	f.refused("submit_verification_evidence", oversized, store.VerificationCodeEvidenceTooLarge, "evidence[0]", http.StatusBadRequest)
 	// The foreign context's evidence names the claim's own run, so only the
 	// context differs; a supplied submitted_by there keeps the generic refusal.
 	foreign := f.foreignContext()
