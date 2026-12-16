@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -145,9 +146,18 @@ const kitFallbackRefusalFile = "fallback-result-too-large"
 // interrupted context read or outcome call.
 func retainFallbackResultTooLarge(dir string) error {
 	path := filepath.Join(dir, kitFallbackRefusalFile)
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW, 0600)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		_ = file.Close()
+		return fmt.Errorf("fallback refusal marker is not a regular file")
 	}
 	err = file.Sync()
 	if closeErr := file.Close(); err == nil {
@@ -221,6 +231,9 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 			if batch.ContextID != attempt.ContextID || batch.RunID != attempt.ID {
 				return fmt.Errorf("spool ownership differs from attempt")
 			}
+			if snapshot, ok := v.freshContext(); ok && spooledBatchRecorded(snapshot, attempt, batch) {
+				return nil
+			}
 			err := v.uploadEvidence(ctx, b)
 			var refusal *kitRPCRefusal
 			if errors.As(err, &refusal) && refusal.code == store.VerificationCodeEvidenceTooLarge && isRetainedFallbackResultBatch(attempt, batch) {
@@ -257,6 +270,92 @@ func (v *kitVerifier) resumeSpool(ctx context.Context, root string, attempt stor
 	subjectName := core.VerificationOperationSubject(attempt.Subject)
 	_, _ = fmt.Fprintf(v.output, "%s: blocked (attempt %s)\n", subjectName, attempt.ID)
 	return fmt.Errorf("exercise %s: blocked %s", subjectName, explanation)
+}
+
+// The flush barrier refreshed the server record. Only reconcile standalone
+// fallback envelopes: a snapshot cannot prove the links or order of a batch.
+func spooledBatchRecorded(snapshot store.VerificationSnapshot, attempt store.VerificationAttempt, batch workorder.VerificationEvidenceRequest) bool {
+	if attempt.Subject.Kind != "fallback" || len(batch.Evidence) != 1 || len(batch.Links) != 0 || batch.SubmissionKey == "" {
+		return false
+	}
+	var item core.VerificationEvidence
+	if err := core.DecodeVerificationRequest(batch.Evidence[0], &item); err != nil || item.SubmissionKey != batch.SubmissionKey || item.Subject != attempt.Subject {
+		return false
+	}
+	matched := false
+	for _, entry := range snapshot.Evidence {
+		env := entry.Envelope
+		if env.ContextID != attempt.ContextID || env.RunID != attempt.ID || env.SubmissionKey != batch.SubmissionKey {
+			continue
+		}
+		if matched || env.ID != item.ID {
+			return false
+		}
+		local, ok := canonicalEvidenceForMatch(item)
+		stored, valid := canonicalEvidenceForMatch(env)
+		if !ok || !valid || !bytes.Equal(local, stored) {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
+func canonicalEvidenceForMatch(e core.VerificationEvidence) ([]byte, bool) {
+	e.SubmittedBy = ""
+	e.ReceivedAt = ""
+	if len(e.Revisions) == 0 {
+		e.Revisions = nil
+	}
+	if len(e.GoverningPins) == 0 {
+		e.GoverningPins = nil
+	}
+	if len(e.Artifacts) == 0 {
+		e.Artifacts = nil
+	}
+	if len(e.Environment.Attributes) == 0 {
+		e.Environment.Attributes = nil
+	}
+	if len(e.SafeInputs) == 0 {
+		e.SafeInputs = nil
+	} else {
+		normalized := make(map[string]json.RawMessage, len(e.SafeInputs))
+		for k, raw := range e.SafeInputs {
+			canon, ok := canonicalJSONBytes(raw)
+			if !ok {
+				return nil, false
+			}
+			normalized[k] = canon
+		}
+		e.SafeInputs = normalized
+	}
+	if len(e.Payload) > 0 {
+		canon, ok := canonicalJSONBytes(e.Payload)
+		if !ok {
+			return nil, false
+		}
+		e.Payload = canon
+	} else {
+		e.Payload = nil
+	}
+	return core.JSONPayload(e), true
+}
+
+func canonicalJSONBytes(raw []byte) (json.RawMessage, bool) {
+	var value any
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return nil, false
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, false
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, false
+	}
+	return encoded, true
 }
 
 func isRetainedFallbackResultBatch(attempt store.VerificationAttempt, batch workorder.VerificationEvidenceRequest) bool {
