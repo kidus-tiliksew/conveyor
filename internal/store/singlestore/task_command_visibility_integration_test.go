@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -490,6 +491,298 @@ func mergeRecover(plane func() *taskops.Plane, taskID string, bypass *core.Merge
 	}
 }
 
+type visibilityCase struct {
+	name          string
+	source        core.TaskState
+	stage         core.Stage
+	gate          core.GateKind
+	first, second taskops.Command
+	winner        core.TaskState
+	repeat        core.TaskCommand
+}
+
+func visibilityCases() []visibilityCase {
+	cmd := func(kind core.TaskCommand, next, recovery core.Stage) taskops.Command {
+		return taskops.Command{Kind: kind, ProjectStages: true, NextStage: next, RecoveryStage: recovery}
+	}
+	once := func(from core.TaskState, stage core.Stage, gate core.GateKind, c taskops.Command, to core.TaskState) visibilityCase {
+		return visibilityCase{string(c.Kind), from, stage, gate, c, c, to, ""}
+	}
+	review := cmd(core.TaskReviewAccept, "", "")
+	park := cmd(core.TaskTriagePark, "", core.StageTriage)
+	limit := cmd(core.TaskStageBounceLimit, "", core.StageImplement)
+	refresh := cmd(core.TaskRecoverRefresh, core.StageReview, "")
+	reroute := cmd(core.TaskPlanReroute, core.StageImplement, "")
+	conflict := cmd(core.TaskConflictDispatch, core.StageImplement, "")
+	gate := cmd(core.TaskGateSpec, "", core.StageImplement)
+	proceed := taskops.Command{Kind: core.TaskStageAdvance, TriageProceed: true}
+	move := gate
+	move.PlanState = &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}
+	version := func(text string) taskops.Command {
+		c := move
+		c.PlanVersion = &core.SpecVersion{Content: text, Acceptance: []byte(`[]`), Decomposition: []byte(`[]`), Agent: "codex", Model: "planner"}
+		return c
+	}
+	retry := func(n int) taskops.Command {
+		c := cmd(core.TaskDispatchFailRetry, core.StageImplement, "")
+		c.Attempt = n
+		c.MaxAttempts = 3
+		c.FailureMessage = fmt.Sprintf("failure %d", n)
+		return c
+	}
+	return []visibilityCase{
+		once(core.TaskRunning, core.StageReview, "", review, core.TaskApproved),
+		once(core.TaskClaiming, core.StageTriage, "", cmd(core.TaskIntakeFinalize, core.StageTriage, ""), core.TaskQueued),
+		once(core.TaskQueued, core.StageImplement, "", cmd(core.TaskDispatchStart, core.StageImplement, ""), core.TaskRunning),
+		once(core.TaskQueued, core.StageImplement, "", cmd(core.TaskOrderClaim, core.StageImplement, ""), core.TaskRunning),
+		once(core.TaskRunning, core.StageImplement, "", cmd(core.TaskStageAdvance, core.StageReview, ""), core.TaskQueued),
+		once(core.TaskRunning, core.StageReview, "", cmd(core.TaskStageBounce, core.StageImplement, ""), core.TaskQueued),
+		once(core.TaskRunning, core.StageImplement, "", cmd(core.TaskJobFail, "", core.StageImplement), core.TaskAwaiting),
+		once(core.TaskRunning, core.StageImplement, "", cmd(core.TaskGatePlanRevision, "", core.StageSpec), core.TaskAwaiting),
+		once(core.TaskRunning, core.StageReview, "", cmd(core.TaskGateMerge, "", core.StageImplement), core.TaskAwaiting),
+		once(core.TaskRunning, core.StageSpec, "", gate, core.TaskAwaiting),
+		once(core.TaskRunning, core.StageTriage, "", park, core.TaskParked),
+		once(core.TaskRunning, core.StageImplement, "", cmd(core.TaskDispatchFailFinal, "", core.StageImplement), core.TaskParked),
+		once(core.TaskAwaiting, "", core.GateKindPlanApproval, cmd(core.TaskInterventionApproveSpec, core.StageImplement, ""), core.TaskQueued),
+		once(core.TaskAwaiting, "", core.GateKindPlanRevision, cmd(core.TaskInterventionRedirect, core.StageSpec, ""), core.TaskQueued),
+		once(core.TaskAwaiting, "", core.GateKindMergeApproval, cmd(core.TaskInterventionApproveReview, "", ""), core.TaskApproved),
+		once(core.TaskApproved, "", "", cmd(core.TaskRefreshReview, core.StageReview, ""), core.TaskQueued),
+		once(core.TaskApproved, "", "", conflict, core.TaskQueued),
+		{"park before limit", core.TaskRunning, core.StageTriage, "", park, limit, core.TaskParked, ""},
+		{"park before refresh", core.TaskRunning, core.StageTriage, "", park, refresh, core.TaskParked, ""},
+		{"park before reroute", core.TaskRunning, core.StageTriage, "", park, reroute, core.TaskParked, ""},
+		{"repeat limit", core.TaskRunning, core.StageReview, "", limit, limit, core.TaskAwaiting, limit.Kind},
+		{"repeat refresh", core.TaskRunning, core.StageReview, "", refresh, refresh, core.TaskQueued, refresh.Kind},
+		{"repeat reroute", core.TaskRunning, core.StageSpec, "", reroute, reroute, core.TaskQueued, reroute.Kind},
+		{"repeat retry", core.TaskQueued, core.StageImplement, "", retry(1), retry(2), core.TaskQueued, core.TaskDispatchFailRetry},
+		{"gate changed", core.TaskAwaiting, "", core.GateKindPlanApproval, limit, reroute, core.TaskAwaiting, ""},
+		{"merged", core.TaskApproved, "", "", cmd(core.TaskMergeConfirm, "", ""), conflict, core.TaskMerged, ""},
+		{"closed", core.TaskRunning, core.StageReview, "", cmd(core.TaskCancel, "", ""), review, core.TaskClosed, ""},
+		{"proceed", core.TaskRunning, core.StageTriage, "", proceed, proceed, core.TaskQueued, ""},
+		{"plan move", core.TaskRunning, core.StageSpec, "", move, move, core.TaskAwaiting, ""},
+		{"plan version", core.TaskRunning, core.StageSpec, "", version(visibilityPlan), version(visibilityPlan + " Another version."), core.TaskAwaiting, ""},
+		{"attach before proceed", core.TaskRunning, core.StageTriage, "", taskops.Command{}, proceed, core.TaskRunning, core.TaskGateSpec},
+		{"submit before attach", core.TaskRunning, core.StageSpec, "", version(visibilityPlan), taskops.Command{}, core.TaskAwaiting, ""},
+		{"policy", core.TaskRunning, core.StageTriage, "", taskops.Command{}, taskops.Command{}, core.TaskRunning, ""},
+	}
+}
+
+const visibilityPlan = "## Approach\nLock the task.\n\n## Files touched\n- tasks.go\n\n## Ordering\n1. Lock before deciding.\n\n## Risks\n- Contention.\n\n## Done criteria\n- One decision."
+
+func (c visibilityCase) issue(ctx context.Context, st *Store, id string, cmd taskops.Command) error {
+	if cmd.Kind != "" {
+		_, err := taskops.New(st).Perform(ctx, id, cmd)
+		return err
+	}
+	if c.name == "policy" {
+		to := core.PlanNotRequired
+		_, err := taskops.ExecuteSetupChange(ctx, st, id, func(lease taskops.TaskLease) (store.SetupChangeResult, error) {
+			return st.ChangeTaskPolicyCommand(ctx, lease, store.SetupChangeRequest{TaskID: id, RequestID: core.NewTaskID(), Reason: "remove plan requirement", Policy: &store.TaskPolicyChange{PlanState: &to}})
+		})
+		return err
+	}
+	_, err := taskops.ExecuteSetupChange(ctx, st, id, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
+		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{TaskID: id, RequestID: core.NewTaskID(), Reason: "attach operator plan", Plan: visibilityPlan})
+	})
+	return err
+}
+
+type visibilityEdge struct {
+	From, To core.TaskState
+	Command  core.TaskCommand
+}
+type visibilitySnapshot struct {
+	task              core.Task
+	events            []core.Event
+	orders            []core.WorkOrder
+	risks             []core.RiskOrder
+	approvals         []core.TaskApproval
+	edges             []visibilityEdge
+	holder            string
+	versions, replays int
+}
+
+func (f *terminalClaimFixture) snapshot(t *testing.T, id string, actors []store.Actor) visibilitySnapshot {
+	t.Helper()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var s visibilitySnapshot
+	var err error
+	s.task, err = f.st.GetTask(f.ctx, id)
+	check(err)
+	s.events, err = f.st.ListEvents(f.ctx, id)
+	check(err)
+	s.orders, err = f.st.ListTaskWorkOrders(f.ctx, id)
+	check(err)
+	s.risks, err = f.st.ListTaskRiskOrders(f.ctx, id)
+	check(err)
+	s.approvals, err = f.st.ListTaskApprovals(f.ctx, id)
+	check(err)
+	s.holder = f.holder(t, id)
+	check(f.st.db.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM task_setup_changes WHERE workspace_id=? AND task_id=?`, f.ws, id).Scan(&s.replays))
+	check(f.st.db.QueryRowContext(f.ctx, `SELECT COUNT(*) FROM task_specs WHERE workspace_id=? AND task_id=?`, f.ws, id).Scan(&s.versions))
+	if s.versions > 0 {
+		var content string
+		check(f.st.db.QueryRowContext(f.ctx, `SELECT content FROM task_specs WHERE workspace_id=? AND task_id=? AND version=1`, f.ws, id).Scan(&content))
+		if content != visibilityPlan {
+			t.Fatalf("wrong version one: %q", content)
+		}
+	}
+	attempts := 0
+	for _, e := range s.events {
+		switch e.Kind {
+		case "task.state_changed":
+			var edge visibilityEdge
+			check(json.Unmarshal(e.Payload, &edge))
+			i := len(s.edges)
+			if i >= len(actors) || e.ActorID != actors[i].ID || e.ActorRole != actors[i].Role {
+				t.Fatalf("edge %d actor=%s/%s, want %v", i, e.ActorID, e.ActorRole, actors)
+			}
+			s.edges = append(s.edges, edge)
+		case "dispatch.failed":
+			attempts++
+			var p struct {
+				Attempt int
+				Max     int `json:"max_attempts"`
+				Error   string
+			}
+			check(json.Unmarshal(e.Payload, &p))
+			if p.Attempt != attempts || p.Max != 3 || p.Error != fmt.Sprintf("failure %d", attempts) {
+				t.Fatalf("attempt %d: %+v", attempts, p)
+			}
+		}
+	}
+	if len(s.edges) > 0 && s.edges[0].Command == core.TaskDispatchFailRetry && attempts != len(s.edges) {
+		t.Fatalf("attempts=%d edges=%v", attempts, s.edges)
+	}
+	return s
+}
+
+func (f *terminalClaimFixture) runVisibilityCase(t *testing.T, c visibilityCase) {
+	t.Helper()
+	id := core.NewTaskID()
+	task := core.Task{ID: id, Workspace: f.ws, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id, State: c.source, NextStage: c.stage, GateKind: c.gate, PlanState: core.PlanNeeded, PolicyVersion: 1, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	task.SetupContract = config.PolicyContract{MaxBounces: 3, Risk: &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()}, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}}
+	if err := f.st.CreateTask(f.ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	before := f.view.capture(t, f.ctx, f.stale, id)
+	initial, err := f.st.ListEvents(f.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actors := []store.Actor{store.SystemActor("winner-" + id), store.SystemActor("challenger-" + id)}
+	if err := c.issue(store.WithActor(f.ctx, actors[0]), f.st, id, c.first); err != nil {
+		t.Fatalf("%s first: %v", c.name, err)
+	}
+	edgeActors := actors
+	if c.first.Kind == "" {
+		edgeActors = actors[1:]
+	}
+	won := f.snapshot(t, id, edgeActors)
+	next, recovery := c.first.NextStage, c.first.RecoveryStage
+	if c.first.TriageProceed {
+		next = core.StageSpec
+	}
+	if c.first.Kind == "" {
+		next = core.StageTriage
+	}
+	plan := core.PlanNeeded
+	versions, moves, setups, replays := 0, 0, 0, 0
+	if c.first.PlanState != nil || c.first.Kind == "" {
+		plan = core.PlanAwaitingApproval
+		moves = 1
+	}
+	if c.first.PlanVersion != nil || c.name == "attach before proceed" {
+		versions = 1
+	}
+	if c.first.Kind == "" {
+		replays = 1
+	}
+	if c.name == "policy" {
+		plan = core.PlanNotRequired
+		setups = 1
+	}
+	holder := ""
+	if core.TaskTerminal(c.winner) {
+		holder = string(c.winner)
+	}
+	if won.task.State != c.winner || won.task.GateKind != core.GateKindFor(c.winner, c.first.Kind) || won.task.NextStage != next || won.task.RecoveryStage != recovery || won.task.PlanState != plan || won.holder != holder {
+		t.Fatalf("%s winner=%s/%s stages=%s/%s plan=%s holder=%q", c.name, won.task.State, won.task.GateKind, won.task.NextStage, won.task.RecoveryStage, won.task.PlanState, won.holder)
+	}
+	counts := map[string]int{}
+	for _, e := range initial {
+		counts[e.Kind]--
+	}
+	for _, e := range won.events {
+		counts[e.Kind]++
+	}
+	if counts[core.EventTaskPlanStateChanged] != moves || counts["spec.version_created"] != versions || counts["task.setup.changed"] != setups || won.replays != replays || won.versions != versions || len(won.risks) != versions || versions == 1 && (won.risks[0].Subject.PlanVersion != 1 || !won.risks[0].Open()) {
+		t.Fatalf("%s events=%v versions=%d replays=%d risks=%v", c.name, counts, won.versions, won.replays, won.risks)
+	}
+	var edges []visibilityEdge
+	if c.first.Kind != "" {
+		edges = append(edges, visibilityEdge{c.source, c.winner, c.first.Kind})
+	}
+	if !slices.Equal(won.edges, edges) {
+		t.Fatalf("%s winner edges=%v want %v", c.name, won.edges, edges)
+	}
+	second := func() error {
+		f.view.arm(true)
+		defer f.view.arm(false)
+		served := f.view.servedCount()
+		old, err := getTaskRow(f.ctx, f.stale.db, id)
+		if err != nil || !reflect.DeepEqual(old, before) || f.view.servedCount() != served+1 {
+			t.Fatalf("%s stale control: %s/%s served=%d err=%v", c.name, old.State, old.GateKind, f.view.servedCount(), err)
+		}
+		ctx, lock := observeLockReturn(store.WithActor(f.ctx, actors[1]))
+		err = c.issue(ctx, f.stale, id, c.second)
+		if lock.at.IsZero() {
+			t.Fatalf("%s no second lock: %v", c.name, err)
+		}
+		return err
+	}()
+	final := f.snapshot(t, id, edgeActors)
+	if c.repeat == "" {
+		if second == nil {
+			t.Fatalf("%s: two successes, state=%s edges=%+v; want only %v", c.name, final.task.State, final.edges, edges)
+		}
+		if c.second.Kind == "" {
+			if !errors.Is(second, store.ErrSetupChangeConflict) {
+				t.Fatalf("%s: want setup conflict, got %v", c.name, second)
+			}
+		} else {
+			_, wantErr := core.TransitionTask(c.winner, c.second.Kind)
+			if c.second.Kind == core.TaskPlanReroute {
+				_, wantErr = core.TransitionPlanReroute(c.winner, won.task.GateKind)
+			}
+			var got, want *core.ErrInvalidTransition
+			if !errors.As(second, &got) || !errors.As(wantErr, &want) || got.Space != core.TaskLifecycle || got.From != want.From || got.Command != string(c.second.Kind) || !slices.Equal(got.Allowed, want.Allowed) {
+				t.Fatalf("%s refusal=%v want %v", c.name, second, wantErr)
+			}
+		}
+		if !reflect.DeepEqual(final, won) {
+			t.Fatalf("%s refusal changed winner: state=%s edges=%v events=%d orders=%d versions=%d replays=%d", c.name, final.task.State, final.edges, len(final.events), len(final.orders), final.versions, final.replays)
+		}
+	} else {
+		to := c.winner
+		if c.second.TriageProceed {
+			to = core.TaskAwaiting
+			next = ""
+			recovery = core.StageImplement
+		}
+		edges = append(edges, visibilityEdge{c.winner, to, c.repeat})
+		if second != nil || !slices.Equal(final.edges, edges) || final.task.State != to || final.task.GateKind != core.GateKindFor(to, c.repeat) || final.task.NextStage != next || final.task.RecoveryStage != recovery || final.task.PlanState != plan || final.versions != versions || final.replays != replays || !reflect.DeepEqual(final.risks, won.risks) {
+			t.Fatalf("%s second=%v state=%s/%s edges=%v want %v", c.name, second, final.task.State, final.task.GateKind, final.edges, edges)
+		}
+	}
+	t.Logf("%s: edges=%v second=%v", c.name, final.edges, second)
+}
+
 // TestTaskCommandVisibilitySingleStoreIntegration proves that a terminal
 // task command that takes the task-operation lock after another terminal
 // command of the same task committed is refused, even when the task row it
@@ -508,6 +801,21 @@ func TestTaskCommandVisibilitySingleStoreIntegration(t *testing.T) {
 	finalBy := func(taskID, user string) *core.TaskApproval {
 		return &core.TaskApproval{TaskID: taskID, Kind: core.TaskApprovalPerson, HeadSHA: "policy-head", ReviewRound: 1, UserID: user, Source: "merge"}
 	}
+
+	t.Run("FreshTaskDecisions", func(t *testing.T) {
+		const expected = 33
+		cases := visibilityCases()
+		completed := 0
+		defer func() { t.Logf("visibility rows completed=%d expected=%d", completed, expected) }()
+		if len(cases) != expected {
+			t.Fatalf("rows=%d want %d", len(cases), expected)
+		}
+		for _, c := range cases {
+			t.Logf("checking %s", c.name)
+			f.runVisibilityCase(t, c)
+			completed++
+		}
+	})
 
 	t.Run("StaleCompletionRecordsOneBypass", func(t *testing.T) {
 		task := f.gatedTask(t)
