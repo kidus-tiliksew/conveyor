@@ -120,7 +120,7 @@ func verificationOperationMutation(ctx context.Context, ops VerificationOperatio
 						return nil
 					}
 				}
-				if len(old.TargetResources) != 0 && !slices.Equal(old.TargetResources, v.TargetResources) {
+				if row.State == "not_applied" && len(old.TargetResources) != 0 && !slices.Equal(old.TargetResources, v.TargetResources) {
 					return verificationRefusal(ErrVerificationConflict, VerificationCodeOperationResourcesChanged, "key", verificationRemedyOperationResources, "Subject %s, step %s, target %s resolves to different resources.", old.SubjectKey, old.StepID, old.Target)
 				}
 				if row.State == "not_applied" {
