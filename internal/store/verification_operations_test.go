@@ -24,9 +24,11 @@ func TestUnresolvedOperationDigestRefusal(t *testing.T) {
 		name      string
 		oldDigest string
 		want      error
+		code      string
+		field     string
 	}{
-		{name: "same digest", oldDigest: digest, want: ErrVerificationState},
-		{name: "changed digest", oldDigest: strings.Repeat("a", 64), want: ErrVerificationConflict},
+		{name: "same digest", oldDigest: digest, want: ErrVerificationState, code: VerificationCodeOperationOutcomeUnresolved, field: "key"},
+		{name: "changed digest", oldDigest: strings.Repeat("a", 64), want: ErrVerificationConflict, code: VerificationCodeOperationInputsChanged, field: "input_digest"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,7 +47,7 @@ func TestUnresolvedOperationDigestRefusal(t *testing.T) {
 			var mutation VerificationMutation
 			err := verificationOperationMutation(context.Background(), nil, command, rows, "claim:worker", time.Now(), redact.New(nil), &mutation)
 			var refusal *VerificationRefusal
-			if !errors.Is(err, tc.want) || !errors.As(err, &refusal) || refusal.Code != VerificationCodeOperationUnresolved || refusal.Field != "step_id" || refusal.Rule == "" || refusal.Remedy == "" {
+			if !errors.Is(err, tc.want) || !errors.As(err, &refusal) || refusal.Code != tc.code || refusal.Field != tc.field || refusal.Rule == "" || refusal.Remedy == "" {
 				t.Fatalf("refusal = %v; want %v and an unresolved-operation remedy", err, tc.want)
 			}
 			if len(mutation.Rows) != 0 {
