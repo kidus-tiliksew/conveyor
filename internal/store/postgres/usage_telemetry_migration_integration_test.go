@@ -17,7 +17,7 @@ import (
 
 // usageTelemetryMigration adds the cache token counts, the cost marker, and
 // the resolved model (req-usage-telemetry AC-2.4).
-const usageTelemetryMigration = 198
+const usageTelemetryMigration = 199
 
 // TestUsageTelemetryMigrationIntegration creates jobs and orders through the
 // store on the schema before the migration, which the inserts must still

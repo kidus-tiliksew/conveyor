@@ -15,6 +15,15 @@ import (
 func TestVerificationIndexMigrationIntegration(t *testing.T) {
 	st := newIdentityIntegrationStore(t, 197)
 	ctx := store.WithActor(t.Context(), store.SystemActor())
+	// The store reads the columns of a later migration. Its statements are safe
+	// to replay, so the ledger stays at 197 and the upgrade applies it again.
+	telemetry, err := migrationFiles.ReadFile("migrations/199_work_order_cache_tokens.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = st.pool.Exec(ctx, string(telemetry)); err != nil {
+		t.Fatal(err)
+	}
 	workspace := "verification-index-" + core.NewTaskID()
 	if _, err := st.pool.Exec(ctx, `INSERT INTO workspaces(id,name) VALUES ($1,$1)`, workspace); err != nil {
 		t.Fatal(err)
@@ -61,7 +70,7 @@ func TestVerificationIndexMigrationIntegration(t *testing.T) {
 	if err := st.pool.QueryRow(ctx, `SELECT to_regclass('verification_operations_unresolved') IS NOT NULL`).Scan(&oldExists); err != nil || oldExists {
 		t.Fatalf("old index present=%v error=%v", oldExists, err)
 	}
-	_, err := st.pool.Exec(ctx, insert, workspace, "duplicate", taskID, body)
+	_, err = st.pool.Exec(ctx, insert, workspace, "duplicate", taskID, body)
 	if !errors.Is(translateDriverError(err), store.ErrVerificationConflict) {
 		t.Fatalf("unscoped violation = %v", err)
 	}
