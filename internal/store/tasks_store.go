@@ -283,6 +283,40 @@ type memoryDependencyAddition struct {
 	Added   bool
 }
 
+func (m *memory) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return nil, false, err
+	}
+	return m.materializeApprovedSpecVersionAtGate(ctx, taskID, version, TaskTitleSecrets{})
+}
+
+func (m *volatileMemory) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return nil, false, err
+	}
+	return m.memory.materializeApprovedSpecVersionAtGate(ctx, taskID, version, ReadTaskTitleSecrets(ctx, m))
+}
+
+func (m *memory) materializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int, secrets TaskTitleSecrets) ([]core.Task, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	parent, ok := m.tasks[taskID]
+	if !ok {
+		return nil, false, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+	}
+	versions := m.specs[taskID]
+	if parent.State != core.TaskAwaiting || parent.GateKind != core.GateKindPlanApproval ||
+		len(versions) == 0 || versions[len(versions)-1].Version != version ||
+		!versions[len(versions)-1].Approved {
+		return nil, false, nil
+	}
+	children, _, err := m.approveSpecVersionAndMaterializeLocked(ctx, taskID, version, secrets)
+	if err != nil {
+		return nil, false, err
+	}
+	return children, true, nil
+}
+
 func (m *memory) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return nil, err

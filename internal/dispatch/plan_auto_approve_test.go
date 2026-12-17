@@ -509,3 +509,170 @@ func TestAutoApprovePlan_EffectiveTierMaxWithRiskTierOf(t *testing.T) {
 		}
 	})
 }
+
+type approvalRaceStore struct {
+	store.Store
+	afterApproval     func() error
+	beforeMaterialize func() error
+}
+
+func (s *approvalRaceStore) AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID string, version int, payload map[string]any) (bool, error) {
+	committed, err := s.Store.AutoApproveSpecVersionIfUnapproved(ctx, taskID, version, payload)
+	if err == nil && committed && s.afterApproval != nil {
+		err = s.afterApproval()
+	}
+	return committed, err
+}
+
+func (s *approvalRaceStore) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	if s.beforeMaterialize != nil {
+		if err := s.beforeMaterialize(); err != nil {
+			return nil, false, err
+		}
+	}
+	return s.Store.MaterializeApprovedSpecVersionAtGate(ctx, taskID, version)
+}
+
+func redirectAndAttachReplacementPlan(ctx context.Context, st store.Store, taskID string) error {
+	if _, err := taskops.New(st).Perform(ctx, taskID, taskops.Command{
+		Kind:          core.TaskInterventionRedirect,
+		NextStage:     core.StageSpec,
+		ProjectStages: true,
+		PlanState:     &taskops.PlanStateMove{To: core.PlanNeeded, Cause: core.PlanCausePlanRedirected},
+	}); err != nil {
+		return err
+	}
+	_, err := taskops.ExecuteSetupChange(ctx, st, taskID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
+		return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{
+			TaskID:    taskID,
+			RequestID: core.NewTaskID(),
+			Reason:    "replacement plan",
+			Plan:      "# Replacement plan\n\n- AC-2: requires a separate approval.",
+		})
+	})
+	return err
+}
+
+func TestAutoApprovePlan_RedirectAndReplacementInterleaving(t *testing.T) {
+	t.Run("fresh approval does not advance replacement plan", func(t *testing.T) {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor("review")), "demo")
+		base := store.NewMemory()
+		task, _, riskOrder := setupPlanApprovalTask(t, base, ctx, optInLowAutoApprovePolicy(), "# First plan\n\n- AC-1: first.")
+		completePlanRiskOrder(t, base, ctx, task.ID, riskOrder.Order.ID, riskpolicy.TierLow)
+
+		wrapped := &approvalRaceStore{
+			Store: base,
+			afterApproval: func() error {
+				return redirectAndAttachReplacementPlan(ctx, base, task.ID)
+			},
+		}
+		d := newAutoApproveTestDispatcher(wrapped)
+		if err := d.DispatchNow(ctx, task.ID); err != nil {
+			t.Fatalf("DispatchNow: %v", err)
+		}
+
+		after, err := base.GetTask(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest, _, err := base.GetLatestSpecVersion(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		orders, err := base.ListTaskWorkOrders(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		implement := 0
+		for _, order := range orders {
+			if order.Stage == core.StageImplement {
+				implement++
+			}
+		}
+		if latest.Version != 2 {
+			t.Fatalf("replacement setup failed: %+v", latest)
+		}
+		if after.State != core.TaskAwaiting || after.GateKind != core.GateKindPlanApproval || after.PlanState != core.PlanAwaitingApproval || latest.Approved || implement != 0 {
+			t.Fatalf("automatic approval of plan 1 advanced replacement plan 2 without its approval or risk rating: state=%s gate=%s plan=%s latest=%+v implement=%d",
+				after.State, after.GateKind, after.PlanState, latest, implement)
+		}
+	})
+
+	t.Run("already-approved recovery with legacy gate does not materialize or advance replacement plan", func(t *testing.T) {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor("review")), "demo")
+		base := store.NewMemoryWithConfig(&config.Config{
+			Workspace: "demo",
+			Repos:     []config.Repo{{Name: "app", Base: "main"}},
+		})
+		task := core.Task{
+			ID:            core.NewTaskID(),
+			Workspace:     "demo",
+			Repo:          "app",
+			BaseBranch:    "main",
+			Branch:        "conveyor/task-" + core.NewTaskID(),
+			Title:         "Legacy decomposed plan",
+			State:         core.TaskQueued,
+			PlanState:     core.PlanNeeded,
+			NextStage:     core.StageSpec,
+			SetupContract: config.PolicyContract{Risk: optInLowAutoApprovePolicy()},
+			CreatedAt:     time.Now().UTC(),
+		}
+		if err := base.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		spec, err := base.CreateSpecVersion(ctx, core.SpecVersion{
+			TaskID:        task.ID,
+			Content:       "# Blueprint\n\n- AC-1: child 1.",
+			LegacyGate:    true,
+			Decomposition: json.RawMessage(`[{"id":"SUB-1","repo":"app","summary":"First child"}]`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		dSetup := newAutoApproveTestDispatcher(base)
+		if err := dSetup.transitionPlan(ctx, task.ID, core.TaskGateSpec, "", core.StageImplement, &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted}); err != nil {
+			t.Fatal(err)
+		}
+		riskOrder, err := taskops.ExecuteWorkOrder(ctx, base, task.ID, core.WorkOrderCmdCreate, func(lease taskops.TaskLease) (core.WorkOrder, error) {
+			order, _, err := base.CreateRiskOrderCommand(ctx, lease, store.RiskOrderCreateRequest{TaskID: task.ID, Subject: core.RiskOrderSubject{PlanVersion: spec.Version}})
+			return order, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		completePlanRiskOrder(t, base, ctx, task.ID, riskOrder.ID, riskpolicy.TierLow)
+		committed, err := base.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, spec.Version, map[string]any{"plan_version": spec.Version, "tier": "low", "policy": "auto_approve_plan"})
+		if err != nil || !committed {
+			t.Fatalf("AutoApproveSpecVersionIfUnapproved: committed=%v err=%v", committed, err)
+		}
+
+		wrapped := &approvalRaceStore{
+			Store: base,
+			beforeMaterialize: func() error {
+				return redirectAndAttachReplacementPlan(ctx, base, task.ID)
+			},
+		}
+		d := newAutoApproveTestDispatcher(wrapped)
+		awaiting, err := base.GetTask(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := d.dispatchSnapshot(ctx, awaiting, false); err != nil {
+			t.Fatalf("dispatchSnapshot: %v", err)
+		}
+		after, err := base.GetTask(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest, _, err := base.GetLatestSpecVersion(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if latest.Version != 2 || latest.Approved {
+			t.Fatalf("expected unapproved replacement plan v2, got=%+v", latest)
+		}
+		if after.State != core.TaskAwaiting || after.GateKind != core.GateKindPlanApproval || after.PlanState != core.PlanAwaitingApproval || len(after.Children) != 0 {
+			t.Fatalf("recovery of plan 1 materialized or advanced replacement plan 2: %+v", after)
+		}
+	})
+}

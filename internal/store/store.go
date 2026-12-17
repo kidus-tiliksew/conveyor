@@ -303,6 +303,11 @@ type TaskStore interface {
 	// (req-risk-based-review AC-4.8).
 	ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, request CratePlanApprovalRequest) (CratePlanApprovalResult, error)
 	ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error)
+	// MaterializeApprovedSpecVersionAtGate materializes legacy blueprint
+	// children under the task-operation lock only when the task still awaits
+	// plan_approval, version is still the latest spec, and that version is
+	// approved. It returns (nil, false, nil) as a no-op when any condition fails.
+	MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error)
 	ValidateTaskDependencies(ctx context.Context, dependencyIDs []string) error
 	ListBlockingTaskIDs(ctx context.Context, taskID string) ([]string, error)
 	ListDependentTaskIDs(ctx context.Context, taskID string) ([]string, error)

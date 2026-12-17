@@ -1174,6 +1174,49 @@ func (s *Store) GetLatestJob(ctx context.Context, taskID string) (core.Job, bool
 	return jobFromDB(row), true, nil
 }
 
+func (s *Store) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MaterializeApprovedSpecVersionAtGate")
+	var children []core.Task
+	var materialized bool
+	titleSecrets := store.ReadTaskTitleSecrets(ctx, s)
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockDependencyEdgesTx(ctx, tx, workspace(ctx)); err != nil {
+			return err
+		}
+		if err := lockTaskOperationTx(ctx, tx, workspace(ctx), taskID); err != nil {
+			return err
+		}
+		parentRow, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		parent := taskFromDB(parentRow)
+		var latestVersion int
+		var latestApproved bool
+		specErr := tx.QueryRow(ctx, `SELECT version, approved FROM task_specs WHERE task_id=$1 ORDER BY version DESC LIMIT 1`, taskID).Scan(&latestVersion, &latestApproved)
+		if errors.Is(specErr, pgx.ErrNoRows) || (specErr == nil && (parent.State != core.TaskAwaiting || parent.GateKind != core.GateKindPlanApproval || latestVersion != version || !latestApproved)) {
+			return nil
+		}
+		if specErr != nil {
+			return specErr
+		}
+		children, _, err = s.approveAndMaterializeTx(ctx, tx, q, taskID, version, titleSecrets)
+		if err != nil {
+			return err
+		}
+		materialized = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !materialized {
+		return nil, false, nil
+	}
+	hydrated, err := store.HydrateMaterializedChildren(children, func(id string) (core.Task, error) { return s.GetTask(ctx, id) })
+	return hydrated, true, err
+}
+
 func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApproveSpecVersionAndMaterialize")
 	var children []core.Task

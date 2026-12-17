@@ -102,6 +102,12 @@ type Command struct {
 	// (req-risk-based-review AC-10.3; component-submission-merge invariant
 	// 66).
 	Bypass *core.MergeBypass
+	// ApprovedPlanVersion, when > 0, makes a plan-approval completion command
+	// conditional under the task-operation lock: before transitioning, the store
+	// requires that (a) the task still awaits plan_approval, (b) the latest spec
+	// version equals ApprovedPlanVersion, and (c) that version is approved. When
+	// any condition fails, the command is a no-op returning the current task.
+	ApprovedPlanVersion int
 }
 
 // PlanStateMove is the plan-state move a lifecycle command commits with its
@@ -385,6 +391,36 @@ type Outcome struct {
 	Task     core.Task
 	Command  core.TaskCommand
 	Enqueued bool
+	NoOp     bool
+}
+
+type noOpCommandKey struct{}
+
+type noOpCommandNote struct {
+	mu   sync.Mutex
+	noOp bool
+}
+
+func (n *noOpCommandNote) set() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.noOp = true
+}
+
+func (n *noOpCommandNote) isNoOp() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.noOp
+}
+
+// NoteNoOpCommand records that the current ApplyTaskCommand call was a
+// conditional no-op so Perform returns Outcome{NoOp: true} without enqueuing.
+func NoteNoOpCommand(ctx context.Context) {
+	note, ok := ctx.Value(noOpCommandKey{}).(*noOpCommandNote)
+	if !ok {
+		return
+	}
+	note.set()
 }
 
 // Backend is the narrow capability-protected mutation surface implemented by
@@ -606,6 +642,8 @@ func (p *Plane) Perform(ctx context.Context, taskID string, cmd Command) (Outcom
 		return Outcome{}, fmt.Errorf("task start over requires Plane.StartOver and its operator input")
 	}
 
+	noOpNote := &noOpCommandNote{}
+	ctx = context.WithValue(ctx, noOpCommandKey{}, noOpNote)
 	ctx, companionDone := companionWatch(ctx, CompanionPointGate, taskID)
 	ctx, done := watch(ctx, taskID)
 	task, err := p.backend.ApplyTaskCommand(ctx, TaskLease{taskID: taskID, seal: &leaseSeal{}}, taskID, cmd)
@@ -613,6 +651,9 @@ func (p *Plane) Perform(ctx context.Context, taskID string, cmd Command) (Outcom
 	companionDone(err)
 	if err != nil {
 		return Outcome{}, err
+	}
+	if noOpNote.isNoOp() {
+		return Outcome{Task: task, Command: cmd.Kind, NoOp: true}, nil
 	}
 	durable, _ := p.backend.(durableBackend)
 	command := cmd.Kind

@@ -1314,6 +1314,42 @@ func (s *Store) scanPageSpecs(rows *documentResultSet, page *store.TaskOperation
 	return rows.Err()
 }
 
+func (s *Store) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MaterializeApprovedSpecVersionAtGate")
+	var children []core.Task
+	var materialized bool
+	titleSecrets := store.ReadTaskTitleSecrets(ctx, s)
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		parentRow, err := getTaskRow(ctx, tx, taskID)
+		if err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		var latestVersion int
+		var latestApproved bool
+		specErr := tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE task_id=? AND workspace_id=? ORDER BY version DESC LIMIT 1`, taskID, documentWorkspace(ctx)).Scan(&latestVersion, &latestApproved)
+		if errors.Is(specErr, sql.ErrNoRows) || (specErr == nil && (parentRow.State != core.TaskAwaiting || parentRow.GateKind != core.GateKindPlanApproval || latestVersion != version || !latestApproved)) {
+			return nil
+		}
+		if specErr != nil {
+			return specErr
+		}
+		children, _, err = s.approveAndMaterializeTx(ctx, tx, taskID, version, titleSecrets)
+		if err != nil {
+			return err
+		}
+		materialized = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !materialized {
+		return nil, false, nil
+	}
+	hydrated, err := store.HydrateMaterializedChildren(children, func(id string) (core.Task, error) { return s.GetTask(ctx, id) })
+	return hydrated, true, err
+}
+
 func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApproveSpecVersionAndMaterialize")
 	var children []core.Task
@@ -1545,6 +1581,19 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 		before, err := lockedTaskRow(ctx, tx, id)
 		if err != nil {
 			return notFound(err, "task %s", id)
+		}
+		if command.ApprovedPlanVersion > 0 {
+			var latestVersion int
+			var latestApproved bool
+			specErr := tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE task_id=? AND workspace_id=? ORDER BY version DESC LIMIT 1`, id, documentWorkspace(ctx)).Scan(&latestVersion, &latestApproved)
+			if errors.Is(specErr, sql.ErrNoRows) || (specErr == nil && (before.State != core.TaskAwaiting || before.GateKind != core.GateKindPlanApproval || latestVersion != command.ApprovedPlanVersion || !latestApproved)) {
+				taskops.NoteNoOpCommand(ctx)
+				result = before
+				return nil
+			}
+			if specErr != nil {
+				return specErr
+			}
 		}
 		if command, err = store.PrepareTaskCommand(command, core.TaskState(before.State), before.GateKind, before.PlanState); err != nil {
 			return err

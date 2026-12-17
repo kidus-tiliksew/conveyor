@@ -431,6 +431,73 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		}
 	})
 
+	t.Run("ConditionalPlanApprovalCompletion", func(t *testing.T) {
+		task := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		task.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
+		requireOK(t, st.CreateTask(ctx, task))
+		mustSubmit(t, task.ID)
+		order := requireOrders(t, task.ID, 1)[0]
+		rate(t, task.ID, order.Order.ID, "auto-approve-v1", riskpolicy.TierLow)
+
+		// Before approval, MaterializeApprovedSpecVersionAtGate is a no-op.
+		children, materialized, err := st.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, 1)
+		requireOK(t, err)
+		if materialized || len(children) != 0 {
+			t.Fatalf("expected no-op before approval, materialized=%v children=%d", materialized, len(children))
+		}
+
+		committed, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
+			"plan_version": 1,
+			"tier":         "low",
+			"policy":       "auto_approve_plan",
+		})
+		requireOK(t, err)
+		if !committed {
+			t.Fatal("expected v1 auto-approval to commit")
+		}
+
+		// Redirect and attach replacement plan v2 before completion runs.
+		_, err = taskops.New(st).Perform(ctx, task.ID, taskops.Command{
+			Kind:          core.TaskInterventionRedirect,
+			NextStage:     core.StageSpec,
+			ProjectStages: true,
+			PlanState:     &taskops.PlanStateMove{To: core.PlanNeeded, Cause: core.PlanCausePlanRedirected},
+		})
+		requireOK(t, err)
+		_, err = taskops.ExecuteSetupChange(ctx, st, task.ID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
+			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{
+				TaskID:    task.ID,
+				RequestID: core.NewTaskID(),
+				Reason:    "replacement plan",
+				Plan:      "# Replacement plan v2\n\n- AC-2: replacement.",
+			})
+		})
+		requireOK(t, err)
+
+		// Both conditional materialization and conditional transition for v1 must no-op.
+		children, materialized, err = st.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, 1)
+		requireOK(t, err)
+		if materialized || len(children) != 0 {
+			t.Fatalf("expected no-op after replacement, materialized=%v children=%d", materialized, len(children))
+		}
+		outcome, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{
+			Kind:                core.TaskInterventionApproveSpec,
+			NextStage:           core.StageImplement,
+			ProjectStages:       true,
+			PlanState:           &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved},
+			ApprovedPlanVersion: 1,
+		})
+		requireOK(t, err)
+		if !outcome.NoOp {
+			t.Fatalf("expected conditional transition for superseded v1 to be a no-op, got=%+v", outcome)
+		}
+		after, err := st.GetTask(ctx, task.ID)
+		requireOK(t, err)
+		if after.State != core.TaskAwaiting || after.GateKind != core.GateKindPlanApproval || after.PlanState != core.PlanAwaitingApproval {
+			t.Fatalf("expected task to remain awaiting v2 approval, got=%+v", after)
+		}
+	})
+
 	if !st.IsDurable() {
 		return
 	}

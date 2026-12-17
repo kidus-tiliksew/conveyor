@@ -1883,40 +1883,45 @@ func (d *Dispatcher) transitionPlan(ctx context.Context, taskID string, command 
 // transitionPlanVersion is transitionPlan that also records planVersion, when
 // set, in the command's transaction (taskops.Command.PlanVersion).
 func (d *Dispatcher) transitionPlanVersion(ctx context.Context, taskID string, command core.TaskCommand, next, recovery core.Stage, planMove *taskops.PlanStateMove, planVersion *core.SpecVersion) error {
+	_, err := d.transitionPlanVersionOutcome(ctx, taskID, command, next, recovery, planMove, planVersion, 0)
+	return err
+}
+
+func (d *Dispatcher) transitionPlanVersionOutcome(ctx context.Context, taskID string, command core.TaskCommand, next, recovery core.Stage, planMove *taskops.PlanStateMove, planVersion *core.SpecVersion, approvedPlanVersion int) (taskops.Outcome, error) {
 	task, err := d.Store.GetTask(ctx, taskID)
 	if err != nil {
-		return err
+		return taskops.Outcome{}, err
 	}
 	destination, err := core.TransitionTask(task.State, command)
 	if err != nil {
-		return err
+		return taskops.Outcome{}, err
 	}
 	if destination == core.TaskQueued && task.State == core.TaskRunning && command == core.TaskStageBounce {
 		orders, listErr := d.taskOrders(ctx, taskID)
 		if listErr != nil {
-			return listErr
+			return taskops.Outcome{}, listErr
 		}
 		now := time.Now().UTC()
 		for _, order := range orders {
 			if order.State != core.WorkOrderClaimed || !order.LeaseExpiresAt.After(now) {
 				continue
 			}
-			return d.Store.AppendEvent(ctx, core.Event{TaskID: taskID, JobID: order.JobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{
+			return taskops.Outcome{}, d.Store.AppendEvent(ctx, core.Event{TaskID: taskID, JobID: order.JobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{
 				"from_stage": task.NextStage, "next_stage": task.NextStage, "recovery_stage": task.RecoveryStage, "state": core.TaskRunning,
 				"suppressed_command": command, "claim_authority_work_order_id": order.ID,
 			})})
 		}
 	}
 	outcome, err := taskops.New(d.Store).Perform(ctx, taskID, taskops.Command{
-		Kind: command, NextStage: next, RecoveryStage: recovery, ProjectStages: true, PlanState: planMove, PlanVersion: planVersion,
+		Kind: command, NextStage: next, RecoveryStage: recovery, ProjectStages: true, PlanState: planMove, PlanVersion: planVersion, ApprovedPlanVersion: approvedPlanVersion,
 	})
 	if err != nil {
-		return err
+		return taskops.Outcome{}, err
 	}
-	if destination == core.TaskQueued && !outcome.Enqueued {
+	if !outcome.NoOp && destination == core.TaskQueued && !outcome.Enqueued {
 		d.Enqueue(ctx, taskID)
 	}
-	return nil
+	return outcome, nil
 }
 
 func (d *Dispatcher) failAuthorityBudget(ctx context.Context, task core.Task, cause error) error {
@@ -2264,8 +2269,9 @@ func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.T
 	var children []core.Task
 	var childRead error
 	if spec.LegacyGate {
+		var materialized bool
 		var matErr error
-		children, matErr = d.Store.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
+		children, materialized, matErr = d.Store.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, spec.Version)
 		var approvalCommitted *store.SpecApprovalCommittedError
 		if errors.As(matErr, &approvalCommitted) {
 			childRead, matErr = matErr, nil
@@ -2273,8 +2279,16 @@ func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.T
 		if matErr != nil {
 			return task, false, matErr
 		}
+		if !materialized {
+			current, getErr := d.Store.GetTask(ctx, task.ID)
+			if getErr != nil {
+				return task, false, getErr
+			}
+			return current, false, nil
+		}
 	}
-	if err = d.transitionPlan(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}); err != nil {
+	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version)
+	if err != nil {
 		if current, getErr := d.Store.GetTask(ctx, task.ID); getErr == nil && (current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval) {
 			return current, false, nil
 		}
@@ -2282,6 +2296,9 @@ func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.T
 			return task, false, errors.Join(childRead, err)
 		}
 		return task, false, err
+	}
+	if outcome.NoOp {
+		return outcome.Task, false, nil
 	}
 	for _, child := range children {
 		d.Enqueue(ctx, child.ID)
