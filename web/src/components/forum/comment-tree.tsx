@@ -102,7 +102,7 @@ export function CommentTree({
                     </a>
                   )}
                 </div>
-                <div className="mt-1">
+                <div className="mt-1 min-w-0 max-w-full">
                   <PostBody
                     body={comment.body}
                     mentionedUsers={comment.mentioned_users}

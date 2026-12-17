@@ -1,17 +1,20 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { Archive, CheckCircle2, ChevronRight, ClipboardCopy, FilePlus2, RotateCcw, X } from 'lucide-react'
-import { type FormEvent, useEffect, useId, useState, useSyncExternalStore } from 'react'
+import { type FormEvent, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   addForumLink,
   exportForumPlanningBrief,
+  type ForumLinkGroup,
   type ForumRefusal,
   forumBounds,
   forumKeys,
   forumRefusal,
   forumScopeKey,
   isCurrentForumScope,
+  linkGroups,
   linkKindLabels,
+  nextForumSequence,
   pageMemory,
   removeForumLink,
   threadMemoryKey,
@@ -21,6 +24,7 @@ import {
 import type { ForumLink, ForumLinkKind, ForumThread, ForumThreadState } from '../../lib/types'
 import { cn } from '../../lib/utils'
 import { useForumAccess } from '../../pages/forum'
+import { callerIdentityQueryOptions } from '../app-shell'
 import { Button } from '../ui/button'
 import { Input, Select, Textarea } from '../ui/input'
 import { Switch } from '../ui/switch'
@@ -39,7 +43,13 @@ import { CreateTaskDialog, useGraduationAttempt } from './create-task-dialog'
 // (Thread detail state: lock that act; lib/forum.ts threadMemoryKey).
 const actsInFlight = pageMemory<true>()
 
-function useAct(threadId: string, name: string, { readAgain = true }: { readAgain?: boolean } = {}) {
+// An act of several requests can be refused after some of them were saved, so
+// readOnRefusal reads the thread and the list again after any refusal.
+function useAct(
+  threadId: string,
+  name: string,
+  { readAgain = true, readOnRefusal = false }: { readAgain?: boolean; readOnRefusal?: boolean } = {},
+) {
   const access = useForumAccess()
   const queryClient = useQueryClient()
   const memoryKey = threadMemoryKey(access.scope, threadId, name)
@@ -70,7 +80,7 @@ function useAct(threadId: string, name: string, { readAgain = true }: { readAgai
           [forumKeys.thread(access.scope, threadId), [...forumScopeKey(access.scope), 'threads']],
           next,
         )
-      } else if (next.status === 409 || next.uncertain) {
+      } else if (next.status === 409 || next.uncertain || readOnRefusal) {
         void queryClient.invalidateQueries({ queryKey: forumKeys.thread(access.scope, threadId) })
         void queryClient.invalidateQueries({ queryKey: [...forumScopeKey(access.scope), 'threads'] })
       }
@@ -90,26 +100,130 @@ function useAct(threadId: string, name: string, { readAgain = true }: { readAgai
   }
 }
 
-export function LinkRemoveButton({ threadId, link }: { threadId: string; link: ForumLink }) {
-  const { scope } = useForumAccess()
-  const act = useAct(threadId, `remove:${link.id}`)
+// What the page knows about the link removals of one thread. It outlives the
+// view, as the send lock does. `confirmed` holds the sequence number at which
+// the server confirmed each removal: a thread read that was sent earlier can
+// still hold that link, and a later one is the truth again. `started` holds
+// one link of each target whose removal has not settled, so its refusal and
+// its Refresh stay on the page when a notice takes the row away.
+type LinkRemovals = { confirmed: Map<string, number>; started: Map<string, ForumLink> }
+const linkRemovals = pageMemory<LinkRemovals>()
+
+function changeRemovals(memoryKey: string, change: (removals: LinkRemovals) => void) {
+  const current = linkRemovals.get(memoryKey)
+  const next = { confirmed: new Map(current?.confirmed), started: new Map(current?.started) }
+  change(next)
+  linkRemovals.set(memoryKey, next)
+}
+
+export type LinkTarget = { key: string; first: ForumLink; group?: ForumLinkGroup }
+
+// The targets to show: one for each group of the links that are not removed,
+// and then each target whose removal is unsettled and whose links are gone.
+export function useLinkTargets(threadId: string, links: ForumLink[], requestSeq: number): LinkTarget[] {
+  const { scope, moderate } = useForumAccess()
+  const memoryKey = threadMemoryKey(scope, threadId, 'link-removals')
+  const removals = useSyncExternalStore(linkRemovals.subscribe, () => linkRemovals.get(memoryKey))
+  // The read's own order places the rows, so a row does not move while its
+  // links go one by one.
+  const kept = links.filter((link) => (removals?.confirmed.get(link.id) ?? 0) < requestSeq)
+  const left = new Map(linkGroups(kept).map((group) => [group.key, group]))
+  const groups = linkGroups(links).flatMap(({ key }) => left.get(key) ?? [])
+  const shown = new Set(groups.map((group) => group.key))
+  return [
+    ...groups.map((group) => ({ key: group.key, first: group.links[0], group })),
+    ...(moderate ? [...(removals?.started ?? [])] : [])
+      .filter(([key]) => !shown.has(key))
+      .map(([key, first]) => ({ key, first })),
+  ]
+}
+
+// Removes every link of one target as one act: one DELETE at a time, over the
+// links the person saw, and it stops at the first refusal or lost answer. The
+// links that remain stay in the row, and a new click sends only those.
+export function useLinkRemoval(threadId: string, { key, first, group }: LinkTarget) {
+  const access = useForumAccess()
+  const { scope } = access
+  const queryClient = useQueryClient()
+  const memoryKey = threadMemoryKey(scope, threadId, 'link-removals')
+  const act = useAct(threadId, `remove:${key}`, { readOnRefusal: true })
+  const shown = useRef(access.moderate)
+  shown.current = access.moderate
+  // The page's own answer stops changing once another thread is open, so the
+  // newest identity read counts too.
+  const mayModerate = () => {
+    const identity = queryClient.getQueryData(callerIdentityQueryOptions(scope.workspace).queryKey)
+    return shown.current && identity?.capabilities?.includes('forum_moderate') === true
+  }
+  // A lost answer is settled once a read shows that no link is left.
+  const refusal = !group && !act.busy && act.refusal?.uncertain ? undefined : act.refusal
+  const settled = !act.busy && !refusal
+  useEffect(() => {
+    if (settled && linkRemovals.get(memoryKey)?.started.has(key)) {
+      changeRemovals(memoryKey, ({ started }) => started.delete(key))
+    }
+  }, [settled, memoryKey, key])
+  const remove = () => {
+    if (act.busy || !group) return
+    const ids = group.links.map((link) => link.id)
+    changeRemovals(memoryKey, ({ started }) => started.set(key, first))
+    void act.run(async () => {
+      for (const id of ids) {
+        if (!isCurrentForumScope(queryClient, scope) || !mayModerate()) return
+        // A notice's read can show that someone else removed this link.
+        const read = queryClient.getQueryData<{ pages: { links: ForumLink[] }[] }>(forumKeys.thread(scope, threadId))
+        if (read && !read.pages[0]?.links.some((link) => link.id === id)) continue
+        await removeForumLink(scope.workspace, threadId, id)
+        changeRemovals(memoryKey, ({ confirmed }) => confirmed.set(id, nextForumSequence()))
+      }
+    }, threadId)
+  }
+  return { ...act, refusal, remove }
+}
+
+// The remove control of one target. It stays focusable while its act runs, so
+// the keyboard focus does not fall off the page. `buttons` holds the control
+// of each target, and `lostFocus` the target whose focused control went away.
+export type LinkFocus = { buttons: Map<string, HTMLButtonElement>; lostFocus?: string }
+
+export function LinkRemoveButton({
+  target,
+  busy,
+  onRemove,
+  focus,
+}: {
+  target: LinkTarget
+  busy: boolean
+  onRemove: () => void
+  focus: LinkFocus
+}) {
+  const holder = useRef<HTMLSpanElement>(null)
+  const { key } = target
+  const kind = linkKindLabels[target.first.target_kind] ?? target.first.target_kind
+  useLayoutEffect(() => {
+    const element = holder.current?.querySelector('button')
+    if (!element) return
+    focus.buttons.set(key, element)
+    return () => {
+      focus.buttons.delete(key)
+      if (document.activeElement === element) focus.lostFocus = key
+    }
+  }, [focus, key])
   return (
-    <span className="inline-flex flex-wrap items-center gap-1">
+    <span ref={holder} className="inline-flex">
       <Button
         variant="ghost"
         size="icon"
-        aria-label={`Remove link ${link.target_ref}`}
-        disabled={act.busy}
-        onClick={() => void act.run(() => removeForumLink(scope.workspace, threadId, link.id), threadId)}
+        aria-label={`Remove ${kind.toLowerCase()} link ${target.first.target_ref}`}
+        aria-disabled={busy}
+        aria-busy={busy}
+        className={busy ? 'cursor-default opacity-50 hover:bg-transparent hover:text-muted' : undefined}
+        onClick={() => {
+          if (!busy) onRemove()
+        }}
       >
         <X aria-hidden="true" />
       </Button>
-      <RefusalNote
-        refusal={act.refusal}
-        onRefresh={act.refresh}
-        refreshing={act.refreshing}
-        readRefusal={act.readRefusal}
-      />
     </span>
   )
 }
