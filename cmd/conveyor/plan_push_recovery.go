@@ -15,8 +15,9 @@ import (
 
 // Push record phases (LP-2).
 const (
-	PlanPushIntent = "intent"
-	PlanPushPosted = "posted"
+	PlanPushIntent   = "intent"
+	PlanPushPosted   = "posted"
+	PlanPushDropping = "dropping"
 )
 
 // Proposal states push reports (AC-3.6). A task has no proposal; once posted

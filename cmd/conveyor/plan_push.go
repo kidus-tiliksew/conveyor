@@ -23,10 +23,11 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
-// planPushOptions selects the layer and the dry-run mode.
+// planPushOptions selects the layer, dry-run mode, and optional confirm.
 type planPushOptions struct {
-	Layer  string
-	DryRun bool
+	Layer   string
+	DryRun  bool
+	Confirm bool
 	// Now stamps intent records; tests replace it.
 	Now func() time.Time
 }
@@ -57,6 +58,8 @@ type planPushEntry struct {
 	Adopted int
 	// State is the reported state for planActionReport.
 	State planProposalState
+	// PendingVersions preserves prior pending versions across a pending v2 amendment.
+	PendingVersions []int
 }
 
 type planPusher struct {
@@ -109,6 +112,9 @@ func runPlanPush(ctx context.Context, dir string, opts planPushOptions, api *pla
 		return fmt.Errorf("plan push: plan check found %d failure(s); nothing posted", failures)
 	}
 	p := &planPusher{api: api, draft: draft, opts: opts, out: out, simulated: map[string]string{}}
+	if opts.Confirm && !opts.DryRun && p.api != nil {
+		p.api.allowConfirmDismiss = true
+	}
 	newDraftID, err := p.assignDraftID()
 	if err != nil {
 		return fmt.Errorf("plan push: nothing posted: %w", err)
@@ -250,6 +256,11 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		}
 		switch state.State {
 		case planProposalPending:
+			if (item.Kind == PlanKindRequirement || item.Kind == PlanKindSystemDesign) && item.Mode == PlanModeRevise {
+				entry.PendingVersions = appendPendingVersions(record.PendingVersions, record.Version)
+				entry.Action = planActionPost
+				return nil
+			}
 			p.refuse(item.ID, "AC-3.13", "the item changed after push while its proposal %s is pending; confirm or dismiss %s first", state.Detail, state.Detail)
 		case planProposalConfirmed:
 			p.refuse(item.ID, "AC-3.13", "the item changed after its proposal %s was confirmed; start a new revision instead", state.Detail)
@@ -272,6 +283,7 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		}
 	case record.Phase == PlanPushIntent:
 		entry.Action = planActionPost
+		entry.PendingVersions = append([]int(nil), record.PendingVersions...)
 		if item.Kind != PlanKindRequirement && item.Kind != PlanKindSystemDesign {
 			// Decisions and tasks recover at their turn to post, once the
 			// draft-local IDs they cite are resolved.
@@ -486,6 +498,11 @@ func (p *planPusher) push(ctx context.Context, ordered []*planPushEntry) error {
 		if err != nil {
 			return err
 		}
+		if p.opts.Confirm {
+			if err := p.confirmPosted(ctx, entry); err != nil {
+				return err
+			}
+		}
 	}
 	verb := "posted"
 	if p.opts.DryRun {
@@ -493,6 +510,61 @@ func (p *planPusher) push(ctx context.Context, ordered []*planPushEntry) error {
 	}
 	_, err := fmt.Fprintf(p.out, "plan push: %s layer: %s %d, recovered %d, unchanged %d\n", p.opts.Layer, verb, posted, recovered, unchanged)
 	return err
+}
+
+func appendPendingVersions(existing []int, version int) []int {
+	out := append([]int(nil), existing...)
+	if version > 0 {
+		for _, v := range out {
+			if v == version {
+				return out
+			}
+		}
+		out = append(out, version)
+	}
+	return out
+}
+
+func (p *planPusher) confirmPosted(ctx context.Context, entry *planPushEntry) error {
+	if entry.Item.Kind == PlanKindTask {
+		return nil
+	}
+	if entry.Action == planActionReport && entry.State.State != planProposalPending {
+		return nil
+	}
+	if p.opts.DryRun {
+		target := entry.Item.ID
+		if sim, ok := p.simulated[entry.Item.ID]; ok && sim != "" {
+			target = sim
+		}
+		_, err := fmt.Fprintf(p.out, "would confirm %s (%s)\n", entry.Item.ID, target)
+		return err
+	}
+	record, ok := p.draft.State.Pushes[entry.Item.ID]
+	if !ok || record.Phase != PlanPushPosted || record.ServerID == "" {
+		return fmt.Errorf("plan push: %s: missing posted record for --confirm", entry.Item.ID)
+	}
+	if record.Digest != entry.Digest {
+		return fmt.Errorf("plan push: %s: push record digest %s does not match draft digest %s", entry.Item.ID, record.Digest, entry.Digest)
+	}
+	switch entry.Item.Kind {
+	case PlanKindRequirement, PlanKindSystemDesign:
+		if record.Version < 1 {
+			return fmt.Errorf("plan push: %s: missing version for --confirm", entry.Item.ID)
+		}
+		if err := confirmDocumentVersion(ctx, p.api, entry.Item.Kind, record.ServerID, record.Version); err != nil {
+			return fmt.Errorf("plan push: %s: confirm %s v%d: %w", entry.Item.ID, record.ServerID, record.Version, err)
+		}
+		_, err := fmt.Fprintf(p.out, "confirmed %s: %s v%d\n", entry.Item.ID, record.ServerID, record.Version)
+		return err
+	case PlanKindDecision:
+		if err := p.api.confirmDecision(ctx, record.ServerID); err != nil {
+			return fmt.Errorf("plan push: %s: confirm %s: %w", entry.Item.ID, record.ServerID, err)
+		}
+		_, err := fmt.Fprintf(p.out, "confirmed %s: %s\n", entry.Item.ID, record.ServerID)
+		return err
+	}
+	return nil
 }
 
 // saveRecord replaces the item's push record in one atomic state write.
@@ -512,7 +584,12 @@ func (p *planPusher) saveRecord(itemID string, record PlanPushRecord) error {
 
 func (p *planPusher) intentRecord(entry *planPushEntry) PlanPushRecord {
 	now := p.opts.Now().UTC()
-	return PlanPushRecord{Digest: entry.Digest, Phase: PlanPushIntent, IntentAt: &now}
+	return PlanPushRecord{
+		Digest:          entry.Digest,
+		Phase:           PlanPushIntent,
+		IntentAt:        &now,
+		PendingVersions: append([]int(nil), entry.PendingVersions...),
+	}
 }
 
 // adopt records a server ID found by read-back without posting (AC-3.6).

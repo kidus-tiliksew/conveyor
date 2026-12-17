@@ -97,6 +97,8 @@ func newRootCmd() *cobra.Command {
 		taskCmd(),
 		crateCmd(),
 		planCmd(),
+		confirmCmd(),
+		dismissCmd(),
 		inboxCmd(),
 		boardCmd(),
 		orderCmd(),

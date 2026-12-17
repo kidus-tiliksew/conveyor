@@ -23,13 +23,15 @@ import (
 // PlanPushRecord is one item's push record. `conveyor plan push` writes
 // these; approve preserves them unchanged and status reads them.
 type PlanPushRecord struct {
-	Digest    string     `json:"digest"`
-	Phase     string     `json:"phase"`
-	IntentAt  *time.Time `json:"intent_at,omitempty"`
-	ChosenID  string     `json:"chosen_id,omitempty"`
-	IntakeKey string     `json:"intake_key,omitempty"`
-	ServerID  string     `json:"server_id,omitempty"`
-	Version   int        `json:"version,omitempty"`
+	Digest          string     `json:"digest"`
+	Phase           string     `json:"phase"`
+	IntentAt        *time.Time `json:"intent_at,omitempty"`
+	DropIntentAt    *time.Time `json:"drop_intent_at,omitempty"`
+	ChosenID        string     `json:"chosen_id,omitempty"`
+	IntakeKey       string     `json:"intake_key,omitempty"`
+	ServerID        string     `json:"server_id,omitempty"`
+	Version         int        `json:"version,omitempty"`
+	PendingVersions []int      `json:"pending_versions,omitempty"`
 }
 
 // PlanState is `.plan/state.json` (LP-2).
