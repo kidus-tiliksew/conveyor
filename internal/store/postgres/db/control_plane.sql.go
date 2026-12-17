@@ -2705,19 +2705,28 @@ func (q *Queries) VerificationOperationByKeyHash(ctx context.Context, workspaceI
 	return v, true, nil
 }
 
+// ForeignVerificationRecord is another task's verification operation with the
+// state of the task that owns it (component-verification-service).
+type ForeignVerificationRecord struct {
+	VerificationRecord
+	OwnerTaskState string
+}
+
 // UnresolvedVerificationOperations reads the operations another task holds that
 // are unresolved for one subject, step, and target: changing the source cannot
-// hide an unresolved external action (component-verification-service).
-func (q *Queries) UnresolvedVerificationOperations(ctx context.Context, workspaceID, taskID, subjectKey, stepID, target string) ([]VerificationRecord, error) {
-	rows, err := q.db.Query(ctx, `SELECT id,task_id,context_id,run_id,logical_key,key_hash,state,body,expires_at FROM verification_operations WHERE workspace_id=$1 AND task_id<>$2 AND state NOT IN ('applied','not_applied','completed') AND body::jsonb->>'SubjectKey'=$3 AND body::jsonb->>'StepID'=$4 AND body::jsonb->>'Target'=$5 ORDER BY id`, workspaceID, taskID, subjectKey, stepID, target)
+// hide an unresolved external action (component-verification-service). Each
+// record carries its owning task's state, joined by the task row's key; the
+// state is empty when that row is missing.
+func (q *Queries) UnresolvedVerificationOperations(ctx context.Context, workspaceID, taskID, subjectKey, stepID, target string) ([]ForeignVerificationRecord, error) {
+	rows, err := q.db.Query(ctx, `SELECT o.id,o.task_id,o.context_id,o.run_id,o.logical_key,o.key_hash,o.state,o.body,o.expires_at,COALESCE(t.state,'') FROM verification_operations o LEFT JOIN tasks t ON t.workspace_id=o.workspace_id AND t.id=o.task_id WHERE o.workspace_id=$1 AND o.task_id<>$2 AND o.state NOT IN ('applied','not_applied','completed') AND o.body::jsonb->>'SubjectKey'=$3 AND o.body::jsonb->>'StepID'=$4 AND o.body::jsonb->>'Target'=$5 ORDER BY o.id`, workspaceID, taskID, subjectKey, stepID, target)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []VerificationRecord
+	var out []ForeignVerificationRecord
 	for rows.Next() {
-		v := VerificationRecord{Table: "verification_operations", WorkspaceID: workspaceID}
-		if err = rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.KeyHash, &v.State, &v.Body, &v.ExpiresAt); err != nil {
+		v := ForeignVerificationRecord{VerificationRecord: VerificationRecord{Table: "verification_operations", WorkspaceID: workspaceID}}
+		if err = rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.KeyHash, &v.State, &v.Body, &v.ExpiresAt, &v.OwnerTaskState); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

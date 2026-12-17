@@ -1,6 +1,10 @@
 package store
 
-import "context"
+import (
+	"context"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
+)
 
 // VerificationTableSet names the verification tables one command decodes, so a
 // backend reads only those tables for that command: a read's bytes grow with
@@ -102,6 +106,17 @@ type VerificationOperationScope interface {
 	VerificationOperationByKey(ctx context.Context, key string) (VerificationRow, bool, error)
 	// UnresolvedVerificationOperations returns the operations another task
 	// holds that are unresolved for one subject, step, and target: changing the
-	// source cannot hide an unresolved external action.
-	UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]VerificationRow, error)
+	// source cannot hide an unresolved external action. Each carries its
+	// owning task's state, read by a keyed lookup of that task's row, so the
+	// caller can pass over an operation whose owner is merged or closed.
+	UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]ForeignVerificationOperation, error)
+}
+
+// ForeignVerificationOperation is another task's unresolved operation and the
+// state of the task that owns it. OwnerState is empty when the owner's task
+// row was not found; an empty state is not terminal, so the operation still
+// blocks.
+type ForeignVerificationOperation struct {
+	Row        VerificationRow
+	OwnerState core.TaskState
 }

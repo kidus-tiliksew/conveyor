@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
@@ -43,6 +44,10 @@ func TestVerificationIndexMigrationIntegration(t *testing.T) {
 	if _, err := st.pool.Exec(ctx, insert, workspace, "original", taskID, body); err != nil {
 		t.Fatal(err)
 	}
+	var originalBefore string
+	if err := st.pool.QueryRow(ctx, `SELECT body::text FROM verification_operations WHERE workspace_id=$1 AND id='original'`, workspace).Scan(&originalBefore); err != nil {
+		t.Fatal(err)
+	}
 	fixtureWorkspace := workspace + "-fixture"
 	fixtureCtx := store.WithActor(store.WithWorkspace(t.Context(), fixtureWorkspace), store.SystemActor())
 	cfg := &config.Config{Workspace: fixtureWorkspace, Repos: []config.Repo{{Name: "conveyor", URL: "https://example.test/conveyor", Base: "main"}}}
@@ -71,7 +76,25 @@ func TestVerificationIndexMigrationIntegration(t *testing.T) {
 		t.Fatalf("old index present=%v error=%v", oldExists, err)
 	}
 	_, err = st.pool.Exec(ctx, insert, workspace, "duplicate", taskID, body)
-	if !errors.Is(translateDriverError(err), store.ErrVerificationConflict) {
+	var pgerr *pgconn.PgError
+	if !errors.Is(translateDriverError(err), store.ErrVerificationConflict) || !errors.As(err, &pgerr) || pgerr.Code != "23505" || pgerr.ConstraintName != "verification_operations_unresolved_unscoped" {
 		t.Fatalf("unscoped violation = %v", err)
+	}
+	otherTask := core.NewTaskID()
+	if _, err := st.pool.Exec(ctx, `INSERT INTO tasks (id,workspace_id,source,title,body,class,escalation_level,repo_name,base_branch,branch,state,created_at,mode,spec_approval,merge_approval) VALUES ($1,$2,'test','index','','','L2','conveyor','main',$3,'queued',$4,'',true,true)`, otherTask, workspace, "conveyor/task-"+otherTask, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO verification_contexts(workspace_id,id,task_id,context_id,logical_key,key_hash,state,body) VALUES ($1,'other-ctx',$2,'other-ctx','other-context','other-context','open','{}')`, workspace, otherTask); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.pool.Exec(ctx, `INSERT INTO verification_operations(workspace_id,id,task_id,context_id,logical_key,key_hash,state,body) VALUES ($1,'other-task',$2,'other-ctx','other-task','other-task','registered',$3::jsonb)`, workspace, otherTask, body); err != nil {
+		t.Fatalf("cross-task retained identity: %v", err)
+	}
+	var originalAfter string
+	if err := st.pool.QueryRow(ctx, `SELECT body::text FROM verification_operations WHERE workspace_id=$1 AND id='original'`, workspace).Scan(&originalAfter); err != nil {
+		t.Fatal(err)
+	}
+	if originalAfter != originalBefore {
+		t.Fatal("upgrade changed the retained operation")
 	}
 }

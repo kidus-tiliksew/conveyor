@@ -197,9 +197,10 @@ func (m *memory) verificationOperationByKeyLocked(ws, key string) (VerificationR
 
 // unresolvedVerificationOperationsLocked returns another task's unresolved
 // operations for one subject, step, and target: changing the source cannot hide
-// an unresolved external action (component-verification-service).
-func (m *memory) unresolvedVerificationOperationsLocked(ws, task, subjectKey, stepID, target string) []VerificationRow {
-	var rows []VerificationRow
+// an unresolved external action (component-verification-service). Each row
+// carries its owning task's state from a keyed read of that task.
+func (m *memory) unresolvedVerificationOperationsLocked(ws, task, subjectKey, stepID, target string) []ForeignVerificationOperation {
+	var rows []ForeignVerificationOperation
 	for k, row := range m.verificationRows {
 		if row.Table != "verification_operations" || row.TaskID == task || verificationOperationResolved(row.State) || len(k) <= len(ws) || k[:len(ws)+1] != ws+"\x00" {
 			continue
@@ -209,7 +210,11 @@ func (m *memory) unresolvedVerificationOperationsLocked(ws, task, subjectKey, st
 			continue
 		}
 		row.Body = append([]byte(nil), row.Body...)
-		rows = append(rows, row)
+		foreign := ForeignVerificationOperation{Row: row}
+		if owner, ok := m.tasks[row.TaskID]; ok && owner.Workspace == ws {
+			foreign.OwnerState = owner.State
+		}
+		rows = append(rows, foreign)
 	}
 	return rows
 }
@@ -230,7 +235,7 @@ func (s memoryVerificationScope) VerificationOperationByKey(ctx context.Context,
 	return row, found, nil
 }
 
-func (s memoryVerificationScope) UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]VerificationRow, error) {
+func (s memoryVerificationScope) UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]ForeignVerificationOperation, error) {
 	ws, ok := WorkspaceFromContext(ctx)
 	if !ok {
 		return nil, ErrVerificationAccess
