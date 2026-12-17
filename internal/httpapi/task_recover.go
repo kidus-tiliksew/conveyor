@@ -110,6 +110,10 @@ func (s *Server) recoverTask(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, "verification dispositions are only valid when recovering a verification order", http.StatusBadRequest)
 				return
 			}
+			if (choice.ID == "record_dispositions" || action.Kind == nextaction.KindVerificationDisposition) && request.Verification == nil {
+				http.Error(w, "verification dispositions are required when recovering a verification order", http.StatusBadRequest)
+				return
+			}
 			if s.WorkOrders == nil {
 				http.Error(w, "work-order service unavailable", http.StatusServiceUnavailable)
 				return
@@ -181,9 +185,81 @@ func taskRecoverRefusalMessage(taskID string, action nextaction.NextAction) stri
 	if label == "" {
 		label = action.Kind
 	}
-	command := "conveyor task status " + taskID
-	if action.Kind == nextaction.KindAgentQuestion && action.CurrentOrder != nil && action.CurrentOrder.ID != "" {
-		command = fmt.Sprintf("conveyor order recover %s --direction \"<answer>\"", action.CurrentOrder.ID)
+	commands := taskRecoverAlternativeCommands(taskID, action)
+	if len(commands) == 0 {
+		return fmt.Sprintf("Task %s cannot be recovered right now because it is at %s (%s). Run: conveyor task status %s", taskID, label, action.Kind, taskID)
 	}
-	return fmt.Sprintf("Task %s cannot be recovered right now because it is at %s (%s). Run: %s", taskID, label, action.Kind, command)
+	if len(commands) == 1 {
+		return fmt.Sprintf("Task %s cannot be recovered right now because it is at %s (%s). Run: %s", taskID, label, action.Kind, commands[0])
+	}
+	return fmt.Sprintf("Task %s cannot be recovered right now because it is at %s (%s). Choose one of: %s", taskID, label, action.Kind, strings.Join(commands, "; "))
+}
+
+func taskRecoverAlternativeCommands(taskID string, action nextaction.NextAction) []string {
+	var commands []string
+	seen := make(map[string]struct{}, len(action.Choices))
+	add := func(cmd string) {
+		if cmd == "" {
+			return
+		}
+		if _, ok := seen[cmd]; ok {
+			return
+		}
+		seen[cmd] = struct{}{}
+		commands = append(commands, cmd)
+	}
+	for _, choice := range action.Choices {
+		add(taskRecoverChoiceCommand(taskID, choice))
+	}
+	if len(commands) == 0 && action.Kind == nextaction.KindAgentQuestion && action.CurrentOrder != nil && action.CurrentOrder.ID != "" {
+		add(fmt.Sprintf("conveyor order recover %s --direction \"<answer>\"", action.CurrentOrder.ID))
+	}
+	return commands
+}
+
+func taskRecoverChoiceCommand(taskID string, choice nextaction.Choice) string {
+	onTask := strings.HasPrefix(choice.Path, "/v1/tasks/")
+	onOrder := strings.HasPrefix(choice.Path, "/v1/work-orders/")
+	switch {
+	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "approve":
+		return "conveyor task approve " + taskID
+	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "redirect":
+		return "conveyor task redirect " + taskID + " --reason changes-requested -m <direction>"
+	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "approve_revision":
+		return "conveyor task redirect " + taskID + " --reason plan-revision-approved -m <comment>"
+	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "decline":
+		return "conveyor task redirect " + taskID + " --reason plan-revision-declined -m <direction>"
+	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "reject":
+		return "conveyor task reject " + taskID + " --reason <reason>"
+	case onTask && choice.ID == "merge":
+		return "conveyor task merge " + taskID
+	case onTask && choice.ID == "request_changes":
+		return "conveyor task request-changes " + taskID + " -f <feedback>"
+	case onTask && choice.ID == "start_over":
+		return "conveyor task restart " + taskID
+	case onTask && choice.ID == "close":
+		return "conveyor task close " + taskID
+	case onTask && choice.ID == "remove_dependency":
+		if dep := taskRecoverPathSegmentAfter(choice.Path, "dependencies"); dep != "" {
+			return "conveyor task unlink " + taskID + " " + dep
+		}
+	case onOrder && choice.ID == "answer":
+		if orderID := taskRecoverPathSegmentAfter(choice.Path, "work-orders"); orderID != "" {
+			return fmt.Sprintf("conveyor order recover %s --direction \"<answer>\"", orderID)
+		}
+	}
+	return ""
+}
+
+func taskRecoverPathSegmentAfter(path, segment string) string {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if parts[i] == segment {
+			if value, err := url.PathUnescape(parts[i+1]); err == nil {
+				return value
+			}
+			return parts[i+1]
+		}
+	}
+	return ""
 }

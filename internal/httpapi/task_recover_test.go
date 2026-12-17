@@ -326,8 +326,16 @@ func TestTaskRecoverRefusesHumanGatesAndAgentQuestion(t *testing.T) {
 	if !strings.Contains(pRec.Body.String(), nextaction.KindJobFailure) {
 		t.Fatalf("job_failure refusal missing kind: %s", pRec.Body.String())
 	}
+	for _, wantCmd := range []string{
+		"conveyor task redirect " + pTask.ID,
+		"conveyor task reject " + pTask.ID,
+	} {
+		if !strings.Contains(pRec.Body.String(), wantCmd) {
+			t.Fatalf("job_failure refusal missing alternative %q: %s", wantCmd, pRec.Body.String())
+		}
+	}
 
-	// 3. Terminal task must be refused with 409.
+	// 3. Terminal task must be refused with 409 and fall back to task status.
 	tTask := core.Task{
 		ID: "task-closed", Workspace: "demo", State: core.TaskClosed,
 		CreatedAt: now,
@@ -339,8 +347,8 @@ func TestTaskRecoverRefusesHumanGatesAndAgentQuestion(t *testing.T) {
 	if tRec.Code != http.StatusConflict {
 		t.Fatalf("terminal status=%d want 409 body=%s", tRec.Code, tRec.Body.String())
 	}
-	if !strings.Contains(tRec.Body.String(), nextaction.KindTerminal) {
-		t.Fatalf("terminal refusal missing kind: %s", tRec.Body.String())
+	if !strings.Contains(tRec.Body.String(), nextaction.KindTerminal) || !strings.Contains(tRec.Body.String(), "conveyor task status "+tTask.ID) {
+		t.Fatalf("terminal refusal missing kind or fallback command: %s", tRec.Body.String())
 	}
 }
 
@@ -400,7 +408,7 @@ func TestTaskRecoverVerificationDisposition(t *testing.T) {
 			"permissions":         []any{},
 			"inputs":              []any{},
 			"required_assertions": []string{},
-			"retry_policy":        "reconciliation_required",
+			"retry_policy":        "operator_action_required",
 			"safety_basis":        "read only",
 			"operations":          []any{map[string]any{"id": "step", "target_binding": "fixture"}},
 			"evidence_outputs":    []any{map[string]any{"type": "state_observation", "schema_version": 1, "minimum_items": 1}},
@@ -457,6 +465,31 @@ func TestTaskRecoverVerificationDisposition(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Omitted and null verification must be refused with 400 and no mutation.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "omitted", body: `{"request_id":"req-disp-omitted"}`},
+		{name: "null", body: `{"request_id":"req-disp-null","verification":null}`},
+	} {
+		badReq := httptest.NewRequest(http.MethodPost, "/v1/tasks/verification-http/recover?workspace_id=demo", strings.NewReader(tc.body))
+		badReq.Header.Set("Authorization", "Bearer bootstrap-pat")
+		badReq.Header.Set("Content-Type", "application/json")
+		badRec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(badRec, badReq)
+		if badRec.Code != http.StatusBadRequest {
+			t.Fatalf("%s verification status=%d want 400 body=%s", tc.name, badRec.Code, badRec.Body.String())
+		}
+		unchanged, err := s.Store.GetWorkOrder(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unchanged.State != core.WorkOrderQueued || !unchanged.RetrySuppressed || unchanged.LastAttemptOutcome != core.WorkOrderOutcomeReleased || unchanged.Checkpoint == nil || unchanged.Checkpoint.Verification == nil {
+			t.Fatalf("%s verification unexpectedly mutated order: %+v", tc.name, unchanged)
+		}
+	}
+
 	reqBody := fmt.Sprintf(`{
 		"request_id": "req-disp-1",
 		"verification": {
@@ -484,5 +517,124 @@ func TestTaskRecoverVerificationDisposition(t *testing.T) {
 	}
 	if recovered.ID != id || recovered.RetrySuppressed {
 		t.Fatalf("unexpected recovered order: %+v", recovered)
+	}
+}
+
+func TestTaskRecoverVerificationDispositionZeroOperationRejectsOmittedAndNull(t *testing.T) {
+	s, ctx, id := verificationHTTPFixture(t)
+	b := s.Store.(store.Backend)
+	if _, err := b.BootstrapIdentity(ctx, config.FirstOperatorIdentity{OrganizationName: "Demo", Email: "owner@example.test", DisplayName: "Owner"}, "bootstrap-pat"); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := b.VerifyPersonalAccessToken(ctx, "bootstrap-pat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opCtx := store.WithCredential(ctx, core.AuthenticatedCredential{ID: "bootstrap", OwnerUserID: owner.ID, Kind: core.CredentialUser, Scope: core.CredentialScopeOperator})
+	opCtx = store.WithActor(opCtx, store.Actor{ID: store.UserActorID(owner.ID), Role: core.ActorUser})
+	if _, err := b.GrantWorkspaceRole(opCtx, "owner@example.test", "demo", core.WorkspaceRoleOperator); err != nil {
+		t.Fatal(err)
+	}
+
+	mcpReq := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(ctx)
+	call := func(name string, args map[string]any) store.VerificationReceipt {
+		t.Helper()
+		args["workspace_id"] = "demo"
+		args["work_order_id"] = id
+		args["session_id"] = "session"
+		args["client_token"] = "token"
+		out, err := s.callMCPTool(mcpReq, name, args)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return out.(store.VerificationReceipt)
+	}
+
+	snapOut, err := s.callMCPTool(mcpReq, "prepare_verification", map[string]any{
+		"workspace_id": "demo", "work_order_id": id, "session_id": "session", "client_token": "token", "request_key": "prepare",
+	})
+	if err != nil {
+		t.Fatalf("prepare_verification: %v", err)
+	}
+	snapshot := snapOut.(store.VerificationSnapshot)
+	contextID := snapshot.Contexts[0].ID
+
+	obligation := call("register_verification_obligation", map[string]any{
+		"context_id":            contextID,
+		"obligation_id":         "observe",
+		"description":           "Observe fixture",
+		"sources":               []any{map[string]any{"document_id": "req-fixture", "version": 1, "section_id": "REQ-1"}},
+		"observation_procedure": "Read fixture state",
+		"contract": map[string]any{
+			"id":                  "observe",
+			"kind":                "observation",
+			"argv":                []string{},
+			"cwd":                 ".",
+			"timeout_seconds":     30,
+			"stages":              []string{"verify"},
+			"prerequisites":       []any{},
+			"permissions":         []any{},
+			"inputs":              []any{},
+			"required_assertions": []string{},
+			"retry_policy":        "operator_action_required",
+			"safety_basis":        "read only",
+			"operations":          []any{map[string]any{"id": "step", "target_binding": "fixture"}},
+			"evidence_outputs":    []any{map[string]any{"type": "state_observation", "schema_version": 1, "minimum_items": 1}},
+			"supports":            []any{},
+		},
+	})
+
+	call("start_verification_attempt", map[string]any{
+		"effective_actions":     []core.VerificationPermission{},
+		"coverage":              store.VerificationCoverage{ObligationIDs: []string{"observe"}, Justification: "Fixture coverage", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "req-fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "Current observation covers the fixture", Subjects: []core.VerificationSubject{{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest}}}}},
+		"context_id":            contextID,
+		"start_key":             "start",
+		"subject":               core.VerificationSubject{Kind: "ordinary", ObligationID: "observe", ContractDigest: obligation.Digest},
+		"environment":           core.VerificationEnvironment{Target: "fixture", OS: "unknown", Architecture: "unknown", Runtime: "unknown", Deployment: "unknown"},
+		"effective_permissions": []any{},
+		"safe_inputs":           map[string]any{},
+	})
+
+	// Release with a zero-operation verification checkpoint (attempt running, 0 operations).
+	if _, err := storetest.ReleaseWorkerClaim(ctx, s.Store, id, "fixture", core.WorkOrderRelease{
+		SessionID: "session",
+		Reason:    "crashed",
+		Cause:     core.WorkOrderReleaseCauseOperatorAction,
+		Outcome:   core.WorkOrderOutcomeReleased,
+		Checkpoint: &core.WorkOrderCheckpoint{
+			Verification: &core.WorkOrderVerificationCheckpoint{
+				ContextID:      contextID,
+				HeadSHA:        strings.Repeat("a", 40),
+				Reason:         "unresolved",
+				RequiredAction: "dispose",
+				OperationIDs:   []string{},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "omitted", body: `{"request_id":"req-zero-omitted"}`},
+		{name: "null", body: `{"request_id":"req-zero-null","verification":null}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/tasks/verification-http/recover?workspace_id=demo", strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer bootstrap-pat")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s zero-operation verification status=%d want 400 body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		unchanged, err := s.Store.GetWorkOrder(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if unchanged.State != core.WorkOrderQueued || !unchanged.RetrySuppressed || unchanged.LastAttemptOutcome != core.WorkOrderOutcomeReleased || unchanged.Checkpoint == nil || unchanged.Checkpoint.Verification == nil {
+			t.Fatalf("%s zero-operation verification unexpectedly mutated order: %+v", tc.name, unchanged)
+		}
 	}
 }
