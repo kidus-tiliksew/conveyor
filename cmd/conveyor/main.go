@@ -127,10 +127,11 @@ func lineageCmd() *cobra.Command {
 			if strings.TrimSpace(client.workspace) == "" {
 				return fmt.Errorf("--workspace is required")
 			}
-			if strings.TrimSpace(reason) == "" || strings.TrimSpace(requestID) == "" {
-				return fmt.Errorf("--reason and --request-id are required")
+			resolvedRequestID, err := ensureRequestID(requestID, cmd.ErrOrStderr())
+			if err != nil {
+				return err
 			}
-			result, err := client.rebuildLineage(reason, requestID)
+			result, err := client.rebuildLineage(reason, resolvedRequestID)
 			if err != nil {
 				return err
 			}
@@ -331,14 +332,20 @@ func configCmd() *cobra.Command {
 func taskCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "task", Short: "Create and inspect tasks"}
 
-	var repo, base, body, mergeGate, planState, planFile, planBase string
-	var approvePlan bool
+	var title, repo, base, body, crateID, branch, mergeGate, planState, planFile, planBase string
+	var approvePlan, consolidation bool
 	var dependsOn []string
 	newCmd := &cobra.Command{
 		Use:   "new",
 		Short: "Create a task",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("title") && strings.TrimSpace(title) == "" {
+				return fmt.Errorf("--title cannot be blank")
+			}
+			if cmd.Flags().Changed("branch") && strings.TrimSpace(branch) == "" {
+				return fmt.Errorf("--branch cannot be blank")
+			}
 			mergeApproval, err := optionalGate(mergeGate)
 			if err != nil {
 				return err
@@ -347,7 +354,18 @@ func taskCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			t, err := newClient().createTaskWithDependencies(body, repo, base, plan, mergeApproval, dependsOn)
+			t, err := newClient().createTaskWithOptions(taskCreateOptions{
+				Title:         title,
+				Body:          body,
+				Repo:          repo,
+				Base:          base,
+				CrateID:       crateID,
+				Branch:        branch,
+				Consolidation: consolidation,
+				Plan:          plan,
+				MergeApproval: mergeApproval,
+				DependsOn:     dependsOn,
+			})
 			if err != nil {
 				return err
 			}
@@ -355,9 +373,13 @@ func taskCmd() *cobra.Command {
 			return nil
 		},
 	}
+	newCmd.Flags().StringVar(&title, "title", "", "one-line task title (generated when omitted)")
 	newCmd.Flags().StringVar(&repo, "repo", "", "repository the task targets")
-	newCmd.Flags().StringVar(&base, "base", "main", "base branch")
+	newCmd.Flags().StringVar(&base, "base", "", "base branch (defaults to crate branch or repository base)")
 	newCmd.Flags().StringVarP(&body, "message", "m", "", "task description (becomes part of the prompt)")
+	newCmd.Flags().StringVar(&crateID, "crate", "", "open crate ID the task joins at creation")
+	newCmd.Flags().StringVar(&branch, "branch", "", "git branch name for the task")
+	newCmd.Flags().BoolVar(&consolidation, "consolidation", false, "create a crate consolidation task (requires --crate)")
 	newCmd.Flags().StringVar(&planState, "plan-state", "", "plan state: needed or not-required (default: the workspace default)")
 	newCmd.Flags().StringVar(&planFile, "plan-file", "", "file holding an execution plan to file with the task, or - for standard input")
 	newCmd.Flags().StringVar(&planBase, "plan-base", "", "full commit ID the filed plan was read against (requires --plan-file)")
@@ -435,6 +457,10 @@ func taskCmd() *cobra.Command {
 		taskSetLaterRoundReviewCmd(),
 		taskPlanStateCmd(),
 		taskAttachPlanCmd(),
+		taskPlanRevisionCmd(),
+		taskRiskCmd(),
+		taskApproveHeadCmd(),
+		taskWaiveAuthorCmd(),
 		mergeTaskCmd(),
 		reviewTaskCmd(core.InterventionApprove),
 		reviewTaskCmd(core.InterventionReject),
@@ -448,10 +474,11 @@ func addTaskDependencyCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "link <task-id> <dependency-task-id>", Short: "Make one open task depend on another", Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(reason) == "" || strings.TrimSpace(requestID) == "" {
-				return fmt.Errorf("--reason and --request-id are required")
+			resolvedRequestID, err := ensureRequestID(requestID, cmd.ErrOrStderr())
+			if err != nil {
+				return err
 			}
-			result, err := newClient().addTaskDependency(args[0], args[1], reason, requestID)
+			result, err := newClient().addTaskDependency(args[0], args[1], reason, resolvedRequestID)
 			if err != nil {
 				return err
 			}
@@ -559,10 +586,11 @@ func removeTaskDependencyCmd() *cobra.Command {
 	command := &cobra.Command{
 		Use: "unlink <task-id> <dependency-task-id>", Short: "Remove one blocking dependency edge", Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if strings.TrimSpace(reason) == "" || strings.TrimSpace(requestID) == "" {
-				return fmt.Errorf("--reason and --request-id are required")
+			resolvedRequestID, err := ensureRequestID(requestID, cmd.ErrOrStderr())
+			if err != nil {
+				return err
 			}
-			result, err := newClient().removeTaskDependency(args[0], args[1], reason, requestID)
+			result, err := newClient().removeTaskDependency(args[0], args[1], reason, resolvedRequestID)
 			if err != nil {
 				return err
 			}

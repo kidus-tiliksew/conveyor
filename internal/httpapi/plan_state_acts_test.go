@@ -86,7 +86,7 @@ func TestPolicyPlanStateBodyRules(t *testing.T) {
 		{"plan-policy", `{"plan_state":"not_required","verify_stage":true,"reason":"x","request_id":"ps-4"}`, http.StatusBadRequest},
 		{"plan-policy", `{"plan_state":"not_required","review_distinct_models":true,"reason":"x","request_id":"ps-5"}`, http.StatusBadRequest},
 		{"plan-policy", `{"plan_state":"not_required","stage_timeouts":{"verify":"1h"},"reason":"x","request_id":"ps-6"}`, http.StatusBadRequest},
-		{"plan-policy", `{"plan_state":"not_required","reason":" ","request_id":"ps-7"}`, http.StatusBadRequest},
+		{"plan-policy", `{"verify_stage":true,"reason":" ","request_id":"ps-7"}`, http.StatusBadRequest},
 		{"plan-policy", `{"plan_state":"not_required","stage_timeouts":{},"reason":"x","request_id":"ps-7b"}`, http.StatusBadRequest},
 		{"plan-policy", `{"plan_state":7,"reason":"x","request_id":"ps-8"}`, http.StatusBadRequest},
 		{"plan-policy", `{"plan_state":"needed","reason":"x","request_id":"ps-9"}`, http.StatusConflict},
@@ -94,6 +94,8 @@ func TestPolicyPlanStateBodyRules(t *testing.T) {
 		{"plan-policy", `{"plan_state":"not_required","reason":"small change","request_id":"ps-11"}`, http.StatusOK},
 		{"plan-policy", `{"plan_state":"not_required","reason":"small change","request_id":"ps-11"}`, http.StatusOK},
 		{"plan-policy", `{"plan_state":"needed","reason":"small change","request_id":"ps-11"}`, http.StatusConflict},
+		{"plan-policy", `{"plan_state":"needed","reason":" ","request_id":"ps-12"}`, http.StatusOK},
+		{"plan-policy", `{"plan_state":"not_required","reason":"","request_id":"ps-13"}`, http.StatusOK},
 	} {
 		response := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/"+tc.task+"/policy", tc.body)
 		if response.Code != tc.status {
@@ -128,7 +130,6 @@ func TestAttachPlanRoute(t *testing.T) {
 		{"missing plan", "plan-attach", body(map[string]any{"reason": "x", "request_id": "a-2"}), http.StatusBadRequest},
 		{"invalid plan", "plan-attach", body(map[string]any{"plan": "## Approach\nOnly an approach.", "reason": "x", "request_id": "a-3"}), http.StatusBadRequest},
 		{"short base commit", "plan-attach", body(map[string]any{"plan": httpPlan, "base_commit": "abc123", "reason": "x", "request_id": "a-4"}), http.StatusBadRequest},
-		{"blank reason", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": " ", "request_id": "a-5"}), http.StatusBadRequest},
 		{"blank request id", "plan-attach", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": ""}), http.StatusBadRequest},
 		{"trailing json", "plan-attach", body(valid) + " {}", http.StatusBadRequest},
 		{"completed plan", "plan-completed", body(map[string]any{"plan": httpPlan, "reason": "x", "request_id": "a-6"}), http.StatusConflict},
@@ -162,6 +163,10 @@ func TestAttachPlanRoute(t *testing.T) {
 	changed := map[string]any{"plan": httpPlan, "reason": "another reason", "request_id": "attach-1"}
 	if conflict := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-attach/plan", body(changed)); conflict.Code != http.StatusConflict {
 		t.Fatalf("reused request ID with different input: %d %s", conflict.Code, conflict.Body)
+	}
+	seedPlanActsTask(t, st, "plan-attach-no-reason", planActsFixtureTask{state: core.TaskQueued, next: core.StageImplement, planState: core.PlanNotRequired, order: core.StageImplement})
+	if noReason := planActsRequest(t, handler, http.MethodPost, "/v1/tasks/plan-attach-no-reason/plan", body(map[string]any{"plan": httpPlan, "request_id": "attach-no-reason"})); noReason.Code != http.StatusOK {
+		t.Fatalf("attach without reason: %d %s", noReason.Code, noReason.Body)
 	}
 }
 

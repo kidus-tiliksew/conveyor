@@ -970,10 +970,10 @@ func TestRemoveTaskDependencyRESTIsAuditedAndIdempotent(t *testing.T) {
 	if response := call("", `{"reason":"manual resolution","request_id":"unlink-rest"}`); response.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthorized status=%d body=%s", response.Code, response.Body.String())
 	}
-	if response := call("Bearer token", `{"request_id":"unlink-rest"}`); response.Code != http.StatusBadRequest {
-		t.Fatalf("missing reason status=%d body=%s", response.Code, response.Body.String())
+	if response := call("Bearer token", `{"reason":"manual resolution"}`); response.Code != http.StatusBadRequest {
+		t.Fatalf("missing request_id status=%d body=%s", response.Code, response.Body.String())
 	}
-	response := call("Bearer token", `{"reason":"manual resolution","request_id":"unlink-rest"}`)
+	response := call("Bearer token", `{"request_id":"unlink-rest"}`)
 	if response.Code != http.StatusOK {
 		t.Fatalf("unlink status=%d body=%s", response.Code, response.Body.String())
 	}
@@ -981,7 +981,7 @@ func TestRemoveTaskDependencyRESTIsAuditedAndIdempotent(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || !result.Removed {
 		t.Fatalf("unlink result=%+v err=%v", result, err)
 	}
-	retry := call("Bearer token", `{"reason":"manual resolution","request_id":"unlink-rest"}`)
+	retry := call("Bearer token", `{"request_id":"unlink-rest"}`)
 	if retry.Code != http.StatusOK || !strings.Contains(retry.Body.String(), `"removed":false`) {
 		t.Fatalf("retry status=%d body=%s", retry.Code, retry.Body.String())
 	}
@@ -992,7 +992,7 @@ func TestRemoveTaskDependencyRESTIsAuditedAndIdempotent(t *testing.T) {
 	found := false
 	for _, event := range events {
 		if event.Kind == "task.dependency_removed" {
-			found = event.ActorID == "user:local-operator" && strings.Contains(string(event.Payload), `"reason":"manual resolution"`)
+			found = event.ActorID == "user:local-operator" && strings.Contains(string(event.Payload), `"request_id":"unlink-rest"`) && strings.Contains(string(event.Payload), `"reason":""`)
 		}
 	}
 	if !found {

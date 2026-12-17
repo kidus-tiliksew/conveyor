@@ -57,8 +57,8 @@ func TestWorkOrderPreemptHTTPRequiresOperatorReasonAndIdempotency(t *testing.T) 
 	if response := request(`{"reason":"stop"}`, "", "request-1"); response.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthorized status=%d body=%s", response.Code, response.Body)
 	}
-	if response := request(`{"request_id":"request-1"}`, "operator-token", "request-1"); response.Code != http.StatusBadRequest {
-		t.Fatalf("missing reason status=%d body=%s", response.Code, response.Body)
+	if response := request(`{"reason":"stop"}`, "operator-token", ""); response.Code != http.StatusBadRequest {
+		t.Fatalf("missing request_id status=%d body=%s", response.Code, response.Body)
 	}
 	if response := request(`{"reason":"stop","request_id":"body-key"}`, "operator-token", "header-key"); response.Code != http.StatusBadRequest || !strings.Contains(response.Body.String(), "must match") {
 		t.Fatalf("mismatched key status=%d body=%s", response.Code, response.Body)
@@ -77,6 +77,9 @@ func TestWorkOrderPreemptHTTPRequiresOperatorReasonAndIdempotency(t *testing.T) 
 	duplicate := request(`{"reason":"replace setup","request_id":"request-1"}`, "operator-token", "request-1")
 	if duplicate.Code != http.StatusOK || duplicate.Body.String() != response.Body.String() {
 		t.Fatalf("duplicate status=%d body=%s want=%s", duplicate.Code, duplicate.Body, response.Body)
+	}
+	if noReason := request(`{"request_id":"request-no-reason"}`, "operator-token", "request-no-reason"); noReason.Code != http.StatusOK {
+		t.Fatalf("omitted reason status=%d body=%s", noReason.Code, noReason.Body)
 	}
 	events, err := st.ListEvents(store.WithActor(context.Background(), store.SystemActor()), task.ID)
 	if err != nil {

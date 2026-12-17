@@ -664,8 +664,11 @@ func (m *memory) RebuildLineage(ctx context.Context, request core.LineageRebuild
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if strings.TrimSpace(request.Reason) == "" || strings.TrimSpace(request.RequestID) == "" {
-		return core.LineageRebuildResult{}, fmt.Errorf("%w: reason and request_id are required", ErrLineageRebuildValidation)
+	if strings.TrimSpace(request.Reason) == "" {
+		request.Reason = ""
+	}
+	if strings.TrimSpace(request.RequestID) == "" {
+		return core.LineageRebuildResult{}, fmt.Errorf("%w: request_id is required", ErrLineageRebuildValidation)
 	}
 	workspace := workspaceOrDefault(ctx, "")
 	result := core.LineageRebuildResult{}

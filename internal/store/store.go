@@ -78,7 +78,7 @@ var (
 	// exist. ErrAssigneeNotMember and ErrAssigneeLacksCapability refuse an
 	// assignee the workspace cannot assign (component-task-lifecycle invariants
 	// 26, 29; DEC-105(2)).
-	ErrTaskDependencyInvalid   = errors.New("task_id, depends_on_task_id, reason, and request_id are required")
+	ErrTaskDependencyInvalid   = errors.New("task_id, depends_on_task_id, and request_id are required")
 	ErrDependencyEdgeNotFound  = errors.New("dependency edge not found")
 	ErrAssigneeNotMember       = errors.New("assignee_not_member")
 	ErrAssigneeLacksCapability = errors.New("assignee_lacks_capability")

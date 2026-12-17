@@ -113,9 +113,9 @@ func (p taskIntakePlan) apply(payload map[string]any) {
 func taskPlanStateCmd() *cobra.Command {
 	var reason string
 	cmd := &cobra.Command{
-		Use:   "plan-state <task-id> needed|not-required --reason <text>",
+		Use:   "plan-state <task-id> needed|not-required [--reason <text>]",
 		Short: "Set whether a task requires a plan",
-		Long: "Sets the task's plan state to needed or not-required with a required operator reason. " +
+		Long: "Sets the task's plan state to needed or not-required with an optional operator reason. " +
 			"The server opens or cancels the task's plan work order to match, keeps every earlier plan version, " +
 			"and refuses the change while an implementation work order of the task is claimed.",
 		Args: cobra.ExactArgs(2),
@@ -127,7 +127,7 @@ func taskPlanStateCmd() *cobra.Command {
 			return runTaskSetPlanState(newClient(), cmd.OutOrStdout(), args[0], args[1], reason, requestID)
 		},
 	}
-	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the change (required)")
+	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the change")
 	return cmd
 }
 
@@ -139,9 +139,6 @@ func runTaskSetPlanState(c *client, w io.Writer, taskID, value, reason, requestI
 	state, err := cliPlanState(value)
 	if err != nil {
 		return err
-	}
-	if strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("--reason is required")
 	}
 	body, err := json.Marshal(struct {
 		PlanState core.PlanState `json:"plan_state"`
@@ -164,7 +161,7 @@ func runTaskSetPlanState(c *client, w io.Writer, taskID, value, reason, requestI
 func taskAttachPlanCmd() *cobra.Command {
 	var reason, planFile, planBase string
 	cmd := &cobra.Command{
-		Use:   "attach-plan <task-id> --plan-file <path|-> [--plan-base <commit>] --reason <text>",
+		Use:   "attach-plan <task-id> --plan-file <path|-> [--plan-base <commit>] [--reason <text>]",
 		Short: "Attach an execution plan to a task for approval",
 		Long: "Records the plan as the task's next plan version and sets its plan state to plan awaiting approval. " +
 			"Approval comes only through the plan approval gate. The server refuses the act unless the task's plan state is " +
@@ -173,9 +170,6 @@ func taskAttachPlanCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !cmd.Flags().Changed("plan-file") {
 				return fmt.Errorf("--plan-file is required")
-			}
-			if strings.TrimSpace(reason) == "" {
-				return fmt.Errorf("--reason is required")
 			}
 			plan, err := readPlanFile(planFile, cmd.InOrStdin())
 			if err != nil {
@@ -190,7 +184,7 @@ func taskAttachPlanCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&planFile, "plan-file", "", "file holding the execution plan, or - for standard input (required)")
 	cmd.Flags().StringVar(&planBase, "plan-base", "", "full commit ID the plan was read against")
-	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the act (required)")
+	cmd.Flags().StringVarP(&reason, "reason", "r", "", "operator reason recorded with the act")
 	return cmd
 }
 
@@ -198,9 +192,6 @@ func runTaskAttachPlan(c *client, w io.Writer, taskID, plan, planBase, reason, r
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return fmt.Errorf("task ID is required")
-	}
-	if strings.TrimSpace(reason) == "" {
-		return fmt.Errorf("--reason is required")
 	}
 	payload := map[string]any{"plan": plan, "reason": reason, "request_id": requestID}
 	if base := strings.TrimSpace(planBase); base != "" {
@@ -218,5 +209,108 @@ func runTaskAttachPlan(c *client, w io.Writer, taskID, plan, planBase, reason, r
 		return err
 	}
 	_, err = fmt.Fprintf(w, "attached plan version %d to task %s for approval (request %s)\n", result.PlanVersion, taskID, result.RequestID)
+	return err
+}
+
+func taskPlanRevisionCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "plan-revision",
+		Short: "Decide a task's pending plan-revision gate",
+	}
+
+	var approveComment string
+	approveCmd := &cobra.Command{
+		Use:   "approve <task-id>",
+		Short: "Approve a pending plan revision",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTaskPlanRevisionApprove(newClient(), cmd.OutOrStdout(), args[0], approveComment)
+		},
+	}
+	approveCmd.Flags().StringVarP(&approveComment, "comment", "m", "", "optional approval comment")
+
+	var declineDirection string
+	declineCmd := &cobra.Command{
+		Use:   "decline <task-id>",
+		Short: "Decline a pending plan revision with operator direction",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTaskPlanRevisionDecline(newClient(), cmd.OutOrStdout(), args[0], declineDirection)
+		},
+	}
+	declineCmd.Flags().StringVarP(&declineDirection, "direction", "m", "", "required direction for the agent")
+
+	rejectCmd := &cobra.Command{
+		Use:   "reject <task-id>",
+		Short: "Reject a task at the plan-revision gate",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTaskPlanRevisionReject(newClient(), cmd.OutOrStdout(), args[0])
+		},
+	}
+
+	cmd.AddCommand(approveCmd, declineCmd, rejectCmd)
+	return cmd
+}
+
+func requirePlanRevisionGate(c *client, taskID string) error {
+	task, err := c.getTask(taskID)
+	if err != nil {
+		return err
+	}
+	if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanRevision {
+		return fmt.Errorf("task %s is not at a plan_revision gate (state %s, gate_kind %q)", taskID, task.State, task.GateKind)
+	}
+	return nil
+}
+
+func runTaskPlanRevisionApprove(c *client, w io.Writer, taskID, comment string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return fmt.Errorf("task ID is required")
+	}
+	if err := requirePlanRevisionGate(c, taskID); err != nil {
+		return err
+	}
+	task, err := c.reviewTask(taskID, core.InterventionRedirect, "plan-revision-approved", comment)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "approved plan revision for task %s (state %s)\n", task.ID, task.State)
+	return err
+}
+
+func runTaskPlanRevisionDecline(c *client, w io.Writer, taskID, direction string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return fmt.Errorf("task ID is required")
+	}
+	if strings.TrimSpace(direction) == "" {
+		return fmt.Errorf("--direction is required")
+	}
+	if err := requirePlanRevisionGate(c, taskID); err != nil {
+		return err
+	}
+	task, err := c.reviewTask(taskID, core.InterventionRedirect, "plan-revision-declined", direction)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "declined plan revision for task %s (state %s)\n", task.ID, task.State)
+	return err
+}
+
+func runTaskPlanRevisionReject(c *client, w io.Writer, taskID string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return fmt.Errorf("task ID is required")
+	}
+	if err := requirePlanRevisionGate(c, taskID); err != nil {
+		return err
+	}
+	task, err := c.reviewTask(taskID, core.InterventionReject, "plan-revision-rejected", "")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "rejected task %s at plan revision (state %s)\n", task.ID, task.State)
 	return err
 }

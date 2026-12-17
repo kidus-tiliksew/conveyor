@@ -1475,7 +1475,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return store.DependencyAdditionResult{}, store.ErrTaskDependencyInvalid
 	}
 	if request.TaskID == request.DependsOnTaskID {
@@ -1619,7 +1619,7 @@ func (s *Store) RemoveTaskDependency(ctx context.Context, request store.Dependen
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return store.DependencyRemovalResult{}, store.ErrTaskDependencyInvalid
 	}
 	actor := store.ActorFromContext(ctx)

@@ -558,7 +558,7 @@ func (m *memory) AddTaskDependency(ctx context.Context, request DependencyAdditi
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return DependencyAdditionResult{}, ErrTaskDependencyInvalid
 	}
 	if request.TaskID == request.DependsOnTaskID {
@@ -657,7 +657,7 @@ func (m *memory) RemoveTaskDependency(ctx context.Context, request DependencyRem
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return DependencyRemovalResult{}, ErrTaskDependencyInvalid
 	}
 	m.mu.Lock()

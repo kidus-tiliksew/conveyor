@@ -12,7 +12,7 @@ import (
 )
 
 // WorkOrderPreemptRequest identifies one operator command. RequestID makes
-// retries safe; Reason is mandatory audit context, not agent-authored state.
+// retries safe; Reason is optional audit context, not agent-authored state.
 type WorkOrderPreemptRequest struct {
 	WorkOrderID string `json:"work_order_id"`
 	RequestID   string `json:"request_id"`
@@ -38,8 +38,8 @@ func PrepareWorkOrderPreemptRequest(request WorkOrderPreemptRequest) (WorkOrderP
 	request.WorkOrderID = strings.TrimSpace(request.WorkOrderID)
 	request.RequestID = strings.TrimSpace(request.RequestID)
 	request.Reason = strings.TrimSpace(request.Reason)
-	if request.WorkOrderID == "" || request.RequestID == "" || request.Reason == "" {
-		return request, Refusef("work_order_id, reason, and request_id are required")
+	if request.WorkOrderID == "" || request.RequestID == "" {
+		return request, Refusef("work_order_id and request_id are required")
 	}
 	return request, nil
 }
