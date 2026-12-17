@@ -656,14 +656,42 @@ const drawnFences = [
   'sequenceDiagram\n  participant A as Ada\n  A->>B: GET /x?a=1&b=2\n  B-->>A: fill the details',
   'flowchart LR\n  A["two\nlines"] --> B',
   'stateDiagram-v2\n  [*] --> Open\n  Open --> Closed: done\n  Closed --> [*]',
-  'classDiagram\n  class Box~T~ {\n    +List~int~ items\n  }\n  <<interface>> Box\n  Box <|-- Crate',
-  'C4Context\n  Person(a, "Ada", "Reads")\n  System(b, "Forum")\n  Rel(a, b, "uses")',
+  // A comment before the kind or after a statement changes nothing.
+  '\n%% C4Container\n\n  graph LR; A --> B\n  B --> C',
+  'sequenceDiagram\n  A->>B: hi %% C4Context\n  B-->>A: hi',
+  'stateDiagram\n  [*] --> Open',
   // Mermaid drops the script address itself. It keeps the FTP address, which
   // only the post's own filter refuses.
   'flowchart LR\n  L[Safe] --> M[FTP] --> N[Script]\n  click L "https://safe.test/diagram" "Open" _blank\n  click M "ftp://safe.test/file"\n  click N "javascript:alert(3)"',
 ]
 const brokenFence = 'flowchart LR\n  broken -->'
 const probe = 'http://probe.test'
+// Other kinds, and sources whose kind is not certain. Mermaid never reads
+// them. The first one makes Mermaid 11.12.2 loop without end.
+const otherKinds = [
+  'xychart-beta\n  x-axis 5 --> 5\n  line [1, 2]',
+  'pie title Pets\n  "Dogs" : 3\n  "Cats" : 2',
+  'gantt\n  dateFormat YYYY-MM-DD\n  section S\n  T1 :a1, 2024-01-01, 3d',
+  'mindmap\n  root\n    A\n    B',
+  'classDiagram\n  class Box~T~ {\n    +List~int~ items\n  }\n  <<interface>> Box\n  Box <|-- Crate',
+  'C4Context\n  Person(a, "Ada", "Reads")\n  System(b, "Forum")\n  Rel(a, b, "uses")',
+  'erDiagram\n  A ||--o{ B : has',
+  '%% flowchart LR\npie\n  "Dogs" : 3',
+  'flowchart LR\n  A[C4Container] --> B',
+  'flowchart LR\n  A --> B %% C4Dynamic',
+  'flowchart-elk LR\n  A --> B',
+  'flowcharts LR\n  A --> B',
+  'Flowchart LR\n  A --> B',
+  'sequenceDiagrams\n  A->>B: hi',
+  'stateDiagram-v3\n  A --> B',
+  'title\nflowchart LR\n  A --> B',
+  'A --> B',
+  // More pieces than one drawing of each kind holds.
+  `flowchart LR\n  ${Array.from({ length: 900 }, (_, index) => `N${index}`).join(' & ')}`,
+  `sequenceDiagram\n${Array.from({ length: 1600 }, (_, index) => `participant P${index}`).join('\n')}`,
+  `stateDiagram-v2\n  ${Array.from({ length: 450 }, (_, index) => `S${index}`).join(' ')}`,
+]
+const nearbyFence = 'flowchart LR\n  Near[Still drawn] --> By'
 const refusedFences = [
   `flowchart LR\n  A@{ img: "${probe}/image-square", w: 60, h: 60 }`,
   `flowchart LR\n  A@{\n    img: "//probe.test/image-square-lines",\n    h: 60 }`,
@@ -825,6 +853,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     thread('t3', {
       title: 'Diagram thread',
       body: [brokenFence, ...refusedFences, ...drawnFences].map(fence).join('\n\n'),
+      comments: [comment('kinds', 't3', null, { body: [...otherKinds, nearbyFence].map(fence).join('\n\n') })],
     }),
   )
   await page.goto('/w/demo/forum/t2')
@@ -924,6 +953,13 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
   await expect(diagrams.locator('[data-mermaid]')).toHaveCount(drawnFences.length)
   expect((await diagrams.locator('pre > code.language-mermaid').allTextContents()).map(visible)).toEqual(
     [brokenFence, ...refusedFences].map(visible),
+  )
+  // Every other kind shows as source beside a drawing of an allowed kind.
+  const kinds = tree.locator('#comment-kinds')
+  await expect(kinds.locator('[data-mermaid] svg')).toHaveCount(1)
+  await expect(kinds.locator('[data-mermaid] svg')).toContainText('Still drawn')
+  expect((await kinds.locator('pre > code.language-mermaid').allTextContents()).map(visible)).toEqual(
+    otherKinds.map(visible),
   )
   // A failed drawing leaves nothing of Mermaid behind in the page.
   await expect(page.locator('body > [id^="dmermaid"]')).toHaveCount(0)

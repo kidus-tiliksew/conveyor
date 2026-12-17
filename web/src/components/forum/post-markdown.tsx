@@ -295,12 +295,11 @@ const refusedSyntax: RegExp[] = [
   // Style statements. One also counts after `end` on the same line.
   /(?:^|[\n;{}]|\bend\b)[^\S\n]*style\s+\S/i,
   /\bstyle\b[^\n]*:/i,
-  /\b(?:classDef|linkStyle|todayMarker)\b|\bupdate\w*style\b/i,
+  /\b(?:classDef|linkStyle)\b/i,
   // Icon sources.
-  /::\s*icon\b|\$sprite|\bfa[a-z]?:/i,
+  /\bfa[a-z]?:/i,
   // Click acts other than a plain link.
   /(?:^|[\n;]|\bend\b)[^\S\n]*click\s+[^\s"]+\s+(?!(?:href\s+)?")/i,
-  /(?:^|[\n;]|\bend\b)[^\S\n]*(?:click\b[^\n]*\bcall\b|callback\s)/i,
 ]
 
 // The only blank characters a fence may hold are the space, the tab, and the
@@ -311,7 +310,23 @@ const refusedSyntax: RegExp[] = [
 // and many emoji need them and no reader takes them for a blank.
 const ambiguousBlank = /(?![ \t\n\u200C\u200D])[\s\p{Z}\p{Cc}\p{Cf}]/u
 
-// The same reading of `<<interface>>` in class and state diagrams as Mermaid.
+// The kinds that a post draws, and the most pieces that one drawing holds. A
+// piece is a word, or up to eight marks of a link. Mermaid draws on the
+// page's own thread, and its time grows faster than the pieces do, most of
+// all for states. At these limits the slowest drawing takes about two seconds.
+const drawnKinds = [
+  { header: /^\s*(?:flowchart|graph)(?=[\s;]|$)/, pieces: 800 },
+  { header: /^\s*sequenceDiagram(?=[\s;]|$)/, pieces: 3000 },
+  { header: /^\s*stateDiagram(?:-v2)?(?=[\s;]|$)/, pieces: 400 },
+]
+const piece = /[-=.~<>]{2,8}|[^\s;&:|"{}()[\]\-=.~<>]+/g
+
+// Mermaid takes a fence for a C4 diagram when one of these words stands
+// anywhere in it, also in a flowchart (the first detector in
+// mermaid.core.mjs, whose pattern binds only its first word to the start).
+const readAsC4 = /C4(?:Context|Container|Component|Dynamic|Deployment)/
+
+// The same reading of `<<fork>>` in a state diagram as Mermaid.
 const annotation = /<<\s*\w+\s*>>/g
 
 // The comment lines that Mermaid takes out before it reads a diagram
@@ -324,7 +339,15 @@ const messageText = /^([\p{L}\p{N}_ \t]+-{1,2}(?:>>|>|x|\))[+-]?[\p{L}\p{N}_ \t]
 
 function drawable(source: string) {
   const text = lineFeeds(source)
-  return !ambiguousBlank.test(text) && [text, text.replace(commentLine, '')].every(readsSafe)
+  if (ambiguousBlank.test(text)) return false
+  const read = text.replace(commentLine, '')
+  // Mermaid finds the kind without the comments at the end of a line too
+  // (detectType). It reads no front matter and no directive here, because a
+  // fence with either is refused.
+  const named = read.trimStart().replace(/\s*%%.*\n/g, '\n')
+  const kind = drawnKinds.find(({ header }) => header.test(named))
+  if (!kind || readAsC4.test(named) || (text.match(piece)?.length ?? 0) > kind.pieces) return false
+  return [text, read].every(readsSafe)
 }
 
 function readsSafe(source: string) {
@@ -332,10 +355,7 @@ function readsSafe(source: string) {
   if (refusedSyntax.some((pattern) => pattern.test(text))) return false
   // Actor properties and details name icons, and details read the page. The
   // two words are refused wherever they stand, except in a message's text.
-  if (/sequenceDiagram/i.test(text) && /properties|details/i.test(text.replace(messageText, '$1'))) return false
-  // A class diagram turns a pair of `~` into `<` and `>`. Only a tag with an
-  // attribute can load something. A flowchart draws `~~~` as a hidden link.
-  return !(text.includes('~') && text.includes('=') && !/^\s*(?:flowchart|graph)\b/.test(text))
+  return !(/sequenceDiagram/i.test(text) && /properties|details/i.test(text.replace(messageText, '$1')))
 }
 
 const xlink = 'http://www.w3.org/1999/xlink'
@@ -362,8 +382,7 @@ function loadsFromCss(css: string) {
 // Checks a finished drawing as detached XML, which loads nothing. A link
 // keeps its address only when a link in the post could have it too. Any other
 // address that is not a place inside the drawing means the source check
-// missed something, so the fence shows as source. A C4 person is a small
-// picture that Mermaid ships inside its own code.
+// missed something, so the fence shows as source.
 function cleanDrawing(svg: string) {
   // Mermaid returns HTML text: xlink:href without its namespace, &nbsp;, and
   // an open <br> where a label has two lines. XML needs each one in its form.
@@ -389,7 +408,6 @@ function cleanDrawing(svg: string) {
       if (loadsFromCss(attribute.value)) refuse(key)
       if (!addressAttributes.has(key)) continue
       if (name === 'a' && key === 'href') links.push(attribute)
-      else if (name === 'image' && /^data:image\/png;base64,[A-Za-z0-9+/=\s]+$/.test(attribute.value)) continue
       else if (!attribute.value.startsWith('#')) refuse(key)
     }
     if (links.length === 0) continue
