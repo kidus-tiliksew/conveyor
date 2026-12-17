@@ -32,10 +32,11 @@ type DisputeEscalation struct {
 // RejectedSubmission describes the latest unresolved changes-requested
 // rejection following the previous implementation submission.
 type RejectedSubmission struct {
-	HeadSHA     string
-	ReasonCode  string
-	ReviewRound int
-	At          time.Time
+	HeadSHA        string
+	ReasonCode     string
+	AuthorityDrift bool
+	ReviewRound    int
+	At             time.Time
 }
 
 // RejectedSubmissionHead inspects task events in chronological order and
@@ -44,9 +45,10 @@ type RejectedSubmission struct {
 // implementation submission or review approval.
 func RejectedSubmissionHead(events []core.Event) (RejectedSubmission, bool) {
 	var (
-		lastPRHead string
-		current    RejectedSubmission
-		active     bool
+		lastPRHead      string
+		current         RejectedSubmission
+		active          bool
+		submittedOrders = make(map[string]bool)
 	)
 	for _, event := range events {
 		switch event.Kind {
@@ -61,20 +63,38 @@ func RejectedSubmissionHead(events []core.Event) (RejectedSubmission, bool) {
 			}
 		case "work_order.updated":
 			var order struct {
+				ID    string              `json:"id"`
 				Stage core.Stage          `json:"stage"`
 				State core.WorkOrderState `json:"state"`
 			}
-			if json.Unmarshal(event.Payload, &order) == nil && order.Stage == core.StageImplement && order.State == core.WorkOrderSubmitted {
-				active = false
-				current = RejectedSubmission{}
+			if json.Unmarshal(event.Payload, &order) == nil && order.Stage == core.StageImplement {
+				id := strings.TrimSpace(order.ID)
+				if order.State == core.WorkOrderSubmitted {
+					// Late usage telemetry snapshots emit work_order.updated
+					// for an already-submitted order and must not clear an
+					// active rejection.
+					if id != "" && submittedOrders[id] {
+						continue
+					}
+					if id != "" {
+						submittedOrders[id] = true
+					}
+					active = false
+					current = RejectedSubmission{}
+				} else if id != "" {
+					delete(submittedOrders, id)
+				}
 			}
 		case "review.round_completed":
 			var round struct {
-				Verdict     string `json:"verdict"`
-				ReasonCode  string `json:"reason_code"`
-				ReviewRound int    `json:"review_round"`
-				Reviews     []struct {
+				Verdict        string `json:"verdict"`
+				ReasonCode     string `json:"reason_code"`
+				AuthorityDrift bool   `json:"authority_drift"`
+				ReviewRound    int    `json:"review_round"`
+				Reviews        []struct {
+					Verdict           string `json:"verdict"`
 					ReasonCode        string `json:"reason_code"`
+					AuthorityDrift    bool   `json:"authority_drift"`
 					ReviewedCommitSHA string `json:"reviewed_commit_sha"`
 				} `json:"reviews"`
 			}
@@ -87,17 +107,22 @@ func RejectedSubmissionHead(events []core.Event) (RejectedSubmission, bool) {
 				if reasonCode == "review_head_mismatch" {
 					continue
 				}
+				authorityDrift := round.AuthorityDrift || reasonCode == VerificationCodeReviewAuthorityDrift
 				for _, review := range round.Reviews {
-					if strings.TrimSpace(review.ReasonCode) == VerificationCodeReviewAuthorityDrift {
-						reasonCode = VerificationCodeReviewAuthorityDrift
+					if strings.TrimSpace(review.Verdict) != "changes_requested" {
+						continue
+					}
+					if review.AuthorityDrift || strings.TrimSpace(review.ReasonCode) == VerificationCodeReviewAuthorityDrift {
+						authorityDrift = true
 						break
 					}
 				}
 				active = true
 				current = RejectedSubmission{
-					ReasonCode:  reasonCode,
-					ReviewRound: round.ReviewRound,
-					At:          event.At,
+					ReasonCode:     reasonCode,
+					AuthorityDrift: authorityDrift,
+					ReviewRound:    round.ReviewRound,
+					At:             event.At,
 				}
 				head := ""
 				consistent := true
@@ -131,10 +156,18 @@ func RejectedSubmissionHead(events []core.Event) (RejectedSubmission, bool) {
 			if json.Unmarshal(event.Payload, &bounced) != nil {
 				continue
 			}
-			if bounced.From == "review" || bounced.Source == "mcp-review" || bounced.Source == UserRequestChangesSource {
+			source := strings.TrimSpace(bounced.Source)
+			reasonCode := strings.TrimSpace(bounced.ReasonCode)
+			if source == "verification" || reasonCode == "review_head_mismatch" {
+				continue
+			}
+			if bounced.From == "review" || source == "mcp-review" || source == UserRequestChangesSource {
 				active = true
 				if current.ReasonCode == "" {
-					current.ReasonCode = strings.TrimSpace(bounced.ReasonCode)
+					current.ReasonCode = reasonCode
+				}
+				if reasonCode == VerificationCodeReviewAuthorityDrift {
+					current.AuthorityDrift = true
 				}
 				if current.ReviewRound == 0 && bounced.ReviewRound > 0 {
 					current.ReviewRound = bounced.ReviewRound

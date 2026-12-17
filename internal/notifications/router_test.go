@@ -288,7 +288,7 @@ func TestForgeFailureOccurrenceFollowsTheStoreFold(t *testing.T) {
 }
 
 func TestWatchTasksCategoryMapping(t *testing.T) {
-	approvals := []string{"plan_approval", "plan_revision", "merge_approval", "merge_execution", "agent_question", "verification_disposition"}
+	approvals := []string{"plan_approval", "plan_revision", "merge_approval", "merge_execution", "agent_question", "verification_disposition", "finding_dispute"}
 	failures := []string{"job_failure", "review_bounce_limit", "check_hold", "merge_conflict", "forge_failure", "stalled", "dependency_unsatisfiable", "parked", "dispatch_exhausted"}
 	none := []string{"review_recovery", "working", "queued", "blocked", "retrying", "merging", "terminal", ""}
 	for _, kind := range approvals {

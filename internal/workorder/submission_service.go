@@ -230,7 +230,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		return result, nil
 	}
 	if sameRejectedHead {
-		if rejected.ReasonCode == store.VerificationCodeReviewAuthorityDrift {
+		if rejected.AuthorityDrift || rejected.ReasonCode == store.VerificationCodeReviewAuthorityDrift {
 			if !task.SetupContract.VerifyStage {
 				reader, hasReader := s.Store.(store.FreshVerificationAttemptReader)
 				if !hasReader {

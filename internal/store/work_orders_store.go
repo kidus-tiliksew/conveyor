@@ -1035,6 +1035,7 @@ type completedReview struct {
 	RequiredEffort          string                        `json:"required_effort"`
 	ModelEnforcement        string                        `json:"model_enforcement"`
 	ReviewedCommitSHA       string                        `json:"reviewed_commit_sha"`
+	AuthorityDrift          bool                          `json:"authority_drift,omitempty"`
 }
 
 type reviewRoundResult struct {
@@ -1045,6 +1046,7 @@ type reviewRoundResult struct {
 	Feedback        string            `json:"feedback,omitempty"`
 	Reviews         []completedReview `json:"reviews"`
 	ApprovedHeadSHA string            `json:"approved_head_sha,omitempty"`
+	AuthorityDrift  bool              `json:"authority_drift,omitempty"`
 	// Settlement is "fail_fast" when a changes-requested verdict settled the
 	// round before every seat answered; CancelledSeats lists the seats retired.
 	Settlement     string `json:"settlement,omitempty"`
@@ -1079,7 +1081,7 @@ func (m *memory) completedReviewRoundLocked(taskID string, round int, workOrderI
 func aggregateReviewRound(round int, reviews []completedReview) reviewRoundResult {
 	if round == 0 && len(reviews) == 1 {
 		review := reviews[0]
-		result := reviewRoundResult{ReviewRound: round, Verdict: review.Verdict, ReasonCode: review.ReasonCode, Summary: review.Summary, Feedback: review.Feedback, Reviews: reviews}
+		result := reviewRoundResult{ReviewRound: round, Verdict: review.Verdict, ReasonCode: review.ReasonCode, Summary: review.Summary, Feedback: review.Feedback, Reviews: reviews, AuthorityDrift: review.AuthorityDrift}
 		if review.Verdict == "approve" {
 			result.ApprovedHeadSHA = review.ReviewedCommitSHA
 		}
@@ -1090,6 +1092,9 @@ func aggregateReviewRound(round int, reviews []completedReview) reviewRoundResul
 	for _, review := range reviews {
 		if review.Verdict == "changes_requested" {
 			result.Verdict, result.ReasonCode, result.Summary = "changes_requested", "panel_changes_requested", "The review panel requested changes."
+			if review.AuthorityDrift {
+				result.AuthorityDrift = true
+			}
 		}
 		if strings.TrimSpace(review.Feedback) != "" {
 			feedback = append(feedback, fmt.Sprintf("Seat %d (%s, %s): %s", review.ReviewSeat, review.RequiredModel, review.ModelEnforcement, strings.TrimSpace(review.Feedback)))
@@ -1127,6 +1132,9 @@ func reviewDecisionPayload(decision core.ReviewDecision) []byte {
 		"required_effort":      decision.RequiredEffort,
 		"model_enforcement":    decision.ModelEnforcement,
 		"publication_eligible": decision.PublicationEligible,
+	}
+	if decision.AuthorityDrift {
+		payload["authority_drift"] = true
 	}
 	if decision.DocumentationAssessment != nil {
 		payload["documentation_assessment"] = decision.DocumentationAssessment

@@ -1776,7 +1776,7 @@ func TestSubmitForReviewDisputeEscalationAndAuthorityDriftGuard(t *testing.T) {
 			Payload: core.JSONPayload(map[string]any{
 				"verdict": "changes_requested", "reason_code": store.VerificationCodeReviewAuthorityDrift,
 				"review_round": 1,
-				"reviews":      []map[string]any{{"reason_code": store.VerificationCodeReviewAuthorityDrift, "reviewed_commit_sha": "head-drift"}},
+				"reviews":      []map[string]any{{"verdict": "changes_requested", "reason_code": store.VerificationCodeReviewAuthorityDrift, "reviewed_commit_sha": "head-drift"}},
 			}),
 			At: time.Now().Add(-time.Minute),
 		}); err != nil {
@@ -1818,8 +1818,8 @@ func TestSubmitForReviewDisputeEscalationAndAuthorityDriftGuard(t *testing.T) {
 			Payload: core.JSONPayload(map[string]any{
 				"verdict": "changes_requested", "reason_code": "changes_requested", "review_round": 1,
 				"reviews": []map[string]any{
-					{"reason_code": "ok", "reviewed_commit_sha": "head-panel-drift"},
-					{"reason_code": store.VerificationCodeReviewAuthorityDrift, "reviewed_commit_sha": "head-panel-drift"},
+					{"verdict": "approve", "reason_code": "ok", "reviewed_commit_sha": "head-panel-drift"},
+					{"verdict": "changes_requested", "reason_code": store.VerificationCodeReviewAuthorityDrift, "reviewed_commit_sha": "head-panel-drift"},
 				},
 			}),
 			At: time.Now().Add(-time.Minute),
@@ -1874,6 +1874,15 @@ func TestSubmitForReviewDisputeEscalationAndAuthorityDriftGuard(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if err := st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "pipeline.bounced",
+			Payload: core.JSONPayload(map[string]any{
+				"from": "review", "to": "implement", "reason_code": "review_head_mismatch", "source": "mcp-review", "review_round": 1,
+			}),
+			At: time.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
 		events, err := st.ListEvents(ctx, task.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -1883,6 +1892,60 @@ func TestSubmitForReviewDisputeEscalationAndAuthorityDriftGuard(t *testing.T) {
 		}
 		if _, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", headSHA, SubmissionOptions{}); err != nil {
 			t.Fatalf("expected resubmission of same head after review_head_mismatch to succeed, got %v", err)
+		}
+	})
+
+	t.Run("approving seat drift reason code does not trigger drift guard", func(t *testing.T) {
+		events := []core.Event{
+			{Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]any{"head_sha": "head-1"}), At: time.Now().Add(-2 * time.Minute)},
+			{Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{
+				"verdict": "changes_requested", "reason_code": "panel_changes_requested", "review_round": 1,
+				"reviews": []map[string]any{
+					{"verdict": "approve", "reason_code": store.VerificationCodeReviewAuthorityDrift, "reviewed_commit_sha": "head-1"},
+					{"verdict": "changes_requested", "reason_code": "bug", "reviewed_commit_sha": "head-1"},
+				},
+			}), At: time.Now().Add(-time.Minute)},
+		}
+		rejected, ok := store.RejectedSubmissionHead(events)
+		if !ok || rejected.AuthorityDrift || rejected.ReasonCode == store.VerificationCodeReviewAuthorityDrift {
+			t.Fatalf("expected non-drift rejection when only approving seat had drift code, got %+v (ok=%v)", rejected, ok)
+		}
+	})
+
+	t.Run("server-detected authority_drift is recorded independently of reason_code", func(t *testing.T) {
+		events := []core.Event{
+			{Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{
+				"verdict": "changes_requested", "reason_code": "panel_changes_requested", "authority_drift": true, "review_round": 2,
+				"reviews": []map[string]any{
+					{"verdict": "changes_requested", "reason_code": "bug", "authority_drift": true, "reviewed_commit_sha": "head-2"},
+				},
+			}), At: time.Now().Add(-time.Minute)},
+		}
+		rejected, ok := store.RejectedSubmissionHead(events)
+		if !ok || !rejected.AuthorityDrift || rejected.ReasonCode != "panel_changes_requested" || rejected.HeadSHA != "head-2" {
+			t.Fatalf("expected AuthorityDrift=true with ReasonCode=panel_changes_requested, got %+v (ok=%v)", rejected, ok)
+		}
+	})
+
+	t.Run("late usage telemetry snapshot does not clear rejection and verification bounce is skipped", func(t *testing.T) {
+		events := []core.Event{
+			{Kind: "work_order.updated", Payload: core.JSONPayload(core.WorkOrder{ID: "impl-1", Stage: core.StageImplement, State: core.WorkOrderSubmitted, HeadSHA: "head-3"}), At: time.Now().Add(-4 * time.Minute)},
+			{Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{
+				"verdict": "changes_requested", "reason_code": "changes_requested", "review_round": 1,
+				"reviews": []map[string]any{{"verdict": "changes_requested", "reason_code": "bug", "reviewed_commit_sha": "head-3"}},
+			}), At: time.Now().Add(-3 * time.Minute)},
+			{Kind: "work_order.updated", Payload: core.JSONPayload(core.WorkOrder{ID: "impl-1", Stage: core.StageImplement, State: core.WorkOrderSubmitted, HeadSHA: "head-3", UsageReported: true}), At: time.Now().Add(-2 * time.Minute)},
+		}
+		rejected, ok := store.RejectedSubmissionHead(events)
+		if !ok || rejected.HeadSHA != "head-3" {
+			t.Fatalf("expected late telemetry snapshot not to clear rejection, got %+v (ok=%v)", rejected, ok)
+		}
+		verifyBounce := []core.Event{
+			{Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]any{"head_sha": "head-4"}), At: time.Now().Add(-2 * time.Minute)},
+			{Kind: "pipeline.bounced", Payload: core.JSONPayload(map[string]any{"from": "review", "source": "verification", "reason_code": "verification-failed"}), At: time.Now().Add(-time.Minute)},
+		}
+		if rejected, ok := store.RejectedSubmissionHead(verifyBounce); ok {
+			t.Fatalf("expected verification bounce to be skipped, got %+v", rejected)
 		}
 	})
 }

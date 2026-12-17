@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 
@@ -93,7 +94,7 @@ func FrozenReviewPolicySummaryFor(contract config.PolicyContract) *nextaction.Fr
 		FailFast:         contract.Review.FailFast,
 		MaxBounces:       contract.MaxBounces,
 		DistinctModels:   contract.Review.DistinctModels,
-		ReviewSeatMin:    len(contract.Review.Seats),
+		ReviewSeatMin:    ReviewSeatMinimum(contract, 0),
 	}
 }
 
@@ -108,6 +109,59 @@ func boundedEscalationFeedback(feedback string) string {
 		return trimmed
 	}
 	return string(runes[:limit-3]) + "..."
+}
+
+func prioritizedEscalationFeedback(input ChangesRequestedInput) string {
+	if input.Reviews == nil {
+		return boundedEscalationFeedback(input.Feedback)
+	}
+	raw, err := json.Marshal(input.Reviews)
+	if err != nil {
+		return boundedEscalationFeedback(input.Feedback)
+	}
+	var reviews []struct {
+		Verdict          string `json:"verdict"`
+		Feedback         string `json:"feedback"`
+		ReviewSeat       int    `json:"review_seat"`
+		RequiredModel    string `json:"required_model"`
+		ModelEnforcement string `json:"model_enforcement"`
+	}
+	if json.Unmarshal(raw, &reviews) != nil || len(reviews) == 0 {
+		return boundedEscalationFeedback(input.Feedback)
+	}
+	formatSeat := func(r struct {
+		Verdict          string `json:"verdict"`
+		Feedback         string `json:"feedback"`
+		ReviewSeat       int    `json:"review_seat"`
+		RequiredModel    string `json:"required_model"`
+		ModelEnforcement string `json:"model_enforcement"`
+	}) string {
+		fb := strings.TrimSpace(r.Feedback)
+		if fb == "" {
+			return ""
+		}
+		if r.ReviewSeat > 0 {
+			return fmt.Sprintf("Seat %d (%s, %s): %s", r.ReviewSeat, r.RequiredModel, r.ModelEnforcement, fb)
+		}
+		return fb
+	}
+	var rejecting, other []string
+	for _, r := range reviews {
+		line := formatSeat(r)
+		if line == "" {
+			continue
+		}
+		if strings.TrimSpace(r.Verdict) == "changes_requested" {
+			rejecting = append(rejecting, line)
+		} else {
+			other = append(other, line)
+		}
+	}
+	if len(rejecting) == 0 {
+		return boundedEscalationFeedback(input.Feedback)
+	}
+	combined := append(rejecting, other...)
+	return boundedEscalationFeedback(strings.Join(combined, "\n"))
 }
 
 type ChangesRequestedPlan struct {
@@ -153,7 +207,7 @@ func PlanChangesRequested(input ChangesRequestedInput) ChangesRequestedPlan {
 		if input.ReviewRound > 0 {
 			limitPayload["review_round"] = input.ReviewRound
 		}
-		if fb := boundedEscalationFeedback(input.Feedback); fb != "" {
+		if fb := prioritizedEscalationFeedback(input); fb != "" {
 			limitPayload["feedback"] = fb
 		}
 		if input.ReviewPolicy != nil {

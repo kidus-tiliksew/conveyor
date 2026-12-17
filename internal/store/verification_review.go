@@ -153,6 +153,7 @@ func ValidateSealedVerificationReview(task core.Task, decision *core.ReviewDecis
 		if decision.Verdict != "changes_requested" {
 			return reviewAuthorityDrift(vc.GoverningPins, seatPins)
 		}
+		decision.AuthorityDrift = true
 		authority.GoverningPins = seatPins
 	}
 	if err := VerifyVerificationAuthority(VerificationCommand{Kind: VerificationCreateContext, Context: &authority}, VerificationAuthoritySnapshot{Task: task}, state.Order); err != nil {

@@ -252,7 +252,7 @@ const (
 // whichever of the two its next action reads.
 func TaskReasonCategory(kind string) (reason, category string, ok bool) {
 	switch kind {
-	case "plan_approval", "plan_revision", "merge_approval", "merge_execution", "agent_question", "verification_disposition":
+	case "plan_approval", "plan_revision", "merge_approval", "merge_execution", "agent_question", "verification_disposition", "finding_dispute":
 		return kind, CategoryApprovals, true
 	case "job_failure", "review_bounce_limit", "check_hold", "merge_conflict", "forge_failure", "stalled", "dependency_unsatisfiable":
 		return kind, CategoryFailures, true
@@ -277,6 +277,8 @@ func reasonSummary(reason string) string {
 		return "An agent stopped and asks a question."
 	case "verification_disposition":
 		return "A verification result waits for your decision."
+	case "finding_dispute":
+		return "A finding dispute waits for your decision."
 	case "job_failure":
 		return "A job failed, and the task waits for you."
 	case "review_bounce_limit":
