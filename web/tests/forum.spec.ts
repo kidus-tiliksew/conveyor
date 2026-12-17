@@ -601,6 +601,9 @@ const mentionRows: { body: string; chips: string[]; text?: string; emphasis?: st
 const rawPosts = [
   `${'*'.repeat(16_000)}x${'*'.repeat(16_000)}`,
   ']'.repeat(16_000),
+  // Characters that make the parser scan ahead again and again.
+  '\\```'.repeat(8000),
+  `www.a${'.'.repeat(31_000)} @reviewer`,
   `|${'a|'.repeat(120)}\n|${'-|'.repeat(120)}\n${'a\n'.repeat(400)}end`,
   // Real tables behind a line that only looks like the start of a fence.
   ...['- a\n  ```\n', '  ```\nx\n```\n', '<div>\n```\n\n'].map(
@@ -611,13 +614,16 @@ const rawPosts = [
 ]
 // Short posts with many borders and no table. Each keeps its heading, its
 // mention, and its lines.
-const borders = '|'.repeat(80)
+const borders = '|'.repeat(120)
 const output = 'ok\n'.repeat(40)
 const borderPosts = [
   `# Notes\n\nSeen by @reviewer\n\n\`\`\`\n${borders}\n${output}\`\`\``,
   `# Notes\n\nSeen by @reviewer\n\n \`\`\`\n${borders}\n${output} \`\`\``,
   `<https://example.org>\n\n# Notes\n\nSeen by @reviewer\n\n\`\`\`\n${borders}\n${output}\`\`\``,
   `${borders}\n# Notes\nSeen by @reviewer\n${output}`,
+  // One hyphen does not make a row of a table, and a fence holds no table.
+  `# Notes\n\nSeen by @reviewer\n\n \`\`\`\n-${borders.slice(1)}\n${output} \`\`\``,
+  `# Notes\n\nSeen by @reviewer\n\n\`\`\`\n|${'-|'.repeat(120)}\n${output}\`\`\``,
 ]
 // A long post of ordinary Markdown, close to 32 KiB.
 const longPost = Array.from(
@@ -675,6 +681,38 @@ const drawnFences = [
   'sequenceDiagram\n  A->>B: hi %% C4Context\n  B-->>A: hi',
   'stateDiagram\n  [*] --> Open',
   'sequenceDiagram\n  participant D as Primary database, main: one\n  D->>D: the actor, then the rest',
+  // Every form of a statement that a sequence diagram can have in a post.
+  `sequenceDiagram
+    title A talk, in full
+    autonumber 10 5
+    actor Alice
+    participant web-app as The app
+    box Purple Friends, and more
+      participant Bob Smith
+    end
+    create participant Carl as Carl: new
+    Alice->>+Carl: Hi Carl, participant! #12
+    destroy Carl
+    Alice-xCarl: We are too many
+    activate web-app
+    loop Every minute, or so
+      Alice-)web-app: Great!
+    end
+    deactivate web-app
+    alt is sick
+      Bob Smith->>Alice: Not so good :(
+    else is well
+      Bob Smith-->>Alice: Feeling fresh
+    end
+    par Alice to Bob
+      Alice->>Bob Smith: Hello
+    and Alice to the app
+      Alice->>web-app: Hello
+    end
+    rect rgb(191, 223, 255)
+      Note right of Alice: Alice calls
+      Note over Alice,Bob Smith: A typical talk
+    end; autonumber off`,
   // Mermaid drops the script address itself. It keeps the FTP address, which
   // only the post's own filter refuses.
   'flowchart LR\n  L[Safe] --> M[FTP] --> N[Script]\n  click L "https://safe.test/image-set" "Open" _blank\n  click M "ftp://safe.test/file"\n  click N "javascript:alert(3)"',
@@ -750,9 +788,19 @@ const refusedFences = [
   `sequenceDiagram\n  participant A\n  properties\n%% a: b\n  A: {"icon": "${probe}/actor-comment"}\n  A->>A: hi`,
   `sequenceDiagram\n  accDescr { A->>B: x\n  } properties A: {"icon": "${probe}/actor-after-block"}\n  A->>A: hi`,
   'sequenceDiagram\n  participant A\n  Note over A: properties of A\n  A->>A: hi',
-  // Names that Mermaid's own pattern never finishes reading.
-  `sequenceDiagram\n  participant ${'a'.repeat(40)}, b\n  A->>A: hi`,
-  `sequenceDiagram\n  A->>A: hi\n  deactivate ${'a'.repeat(40)}-`,
+  // Names that Mermaid's own pattern never finishes reading, at each place
+  // where it can look for one.
+  ...[
+    `participant ${'a'.repeat(40)}, b`,
+    `participant ${'a'.repeat(40)}-xB: hi`,
+    `participant as ${'a'.repeat(40)}, b`,
+    `deactivate ${'a'.repeat(40)}-`,
+    `A participant ${'a'.repeat(40)}->>B: hi`,
+    `loop x\n  end participant ${'a'.repeat(40)}, b`,
+    `A->>activate ${'a'.repeat(40)}: hi`,
+    `note over ACTOR ${'a'.repeat(40)}, b: hi`,
+    `A->>B-xparticipant ${'a'.repeat(40)}: hi`,
+  ].map((statement) => `sequenceDiagram\n  A->>A: hi\n  ${statement}`),
   'flowchart LR\n  A["image\n%% note\n(x)"] --> B',
   'gantt\n  dateFormat YYYY-MM-DD\n  todayMarker stroke:#f00\n  T1 :a1, 2024-01-01, 3d',
   `flowchart LR\n  A["<img src='${probe}/html-label'/>"]`,
@@ -949,7 +997,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     const post = tree.locator(`#comment-borders${index} .markdown`)
     await expect(post.getByRole('heading', { name: 'Notes' })).toBeVisible()
     await expect(post.locator('[data-mention="agent"]')).toHaveText('@reviewer')
-    await expect(post).toContainText(borders)
+    await expect(post).toContainText(/\|{119}|(-\|){120}/)
     expect((await post.locator('pre > code, p').last().textContent())?.match(/ok/g)).toHaveLength(40)
     await expect(post.locator('table')).toHaveCount(0)
   }

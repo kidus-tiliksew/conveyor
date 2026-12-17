@@ -390,17 +390,59 @@ function drawable(source: string) {
   return !ambiguousBlank.test(text) && [text, withoutComments(text)].every(readsSafe)
 }
 
-// A name after one of these words ends at the line, or at the word `as`.
-// Mermaid's pattern for it (ID in its sequence grammar) tries each way to cut
-// the name when it meets one of these marks first, or a hyphen at the end. So
-// 26 letters and a comma hold the browser without end. No such name is valid.
-function holdsTheLexer(text: string) {
-  return text.split(/[\n;#]/).some((line) =>
-    line
-      .split(/participant|actor|activate|destroy/i)
-      .slice(1)
-      .some((rest) => /[<=>:,@]|-$/.test(rest.split(/\sas\s/i)[0])),
+// Two patterns of Mermaid's sequence lexer try each way to cut a name, and
+// some names hold them without end. They run only after these words: participant,
+// actor, activate, deactivate, and destroy. So a sequence diagram is drawn
+// only when each of its statements has one of the forms below, and the words
+// stand only where a form starts with them or where the lexer reads the rest
+// of the statement as text.
+//
+// In a name each character belongs to both patterns, and a hyphen has a
+// character after it. So the patterns reach the end of the name on their first
+// try.
+function plainName(name: string) {
+  return name.length <= 100 && /^[^<=>:,;@#+{}%-]+(?:-+[^<=>:,;@#+{}%-]+)*$/.test(name) && /[^ \t]$/.test(name)
+}
+
+// The lexer looks for the words at the start of each name of a message or note,
+// after a blank in it, and after `-x` or `-)`, which it takes for an arrow.
+function namesOnly(names: string[]) {
+  return names.every(
+    (name) => plainName(name.trim()) && !/\b(?:participant|actor|activate|deactivate|destroy)\b|-[x)]/i.test(name),
   )
+}
+
+const declaration = /^(?:(?:create[ \t]+)?(?:participant|actor)|activate|deactivate|destroy)[ \t]+/i
+// The lexer reads the rest of these statements as text.
+const textStatement =
+  /^(?:%%|(?:box|loop|rect|opt|alt|else|par|par_over|and|critical|option|break|title:?)(?:[ \t]|$)|acc(?:Title|Descr)[ \t]*:)/i
+const bareStatement = /^(?:|end|autonumber(?:[ \t]+(?:off|\d+(?:[ \t]+\d+)?))?)$/i
+const arrow = /<<-->>|<<->>|-->>|->>|-->|->|--x|-x|--\)|-\)/
+
+function plainStatement(statement: string) {
+  if (bareStatement.test(statement) || textStatement.test(statement)) return true
+  const start = declaration.exec(statement)?.[0]
+  // The text after `as` is a label. The name before it has a character.
+  if (start) return plainName(statement.slice(start.length).split(/[ \t]+as[ \t]/i, 1)[0])
+  // The lexer reads everything after the first colon as text.
+  const colon = statement.indexOf(':')
+  const head = statement.slice(0, Math.max(0, colon))
+  const note = /^note[ \t]+(?:over|left of|right of)[ \t]+/i.exec(head)?.[0]
+  if (note) return namesOnly(head.slice(note.length).split(',', 3))
+  const sign = arrow.exec(head)
+  return (
+    !!sign && namesOnly([head.slice(0, sign.index), head.slice(sign.index + sign[0].length).replace(/^[ \t]*[+-]/, '')])
+  )
+}
+
+// A statement ends at a line end or a semicolon. After a number sign in a text
+// the lexer skips the rest of the line, so it never reads more than is read here.
+function plainSequence(text: string) {
+  const [header, ...statements] = text
+    .split(/[\n;]/)
+    .map((statement) => statement.trim())
+    .filter((statement) => !statement.startsWith('%%') && statement !== '')
+  return header === 'sequenceDiagram' && statements.every(plainStatement)
 }
 
 function readsSafe(source: string) {
@@ -409,8 +451,7 @@ function readsSafe(source: string) {
   if (!/sequenceDiagram/i.test(text)) return true
   // Actor properties and details name icons, and details read the page. The
   // two words are refused wherever they stand, except in a message's text.
-  const statements = text.replace(messageText, '$1')
-  return !/properties|details/i.test(statements) && !holdsTheLexer(statements)
+  return !/properties|details/i.test(text.replace(messageText, '$1')) && plainSequence(source)
 }
 
 const xlink = 'http://www.w3.org/1999/xlink'
@@ -528,26 +569,53 @@ const components: Components = {
   ),
 }
 
-// The parser compares each mark that can open or close emphasis, a link, a
-// quote, a list item, or a table cell with the marks before it, and it fills
-// every row of a table up to the width of the table. So a post of 32 KiB can
-// hold a browser for many seconds. The weight of a post bounds that work
-// before the parser starts: each line counts one, and each mark in it counts
+// At many punctuation characters the parser looks back at earlier ones or ahead
+// for the end of a link, a code span, or an address, and it fills every row of
+// a table up to the width of the table. So a post of 32 KiB can hold a browser
+// for many seconds. The weight of a post bounds that work before the parser
+// starts: each line counts one, and each punctuation character in it counts
 // one. A table has a row of hyphens under its header, and it ends at the next
 // blank line, so each line from such a row to a blank line also counts the
-// cells of that row.
-const heaviestPost = 3000
+// cells of that row. The parser reads no mark and no cell in a fenced block, so
+// a line of one counts one only.
+const heaviestPost = 4500
+
+// A line that opens more quotes and lists than a post may nest.
+const manyLevels = new RegExp(`^[ \\t]*(?:(?:[-+*]|\\d+[.)])[ \\t]+|>[ \\t]*){${deepestPost + 1}}`)
 
 function tooHeavy(body: string) {
   let weight = 0
   let cells = 0
-  for (const line of body.split(/\r\n?|\n/)) {
-    if (!/[^ \t]/.test(line)) cells = 0
-    else if (/^[ \t>|:-]+$/.test(line) && line.includes('-')) cells = Math.max(cells, line.split('|').length)
-    weight += 1 + (line.match(/[*_~[\]>|+.)-]/g)?.length ?? 0) + cells
+  let fence = ''
+  // Only a fence that starts at the first column outside every other block is
+  // certain. After a line where the parser could see a fence or an HTML block
+  // in another way, no later fence is.
+  let certain = true
+  for (const line of body.replace(/^\uFEFF/, '').split(/\r\n?|\n/)) {
+    weight += 1
+    if (fence) {
+      const end = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)?.[1]
+      if (end && end[0] === fence[0] && end.length >= fence.length) fence = ''
+    } else {
+      const start = certain ? /^(?:(`{3,})[^`]*|(~{3,}).*)$/.exec(line) : null
+      fence = start?.[1] ?? start?.[2] ?? ''
+      if (!fence && /`{3}|~{3}|^[\s>*+\-\d.)]*</.test(line)) certain = false
+      cells = fence || !/[^ \t]/.test(line) ? 0 : Math.max(cells, delimiterCells(line))
+      weight += (line.match(/[!-/:-@[-`{-~]/g)?.length ?? 0) + cells
+      if (manyLevels.test(line)) return true
+    }
     if (weight > heaviestPost) return true
   }
   return false
+}
+
+// The cells of a line that can be the row of hyphens of a table, also in a
+// quote or a list, or 0. Each cell holds hyphens, and one border can stand at
+// each end.
+function delimiterCells(line: string) {
+  const row = line.replace(/^[ \t>]+/, '').trim()
+  const cells = row.slice(row.startsWith('|') ? 1 : 0, row.length > 1 && row.endsWith('|') ? -1 : undefined).split('|')
+  return cells.every((cell) => /^[ \t]*:?-+:?[ \t]*$/.test(cell)) ? cells.length : 0
 }
 
 // A post as it was written, for a post that the page does not read as
