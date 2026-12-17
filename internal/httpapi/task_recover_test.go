@@ -350,6 +350,28 @@ func TestTaskRecoverRefusesHumanGatesAndAgentQuestion(t *testing.T) {
 	if !strings.Contains(tRec.Body.String(), nextaction.KindTerminal) || !strings.Contains(tRec.Body.String(), "conveyor task status "+tTask.ID) {
 		t.Fatalf("terminal refusal missing kind or fallback command: %s", tRec.Body.String())
 	}
+
+	// 4. Plan-revision gate must be refused with 409 and recommend plan-revision reject.
+	revTask := core.Task{
+		ID: "task-plan-revision", Workspace: "demo", State: core.TaskAwaiting,
+		GateKind: core.GateKindPlanRevision, NextStage: core.StageImplement, CreatedAt: now,
+	}
+	if err := st.CreateTask(ctx, revTask); err != nil {
+		t.Fatal(err)
+	}
+	revRec := doTaskRecoverRequest(server, revTask.ID, `{"request_id":"req-rev-1"}`)
+	if revRec.Code != http.StatusConflict {
+		t.Fatalf("plan_revision status=%d want 409 body=%s", revRec.Code, revRec.Body.String())
+	}
+	if !strings.Contains(revRec.Body.String(), nextaction.KindPlanRevision) {
+		t.Fatalf("plan_revision refusal missing kind: %s", revRec.Body.String())
+	}
+	if !strings.Contains(revRec.Body.String(), "conveyor task plan-revision reject "+revTask.ID) {
+		t.Fatalf("plan_revision refusal missing plan-revision reject command: %s", revRec.Body.String())
+	}
+	if strings.Contains(revRec.Body.String(), "conveyor task reject "+revTask.ID) {
+		t.Fatalf("plan_revision refusal must not recommend generic task reject: %s", revRec.Body.String())
+	}
 }
 
 func TestTaskRecoverVerificationDisposition(t *testing.T) {

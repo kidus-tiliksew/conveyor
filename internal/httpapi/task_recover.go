@@ -209,7 +209,7 @@ func taskRecoverAlternativeCommands(taskID string, action nextaction.NextAction)
 		commands = append(commands, cmd)
 	}
 	for _, choice := range action.Choices {
-		add(taskRecoverChoiceCommand(taskID, choice))
+		add(taskRecoverChoiceCommand(taskID, action.Details.GateKind, choice))
 	}
 	if len(commands) == 0 && action.Kind == nextaction.KindAgentQuestion && action.CurrentOrder != nil && action.CurrentOrder.ID != "" {
 		add(fmt.Sprintf("conveyor order recover %s --direction \"<answer>\"", action.CurrentOrder.ID))
@@ -217,7 +217,7 @@ func taskRecoverAlternativeCommands(taskID string, action nextaction.NextAction)
 	return commands
 }
 
-func taskRecoverChoiceCommand(taskID string, choice nextaction.Choice) string {
+func taskRecoverChoiceCommand(taskID, gateKind string, choice nextaction.Choice) string {
 	onTask := strings.HasPrefix(choice.Path, "/v1/tasks/")
 	onOrder := strings.HasPrefix(choice.Path, "/v1/work-orders/")
 	switch {
@@ -229,6 +229,8 @@ func taskRecoverChoiceCommand(taskID string, choice nextaction.Choice) string {
 		return "conveyor task redirect " + taskID + " --reason plan-revision-approved -m <comment>"
 	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "decline":
 		return "conveyor task redirect " + taskID + " --reason plan-revision-declined -m <direction>"
+	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "reject" && gateKind == nextaction.KindPlanRevision:
+		return "conveyor task plan-revision reject " + taskID
 	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "reject":
 		return "conveyor task reject " + taskID + " --reason <reason>"
 	case onTask && choice.ID == "merge":
