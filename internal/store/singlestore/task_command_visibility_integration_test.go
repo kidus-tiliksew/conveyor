@@ -508,6 +508,126 @@ func TestTaskCommandVisibilitySingleStoreIntegration(t *testing.T) {
 	finalBy := func(taskID, user string) *core.TaskApproval {
 		return &core.TaskApproval{TaskID: taskID, Kind: core.TaskApprovalPerson, HeadSHA: "policy-head", ReviewRound: 1, UserID: user, Source: "merge"}
 	}
+	legacyMember := func(t *testing.T) (core.Task, string) {
+		t.Helper()
+		crate, err := f.st.CreateCrate(f.ctx, store.CrateInput{Name: "legacy-" + core.NewTaskID()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := core.NewTaskID()
+		task := core.Task{ID: id, Workspace: f.ws, Source: "api", Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id,
+			State: core.TaskRunning, NextStage: core.StageSpec, PlanState: core.PlanNeeded, PolicyVersion: 1, CreatedAt: time.Now().UTC().Truncate(time.Microsecond),
+			SetupContract: config.PolicyContract{MaxBounces: 3}, Crate: &core.TaskCrate{ID: crate.ID}}
+		if err := f.st.CreateTask(f.ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		_, err = taskops.New(f.st).Perform(f.ctx, id, taskops.Command{Kind: core.TaskGateSpec, RecoveryStage: core.StageImplement, ProjectStages: true,
+			PlanState: &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted},
+			PlanVersion: &core.SpecVersion{Content: "## Intent\n\nLegacy.", Acceptance: []byte(`[]`), Decomposition: core.JSONPayload([]core.BlueprintDecompositionItem{
+				{ID: "SUB-1", Repo: "conveyor", Summary: "First child"}, {ID: "SUB-2", Repo: "conveyor", Summary: "Second child", DependsOn: []string{"SUB-1"}},
+			})}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.st.db.ExecContext(f.ctx, `INSERT INTO legacy_spec_gate_versions (workspace_id,task_id,spec_version) VALUES (?,?,?)`, f.ws, id, 1); err != nil {
+			t.Fatal(err)
+		}
+		return task, crate.ID
+	}
+	approveLegacy := func(st *Store, taskID, crateID string) (store.CratePlanApprovalResult, error) {
+		return taskops.ExecutePlanApproval(f.ctx, st, taskID, func(ctx context.Context, lease taskops.TaskLease) (store.CratePlanApprovalResult, error) {
+			return st.ApproveCratePlanCommand(ctx, lease, store.CratePlanApprovalRequest{TaskID: taskID, CrateID: crateID,
+				Intervention: core.Intervention{Action: core.InterventionApprove, ReasonCode: core.CratePlanApprovalReasonCode, Comment: "Batch approval."}})
+		})
+	}
+
+	t.Run("CrateApprovalRejectsStaleMembership", func(t *testing.T) {
+		task, crateID := legacyMember(t)
+		f.view.capture(t, f.ctx, f.stale, task.ID)
+		if _, err := f.st.ClearTaskCrate(f.ctx, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		events, err := f.st.ListEvents(f.ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleared := false
+		for _, event := range events {
+			if event.Kind == "task.crate_cleared" {
+				cleared = true
+			}
+		}
+		if !cleared {
+			t.Fatal("missing crate-cleared event")
+		}
+		before := f.view.servedCount()
+		f.view.arm(true)
+		result, approvalErr := approveLegacy(f.stale, task.ID, crateID)
+		f.view.arm(false)
+		current, err := f.st.GetTask(f.ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		latest, found, err := f.st.GetLatestSpecVersion(f.ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tasks, err := f.st.ListTasks(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		children := 0
+		for _, child := range tasks {
+			if child.ParentTaskID == task.ID {
+				children++
+			}
+		}
+		events, err = f.st.ListEvents(f.ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cleared = false
+		approvedAfterClear := false
+		for _, event := range events {
+			if event.Kind == "task.crate_cleared" {
+				cleared = true
+			}
+			if cleared && event.Kind == "spec.version_approved" {
+				approvedAfterClear = true
+			}
+		}
+		if approvalErr != nil || result.Approved || !found || latest.Approved || children != 0 || approvedAfterClear || current.TaskCrateID() != "" || f.view.servedCount() != before {
+			t.Fatalf("result=%+v err=%v found=%t approved=%t children=%d approved_after_clear=%t crate=%q stale_replays=%d", result, approvalErr, found, latest.Approved, children, approvedAfterClear, current.TaskCrateID(), f.view.servedCount()-before)
+		}
+	})
+
+	t.Run("CrateApprovalDependencyLockOrder", func(t *testing.T) {
+		for range 8 {
+			task, crateID := legacyMember(t)
+			id := core.NewTaskID()
+			other := core.Task{ID: id, Workspace: f.ws, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskQueued, PolicyVersion: 1, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+			if err := f.st.CreateTask(f.ctx, other); err != nil {
+				t.Fatal(err)
+			}
+			var approval store.CratePlanApprovalResult
+			var dependency store.DependencyAdditionResult
+			var approvalErr, dependencyErr error
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() { defer wg.Done(); <-start; approval, approvalErr = approveLegacy(f.st, task.ID, crateID) }()
+			go func() {
+				defer wg.Done()
+				<-start
+				dependency, dependencyErr = f.st.AddTaskDependency(f.ctx, store.DependencyAdditionRequest{TaskID: id, DependsOnTaskID: task.ID, Reason: "Requires parent", RequestID: "dependency-" + id})
+			}()
+			close(start)
+			wg.Wait()
+			if approvalErr != nil || dependencyErr != nil || !approval.Approved || !dependency.Added {
+				t.Fatalf("approval=%+v err=%v dependency=%+v err=%v", approval, approvalErr, dependency, dependencyErr)
+			}
+		}
+	})
 
 	t.Run("StaleCompletionRecordsOneBypass", func(t *testing.T) {
 		task := f.gatedTask(t)

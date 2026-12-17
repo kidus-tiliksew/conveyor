@@ -41,7 +41,13 @@ func (s *Store) ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskL
 	err = s.taskTx(ctx, request.TaskID, func(tx *sql.Tx) error {
 		result = store.CratePlanApprovalResult{}
 		ws := documentWorkspace(ctx)
-		task, err := getTaskRow(ctx, tx, request.TaskID)
+		if materializes {
+			// Dependency additions lock the edges before their task rows.
+			if err := lockDependencyEdgesTx(ctx, tx, ws); err != nil {
+				return err
+			}
+		}
+		task, err := lockedTaskRow(ctx, tx, request.TaskID)
 		if err != nil {
 			return notFound(err, "task %s", request.TaskID)
 		}
