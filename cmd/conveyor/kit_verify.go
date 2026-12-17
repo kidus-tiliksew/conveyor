@@ -97,7 +97,8 @@ type kitVerifier struct {
 	output                   io.Writer
 	redactor                 *redact.Redactor
 	// onDrain, when set by a test, runs as the post-exit drain starts.
-	onDrain func()
+	onDrain      func()
+	retryBackoff time.Duration
 	// relayCheckout and relayLive, when set by a test, stand in for the
 	// operation relay's checkout and liveness checks (kit_verify_execution.go).
 	relayCheckout func(context.Context) error
@@ -146,7 +147,10 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 		Order core.WorkOrder `json:"work_order"`
 		Task  core.Task      `json:"task"`
 	}
-	if err := rpc.call(ctx, "get_work_order", nil, &contract); err != nil {
+	if err := kitRetryPreStart(ctx, "get_work_order", nil, v.preStartBackoff(), func() error {
+		return rpc.call(ctx, "get_work_order", nil, &contract)
+	}); err != nil {
+		kitLocalRecoveryGuidance(output, "", "", err)
 		return err
 	}
 	v.order, v.task = contract.Order, contract.Task
@@ -170,6 +174,7 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 		return fmt.Errorf("kit verify requires the live verify claim for this task")
 	}
 	if err := v.checkCheckout(ctx); err != nil {
+		kitLocalRecoveryGuidance(output, v.order.ID, o.contextID, err)
 		return err
 	}
 	cfg, err := loadLocalConfig(o.configPath)
@@ -178,11 +183,16 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 	}
 	v.config, v.configPath, v.configSource = cfg, o.configPath, o.configSource
 	if o.contextID == "" {
-		err = rpc.call(ctx, "prepare_verification", workorder.VerificationPrepareRequest{RequestKey: "kit-" + v.order.AttemptID}, &v.snapshot)
+		err = kitRetryPreStart(ctx, "prepare_verification", v.cachedLive, v.preStartBackoff(), func() error {
+			return rpc.call(ctx, "prepare_verification", workorder.VerificationPrepareRequest{RequestKey: "kit-" + v.order.AttemptID}, &v.snapshot)
+		})
 	} else {
-		err = rpc.call(ctx, "get_verification_context", workorder.VerificationContextRequest{ContextID: o.contextID}, &v.snapshot)
+		err = kitRetryPreStart(ctx, "get_verification_context", v.cachedLive, v.preStartBackoff(), func() error {
+			return rpc.call(ctx, "get_verification_context", workorder.VerificationContextRequest{ContextID: o.contextID}, &v.snapshot)
+		})
 	}
 	if err != nil {
+		kitLocalRecoveryGuidance(output, v.order.ID, o.contextID, err)
 		return err
 	}
 	if len(v.snapshot.Contexts) != 1 {
@@ -267,10 +277,11 @@ func verifyKits(ctx context.Context, rpc kitRPC, root, taskID string, o kitVerif
 	}
 	refused, causes, err := v.runSubjects(ctx, o.parallel, subjects, attemptRoot)
 	if err != nil {
+		kitLocalRecoveryGuidance(output, v.order.ID, vc.ID, err)
 		return err
 	}
 	if len(refused) > 0 {
-		return kitCheckpointGuidance(output, v.order.ID, vc.ID, refused, causes)
+		return kitCheckpointGuidanceWithConfig(output, v.order.ID, vc.ID, v.configPath, refused, causes)
 	}
 	_, err = fmt.Fprintf(output, "Verification exercises recorded for context %s. Submit coverage and the verification result through submit_verification.\n", vc.ID)
 	return err
@@ -292,14 +303,139 @@ func kitAdmission(format string, args ...any) error {
 // kitCheckpointGuidance prints the exact operator-checkpoint submission for
 // subjects that never started (component-verification-service).
 func kitCheckpointGuidance(output io.Writer, orderID, contextID string, refused []string, causes []error) error {
+	return kitCheckpointGuidanceWithConfig(output, orderID, contextID, "", refused, causes)
+}
+
+func kitCheckpointGuidanceWithConfig(output io.Writer, orderID, contextID, configPath string, refused []string, causes []error) error {
 	_, _ = fmt.Fprintf(output, "Subjects not admitted before start (no attempt ran; their evidence is missing):\n")
 	for _, message := range refused {
 		_, _ = fmt.Fprintf(output, "  - %s\n", message)
 	}
-	_, _ = fmt.Fprintf(output, "Record the operator checkpoint: call submit_verification with context_id %q, the registered coverage, outcome \"operator_action_required\", feedback stating the reason above and required_action stating the operator act. The act is: correct the missing local binding, credential, prerequisite or untrusted kit_permissions source in operator-selected configuration outside the checkout on the verifier host, then recover verify order %s with conveyor order recover. Do not submit blocked or waiting as the stage outcome; those are report_verification_outcome states.\n", contextID, orderID)
+	configNote := ""
+	if configPath != "" {
+		configNote = fmt.Sprintf(" (%s)", configPath)
+	}
+	_, _ = fmt.Fprintf(output, "Record the operator checkpoint: call submit_verification with context_id %q, the registered coverage, outcome \"operator_action_required\", feedback stating the reason above and required_action stating the operator act. The act is: correct the missing local binding, credential, prerequisite or untrusted kit_permissions source in operator-selected configuration outside the checkout%s on the verifier host, then recover verify order %s with conveyor order recover. Do not submit blocked or waiting as the stage outcome; those are report_verification_outcome states.\n", contextID, configNote, orderID)
 	// The causes stay inspectable, so a toolchain preflight refusal keeps its
 	// typed diagnostic and remedy.
 	return errors.Join(append([]error{fmt.Errorf("verification blocked: %d subject(s) not admitted before start", len(refused))}, causes...)...)
+}
+
+type kitAttemptExistsError struct {
+	attemptID string
+	state     string
+}
+
+func (e *kitAttemptExistsError) Error() string {
+	return fmt.Sprintf("attempt %s already exists (%s); retained evidence retried without relaunch; reconcile or supply an authorized --retry-key", e.attemptID, e.state)
+}
+
+// kitLocalRecoveryGuidance prints local recovery instructions for non-admission
+// runner failures so workers do not manufacture synthetic checkpoints or questions.
+func kitLocalRecoveryGuidance(output io.Writer, orderID, contextID string, err error) {
+	if err == nil {
+		return
+	}
+	recovery := "Resolve the named local or transport condition and rerun conveyor kit verify"
+	var existing *kitAttemptExistsError
+	if errors.Is(err, errKitClaimLost) {
+		recovery = "Claim lost or expired; stop without rerunning on this claim and wait for order recovery"
+	} else if errors.As(err, &existing) {
+		recovery = "Reconcile the recorded attempt or supply an authorized --retry-key, then rerun conveyor kit verify"
+	}
+	_, _ = fmt.Fprintf(output, "Verification runner failed before completing (non-admission runner error: %v).\n", err)
+	if contextID != "" || orderID != "" {
+		_, _ = fmt.Fprintf(output, "Local recovery (order %s, context %s): %s. Do not manufacture an \"Agent question\" via release_work_order. Do not submit outcome \"operator_action_required\": it is reserved for grounded checkpoints (unstarted subjects, blocked/waiting/timed_out/cancelled attempts, unresolved operations, or unavailable discovery) and will otherwise fail with verification_checkpoint_ungrounded.\n", orderID, contextID, recovery)
+		return
+	}
+	_, _ = fmt.Fprintf(output, "Local recovery: %s. Do not manufacture an \"Agent question\" via release_work_order. Do not submit outcome \"operator_action_required\": it is reserved for grounded checkpoints (unstarted subjects, blocked/waiting/timed_out/cancelled attempts, unresolved operations, or unavailable discovery) and will otherwise fail with verification_checkpoint_ungrounded.\n", recovery)
+}
+
+const (
+	// kitPreStartRetryMax bounds in-process retries for transient pre-start
+	// runner and transport failures (max 3 attempts total).
+	kitPreStartRetryMax     = 2
+	kitPreStartRetryBackoff = 50 * time.Millisecond
+)
+
+// kitRetryableError marks a pre-start runner or transport failure whose bounded
+// in-process retries exhausted without creating an attempt. It is never an
+// admission refusal and never triggers operator_action_required.
+type kitRetryableError struct {
+	op       string
+	attempts int
+	err      error
+}
+
+func (e *kitRetryableError) Error() string {
+	return fmt.Sprintf("pre-start %s failed after %d attempts (local retryable runner error; rerun conveyor kit verify): %v", e.op, e.attempts, e.err)
+}
+
+func (e *kitRetryableError) Unwrap() error { return e.err }
+
+func (v *kitVerifier) preStartBackoff() time.Duration {
+	if v != nil && v.retryBackoff > 0 {
+		return v.retryBackoff
+	}
+	return kitPreStartRetryBackoff
+}
+
+func (v *kitVerifier) preStartGate() error {
+	if err := v.cachedLive(); err != nil {
+		return err
+	}
+	if v.admit != nil && !v.admit() {
+		return errKitNotStarted
+	}
+	return nil
+}
+
+func kitSleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func kitRetryPreStart(ctx context.Context, label string, canRetry func() error, backoff time.Duration, fn func() error) error {
+	if backoff <= 0 {
+		backoff = kitPreStartRetryBackoff
+	}
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		if !transientWorkerError(err) {
+			return err
+		}
+		if attempt >= kitPreStartRetryMax {
+			return &kitRetryableError{op: label, attempts: attempt + 1, err: err}
+		}
+		if canRetry != nil {
+			if gateErr := canRetry(); gateErr != nil {
+				return gateErr
+			}
+		}
+		if sleepErr := kitSleepContext(ctx, backoff*time.Duration(attempt+1)); sleepErr != nil {
+			return sleepErr
+		}
+		if canRetry != nil {
+			if gateErr := canRetry(); gateErr != nil {
+				return gateErr
+			}
+		}
+	}
 }
 
 // errKitClaimLost is the cause that cancels every running subject once the
@@ -335,7 +471,7 @@ func (v *kitVerifier) fork() *kitVerifier {
 	v.mu.Lock()
 	order := v.order
 	v.mu.Unlock()
-	return &kitVerifier{retryKey: v.retryKey, inputs: v.inputs, withUI: v.withUI, rpc: v.rpc, root: v.root, order: order, task: v.task, snapshot: v.snapshot,
+	return &kitVerifier{retryKey: v.retryKey, retryBackoff: v.retryBackoff, inputs: v.inputs, withUI: v.withUI, rpc: v.rpc, root: v.root, order: order, task: v.task, snapshot: v.snapshot,
 		config: v.config, configPath: v.configPath, configSource: v.configSource, configRefusal: v.configRefusal, coverage: v.coverage, output: v.output,
 		redactor: kitBaseRedactor(v.rpc), onDrain: v.onDrain, relayCheckout: v.relayCheckout, relayLive: v.relayLive, observationWait: v.observationWait,
 		beforeStart: v.beforeStart, beforeOutcome: v.beforeOutcome, shared: v}
@@ -935,7 +1071,9 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 	// context however recent the last renewal is. The live claim is the
 	// server authority; no server grant exists (component-verification-runner
 	// invariants 1 and 17; DEC-175(2)).
-	if err := v.liveForced(ctx); err != nil {
+	if err := kitRetryPreStart(ctx, "live_check", v.preStartGate, v.preStartBackoff(), func() error {
+		return v.liveForced(ctx)
+	}); err != nil {
 		return err
 	}
 	// Checkout content cannot supply local authority: kit_permissions from a
@@ -1009,7 +1147,7 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 			if err := v.resumeSpool(ctx, attemptRoot, a); err != nil {
 				return err
 			}
-			return fmt.Errorf("attempt %s already exists (%s); retained evidence retried without relaunch; reconcile or supply an authorized --retry-key", a.ID, a.State)
+			return &kitAttemptExistsError{attemptID: a.ID, state: a.State}
 		}
 	}
 	// The baseline probe guards a new launch only: retained evidence recovery
@@ -1066,7 +1204,8 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		return errKitNotStarted
 	}
 	var receipt store.VerificationReceipt
-	if err = v.rpc.call(ctx, "start_verification_attempt", workorder.VerificationStartRequest{ContextID: vc.ID, StartKey: startKey, Subject: subject.Subject, LocalActions: localActions, EffectiveActions: effective, EffectivePermissions: e.Permissions, SafeInputs: v.safeInputs, Environment: environment, Coverage: v.coverage}, &receipt); err != nil {
+	startReq := workorder.VerificationStartRequest{ContextID: vc.ID, StartKey: startKey, Subject: subject.Subject, LocalActions: localActions, EffectiveActions: effective, EffectivePermissions: e.Permissions, SafeInputs: v.safeInputs, Environment: environment, Coverage: v.coverage}
+	if err = v.startAttemptWithReconcile(ctx, vc.ID, startKey, attemptRoot, startReq, &receipt); err != nil {
 		return err
 	}
 	if !receipt.LaunchAuthorized {
@@ -1076,6 +1215,53 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 		return v.observe(ctx, e, receipt.ID)
 	}
 	return v.launch(ctx, e, cwd, attemptRoot, receipt.ID, subject.Subject, environment, env)
+}
+
+// startAttemptWithReconcile calls start_verification_attempt and, on a
+// transient transport error where the server outcome is uncertain, reconciles
+// via get_verification_context before deciding whether to resume or retry with
+// the exact same startKey.
+func (v *kitVerifier) startAttemptWithReconcile(ctx context.Context, vcID, startKey, attemptRoot string, req workorder.VerificationStartRequest, receipt *store.VerificationReceipt) error {
+	backoff := v.preStartBackoff()
+	for attempt := 0; ; attempt++ {
+		err := v.rpc.call(ctx, "start_verification_attempt", req, receipt)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return err
+		}
+		if !transientWorkerError(err) {
+			return err
+		}
+		if liveErr := v.cachedLive(); liveErr != nil {
+			return liveErr
+		}
+		readCtx, cancel := context.WithDeadline(ctx, v.claimDeadline())
+		var reconciled store.VerificationSnapshot
+		recErr := v.rpc.call(readCtx, "get_verification_context", workorder.VerificationContextRequest{ContextID: vcID}, &reconciled)
+		cancel()
+		if recErr != nil {
+			return fmt.Errorf("start_verification_attempt outcome uncertain (%w); reconciliation get_verification_context failed (stopped without relaunch): %v", err, recErr)
+		}
+		for _, a := range reconciled.Attempts {
+			if a.StartKey == startKey {
+				if resumeErr := v.resumeSpool(ctx, attemptRoot, a); resumeErr != nil {
+					return resumeErr
+				}
+				return &kitAttemptExistsError{attemptID: a.ID, state: a.State}
+			}
+		}
+		if attempt >= kitPreStartRetryMax {
+			return &kitRetryableError{op: "start_verification_attempt", attempts: attempt + 1, err: err}
+		}
+		if sleepErr := kitSleepContext(ctx, backoff*time.Duration(attempt+1)); sleepErr != nil {
+			return sleepErr
+		}
+		if gateErr := v.preStartGate(); gateErr != nil {
+			return gateErr
+		}
+	}
 }
 
 // kitBaselineProbe proves the context baseline commit is in the checkout

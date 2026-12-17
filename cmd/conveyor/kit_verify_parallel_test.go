@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -307,6 +308,83 @@ func TestKitParallelPreflightSiblingNotStarted(t *testing.T) {
 	}
 	if !strings.Contains(f.output.String(), "held: not started after an earlier failure") {
 		t.Fatalf("not-started line missing:\n%s", f.output.String())
+	}
+}
+
+// TestKitParallelUncertainStartReconcilesAfterSiblingStop: when a subject
+// already passed the start gate and sent start_verification_attempt, a sibling
+// failure calling sched.stop() before the reconciliation read must not skip
+// get_verification_context or misreport the subject as errKitNotStarted.
+func TestKitParallelUncertainStartReconcilesAfterSiblingStop(t *testing.T) {
+	f, subjects := newKitParallelFixture(t, kitShellExercise("fail", "exit 1"), kitShellExercise("uncertain", "exit 0"))
+	var mu sync.Mutex
+	var capturedStartKey string
+	var uncertainStarts, reconcileReads atomic.Int32
+	var afterStop atomic.Bool
+	uncertainStartSeen := make(chan struct{})
+	failReported := make(chan struct{})
+	var closeUncertainOnce, closeFailOnce sync.Once
+
+	stub := newKitStubMCPServer(t, func(tool string, args json.RawMessage, _ int) (int, any) {
+		switch tool {
+		case "renew_work_order":
+			return http.StatusOK, f.order
+		case "start_verification_attempt":
+			var req workorder.VerificationStartRequest
+			_ = json.Unmarshal(args, &req)
+			if req.Subject.ObligationID == "uncertain" {
+				uncertainStarts.Add(1)
+				mu.Lock()
+				capturedStartKey = req.StartKey
+				mu.Unlock()
+				closeUncertainOnce.Do(func() { close(uncertainStartSeen) })
+				<-failReported
+				return http.StatusServiceUnavailable, "lost response"
+			}
+			<-uncertainStartSeen
+			return http.StatusOK, store.VerificationReceipt{ID: "run-fail", LaunchAuthorized: true}
+		case "report_progress":
+			closeFailOnce.Do(func() {
+				afterStop.Store(true)
+				close(failReported)
+			})
+			return http.StatusOK, map[string]any{}
+		case "get_verification_context":
+			snap := f.snapshot
+			mu.Lock()
+			key := capturedStartKey
+			mu.Unlock()
+			if afterStop.Load() && key != "" {
+				reconcileReads.Add(1)
+				snap.Attempts = []store.VerificationAttempt{{
+					ID:        "run-uncertain",
+					ContextID: "context",
+					Subject:   subjects[1].Subject,
+					StartKey:  key,
+					State:     "running",
+				}}
+			}
+			return http.StatusOK, snap
+		default:
+			return http.StatusOK, map[string]any{}
+		}
+	})
+
+	f.v.rpc = stub.rpc(t)
+	f.v.retryBackoff = time.Millisecond
+	_, _, err := f.v.runSubjects(t.Context(), 2, subjects, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "exercise fail: failed") || errors.Is(err, errKitNotStarted) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var existing *kitAttemptExistsError
+	if !errors.As(err, &existing) || existing.attemptID != "run-uncertain" {
+		t.Fatalf("expected reconciled kitAttemptExistsError for run-uncertain, got %v", err)
+	}
+	if strings.Contains(f.output.String(), "uncertain: not started after an earlier failure") {
+		t.Fatalf("uncertain subject falsely reported as not started:\n%s", f.output.String())
+	}
+	if uncertainStarts.Load() != 1 || reconcileReads.Load() != 1 {
+		t.Fatalf("uncertainStarts=%d reconcileReads=%d, want 1, 1", uncertainStarts.Load(), reconcileReads.Load())
 	}
 }
 
