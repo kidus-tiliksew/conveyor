@@ -609,8 +609,16 @@ const rawPosts = [
   `${'>'.repeat(12_000)} end`,
   `${'>'.repeat(150)} end`,
 ]
-// Fenced output with many borders. No line of it is a table.
-const fencedPost = `# Notes\n\nSeen by @reviewer\n\n\`\`\`\n${'|'.repeat(80)}\n${'ok\n'.repeat(40)}\`\`\``
+// Short posts with many borders and no table. Each keeps its heading, its
+// mention, and its lines.
+const borders = '|'.repeat(80)
+const output = 'ok\n'.repeat(40)
+const borderPosts = [
+  `# Notes\n\nSeen by @reviewer\n\n\`\`\`\n${borders}\n${output}\`\`\``,
+  `# Notes\n\nSeen by @reviewer\n\n \`\`\`\n${borders}\n${output} \`\`\``,
+  `<https://example.org>\n\n# Notes\n\nSeen by @reviewer\n\n\`\`\`\n${borders}\n${output}\`\`\``,
+  `${borders}\n# Notes\nSeen by @reviewer\n${output}`,
+]
 // A long post of ordinary Markdown, close to 32 KiB.
 const longPost = Array.from(
   { length: 400 },
@@ -666,6 +674,7 @@ const drawnFences = [
   '\n%% C4Container\n\n  graph LR; A --> B\n  B --> C',
   'sequenceDiagram\n  A->>B: hi %% C4Context\n  B-->>A: hi',
   'stateDiagram\n  [*] --> Open',
+  'sequenceDiagram\n  participant D as Primary database, main: one\n  D->>D: the actor, then the rest',
   // Mermaid drops the script address itself. It keeps the FTP address, which
   // only the post's own filter refuses.
   'flowchart LR\n  L[Safe] --> M[FTP] --> N[Script]\n  click L "https://safe.test/image-set" "Open" _blank\n  click M "ftp://safe.test/file"\n  click N "javascript:alert(3)"',
@@ -693,10 +702,12 @@ const otherKinds = [
   'stateDiagram-v3\n  A --> B',
   'title\nflowchart LR\n  A --> B',
   'A --> B',
-  // More than one drawing of each kind holds. The first one has 155 nodes in a
-  // row and a link from the first node to each other one, and it held Chrome
-  // for ten seconds. The second one has the same shape and few words. In the
-  // third one two short lists make 400 links.
+]
+// Fences of the three kinds that hold more than one drawing may. Each is a
+// post of its own. The first one has 155 nodes in a row and a link from the
+// first node to each other one, and it held Chrome for ten seconds.
+const brackets = (index: number) => index.toString(4).replace(/./g, (digit) => '()[]'[Number(digit)])
+const largeFences = [
   ...[155, 60].map(
     (count) =>
       `flowchart LR\n${chainOf(count).join('-->')}\n${chainOf(count)
@@ -704,12 +715,24 @@ const otherKinds = [
         .map((node) => `n0-->${node}`)
         .join('\n')}`,
   ),
+  // Two short lists make 400 links.
   `flowchart LR\n${chainOf(20).join('-->')}\n${chainOf(20).join(' & ')} --> ${chainOf(20).join(' & ')}`,
   `flowchart LR\n  ${chainOf(400).join(';')}`,
+  // Messages whose names are only punctuation, and arrows with one mark.
+  `sequenceDiagram\n${chainOf(280)
+    .map((_, index) => `${brackets(2 * index)}-)${brackets(2 * index + 1)}:`)
+    .join('\n')}`,
+  `sequenceDiagram\n${chainOf(299)
+    .map((node, index) => `${node}-xb${index}:`)
+    .join('\n')}`,
   `sequenceDiagram\n${chainOf(400)
     .map((node) => `participant ${node}`)
     .join('\n')}`,
+  // States follow each other without a line of their own.
   `stateDiagram-v2\n  ${chainOf(200).join(' ')}`,
+  `stateDiagram-v2\n  ${chainOf(200).join(':x;')}`,
+  // One long run of blanks in a label, below the limit of the whole page.
+  `flowchart LR\n  A["x${' '.repeat(8000)}y"] --> B`,
 ]
 const nearbyFence = 'flowchart LR\n  Near[Still drawn] --> By'
 const refusedFences = [
@@ -727,6 +750,9 @@ const refusedFences = [
   `sequenceDiagram\n  participant A\n  properties\n%% a: b\n  A: {"icon": "${probe}/actor-comment"}\n  A->>A: hi`,
   `sequenceDiagram\n  accDescr { A->>B: x\n  } properties A: {"icon": "${probe}/actor-after-block"}\n  A->>A: hi`,
   'sequenceDiagram\n  participant A\n  Note over A: properties of A\n  A->>A: hi',
+  // Names that Mermaid's own pattern never finishes reading.
+  `sequenceDiagram\n  participant ${'a'.repeat(40)}, b\n  A->>A: hi`,
+  `sequenceDiagram\n  A->>A: hi\n  deactivate ${'a'.repeat(40)}-`,
   'flowchart LR\n  A["image\n%% note\n(x)"] --> B',
   'gantt\n  dateFormat YYYY-MM-DD\n  todayMarker stroke:#f00\n  T1 :a1, 2024-01-01, 3d',
   `flowchart LR\n  A["<img src='${probe}/html-label'/>"]`,
@@ -877,7 +903,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
         comment('n3', 't2', 'n2'),
         comment('n4', 't2', 'n3', { body: postBody }),
         comment('long', 't2', null, { body: longPost }),
-        comment('fenced', 't2', null, { body: fencedPost, ...mentioned }),
+        ...borderPosts.map((body, index) => comment(`borders${index}`, 't2', null, { body, ...mentioned })),
         ...rawPosts.map((body, index) => comment(`raw${index}`, 't2', null, { body })),
         ...mentionRows.map((row, index) => comment(`m${index}`, 't2', null, { body: row.body, ...mentioned })),
       ],
@@ -887,7 +913,10 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     thread('t3', {
       title: 'Diagram thread',
       body: [brokenFence, ...refusedFences, ...drawnFences].map(fence).join('\n\n'),
-      comments: [comment('kinds', 't3', null, { body: [...otherKinds, nearbyFence].map(fence).join('\n\n') })],
+      comments: [
+        ...largeFences.map((source, index) => comment(`large${index}`, 't3', null, { body: fence(source) })),
+        comment('kinds', 't3', null, { body: [...otherKinds, nearbyFence].map(fence).join('\n\n') }),
+      ],
     }),
     // More drawings than one page holds, and a page to leave for.
     thread('t4', {
@@ -916,10 +945,14 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     expect(await tree.locator(`#comment-raw${index} .whitespace-pre-wrap`).textContent()).toBe(body)
   }
   await expect(tree.locator('#comment-long .markdown > ul > li strong')).toHaveCount(400)
-  const fenced = tree.locator('#comment-fenced .markdown')
-  await expect(fenced.getByRole('heading', { name: 'Notes' })).toBeVisible()
-  await expect(fenced.locator('[data-mention="agent"]')).toHaveText('@reviewer')
-  expect(await fenced.locator('pre > code').textContent()).toBe(`${'|'.repeat(80)}\n${'ok\n'.repeat(40)}`)
+  for (const index of borderPosts.keys()) {
+    const post = tree.locator(`#comment-borders${index} .markdown`)
+    await expect(post.getByRole('heading', { name: 'Notes' })).toBeVisible()
+    await expect(post.locator('[data-mention="agent"]')).toHaveText('@reviewer')
+    await expect(post).toContainText(borders)
+    expect((await post.locator('pre > code, p').last().textContent())?.match(/ok/g)).toHaveLength(40)
+    await expect(post.locator('table')).toHaveCount(0)
+  }
   // The first raw post alone held Chrome for 9 seconds before the limit.
   expect(
     await page.evaluate(() => Math.max(0, ...(window as unknown as { __longTasks: number[] }).__longTasks)),
@@ -1006,6 +1039,11 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
   expect((await kinds.locator('pre > code.language-mermaid').allTextContents()).map(visible)).toEqual(
     otherKinds.map(visible),
   )
+  for (const [index, source] of largeFences.entries()) {
+    const large = tree.locator(`#comment-large${index}`)
+    expect(await large.locator('.markdown pre > code.language-mermaid').textContent()).toBe(source)
+    await expect(large.locator('[data-mermaid]')).toHaveCount(0)
+  }
   // A failed drawing leaves nothing of Mermaid behind in the page.
   await expect(page.locator('body > [id^="dmermaid"]')).toHaveCount(0)
   expect(
@@ -1051,8 +1089,26 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     observer.observe(document.body, { childList: true, subtree: true })
   })
   await page.getByRole('link', { name: /Many drawings/ }).click()
-  await expect(page.locator('article > .markdown [data-mermaid] svg')).toContainText('After the others')
+  const nextDrawing = page.locator('article > .markdown [data-mermaid] svg')
+  await expect(nextDrawing).toContainText('After the others')
   expect((await starts()).length).toBeLessThan(10)
+  // A post that leaves the page while Mermaid still loads for it starts no
+  // drawing either: only the second visit draws.
+  const load = deferred()
+  let loading = false
+  await page.route(/deps\/mermaid/, async (route) => {
+    loading = true
+    await load.gate
+    await route.continue()
+  })
+  await page.goto('/w/demo/forum/t5')
+  await expect.poll(() => loading).toBe(true)
+  await page.getByRole('link', { name: /Deep thread/ }).click()
+  await expect(page.getByRole('heading', { name: 'Deep thread' })).toBeVisible()
+  load.release()
+  await next.click()
+  await expect(nextDrawing).toContainText('After the others')
+  expect(await starts()).toHaveLength(1)
 })
 
 test('the comment tree nests replies: Show more waits for a notice refresh', async ({ page }) => {
@@ -2072,8 +2128,9 @@ test('a moderator changes state and the people-only setting, and manages links w
   const rows = async () =>
     (await links.getByRole('listitem').allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim())
   // Every read that opening the page causes has been answered and applied
-  // before a case starts: the read mark is on record, and then one more notice
-  // brings a title that only this case has.
+  // before a case starts. The server holds the opening read mark while the
+  // reads of the open change stream settle. Then it answers the mark, and only
+  // the reads that follow the mark can bring the title of the case.
   let cases = 0
   const settled = () =>
     withQueryClient(
@@ -2092,15 +2149,25 @@ test('a moderator changes state and the people-only setting, and manages links w
     server.threads[0].state = 'open'
     server.threads[0].links = stored
     server.threads[0].title = 'Thread t1'
+    const mark = deferred()
+    server.reply = async (request) => {
+      if (request.method === 'POST' && request.path === `${forum}/threads/t1/read`) await mark.gate
+      return undefined
+    }
     await page.goto('/w/demo/forum/t1')
     await expect.poll(rows).toEqual(expected)
+    await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBe(1)
     await expect.poll(() => changes.open()).toBeGreaterThan(0)
+    const title = `Thread t1 in case ${++cases}`
+    server.threads[0].title = `${title}, opening`
     await changes.ready()
-    await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBeGreaterThan(0)
-    server.threads[0].title = `Thread t1 in case ${++cases}`
-    await changes.activity()
-    await expect(page.getByRole('heading', { name: server.threads[0].title })).toBeVisible()
+    await expect(page.getByRole('heading', { name: server.threads[0].title, exact: true })).toBeVisible()
     await expect.poll(settled).toBe(true)
+    server.threads[0].title = title
+    mark.release()
+    await expect(page.getByRole('heading', { name: title, exact: true })).toBeVisible()
+    await expect.poll(settled).toBe(true)
+    server.reply = undefined
   }
   const file = 'conveyor:web/a.ts'
 
@@ -2172,13 +2239,13 @@ test('a moderator changes state and the people-only setting, and manages links w
     server.threads[0].title = 'The held answer'
     await changes.activity()
     await expect.poll(() => staleSent).toBe(true)
-    server.threads[0].title = 'After the held answer'
+    server.threads[0].title = 'A later answer'
     await remove('T-1').click()
     await expect.poll(rows).toEqual(['Task T-1 Created task', 'Decision DEC-1'])
     stale.release()
     // The title shows that the page applied the held answer, and the second
     // removal is still out.
-    await expect(page.getByRole('heading', { name: 'The held answer' })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'The held answer', exact: true })).toBeVisible()
     expect(await rows()).toEqual(['Task T-1 Created task', 'Decision DEC-1'])
     await expect(remove('T-1')).toHaveAttribute('aria-busy', 'true')
     await expect(remove('T-1')).toHaveAttribute('aria-disabled', 'true')

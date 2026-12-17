@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useState } from 'react'
+import { createContext, useContext, useEffect, useId, useMemo, useState } from 'react'
 import Markdown, { type Components, type Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -49,10 +49,11 @@ function MermaidSource({ source }: { source: string }) {
 
 function MermaidFence({ source }: { source: string }) {
   const policy = useContext(MermaidPolicyContext)
+  const allowed = useMemo(() => policy?.allows(source), [policy, source])
   if (!policy) return <MermaidBlock source={source} />
   // A refused fence never mounts the renderer. The key gives each source its
   // own block, so an earlier drawing never stands in for a later source.
-  if (!policy.allows(source)) return <MermaidSource source={source} />
+  if (!allowed) return <MermaidSource source={source} />
   return <MermaidBlock key={source} source={source} policy={policy} />
 }
 
@@ -68,7 +69,13 @@ function MermaidBlock({ source, policy }: { source: string; policy?: MermaidPoli
     let active = true
     setSvg(undefined)
     setFailed(false)
-    const draw = () => loadMermaid().then((mermaid) => mermaid.render(id, source))
+    const draw = () =>
+      loadMermaid().then((mermaid) => {
+        // The post can leave the page while the drawing waits for its turn or
+        // while Mermaid loads.
+        if (policy && !active) throw new Error('The post left the page')
+        return mermaid.render(id, source)
+      })
     const turn = policy?.queue(source, draw)
     ;(turn ? turn.drawing : draw())
       .then(({ svg: rendered }) => {

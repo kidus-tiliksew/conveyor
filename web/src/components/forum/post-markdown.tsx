@@ -311,13 +311,20 @@ const refusedSyntax: RegExp[] = [
 const ambiguousBlank = /(?![ \t\n\u200C\u200D])[\s\p{Z}\p{Cc}\p{Cf}]/u
 
 // The kinds that a post draws, and how much one drawing holds. Mermaid lays a
-// drawing out on the page's own thread. Its time follows the links and the
-// rows that they cross, so links have a small limit. Words are cheaper. The
-// limits come from a search for the slowest layout of each kind.
+// drawing out on the page's own thread, so these limits bound its time. They
+// come from a search for the slowest drawing of each kind.
+//
+// `part` finds what the grammar of Mermaid 11.12.2 needs for each new item,
+// whatever its name is made of. In a flowchart and in a sequence diagram that
+// is a line feed or a semicolon, and a line adds further nodes only with links
+// or with `&`. In a state diagram items follow each other without a
+// separator, and a name is a run of text without a blank, a colon, a hyphen,
+// or a brace, or the mark [*].
+const mostCharacters = 4000
 const drawnKinds = [
-  { header: /^\s*(?:flowchart|graph)(?=[\s;]|$)/, links: 60, words: 200 },
-  { header: /^\s*sequenceDiagram(?=[\s;]|$)/, links: 150, words: 600 },
-  { header: /^\s*stateDiagram(?:-v2)?(?=[\s;]|$)/, links: 30, words: 100 },
+  { header: /^\s*(?:flowchart|graph)(?=[\s;]|$)/, part: /[\n;]/g, parts: 60, links: 40 },
+  { header: /^\s*sequenceDiagram(?=[\s;]|$)/, part: /[\n;]/g, parts: 100, links: 100 },
+  { header: /^\s*stateDiagram(?:-v2)?(?=[\s;]|$)/, part: /\[\*\]|[^\s:{-]+/g, parts: 100, links: 30 },
 ]
 
 // Each run of link marks is a link, and each mark after the third one adds a
@@ -332,8 +339,27 @@ function linkCount(text: string) {
   return links
 }
 
-function wordCount(text: string) {
-  return text.match(/[^\s;&:|"{}()[\]\-=.~<>]+/g)?.length ?? 0
+// The kind of a fence and its share of the page, or undefined when the fence
+// is too large or of another kind. The length is judged first, so nothing here
+// or after it reads a long fence.
+function measure(source: string) {
+  if (source.length > mostCharacters) return undefined
+  const text = lineFeeds(source)
+  // Mermaid finds the kind without the comments at the end of a line too
+  // (detectType). It reads no front matter and no directive here, because a
+  // fence with either is refused.
+  const named = withoutComments(text)
+    .trimStart()
+    .replace(/%%.*\n/g, '\n')
+  const kind = drawnKinds.find(({ header }) => header.test(named))
+  if (!kind || readAsC4.test(named)) return undefined
+  const share = {
+    drawings: 1,
+    characters: text.length,
+    parts: text.match(kind.part)?.length ?? 0,
+    links: linkCount(text),
+  }
+  return share.parts > kind.parts || share.links > kind.links ? undefined : share
 }
 
 // Mermaid takes a fence for a C4 diagram when one of these words stands
@@ -344,34 +370,47 @@ const readAsC4 = /C4(?:Context|Container|Component|Dynamic|Deployment)/
 // The same reading of `<<fork>>` in a state diagram as Mermaid.
 const annotation = /<<\s*\w+\s*>>/g
 
-// The comment lines that Mermaid takes out before it reads a diagram
-// (cleanupComments in mermaid.core.mjs), so no comment hides a construct.
-const commentLine = /^\s*%%(?!\{)[^\n]+\n?/gm
+// The text without the comment lines that Mermaid takes out before it reads a
+// diagram (cleanupComments in mermaid.core.mjs), so no comment hides a
+// construct.
+function withoutComments(text: string) {
+  return text
+    .split('\n')
+    .filter((line) => !/^\s*%%(?!\{)./.test(line))
+    .join('\n')
+}
 
 // The text of one plain message. Its line holds nothing that ends a message
 // or a block, so Mermaid reads the rest of the line as text.
 const messageText = /^([\p{L}\p{N}_ \t]+-{1,2}(?:>>|>|x|\))[+-]?[\p{L}\p{N}_ \t]+):[^#;:{}\n]*$/gmu
 
 function drawable(source: string) {
+  if (!measure(source)) return false
   const text = lineFeeds(source)
-  if (ambiguousBlank.test(text)) return false
-  const read = text.replace(commentLine, '')
-  // Mermaid finds the kind without the comments at the end of a line too
-  // (detectType). It reads no front matter and no directive here, because a
-  // fence with either is refused.
-  const named = read.trimStart().replace(/\s*%%.*\n/g, '\n')
-  const kind = drawnKinds.find(({ header }) => header.test(named))
-  if (!kind || readAsC4.test(named)) return false
-  if (linkCount(text) > kind.links || wordCount(text) > kind.words) return false
-  return [text, read].every(readsSafe)
+  return !ambiguousBlank.test(text) && [text, withoutComments(text)].every(readsSafe)
+}
+
+// A name after one of these words ends at the line, or at the word `as`.
+// Mermaid's pattern for it (ID in its sequence grammar) tries each way to cut
+// the name when it meets one of these marks first, or a hyphen at the end. So
+// 26 letters and a comma hold the browser without end. No such name is valid.
+function holdsTheLexer(text: string) {
+  return text.split(/[\n;#]/).some((line) =>
+    line
+      .split(/participant|actor|activate|destroy/i)
+      .slice(1)
+      .some((rest) => /[<=>:,@]|-$/.test(rest.split(/\sas\s/i)[0])),
+  )
 }
 
 function readsSafe(source: string) {
   const text = source.replace(annotation, ' ')
   if (refusedSyntax.some((pattern) => pattern.test(text))) return false
+  if (!/sequenceDiagram/i.test(text)) return true
   // Actor properties and details name icons, and details read the page. The
   // two words are refused wherever they stand, except in a message's text.
-  return !(/sequenceDiagram/i.test(text) && /properties|details/i.test(text.replace(messageText, '$1')))
+  const statements = text.replace(messageText, '$1')
+  return !/properties|details/i.test(statements) && !holdsTheLexer(statements)
 }
 
 const xlink = 'http://www.w3.org/1999/xlink'
@@ -452,31 +491,24 @@ function cleanDrawing(svg: string) {
 // The drawings of the one thread that the page shows. They start one at a
 // time, in the order of the posts, and the browser handles input between two
 // of them. A fence over the page's limit shows as source. A fence that leaves
-// the page gives its share back, and its drawing never starts.
-const pageLimit = { drawings: 20, links: 200, words: 1000 }
-const held = { drawings: 0, links: 0, words: 0 }
+// the page gives its share back, and its block refuses its turn when it comes.
+const pageLimit = { drawings: 20, characters: 12_000, parts: 400, links: 200 }
+const amounts = ['drawings', 'characters', 'parts', 'links'] as const
+const held = { drawings: 0, characters: 0, parts: 0, links: 0 }
 let lastDrawing: Promise<unknown> = Promise.resolve()
 
 function queueDrawing<T>(source: string, draw: () => Promise<T>) {
-  const share = { drawings: 1, links: linkCount(source), words: wordCount(source) }
-  const parts = ['drawings', 'links', 'words'] as const
-  if (parts.some((part) => held[part] + share[part] > pageLimit[part])) {
+  const share = measure(source)
+  if (!share || amounts.some((amount) => held[amount] + share[amount] > pageLimit[amount])) {
     return { drawing: Promise.reject<T>(new Error('This page holds enough drawings')), leave: () => {} }
   }
-  for (const part of parts) held[part] += share[part]
-  let here = true
-  const drawing = lastDrawing
-    .then(() => new Promise((resolve) => setTimeout(resolve)))
-    .then(() => {
-      if (!here) throw new Error('The post left the page')
-      return draw()
-    })
+  for (const amount of amounts) held[amount] += share[amount]
+  const drawing = lastDrawing.then(() => new Promise((resolve) => setTimeout(resolve))).then(draw)
   lastDrawing = drawing.catch(() => {})
   return {
     drawing,
     leave: () => {
-      here = false
-      for (const part of parts) held[part] -= share[part]
+      for (const amount of amounts) held[amount] -= share[amount]
     },
   }
 }
@@ -498,39 +530,21 @@ const components: Components = {
 
 // The parser compares each mark that can open or close emphasis, a link, a
 // quote, a list item, or a table cell with the marks before it, and it fills
-// every row of a table up to the width of its header. So a post of 32 KiB can
+// every row of a table up to the width of the table. So a post of 32 KiB can
 // hold a browser for many seconds. The weight of a post bounds that work
-// before the parser starts: each line counts one, each mark in it counts one,
-// and it counts the cell borders of the widest line of its block so far. A
-// line of a fenced block counts one only, because the parser reads no mark
-// and no cell in it.
+// before the parser starts: each line counts one, and each mark in it counts
+// one. A table has a row of hyphens under its header, and it ends at the next
+// blank line, so each line from such a row to a blank line also counts the
+// cells of that row.
 const heaviestPost = 3000
 
 function tooHeavy(body: string) {
   let weight = 0
-  let widest = 0
-  let fence = ''
-  // Only a fence that starts at the first column outside every other block is
-  // certain. After a line where the parser could see a fence or an HTML block
-  // in another way, every later line pays the full price.
-  let certain = true
-  for (const line of body.replace(/^\uFEFF/, '').split(/\r\n?|\n/)) {
-    weight += 1
-    if (fence) {
-      const end = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)?.[1]
-      if (end && end[0] === fence[0] && end.length >= fence.length) fence = ''
-    } else {
-      const start = certain ? /^(?:(`{3,})[^`]*|(~{3,}).*)$/.exec(line) : null
-      if (start) {
-        fence = start[1] ?? start[2]
-        widest = 0
-      } else {
-        if (/`{3}|~{3}|^[\s>*+\-\d.)]*</.test(line)) certain = false
-        // A line of spaces and tabs ends a table.
-        widest = /[^ \t]/.test(line) ? Math.max(widest, line.split('|').length - 1) : 0
-        weight += (line.match(/[*_~[\]>|+.)-]/g)?.length ?? 0) + widest
-      }
-    }
+  let cells = 0
+  for (const line of body.split(/\r\n?|\n/)) {
+    if (!/[^ \t]/.test(line)) cells = 0
+    else if (/^[ \t>|:-]+$/.test(line) && line.includes('-')) cells = Math.max(cells, line.split('|').length)
+    weight += 1 + (line.match(/[*_~[\]>|+.)-]/g)?.length ?? 0) + cells
     if (weight > heaviestPost) return true
   }
   return false
