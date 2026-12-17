@@ -225,8 +225,6 @@ func ResolveReviewRoundSeats(in ReviewRoundSeatInputs) ReviewRoundSeatResolution
 	// round-building command refuses it (AC-2.3, AC-2.6).
 	case in.ImplementationWorkOrderID != "" && in.DeclaredSeatCount != nil && !in.DeclarationConsumed:
 		result.SeatCount, result.Source = *in.DeclaredSeatCount, ReviewSeatSourceDeclared
-	case in.PreviousRound > 0 && in.PreviousSeatCount >= floor:
-		result.SeatCount, result.Source = in.PreviousSeatCount, ReviewSeatSourceCarried
 	// The tier names the source only when it raises the floor above the
 	// minimum and the planned count; a tie keeps the planned or minimum
 	// source (req-risk-based-review AC-7.1).

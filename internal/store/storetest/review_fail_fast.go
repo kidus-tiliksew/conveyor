@@ -536,8 +536,8 @@ func runFailFastNextRound(t *testing.T, x Fixture) {
 	task, orders := ffRound(t, x, 4, true)
 	ffVerdict(t, x, orders[0], "changes_requested")
 	next := resolveSeats(t, x, task.ID, 2)
-	if next.SeatCount != 4 || next.Source != store.ReviewSeatSourceCarried {
-		t.Fatalf("next round after fail-fast=%+v, want 4 carried seats", next)
+	if next.SeatCount != 4 || next.Source != store.ReviewSeatSourceMinimum {
+		t.Fatalf("next round after fail-fast=%+v, want 4 minimum seats", next)
 	}
 	// The pinned policy settles the next round too: an earlier round's
 	// settlement must not make the new round's verdicts look late.

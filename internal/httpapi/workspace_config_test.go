@@ -517,7 +517,7 @@ func TestWorkspaceConfigReviewScopesRoundTripAndRefusal(t *testing.T) {
 		}
 	}
 	// A document without the members saves with the defaults.
-	if result := put(document, 1); result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"later_round_review":"full"`) || !strings.Contains(result.Body.String(), `"refresh_review":"delta"`) {
+	if result := put(document, 1); result.Code != http.StatusOK || !strings.Contains(result.Body.String(), `"later_round_review":"delta"`) || !strings.Contains(result.Body.String(), `"refresh_review":"delta"`) {
 		t.Fatalf("default save status=%d body=%s", result.Code, result.Body)
 	}
 	saved := document

@@ -11,6 +11,7 @@ import {
 import { CompanionsCard, useCompanionsController } from '../components/companions/companions-card'
 import { CompanionActDialogs } from '../components/companions/connection-actions'
 import { CompanionSecretDialog } from '../components/companions/secret-dialog'
+import { EnvironmentsPanel } from '../components/environment/environments-panel'
 import { Badge } from '../components/ui/badge'
 import { Button } from '../components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card'
@@ -18,7 +19,6 @@ import { Input, Select } from '../components/ui/input'
 import { PageHeader } from '../components/ui/page-header'
 import { Switch } from '../components/ui/switch'
 import { Tabs, tabPanelProps } from '../components/ui/tabs'
-import { EnvironmentsPanel } from '../components/environment/environments-panel'
 import { Field } from '../components/workspace/field'
 import { MembersSection } from '../components/workspace/members-section'
 import { VerificationKits } from '../components/workspace/verification-kits'
@@ -81,8 +81,9 @@ const TAB_SLICES: Record<Exclude<TabId, 'members' | 'environments'>, (document: 
       document.max_bounces,
       document.stage_timeouts,
       document.review,
-      document.later_round_review ?? 'full',
+      document.later_round_review ?? 'delta',
       document.refresh_review ?? 'delta',
+      document.advisory_polish_skip_review ?? false,
       execution,
       document.risk_policy ?? null,
     ]
@@ -1000,7 +1001,7 @@ function PolicyTab({
   const updateStageTimeout = (stage: 'spec' | 'implement' | 'review', value: string) =>
     update({ stage_timeouts: { ...draft.stage_timeouts, [stage]: value } })
   const seatCount = draft.review.seats.length
-  const laterRoundReview: LaterRoundReview = draft.later_round_review ?? 'full'
+  const laterRoundReview: LaterRoundReview = draft.later_round_review ?? 'delta'
   const refreshReview: WorkspaceRefreshReview = draft.refresh_review ?? 'delta'
   return (
     <div className="space-y-4">
@@ -1076,6 +1077,20 @@ function PolicyTab({
                 <p className="text-xs text-faint">
                   Refuse a review seat claim that repeats the name another seat of the round reports. Names are
                   self-reported and never verified. New tasks only.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-3">
+              <Switch
+                aria-label="Skip refresh review on polish"
+                checked={draft.advisory_polish_skip_review ?? false}
+                onChange={(checked) => update({ advisory_polish_skip_review: checked })}
+              />
+              <div>
+                <p className="text-sm font-medium">Skip refresh review on polish</p>
+                <p className="text-xs text-faint">
+                  Allow an approved task's polish push to skip a refresh review when the workspace policy permits it.
+                  New tasks only.
                 </p>
               </div>
             </div>
@@ -1225,8 +1240,9 @@ const laterRoundReviewOptions: Array<{ value: LaterRoundReview; label: string }>
 ]
 
 const laterRoundReviewHints: Record<LaterRoundReview, string> = {
-  full: 'A review round after a bounce reviews the whole change. New tasks only.',
-  delta: 'A review round after a bounce reviews only the changes since the last complete round. New tasks only.',
+  full: 'Post-bounce: a review round after changes are requested reviews the whole change. New tasks only.',
+  delta:
+    'Post-bounce: a review round after changes are requested reviews only the changes since the last complete round. New tasks only.',
 }
 
 const refreshReviewOptions: Array<{ value: WorkspaceRefreshReview; label: string }> = [
@@ -1236,8 +1252,8 @@ const refreshReviewOptions: Array<{ value: WorkspaceRefreshReview; label: string
 
 const refreshReviewHints: Record<WorkspaceRefreshReview, string> = {
   delta:
-    'When the branch changes after approval, the refresh review covers only the changes since the approved commit. New tasks only.',
-  full: 'When the branch changes after approval, the refresh review covers the whole change. New tasks only.',
+    'Post-approval head move: when the branch changes after approval, the refresh review covers only the changes since the approved commit. New tasks only.',
+  full: 'Post-approval head move: when the branch changes after approval, the refresh review covers the whole change. New tasks only.',
 }
 
 // One review scope setting: a select, the sentence that says what the chosen

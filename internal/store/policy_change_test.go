@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
@@ -79,7 +80,7 @@ func TestPolicyHandoffVerificationBinding(t *testing.T) {
 			source   string
 			conflict bool
 		}{
-			{"Carried", []core.WorkOrder{verify, previous, implement}, PolicyHandoffSeatInputs{Records: []ReviewRoundSeats{record}}, 3, ReviewSeatSourceCarried, false},
+			{"UnstickToMinimum", []core.WorkOrder{verify, previous, implement}, PolicyHandoffSeatInputs{Records: []ReviewRoundSeats{record}}, 2, ReviewSeatSourceMinimum, false},
 			{"PlannedAbovePrevious", []core.WorkOrder{verify, previous, implement}, PolicyHandoffSeatInputs{Records: []ReviewRoundSeats{record}, PlannedSeatCount: &four}, 4, ReviewSeatSourcePlanned, false},
 			{"Minimum", []core.WorkOrder{verify}, PolicyHandoffSeatInputs{}, 2, ReviewSeatSourceMinimum, false},
 			{"DeclaredBelowFloor", []core.WorkOrder{verify, {ID: "impl-2", TaskID: task.ID, Stage: core.StageImplement, State: core.WorkOrderSubmitted, DeclaredReviewSeats: &one}}, PolicyHandoffSeatInputs{}, 0, "", true},
@@ -112,4 +113,89 @@ func TestPolicyHandoffVerificationBinding(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestTaskPolicyOverridesValidationAndPlan(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+	strPtr := func(v string) *string { return &v }
+
+	for _, tc := range []struct {
+		name   string
+		policy TaskPolicyChange
+		fail   string
+		only   bool
+		noMove bool
+	}{
+		{name: "max_bounces valid", policy: TaskPolicyChange{MaxBounces: intPtr(5)}, only: true, noMove: true},
+		{name: "max_bounces zero", policy: TaskPolicyChange{MaxBounces: intPtr(0)}, fail: "max_bounces must be at least 1"},
+		{name: "refresh_review delta", policy: TaskPolicyChange{RefreshReview: strPtr("delta")}, only: true, noMove: true},
+		{name: "refresh_review full", policy: TaskPolicyChange{RefreshReview: strPtr("full")}, only: true, noMove: true},
+		{name: "refresh_review invalid", policy: TaskPolicyChange{RefreshReview: strPtr("none")}, fail: "refresh_review must be delta or full"},
+		{name: "review_min_seats valid", policy: TaskPolicyChange{ReviewMinSeats: intPtr(3)}, only: true, noMove: true},
+		{name: "review_min_seats zero", policy: TaskPolicyChange{ReviewMinSeats: intPtr(0)}, fail: "review_min_seats must be at least 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.policy.Validate()
+			if tc.fail != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.fail) {
+					t.Fatalf("Validate()=%v, want %q", err, tc.fail)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.policy.OnlyLaterRoundReview() != tc.only || tc.policy.MovesNoStage() != tc.noMove {
+				t.Fatalf("OnlyLaterRoundReview=%t MovesNoStage=%t", tc.policy.OnlyLaterRoundReview(), tc.policy.MovesNoStage())
+			}
+		})
+	}
+
+	task := core.Task{
+		ID:            "policy-override",
+		Workspace:     "demo",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 3, RefreshReview: config.RefreshReviewDelta, LaterRoundReview: config.LaterRoundReviewDelta, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)}},
+	}
+	planned, err := PlanTaskPolicyChange(task, nil, SetupChangeRequest{
+		TaskID:    task.ID,
+		RequestID: "req-1",
+		Reason:    "raise limits",
+		Policy: &TaskPolicyChange{
+			MaxBounces:     intPtr(5),
+			RefreshReview:  strPtr(config.RefreshReviewFull),
+			ReviewMinSeats: intPtr(3),
+		},
+	}, PolicyHandoffSeatInputs{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if planned.Setup.MaxBounces != 5 || planned.Setup.RefreshReview != config.RefreshReviewFull || len(planned.Setup.Review.Seats) != 3 || planned.Setup.LaterRoundReview != config.LaterRoundReviewDelta {
+		t.Fatalf("planned.Setup=%+v", planned.Setup)
+	}
+	if planned.ReviewTransition != "policy_only" || len(planned.NewWorkOrders) != 0 {
+		t.Fatalf("planned=%+v", planned)
+	}
+
+	unfrozen := core.Task{
+		ID:        "unfrozen-task",
+		Workspace: "demo",
+		State:     core.TaskRunning,
+		NextStage: core.StageReview,
+	}
+	for name, policy := range map[string]*TaskPolicyChange{
+		"max_bounces":      {MaxBounces: intPtr(5)},
+		"refresh_review":   {RefreshReview: strPtr(config.RefreshReviewFull)},
+		"review_min_seats": {ReviewMinSeats: intPtr(2)},
+	} {
+		if _, err := PlanTaskPolicyChange(unfrozen, nil, SetupChangeRequest{
+			TaskID:    unfrozen.ID,
+			RequestID: "req-unfrozen-" + name,
+			Reason:    "refuse unfrozen override",
+			Policy:    policy,
+		}, PolicyHandoffSeatInputs{}); !errors.Is(err, ErrSetupChangeConflict) {
+			t.Fatalf("%s on unfrozen task err=%v, want ErrSetupChangeConflict", name, err)
+		}
+	}
 }

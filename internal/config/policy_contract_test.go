@@ -299,3 +299,63 @@ func TestLegacyDefaultSetupKeepsTopLevelDistinctModels(t *testing.T) {
 		t.Fatalf("a file without the key keeps the earlier projection: %v", root["review"])
 	}
 }
+
+func TestAdvisoryPolishSkipReviewFreezesAndRoundTrips(t *testing.T) {
+	if (&Config{}).FreezePolicy().AdvisoryPolishSkipReview {
+		t.Fatal("advisory_polish_skip_review must default off")
+	}
+	for _, value := range []bool{true, false} {
+		base := validConfig()
+		normalized, err := normalizeDeployment(base, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc := normalized.PolicyDocument()
+		doc.AdvisoryPolishSkipReview = value
+		raw, err := yaml.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := ParseWorkspaceDocument(raw, base, "polish-skip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if parsed.AdvisoryPolishSkipReview != value {
+			t.Fatalf("parsed AdvisoryPolishSkipReview=%t, want %t", parsed.AdvisoryPolishSkipReview, value)
+		}
+		frozen := parsed.FreezePolicy()
+		if frozen.AdvisoryPolishSkipReview != value {
+			t.Fatalf("frozen AdvisoryPolishSkipReview=%t, want %t", frozen.AdvisoryPolishSkipReview, value)
+		}
+		defaults, ok := parsed.DefaultPolicy()
+		if !ok || defaults.AdvisoryPolishSkipReview != value {
+			t.Fatalf("DefaultPolicy AdvisoryPolishSkipReview=%t ok=%t, want %t", defaults.AdvisoryPolishSkipReview, ok, value)
+		}
+		encoded, err := json.Marshal(frozen)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value && !strings.Contains(string(encoded), `"advisory_polish_skip_review":true`) {
+			t.Fatalf("encoded=%s", encoded)
+		}
+		var restored PolicyContract
+		if err := json.Unmarshal(encoded, &restored); err != nil {
+			t.Fatal(err)
+		}
+		if restored.AdvisoryPolishSkipReview != value {
+			t.Fatalf("restored AdvisoryPolishSkipReview=%t, want %t", restored.AdvisoryPolishSkipReview, value)
+		}
+		parsed.AdvisoryPolishSkipReview = !value
+		projected := parsed.WithPolicy(restored)
+		if projected.AdvisoryPolishSkipReview != value {
+			t.Fatalf("WithPolicy AdvisoryPolishSkipReview=%t, want %t", projected.AdvisoryPolishSkipReview, value)
+		}
+	}
+	var legacy PolicyContract
+	if err := json.Unmarshal([]byte(`{"name":"legacy","max_bounces":3,"advisory_polish_skip_review":true}`), &legacy); err != nil {
+		t.Fatal(err)
+	}
+	if !legacy.AdvisoryPolishSkipReview {
+		t.Fatal("legacySetupContract dropped advisory_polish_skip_review")
+	}
+}

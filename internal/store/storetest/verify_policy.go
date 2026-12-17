@@ -265,6 +265,7 @@ func runVerifyAdmission(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	claimed.State = core.WorkOrderCancelled
 	requireOK(t, UpdateWorkOrder(ctx, st, claimed, core.WorkOrderCmdCancel))
+	t.Run("FrozenPolicyOverrides", func(t *testing.T) { runFrozenPolicyOverrides(t, x) })
 }
 
 func runVerifyPolicyStranded(t *testing.T, x Fixture) {
@@ -420,4 +421,56 @@ func requireDependencyOutcome(t *testing.T, x Fixture, collector *store.Occurren
 		}
 	}
 	t.Fatal("the dependent has no stored marker")
+}
+
+func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	task := core.Task{
+		ID:            core.NewTaskID(),
+		Workspace:     x.Workspace,
+		Repo:          "conveyor",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 3, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
+		CreatedAt:     time.Now().UTC(),
+	}
+	requireOK(t, st.CreateTask(ctx, task))
+
+	maxBounces := 6
+	refresh := string(config.RefreshReviewFull)
+	minSeats := 3
+	reqID := core.NewTaskID()
+	req := store.SetupChangeRequest{
+		TaskID:    task.ID,
+		RequestID: reqID,
+		Reason:    "conformance override",
+		Policy: &store.TaskPolicyChange{
+			MaxBounces:     &maxBounces,
+			RefreshReview:  &refresh,
+			ReviewMinSeats: &minSeats,
+		},
+	}
+	apply := func(r store.SetupChangeRequest) (store.SetupChangeResult, error) {
+		return taskops.ExecuteSetupChange(ctx, st, task.ID, func(l taskops.TaskLease) (store.SetupChangeResult, error) {
+			return st.ChangeTaskPolicyCommand(ctx, l, r)
+		})
+	}
+	_, err := apply(req)
+	requireOK(t, err)
+	stored, err := st.GetTask(ctx, task.ID)
+	requireOK(t, err)
+	if stored.SetupContract.MaxBounces != 6 || stored.SetupContract.RefreshReview != config.RefreshReviewFull || len(stored.SetupContract.Review.Seats) != 3 {
+		t.Fatalf("stored.SetupContract = %+v, want max_bounces=6 refresh_review=full seats=3", stored.SetupContract)
+	}
+	replayed, err := apply(req)
+	requireOK(t, err)
+	if replayed.Task.SetupContract.MaxBounces != 6 || replayed.Task.SetupContract.RefreshReview != config.RefreshReviewFull || len(replayed.Task.SetupContract.Review.Seats) != 3 {
+		t.Fatalf("replayed.Task.SetupContract = %+v, want max_bounces=6 refresh_review=full seats=3", replayed.Task.SetupContract)
+	}
+	conflictBounces := 7
+	conflict := req
+	conflict.Policy = &store.TaskPolicyChange{MaxBounces: &conflictBounces}
+	if _, err := apply(conflict); err == nil {
+		t.Fatal("conflicting policy override replay succeeded, want error")
+	}
 }

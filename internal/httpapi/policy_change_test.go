@@ -146,8 +146,8 @@ func TestTaskPolicyLaterRoundReviewHTTP(t *testing.T) {
 		{"later-task", `{"later_round_review":true,"reason":"x","request_id":"later-4"}`, "user-token", http.StatusBadRequest},
 		{"later-task", `{"later_round_review":"full","reason":" ","request_id":"later-5"}`, "user-token", http.StatusBadRequest},
 		{"later-task", `{"later_round_review":"full","reason":"x"}`, "user-token", http.StatusBadRequest},
-		{"later-task", `{"later_round_review":"full","refresh_review":"full","reason":"x","request_id":"later-6"}`, "user-token", http.StatusBadRequest},
-		{"later-task", `{"refresh_review":"full","reason":"x","request_id":"later-7"}`, "user-token", http.StatusBadRequest},
+		{"later-task", `{"later_round_review":"delta","refresh_review":"full","reason":"x","request_id":"later-6"}`, "user-token", http.StatusOK},
+		{"later-task", `{"unknown_policy_field":true,"reason":"x","request_id":"later-7"}`, "user-token", http.StatusBadRequest},
 		{"later-task", `{"later_round_review":"full","reason":"x","request_id":"later-8"} {}`, "user-token", http.StatusBadRequest},
 		{"later-task", `{"later_round_review":"full","plan_state":"needed","reason":"x","request_id":"later-9"}`, "user-token", http.StatusBadRequest},
 		{"later-task", `{"later_round_review":"full","review_distinct_models":true,"reason":"x","request_id":"later-10"}`, "user-token", http.StatusConflict},
@@ -174,5 +174,61 @@ func TestTaskPolicyLaterRoundReviewHTTP(t *testing.T) {
 	}
 	if claimed.State != core.WorkOrderClaimed || claimed.SessionID != "session" {
 		t.Fatalf("claimed order after the change: state=%s session=%s", claimed.State, claimed.SessionID)
+	}
+}
+
+func TestTaskPolicyOverridesHTTP(t *testing.T) {
+	_, st, handler := policyHTTPFixture(t)
+	ctx := store.WithActor(t.Context(), store.SystemActor())
+	ctx = store.WithWorkspace(ctx, "demo")
+	if err := st.CreateTask(ctx, core.Task{
+		ID:            "override-task",
+		Workspace:     "demo",
+		Repo:          "conveyor",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 3, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 1)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/tasks/override-task/policy", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer user-token")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := post(`{"max_bounces":0,"reason":"bad","request_id":"r0"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("max_bounces=0: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(`{"review_min_seats":0,"reason":"bad","request_id":"r0b"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("review_min_seats=0: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(`{"refresh_review":"none","reason":"bad","request_id":"r0c"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("refresh_review=none: %d %s", rec.Code, rec.Body)
+	}
+
+	body := `{"max_bounces":6,"refresh_review":"full","review_min_seats":3,"reason":"needs deeper review","request_id":"r1"}`
+	if rec := post(body); rec.Code != http.StatusOK {
+		t.Fatalf("valid override: %d %s", rec.Code, rec.Body)
+	}
+	// Idempotent replay with same request_id
+	if rec := post(body); rec.Code != http.StatusOK {
+		t.Fatalf("replay override: %d %s", rec.Code, rec.Body)
+	}
+	// Conflicting replay with same request_id
+	if rec := post(`{"max_bounces":7,"reason":"different","request_id":"r1"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("conflict override: %d %s", rec.Code, rec.Body)
+	}
+
+	stored, err := st.GetTask(ctx, "override-task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.SetupContract.MaxBounces != 6 || stored.SetupContract.RefreshReview != config.RefreshReviewFull || len(stored.SetupContract.Review.Seats) != 3 {
+		t.Fatalf("stored.SetupContract=%+v", stored.SetupContract)
 	}
 }

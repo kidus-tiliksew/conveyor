@@ -97,6 +97,18 @@ func normalizeSetupChangeRequest(request SetupChangeRequest) SetupChangeRequest 
 			scope := *policy.LaterRoundReview
 			policy.LaterRoundReview = &scope
 		}
+		if policy.MaxBounces != nil {
+			bounces := *policy.MaxBounces
+			policy.MaxBounces = &bounces
+		}
+		if policy.RefreshReview != nil {
+			scope := *policy.RefreshReview
+			policy.RefreshReview = &scope
+		}
+		if policy.ReviewMinSeats != nil {
+			seats := *policy.ReviewMinSeats
+			policy.ReviewMinSeats = &seats
+		}
 		if policy.PlanState != nil {
 			state := core.PlanState(strings.TrimSpace(string(*policy.PlanState)))
 			policy.PlanState = &state

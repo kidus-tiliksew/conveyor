@@ -5,6 +5,7 @@ import { useWorkspaceSelection } from '../components/app-shell'
 import { useCanonicalBlueprintRedirect } from '../components/blueprint/use-blueprint-route'
 import { LineageExplorer } from '../components/lineage/lineage-explorer'
 import { AttachmentsCard } from '../components/task/attachments-card'
+import { FrozenPolicyCard } from '../components/task/frozen-policy-card'
 import { NextActionCard } from '../components/task/next-action-card'
 import { isReviewable } from '../components/task/review-panel'
 import { SectionHeading } from '../components/task/section-heading'
@@ -190,6 +191,7 @@ function FullBody({
           </section>
           <section aria-label="Task inspector" className="min-w-0 space-y-5">
             <TaskContextCard taskId={item.task.id} taskState={item.task.state} context={item.task.context} compact />
+            <FrozenPolicyCard item={item} />
             <TaskAgentPrompt item={item} />
             <AttachmentsCard attachments={item.attachments ?? []} />
             {/* While a gate is open the evidence belongs with the decision, and

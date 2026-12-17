@@ -1503,7 +1503,7 @@ func TestRetryReviewRoundVerifiesPRHeadAndSnapshotsCurrentPanel(t *testing.T) {
 	// two non-superseded seats at the workspace minimum of two, so the retry
 	// carries two seats and records them (feature-review-seat-minimum RS-2).
 	records, err := st.ListReviewRoundSeats(ctx, task.ID)
-	if err != nil || len(records) != 1 || records[0].ReviewRound != 2 || records[0].SeatCount != 2 || records[0].SeatCountSource != store.ReviewSeatSourceCarried || records[0].MinimumSeatCount != 2 {
+	if err != nil || len(records) != 1 || records[0].ReviewRound != 2 || records[0].SeatCount != 2 || records[0].SeatCountSource != store.ReviewSeatSourceMinimum || records[0].MinimumSeatCount != 2 {
 		t.Fatalf("retry records=%+v err=%v", records, err)
 	}
 	duplicate, err := service.RetryReviewRound(ctx, task.ID, "retry-head", "reviewer timed out")

@@ -26,6 +26,9 @@ type TaskPolicyChange struct {
 	// It is read only at the task's next implementation submission
 	// (feature-delta-review-rounds DR-6; req-review-gates-evidence AC-12.8).
 	LaterRoundReview *string `json:"later_round_review,omitempty"`
+	MaxBounces       *int    `json:"max_bounces,omitempty"`
+	RefreshReview    *string `json:"refresh_review,omitempty"`
+	ReviewMinSeats   *int    `json:"review_min_seats,omitempty"`
 }
 
 // OnlyDistinctModels reports a change holding review_distinct_models and no
@@ -34,14 +37,16 @@ func (p TaskPolicyChange) OnlyDistinctModels() bool {
 	return p.ReviewDistinctModels != nil && p.VerifyStage == nil && len(p.StageTimeouts) == 0
 }
 
-// OnlyLaterRoundReview reports a change holding later_round_review and no
-// other policy field. Such a change is refused only for a terminal task and
-// for a reused request ID with different input; the claimed-order,
-// in-flight-verdict, approved-task, and gate refusals of
-// component-task-lifecycle invariant 45 do not apply to it
+// OnlyLaterRoundReview reports a change holding only non-stage-moving policy
+// fields that do not require claimed-order or in-flight-verdict exclusion
+// (later_round_review, max_bounces, refresh_review, review_min_seats). Such a
+// change is refused only for a terminal task and for a reused request ID with
+// different input; the claimed-order, in-flight-verdict, approved-task, and
+// gate refusals of component-task-lifecycle invariant 45 do not apply to it
 // (feature-delta-review-rounds DR-6; req-review-gates-evidence AC-12.8).
 func (p TaskPolicyChange) OnlyLaterRoundReview() bool {
-	return p.LaterRoundReview != nil && p.PlanState == nil && p.VerifyStage == nil && p.StageTimeouts == nil && p.ReviewDistinctModels == nil
+	return (p.LaterRoundReview != nil || p.MaxBounces != nil || p.RefreshReview != nil || p.ReviewMinSeats != nil) &&
+		p.PlanState == nil && p.VerifyStage == nil && len(p.StageTimeouts) == 0 && p.ReviewDistinctModels == nil
 }
 
 // MovesNoStage reports a change whose fields can move no stage, so it has
@@ -55,16 +60,25 @@ func (p TaskPolicyChange) Validate() error {
 		if *p.PlanState != core.PlanNeeded && *p.PlanState != core.PlanNotRequired {
 			return fmt.Errorf("plan_state must be %s or %s", core.PlanNeeded, core.PlanNotRequired)
 		}
-		if p.VerifyStage != nil || p.StageTimeouts != nil || p.ReviewDistinctModels != nil || p.LaterRoundReview != nil {
+		if p.VerifyStage != nil || p.StageTimeouts != nil || p.ReviewDistinctModels != nil || p.LaterRoundReview != nil || p.MaxBounces != nil || p.RefreshReview != nil || p.ReviewMinSeats != nil {
 			return fmt.Errorf("plan_state must be the only policy field in its change")
 		}
 		return nil
 	}
-	if p.VerifyStage == nil && len(p.StageTimeouts) == 0 && p.ReviewDistinctModels == nil && p.LaterRoundReview == nil {
-		return fmt.Errorf("plan_state, verify_stage, stage_timeouts.verify, review_distinct_models, or later_round_review is required")
+	if p.VerifyStage == nil && len(p.StageTimeouts) == 0 && p.ReviewDistinctModels == nil && p.LaterRoundReview == nil && p.MaxBounces == nil && p.RefreshReview == nil && p.ReviewMinSeats == nil {
+		return fmt.Errorf("plan_state, verify_stage, stage_timeouts.verify, review_distinct_models, later_round_review, max_bounces, refresh_review, or review_min_seats is required")
 	}
 	if p.LaterRoundReview != nil && !config.ValidLaterRoundReview(*p.LaterRoundReview) {
 		return fmt.Errorf("later_round_review must be full or delta")
+	}
+	if p.MaxBounces != nil && *p.MaxBounces < 1 {
+		return fmt.Errorf("max_bounces must be at least 1")
+	}
+	if p.RefreshReview != nil && !config.ValidWorkspaceRefreshReview(*p.RefreshReview) {
+		return fmt.Errorf("refresh_review must be delta or full")
+	}
+	if p.ReviewMinSeats != nil && *p.ReviewMinSeats < 1 {
+		return fmt.Errorf("review_min_seats must be at least 1")
 	}
 	for stage, value := range p.StageTimeouts {
 		if stage != "verify" {
@@ -103,9 +117,23 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 	if r.Policy.PlanState != nil {
 		return planTaskPlanStateChange(task, orders, r)
 	}
+	if !task.SetupContract.HasFrozenPolicy() && (r.Policy.MaxBounces != nil || r.Policy.RefreshReview != nil || r.Policy.ReviewMinSeats != nil) {
+		return r, fmt.Errorf("%w: cannot override max_bounces, refresh_review, or review_min_seats on a task without a frozen policy", ErrSetupChangeConflict)
+	}
 	if r.Policy.OnlyLaterRoundReview() {
 		r.Setup = task.SetupContract
-		r.Setup.LaterRoundReview = *r.Policy.LaterRoundReview
+		if r.Policy.LaterRoundReview != nil {
+			r.Setup.LaterRoundReview = *r.Policy.LaterRoundReview
+		}
+		if r.Policy.MaxBounces != nil {
+			r.Setup.MaxBounces = *r.Policy.MaxBounces
+		}
+		if r.Policy.RefreshReview != nil {
+			r.Setup.RefreshReview = *r.Policy.RefreshReview
+		}
+		if r.Policy.ReviewMinSeats != nil {
+			r.Setup.Review.Seats = make([]config.ReviewSeat, *r.Policy.ReviewMinSeats)
+		}
 		r.ReviewTransition = "policy_only"
 		r.NextStage = task.NextStage
 		r.WorkOrderUpdates, r.NewJobs, r.NewWorkOrders, r.SupersedeWorkOrderIDs = nil, nil, nil, nil
@@ -128,6 +156,15 @@ func PlanTaskPolicyChange(task core.Task, orders []core.WorkOrder, r SetupChange
 	}
 	if r.Policy.LaterRoundReview != nil {
 		r.Setup.LaterRoundReview = *r.Policy.LaterRoundReview
+	}
+	if r.Policy.MaxBounces != nil {
+		r.Setup.MaxBounces = *r.Policy.MaxBounces
+	}
+	if r.Policy.RefreshReview != nil {
+		r.Setup.RefreshReview = *r.Policy.RefreshReview
+	}
+	if r.Policy.ReviewMinSeats != nil {
+		r.Setup.Review.Seats = make([]config.ReviewSeat, *r.Policy.ReviewMinSeats)
 	}
 	onlyDistinctModels := r.Policy.OnlyDistinctModels()
 	if r.Setup.StageTimeouts.Verify == "" && !onlyDistinctModels {
