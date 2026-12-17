@@ -292,6 +292,7 @@ func choiceCommand(taskID string, action nextActionView, choice nextActionChoice
 		if action.CurrentOrder != nil && action.CurrentOrder.ID != "" {
 			return "conveyor order redispatch " + action.CurrentOrder.ID, true
 		}
+		return "conveyor task redispatch " + taskID, true
 	}
 	return "", false
 }

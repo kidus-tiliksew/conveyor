@@ -653,6 +653,7 @@ func (s *Server) Handler() http.Handler {
 			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Delete("/environments/{id}/keys/{key_id}", s.revokeEnvironmentKey)
 			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/monitor/observations", s.observeMonitorSignal)
 			r.With(s.requireMutationCapability(core.CapabilityManageWorkspace)).Post("/monitor/drift/{id}/resolve", s.resolveMonitorDrift)
+			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/recover", s.recoverTask)
 			r.With(s.requireMutationCapability(core.CapabilityRecoverWork)).Post("/tasks/{id}/redispatch", s.redispatchTask)
 			r.With(s.requireMutationCapability(core.CapabilityOperateGates)).Put("/tasks/{id}/hold", s.retiredTaskHold)
 			r.With(s.requireMutationCapability(core.CapabilitySetAssignee)).Put("/tasks/{id}/assignee", s.setTaskAssignee)
@@ -721,7 +722,10 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) redispatchTask(w http.ResponseWriter, r *http.Request) {
 	r, releaseRouting := s.holdRouting(r)
 	defer releaseRouting()
-	id := chi.URLParam(r, "id")
+	s.performTaskRedispatch(w, r, chi.URLParam(r, "id"))
+}
+
+func (s *Server) performTaskRedispatch(w http.ResponseWriter, r *http.Request, id string) {
 	t, err := s.Store.GetTask(r.Context(), id)
 	if err != nil {
 		writeTaskReadFailure(w, r, err)
