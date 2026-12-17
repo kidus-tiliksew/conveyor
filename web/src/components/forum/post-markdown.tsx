@@ -310,16 +310,31 @@ const refusedSyntax: RegExp[] = [
 // and many emoji need them and no reader takes them for a blank.
 const ambiguousBlank = /(?![ \t\n\u200C\u200D])[\s\p{Z}\p{Cc}\p{Cf}]/u
 
-// The kinds that a post draws, and the most pieces that one drawing holds. A
-// piece is a word, or up to eight marks of a link. Mermaid draws on the
-// page's own thread, and its time grows faster than the pieces do, most of
-// all for states. At these limits the slowest drawing takes about two seconds.
+// The kinds that a post draws, and how much one drawing holds. Mermaid lays a
+// drawing out on the page's own thread. Its time follows the links and the
+// rows that they cross, so links have a small limit. Words are cheaper. The
+// limits come from a search for the slowest layout of each kind.
 const drawnKinds = [
-  { header: /^\s*(?:flowchart|graph)(?=[\s;]|$)/, pieces: 800 },
-  { header: /^\s*sequenceDiagram(?=[\s;]|$)/, pieces: 3000 },
-  { header: /^\s*stateDiagram(?:-v2)?(?=[\s;]|$)/, pieces: 400 },
+  { header: /^\s*(?:flowchart|graph)(?=[\s;]|$)/, links: 60, words: 200 },
+  { header: /^\s*sequenceDiagram(?=[\s;]|$)/, links: 150, words: 600 },
+  { header: /^\s*stateDiagram(?:-v2)?(?=[\s;]|$)/, links: 30, words: 100 },
 ]
-const piece = /[-=.~<>]{2,8}|[^\s;&:|"{}()[\]\-=.~<>]+/g
+
+// Each run of link marks is a link, and each mark after the third one adds a
+// row to it. A line that joins nodes with `&` links each node of one group to
+// each node of the next, which is never more links than the square counted here.
+function linkCount(text: string) {
+  let links = 0
+  for (const line of text.split(/[\n;]/)) {
+    for (const run of line.match(/[-=.~<>]{2,}/g) ?? []) links += Math.max(1, run.length - 2)
+    links += (line.split('&').length - 1) ** 2
+  }
+  return links
+}
+
+function wordCount(text: string) {
+  return text.match(/[^\s;&:|"{}()[\]\-=.~<>]+/g)?.length ?? 0
+}
 
 // Mermaid takes a fence for a C4 diagram when one of these words stands
 // anywhere in it, also in a flowchart (the first detector in
@@ -346,7 +361,8 @@ function drawable(source: string) {
   // fence with either is refused.
   const named = read.trimStart().replace(/\s*%%.*\n/g, '\n')
   const kind = drawnKinds.find(({ header }) => header.test(named))
-  if (!kind || readAsC4.test(named) || (text.match(piece)?.length ?? 0) > kind.pieces) return false
+  if (!kind || readAsC4.test(named)) return false
+  if (linkCount(text) > kind.links || wordCount(text) > kind.words) return false
   return [text, read].every(readsSafe)
 }
 
@@ -375,8 +391,10 @@ const refusedElements = new Set([
 const addressAttributes = new Set(['href', 'src', 'srcset', 'data', 'poster', 'background', 'action', 'formaction'])
 
 // CSS that still names something to load once its local references are gone.
+// A rule such as @import only counts in a style element. A link address can
+// hold the same words.
 function loadsFromCss(css: string) {
-  return /url\s*\(|image-set|@import|@font-face/i.test(css.replace(/url\(\s*(['"]?)#[^)'"]*\1\s*\)/gi, ''))
+  return /(?:url|image-set)\s*\(/i.test(css.replace(/url\(\s*(['"]?)#[^)'"]*\1\s*\)/gi, ''))
 }
 
 // Checks a finished drawing as detached XML, which loads nothing. A link
@@ -400,7 +418,8 @@ function cleanDrawing(svg: string) {
   for (const element of [drawing.documentElement, ...drawing.querySelectorAll('*')]) {
     const name = element.localName.toLowerCase()
     if (refusedElements.has(name)) refuse(name)
-    if (name === 'style' && loadsFromCss(element.textContent ?? '')) refuse('a style loads an address')
+    const css = name === 'style' ? (element.textContent ?? '') : ''
+    if (loadsFromCss(css) || /@(?:import|font-face)/i.test(css)) refuse('a style loads an address')
     const links: Attr[] = []
     for (const attribute of [...element.attributes]) {
       const key = attribute.localName.toLowerCase()
@@ -430,7 +449,39 @@ function cleanDrawing(svg: string) {
   return new XMLSerializer().serializeToString(drawing.documentElement)
 }
 
-const forumMermaidPolicy: MermaidPolicy = { allows: drawable, clean: cleanDrawing }
+// The drawings of the one thread that the page shows. They start one at a
+// time, in the order of the posts, and the browser handles input between two
+// of them. A fence over the page's limit shows as source. A fence that leaves
+// the page gives its share back, and its drawing never starts.
+const pageLimit = { drawings: 20, links: 200, words: 1000 }
+const held = { drawings: 0, links: 0, words: 0 }
+let lastDrawing: Promise<unknown> = Promise.resolve()
+
+function queueDrawing<T>(source: string, draw: () => Promise<T>) {
+  const share = { drawings: 1, links: linkCount(source), words: wordCount(source) }
+  const parts = ['drawings', 'links', 'words'] as const
+  if (parts.some((part) => held[part] + share[part] > pageLimit[part])) {
+    return { drawing: Promise.reject<T>(new Error('This page holds enough drawings')), leave: () => {} }
+  }
+  for (const part of parts) held[part] += share[part]
+  let here = true
+  const drawing = lastDrawing
+    .then(() => new Promise((resolve) => setTimeout(resolve)))
+    .then(() => {
+      if (!here) throw new Error('The post left the page')
+      return draw()
+    })
+  lastDrawing = drawing.catch(() => {})
+  return {
+    drawing,
+    leave: () => {
+      here = false
+      for (const part of parts) held[part] -= share[part]
+    },
+  }
+}
+
+const forumMermaidPolicy: MermaidPolicy = { allows: drawable, clean: cleanDrawing, queue: queueDrawing }
 
 // --- The post --------------------------------------------------------------
 
@@ -450,17 +501,36 @@ const components: Components = {
 // every row of a table up to the width of its header. So a post of 32 KiB can
 // hold a browser for many seconds. The weight of a post bounds that work
 // before the parser starts: each line counts one, each mark in it counts one,
-// and it counts the cell borders of the widest line of its block so far.
+// and it counts the cell borders of the widest line of its block so far. A
+// line of a fenced block counts one only, because the parser reads no mark
+// and no cell in it.
 const heaviestPost = 3000
 
 function tooHeavy(body: string) {
   let weight = 0
   let widest = 0
-  for (const line of body.split(/\r\n?|\n/)) {
-    const borders = line.split('|').length - 1
-    // A line of spaces and tabs ends a table.
-    widest = /[^ \t]/.test(line) ? Math.max(widest, borders) : 0
-    weight += 1 + (line.match(/[*_~[\]>|+.)-]/g)?.length ?? 0) + widest
+  let fence = ''
+  // Only a fence that starts at the first column outside every other block is
+  // certain. After a line where the parser could see a fence or an HTML block
+  // in another way, every later line pays the full price.
+  let certain = true
+  for (const line of body.replace(/^\uFEFF/, '').split(/\r\n?|\n/)) {
+    weight += 1
+    if (fence) {
+      const end = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)?.[1]
+      if (end && end[0] === fence[0] && end.length >= fence.length) fence = ''
+    } else {
+      const start = certain ? /^(?:(`{3,})[^`]*|(~{3,}).*)$/.exec(line) : null
+      if (start) {
+        fence = start[1] ?? start[2]
+        widest = 0
+      } else {
+        if (/`{3}|~{3}|^[\s>*+\-\d.)]*</.test(line)) certain = false
+        // A line of spaces and tabs ends a table.
+        widest = /[^ \t]/.test(line) ? Math.max(widest, line.split('|').length - 1) : 0
+        weight += (line.match(/[*_~[\]>|+.)-]/g)?.length ?? 0) + widest
+      }
+    }
     if (weight > heaviestPost) return true
   }
   return false

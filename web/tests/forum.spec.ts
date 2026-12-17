@@ -602,9 +602,15 @@ const rawPosts = [
   `${'*'.repeat(16_000)}x${'*'.repeat(16_000)}`,
   ']'.repeat(16_000),
   `|${'a|'.repeat(120)}\n|${'-|'.repeat(120)}\n${'a\n'.repeat(400)}end`,
+  // Real tables behind a line that only looks like the start of a fence.
+  ...['- a\n  ```\n', '  ```\nx\n```\n', '<div>\n```\n\n'].map(
+    (before) => `${before}|${'a|'.repeat(120)}\n|${'-|'.repeat(120)}\n${'a\n'.repeat(400)}end`,
+  ),
   `${'>'.repeat(12_000)} end`,
   `${'>'.repeat(150)} end`,
 ]
+// Fenced output with many borders. No line of it is a table.
+const fencedPost = `# Notes\n\nSeen by @reviewer\n\n\`\`\`\n${'|'.repeat(80)}\n${'ok\n'.repeat(40)}\`\`\``
 // A long post of ordinary Markdown, close to 32 KiB.
 const longPost = Array.from(
   { length: 400 },
@@ -662,10 +668,11 @@ const drawnFences = [
   'stateDiagram\n  [*] --> Open',
   // Mermaid drops the script address itself. It keeps the FTP address, which
   // only the post's own filter refuses.
-  'flowchart LR\n  L[Safe] --> M[FTP] --> N[Script]\n  click L "https://safe.test/diagram" "Open" _blank\n  click M "ftp://safe.test/file"\n  click N "javascript:alert(3)"',
+  'flowchart LR\n  L[Safe] --> M[FTP] --> N[Script]\n  click L "https://safe.test/image-set" "Open" _blank\n  click M "ftp://safe.test/file"\n  click N "javascript:alert(3)"',
 ]
 const brokenFence = 'flowchart LR\n  broken -->'
 const probe = 'http://probe.test'
+const chainOf = (count: number) => Array.from({ length: count }, (_, index) => `n${index}`)
 // Other kinds, and sources whose kind is not certain. Mermaid never reads
 // them. The first one makes Mermaid 11.12.2 loop without end.
 const otherKinds = [
@@ -686,10 +693,23 @@ const otherKinds = [
   'stateDiagram-v3\n  A --> B',
   'title\nflowchart LR\n  A --> B',
   'A --> B',
-  // More pieces than one drawing of each kind holds.
-  `flowchart LR\n  ${Array.from({ length: 900 }, (_, index) => `N${index}`).join(' & ')}`,
-  `sequenceDiagram\n${Array.from({ length: 1600 }, (_, index) => `participant P${index}`).join('\n')}`,
-  `stateDiagram-v2\n  ${Array.from({ length: 450 }, (_, index) => `S${index}`).join(' ')}`,
+  // More than one drawing of each kind holds. The first one has 155 nodes in a
+  // row and a link from the first node to each other one, and it held Chrome
+  // for ten seconds. The second one has the same shape and few words. In the
+  // third one two short lists make 400 links.
+  ...[155, 60].map(
+    (count) =>
+      `flowchart LR\n${chainOf(count).join('-->')}\n${chainOf(count)
+        .slice(2)
+        .map((node) => `n0-->${node}`)
+        .join('\n')}`,
+  ),
+  `flowchart LR\n${chainOf(20).join('-->')}\n${chainOf(20).join(' & ')} --> ${chainOf(20).join(' & ')}`,
+  `flowchart LR\n  ${chainOf(400).join(';')}`,
+  `sequenceDiagram\n${chainOf(400)
+    .map((node) => `participant ${node}`)
+    .join('\n')}`,
+  `stateDiagram-v2\n  ${chainOf(200).join(' ')}`,
 ]
 const nearbyFence = 'flowchart LR\n  Near[Still drawn] --> By'
 const refusedFences = [
@@ -785,6 +805,19 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
   await page.addInitScript(() => {
     const tasks: number[] = []
     ;(window as unknown as { __longTasks: number[] }).__longTasks = tasks
+    // Each drawing sets a timer. The list holds how many of these timers had
+    // fired when each drawing started.
+    const drawings: number[] = []
+    ;(window as unknown as { __drawings: number[] }).__drawings = drawings
+    let turn = 0
+    new MutationObserver((records) => {
+      for (const record of records)
+        for (const node of record.addedNodes)
+          if (node instanceof Element && node.id.startsWith('dmermaid')) {
+            drawings.push(turn)
+            window.setTimeout(() => turn++)
+          }
+    }).observe(document, { childList: true, subtree: true })
     new PerformanceObserver((list) => tasks.push(...list.getEntries().map((entry) => entry.duration))).observe({
       type: 'longtask',
       buffered: true,
@@ -844,6 +877,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
         comment('n3', 't2', 'n2'),
         comment('n4', 't2', 'n3', { body: postBody }),
         comment('long', 't2', null, { body: longPost }),
+        comment('fenced', 't2', null, { body: fencedPost, ...mentioned }),
         ...rawPosts.map((body, index) => comment(`raw${index}`, 't2', null, { body })),
         ...mentionRows.map((row, index) => comment(`m${index}`, 't2', null, { body: row.body, ...mentioned })),
       ],
@@ -855,6 +889,14 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
       body: [brokenFence, ...refusedFences, ...drawnFences].map(fence).join('\n\n'),
       comments: [comment('kinds', 't3', null, { body: [...otherKinds, nearbyFence].map(fence).join('\n\n') })],
     }),
+    // More drawings than one page holds, and a page to leave for.
+    thread('t4', {
+      title: 'Many drawings',
+      comments: Array.from({ length: 25 }, (_, index) =>
+        comment(`q${index}`, 't4', null, { body: fence(`sequenceDiagram\n  A->>B: Drawing ${index}`) }),
+      ),
+    }),
+    thread('t5', { title: 'Next page', body: fence('flowchart LR\n  A[After the others] --> B') }),
   )
   await page.goto('/w/demo/forum/t2')
   const shown = await Promise.all(
@@ -874,6 +916,10 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     expect(await tree.locator(`#comment-raw${index} .whitespace-pre-wrap`).textContent()).toBe(body)
   }
   await expect(tree.locator('#comment-long .markdown > ul > li strong')).toHaveCount(400)
+  const fenced = tree.locator('#comment-fenced .markdown')
+  await expect(fenced.getByRole('heading', { name: 'Notes' })).toBeVisible()
+  await expect(fenced.locator('[data-mention="agent"]')).toHaveText('@reviewer')
+  expect(await fenced.locator('pre > code').textContent()).toBe(`${'|'.repeat(80)}\n${'ok\n'.repeat(40)}`)
   // The first raw post alone held Chrome for 9 seconds before the limit.
   expect(
     await page.evaluate(() => Math.max(0, ...(window as unknown as { __longTasks: number[] }).__longTasks)),
@@ -947,17 +993,16 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
   const diagrams = page.locator('article > .markdown')
   await expect(diagrams.locator('[data-mermaid] svg')).toHaveCount(drawnFences.length, { timeout: 20_000 })
   for (const drawing of await diagrams.locator('[data-mermaid] svg').all()) await expect(drawing).toBeVisible()
-  // Mermaid can still be at work after a drawing shows, so the page settles
-  // before the fences that stay source are read.
-  await page.waitForTimeout(500)
+  // A post's fences are drawn one at a time in their order, so each earlier one
+  // has its result once the last one on the page shows.
+  const kinds = tree.locator('#comment-kinds')
+  await expect(kinds.locator('[data-mermaid] svg')).toContainText('Still drawn')
   await expect(diagrams.locator('[data-mermaid]')).toHaveCount(drawnFences.length)
   expect((await diagrams.locator('pre > code.language-mermaid').allTextContents()).map(visible)).toEqual(
     [brokenFence, ...refusedFences].map(visible),
   )
   // Every other kind shows as source beside a drawing of an allowed kind.
-  const kinds = tree.locator('#comment-kinds')
   await expect(kinds.locator('[data-mermaid] svg')).toHaveCount(1)
-  await expect(kinds.locator('[data-mermaid] svg')).toContainText('Still drawn')
   expect((await kinds.locator('pre > code.language-mermaid').allTextContents()).map(visible)).toEqual(
     otherKinds.map(visible),
   )
@@ -972,7 +1017,7 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
           ...[...item.attributes].filter((a) => /href/.test(a.name)).map((a) => a.value),
         ]),
       ),
-  ).toEqual([['Safe', 'https://safe.test/diagram'], ['FTP'], ['Script']])
+  ).toEqual([['Safe', 'https://safe.test/image-set'], ['FTP'], ['Script']])
   expect(requested.filter((url) => /probe|safe\.test/.test(url))).toEqual([])
   // The listener does see such a request: one image in the same page.
   await page.evaluate(() => {
@@ -980,6 +1025,34 @@ test('the comment tree nests replies, tells members from agents, stops at 32 lev
     new Image().src = '/probe/control'
   })
   await expect.poll(() => requested.filter((url) => /probe/.test(url)).length).toBe(2)
+
+  // One page draws 20 fences, and the others stay source. Mermaid adds one
+  // measuring element for each drawing, and other work of the page, such as a
+  // timer or a click, gets its turn between two of them.
+  await page.goto('/w/demo/forum/t4')
+  await expect(tree.locator('[data-mermaid] svg')).toHaveCount(20, { timeout: 20_000 })
+  await expect(tree.locator('#comment-q19 [data-mermaid] svg')).toContainText('Drawing 19')
+  await expect(tree.locator('pre > code.language-mermaid')).toHaveCount(5)
+  await expect(tree.locator('#comment-q20 pre > code.language-mermaid')).toContainText('Drawing 20')
+  const starts = () => page.evaluate(() => (window as unknown as { __drawings: number[] }).__drawings)
+  const turns = await starts()
+  expect(turns).toEqual(Array.from({ length: 20 }, (_, index) => index))
+  // The page leaves at its first drawing. The drawings that still wait never
+  // start, and the next page's own drawing comes after their turns.
+  await page.goto('/w/demo/forum')
+  const next = page.getByRole('link', { name: /Next page/ })
+  await expect(next).toBeVisible()
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[data-mermaid] svg')) return
+      observer.disconnect()
+      for (const link of document.querySelectorAll('a')) if (link.textContent?.includes('Next page')) link.click()
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+  })
+  await page.getByRole('link', { name: /Many drawings/ }).click()
+  await expect(page.locator('article > .markdown [data-mermaid] svg')).toContainText('After the others')
+  expect((await starts()).length).toBeLessThan(10)
 })
 
 test('the comment tree nests replies: Show more waits for a notice refresh', async ({ page }) => {
@@ -1110,11 +1183,6 @@ test('the comment tree nests replies: incomplete pages', { tag: '@built-dashboar
       await page.getByRole('button', { name: 'Show more comments' }).click()
       await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeVisible()
       await expect(page.getByRole('button', { name: 'Show more comments' })).toHaveCount(0)
-      await page.waitForTimeout(300)
-      expect(distinctSearches(forumRequests(server, 'GET', '/threads/t1'))).toEqual([
-        'limit=100&offset=0',
-        'limit=100&offset=100',
-      ])
       const before = forumRequests(server, 'GET', '/threads/t1').length
       holdRefreshPage = true
       await page.getByRole('button', { name: 'Refresh', exact: true }).click()
@@ -1129,6 +1197,11 @@ test('the comment tree nests replies: incomplete pages', { tag: '@built-dashboar
       ).toEqual(['0', '100'])
       refreshPage.release()
       await expect(page.getByRole('button', { name: 'Refresh', exact: true })).toBeEnabled()
+      // No read of this row, before or after Refresh, asked for another page.
+      expect(distinctSearches(forumRequests(server, 'GET', '/threads/t1'))).toEqual([
+        'limit=100&offset=0',
+        'limit=100&offset=100',
+      ])
       server.reply = undefined
       await context.close()
     })
@@ -1739,6 +1812,7 @@ test('a moderator changes state and the people-only setting, and manages links w
 }) => {
   // The link cases at the end open the thread six more times.
   test.setTimeout(90_000)
+  await installQueryClientProbe(page)
   const server = await mockServer(page, {
     threads: [
       thread('t1', {
@@ -1997,16 +2071,36 @@ test('a moderator changes state and the people-only setting, and manages links w
   const listReads = () => forumRequests(server, 'GET', '/threads').length
   const rows = async () =>
     (await links.getByRole('listitem').allInnerTexts()).map((text) => text.replace(/\s+/g, ' ').trim())
+  // Every read that opening the page causes has been answered and applied
+  // before a case starts: the read mark is on record, and then one more notice
+  // brings a title that only this case has.
+  let cases = 0
+  const settled = () =>
+    withQueryClient(
+      page,
+      (client) =>
+        client
+          .getQueryCache()
+          .getAll()
+          .filter((query) => query.queryKey[0] === 'forum')
+          .every((query) => (query.state as { fetchStatus?: string }).fetchStatus === 'idle'),
+      null,
+    )
   const openWith = async (stored: ForumLink[], expected: string[]) => {
     server.reply = undefined
     server.requests = []
     server.threads[0].state = 'open'
     server.threads[0].links = stored
+    server.threads[0].title = 'Thread t1'
     await page.goto('/w/demo/forum/t1')
     await expect.poll(rows).toEqual(expected)
     await expect.poll(() => changes.open()).toBeGreaterThan(0)
     await changes.ready()
-    await page.waitForTimeout(200)
+    await expect.poll(() => forumRequests(server, 'POST', '/threads/t1/read').length).toBeGreaterThan(0)
+    server.threads[0].title = `Thread t1 in case ${++cases}`
+    await changes.activity()
+    await expect(page.getByRole('heading', { name: server.threads[0].title })).toBeVisible()
+    await expect.poll(settled).toBe(true)
   }
   const file = 'conveyor:web/a.ts'
 
@@ -2075,12 +2169,16 @@ test('a moderator changes state and the people-only setting, and manages links w
       }
       return undefined
     }
+    server.threads[0].title = 'The held answer'
     await changes.activity()
     await expect.poll(() => staleSent).toBe(true)
+    server.threads[0].title = 'After the held answer'
     await remove('T-1').click()
     await expect.poll(rows).toEqual(['Task T-1 Created task', 'Decision DEC-1'])
     stale.release()
-    await page.waitForTimeout(300)
+    // The title shows that the page applied the held answer, and the second
+    // removal is still out.
+    await expect(page.getByRole('heading', { name: 'The held answer' })).toBeVisible()
     expect(await rows()).toEqual(['Task T-1 Created task', 'Decision DEC-1'])
     await expect(remove('T-1')).toHaveAttribute('aria-busy', 'true')
     await expect(remove('T-1')).toHaveAttribute('aria-disabled', 'true')
@@ -3964,9 +4062,9 @@ test('Forum screenshots at phone and desktop widths', async ({ page }) => {
     await page.screenshot({ path: join(dir, `forum-list-${width}.png`) })
     await page.goto('/w/demo/forum/t1')
     await expect(page.getByRole('list', { name: 'Comment tree' })).toBeVisible()
+    await expect(page.locator('[data-mermaid] svg')).toHaveCount(2)
     await settle()
     await page.screenshot({ path: join(dir, `forum-thread-${width}.png`) })
-    await expect(page.locator('[data-mermaid] svg')).toHaveCount(2)
     // The whole thread in one tall window.
     await page.setViewportSize({ width, height: width === 375 ? 2500 : 1900 })
     await settle()

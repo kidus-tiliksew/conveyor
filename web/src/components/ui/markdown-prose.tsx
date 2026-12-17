@@ -27,9 +27,15 @@ function loadMermaid() {
 // Extra rules for the diagrams of text that any member or agent can write.
 // `allows` judges the fence before Mermaid sees it, because Mermaid can fetch
 // an address while it draws. `clean` judges the finished drawing before it
-// reaches the page and throws when the drawing must not show. Without a
-// policy a diagram is drawn as Mermaid returns it.
-export type MermaidPolicy = { allows: (source: string) => boolean; clean: (svg: string) => string }
+// reaches the page and throws when the drawing must not show. `queue` decides
+// when a drawing starts, or that it does not start; `leave` tells it that the
+// block is gone. Without a policy a diagram is drawn at once, as Mermaid
+// returns it.
+export type MermaidPolicy = {
+  allows: (source: string) => boolean
+  clean: (svg: string) => string
+  queue: <T>(source: string, draw: () => Promise<T>) => { drawing: Promise<T>; leave: () => void }
+}
 
 const MermaidPolicyContext = createContext<MermaidPolicy | undefined>(undefined)
 
@@ -62,8 +68,9 @@ function MermaidBlock({ source, policy }: { source: string; policy?: MermaidPoli
     let active = true
     setSvg(undefined)
     setFailed(false)
-    loadMermaid()
-      .then((mermaid) => mermaid.render(id, source))
+    const draw = () => loadMermaid().then((mermaid) => mermaid.render(id, source))
+    const turn = policy?.queue(source, draw)
+    ;(turn ? turn.drawing : draw())
       .then(({ svg: rendered }) => {
         if (active) setSvg(policy ? policy.clean(rendered) : rendered)
       })
@@ -74,6 +81,7 @@ function MermaidBlock({ source, policy }: { source: string; policy?: MermaidPoli
       })
     return () => {
       active = false
+      turn?.leave()
     }
   }, [id, source, policy])
 
