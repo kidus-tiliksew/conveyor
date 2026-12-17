@@ -20,6 +20,9 @@ func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 		StageTimeouts        map[string]string `json:"stage_timeouts"`
 		ReviewDistinctModels *bool             `json:"review_distinct_models"`
 		LaterRoundReview     *string           `json:"later_round_review"`
+		MaxBounces           *int              `json:"max_bounces"`
+		RefreshReview        *string           `json:"refresh_review"`
+		ReviewMinSeats       *int              `json:"review_min_seats"`
 		Reason               string            `json:"reason"`
 		RequestID            string            `json:"request_id"`
 	}
@@ -42,10 +45,18 @@ func (s *Server) changeTaskPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected one policy object"})
 		return
 	}
-	// later_round_review is full or delta and reads only at the next
-	// submission; refresh_review is not a field here, so a frozen
-	// refresh_review never changes (feature-delta-review-rounds DR-6).
-	policy := store.TaskPolicyChange{VerifyStage: input.VerifyStage, StageTimeouts: input.StageTimeouts, ReviewDistinctModels: input.ReviewDistinctModels, LaterRoundReview: input.LaterRoundReview}
+	// later_round_review, max_bounces, refresh_review, and review_min_seats
+	// update the task's frozen policy without moving stages or mutating
+	// in-flight rounds (feature-delta-review-rounds DR-6).
+	policy := store.TaskPolicyChange{
+		VerifyStage:          input.VerifyStage,
+		StageTimeouts:        input.StageTimeouts,
+		ReviewDistinctModels: input.ReviewDistinctModels,
+		LaterRoundReview:     input.LaterRoundReview,
+		MaxBounces:           input.MaxBounces,
+		RefreshReview:        input.RefreshReview,
+		ReviewMinSeats:       input.ReviewMinSeats,
+	}
 	// plan_state is needed or not_required and travels alone; Validate
 	// answers any other value or any other policy field with 400
 	// (component-plan-state invariant 4; component-task-lifecycle

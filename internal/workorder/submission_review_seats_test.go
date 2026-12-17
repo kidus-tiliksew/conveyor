@@ -351,7 +351,7 @@ func TestSubmitForReviewReviewSeatsOpenAndCarry(t *testing.T) {
 		t.Fatal(err)
 	}
 	seats, record = f.round(t, 2)
-	if len(seats) != 3 || record.SeatCount != 3 || record.SeatCountSource != store.ReviewSeatSourceCarried || record.ImplementationWorkOrderID != second {
+	if len(seats) != 1 || record.SeatCount != 1 || record.SeatCountSource != store.ReviewSeatSourceMinimum || record.ImplementationWorkOrderID != second {
 		t.Fatalf("round 2 seats=%d record=%+v", len(seats), record)
 	}
 

@@ -35,11 +35,11 @@ func TestWorkspaceReviewScopeValuesDefaultsAndRefusals(t *testing.T) {
 		name, laterRound, refresh         string
 		wantLaterRound, wantRefresh, fail string
 	}{
-		{name: "absent", wantLaterRound: "full", wantRefresh: "delta"},
+		{name: "absent", wantLaterRound: "delta", wantRefresh: "delta"},
 		{name: "full and delta", laterRound: "full", refresh: "delta", wantLaterRound: "full", wantRefresh: "delta"},
 		{name: "delta and full", laterRound: "delta", refresh: "full", wantLaterRound: "delta", wantRefresh: "full"},
 		{name: "later round only", laterRound: "delta", wantLaterRound: "delta", wantRefresh: "delta"},
-		{name: "refresh only", refresh: "full", wantLaterRound: "full", wantRefresh: "full"},
+		{name: "refresh only", refresh: "full", wantLaterRound: "delta", wantRefresh: "full"},
 		{name: "later round unknown", laterRound: "partial-secret", fail: "later_round_review"},
 		{name: "later round none", laterRound: "none", fail: "later_round_review"},
 		{name: "later round case", laterRound: "Delta", fail: "later_round_review"},
@@ -149,7 +149,7 @@ func TestWorkspaceReviewScopesFreezePolicy(t *testing.T) {
 		t.Fatalf("fallback FreezePolicy = %+v", got)
 	}
 	// A value that never parsed a workspace document freezes the defaults.
-	if got := (&Config{}).FreezePolicy(); got.LaterRoundReview != "full" || got.RefreshReview != "delta" {
+	if got := (&Config{}).FreezePolicy(); got.LaterRoundReview != "delta" || got.RefreshReview != "delta" {
 		t.Fatalf("default FreezePolicy later_round_review=%q refresh_review=%q", got.LaterRoundReview, got.RefreshReview)
 	}
 }

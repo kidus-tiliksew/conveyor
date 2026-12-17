@@ -234,6 +234,21 @@ test('changed review scope settings save and read back after a reload', async ({
   await expect(page.getByText('Unsaved changes', { exact: true })).toHaveCount(0)
 })
 
+test('later review rounds defaults to delta, clarifies post-bounce vs post-approval, and omits unwired polish skip switch', async ({
+  page,
+}) => {
+  const withoutLaterRound = { ...document }
+  delete (withoutLaterRound as Record<string, unknown>).later_round_review
+  await mockReviewScopeAPIs(page, withoutLaterRound)
+  await page.goto('/w/demo/workspace')
+  await openPolicyTab(page)
+
+  await expect(page.getByRole('combobox', { name: 'Later review rounds' })).toHaveValue('delta')
+  await expect(page.getByText(/Post-bounce:/)).toBeVisible()
+  await expect(page.getByText(/Post-approval head move:/)).toBeVisible()
+  await expect(page.getByRole('switch', { name: 'Skip refresh review on polish' })).toHaveCount(0)
+})
+
 // req-delegated-execution AC-6.4; component-web-dashboard invariant 33: the
 // Policy tab shows the served progress report interval, says that 0 turns it
 // off, and saves the text under execution.progress_report_interval.

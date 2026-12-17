@@ -16,6 +16,7 @@ import { Button } from '../ui/button'
 import { Sheet } from '../ui/sheet'
 import { Skeleton } from '../ui/skeleton'
 import { AttachmentsCard } from './attachments-card'
+import { FrozenPolicyCard } from './frozen-policy-card'
 import { NextActionCard } from './next-action-card'
 import { isReviewable } from './review-panel'
 import { TaskActivityTabs, useTaskActivityView } from './task-activity-tabs'
@@ -277,6 +278,7 @@ function SheetBody({
       <TaskFacts item={item} variant="sheet" columns="one" className="mt-0" />
       <TaskAgentPrompt item={item} />
       <TaskContextCard taskId={item.task.id} taskState={item.task.state} context={item.task.context} />
+      <FrozenPolicyCard item={item} />
       {/* While a gate is open the evidence belongs with the decision, and the
           gate card renders it there — showing it twice on one page does not. */}
       {!isReviewable(item) && (

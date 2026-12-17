@@ -141,8 +141,11 @@ type seatSummariesJSON struct {
 		ByOrder map[string]seatMetaJSON `json:"by_order"`
 	} `json:"review_round_seats"`
 	ReviewSeatPolicy *struct {
-		MinimumSeatCount int  `json:"minimum_seat_count"`
-		PlannedSeatCount *int `json:"planned_seat_count"`
+		MinimumSeatCount int    `json:"minimum_seat_count"`
+		PlannedSeatCount *int   `json:"planned_seat_count"`
+		RiskSeatCount    *int   `json:"risk_seat_count"`
+		FloorSeatCount   int    `json:"floor_seat_count"`
+		FloorSource      string `json:"floor_source"`
 	} `json:"review_seat_policy"`
 	ReviewRounds struct {
 		ByRound map[string]json.RawMessage `json:"by_round"`
@@ -643,5 +646,14 @@ func TestTaskActivityReviewSeatMetadata(t *testing.T) {
 				t.Fatalf("configuration failure: %d %s", response.Code, response.Body.String())
 			}
 		})
+	})
+	t.Run("FloorAndSource", func(t *testing.T) {
+		f.task("floor-planned", 1)
+		planned := 3
+		f.plan("floor-planned", &planned, true)
+		got := f.mustProject(NewServer(f.st), "floor-planned")
+		if got.ReviewSeatPolicy == nil || got.ReviewSeatPolicy.FloorSeatCount != 3 || got.ReviewSeatPolicy.FloorSource != store.ReviewSeatSourcePlanned {
+			t.Fatalf("ReviewSeatPolicy=%+v, want floor 3 source planned", got.ReviewSeatPolicy)
+		}
 	})
 }
