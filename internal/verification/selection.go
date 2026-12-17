@@ -65,10 +65,16 @@ type SelectionReceipt struct {
 	Stage            string       `json:"stage"`
 	Kits             []KitReceipt `json:"kits"`
 	Diagnostics      []Diagnostic `json:"diagnostics"`
+	// Fallback is present only when the manifest declares one
+	// (component-verification-kit-contract "Receipt").
+	Fallback *FallbackReceipt `json:"fallback,omitempty"`
 }
 
 func (r SelectionReceipt) Invalid() bool {
 	if len(r.Diagnostics) > 0 {
+		return true
+	}
+	if r.Fallback != nil && r.Fallback.State == FallbackInvalid {
 		return true
 	}
 	for _, k := range r.Kits {
@@ -190,5 +196,6 @@ func Evaluate(m *Manifest, context SelectionContext, trees map[string][]TreeEntr
 		}
 		r.Kits = append(r.Kits, entry)
 	}
+	r.Fallback = evaluateFallback(m, r)
 	return r
 }

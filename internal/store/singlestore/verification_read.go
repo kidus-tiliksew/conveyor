@@ -206,7 +206,16 @@ func verificationReadProjection(kind string) string {
   'digest',LEFT(COALESCE(JSON_EXTRACT_STRING(k.table_col,'digest'),''),2048),
   'eligibility',LEFT(COALESCE(JSON_EXTRACT_STRING(k.table_col,'eligibility'),''),2048),
   'reasons',LEFT(COALESCE(JSON_EXTRACT_STRING(k.table_col,'reasons'),'[]'),2048),
-  'truncated',CASE WHEN CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'kit_id'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'digest'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'eligibility'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'reasons'),'[]'))>2048 THEN 'true' ELSE 'false' END) AS metadata FROM verification_selections r JOIN verification_contexts c ON c.workspace_id=r.workspace_id AND c.task_id=r.task_id AND c.id=r.context_id JOIN TABLE(JSON_TO_ARRAY(JSON_EXTRACT_JSON(r.body,'Receipt','kits'))) WITH ORDINALITY AS k`
+  'truncated',CASE WHEN CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'kit_id'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'digest'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'eligibility'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(k.table_col,'reasons'),'[]'))>2048 THEN 'true' ELSE 'false' END,
+  'kind','kit') AS metadata FROM verification_selections r JOIN verification_contexts c ON c.workspace_id=r.workspace_id AND c.task_id=r.task_id AND c.id=r.context_id JOIN TABLE(JSON_TO_ARRAY(JSON_EXTRACT_JSON(r.body,'Receipt','kits'))) WITH ORDINALITY AS k
+ UNION ALL
+ SELECT r.workspace_id,r.task_id,CONCAT('!',r.id) AS id,r.context_id,r.run_id,r.state,c.read_at,JSON_BUILD_OBJECT('kit_id','',
+  'digest',LEFT(COALESCE(JSON_EXTRACT_STRING(r.body,'Receipt','fallback','digest'),''),2048),
+  'eligibility',LEFT(COALESCE(JSON_EXTRACT_STRING(r.body,'Receipt','fallback','state'),''),2048),
+  'reasons',LEFT(COALESCE(JSON_EXTRACT_STRING(r.body,'Receipt','fallback','reasons'),'[]'),2048),
+  'truncated',CASE WHEN CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(r.body,'Receipt','fallback','digest'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(r.body,'Receipt','fallback','state'),''))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(r.body,'Receipt','fallback','reasons'),'[]'))>2048 OR CHAR_LENGTH(COALESCE(JSON_EXTRACT_STRING(r.body,'fallback_not_frozen'),''))>2048 THEN 'true' ELSE 'false' END,
+  'kind','fallback',
+  'fallback_not_frozen',LEFT(COALESCE(JSON_EXTRACT_STRING(r.body,'fallback_not_frozen'),''),2048)) AS metadata FROM verification_selections r JOIN verification_contexts c ON c.workspace_id=r.workspace_id AND c.task_id=r.task_id AND c.id=r.context_id WHERE JSON_GET_TYPE(JSON_EXTRACT_JSON(r.body,'Receipt','fallback'))='object'`
 	}
 	panic("unvalidated verification collection")
 }

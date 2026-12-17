@@ -414,10 +414,11 @@ func verificationSchemaConstraints(t reflect.Type, s map[string]any) {
 		nonempty("repository", "remote_identity")
 		property("sha")["pattern"] = "^([a-f0-9]{40}|[a-f0-9]{64})$"
 	case reflect.TypeOf(VerificationSubject{}):
-		enum("kind", "kit", "ordinary")
+		enum("kind", "kit", "ordinary", "fallback")
 		s["oneOf"] = []map[string]any{
 			{"properties": map[string]any{"kind": map[string]any{"const": "kit"}, "kit_id": map[string]any{"pattern": `\S`}, "kit_version": map[string]any{"pattern": `\S`}, "exercise_id": map[string]any{"pattern": `\S`}, "content_digest": map[string]any{"pattern": "^[a-f0-9]{64}$"}, "obligation_id": map[string]any{"const": ""}, "contract_digest": map[string]any{"const": ""}}, "required": []string{"kit_id", "kit_version", "exercise_id", "content_digest"}},
 			{"properties": map[string]any{"kind": map[string]any{"const": "ordinary"}, "obligation_id": map[string]any{"pattern": `\S`}, "contract_digest": map[string]any{"pattern": "^[a-f0-9]{64}$"}, "kit_id": map[string]any{"const": ""}, "kit_version": map[string]any{"const": ""}, "exercise_id": map[string]any{"const": ""}, "content_digest": map[string]any{"const": ""}}, "required": []string{"obligation_id", "contract_digest"}},
+			{"properties": map[string]any{"kind": map[string]any{"const": "fallback"}, "contract_digest": map[string]any{"pattern": "^[a-f0-9]{64}$"}, "obligation_id": map[string]any{"const": ""}, "kit_id": map[string]any{"const": ""}, "kit_version": map[string]any{"const": ""}, "exercise_id": map[string]any{"const": ""}, "content_digest": map[string]any{"const": ""}}, "required": []string{"contract_digest"}},
 		}
 	case reflect.TypeOf(VerificationReference{}):
 		s["oneOf"] = []map[string]any{

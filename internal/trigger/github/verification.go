@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -195,6 +196,15 @@ func (c *AppClient) DiscoverVerification(ctx context.Context, st AppStore, works
 	}
 	d.State = "present"
 	d.Manifest, err = verification.Parse(bytes.NewReader(data), check)
+	if d.Manifest != nil {
+		// The exact tree proves the fallback's cwd is a directory and its
+		// entrypoint a regular file (component-verification-kit-contract
+		// invariant 28); a refusal makes discovery malformed.
+		err = errors.Join(err, verification.CheckFallbackTree(d.Manifest.Fallback, func(p string) (string, bool) {
+			e, ok := entries[p]
+			return e.Mode, ok
+		}))
+	}
 	if err != nil && d.State == "present" {
 		d.State = "malformed"
 	}

@@ -379,6 +379,9 @@ func verificationSubjectDisplay(s core.VerificationSubject) string {
 	if s.Kind == "kit" {
 		return "kit:" + s.KitID + "/" + s.ExerciseID
 	}
+	if s.Kind == "fallback" {
+		return "fallback"
+	}
 	return "ordinary:" + s.ObligationID
 }
 

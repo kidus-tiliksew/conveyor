@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -139,12 +140,66 @@ func validateLocalKits(ctx context.Context, input, stage string, pins []verifica
 		}
 		trees[k.ID] = entries
 	}
+	if err := localFallbackTree(ctx, root, sha, m.Fallback); err != nil {
+		m.Fallback.Diagnostics = append(m.Fallback.Diagnostics, verification.Diagnostic{Path: "manifest.fallback", Message: err.Error()})
+	}
 	receipt := verification.Evaluate(m, verification.SelectionContext{Pins: pins, Stage: stage, ManifestRevision: "working-tree:sha256:" + hex.EncodeToString(manifestHash.Sum(nil)), SourceRevision: sha}, trees)
 	if receipt.Invalid() {
 		return receipt, fmt.Errorf("kit manifest contains invalid entries")
 	}
 	return receipt, nil
 }
+
+// localFallbackTree checks a valid fallback against committed HEAD, as forge
+// discovery checks it against the exact tree: the entrypoint must be committed
+// and unmodified, cwd a committed directory, and the entrypoint a committed
+// regular file (component-verification-kit-contract invariant 28). A refusal
+// that CheckFallbackTree records stays in f.Diagnostics; a Git failure returns.
+// Only the entrypoint must be clean: cwd may be the repository root, whose
+// ignored build output does not change what the fallback runs.
+func localFallbackTree(ctx context.Context, root, sha string, f *verification.Fallback) error {
+	if f == nil || len(f.Diagnostics) > 0 {
+		return nil
+	}
+	// A PATH executable still depends on the committed working directory.
+	// Ignore unrelated build outputs; check the script itself separately.
+	if cwd := path.Clean(f.Cwd); cwd != "." {
+		status, err := localKitGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=no", "--", cwd)
+		if err != nil {
+			return err
+		}
+		if len(status) != 0 {
+			return fmt.Errorf("fallback working directory %s has uncommitted changes; commit them first", cwd)
+		}
+	}
+	if strings.Contains(f.Argv[0], "/") {
+		entrypoint := path.Join(f.Cwd, f.Argv[0])
+		status, err := localKitGit(ctx, root, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--", entrypoint)
+		if err != nil {
+			return err
+		}
+		if len(status) != 0 {
+			return fmt.Errorf("fallback entrypoint %s is uncommitted, modified, or ignored; commit it first", entrypoint)
+		}
+	}
+	var lookupErr error
+	_ = verification.CheckFallbackTree(f, func(p string) (string, bool) {
+		data, err := localKitGit(ctx, root, "ls-tree", "-z", "--full-tree", sha, "--", p)
+		if err != nil {
+			lookupErr = err
+			return "", false
+		}
+		record := strings.TrimSuffix(string(data), "\x00")
+		meta, name, ok := strings.Cut(record, "\t")
+		fields := strings.Fields(meta)
+		if !ok || name != p || len(fields) != 3 {
+			return "", false
+		}
+		return fields[0], true
+	})
+	return lookupErr
+}
+
 func localKitTree(ctx context.Context, root, sha, kitPath string) ([]verification.TreeEntry, error) {
 	// A current manifest may be a draft, but its kit digest must not mislabel
 	// modified checkout bytes as the committed source tree's content.

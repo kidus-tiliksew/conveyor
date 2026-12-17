@@ -86,11 +86,46 @@ type VerificationSelection struct {
 	// Contracts are the selected, exact-revision subjects supplied by trusted
 	// discovery. Selection freezes them before any attempt can start.
 	Subjects []VerificationSubjectContract
+	// FallbackNotFrozen names why a selected fallback was not frozen; only
+	// no_baseline exists (component-verification-service invariant 56).
+	FallbackNotFrozen string `json:"fallback_not_frozen,omitempty"`
 }
 type VerificationSubjectContract struct {
 	Subject  core.VerificationSubject
 	Contract verification.Exercise
+	// Fallback is the frozen declaration of a fallback subject. Contract is
+	// its Exercise projection.
+	Fallback *verification.Fallback `json:"Fallback,omitempty"`
 }
+
+// VerificationFallbackNoBaseline is the only reason a selected fallback is
+// not frozen (component-verification-service invariant 56).
+const VerificationFallbackNoBaseline = "no_baseline"
+
+// verificationFallbackAdmissible applies the selection rule for a fallback
+// subject (component-verification-service invariant 56): the declaration is
+// frozen, the contract is its projection, the digest matches both the
+// declaration and the receipt, the receipt state is selected, no receipt kit
+// is eligible, and the context has a baseline.
+func verificationFallbackAdmissible(s VerificationSubjectContract, receipt verification.SelectionReceipt, baselineSHA string) bool {
+	if s.Fallback == nil || receipt.Fallback == nil || baselineSHA == "" {
+		return false
+	}
+	if receipt.Fallback.State != verification.FallbackSelected || !verificationEqual(s.Contract, s.Fallback.Exercise()) {
+		return false
+	}
+	digest := verification.FallbackDigest(*s.Fallback)
+	if s.Subject.ContractDigest != digest || receipt.Fallback.Digest != digest {
+		return false
+	}
+	for _, k := range receipt.Kits {
+		if k.Eligibility == "eligible" {
+			return false
+		}
+	}
+	return true
+}
+
 type VerificationCitation struct {
 	DocumentID string
 	Version    int

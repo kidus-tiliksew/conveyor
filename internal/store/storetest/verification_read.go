@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"sync"
@@ -356,6 +357,70 @@ func RunVerificationRead(t *testing.T, x Fixture) {
 		long := byKit["kit-long"]
 		if long["eligibility"] != "eligible" || long["truncated"] != "true" || len([]rune(long["reasons"])) > 2048 || !strings.Contains(long["reasons"], verification.ReasonPinVersionDrift) {
 			t.Fatalf("long drift metadata: %+v", long)
+		}
+	})
+	t.Run("MixedKitAndFallbackSelectionPagination", func(t *testing.T) {
+		v := newVerificationFixture(t, x, true)
+		v.contextID = v.apply(t, store.VerificationCommand{Kind: store.VerificationCreateContext, Key: "kit-fallback-cycle", Context: &store.VerificationContext{Revisions: v.revisions, GoverningPins: v.pins, Discovery: []json.RawMessage{core.JSONPayload(map[string]any{"repository": "conveyor", "revision": v.revisions[0].SHA, "state": "manifest"})}}}).ID
+		fallbackDigest := strings.Repeat("f", 64)
+		selection := store.VerificationSelection{Receipt: verification.SelectionReceipt{
+			SchemaVersion: 1,
+			Stage:         "verify",
+			ContextPins:   []verification.Pin{{Kind: "requirement", DocumentID: "req-fixture", Version: 1}},
+			Kits: []verification.KitReceipt{
+				{KitID: "kit-a", Digest: strings.Repeat("d", 64), Eligibility: "eligible", Reasons: []verification.SelectionReason{{Code: "matching_pin"}}},
+				{KitID: "kit-c", Digest: strings.Repeat("e", 64), Eligibility: "ineligible", Reasons: []verification.SelectionReason{{Code: "pin_mismatch"}}},
+				{KitID: "kit-b", Digest: strings.Repeat("c", 64), Eligibility: "ineligible", Reasons: []verification.SelectionReason{{Code: "pin_mismatch"}}},
+			},
+			Fallback: &verification.FallbackReceipt{Digest: fallbackDigest, State: verification.FallbackStandby, Reasons: []verification.SelectionReason{}},
+		}}
+		v.subject = core.VerificationSubject{Kind: "kit", KitID: "kit-a", KitVersion: "1", ContentDigest: strings.Repeat("d", 64), ExerciseID: "kit-check"}
+		selection.Subjects = []store.VerificationSubjectContract{{Subject: v.subject, Contract: verification.Exercise{ID: "kit-check", Kind: "script", Argv: []string{"true"}, TimeoutSeconds: 30, RequiredAssertions: []verification.Assertion{}, RetryPolicy: "safe_to_replay", SafetyBasis: "read only"}}}
+		v.apply(t, store.VerificationCommand{Kind: store.VerificationRecordSelection, Selection: &selection})
+		a := store.VerificationAccess{TaskID: v.access.TaskID, UserID: owner.ID}
+		want := []struct {
+			kind        string
+			kitID       string
+			eligibility string
+			digest      string
+			id          string
+		}{
+			{"kit", "kit-b", "ineligible", strings.Repeat("c", 64), fmt.Sprintf("%s:%010d", v.contextID, 2)},
+			{"kit", "kit-c", "ineligible", strings.Repeat("e", 64), fmt.Sprintf("%s:%010d", v.contextID, 1)},
+			{"kit", "kit-a", "eligible", strings.Repeat("d", 64), fmt.Sprintf("%s:%010d", v.contextID, 0)},
+			{"fallback", "", verification.FallbackStandby, fallbackDigest, "!" + v.contextID},
+		}
+		full, err := r.ReadVerificationPage(ctx, a, store.VerificationPageRequest{Kind: "selections", ContextID: v.contextID, Limit: store.VerificationPageLimit})
+		requireOK(t, err)
+		if len(full.Items) != len(want) || full.NextCursor != "" {
+			t.Fatalf("full mixed selections page: %+v", full)
+		}
+		for i, expected := range want {
+			var metadata map[string]string
+			requireOK(t, json.Unmarshal(full.Items[i].Metadata, &metadata))
+			if full.Items[i].ID != expected.id || metadata["kind"] != expected.kind || metadata["kit_id"] != expected.kitID || metadata["eligibility"] != expected.eligibility || metadata["digest"] != expected.digest {
+				t.Fatalf("full page item %d: id=%q metadata=%+v want=%+v", i, full.Items[i].ID, metadata, expected)
+			}
+		}
+		p := store.VerificationPageRequest{Kind: "selections", ContextID: v.contextID, Limit: 1}
+		for i, expected := range want {
+			page, err := r.ReadVerificationPage(ctx, a, p)
+			requireOK(t, err)
+			if len(page.Items) != 1 {
+				t.Fatalf("mixed selections page %d: %+v", i, page)
+			}
+			var metadata map[string]string
+			requireOK(t, json.Unmarshal(page.Items[0].Metadata, &metadata))
+			if page.Items[0].ID != expected.id || metadata["kind"] != expected.kind || metadata["kit_id"] != expected.kitID || metadata["eligibility"] != expected.eligibility || metadata["digest"] != expected.digest {
+				t.Fatalf("limit-1 page %d: id=%q metadata=%+v want=%+v", i, page.Items[0].ID, metadata, expected)
+			}
+			if i < len(want)-1 && page.NextCursor == "" {
+				t.Fatalf("limit-1 page %d stopped before fallback", i)
+			}
+			if i == len(want)-1 && page.NextCursor != "" {
+				t.Fatalf("limit-1 page %d did not end after fallback: %q", i, page.NextCursor)
+			}
+			p.Cursor = page.NextCursor
 		}
 	})
 }
