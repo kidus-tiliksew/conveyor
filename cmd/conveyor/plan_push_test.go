@@ -1123,11 +1123,19 @@ func TestPlanPushChangedItems(t *testing.T) {
 		root := newPlanFixture(t)
 		mustPushPlan(t, root, PlanLayerRequirements)
 		writePlanFile(t, root, "requirements/req-demo.md", change)
-		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v1 is pending")
+		out := mustPushPlan(t, root, PlanLayerRequirements)
+		expectPlanLine(t, out, "posted req-demo:", "req-demo v2 (pending)")
+		if rec := planPushRecord(t, root, "req-demo"); rec.Version != 2 || len(rec.PendingVersions) != 1 || rec.PendingVersions[0] != 1 {
+			t.Fatalf("record after created-item pending amendment = %+v, want Version=2 PendingVersions=[1]", rec)
+		}
 		f.confirmAll()
-		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v1 was confirmed")
-		if posts := f.postsTo("/v1/requirements"); len(posts) != 1 {
-			t.Fatalf("requirement posts = %d, want the first push only", len(posts))
+		writePlanFile(t, root, "requirements/req-demo.md", strings.Replace(change, "keeps every draft local", "keeps all drafts local", 1))
+		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v2 was confirmed")
+		if posts := f.postsTo("/v1/requirements"); len(posts) != 2 {
+			t.Fatalf("requirement posts = %d, want create + v2 version post only", len(posts))
+		}
+		if vPosts := f.postsTo("/v1/requirements/req-demo/versions"); len(vPosts) != 1 {
+			t.Fatalf("requirement version posts = %d, want 1", len(vPosts))
 		}
 	})
 

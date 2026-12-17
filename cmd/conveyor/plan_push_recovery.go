@@ -179,7 +179,7 @@ type planDocumentRecovery struct {
 // the LP-5 recovery column. A create adopts the newest version whose
 // normalized content equals the request; a 404 posts again. A revise adopts
 // the newest such version above base_version; none posts again.
-func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string) (planDocumentRecovery, error) {
+func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content string, hasPendingVersions bool) (planDocumentRecovery, error) {
 	type version struct {
 		number  int
 		content string
@@ -230,7 +230,7 @@ func (p *planPusher) recoverDocument(ctx context.Context, item PlanItem, content
 	if adopted > 0 {
 		return planDocumentRecovery{Adopted: adopted}, nil
 	}
-	return planDocumentRecovery{Held: item.Mode == PlanModeCreate}, nil
+	return planDocumentRecovery{Held: item.Mode == PlanModeCreate && !hasPendingVersions}, nil
 }
 
 // planDecisionEqual compares a server decision with the fields push sends.

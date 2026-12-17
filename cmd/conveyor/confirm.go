@@ -270,7 +270,7 @@ func runDraftConfirmOrDismiss(ctx context.Context, confirm bool, draftDir string
 		}
 		record, ok := draft.State.Pushes[item.ID]
 		if !ok || record.Phase != PlanPushPosted {
-			return fmt.Errorf("%s --draft: %s has no posted push record", verb, item.ID)
+			continue
 		}
 		if record.ServerID == "" {
 			return fmt.Errorf("%s --draft: %s push record is missing server_id", verb, item.ID)
@@ -286,6 +286,9 @@ func runDraftConfirmOrDismiss(ctx context.Context, confirm bool, draftDir string
 			return fmt.Errorf("%s --draft: %s changed since push (draft digest %s != pushed digest %s)", verb, item.ID, digest, record.Digest)
 		}
 		targets = append(targets, draftConfirmItem{item: item, record: record})
+	}
+	if len(targets) == 0 {
+		return fmt.Errorf("%s --draft: draft has no posted push records", verb)
 	}
 
 	sort.SliceStable(targets, func(i, j int) bool {

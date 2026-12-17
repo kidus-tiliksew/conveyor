@@ -139,3 +139,46 @@ func TestPlanStateBackwardCompatDecode(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPlanDropRefusesIntentAndCreatedTasks(t *testing.T) {
+	f := newPlanFakeFactory(t)
+	f.allowConfirmDismiss = true
+	root := newPlanFixture(t)
+	approveAllPlanItems(t, root)
+
+	// Record an intent phase for req-demo (simulating crash before posted saved).
+	state, err := LoadPlanState(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	state.Pushes["req-demo"] = PlanPushRecord{
+		Digest:   state.Approvals["req-demo"],
+		Phase:    PlanPushIntent,
+		IntentAt: &now,
+	}
+	if err := SavePlanState(root, state); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runConfirmCommand(t, "plan", "drop", root, "req-demo"); err == nil || !strings.Contains(err.Error(), "recorded intent") {
+		t.Fatalf("expected intent refusal, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "requirements", "req-demo.md")); err != nil {
+		t.Fatalf("req-demo.md removed despite intent refusal: %v", err)
+	}
+
+	// Clear intent, push through tasks, and verify plan drop refuses a created task.
+	delete(state.Pushes, "req-demo")
+	if err := SavePlanState(root, state); err != nil {
+		t.Fatal(err)
+	}
+	pushPlanThrough(t, f, root, PlanLayerTasks)
+	mustPushPlan(t, root, PlanLayerTasks)
+
+	if _, err := runConfirmCommand(t, "plan", "drop", root, "draft:task/build"); err == nil || !strings.Contains(err.Error(), "already created on the server") {
+		t.Fatalf("expected created-task refusal, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "tasks", "build.md")); err != nil {
+		t.Fatalf("tasks/build.md removed despite created-task refusal: %v", err)
+	}
+}

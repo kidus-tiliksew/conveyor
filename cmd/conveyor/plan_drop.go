@@ -218,12 +218,15 @@ func precheckPlanDropTarget(ctx context.Context, api *planAPI, target *planDropT
 		return nil
 	}
 	rec := target.record
+	if rec.Phase == PlanPushIntent {
+		return fmt.Errorf("%s: push recorded intent without a server result; rerun `conveyor plan push` before dropping", target.id)
+	}
 	if rec.ServerID == "" {
 		return nil
 	}
 	switch target.item.Kind {
 	case PlanKindTask:
-		return nil
+		return fmt.Errorf("%s: task %s is already created on the server and cannot be dropped", target.id, rec.ServerID)
 	case PlanKindDecision:
 		decision, found, err := api.decision(ctx, rec.ServerID)
 		if err != nil {
@@ -241,7 +244,7 @@ func precheckPlanDropTarget(ctx context.Context, api *planAPI, target *planDropT
 		if len(target.versions) == 0 {
 			return nil
 		}
-		req, found, err := api.requirement(ctx, rec.ServerID)
+		_, found, err := api.requirement(ctx, rec.ServerID)
 		if err != nil {
 			return fmt.Errorf("%s: read requirement %s: %w", target.id, rec.ServerID, err)
 		}
@@ -264,7 +267,6 @@ func precheckPlanDropTarget(ctx context.Context, api *planAPI, target *planDropT
 			if v.Confirmed {
 				return fmt.Errorf("%s: requirement %s v%d is already confirmed and cannot be dropped", target.id, rec.ServerID, vNum)
 			}
-			_ = req
 		}
 		return nil
 	case PlanKindSystemDesign:
@@ -272,7 +274,7 @@ func precheckPlanDropTarget(ctx context.Context, api *planAPI, target *planDropT
 		if len(target.versions) == 0 {
 			return nil
 		}
-		design, found, err := api.systemDesign(ctx, rec.ServerID)
+		_, found, err := api.systemDesign(ctx, rec.ServerID)
 		if err != nil {
 			return fmt.Errorf("%s: read system design %s: %w", target.id, rec.ServerID, err)
 		}
@@ -295,7 +297,6 @@ func precheckPlanDropTarget(ctx context.Context, api *planAPI, target *planDropT
 			if v.Confirmed {
 				return fmt.Errorf("%s: system design %s v%d is already confirmed and cannot be dropped", target.id, rec.ServerID, vNum)
 			}
-			_ = design
 		}
 		return nil
 	}

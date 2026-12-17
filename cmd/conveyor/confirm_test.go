@@ -147,18 +147,20 @@ func TestConfirmDraftLayerOrderStrictBindingAndResume(t *testing.T) {
 		t.Fatal("expected error combining --draft and positional args")
 	}
 
-	// Refuses unpushed items.
+	// Refuses when no items in the draft have been pushed yet.
 	if _, err := runConfirmCommand(t, "confirm", "--draft", root); err == nil || !strings.Contains(err.Error(), "no posted push record") {
 		t.Fatalf("expected unpushed refusal, got %v", err)
 	}
 
-	// Push requirements, decisions, and system-designs without confirming.
+	// Partly pushed draft: push requirements only, confirm --draft skips unpushed layers and confirms req-demo.
 	mustPushPlan(t, root, PlanLayerRequirements)
-	f.confirmAll()
-	//Wait: push requirements/decisions/system-designs by confirming earlier layers only after each?
-	// Let's test strict digest binding first on requirements alone by creating a fresh draft with only requirements+decisions?
-	// Actually, we can confirm via `confirm --draft` if we push all 3 layers (pushing decisions requires req-demo confirmed, etc.).
-	// Even better: test resume by confirming req-demo, then pushing decisions & system-designs!
+	partOut, err := runConfirmCommand(t, "confirm", "--draft", root)
+	if err != nil {
+		t.Fatalf("confirm --draft partly pushed: %v\n%s", err, partOut)
+	}
+	expectPlanLine(t, partOut, "confirmed req-demo (req-demo v1)")
+
+	// Push decisions & system-designs, confirming decisions along the way.
 	mustPushPlan(t, root, PlanLayerDecisions)
 	f.confirmAll()
 	mustPushPlan(t, root, PlanLayerSystemDesigns)
@@ -174,16 +176,18 @@ func TestConfirmDraftLayerOrderStrictBindingAndResume(t *testing.T) {
 	f.mu.Unlock()
 
 	// Modify req-demo locally -> digest mismatch refuses before any confirm call.
+	beforeConfirmCalls := len(f.confirmCalls)
 	origReq := readTestDraftFile(t, root, "requirements/req-demo.md")
 	writePlanFile(t, root, "requirements/req-demo.md", origReq+"\nEdited.\n")
 	if _, err := runConfirmCommand(t, "confirm", "--draft", root); err == nil || !strings.Contains(err.Error(), "changed since push") {
 		t.Fatalf("expected digest mismatch refusal, got %v", err)
 	}
-	if len(f.confirmCalls) != 0 {
-		t.Fatalf("expected 0 confirm calls on digest mismatch, got %v", f.confirmCalls)
+	if len(f.confirmCalls) != beforeConfirmCalls {
+		t.Fatalf("expected 0 new confirm calls on digest mismatch, got %v", f.confirmCalls[beforeConfirmCalls:])
 	}
 
 	// Restore req-demo and confirm all 3 layers in order: requirements -> decisions -> system-designs.
+	f.confirmCalls = nil
 	writePlanFile(t, root, "requirements/req-demo.md", origReq)
 	out, err := runConfirmCommand(t, "confirm", "--draft", root)
 	if err != nil {

@@ -225,6 +225,9 @@ func (p *planPusher) prepare(ctx context.Context, rank int) ([]*planPushEntry, e
 		}
 		switch entry.Item.Kind {
 		case PlanKindRequirement, PlanKindSystemDesign:
+			if entry.Item.Mode == PlanModeCreate && len(entry.PendingVersions) > 0 {
+				continue
+			}
 			if err := p.checkDocument(ctx, entry.Item); err != nil {
 				return nil, err
 			}
@@ -256,7 +259,7 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		}
 		switch state.State {
 		case planProposalPending:
-			if (item.Kind == PlanKindRequirement || item.Kind == PlanKindSystemDesign) && item.Mode == PlanModeRevise {
+			if item.Kind == PlanKindRequirement || item.Kind == PlanKindSystemDesign {
 				entry.PendingVersions = appendPendingVersions(record.PendingVersions, record.Version)
 				entry.Action = planActionPost
 				return nil
@@ -293,7 +296,7 @@ func (p *planPusher) classify(ctx context.Context, entry *planPushEntry) error {
 		// resolved from earlier layers' records.
 		body, _ := p.sendBody(entry.Request)
 		content, _ := body["content"].(string)
-		recovery, err := p.recoverDocument(ctx, item, content)
+		recovery, err := p.recoverDocument(ctx, item, content, len(record.PendingVersions) > 0)
 		if err != nil {
 			return err
 		}
@@ -682,18 +685,33 @@ func (p *planPusher) posted(entry *planPushEntry, record PlanPushRecord, label s
 // postDocument posts a requirement or System Design item.
 func (p *planPusher) postDocument(ctx context.Context, entry *planPushEntry, body map[string]any) error {
 	path := entry.Request.Path
+	postBody := body
+	isVersionPost := entry.Item.Mode == PlanModeRevise || len(entry.PendingVersions) > 0
+	if isVersionPost && entry.Item.Mode == PlanModeCreate {
+		serverID := entry.Record.ServerID
+		if serverID == "" {
+			serverID = entry.Item.ID
+		}
+		switch entry.Item.Kind {
+		case PlanKindRequirement:
+			path = "/v1/requirements/" + planEscape(serverID) + "/versions"
+		case PlanKindSystemDesign:
+			path = "/v1/system-designs/" + planEscape(serverID) + "/versions"
+		}
+		postBody = map[string]any{"content": body["content"]}
+	}
 	if p.opts.DryRun {
-		return p.printDryRun(entry, path, false, body, "", nil)
+		return p.printDryRun(entry, path, false, postBody, "", nil)
 	}
 	record := p.intentRecord(entry)
 	if err := p.saveRecord(entry.Item.ID, record); err != nil {
 		return fmt.Errorf("plan push: %s: record intent: %w; nothing posted for this item", entry.Item.ID, err)
 	}
 	var answer json.RawMessage
-	if err := p.api.postJSON(ctx, path, body, &answer); err != nil {
+	if err := p.api.postJSON(ctx, path, postBody, &answer); err != nil {
 		return p.refused(entry, err)
 	}
-	serverID, version, err := planDocumentAnswer(entry.Item, answer)
+	serverID, version, err := planDocumentAnswer(entry.Item, isVersionPost, answer)
 	if err != nil {
 		return fmt.Errorf("plan push: %s: the factory accepted the post but its answer is unreadable: %w; rerun push to recover it", entry.Item.ID, err)
 	}
@@ -702,15 +720,15 @@ func (p *planPusher) postDocument(ctx context.Context, entry *planPushEntry, bod
 }
 
 // planDocumentAnswer reads the server ID and version from a create answer
-// (`{document|requirement, version}`) or a revise answer (the version).
-func planDocumentAnswer(item PlanItem, answer json.RawMessage) (string, int, error) {
+// (`{document|requirement, version}`) or a version-post answer (the version).
+func planDocumentAnswer(item PlanItem, isVersionPost bool, answer json.RawMessage) (string, int, error) {
 	var version struct {
 		RequirementID string `json:"requirement_id"`
 		DocumentID    string `json:"document_id"`
 		Version       int    `json:"version"`
 	}
 	target := answer
-	if item.Mode == PlanModeCreate {
+	if !isVersionPost {
 		var wrapped struct {
 			Version json.RawMessage `json:"version"`
 		}
