@@ -1320,6 +1320,10 @@ func (s *Store) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID
 	var materialized bool
 	titleSecrets := store.ReadTaskTitleSecrets(ctx, s)
 	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		// Dependency additions lock the edges before their task rows.
+		if err := lockDependencyEdgesTx(ctx, tx, documentWorkspace(ctx)); err != nil {
+			return err
+		}
 		parentRow, err := lockedTaskRow(ctx, tx, taskID)
 		if err != nil {
 			return err

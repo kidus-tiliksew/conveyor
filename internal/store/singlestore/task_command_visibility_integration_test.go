@@ -1170,6 +1170,42 @@ func TestTaskCommandVisibilitySingleStoreIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("MaterializeApprovedSpecVersionAtGateDependencyLockOrder", func(t *testing.T) {
+		for range 8 {
+			task, _ := legacyMember(t)
+			if err := f.st.ApproveSpecVersion(f.ctx, task.ID, 1); err != nil {
+				t.Fatal(err)
+			}
+			id := core.NewTaskID()
+			other := core.Task{ID: id, Workspace: f.ws, Repo: "conveyor", Title: id, BaseBranch: "main", Branch: "conveyor/task-" + id, State: core.TaskQueued, PolicyVersion: 1, CreatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+			if err := f.st.CreateTask(f.ctx, other); err != nil {
+				t.Fatal(err)
+			}
+			var children []core.Task
+			var materialized bool
+			var dependency store.DependencyAdditionResult
+			var materializeErr, dependencyErr error
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				children, materialized, materializeErr = f.st.MaterializeApprovedSpecVersionAtGate(f.ctx, task.ID, 1)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				dependency, dependencyErr = f.st.AddTaskDependency(f.ctx, store.DependencyAdditionRequest{TaskID: id, DependsOnTaskID: task.ID, Reason: "Requires parent", RequestID: "dependency-" + id})
+			}()
+			close(start)
+			wg.Wait()
+			if materializeErr != nil || dependencyErr != nil || !materialized || len(children) == 0 || !dependency.Added {
+				t.Fatalf("materialized=%t children=%d err=%v dependency=%+v err=%v", materialized, len(children), materializeErr, dependency, dependencyErr)
+			}
+		}
+	})
+
 	t.Run("AutoApproveSpecVersionIfUnapprovedRejectsStaleGate", func(t *testing.T) {
 		id := core.NewTaskID()
 		task := core.Task{
