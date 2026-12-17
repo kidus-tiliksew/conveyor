@@ -93,7 +93,11 @@ const disputedFindings = [
   },
 ]
 
-async function mockDisputeInbox(page: Page, onSubmit?: (body: Record<string, unknown>) => void) {
+async function mockDisputeInbox(
+  page: Page,
+  onSubmit?: (body: Record<string, unknown>) => void,
+  findings = disputedFindings,
+) {
   await page.addInitScript(() => {
     localStorage.setItem('conveyor-workspace', 'demo')
   })
@@ -135,12 +139,12 @@ async function mockDisputeInbox(page: Page, onSubmit?: (body: Record<string, unk
       })
     }
     if (url.pathname === `/v1/tasks/${disputedTask.id}/findings`) {
-      return route.fulfill({ json: { findings: disputedFindings } })
+      return route.fulfill({ json: { findings } })
     }
     if (url.pathname === `/v1/tasks/${disputedTask.id}/adjudicate-findings` && route.request().method() === 'POST') {
       const payload = route.request().postDataJSON() as Record<string, unknown>
       onSubmit?.(payload)
-      return route.fulfill({ json: { task: disputedTask, findings: disputedFindings } })
+      return route.fulfill({ json: { task: disputedTask, findings } })
     }
     if (url.pathname === '/v1/events/stream') {
       return route.fulfill({ status: 200, contentType: 'text/event-stream', body: '' })
@@ -198,6 +202,55 @@ test('adjudicate_findings composer lists disputed findings and posts adjudicatio
         },
       ],
       approve_if_cleared: true,
+    })
+})
+
+test('adjudicate_findings excludes historical operator_decided findings even when disposition_status is disputed', async ({
+  page,
+}) => {
+  let submitted: Record<string, unknown> | undefined
+  const historicalDisputedFinding = {
+    ...disputedFindings[0],
+    finding_id: 'F-1-1-1',
+    review_round: 1,
+    problem: 'Historical round 1 finding already decided by operator.',
+    status: 'operator_decided',
+    disposition_status: 'disputed',
+    operator_resolution: 'upheld',
+  }
+  await mockDisputeInbox(
+    page,
+    (body) => {
+      submitted = body
+    },
+    [historicalDisputedFinding, disputedFindings[0]],
+  )
+
+  await page.goto('/inbox')
+  await page.locator('button[data-choice="adjudicate_findings"]').click()
+
+  await expect(page.locator('[data-adjudication-entry="F-2-1-1"]')).toBeVisible()
+  await expect(page.locator('[data-adjudication-entry="F-1-1-1"]')).toHaveCount(0)
+
+  const entry = page.locator('[data-adjudication-entry="F-2-1-1"]')
+  await entry.getByLabel('Upheld').check()
+  await entry.getByLabel('Rationale for F-2-1-1').fill('Confirming round 2 finding.')
+
+  const submit = page.getByRole('button', { name: 'Adjudicate findings', exact: true })
+  await expect(submit).toBeEnabled()
+  await submit.click()
+
+  await expect
+    .poll(() => submitted)
+    .toEqual({
+      adjudications: [
+        {
+          finding_id: 'F-2-1-1',
+          resolution: 'upheld',
+          rationale: 'Confirming round 2 finding.',
+        },
+      ],
+      approve_if_cleared: false,
     })
 })
 

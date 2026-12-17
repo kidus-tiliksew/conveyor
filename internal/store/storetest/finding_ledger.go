@@ -158,6 +158,12 @@ func runFindingLedger(t *testing.T, x Fixture) {
 		Summary: "first", Feedback: "fix 1", PolicyVersion: 1, MaxBounces: 3,
 		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "first", RequestedFix: "fix 1"}},
 	}))
+	if cur, err := x.Backend.GetTask(x.Context, tZero.ID); err != nil {
+		t.Fatal(err)
+	} else if cur.State == core.TaskQueued {
+		_, err = plane.Perform(x.Context, tZero.ID, taskops.Command{Kind: core.TaskOrderClaim, NextStage: core.StageReview})
+		requireOK(t, err)
+	}
 	requireOK(t, ffAccept(x, core.ReviewDecision{
 		TaskID: tZero.ID, JobID: tZero.ID + "-rev-b", ReviewWorkOrderID: tZero.ID + "-rev-b",
 		ReviewRound: 0, ReviewSeat: 0, Verdict: "changes_requested", ReasonCode: "defect",
@@ -171,8 +177,12 @@ func runFindingLedger(t *testing.T, x Fixture) {
 	}
 
 	// Upheld adjudication requeues to implement with ProjectStages and remains open for disposition.
-	_, err = plane.Perform(x.Context, tZero.ID, taskops.Command{Kind: core.TaskOrderClaim, NextStage: core.StageImplement})
-	requireOK(t, err)
+	if cur, err := x.Backend.GetTask(x.Context, tZero.ID); err != nil {
+		t.Fatal(err)
+	} else if cur.State == core.TaskQueued {
+		_, err = plane.Perform(x.Context, tZero.ID, taskops.Command{Kind: core.TaskOrderClaim, NextStage: core.StageImplement})
+		requireOK(t, err)
+	}
 	_, err = plane.Perform(x.Context, tZero.ID, taskops.Command{Kind: core.TaskGateFindingDispute, NextStage: core.StageImplement})
 	requireOK(t, err)
 	requeued, err := plane.AdjudicateFindings(x.Context, tZero.ID, []core.FindingAdjudication{{

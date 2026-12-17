@@ -12,9 +12,7 @@ const resolutionLabels: { value: FindingAdjudicationResolution; label: string }[
 ]
 
 export function selectDisputedFindings(entries: FindingLedgerEntry[]): FindingLedgerEntry[] {
-  const disputed = entries.filter((entry) => entry.status === 'disputed' || entry.disposition_status === 'disputed')
-  if (disputed.length > 0) return disputed
-  return entries.filter((entry) => entry.status === 'open')
+  return entries.filter((entry) => entry.status === 'disputed')
 }
 
 export function AdjudicationList({
