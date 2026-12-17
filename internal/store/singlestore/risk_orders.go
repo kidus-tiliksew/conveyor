@@ -546,7 +546,8 @@ func (s *Store) wakeTaskAfterRiskOrderTx(ctx context.Context, tx *sql.Tx, task c
 	if err != nil {
 		return err
 	}
-	if current.State != core.TaskQueued {
+	if current.State != core.TaskQueued &&
+		!(current.State == core.TaskAwaiting && current.GateKind == core.GateKindPlanApproval) {
 		return nil
 	}
 	_, err = s.enqueueTaskTx(ctx, tx, task.ID, documentWorkspace(ctx))

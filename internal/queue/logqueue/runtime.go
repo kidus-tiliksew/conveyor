@@ -425,13 +425,32 @@ func (rt *Runtime) retryDelay(kind string, attempt int) time.Duration {
 }
 
 func (rt *Runtime) appendOutcome(ctx context.Context, job Job, kind string, payload outcomePayload, now time.Time) error {
-	encoded, err := json.Marshal(payload)
-	if err != nil {
-		return err
+	var err error
+	for range 8 {
+		var encoded []byte
+		encoded, err = json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		_, err = rt.log.Append(ctx, job.Workspace, job.Stream, job.Head, []eventlog.NewEvent{{
+			Kind: kind, ActorID: rt.opts.WorkerID, ActorRole: "system", Payload: encoded, At: now,
+		}})
+		if err == nil || !eventlog.IsVersionConflict(err) {
+			return err
+		}
+		current, loadErr := Load(ctx, rt.log, job.Workspace, job.Stream)
+		if loadErr != nil {
+			return loadErr
+		}
+		if current.State != StateRunning || current.Generation != job.Generation || current.Attempt != job.Attempt {
+			return err
+		}
+		if kind == KindCompleted && current.RerunRequested {
+			kind = KindSnoozed
+			payload.Until = now
+		}
+		job.Head = current.Head
 	}
-	_, err = rt.log.Append(ctx, job.Workspace, job.Stream, job.Head, []eventlog.NewEvent{{
-		Kind: kind, ActorID: rt.opts.WorkerID, ActorRole: "system", Payload: encoded, At: now,
-	}})
 	return err
 }
 

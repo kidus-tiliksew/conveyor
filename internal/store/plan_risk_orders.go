@@ -47,6 +47,29 @@ func (e *PlanRiskRatingOpenError) Error() string {
 // Is makes errors.Is(err, ErrPlanRiskRatingOpen) match.
 func (e *PlanRiskRatingOpenError) Is(target error) bool { return target == ErrPlanRiskRatingOpen }
 
+// PlanAutoApproveAllowed reports whether task's frozen risk policy permits
+// automatic approval of plan version given its recorded risk ratings.
+func PlanAutoApproveAllowed(task core.Task, version int, ratings []core.RiskRating) bool {
+	if !task.SetupContract.Risk.Enforcing() {
+		return false
+	}
+	var planTier riskpolicy.Tier
+	for _, rating := range ratings {
+		if rating.PlanVersion == version && rating.Tier.Valid() {
+			planTier = riskpolicy.MaxTier(planTier, rating.Tier)
+		}
+	}
+	if !planTier.Valid() {
+		return false
+	}
+	effective := planTier
+	if current, ok := core.RiskTierOf(ratings); ok {
+		effective = riskpolicy.MaxTier(effective, current.Tier)
+	}
+	row, ok := task.SetupContract.Risk.Tiers.Row(effective)
+	return ok && row.AutoApprovePlan
+}
+
 // PlanApprovalRiskRefusal returns *PlanRiskRatingOpenError when the task's
 // frozen risk mode is enforce and the risk order of plan version is open:
 // queued, claimed, or stale or timed out and waiting for recovery to return it

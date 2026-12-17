@@ -399,4 +399,32 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 			t.Fatalf("an unapproved version set the tier %s", got)
 		}
 	})
+
+	t.Run("AutoApproveSpecVersionIfUnapproved", func(t *testing.T) {
+		task := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		task.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
+		requireOK(t, st.CreateTask(ctx, task))
+		mustSubmit(t, task.ID)
+		order := requireOrders(t, task.ID, 1)[0]
+		rate(t, task.ID, order.Order.ID, "auto-approve", riskpolicy.TierLow)
+
+		committed, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
+			"plan_version": 1,
+			"tier":         "low",
+			"policy":       "auto_approve_plan",
+		})
+		requireOK(t, err)
+		if !committed {
+			t.Fatal("expected AutoApproveSpecVersionIfUnapproved to commit on unapproved plan_approval task")
+		}
+		committedAgain, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
+			"plan_version": 1,
+			"tier":         "low",
+			"policy":       "auto_approve_plan",
+		})
+		requireOK(t, err)
+		if committedAgain {
+			t.Fatal("expected repeated AutoApproveSpecVersionIfUnapproved to return committed=false")
+		}
+	})
 }

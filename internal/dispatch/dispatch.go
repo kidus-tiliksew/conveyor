@@ -411,6 +411,19 @@ func (d *Dispatcher) dispatchSnapshot(ctx context.Context, task core.Task, check
 	if err != nil {
 		return err
 	}
+	if task.State == core.TaskAwaiting && task.GateKind == core.GateKindPlanApproval {
+		updated, advanced, autoErr := d.maybeAutoApprovePlanAtGate(ctx, task)
+		if autoErr != nil {
+			return autoErr
+		}
+		if !advanced {
+			return nil
+		}
+		task = updated
+		if isBlueprintAnchor(task) {
+			return nil
+		}
+	}
 	if task.NextStage == "" {
 		return nil
 	}
@@ -2170,6 +2183,123 @@ func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec
 		return err
 	}
 	return errors.Join(childRead, err)
+}
+
+// maybeAutoApprovePlanAtGate evaluates whether an enforcing task waiting at
+// plan_approval qualifies for opt-in auto_approve_plan advancement and, if so,
+// atomically approves the latest spec version and transitions the task to
+// implementation. It returns (updatedTask, true, nil) only when it advanced
+// the task out of plan_approval.
+func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.Task) (core.Task, bool, error) {
+	if !task.SetupContract.Risk.Enforcing() {
+		return task, false, nil
+	}
+	spec, found, err := d.Store.GetLatestSpecVersion(ctx, task.ID)
+	if err != nil || !found {
+		return task, false, err
+	}
+	if !spec.Approved {
+		orders, err := d.Store.ListTaskRiskOrders(ctx, task.ID)
+		if err != nil {
+			return task, false, err
+		}
+		if store.PlanApprovalRiskRefusal(task, orders, spec.Version) != nil {
+			return task, false, nil
+		}
+		hasCompletedPlanOrder := false
+		for _, ro := range orders {
+			if ro.Subject.Kind() == riskpolicy.RiskSubjectPlan && ro.Subject.PlanVersion == spec.Version && ro.Order.State == core.WorkOrderCompleted {
+				hasCompletedPlanOrder = true
+				break
+			}
+		}
+		if !hasCompletedPlanOrder {
+			return task, false, nil
+		}
+		ratings, err := d.Store.ListTaskRiskRatings(ctx, task.ID)
+		if err != nil {
+			return task, false, err
+		}
+		var planTier riskpolicy.Tier
+		for _, rating := range ratings {
+			if rating.PlanVersion == spec.Version && rating.Tier.Valid() {
+				planTier = riskpolicy.MaxTier(planTier, rating.Tier)
+			}
+		}
+		if !planTier.Valid() {
+			return task, false, nil
+		}
+		row, ok := task.SetupContract.Risk.Tiers.Row(planTier)
+		if !ok || !row.AutoApprovePlan {
+			return task, false, nil
+		}
+		committed, err := d.Store.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, spec.Version, map[string]any{
+			"plan_version": spec.Version,
+			"tier":         string(planTier),
+			"policy":       "auto_approve_plan",
+		})
+		if err != nil {
+			var refusal *store.PlanRiskRatingOpenError
+			if errors.As(err, &refusal) {
+				return task, false, nil
+			}
+			return task, false, err
+		}
+		if !committed {
+			current, getErr := d.Store.GetTask(ctx, task.ID)
+			if getErr != nil {
+				return task, false, getErr
+			}
+			if current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval {
+				return current, false, nil
+			}
+			latest, latestFound, latestErr := d.Store.GetLatestSpecVersion(ctx, task.ID)
+			if latestErr != nil {
+				return current, false, latestErr
+			}
+			if !latestFound || latest.Version != spec.Version || !latest.Approved {
+				return current, false, nil
+			}
+			spec = latest
+		}
+	}
+
+	var children []core.Task
+	var childRead error
+	if spec.LegacyGate {
+		var matErr error
+		children, matErr = d.Store.ApproveSpecVersionAndMaterialize(ctx, task.ID, spec.Version)
+		var approvalCommitted *store.SpecApprovalCommittedError
+		if errors.As(matErr, &approvalCommitted) {
+			childRead, matErr = matErr, nil
+		}
+		if matErr != nil {
+			return task, false, matErr
+		}
+	}
+	if err = d.transitionPlan(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}); err != nil {
+		if current, getErr := d.Store.GetTask(ctx, task.ID); getErr == nil && (current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval) {
+			return current, false, nil
+		}
+		if childRead != nil {
+			return task, false, errors.Join(childRead, err)
+		}
+		return task, false, err
+	}
+	for _, child := range children {
+		d.Enqueue(ctx, child.ID)
+	}
+	if err = d.queueApprovedIssue(ctx, task, spec); err != nil {
+		if childRead != nil {
+			return task, false, errors.Join(childRead, err)
+		}
+		return task, false, err
+	}
+	updated, err := d.Store.GetTask(ctx, task.ID)
+	if err != nil {
+		return task, false, err
+	}
+	return updated, true, childRead
 }
 
 func (d *Dispatcher) cancelContestedImplementationOrder(ctx context.Context, workOrderID, attemptID string) error {

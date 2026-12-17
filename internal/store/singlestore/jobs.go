@@ -270,6 +270,57 @@ func (s *Store) ApproveSpecVersion(ctx context.Context, id string, version int) 
 	return s.taskTx(ctx, id, func(tx *sql.Tx) error { return approveSpecVersionTx(ctx, tx, id, version) })
 }
 
+func (s *Store) AutoApproveSpecVersionIfUnapproved(ctx context.Context, id string, version int, payload map[string]any) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AutoApproveSpecVersionIfUnapproved")
+	var committed bool
+	err := s.taskTx(ctx, id, func(tx *sql.Tx) error {
+		task, err := getTaskRow(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval {
+			return nil
+		}
+		var latestVersion int
+		var approved bool
+		err = tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE workspace_id=? AND task_id=? ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id).Scan(&latestVersion, &approved)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if latestVersion != version || approved {
+			return nil
+		}
+		if err := planApprovalRiskRefusalTx(ctx, tx, id, version); err != nil {
+			return err
+		}
+		ratings, err := listRiskRatings(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !store.PlanAutoApproveAllowed(task, version, ratings) {
+			return nil
+		}
+		if err := approveSpecTx(ctx, tx, id, version); err != nil {
+			return err
+		}
+		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+			return err
+		}
+		if err := taskEvent(ctx, tx, core.Event{TaskID: id, Kind: "plan.auto_approved", Payload: core.JSONPayload(payload)}); err != nil {
+			return err
+		}
+		if err := finishSpecApprovalTx(ctx, tx, id); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
+}
+
 // approveSpecVersionTx approves the latest plan version in a transaction that
 // holds the task's operation lock.
 func approveSpecVersionTx(ctx context.Context, tx *sql.Tx, id string, version int) error {

@@ -330,11 +330,14 @@ func (m *memory) approveSpecVersionAndMaterializeLocked(ctx context.Context, tas
 			return nil, nil, fmt.Errorf("decode blueprint decomposition: %w", err)
 		}
 	}
+	wasApproved := versions[len(versions)-1].Approved
 	if len(decomposition) == 0 {
-		versions[len(versions)-1].Approved = true
-		versions[len(versions)-1].ApprovedAt = time.Now().UTC()
-		m.specs[taskID] = versions
-		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+		if !wasApproved {
+			versions[len(versions)-1].Approved = true
+			versions[len(versions)-1].ApprovedAt = time.Now().UTC()
+			m.specs[taskID] = versions
+			m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+		}
 		return nil, nil, nil
 	}
 	if err := core.ValidateBlueprintDecomposition(decomposition); err != nil {
@@ -425,10 +428,12 @@ func (m *memory) approveSpecVersionAndMaterializeLocked(ctx context.Context, tas
 				Payload: core.JSONPayload(map[string]string{"task_id": child.ID, "depends_on_task_id": dependencyID})})
 		}
 	}
-	versions[len(versions)-1].Approved = true
-	versions[len(versions)-1].ApprovedAt = createdAt
-	m.specs[taskID] = versions
-	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+	if !wasApproved {
+		versions[len(versions)-1].Approved = true
+		versions[len(versions)-1].ApprovedAt = createdAt
+		m.specs[taskID] = versions
+		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+	}
 	if len(createdSubs) > 0 {
 		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "blueprint.materialized", Payload: core.JSONPayload(map[string]any{
 			"version": version, "children_created": len(createdSubs), "children_total": len(decomposition),

@@ -1352,10 +1352,11 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx *sql.Tx, taskID 
 		return nil, nil, err
 	}
 	var decompositionJSON []byte
-	if err = tx.QueryRowContext(ctx, `SELECT decomposition FROM task_specs
+	var wasApproved bool
+	if err = tx.QueryRowContext(ctx, `SELECT decomposition, approved FROM task_specs
 		WHERE task_id=? AND version=? AND workspace_id=?
 		  AND version=(SELECT MAX(version) FROM task_specs WHERE task_id=? AND workspace_id=?)
-		FOR UPDATE`, taskID, version, documentWorkspace(ctx), taskID, documentWorkspace(ctx)).Scan(&decompositionJSON); err != nil {
+		FOR UPDATE`, taskID, version, documentWorkspace(ctx), taskID, documentWorkspace(ctx)).Scan(&decompositionJSON, &wasApproved); err != nil {
 		return nil, nil, fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
 	}
 	var decomposition []core.BlueprintDecompositionItem
@@ -1487,11 +1488,13 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx *sql.Tx, taskID 
 			}
 		}
 	}
-	if err = approveSpecTx(ctx, tx, taskID, version); err != nil {
-		return nil, nil, err
-	}
-	if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
-		return nil, nil, err
+	if !wasApproved {
+		if err = approveSpecTx(ctx, tx, taskID, version); err != nil {
+			return nil, nil, err
+		}
+		if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, item := range decomposition {
 		child := childrenBySub[item.ID]

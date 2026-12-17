@@ -441,7 +441,7 @@ func (s *Store) ReconcileQueuedTasks(ctx context.Context) (int, error) {
 // transaction, so a hold read after that commit is gone and the later job
 // read finds the wake active (component-work-orders invariant 66).
 func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids []string) ([]string, error) {
-	query, args := `SELECT t.id,t.next_stage FROM tasks t WHERE t.workspace_id=? AND t.state='queued' AND NOT(t.parent_task_id IS NULL AND t.next_stage='implement' AND EXISTS(SELECT 1 FROM tasks c WHERE c.workspace_id=t.workspace_id AND c.parent_task_id=t.id)) AND NOT (`+blockingOrderSQL("t")+`)`, []any{ws}
+	query, args := `SELECT t.id,t.next_stage FROM tasks t WHERE t.workspace_id=? AND ((t.state='queued' AND NOT(t.parent_task_id IS NULL AND t.next_stage='implement' AND EXISTS(SELECT 1 FROM tasks c WHERE c.workspace_id=t.workspace_id AND c.parent_task_id=t.id)) AND NOT (`+blockingOrderSQL("t")+`)) OR (t.state='awaiting' AND t.gate_kind='plan_approval' AND (EXISTS(SELECT 1 FROM task_specs s WHERE s.workspace_id=t.workspace_id AND s.task_id=t.id AND s.version=(SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id=t.workspace_id AND s2.task_id=t.id) AND s.approved) OR (EXISTS(SELECT 1 FROM work_orders wo JOIN risk_orders ro ON ro.workspace_id=wo.workspace_id AND ro.work_order_id=wo.id JOIN task_specs s ON s.workspace_id=t.workspace_id AND s.task_id=t.id AND s.version=ro.plan_version WHERE wo.workspace_id=t.workspace_id AND wo.task_id=t.id AND wo.stage='risk' AND wo.state='completed' AND ro.plan_version>0 AND s.version=(SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id=t.workspace_id AND s2.task_id=t.id)) AND NOT EXISTS(SELECT 1 FROM work_orders wo_open JOIN risk_orders ro_open ON ro_open.workspace_id=wo_open.workspace_id AND ro_open.work_order_id=wo_open.id WHERE wo_open.workspace_id=t.workspace_id AND wo_open.task_id=t.id AND wo_open.stage='risk' AND wo_open.state IN ('queued','claimed','stale','timed_out') AND ro_open.plan_version>0)))))`, []any{ws}
 	if ids != nil {
 		query += ` AND t.id IN (` + strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",") + `)`
 		for _, id := range ids {
@@ -472,6 +472,28 @@ func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids
 	}
 	out := make([]string, 0, len(candidates))
 	for _, c := range candidates {
+		if c.nextStage == "" {
+			taskRow, taskErr := getTaskRow(ctx, tx, c.id)
+			if taskErr != nil {
+				return nil, taskErr
+			}
+			if taskRow.State == core.TaskAwaiting && taskRow.GateKind == core.GateKindPlanApproval {
+				var latestVersion int
+				var approved bool
+				if err := tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE workspace_id=? AND task_id=? ORDER BY version DESC LIMIT 1`, ws, c.id).Scan(&latestVersion, &approved); err != nil {
+					return nil, err
+				}
+				if !approved {
+					ratings, ratingErr := listRiskRatings(ctx, tx, c.id)
+					if ratingErr != nil {
+						return nil, ratingErr
+					}
+					if !store.PlanAutoApproveAllowed(taskRow, latestVersion, ratings) {
+						continue
+					}
+				}
+			}
+		}
 		if c.nextStage == core.StageReview {
 			held, err := reconcileRiskHeldTx(ctx, tx, c.id)
 			if err != nil {
