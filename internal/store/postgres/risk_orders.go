@@ -579,7 +579,7 @@ func (s *Store) wakeTaskAfterRiskOrderTx(ctx context.Context, tx pgx.Tx, task co
 		return nil
 	}
 	var state, gateKind string
-	if err := tx.QueryRow(ctx, `SELECT state, gate_kind FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), task.ID).Scan(&state, &gateKind); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT state, COALESCE(gate_kind, '') FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), task.ID).Scan(&state, &gateKind); err != nil {
 		return notFound(err, "task %s", task.ID)
 	}
 	if core.TaskState(state) != core.TaskQueued &&

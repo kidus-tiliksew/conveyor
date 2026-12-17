@@ -30,20 +30,55 @@ func TestEnqueueOrRerun_StatesAndVersionConflictRace(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	t.Run("available job suppresses duplicate without rerun event", func(t *testing.T) {
+	t.Run("available job stays available on version-checked handoff", func(t *testing.T) {
 		log := memlog.New()
 		inserted, err := EnqueueOrRerun(ctx, log, "ws", "demo", "k1", demoArgs{Key: "k1"}, 3, now)
 		if err != nil || !inserted {
 			t.Fatalf("first enqueue inserted=%t err=%v", inserted, err)
 		}
-		headBefore := LoadHeadForTest(t, log, "ws", StreamFor("demo", "k1"))
+		stream := StreamFor("demo", "k1")
 		inserted, err = EnqueueOrRerun(ctx, log, "ws", "demo", "k1", demoArgs{Key: "k1"}, 3, now)
 		if err != nil || inserted {
 			t.Fatalf("duplicate enqueue inserted=%t err=%v", inserted, err)
 		}
-		headAfter := LoadHeadForTest(t, log, "ws", StreamFor("demo", "k1"))
-		if headAfter != headBefore {
-			t.Fatalf("expected no event appended for available job, head %d -> %d", headBefore, headAfter)
+		job, err := Load(ctx, log, "ws", stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.State != StateAvailable || job.RerunRequested || job.Generation != 1 {
+			t.Fatalf("expected available generation 1 without RerunRequested, got=%+v", job)
+		}
+	})
+
+	t.Run("available job detects concurrent claim and completion during handoff", func(t *testing.T) {
+		base := memlog.New()
+		if _, err := EnqueueOrRerun(ctx, base, "ws", "demo", "k1-race", demoArgs{Key: "k1-race"}, 3, now); err != nil {
+			t.Fatal(err)
+		}
+		stream := StreamFor("demo", "k1-race")
+		job, err := Load(ctx, base, "ws", stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		racing := &racingCompleteLog{Store: base}
+		racing.interceptOnce.Store(true)
+		racing.onRerunAppend = func() {
+			// Concurrent worker claims and completes the available job before handoff lands.
+			appendKind(t, base, "ws", stream, job.Head, KindClaimed, claimedPayload{Attempt: 1, Worker: "w", ClaimedAt: now})
+			appendKind(t, base, "ws", stream, job.Head+1, KindCompleted, outcomePayload{Attempt: 1})
+		}
+
+		inserted, err := EnqueueOrRerun(ctx, racing, "ws", "demo", "k1-race", demoArgs{Key: "k1-race"}, 3, now)
+		if err != nil || !inserted {
+			t.Fatalf("expected EnqueueOrRerun to open generation 2 after claim+complete race, inserted=%t err=%v", inserted, err)
+		}
+		after, err := Load(ctx, base, "ws", stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Generation != 2 || after.State != StateAvailable || after.RerunRequested {
+			t.Fatalf("expected generation 2 available, got=%+v", after)
 		}
 	})
 

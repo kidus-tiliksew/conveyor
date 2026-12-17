@@ -2789,7 +2789,7 @@ func (m *memory) AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID 
 	if err := m.planApprovalRiskRefusalLocked(ctx, taskID, version); err != nil {
 		return false, err
 	}
-	if !PlanAutoApproveAllowed(task, version, m.riskRatings[memoryScopedKey{workspace: task.Workspace, id: taskID}]) {
+	if !PlanAutoApproveAllowed(task, version, m.riskRatingsLocked(ctx, task)) {
 		return false, nil
 	}
 	now := time.Now().UTC()

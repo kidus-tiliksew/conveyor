@@ -200,7 +200,10 @@ func EnqueueOrRerun(ctx context.Context, log eventlog.Store, workspace, kind, ke
 				return false, nil
 			}
 		case jobindex.Unfinished(state):
-			return false, nil
+			_, err = log.Append(ctx, workspace, stream, head, rerunEvents)
+			if err == nil {
+				return false, nil
+			}
 		default:
 			_, err = log.Append(ctx, workspace, stream, head, enqueueEvents)
 			if err == nil {
