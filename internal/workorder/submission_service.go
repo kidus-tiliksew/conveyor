@@ -31,13 +31,30 @@ func (s *Service) SubmitForReview(ctx context.Context, id, session, headSHA stri
 	return s.SubmitForReviewWithReviewSeats(ctx, id, session, headSHA, nil, nil)
 }
 
+// SubmissionOptions carries optional parameters for SubmitForReviewWithOptions.
+type SubmissionOptions struct {
+	ReviewSeats       *int
+	Dispositions      []core.SubmissionGovernanceDisposition
+	DisputeEscalation bool
+	DisputeRationale  string
+}
+
 // SubmitForReviewWithReviewSeats is SubmitForReview with an optional declared
 // review seat count and optional governance dispositions; nil declares none
 // (feature-review-seat-minimum RS-4; req-task-centric-delivery AC-6.2).
 func (s *Service) SubmitForReviewWithReviewSeats(ctx context.Context, id, session, headSHA string, reviewSeats *int, dispositions []core.SubmissionGovernanceDisposition) (map[string]any, error) {
-	if reviewSeats != nil {
-		declared := *reviewSeats
-		reviewSeats = &declared
+	return s.SubmitForReviewWithOptions(ctx, id, session, headSHA, SubmissionOptions{
+		ReviewSeats:  reviewSeats,
+		Dispositions: dispositions,
+	})
+}
+
+// SubmitForReviewWithOptions is SubmitForReview with optional review seats,
+// governance dispositions, and finding-dispute escalation.
+func (s *Service) SubmitForReviewWithOptions(ctx context.Context, id, session, headSHA string, opts SubmissionOptions) (map[string]any, error) {
+	if opts.ReviewSeats != nil {
+		declared := *opts.ReviewSeats
+		opts.ReviewSeats = &declared
 	}
 	order, _, err := s.admitSubmission(ctx, id, session, headSHA)
 	if err != nil {
@@ -54,7 +71,7 @@ func (s *Service) SubmitForReviewWithReviewSeats(ctx context.Context, id, sessio
 	defer release()
 	err = s.Store.WithTaskSideEffectLock(lockCtx, order.TaskID, func(ctx context.Context) error {
 		var submitErr error
-		result, submitErr = s.submitForReviewLocked(ctx, id, session, headSHA, reviewSeats, dispositions)
+		result, submitErr = s.submitForReviewLocked(ctx, id, session, headSHA, opts)
 		return submitErr
 	})
 	if err == nil && s.Dispatcher != nil {
@@ -102,7 +119,9 @@ func claimSubmission(headSHA string) claimMode {
 	}}
 }
 
-func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSHA string, reviewSeats *int, dispositions []core.SubmissionGovernanceDisposition) (map[string]any, error) {
+func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSHA string, opts SubmissionOptions) (map[string]any, error) {
+	reviewSeats := opts.ReviewSeats
+	dispositions := opts.Dispositions
 	order, replay, err := s.admitSubmission(ctx, id, session, headSHA)
 	if err != nil {
 		return nil, err
@@ -146,6 +165,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if refresh, ok, refreshErr := s.dispatchedConflictRefresh(ctx, task, order, headSHA); refreshErr != nil {
 		return nil, refreshErr
 	} else if ok {
+		if opts.DisputeEscalation {
+			return nil, store.Refusef("dispute_escalation is refused on a completing conflict-fix refresh")
+		}
 		if len(dispositions) > 0 {
 			return nil, store.Refusef("governance dispositions are refused on a completing conflict-fix refresh")
 		}
@@ -155,13 +177,79 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 		return s.completeDispatchedRefresh(ctx, cfg, task, order, headSHA, refresh, checked, documentation, reviewSeats)
 	}
-	// Read-only admission: the task must accept stage.advance and the order's
-	// own job must be completable before any submission side effect.
-	if _, err = core.TransitionTask(task.State, core.TaskStageAdvance); err != nil {
+	// Read-only admission: the task must accept stage.advance (or gate.finding_dispute
+	// for dispute escalation) and the order's own job must be completable before
+	// any submission side effect.
+	if opts.DisputeEscalation {
+		if _, err = core.TransitionTask(task.State, core.TaskGateFindingDispute); err != nil {
+			return nil, store.Refuse(fmt.Errorf("submission refused before side effects: %w", err))
+		}
+	} else if _, err = core.TransitionTask(task.State, core.TaskStageAdvance); err != nil {
 		return nil, store.Refuse(fmt.Errorf("submission refused before side effects: %w", err))
 	}
 	if err = s.submissionJobReady(ctx, order); err != nil {
 		return nil, err
+	}
+	compactEvents, err := s.Store.ListCompactEvents(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	rejected, hasRejected := store.RejectedSubmissionHead(compactEvents)
+	sameRejectedHead := hasRejected && rejected.HeadSHA == headSHA
+	if opts.DisputeEscalation {
+		rationale := strings.TrimSpace(opts.DisputeRationale)
+		if rationale == "" {
+			return nil, store.Refusef("dispute_rationale is required when dispute_escalation is true")
+		}
+		if !sameRejectedHead {
+			return nil, store.Refusef("dispute_escalation requires resubmitting the just-rejected head commit")
+		}
+		if len(dispositions) > 0 {
+			return nil, store.Refusef("governance_dispositions are refused when dispute_escalation is true")
+		}
+		escalation := &store.DisputeEscalation{
+			HeadSHA:     headSHA,
+			Rationale:   store.SummarizeBounceFeedback(rationale),
+			ReviewRound: rejected.ReviewRound,
+		}
+		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation); err != nil {
+			return nil, err
+		}
+		result := map[string]any{
+			"dispute_escalated": true,
+			"gate_kind":         string(core.GateKindFindingDispute),
+			"head_sha":          headSHA,
+			"await_review":      false,
+		}
+		if rejected.ReviewRound > 0 {
+			result["review_round"] = rejected.ReviewRound
+		}
+		if prURL := s.recordedPRURL(ctx, task.ID); prURL != "" {
+			result["pr_url"] = prURL
+		}
+		return result, nil
+	}
+	if sameRejectedHead {
+		if rejected.ReasonCode == store.VerificationCodeReviewAuthorityDrift {
+			if !task.SetupContract.VerifyStage {
+				reader, hasReader := s.Store.(store.FreshVerificationAttemptReader)
+				if !hasReader {
+					return nil, store.Refusef("head_sha %s was rejected for %s; fresh verification reader is unavailable", headSHA, store.VerificationCodeReviewAuthorityDrift)
+				}
+				fresh, freshErr := reader.HasFreshVerificationAttempt(ctx, task, order, headSHA, rejected.At)
+				if freshErr != nil {
+					return nil, freshErr
+				}
+				if !fresh {
+					return nil, store.Refusef("head_sha %s was rejected for %s; run fresh verification under current authority before resubmitting", headSHA, store.VerificationCodeReviewAuthorityDrift)
+				}
+			}
+		} else {
+			if rejected.ReviewRound > 0 {
+				return nil, store.Refusef("head_sha %s was already rejected in review round %d; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA, rejected.ReviewRound)
+			}
+			return nil, store.Refusef("head_sha %s was already rejected; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA)
+		}
 	}
 	// Eligible task-owned evidence reaches the review seats and the pull
 	// request; its absence never refuses the submission
@@ -832,6 +920,15 @@ func (s *Service) submissionJobReady(ctx context.Context, order core.WorkOrder) 
 	return store.ValidateSubmissionJob(order, core.Job{}, false)
 }
 
+func (s *Service) completeDisputeEscalation(ctx context.Context, order core.WorkOrder, headSHA string, escalation *store.DisputeEscalation) error {
+	order.State = core.WorkOrderSubmitted
+	order.HeadSHA = headSHA
+	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DisputeEscalation: escalation})
+	})
+	return err
+}
+
 // completeImplementationSubmission records the submitted order and completes
 // its own job atomically, with the head's risk order effects when headRisk is
 // set; a completion failure leaves none of them written
@@ -1006,6 +1103,24 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 	}
 	refresh, refreshed := dispatchedRefresh{}, false
 	if !advanced {
+		if escalated, round, escErr := s.submissionDisputeEscalated(ctx, order); escErr != nil {
+			return nil, escErr
+		} else if escalated {
+			result := map[string]any{
+				"dispute_escalated": true,
+				"gate_kind":         string(core.GateKindFindingDispute),
+				"head_sha":          order.HeadSHA,
+				"await_review":      false,
+				"replayed":          true,
+			}
+			if round > 0 {
+				result["review_round"] = round
+			}
+			if prURL := s.recordedPRURL(ctx, task.ID); prURL != "" {
+				result["pr_url"] = prURL
+			}
+			return result, nil
+		}
 		if refresh, refreshed, err = s.dispatchedConflictRefresh(ctx, task, order, order.HeadSHA); err != nil {
 			return nil, err
 		}
@@ -1062,6 +1177,28 @@ func (s *Service) submissionReplayResult(ctx context.Context, order core.WorkOrd
 		return withReviewSeatsResult(result, unused, false), nil
 	}
 	return result, nil
+}
+
+// submissionDisputeEscalated reports whether order completed by escalating
+// a finding dispute to gate.finding_dispute.
+func (s *Service) submissionDisputeEscalated(ctx context.Context, order core.WorkOrder) (bool, int, error) {
+	events, err := s.Store.ListCompactEvents(ctx, order.TaskID)
+	if err != nil {
+		return false, 0, err
+	}
+	for _, event := range events {
+		if event.Kind != store.FindingDisputeEscalatedEventKind {
+			continue
+		}
+		var payload struct {
+			WorkOrderID string `json:"work_order_id"`
+			ReviewRound int    `json:"review_round"`
+		}
+		if json.Unmarshal(event.Payload, &payload) == nil && payload.WorkOrderID == order.ID {
+			return true, payload.ReviewRound, nil
+		}
+	}
+	return false, 0, nil
 }
 
 // submissionStageAdvanced reports whether the first task transition recorded

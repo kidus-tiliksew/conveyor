@@ -372,6 +372,40 @@ UNION ALL
 FROM events e
 JOIN tasks t ON t.id = e.task_id
 WHERE t.workspace_id = $1 AND e.task_id = ANY($2::text[]) AND e.kind = ANY($4::text[])
+ORDER BY e.task_id, e.at DESC, e.id DESC)
+UNION ALL
+(SELECT DISTINCT ON (e.task_id) e.task_id, 'pipeline.bounce_limit.feedback'::text AS kind,
+	CASE
+		WHEN jsonb_typeof(e.payload_json) = 'object' AND jsonb_typeof(e.payload_json->'feedback') = 'string' THEN left(e.payload_json->>'feedback', 512)
+		ELSE ''
+	END AS value
+FROM events e
+JOIN tasks t ON t.id = e.task_id
+WHERE t.workspace_id = $1 AND e.task_id = ANY($2::text[]) AND e.kind = 'pipeline.bounce_limit'
+ORDER BY e.task_id, e.at DESC, e.id DESC)
+UNION ALL
+(SELECT DISTINCT ON (e.task_id) e.task_id, 'pipeline.bounce_limit.review_policy'::text AS kind,
+	CASE
+		WHEN jsonb_typeof(e.payload_json) = 'object' AND jsonb_typeof(e.payload_json->'review_policy') = 'object' THEN (e.payload_json->'review_policy')::text
+		ELSE ''
+	END AS value
+FROM events e
+JOIN tasks t ON t.id = e.task_id
+WHERE t.workspace_id = $1 AND e.task_id = ANY($2::text[]) AND e.kind = 'pipeline.bounce_limit'
+ORDER BY e.task_id, e.at DESC, e.id DESC)
+UNION ALL
+(SELECT DISTINCT ON (e.task_id) e.task_id, 'work_order.finding_dispute_escalated'::text AS kind,
+	CASE
+		WHEN jsonb_typeof(e.payload_json) = 'object' THEN jsonb_build_object(
+			'head_sha', COALESCE(CASE WHEN jsonb_typeof(e.payload_json->'head_sha') = 'string' THEN e.payload_json->>'head_sha' ELSE '' END, ''),
+			'rationale', COALESCE(CASE WHEN jsonb_typeof(e.payload_json->'rationale') = 'string' THEN left(e.payload_json->>'rationale', 512) ELSE '' END, ''),
+			'review_round', CASE WHEN ` + positiveInt64SQL(`(e.payload_json->'review_round')::text`) + ` THEN (e.payload_json->'review_round') ELSE '0'::jsonb END
+		)::text
+		ELSE ''
+	END AS value
+FROM events e
+JOIN tasks t ON t.id = e.task_id
+WHERE t.workspace_id = $1 AND e.task_id = ANY($2::text[]) AND e.kind = 'work_order.finding_dispute_escalated'
 ORDER BY e.task_id, e.at DESC, e.id DESC)`
 
 // ListNextActionHistory computes store.NextActionHistory in two queries:

@@ -567,6 +567,7 @@ var occurrenceRules = map[string]occurrenceRule{
 	"plan_revision":       {opens: transitionBy(core.TaskGatePlanRevision)},
 	"merge_approval":      {opens: transitionBy(core.TaskGateMerge)},
 	"review_bounce_limit": {opens: transitionBy(core.TaskStageBounceLimit)},
+	"finding_dispute":     {opens: transitionBy(core.TaskGateFindingDispute)},
 	"job_failure":         {opens: transitionBy(core.TaskJobFail)},
 	"merge_execution":     {opens: transitionTo(core.TaskApproved)},
 	ReasonParked:          {opens: transitionTo(core.TaskParked)},

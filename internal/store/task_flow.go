@@ -128,8 +128,9 @@ const (
 // flowGateWaitText names the gate when the operator's decision is the gate
 // the stage carries.
 var flowGateWaitText = map[core.GateKind]string{
-	core.GateKindPlanApproval:  "Plan is waiting for you to approve the plan.",
-	core.GateKindMergeApproval: "Merge is waiting for you to approve the merge.",
+	core.GateKindPlanApproval:   "Plan is waiting for you to approve the plan.",
+	core.GateKindMergeApproval:  "Merge is waiting for you to approve the merge.",
+	core.GateKindFindingDispute: "Finding dispute is waiting for you to decide.",
 }
 
 // flowCheckHoldText states a merge held by its checks, from the hold reason
@@ -648,7 +649,7 @@ func FoldTaskFlow(events []core.Event, action nextaction.NextAction, recovery co
 		current = core.StageSpec
 	case core.GateKindMergeApproval:
 		current = core.StageMerge
-	case core.GateKindReviewBounceLimit:
+	case core.GateKindReviewBounceLimit, core.GateKindFindingDispute:
 		current = core.StageReview
 	case core.GateKindJobFailure:
 		current = lastClosedStage

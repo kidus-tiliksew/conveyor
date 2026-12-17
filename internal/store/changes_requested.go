@@ -2,9 +2,12 @@ package store
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
+	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 )
 
 // AtMergeGate reports whether the task's chronologically newest
@@ -72,9 +75,39 @@ type ChangesRequestedInput struct {
 	MaxBounces   int
 	ReviewRound  int
 	Reviews      any
+	ReviewPolicy *nextaction.FrozenReviewPolicySummary
 	Requeue      core.TaskCommand
 	EnforceLimit bool
 	At           time.Time
+}
+
+// FrozenReviewPolicySummaryFor returns a summary of contract's effective frozen
+// review policy, or nil when the contract carries no frozen policy.
+func FrozenReviewPolicySummaryFor(contract config.PolicyContract) *nextaction.FrozenReviewPolicySummary {
+	if !contract.HasFrozenPolicy() {
+		return nil
+	}
+	return &nextaction.FrozenReviewPolicySummary{
+		LaterRoundReview: contract.LaterRoundReviewScope(),
+		RefreshReview:    contract.RefreshReview,
+		FailFast:         contract.Review.FailFast,
+		MaxBounces:       contract.MaxBounces,
+		DistinctModels:   contract.Review.DistinctModels,
+		ReviewSeatMin:    len(contract.Review.Seats),
+	}
+}
+
+func boundedEscalationFeedback(feedback string) string {
+	trimmed := strings.TrimSpace(feedback)
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	const limit = 512
+	if len(runes) <= limit {
+		return trimmed
+	}
+	return string(runes[:limit-3]) + "..."
 }
 
 type ChangesRequestedPlan struct {
@@ -119,6 +152,12 @@ func PlanChangesRequested(input ChangesRequestedInput) ChangesRequestedPlan {
 		limitPayload := map[string]any{"count": input.Count, "window": input.Window, "max_bounces": input.MaxBounces}
 		if input.ReviewRound > 0 {
 			limitPayload["review_round"] = input.ReviewRound
+		}
+		if fb := boundedEscalationFeedback(input.Feedback); fb != "" {
+			limitPayload["feedback"] = fb
+		}
+		if input.ReviewPolicy != nil {
+			limitPayload["review_policy"] = input.ReviewPolicy
 		}
 		plan.Events = append(plan.Events, core.Event{TaskID: input.TaskID, JobID: input.JobID, Kind: "pipeline.bounce_limit", ActorID: input.ActorID, ActorRole: input.ActorRole, Payload: core.JSONPayload(limitPayload), At: input.At})
 	}

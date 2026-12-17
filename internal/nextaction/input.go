@@ -23,6 +23,7 @@ const (
 	KindPlanRevision      = "plan_revision"
 	KindMergeApproval     = "merge_approval"
 	KindReviewBounceLimit = "review_bounce_limit"
+	KindFindingDispute    = "finding_dispute"
 	KindJobFailure        = "job_failure"
 	KindMergeConflict     = "merge_conflict"
 	KindMergeExecution    = "merge_execution"
@@ -134,7 +135,10 @@ type Input struct {
 	PullRequest int
 	// BounceCount is the recorded bounce count that produced a
 	// review_bounce_limit gate, zero when none is recorded.
-	BounceCount int
+	BounceCount        int
+	BounceFeedback     string
+	FrozenReviewPolicy *FrozenReviewPolicySummary
+	FindingDispute     *FindingDisputeDetails
 	// GateSource is the source recorded by the event that produced the
 	// current review_bounce_limit or job_failure gate, such as
 	// "spec.output_invalid", and empty when that event records none. It
@@ -371,14 +375,36 @@ type Refusal struct {
 	Code string `json:"code,omitempty"`
 }
 
+// FrozenReviewPolicySummary summarizes a task's effective frozen review policy
+// for operator escalation surfaces.
+type FrozenReviewPolicySummary struct {
+	LaterRoundReview string `json:"later_round_review,omitempty"`
+	RefreshReview    string `json:"refresh_review,omitempty"`
+	FailFast         bool   `json:"fail_fast,omitempty"`
+	MaxBounces       int    `json:"max_bounces,omitempty"`
+	DistinctModels   bool   `json:"distinct_models,omitempty"`
+	ReviewSeatMin    int    `json:"review_seat_min,omitempty"`
+}
+
+// FindingDisputeDetails carries the escalated head, rationale, and review round
+// for a finding_dispute human gate.
+type FindingDisputeDetails struct {
+	HeadSHA     string `json:"head_sha,omitempty"`
+	Rationale   string `json:"rationale,omitempty"`
+	ReviewRound int    `json:"review_round,omitempty"`
+}
+
 type Details struct {
-	GateKind        string   `json:"gate_kind,omitempty"`
-	ReasonCode      string   `json:"reason_code,omitempty"`
-	StallReason     string   `json:"stall_reason,omitempty"`
-	ReleaseOutcome  string   `json:"release_outcome,omitempty"`
-	OrderIDs        []string `json:"order_ids,omitempty"`
-	Checkpoint      string   `json:"checkpoint,omitempty"`
-	CheckpointClass string   `json:"checkpoint_class,omitempty"`
+	GateKind           string                     `json:"gate_kind,omitempty"`
+	ReasonCode         string                     `json:"reason_code,omitempty"`
+	StallReason        string                     `json:"stall_reason,omitempty"`
+	ReleaseOutcome     string                     `json:"release_outcome,omitempty"`
+	OrderIDs           []string                   `json:"order_ids,omitempty"`
+	Checkpoint         string                     `json:"checkpoint,omitempty"`
+	CheckpointClass    string                     `json:"checkpoint_class,omitempty"`
+	BounceFeedback     string                     `json:"bounce_feedback,omitempty"`
+	FrozenReviewPolicy *FrozenReviewPolicySummary `json:"frozen_review_policy,omitempty"`
+	FindingDispute     *FindingDisputeDetails     `json:"finding_dispute,omitempty"`
 	// Citations are the checkpoint's citations with the cited version and
 	// statement or section unchanged (req-260820-394cac AC-4.1).
 	Citations        []core.WorkOrderAuthorityConflictCitation `json:"citations,omitempty"`

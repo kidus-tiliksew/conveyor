@@ -480,7 +480,8 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 				TaskID: decision.TaskID, JobID: decision.JobID, ActorID: actorID, ActorRole: core.ActorAgent,
 				ReasonCode: aggregate.ReasonCode, Feedback: aggregate.Feedback, Source: "mcp-review-panel",
 				Count: int(count), Window: int(window), MaxBounces: decision.MaxBounces, ReviewRound: decision.ReviewRound,
-				Reviews: aggregate.Reviews, Requeue: core.TaskStageAdvance, EnforceLimit: true,
+				Reviews: aggregate.Reviews, ReviewPolicy: store.FrozenReviewPolicySummaryFor(before.SetupContract),
+				Requeue: core.TaskStageAdvance, EnforceLimit: true,
 			})
 			if before.State == core.TaskAwaiting && plan.Command == core.TaskStageBounceLimit {
 				return nil

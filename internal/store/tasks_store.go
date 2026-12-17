@@ -1761,7 +1761,8 @@ func (m *memory) RequestChangesCommand(ctx context.Context, lease taskops.TaskLe
 	plan := PlanChangesRequested(ChangesRequestedInput{
 		TaskID: task.ID, JobID: request.JobID, ActorID: actor.ID, ActorRole: actor.Role,
 		ReasonCode: UserRequestChangesReason, Feedback: request.Feedback, Source: UserRequestChangesSource,
-		Count: count, Window: window, MaxBounces: request.MaxBounces, Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
+		Count: count, Window: window, MaxBounces: request.MaxBounces, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract),
+		Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
 	})
 	state, err := core.TransitionTask(task.State, plan.Command)
 	if err != nil {

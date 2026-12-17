@@ -3589,6 +3589,7 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 	dispatcher.DisableMemoryQueueForTest()
 	openCalls := 0
 	submissionDiffCalls := 0
+	reviewTargetHead := "commit-sha-1"
 	service := &Service{
 		Store: st, Dispatcher: dispatcher,
 		ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil },
@@ -3604,7 +3605,7 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 			return nil
 		},
 		ReviewTarget: func(context.Context, string, string) (githubtrigger.ReviewTarget, error) {
-			return githubtrigger.ReviewTarget{Number: 7, URL: "https://github.com/acme/app/pull/7", HeadSHA: "commit-sha"}, nil
+			return githubtrigger.ReviewTarget{Number: 7, URL: "https://github.com/acme/app/pull/7", HeadSHA: reviewTargetHead}, nil
 		},
 	}
 
@@ -3664,6 +3665,7 @@ func TestWarmSessionBounceClaimsNextOrderReusesPRAndCannotSelfReview(t *testing.
 	if _, err = service.Claim(ctx, secondImplement.ID, core.WorkOrderClaim{SessionID: implementSession, ClientToken: implementToken, ClaimantID: core.TaskRunClaimantID("usr-loop"), OwnerUserID: "usr-loop", Agent: "codex", Model: "implementer", Lease: time.Minute}); err != nil {
 		t.Fatal(err)
 	}
+	reviewTargetHead = "commit-sha-2"
 	prepareSubmissionTest(service)
 	secondSubmit, err := service.SubmitForReview(ctx, secondImplement.ID, implementSession, submissionTestHead(service))
 	if err != nil || secondSubmit["pr_url"] != firstSubmit["pr_url"] || openCalls != 2 {

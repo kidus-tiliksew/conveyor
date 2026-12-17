@@ -921,7 +921,8 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			TaskID: decision.TaskID, JobID: decision.JobID, ActorID: actorID, ActorRole: core.ActorAgent,
 			ReasonCode: aggregate.ReasonCode, Feedback: aggregate.Feedback, Source: "mcp-review-panel",
 			Count: count, Window: window, MaxBounces: decision.MaxBounces, ReviewRound: decision.ReviewRound,
-			Reviews: aggregate.Reviews, Requeue: core.TaskStageAdvance, EnforceLimit: true,
+			Reviews: aggregate.Reviews, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract),
+			Requeue: core.TaskStageAdvance, EnforceLimit: true,
 		})
 		if task.State == core.TaskAwaiting && plan.Command == core.TaskStageBounceLimit {
 			return nil

@@ -1673,3 +1673,216 @@ func TestConflictFixSubmissionRefusesSupersededRefreshRound(t *testing.T) {
 		}
 	})
 }
+
+func TestSubmitForReviewDisputeEscalationAndAuthorityDriftGuard(t *testing.T) {
+	t.Run("dispute escalation parks at finding_dispute and replays", func(t *testing.T) {
+		ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.Actor{ID: "user:owner", Role: core.ActorUser})
+		st := store.NewMemory()
+		task := core.Task{
+			ID: "task-dispute", Workspace: "test", Repo: "app", Title: "Dispute", Branch: "conveyor/task-dispute", BaseBranch: "main",
+			Level: core.L0, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now(),
+		}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		job := core.Job{ID: "impl-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending, ModelTier: "implementer", StartedAt: time.Now()}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{
+			ClaimantID: core.TaskRunClaimantID("owner"), SessionID: "impl-session", ClientToken: "impl-token", Agent: "codex", Model: "implementer", Lease: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "review.round_completed",
+			Payload: core.JSONPayload(map[string]any{
+				"verdict": "changes_requested", "reason_code": "bug", "review_round": 2,
+				"reviews": []map[string]any{{"reason_code": "bug", "reviewed_commit_sha": "head-rejected"}},
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		service := &Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) {
+			return &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main"}}}, nil
+		}}
+
+		if _, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", "head-rejected", SubmissionOptions{DisputeEscalation: true}); err == nil {
+			t.Fatal("expected refusal for empty dispute_rationale")
+		}
+		if _, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", "head-other", SubmissionOptions{DisputeEscalation: true, DisputeRationale: "not a bug"}); err == nil {
+			t.Fatal("expected refusal for non-rejected head")
+		}
+
+		res, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", "head-rejected", SubmissionOptions{
+			DisputeEscalation: true,
+			DisputeRationale:  "finding misreads invariant",
+		})
+		if err != nil {
+			t.Fatalf("dispute escalation failed: %v", err)
+		}
+		if res["dispute_escalated"] != true || res["gate_kind"] != string(core.GateKindFindingDispute) {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		updated, err := st.GetTask(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if updated.State != core.TaskAwaiting || updated.GateKind != core.GateKindFindingDispute {
+			t.Fatalf("task state=%s gate=%s, want awaiting/finding_dispute", updated.State, updated.GateKind)
+		}
+
+		replay, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", "head-rejected", SubmissionOptions{
+			DisputeEscalation: true,
+			DisputeRationale:  "finding misreads invariant",
+		})
+		if err != nil {
+			t.Fatalf("dispute escalation replay failed: %v", err)
+		}
+		if replay["replayed"] != true || replay["dispute_escalated"] != true {
+			t.Fatalf("unexpected replay result: %+v", replay)
+		}
+	})
+
+	t.Run("authority drift requires fresh verification when verify_stage is false", func(t *testing.T) {
+		ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.Actor{ID: "user:owner", Role: core.ActorUser})
+		st := store.NewMemory()
+		task := core.Task{
+			ID: "task-drift", Workspace: "test", Repo: "app", Title: "Drift", Branch: "conveyor/task-drift", BaseBranch: "main",
+			Level: core.L0, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now(),
+		}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		job := core.Job{ID: "impl-drift", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending, ModelTier: "implementer", StartedAt: time.Now()}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{
+			ClaimantID: core.TaskRunClaimantID("owner"), SessionID: "impl-session", ClientToken: "impl-token", Agent: "codex", Model: "implementer", Lease: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "review.round_completed",
+			Payload: core.JSONPayload(map[string]any{
+				"verdict": "changes_requested", "reason_code": store.VerificationCodeReviewAuthorityDrift,
+				"review_round": 1,
+				"reviews":      []map[string]any{{"reason_code": store.VerificationCodeReviewAuthorityDrift, "reviewed_commit_sha": "head-drift"}},
+			}),
+			At: time.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		service := &Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) {
+			return &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main"}}}, nil
+		}}
+		if _, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", "head-drift", SubmissionOptions{}); err == nil || !strings.Contains(err.Error(), "fresh verification") {
+			t.Fatalf("expected fresh verification refusal, got %v", err)
+		}
+	})
+
+	t.Run("panel round reviews[].reason_code authority drift requires fresh verification", func(t *testing.T) {
+		ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.Actor{ID: "user:owner", Role: core.ActorUser})
+		st := store.NewMemory()
+		task := core.Task{
+			ID: "task-panel-drift", Workspace: "test", Repo: "app", Title: "Panel Drift", Branch: "conveyor/task-panel-drift", BaseBranch: "main",
+			Level: core.L0, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now(),
+		}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		job := core.Job{ID: "impl-panel-drift", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending, ModelTier: "implementer", StartedAt: time.Now()}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{
+			ClaimantID: core.TaskRunClaimantID("owner"), SessionID: "impl-session", ClientToken: "impl-token", Agent: "codex", Model: "implementer", Lease: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "review.round_completed",
+			Payload: core.JSONPayload(map[string]any{
+				"verdict": "changes_requested", "reason_code": "changes_requested", "review_round": 1,
+				"reviews": []map[string]any{
+					{"reason_code": "ok", "reviewed_commit_sha": "head-panel-drift"},
+					{"reason_code": store.VerificationCodeReviewAuthorityDrift, "reviewed_commit_sha": "head-panel-drift"},
+				},
+			}),
+			At: time.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		service := &Service{Store: st, ConfigProvider: func(context.Context) (*config.Config, error) {
+			return &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main"}}}, nil
+		}}
+		if _, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", "head-panel-drift", SubmissionOptions{}); err == nil || !strings.Contains(err.Error(), "fresh verification") {
+			t.Fatalf("expected fresh verification refusal for panel authority drift, got %v", err)
+		}
+	})
+
+	t.Run("review_head_mismatch round does not block resubmitting same head", func(t *testing.T) {
+		ctx := store.WithActor(store.WithWorkspace(context.Background(), "test"), store.Actor{ID: "user:owner", Role: core.ActorUser})
+		st := store.NewMemory()
+		task := core.Task{
+			ID: "task-mismatch", Workspace: "test", Repo: "app", Title: "Mismatch", Branch: "conveyor/task-mismatch", BaseBranch: "main",
+			Level: core.L0, State: core.TaskRunning, NextStage: core.StageImplement, CreatedAt: time.Now(),
+		}
+		if err := st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		job := core.Job{ID: "impl-mismatch", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending, ModelTier: "implementer", StartedAt: time.Now()}
+		if err := st.CreateJob(ctx, job); err != nil {
+			t.Fatal(err)
+		}
+		if err := storetest.For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: job.ID, TaskID: task.ID, JobID: job.ID, Stage: core.StageImplement, State: core.WorkOrderQueued}); err != nil {
+			t.Fatal(err)
+		}
+		claimed, err := storetest.For(st).ClaimWorkOrder(ctx, job.ID, core.WorkOrderClaim{
+			ClaimantID: core.TaskRunClaimantID("owner"), SessionID: "impl-session", ClientToken: "impl-token", Agent: "codex", Model: "implementer", Lease: time.Minute,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := &config.Config{Workspace: "test", Repos: []config.Repo{{Name: "app", Base: "main"}}}
+		dispatcher := dispatch.New(st, cfg, &staticAgent{})
+		service := &Service{Store: st, Dispatcher: dispatcher, ConfigProvider: func(context.Context) (*config.Config, error) {
+			return cfg, nil
+		}}
+		prepareSubmissionTest(service)
+		headSHA := submissionTestHead(service)
+		if err := st.AppendEvent(ctx, core.Event{
+			TaskID: task.ID, Kind: "review.round_completed",
+			Payload: core.JSONPayload(map[string]any{
+				"verdict": "changes_requested", "reason_code": "review_head_mismatch", "head_sha": headSHA, "review_round": 1,
+				"reviews": []map[string]any{{"reason_code": "review_head_mismatch", "reviewed_commit_sha": headSHA}},
+			}),
+			At: time.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		events, err := st.ListEvents(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rejected, ok := store.RejectedSubmissionHead(events); ok {
+			t.Fatalf("expected review_head_mismatch to be ignored, got %+v", rejected)
+		}
+		if _, err := service.SubmitForReviewWithOptions(ctx, claimed.ID, "impl-session", headSHA, SubmissionOptions{}); err != nil {
+			t.Fatalf("expected resubmission of same head after review_head_mismatch to succeed, got %v", err)
+		}
+	})
+}

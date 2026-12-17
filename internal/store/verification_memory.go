@@ -164,6 +164,17 @@ func (m *volatileMemory) applyVerification(ctx context.Context, lease taskops.Ta
 	committed = true
 	return mutation.Receipt, nil
 }
+func (m *memory) HasFreshVerificationAttempt(ctx context.Context, task core.Task, order core.WorkOrder, headSHA string, since time.Time) (bool, error) {
+	ws, ok := WorkspaceFromContext(ctx)
+	if !ok {
+		return false, ErrWorkspaceRequired
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rows := m.verificationRowsLocked(ws, task.ID, VerificationTableSet{"verification_contexts", "verification_attempts"})
+	return HasFreshVerificationAttempt(task, order, headSHA, since, rows), nil
+}
+
 func (m *memory) verificationRowsLocked(ws, task string, tables VerificationTableSet) []VerificationRow {
 	var rows []VerificationRow
 	wanted := tables.index()

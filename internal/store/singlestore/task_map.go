@@ -519,7 +519,47 @@ SELECT task_id, kind, value FROM (
 	FROM events_columnstore
 	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind IN (`+taskMapMarks(len(store.GateSourceEventKinds))+`)
 ) gate
-WHERE position=1`, append(append(append(append([]any{ws}, taskMapArgs(taskIDs)...), store.GateSourceHistoryKind, ws), taskMapArgs(taskIDs)...), taskMapArgs(store.GateSourceEventKinds)...)...)
+WHERE position=1
+UNION ALL
+SELECT task_id, kind, value FROM (
+	SELECT task_id, 'pipeline.bounce_limit.feedback' AS kind,
+		CASE
+			WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'feedback'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'feedback'), 512)
+			ELSE ''
+		END AS value,
+		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
+	FROM events_columnstore
+	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind='pipeline.bounce_limit'
+) bounce_feedback
+WHERE position=1
+UNION ALL
+SELECT task_id, kind, value FROM (
+	SELECT task_id, 'pipeline.bounce_limit.review_policy' AS kind,
+		CASE
+			WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'review_policy'),1)='{' THEN JSON_EXTRACT_JSON(payload_json,'review_policy') :> TEXT
+			ELSE ''
+		END AS value,
+		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
+	FROM events_columnstore
+	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind='pipeline.bounce_limit'
+) bounce_policy
+WHERE position=1
+UNION ALL
+SELECT task_id, kind, value FROM (
+	SELECT task_id, 'work_order.finding_dispute_escalated' AS kind,
+		CASE
+			WHEN LEFT(payload_json :> TEXT, 1)='{' THEN JSON_BUILD_OBJECT(
+				'head_sha', CASE WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'head_sha'),1)='"' THEN JSON_EXTRACT_STRING(payload_json,'head_sha') ELSE '' END,
+				'rationale', CASE WHEN LEFT(JSON_EXTRACT_JSON(payload_json,'rationale'),1)='"' THEN LEFT(JSON_EXTRACT_STRING(payload_json,'rationale'), 512) ELSE '' END,
+				'review_round', CASE WHEN `+positiveInt64SQL(`JSON_EXTRACT_JSON(payload_json,'review_round')`)+` THEN JSON_EXTRACT_JSON(payload_json,'review_round') ELSE 0 END
+			) :> TEXT
+			ELSE ''
+		END AS value,
+		ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY at DESC,id DESC) AS position
+	FROM events_columnstore
+	WHERE workspace_id=? AND event_shard_key IN (`+marks+`) AND task_id=event_shard_key AND kind='work_order.finding_dispute_escalated'
+) finding_dispute
+WHERE position=1`, append(append(append(append(append(append(append([]any{ws}, taskMapArgs(taskIDs)...), store.GateSourceHistoryKind, ws), taskMapArgs(taskIDs)...), taskMapArgs(store.GateSourceEventKinds)...), ws), taskMapArgs(taskIDs)...), append(append([]any{ws}, taskMapArgs(taskIDs)...), append([]any{ws}, taskMapArgs(taskIDs)...)...)...)...)
 	if err != nil {
 		return nil, err
 	}

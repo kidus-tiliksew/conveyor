@@ -701,12 +701,18 @@ func assembleInput(ctx context.Context, task core.Task, orders []core.WorkOrder,
 	// keeps every order for the inputs that read orders by ID
 	// (component-next-action, The statement).
 	selectable := nextaction.SelectableOrders(task, orders)
+	frozenPolicy := history.FrozenReviewPolicy
+	if frozenPolicy == nil && task.State == core.TaskAwaiting && (task.GateKind == core.GateKindReviewBounceLimit || task.GateKind == core.GateKindFindingDispute) {
+		frozenPolicy = FrozenReviewPolicySummaryFor(task.SetupContract)
+	}
 	input := nextaction.Input{
 		Task: task, Orders: orders, Markers: markersFromHistory(marker, history.ParkCommand, selectable), Assignee: task.Assignee,
 		PendingProposals: pendingProposalRefs(proposals),
 		MergeConflict:    conflict, Recovery: AutomaticRecoveryFor(orders),
 		Now: opts.Now, Capabilities: opts.Capabilities, LiveClaimants: opts.LiveClaimants,
-		PullRequest: history.PullRequest, BounceCount: history.BounceCount, GateSource: history.GateSource,
+		PullRequest: history.PullRequest, BounceCount: history.BounceCount,
+		BounceFeedback: history.BounceFeedback, FrozenReviewPolicy: frozenPolicy,
+		FindingDispute: history.FindingDispute, GateSource: history.GateSource,
 	}
 	if task.State == core.TaskAwaiting && task.GateKind == core.GateKindMergeApproval && opts.MergeReadiness != nil {
 		input.MergeReadiness = opts.MergeReadiness(ctx, task)
@@ -874,6 +880,66 @@ func recordedBounceCount(events []core.Event) int {
 		return 0
 	}
 	return 0
+}
+
+func recordedBounceFeedback(events []core.Event) string {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind != "pipeline.bounce_limit" {
+			continue
+		}
+		var payload map[string]any
+		if json.Unmarshal(events[i].Payload, &payload) != nil {
+			return ""
+		}
+		feedback, _ := payload["feedback"].(string)
+		return feedback
+	}
+	return ""
+}
+
+func recordedBounceReviewPolicy(events []core.Event) *nextaction.FrozenReviewPolicySummary {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind != "pipeline.bounce_limit" {
+			continue
+		}
+		var payload struct {
+			ReviewPolicy *nextaction.FrozenReviewPolicySummary `json:"review_policy"`
+		}
+		if json.Unmarshal(events[i].Payload, &payload) != nil {
+			return nil
+		}
+		return payload.ReviewPolicy
+	}
+	return nil
+}
+
+func recordedFindingDispute(events []core.Event) *nextaction.FindingDisputeDetails {
+	for i := len(events) - 1; i >= 0; i-- {
+		if events[i].Kind != FindingDisputeEscalatedEventKind {
+			continue
+		}
+		var payload struct {
+			HeadSHA     string `json:"head_sha"`
+			Rationale   string `json:"rationale"`
+			ReviewRound int    `json:"review_round"`
+		}
+		if json.Unmarshal(events[i].Payload, &payload) != nil {
+			return nil
+		}
+		if payload.ReviewRound < 0 {
+			payload.ReviewRound = 0
+		}
+		payload.Rationale = SummarizeBounceFeedback(payload.Rationale)
+		if payload.HeadSHA == "" && payload.Rationale == "" && payload.ReviewRound == 0 {
+			return nil
+		}
+		return &nextaction.FindingDisputeDetails{
+			HeadSHA:     payload.HeadSHA,
+			Rationale:   payload.Rationale,
+			ReviewRound: payload.ReviewRound,
+		}
+	}
+	return nil
 }
 
 // ErrApproveWithoutReview refuses an approve at a gate no review reached. The

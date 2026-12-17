@@ -701,3 +701,42 @@ func TestConnectionReservationStall(t *testing.T) {
 		})
 	}
 }
+
+func TestEscalationGateDetails(t *testing.T) {
+	policy := &FrozenReviewPolicySummary{
+		LaterRoundReview: "full",
+		RefreshReview:    "delta",
+		FailFast:         true,
+		MaxBounces:       2,
+		DistinctModels:   true,
+		ReviewSeatMin:    2,
+	}
+	bounce := Project(Input{
+		Task:               core.Task{ID: "t1", State: core.TaskAwaiting, GateKind: core.GateKindReviewBounceLimit},
+		BounceCount:        2,
+		BounceFeedback:     "tests failed",
+		FrozenReviewPolicy: policy,
+	})
+	if bounce.Kind != KindReviewBounceLimit {
+		t.Fatalf("bounce kind=%s", bounce.Kind)
+	}
+	if bounce.Details.BounceFeedback != "tests failed" || bounce.Details.FrozenReviewPolicy == nil || !bounce.Details.FrozenReviewPolicy.FailFast {
+		t.Fatalf("bounce details=%+v", bounce.Details)
+	}
+
+	dispute := Project(Input{
+		Task:               core.Task{ID: "t2", State: core.TaskAwaiting, GateKind: core.GateKindFindingDispute},
+		FrozenReviewPolicy: policy,
+		FindingDispute: &FindingDisputeDetails{
+			HeadSHA:     "abc1234",
+			Rationale:   "false positive",
+			ReviewRound: 2,
+		},
+	})
+	if dispute.Kind != KindFindingDispute {
+		t.Fatalf("dispute kind=%s", dispute.Kind)
+	}
+	if dispute.Details.FindingDispute == nil || dispute.Details.FindingDispute.HeadSHA != "abc1234" || dispute.Details.FindingDispute.ReviewRound != 2 || dispute.Details.FrozenReviewPolicy == nil {
+		t.Fatalf("dispute details=%+v", dispute.Details)
+	}
+}
