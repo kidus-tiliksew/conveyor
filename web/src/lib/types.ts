@@ -1845,6 +1845,47 @@ export interface NextActionDetails {
   // Row 11's disposition set: one entry for each attempt that needs an
   // answer, in the server's order (component-next-action invariant 15).
   dispositions?: NextActionDisposition[]
+  finding_dispute?: FindingDisputeDetails
+}
+
+export interface FindingDisputeDetails {
+  head_sha?: string
+  rationale?: string
+  review_round?: number
+}
+
+export type FindingAdjudicationResolution = 'upheld' | 'overruled' | 'wont_fix'
+
+export interface FindingAdjudication {
+  finding_id: string
+  resolution: FindingAdjudicationResolution
+  rationale: string
+}
+
+export interface FindingLedgerEntry {
+  finding_id: string
+  task_id: string
+  review_work_order_id: string
+  review_round: number
+  review_seat: number
+  severity: string
+  location?: string
+  ac_ref?: string
+  problem: string
+  requested_fix: string
+  reopens_finding_id?: string
+  reopen_evidence?: string
+  status: string
+  disposition_status?: string
+  fix_commit_sha?: string
+  fix_evidence?: string
+  disposition_reason?: string
+  operator_resolution?: string
+  operator_rationale?: string
+  operator_actor_id?: string
+  path_matched?: boolean
+  created_at: string
+  updated_at: string
 }
 
 export interface NextActionCheck {

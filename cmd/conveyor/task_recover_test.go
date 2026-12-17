@@ -113,3 +113,16 @@ func TestTaskStatusNoOrderRedispatchHint(t *testing.T) {
 		t.Fatalf("got (%q, %v), want (%q, true)", cmd, ok, "conveyor task redispatch task-parked")
 	}
 }
+
+func TestTaskStatusAdjudicateFindingsHint(t *testing.T) {
+	action := nextActionView{
+		Choices: []nextActionChoice{
+			{ID: "adjudicate_findings", Path: "/v1/tasks/task-disputed/adjudicate-findings"},
+		},
+	}
+	cmd, ok := choiceCommand("task-disputed", action, action.Choices[0])
+	want := `conveyor task adjudicate task-disputed --finding <id> --resolution <upheld|overruled|wont_fix> --rationale "<rationale>"`
+	if !ok || cmd != want {
+		t.Fatalf("got (%q, %v), want (%q, true)", cmd, ok, want)
+	}
+}

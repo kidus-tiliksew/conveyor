@@ -1,8 +1,8 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type ReactNode, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
-import { GateMutationError, postNextActionChoice } from '../../lib/api'
+import { fetchTaskFindings, GateMutationError, postNextActionChoice } from '../../lib/api'
 import { errorMessage } from '../../lib/errors'
-import { type MutationWorkspace, taskDetailQueryKey } from '../../lib/query-keys'
+import { type MutationWorkspace, taskDetailQueryKey, taskFindingsQueryKey } from '../../lib/query-keys'
 import type { TaskRouteVariant } from '../../lib/task-route'
 import type { DispositionAnswer, NextActionChoice, NextActionDetails } from '../../lib/types'
 import { cn } from '../../lib/utils'
@@ -11,7 +11,8 @@ import { TaskRestartControl } from '../task/task-restart-dialog'
 import { useTaskDetail } from '../task/use-task-detail'
 import { Button } from '../ui/button'
 import { Textarea } from '../ui/input'
-import { choiceBody } from './choice-bodies'
+import { AdjudicationList, selectDisputedFindings } from './adjudication-list'
+import { type AdjudicationAnswer, type AdjudicationState, choiceBody } from './choice-bodies'
 import { DispositionList } from './disposition-list'
 import { Kbd, useShortcutChoice } from './inbox-keyboard'
 import { nextActionQueryKey, nextActionsQueryKey } from './use-next-actions'
@@ -310,6 +311,8 @@ export function NextActionChoices({
   const [input, setInput] = useState('')
   // The operator's answer for each attempt of a disposition set, by run ID.
   const [answers, setAnswers] = useState<Record<string, DispositionAnswer>>({})
+  const [adjudicationAnswers, setAdjudicationAnswers] = useState<Record<string, AdjudicationAnswer>>({})
+  const [approveIfCleared, setApproveIfCleared] = useState(false)
   const [restarting, setRestarting] = useState(false)
   // A disposition set the server states again with other attempts, or another
   // task, clears every answer, so no answer carries over to an attempt the
@@ -319,6 +322,12 @@ export function NextActionChoices({
     void dispositionKey
     setAnswers({})
   }, [dispositionKey])
+  useEffect(() => {
+    void taskId
+    void workspace
+    setAdjudicationAnswers({})
+    setApproveIfCleared(false)
+  }, [taskId, workspace])
   // A choice low on the page opens its input past the fold, confirm included.
   const composerRef = useRef<HTMLDivElement>(null)
   const composingId = composing?.id
@@ -339,10 +348,12 @@ export function NextActionChoices({
       choice,
       text,
       chosen,
+      adjudication,
     }: {
       choice: NextActionChoice
       text: string
       chosen: Record<string, DispositionAnswer>
+      adjudication?: AdjudicationState
       // Whether the choice was sent from a recovery decision, fixed when it
       // was sent so the refreshed card's kind never changes how it reads.
       recovery: boolean
@@ -353,7 +364,7 @@ export function NextActionChoices({
       await postNextActionChoice(
         workspace,
         choice,
-        contract.body(text, requestId, details, chosen),
+        contract.body(text, requestId, details, chosen, adjudication),
         contract.idempotent ? requestId : undefined,
       )
     },
@@ -364,6 +375,8 @@ export function NextActionChoices({
       setComposing(null)
       setInput('')
       setAnswers({})
+      setAdjudicationAnswers({})
+      setApproveIfCleared(false)
       onActed?.(choice)
     },
     onSettled: async (_result, error, _variables, context) => {
@@ -379,24 +392,53 @@ export function NextActionChoices({
         client.invalidateQueries({ queryKey: ['activity'] }),
         client.invalidateQueries({ queryKey: ['pending-proposals', acted] }),
         client.invalidateQueries({ queryKey: taskDetailQueryKey(acted, taskId) }),
+        client.invalidateQueries({ queryKey: taskFindingsQueryKey(acted, taskId) }),
       ])
     },
   })
+
+  const contract = composing ? choiceBody(composing.id) : undefined
+  const adjudicating = contract?.composer === 'adjudications'
+  const findingsQuery = useQuery({
+    queryKey: taskFindingsQueryKey(workspace, taskId),
+    queryFn: ({ signal }) => fetchTaskFindings(workspace, taskId, signal),
+    enabled: adjudicating,
+  })
+  const disputedFindings = selectDisputedFindings(findingsQuery.data ?? [])
 
   const send = (choice: NextActionChoice, text: string) => {
     if (inFlight.current) return
     inFlight.current = true
     // A new act on the task replaces the reason of its last refused one.
     setChoiceRefusal(workspace, taskId, undefined)
-    mutation.mutate({ choice, text, chosen: answers, recovery: effects })
+    mutation.mutate({
+      choice,
+      text,
+      chosen: answers,
+      adjudication:
+        choiceBody(choice.id)?.composer === 'adjudications'
+          ? { findings: disputedFindings, answers: adjudicationAnswers, approveIfCleared }
+          : undefined,
+      recovery: effects,
+    })
   }
 
   if (choices.length === 0 && !leading && !status) return null
-  const contract = composing ? choiceBody(composing.id) : undefined
   const dispositionEntries = contract?.composer === 'dispositions' ? (details?.dispositions ?? []) : []
-  const unanswered =
+  const unansweredDispositions =
     contract?.composer === 'dispositions' &&
     (dispositionEntries.length === 0 || dispositionEntries.some((entry) => !answers[entry.run_id]))
+  const unansweredAdjudications =
+    adjudicating &&
+    (findingsQuery.isPending ||
+      findingsQuery.error != null ||
+      disputedFindings.length === 0 ||
+      disputedFindings.some(
+        (entry) =>
+          !adjudicationAnswers[entry.finding_id]?.resolution ||
+          !adjudicationAnswers[entry.finding_id]?.rationale.trim(),
+      ))
+  const unanswered = unansweredDispositions || unansweredAdjudications
   const reasons = choices.map((choice) => {
     const body = choiceBody(choice.id)
     return !choice.allowed
@@ -477,7 +519,7 @@ export function NextActionChoices({
                 data-choice={choice.id}
                 data-shortcut={keyed ? 'c' : undefined}
                 data-endpoint={`${choice.method} ${choice.path}`}
-                aria-expanded={body?.input ? composing?.id === choice.id : undefined}
+                aria-expanded={body?.input || body?.composer ? composing?.id === choice.id : undefined}
                 aria-describedby={
                   [printsEffect(choice) ? effectId(index) : '', reason ? reasonId(index) : '']
                     .filter(Boolean)
@@ -491,10 +533,12 @@ export function NextActionChoices({
                     setRestarting(true)
                     return
                   }
-                  if (body?.input) {
+                  if (body?.input || body?.composer) {
                     setComposing((current) => (current?.id === choice.id ? null : choice))
                     setInput('')
                     setAnswers({})
+                    setAdjudicationAnswers({})
+                    setApproveIfCleared(false)
                     return
                   }
                   send(choice, '')
@@ -526,7 +570,7 @@ export function NextActionChoices({
           ))}
         </ul>
       )}
-      {composing && contract?.input && (
+      {composing && (contract?.input || contract?.composer) && (
         <div ref={composerRef} className="space-y-2">
           <p className="text-xs text-muted">{composing.effect}</p>
           {contract.composer === 'dispositions' && (
@@ -537,14 +581,32 @@ export function NextActionChoices({
               onAnswer={(runId, answer) => setAnswers((current) => ({ ...current, [runId]: answer }))}
             />
           )}
-          <Textarea
-            autoFocus
-            aria-label={contract.input.label}
-            placeholder={contract.input.label}
-            className="min-h-16 text-sm"
-            value={input}
-            onChange={(event) => setInput(event.target.value)}
-          />
+          {contract.composer === 'adjudications' && (
+            <AdjudicationList
+              entries={disputedFindings}
+              answers={adjudicationAnswers}
+              approveIfCleared={approveIfCleared}
+              disputeDetails={details?.finding_dispute}
+              loading={findingsQuery.isPending}
+              error={findingsQuery.error}
+              disabled={mutation.isPending}
+              onRetry={() => void findingsQuery.refetch()}
+              onAnswer={(findingId, answer) =>
+                setAdjudicationAnswers((current) => ({ ...current, [findingId]: answer }))
+              }
+              onApproveIfClearedChange={setApproveIfCleared}
+            />
+          )}
+          {contract.input && (
+            <Textarea
+              autoFocus
+              aria-label={contract.input.label}
+              placeholder={contract.input.label}
+              className="min-h-16 text-sm"
+              value={input}
+              onChange={(event) => setInput(event.target.value)}
+            />
+          )}
           <div className="flex justify-end gap-2">
             <Button
               variant="ghost"
@@ -552,6 +614,8 @@ export function NextActionChoices({
               onClick={() => {
                 setComposing(null)
                 setAnswers({})
+                setAdjudicationAnswers({})
+                setApproveIfCleared(false)
               }}
             >
               Cancel
@@ -559,7 +623,7 @@ export function NextActionChoices({
             <Button
               size="sm"
               variant={composing.id === 'reject' || composing.id === 'close' ? 'danger' : 'default'}
-              disabled={mutation.isPending || (contract.input.required && !input.trim()) || unanswered}
+              disabled={mutation.isPending || (Boolean(contract.input?.required) && !input.trim()) || unanswered}
               onClick={() => send(composing, input)}
             >
               {composing.label.replace(/…$/, '')}
