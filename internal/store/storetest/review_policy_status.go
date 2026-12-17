@@ -1,6 +1,7 @@
 package storetest
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -381,6 +382,72 @@ func RunReviewPolicyStatusConformance(t *testing.T, x Fixture) {
 					t.Fatalf("a refused bypass recorded approvals=%+v err=%v", approvals, err)
 				}
 			})
+		}
+	})
+
+	t.Run("ConcurrentGateMergeRecordsOneTransition", func(t *testing.T) {
+		task := fileTask(t, riskpolicy.ModeEnforce, false)
+		const writers = 8
+		var ready, done sync.WaitGroup
+		ready.Add(writers)
+		done.Add(writers)
+		start := make(chan struct{})
+		var actors [writers]store.Actor
+		var results [writers]error
+		for i := range writers {
+			actors[i] = store.SystemActor(fmt.Sprintf("gate-writer-%d", i))
+			go func() {
+				defer done.Done()
+				writer := store.WithActor(ctx, actors[i])
+				ready.Done()
+				<-start
+				_, results[i] = taskops.New(st).Perform(writer, task.ID, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+			}()
+		}
+		ready.Wait()
+		close(start)
+		done.Wait()
+		winner := -1
+		for i, err := range results {
+			if err == nil {
+				if winner != -1 {
+					t.Fatalf("gate.merge succeeded for writers %d and %d", winner, i)
+				}
+				winner = i
+				continue
+			}
+			var refusal *core.ErrInvalidTransition
+			if !errors.As(err, &refusal) || refusal.Space != core.TaskLifecycle || refusal.From != string(core.TaskAwaiting) || refusal.Command != string(core.TaskGateMerge) {
+				t.Fatalf("writer %d: want gate.merge refusal from awaiting_human, got %v", i, err)
+			}
+		}
+		if winner < 0 {
+			t.Fatal("no gate.merge succeeded")
+		}
+		current, err := st.GetTask(ctx, task.ID)
+		requireOK(t, err)
+		if current.State != core.TaskAwaiting || current.GateKind != core.GateKindMergeApproval {
+			t.Fatalf("gate=%s/%s", current.State, current.GateKind)
+		}
+		events, err := st.ListEvents(ctx, task.ID)
+		requireOK(t, err)
+		transitions := 0
+		for _, event := range events {
+			if event.Kind != "task.state_changed" {
+				continue
+			}
+			transitions++
+			var edge struct {
+				From, To core.TaskState
+				Command  core.TaskCommand
+			}
+			requireOK(t, json.Unmarshal(event.Payload, &edge))
+			if edge.From != core.TaskRunning || edge.To != core.TaskAwaiting || edge.Command != core.TaskGateMerge || event.ActorID != actors[winner].ID || event.ActorRole != actors[winner].Role {
+				t.Fatalf("edge=%+v actor=%s/%s, winner=%v", edge, event.ActorID, event.ActorRole, actors[winner])
+			}
+		}
+		if transitions != 1 {
+			t.Fatalf("gate.merge transitions=%d, want one", transitions)
 		}
 	})
 

@@ -99,8 +99,8 @@ func getTaskRow(ctx context.Context, db s2log.Executor, id string) (core.Task, e
 
 // lockedTaskRow reads the task row under its row lock. The lock waits for the
 // last writer of the row, and the row commits on its own partition, so the
-// read returns the state, gate and plan that writer committed. A terminal
-// command reads its task this way when the terminal claim is empty.
+// read returns the state, gate and plan that writer committed. The operation
+// lock alone can be released before a plain read sees that commit.
 func lockedTaskRow(ctx context.Context, tx *sql.Tx, id string) (core.Task, error) {
 	t, err := scanTask(documentRow(ctx, tx, `SELECT `+taskColumns+` FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), id))
 	return t, notFound(err, "task %s", id)
@@ -164,7 +164,8 @@ func publishTaskTerminal(ctx context.Context, tx *sql.Tx, id string, state core.
 
 // terminalGuardedCommand reports the commands applyTaskCommandTx applies
 // under the terminal claim: the commands that merge or close a task, and the
-// recovery that can close it. Every other command keeps the plain read.
+// recovery that can close it. Other commands need only the task row lock
+// after the operation lock.
 func terminalGuardedCommand(command taskops.Command) bool {
 	if command.TriageProceed {
 		return false
@@ -1525,11 +1526,10 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx *sql.Tx, id string, c
 	return s.applyTaskCommandClaimedTx(ctx, tx, id, command, false)
 }
 
-// applyTaskCommandClaimedTx applies command. A terminal guarded command
-// takes the terminal claim before it reads the task, unless claimed reports
-// that the caller already holds the claim with an empty holder and the task
-// row lock. It reads the task row under its lock and publishes a terminal
-// state on the claim in this transaction.
+// applyTaskCommandClaimedTx decides every command from the locked task row.
+// Guarded commands take the terminal claim first and publish a terminal
+// result on it. Only gate merge passes claimed: it already holds the empty
+// claim and the task row lock.
 func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id string, command taskops.Command, claimed bool) (core.Task, error) {
 	var result core.Task
 	err := func() error {
@@ -1539,18 +1539,10 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 				return err
 			}
 		}
-		var before core.Task
-		var err error
-		if guarded {
-			before, err = lockedTaskRow(ctx, tx, id)
-		} else {
-			before, err = getTaskRow(ctx, tx, id)
-		}
+		before, err := lockedTaskRow(ctx, tx, id)
 		if err != nil {
 			return notFound(err, "task %s", id)
 		}
-		// The caller holds the task-operation lock the plan acts take, so the
-		// plan state read here is the one the proceed step commits against.
 		if command, err = store.PrepareTaskCommand(command, core.TaskState(before.State), before.GateKind, before.PlanState); err != nil {
 			return err
 		}
@@ -2186,7 +2178,12 @@ func (s *Store) ChangeTaskPolicyCommand(ctx context.Context, lease taskops.TaskL
 		if err != sql.ErrNoRows {
 			return err
 		}
-		t, err := getTaskRow(ctx, tx, r.TaskID)
+		var t core.Task
+		if r.Policy.PlanState != nil {
+			t, err = lockedTaskRow(ctx, tx, r.TaskID)
+		} else {
+			t, err = getTaskRow(ctx, tx, r.TaskID)
+		}
 		if err != nil {
 			return err
 		}
