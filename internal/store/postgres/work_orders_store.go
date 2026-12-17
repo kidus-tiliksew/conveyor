@@ -2495,12 +2495,13 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 			return err
 		}
 		if len(decision.Findings) > 0 {
-			store.AssignFindingIDs(&decision)
 			existing, err := listTaskFindingsTx(ctx, tx, workspace(ctx), decision.TaskID)
 			if err != nil {
 				return err
 			}
-			if err := store.ValidateFindingReopens(decision.Findings, findingsMap(existing)); err != nil {
+			byID := findingsMap(existing)
+			store.AssignFindingIDs(&decision, byID)
+			if err := store.ValidateFindingReopens(decision.Findings, byID); err != nil {
 				return err
 			}
 		}

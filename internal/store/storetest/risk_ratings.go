@@ -226,6 +226,7 @@ func RunRiskRatingConformance(t *testing.T, x Fixture) {
 			requireOK(t, CreateReviewRound(ctx, st, task.ID, jobs, orders))
 			requireOK(t, taskops.New(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: orders[0].JobID, ReviewWorkOrderID: orders[0].ID,
 				ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "fix", Summary: "seat", Feedback: "fix the change", MaxBounces: 3,
+				Findings:          []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "fix the change", RequestedFix: "fix"}},
 				ReviewedCommitSHA: "head-n", HeadSHA: "head-n", ReviewerModel: "model", PolicyVersion: 1}))
 			listed := ratings(t, task.ID)
 			if len(listed) != 3 {

@@ -1240,7 +1240,11 @@ func (s *Service) contextForOrder(ctx context.Context, order core.WorkOrder) (Co
 	}
 	result.Diff, result.ReviewComparison, result.PullRequestDescription = review.diff, review.comparison, review.description
 	result.ChangeSummary = review.summary
-	if ledger, ledgerErr := s.Store.ListTaskFindings(ctx, task.ID); ledgerErr == nil && len(ledger) > 0 {
+	ledger, ledgerErr := s.Store.ListTaskFindings(ctx, task.ID)
+	if ledgerErr != nil {
+		return Context{}, fmt.Errorf("list task findings: %w", ledgerErr)
+	}
+	if len(ledger) > 0 {
 		var changedPaths []string
 		if result.ChangeSummary != nil {
 			for _, f := range result.ChangeSummary.Files {

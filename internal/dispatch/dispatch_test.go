@@ -2087,7 +2087,7 @@ func TestExternalReviewBounceCreatesNextImplementOrderWithFeedback(t *testing.T)
 	cfg := &config.Config{Workspace: "test", MaxBounces: 2, Routing: config.Routing{Stages: map[string]config.StageRoute{"implement": {Execution: config.ExecutionMCP}}}}
 	d := New(st, cfg, nil)
 	d.DisableMemoryQueueForTest()
-	if err := d.ApplyExternalReviewPinned(ctx, task, core.Job{ID: "review-1", TaskID: task.ID, Stage: core.StageReview, ModelTier: "review"}, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "missing coverage", Feedback: "add the test"}, "review-1", "review-session", "review", []core.ServedRequirementContext{}, emptyGovernanceAuthority()); err != nil {
+	if err := d.ApplyExternalReviewPinned(ctx, task, core.Job{ID: "review-1", TaskID: task.ID, Stage: core.StageReview, ModelTier: "review"}, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "missing coverage", Feedback: "add the test", Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "missing coverage", RequestedFix: "add the test"}}}, "review-1", "review-session", "review", []core.ServedRequirementContext{}, emptyGovernanceAuthority()); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.DispatchNow(ctx, task.ID); err != nil {
@@ -2139,7 +2139,7 @@ func TestReviewPathsProjectOnlyEligibleEvidenceSupport(t *testing.T) {
 			}
 			d := New(st, &config.Config{Workspace: "test", MaxBounces: 2}, nil)
 			d.DisableMemoryQueueForTest()
-			review := pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: reviewPath, Feedback: "revise"}
+			review := pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: reviewPath, Feedback: "revise", Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "revise", RequestedFix: "fix"}}}
 			if reviewPath == "external-mcp" {
 				err = d.ApplyExternalReviewPinned(ctx, task, job, review, job.ID, "review-session", "review", []core.ServedRequirementContext{}, emptyGovernanceAuthority())
 			} else {
@@ -2242,7 +2242,7 @@ func TestExternalReviewAtBounceCapStopsAtHumanGate(t *testing.T) {
 	}
 	d := New(st, &config.Config{Workspace: "test", MaxBounces: 1}, nil)
 	d.DisableMemoryQueueForTest()
-	if err := d.ApplyExternalReviewPinned(ctx, task, job, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "stop", Feedback: "human help"}, job.ID, "review-session", "review", []core.ServedRequirementContext{}, emptyGovernanceAuthority()); err != nil {
+	if err := d.ApplyExternalReviewPinned(ctx, task, job, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "stop", Feedback: "human help", Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "stop", RequestedFix: "human help"}}}, job.ID, "review-session", "review", []core.ServedRequirementContext{}, emptyGovernanceAuthority()); err != nil {
 		t.Fatal(err)
 	}
 	updated, err := st.GetTask(ctx, task.ID)
@@ -2537,6 +2537,7 @@ func TestInProcessReviewUsesTaskScopedGovernanceForPromptAndValidation(t *testin
 	designApplicable, decisionCitable := true, false
 	review := pipeline.Review{
 		Verdict: "changes_requested", ReasonCode: "other", Summary: "exercise live task authority", Feedback: "retry",
+		Findings:             []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "retry", RequestedFix: "fix"}},
 		RequirementCitations: &core.RequirementCitationAssessment{CitedIDs: []string{}, UnknownIDs: []string{}, UnservedIDs: []string{}, Conflicts: []string{}},
 		DoneCriteriaCoverage: &core.DoneCriteriaAssessment{Summary: "task fallback", Satisfied: []string{}, Unsatisfied: []string{}, Unverified: []string{}, Conflicts: []string{}},
 		GovernanceAssessment: &core.GovernanceAssessment{DesignApplicable: &designApplicable, DecisionCitable: &decisionCitable, CitedIDs: []string{design.ID}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{}},
@@ -2696,7 +2697,7 @@ func TestExistingUnacceptedReviewEventRepairsRouting(t *testing.T) {
 	}
 	d := New(st, &config.Config{Workspace: "test", MaxBounces: 2, Repos: []config.Repo{{Name: "app", GitHub: "acme/app"}}}, nil)
 	d.DisableMemoryQueueForTest()
-	if err := d.ApplyExternalReviewPinned(ctx, task, job, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "retry", Feedback: "fix it"}, job.ID, "review-session", "review", []core.ServedRequirementContext{}, emptyGovernanceAuthority()); err != nil {
+	if err := d.ApplyExternalReviewPinned(ctx, task, job, pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "retry", Feedback: "fix it", Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "retry", RequestedFix: "fix it"}}}, job.ID, "review-session", "review", []core.ServedRequirementContext{}, emptyGovernanceAuthority()); err != nil {
 		t.Fatal(err)
 	}
 	current, err := st.GetTask(ctx, task.ID)

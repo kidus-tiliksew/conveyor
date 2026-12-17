@@ -82,6 +82,7 @@ func ffDecision(order core.WorkOrder, verdict, session string) core.ReviewDecisi
 		HeadSHA: seatFixtureHead, ReviewedCommitSHA: seatFixtureHead, PolicyVersion: 1, MaxBounces: 3}
 	if verdict == "changes_requested" {
 		decision.ReasonCode, decision.Feedback = "defect", fmt.Sprintf("seat %d defect", order.ReviewSeat)
+		decision.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: decision.Feedback, RequestedFix: "fix defect"}}
 	}
 	return decision
 }

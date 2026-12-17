@@ -264,6 +264,7 @@ func assertDecisionCitationLineage(t *testing.T, fixture LineageFixture) {
 	yes := true
 	if err = For(st).AcceptReviewDecision(ctx, core.ReviewDecision{TaskID: task.ID, JobID: job.ID, ReviewWorkOrderID: job.ID,
 		ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "other", Summary: "decision lineage", Reviewer: "decision-lineage", MaxBounces: 3,
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "decision lineage defect", RequestedFix: "fix"}},
 		GovernanceAssessment: &core.GovernanceAssessment{DesignApplicable: &yes, DecisionCitable: &yes,
 			CitedIDs: []string{cited.ID, successor.ID, cited.ID, design.ID}, UnknownIDs: []string{}, UngovernedIDs: []string{},
 			SupersededIDs: []string{retired.ID}, Conflicts: []string{}}}); err != nil {
@@ -2233,6 +2234,7 @@ func assertEligibleReviewSupport(t *testing.T, st store.Store, ctx context.Conte
 	}
 	decision := core.ReviewDecision{TaskID: taskID, JobID: job.ID, ReviewWorkOrderID: job.ID,
 		ReviewRound: 1, ReviewSeat: 1, Verdict: "changes_requested", ReasonCode: "tests", Summary: reviewer,
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "tests defect", RequestedFix: "fix"}},
 		Reviewer: reviewer, EvidenceIDs: []string{eligible.ID}, MaxBounces: 3}
 	if err = For(st).AcceptReviewDecision(ctx, decision); err != nil {
 		t.Fatal(err)

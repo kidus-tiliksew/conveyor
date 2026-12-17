@@ -20,6 +20,9 @@ func (m *memory) recordTaskFindingsLocked(decision core.ReviewDecision, now time
 		m.taskFindings[decision.TaskID] = byID
 	}
 	for _, f := range decision.Findings {
+		if _, exists := byID[f.ID]; exists {
+			continue
+		}
 		byID[f.ID] = core.FindingLedgerEntry{
 			FindingID:         f.ID,
 			TaskID:            decision.TaskID,
@@ -97,7 +100,12 @@ func (m *memory) RecordFindingDispositionsCommand(ctx context.Context, lease tas
 	if err := ValidateFindingDispositionsAgainstLedger(normalized, byID); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	m.applyFindingDispositionsLocked(taskID, normalized, time.Now().UTC())
+	return nil
+}
+
+func (m *memory) applyFindingDispositionsLocked(taskID string, normalized []core.FindingDisposition, now time.Time) {
+	byID := m.taskFindings[taskID]
 	for _, d := range normalized {
 		entry := byID[d.FindingID]
 		entry.Status = LedgerStatusForDisposition(d.Status)
@@ -108,7 +116,6 @@ func (m *memory) RecordFindingDispositionsCommand(ctx context.Context, lease tas
 		entry.UpdatedAt = now
 		byID[d.FindingID] = entry
 	}
-	return nil
 }
 
 func (m *memory) AdjudicateFindingsCommand(ctx context.Context, lease taskops.TaskLease, taskID string, adjudications []core.FindingAdjudication, approveIfCleared bool) (core.Task, error) {
@@ -155,24 +162,6 @@ func (m *memory) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Ta
 	for _, e := range byID {
 		entries = append(entries, e)
 	}
-	var cmd core.TaskCommand
-	var nextStage core.Stage
-	if approveIfCleared && !HasUnresolvedBlockingFindings(entries) {
-		cmd = core.TaskInterventionApproveReview
-		nextStage = task.NextStage
-	} else {
-		cmd = core.TaskInterventionAdjudicateFindings
-		nextStage = core.StageImplement
-	}
-	to, err := core.TransitionTask(task.State, cmd)
-	if err != nil {
-		return core.Task{}, err
-	}
-	from := task.State
-	task.State = to
-	task.GateKind = core.GateKindFor(to, cmd)
-	task.NextStage = nextStage
-	m.tasks[taskID] = task
 	m.appendEventLocked(ctx, core.Event{
 		TaskID: taskID,
 		Kind:   "finding.adjudicated",
@@ -182,14 +171,13 @@ func (m *memory) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Ta
 			"approve_if_cleared": approveIfCleared,
 		}),
 	})
-	m.appendEventLocked(ctx, core.Event{
-		TaskID: taskID,
-		Kind:   "task.state_changed",
-		Payload: core.JSONPayload(map[string]any{
-			"from":    from,
-			"to":      to,
-			"command": cmd,
-		}),
-	})
+	if !approveIfCleared || HasUnresolvedBlockingFindings(entries) {
+		return m.applyTaskCommandLocked(ctx, taskID, taskops.Command{
+			Kind:          core.TaskInterventionAdjudicateFindings,
+			NextStage:     core.StageImplement,
+			RecoveryStage: core.StageImplement,
+			ProjectStages: true,
+		})
+	}
 	return task, nil
 }

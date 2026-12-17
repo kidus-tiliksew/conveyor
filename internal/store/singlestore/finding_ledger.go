@@ -112,29 +112,36 @@ func (s *Store) RecordFindingDispositionsCommand(ctx context.Context, lease task
 		if _, err := getTaskRow(ctx, tx, taskID); err != nil {
 			return err
 		}
-		entries, err := listTaskFindingsTx(ctx, tx, ws, taskID)
-		if err != nil {
-			return err
-		}
-		if err := store.ValidateFindingDispositionsAgainstLedger(normalized, findingsMap(entries)); err != nil {
-			return err
-		}
-		now := time.Now().UTC()
-		for _, d := range normalized {
-			status := store.LedgerStatusForDisposition(d.Status)
-			if _, err := tx.ExecContext(ctx, `
-				UPDATE task_findings
-				SET status = ?, disposition_status = ?, fix_commit_sha = ?,
-				    fix_evidence = ?, disposition_reason = ?, updated_at = ?
-				WHERE workspace_id = ? AND task_id = ? AND finding_id = ?`,
-				string(status), string(d.Status), d.CommitSHA, d.Evidence, d.Rationale, now,
-				ws, taskID, d.FindingID,
-			); err != nil {
-				return err
-			}
-		}
-		return nil
+		return recordFindingDispositionsTx(ctx, tx, ws, taskID, normalized)
 	})
+}
+
+func recordFindingDispositionsTx(ctx context.Context, tx *sql.Tx, ws, taskID string, normalized []core.FindingDisposition) error {
+	if len(normalized) == 0 {
+		return nil
+	}
+	entries, err := listTaskFindingsTx(ctx, tx, ws, taskID)
+	if err != nil {
+		return err
+	}
+	if err := store.ValidateFindingDispositionsAgainstLedger(normalized, findingsMap(entries)); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, d := range normalized {
+		status := store.LedgerStatusForDisposition(d.Status)
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE task_findings
+			SET status = ?, disposition_status = ?, fix_commit_sha = ?,
+			    fix_evidence = ?, disposition_reason = ?, updated_at = ?
+			WHERE workspace_id = ? AND task_id = ? AND finding_id = ?`,
+			string(status), string(d.Status), d.CommitSHA, d.Evidence, d.Rationale, now,
+			ws, taskID, d.FindingID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.TaskLease, taskID string, adjudications []core.FindingAdjudication, approveIfCleared bool) (core.Task, error) {
@@ -193,29 +200,6 @@ func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Tas
 		for _, e := range byID {
 			merged = append(merged, e)
 		}
-		var cmd core.TaskCommand
-		var nextStage core.Stage
-		if approveIfCleared && !store.HasUnresolvedBlockingFindings(merged) {
-			cmd = core.TaskInterventionApproveReview
-			nextStage = task.NextStage
-		} else {
-			cmd = core.TaskInterventionAdjudicateFindings
-			nextStage = core.StageImplement
-		}
-		to, err := core.TransitionTask(task.State, cmd)
-		if err != nil {
-			return err
-		}
-		from := task.State
-		gateKind := core.GateKindFor(to, cmd)
-		if _, err := tx.ExecContext(ctx, `
-			UPDATE tasks
-			SET state = ?, gate_kind = ?, next_stage = ?
-			WHERE workspace_id = ? AND id = ?`,
-			string(to), string(gateKind), string(nextStage), ws, taskID,
-		); err != nil {
-			return err
-		}
 		if err := taskEvent(ctx, tx, core.Event{
 			TaskID: taskID,
 			Kind:   "finding.adjudicated",
@@ -227,20 +211,15 @@ func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Tas
 		}); err != nil {
 			return err
 		}
-		if err := taskEvent(ctx, tx, core.Event{
-			TaskID: taskID,
-			Kind:   "task.state_changed",
-			Payload: core.JSONPayload(map[string]any{
-				"from":    from,
-				"to":      to,
-				"command": cmd,
-			}),
-		}); err != nil {
+		if !approveIfCleared || store.HasUnresolvedBlockingFindings(merged) {
+			updated, err = s.applyTaskCommandTx(ctx, tx, taskID, taskops.Command{
+				Kind:          core.TaskInterventionAdjudicateFindings,
+				NextStage:     core.StageImplement,
+				RecoveryStage: core.StageImplement,
+				ProjectStages: true,
+			})
 			return err
 		}
-		task.State = to
-		task.GateKind = gateKind
-		task.NextStage = nextStage
 		updated = task
 		return nil
 	}); err != nil {

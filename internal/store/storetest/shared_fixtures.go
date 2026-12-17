@@ -137,6 +137,7 @@ func accumulateAgentBounces(t *testing.T, plane *taskops.Plane, st store.Store, 
 			requireOK(t, taskops.New(st).AcceptReviewDecision(ctx, core.ReviewDecision{
 				TaskID: id, JobID: order.JobID, ReviewWorkOrderID: order.ID, ReviewRound: round, ReviewSeat: i + 1,
 				Verdict: "changes_requested", ReasonCode: "fix", Summary: "bounce", Feedback: "again", MaxBounces: max,
+				Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "again", RequestedFix: "fix"}},
 			}))
 		}
 	}

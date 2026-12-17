@@ -204,7 +204,9 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	var openBlockingFindings []core.FindingLedgerEntry
 	for _, f := range taskFindings {
 		findingsByID[f.FindingID] = f
-		if f.Status == core.FindingLedgerOpen {
+		isOpenForDisposition := f.Status == core.FindingLedgerOpen ||
+			(f.Status == core.FindingLedgerOperatorDecided && f.OperatorResolution == string(core.AdjudicationUpheld))
+		if isOpenForDisposition {
 			openFindings = append(openFindings, f)
 			if f.Severity.IsBlocking() {
 				openBlockingFindings = append(openBlockingFindings, f)
@@ -212,6 +214,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 	}
 	if len(findingDispositions) > 0 {
+		var normErr error
+		findingDispositions, normErr = core.NormalizeFindingDispositions(findingDispositions)
+		if normErr != nil {
+			return nil, store.Refuse(normErr)
+		}
 		if err = store.ValidateFindingDispositionsAgainstLedger(findingDispositions, findingsByID); err != nil {
 			return nil, err
 		}
@@ -243,15 +250,12 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		if _, err = core.TransitionTask(task.State, core.TaskGateFindingDispute); err != nil {
 			return nil, store.Refuse(fmt.Errorf("submission refused before side effects: %w", err))
 		}
-		if err = taskops.New(s.Store).RecordFindingDispositions(ctx, task.ID, findingDispositions); err != nil {
-			return nil, err
-		}
 		escalation := &store.DisputeEscalation{
 			HeadSHA:     headSHA,
 			Rationale:   store.SummarizeBounceFeedback(strings.Join(disputedRationales, "; ")),
 			ReviewRound: rejected.ReviewRound,
 		}
-		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation); err != nil {
+		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions); err != nil {
 			return nil, err
 		}
 		result := map[string]any{
@@ -295,7 +299,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 			Rationale:   store.SummarizeBounceFeedback(rationale),
 			ReviewRound: rejected.ReviewRound,
 		}
-		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation); err != nil {
+		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation, findingDispositions); err != nil {
 			return nil, err
 		}
 		result := map[string]any{
@@ -332,11 +336,6 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 				return nil, store.Refusef("head_sha %s was already rejected in review round %d; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA, rejected.ReviewRound)
 			}
 			return nil, store.Refusef("head_sha %s was already rejected; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA)
-		}
-	}
-	if len(findingDispositions) > 0 {
-		if err = taskops.New(s.Store).RecordFindingDispositions(ctx, task.ID, findingDispositions); err != nil {
-			return nil, err
 		}
 	}
 	// Eligible task-owned evidence reaches the review seats and the pull
@@ -509,7 +508,7 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 		}
 	}
 	freshness := s.refreshContext(ctx, order, "", "context.verdict_refresh_observed")
-	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult); err != nil {
+	if err = s.completeImplementationSubmission(ctx, order, headSHA, repo.GitHub != "", documentationEvidence, store.SubmissionReviewSeats{Declared: reviewSeats}, headRisk, governanceResult, findingDispositions); err != nil {
 		return nil, err
 	}
 	riskWorkOrderID, err := s.submittedHeadRiskOrder(ctx, task.ID, headRisk)
@@ -1008,11 +1007,11 @@ func (s *Service) submissionJobReady(ctx context.Context, order core.WorkOrder) 
 	return store.ValidateSubmissionJob(order, core.Job{}, false)
 }
 
-func (s *Service) completeDisputeEscalation(ctx context.Context, order core.WorkOrder, headSHA string, escalation *store.DisputeEscalation) error {
+func (s *Service) completeDisputeEscalation(ctx context.Context, order core.WorkOrder, headSHA string, escalation *store.DisputeEscalation, findingDispositions []core.FindingDisposition) error {
 	order.State = core.WorkOrderSubmitted
 	order.HeadSHA = headSHA
 	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
-		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DisputeEscalation: escalation})
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DisputeEscalation: escalation, FindingDispositions: findingDispositions})
 	})
 	return err
 }
@@ -1021,7 +1020,7 @@ func (s *Service) completeDisputeEscalation(ctx context.Context, order core.Work
 // its own job atomically, with the head's risk order effects when headRisk is
 // set; a completion failure leaves none of them written
 // (component-submission-merge invariants 20 and 68).
-func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult) error {
+func (s *Service) completeImplementationSubmission(ctx context.Context, order core.WorkOrder, headSHA string, documentationChecked bool, documentation *core.DocumentationGateEvidence, reviewSeats store.SubmissionReviewSeats, headRisk *store.HeadRiskOrderRequest, governance core.SubmissionGovernanceResult, findingDispositions []core.FindingDisposition) error {
 	order.State = core.WorkOrderSubmitted
 	order.HeadSHA = headSHA
 	if governance.Attached == nil {
@@ -1031,7 +1030,7 @@ func (s *Service) completeImplementationSubmission(ctx context.Context, order co
 		governance.Skipped = []core.SubmissionGovernanceCandidate{}
 	}
 	_, err := taskops.ExecuteWorkOrder(ctx, s.Store, order.TaskID, core.WorkOrderCmdSubmitForReview, func(lease taskops.TaskLease) (core.Job, error) {
-		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance})
+		return s.Store.SubmitImplementationCommand(ctx, lease, store.ImplementationSubmission{Order: order, EndedAt: time.Now().UTC(), DocumentationChecked: documentationChecked, DocumentationEvidence: documentation, ReviewSeats: reviewSeats, HeadRisk: headRisk, Governance: &governance, FindingDispositions: findingDispositions})
 	})
 	return err
 }
@@ -1145,7 +1144,7 @@ func (s *Service) completeDispatchedRefresh(ctx context.Context, cfg *config.Con
 		return nil, err
 	}
 	governance := core.SubmissionGovernanceResult{Attached: []core.SubmissionGovernanceCandidate{}, Skipped: []core.SubmissionGovernanceCandidate{}}
-	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance); err != nil {
+	if err := s.completeImplementationSubmission(ctx, order, head, documentationChecked, documentation, store.SubmissionReviewSeats{Unused: reviewSeats}, nil, governance, nil); err != nil {
 		return nil, err
 	}
 	result := map[string]any{"pr_url": s.recordedPRURL(ctx, task.ID), "review_execution": cfg.Routing.Stages["review"].Execution, "await_review": true, "refresh_already_dispatched": true, "governance": governance}

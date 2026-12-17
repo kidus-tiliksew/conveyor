@@ -115,29 +115,36 @@ func (s *Store) RecordFindingDispositionsCommand(ctx context.Context, lease task
 		if _, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: ws}); err != nil {
 			return notFound(err, "task %s", taskID)
 		}
-		entries, err := listTaskFindingsTx(ctx, tx, ws, taskID)
-		if err != nil {
-			return err
-		}
-		if err := store.ValidateFindingDispositionsAgainstLedger(normalized, findingsMap(entries)); err != nil {
-			return err
-		}
-		now := time.Now().UTC()
-		for _, d := range normalized {
-			status := store.LedgerStatusForDisposition(d.Status)
-			if _, err := tx.Exec(ctx, `
-				UPDATE task_findings
-				SET status = $1, disposition_status = $2, fix_commit_sha = $3,
-				    fix_evidence = $4, disposition_reason = $5, updated_at = $6
-				WHERE workspace_id = $7 AND task_id = $8 AND finding_id = $9`,
-				string(status), string(d.Status), d.CommitSHA, d.Evidence, d.Rationale, now,
-				ws, taskID, d.FindingID,
-			); err != nil {
-				return err
-			}
-		}
-		return nil
+		return recordFindingDispositionsTx(ctx, tx, ws, taskID, normalized)
 	})
+}
+
+func recordFindingDispositionsTx(ctx context.Context, tx pgx.Tx, ws, taskID string, normalized []core.FindingDisposition) error {
+	if len(normalized) == 0 {
+		return nil
+	}
+	entries, err := listTaskFindingsTx(ctx, tx, ws, taskID)
+	if err != nil {
+		return err
+	}
+	if err := store.ValidateFindingDispositionsAgainstLedger(normalized, findingsMap(entries)); err != nil {
+		return err
+	}
+	now := time.Now().UTC()
+	for _, d := range normalized {
+		status := store.LedgerStatusForDisposition(d.Status)
+		if _, err := tx.Exec(ctx, `
+			UPDATE task_findings
+			SET status = $1, disposition_status = $2, fix_commit_sha = $3,
+			    fix_evidence = $4, disposition_reason = $5, updated_at = $6
+			WHERE workspace_id = $7 AND task_id = $8 AND finding_id = $9`,
+			string(status), string(d.Status), d.CommitSHA, d.Evidence, d.Rationale, now,
+			ws, taskID, d.FindingID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.TaskLease, taskID string, adjudications []core.FindingAdjudication, approveIfCleared bool) (core.Task, error) {
@@ -156,6 +163,9 @@ func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Tas
 	ws := workspace(ctx)
 	var updated core.Task
 	if err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockTaskOperationTx(ctx, tx, ws, taskID); err != nil {
+			return err
+		}
 		if err := lockWorkOrderTaskTx(ctx, tx, ws, taskID); err != nil {
 			return err
 		}
@@ -200,29 +210,6 @@ func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Tas
 		for _, e := range byID {
 			merged = append(merged, e)
 		}
-		var cmd core.TaskCommand
-		var nextStage core.Stage
-		if approveIfCleared && !store.HasUnresolvedBlockingFindings(merged) {
-			cmd = core.TaskInterventionApproveReview
-			nextStage = task.NextStage
-		} else {
-			cmd = core.TaskInterventionAdjudicateFindings
-			nextStage = core.StageImplement
-		}
-		to, err := core.TransitionTask(task.State, cmd)
-		if err != nil {
-			return err
-		}
-		from := task.State
-		gateKind := core.GateKindFor(to, cmd)
-		if _, err := tx.Exec(ctx, `
-			UPDATE tasks
-			SET state = $1, gate_kind = $2, next_stage = $3
-			WHERE workspace_id = $4 AND id = $5`,
-			string(to), string(gateKind), string(nextStage), ws, taskID,
-		); err != nil {
-			return err
-		}
 		if err := insertEvent(ctx, q, core.Event{
 			TaskID: taskID,
 			Kind:   "finding.adjudicated",
@@ -234,20 +221,15 @@ func (s *Store) AdjudicateFindingsCommand(ctx context.Context, lease taskops.Tas
 		}); err != nil {
 			return err
 		}
-		if err := insertEvent(ctx, q, core.Event{
-			TaskID: taskID,
-			Kind:   "task.state_changed",
-			Payload: core.JSONPayload(map[string]any{
-				"from":    from,
-				"to":      to,
-				"command": cmd,
-			}),
-		}); err != nil {
+		if !approveIfCleared || store.HasUnresolvedBlockingFindings(merged) {
+			updated, err = s.applyTaskCommandTx(ctx, tx, q, taskID, taskops.Command{
+				Kind:          core.TaskInterventionAdjudicateFindings,
+				NextStage:     core.StageImplement,
+				RecoveryStage: core.StageImplement,
+				ProjectStages: true,
+			})
 			return err
 		}
-		task.State = to
-		task.GateKind = gateKind
-		task.NextStage = nextStage
 		updated = task
 		return nil
 	}); err != nil {

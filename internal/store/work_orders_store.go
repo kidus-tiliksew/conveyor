@@ -834,7 +834,7 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 		return err
 	}
 	if len(decision.Findings) > 0 {
-		AssignFindingIDs(&decision)
+		AssignFindingIDs(&decision, m.taskFindings[decision.TaskID])
 		if err := ValidateFindingReopens(decision.Findings, m.taskFindings[decision.TaskID]); err != nil {
 			return err
 		}

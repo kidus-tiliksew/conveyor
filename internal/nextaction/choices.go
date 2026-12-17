@@ -22,6 +22,13 @@ func reviewChoices(approveLabel string) []ChoiceSpec {
 	}
 }
 
+func findingDisputeChoices() []ChoiceSpec {
+	return []ChoiceSpec{
+		{ID: "adjudicate_findings", Label: "Adjudicate findings…", Effect: "Records your decision on each disputed finding and either approves or returns the task to implementation.", Method: "POST", Path: "/v1/tasks/{id}/adjudicate-findings", Capability: core.CapabilityOperateGates},
+		{ID: "reject", Label: "Reject", Effect: "Closes the task.", Method: "POST", Path: "/v1/tasks/{id}/review", Capability: core.CapabilityOperateGates},
+	}
+}
+
 // triageRetryChoices are the review-route choices of a triage job_failure.
 // The redirect choice is labelled Retry, because redirect returns the task to
 // its recorded recovery stage and runs triage again. Its act and request body

@@ -67,6 +67,7 @@ func summaryRound(t *testing.T, x Fixture, taskID string, round int, verdicts ..
 		decision := core.ReviewDecision{TaskID: taskID, JobID: orders[i].JobID, ReviewWorkOrderID: orders[i].ID, ReviewRound: round, ReviewSeat: i + 1, ClaimSession: session, Verdict: verdict, ReasonCode: "verified", Summary: "summary fixture", PolicyVersion: 1, MaxBounces: 5}
 		if verdict == "changes_requested" {
 			decision.ReasonCode, decision.Feedback = "defect", fmt.Sprintf("seat %d defect", i+1)
+			decision.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: decision.Feedback, RequestedFix: "fix defect"}}
 		}
 		requireOK(t, taskops.New(st).AcceptReviewDecision(ctx, decision))
 	}

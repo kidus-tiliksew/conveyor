@@ -8,8 +8,10 @@ import (
 )
 
 // AssignFindingIDs assigns deterministic server-side finding IDs
-// (F-<round>-<seat>-<n>) to each finding on decision.
-func AssignFindingIDs(decision *core.ReviewDecision) {
+// (F-<round>-<seat>-<n>) to each finding on decision. When round or seat is
+// zero (e.g. a review without a work order), it advances past any existing
+// F-<round>-<seat>-* IDs on the task to avoid collisions.
+func AssignFindingIDs(decision *core.ReviewDecision, existing map[string]core.FindingLedgerEntry) {
 	if decision == nil || len(decision.Findings) == 0 {
 		return
 	}
@@ -21,9 +23,27 @@ func AssignFindingIDs(decision *core.ReviewDecision) {
 	if seat <= 0 {
 		seat = 1
 	}
+	if decision.ReviewRound <= 0 || decision.ReviewSeat <= 0 {
+		for hasRoundSeatPrefix(existing, round, seat) {
+			round++
+		}
+	}
 	for i := range decision.Findings {
 		decision.Findings[i].ID = fmt.Sprintf("F-%d-%d-%d", round, seat, i+1)
 	}
+}
+
+func hasRoundSeatPrefix(existing map[string]core.FindingLedgerEntry, round, seat int) bool {
+	if len(existing) == 0 {
+		return false
+	}
+	prefix := fmt.Sprintf("F-%d-%d-", round, seat)
+	for id := range existing {
+		if strings.HasPrefix(id, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // ValidateFindingReopens verifies that every reopens_finding_id references an
@@ -44,12 +64,20 @@ func ValidateFindingReopens(findings []core.ReviewFinding, existing map[string]c
 }
 
 // ValidateFindingDispositionsAgainstLedger checks that each disposition names
-// an existing finding on the task and does not use accepted_advisory on p1/p2.
+// an existing, dispositionable finding on the task and does not use
+// accepted_advisory on p1/p2. Resolved findings and non-upheld operator
+// decisions cannot be overwritten.
 func ValidateFindingDispositionsAgainstLedger(dispositions []core.FindingDisposition, existing map[string]core.FindingLedgerEntry) error {
 	for _, d := range dispositions {
 		entry, ok := existing[d.FindingID]
 		if !ok {
 			return Refusef("finding_id %q does not exist on this task", d.FindingID)
+		}
+		if entry.Status == core.FindingLedgerResolved {
+			return Refusef("finding %s is already resolved", d.FindingID)
+		}
+		if entry.Status == core.FindingLedgerOperatorDecided && entry.OperatorResolution != string(core.AdjudicationUpheld) {
+			return Refusef("finding %s was already decided by operator (%s)", d.FindingID, entry.OperatorResolution)
 		}
 		if d.Status == core.FindingDispositionAcceptedAdvisory && entry.Severity.IsBlocking() {
 			return Refusef("finding %s has severity %s and cannot be dismissed as accepted_advisory", d.FindingID, entry.Severity)

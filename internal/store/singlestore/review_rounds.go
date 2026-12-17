@@ -367,12 +367,13 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 			return err
 		}
 		if len(decision.Findings) > 0 {
-			store.AssignFindingIDs(&decision)
 			existing, err := listTaskFindingsTx(ctx, tx, documentWorkspace(ctx), decision.TaskID)
 			if err != nil {
 				return err
 			}
-			if err := store.ValidateFindingReopens(decision.Findings, findingsMap(existing)); err != nil {
+			byID := findingsMap(existing)
+			store.AssignFindingIDs(&decision, byID)
+			if err := store.ValidateFindingReopens(decision.Findings, byID); err != nil {
 				return err
 			}
 		}

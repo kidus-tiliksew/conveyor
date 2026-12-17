@@ -12,6 +12,22 @@ func runFindingLedger(t *testing.T, x Fixture) {
 	order := orders[0]
 	session := ffClaim(t, x, order)
 
+	// Store boundary enforces verdict/severity compatibility.
+	noFindings := ffDecision(order, "changes_requested", session)
+	noFindings.Findings = nil
+	if err := ffAccept(x, noFindings); err == nil {
+		t.Fatal("expected AcceptReviewDecisionCommand with changes_requested and no findings to fail")
+	}
+	blockingApprove := ffDecision(order, "approve", session)
+	blockingApprove.Findings = []core.ReviewFinding{{
+		Severity:     core.FindingSeverityP2,
+		Problem:      "blocking",
+		RequestedFix: "fix",
+	}}
+	if err := ffAccept(x, blockingApprove); err == nil {
+		t.Fatal("expected AcceptReviewDecisionCommand with approve and p2 finding to fail")
+	}
+
 	// Refuses unknown reopens_finding_id without side effects.
 	badReopen := ffDecision(order, "changes_requested", session)
 	badReopen.Findings = []core.ReviewFinding{{
@@ -102,12 +118,76 @@ func runFindingLedger(t *testing.T, x Fixture) {
 		Rationale:  "verified upstream check is sufficient",
 	}}, true)
 	requireOK(t, err)
-	if adjudicatedTask.State != core.TaskApproved {
-		t.Fatalf("adjudicated task state=%s, want approved", adjudicatedTask.State)
+	if adjudicatedTask.State != core.TaskAwaiting {
+		t.Fatalf("adjudicated task state=%s, want awaiting_human before approve transition", adjudicatedTask.State)
+	}
+	approvedOutcome, err := plane.Perform(x.Context, task.ID, taskops.Command{Kind: core.TaskInterventionApproveReview})
+	requireOK(t, err)
+	if approvedOutcome.Task.State != core.TaskApproved {
+		t.Fatalf("approved task state=%s, want approved", approvedOutcome.Task.State)
 	}
 	entries, err = x.Backend.ListTaskFindings(x.Context, task.ID)
 	requireOK(t, err)
 	if entries[0].Status != core.FindingLedgerOperatorDecided || entries[0].OperatorResolution != string(core.AdjudicationOverruled) {
 		t.Fatalf("entry[0] after adjudication = %+v", entries[0])
 	}
+
+	// Resolved and overruled findings cannot be overwritten by dispositions.
+	if err := plane.RecordFindingDispositions(x.Context, task.ID, []core.FindingDisposition{{
+		FindingID: "F-1-1-2",
+		Status:    core.FindingDispositionWontFix,
+		Rationale: "cannot overwrite resolved",
+	}}); err == nil {
+		t.Fatal("expected disposition on resolved finding to be refused")
+	}
+	if err := plane.RecordFindingDispositions(x.Context, task.ID, []core.FindingDisposition{{
+		FindingID: "F-1-1-1",
+		Status:    core.FindingDispositionFixed,
+		CommitSHA: "abc123",
+	}}); err == nil {
+		t.Fatal("expected disposition on overruled operator_decided finding to be refused")
+	}
+
+	// Round/seat 0 reviews without a work order do not collide on F-1-1-n.
+	tZero := ffTask(t, x, 1, false)
+	requireOK(t, x.Backend.CreateJob(x.Context, core.Job{ID: tZero.ID + "-rev-a", TaskID: tZero.ID, Stage: core.StageReview, State: core.JobRunning}))
+	requireOK(t, x.Backend.CreateJob(x.Context, core.Job{ID: tZero.ID + "-rev-b", TaskID: tZero.ID, Stage: core.StageReview, State: core.JobRunning}))
+	requireOK(t, ffAccept(x, core.ReviewDecision{
+		TaskID: tZero.ID, JobID: tZero.ID + "-rev-a", ReviewWorkOrderID: tZero.ID + "-rev-a",
+		ReviewRound: 0, ReviewSeat: 0, Verdict: "changes_requested", ReasonCode: "defect",
+		Summary: "first", Feedback: "fix 1", PolicyVersion: 1, MaxBounces: 3,
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "first", RequestedFix: "fix 1"}},
+	}))
+	requireOK(t, ffAccept(x, core.ReviewDecision{
+		TaskID: tZero.ID, JobID: tZero.ID + "-rev-b", ReviewWorkOrderID: tZero.ID + "-rev-b",
+		ReviewRound: 0, ReviewSeat: 0, Verdict: "changes_requested", ReasonCode: "defect",
+		Summary: "second", Feedback: "fix 2", PolicyVersion: 1, MaxBounces: 3,
+		Findings: []core.ReviewFinding{{Severity: core.FindingSeverityP1, Problem: "second", RequestedFix: "fix 2"}},
+	}))
+	zeroEntries, err := x.Backend.ListTaskFindings(x.Context, tZero.ID)
+	requireOK(t, err)
+	if len(zeroEntries) != 2 || zeroEntries[0].FindingID == zeroEntries[1].FindingID {
+		t.Fatalf("expected 2 distinct findings for round/seat 0 reviews, got %+v", zeroEntries)
+	}
+
+	// Upheld adjudication requeues to implement with ProjectStages and remains open for disposition.
+	_, err = plane.Perform(x.Context, tZero.ID, taskops.Command{Kind: core.TaskOrderClaim, NextStage: core.StageImplement})
+	requireOK(t, err)
+	_, err = plane.Perform(x.Context, tZero.ID, taskops.Command{Kind: core.TaskGateFindingDispute, NextStage: core.StageImplement})
+	requireOK(t, err)
+	requeued, err := plane.AdjudicateFindings(x.Context, tZero.ID, []core.FindingAdjudication{{
+		FindingID:  zeroEntries[0].FindingID,
+		Resolution: core.AdjudicationUpheld,
+		Rationale:  "must fix",
+	}}, true)
+	requireOK(t, err)
+	if requeued.State != core.TaskQueued || requeued.NextStage != core.StageImplement || requeued.RecoveryStage != core.StageImplement {
+		t.Fatalf("requeued task after upheld adjudication = %+v", requeued)
+	}
+	requireOK(t, plane.RecordFindingDispositions(x.Context, tZero.ID, []core.FindingDisposition{{
+		FindingID: zeroEntries[0].FindingID,
+		Status:    core.FindingDispositionFixed,
+		CommitSHA: "deadbeef",
+		Evidence:  "fixed in commit deadbeef",
+	}}))
 }
