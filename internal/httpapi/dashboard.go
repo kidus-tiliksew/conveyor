@@ -13,7 +13,10 @@ import (
 	"sync"
 )
 
-//go:embed dashboard/*
+// The all: prefix keeps built files whose names begin with _ or ., which a
+// plain pattern leaves out.
+//
+//go:embed all:dashboard
 var dashboardAssets embed.FS
 
 // dashboardFiles serves the embedded build (component-http-api v93
