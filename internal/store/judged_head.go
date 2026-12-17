@@ -25,12 +25,17 @@ const (
 // review.round_completed event whose round every opened seat answered on one
 // commit (AC-12.2; feature-delta-review-rounds DR-2). A round is skipped when
 //
-//   - its cancelled_seats list is not empty (a fail-fast round that retired a
-//     seat),
+//   - it is not a fail-fast settlement and its cancelled_seats list is not
+//     empty,
 //   - it settled as review_head_mismatch, or its reviews name more than one
 //     commit or a blank commit,
-//   - a seat order of the round has no verdict in the event, or
+//   - an opened, non-retired seat order of the round has no verdict in the
+//     event, or
 //   - a policy handoff superseded one of its seat orders.
+//
+// On a fail_fast settlement, seats listed in cancelled_seats (whose orders were
+// retired by ReviewRoundSettledSuppressionReason) are treated as retired rather
+// than missing verdicts.
 //
 // A malformed event is skipped and never answers. The function reads events
 // and seat orders only, so every backend reaches the same answer from its own
@@ -44,6 +49,7 @@ func JudgedHead(events []core.Event, orders []core.WorkOrder) (head string, ok b
 		var round struct {
 			ReviewRound    int    `json:"review_round"`
 			ReasonCode     string `json:"reason_code"`
+			Settlement     string `json:"settlement"`
 			CancelledSeats []int  `json:"cancelled_seats"`
 			Reviews        []struct {
 				ReviewWorkOrderID string `json:"review_work_order_id"`
@@ -51,8 +57,17 @@ func JudgedHead(events []core.Event, orders []core.WorkOrder) (head string, ok b
 				ReviewedCommitSHA string `json:"reviewed_commit_sha"`
 			} `json:"reviews"`
 		}
-		if json.Unmarshal(events[i].Payload, &round) != nil || len(round.CancelledSeats) != 0 || round.ReasonCode == "review_head_mismatch" || len(round.Reviews) == 0 {
+		if json.Unmarshal(events[i].Payload, &round) != nil || round.ReasonCode == "review_head_mismatch" || len(round.Reviews) == 0 {
 			continue
+		}
+		if round.Settlement != ReviewFailFastSettlement && len(round.CancelledSeats) != 0 {
+			continue
+		}
+		retired := map[int]bool{}
+		if round.Settlement == ReviewFailFastSettlement {
+			for _, seat := range round.CancelledSeats {
+				retired[seat] = true
+			}
 		}
 		commit := strings.TrimSpace(round.Reviews[0].ReviewedCommitSHA)
 		answered := map[int]bool{}
@@ -67,13 +82,13 @@ func JudgedHead(events []core.Event, orders []core.WorkOrder) (head string, ok b
 		if !qualifies {
 			continue
 		}
-		// Every opened seat of the round must have answered; a round 0
-		// legacy review has no seat orders to count.
+		// Every opened, non-retired seat of the round must have answered; a
+		// round 0 legacy review has no seat orders to count.
 		for _, order := range orders {
 			if order.Stage != core.StageReview || order.ReviewRound != round.ReviewRound || round.ReviewRound == 0 {
 				continue
 			}
-			if superseded[order.ID] || !answered[order.ReviewSeat] {
+			if superseded[order.ID] || (!answered[order.ReviewSeat] && !retired[order.ReviewSeat]) {
 				qualifies = false
 				break
 			}

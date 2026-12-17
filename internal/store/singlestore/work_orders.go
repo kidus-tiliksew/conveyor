@@ -1202,9 +1202,53 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		// orders cancelled, in the act that completes the implement order
 		// (component-submission-merge invariant 68).
 		if request.HeadRisk != nil {
-			_, err = s.applyHeadRiskOrderTx(ctx, tx, order.TaskID, *request.HeadRisk)
+			if _, err = s.applyHeadRiskOrderTx(ctx, tx, order.TaskID, *request.HeadRisk); err != nil {
+				return err
+			}
 		}
-		return err
+		if request.DisputeEscalation != nil {
+			t, scanErr := scanTask(documentRow(ctx, tx, `SELECT `+taskColumns+` FROM tasks WHERE workspace_id=? AND id=? FOR UPDATE`, documentWorkspace(ctx), order.TaskID))
+			if scanErr != nil {
+				return notFound(scanErr, "task %s", order.TaskID)
+			}
+			nextState, transErr := core.TransitionTask(t.State, core.TaskGateFindingDispute)
+			if transErr != nil {
+				return transErr
+			}
+			if err = taskWrite(ctx, tx, order.TaskID, map[string]any{
+				"state":          nextState,
+				"gate_kind":      string(core.GateKindFor(nextState, core.TaskGateFindingDispute)),
+				"next_stage":     "",
+				"recovery_stage": string(core.StageImplement),
+			}); err != nil {
+				return err
+			}
+			for _, ev := range []core.Event{
+				{
+					TaskID:  order.TaskID,
+					JobID:   order.JobID,
+					Kind:    store.FindingDisputeEscalatedEventKind,
+					Payload: core.JSONPayload(map[string]any{"work_order_id": order.ID, "head_sha": request.DisputeEscalation.HeadSHA, "rationale": request.DisputeEscalation.Rationale, "review_round": request.DisputeEscalation.ReviewRound}),
+				},
+				{
+					TaskID:  order.TaskID,
+					JobID:   order.JobID,
+					Kind:    "task.state_changed",
+					Payload: core.JSONPayload(map[string]any{"from": t.State, "to": nextState, "command": core.TaskGateFindingDispute, "recovery_stage": core.StageImplement}),
+				},
+				{
+					TaskID:  order.TaskID,
+					JobID:   order.JobID,
+					Kind:    "pipeline.transition_decided",
+					Payload: core.JSONPayload(map[string]any{"from_stage": t.NextStage, "next_stage": "", "recovery_stage": core.StageImplement, "state": nextState}),
+				},
+			} {
+				if err = taskEvent(ctx, tx, ev); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return core.Job{}, err
@@ -1213,6 +1257,22 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		return core.Job{}, lifecycleErr
 	}
 	return completed, nil
+}
+
+// HasFreshVerificationAttempt reports whether task has a succeeded verification
+// attempt on headSHA under order's governing authority pins since the given time.
+func (s *Store) HasFreshVerificationAttempt(ctx context.Context, task core.Task, order core.WorkOrder, headSHA string, since time.Time) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "HasFreshVerificationAttempt")
+	var rows []store.VerificationRow
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var listErr error
+		rows, listErr = verificationRowsTx(ctx, tx, documentWorkspace(ctx), task.ID, store.VerificationTableSet{"verification_contexts", "verification_attempts"})
+		return listErr
+	})
+	if err != nil {
+		return false, err
+	}
+	return store.HasFreshVerificationAttempt(task, order, headSHA, since, rows), nil
 }
 
 func (s *Store) updateWorkOrderCommandTx(ctx context.Context, tx *sql.Tx, current core.WorkOrder, lease taskops.TaskLease, order core.WorkOrder, commands ...core.WorkOrderCommand) (lifecycleErr error, err error) {

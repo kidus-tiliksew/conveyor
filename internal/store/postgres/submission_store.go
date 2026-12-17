@@ -365,8 +365,51 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		// (component-submission-merge invariant 68).
 		if request.HeadRisk != nil {
 			_, err = applyHeadRiskOrderTx(ctx, tx, q, order.TaskID, *request.HeadRisk)
+			if err != nil {
+				return err
+			}
 		}
-		return err
+		if request.DisputeEscalation != nil {
+			var taskState, fromStage string
+			if err = tx.QueryRow(ctx, `SELECT state, next_stage FROM tasks WHERE workspace_id=$1 AND id=$2 FOR UPDATE`, workspace(ctx), order.TaskID).Scan(&taskState, &fromStage); err != nil {
+				return notFound(err, "task %s", order.TaskID)
+			}
+			nextState, transErr := core.TransitionTask(core.TaskState(taskState), core.TaskGateFindingDispute)
+			if transErr != nil {
+				return transErr
+			}
+			if _, err = q.UpdateTaskState(ctx, db.UpdateTaskStateParams{ID: order.TaskID, WorkspaceID: workspace(ctx), ExpectedState: taskState, State: string(nextState), GateKind: string(core.GateKindFor(nextState, core.TaskGateFindingDispute))}); err != nil {
+				return taskStateGuardError(ctx, q, order.TaskID, string(core.TaskGateFindingDispute), err)
+			}
+			if _, err = tx.Exec(ctx, `UPDATE tasks SET next_stage='', recovery_stage=$3 WHERE workspace_id=$1 AND id=$2`, workspace(ctx), order.TaskID, string(core.StageImplement)); err != nil {
+				return err
+			}
+			if err = insertEvent(ctx, q, core.Event{
+				TaskID:  order.TaskID,
+				JobID:   order.JobID,
+				Kind:    store.FindingDisputeEscalatedEventKind,
+				Payload: core.JSONPayload(map[string]any{"work_order_id": order.ID, "head_sha": request.DisputeEscalation.HeadSHA, "rationale": request.DisputeEscalation.Rationale, "review_round": request.DisputeEscalation.ReviewRound}),
+			}); err != nil {
+				return err
+			}
+			if err = insertEvent(ctx, q, core.Event{
+				TaskID:  order.TaskID,
+				JobID:   order.JobID,
+				Kind:    "task.state_changed",
+				Payload: core.JSONPayload(map[string]any{"from": taskState, "to": nextState, "command": core.TaskGateFindingDispute, "recovery_stage": core.StageImplement}),
+			}); err != nil {
+				return err
+			}
+			if err = insertEvent(ctx, q, core.Event{
+				TaskID:  order.TaskID,
+				JobID:   order.JobID,
+				Kind:    "pipeline.transition_decided",
+				Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": "", "recovery_stage": core.StageImplement, "state": nextState}),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return core.Job{}, err
@@ -375,6 +418,25 @@ func (s *Store) SubmitImplementationCommand(ctx context.Context, lease taskops.T
 		return core.Job{}, lifecycleErr
 	}
 	return completed, nil
+}
+
+// HasFreshVerificationAttempt reports whether task has a succeeded verification
+// attempt on headSHA under order's governing authority pins since the given time.
+func (s *Store) HasFreshVerificationAttempt(ctx context.Context, task core.Task, order core.WorkOrder, headSHA string, since time.Time) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "HasFreshVerificationAttempt")
+	var rows []store.VerificationRow
+	err := s.inTx(ctx, func(_ pgx.Tx, q *db.Queries) error {
+		records, listErr := q.ListVerificationRecords(ctx, workspace(ctx), task.ID, store.VerificationTableSet{"verification_contexts", "verification_attempts"})
+		if listErr != nil {
+			return listErr
+		}
+		rows = verificationRows(records)
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return store.HasFreshVerificationAttempt(task, order, headSHA, since, rows), nil
 }
 
 // ListCheckStatusEvents reads only the check-status event kinds of the

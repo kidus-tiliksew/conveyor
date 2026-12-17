@@ -1188,6 +1188,7 @@ type ReviewDecision struct {
 	RequiredEffort          string
 	ModelEnforcement        string
 	InterventionActorID     string
+	AuthorityDrift          bool
 	PublicationEligible     bool
 	Level                   EscalationLevel
 	PolicyVersion           int

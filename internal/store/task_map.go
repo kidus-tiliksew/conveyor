@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/nextaction"
 )
 
 // TaskMapQuery selects the task nodes of the workspace task map
@@ -206,6 +207,7 @@ func (m *memory) sortedEventsLocked(taskID string) []core.Event {
 // load these kinds instead of each task's full history.
 var NextActionEventKinds = []string{
 	"task.state_changed", "pull_request.opened", "pipeline.bounce_limit",
+	FindingDisputeEscalatedEventKind,
 	"job.failed", "context.authority_budget_exceeded",
 	"merge.blocked", "merge.conflict_cleared", "merge.conflict_fix_dispatched",
 	"merge.conflict_dispatch_failed", "merge.conflict_dispatch_exhausted", "merge.conflict_recovery_blocked",
@@ -265,11 +267,14 @@ var MergeConflictEventKinds = []string{
 // carries an event payload (component-persistence; component-work-orders,
 // Next action).
 type NextActionHistory struct {
-	ParkCommand   string
-	PullRequest   int
-	BounceCount   int
-	GateSource    string
-	MergeConflict MergeConflictHistory
+	ParkCommand        string
+	PullRequest        int
+	BounceCount        int
+	BounceFeedback     string
+	FrozenReviewPolicy *nextaction.FrozenReviewPolicySummary
+	FindingDispute     *nextaction.FindingDisputeDetails
+	GateSource         string
+	MergeConflict      MergeConflictHistory
 }
 
 // GateSourceEventKinds are the events one of which a dispatcher appends just
@@ -279,7 +284,21 @@ type NextActionHistory struct {
 // latest-value row names for that fold.
 var GateSourceEventKinds = []string{"pipeline.bounce_limit", "job.failed", "context.authority_budget_exceeded"}
 
-const GateSourceHistoryKind = "gate.source"
+const (
+	GateSourceHistoryKind         = "gate.source"
+	BounceFeedbackHistoryKind     = "pipeline.bounce_limit.feedback"
+	BounceReviewPolicyHistoryKind = "pipeline.bounce_limit.review_policy"
+	FindingDisputeHistoryKind     = FindingDisputeEscalatedEventKind
+)
+
+// SummarizeBounceFeedback keeps the first 512 characters of a recorded bounce
+// feedback string, matching the SQL prefix transfer.
+func SummarizeBounceFeedback(feedback string) string {
+	if runes := []rune(feedback); len(runes) > 512 {
+		return string(runes[:512])
+	}
+	return feedback
+}
 
 // SummarizeGateSource keeps the first ParkCommandSummaryLength characters of
 // a recorded source, as every backend transfers it.
@@ -433,23 +452,43 @@ func SummarizeMergeConflict(events []core.Event, orders []core.WorkOrder) MergeC
 // backend reads it, and tests use it as the full-history oracle.
 func FoldNextActionHistory(events []core.Event, orders []core.WorkOrder) NextActionHistory {
 	return NextActionHistory{
-		ParkCommand:   SummarizeParkCommand(parkCommand(events)),
-		PullRequest:   recordedPullRequest(events),
-		BounceCount:   recordedBounceCount(events),
-		GateSource:    SummarizeGateSource(recordedGateSource(events)),
-		MergeConflict: SummarizeMergeConflict(events, orders),
+		ParkCommand:        SummarizeParkCommand(parkCommand(events)),
+		PullRequest:        recordedPullRequest(events),
+		BounceCount:        recordedBounceCount(events),
+		BounceFeedback:     SummarizeBounceFeedback(recordedBounceFeedback(events)),
+		FrozenReviewPolicy: recordedBounceReviewPolicy(events),
+		FindingDispute:     recordedFindingDispute(events),
+		GateSource:         SummarizeGateSource(recordedGateSource(events)),
+		MergeConflict:      SummarizeMergeConflict(events, orders),
 	}
 }
 
 // ApplyLatestHistoryValue sets the summary field a durable backend's typed
 // latest value fills: the park command, the pull-request number, the bounce
-// window, or the gate source.
+// window, the bounce feedback, the frozen review policy, the finding dispute, or
+// the gate source.
 func ApplyLatestHistoryValue(history *NextActionHistory, kind, value string) error {
 	switch kind {
 	case "task.state_changed":
 		history.ParkCommand = value
 	case GateSourceHistoryKind:
 		history.GateSource = value
+	case BounceFeedbackHistoryKind:
+		history.BounceFeedback = SummarizeBounceFeedback(value)
+	case BounceReviewPolicyHistoryKind:
+		if value != "" {
+			var summary nextaction.FrozenReviewPolicySummary
+			if err := json.Unmarshal([]byte(value), &summary); err == nil {
+				history.FrozenReviewPolicy = &summary
+			}
+		}
+	case FindingDisputeHistoryKind:
+		if value != "" {
+			var details nextaction.FindingDisputeDetails
+			if err := json.Unmarshal([]byte(value), &details); err == nil && (details.HeadSHA != "" || details.Rationale != "" || details.ReviewRound != 0) {
+				history.FindingDispute = &details
+			}
+		}
 	case "pull_request.opened", "pipeline.bounce_limit":
 		n, err := strconv.Atoi(value)
 		if err != nil {
@@ -476,7 +515,7 @@ func CompactNextActionHistories(histories map[string]NextActionHistory) map[stri
 }
 
 func (h NextActionHistory) empty() bool {
-	return h.ParkCommand == "" && h.PullRequest == 0 && h.BounceCount == 0 && h.GateSource == "" && !h.MergeConflict.Open
+	return h.ParkCommand == "" && h.PullRequest == 0 && h.BounceCount == 0 && h.BounceFeedback == "" && h.FrozenReviewPolicy == nil && h.FindingDispute == nil && h.GateSource == "" && !h.MergeConflict.Open
 }
 
 // DocumentHead is one cited document's tier, current confirmed version

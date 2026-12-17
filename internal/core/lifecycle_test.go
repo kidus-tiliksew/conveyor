@@ -24,6 +24,7 @@ func TestTaskLifecycleT1ThroughT22(t *testing.T) {
 		{"T10", TaskRunning, TaskGateSpec, TaskAwaiting},
 		{"T10a", TaskRunning, TaskGatePlanRevision, TaskAwaiting},
 		{"T11", TaskRunning, TaskGateMerge, TaskAwaiting},
+		{"T11a", TaskRunning, TaskGateFindingDispute, TaskAwaiting},
 		{"T12", TaskQueued, TaskDispatchFailRetry, TaskQueued},
 		{"T13", TaskQueued, TaskDispatchFailFinal, TaskParked},
 		{"T13 rescuer discard", TaskRunning, TaskDispatchFailFinal, TaskParked},
@@ -242,11 +243,12 @@ func TestLifecycleStateDiagramIsGeneratedFromCanonicalTables(t *testing.T) {
 
 func TestGateKindForMatchesAwaitingEdges(t *testing.T) {
 	want := map[TaskCommand]GateKind{
-		TaskGateSpec:         GateKindPlanApproval,
-		TaskGatePlanRevision: GateKindPlanRevision,
-		TaskGateMerge:        GateKindMergeApproval,
-		TaskStageBounceLimit: GateKindReviewBounceLimit,
-		TaskJobFail:          GateKindJobFailure,
+		TaskGateSpec:           GateKindPlanApproval,
+		TaskGatePlanRevision:   GateKindPlanRevision,
+		TaskGateMerge:          GateKindMergeApproval,
+		TaskGateFindingDispute: GateKindFindingDispute,
+		TaskStageBounceLimit:   GateKindReviewBounceLimit,
+		TaskJobFail:            GateKindJobFailure,
 	}
 	seenAwaiting := map[TaskCommand]bool{}
 	for from, edges := range taskLifecycleTable {
@@ -292,7 +294,7 @@ func TestPlanRerouteLeavesAwaitingOnlyAtThePlanApprovalGate(t *testing.T) {
 	if to, err := TransitionPlanReroute(TaskAwaiting, GateKindPlanApproval); err != nil || to != TaskQueued {
 		t.Fatalf("plan_approval gate: to=%s err=%v", to, err)
 	}
-	for _, kind := range []GateKind{"", GateKindPlanRevision, GateKindMergeApproval, GateKindReviewBounceLimit, GateKindJobFailure} {
+	for _, kind := range []GateKind{"", GateKindPlanRevision, GateKindMergeApproval, GateKindReviewBounceLimit, GateKindFindingDispute, GateKindJobFailure} {
 		var invalid *ErrInvalidTransition
 		if _, err := TransitionPlanReroute(TaskAwaiting, kind); !errors.As(err, &invalid) || invalid.Command != string(TaskPlanReroute) {
 			t.Fatalf("gate %q: err=%v", kind, err)

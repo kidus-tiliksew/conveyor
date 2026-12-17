@@ -31,6 +31,7 @@ type reviewSeatsFixture struct {
 	dispatcher *dispatch.Dispatcher
 	service    *Service
 	implement  string
+	headSHA    string
 }
 
 const reviewSeatsSession = "rs4-implementer"
@@ -70,7 +71,7 @@ func newReviewSeatsFixture(t *testing.T, name string, setup config.PolicyContrac
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &reviewSeatsFixture{ctx: ctx, st: st, task: task, cfg: cfg, dispatcher: d,
+	f := &reviewSeatsFixture{ctx: ctx, st: st, task: task, cfg: cfg, dispatcher: d, headSHA: reviewSeatsHead,
 		service: &Service{Store: st, Dispatcher: d, Pack: bundle, ConfigProvider: func(context.Context) (*config.Config, error) { return cfg, nil }}}
 	job := core.Job{ID: task.ID + "-implement-1", TaskID: task.ID, Stage: core.StageImplement, State: core.JobPending}
 	if err = st.CreateJob(ctx, job); err != nil {
@@ -106,7 +107,7 @@ func (f *reviewSeatsFixture) plan(t *testing.T, count *int, approve bool) {
 }
 
 func (f *reviewSeatsFixture) submit(seats *int) (map[string]any, error) {
-	return f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, reviewSeatsSession, reviewSeatsHead, seats, nil)
+	return f.service.SubmitForReviewWithReviewSeats(f.ctx, f.implement, reviewSeatsSession, f.headSHA, seats, nil)
 }
 
 // reviewSeatsState is every durable surface a refused submission must leave
@@ -206,6 +207,10 @@ func (f *reviewSeatsFixture) bounce(t *testing.T, round int) {
 	}
 	for _, order := range orders {
 		if order.Stage == core.StageImplement && order.State == core.WorkOrderQueued {
+			f.headSHA = fmt.Sprintf("%040x", round+1)
+			if err := f.st.AppendEvent(f.ctx, core.Event{TaskID: f.task.ID, Kind: "pull_request.opened", Payload: core.JSONPayload(map[string]string{"base_sha": reviewSeatsBase, "head_sha": f.headSHA})}); err != nil {
+				t.Fatal(err)
+			}
 			f.claimImplement(t, order.ID)
 			return
 		}
