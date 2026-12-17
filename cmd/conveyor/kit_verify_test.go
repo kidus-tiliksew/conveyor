@@ -1672,6 +1672,7 @@ func TestKitStartAttemptUncertainReconciliation(t *testing.T) {
 
 	t.Run("reconciled_attempt_resumes_without_relaunch", func(t *testing.T) {
 		var startCalls, launchChecks atomic.Int32
+		var mu sync.Mutex
 		var capturedStartKey string
 		f := newKitExecutionFixture(t, e)
 		stub := newKitStubMCPServer(t, func(tool string, args json.RawMessage, _ int) (int, any) {
@@ -1682,16 +1683,21 @@ func TestKitStartAttemptUncertainReconciliation(t *testing.T) {
 				startCalls.Add(1)
 				var req workorder.VerificationStartRequest
 				_ = json.Unmarshal(args, &req)
+				mu.Lock()
 				capturedStartKey = req.StartKey
+				mu.Unlock()
 				return http.StatusServiceUnavailable, "lost response"
 			case "get_verification_context":
 				snap := f.snapshot
-				if capturedStartKey != "" {
+				mu.Lock()
+				key := capturedStartKey
+				mu.Unlock()
+				if key != "" {
 					snap.Attempts = []store.VerificationAttempt{{
 						ID:        "run-existing",
 						ContextID: "context",
 						Subject:   core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: f.snapshot.Obligations[0].Digest},
-						StartKey:  capturedStartKey,
+						StartKey:  key,
 						State:     "running",
 					}}
 				}
@@ -1902,7 +1908,7 @@ func TestKitCheckpointAndLocalRecoveryGuidance(t *testing.T) {
 	}
 
 	var local bytes.Buffer
-	kitLocalRecoveryGuidance(&local, "order-1", "context-1", fmt.Errorf("attempt run-1 already exists; supply --retry-key"))
+	kitLocalRecoveryGuidance(&local, "order-1", "context-1", &kitAttemptExistsError{attemptID: "run-1", state: "running"})
 	for _, want := range []string{"--retry-key", "Agent question", "release_work_order", "verification_checkpoint_ungrounded"} {
 		if !strings.Contains(local.String(), want) {
 			t.Fatalf("local recovery guidance missing %q:\n%s", want, local.String())

@@ -321,6 +321,15 @@ func kitCheckpointGuidanceWithConfig(output io.Writer, orderID, contextID, confi
 	return errors.Join(append([]error{fmt.Errorf("verification blocked: %d subject(s) not admitted before start", len(refused))}, causes...)...)
 }
 
+type kitAttemptExistsError struct {
+	attemptID string
+	state     string
+}
+
+func (e *kitAttemptExistsError) Error() string {
+	return fmt.Sprintf("attempt %s already exists (%s); retained evidence retried without relaunch; reconcile or supply an authorized --retry-key", e.attemptID, e.state)
+}
+
 // kitLocalRecoveryGuidance prints local recovery instructions for non-admission
 // runner failures so workers do not manufacture synthetic checkpoints or questions.
 func kitLocalRecoveryGuidance(output io.Writer, orderID, contextID string, err error) {
@@ -328,9 +337,10 @@ func kitLocalRecoveryGuidance(output io.Writer, orderID, contextID string, err e
 		return
 	}
 	recovery := "Resolve the named local or transport condition and rerun conveyor kit verify"
+	var existing *kitAttemptExistsError
 	if errors.Is(err, errKitClaimLost) {
 		recovery = "Claim lost or expired; stop without rerunning on this claim and wait for order recovery"
-	} else if strings.Contains(err.Error(), "--retry-key") || strings.Contains(err.Error(), "already exists") {
+	} else if errors.As(err, &existing) {
 		recovery = "Reconcile the recorded attempt or supply an authorized --retry-key, then rerun conveyor kit verify"
 	}
 	_, _ = fmt.Fprintf(output, "Verification runner failed before completing (non-admission runner error: %v).\n", err)
@@ -1137,7 +1147,7 @@ func (v *kitVerifier) run(ctx context.Context, subject store.VerificationSubject
 			if err := v.resumeSpool(ctx, attemptRoot, a); err != nil {
 				return err
 			}
-			return fmt.Errorf("attempt %s already exists (%s); retained evidence retried without relaunch; reconcile or supply an authorized --retry-key", a.ID, a.State)
+			return &kitAttemptExistsError{attemptID: a.ID, state: a.State}
 		}
 	}
 	// The baseline probe guards a new launch only: retained evidence recovery
@@ -1224,11 +1234,14 @@ func (v *kitVerifier) startAttemptWithReconcile(ctx context.Context, vcID, start
 		if !transientWorkerError(err) {
 			return err
 		}
-		if gateErr := v.preStartGate(); gateErr != nil {
-			return gateErr
+		if liveErr := v.cachedLive(); liveErr != nil {
+			return liveErr
 		}
+		readCtx, cancel := context.WithDeadline(ctx, v.claimDeadline())
 		var reconciled store.VerificationSnapshot
-		if recErr := v.rpc.call(ctx, "get_verification_context", workorder.VerificationContextRequest{ContextID: vcID}, &reconciled); recErr != nil {
+		recErr := v.rpc.call(readCtx, "get_verification_context", workorder.VerificationContextRequest{ContextID: vcID}, &reconciled)
+		cancel()
+		if recErr != nil {
 			return fmt.Errorf("start_verification_attempt outcome uncertain (%w); reconciliation get_verification_context failed (stopped without relaunch): %v", err, recErr)
 		}
 		for _, a := range reconciled.Attempts {
@@ -1236,7 +1249,7 @@ func (v *kitVerifier) startAttemptWithReconcile(ctx context.Context, vcID, start
 				if resumeErr := v.resumeSpool(ctx, attemptRoot, a); resumeErr != nil {
 					return resumeErr
 				}
-				return fmt.Errorf("attempt %s already exists (%s); retained evidence retried without relaunch; reconcile or supply an authorized --retry-key", a.ID, a.State)
+				return &kitAttemptExistsError{attemptID: a.ID, state: a.State}
 			}
 		}
 		if attempt >= kitPreStartRetryMax {
