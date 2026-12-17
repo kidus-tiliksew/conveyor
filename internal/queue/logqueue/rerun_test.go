@@ -82,7 +82,7 @@ func TestEnqueueOrRerun_StatesAndVersionConflictRace(t *testing.T) {
 		}
 	})
 
-	t.Run("running job records KindRerunRequested once", func(t *testing.T) {
+	t.Run("running job records KindRerunRequested with versioned append", func(t *testing.T) {
 		log := memlog.New()
 		if _, err := EnqueueOrRerun(ctx, log, "ws", "demo", "k2", demoArgs{Key: "k2"}, 3, now); err != nil {
 			t.Fatal(err)
@@ -104,14 +104,55 @@ func TestEnqueueOrRerun_StatesAndVersionConflictRace(t *testing.T) {
 		}
 		headAfterFirst := job.Head
 
-		// Second call while RerunRequested is already set does not append a second event.
+		// Second call while RerunRequested is already set still performs a versioned append.
 		inserted, err = EnqueueOrRerun(ctx, log, "ws", "demo", "k2", demoArgs{Key: "k2"}, 3, now)
 		if err != nil || inserted {
 			t.Fatalf("second rerun inserted=%t err=%v", inserted, err)
 		}
 		job, err = Load(ctx, log, "ws", stream)
-		if err != nil || job.Head != headAfterFirst {
-			t.Fatalf("expected no duplicate rerun event, head %d -> %d err=%v", headAfterFirst, job.Head, err)
+		if err != nil || !job.RerunRequested || job.State != StateRunning || job.Head != headAfterFirst+1 {
+			t.Fatalf("expected versioned append advancing head %d -> %d with RerunRequested=true, got=%+v err=%v", headAfterFirst, headAfterFirst+1, job, err)
+		}
+	})
+
+	t.Run("second EnqueueOrRerun while RerunRequested detects concurrent snooze, claim, and completion", func(t *testing.T) {
+		base := memlog.New()
+		if _, err := EnqueueOrRerun(ctx, base, "ws", "demo", "k2-race", demoArgs{Key: "k2-race"}, 3, now); err != nil {
+			t.Fatal(err)
+		}
+		stream := StreamFor("demo", "k2-race")
+		job, err := Load(ctx, base, "ws", stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		appendKind(t, base, "ws", stream, job.Head, KindClaimed, claimedPayload{Attempt: 1, Worker: "w", ClaimedAt: now})
+		if inserted, err := EnqueueOrRerun(ctx, base, "ws", "demo", "k2-race", demoArgs{Key: "k2-race"}, 3, now); err != nil || inserted {
+			t.Fatalf("first rerun inserted=%t err=%v", inserted, err)
+		}
+		job, err = Load(ctx, base, "ws", stream)
+		if err != nil || !job.RerunRequested || job.State != StateRunning {
+			t.Fatalf("expected running job with RerunRequested=true, got=%+v err=%v", job, err)
+		}
+
+		racing := &racingCompleteLog{Store: base}
+		racing.interceptOnce.Store(true)
+		racing.onRerunAppend = func() {
+			// Concurrent worker snoozes (clearing RerunRequested), re-claims, and completes before the second rerun append commits.
+			appendKind(t, base, "ws", stream, job.Head, KindSnoozed, outcomePayload{Attempt: 1, Until: now})
+			appendKind(t, base, "ws", stream, job.Head+1, KindClaimed, claimedPayload{Attempt: 1, Worker: "w", ClaimedAt: now})
+			appendKind(t, base, "ws", stream, job.Head+2, KindCompleted, outcomePayload{Attempt: 1})
+		}
+
+		inserted, err := EnqueueOrRerun(ctx, racing, "ws", "demo", "k2-race", demoArgs{Key: "k2-race"}, 3, now)
+		if err != nil || !inserted {
+			t.Fatalf("expected EnqueueOrRerun to open generation 2 after snooze+claim+complete race, inserted=%t err=%v", inserted, err)
+		}
+		after, err := Load(ctx, base, "ws", stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Generation != 2 || after.State != StateAvailable || after.RerunRequested {
+			t.Fatalf("expected generation 2 available, got=%+v", after)
 		}
 	})
 

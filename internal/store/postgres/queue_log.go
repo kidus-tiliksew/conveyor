@@ -213,6 +213,9 @@ ORDER BY t.created_at, t.id`, workspace)
 			}
 			task := taskFromDB(taskRow)
 			if task.State == core.TaskAwaiting && task.GateKind == core.GateKindPlanApproval {
+				if !task.SetupContract.Risk.Enforcing() {
+					continue
+				}
 				specRow, specErr := queries.GetLatestSpecVersion(ctx, db.GetLatestSpecVersionParams{TaskID: taskID, WorkspaceID: workspace})
 				if specErr != nil {
 					return nil, specErr

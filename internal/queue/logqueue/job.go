@@ -181,24 +181,8 @@ func EnqueueOrRerun(ctx context.Context, log eventlog.Store, workspace, kind, ke
 	rerunEvents := []eventlog.NewEvent{{
 		Kind: KindRerunRequested, ActorID: core.SystemActor("queue").ID, ActorRole: string(core.ActorSystem), Payload: json.RawMessage(`{}`), At: now,
 	}}
-	var rerunAlready bool
-	if state == StateRunning {
-		job, loadErr := Load(ctx, log, workspace, stream)
-		if loadErr != nil {
-			return false, loadErr
-		}
-		state, head, rerunAlready = job.State, job.Head, job.RerunRequested
-	}
 	for range 8 {
 		switch {
-		case state == StateRunning:
-			if rerunAlready {
-				return false, nil
-			}
-			_, err = log.Append(ctx, workspace, stream, head, rerunEvents)
-			if err == nil {
-				return false, nil
-			}
 		case jobindex.Unfinished(state):
 			_, err = log.Append(ctx, workspace, stream, head, rerunEvents)
 			if err == nil {
@@ -217,7 +201,7 @@ func EnqueueOrRerun(ctx context.Context, log eventlog.Store, workspace, kind, ke
 		if loadErr != nil {
 			return false, loadErr
 		}
-		state, head, rerunAlready = job.State, job.Head, job.RerunRequested
+		state, head = job.State, job.Head
 	}
 	return false, err
 }

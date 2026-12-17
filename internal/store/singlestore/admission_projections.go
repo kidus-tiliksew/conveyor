@@ -478,6 +478,9 @@ func reconcileQueuedCandidatesTx(ctx context.Context, tx *sql.Tx, ws string, ids
 				return nil, taskErr
 			}
 			if taskRow.State == core.TaskAwaiting && taskRow.GateKind == core.GateKindPlanApproval {
+				if !taskRow.SetupContract.Risk.Enforcing() {
+					continue
+				}
 				var latestVersion int
 				var approved bool
 				if err := tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE workspace_id=? AND task_id=? ORDER BY version DESC LIMIT 1`, ws, c.id).Scan(&latestVersion, &approved); err != nil {
