@@ -19,6 +19,7 @@ import (
 	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
+	"os"
 	"reflect"
 	"runtime"
 	"slices"
@@ -1942,6 +1943,42 @@ func TestDashboardIsEmbedded(t *testing.T) {
 	NewServer(store.NewMemory()).Handler().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/tasks/example", nil))
 	if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte("Conveyor")) {
 		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+// TestDashboardServesEveryBuiltFile compares the embedded build with the
+// committed folder through the handler. Go embed patterns can leave files out
+// without an error, and the dev servers that Playwright uses read the files
+// from disk (component-http-api v97 invariant 37; DEC-16).
+func TestDashboardServesEveryBuiltFile(t *testing.T) {
+	handler := NewServer(store.NewMemory()).Handler()
+	disk := os.DirFS(".")
+	assets := 0
+	err := fs.WalkDir(disk, "dashboard", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() {
+			return err
+		}
+		want, err := fs.ReadFile(disk, name)
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(name, "dashboard/assets/") {
+			assets++
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, strings.TrimPrefix(name, "dashboard"), nil))
+		if response.Code != http.StatusOK {
+			t.Errorf("%s: status=%d, want %d", name, response.Code, http.StatusOK)
+		} else if !bytes.Equal(response.Body.Bytes(), want) {
+			t.Errorf("%s: served %d bytes that differ from the %d bytes on disk", name, response.Body.Len(), len(want))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assets == 0 {
+		t.Fatal("found no file under dashboard/assets")
 	}
 }
 
