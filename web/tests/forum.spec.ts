@@ -2189,11 +2189,13 @@ test('a moderator changes state and the people-only setting, and manages links w
   await test.step('the act stops when the caller may no longer moderate', async () => {
     await openWith([link('a1', 'task', 'T-1'), link('a2', 'task', 'T-1', 'origin')], ['Task T-1 Origin'])
     const held = deferred()
-    let refused = false
+    // Only a read after the change of access is refused. A late read from the
+    // opening of the page must not use up the refusal.
+    let refuse = false
     server.reply = async (request) => {
       if (request.method === 'DELETE') await held.gate
-      if (!refused && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
-        refused = true
+      if (refuse && request.method === 'GET' && request.path === `${forum}/threads/t1`) {
+        refuse = false
         return { status: 404, json: { error: 'workspace_not_found' } }
       }
       return undefined
@@ -2201,6 +2203,7 @@ test('a moderator changes state and the people-only setting, and manages links w
     await remove('T-1').click()
     await expect.poll(deletes).toEqual(['a1'])
     server.identity.capabilities = executorCaps
+    refuse = true
     await changes.activity()
     await expect(remove('T-1')).toHaveCount(0)
     // The page reads the thread and the list again only after the whole act
