@@ -445,3 +445,67 @@ func TestAutoApprovePlan_LegacyDecompositionAndPartialFailureRecovery(t *testing
 		t.Fatalf("expected 1 plan.auto_approved and 1 spec.version_approved, got auto=%d spec=%d", autoCount, specApprovedCount)
 	}
 }
+
+func TestAutoApprovePlan_EffectiveTierMaxWithRiskTierOf(t *testing.T) {
+	t.Run("holds when prior path rating raises effective tier above auto-approve policy", func(t *testing.T) {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor("test")), "demo")
+		st := store.NewMemory()
+		task, _, riskOrder := setupPlanApprovalTask(t, st, ctx, optInLowAutoApprovePolicy(), "# Plan\n\n- AC-1: path-raised tier.")
+		if _, _, err := st.RecordRiskRating(ctx, core.RiskRating{
+			TaskID: task.ID, HeadSHA: "h1", Key: core.PathRiskKey("h1"), Source: core.RiskSourcePathRule, Tier: riskpolicy.TierMedium, Reason: "medium path",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		completePlanRiskOrder(t, st, ctx, task.ID, riskOrder.Order.ID, riskpolicy.TierLow)
+
+		d := newAutoApproveTestDispatcher(st)
+		if err := d.dispatchSnapshot(ctx, task, false); err != nil {
+			t.Fatal(err)
+		}
+		after, err := st.GetTask(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.State != core.TaskAwaiting || after.GateKind != core.GateKindPlanApproval {
+			t.Fatalf("expected task to remain at plan_approval, got=%+v", after)
+		}
+	})
+
+	t.Run("records effective max tier in plan.auto_approved payload", func(t *testing.T) {
+		ctx := store.WithWorkspace(store.WithActor(t.Context(), store.SystemActor("test")), "demo")
+		st := store.NewMemory()
+		policy := &riskpolicy.Policy{
+			Mode: riskpolicy.ModeEnforce,
+			Tiers: riskpolicy.Table{
+				Low:    riskpolicy.Requirement{AgentReviews: 1, HumanApprovals: 0, AutoApprovePlan: true},
+				Medium: riskpolicy.Requirement{AgentReviews: 1, HumanApprovals: 1, AutoApprovePlan: true},
+				High:   riskpolicy.Requirement{AgentReviews: 2, HumanApprovals: 2, AutoApprovePlan: false},
+			},
+		}
+		task, _, riskOrder := setupPlanApprovalTask(t, st, ctx, policy, "# Plan\n\n- AC-1: medium effective tier.")
+		if _, _, err := st.RecordRiskRating(ctx, core.RiskRating{
+			TaskID: task.ID, HeadSHA: "h1", Key: core.PathRiskKey("h1"), Source: core.RiskSourcePathRule, Tier: riskpolicy.TierMedium, Reason: "medium path",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		completePlanRiskOrder(t, st, ctx, task.ID, riskOrder.Order.ID, riskpolicy.TierLow)
+
+		d := newAutoApproveTestDispatcher(st)
+		if err := d.dispatchSnapshot(ctx, task, false); err != nil {
+			t.Fatal(err)
+		}
+		events, err := st.ListEvents(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		for _, ev := range events {
+			if ev.Kind == "plan.auto_approved" {
+				_ = json.Unmarshal(ev.Payload, &payload)
+			}
+		}
+		if payload == nil || payload["tier"] != "medium" {
+			t.Fatalf("expected plan.auto_approved tier=medium, got=%+v", payload)
+		}
+	})
+}

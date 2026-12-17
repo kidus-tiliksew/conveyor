@@ -47,11 +47,11 @@ func (e *PlanRiskRatingOpenError) Error() string {
 // Is makes errors.Is(err, ErrPlanRiskRatingOpen) match.
 func (e *PlanRiskRatingOpenError) Is(target error) bool { return target == ErrPlanRiskRatingOpen }
 
-// PlanAutoApproveAllowed reports whether task's frozen risk policy permits
-// automatic approval of plan version given its recorded risk ratings.
-func PlanAutoApproveAllowed(task core.Task, version int, ratings []core.RiskRating) bool {
+// PlanAutoApproveTier reports the effective risk tier for automatic approval
+// of plan version and whether task's frozen risk policy permits it.
+func PlanAutoApproveTier(task core.Task, version int, ratings []core.RiskRating) (riskpolicy.Tier, bool) {
 	if !task.SetupContract.Risk.Enforcing() {
-		return false
+		return "", false
 	}
 	var planTier riskpolicy.Tier
 	for _, rating := range ratings {
@@ -60,14 +60,24 @@ func PlanAutoApproveAllowed(task core.Task, version int, ratings []core.RiskRati
 		}
 	}
 	if !planTier.Valid() {
-		return false
+		return "", false
 	}
 	effective := planTier
 	if current, ok := core.RiskTierOf(ratings); ok {
 		effective = riskpolicy.MaxTier(effective, current.Tier)
 	}
 	row, ok := task.SetupContract.Risk.Tiers.Row(effective)
-	return ok && row.AutoApprovePlan
+	if !ok || !row.AutoApprovePlan {
+		return "", false
+	}
+	return effective, true
+}
+
+// PlanAutoApproveAllowed reports whether task's frozen risk policy permits
+// automatic approval of plan version given its recorded risk ratings.
+func PlanAutoApproveAllowed(task core.Task, version int, ratings []core.RiskRating) bool {
+	_, ok := PlanAutoApproveTier(task, version, ratings)
+	return ok
 }
 
 // PlanApprovalRiskRefusal returns *PlanRiskRatingOpenError when the task's

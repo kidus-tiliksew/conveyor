@@ -8,6 +8,9 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -425,6 +428,76 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		requireOK(t, err)
 		if committedAgain {
 			t.Fatal("expected repeated AutoApproveSpecVersionIfUnapproved to return committed=false")
+		}
+	})
+
+	if !st.IsDurable() {
+		return
+	}
+
+	t.Run("ReconcileQueuedTasksPicksUpPlanApprovalWithCompletedLowRating", func(t *testing.T) {
+		dispatchJob := func(t *testing.T, taskID string) (logqueue.Job, eventlog.StreamID) {
+			t.Helper()
+			stream := logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), taskID)
+			job, err := logqueue.Load(ctx, st.Log(), x.Workspace, stream)
+			requireOK(t, err)
+			return job, stream
+		}
+		finishDispatch := func(t *testing.T, taskID string) {
+			t.Helper()
+			job, stream := dispatchJob(t, taskID)
+			if !job.Active() {
+				return
+			}
+			_, err := st.Log().Append(ctx, x.Workspace, stream, job.Head, []eventlog.NewEvent{{Kind: logqueue.KindCompleted, Payload: []byte(`{}`), At: time.Now().UTC()}})
+			requireOK(t, err)
+		}
+
+		eligible := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		eligible.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
+		requireOK(t, st.CreateTask(ctx, eligible))
+		mustSubmit(t, eligible.ID)
+		eligibleOrder := requireOrders(t, eligible.ID, 1)[0]
+		rate(t, eligible.ID, eligibleOrder.Order.ID, "reconcile-low", riskpolicy.TierLow)
+		finishDispatch(t, eligible.ID)
+		if job, _ := dispatchJob(t, eligible.ID); job.Active() {
+			t.Fatalf("expected no active dispatch job before reconcile, got %+v", job)
+		}
+
+		held := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		held.SetupContract.Risk.Tiers.Low.AutoApprovePlan = false
+		requireOK(t, st.CreateTask(ctx, held))
+		mustSubmit(t, held.ID)
+		heldOrder := requireOrders(t, held.ID, 1)[0]
+		rate(t, held.ID, heldOrder.Order.ID, "reconcile-held", riskpolicy.TierLow)
+		finishDispatch(t, held.ID)
+
+		reconcileCtx, repairs := countReconciled(ctx, st)
+		_, err := st.ReconcileQueuedTasks(reconcileCtx)
+		requireOK(t, err)
+
+		gotEligible, err := repairs(eligible.ID)
+		requireOK(t, err)
+		if gotEligible != 1 {
+			t.Fatalf("eligible task %s repairs=%d, want 1", eligible.ID, gotEligible)
+		}
+		if job, _ := dispatchJob(t, eligible.ID); !job.Active() {
+			t.Fatalf("expected active dispatch job after reconcile for %s, got %+v", eligible.ID, job)
+		}
+		gotHeld, err := repairs(held.ID)
+		requireOK(t, err)
+		if gotHeld != 0 {
+			t.Fatalf("held task %s repairs=%d, want 0", held.ID, gotHeld)
+		}
+		if job, _ := dispatchJob(t, held.ID); job.Active() {
+			t.Fatalf("expected no active dispatch job for held task %s, got %+v", held.ID, job)
+		}
+
+		// Reconciling again must not report a second repair.
+		_, err = st.ReconcileQueuedTasks(reconcileCtx)
+		requireOK(t, err)
+		if gotAfter, err := repairs(eligible.ID); err != nil || gotAfter != 1 {
+			t.Fatalf("eligible task %s repairs after second reconcile=%d err=%v, want 1", eligible.ID, gotAfter, err)
 		}
 	})
 }

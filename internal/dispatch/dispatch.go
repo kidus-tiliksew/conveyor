@@ -2152,6 +2152,9 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 // never keeps the task at the gate: the transition and the dispatch come
 // first, and the failure is returned after them.
 func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec core.SpecVersion, committed *bool) error {
+	// Recovery path when spec.Approved is already true: this also finishes
+	// operator approvals that already committed before transitioning out of
+	// plan_approval.
 	var children []core.Task
 	var err, childRead error
 	if spec.LegacyGate {
@@ -2220,17 +2223,8 @@ func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.T
 		if err != nil {
 			return task, false, err
 		}
-		var planTier riskpolicy.Tier
-		for _, rating := range ratings {
-			if rating.PlanVersion == spec.Version && rating.Tier.Valid() {
-				planTier = riskpolicy.MaxTier(planTier, rating.Tier)
-			}
-		}
-		if !planTier.Valid() {
-			return task, false, nil
-		}
-		row, ok := task.SetupContract.Risk.Tiers.Row(planTier)
-		if !ok || !row.AutoApprovePlan {
+		planTier, ok := store.PlanAutoApproveTier(task, spec.Version, ratings)
+		if !ok {
 			return task, false, nil
 		}
 		committed, err := d.Store.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, spec.Version, map[string]any{
@@ -2264,6 +2258,9 @@ func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.T
 		}
 	}
 
+	// Recovery path when spec.Approved is already true: this also finishes
+	// operator approvals that already committed before transitioning out of
+	// plan_approval.
 	var children []core.Task
 	var childRead error
 	if spec.LegacyGate {
