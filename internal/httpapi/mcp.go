@@ -398,6 +398,11 @@ func (s *Server) callMCPTool(r *http.Request, name string, args map[string]any) 
 		}
 		return map[string]any{"task": result.Task, "created": result.Created}, nil
 	case "add_task_dependency":
+		if value, present := args["reason"]; present {
+			if _, isString := value.(string); !isString {
+				return nil, fmt.Errorf("reason must be a string")
+			}
+		}
 		added, err := s.Store.AddTaskDependency(ctx, store.DependencyAdditionRequest{
 			TaskID: stringArg("task_id"), DependsOnTaskID: stringArg("depends_on_task_id"),
 			Reason: stringArg("reason"), RequestID: stringArg("request_id"),

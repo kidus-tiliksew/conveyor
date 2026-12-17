@@ -253,10 +253,24 @@ func taskPlanRevisionCmd() *cobra.Command {
 	return cmd
 }
 
+func requirePlanRevisionGate(c *client, taskID string) error {
+	task, err := c.getTask(taskID)
+	if err != nil {
+		return err
+	}
+	if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanRevision {
+		return fmt.Errorf("task %s is not at a plan_revision gate (state %s, gate_kind %q)", taskID, task.State, task.GateKind)
+	}
+	return nil
+}
+
 func runTaskPlanRevisionApprove(c *client, w io.Writer, taskID, comment string) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return fmt.Errorf("task ID is required")
+	}
+	if err := requirePlanRevisionGate(c, taskID); err != nil {
+		return err
 	}
 	task, err := c.reviewTask(taskID, core.InterventionRedirect, "plan-revision-approved", comment)
 	if err != nil {
@@ -274,6 +288,9 @@ func runTaskPlanRevisionDecline(c *client, w io.Writer, taskID, direction string
 	if strings.TrimSpace(direction) == "" {
 		return fmt.Errorf("--direction is required")
 	}
+	if err := requirePlanRevisionGate(c, taskID); err != nil {
+		return err
+	}
 	task, err := c.reviewTask(taskID, core.InterventionRedirect, "plan-revision-declined", direction)
 	if err != nil {
 		return err
@@ -286,6 +303,9 @@ func runTaskPlanRevisionReject(c *client, w io.Writer, taskID string) error {
 	taskID = strings.TrimSpace(taskID)
 	if taskID == "" {
 		return fmt.Errorf("task ID is required")
+	}
+	if err := requirePlanRevisionGate(c, taskID); err != nil {
+		return err
 	}
 	task, err := c.reviewTask(taskID, core.InterventionReject, "plan-revision-rejected", "")
 	if err != nil {

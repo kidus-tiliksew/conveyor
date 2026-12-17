@@ -218,7 +218,7 @@ func orderRetireCmd() *cobra.Command {
 }
 
 func ensureRequestID(given string, errOut io.Writer) (string, error) {
-	if given = strings.TrimSpace(given); given != "" {
+	if strings.TrimSpace(given) != "" {
 		return given, nil
 	}
 	id, err := orderRequestID("")
@@ -226,13 +226,15 @@ func ensureRequestID(given string, errOut io.Writer) (string, error) {
 		return "", err
 	}
 	if errOut != nil {
-		fmt.Fprintf(errOut, "using request_id %s (retry with --request-id %s if interrupted)\n", id, id)
+		if _, err := fmt.Fprintf(errOut, "using request_id %s (retry with --request-id %s if interrupted)\n", id, id); err != nil {
+			return "", err
+		}
 	}
 	return id, nil
 }
 
 func orderRequestID(given string) (string, error) {
-	if given = strings.TrimSpace(given); given != "" {
+	if strings.TrimSpace(given) != "" {
 		return given, nil
 	}
 	var random [16]byte

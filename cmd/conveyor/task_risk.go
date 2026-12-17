@@ -217,7 +217,7 @@ func printApprovalOutcome(w io.Writer, verb, taskID, headSHA string, result task
 	if result.StatusCode == http.StatusAccepted {
 		line := fmt.Sprintf("%s task %s for head %s; more approvals are still needed\n", verb, taskID, headSHA)
 		if !result.Recorded {
-			line = fmt.Sprintf("approval on task %s for head %s was already recorded; more approvals are still needed\n", taskID, headSHA)
+			line = fmt.Sprintf("%s task %s for head %s (already recorded); more approvals are still needed\n", verb, taskID, headSHA)
 		}
 		if _, err := fmt.Fprint(w, line); err != nil {
 			return err
@@ -227,8 +227,16 @@ func printApprovalOutcome(w io.Writer, verb, taskID, headSHA string, result task
 				return err
 			}
 		}
-	} else {
+	} else if result.Risk != nil && result.Risk.ApprovalsSatisfied {
 		if _, err := fmt.Fprintf(w, "%s task %s for head %s; all required approvals are satisfied\n", verb, taskID, headSHA); err != nil {
+			return err
+		}
+	} else if result.Risk != nil {
+		if _, err := fmt.Fprintf(w, "%s task %s for head %s; more approvals are still needed\n", verb, taskID, headSHA); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "%s task %s for head %s\n", verb, taskID, headSHA); err != nil {
 			return err
 		}
 	}

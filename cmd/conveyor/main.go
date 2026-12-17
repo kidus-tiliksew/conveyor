@@ -338,6 +338,12 @@ func taskCmd() *cobra.Command {
 		Short: "Create a task",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if cmd.Flags().Changed("title") && strings.TrimSpace(title) == "" {
+				return fmt.Errorf("--title cannot be blank")
+			}
+			if cmd.Flags().Changed("branch") && strings.TrimSpace(branch) == "" {
+				return fmt.Errorf("--branch cannot be blank")
+			}
 			mergeApproval, err := optionalGate(mergeGate)
 			if err != nil {
 				return err

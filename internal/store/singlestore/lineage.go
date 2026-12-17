@@ -649,7 +649,9 @@ func requirementDeliveryLink(link core.LineageLink) bool {
 func (s *Store) RebuildLineage(ctx context.Context, request core.LineageRebuildRequest) (core.LineageRebuildResult, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RebuildLineage")
 	var result core.LineageRebuildResult
-	request.Reason = strings.TrimSpace(request.Reason)
+	if strings.TrimSpace(request.Reason) == "" {
+		request.Reason = ""
+	}
 	if strings.TrimSpace(request.RequestID) == "" {
 		return result, fmt.Errorf("%w: request_id is required", store.ErrLineageRebuildValidation)
 	}

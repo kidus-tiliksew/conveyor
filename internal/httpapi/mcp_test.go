@@ -742,7 +742,12 @@ func TestMCPAddTaskDependencyRunsUnderAPersonsCredential(t *testing.T) {
 	if err != nil || noReasonResult.(store.DependencyAdditionResult).RequestID != "mcp-link-request-no-reason" {
 		t.Fatalf("noReasonResult=%+v err=%v", noReasonResult, err)
 	}
-
+	if _, err := server.callMCPTool(humanRequest, "add_task_dependency", map[string]any{
+		"workspace_id": "demo", "task_id": "mcp-link-dependent", "depends_on_task_id": "mcp-link-dependency",
+		"reason": 123, "request_id": "mcp-link-request-bad-reason",
+	}); err == nil || !strings.Contains(err.Error(), "reason must be a string") {
+		t.Fatalf("expected nonstring reason error, got %v", err)
+	}
 }
 
 func TestMCPCreateTaskBranchAndConsolidation(t *testing.T) {
@@ -776,6 +781,19 @@ func TestMCPCreateTaskBranchAndConsolidation(t *testing.T) {
 	created := res.(map[string]any)["task"].(core.Task)
 	if created.Branch != "feat/mcp-custom" || created.BaseBranch != "develop" {
 		t.Fatalf("created = %+v", created)
+	}
+
+	// Ordinary task in crate with omitted base_branch resolves base_branch to crate branch ("crate/mcp").
+	res, err = server.callMCPTool(req, "create_task", map[string]any{
+		"workspace_id": "demo", "body": "in crate", "repo": "conveyor",
+		"crate_id": crate.ID, "idempotency_key": "mcp-b-crate",
+	})
+	if err != nil {
+		t.Fatalf("create_task in crate: %v", err)
+	}
+	inCrate := res.(map[string]any)["task"].(core.Task)
+	if inCrate.BaseBranch != "crate/mcp" {
+		t.Fatalf("inCrate.BaseBranch = %q, want %q", inCrate.BaseBranch, "crate/mcp")
 	}
 
 	// Consolidation task in crate defaults branch to crate branch ("crate/mcp") and base_branch to repo base ("develop").

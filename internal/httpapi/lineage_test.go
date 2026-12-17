@@ -384,3 +384,33 @@ func containsJSONField(data []byte, field string) bool {
 	_, ok := payload[field]
 	return ok
 }
+
+func TestRebuildLineagePreservesHistoricalPaddedReasonOnRetry(t *testing.T) {
+	st := store.NewMemoryWithConfig(&config.Config{Workspace: "demo"})
+	server := NewServer(st)
+	server.Workspace = "demo"
+	server.BearerToken = "operator-token"
+
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/lineage/rebuild", strings.NewReader(body))
+		req.Header.Set("X-Workspace-ID", "demo")
+		req.Header.Set("Authorization", "Bearer operator-token")
+		req.Header.Set("Content-Type", "application/json")
+		resp := httptest.NewRecorder()
+		server.Handler().ServeHTTP(resp, req)
+		return resp
+	}
+
+	first := post(`{"reason":"  padded reason  ","request_id":"req-padded-1"}`)
+	if first.Code != http.StatusOK {
+		t.Fatalf("first rebuild status=%d body=%s", first.Code, first.Body.String())
+	}
+	retry := post(`{"reason":"  padded reason  ","request_id":"req-padded-1"}`)
+	if retry.Code != http.StatusOK {
+		t.Fatalf("retry rebuild status=%d body=%s", retry.Code, retry.Body.String())
+	}
+	blank := post(`{"reason":"   ","request_id":"req-blank-1"}`)
+	if blank.Code != http.StatusOK {
+		t.Fatalf("blank rebuild status=%d body=%s", blank.Code, blank.Body.String())
+	}
+}

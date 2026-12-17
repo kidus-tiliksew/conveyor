@@ -20,7 +20,9 @@ func (s *Server) rebuildLineage(w http.ResponseWriter, r *http.Request) {
 		writeBodyDecodeError(w, err)
 		return
 	}
-	request.Reason = strings.TrimSpace(request.Reason)
+	if strings.TrimSpace(request.Reason) == "" {
+		request.Reason = ""
+	}
 	if strings.TrimSpace(request.RequestID) == "" {
 		http.Error(w, "lineage rebuild request_id is required", http.StatusBadRequest)
 		return
