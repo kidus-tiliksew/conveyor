@@ -1137,4 +1137,116 @@ func TestTaskCommandVisibilitySingleStoreIntegration(t *testing.T) {
 			t.Fatalf("a refusal rewrote holder=%q", holder)
 		}
 	})
+
+	t.Run("MaterializeApprovedSpecVersionAtGateRejectsStaleGate", func(t *testing.T) {
+		task, _ := legacyMember(t)
+		if err := f.st.ApproveSpecVersion(f.ctx, task.ID, 1); err != nil {
+			t.Fatal(err)
+		}
+		f.view.capture(t, f.ctx, f.stale, task.ID)
+		if _, err := realPlane().Cancel(f.ctx, core.Intervention{TaskID: task.ID, Action: core.InterventionCancel, ReasonCode: "closed-before-materialize"}); err != nil {
+			t.Fatal(err)
+		}
+		before := f.view.servedCount()
+		f.view.arm(true)
+		children, materialized, err := f.stale.MaterializeApprovedSpecVersionAtGate(f.ctx, task.ID, 1)
+		f.view.arm(false)
+		current, getErr := f.st.GetTask(f.ctx, task.ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		tasks, listErr := f.st.ListTasks(f.ctx)
+		if listErr != nil {
+			t.Fatal(listErr)
+		}
+		childCount := 0
+		for _, candidate := range tasks {
+			if candidate.ParentTaskID == task.ID {
+				childCount++
+			}
+		}
+		if err != nil || materialized || len(children) != 0 || childCount != 0 || current.State != core.TaskClosed || f.view.servedCount() != before {
+			t.Fatalf("materialized=%t children=%d child_count=%d state=%s err=%v stale_replays=%d", materialized, len(children), childCount, current.State, err, f.view.servedCount()-before)
+		}
+	})
+
+	t.Run("AutoApproveSpecVersionIfUnapprovedRejectsStaleGate", func(t *testing.T) {
+		id := core.NewTaskID()
+		task := core.Task{
+			ID:            id,
+			Workspace:     f.ws,
+			Source:        "api",
+			Repo:          "conveyor",
+			Title:         id,
+			BaseBranch:    "main",
+			Branch:        "conveyor/task-" + id,
+			State:         core.TaskRunning,
+			NextStage:     core.StageSpec,
+			PlanState:     core.PlanNeeded,
+			PolicyVersion: 1,
+			CreatedAt:     time.Now().UTC().Truncate(time.Microsecond),
+			SetupContract: config.PolicyContract{
+				MaxBounces: 3,
+				Risk:       &riskpolicy.Policy{Mode: riskpolicy.ModeEnforce, Tiers: riskpolicy.DefaultTable()},
+			},
+		}
+		if err := f.st.CreateTask(f.ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := realPlane().Perform(f.ctx, id, taskops.Command{
+			Kind:          core.TaskGateSpec,
+			RecoveryStage: core.StageImplement,
+			ProjectStages: true,
+			PlanState:     &taskops.PlanStateMove{To: core.PlanAwaitingApproval, Cause: core.PlanCausePlanSubmitted},
+			PlanVersion:   &core.SpecVersion{Content: visibilityPlan, Acceptance: []byte(`[]`), Decomposition: []byte(`[]`)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rating := core.RiskRating{
+			TaskID:      id,
+			Key:         "risk-1",
+			Seq:         1,
+			Source:      core.RiskSourceRiskAgent,
+			Tier:        riskpolicy.TierLow,
+			PlanVersion: 1,
+			CreatedAt:   time.Now().UTC().Truncate(time.Microsecond),
+		}
+		rawRating, err := json.Marshal(rating)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.st.db.ExecContext(f.ctx, `INSERT INTO task_risk_ratings(workspace_id,task_id,rating_key,seq,source,tier,payload_json,created_at) VALUES(?,?,?,?,?,?,?,?)`,
+			f.ws, id, rating.Key, rating.Seq, string(rating.Source), string(rating.Tier), rawRating, rating.CreatedAt); err != nil {
+			t.Fatal(err)
+		}
+		f.view.capture(t, f.ctx, f.stale, id)
+		if _, err := realPlane().Cancel(f.ctx, core.Intervention{TaskID: id, Action: core.InterventionCancel, ReasonCode: "closed-before-auto-approve"}); err != nil {
+			t.Fatal(err)
+		}
+		before := f.view.servedCount()
+		f.view.arm(true)
+		committed, approveErr := f.stale.AutoApproveSpecVersionIfUnapproved(f.ctx, id, 1, map[string]any{"source": "stale-test"})
+		f.view.arm(false)
+		current, getErr := f.st.GetTask(f.ctx, id)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		latest, found, specErr := f.st.GetLatestSpecVersion(f.ctx, id)
+		if specErr != nil {
+			t.Fatal(specErr)
+		}
+		events, listErr := f.st.ListEvents(f.ctx, id)
+		if listErr != nil {
+			t.Fatal(listErr)
+		}
+		autoApprovedEvent := false
+		for _, event := range events {
+			if event.Kind == "spec.version_approved" || event.Kind == "plan.auto_approved" {
+				autoApprovedEvent = true
+			}
+		}
+		if approveErr != nil || committed || !found || latest.Approved || autoApprovedEvent || current.State != core.TaskClosed || f.view.servedCount() != before {
+			t.Fatalf("committed=%t found=%t approved=%t auto_approved_event=%t state=%s err=%v stale_replays=%d", committed, found, latest.Approved, autoApprovedEvent, current.State, approveErr, f.view.servedCount()-before)
+		}
+	})
 }

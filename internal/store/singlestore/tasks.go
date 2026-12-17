@@ -1320,9 +1320,9 @@ func (s *Store) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID
 	var materialized bool
 	titleSecrets := store.ReadTaskTitleSecrets(ctx, s)
 	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
-		parentRow, err := getTaskRow(ctx, tx, taskID)
+		parentRow, err := lockedTaskRow(ctx, tx, taskID)
 		if err != nil {
-			return notFound(err, "task %s", taskID)
+			return err
 		}
 		var latestVersion int
 		var latestApproved bool

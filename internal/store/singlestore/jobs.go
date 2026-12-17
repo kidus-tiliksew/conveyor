@@ -274,7 +274,7 @@ func (s *Store) AutoApproveSpecVersionIfUnapproved(ctx context.Context, id strin
 	ctx = dbmetrics.WithReadLabel(ctx, "AutoApproveSpecVersionIfUnapproved")
 	var committed bool
 	err := s.taskTx(ctx, id, func(tx *sql.Tx) error {
-		task, err := getTaskRow(ctx, tx, id)
+		task, err := lockedTaskRow(ctx, tx, id)
 		if err != nil {
 			return err
 		}
