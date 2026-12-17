@@ -2,6 +2,7 @@ package storetest
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -265,6 +266,7 @@ func runVerifyAdmission(t *testing.T, x Fixture) {
 	requireOK(t, err)
 	claimed.State = core.WorkOrderCancelled
 	requireOK(t, UpdateWorkOrder(ctx, st, claimed, core.WorkOrderCmdCancel))
+	t.Run("FrozenPolicyOverrides", func(t *testing.T) { runFrozenPolicyOverrides(t, x) })
 }
 
 func runVerifyPolicyStranded(t *testing.T, x Fixture) {
@@ -420,4 +422,258 @@ func requireDependencyOutcome(t *testing.T, x Fixture, collector *store.Occurren
 		}
 	}
 	t.Fatal("the dependent has no stored marker")
+}
+
+func runFrozenPolicyOverrides(t *testing.T, x Fixture) {
+	st, ctx := x.Backend, x.Context
+	task := core.Task{
+		ID:            core.NewTaskID(),
+		Workspace:     x.Workspace,
+		Repo:          "conveyor",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 3, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
+		CreatedAt:     time.Now().UTC(),
+	}
+	requireOK(t, st.CreateTask(ctx, task))
+
+	maxBounces := 6
+	refresh := string(config.RefreshReviewFull)
+	minSeats := 3
+	reqID := core.NewTaskID()
+	req := store.SetupChangeRequest{
+		TaskID:    task.ID,
+		RequestID: reqID,
+		Reason:    "conformance override",
+		Policy: &store.TaskPolicyChange{
+			MaxBounces:     &maxBounces,
+			RefreshReview:  &refresh,
+			ReviewMinSeats: &minSeats,
+		},
+	}
+	apply := func(r store.SetupChangeRequest) (store.SetupChangeResult, error) {
+		return taskops.ExecuteSetupChange(ctx, st, task.ID, func(l taskops.TaskLease) (store.SetupChangeResult, error) {
+			return st.ChangeTaskPolicyCommand(ctx, l, r)
+		})
+	}
+	_, err := apply(req)
+	requireOK(t, err)
+	stored, err := st.GetTask(ctx, task.ID)
+	requireOK(t, err)
+	if stored.SetupContract.MaxBounces != 6 || stored.SetupContract.RefreshReview != config.RefreshReviewFull || len(stored.SetupContract.Review.Seats) != 3 {
+		t.Fatalf("stored.SetupContract = %+v, want max_bounces=6 refresh_review=full seats=3", stored.SetupContract)
+	}
+	replayed, err := apply(req)
+	requireOK(t, err)
+	if replayed.Task.SetupContract.MaxBounces != 6 || replayed.Task.SetupContract.RefreshReview != config.RefreshReviewFull || len(replayed.Task.SetupContract.Review.Seats) != 3 {
+		t.Fatalf("replayed.Task.SetupContract = %+v, want max_bounces=6 refresh_review=full seats=3", replayed.Task.SetupContract)
+	}
+	conflictBounces := 7
+	conflict := req
+	conflict.Policy = &store.TaskPolicyChange{MaxBounces: &conflictBounces}
+	if _, err := apply(conflict); err == nil {
+		t.Fatal("conflicting policy override replay succeeded, want error")
+	}
+
+	// (a) Verify task.setup.changed audit record carries reason, previous_setup, and new_setup.
+	events, err := st.ListCompactEvents(ctx, task.ID)
+	requireOK(t, err)
+	var setupEvent *core.Event
+	for i := range events {
+		if events[i].Kind == "task.setup.changed" {
+			setupEvent = &events[i]
+		}
+	}
+	if setupEvent == nil {
+		t.Fatal("expected task.setup.changed event")
+	}
+	var audit struct {
+		Reason        string                `json:"reason"`
+		PreviousSetup config.PolicyContract `json:"previous_setup"`
+		NewSetup      config.PolicyContract `json:"new_setup"`
+	}
+	requireOK(t, json.Unmarshal(setupEvent.Payload, &audit))
+	if audit.Reason != "conformance override" ||
+		audit.PreviousSetup.MaxBounces != 3 || audit.PreviousSetup.RefreshReview != config.RefreshReviewDelta || len(audit.PreviousSetup.Review.Seats) != 1 ||
+		audit.NewSetup.MaxBounces != 6 || audit.NewSetup.RefreshReview != config.RefreshReviewFull || len(audit.NewSetup.Review.Seats) != 3 {
+		t.Fatalf("unexpected task.setup.changed audit payload: %+v", audit)
+	}
+
+	// (b) Overrides while an order is claimed and a review round is open must
+	// succeed without mutating in-flight work, and subsequent behavior uses the new values.
+	inFlight := core.Task{
+		ID:            core.NewTaskID(),
+		Workspace:     x.Workspace,
+		Repo:          "conveyor",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 1, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: []config.ReviewSeat{{}}}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
+		CreatedAt:     time.Now().UTC(),
+	}
+	requireOK(t, st.CreateTask(ctx, inFlight))
+	// Record 1 prior bounce so MaxBounces=1 would hit the bounce limit on the next bounce.
+	bounceJobID := inFlight.ID + "-review-0-seat-1"
+	requireOK(t, st.CreateJob(ctx, core.Job{ID: bounceJobID, TaskID: inFlight.ID, Stage: core.StageReview, State: core.JobDone}))
+	requireOK(t, st.AppendEvent(ctx, core.Event{
+		TaskID:    inFlight.ID,
+		JobID:     bounceJobID,
+		Kind:      "pipeline.bounced",
+		ActorID:   "review:round:0",
+		ActorRole: core.ActorAgent,
+		Payload:   core.JSONPayload(map[string]any{"from": "review", "to": "implement", "count": 1}),
+		At:        time.Now().UTC(),
+	}))
+
+	seat1ID := inFlight.ID + "-review-1-seat-1"
+	requireOK(t, st.CreateJob(ctx, core.Job{ID: seat1ID, TaskID: inFlight.ID, Stage: core.StageReview, State: core.JobPending}))
+	requireOK(t, For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: seat1ID, TaskID: inFlight.ID, JobID: seat1ID, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: 1}))
+	_, err = For(st).ClaimWorkOrder(ctx, seat1ID, core.WorkOrderClaim{SessionID: "reviewer", ClientToken: "tok", ClaimantID: core.TaskRunClaimantID("usr-rev"), OwnerUserID: "usr-rev", Lease: time.Minute})
+	requireOK(t, err)
+
+	newBounces := 3
+	newRefresh := string(config.RefreshReviewFull)
+	newSeats := 3
+	_, err = taskops.ExecuteSetupChange(ctx, st, inFlight.ID, func(l taskops.TaskLease) (store.SetupChangeResult, error) {
+		return st.ChangeTaskPolicyCommand(ctx, l, store.SetupChangeRequest{
+			TaskID:    inFlight.ID,
+			RequestID: core.NewTaskID(),
+			Reason:    "override during open round",
+			Policy:    &store.TaskPolicyChange{MaxBounces: &newBounces, RefreshReview: &newRefresh, ReviewMinSeats: &newSeats},
+		})
+	})
+	requireOK(t, err)
+
+	orders, err := st.ListTaskWorkOrders(ctx, inFlight.ID)
+	requireOK(t, err)
+	if len(orders) != 1 || orders[0].ID != seat1ID || orders[0].State != core.WorkOrderClaimed {
+		t.Fatalf("in-flight claimed review order mutated: %+v", orders)
+	}
+
+	// (c1) Next bounce check uses the new max_bounces=3 (does not hit awaiting_human bounce limit).
+	inFlightUpdated, err := st.GetTask(ctx, inFlight.ID)
+	requireOK(t, err)
+	if inFlightUpdated.SetupContract.MaxBounces != 3 {
+		t.Fatalf("expected updated max_bounces=3, got %d", inFlightUpdated.SetupContract.MaxBounces)
+	}
+	_, err = taskops.New(st).Perform(ctx, inFlight.ID, taskops.Command{Kind: core.TaskGateMerge, RecoveryStage: core.StageImplement, ProjectStages: true})
+	requireOK(t, err)
+	userCtx := store.WithActor(ctx, core.Actor{ID: "usr-reviewer", Role: core.ActorUser})
+	bounced, err := taskops.New(st).RequestChanges(userCtx, taskops.RequestChanges{TaskID: inFlight.ID, JobID: seat1ID, Feedback: "second bounce", MaxBounces: inFlightUpdated.SetupContract.MaxBounces})
+	requireOK(t, err)
+	if bounced.State != core.TaskQueued {
+		t.Fatalf("expected second bounce under max_bounces=3 to return to queued, got %s", bounced.State)
+	}
+
+	// (c2) Next review round (round 2) uses the new review_min_seats=3.
+	inFlightEvents, err := st.ListCompactEvents(ctx, inFlight.ID)
+	requireOK(t, err)
+	inFlightRecords, err := st.ListReviewRoundSeats(ctx, inFlight.ID)
+	requireOK(t, err)
+	min := store.ReviewSeatMinimum(inFlightUpdated.SetupContract, 1)
+	round2 := store.ResolveReviewRoundSeats(store.ReviewRoundSeatInputsFor(min, 2, orders, inFlightEvents, inFlightRecords, nil))
+	if round2.SeatCount != 3 || round2.Source != store.ReviewSeatSourceMinimum {
+		t.Fatalf("round 2 resolution = %+v, want seat_count=3 source=minimum", round2)
+	}
+
+	// (d) Overriding review_min_seats on an in-flight review round that already
+	// has a submitted verdict succeeds and preserves the submitted verdict.
+	withVerdict := core.Task{
+		ID:            core.NewTaskID(),
+		Workspace:     x.Workspace,
+		Repo:          "conveyor",
+		State:         core.TaskRunning,
+		NextStage:     core.StageReview,
+		SetupContract: config.PolicyContract{MaxBounces: 3, RefreshReview: config.RefreshReviewDelta, Review: config.ReviewPanel{Seats: make([]config.ReviewSeat, 2)}, StageTimeouts: config.PolicyStageTimeouts{Review: "1h"}},
+		CreatedAt:     time.Now().UTC(),
+	}
+	requireOK(t, st.CreateTask(ctx, withVerdict))
+	verdictSeat1ID := withVerdict.ID + "-review-1-seat-1"
+	verdictSeat2ID := withVerdict.ID + "-review-1-seat-2"
+	for i, seatID := range []string{verdictSeat1ID, verdictSeat2ID} {
+		requireOK(t, st.CreateJob(ctx, core.Job{ID: seatID, TaskID: withVerdict.ID, Stage: core.StageReview, State: core.JobPending}))
+		requireOK(t, For(st).CreateWorkOrder(ctx, core.WorkOrder{ID: seatID, TaskID: withVerdict.ID, JobID: seatID, Stage: core.StageReview, ReviewRound: 1, ReviewSeat: i + 1}))
+	}
+	_, err = For(st).ClaimWorkOrder(ctx, verdictSeat1ID, core.WorkOrderClaim{SessionID: "reviewer-verdict", ClientToken: "tok-verdict", ClaimantID: core.TaskRunClaimantID("usr-rev"), OwnerUserID: "usr-rev", Lease: time.Minute})
+	requireOK(t, err)
+	requireOK(t, taskops.New(st).AcceptReviewDecision(ctx, core.ReviewDecision{
+		TaskID:            withVerdict.ID,
+		JobID:             verdictSeat1ID,
+		ReviewWorkOrderID: verdictSeat1ID,
+		ReviewRound:       1,
+		ReviewSeat:        1,
+		ClaimSession:      "reviewer-verdict",
+		Verdict:           "approve",
+		ReasonCode:        "verified",
+		Summary:           "looks good",
+		HeadSHA:           "head-sha-1",
+		ReviewedCommitSHA: "head-sha-1",
+		PolicyVersion:     1,
+		MaxBounces:        3,
+	}))
+
+	beforeOrders, err := st.ListTaskWorkOrders(ctx, withVerdict.ID)
+	requireOK(t, err)
+	if len(beforeOrders) != 2 {
+		t.Fatalf("expected 2 orders before review_min_seats override, got %+v", beforeOrders)
+	}
+	beforeByID := map[string]core.WorkOrder{}
+	for _, o := range beforeOrders {
+		beforeByID[o.ID] = o
+	}
+	beforeSeat1, ok1 := beforeByID[verdictSeat1ID]
+	beforeSeat2, ok2 := beforeByID[verdictSeat2ID]
+	if !ok1 || !ok2 || beforeSeat1.State != core.WorkOrderCompleted || beforeSeat2.State != core.WorkOrderQueued {
+		t.Fatalf("unexpected pre-override order states: %+v", beforeOrders)
+	}
+	beforeEvents, err := st.ListEvents(ctx, withVerdict.ID)
+	requireOK(t, err)
+	var beforeAccepted []core.Event
+	for _, ev := range beforeEvents {
+		if ev.Kind == "review.accepted" {
+			beforeAccepted = append(beforeAccepted, ev)
+		}
+	}
+	if len(beforeAccepted) != 1 {
+		t.Fatalf("expected 1 review.accepted event before override, got %d", len(beforeAccepted))
+	}
+
+	raisedSeats := 3
+	_, err = taskops.ExecuteSetupChange(ctx, st, withVerdict.ID, func(l taskops.TaskLease) (store.SetupChangeResult, error) {
+		return st.ChangeTaskPolicyCommand(ctx, l, store.SetupChangeRequest{
+			TaskID:    withVerdict.ID,
+			RequestID: core.NewTaskID(),
+			Reason:    "raise seat minimum after submitted verdict",
+			Policy:    &store.TaskPolicyChange{ReviewMinSeats: &raisedSeats},
+		})
+	})
+	requireOK(t, err)
+
+	verdictOrders, err := st.ListTaskWorkOrders(ctx, withVerdict.ID)
+	requireOK(t, err)
+	if len(verdictOrders) != 2 {
+		t.Fatalf("expected 2 orders in round 1 after review_min_seats override, got %+v", verdictOrders)
+	}
+	byID := map[string]core.WorkOrder{}
+	for _, o := range verdictOrders {
+		byID[o.ID] = o
+	}
+	if !reflect.DeepEqual(byID[verdictSeat1ID], beforeSeat1) || !reflect.DeepEqual(byID[verdictSeat2ID], beforeSeat2) {
+		t.Fatalf("in-flight round orders mutated after review_min_seats override:\nbefore=%+v\nafter=%+v", beforeOrders, verdictOrders)
+	}
+	afterEvents, err := st.ListEvents(ctx, withVerdict.ID)
+	requireOK(t, err)
+	var afterAccepted []core.Event
+	for _, ev := range afterEvents {
+		if ev.Kind == "review.accepted" {
+			afterAccepted = append(afterAccepted, ev)
+		}
+	}
+	if !reflect.DeepEqual(afterAccepted, beforeAccepted) {
+		t.Fatalf("recorded review.accepted verdict mutated after override:\nbefore=%+v\nafter=%+v", beforeAccepted, afterAccepted)
+	}
+	withVerdictUpdated, err := st.GetTask(ctx, withVerdict.ID)
+	requireOK(t, err)
+	if len(withVerdictUpdated.SetupContract.Review.Seats) != 3 {
+		t.Fatalf("expected updated review_min_seats=3, got %d", len(withVerdictUpdated.SetupContract.Review.Seats))
+	}
 }

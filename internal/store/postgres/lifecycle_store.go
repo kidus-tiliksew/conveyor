@@ -99,6 +99,20 @@ func (s *Store) applyTaskCommandTx(ctx context.Context, tx pgx.Tx, q *db.Queries
 		if err != nil {
 			return notFound(err, "task %s", id)
 		}
+		if command.ApprovedPlanVersion > 0 {
+			beforeTask := taskFromDB(before)
+			var latestVersion int
+			var latestApproved bool
+			specErr := tx.QueryRow(ctx, `SELECT version, approved FROM task_specs WHERE task_id=$1 ORDER BY version DESC LIMIT 1`, id).Scan(&latestVersion, &latestApproved)
+			if errors.Is(specErr, pgx.ErrNoRows) || (specErr == nil && (beforeTask.State != core.TaskAwaiting || beforeTask.GateKind != core.GateKindPlanApproval || latestVersion != command.ApprovedPlanVersion || !latestApproved)) {
+				taskops.NoteNoOpCommand(ctx)
+				result = beforeTask
+				return nil
+			}
+			if specErr != nil {
+				return specErr
+			}
+		}
 		// The caller holds the task-operation lock the plan acts take, so the
 		// plan state read here is the one the proceed step commits against.
 		if command, err = store.PrepareTaskCommand(command, core.TaskState(before.State), core.GateKind(before.GateKind.String), core.PlanState(before.PlanState)); err != nil {

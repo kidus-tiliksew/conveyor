@@ -41,9 +41,15 @@ func TestTaskLinkCommandRequiresAuditFieldsAndCallsREST(t *testing.T) {
 		t.Fatalf("body=%v output=%q", body, output.String())
 	}
 
-	missing := addTaskDependencyCmd()
-	missing.SetArgs([]string{"task-1", "task-2", "--request-id", "missing-reason"})
-	if err := missing.Execute(); err == nil || !strings.Contains(err.Error(), "--reason and --request-id are required") {
-		t.Fatalf("missing flags error=%v", err)
+	noReason := addTaskDependencyCmd()
+	var noReasonOut, noReasonErr strings.Builder
+	noReason.SetOut(&noReasonOut)
+	noReason.SetErr(&noReasonErr)
+	noReason.SetArgs([]string{"task-1", "task-2"})
+	if err := noReason.Execute(); err != nil {
+		t.Fatalf("omitted reason and request-id error=%v", err)
+	}
+	if body["reason"] != "" || body["request_id"] == "" || !strings.Contains(noReasonErr.String(), "using request_id ") {
+		t.Fatalf("body=%v stderr=%q", body, noReasonErr.String())
 	}
 }

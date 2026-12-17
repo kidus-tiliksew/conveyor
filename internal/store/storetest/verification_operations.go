@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -143,9 +144,23 @@ func runVerificationOperations(t *testing.T, x Fixture) {
 		assertOperationAuthorization(t, &observer, oldContext, op.ID, "")
 		started := v.apply(t, start)
 		v.runID = started.ID
-		prepared := v.apply(t, store.VerificationCommand{Kind: store.VerificationPrepareOperation, Key: key, Operation: &store.VerificationOperation{StepID: "step", Target: "fixture", InputDigest: verificationSHA([]byte("{}"))}})
+		// A terminal owner can hold the same non-container binding while this
+		// operation awaits its successor preparation.
+		foreign := newVerificationFixture(t, x, true)
+		foreign.subject = recoveryFixtureRegister(t, &foreign, obligation)
+		foreign.start(t, "foreign-start")
+		foreignOp := foreign.apply(t, store.VerificationCommand{Kind: store.VerificationPrepareOperation, Key: "foreign-" + foreign.runID, Operation: &store.VerificationOperation{StepID: "step", Target: "fixture", InputDigest: verificationSHA([]byte("{}"))}})
+		reprepare := store.VerificationCommand{Kind: store.VerificationPrepareOperation, Key: key, Operation: &store.VerificationOperation{StepID: "step", Target: "fixture", InputDigest: verificationSHA([]byte("{}"))}}
+		refuseUnchanged(t, &v, reprepare, store.ErrVerificationState)
+		_, err = taskops.New(x.Backend).Perform(x.Context, foreign.access.TaskID, taskops.Command{Kind: core.TaskCancel})
+		requireOK(t, err)
+		wantPassed := []store.VerificationPassedOverOperation{{OperationID: foreignOp.ID, OwnerTaskID: foreign.access.TaskID, OwnerTaskState: core.TaskClosed, OperationState: "registered"}}
+		prepared := v.apply(t, reprepare)
 		if prepared.ID != op.ID {
 			t.Fatal("successor replaced operation identity")
+		}
+		if got := passedOverInPrepareEvent(t, x, v.access.TaskID); !reflect.DeepEqual(got, wantPassed) {
+			t.Fatalf("successor prepare passed over = %+v, want %+v", got, wantPassed)
 		}
 		assertOperationAuthorization(t, &observer, oldContext, op.ID, started.ID)
 		before := verificationPublicState(t, &v)
@@ -156,10 +171,34 @@ func runVerificationOperations(t *testing.T, x Fixture) {
 		if !reflect.DeepEqual(before, verificationPublicState(t, &v)) {
 			t.Fatal("stale refusal changed public state")
 		}
-		observation := &store.VerificationOperationObservation{State: "dispatching", Source: "successor runner", CapturedAt: time.Now().UTC()}
+		observation := &store.VerificationOperationObservation{State: "dispatching", Source: "successor runner", CapturedAt: time.Now().UTC(), PassedOverOperations: []store.VerificationPassedOverOperation{{OperationID: "untrusted"}}}
 		c := store.VerificationCommand{Kind: store.VerificationObserveOperation, Operation: &store.VerificationOperation{ID: op.ID}, Observation: observation}
-		if !v.apply(t, c).DispatchAuthorized || v.apply(t, c).DispatchAuthorized {
-			t.Fatal("retry authorization was not one use")
+		live := newVerificationFixture(t, x, true)
+		live.subject = recoveryFixtureRegister(t, &live, obligation)
+		live.start(t, "live-start")
+		liveOp := live.apply(t, store.VerificationCommand{Kind: store.VerificationPrepareOperation, Key: "live-" + live.runID, Operation: &store.VerificationOperation{StepID: "step", Target: "fixture", InputDigest: verificationSHA([]byte("{}"))}})
+		refuseUnchanged(t, &v, c, store.ErrVerificationState)
+		_, err = taskops.New(x.Backend).Perform(x.Context, live.access.TaskID, taskops.Command{Kind: core.TaskCancel})
+		requireOK(t, err)
+		wantPassed = append(wantPassed, store.VerificationPassedOverOperation{OperationID: liveOp.ID, OwnerTaskID: live.access.TaskID, OwnerTaskState: core.TaskClosed, OperationState: "registered"})
+		if !v.apply(t, c).DispatchAuthorized {
+			t.Fatal("dispatch was not authorized")
+		}
+		gotPassed := passedOverInEvent(t, x, v.access.TaskID, "verification.operation.observe")
+		sort.Slice(gotPassed, func(i, j int) bool { return gotPassed[i].OperationID < gotPassed[j].OperationID })
+		sort.Slice(wantPassed, func(i, j int) bool { return wantPassed[i].OperationID < wantPassed[j].OperationID })
+		if !reflect.DeepEqual(gotPassed, wantPassed) {
+			t.Fatalf("dispatch passed over = %+v, want %+v", gotPassed, wantPassed)
+		}
+		for _, operation := range v.snapshot(t).Operations {
+			if operation.ID == op.ID && len(operation.History[len(operation.History)-1].PassedOverOperations) != 0 {
+				t.Fatal("dispatch observation retained passed-over operations")
+			}
+		}
+		afterDispatch := verificationPublicState(t, &v)
+		replayed := v.apply(t, c)
+		if replayed.ID != op.ID || replayed.State != "dispatching" || replayed.DispatchAuthorized || !reflect.DeepEqual(afterDispatch, verificationPublicState(t, &v)) {
+			t.Fatalf("dispatch replay changed state or authorized dispatch: %+v", replayed)
 		}
 		refuseConsumedReconciliation(t, x, &v, &observer, op.ID)
 		observation.State = "completed"
@@ -2349,6 +2388,7 @@ func runBoundContainerOperations(t *testing.T, x Fixture) {
 		owner.apply(t, boundContainerReconcile(held.ID, "not_applied"))
 		v.apply(t, boundContainerPrepare("op-"+v.runID, "db", changed))
 	})
+	runTerminalOwnerOperations(t, x)
 	for _, tc := range []struct {
 		name, first, second string
 		conflict            bool

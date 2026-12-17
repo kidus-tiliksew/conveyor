@@ -52,8 +52,8 @@ func (s *Server) attachTaskPlan(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected one plan object"})
 		return
 	}
-	if strings.TrimSpace(input.Reason) == "" || strings.TrimSpace(input.RequestID) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nonblank reason and request_id are required"})
+	if strings.TrimSpace(input.RequestID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "nonblank request_id is required"})
 		return
 	}
 	if input.Plan == nil || strings.TrimSpace(*input.Plan) == "" {

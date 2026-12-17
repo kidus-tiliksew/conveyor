@@ -758,8 +758,11 @@ func (s *Store) ListRequirementDeliveryLineageByRequirement(ctx context.Context,
 func (s *Store) RebuildLineage(ctx context.Context, request core.LineageRebuildRequest) (core.LineageRebuildResult, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "RebuildLineage")
 	var result core.LineageRebuildResult
-	if strings.TrimSpace(request.Reason) == "" || strings.TrimSpace(request.RequestID) == "" {
-		return result, fmt.Errorf("%w: reason and request_id are required", store.ErrLineageRebuildValidation)
+	if strings.TrimSpace(request.Reason) == "" {
+		request.Reason = ""
+	}
+	if strings.TrimSpace(request.RequestID) == "" {
+		return result, fmt.Errorf("%w: request_id is required", store.ErrLineageRebuildValidation)
 	}
 	err := s.inTx(ctx, func(_ pgx.Tx, q *db.Queries) error {
 		var prior []byte

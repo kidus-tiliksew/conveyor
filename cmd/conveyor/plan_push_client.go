@@ -16,6 +16,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
@@ -45,12 +46,13 @@ func planAPIStatus(err error) int {
 }
 
 type planAPI struct {
-	base       string
-	token      string
-	workspace  string
-	configErr  error
-	httpClient *http.Client
-	credential func() string
+	base                string
+	token               string
+	workspace           string
+	configErr           error
+	httpClient          *http.Client
+	credential          func() string
+	allowConfirmDismiss bool
 }
 
 func newPlanAPI() *planAPI {
@@ -58,14 +60,25 @@ func newPlanAPI() *planAPI {
 	return &planAPI{base: c.base, token: c.token, workspace: c.workspace, configErr: c.configErr, httpClient: http.DefaultClient, credential: c.credentialDiagnostic}
 }
 
-// planForbiddenRoute reports a confirm or dismiss route. Push never sends one.
+func newPlanConfirmAPI() *planAPI {
+	api := newPlanAPI()
+	api.allowConfirmDismiss = true
+	return api
+}
+
+// planForbiddenRoute reports a confirm, dismiss, or planning-bundle
+// approve/reject route. Default push never sends one (AC-3.4).
 func planForbiddenRoute(path string) bool {
 	clean := path
 	if index := strings.IndexByte(clean, '?'); index >= 0 {
 		clean = clean[:index]
 	}
-	for _, segment := range strings.Split(clean, "/") {
+	segments := strings.Split(strings.Trim(clean, "/"), "/")
+	for i, segment := range segments {
 		if segment == "confirm" || segment == "dismiss" {
+			return true
+		}
+		if segment == "planning-bundles" && i+2 < len(segments) && (segments[i+2] == "approve" || segments[i+2] == "reject") {
 			return true
 		}
 	}
@@ -73,10 +86,14 @@ func planForbiddenRoute(path string) bool {
 }
 
 func (a *planAPI) send(ctx context.Context, method, path, contentType string, body []byte, out any) error {
+	return a.sendWithHeaders(ctx, method, path, contentType, nil, body, out)
+}
+
+func (a *planAPI) sendWithHeaders(ctx context.Context, method, path, contentType string, headers map[string]string, body []byte, out any) error {
 	if a.configErr != nil {
 		return a.configErr
 	}
-	if planForbiddenRoute(path) {
+	if !a.allowConfirmDismiss && planForbiddenRoute(path) {
 		return fmt.Errorf("plan push refuses %s %s: push never calls a confirm or dismiss route", method, path)
 	}
 	var reader io.Reader
@@ -89,6 +106,9 @@ func (a *planAPI) send(ctx context.Context, method, path, contentType string, bo
 	}
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
+	}
+	for k, v := range headers {
+		request.Header.Set(k, v)
 	}
 	if a.token != "" {
 		request.Header.Set("Authorization", "Bearer "+a.token)
@@ -126,11 +146,20 @@ func (a *planAPI) get(ctx context.Context, path string, out any) error {
 }
 
 func (a *planAPI) postJSON(ctx context.Context, path string, body map[string]any, out any) error {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return err
+	return a.postJSONWithHeaders(ctx, path, nil, body, out)
+}
+
+func (a *planAPI) postJSONWithHeaders(ctx context.Context, path string, headers map[string]string, body map[string]any, out any) error {
+	var data []byte
+	if body != nil {
+		var err error
+		data, err = json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		return a.sendWithHeaders(ctx, http.MethodPost, path, "application/json", headers, data, out)
 	}
-	return a.send(ctx, http.MethodPost, path, "application/json", data, out)
+	return a.sendWithHeaders(ctx, http.MethodPost, path, "", headers, nil, out)
 }
 
 // postTask sends the multipart form of `POST /v1/tasks` with a `task` JSON
@@ -268,4 +297,52 @@ func (a *planAPI) task(ctx context.Context, id string) (core.Task, bool, error) 
 	var task core.Task
 	found, err := planFound(a.get(ctx, "/v1/tasks/"+planEscape(id), &task))
 	return task, found, err
+}
+
+func (a *planAPI) confirmRequirementVersion(ctx context.Context, id string, version, currentVersion int) error {
+	headers := map[string]string{"If-Match": strconv.Itoa(currentVersion)}
+	path := fmt.Sprintf("/v1/requirements/%s/versions/%d/confirm", planEscape(id), version)
+	return a.postJSONWithHeaders(ctx, path, headers, nil, nil)
+}
+
+func (a *planAPI) dismissRequirementVersion(ctx context.Context, id string, version int) error {
+	path := fmt.Sprintf("/v1/requirements/%s/versions/%d/dismiss", planEscape(id), version)
+	return a.postJSON(ctx, path, nil, nil)
+}
+
+func (a *planAPI) confirmSystemDesignVersion(ctx context.Context, id string, version, currentVersion int) error {
+	headers := map[string]string{"If-Match": strconv.Itoa(currentVersion)}
+	path := fmt.Sprintf("/v1/system-designs/%s/versions/%d/confirm", planEscape(id), version)
+	return a.postJSONWithHeaders(ctx, path, headers, nil, nil)
+}
+
+func (a *planAPI) dismissSystemDesignVersion(ctx context.Context, id string, version int) error {
+	path := fmt.Sprintf("/v1/system-designs/%s/versions/%d/dismiss", planEscape(id), version)
+	return a.postJSON(ctx, path, nil, nil)
+}
+
+func (a *planAPI) confirmDecision(ctx context.Context, id string) error {
+	return a.postJSON(ctx, "/v1/decisions/"+planEscape(id)+"/confirm", nil, nil)
+}
+
+func (a *planAPI) dismissDecision(ctx context.Context, id string) error {
+	return a.postJSON(ctx, "/v1/decisions/"+planEscape(id)+"/dismiss", nil, nil)
+}
+
+func (a *planAPI) planningBundle(ctx context.Context, id string) (core.PlanningBundle, bool, error) {
+	var bundle core.PlanningBundle
+	found, err := planFound(a.get(ctx, "/v1/planning-bundles/"+planEscape(id), &bundle))
+	return bundle, found, err
+}
+
+func (a *planAPI) approvePlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error) {
+	var bundle core.PlanningBundle
+	err := a.postJSON(ctx, "/v1/planning-bundles/"+planEscape(id)+"/approve", nil, &bundle)
+	return bundle, err
+}
+
+func (a *planAPI) rejectPlanningBundle(ctx context.Context, id string) (core.PlanningBundle, error) {
+	var bundle core.PlanningBundle
+	err := a.postJSON(ctx, "/v1/planning-bundles/"+planEscape(id)+"/reject", nil, &bundle)
+	return bundle, err
 }

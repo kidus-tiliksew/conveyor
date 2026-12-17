@@ -2179,6 +2179,94 @@ func RunRequirementConformance(t *testing.T, factory RequirementFactory) {
 		assertPlanningSessionRoundTrip(t, ctx, st, secondAbandon)
 	})
 
+	t.Run("finalizing planning session with requirement context creates no proposal inbox entry", func(t *testing.T) {
+		st, ctx, workspace := newRequirementFixture(t, factory)
+		requirement, version, err := st.CreateRequirement(ctx, core.Requirement{ID: "req-" + core.NewTaskID(), Title: "Zero inbox intent"},
+			chatVersion("Zero inbox planning.", requirementStatement("REQ-1", "No redundant proposal.")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = st.ConfirmRequirementVersion(ctx, requirement.ID, version.Version); err != nil {
+			t.Fatal(err)
+		}
+		task := core.Task{
+			ID: core.NewTaskID(), Workspace: workspace, Repo: "conveyor",
+			BaseBranch: "main", Branch: "conveyor/task-" + core.NewTaskID(),
+			Title: "Zero inbox task", State: core.TaskAwaiting, CreatedAt: time.Now().UTC(),
+		}
+		if err = st.CreateTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
+		session, err := st.CreatePlanningSession(ctx, core.PlanningSession{
+			ID: "session-zero-inbox-" + core.NewTaskID(), Title: "Plan zero inbox",
+			RequirementContextID: requirement.ID,
+			Model:                "gpt-plan", Effort: "high",
+			PrimaryRepo: "conveyor", PinnedRevisions: map[string]string{"conveyor": strings.Repeat("a", 40)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.FinalizePlanningSession(ctx, store.PlanningFinalizeRequest{
+			SessionID: session.ID, TaskID: task.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		proposals, err := st.ListTaskContextProposals(ctx, task.ID, "")
+		if err != nil || len(proposals) != 0 {
+			t.Fatalf("expected no proposals after finalize, got=%+v err=%v", proposals, err)
+		}
+		events, err := st.ListEvents(ctx, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, event := range events {
+			if event.Kind == "task.requirement_suggested" {
+				t.Fatalf("unexpected task.requirement_suggested event=%+v", event)
+			}
+		}
+		served, err := store.ServedRequirementsForTask(ctx, st, task.ID)
+		if err != nil || len(served.Requirements) != 1 || served.Requirements[0].ID != requirement.ID {
+			t.Fatalf("expected served requirement %s, got=%+v err=%v", requirement.ID, served.Requirements, err)
+		}
+
+		// Pre-existing manual proposal for the same requirement is preserved untouched.
+		manualTask := core.Task{
+			ID: core.NewTaskID(), Workspace: workspace, Repo: "conveyor",
+			BaseBranch: "main", Branch: "conveyor/task-" + core.NewTaskID(),
+			Title: "Manual proposal task", State: core.TaskAwaiting, CreatedAt: time.Now().UTC(),
+		}
+		if err = st.CreateTask(ctx, manualTask); err != nil {
+			t.Fatal(err)
+		}
+		manualProposal, suppressed, err := st.ProposeTaskContext(ctx, core.TaskContextProposalInput{
+			TaskID: manualTask.ID, TargetKind: core.TaskContextProposalRequirement,
+			TargetID: requirement.ID, Source: core.TaskContextProposalTriage,
+			Justification: "Manual triage suggestion.",
+		})
+		if err != nil || suppressed {
+			t.Fatalf("manual propose=%+v suppressed=%v err=%v", manualProposal, suppressed, err)
+		}
+		manualSession, err := st.CreatePlanningSession(ctx, core.PlanningSession{
+			ID: "session-manual-preserve-" + core.NewTaskID(), Title: "Plan manual preserve",
+			RequirementContextID: requirement.ID,
+			Model:                "gpt-plan", Effort: "high",
+			PrimaryRepo: "conveyor", PinnedRevisions: map[string]string{"conveyor": strings.Repeat("b", 40)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = st.FinalizePlanningSession(ctx, store.PlanningFinalizeRequest{
+			SessionID: manualSession.ID, TaskID: manualTask.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		preserved, err := st.ListTaskContextProposals(ctx, manualTask.ID, core.TaskContextProposalProposed)
+		if err != nil || len(preserved) != 1 || preserved[0].Source != core.TaskContextProposalTriage ||
+			preserved[0].Justification != "Manual triage suggestion." {
+			t.Fatalf("expected manual proposal preserved, got=%+v err=%v", preserved, err)
+		}
+	})
+
 	t.Run("every read is workspace scoped", func(t *testing.T) {
 		st, ctx, workspace := newRequirementFixture(t, factory)
 		requirement, first := createRequirement(t, ctx, st, "Scoped Intent",

@@ -376,6 +376,14 @@ func finish(in Input, row built, secondary []Secondary) NextAction {
 			Secondary: secondary, Refusals: refusals,
 		},
 	}
+	if row.kind == KindReviewBounceLimit {
+		na.Details.BounceFeedback = in.BounceFeedback
+		na.Details.FrozenReviewPolicy = in.FrozenReviewPolicy
+	}
+	if row.kind == KindFindingDispute {
+		na.Details.FindingDispute = in.FindingDispute
+		na.Details.FrozenReviewPolicy = in.FrozenReviewPolicy
+	}
 	if in.MergeReadiness != nil && in.MergeReadiness.Summary != "" {
 		na.Details.MergeReadiness = in.MergeReadiness.Summary
 	}

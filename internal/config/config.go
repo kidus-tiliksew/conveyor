@@ -750,6 +750,9 @@ type PolicyContract struct {
 	// existed holds no value, and LaterRoundReviewScope reads it as full
 	// (feature-delta-review-rounds DR-1; req-review-gates-evidence AC-12.1).
 	LaterRoundReview string
+	// AdvisoryPolishSkipReview freezes whether an approved task's polish
+	// push may skip a refresh review when the workspace allows it.
+	AdvisoryPolishSkipReview bool
 	// Risk is the risk policy frozen by value at intake. It is nil when the
 	// workspace had no risk policy or its mode was off, so such a contract
 	// encodes exactly as it did before risk review existed
@@ -770,9 +773,10 @@ type policyContractJSON struct {
 		FailFast       bool        `json:"fail_fast,omitempty"`
 		DistinctModels bool        `json:"distinct_models,omitempty"`
 	} `json:"review"`
-	RefreshReview    string             `json:"refresh_review,omitempty"`
-	LaterRoundReview string             `json:"later_round_review,omitempty"`
-	Risk             *riskpolicy.Policy `json:"risk,omitempty"`
+	RefreshReview            string             `json:"refresh_review,omitempty"`
+	LaterRoundReview         string             `json:"later_round_review,omitempty"`
+	AdvisoryPolishSkipReview bool               `json:"advisory_polish_skip_review,omitempty"`
+	Risk                     *riskpolicy.Policy `json:"risk,omitempty"`
 }
 
 // MarshalJSON persists and serves the frozen policy in the policy_contract
@@ -783,6 +787,7 @@ func (s PolicyContract) MarshalJSON() ([]byte, error) {
 	var encoded policyContractJSON
 	encoded.VerifyStage, encoded.MaxBounces, encoded.RefreshReview = s.VerifyStage, s.MaxBounces, s.RefreshReview
 	encoded.LaterRoundReview = s.LaterRoundReview
+	encoded.AdvisoryPolishSkipReview = s.AdvisoryPolishSkipReview
 	encoded.StageTimeouts = map[string]string{
 		"verify":    s.StageTimeouts.Verify,
 		"spec":      s.StageTimeouts.Spec,
@@ -824,8 +829,9 @@ type legacySetupContract struct {
 		Seats    []struct{} `json:"seats"`
 		FailFast bool       `json:"fail_fast"`
 	} `json:"review"`
-	RefreshReview    string `json:"refresh_review"`
-	LaterRoundReview string `json:"later_round_review"`
+	RefreshReview            string `json:"refresh_review"`
+	LaterRoundReview         string `json:"later_round_review"`
+	AdvisoryPolishSkipReview bool   `json:"advisory_polish_skip_review"`
 }
 
 // errPolicyContractShape replaces encoding/json's text, which prints a number
@@ -857,10 +863,11 @@ func (s *PolicyContract) UnmarshalJSON(data []byte) error {
 				Review:    decoded.ExecutionSettings.Review.TimeoutText,
 				Verify:    decoded.ExecutionSettings.Verify.TimeoutText,
 			},
-			Review:           ReviewPanel{Seats: seats, FailFast: decoded.Review.FailFast},
-			RefreshReview:    decoded.RefreshReview,
-			LaterRoundReview: decoded.LaterRoundReview,
-			legacyNamed:      decoded.Name != "",
+			Review:                   ReviewPanel{Seats: seats, FailFast: decoded.Review.FailFast},
+			RefreshReview:            decoded.RefreshReview,
+			LaterRoundReview:         decoded.LaterRoundReview,
+			AdvisoryPolishSkipReview: decoded.AdvisoryPolishSkipReview,
+			legacyNamed:              decoded.Name != "",
 		}
 		return nil
 	}
@@ -873,9 +880,10 @@ func (s *PolicyContract) UnmarshalJSON(data []byte) error {
 			FailFast       bool       `json:"fail_fast"`
 			DistinctModels bool       `json:"distinct_models"`
 		} `json:"review"`
-		RefreshReview    string             `json:"refresh_review"`
-		LaterRoundReview string             `json:"later_round_review"`
-		Risk             *riskpolicy.Policy `json:"risk"`
+		RefreshReview            string             `json:"refresh_review"`
+		LaterRoundReview         string             `json:"later_round_review"`
+		AdvisoryPolishSkipReview bool               `json:"advisory_polish_skip_review"`
+		Risk                     *riskpolicy.Policy `json:"risk"`
 	}
 	if err := json.Unmarshal(data, &policy); err != nil {
 		return errPolicyContractShape
@@ -896,10 +904,11 @@ func (s *PolicyContract) UnmarshalJSON(data []byte) error {
 			Review:    policy.StageTimeouts["review"],
 			Verify:    policy.StageTimeouts["verify"],
 		},
-		Review:           ReviewPanel{Seats: seats, FailFast: policy.Review.FailFast, DistinctModels: policy.Review.DistinctModels},
-		RefreshReview:    policy.RefreshReview,
-		LaterRoundReview: policy.LaterRoundReview,
-		Risk:             frozenRisk(policy.Risk),
+		Review:                   ReviewPanel{Seats: seats, FailFast: policy.Review.FailFast, DistinctModels: policy.Review.DistinctModels},
+		RefreshReview:            policy.RefreshReview,
+		LaterRoundReview:         policy.LaterRoundReview,
+		AdvisoryPolishSkipReview: policy.AdvisoryPolishSkipReview,
+		Risk:                     frozenRisk(policy.Risk),
 	}
 	return nil
 }
@@ -972,16 +981,17 @@ type WorkspaceDocument struct {
 	Review                    ReviewPanel                  `yaml:"review" json:"review"`
 	// LaterRoundReview and RefreshReview are the review scopes a task
 	// freezes at intake: full or delta for a round that follows a bounce
-	// (absent means full), and delta or full for a refresh review (absent
+	// (absent means delta), and delta or full for a refresh review (absent
 	// means delta) (feature-delta-review-rounds DR-1;
 	// req-review-gates-evidence AC-4.3, AC-12.1).
-	LaterRoundReview string           `yaml:"later_round_review,omitempty" json:"later_round_review,omitempty"`
-	RefreshReview    string           `yaml:"refresh_review,omitempty" json:"refresh_review,omitempty"`
-	Execution        ExecutionPolicy  `yaml:"execution" json:"execution"`
-	Repos            []Repo           `yaml:"repos" json:"repos"`
-	Monitor          MonitorConfig    `yaml:"monitor" json:"monitor"`
-	IssuePublication IssuePublication `yaml:"issue_publication,omitempty" json:"issue_publication"`
-	PlanningModels   []string         `yaml:"planning_models,omitempty" json:"planning_models"`
+	LaterRoundReview         string           `yaml:"later_round_review,omitempty" json:"later_round_review,omitempty"`
+	RefreshReview            string           `yaml:"refresh_review,omitempty" json:"refresh_review,omitempty"`
+	AdvisoryPolishSkipReview bool             `yaml:"advisory_polish_skip_review,omitempty" json:"advisory_polish_skip_review,omitempty"`
+	Execution                ExecutionPolicy  `yaml:"execution" json:"execution"`
+	Repos                    []Repo           `yaml:"repos" json:"repos"`
+	Monitor                  MonitorConfig    `yaml:"monitor" json:"monitor"`
+	IssuePublication         IssuePublication `yaml:"issue_publication,omitempty" json:"issue_publication"`
+	PlanningModels           []string         `yaml:"planning_models,omitempty" json:"planning_models"`
 	// DeleteMergedTaskBranch opts the workspace into deleting a task's
 	// branch on GitHub after Conveyor confirms its merge. Repository base
 	// branches and crate branches are never deleted; an absent key means
@@ -1023,6 +1033,7 @@ func (d WorkspaceDocument) MarshalJSON() ([]byte, error) {
 		Review                    ReviewPanel          `json:"review"`
 		LaterRoundReview          string               `json:"later_round_review,omitempty"`
 		RefreshReview             string               `json:"refresh_review,omitempty"`
+		AdvisoryPolishSkipReview  bool                 `json:"advisory_polish_skip_review,omitempty"`
 		Execution                 ExecutionPolicy      `json:"execution"`
 		Repos                     []Repo               `json:"repos"`
 		Monitor                   MonitorConfig        `json:"monitor"`
@@ -1030,7 +1041,7 @@ func (d WorkspaceDocument) MarshalJSON() ([]byte, error) {
 		DeleteMergedTaskBranch    bool                 `json:"delete_merged_task_branch"`
 		AutoCrateBranch           bool                 `json:"auto_crate_branch"`
 		RiskPolicy                *riskpolicy.Settings `json:"risk_policy,omitempty"`
-	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.AutoCrateBranch, d.RiskPolicy})
+	}{d.Workspace, d.MaxBounces, d.Recovery, d.WorkOrderQueueTimeoutText, d.StageTimeouts, d.Review, d.LaterRoundReview, d.RefreshReview, d.AdvisoryPolishSkipReview, d.Execution, d.Repos, d.Monitor, d.IssuePublication, d.DeleteMergedTaskBranch, d.AutoCrateBranch, d.RiskPolicy})
 }
 
 var ErrVersionConflict = errors.New("workspace config version conflict")
@@ -1073,13 +1084,14 @@ type Config struct {
 	// LaterRoundReview and RefreshReview are workspace review scopes. Only a
 	// workspace document sets them; the deployment file never does
 	// (feature-delta-review-rounds DR-1).
-	LaterRoundReview string           `yaml:"-"`
-	RefreshReview    string           `yaml:"-"`
-	Execution        ExecutionPolicy  `yaml:"execution"`
-	Repos            []Repo           `yaml:"repos"`
-	Monitor          MonitorConfig    `yaml:"monitor"`
-	IssuePublication IssuePublication `yaml:"issue_publication,omitempty"`
-	PlanningModels   []string         `yaml:"planning_models,omitempty"`
+	LaterRoundReview         string           `yaml:"-"`
+	RefreshReview            string           `yaml:"-"`
+	AdvisoryPolishSkipReview bool             `yaml:"-"`
+	Execution                ExecutionPolicy  `yaml:"execution"`
+	Repos                    []Repo           `yaml:"repos"`
+	Monitor                  MonitorConfig    `yaml:"monitor"`
+	IssuePublication         IssuePublication `yaml:"issue_publication,omitempty"`
+	PlanningModels           []string         `yaml:"planning_models,omitempty"`
 	// DeleteMergedTaskBranch is the workspace opt-in for post-merge task
 	// branch deletion (req-crates AC-8.1; DEC-155(8)).
 	DeleteMergedTaskBranch bool `yaml:"delete_merged_task_branch,omitempty"`
@@ -1293,7 +1305,7 @@ func cloneAny(value any) any {
 
 func normalizePolicy(next *Config, document WorkspaceDocument) (*Config, error) {
 	if next.MaxBounces == 0 {
-		next.MaxBounces = 10
+		next.MaxBounces = 3
 	}
 	if next.MaxBounces < 1 {
 		return nil, fmt.Errorf("max_bounces must be at least 1")
@@ -1334,7 +1346,7 @@ func normalizePolicy(next *Config, document WorkspaceDocument) (*Config, error) 
 	// DR-1; req-review-gates-evidence AC-4.3, AC-12.1).
 	next.LaterRoundReview = document.LaterRoundReview
 	if next.LaterRoundReview == "" {
-		next.LaterRoundReview = LaterRoundReviewFull
+		next.LaterRoundReview = LaterRoundReviewDelta
 	}
 	if !ValidLaterRoundReview(next.LaterRoundReview) {
 		return nil, fmt.Errorf("later_round_review must be full or delta")
@@ -1346,6 +1358,7 @@ func normalizePolicy(next *Config, document WorkspaceDocument) (*Config, error) 
 	if !ValidWorkspaceRefreshReview(next.RefreshReview) {
 		return nil, fmt.Errorf("refresh_review must be delta or full")
 	}
+	next.AdvisoryPolishSkipReview = document.AdvisoryPolishSkipReview
 	if err = normalizeMonitorConfig(&next.Monitor); err != nil {
 		return nil, err
 	}
@@ -1572,7 +1585,7 @@ func normalizeDeploymentScalars(c *Config, path string) error {
 		c.PackDir = filepath.Join(configDir, c.PackDir)
 	}
 	if c.MaxBounces == 0 {
-		c.MaxBounces = 10
+		c.MaxBounces = 3
 	}
 	if c.MaxBounces < 1 {
 		return fmt.Errorf("max_bounces must be at least 1")
@@ -1849,6 +1862,7 @@ func (c *Config) WorkspaceDocument() WorkspaceDocument {
 		Review:                    ReviewPanel{Seats: reviewSeats, FailFast: c.Review.FailFast, DistinctModels: c.Review.DistinctModels},
 		LaterRoundReview:          c.laterRoundReview(),
 		RefreshReview:             c.refreshReview(),
+		AdvisoryPolishSkipReview:  c.AdvisoryPolishSkipReview,
 		Execution:                 execution,
 		Repos:                     append(make([]Repo, 0, len(c.Repos)), c.Repos...),
 		Monitor:                   c.Monitor,
@@ -1919,18 +1933,19 @@ func (c *Config) FreezePolicy() PolicyContract {
 			Review:    policy.StageTimeouts.Review,
 		},
 		// Fail-fast and distinct seat models are workspace review policy.
-		Review:           ReviewPanel{Seats: make([]ReviewSeat, len(policy.Review.Seats)), FailFast: c.Review.FailFast, DistinctModels: c.Review.DistinctModels},
-		RefreshReview:    policy.RefreshReview,
-		LaterRoundReview: policy.LaterRoundReview,
-		Risk:             policy.Risk,
+		Review:                   ReviewPanel{Seats: make([]ReviewSeat, len(policy.Review.Seats)), FailFast: c.Review.FailFast, DistinctModels: c.Review.DistinctModels},
+		RefreshReview:            policy.RefreshReview,
+		LaterRoundReview:         policy.LaterRoundReview,
+		AdvisoryPolishSkipReview: c.AdvisoryPolishSkipReview,
+		Risk:                     policy.Risk,
 	}
 }
 
-// laterRoundReview is the workspace later-round review scope, full when the
+// laterRoundReview is the workspace later-round review scope, delta when the
 // value holds none (feature-delta-review-rounds DR-1).
 func (c *Config) laterRoundReview() string {
 	if c.LaterRoundReview == "" {
-		return LaterRoundReviewFull
+		return LaterRoundReviewDelta
 	}
 	return c.LaterRoundReview
 }
@@ -1976,10 +1991,11 @@ func (c *Config) DefaultPolicy() (PolicyContract, bool) {
 			Review:    settings.Review.TimeoutText,
 			Verify:    settings.Verify.TimeoutText,
 		},
-		Review:           c.Review,
-		RefreshReview:    c.refreshReview(),
-		LaterRoundReview: c.laterRoundReview(),
-		Risk:             c.frozenWorkspaceRisk(),
+		Review:                   c.Review,
+		RefreshReview:            c.refreshReview(),
+		LaterRoundReview:         c.laterRoundReview(),
+		AdvisoryPolishSkipReview: c.AdvisoryPolishSkipReview,
+		Risk:                     c.frozenWorkspaceRisk(),
 	}, true
 }
 
@@ -2022,6 +2038,7 @@ func (c *Config) WithPolicy(policy PolicyContract) *Config {
 	// The frozen values always win over the workspace's current settings.
 	next.Review.FailFast = policy.Review.FailFast
 	next.Review.DistinctModels = policy.Review.DistinctModels
+	next.AdvisoryPolishSkipReview = policy.AdvisoryPolishSkipReview
 	// The frozen risk policy replaces the workspace's current one, so a later
 	// workspace edit never reaches a filed task (req-risk-based-review
 	// AC-1.5).

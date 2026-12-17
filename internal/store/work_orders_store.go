@@ -921,7 +921,8 @@ func (m *memory) AcceptReviewDecisionCommand(ctx context.Context, lease taskops.
 			TaskID: decision.TaskID, JobID: decision.JobID, ActorID: actorID, ActorRole: core.ActorAgent,
 			ReasonCode: aggregate.ReasonCode, Feedback: aggregate.Feedback, Source: "mcp-review-panel",
 			Count: count, Window: window, MaxBounces: decision.MaxBounces, ReviewRound: decision.ReviewRound,
-			Reviews: aggregate.Reviews, Requeue: core.TaskStageAdvance, EnforceLimit: true,
+			Reviews: aggregate.Reviews, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract),
+			Requeue: core.TaskStageAdvance, EnforceLimit: true,
 		})
 		if task.State == core.TaskAwaiting && plan.Command == core.TaskStageBounceLimit {
 			return nil
@@ -1034,6 +1035,7 @@ type completedReview struct {
 	RequiredEffort          string                        `json:"required_effort"`
 	ModelEnforcement        string                        `json:"model_enforcement"`
 	ReviewedCommitSHA       string                        `json:"reviewed_commit_sha"`
+	AuthorityDrift          bool                          `json:"authority_drift,omitempty"`
 }
 
 type reviewRoundResult struct {
@@ -1044,6 +1046,7 @@ type reviewRoundResult struct {
 	Feedback        string            `json:"feedback,omitempty"`
 	Reviews         []completedReview `json:"reviews"`
 	ApprovedHeadSHA string            `json:"approved_head_sha,omitempty"`
+	AuthorityDrift  bool              `json:"authority_drift,omitempty"`
 	// Settlement is "fail_fast" when a changes-requested verdict settled the
 	// round before every seat answered; CancelledSeats lists the seats retired.
 	Settlement     string `json:"settlement,omitempty"`
@@ -1078,7 +1081,7 @@ func (m *memory) completedReviewRoundLocked(taskID string, round int, workOrderI
 func aggregateReviewRound(round int, reviews []completedReview) reviewRoundResult {
 	if round == 0 && len(reviews) == 1 {
 		review := reviews[0]
-		result := reviewRoundResult{ReviewRound: round, Verdict: review.Verdict, ReasonCode: review.ReasonCode, Summary: review.Summary, Feedback: review.Feedback, Reviews: reviews}
+		result := reviewRoundResult{ReviewRound: round, Verdict: review.Verdict, ReasonCode: review.ReasonCode, Summary: review.Summary, Feedback: review.Feedback, Reviews: reviews, AuthorityDrift: review.AuthorityDrift}
 		if review.Verdict == "approve" {
 			result.ApprovedHeadSHA = review.ReviewedCommitSHA
 		}
@@ -1089,6 +1092,9 @@ func aggregateReviewRound(round int, reviews []completedReview) reviewRoundResul
 	for _, review := range reviews {
 		if review.Verdict == "changes_requested" {
 			result.Verdict, result.ReasonCode, result.Summary = "changes_requested", "panel_changes_requested", "The review panel requested changes."
+			if review.AuthorityDrift {
+				result.AuthorityDrift = true
+			}
 		}
 		if strings.TrimSpace(review.Feedback) != "" {
 			feedback = append(feedback, fmt.Sprintf("Seat %d (%s, %s): %s", review.ReviewSeat, review.RequiredModel, review.ModelEnforcement, strings.TrimSpace(review.Feedback)))
@@ -1126,6 +1132,9 @@ func reviewDecisionPayload(decision core.ReviewDecision) []byte {
 		"required_effort":      decision.RequiredEffort,
 		"model_enforcement":    decision.ModelEnforcement,
 		"publication_eligible": decision.PublicationEligible,
+	}
+	if decision.AuthorityDrift {
+		payload["authority_drift"] = true
 	}
 	if decision.DocumentationAssessment != nil {
 		payload["documentation_assessment"] = decision.DocumentationAssessment
@@ -2767,6 +2776,39 @@ func (m *memory) ApproveSpecVersion(ctx context.Context, taskID string, version 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.approveSpecVersionLocked(ctx, taskID, version)
+}
+
+func (m *memory) AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID string, version int, payload map[string]any) (bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return false, fmt.Errorf("task %s not found", taskID)
+	}
+	if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval {
+		return false, nil
+	}
+	versions := m.specs[taskID]
+	if len(versions) == 0 || versions[len(versions)-1].Version != version || versions[len(versions)-1].Approved {
+		return false, nil
+	}
+	if err := m.planApprovalRiskRefusalLocked(ctx, taskID, version); err != nil {
+		return false, err
+	}
+	if !PlanAutoApproveAllowed(task, version, m.riskRatingsLocked(ctx, task)) {
+		return false, nil
+	}
+	now := time.Now().UTC()
+	versions[len(versions)-1].Approved = true
+	versions[len(versions)-1].ApprovedAt = now
+	m.specs[taskID] = versions
+	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "plan.auto_approved", Payload: core.JSONPayload(payload)})
+	m.finishSpecApprovalLocked(ctx, taskID, now)
+	return true, nil
 }
 
 // approveSpecVersionLocked approves the latest plan version under m.mu.

@@ -40,11 +40,15 @@ type taskReviewRoundSeats struct {
 	ByOrder map[string]taskReviewSeatMetadata `json:"by_order"`
 }
 
-// taskReviewSeatPolicy states the task's minimum and the latest approved
-// plan's count even before the first review round opens.
+// taskReviewSeatPolicy states the task's minimum, latest approved plan's
+// count, enforcing risk count, and effective floor even before the first
+// review round opens.
 type taskReviewSeatPolicy struct {
-	MinimumSeatCount int  `json:"minimum_seat_count"`
-	PlannedSeatCount *int `json:"planned_seat_count,omitempty"`
+	MinimumSeatCount int    `json:"minimum_seat_count"`
+	PlannedSeatCount *int   `json:"planned_seat_count,omitempty"`
+	RiskSeatCount    int    `json:"risk_seat_count,omitempty"`
+	FloorSeatCount   int    `json:"floor_seat_count"`
+	FloorSource      string `json:"floor_source"`
 }
 
 // enrichReviewSeatSummaries adds the review seat projection to summaries that
@@ -80,16 +84,35 @@ func (s *Server) enrichReviewSeatSummaries(ctx context.Context, task core.Task, 
 		}
 	}
 	minimum := store.ReviewSeatMinimum(task.SetupContract, workspaceSeats)
-	applyReviewSeatSummaries(summaries, minimum, planned, orders, events, records)
+	riskSeats := 0
+	if task.SetupContract.Risk.Enforcing() {
+		ratings, ratingErr := s.Store.ListTaskRiskRatings(scoped, task.ID)
+		if ratingErr != nil {
+			return fmt.Errorf("read risk ratings: %w", ratingErr)
+		}
+		riskSeats = store.RiskSeatCount(task, ratings)
+	}
+	applyReviewSeatSummaries(summaries, minimum, planned, riskSeats, orders, events, records)
 	return nil
 }
 
 // applyReviewSeatSummaries is the pure projection behind
 // enrichReviewSeatSummaries.
-func applyReviewSeatSummaries(summaries *taskDetailSummaries, minimum int, planned *int, orders []core.WorkOrder, events []core.Event, records []store.ReviewRoundSeats) {
+func applyReviewSeatSummaries(summaries *taskDetailSummaries, minimum int, planned *int, riskSeats int, orders []core.WorkOrder, events []core.Event, records []store.ReviewRoundSeats) {
 	rounds, latest := projectReviewRoundSeats(minimum, planned, orders, events, records)
 	summaries.ReviewRoundSeats = &rounds
-	summaries.ReviewSeatPolicy = &taskReviewSeatPolicy{MinimumSeatCount: minimum, PlannedSeatCount: copyIntPointer(planned)}
+	floor := store.ResolveReviewRoundSeats(store.ReviewRoundSeatInputs{
+		MinimumSeatCount: minimum,
+		PlannedSeatCount: planned,
+		RiskSeatCount:    riskSeats,
+	})
+	summaries.ReviewSeatPolicy = &taskReviewSeatPolicy{
+		MinimumSeatCount: minimum,
+		PlannedSeatCount: copyIntPointer(planned),
+		RiskSeatCount:    riskSeats,
+		FloorSeatCount:   floor.FloorSeatCount,
+		FloorSource:      floor.Source,
+	}
 	if latest == 0 {
 		return
 	}

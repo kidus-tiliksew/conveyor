@@ -95,12 +95,6 @@ type verificationOperationScope struct {
 
 const verificationOperationColumns = "id,task_id,context_id,run_id,logical_key,state,body,expires_at"
 
-func scanVerificationOperationRow(rows *sql.Rows) (store.VerificationRow, error) {
-	v := store.VerificationRow{Table: "verification_operations"}
-	err := rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.State, &v.Body, &v.ExpiresAt)
-	return v, err
-}
-
 func (s verificationOperationScope) VerificationOperationByKey(ctx context.Context, key string) (store.VerificationRow, bool, error) {
 	v := store.VerificationRow{Table: "verification_operations"}
 	err := s.tx.QueryRowContext(ctx, "SELECT "+verificationOperationColumns+" FROM verification_operations WHERE workspace_id=? AND key_hash=? LIMIT 1", s.ws, store.VerificationOperationKeyHash(key)).Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.State, &v.Body, &v.ExpiresAt)
@@ -113,19 +107,23 @@ func (s verificationOperationScope) VerificationOperationByKey(ctx context.Conte
 	return v, true, nil
 }
 
-func (s verificationOperationScope) UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]store.VerificationRow, error) {
-	rows, err := s.tx.QueryContext(ctx, "SELECT "+verificationOperationColumns+" FROM verification_operations WHERE workspace_id=? AND task_id<>? AND state NOT IN ('applied','not_applied','completed') AND JSON_EXTRACT_STRING(body,'SubjectKey')=? AND JSON_EXTRACT_STRING(body,'StepID')=? AND JSON_EXTRACT_STRING(body,'Target')=? ORDER BY id", s.ws, s.task, subjectKey, stepID, target)
+// UnresolvedVerificationOperations joins each foreign operation to its owning
+// task's row by key, so the caller can pass over a merged or closed owner's
+// operation (component-verification-service).
+func (s verificationOperationScope) UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]store.ForeignVerificationOperation, error) {
+	rows, err := s.tx.QueryContext(ctx, "SELECT o.id,o.task_id,o.context_id,o.run_id,o.logical_key,o.state,o.body,o.expires_at,COALESCE(t.state,'') FROM verification_operations o LEFT JOIN tasks t ON t.workspace_id=o.workspace_id AND t.id=o.task_id WHERE o.workspace_id=? AND o.task_id<>? AND o.state NOT IN ('applied','not_applied','completed') AND JSON_EXTRACT_STRING(o.body,'SubjectKey')=? AND JSON_EXTRACT_STRING(o.body,'StepID')=? AND JSON_EXTRACT_STRING(o.body,'Target')=? ORDER BY o.id", s.ws, s.task, subjectKey, stepID, target)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []store.VerificationRow
+	var out []store.ForeignVerificationOperation
 	for rows.Next() {
-		v, err := scanVerificationOperationRow(rows)
-		if err != nil {
+		v := store.VerificationRow{Table: "verification_operations"}
+		var owner string
+		if err := rows.Scan(&v.ID, &v.TaskID, &v.ContextID, &v.RunID, &v.LogicalKey, &v.State, &v.Body, &v.ExpiresAt, &owner); err != nil {
 			return nil, err
 		}
-		out = append(out, v)
+		out = append(out, store.ForeignVerificationOperation{Row: v, OwnerState: core.TaskState(owner)})
 	}
 	return out, rows.Err()
 }

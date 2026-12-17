@@ -283,6 +283,40 @@ type memoryDependencyAddition struct {
 	Added   bool
 }
 
+func (m *memory) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return nil, false, err
+	}
+	return m.materializeApprovedSpecVersionAtGate(ctx, taskID, version, TaskTitleSecrets{})
+}
+
+func (m *volatileMemory) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return nil, false, err
+	}
+	return m.memory.materializeApprovedSpecVersionAtGate(ctx, taskID, version, ReadTaskTitleSecrets(ctx, m))
+}
+
+func (m *memory) materializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int, secrets TaskTitleSecrets) ([]core.Task, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	parent, ok := m.tasks[taskID]
+	if !ok {
+		return nil, false, fmt.Errorf("task %s: %w", taskID, ErrNotFound)
+	}
+	versions := m.specs[taskID]
+	if parent.State != core.TaskAwaiting || parent.GateKind != core.GateKindPlanApproval ||
+		len(versions) == 0 || versions[len(versions)-1].Version != version ||
+		!versions[len(versions)-1].Approved {
+		return nil, false, nil
+	}
+	children, _, err := m.approveSpecVersionAndMaterializeLocked(ctx, taskID, version, secrets)
+	if err != nil {
+		return nil, false, err
+	}
+	return children, true, nil
+}
+
 func (m *memory) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
 	if _, err := RequireActor(ctx); err != nil {
 		return nil, err
@@ -330,11 +364,14 @@ func (m *memory) approveSpecVersionAndMaterializeLocked(ctx context.Context, tas
 			return nil, nil, fmt.Errorf("decode blueprint decomposition: %w", err)
 		}
 	}
+	wasApproved := versions[len(versions)-1].Approved
 	if len(decomposition) == 0 {
-		versions[len(versions)-1].Approved = true
-		versions[len(versions)-1].ApprovedAt = time.Now().UTC()
-		m.specs[taskID] = versions
-		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+		if !wasApproved {
+			versions[len(versions)-1].Approved = true
+			versions[len(versions)-1].ApprovedAt = time.Now().UTC()
+			m.specs[taskID] = versions
+			m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+		}
 		return nil, nil, nil
 	}
 	if err := core.ValidateBlueprintDecomposition(decomposition); err != nil {
@@ -425,10 +462,12 @@ func (m *memory) approveSpecVersionAndMaterializeLocked(ctx context.Context, tas
 				Payload: core.JSONPayload(map[string]string{"task_id": child.ID, "depends_on_task_id": dependencyID})})
 		}
 	}
-	versions[len(versions)-1].Approved = true
-	versions[len(versions)-1].ApprovedAt = createdAt
-	m.specs[taskID] = versions
-	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+	if !wasApproved {
+		versions[len(versions)-1].Approved = true
+		versions[len(versions)-1].ApprovedAt = createdAt
+		m.specs[taskID] = versions
+		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+	}
 	if len(createdSubs) > 0 {
 		m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "blueprint.materialized", Payload: core.JSONPayload(map[string]any{
 			"version": version, "children_created": len(createdSubs), "children_total": len(decomposition),
@@ -558,7 +597,7 @@ func (m *memory) AddTaskDependency(ctx context.Context, request DependencyAdditi
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return DependencyAdditionResult{}, ErrTaskDependencyInvalid
 	}
 	if request.TaskID == request.DependsOnTaskID {
@@ -657,7 +696,7 @@ func (m *memory) RemoveTaskDependency(ctx context.Context, request DependencyRem
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return DependencyRemovalResult{}, ErrTaskDependencyInvalid
 	}
 	m.mu.Lock()
@@ -1761,7 +1800,8 @@ func (m *memory) RequestChangesCommand(ctx context.Context, lease taskops.TaskLe
 	plan := PlanChangesRequested(ChangesRequestedInput{
 		TaskID: task.ID, JobID: request.JobID, ActorID: actor.ID, ActorRole: actor.Role,
 		ReasonCode: UserRequestChangesReason, Feedback: request.Feedback, Source: UserRequestChangesSource,
-		Count: count, Window: window, MaxBounces: request.MaxBounces, Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
+		Count: count, Window: window, MaxBounces: request.MaxBounces, ReviewPolicy: FrozenReviewPolicySummaryFor(task.SetupContract),
+		Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
 	})
 	state, err := core.TransitionTask(task.State, plan.Command)
 	if err != nil {

@@ -32,7 +32,7 @@ func TestLaterRoundReviewPolicyChangeValidation(t *testing.T) {
 		{name: "with distinct models", policy: TaskPolicyChange{LaterRoundReview: laterRound("delta"), ReviewDistinctModels: &enabled}, noMove: true},
 		{name: "with verify stage", policy: TaskPolicyChange{LaterRoundReview: laterRound("delta"), VerifyStage: &enabled}},
 		{name: "with verify timeout", policy: TaskPolicyChange{LaterRoundReview: laterRound("delta"), StageTimeouts: map[string]string{"verify": "2h"}}},
-		{name: "empty", policy: TaskPolicyChange{}, fail: "later_round_review is required"},
+		{name: "empty", policy: TaskPolicyChange{}, fail: "is required"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.policy.Validate()

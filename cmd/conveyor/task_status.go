@@ -75,19 +75,37 @@ type nextActionProposal struct {
 	Version int    `json:"version"`
 }
 
+type nextActionFrozenReviewPolicy struct {
+	LaterRoundReview string `json:"later_round_review,omitempty"`
+	RefreshReview    string `json:"refresh_review,omitempty"`
+	FailFast         bool   `json:"fail_fast,omitempty"`
+	MaxBounces       int    `json:"max_bounces,omitempty"`
+	DistinctModels   bool   `json:"distinct_models,omitempty"`
+	ReviewSeatMin    int    `json:"review_seat_min,omitempty"`
+}
+
+type nextActionFindingDispute struct {
+	HeadSHA     string `json:"head_sha,omitempty"`
+	Rationale   string `json:"rationale,omitempty"`
+	ReviewRound int    `json:"review_round,omitempty"`
+}
+
 // nextActionDetails carries the agent-question checkpoint context the server
 // states: the decision request, its class, citations, and the cited pending
 // proposals (req-operator-next-action AC-1.6; feature-operator-next-action NA-8).
 type nextActionDetails struct {
-	GateKind         string               `json:"gate_kind,omitempty"`
-	ReasonCode       string               `json:"reason_code,omitempty"`
-	StallReason      string               `json:"stall_reason,omitempty"`
-	ReleaseOutcome   string               `json:"release_outcome,omitempty"`
-	Checkpoint       string               `json:"checkpoint,omitempty"`
-	CheckpointClass  string               `json:"checkpoint_class,omitempty"`
-	Citations        []nextActionCitation `json:"citations,omitempty"`
-	PendingProposals []nextActionProposal `json:"pending_proposals,omitempty"`
-	Refusals         []nextActionRefusal  `json:"refusals,omitempty"`
+	GateKind           string                        `json:"gate_kind,omitempty"`
+	ReasonCode         string                        `json:"reason_code,omitempty"`
+	StallReason        string                        `json:"stall_reason,omitempty"`
+	ReleaseOutcome     string                        `json:"release_outcome,omitempty"`
+	Checkpoint         string                        `json:"checkpoint,omitempty"`
+	CheckpointClass    string                        `json:"checkpoint_class,omitempty"`
+	BounceFeedback     string                        `json:"bounce_feedback,omitempty"`
+	FrozenReviewPolicy *nextActionFrozenReviewPolicy `json:"frozen_review_policy,omitempty"`
+	FindingDispute     *nextActionFindingDispute     `json:"finding_dispute,omitempty"`
+	Citations          []nextActionCitation          `json:"citations,omitempty"`
+	PendingProposals   []nextActionProposal          `json:"pending_proposals,omitempty"`
+	Refusals           []nextActionRefusal           `json:"refusals,omitempty"`
 }
 
 type nextActionView struct {
@@ -170,6 +188,44 @@ func writeTaskStatus(w io.Writer, taskID string, action nextActionView) error {
 	for _, proposal := range action.Details.PendingProposals {
 		fmt.Fprintf(&b, "proposal:      %s v%d (%s, pending)\n", proposal.ID, proposal.Version, proposal.Tier)
 	}
+	if action.Details.BounceFeedback != "" {
+		fmt.Fprintf(&b, "bounce note:   %s\n", action.Details.BounceFeedback)
+	}
+	if fd := action.Details.FindingDispute; fd != nil {
+		if fd.HeadSHA != "" {
+			fmt.Fprintf(&b, "disputed head: %s\n", fd.HeadSHA)
+		}
+		if fd.ReviewRound > 0 {
+			fmt.Fprintf(&b, "dispute round: %d\n", fd.ReviewRound)
+		}
+		if fd.Rationale != "" {
+			fmt.Fprintf(&b, "dispute note:  %s\n", fd.Rationale)
+		}
+	}
+	if rp := action.Details.FrozenReviewPolicy; rp != nil {
+		var parts []string
+		if rp.LaterRoundReview != "" {
+			parts = append(parts, "later_round="+rp.LaterRoundReview)
+		}
+		if rp.RefreshReview != "" {
+			parts = append(parts, "refresh="+rp.RefreshReview)
+		}
+		if rp.MaxBounces > 0 {
+			parts = append(parts, fmt.Sprintf("max_bounces=%d", rp.MaxBounces))
+		}
+		if rp.ReviewSeatMin > 0 {
+			parts = append(parts, fmt.Sprintf("seats=%d", rp.ReviewSeatMin))
+		}
+		if rp.FailFast {
+			parts = append(parts, "fail_fast=true")
+		}
+		if rp.DistinctModels {
+			parts = append(parts, "distinct_models=true")
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(&b, "review policy: %s\n", strings.Join(parts, " "))
+		}
+	}
 	if len(action.Choices) > 0 {
 		b.WriteString("choices:\n")
 		for _, choice := range action.Choices {
@@ -251,9 +307,11 @@ func choiceCommand(taskID string, action nextActionView, choice nextActionChoice
 	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "redirect":
 		return "conveyor task redirect " + taskID + " --reason changes-requested -m <direction>", true
 	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "approve_revision":
-		return "conveyor task redirect " + taskID + " --reason plan-revision-approved -m <comment>", true
+		return "conveyor task plan-revision approve " + taskID, true
 	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "decline":
-		return "conveyor task redirect " + taskID + " --reason plan-revision-declined -m <direction>", true
+		return "conveyor task plan-revision decline " + taskID + " -m <direction>", true
+	case onTask && strings.HasSuffix(choice.Path, "/review") && choice.ID == "reject" && action.Details.GateKind == "plan_revision":
+		return "conveyor task plan-revision reject " + taskID, true
 	case onTask && choice.ID == "merge":
 		return "conveyor task merge " + taskID, true
 	case onTask && choice.ID == "request_changes":

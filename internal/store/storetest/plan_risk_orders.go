@@ -8,6 +8,9 @@ import (
 
 	"github.com/kidus-tiliksew/conveyor/internal/config"
 	"github.com/kidus-tiliksew/conveyor/internal/core"
+	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
+	"github.com/kidus-tiliksew/conveyor/internal/queue"
+	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 	"github.com/kidus-tiliksew/conveyor/internal/taskops"
@@ -397,6 +400,171 @@ func RunPlanRiskOrderConformance(t *testing.T, x Fixture) {
 		rate(t, unapproved.ID, requireOrders(t, unapproved.ID, 1)[0].Order.ID, "unapproved", riskpolicy.TierHigh)
 		if got := tier(t, unapproved.ID); got != "" {
 			t.Fatalf("an unapproved version set the tier %s", got)
+		}
+	})
+
+	t.Run("AutoApproveSpecVersionIfUnapproved", func(t *testing.T) {
+		task := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		task.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
+		requireOK(t, st.CreateTask(ctx, task))
+		mustSubmit(t, task.ID)
+		order := requireOrders(t, task.ID, 1)[0]
+		rate(t, task.ID, order.Order.ID, "auto-approve", riskpolicy.TierLow)
+
+		committed, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
+			"plan_version": 1,
+			"tier":         "low",
+			"policy":       "auto_approve_plan",
+		})
+		requireOK(t, err)
+		if !committed {
+			t.Fatal("expected AutoApproveSpecVersionIfUnapproved to commit on unapproved plan_approval task")
+		}
+		committedAgain, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
+			"plan_version": 1,
+			"tier":         "low",
+			"policy":       "auto_approve_plan",
+		})
+		requireOK(t, err)
+		if committedAgain {
+			t.Fatal("expected repeated AutoApproveSpecVersionIfUnapproved to return committed=false")
+		}
+	})
+
+	t.Run("ConditionalPlanApprovalCompletion", func(t *testing.T) {
+		task := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		task.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
+		requireOK(t, st.CreateTask(ctx, task))
+		mustSubmit(t, task.ID)
+		order := requireOrders(t, task.ID, 1)[0]
+		rate(t, task.ID, order.Order.ID, "auto-approve-v1", riskpolicy.TierLow)
+
+		// Before approval, MaterializeApprovedSpecVersionAtGate is a no-op.
+		children, materialized, err := st.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, 1)
+		requireOK(t, err)
+		if materialized || len(children) != 0 {
+			t.Fatalf("expected no-op before approval, materialized=%v children=%d", materialized, len(children))
+		}
+
+		committed, err := st.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, 1, map[string]any{
+			"plan_version": 1,
+			"tier":         "low",
+			"policy":       "auto_approve_plan",
+		})
+		requireOK(t, err)
+		if !committed {
+			t.Fatal("expected v1 auto-approval to commit")
+		}
+
+		// Redirect and attach replacement plan v2 before completion runs.
+		_, err = taskops.New(st).Perform(ctx, task.ID, taskops.Command{
+			Kind:          core.TaskInterventionRedirect,
+			NextStage:     core.StageSpec,
+			ProjectStages: true,
+			PlanState:     &taskops.PlanStateMove{To: core.PlanNeeded, Cause: core.PlanCausePlanRedirected},
+		})
+		requireOK(t, err)
+		_, err = taskops.ExecuteSetupChange(ctx, st, task.ID, func(lease taskops.TaskLease) (store.AttachPlanResult, error) {
+			return st.AttachTaskPlanCommand(ctx, lease, store.AttachPlanRequest{
+				TaskID:    task.ID,
+				RequestID: core.NewTaskID(),
+				Reason:    "replacement plan",
+				Plan:      "# Replacement plan v2\n\n- AC-2: replacement.",
+			})
+		})
+		requireOK(t, err)
+
+		// Both conditional materialization and conditional transition for v1 must no-op.
+		children, materialized, err = st.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, 1)
+		requireOK(t, err)
+		if materialized || len(children) != 0 {
+			t.Fatalf("expected no-op after replacement, materialized=%v children=%d", materialized, len(children))
+		}
+		outcome, err := taskops.New(st).Perform(ctx, task.ID, taskops.Command{
+			Kind:                core.TaskInterventionApproveSpec,
+			NextStage:           core.StageImplement,
+			ProjectStages:       true,
+			PlanState:           &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved},
+			ApprovedPlanVersion: 1,
+		})
+		requireOK(t, err)
+		if !outcome.NoOp {
+			t.Fatalf("expected conditional transition for superseded v1 to be a no-op, got=%+v", outcome)
+		}
+		after, err := st.GetTask(ctx, task.ID)
+		requireOK(t, err)
+		if after.State != core.TaskAwaiting || after.GateKind != core.GateKindPlanApproval || after.PlanState != core.PlanAwaitingApproval {
+			t.Fatalf("expected task to remain awaiting v2 approval, got=%+v", after)
+		}
+	})
+
+	if !st.IsDurable() {
+		return
+	}
+
+	t.Run("ReconcileQueuedTasksPicksUpPlanApprovalWithCompletedLowRating", func(t *testing.T) {
+		dispatchJob := func(t *testing.T, taskID string) (logqueue.Job, eventlog.StreamID) {
+			t.Helper()
+			stream := logqueue.StreamFor(queue.DispatchTaskArgs{}.Kind(), taskID)
+			job, err := logqueue.Load(ctx, st.Log(), x.Workspace, stream)
+			requireOK(t, err)
+			return job, stream
+		}
+		finishDispatch := func(t *testing.T, taskID string) {
+			t.Helper()
+			job, stream := dispatchJob(t, taskID)
+			if !job.Active() {
+				return
+			}
+			_, err := st.Log().Append(ctx, x.Workspace, stream, job.Head, []eventlog.NewEvent{{Kind: logqueue.KindCompleted, Payload: []byte(`{}`), At: time.Now().UTC()}})
+			requireOK(t, err)
+		}
+
+		eligible := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		eligible.SetupContract.Risk.Tiers.Low.AutoApprovePlan = true
+		requireOK(t, st.CreateTask(ctx, eligible))
+		mustSubmit(t, eligible.ID)
+		eligibleOrder := requireOrders(t, eligible.ID, 1)[0]
+		rate(t, eligible.ID, eligibleOrder.Order.ID, "reconcile-low", riskpolicy.TierLow)
+		finishDispatch(t, eligible.ID)
+		if job, _ := dispatchJob(t, eligible.ID); job.Active() {
+			t.Fatalf("expected no active dispatch job before reconcile, got %+v", job)
+		}
+
+		held := newTask(riskpolicy.ModeEnforce, core.TaskRunning, core.StageSpec)
+		held.SetupContract.Risk.Tiers.Low.AutoApprovePlan = false
+		requireOK(t, st.CreateTask(ctx, held))
+		mustSubmit(t, held.ID)
+		heldOrder := requireOrders(t, held.ID, 1)[0]
+		rate(t, held.ID, heldOrder.Order.ID, "reconcile-held", riskpolicy.TierLow)
+		finishDispatch(t, held.ID)
+
+		reconcileCtx, repairs := countReconciled(ctx, st)
+		_, err := st.ReconcileQueuedTasks(reconcileCtx)
+		requireOK(t, err)
+
+		gotEligible, err := repairs(eligible.ID)
+		requireOK(t, err)
+		if gotEligible != 1 {
+			t.Fatalf("eligible task %s repairs=%d, want 1", eligible.ID, gotEligible)
+		}
+		if job, _ := dispatchJob(t, eligible.ID); !job.Active() {
+			t.Fatalf("expected active dispatch job after reconcile for %s, got %+v", eligible.ID, job)
+		}
+		gotHeld, err := repairs(held.ID)
+		requireOK(t, err)
+		if gotHeld != 0 {
+			t.Fatalf("held task %s repairs=%d, want 0", held.ID, gotHeld)
+		}
+		if job, _ := dispatchJob(t, held.ID); job.Active() {
+			t.Fatalf("expected no active dispatch job for held task %s, got %+v", held.ID, job)
+		}
+
+		// Reconciling again must not report a second repair.
+		_, err = st.ReconcileQueuedTasks(reconcileCtx)
+		requireOK(t, err)
+		if gotAfter, err := repairs(eligible.ID); err != nil || gotAfter != 1 {
+			t.Fatalf("eligible task %s repairs after second reconcile=%d err=%v, want 1", eligible.ID, gotAfter, err)
 		}
 	})
 }

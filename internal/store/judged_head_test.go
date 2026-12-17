@@ -8,7 +8,15 @@ import (
 )
 
 func judgedRound(round int, reason string, cancelled []int, reviews ...map[string]any) core.Event {
-	return core.Event{Kind: "review.round_completed", Payload: core.JSONPayload(map[string]any{"review_round": round, "reason_code": reason, "cancelled_seats": cancelled, "reviews": reviews})}
+	return judgedRoundWithSettlement(round, reason, "", cancelled, reviews...)
+}
+
+func judgedRoundWithSettlement(round int, reason, settlement string, cancelled []int, reviews ...map[string]any) core.Event {
+	payload := map[string]any{"review_round": round, "reason_code": reason, "cancelled_seats": cancelled, "reviews": reviews}
+	if settlement != "" {
+		payload["settlement"] = settlement
+	}
+	return core.Event{Kind: "review.round_completed", Payload: core.JSONPayload(payload)}
 }
 
 func judgedReview(order string, seat int, commit string) map[string]any {
@@ -48,6 +56,9 @@ func TestJudgedHead(t *testing.T) {
 		{name: "CompleteChangesRequested", events: []core.Event{bounced}, orders: r1, want: "h1"},
 		{name: "FailFastWithoutCancellation", events: []core.Event{judgedRound(1, "panel_changes_requested", []int{}, judgedReview(r1[0].ID, 1, "h1"), judgedReview(r1[1].ID, 2, "h1"))}, orders: r1, want: "h1"},
 		{name: "FailFastWithCancelledSeat", events: []core.Event{judgedRound(1, "panel_changes_requested", []int{2}, judgedReview(r1[0].ID, 1, "h1"))}, orders: r1},
+		{name: "FailFastSettlementWithCancelledSeat", events: []core.Event{judgedRoundWithSettlement(1, "panel_changes_requested", ReviewFailFastSettlement, []int{2}, judgedReview(r1[0].ID, 1, "h1"))}, orders: r1, want: "h1"},
+		{name: "FailFastSettlementHeadMismatch", events: []core.Event{judgedRoundWithSettlement(1, "review_head_mismatch", ReviewFailFastSettlement, []int{2}, judgedReview(r1[0].ID, 1, "h1"))}, orders: r1},
+		{name: "FailFastSettlementMissingUnretiredSeat", events: []core.Event{judgedRoundWithSettlement(1, "panel_changes_requested", ReviewFailFastSettlement, []int{2}, judgedReview(r1[0].ID, 1, "h1"))}, orders: judgedSeats(1, 3)},
 		{name: "HeadMismatchSettlement", events: []core.Event{judgedRound(1, "review_head_mismatch", nil, judgedReview(r1[0].ID, 1, "h1"), judgedReview(r1[1].ID, 2, "h1"))}, orders: r1},
 		{name: "SeatsOnDifferentCommits", events: []core.Event{judgedRound(1, "panel_changes_requested", nil, judgedReview(r1[0].ID, 1, "h1"), judgedReview(r1[1].ID, 2, "h2"))}, orders: r1},
 		{name: "BlankCommit", events: []core.Event{judgedRound(1, "approved", nil, judgedReview(r1[0].ID, 1, ""), judgedReview(r1[1].ID, 2, ""))}, orders: r1},

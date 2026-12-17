@@ -1909,6 +1909,9 @@ func TestRequirementsHTTPSurfacesBlueprintSpecGateHandoffAndRemovesFeatureMutati
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = st.ProposeRequirementServes(ctx, task.ID, requirement.ID, core.RequirementServesPlanning, false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = st.FinalizePlanningSession(ctx, store.PlanningFinalizeRequest{
 		SessionID: blueprintSession.ID, TaskID: task.ID,
 		TranscriptArtifactID: transcript.ID,

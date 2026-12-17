@@ -24,7 +24,7 @@ func planCmd() *cobra.Command {
 			"Only a task with an execution plan file (tasks/<name>.plan.md) needs approve before push. Other items push directly after check passes.\n" +
 			"push posts one checked layer as unconfirmed proposals and tasks. An operator confirms them.",
 	}
-	command.AddCommand(planCheckCmd(), planApproveCmd(), planStatusCmd(), planPushCmd())
+	command.AddCommand(planCheckCmd(), planApproveCmd(), planStatusCmd(), planPushCmd(), planDropCmd())
 	return command
 }
 
@@ -179,13 +179,13 @@ func planStatusCmd() *cobra.Command {
 func planPushCmd() *cobra.Command {
 	var options planPushOptions
 	command := &cobra.Command{
-		Use:   "push <draft-dir> --layer requirements|decisions|system-designs|tasks [--dry-run]",
+		Use:   "push <draft-dir> --layer requirements|decisions|system-designs|tasks [--dry-run] [--confirm]",
 		Short: "Post one checked draft layer as unconfirmed proposals and tasks",
 		Long: "Run the draft check and every read-only pre-check for the layer, then post its items in dependency order.\n" +
 			"Only a task with an execution plan file (tasks/<name>.plan.md) needs conveyor plan approve at its current digest. Other items need no approval.\n" +
 			"Any refused item stops the whole layer before its first post. A rerun recovers an interrupted post from factory state.\n" +
 			"A real push saves a new draft_id when the draft has none. --dry-run uses a placeholder and writes no state.\n" +
-			"Push calls no confirm or dismiss route. --dry-run applies every check, prints each request, and posts nothing.",
+			"By default, push calls no confirm or dismiss route. With --confirm, push confirms each posted or recovered proposal after posting it. --dry-run applies every check, prints each request, and posts nothing.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runPlanPush(cmd.Context(), args[0], options, newPlanAPI(), cmd.OutOrStdout())
@@ -193,6 +193,7 @@ func planPushCmd() *cobra.Command {
 	}
 	command.Flags().StringVar(&options.Layer, "layer", "", "layer to push: "+strings.Join(PlanLayers, ", "))
 	command.Flags().BoolVar(&options.DryRun, "dry-run", false, "apply every check and print the requests without posting")
+	command.Flags().BoolVar(&options.Confirm, "confirm", false, "confirm each posted or recovered proposal in this layer")
 	_ = command.MarkFlagRequired("layer")
 	return command
 }

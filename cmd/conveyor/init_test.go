@@ -144,7 +144,7 @@ func TestDefaultInitConfigWritesPolicyOnly(t *testing.T) {
 			t.Fatalf("%s timeout = %q, want %q", stage, got, want)
 		}
 	}
-	if len(loaded.Review.Seats) != 1 || loaded.MaxBounces != 10 || loaded.Review.Seats[0] != (config.ReviewSeat{}) {
+	if len(loaded.Review.Seats) != 1 || loaded.MaxBounces != 3 || loaded.Review.Seats[0] != (config.ReviewSeat{}) {
 		t.Fatalf("generated policy = seats %+v bounces %d", loaded.Review.Seats, loaded.MaxBounces)
 	}
 	if loaded.Database.URL != "postgres://init@db.invalid/conveyor" || loaded.Workspace != "demo" || loaded.Repos[0].Base != "trunk" || loaded.Repos[0].GitHub != "example/app" {

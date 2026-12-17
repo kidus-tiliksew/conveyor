@@ -9,12 +9,13 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/store"
 )
 
-// latestHistoryArms splits latestHistorySQL into its two UNION ALL arms.
+// latestHistoryArms splits latestHistorySQL into its UNION ALL arms and returns
+// the first two arms (task/pr/bounce and gate-source).
 func latestHistoryArms(t *testing.T) (string, string) {
 	t.Helper()
 	arms := strings.Split(latestHistorySQL, "\nUNION ALL\n")
-	if len(arms) != 2 {
-		t.Fatalf("latestHistorySQL has %d arms, want 2", len(arms))
+	if len(arms) != 5 {
+		t.Fatalf("latestHistorySQL has %d arms, want 5", len(arms))
 	}
 	return arms[0], arms[1]
 }

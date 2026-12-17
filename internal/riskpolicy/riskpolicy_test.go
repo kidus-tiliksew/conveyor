@@ -10,7 +10,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func intp(v int) *int { return &v }
+func intp(v int) *int    { return &v }
+func boolp(v bool) *bool { return &v }
 
 func row(agent, human int) *SettingsRow {
 	return &SettingsRow{AgentReviews: intp(agent), HumanApprovals: intp(human)}
@@ -28,9 +29,28 @@ func TestSettingsResolve(t *testing.T) {
 	}{
 		{name: "record default table", settings: Settings{Mode: ModeRecord}, want: &Policy{Mode: ModeRecord, Tiers: DefaultTable()}},
 		{name: "enforce default table", settings: Settings{Mode: ModeEnforce}, want: &Policy{Mode: ModeEnforce, Tiers: DefaultTable()}},
-		{name: "off keeps stated table", settings: Settings{Mode: ModeOff, Tiers: full()}, want: &Policy{Mode: ModeOff, Tiers: Table{Requirement{1, 0}, Requirement{2, 1}, Requirement{3, 2}}}},
-		{name: "explicit table", settings: Settings{Mode: ModeEnforce, Tiers: full()}, want: &Policy{Mode: ModeEnforce, Tiers: Table{Requirement{1, 0}, Requirement{2, 1}, Requirement{3, 2}}}},
-		{name: "equal tiers", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{Low: row(1, 1), Medium: row(1, 1), High: row(1, 1)}}, want: &Policy{Mode: ModeEnforce, Tiers: Table{Requirement{1, 1}, Requirement{1, 1}, Requirement{1, 1}}}},
+		{name: "off keeps stated table", settings: Settings{Mode: ModeOff, Tiers: full()}, want: &Policy{Mode: ModeOff, Tiers: Table{Requirement{AgentReviews: 1, HumanApprovals: 0}, Requirement{AgentReviews: 2, HumanApprovals: 1}, Requirement{AgentReviews: 3, HumanApprovals: 2}}}},
+		{name: "explicit table", settings: Settings{Mode: ModeEnforce, Tiers: full()}, want: &Policy{Mode: ModeEnforce, Tiers: Table{Requirement{AgentReviews: 1, HumanApprovals: 0}, Requirement{AgentReviews: 2, HumanApprovals: 1}, Requirement{AgentReviews: 3, HumanApprovals: 2}}}},
+		{name: "equal tiers", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{Low: row(1, 1), Medium: row(1, 1), High: row(1, 1)}}, want: &Policy{Mode: ModeEnforce, Tiers: Table{Requirement{AgentReviews: 1, HumanApprovals: 1}, Requirement{AgentReviews: 1, HumanApprovals: 1}, Requirement{AgentReviews: 1, HumanApprovals: 1}}}},
+		{name: "auto approve plan low only", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
+			Low:    &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(0), AutoApprovePlan: boolp(true)},
+			Medium: &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(1), AutoApprovePlan: boolp(false)},
+			High:   row(2, 2),
+		}}, want: &Policy{Mode: ModeEnforce, Tiers: Table{
+			Requirement{AgentReviews: 1, HumanApprovals: 0, AutoApprovePlan: true},
+			Requirement{AgentReviews: 1, HumanApprovals: 1, AutoApprovePlan: false},
+			Requirement{AgentReviews: 2, HumanApprovals: 2, AutoApprovePlan: false},
+		}}},
+		{name: "auto approve plan non-monotonic medium", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
+			Low:    row(1, 0),
+			Medium: &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(1), AutoApprovePlan: boolp(true)},
+			High:   row(2, 2),
+		}}, err: "risk_policy.tiers.medium.auto_approve_plan must not be true when low is false"},
+		{name: "auto approve plan non-monotonic high", settings: Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
+			Low:    &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(0), AutoApprovePlan: boolp(true)},
+			Medium: row(1, 1),
+			High:   &SettingsRow{AgentReviews: intp(2), HumanApprovals: intp(2), AutoApprovePlan: boolp(true)},
+		}}, err: "risk_policy.tiers.high.auto_approve_plan must not be true when medium is false"},
 		{name: "empty mode", settings: Settings{}, err: "risk_policy.mode"},
 		{name: "unknown mode", settings: Settings{Mode: "strict"}, err: "risk_policy.mode"},
 		{name: "missing row", settings: Settings{Mode: ModeRecord, Tiers: &SettingsTable{Low: row(1, 0), High: row(2, 2)}}, err: "risk_policy.tiers.medium is required"},
@@ -97,14 +117,31 @@ func TestSettingsDecoding(t *testing.T) {
 	if err := yaml.Unmarshal([]byte("mode: record\ntiers:\n  low: {agent_reviews: 1, human_approvals: 0, extra: 1}\n"), &unknown); err == nil {
 		t.Fatal("YAML accepted an unknown row key")
 	}
+
+	var autoApprove Settings
+	if err := yaml.Unmarshal([]byte("mode: enforce\ntiers:\n  low: {agent_reviews: 1, human_approvals: 0, auto_approve_plan: true}\n  medium: {agent_reviews: 1, human_approvals: 1, auto_approve_plan: false}\n  high: {agent_reviews: 2, human_approvals: 2}\n"), &autoApprove); err != nil {
+		t.Fatalf("YAML auto_approve_plan decode err=%v", err)
+	}
+	resolved, err := autoApprove.Resolve()
+	if err != nil {
+		t.Fatalf("YAML auto_approve_plan resolve err=%v", err)
+	}
+	if !resolved.Tiers.Low.AutoApprovePlan || resolved.Tiers.Medium.AutoApprovePlan || resolved.Tiers.High.AutoApprovePlan {
+		t.Fatalf("unexpected resolved auto_approve_plan: %+v", resolved.Tiers)
+	}
 }
 
 func TestSettingsCloneIsIndependent(t *testing.T) {
-	source := &Settings{Mode: ModeEnforce, Tiers: &SettingsTable{Low: row(1, 0), Medium: row(1, 1), High: row(2, 2)}}
+	source := &Settings{Mode: ModeEnforce, Tiers: &SettingsTable{
+		Low:    &SettingsRow{AgentReviews: intp(1), HumanApprovals: intp(0), AutoApprovePlan: boolp(true)},
+		Medium: row(1, 1),
+		High:   row(2, 2),
+	}}
 	clone := source.Clone()
 	*clone.Tiers.High.AgentReviews = 9
+	*clone.Tiers.Low.AutoApprovePlan = false
 	clone.Tiers.Low = nil
-	if *source.Tiers.High.AgentReviews != 2 || source.Tiers.Low == nil {
+	if *source.Tiers.High.AgentReviews != 2 || source.Tiers.Low == nil || !*source.Tiers.Low.AutoApprovePlan {
 		t.Fatalf("clone aliases its source: %+v", source.Tiers)
 	}
 	if (*Settings)(nil).Clone() != nil {
@@ -282,7 +319,11 @@ func TestPathMinimums(t *testing.T) {
 
 // REQ-2, AC-1.1, AC-1.6, AC-2.1; component-risk-review invariant 2.
 func TestCalculateRequirements(t *testing.T) {
-	table := Table{Low: Requirement{1, 0}, Medium: Requirement{2, 1}, High: Requirement{3, 2}}
+	table := Table{
+		Low:    Requirement{AgentReviews: 1, HumanApprovals: 0},
+		Medium: Requirement{AgentReviews: 2, HumanApprovals: 1},
+		High:   Requirement{AgentReviews: 3, HumanApprovals: 2},
+	}
 	enforce := &Policy{Mode: ModeEnforce, Tiers: table}
 	record := &Policy{Mode: ModeRecord, Tiers: table}
 	off := &Policy{Mode: ModeOff, Tiers: table}

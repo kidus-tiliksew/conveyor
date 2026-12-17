@@ -47,12 +47,16 @@ func (s verificationOperationScope) VerificationOperationByKey(ctx context.Conte
 	return verificationRows([]db.VerificationRecord{record})[0], true, nil
 }
 
-func (s verificationOperationScope) UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]store.VerificationRow, error) {
+func (s verificationOperationScope) UnresolvedVerificationOperations(ctx context.Context, subjectKey, stepID, target string) ([]store.ForeignVerificationOperation, error) {
 	records, err := s.q.UnresolvedVerificationOperations(ctx, s.ws, s.task, subjectKey, stepID, target)
 	if err != nil {
 		return nil, err
 	}
-	return verificationRows(records), nil
+	out := make([]store.ForeignVerificationOperation, 0, len(records))
+	for _, r := range records {
+		out = append(out, store.ForeignVerificationOperation{Row: verificationRows([]db.VerificationRecord{r.VerificationRecord})[0], OwnerState: core.TaskState(r.OwnerTaskState)})
+	}
+	return out, nil
 }
 func (s *Store) verificationScopeTx(ctx context.Context, tx pgx.Tx, a store.VerificationAccess, write bool, reconcile ...bool) (core.WorkOrder, error) {
 	ws, ok := store.WorkspaceFromContext(ctx)
@@ -118,6 +122,10 @@ func (s *Store) applyVerification(ctx context.Context, lease taskops.TaskLease, 
 	}
 	var result store.VerificationReceipt
 	err = s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		// A waiter must take a fresh snapshot after the workspace lock is granted.
+		if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+			return err
+		}
 		order, err := s.verificationScopeTx(ctx, tx, c.Access, c.Kind != store.VerificationSeal, c.Kind == store.VerificationReconcileClaimLoss)
 		if err != nil && c.Kind == store.VerificationSeal && order.ID != "" {
 			// component-verification-service: only the exact retained checkpoint claim may replay.

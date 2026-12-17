@@ -2,6 +2,11 @@ package main
 
 import (
 	"fmt"
+	"io"
+	"net/http"
+	"strings"
+
+	"github.com/spf13/cobra"
 
 	"github.com/kidus-tiliksew/conveyor/internal/core"
 	"github.com/kidus-tiliksew/conveyor/internal/riskpolicy"
@@ -97,4 +102,147 @@ func riskSourceLabel(source core.RiskSource) string {
 		return "risk agent"
 	}
 	return string(source)
+}
+
+func taskRiskCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "risk",
+		Short: "Inspect and raise task risk tiers",
+	}
+	var reason string
+	raiseCmd := &cobra.Command{
+		Use:   "raise <task-id> <low|medium|high> --reason <text>",
+		Short: "Raise a task's risk tier",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTaskRiskRaise(newClient(), cmd.OutOrStdout(), args[0], args[1], reason)
+		},
+	}
+	raiseCmd.Flags().StringVarP(&reason, "reason", "r", "", "required operator reason for raising the risk tier")
+	cmd.AddCommand(raiseCmd)
+	return cmd
+}
+
+func runTaskRiskRaise(c *client, w io.Writer, taskID, tier, reason string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return fmt.Errorf("task ID is required")
+	}
+	parsedTier, err := riskpolicy.ParseTier(strings.TrimSpace(tier))
+	if err != nil {
+		return fmt.Errorf("tier must be low, medium, or high")
+	}
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("--reason is required")
+	}
+	risk, err := c.raiseTaskRiskTier(taskID, string(parsedTier), reason)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "raised risk tier of task %s to %s\n", taskID, parsedTier); err != nil {
+		return err
+	}
+	if line := riskSummaryLine(risk); line != "" {
+		_, err = fmt.Fprintln(w, line)
+		return err
+	}
+	return nil
+}
+
+func taskApproveHeadCmd() *cobra.Command {
+	var headSHA string
+	cmd := &cobra.Command{
+		Use:   "approve-head <task-id> --head <sha>",
+		Short: "Record a human approval for a task's reviewed head",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTaskApproveHead(newClient(), cmd.OutOrStdout(), args[0], headSHA)
+		},
+	}
+	cmd.Flags().StringVar(&headSHA, "head", "", "reviewed head commit SHA to approve (required)")
+	return cmd
+}
+
+func runTaskApproveHead(c *client, w io.Writer, taskID, headSHA string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return fmt.Errorf("task ID is required")
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	if headSHA == "" || strings.ContainsAny(headSHA, " \t\r\n") {
+		return fmt.Errorf("--head is required")
+	}
+	result, err := c.approveTaskHead(taskID, headSHA)
+	if err != nil {
+		return err
+	}
+	return printApprovalOutcome(w, "recorded approval on", taskID, headSHA, result)
+}
+
+func taskWaiveAuthorCmd() *cobra.Command {
+	var headSHA, reason string
+	cmd := &cobra.Command{
+		Use:   "waive-author <task-id> --head <sha> --reason <text>",
+		Short: "Waive the trusted author's approval for a task's reviewed head",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runTaskWaiveAuthor(newClient(), cmd.OutOrStdout(), args[0], headSHA, reason)
+		},
+	}
+	cmd.Flags().StringVar(&headSHA, "head", "", "reviewed head commit SHA (required)")
+	cmd.Flags().StringVarP(&reason, "reason", "r", "", "required operator reason for waiving author approval")
+	return cmd
+}
+
+func runTaskWaiveAuthor(c *client, w io.Writer, taskID, headSHA, reason string) error {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" {
+		return fmt.Errorf("task ID is required")
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	if headSHA == "" || strings.ContainsAny(headSHA, " \t\r\n") {
+		return fmt.Errorf("--head is required")
+	}
+	if strings.TrimSpace(reason) == "" {
+		return fmt.Errorf("--reason is required")
+	}
+	result, err := c.waiveTaskAuthorApproval(taskID, headSHA, reason)
+	if err != nil {
+		return err
+	}
+	return printApprovalOutcome(w, "waived author approval on", taskID, headSHA, result)
+}
+
+func printApprovalOutcome(w io.Writer, verb, taskID, headSHA string, result taskApprovalResult) error {
+	if result.StatusCode == http.StatusAccepted {
+		line := fmt.Sprintf("%s task %s for head %s; more approvals are still needed\n", verb, taskID, headSHA)
+		if !result.Recorded {
+			line = fmt.Sprintf("%s task %s for head %s (already recorded); more approvals are still needed\n", verb, taskID, headSHA)
+		}
+		if _, err := fmt.Fprint(w, line); err != nil {
+			return err
+		}
+		if strings.TrimSpace(result.Message) != "" {
+			if _, err := fmt.Fprintln(w, result.Message); err != nil {
+				return err
+			}
+		}
+	} else if result.Risk != nil && result.Risk.ApprovalsSatisfied {
+		if _, err := fmt.Fprintf(w, "%s task %s for head %s; all required approvals are satisfied\n", verb, taskID, headSHA); err != nil {
+			return err
+		}
+	} else if result.Risk != nil {
+		if _, err := fmt.Fprintf(w, "%s task %s for head %s; more approvals are still needed\n", verb, taskID, headSHA); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(w, "%s task %s for head %s\n", verb, taskID, headSHA); err != nil {
+			return err
+		}
+	}
+	if line := riskSummaryLine(result.Risk); line != "" {
+		_, err := fmt.Fprintln(w, line)
+		return err
+	}
+	return nil
 }

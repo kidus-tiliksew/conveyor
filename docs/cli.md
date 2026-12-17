@@ -140,22 +140,22 @@ conveyor init --organization 'Example Org' --operator-email owner@example.com \
 
 ## task
 
-Create and inspect tasks. Titles are always generated from the body.
+Create and inspect tasks. Titles are generated from the body when `--title` is omitted.
 
 | Command | What it does |
 |---|---|
-| `conveyor task new` | Create a task. `--repo` (required), `-m/--message` for the body, `--base` (default `main`), `--depends-on <id>` (repeatable), and `--merge-approval` (`default`, `on`, or `off`). `--plan-state needed\|not-required` sets the plan state; without it the workspace default applies. `--plan-file <path\|->` files an execution plan from a file or standard input, `--plan-base <commit>` names the full commit ID it was read against, and `--approve-plan` approves it as you file it (`operate_gates`). `--plan-base` or `--approve-plan` without `--plan-file`, and `--plan-state` with it, fail before any request. Each flag sends its field only when given. |
+| `conveyor task new` | Create a task. `--repo` (required), `-m/--message` for the body, `--title` (generated when omitted), `--crate <id>`, `--branch <name>`, `--consolidation` (requires `--crate`), `--base` (defaults to the crate branch or repository base), `--depends-on <id>` (repeatable), and `--merge-approval` (`default`, `on`, or `off`). `--plan-state needed\|not-required` sets the plan state; without it the workspace default applies. `--plan-file <path\|->` files an execution plan from a file or standard input, `--plan-base <commit>` names the full commit ID it was read against, and `--approve-plan` approves it as you file it (`operate_gates`). `--plan-base` or `--approve-plan` without `--plan-file`, `--plan-state` with it, and explicit blank `--title` or `--branch` fail before any request. Each flag sends its field only when given. |
 | `conveyor task list` | List one page of tasks, newest first: ID, state, repo, source, title. Without `--limit` the server returns its default page of 100. Optional repeated `--state <state>`, `--limit <1-200>`, and `--offset <n>` (requires `--limit`). When more tasks match, standard error names the shown range and the total. |
 | `conveyor task show <id>` | Show a task and its jobs as JSON on stdout, including `plan_state`. Stderr names the plan state, and supersession links and successor operator reason/note also appear there. |
-| `conveyor task plan-state <id> needed\|not-required` | Set whether a task requires a plan (`POST /v1/tasks/{id}/policy` with `plan_state`, `operate_gates`). `--reason` is required and checked before any request; each run sends a fresh request ID. The server opens or cancels the task's plan work order to match and refuses the change while an implementation order is claimed. Prints the request ID; a refusal prints the server's message and exits non-zero. |
+| `conveyor task plan-state <id> needed\|not-required` | Set whether a task requires a plan (`POST /v1/tasks/{id}/policy` with `plan_state`, `operate_gates`). `--reason` is optional; each run sends a fresh request ID. The server opens or cancels the task's plan work order to match and refuses the change while an implementation order is claimed. Prints the request ID; a refusal prints the server's message and exits non-zero. |
 | `conveyor task set-later-round-review <id> --full\|--delta` | Set what the task's later review rounds compare (`POST /v1/tasks/{id}/policy` with `later_round_review`, `operate_gates`). `--full` reviews the whole change in a round after a bounce. `--delta` reviews only the changes since the last complete round. `--reason` is required, and the command checks it and the flags before any request. Each run sends a fresh request ID. The new value applies only to the next implementation submission. It opens no review round and changes no verdict or recorded comparison. The server accepts the change while an order is claimed and refuses it only for a merged or closed task. Prints the request ID. A refusal prints the server's message and exits non-zero. |
-| `conveyor task attach-plan <id>` | Attach an execution plan for approval (`POST /v1/tasks/{id}/plan`, `operate_gates`). `--plan-file <path\|->` and `--reason` are required, and `--plan-base <commit>` names the full commit ID the plan was read against. The plan becomes the next plan version, the plan state becomes plan awaiting approval, and approval comes only through the plan approval gate. Prints the plan version and request ID; a refusal prints the server's message and exits non-zero. |
+| `conveyor task attach-plan <id>` | Attach an execution plan for approval (`POST /v1/tasks/{id}/plan`, `operate_gates`). `--plan-file <path\|->` is required, `--reason` is optional, and `--plan-base <commit>` names the full commit ID the plan was read against. The plan becomes the next plan version, the plan state becomes plan awaiting approval, and approval comes only through the plan approval gate. Prints the plan version and request ID; a refusal prints the server's message and exits non-zero. |
 | `conveyor task status <id>` | Print the server's next-action statement for the task (`GET /v1/tasks/{id}/next-action`). `--json` prints the server body verbatim. See [task status](#task-status). |
 | `conveyor task wait <id>` | Block until the task's state, pending gate, or next claimable order changes, the task is merged, closed, or parked, or the timeout elapses. `--timeout` (default `5m`, must be positive), `--json`, and `--until operator\|terminal\|stage=<stage>`. See [task wait](#task-wait). |
 | `conveyor task restart <id>` | Start a non-terminal task over. Required `--reason <text>`; optional `--note <text>` or `--note-file <path>`, `--request-id <id>`, and `--yes`. Preview affected orders and the open pull request, then require terminal confirmation. |
 | `conveyor task close <id>` | Cancel a non-terminal task (`POST /v1/tasks/{id}/close`). `--reason` is optional and holds at most 255 characters. With no reason, the server records the reason code `cancelled`. |
-| `conveyor task link <task> <dependency>` | Make an existing open task depend on another open task. `--reason` and `--request-id` are required; cycles are rejected. |
-| `conveyor task unlink <task> <dependency>` | Remove one blocking dependency edge. `--reason` and `--request-id` required. |
+| `conveyor task link <task> <dependency>` | Make an existing open task depend on another open task. `--reason` and `--request-id` are optional (a request ID is generated and printed to stderr when omitted); cycles are rejected. |
+| `conveyor task unlink <task> <dependency>` | Remove one blocking dependency edge. `--reason` and `--request-id` are optional (a request ID is generated and printed to stderr when omitted). |
 | `conveyor task context confirm\|dismiss <task> <kind> <target>` | Decide one historical pending task-context proposal only. New triage and planning attachments do not create these proposals. Body-less `POST /v1/tasks/{id}/context/proposals/{kind}/{target}/confirm` or `/dismiss` (`operate_gates`). `<kind>` is `requirement` or `system_design`. Prints the decided proposal's kind, target, and state. A refusal prints the server's status, error code, and message and exits non-zero. |
 | `conveyor task approve <id>` | Approve at a human gate. `--reason` defaults to `approved`; `-m` adds a comment. |
 | `conveyor task merge <id>` | Merge an approved task's pull request: the separate merge act at the merge gate (`POST /v1/tasks/{id}/merge`). `approve` never merges. Prints the task ID and `merged` only when the server reports `merged`; a refusal prints the server's message and exits non-zero. |
@@ -164,6 +164,10 @@ Create and inspect tasks. Titles are always generated from the body.
 | `conveyor task redirect <id>` | Redirect at a human gate. `--reason` and `--message` required. |
 | `conveyor task recover <id>` | Recover a stalled, parked, or interrupted task (`POST /v1/tasks/{id}/recover`). Optional `--direction <text>`, `--request-id <id>`, `--disposition <applied\|not_applied\|unknown>`, `--run <run-id>=<disposition>`, `--reason <text>`, and `--json`. |
 | `conveyor task redispatch <id>` | Put a parked or queued task back in the queue (`POST /v1/tasks/{id}/redispatch`). Optional `--json`. |
+| `conveyor task plan-revision approve\|decline\|reject <id>` | Decide a pending `plan_revision` gate (`POST /v1/tasks/{id}/review`). `approve` accepts optional `-m/--comment`; `decline` requires `-m/--direction`; `reject` closes the task at the gate. Refused before any write when the task is not at a `plan_revision` gate. |
+| `conveyor task risk raise <id> <low\|medium\|high> --reason <text>` | Raise a task's risk tier (`POST /v1/tasks/{id}/risk-tier`, `operate_gates`). `--reason` is required. |
+| `conveyor task approve-head <id> --head <sha>` | Record a human approval for a task's reviewed head (`POST /v1/tasks/{id}/approvals`). Prints whether more approvals are still needed (HTTP 202) or whether `risk.approvals_satisfied` is met. |
+| `conveyor task waive-author <id> --head <sha> --reason <text>` | Waive the trusted author's approval for a task's reviewed head (`POST /v1/tasks/{id}/approvals/waive-author`, `operate_gates`). `--reason` is required. |
 
 `task restart` prints a request ID before reading the preview. Reuse it with
 `--request-id` and the same reason and note if the request fails or its response
@@ -207,8 +211,9 @@ derives one. `--json` writes the server body verbatim.
 |---|---|
 | `approve` on `/v1/tasks/{id}/review` | `conveyor task approve <task-id>` |
 | `redirect` on `/v1/tasks/{id}/review` | `conveyor task redirect <task-id> --reason changes-requested -m <direction>` |
-| `approve_revision` on `/v1/tasks/{id}/review` | `conveyor task redirect <task-id> --reason plan-revision-approved -m <comment>` |
-| `decline` on `/v1/tasks/{id}/review` | `conveyor task redirect <task-id> --reason plan-revision-declined -m <direction>` |
+| `approve_revision` on `/v1/tasks/{id}/review` | `conveyor task plan-revision approve <task-id>` |
+| `decline` on `/v1/tasks/{id}/review` | `conveyor task plan-revision decline <task-id> -m <direction>` |
+| `reject` on `/v1/tasks/{id}/review` (at a `plan_revision` gate) | `conveyor task plan-revision reject <task-id>` |
 | `merge` | `conveyor task merge <task-id>` |
 | `request_changes` | `conveyor task request-changes <task-id>` |
 | `start_over` | `conveyor task restart <task-id>` |
@@ -420,7 +425,7 @@ given and sends it as body `request_id` and as `X-Request-Id` and
 capability; a refusal prints the server's status and message unchanged and
 exits `1`.
 
-`order retire` sends nothing and exits `1` when `--reason` is blank, when the
+`order retire` sends nothing and exits `1` when the
 order is missing from the list (`work order <id> not found`), when it is
 `claimed` (stop a live attempt with operator preemption instead), when it is
 in any state other than `queued` or `stale`, or when it is a review seat
@@ -595,12 +600,13 @@ outcome.
 ## lineage
 
 ```sh
-conveyor lineage rebuild --workspace <id> --reason '<why>' --request-id <key>
+conveyor lineage rebuild --workspace <id> [--reason '<why>'] [--request-id <key>]
 ```
 
 Replay every workspace event and repair the lineage projection in one
-transaction. Rows that cannot be regenerated from events are preserved and
-reported, never deleted.
+transaction. `--reason` and `--request-id` are optional; a request ID is
+generated and printed to stderr when omitted. Rows that cannot be regenerated
+from events are preserved and reported, never deleted.
 
 ## user
 

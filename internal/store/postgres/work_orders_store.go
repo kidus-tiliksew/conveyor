@@ -127,6 +127,61 @@ func (s *Store) ApproveSpecVersion(ctx context.Context, taskID string, version i
 	})
 }
 
+func (s *Store) AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID string, version int, payload map[string]any) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AutoApproveSpecVersionIfUnapproved")
+	var committed bool
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockWorkOrderTaskTx(ctx, tx, workspace(ctx), taskID); err != nil {
+			return err
+		}
+		taskRow, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		task := taskFromDB(taskRow)
+		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval {
+			return nil
+		}
+		specRow, err := q.GetLatestSpecVersion(ctx, db.GetLatestSpecVersionParams{TaskID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if int(specRow.Version) != version || specRow.Approved {
+			return nil
+		}
+		if err := planApprovalRiskRefusalTx(ctx, tx, q, taskID, version); err != nil {
+			return err
+		}
+		ratings, err := listRiskRatings(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		if !store.PlanAutoApproveAllowed(task, version, ratings) {
+			return nil
+		}
+		if _, err := q.ApproveLatestSpecVersion(ctx, db.ApproveLatestSpecVersionParams{
+			TaskID: taskID, Version: int32(version), WorkspaceID: workspace(ctx),
+		}); err != nil {
+			return err
+		}
+		if err := insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+			return err
+		}
+		if err := insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "plan.auto_approved", Payload: core.JSONPayload(payload)}); err != nil {
+			return err
+		}
+		if err := finishSpecApprovalTx(ctx, tx, q, taskID); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
+}
+
 // approveSpecVersionTx approves the latest plan version in a transaction that
 // holds the task's operation lock.
 func approveSpecVersionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID string, version int) error {
@@ -2563,7 +2618,8 @@ ORDER BY s.version DESC LIMIT 1`, workspace(ctx), id, version).Scan(&spec.Conten
 				TaskID: decision.TaskID, JobID: decision.JobID, ActorID: actorID, ActorRole: core.ActorAgent,
 				ReasonCode: aggregate.ReasonCode, Feedback: aggregate.Feedback, Source: "mcp-review-panel",
 				Count: int(count), Window: int(window), MaxBounces: decision.MaxBounces, ReviewRound: decision.ReviewRound,
-				Reviews: aggregate.Reviews, Requeue: core.TaskStageAdvance, EnforceLimit: true,
+				Reviews: aggregate.Reviews, ReviewPolicy: store.FrozenReviewPolicySummaryFor(taskFromDB(before).SetupContract),
+				Requeue: core.TaskStageAdvance, EnforceLimit: true,
 			})
 			if core.TaskState(before.State) == core.TaskAwaiting && plan.Command == core.TaskStageBounceLimit {
 				return nil
@@ -2690,6 +2746,7 @@ type completedReviewRecord struct {
 	RequiredEffort          string                        `json:"required_effort"`
 	ModelEnforcement        string                        `json:"model_enforcement"`
 	ReviewedCommitSHA       string                        `json:"reviewed_commit_sha"`
+	AuthorityDrift          bool                          `json:"authority_drift,omitempty"`
 }
 
 type reviewRoundResultRecord struct {
@@ -2700,6 +2757,7 @@ type reviewRoundResultRecord struct {
 	Feedback        string                  `json:"feedback,omitempty"`
 	Reviews         []completedReviewRecord `json:"reviews"`
 	ApprovedHeadSHA string                  `json:"approved_head_sha,omitempty"`
+	AuthorityDrift  bool                    `json:"authority_drift,omitempty"`
 	Settlement      string                  `json:"settlement,omitempty"`
 	CancelledSeats  []int                   `json:"cancelled_seats,omitempty"`
 }
@@ -2768,7 +2826,7 @@ func aggregateReviewRoundResult(round int, reviews []completedReviewRecord) revi
 	sort.Slice(reviews, func(i, j int) bool { return reviews[i].ReviewSeat < reviews[j].ReviewSeat })
 	if round == 0 && len(reviews) == 1 {
 		review := reviews[0]
-		result := reviewRoundResultRecord{ReviewRound: round, Verdict: review.Verdict, ReasonCode: review.ReasonCode, Summary: review.Summary, Feedback: review.Feedback, Reviews: reviews}
+		result := reviewRoundResultRecord{ReviewRound: round, Verdict: review.Verdict, ReasonCode: review.ReasonCode, Summary: review.Summary, Feedback: review.Feedback, Reviews: reviews, AuthorityDrift: review.AuthorityDrift}
 		if review.Verdict == "approve" {
 			result.ApprovedHeadSHA = review.ReviewedCommitSHA
 		}
@@ -2779,6 +2837,9 @@ func aggregateReviewRoundResult(round int, reviews []completedReviewRecord) revi
 	for _, review := range reviews {
 		if review.Verdict == "changes_requested" {
 			result.Verdict, result.ReasonCode, result.Summary = "changes_requested", "panel_changes_requested", "The review panel requested changes."
+			if review.AuthorityDrift {
+				result.AuthorityDrift = true
+			}
 		}
 		if strings.TrimSpace(review.Feedback) != "" {
 			feedback = append(feedback, fmt.Sprintf("Seat %d (%s, %s): %s", review.ReviewSeat, review.RequiredModel, review.ModelEnforcement, strings.TrimSpace(review.Feedback)))
@@ -2816,6 +2877,9 @@ func reviewDecisionPayload(decision core.ReviewDecision) []byte {
 		"required_effort":      decision.RequiredEffort,
 		"model_enforcement":    decision.ModelEnforcement,
 		"publication_eligible": decision.PublicationEligible,
+	}
+	if decision.AuthorityDrift {
+		payload["authority_drift"] = true
 	}
 	if decision.DocumentationAssessment != nil {
 		payload["documentation_assessment"] = decision.DocumentationAssessment

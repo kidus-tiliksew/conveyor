@@ -222,6 +222,9 @@ type ImplementationSubmission struct {
 	// order and job completion (component-submission-merge invariant 68;
 	// req-risk-based-review AC-5.8, AC-5.9, AC-5.11).
 	HeadRisk *HeadRiskOrderRequest
+	// DisputeEscalation atomically parks the task in awaiting_human at the
+	// finding_dispute gate instead of advancing to review.
+	DisputeEscalation *DisputeEscalation
 }
 
 // SubmissionReviewSeats is a submission's admitted review seat declaration
@@ -498,6 +501,15 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 			return core.Job{}, err
 		}
 	}
+	if request.DisputeEscalation != nil {
+		task, ok := m.tasks[order.TaskID]
+		if !ok {
+			return core.Job{}, fmt.Errorf("task %s: %w", order.TaskID, ErrNotFound)
+		}
+		if _, err := core.TransitionTask(task.State, core.TaskGateFindingDispute); err != nil {
+			return core.Job{}, err
+		}
+	}
 	if err := m.updateWorkOrderSubmissionLocked(ctx, lease, order, request.ReviewSeats, request.Governance, core.WorkOrderCmdSubmitForReview); err != nil {
 		return core.Job{}, err
 	}
@@ -527,6 +539,38 @@ func (m *memory) SubmitImplementationCommand(ctx context.Context, lease taskops.
 		if _, err := m.applyHeadRiskOrderLocked(ctx, m.tasks[order.TaskID], *request.HeadRisk); err != nil {
 			return core.Job{}, err
 		}
+	}
+	if request.DisputeEscalation != nil {
+		task := m.tasks[order.TaskID]
+		fromState := task.State
+		fromStage := task.NextStage
+		nextState, err := core.TransitionTask(fromState, core.TaskGateFindingDispute)
+		if err != nil {
+			return core.Job{}, err
+		}
+		task.State = nextState
+		task.GateKind = core.GateKindFor(nextState, core.TaskGateFindingDispute)
+		task.NextStage = ""
+		task.RecoveryStage = core.StageImplement
+		m.tasks[task.ID] = task
+		m.appendEventLocked(ctx, core.Event{
+			TaskID:  task.ID,
+			JobID:   order.JobID,
+			Kind:    FindingDisputeEscalatedEventKind,
+			Payload: core.JSONPayload(map[string]any{"work_order_id": order.ID, "head_sha": request.DisputeEscalation.HeadSHA, "rationale": request.DisputeEscalation.Rationale, "review_round": request.DisputeEscalation.ReviewRound}),
+		})
+		m.appendEventLocked(ctx, core.Event{
+			TaskID:  task.ID,
+			JobID:   order.JobID,
+			Kind:    "task.state_changed",
+			Payload: core.JSONPayload(map[string]any{"from": fromState, "to": nextState, "command": core.TaskGateFindingDispute, "recovery_stage": core.StageImplement}),
+		})
+		m.appendEventLocked(ctx, core.Event{
+			TaskID:  task.ID,
+			JobID:   order.JobID,
+			Kind:    "pipeline.transition_decided",
+			Payload: core.JSONPayload(map[string]any{"from_stage": fromStage, "next_stage": "", "recovery_stage": core.StageImplement, "state": nextState}),
+		})
 	}
 	return job, nil
 }

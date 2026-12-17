@@ -27,13 +27,14 @@ import (
 
 // Event kinds on a job stream.
 const (
-	KindEnqueued  = jobindex.KindEnqueued
-	KindClaimed   = jobindex.KindClaimed
-	KindCompleted = jobindex.KindCompleted
-	KindFailed    = jobindex.KindFailed
-	KindSnoozed   = jobindex.KindSnoozed
-	KindRescued   = jobindex.KindRescued
-	KindDiscarded = jobindex.KindDiscarded
+	KindEnqueued       = jobindex.KindEnqueued
+	KindClaimed        = jobindex.KindClaimed
+	KindCompleted      = jobindex.KindCompleted
+	KindFailed         = jobindex.KindFailed
+	KindSnoozed        = jobindex.KindSnoozed
+	KindRescued        = jobindex.KindRescued
+	KindDiscarded      = jobindex.KindDiscarded
+	KindRerunRequested = jobindex.KindRerunRequested
 )
 
 // StreamType is the stream type every job lives under.
@@ -151,6 +152,58 @@ func EnqueueAt(ctx context.Context, log eventlog.Store, workspace, kind, key str
 		return false, err
 	}
 	return true, nil
+}
+
+// EnqueueOrRerun appends a new job if no unfinished job exists on the stream,
+// or appends KindRerunRequested if an attempt is currently running so a normal
+// completion re-queues immediately. On any stream-head version conflict, it
+// reloads the stream and retries against the current state.
+func EnqueueOrRerun(ctx context.Context, log eventlog.Store, workspace, kind, key string, args any, maxAttempts int, now time.Time) (bool, error) {
+	if maxAttempts <= 0 {
+		return false, errors.New("logqueue: max attempts must be positive")
+	}
+	encoded, err := json.Marshal(args)
+	if err != nil {
+		return false, fmt.Errorf("logqueue: encode %s args: %w", kind, err)
+	}
+	payload, err := json.Marshal(enqueuedPayload{Kind: kind, Key: key, Args: encoded, MaxAttempts: maxAttempts})
+	if err != nil {
+		return false, err
+	}
+	stream := StreamFor(kind, key)
+	state, head, _, err := enqueueHead(ctx, log, workspace, stream)
+	if err != nil {
+		return false, err
+	}
+	enqueueEvents := []eventlog.NewEvent{{
+		Kind: KindEnqueued, ActorID: core.SystemActor("queue").ID, ActorRole: string(core.ActorSystem), Payload: payload, At: now,
+	}}
+	rerunEvents := []eventlog.NewEvent{{
+		Kind: KindRerunRequested, ActorID: core.SystemActor("queue").ID, ActorRole: string(core.ActorSystem), Payload: json.RawMessage(`{}`), At: now,
+	}}
+	for range 8 {
+		switch {
+		case jobindex.Unfinished(state):
+			_, err = log.Append(ctx, workspace, stream, head, rerunEvents)
+			if err == nil {
+				return false, nil
+			}
+		default:
+			_, err = log.Append(ctx, workspace, stream, head, enqueueEvents)
+			if err == nil {
+				return true, nil
+			}
+		}
+		if !eventlog.IsVersionConflict(err) {
+			return false, err
+		}
+		job, loadErr := Load(ctx, log, workspace, stream)
+		if loadErr != nil {
+			return false, loadErr
+		}
+		state, head = job.State, job.Head
+	}
+	return false, err
 }
 
 // firstRunAt is the scheduled_at an enqueue records: zero for an immediate

@@ -74,8 +74,9 @@ func MaxTier(a, b Tier) Tier {
 // Requirement is one tier's row: the agent reviews and human approvals it
 // requires (req-risk-based-review REQ-1).
 type Requirement struct {
-	AgentReviews   int `json:"agent_reviews" yaml:"agent_reviews"`
-	HumanApprovals int `json:"human_approvals" yaml:"human_approvals"`
+	AgentReviews    int  `json:"agent_reviews" yaml:"agent_reviews"`
+	HumanApprovals  int  `json:"human_approvals" yaml:"human_approvals"`
+	AutoApprovePlan bool `json:"auto_approve_plan,omitempty" yaml:"auto_approve_plan,omitempty"`
 }
 
 // Table holds one requirement row per tier.
@@ -131,6 +132,9 @@ func (t Table) Validate() error {
 		if row.HumanApprovals < lower.HumanApprovals {
 			return fmt.Errorf("risk_policy.tiers.%s.human_approvals must not be lower than %s", name, Tiers[i-1])
 		}
+		if row.AutoApprovePlan && !lower.AutoApprovePlan {
+			return fmt.Errorf("risk_policy.tiers.%s.auto_approve_plan must not be true when %s is false", name, Tiers[i-1])
+		}
 	}
 	return nil
 }
@@ -183,8 +187,9 @@ type SettingsTable struct {
 
 // SettingsRow is one explicit tier row as written.
 type SettingsRow struct {
-	AgentReviews   *int `json:"agent_reviews" yaml:"agent_reviews"`
-	HumanApprovals *int `json:"human_approvals" yaml:"human_approvals"`
+	AgentReviews    *int  `json:"agent_reviews" yaml:"agent_reviews"`
+	HumanApprovals  *int  `json:"human_approvals" yaml:"human_approvals"`
+	AutoApprovePlan *bool `json:"auto_approve_plan,omitempty" yaml:"auto_approve_plan,omitempty"`
 }
 
 // Resolve validates the settings and returns the policy they state. Mode off
@@ -213,7 +218,12 @@ func (s Settings) Resolve() (Policy, error) {
 		if entry.row.HumanApprovals == nil {
 			return Policy{}, fmt.Errorf("risk_policy.tiers.%s.human_approvals is required", entry.tier)
 		}
-		*entry.out = Requirement{AgentReviews: *entry.row.AgentReviews, HumanApprovals: *entry.row.HumanApprovals}
+		autoApprove := entry.row.AutoApprovePlan != nil && *entry.row.AutoApprovePlan
+		*entry.out = Requirement{
+			AgentReviews:    *entry.row.AgentReviews,
+			HumanApprovals:  *entry.row.HumanApprovals,
+			AutoApprovePlan: autoApprove,
+		}
 	}
 	if err := table.Validate(); err != nil {
 		return Policy{}, err
@@ -226,7 +236,12 @@ func (s Settings) Resolve() (Policy, error) {
 func SettingsFor(p Policy) *Settings {
 	row := func(r Requirement) *SettingsRow {
 		agent, human := r.AgentReviews, r.HumanApprovals
-		return &SettingsRow{AgentReviews: &agent, HumanApprovals: &human}
+		sr := &SettingsRow{AgentReviews: &agent, HumanApprovals: &human}
+		if r.AutoApprovePlan {
+			auto := true
+			sr.AutoApprovePlan = &auto
+		}
+		return sr
 	}
 	return &Settings{Mode: p.Mode, Tiers: &SettingsTable{Low: row(p.Tiers.Low), Medium: row(p.Tiers.Medium), High: row(p.Tiers.High)}}
 }
@@ -247,11 +262,22 @@ func (s *Settings) Clone() *Settings {
 		next := *v
 		return &next
 	}
+	cloneBool := func(v *bool) *bool {
+		if v == nil {
+			return nil
+		}
+		next := *v
+		return &next
+	}
 	cloneRow := func(r *SettingsRow) *SettingsRow {
 		if r == nil {
 			return nil
 		}
-		return &SettingsRow{AgentReviews: cloneInt(r.AgentReviews), HumanApprovals: cloneInt(r.HumanApprovals)}
+		return &SettingsRow{
+			AgentReviews:    cloneInt(r.AgentReviews),
+			HumanApprovals:  cloneInt(r.HumanApprovals),
+			AutoApprovePlan: cloneBool(r.AutoApprovePlan),
+		}
 	}
 	clone.Tiers = &SettingsTable{Low: cloneRow(s.Tiers.Low), Medium: cloneRow(s.Tiers.Medium), High: cloneRow(s.Tiers.High)}
 	return &clone

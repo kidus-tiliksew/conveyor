@@ -921,7 +921,8 @@ func (s *Store) RequestChangesCommand(ctx context.Context, lease taskops.TaskLea
 		plan := store.PlanChangesRequested(store.ChangesRequestedInput{
 			TaskID: request.TaskID, JobID: request.JobID, ActorID: actor.ID, ActorRole: actor.Role,
 			ReasonCode: store.UserRequestChangesReason, Feedback: request.Feedback, Source: store.UserRequestChangesSource,
-			Count: int(count) + 1, Window: int(window) + 1, MaxBounces: request.MaxBounces, Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
+			Count: int(count) + 1, Window: int(window) + 1, MaxBounces: request.MaxBounces, ReviewPolicy: store.FrozenReviewPolicySummaryFor(before.SetupContract),
+			Requeue: core.TaskInterventionRedirect, EnforceLimit: true,
 		})
 		state, err := core.TransitionTask(before.State, plan.Command)
 		if err != nil {
@@ -1174,6 +1175,49 @@ func (s *Store) GetLatestJob(ctx context.Context, taskID string) (core.Job, bool
 	return jobFromDB(row), true, nil
 }
 
+func (s *Store) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MaterializeApprovedSpecVersionAtGate")
+	var children []core.Task
+	var materialized bool
+	titleSecrets := store.ReadTaskTitleSecrets(ctx, s)
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockDependencyEdgesTx(ctx, tx, workspace(ctx)); err != nil {
+			return err
+		}
+		if err := lockTaskOperationTx(ctx, tx, workspace(ctx), taskID); err != nil {
+			return err
+		}
+		parentRow, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		parent := taskFromDB(parentRow)
+		var latestVersion int
+		var latestApproved bool
+		specErr := tx.QueryRow(ctx, `SELECT version, approved FROM task_specs WHERE task_id=$1 ORDER BY version DESC LIMIT 1`, taskID).Scan(&latestVersion, &latestApproved)
+		if errors.Is(specErr, pgx.ErrNoRows) || (specErr == nil && (parent.State != core.TaskAwaiting || parent.GateKind != core.GateKindPlanApproval || latestVersion != version || !latestApproved)) {
+			return nil
+		}
+		if specErr != nil {
+			return specErr
+		}
+		children, _, err = s.approveAndMaterializeTx(ctx, tx, q, taskID, version, titleSecrets)
+		if err != nil {
+			return err
+		}
+		materialized = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !materialized {
+		return nil, false, nil
+	}
+	hydrated, err := store.HydrateMaterializedChildren(children, func(id string) (core.Task, error) { return s.GetTask(ctx, id) })
+	return hydrated, true, err
+}
+
 func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApproveSpecVersionAndMaterialize")
 	var children []core.Task
@@ -1217,10 +1261,11 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx pgx.Tx, q *db.Qu
 		return nil, nil, err
 	}
 	var decompositionJSON []byte
-	if err = tx.QueryRow(ctx, `SELECT decomposition FROM task_specs
+	var wasApproved bool
+	if err = tx.QueryRow(ctx, `SELECT decomposition, approved FROM task_specs
 		WHERE task_id=$1 AND version=$2
 		  AND version=(SELECT MAX(version) FROM task_specs WHERE task_id=$1)
-		FOR UPDATE`, taskID, version).Scan(&decompositionJSON); err != nil {
+		FOR UPDATE`, taskID, version).Scan(&decompositionJSON, &wasApproved); err != nil {
 		return nil, nil, fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
 	}
 	var decomposition []core.BlueprintDecompositionItem
@@ -1355,11 +1400,13 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx pgx.Tx, q *db.Qu
 			}
 		}
 	}
-	if _, err = q.ApproveLatestSpecVersion(ctx, db.ApproveLatestSpecVersionParams{TaskID: taskID, Version: int32(version), WorkspaceID: workspace(ctx)}); err != nil {
-		return nil, nil, err
-	}
-	if err = insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
-		return nil, nil, err
+	if !wasApproved {
+		if _, err = q.ApproveLatestSpecVersion(ctx, db.ApproveLatestSpecVersionParams{TaskID: taskID, Version: int32(version), WorkspaceID: workspace(ctx)}); err != nil {
+			return nil, nil, err
+		}
+		if err = insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, item := range decomposition {
 		child := childrenBySub[item.ID]
@@ -1475,7 +1522,7 @@ func (s *Store) AddTaskDependency(ctx context.Context, request store.DependencyA
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return store.DependencyAdditionResult{}, store.ErrTaskDependencyInvalid
 	}
 	if request.TaskID == request.DependsOnTaskID {
@@ -1619,7 +1666,7 @@ func (s *Store) RemoveTaskDependency(ctx context.Context, request store.Dependen
 	request.DependsOnTaskID = strings.TrimSpace(request.DependsOnTaskID)
 	request.Reason = strings.TrimSpace(request.Reason)
 	request.RequestID = strings.TrimSpace(request.RequestID)
-	if request.TaskID == "" || request.DependsOnTaskID == "" || request.Reason == "" || request.RequestID == "" {
+	if request.TaskID == "" || request.DependsOnTaskID == "" || request.RequestID == "" {
 		return store.DependencyRemovalResult{}, store.ErrTaskDependencyInvalid
 	}
 	actor := store.ActorFromContext(ctx)

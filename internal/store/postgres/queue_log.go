@@ -11,6 +11,8 @@ import (
 	"github.com/kidus-tiliksew/conveyor/internal/eventlog"
 	"github.com/kidus-tiliksew/conveyor/internal/queue"
 	"github.com/kidus-tiliksew/conveyor/internal/queue/logqueue"
+	"github.com/kidus-tiliksew/conveyor/internal/store"
+	"github.com/kidus-tiliksew/conveyor/internal/store/postgres/db"
 )
 
 type exhaustedDispatch struct {
@@ -38,7 +40,7 @@ func newLogDispatchQueue(boundary boundaryDB, log eventlog.Store) *logDispatchQu
 const publicationMaxAttempts = 5
 
 func (q *logDispatchQueue) enqueueDispatchTx(ctx context.Context, tx pgx.Tx, workspace, taskID string) (bool, error) {
-	inserted, err := logqueue.Enqueue(logTx(ctx, tx), q.log, workspace,
+	inserted, err := logqueue.EnqueueOrRerun(logTx(ctx, tx), q.log, workspace,
 		queue.DispatchTaskArgs{}.Kind(), taskID,
 		queue.DispatchTaskArgs{WorkspaceID: workspace, TaskID: taskID},
 		queue.DispatchTaskMaxAttempts, q.now().UTC())
@@ -114,17 +116,56 @@ func (q *logDispatchQueue) queuedTasksWithoutActiveDispatch(ctx context.Context,
 SELECT t.id, t.next_stage
 FROM tasks t
 WHERE t.workspace_id = $1
-  AND t.state = 'queued'
-  AND NOT (
-      t.parent_task_id IS NULL
-      AND t.next_stage = 'implement'
-      AND EXISTS (
-          SELECT 1 FROM tasks child
-          WHERE child.workspace_id=t.workspace_id
-            AND child.parent_task_id=t.id
+  AND (
+      (
+          t.state = 'queued'
+          AND NOT (
+              t.parent_task_id IS NULL
+              AND t.next_stage = 'implement'
+              AND EXISTS (
+                  SELECT 1 FROM tasks child
+                  WHERE child.workspace_id=t.workspace_id
+                    AND child.parent_task_id=t.id
+              )
+          )
+          AND NOT (`+blockingOrderSQL("t")+`)
+      )
+      OR (
+          t.state = 'awaiting_human'
+          AND t.gate_kind = 'plan_approval'
+          AND (
+              EXISTS (
+                  SELECT 1 FROM task_specs s
+                  WHERE s.workspace_id = t.workspace_id
+                    AND s.task_id = t.id
+                    AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id = t.workspace_id AND s2.task_id = t.id)
+                    AND s.approved
+              )
+              OR (
+                  EXISTS (
+                      SELECT 1 FROM work_orders wo
+                      JOIN risk_orders ro ON ro.workspace_id = wo.workspace_id AND ro.work_order_id = wo.id
+                      JOIN task_specs s ON s.workspace_id = t.workspace_id AND s.task_id = t.id AND s.version = ro.plan_version
+                      WHERE wo.workspace_id = t.workspace_id
+                        AND wo.task_id = t.id
+                        AND wo.stage = 'risk'
+                        AND wo.state = 'completed'
+                        AND ro.plan_version > 0
+                        AND s.version = (SELECT MAX(s2.version) FROM task_specs s2 WHERE s2.workspace_id = t.workspace_id AND s2.task_id = t.id)
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM work_orders wo_open
+                      JOIN risk_orders ro_open ON ro_open.workspace_id = wo_open.workspace_id AND ro_open.work_order_id = wo_open.id
+                      WHERE wo_open.workspace_id = t.workspace_id
+                        AND wo_open.task_id = t.id
+                        AND wo_open.stage = 'risk'
+                        AND wo_open.state IN ('queued', 'claimed', 'stale', 'timed_out')
+                        AND ro_open.plan_version > 0
+                  )
+              )
+          )
       )
   )
-  AND NOT (`+blockingOrderSQL("t")+`)
 ORDER BY t.created_at, t.id`, workspace)
 	if err != nil {
 		return nil, err
@@ -162,6 +203,32 @@ ORDER BY t.created_at, t.id`, workspace)
 			}
 			if skip {
 				continue
+			}
+		}
+		if c.nextStage == "" {
+			queries := db.New(tx)
+			taskRow, taskErr := queries.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace})
+			if taskErr != nil {
+				return nil, taskErr
+			}
+			task := taskFromDB(taskRow)
+			if task.State == core.TaskAwaiting && task.GateKind == core.GateKindPlanApproval {
+				if !task.SetupContract.Risk.Enforcing() {
+					continue
+				}
+				specRow, specErr := queries.GetLatestSpecVersion(ctx, db.GetLatestSpecVersionParams{TaskID: taskID, WorkspaceID: workspace})
+				if specErr != nil {
+					return nil, specErr
+				}
+				if !specRow.Approved {
+					ratings, ratingErr := listRiskRatings(ctx, tx, taskID)
+					if ratingErr != nil {
+						return nil, ratingErr
+					}
+					if !store.PlanAutoApproveAllowed(task, int(specRow.Version), ratings) {
+						continue
+					}
+				}
 			}
 		}
 		unfinished, err := logqueue.StreamUnfinished(logCtx, q.log, workspace, logqueue.StreamFor(kind, taskID))

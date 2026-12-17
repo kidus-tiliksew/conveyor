@@ -78,7 +78,7 @@ var (
 	// exist. ErrAssigneeNotMember and ErrAssigneeLacksCapability refuse an
 	// assignee the workspace cannot assign (component-task-lifecycle invariants
 	// 26, 29; DEC-105(2)).
-	ErrTaskDependencyInvalid   = errors.New("task_id, depends_on_task_id, reason, and request_id are required")
+	ErrTaskDependencyInvalid   = errors.New("task_id, depends_on_task_id, and request_id are required")
 	ErrDependencyEdgeNotFound  = errors.New("dependency edge not found")
 	ErrAssigneeNotMember       = errors.New("assignee_not_member")
 	ErrAssigneeLacksCapability = errors.New("assignee_lacks_capability")
@@ -289,6 +289,11 @@ type TaskStore interface {
 	GetLatestSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error)
 	GetApprovedSpecVersion(ctx context.Context, taskID string) (core.SpecVersion, bool, error)
 	ApproveSpecVersion(ctx context.Context, taskID string, version int) error
+	// AutoApproveSpecVersionIfUnapproved atomically approves the latest spec
+	// version when the task is still waiting at plan_approval, version is still
+	// latest, spec is unapproved, and no open plan risk order blocks approval.
+	// It returns committed=false with nil error if any precondition no longer holds.
+	AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID string, version int, payload map[string]any) (bool, error)
 	// ApproveCratePlanCommand approves the plan of one task as a member of a
 	// crate, in one transaction under the task's operation lock. It reads
 	// membership, the plan state, the gate, and the latest plan version again
@@ -298,6 +303,11 @@ type TaskStore interface {
 	// (req-risk-based-review AC-4.8).
 	ApproveCratePlanCommand(ctx context.Context, lease taskops.TaskLease, request CratePlanApprovalRequest) (CratePlanApprovalResult, error)
 	ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error)
+	// MaterializeApprovedSpecVersionAtGate materializes legacy blueprint
+	// children under the task-operation lock only when the task still awaits
+	// plan_approval, version is still the latest spec, and that version is
+	// approved. It returns (nil, false, nil) as a no-op when any condition fails.
+	MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error)
 	ValidateTaskDependencies(ctx context.Context, dependencyIDs []string) error
 	ListBlockingTaskIDs(ctx context.Context, taskID string) ([]string, error)
 	ListDependentTaskIDs(ctx context.Context, taskID string) ([]string, error)

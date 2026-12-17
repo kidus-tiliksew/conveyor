@@ -97,6 +97,18 @@ func normalizeSetupChangeRequest(request SetupChangeRequest) SetupChangeRequest 
 			scope := *policy.LaterRoundReview
 			policy.LaterRoundReview = &scope
 		}
+		if policy.MaxBounces != nil {
+			bounces := *policy.MaxBounces
+			policy.MaxBounces = &bounces
+		}
+		if policy.RefreshReview != nil {
+			scope := *policy.RefreshReview
+			policy.RefreshReview = &scope
+		}
+		if policy.ReviewMinSeats != nil {
+			seats := *policy.ReviewMinSeats
+			policy.ReviewMinSeats = &seats
+		}
 		if policy.PlanState != nil {
 			state := core.PlanState(strings.TrimSpace(string(*policy.PlanState)))
 			policy.PlanState = &state
@@ -119,8 +131,11 @@ func validateSetupChangeRequest(request SetupChangeRequest) error {
 	if request.Policy == nil {
 		return Refusef("a frozen-policy change is required")
 	}
-	if request.TaskID == "" || request.RequestID == "" || request.Reason == "" {
-		return Refusef("task, request_id, and nonblank reason are required")
+	if request.TaskID == "" || request.RequestID == "" {
+		return Refusef("task and request_id are required")
+	}
+	if request.Policy.PlanState == nil && request.Reason == "" {
+		return Refusef("nonblank reason is required unless plan_state is the change")
 	}
 	return request.Policy.Validate()
 }

@@ -38,7 +38,7 @@ func TestResolveReviewRoundSeatsRiskRows(t *testing.T) {
 		{"RiskAbovePlanned", ReviewRoundSeatInputs{Round: 1, MinimumSeatCount: 1, PlannedSeatCount: count(2), RiskSeatCount: 4}, 4, ReviewSeatSourceRisk, 4},
 		{"PlannedAboveRisk", ReviewRoundSeatInputs{Round: 1, MinimumSeatCount: 1, PlannedSeatCount: count(5), RiskSeatCount: 2}, 5, ReviewSeatSourcePlanned, 5},
 		{"LargerDeclarationSurvives", ReviewRoundSeatInputs{Round: 1, MinimumSeatCount: 1, ImplementationWorkOrderID: "impl", DeclaredSeatCount: count(5), RiskSeatCount: 2}, 5, ReviewSeatSourceDeclared, 2},
-		{"LargerCarriedSurvives", ReviewRoundSeatInputs{Round: 2, MinimumSeatCount: 1, PreviousRound: 1, PreviousSeatCount: 3, PreviousRecorded: true, RiskSeatCount: 2}, 3, ReviewSeatSourceCarried, 2},
+		{"LargerPreviousDropsToRiskFloor", ReviewRoundSeatInputs{Round: 2, MinimumSeatCount: 1, PreviousRound: 1, PreviousSeatCount: 3, PreviousRecorded: true, RiskSeatCount: 2}, 2, ReviewSeatSourceRisk, 2},
 		{"SmallerCarriedGivesRisk", ReviewRoundSeatInputs{Round: 2, MinimumSeatCount: 1, PreviousRound: 1, PreviousSeatCount: 1, PreviousRecorded: true, RiskSeatCount: 2}, 2, ReviewSeatSourceRisk, 2},
 		{"NoRiskUnchanged", ReviewRoundSeatInputs{Round: 1, MinimumSeatCount: 1}, 1, ReviewSeatSourceMinimum, 1},
 	} {

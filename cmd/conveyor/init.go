@@ -452,7 +452,7 @@ func defaultInitConfig(databaseURL string, answers initAnswers) (config.Config, 
 		Review:         config.ReviewExecutionSettings{TimeoutText: "1h"},
 	}
 	return config.Config{
-		Workspace: answers.WorkspaceID, MaxBounces: 10,
+		Workspace: answers.WorkspaceID, MaxBounces: 3,
 		WorkOrderQueueTimeoutText: config.DefaultWorkOrderQueueTimeoutText,
 		Database:                  config.Database{Backend: config.DatabaseForURL(databaseURL).Backend},
 		ExecutionSettings:         &settings,

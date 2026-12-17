@@ -1406,9 +1406,9 @@ risk agent that the session started never does these acts either.
 | Merge approval | approve and merge | `conveyor task approve <task-id>`, then `conveyor task merge <task-id>` |
 | Pending merge act | merge | `conveyor task merge <task-id>` |
 | Merge approval | request changes with feedback | `conveyor task request-changes <task-id> -f <feedback>` |
-| Plan-revision decision | approve | `conveyor task redirect <task-id> --reason plan-revision-approved -m <comment>` |
-| Plan-revision decision | decline with direction | `conveyor task redirect <task-id> --reason plan-revision-declined -m <direction>` |
-| Plan-revision decision | reject | `conveyor task reject <task-id> --reason plan-revision-rejected` |
+| Plan-revision decision | approve | `conveyor task plan-revision approve <task-id> [-m <comment>]` |
+| Plan-revision decision | decline with direction | `conveyor task plan-revision decline <task-id> -m <direction>` |
+| Plan-revision decision | reject | `conveyor task plan-revision reject <task-id>` |
 | Authority-conflict checkpoint | confirm or dismiss a cited requirement proposal | `POST /v1/requirements/{id}/versions/{version}/confirm` or `.../dismiss` |
 | Authority-conflict checkpoint | confirm or dismiss a cited System Design proposal | `POST /v1/system-designs/{id}/versions/{version}/confirm` or `.../dismiss` |
 | Authority-conflict checkpoint | recover with direction | `conveyor order recover <order-id> --direction <direction>` |

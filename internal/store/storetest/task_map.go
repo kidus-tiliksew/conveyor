@@ -627,6 +627,10 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 		gateLong := newTask("gate source long", "conveyor", core.TaskAwaiting)
 		longSource := strings.Repeat("é", 70)
 		raw(gateLong.ID, "job.failed", `{"source":"`+longSource+`"}`)
+		bounceDetails := newTask("bounce details", "conveyor", core.TaskAwaiting)
+		raw(bounceDetails.ID, "pipeline.bounce_limit", `{"window":2,"feedback":"fix tests","review_policy":{"later_round_review":"full","refresh_review":"delta","fail_fast":true,"max_bounces":2,"distinct_models":true,"review_seat_min":2}}`)
+		findingDispute := newTask("finding dispute", "conveyor", core.TaskAwaiting)
+		raw(findingDispute.ID, "work_order.finding_dispute_escalated", `{"work_order_id":"wo-1","head_sha":"deadbeef","rationale":"reviewer misread","review_round":3}`)
 
 		// One task per retry time at and beyond each acceptance boundary of
 		// the Go decoder: each failure follows a dispatch, so the failure
@@ -654,7 +658,7 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 		raw(missingRetry.ID, "merge.conflict_dispatch_failed", `{"approved_head":"a","new_head":"b"}`)
 		retryTasks = append(retryTasks, missingRetry)
 
-		tasks := append([]core.Task{history, overflow, boundary, invalid, episode, cleared, undecodable, nullHeads, unrelated, quiet, gateTriage, gateLater, gateNumber, gateArray, gateLong}, retryTasks...)
+		tasks := append([]core.Task{history, overflow, boundary, invalid, episode, cleared, undecodable, nullHeads, unrelated, quiet, gateTriage, gateLater, gateNumber, gateArray, gateLong, bounceDetails, findingDispute}, retryTasks...)
 		ids := []string{"missing-" + core.NewTaskID()}
 		for _, task := range tasks {
 			ids = append(ids, task.ID)
@@ -691,6 +695,12 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 		}
 		if g := got[gateLong.ID]; g.GateSource != strings.Repeat("é", store.ParkCommandSummaryLength) {
 			t.Fatalf("long gate source=%q, want its first %d characters", g.GateSource, store.ParkCommandSummaryLength)
+		}
+		if b := got[bounceDetails.ID]; b.BounceFeedback != "fix tests" || b.FrozenReviewPolicy == nil || !b.FrozenReviewPolicy.FailFast || b.FrozenReviewPolicy.ReviewSeatMin != 2 {
+			t.Fatalf("bounce details=%+v", b)
+		}
+		if d := got[findingDispute.ID]; d.FindingDispute == nil || d.FindingDispute.HeadSHA != "deadbeef" || d.FindingDispute.Rationale != "reviewer misread" || d.FindingDispute.ReviewRound != 3 {
+			t.Fatalf("finding dispute=%+v", d)
 		}
 		if u := got[unrelated.ID]; u.ParkCommand != "tie.second" || u.PullRequest != 12 || u.BounceCount != 4 {
 			t.Fatalf("unrelated and tied history=%+v, want the tied events' higher IDs and only the folded kinds", u)
@@ -896,7 +906,9 @@ func runNextActionBatchReads(t *testing.T, x Fixture, ctx context.Context, newTa
 // JSON its own way.
 func sameHistory(got, want store.NextActionHistory) bool {
 	g, w := got.MergeConflict, want.MergeConflict
-	if got.ParkCommand != want.ParkCommand || got.PullRequest != want.PullRequest || got.BounceCount != want.BounceCount || got.GateSource != want.GateSource ||
+	if got.ParkCommand != want.ParkCommand || got.PullRequest != want.PullRequest || got.BounceCount != want.BounceCount ||
+		got.BounceFeedback != want.BounceFeedback || !reflect.DeepEqual(got.FrozenReviewPolicy, want.FrozenReviewPolicy) ||
+		!reflect.DeepEqual(got.FindingDispute, want.FindingDispute) || got.GateSource != want.GateSource ||
 		g.Open != w.Open || g.Cleared != w.Cleared || g.Exhausted != w.Exhausted || g.Failures != w.Failures ||
 		(g.NextRetryAt == nil) != (w.NextRetryAt == nil) || !reflect.DeepEqual(g.DispatchedOrderIDs, w.DispatchedOrderIDs) {
 		return false
