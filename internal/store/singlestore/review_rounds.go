@@ -305,6 +305,9 @@ func reviewDecisionPayload(decision core.ReviewDecision) []byte {
 	if decision.DocumentationAssessment != nil {
 		payload["documentation_assessment"] = decision.DocumentationAssessment
 	}
+	if len(decision.Findings) > 0 {
+		payload["findings"] = decision.Findings
+	}
 	return core.JSONPayload(payload)
 }
 
@@ -362,6 +365,16 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 		}
 		if err := store.ValidateReviewAcceptance(ctx, lookup, before, &decision, verificationState); err != nil {
 			return err
+		}
+		if len(decision.Findings) > 0 {
+			store.AssignFindingIDs(&decision)
+			existing, err := listTaskFindingsTx(ctx, tx, documentWorkspace(ctx), decision.TaskID)
+			if err != nil {
+				return err
+			}
+			if err := store.ValidateFindingReopens(decision.Findings, findingsMap(existing)); err != nil {
+				return err
+			}
 		}
 
 		job, err := scanJob(documentRow(ctx, tx, `SELECT `+jobColumns+` FROM jobs WHERE workspace_id=? AND id=?`, documentWorkspace(ctx), decision.JobID))
@@ -442,6 +455,11 @@ ORDER BY version DESC LIMIT 1`, documentWorkspace(ctx), id, version, version, ve
 		}
 		if err := taskEvent(ctx, tx, core.Event{TaskID: decision.TaskID, JobID: decision.JobID, Kind: "review.accepted", Payload: core.JSONPayload(map[string]any{"review_work_order_id": decision.ReviewWorkOrderID, "review_round": decision.ReviewRound, "review_seat": decision.ReviewSeat})}); err != nil {
 			return err
+		}
+		if len(decision.Findings) > 0 {
+			if err := recordTaskFindingsTx(ctx, tx, documentWorkspace(ctx), decision, time.Now().UTC()); err != nil {
+				return err
+			}
 		}
 		if decision.ClaimSession != "" {
 			if err := s.settleAcceptedReviewTx(ctx, tx, order, job, time.Now().UTC()); err != nil {

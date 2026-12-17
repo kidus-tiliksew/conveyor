@@ -440,6 +440,9 @@ type WorkOrderStore interface {
 	// enqueues its job. It reports false when the row is no longer due.
 	AutomaticPublicationRetryCommand(ctx context.Context, lease taskops.TaskLease, retry AutomaticPublicationRetry, now time.Time) (bool, error)
 	AcceptReviewDecisionCommand(ctx context.Context, lease taskops.TaskLease, decision core.ReviewDecision) error
+	ListTaskFindings(ctx context.Context, taskID string) ([]core.FindingLedgerEntry, error)
+	RecordFindingDispositionsCommand(ctx context.Context, lease taskops.TaskLease, taskID string, dispositions []core.FindingDisposition) error
+	AdjudicateFindingsCommand(ctx context.Context, lease taskops.TaskLease, taskID string, adjudications []core.FindingAdjudication, approveIfCleared bool) (core.Task, error)
 	RenewWorkerClaimCommand(ctx context.Context, taskLease taskops.TaskLease, workOrderID string, claim core.WorkOrderClaimIdentity, lease time.Duration) (core.WorkOrder, error)
 	ReleaseWorkerClaimCommand(ctx context.Context, taskLease taskops.TaskLease, workOrderID string, claim core.WorkOrderClaimIdentity, release core.WorkOrderRelease) (core.WorkOrder, error)
 	// CancelPlanRevisionWorkOrderCommand retires the exact released
@@ -839,6 +842,7 @@ type memory struct {
 	transcripts                 map[string]core.Transcript
 	specs                       map[string][]core.SpecVersion
 	workOrders                  map[string]core.WorkOrder
+	taskFindings                map[string]map[string]core.FindingLedgerEntry
 	governanceSnapshots         map[string][]byte
 	publications                map[string]core.ReviewPublication
 	pullRequestCloses           map[string]core.PullRequestClose

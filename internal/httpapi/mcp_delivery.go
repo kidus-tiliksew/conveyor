@@ -24,6 +24,9 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 		ReviewSeats            json.RawMessage `json:"review_seats"`
 		GovernancePreview      json.RawMessage `json:"governance_preview"`
 		GovernanceDispositions json.RawMessage `json:"governance_dispositions"`
+		FindingDispositions    json.RawMessage `json:"finding_dispositions"`
+		DisputeEscalation      json.RawMessage `json:"dispute_escalation"`
+		DisputeRationale       string          `json:"dispute_rationale"`
 	}
 	if err := decodeBoundedJSON(w, r, taskRouteBodyLimit, &request); err != nil {
 		writeBodyDecodeError(w, err)
@@ -60,7 +63,54 @@ func (s *Server) submitWorkOrderReview(w http.ResponseWriter, r *http.Request) {
 		}
 		args["governance_dispositions"] = value
 	}
+	if request.FindingDispositions != nil {
+		value, err := submitReviewSeatsValue(request.FindingDispositions)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		args["finding_dispositions"] = value
+	}
+	if request.DisputeEscalation != nil {
+		value, err := submitReviewSeatsValue(request.DisputeEscalation)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		args["dispute_escalation"] = value
+	}
+	if request.DisputeRationale != "" {
+		args["dispute_rationale"] = request.DisputeRationale
+	}
 	result, err := s.callMCPTool(r, "submit_for_review", args)
+	if err != nil {
+		writeWorkOrderToolError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
+}
+
+// submitWorkOrderVerdict shares the MCP submit_review_verdict contract so REST
+// and CLI callers enforce the same claimant, workspace, session, and finding
+// validation rules.
+func (s *Server) submitWorkOrderVerdict(w http.ResponseWriter, r *http.Request) {
+	var request map[string]any
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, taskRouteBodyLimit))
+	decoder.UseNumber()
+	if err := decoder.Decode(&request); err != nil {
+		writeBodyDecodeError(w, err)
+		return
+	}
+	if request == nil {
+		request = map[string]any{}
+	}
+	request["work_order_id"] = chi.URLParam(r, "id")
+	if ws, _ := request["workspace_id"].(string); ws == "" {
+		if hdr := r.Header.Get("X-Workspace-ID"); hdr != "" {
+			request["workspace_id"] = hdr
+		}
+	}
+	result, err := s.callMCPTool(r, "submit_review_verdict", request)
 	if err != nil {
 		writeWorkOrderToolError(w, r, err)
 		return

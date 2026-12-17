@@ -285,6 +285,7 @@ func TestReplyLinkValueIsNoCredential(t *testing.T) {
 	}
 	claimBound := []string{
 		"GET /v1/work-orders/{id}/pull-request-template", "POST /v1/work-orders/{id}/submit-for-review",
+		"POST /v1/work-orders/{id}/verdict",
 		"POST /v1/work-orders/{id}/context-refresh", "POST /v1/work-orders/{id}/usage",
 		"POST /v1/work-orders/{id}/verification/{operation}",
 		"GET /v1/work-orders/{id}/verification/{operation}",

@@ -33,10 +33,11 @@ func (s *Service) SubmitForReview(ctx context.Context, id, session, headSHA stri
 
 // SubmissionOptions carries optional parameters for SubmitForReviewWithOptions.
 type SubmissionOptions struct {
-	ReviewSeats       *int
-	Dispositions      []core.SubmissionGovernanceDisposition
-	DisputeEscalation bool
-	DisputeRationale  string
+	ReviewSeats         *int
+	Dispositions        []core.SubmissionGovernanceDisposition
+	FindingDispositions []core.FindingDisposition
+	DisputeEscalation   bool
+	DisputeRationale    string
 }
 
 // SubmitForReviewWithReviewSeats is SubmitForReview with an optional declared
@@ -159,6 +160,10 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if err = core.ValidateSubmissionGovernanceDispositions(dispositions); err != nil {
 		return nil, store.Refuse(err)
 	}
+	findingDispositions, err := core.NormalizeFindingDispositions(opts.FindingDispositions)
+	if err != nil {
+		return nil, store.Refuse(err)
+	}
 	// A refresh already dispatched for this exact conflict-fix head owns the
 	// review; the order and its own job complete once without repeating any
 	// PR, context, stale-approval, stage, or dispatch effect.
@@ -190,12 +195,90 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 	if err = s.submissionJobReady(ctx, order); err != nil {
 		return nil, err
 	}
+	taskFindings, err := s.Store.ListTaskFindings(ctx, task.ID)
+	if err != nil {
+		return nil, err
+	}
+	findingsByID := make(map[string]core.FindingLedgerEntry, len(taskFindings))
+	var openFindings []core.FindingLedgerEntry
+	var openBlockingFindings []core.FindingLedgerEntry
+	for _, f := range taskFindings {
+		findingsByID[f.FindingID] = f
+		if f.Status == core.FindingLedgerOpen {
+			openFindings = append(openFindings, f)
+			if f.Severity.IsBlocking() {
+				openBlockingFindings = append(openBlockingFindings, f)
+			}
+		}
+	}
+	if len(findingDispositions) > 0 {
+		if err = store.ValidateFindingDispositionsAgainstLedger(findingDispositions, findingsByID); err != nil {
+			return nil, err
+		}
+	}
 	compactEvents, err := s.Store.ListCompactEvents(ctx, task.ID)
 	if err != nil {
 		return nil, err
 	}
 	rejected, hasRejected := store.RejectedSubmissionHead(compactEvents)
 	sameRejectedHead := hasRejected && rejected.HeadSHA == headSHA
+	// If the implementer repeats the rejected head and disputes every open p1/p2
+	// finding with rationale, park in awaiting_human (finding_dispute) instead
+	// of opening another review round.
+	dispByID := make(map[string]core.FindingDisposition, len(findingDispositions))
+	for _, d := range findingDispositions {
+		dispByID[d.FindingID] = d
+	}
+	allBlockingDisputed := len(openBlockingFindings) > 0
+	var disputedRationales []string
+	for _, bf := range openBlockingFindings {
+		d, ok := dispByID[bf.FindingID]
+		if !ok || d.Status != core.FindingDispositionDisputed || strings.TrimSpace(d.Rationale) == "" {
+			allBlockingDisputed = false
+			break
+		}
+		disputedRationales = append(disputedRationales, fmt.Sprintf("%s: %s", bf.FindingID, d.Rationale))
+	}
+	if sameRejectedHead && allBlockingDisputed && !opts.DisputeEscalation {
+		if _, err = core.TransitionTask(task.State, core.TaskGateFindingDispute); err != nil {
+			return nil, store.Refuse(fmt.Errorf("submission refused before side effects: %w", err))
+		}
+		if err = taskops.New(s.Store).RecordFindingDispositions(ctx, task.ID, findingDispositions); err != nil {
+			return nil, err
+		}
+		escalation := &store.DisputeEscalation{
+			HeadSHA:     headSHA,
+			Rationale:   store.SummarizeBounceFeedback(strings.Join(disputedRationales, "; ")),
+			ReviewRound: rejected.ReviewRound,
+		}
+		if err = s.completeDisputeEscalation(ctx, order, headSHA, escalation); err != nil {
+			return nil, err
+		}
+		result := map[string]any{
+			"dispute_escalated": true,
+			"gate_kind":         string(core.GateKindFindingDispute),
+			"head_sha":          headSHA,
+			"await_review":      false,
+		}
+		if rejected.ReviewRound > 0 {
+			result["review_round"] = rejected.ReviewRound
+		}
+		if prURL := s.recordedPRURL(ctx, task.ID); prURL != "" {
+			result["pr_url"] = prURL
+		}
+		return result, nil
+	}
+	if !opts.DisputeEscalation && len(openFindings) > 0 {
+		var missing []string
+		for _, f := range openFindings {
+			if _, ok := dispByID[f.FindingID]; !ok {
+				missing = append(missing, f.FindingID)
+			}
+		}
+		if len(missing) > 0 {
+			return nil, store.Refusef("finding_dispositions must address all open findings (%s)", strings.Join(missing, ", "))
+		}
+	}
 	if opts.DisputeEscalation {
 		rationale := strings.TrimSpace(opts.DisputeRationale)
 		if rationale == "" {
@@ -249,6 +332,11 @@ func (s *Service) submitForReviewLocked(ctx context.Context, id, session, headSH
 				return nil, store.Refusef("head_sha %s was already rejected in review round %d; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA, rejected.ReviewRound)
 			}
 			return nil, store.Refusef("head_sha %s was already rejected; push a new commit, or pass dispute_escalation=true with dispute_rationale to escalate to an operator", headSHA)
+		}
+	}
+	if len(findingDispositions) > 0 {
+		if err = taskops.New(s.Store).RecordFindingDispositions(ctx, task.ID, findingDispositions); err != nil {
+			return nil, err
 		}
 	}
 	// Eligible task-owned evidence reaches the review seats and the pull

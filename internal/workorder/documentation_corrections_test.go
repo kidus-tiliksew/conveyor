@@ -442,6 +442,7 @@ func TestDocumentationCorrectionRegressions(t *testing.T) {
 							}
 							result.Verdict = "changes_requested"
 							result.Feedback = "Resolve the known repository documentation gate before approval"
+							result.Findings = []core.ReviewFinding{{Severity: core.FindingSeverityP2, Problem: "documentation gate unresolved", RequestedFix: "Resolve the known repository documentation gate before approval"}}
 							if order.ReviewSeat == 2 {
 								result.DocumentationAssessment = &core.DocumentationAssessment{Applicable: true, Summary: "Policy unavailable; documentation coverage cannot be determined", UpdatedPaths: []string{"unobserved/document.md"}, Unresolved: []string{}, Conflicts: []string{}}
 							}

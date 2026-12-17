@@ -453,6 +453,7 @@ func taskCmd() *cobra.Command {
 		requestTaskChangesCmd(),
 		taskReviewSummaryCmd(),
 		taskAddReviewSeatsCmd(),
+		taskAdjudicateCmd(),
 		taskSetDistinctModelsCmd(),
 		taskSetLaterRoundReviewCmd(),
 		taskSetMaxBouncesCmd(),
@@ -971,4 +972,64 @@ func runTaskList(c *client, out, errOut io.Writer, states []string, limit, offse
 		fmt.Fprintf(errOut, "showing tasks %d-%d of %d; use --limit and --offset for more\n", first, offset+len(page.Tasks), page.Total)
 	}
 	return nil
+}
+
+func taskAdjudicateCmd() *cobra.Command {
+	var findingID, resolution, rationale, file string
+	var approveIfCleared, asJSON bool
+	cmd := &cobra.Command{
+		Use:   "adjudicate <task-id>",
+		Short: "Adjudicate disputed findings on a task parked at finding_dispute",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			type adjudication struct {
+				FindingID  string `json:"finding_id"`
+				Resolution string `json:"resolution"`
+				Rationale  string `json:"rationale"`
+			}
+			var items []adjudication
+			if strings.TrimSpace(file) != "" {
+				raw, err := os.ReadFile(file)
+				if err != nil {
+					return fmt.Errorf("read adjudications file: %w", err)
+				}
+				if err := json.Unmarshal(raw, &items); err != nil {
+					return fmt.Errorf("parse adjudications file: %w", err)
+				}
+			} else {
+				if strings.TrimSpace(findingID) == "" || strings.TrimSpace(resolution) == "" || strings.TrimSpace(rationale) == "" {
+					return fmt.Errorf("--finding, --resolution, and --rationale (or --file) are required")
+				}
+				items = []adjudication{{
+					FindingID:  strings.TrimSpace(findingID),
+					Resolution: strings.TrimSpace(resolution),
+					Rationale:  strings.TrimSpace(rationale),
+				}}
+			}
+			body, err := json.Marshal(map[string]any{
+				"adjudications":      items,
+				"approve_if_cleared": approveIfCleared,
+			})
+			if err != nil {
+				return err
+			}
+			var out json.RawMessage
+			if err := newClient().do("POST", "/v1/tasks/"+url.PathEscape(args[0])+"/adjudicate-findings", body, &out); err != nil {
+				return err
+			}
+			if asJSON {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", out)
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "adjudicated %d finding(s) on task %s\n", len(items), args[0])
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&findingID, "finding", "", "finding ID to adjudicate (e.g. F-1-1-1)")
+	cmd.Flags().StringVar(&resolution, "resolution", "", "operator resolution: upheld, overruled, or wont_fix")
+	cmd.Flags().StringVar(&rationale, "rationale", "", "required rationale for operator_decided")
+	cmd.Flags().StringVar(&file, "file", "", "path to JSON array of adjudications")
+	cmd.Flags().BoolVar(&approveIfCleared, "approve-if-cleared", false, "approve the task if all p1/p2 findings are cleared")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "print the server body verbatim")
+	return cmd
 }

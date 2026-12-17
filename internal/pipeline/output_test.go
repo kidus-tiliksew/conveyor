@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/kidus-tiliksew/conveyor/internal/core"
 )
 
 func TestParseTriageAndReview(t *testing.T) {
@@ -11,9 +13,73 @@ func TestParseTriageAndReview(t *testing.T) {
 	if err != nil || triage.Route != "proceed" {
 		t.Fatalf("triage=%+v err=%v", triage, err)
 	}
-	review, err := ParseReview("```conveyor:review\n{\"verdict\":\"changes_requested\",\"reason_code\":\"scope-creep\",\"summary\":\"Extra refactor\",\"feedback\":\"Remove it.\"}\n```")
+	review, err := ParseReview("```conveyor:review\n{\"verdict\":\"changes_requested\",\"reason_code\":\"scope-creep\",\"summary\":\"Extra refactor\",\"feedback\":\"Remove it.\",\"findings\":[{\"severity\":\"p2\",\"problem\":\"Extra refactor\",\"requested_fix\":\"Remove it.\"}]}\n```")
 	if err != nil || review.ReasonCode != "scope-creep" {
 		t.Fatalf("review=%+v err=%v", review, err)
+	}
+}
+
+func TestValidateReviewFindingsGating(t *testing.T) {
+	t.Parallel()
+	if _, err := ValidateReview(Review{
+		Verdict:    "changes_requested",
+		ReasonCode: "tests",
+		Summary:    "missing",
+		Feedback:   "add test",
+	}); err == nil {
+		t.Fatal("expected changes_requested without p1/p2 finding to be refused")
+	}
+	if _, err := ValidateReview(Review{
+		Verdict:    "changes_requested",
+		ReasonCode: "tests",
+		Summary:    "advisory only",
+		Feedback:   "nit",
+		Findings: []core.ReviewFinding{{
+			Severity:     core.FindingSeverityP3,
+			Problem:      "naming nit",
+			RequestedFix: "rename var",
+		}},
+	}); err == nil {
+		t.Fatal("expected changes_requested with only p3 finding to be refused")
+	}
+	if _, err := ValidateReview(Review{
+		Verdict:    "approve",
+		ReasonCode: "approved",
+		Summary:    "blocking attached",
+		Findings: []core.ReviewFinding{{
+			Severity:     core.FindingSeverityP2,
+			Problem:      "bug",
+			RequestedFix: "fix bug",
+		}},
+	}); err == nil {
+		t.Fatal("expected approve with p2 finding to be refused")
+	}
+	approvedWithAdvisory, err := ValidateReview(Review{
+		Verdict:    "approve",
+		ReasonCode: "approved",
+		Summary:    "looks good with advisory",
+		Findings: []core.ReviewFinding{{
+			Severity:     core.FindingSeverityP4,
+			Problem:      "style nit",
+			RequestedFix: "optional cleanup",
+		}},
+	})
+	if err != nil || len(approvedWithAdvisory.Findings) != 1 {
+		t.Fatalf("expected approve with p4 advisory to succeed, got err=%v findings=%v", err, approvedWithAdvisory.Findings)
+	}
+	if _, err := ValidateReview(Review{
+		Verdict:    "changes_requested",
+		ReasonCode: "reopen",
+		Summary:    "reopened without evidence",
+		Feedback:   "still broken",
+		Findings: []core.ReviewFinding{{
+			Severity:         core.FindingSeverityP1,
+			Problem:          "still broken",
+			RequestedFix:     "fix it",
+			ReopensFindingID: "F-1-1-1",
+		}},
+	}); err == nil {
+		t.Fatal("expected reopens_finding_id without reopen_evidence to be refused")
 	}
 }
 

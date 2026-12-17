@@ -185,6 +185,7 @@ func riskVerdictFixture(t *testing.T, name string, mode riskpolicy.Mode, seats i
 func riskVerdict() pipeline.Review {
 	applicable, citable := false, false
 	return pipeline.Review{Verdict: "changes_requested", ReasonCode: "tests", Summary: "risk review", Feedback: "add a test",
+		Findings:             []core.ReviewFinding{{Severity: core.FindingSeverityP2, Problem: "missing test", RequestedFix: "add a test"}},
 		GovernanceAssessment: &core.GovernanceAssessment{DesignApplicable: &applicable, DecisionCitable: &citable, CitedIDs: []string{}, UnknownIDs: []string{}, UngovernedIDs: []string{}, SupersededIDs: []string{}, Conflicts: []string{}}}
 }
 
