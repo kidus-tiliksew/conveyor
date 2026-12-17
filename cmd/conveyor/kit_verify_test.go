@@ -1221,7 +1221,7 @@ func TestKitRPCSurfacesServerRefusal(t *testing.T) {
 	if err == nil || errors.As(err, &admission) || !strings.Contains(err.Error(), "start_verification_attempt refused: verification_request_shape at environment.deployment: ") {
 		t.Fatalf("command error = %v, want the surfaced coded refusal", err)
 	}
-	if f.outcome != "" || strings.Contains(f.output.String(), "operator_action_required") {
+	if f.outcome != "" || strings.Contains(f.output.String(), "Record the operator checkpoint") {
 		t.Fatalf("a server refusal changed classification: outcome %q, output %q", f.outcome, f.output.String())
 	}
 
@@ -1463,5 +1463,449 @@ func TestKitExerciseActionsRefuseDistinctTargets(t *testing.T) {
 				t.Fatalf("err = %v, want admission refusal %q", err, tc.want)
 			}
 		})
+	}
+}
+
+type kitStubMCPServer struct {
+	server  *httptest.Server
+	mu      sync.Mutex
+	calls   []string
+	handler func(tool string, args json.RawMessage, callIndex int) (int, any)
+}
+
+func newKitStubMCPServer(t *testing.T, handler func(tool string, args json.RawMessage, callIndex int) (int, any)) *kitStubMCPServer {
+	t.Helper()
+	s := &kitStubMCPServer{handler: handler}
+	s.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Params struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		s.calls = append(s.calls, req.Params.Name)
+		idx := len(s.calls)
+		s.mu.Unlock()
+		status, body := s.handler(req.Params.Name, req.Params.Arguments, idx)
+		if status >= 400 {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(fmt.Sprint(body)))
+			return
+		}
+		payload, err := json.Marshal(body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(payload)}},
+			},
+		})
+	}))
+	t.Cleanup(s.server.Close)
+	return s
+}
+
+func (s *kitStubMCPServer) rpc(t *testing.T) kitRPC {
+	t.Helper()
+	return kitRPC{
+		client:     &client{base: s.server.URL, workspace: "demo", token: "user-token"},
+		order:      "order",
+		session:    "session",
+		claimToken: "claim-token",
+		timeout:    5 * time.Second,
+	}
+}
+
+func TestKitPreStartBootstrapAndPostBootstrapRetry(t *testing.T) {
+	e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
+	root, _ := kitCLIRepo(t)
+	if _, err := localKitGit(t.Context(), root, "remote", "add", "origin", "https://example.test/repo"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := localKitGit(t.Context(), root, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := core.WorkOrder{ID: "order", TaskID: "task", SessionID: "session", AttemptID: "claim", Stage: core.StageVerify, State: core.WorkOrderClaimed, HeadSHA: strings.TrimSpace(string(head)), LeaseExpiresAt: time.Now().Add(time.Minute), ExecutionDeadline: time.Now().Add(time.Minute)}
+	task := core.Task{ID: "task", Repo: "repo"}
+	subject := core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: strings.Repeat("a", 64)}
+	vc := store.VerificationContext{ID: "context", WorkspaceID: "demo", TaskID: "task", WorkOrderID: "order", WorkOrderAttemptID: "claim", Revisions: []core.VerificationRevision{{Repository: "repo", RemoteIdentity: "https://example.test/repo", SHA: order.HeadSHA}}, GoverningPins: []core.VerificationPin{}}
+	snapshot := store.VerificationSnapshot{Contexts: []store.VerificationContext{vc}, Obligations: []store.VerificationObligation{{ID: e.ID, Digest: subject.ContractDigest, Contract: e}}}
+
+	for _, failTool := range []string{"get_work_order", "prepare_verification", "renew_work_order"} {
+		t.Run(failTool+"_recovers", func(t *testing.T) {
+			var toolCalls atomic.Int32
+			var snapMu sync.Mutex
+			snap := snapshot
+			stub := newKitStubMCPServer(t, func(tool string, args json.RawMessage, _ int) (int, any) {
+				if tool == failTool && toolCalls.Add(1) <= 2 {
+					return http.StatusServiceUnavailable, "transient 503"
+				}
+				switch tool {
+				case "get_work_order":
+					return http.StatusOK, map[string]any{"work_order": order, "task": task}
+				case "prepare_verification", "get_verification_context":
+					snapMu.Lock()
+					defer snapMu.Unlock()
+					return http.StatusOK, snap
+				case "renew_work_order":
+					return http.StatusOK, order
+				case "start_verification_attempt":
+					snapMu.Lock()
+					snap.Attempts = []store.VerificationAttempt{{ID: "run-1", ContextID: "context", Subject: subject, State: "running"}}
+					snapMu.Unlock()
+					return http.StatusOK, store.VerificationReceipt{ID: "run-1", LaunchAuthorized: true}
+				case "submit_verification_evidence":
+					var req struct {
+						Evidence []core.VerificationEvidence `json:"evidence"`
+					}
+					_ = json.Unmarshal(args, &req)
+					snapMu.Lock()
+					for _, item := range req.Evidence {
+						snap.Evidence = append(snap.Evidence, store.VerificationEvidenceRecord{Envelope: item})
+					}
+					snapMu.Unlock()
+					return http.StatusOK, map[string]any{"ok": true}
+				case "report_verification_outcome":
+					return http.StatusOK, map[string]any{"ok": true}
+				default:
+					return http.StatusOK, map[string]any{}
+				}
+			})
+			cfgPath := filepath.Join(t.TempDir(), "conveyor.yaml")
+			if err := os.WriteFile(cfgPath, []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			covPath := filepath.Join(t.TempDir(), "coverage.json")
+			cov := store.VerificationCoverage{ObligationIDs: []string{"ordinary"}, Justification: "ordinary checks remain required", Sources: []store.VerificationCoverageSource{{Source: store.VerificationCoverageReference{DocumentID: "fixture", Version: 1, SectionID: "REQ-1"}, Disposition: "covered", Explanation: "ordinary command", Subjects: []core.VerificationSubject{subject}}}}
+			if err := os.WriteFile(covPath, core.JSONPayload(cov), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			err := verifyKits(t.Context(), stub.rpc(t), root, "task", kitVerifyOptions{
+				configPath:   cfgPath,
+				configSource: "flag",
+				coveragePath: covPath,
+				attemptRoot:  filepath.Join(t.TempDir(), "attempts"),
+			}, &out)
+			if err != nil {
+				t.Fatalf("expected recovery after 2 transient errors on %s, got %v\noutput:\n%s", failTool, err, out.String())
+			}
+			if strings.Contains(out.String(), "operator_action_required") {
+				t.Fatalf("unexpected checkpoint guidance on transient recovery:\n%s", out.String())
+			}
+		})
+	}
+}
+
+func TestKitPreStartExhaustedRetriesLocalRecoveryGuidance(t *testing.T) {
+	root, _ := kitCLIRepo(t)
+	if _, err := localKitGit(t.Context(), root, "remote", "add", "origin", "https://example.test/repo"); err != nil {
+		t.Fatal(err)
+	}
+	head, err := localKitGit(t.Context(), root, "rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := core.WorkOrder{ID: "order", TaskID: "task", SessionID: "session", AttemptID: "claim", Stage: core.StageVerify, State: core.WorkOrderClaimed, HeadSHA: strings.TrimSpace(string(head)), LeaseExpiresAt: time.Now().Add(time.Minute), ExecutionDeadline: time.Now().Add(time.Minute)}
+	task := core.Task{ID: "task", Repo: "repo"}
+
+	for _, failTool := range []string{"get_work_order", "prepare_verification"} {
+		t.Run(failTool+"_exhausted", func(t *testing.T) {
+			var toolCalls atomic.Int32
+			stub := newKitStubMCPServer(t, func(tool string, args json.RawMessage, _ int) (int, any) {
+				if tool == failTool {
+					toolCalls.Add(1)
+					return http.StatusServiceUnavailable, "backend unavailable"
+				}
+				switch tool {
+				case "get_work_order":
+					return http.StatusOK, map[string]any{"work_order": order, "task": task}
+				default:
+					return http.StatusOK, map[string]any{}
+				}
+			})
+			cfgPath := filepath.Join(t.TempDir(), "conveyor.yaml")
+			if err := os.WriteFile(cfgPath, []byte("{}\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			covPath := filepath.Join(t.TempDir(), "coverage.json")
+			if err := os.WriteFile(covPath, []byte(`{"sources":[],"obligation_ids":["ordinary"],"justification":"test"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			err := verifyKits(t.Context(), stub.rpc(t), root, "task", kitVerifyOptions{
+				configPath:   cfgPath,
+				configSource: "flag",
+				coveragePath: covPath,
+				attemptRoot:  t.TempDir(),
+			}, &out)
+			var retryable *kitRetryableError
+			if err == nil || !errors.As(err, &retryable) {
+				t.Fatalf("expected *kitRetryableError, got %v", err)
+			}
+			if got := toolCalls.Load(); got != 1+kitPreStartRetryMax {
+				t.Fatalf("calls = %d, want %d", got, 1+kitPreStartRetryMax)
+			}
+			text := out.String()
+			for _, want := range []string{"Local recovery", "rerun conveyor kit verify", "Agent question", "verification_checkpoint_ungrounded"} {
+				if !strings.Contains(text, want) {
+					t.Fatalf("output missing %q:\n%s", want, text)
+				}
+			}
+			if strings.Contains(text, "Record the operator checkpoint") {
+				t.Fatalf("unexpected operator checkpoint guidance:\n%s", text)
+			}
+		})
+	}
+}
+
+func TestKitStartAttemptUncertainReconciliation(t *testing.T) {
+	e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"false"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
+
+	t.Run("reconciled_attempt_resumes_without_relaunch", func(t *testing.T) {
+		var startCalls, launchChecks atomic.Int32
+		var capturedStartKey string
+		f := newKitExecutionFixture(t, e)
+		stub := newKitStubMCPServer(t, func(tool string, args json.RawMessage, _ int) (int, any) {
+			switch tool {
+			case "renew_work_order":
+				return http.StatusOK, f.order
+			case "start_verification_attempt":
+				startCalls.Add(1)
+				var req workorder.VerificationStartRequest
+				_ = json.Unmarshal(args, &req)
+				capturedStartKey = req.StartKey
+				return http.StatusServiceUnavailable, "lost response"
+			case "get_verification_context":
+				snap := f.snapshot
+				if capturedStartKey != "" {
+					snap.Attempts = []store.VerificationAttempt{{
+						ID:        "run-existing",
+						ContextID: "context",
+						Subject:   core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: f.snapshot.Obligations[0].Digest},
+						StartKey:  capturedStartKey,
+						State:     "running",
+					}}
+				}
+				return http.StatusOK, snap
+			default:
+				return http.StatusOK, map[string]any{}
+			}
+		})
+		v := f.v.fork()
+		v.rpc = stub.rpc(t)
+		v.retryBackoff = time.Millisecond
+		v.beforeStart = func(_ store.VerificationSubjectContract) { launchChecks.Add(1) }
+		err := v.run(t.Context(), store.VerificationSubjectContract{
+			Subject:  core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: f.snapshot.Obligations[0].Digest},
+			Contract: e,
+		}, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "already exists") || !strings.Contains(err.Error(), "--retry-key") {
+			t.Fatalf("expected existing-attempt recovery error, got %v", err)
+		}
+		if startCalls.Load() != 1 || launchChecks.Load() != 1 {
+			t.Fatalf("startCalls=%d launchChecks=%d, want 1, 1", startCalls.Load(), launchChecks.Load())
+		}
+	})
+
+	t.Run("reconciliation_read_fails_stops_without_retry", func(t *testing.T) {
+		var startCalls atomic.Int32
+		f := newKitExecutionFixture(t, e)
+		stub := newKitStubMCPServer(t, func(tool string, _ json.RawMessage, _ int) (int, any) {
+			switch tool {
+			case "renew_work_order":
+				return http.StatusOK, f.order
+			case "start_verification_attempt":
+				startCalls.Add(1)
+				return http.StatusServiceUnavailable, "lost response"
+			case "get_verification_context":
+				return http.StatusServiceUnavailable, "reconcile failed"
+			default:
+				return http.StatusOK, map[string]any{}
+			}
+		})
+		v := f.v.fork()
+		v.rpc = stub.rpc(t)
+		v.retryBackoff = time.Millisecond
+		err := v.run(t.Context(), store.VerificationSubjectContract{
+			Subject:  core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: f.snapshot.Obligations[0].Digest},
+			Contract: e,
+		}, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "stopped without relaunch") {
+			t.Fatalf("expected reconciliation-failed stop error, got %v", err)
+		}
+		if startCalls.Load() != 1 {
+			t.Fatalf("startCalls=%d, want 1", startCalls.Load())
+		}
+	})
+
+	t.Run("absent_on_reconcile_retries_same_startKey_and_honors_launch_authorized_false", func(t *testing.T) {
+		var startCalls atomic.Int32
+		var startKeys []string
+		var mu sync.Mutex
+		f := newKitExecutionFixture(t, e)
+		stub := newKitStubMCPServer(t, func(tool string, args json.RawMessage, _ int) (int, any) {
+			switch tool {
+			case "renew_work_order":
+				return http.StatusOK, f.order
+			case "get_verification_context":
+				return http.StatusOK, f.snapshot
+			case "start_verification_attempt":
+				var req workorder.VerificationStartRequest
+				_ = json.Unmarshal(args, &req)
+				mu.Lock()
+				startKeys = append(startKeys, req.StartKey)
+				mu.Unlock()
+				if startCalls.Add(1) == 1 {
+					return http.StatusServiceUnavailable, "lost response"
+				}
+				return http.StatusOK, store.VerificationReceipt{ID: "run-replay", LaunchAuthorized: false}
+			default:
+				return http.StatusOK, map[string]any{}
+			}
+		})
+		v := f.v.fork()
+		v.rpc = stub.rpc(t)
+		v.retryBackoff = time.Millisecond
+		err := v.run(t.Context(), store.VerificationSubjectContract{
+			Subject:  core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: f.snapshot.Obligations[0].Digest},
+			Contract: e,
+		}, t.TempDir())
+		if err == nil || !strings.Contains(err.Error(), "start replay cannot launch a child") {
+			t.Fatalf("expected LaunchAuthorized=false refusal, got %v", err)
+		}
+		if startCalls.Load() != 2 || len(startKeys) != 2 || startKeys[0] != startKeys[1] {
+			t.Fatalf("startCalls=%d startKeys=%v, want 2 identical keys", startCalls.Load(), startKeys)
+		}
+	})
+}
+
+func TestKitPostStartFailureNeverAutoRetried(t *testing.T) {
+	e := verification.Exercise{ID: "ordinary", Kind: "script", Argv: []string{"true"}, Cwd: ".", TimeoutSeconds: 5, RequiredAssertions: []verification.Assertion{}, Operations: []verification.Operation{}}
+	var startCalls, outcomeCalls atomic.Int32
+	f := newKitExecutionFixture(t, e)
+	stub := newKitStubMCPServer(t, func(tool string, _ json.RawMessage, _ int) (int, any) {
+		switch tool {
+		case "renew_work_order":
+			return http.StatusOK, f.order
+		case "get_verification_context":
+			return http.StatusOK, f.snapshot
+		case "start_verification_attempt":
+			startCalls.Add(1)
+			return http.StatusOK, store.VerificationReceipt{ID: "run-1", LaunchAuthorized: true}
+		case "report_verification_outcome":
+			outcomeCalls.Add(1)
+			return http.StatusServiceUnavailable, "outcome 503"
+		default:
+			return http.StatusOK, map[string]any{}
+		}
+	})
+	v := f.v.fork()
+	v.rpc = stub.rpc(t)
+	v.retryBackoff = time.Millisecond
+	err := v.run(t.Context(), store.VerificationSubjectContract{
+		Subject:  core.VerificationSubject{Kind: "ordinary", ObligationID: e.ID, ContractDigest: f.snapshot.Obligations[0].Digest},
+		Contract: e,
+	}, t.TempDir())
+	if err == nil {
+		t.Fatal("expected outcome error")
+	}
+	if startCalls.Load() != 1 {
+		t.Fatalf("post-start failure must not relaunch attempt: startCalls=%d", startCalls.Load())
+	}
+}
+
+func TestKitPreStartRetryFencingAndSchedulerEdges(t *testing.T) {
+	t.Run("context_cancel_stops_retry", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var calls int
+		err := kitRetryPreStart(ctx, "live_check", nil, 50*time.Millisecond, func() error {
+			calls++
+			cancel()
+			return &workerHTTPError{StatusCode: 503, Status: "503 Service Unavailable"}
+		})
+		if err == nil || !transientWorkerError(err) || calls != 1 {
+			t.Fatalf("expected immediate stop on cancel (calls=%d, err=%v)", calls, err)
+		}
+	})
+
+	t.Run("expired_lease_stops_retry", func(t *testing.T) {
+		v := &kitVerifier{
+			order:        core.WorkOrder{LeaseExpiresAt: time.Now().Add(-time.Second), ExecutionDeadline: time.Now().Add(time.Minute)},
+			retryBackoff: time.Millisecond,
+		}
+		var calls int
+		err := kitRetryPreStart(t.Context(), "live_check", v.preStartGate, v.retryBackoff, func() error {
+			calls++
+			return &workerHTTPError{StatusCode: 503, Status: "503 Service Unavailable"}
+		})
+		if !errors.Is(err, errKitClaimLost) || calls != 1 {
+			t.Fatalf("expected errKitClaimLost on first failure (calls=%d, err=%v)", calls, err)
+		}
+	})
+
+	t.Run("sibling_markLost_stops_retry", func(t *testing.T) {
+		v := &kitVerifier{
+			order:        core.WorkOrder{LeaseExpiresAt: time.Now().Add(time.Minute), ExecutionDeadline: time.Now().Add(time.Minute)},
+			retryBackoff: time.Millisecond,
+		}
+		var calls int
+		err := kitRetryPreStart(t.Context(), "live_check", v.preStartGate, v.retryBackoff, func() error {
+			calls++
+			v.markLost()
+			return &workerHTTPError{StatusCode: 503, Status: "503 Service Unavailable"}
+		})
+		if !errors.Is(err, errKitClaimLost) || calls != 1 {
+			t.Fatalf("expected errKitClaimLost on markLost (calls=%d, err=%v)", calls, err)
+		}
+	})
+
+	t.Run("sibling_sched_stop_prevents_start", func(t *testing.T) {
+		sched := &kitScheduler{}
+		v := &kitVerifier{
+			order:        core.WorkOrder{LeaseExpiresAt: time.Now().Add(time.Minute), ExecutionDeadline: time.Now().Add(time.Minute)},
+			retryBackoff: time.Millisecond,
+			admit:        sched.admitStart,
+		}
+		var calls int
+		err := kitRetryPreStart(t.Context(), "live_check", v.preStartGate, v.retryBackoff, func() error {
+			calls++
+			sched.stop()
+			return &workerHTTPError{StatusCode: 503, Status: "503 Service Unavailable"}
+		})
+		if !errors.Is(err, errKitNotStarted) || calls != 1 {
+			t.Fatalf("expected errKitNotStarted when sched stopped (calls=%d, err=%v)", calls, err)
+		}
+	})
+}
+
+func TestKitCheckpointAndLocalRecoveryGuidance(t *testing.T) {
+	var checkpoint bytes.Buffer
+	admission := kitAdmission("missing credential binding %q", "CONVEYOR_KIT_SECRET_API")
+	err := kitCheckpointGuidanceWithConfig(&checkpoint, "order-1", "context-1", "/etc/conveyor/local.yaml", []string{"Verification blocked for kit: " + admission.Error()}, []error{admission})
+	var gotAdmission *kitAdmissionError
+	if err == nil || !errors.As(err, &gotAdmission) {
+		t.Fatalf("expected admission error, got %v", err)
+	}
+	for _, want := range []string{"/etc/conveyor/local.yaml", "CONVEYOR_KIT_SECRET_API", "operator_action_required"} {
+		if !strings.Contains(checkpoint.String(), want) {
+			t.Fatalf("checkpoint guidance missing %q:\n%s", want, checkpoint.String())
+		}
+	}
+
+	var local bytes.Buffer
+	kitLocalRecoveryGuidance(&local, "order-1", "context-1", fmt.Errorf("attempt run-1 already exists; supply --retry-key"))
+	for _, want := range []string{"--retry-key", "Agent question", "release_work_order", "verification_checkpoint_ungrounded"} {
+		if !strings.Contains(local.String(), want) {
+			t.Fatalf("local recovery guidance missing %q:\n%s", want, local.String())
+		}
 	}
 }
