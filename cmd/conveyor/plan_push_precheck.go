@@ -90,11 +90,71 @@ func planDecisionNumber(id string) (int, bool) {
 }
 
 // checkEarlierLayers applies AC-3.8 and AC-3.14: every item of an earlier
-// layer that is still in the draft is posted and confirmed. A removed item
-// has no draft item, so it no longer blocks.
+// layer that is still in the draft and cited by an item in the requested layer
+// is posted and confirmed. Uncited earlier-layer items and removed items do not
+// block the requested layer.
 func (p *planPusher) checkEarlierLayers(ctx context.Context, rank int) error {
+	earlierByID := map[string]PlanItem{}
+	var earlierIDs []string
 	for _, item := range p.draft.Items {
-		if planLayerRank(item.Layer) >= rank {
+		if planLayerRank(item.Layer) < rank {
+			earlierByID[item.ID] = item
+			earlierIDs = append(earlierIDs, item.ID)
+		}
+	}
+	if len(earlierByID) == 0 {
+		return nil
+	}
+	sort.Strings(earlierIDs)
+
+	cited := map[string]bool{}
+	for _, item := range p.draft.Items {
+		if planLayerRank(item.Layer) != rank {
+			continue
+		}
+		text := planCitationText(item)
+		for _, id := range planDraftLocalCitations(text) {
+			if _, ok := earlierByID[id]; ok {
+				cited[id] = true
+			}
+		}
+		for _, match := range planRequirementDocPattern.FindAllStringIndex(text, -1) {
+			if planTokenBoundary(text, match[0], match[1]) {
+				id := text[match[0]:match[1]]
+				if _, ok := earlierByID[id]; ok {
+					cited[id] = true
+				}
+			}
+		}
+		for _, id := range planHeldTokens(text, earlierIDs) {
+			cited[id] = true
+		}
+		for _, id := range item.Task.RequirementIDs {
+			if _, ok := earlierByID[id]; ok {
+				cited[id] = true
+			}
+		}
+		for _, id := range item.Task.SystemDesignIDs {
+			if _, ok := earlierByID[id]; ok {
+				cited[id] = true
+			}
+		}
+		for _, id := range item.Task.DependsOn {
+			if _, ok := earlierByID[id]; ok {
+				cited[id] = true
+			}
+		}
+		if item.Kind == PlanKindDecision {
+			if supersedes, present, err := planSupersedes(item.Decision.Supersedes); err == nil && present {
+				if _, ok := earlierByID[supersedes]; ok {
+					cited[supersedes] = true
+				}
+			}
+		}
+	}
+
+	for _, item := range p.draft.Items {
+		if planLayerRank(item.Layer) >= rank || !cited[item.ID] {
 			continue
 		}
 		record, ok := p.draft.State.Pushes[item.ID]

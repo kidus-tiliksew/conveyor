@@ -713,7 +713,7 @@ func TestPlanCommandRegistration(t *testing.T) {
 	for _, command := range planCmd().Commands() {
 		names = append(names, command.Name())
 	}
-	if strings.Join(names, ",") != "approve,check,push,status" {
+	if strings.Join(names, ",") != "approve,check,drop,push,status" {
 		t.Fatalf("plan subcommands = %q", names)
 	}
 }

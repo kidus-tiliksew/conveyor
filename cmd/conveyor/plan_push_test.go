@@ -5,9 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -62,6 +59,11 @@ type planFakeFactory struct {
 	crates       map[string]string
 	crateReads   int
 	crateFailure int
+
+	allowConfirmDismiss bool
+	confirmCalls        []string
+	dismissCalls        []string
+	ifMatchHeaders      []string
 }
 
 type planFakeRequirement struct {
@@ -127,6 +129,12 @@ func newPlanFakeFactory(t *testing.T) *planFakeFactory {
 	mux.HandleFunc("POST /v1/tasks", f.createTask)
 	mux.HandleFunc("GET /v1/tasks/{id}", f.getTask)
 	mux.HandleFunc("GET /v1/crates/{id}", f.getCrate)
+	mux.HandleFunc("POST /v1/requirements/{id}/versions/{version}/confirm", f.confirmRequirementVersion)
+	mux.HandleFunc("POST /v1/requirements/{id}/versions/{version}/dismiss", f.dismissRequirementVersion)
+	mux.HandleFunc("POST /v1/system-designs/{id}/versions/{version}/confirm", f.confirmDesignVersion)
+	mux.HandleFunc("POST /v1/system-designs/{id}/versions/{version}/dismiss", f.dismissDesignVersion)
+	mux.HandleFunc("POST /v1/decisions/{id}/confirm", f.confirmDecision)
+	mux.HandleFunc("POST /v1/decisions/{id}/dismiss", f.dismissDecision)
 	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Workspace-ID") != "demo" || r.Header.Get("Authorization") != "Bearer plan-token" {
 			t.Errorf("%s %s: workspace %q, authorization %q", r.Method, r.URL.Path, r.Header.Get("X-Workspace-ID"), r.Header.Get("Authorization"))
@@ -949,7 +957,9 @@ func planDraftIDOf(t *testing.T, root string) string {
 func TestPlanPushEarlierLayerStates(t *testing.T) {
 	f := newPlanFakeFactory(t)
 	root := newPlanFixture(t)
+	origSD := readTestDraftFile(t, root, "system-designs/feature-demo.md")
 	writePlanFile(t, root, "decisions/extra.yaml", "statement: Keep req-demo REQ-1 small.\ncontext: req-demo AC-1.1 is narrow.\nalternatives_rejected: None.\n")
+	writePlanFile(t, root, "system-designs/feature-demo.md", origSD+"\nFollows draft:dec/extra.\n")
 	approveAllPlanItems(t, root)
 	pushPlanThrough(t, f, root, PlanLayerDecisions)
 	mustPushPlan(t, root, PlanLayerDecisions)
@@ -959,6 +969,7 @@ func TestPlanPushEarlierLayerStates(t *testing.T) {
 	f.setDecisionStatus(extra, core.DecisionDismissed)
 	expectPlanRefusal(t, f, root, PlanLayerSystemDesigns, "draft:dec/extra: AC-3.8:", extra+" is dismissed")
 
+	writePlanFile(t, root, "system-designs/feature-demo.md", origSD)
 	if err := os.Remove(filepath.Join(root, "decisions", "extra.yaml")); err != nil {
 		t.Fatal(err)
 	}
@@ -1112,11 +1123,19 @@ func TestPlanPushChangedItems(t *testing.T) {
 		root := newPlanFixture(t)
 		mustPushPlan(t, root, PlanLayerRequirements)
 		writePlanFile(t, root, "requirements/req-demo.md", change)
-		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v1 is pending")
+		out := mustPushPlan(t, root, PlanLayerRequirements)
+		expectPlanLine(t, out, "posted req-demo:", "req-demo v2 (pending)")
+		if rec := planPushRecord(t, root, "req-demo"); rec.Version != 2 || len(rec.PendingVersions) != 1 || rec.PendingVersions[0] != 1 {
+			t.Fatalf("record after created-item pending amendment = %+v, want Version=2 PendingVersions=[1]", rec)
+		}
 		f.confirmAll()
-		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v1 was confirmed")
-		if posts := f.postsTo("/v1/requirements"); len(posts) != 1 {
-			t.Fatalf("requirement posts = %d, want the first push only", len(posts))
+		writePlanFile(t, root, "requirements/req-demo.md", strings.Replace(change, "keeps every draft local", "keeps all drafts local", 1))
+		expectPlanRefusal(t, f, root, PlanLayerRequirements, "req-demo: AC-3.13:", "req-demo v2 was confirmed")
+		if posts := f.postsTo("/v1/requirements"); len(posts) != 2 {
+			t.Fatalf("requirement posts = %d, want create + v2 version post only", len(posts))
+		}
+		if vPosts := f.postsTo("/v1/requirements/req-demo/versions"); len(vPosts) != 1 {
+			t.Fatalf("requirement version posts = %d, want 1", len(vPosts))
 		}
 	})
 
@@ -1681,38 +1700,19 @@ func TestPlanPushReportsPostedStates(t *testing.T) {
 	}
 }
 
-// AC-3.4: push sends no confirm or dismiss request, and its source names no
-// such route.
+// AC-3.4: default push sends no confirm, dismiss, or bundle approve/reject
+// request, and planAPI refuses them unless allowConfirmDismiss is enabled.
 func TestPlanPushNeverConfirmsOrDismisses(t *testing.T) {
 	api := &planAPI{base: "http://127.0.0.1:1", httpClient: http.DefaultClient}
-	for _, path := range []string{"/v1/requirements/req-demo/versions/1/confirm", "/v1/decisions/DEC-1/dismiss"} {
+	for _, path := range []string{
+		"/v1/requirements/req-demo/versions/1/confirm",
+		"/v1/decisions/DEC-1/dismiss",
+		"/v1/planning-bundles/b-1/approve",
+		"/v1/planning-bundles/b-1/reject",
+	} {
 		if err := api.postJSON(t.Context(), path, map[string]any{}, nil); err == nil || !strings.Contains(err.Error(), "never calls a confirm or dismiss route") {
 			t.Fatalf("POST %s: %v", path, err)
 		}
-	}
-	files, err := filepath.Glob("plan*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range files {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			literal, ok := node.(*ast.BasicLit)
-			if !ok || literal.Kind != token.STRING {
-				return true
-			}
-			value, _ := strconv.Unquote(literal.Value)
-			if strings.Contains(value, "/confirm") || strings.Contains(value, "/dismiss") {
-				t.Errorf("%s names a confirm or dismiss route: %s", name, literal.Value)
-			}
-			return true
-		})
 	}
 }
 
@@ -1817,5 +1817,283 @@ func TestPlanPushProposesThroughRealRoutes(t *testing.T) {
 	}
 	if len(versions) != 1 || versions[0].Confirmed {
 		t.Fatalf("pushed design versions = %+v", versions)
+	}
+}
+
+func (f *planFakeFactory) requireConfirmAllowed(w http.ResponseWriter, r *http.Request) bool {
+	if !f.allowConfirmDismiss {
+		f.t.Errorf("unexpected confirm/dismiss route when allowConfirmDismiss=false: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "confirm/dismiss disabled", http.StatusTeapot)
+		return false
+	}
+	return true
+}
+
+func (f *planFakeFactory) confirmRequirementVersion(w http.ResponseWriter, r *http.Request) {
+	if !f.requireConfirmAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	version, _ := strconv.Atoi(r.PathValue("version"))
+	f.confirmCalls = append(f.confirmCalls, fmt.Sprintf("requirement:%s:v%d", id, version))
+	f.ifMatchHeaders = append(f.ifMatchHeaders, r.Header.Get("If-Match"))
+	req, ok := f.requirements[id]
+	if !ok || version < 1 || version > len(req.versions) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+		want, _ := strconv.Atoi(ifMatch)
+		if want != req.doc.CurrentVersion {
+			planFakeJSON(w, http.StatusConflict, map[string]any{"error": "requirement_current_version_mismatch"})
+			return
+		}
+	}
+	for i := range req.versions {
+		if req.versions[i].Version == version {
+			req.versions[i].Confirmed = true
+			req.doc.CurrentVersion = version
+		} else if !req.versions[i].Confirmed && !req.versions[i].Retired {
+			req.versions[i].Retired = true
+			req.versions[i].RetiredByVersion = version
+		}
+	}
+	planFakeJSON(w, http.StatusOK, map[string]any{"requirement": req.doc, "version": req.versions[version-1]})
+}
+
+func (f *planFakeFactory) dismissRequirementVersion(w http.ResponseWriter, r *http.Request) {
+	if !f.requireConfirmAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	version, _ := strconv.Atoi(r.PathValue("version"))
+	f.dismissCalls = append(f.dismissCalls, fmt.Sprintf("requirement:%s:v%d", id, version))
+	req, ok := f.requirements[id]
+	if !ok || version < 1 || version > len(req.versions) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	v := &req.versions[version-1]
+	if v.Confirmed {
+		planFakeJSON(w, http.StatusConflict, map[string]any{"error": "requirement_version_confirmed", "message": "already confirmed"})
+		return
+	}
+	if v.Retired {
+		planFakeJSON(w, http.StatusConflict, map[string]any{"error": "requirement_version_retired", "message": "already retired"})
+		return
+	}
+	v.Retired = true
+	if req.doc.CurrentVersion == 0 {
+		req.doc.Archived, req.doc.ArchiveReason = true, core.ArchiveReasonOnlyProposalDismissed
+	}
+	planFakeJSON(w, http.StatusOK, map[string]any{"requirement": req.doc, "version": *v})
+}
+
+func (f *planFakeFactory) confirmDesignVersion(w http.ResponseWriter, r *http.Request) {
+	if !f.requireConfirmAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	version, _ := strconv.Atoi(r.PathValue("version"))
+	f.confirmCalls = append(f.confirmCalls, fmt.Sprintf("system-design:%s:v%d", id, version))
+	f.ifMatchHeaders = append(f.ifMatchHeaders, r.Header.Get("If-Match"))
+	design, ok := f.designs[id]
+	if !ok || version < 1 || version > len(design.versions) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if ifMatch := r.Header.Get("If-Match"); ifMatch != "" {
+		want, _ := strconv.Atoi(ifMatch)
+		if want != design.doc.CurrentVersion {
+			planFakeJSON(w, http.StatusConflict, map[string]any{"error": "system_design_version_conflict"})
+			return
+		}
+	}
+	for i := range design.versions {
+		if design.versions[i].Version == version {
+			design.versions[i].Confirmed = true
+			design.doc.CurrentVersion = version
+		} else if !design.versions[i].Confirmed && !design.versions[i].Dismissed {
+			design.versions[i].Dismissed = true
+		}
+	}
+	planFakeJSON(w, http.StatusOK, map[string]any{"document": design.doc, "version": design.versions[version-1]})
+}
+
+func (f *planFakeFactory) dismissDesignVersion(w http.ResponseWriter, r *http.Request) {
+	if !f.requireConfirmAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	version, _ := strconv.Atoi(r.PathValue("version"))
+	f.dismissCalls = append(f.dismissCalls, fmt.Sprintf("system-design:%s:v%d", id, version))
+	design, ok := f.designs[id]
+	if !ok || version < 1 || version > len(design.versions) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	v := &design.versions[version-1]
+	if v.Confirmed {
+		planFakeJSON(w, http.StatusConflict, map[string]any{"error": "system_design_version_confirmed", "message": "already confirmed"})
+		return
+	}
+	if v.Dismissed {
+		planFakeJSON(w, http.StatusConflict, map[string]any{"error": "system_design_version_dismissed", "message": "already dismissed"})
+		return
+	}
+	v.Dismissed = true
+	if design.doc.CurrentVersion == 0 {
+		design.doc.Archived, design.doc.ArchiveReason = true, core.ArchiveReasonOnlyProposalDismissed
+	}
+	planFakeJSON(w, http.StatusOK, map[string]any{"document": design.doc, "version": *v})
+}
+
+func (f *planFakeFactory) confirmDecision(w http.ResponseWriter, r *http.Request) {
+	if !f.requireConfirmAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	f.confirmCalls = append(f.confirmCalls, "decision:"+id)
+	dec, ok := f.decisions[id]
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	dec.Status = core.DecisionConfirmed
+	f.decisions[id] = dec
+	planFakeJSON(w, http.StatusOK, dec)
+}
+
+func (f *planFakeFactory) dismissDecision(w http.ResponseWriter, r *http.Request) {
+	if !f.requireConfirmAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	f.dismissCalls = append(f.dismissCalls, "decision:"+id)
+	dec, ok := f.decisions[id]
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if dec.Status == core.DecisionConfirmed {
+		planFakeJSON(w, http.StatusConflict, map[string]any{"error": "decision_confirmed", "message": "already confirmed"})
+		return
+	}
+	if dec.Status == core.DecisionDismissed {
+		planFakeJSON(w, http.StatusConflict, map[string]any{"error": "decision_dismissed", "message": "already dismissed"})
+		return
+	}
+	dec.Status = core.DecisionDismissed
+	f.decisions[id] = dec
+	planFakeJSON(w, http.StatusOK, dec)
+}
+
+// AC-3.8: uncited unpushed/pending earlier-layer items do not block later layers,
+// while cited earlier-layer items still block until posted and confirmed.
+func TestPlanPushCitationBasedReadiness(t *testing.T) {
+	f := newPlanFakeFactory(t)
+	root := newPlanFixture(t)
+	writePlanFile(t, root, "decisions/unrelated.yaml", "statement: Keep unrelated choice separate.\ncontext: req-demo AC-1.1.\nalternatives_rejected: None.\n")
+	approveAllPlanItems(t, root)
+	mustPushPlan(t, root, PlanLayerRequirements)
+	f.confirmAll()
+	// Push only draft:dec/use-cli? Wait: pushing decisions posts both.
+	// Instead, confirm req-demo and DEC-1, leave decisions/unrelated.yaml unpushed?
+	// Even simpler: reset decisions/unrelated.yaml by writing it AFTER pushing decisions!
+	mustPushPlan(t, root, PlanLayerDecisions)
+	f.confirmAll()
+	writePlanFile(t, root, "decisions/extra-uncited.yaml", "statement: Extra uncited decision.\ncontext: req-demo AC-1.1.\nalternatives_rejected: None.\n")
+
+	// draft:dec/extra-uncited is unpushed, yet feature-demo cites only req-demo and draft:dec/use-cli.
+	out := mustPushPlan(t, root, PlanLayerSystemDesigns)
+	expectPlanLine(t, out, "posted feature-demo:", "feature-demo v1")
+}
+
+// AC-3.4, DEC-178: `plan push --confirm` confirms posted proposals in the layer,
+// and `--dry-run --confirm` prints `would confirm` without mutating.
+func TestPlanPushConfirmAndDryRun(t *testing.T) {
+	f := newPlanFakeFactory(t)
+	f.allowConfirmDismiss = true
+	root := newPlanFixture(t)
+	approveAllPlanItems(t, root)
+
+	dryOut, err := pushPlan(t, root, PlanLayerRequirements, "--dry-run", "--confirm")
+	if err != nil {
+		t.Fatalf("dry-run --confirm failed: %v\n%s", err, dryOut)
+	}
+	expectPlanLine(t, dryOut, "would confirm req-demo")
+	if f.postCount() != 0 || len(f.confirmCalls) != 0 {
+		t.Fatalf("dry-run mutated server: posts=%d confirms=%v", f.postCount(), f.confirmCalls)
+	}
+
+	reqOut, err := pushPlan(t, root, PlanLayerRequirements, "--confirm")
+	if err != nil {
+		t.Fatalf("push requirements --confirm: %v\n%s", err, reqOut)
+	}
+	expectPlanLine(t, reqOut, "confirmed req-demo:", "req-demo v1")
+	if len(f.confirmCalls) != 1 || f.confirmCalls[0] != "requirement:req-demo:v1" {
+		t.Fatalf("confirmCalls = %v", f.confirmCalls)
+	}
+	if len(f.ifMatchHeaders) != 1 || f.ifMatchHeaders[0] != "0" {
+		t.Fatalf("ifMatchHeaders = %v, want [0]", f.ifMatchHeaders)
+	}
+
+	decOut, err := pushPlan(t, root, PlanLayerDecisions, "--confirm")
+	if err != nil {
+		t.Fatalf("push decisions --confirm: %v\n%s", err, decOut)
+	}
+	expectPlanLine(t, decOut, "confirmed draft:dec/use-cli:")
+	sdOut, err := pushPlan(t, root, PlanLayerSystemDesigns, "--confirm")
+	if err != nil {
+		t.Fatalf("push system-designs --confirm: %v\n%s", err, sdOut)
+	}
+	expectPlanLine(t, sdOut, "confirmed feature-demo:", "feature-demo v1")
+	taskOut, err := pushPlan(t, root, PlanLayerTasks, "--confirm")
+	if err != nil {
+		t.Fatalf("push tasks --confirm: %v\n%s", err, taskOut)
+	}
+	expectPlanLine(t, taskOut, "posted draft:task/build:")
+}
+
+// DEC-178(1): on a crash rerun after posting succeeded (PlanPushIntent adopted
+// or PlanPushPosted still pending), `plan push --confirm` adopts/reads the
+// matching pending proposal and confirms it at its exact (server_id, version, digest).
+func TestPlanPushConfirmCrashRerunAdoption(t *testing.T) {
+	f := newPlanFakeFactory(t)
+	f.allowConfirmDismiss = true
+	root := newPlanFixture(t)
+	approveAllPlanItems(t, root)
+
+	// Simulate an interrupted POST /v1/requirements where the server created v1
+	// pending, but the client crashed with an intent record.
+	f.dropAnswer["/v1/requirements"] = true
+	if _, err := pushPlan(t, root, PlanLayerRequirements, "--confirm"); err == nil {
+		t.Fatal("expected dropped answer error")
+	}
+	if len(f.confirmCalls) != 0 {
+		t.Fatalf("expected no confirm on interrupted post, got %v", f.confirmCalls)
+	}
+
+	// Rerun with --confirm: recovers v1 and confirms it.
+	out, err := pushPlan(t, root, PlanLayerRequirements, "--confirm")
+	if err != nil {
+		t.Fatalf("rerun requirements --confirm: %v\n%s", err, out)
+	}
+	expectPlanLine(t, out, "recovered req-demo:", "req-demo v1")
+	expectPlanLine(t, out, "confirmed req-demo:", "req-demo v1")
+
+	// Also verify rerun when a proposal was already posted (PlanPushPosted) and still pending.
+	mustPushPlan(t, root, PlanLayerDecisions) // posted without --confirm
+	if len(f.confirmCalls) != 1 {
+		t.Fatalf("expected still 1 confirm call, got %v", f.confirmCalls)
+	}
+	decOut, err := pushPlan(t, root, PlanLayerDecisions, "--confirm")
+	if err != nil {
+		t.Fatalf("rerun decisions --confirm: %v\n%s", err, decOut)
+	}
+	expectPlanLine(t, decOut, "draft:dec/use-cli: unchanged since push;")
+	expectPlanLine(t, decOut, "confirmed draft:dec/use-cli:")
+	if len(f.confirmCalls) != 2 {
+		t.Fatalf("expected 2 confirm calls, got %v", f.confirmCalls)
 	}
 }
