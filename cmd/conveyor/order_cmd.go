@@ -23,7 +23,7 @@ import (
 
 func orderCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "order", Short: "List, recover, redispatch, or retire work orders, or report usage"}
-	cmd.AddCommand(orderListCmd(), orderRecoverCmd(), orderRedispatchCmd(), orderRetireCmd(), orderReportUsageCmd())
+	cmd.AddCommand(orderListCmd(), orderRecoverCmd(), orderRedispatchCmd(), orderRetireCmd(), orderReportUsageCmd(), orderOpsCmd())
 	return cmd
 }
 
@@ -147,6 +147,13 @@ func readOrderDispositionSet(c *client, orderID string) ([]orderDispositionEntry
 	if !found || order.TaskID == "" {
 		return nil, fmt.Errorf("work order %s not found", orderID)
 	}
+	return readTaskDispositionSet(c, order.TaskID, orderID)
+}
+
+// readTaskDispositionSet reads the disposition set for taskID from GET
+// /v1/tasks/{id}/next-action. When orderID is non-empty, it also verifies
+// that the active order matches orderID.
+func readTaskDispositionSet(c *client, taskID, orderID string) ([]orderDispositionEntry, error) {
 	var action struct {
 		Kind         string `json:"kind"`
 		CurrentOrder *struct {
@@ -160,7 +167,7 @@ func readOrderDispositionSet(c *client, orderID string) ([]orderDispositionEntry
 			} `json:"refusals"`
 		} `json:"details"`
 	}
-	if err := c.doHeaders(http.MethodGet, "/v1/tasks/"+url.PathEscape(order.TaskID)+"/next-action", nil, &action, nil); err != nil {
+	if err := c.doHeaders(http.MethodGet, "/v1/tasks/"+url.PathEscape(taskID)+"/next-action", nil, &action, nil); err != nil {
 		return nil, err
 	}
 	refusal := ""
@@ -169,17 +176,56 @@ func readOrderDispositionSet(c *client, orderID string) ([]orderDispositionEntry
 			refusal = ": " + r.Text
 		}
 	}
-	if action.Kind != "verification_disposition" || action.CurrentOrder == nil || action.CurrentOrder.ID != orderID {
+	if action.Kind != "verification_disposition" || (orderID != "" && (action.CurrentOrder == nil || action.CurrentOrder.ID != orderID)) {
 		current := "no order"
 		if action.CurrentOrder != nil && action.CurrentOrder.ID != "" {
 			current = "work order " + action.CurrentOrder.ID
 		}
-		return nil, fmt.Errorf("the next action of task %s is %s on %s, so it does not ask for dispositions on work order %s; nothing was sent", order.TaskID, action.Kind, current, orderID)
+		if orderID != "" {
+			return nil, fmt.Errorf("the next action of task %s is %s on %s, so it does not ask for dispositions on work order %s; nothing was sent", taskID, action.Kind, current, orderID)
+		}
+		return nil, fmt.Errorf("the next action of task %s is %s on %s, so it does not ask for dispositions; nothing was sent", taskID, action.Kind, current)
 	}
 	if len(action.Details.Dispositions) == 0 {
-		return nil, fmt.Errorf("the next action of task %s states no disposition set for work order %s%s; nothing was sent", order.TaskID, orderID, refusal)
+		if orderID != "" {
+			return nil, fmt.Errorf("the next action of task %s states no disposition set for work order %s%s; nothing was sent", taskID, orderID, refusal)
+		}
+		return nil, fmt.Errorf("the next action of task %s states no disposition set%s; nothing was sent", taskID, refusal)
 	}
 	return action.Details.Dispositions, nil
+}
+
+func buildOrderRecoverVerification(set []orderDispositionEntry, disposition *orderRecoverDisposition, runs map[string]string, targetDesc string) (*orderRecoverVerification, error) {
+	verification := &orderRecoverVerification{
+		Reason:       disposition.Reason,
+		Dispositions: make([]orderRecoverEntry, 0, len(set)),
+	}
+	members := make(map[string]bool, len(set))
+	for _, entry := range set {
+		members[entry.RunID] = true
+		answer := disposition.Default
+		if override, ok := runs[entry.RunID]; ok {
+			answer = override
+		}
+		operations := entry.OperationIDs
+		if operations == nil {
+			operations = []string{}
+		}
+		verification.Dispositions = append(verification.Dispositions, orderRecoverEntry{
+			ContextID:    entry.ContextID,
+			RunID:        entry.RunID,
+			OperationIDs: operations,
+			InputDigest:  entry.InputDigest,
+			Disposition:  answer,
+		})
+	}
+	for _, value := range disposition.Runs {
+		run, _, _ := strings.Cut(value, "=")
+		if run = strings.TrimSpace(run); !members[run] {
+			return nil, fmt.Errorf("--run %s: the run is not in the disposition set of %s; nothing was sent", run, targetDesc)
+		}
+	}
+	return verification, nil
 }
 
 func orderRedispatchCmd() *cobra.Command {
@@ -276,25 +322,8 @@ func runOrderRecover(c *client, w io.Writer, orderID, direction, requestID strin
 		if set, err = readOrderDispositionSet(c, orderID); err != nil {
 			return err
 		}
-		verification = &orderRecoverVerification{Reason: disposition.Reason, Dispositions: make([]orderRecoverEntry, 0, len(set))}
-		members := make(map[string]bool, len(set))
-		for _, entry := range set {
-			members[entry.RunID] = true
-			answer := disposition.Default
-			if override, ok := runs[entry.RunID]; ok {
-				answer = override
-			}
-			operations := entry.OperationIDs
-			if operations == nil {
-				operations = []string{}
-			}
-			verification.Dispositions = append(verification.Dispositions, orderRecoverEntry{ContextID: entry.ContextID, RunID: entry.RunID, OperationIDs: operations, InputDigest: entry.InputDigest, Disposition: answer})
-		}
-		for _, value := range disposition.Runs {
-			run, _, _ := strings.Cut(value, "=")
-			if run = strings.TrimSpace(run); !members[run] {
-				return fmt.Errorf("--run %s: the run is not in the disposition set of work order %s; nothing was sent", run, orderID)
-			}
+		if verification, err = buildOrderRecoverVerification(set, disposition, runs, "work order "+orderID); err != nil {
+			return err
 		}
 	}
 	requestID, err := orderRequestID(requestID)

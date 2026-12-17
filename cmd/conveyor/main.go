@@ -445,6 +445,8 @@ func taskCmd() *cobra.Command {
 	cmd.AddCommand(newCmd, listCmd, showCmd,
 		taskWaitCmd(),
 		taskStatusCmd(),
+		taskRecoverCmd(),
+		taskRedispatchCmd(),
 		taskContextCmd(),
 		restartTaskCmd(),
 		closeTaskCmd(),

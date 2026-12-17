@@ -162,6 +162,8 @@ Create and inspect tasks. Titles are generated from the body when `--title` is o
 | `conveyor task request-changes <id>` | Bounce work at the merge gate. `-f/--feedback` is required and goes verbatim to the next implementation order. |
 | `conveyor task reject <id>` | Reject at a human gate. `--reason` required. |
 | `conveyor task redirect <id>` | Redirect at a human gate. `--reason` and `--message` required. |
+| `conveyor task recover <id>` | Recover a stalled, parked, or interrupted task (`POST /v1/tasks/{id}/recover`). Optional `--direction <text>`, `--request-id <id>`, `--disposition <applied\|not_applied\|unknown>`, `--run <run-id>=<disposition>`, `--reason <text>`, and `--json`. |
+| `conveyor task redispatch <id>` | Put a parked or queued task back in the queue (`POST /v1/tasks/{id}/redispatch`). Optional `--json`. |
 | `conveyor task plan-revision approve\|decline\|reject <id>` | Decide a pending `plan_revision` gate (`POST /v1/tasks/{id}/review`). `approve` accepts optional `-m/--comment`; `decline` requires `-m/--direction`; `reject` closes the task at the gate. Refused before any write when the task is not at a `plan_revision` gate. |
 | `conveyor task risk raise <id> <low\|medium\|high> --reason <text>` | Raise a task's risk tier (`POST /v1/tasks/{id}/risk-tier`, `operate_gates`). `--reason` is required. |
 | `conveyor task approve-head <id> --head <sha>` | Record a human approval for a task's reviewed head (`POST /v1/tasks/{id}/approvals`). Prints whether more approvals are still needed (HTTP 202) or whether `risk.approvals_satisfied` is met. |
@@ -221,7 +223,7 @@ derives one. `--json` writes the server body verbatim.
 | `recover` on `/v1/work-orders/{order_id}/recover` | `conveyor order recover <order-id>` |
 | `answer` | `conveyor order recover <order-id> --direction "<answer>"` |
 | `record_dispositions` | `conveyor order recover <order-id> --disposition <applied\|not_applied> --reason "<reason>"` |
-| `recover` or `redispatch` on `/v1/tasks/{id}/redispatch` | `conveyor order redispatch <current-order-id>` when a current order exists |
+| `recover` or `redispatch` on `/v1/tasks/{id}/redispatch` | `conveyor order redispatch <current-order-id>` when a current order exists, otherwise `conveyor task redispatch <task-id>` |
 | any other choice | none; the rendered `method path` prints with "use the dashboard" |
 
 ### task wait
@@ -401,6 +403,7 @@ snapshot waits until the first ends. The lock ends when its process exits. A
 | Command | What it does |
 |---|---|
 | `conveyor order list` | List a page of live orders. Optional `--stage`, `--state`, `--limit`, `--offset`, and `--json`. |
+| `conveyor order ops <order-id>` | Inspect verification operations for a work order by joining paginated contexts, operations, and attempts. Optional `--json`. |
 | `conveyor order recover <order-id>` | Post `{request_id, direction}` to `POST /v1/work-orders/{id}/recover`. Optional `--direction <text>`, `--request-id <id>`, and `--json`. `--disposition applied\|not_applied\|unknown --reason <text>` reads the disposition set from the next action of the order's task and adds a `verification` object with one entry for each attempt in the set. A repeatable `--run <run-id>=<disposition>` gives one attempt a different answer. The command sends nothing when the next action states no set or when `--run` names an attempt outside the set. On success it prints each run with its disposition. |
 | `conveyor order redispatch <order-id>` | Resolve the order's task from `GET /v1/work-orders/{id}`, which serves an order in any state, then post to `POST /v1/tasks/{task_id}/redispatch`. On a 404 the command searches `GET /v1/work-orders` once, so a server without the exact read still resolves a live order. An order found by neither read exits `1` with `work order <id> not found`. Optional `--request-id <id>` and `--json`. |
 | `conveyor order retire <order-id> --reason <text>` | Read the order from `GET /v1/work-orders/{id}`, with the same list fallback on a 404, then post `{reason, request_id}` to `POST /v1/work-orders/{id}/preempt`, which retires a queued or stale order to `cancelled`, except a review seat, which the command and the route both refuse. Prints `retired work order <id>: state cancelled (request <id>)`. Optional `--request-id <id>` and `--json`. |

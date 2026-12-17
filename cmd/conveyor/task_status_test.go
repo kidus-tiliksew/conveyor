@@ -158,11 +158,11 @@ func TestTaskStatusChoiceEquivalents(t *testing.T) {
 		}
 	})
 
-	t.Run("redispatch without current order prints the route", func(t *testing.T) {
+	t.Run("redispatch without current order prints conveyor task redispatch", func(t *testing.T) {
 		action := nextActionView{Choices: []nextActionChoice{{ID: "redispatch", Method: "POST", Path: taskPath + "/redispatch", Allowed: true}}}
 		var out bytes.Buffer
 		_ = writeTaskStatus(&out, task, action)
-		if !strings.Contains(out.String(), "no CLI command; use the dashboard: POST "+taskPath+"/redispatch") {
+		if !strings.Contains(out.String(), "      cli: conveyor task redispatch "+task+"\n") {
 			t.Fatalf("output:\n%s", out.String())
 		}
 	})
