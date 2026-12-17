@@ -544,6 +544,15 @@ func (m *memory) applyTaskCommandLocked(ctx context.Context, id string, command 
 	if !ok {
 		return core.Task{}, fmt.Errorf("task %s: %w", id, ErrNotFound)
 	}
+	if command.ApprovedPlanVersion > 0 {
+		versions := m.specs[id]
+		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval ||
+			len(versions) == 0 || versions[len(versions)-1].Version != command.ApprovedPlanVersion ||
+			!versions[len(versions)-1].Approved {
+			taskops.NoteNoOpCommand(ctx)
+			return task, nil
+		}
+	}
 	fromState, fromStage := task.State, task.NextStage
 	command, err := PrepareTaskCommand(command, task.State, task.GateKind, task.PlanState)
 	if err != nil {

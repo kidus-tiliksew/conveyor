@@ -411,6 +411,19 @@ func (d *Dispatcher) dispatchSnapshot(ctx context.Context, task core.Task, check
 	if err != nil {
 		return err
 	}
+	if task.State == core.TaskAwaiting && task.GateKind == core.GateKindPlanApproval {
+		updated, advanced, autoErr := d.maybeAutoApprovePlanAtGate(ctx, task)
+		if autoErr != nil {
+			return autoErr
+		}
+		if !advanced {
+			return nil
+		}
+		task = updated
+		if isBlueprintAnchor(task) {
+			return nil
+		}
+	}
 	if task.NextStage == "" {
 		return nil
 	}
@@ -1870,40 +1883,45 @@ func (d *Dispatcher) transitionPlan(ctx context.Context, taskID string, command 
 // transitionPlanVersion is transitionPlan that also records planVersion, when
 // set, in the command's transaction (taskops.Command.PlanVersion).
 func (d *Dispatcher) transitionPlanVersion(ctx context.Context, taskID string, command core.TaskCommand, next, recovery core.Stage, planMove *taskops.PlanStateMove, planVersion *core.SpecVersion) error {
+	_, err := d.transitionPlanVersionOutcome(ctx, taskID, command, next, recovery, planMove, planVersion, 0)
+	return err
+}
+
+func (d *Dispatcher) transitionPlanVersionOutcome(ctx context.Context, taskID string, command core.TaskCommand, next, recovery core.Stage, planMove *taskops.PlanStateMove, planVersion *core.SpecVersion, approvedPlanVersion int) (taskops.Outcome, error) {
 	task, err := d.Store.GetTask(ctx, taskID)
 	if err != nil {
-		return err
+		return taskops.Outcome{}, err
 	}
 	destination, err := core.TransitionTask(task.State, command)
 	if err != nil {
-		return err
+		return taskops.Outcome{}, err
 	}
 	if destination == core.TaskQueued && task.State == core.TaskRunning && command == core.TaskStageBounce {
 		orders, listErr := d.taskOrders(ctx, taskID)
 		if listErr != nil {
-			return listErr
+			return taskops.Outcome{}, listErr
 		}
 		now := time.Now().UTC()
 		for _, order := range orders {
 			if order.State != core.WorkOrderClaimed || !order.LeaseExpiresAt.After(now) {
 				continue
 			}
-			return d.Store.AppendEvent(ctx, core.Event{TaskID: taskID, JobID: order.JobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{
+			return taskops.Outcome{}, d.Store.AppendEvent(ctx, core.Event{TaskID: taskID, JobID: order.JobID, Kind: "pipeline.transition_decided", Payload: core.JSONPayload(map[string]any{
 				"from_stage": task.NextStage, "next_stage": task.NextStage, "recovery_stage": task.RecoveryStage, "state": core.TaskRunning,
 				"suppressed_command": command, "claim_authority_work_order_id": order.ID,
 			})})
 		}
 	}
 	outcome, err := taskops.New(d.Store).Perform(ctx, taskID, taskops.Command{
-		Kind: command, NextStage: next, RecoveryStage: recovery, ProjectStages: true, PlanState: planMove, PlanVersion: planVersion,
+		Kind: command, NextStage: next, RecoveryStage: recovery, ProjectStages: true, PlanState: planMove, PlanVersion: planVersion, ApprovedPlanVersion: approvedPlanVersion,
 	})
 	if err != nil {
-		return err
+		return taskops.Outcome{}, err
 	}
-	if destination == core.TaskQueued && !outcome.Enqueued {
+	if !outcome.NoOp && destination == core.TaskQueued && !outcome.Enqueued {
 		d.Enqueue(ctx, taskID)
 	}
-	return nil
+	return outcome, nil
 }
 
 func (d *Dispatcher) failAuthorityBudget(ctx context.Context, task core.Task, cause error) error {
@@ -2139,6 +2157,9 @@ func (d *Dispatcher) handleIntervention(ctx context.Context, task core.Task, lat
 // never keeps the task at the gate: the transition and the dispatch come
 // first, and the failure is returned after them.
 func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec core.SpecVersion, committed *bool) error {
+	// Recovery path when spec.Approved is already true: this also finishes
+	// operator approvals that already committed before transitioning out of
+	// plan_approval.
 	var children []core.Task
 	var err, childRead error
 	if spec.LegacyGate {
@@ -2170,6 +2191,129 @@ func (d *Dispatcher) approvePlanAtGate(ctx context.Context, task core.Task, spec
 		return err
 	}
 	return errors.Join(childRead, err)
+}
+
+// maybeAutoApprovePlanAtGate evaluates whether an enforcing task waiting at
+// plan_approval qualifies for opt-in auto_approve_plan advancement and, if so,
+// atomically approves the latest spec version and transitions the task to
+// implementation. It returns (updatedTask, true, nil) only when it advanced
+// the task out of plan_approval.
+func (d *Dispatcher) maybeAutoApprovePlanAtGate(ctx context.Context, task core.Task) (core.Task, bool, error) {
+	if !task.SetupContract.Risk.Enforcing() {
+		return task, false, nil
+	}
+	spec, found, err := d.Store.GetLatestSpecVersion(ctx, task.ID)
+	if err != nil || !found {
+		return task, false, err
+	}
+	if !spec.Approved {
+		orders, err := d.Store.ListTaskRiskOrders(ctx, task.ID)
+		if err != nil {
+			return task, false, err
+		}
+		if store.PlanApprovalRiskRefusal(task, orders, spec.Version) != nil {
+			return task, false, nil
+		}
+		hasCompletedPlanOrder := false
+		for _, ro := range orders {
+			if ro.Subject.Kind() == riskpolicy.RiskSubjectPlan && ro.Subject.PlanVersion == spec.Version && ro.Order.State == core.WorkOrderCompleted {
+				hasCompletedPlanOrder = true
+				break
+			}
+		}
+		if !hasCompletedPlanOrder {
+			return task, false, nil
+		}
+		ratings, err := d.Store.ListTaskRiskRatings(ctx, task.ID)
+		if err != nil {
+			return task, false, err
+		}
+		planTier, ok := store.PlanAutoApproveTier(task, spec.Version, ratings)
+		if !ok {
+			return task, false, nil
+		}
+		committed, err := d.Store.AutoApproveSpecVersionIfUnapproved(ctx, task.ID, spec.Version, map[string]any{
+			"plan_version": spec.Version,
+			"tier":         string(planTier),
+			"policy":       "auto_approve_plan",
+		})
+		if err != nil {
+			var refusal *store.PlanRiskRatingOpenError
+			if errors.As(err, &refusal) {
+				return task, false, nil
+			}
+			return task, false, err
+		}
+		if !committed {
+			current, getErr := d.Store.GetTask(ctx, task.ID)
+			if getErr != nil {
+				return task, false, getErr
+			}
+			if current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval {
+				return current, false, nil
+			}
+			latest, latestFound, latestErr := d.Store.GetLatestSpecVersion(ctx, task.ID)
+			if latestErr != nil {
+				return current, false, latestErr
+			}
+			if !latestFound || latest.Version != spec.Version || !latest.Approved {
+				return current, false, nil
+			}
+			spec = latest
+		}
+	}
+
+	// Recovery path when spec.Approved is already true: this also finishes
+	// operator approvals that already committed before transitioning out of
+	// plan_approval.
+	var children []core.Task
+	var childRead error
+	if spec.LegacyGate {
+		var materialized bool
+		var matErr error
+		children, materialized, matErr = d.Store.MaterializeApprovedSpecVersionAtGate(ctx, task.ID, spec.Version)
+		var approvalCommitted *store.SpecApprovalCommittedError
+		if errors.As(matErr, &approvalCommitted) {
+			childRead, matErr = matErr, nil
+		}
+		if matErr != nil {
+			return task, false, matErr
+		}
+		if !materialized {
+			current, getErr := d.Store.GetTask(ctx, task.ID)
+			if getErr != nil {
+				return task, false, getErr
+			}
+			return current, false, nil
+		}
+	}
+	outcome, err := d.transitionPlanVersionOutcome(ctx, task.ID, core.TaskInterventionApproveSpec, core.StageImplement, "", &taskops.PlanStateMove{To: core.PlanCompleted, Cause: core.PlanCausePlanApproved}, nil, spec.Version)
+	if err != nil {
+		if current, getErr := d.Store.GetTask(ctx, task.ID); getErr == nil && (current.State != core.TaskAwaiting || current.GateKind != core.GateKindPlanApproval) {
+			return current, false, nil
+		}
+		if childRead != nil {
+			return task, false, errors.Join(childRead, err)
+		}
+		return task, false, err
+	}
+	if outcome.NoOp {
+		return outcome.Task, false, nil
+	}
+	for _, child := range children {
+		d.Enqueue(ctx, child.ID)
+	}
+	if err = d.queueApprovedIssue(ctx, task, spec); err != nil {
+		if childRead != nil {
+			return task, false, errors.Join(childRead, err)
+		}
+		return task, false, err
+	}
+	updated, err := d.Store.GetTask(ctx, task.ID)
+	if err != nil {
+		return task, false, err
+	}
+	return updated, true, childRead
 }
 
 func (d *Dispatcher) cancelContestedImplementationOrder(ctx context.Context, workOrderID, attemptID string) error {

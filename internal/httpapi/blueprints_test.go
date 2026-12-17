@@ -358,6 +358,9 @@ func TestBlueprintsProjectionReportsDeliveryAndDependencyOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err = st.ProposeRequirementServes(ctx, anchor.ID, "req-retries", core.RequirementServesPlanning, false); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = st.FinalizePlanningSession(ctx, store.PlanningFinalizeRequest{
 		SessionID: session.ID, TaskID: anchor.ID,
 	}); err != nil {

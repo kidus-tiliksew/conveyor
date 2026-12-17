@@ -578,11 +578,12 @@ func (s *Store) wakeTaskAfterRiskOrderTx(ctx context.Context, tx pgx.Tx, task co
 	if !store.RiskRoundHoldApplies(task) {
 		return nil
 	}
-	var state string
-	if err := tx.QueryRow(ctx, `SELECT state FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), task.ID).Scan(&state); err != nil {
+	var state, gateKind string
+	if err := tx.QueryRow(ctx, `SELECT state, COALESCE(gate_kind, '') FROM tasks WHERE workspace_id=$1 AND id=$2`, workspace(ctx), task.ID).Scan(&state, &gateKind); err != nil {
 		return notFound(err, "task %s", task.ID)
 	}
-	if core.TaskState(state) != core.TaskQueued {
+	if core.TaskState(state) != core.TaskQueued &&
+		!(core.TaskState(state) == core.TaskAwaiting && core.GateKind(gateKind) == core.GateKindPlanApproval) {
 		return nil
 	}
 	_, err := s.enqueueTaskTx(ctx, tx, task.ID, workspace(ctx))

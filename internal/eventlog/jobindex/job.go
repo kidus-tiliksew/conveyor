@@ -20,13 +20,14 @@ import (
 
 // Event kinds on a job stream.
 const (
-	KindEnqueued  = "job.enqueued"
-	KindClaimed   = "job.claimed"
-	KindCompleted = "job.completed"
-	KindFailed    = "job.failed"
-	KindSnoozed   = "job.snoozed"
-	KindRescued   = "job.rescued"
-	KindDiscarded = "job.discarded"
+	KindEnqueued       = "job.enqueued"
+	KindClaimed        = "job.claimed"
+	KindCompleted      = "job.completed"
+	KindFailed         = "job.failed"
+	KindSnoozed        = "job.snoozed"
+	KindRescued        = "job.rescued"
+	KindDiscarded      = "job.discarded"
+	KindRerunRequested = "job.rerun_requested"
 )
 
 // StreamType is the stream type every job lives under.
@@ -84,6 +85,9 @@ type Job struct {
 	// Generation counts enqueues on the stream; the handler's job id
 	// carries it so a completion for an earlier generation is recognisable.
 	Generation int
+	// RerunRequested records that another wakeup arrived while the current
+	// attempt was running, so a normal completion re-queues immediately.
+	RerunRequested bool
 }
 
 // Active reports whether a new enqueue must be suppressed.
@@ -177,6 +181,7 @@ func (j *Job) Apply(event eventlog.Event) error {
 		j.DiscardedAt = time.Time{}
 		j.EnqueuedAt = event.Position
 		j.Generation++
+		j.RerunRequested = false
 	case KindClaimed:
 		var p ClaimedPayload
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
@@ -185,9 +190,11 @@ func (j *Job) Apply(event eventlog.Event) error {
 		j.State = StateRunning
 		j.Attempt = p.Attempt
 		j.ClaimedAt, j.ClaimedBy = p.ClaimedAt, p.Worker
+		j.RerunRequested = false
 	case KindCompleted:
 		j.State = StateCompleted
 		j.ClaimedBy = ""
+		j.RerunRequested = false
 	case KindFailed, KindRescued:
 		var p OutcomePayload
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
@@ -197,6 +204,7 @@ func (j *Job) Apply(event eventlog.Event) error {
 		j.State = StateScheduled
 		j.ScheduledAt = p.NextAt
 		j.ClaimedBy = ""
+		j.RerunRequested = false
 	case KindSnoozed:
 		var p OutcomePayload
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
@@ -209,6 +217,7 @@ func (j *Job) Apply(event eventlog.Event) error {
 		j.State = StateScheduled
 		j.ScheduledAt = p.Until
 		j.ClaimedBy = ""
+		j.RerunRequested = false
 	case KindDiscarded:
 		var p OutcomePayload
 		if err := json.Unmarshal(event.Payload, &p); err != nil {
@@ -220,6 +229,11 @@ func (j *Job) Apply(event eventlog.Event) error {
 		j.State = StateDiscarded
 		j.ClaimedBy = ""
 		j.DiscardedAt = event.At.UTC()
+		j.RerunRequested = false
+	case KindRerunRequested:
+		if j.State == StateRunning {
+			j.RerunRequested = true
+		}
 	}
 	return nil
 }

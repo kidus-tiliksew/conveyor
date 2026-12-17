@@ -127,6 +127,61 @@ func (s *Store) ApproveSpecVersion(ctx context.Context, taskID string, version i
 	})
 }
 
+func (s *Store) AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID string, version int, payload map[string]any) (bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "AutoApproveSpecVersionIfUnapproved")
+	var committed bool
+	err := s.inTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		if err := lockWorkOrderTaskTx(ctx, tx, workspace(ctx), taskID); err != nil {
+			return err
+		}
+		taskRow, err := q.GetTask(ctx, db.GetTaskParams{ID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			return notFound(err, "task %s", taskID)
+		}
+		task := taskFromDB(taskRow)
+		if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval {
+			return nil
+		}
+		specRow, err := q.GetLatestSpecVersion(ctx, db.GetLatestSpecVersionParams{TaskID: taskID, WorkspaceID: workspace(ctx)})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if int(specRow.Version) != version || specRow.Approved {
+			return nil
+		}
+		if err := planApprovalRiskRefusalTx(ctx, tx, q, taskID, version); err != nil {
+			return err
+		}
+		ratings, err := listRiskRatings(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		if !store.PlanAutoApproveAllowed(task, version, ratings) {
+			return nil
+		}
+		if _, err := q.ApproveLatestSpecVersion(ctx, db.ApproveLatestSpecVersionParams{
+			TaskID: taskID, Version: int32(version), WorkspaceID: workspace(ctx),
+		}); err != nil {
+			return err
+		}
+		if err := insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+			return err
+		}
+		if err := insertEvent(ctx, q, core.Event{TaskID: taskID, Kind: "plan.auto_approved", Payload: core.JSONPayload(payload)}); err != nil {
+			return err
+		}
+		if err := finishSpecApprovalTx(ctx, tx, q, taskID); err != nil {
+			return err
+		}
+		committed = true
+		return nil
+	})
+	return committed, err
+}
+
 // approveSpecVersionTx approves the latest plan version in a transaction that
 // holds the task's operation lock.
 func approveSpecVersionTx(ctx context.Context, tx pgx.Tx, q *db.Queries, taskID string, version int) error {

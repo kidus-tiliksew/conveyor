@@ -2778,6 +2778,39 @@ func (m *memory) ApproveSpecVersion(ctx context.Context, taskID string, version 
 	return m.approveSpecVersionLocked(ctx, taskID, version)
 }
 
+func (m *memory) AutoApproveSpecVersionIfUnapproved(ctx context.Context, taskID string, version int, payload map[string]any) (bool, error) {
+	if _, err := RequireActor(ctx); err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	task, ok := m.tasks[taskID]
+	if !ok {
+		return false, fmt.Errorf("task %s not found", taskID)
+	}
+	if task.State != core.TaskAwaiting || task.GateKind != core.GateKindPlanApproval {
+		return false, nil
+	}
+	versions := m.specs[taskID]
+	if len(versions) == 0 || versions[len(versions)-1].Version != version || versions[len(versions)-1].Approved {
+		return false, nil
+	}
+	if err := m.planApprovalRiskRefusalLocked(ctx, taskID, version); err != nil {
+		return false, err
+	}
+	if !PlanAutoApproveAllowed(task, version, m.riskRatingsLocked(ctx, task)) {
+		return false, nil
+	}
+	now := time.Now().UTC()
+	versions[len(versions)-1].Approved = true
+	versions[len(versions)-1].ApprovedAt = now
+	m.specs[taskID] = versions
+	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})})
+	m.appendEventLocked(ctx, core.Event{TaskID: taskID, Kind: "plan.auto_approved", Payload: core.JSONPayload(payload)})
+	m.finishSpecApprovalLocked(ctx, taskID, now)
+	return true, nil
+}
+
 // approveSpecVersionLocked approves the latest plan version under m.mu.
 func (m *memory) approveSpecVersionLocked(ctx context.Context, taskID string, version int) error {
 	versions := m.specs[taskID]

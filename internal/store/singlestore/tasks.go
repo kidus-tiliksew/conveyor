@@ -1314,6 +1314,46 @@ func (s *Store) scanPageSpecs(rows *documentResultSet, page *store.TaskOperation
 	return rows.Err()
 }
 
+func (s *Store) MaterializeApprovedSpecVersionAtGate(ctx context.Context, taskID string, version int) ([]core.Task, bool, error) {
+	ctx = dbmetrics.WithReadLabel(ctx, "MaterializeApprovedSpecVersionAtGate")
+	var children []core.Task
+	var materialized bool
+	titleSecrets := store.ReadTaskTitleSecrets(ctx, s)
+	err := s.taskTx(ctx, taskID, func(tx *sql.Tx) error {
+		// Dependency additions lock the edges before their task rows.
+		if err := lockDependencyEdgesTx(ctx, tx, documentWorkspace(ctx)); err != nil {
+			return err
+		}
+		parentRow, err := lockedTaskRow(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		var latestVersion int
+		var latestApproved bool
+		specErr := tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE task_id=? AND workspace_id=? ORDER BY version DESC LIMIT 1`, taskID, documentWorkspace(ctx)).Scan(&latestVersion, &latestApproved)
+		if errors.Is(specErr, sql.ErrNoRows) || (specErr == nil && (parentRow.State != core.TaskAwaiting || parentRow.GateKind != core.GateKindPlanApproval || latestVersion != version || !latestApproved)) {
+			return nil
+		}
+		if specErr != nil {
+			return specErr
+		}
+		children, _, err = s.approveAndMaterializeTx(ctx, tx, taskID, version, titleSecrets)
+		if err != nil {
+			return err
+		}
+		materialized = true
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if !materialized {
+		return nil, false, nil
+	}
+	hydrated, err := store.HydrateMaterializedChildren(children, func(id string) (core.Task, error) { return s.GetTask(ctx, id) })
+	return hydrated, true, err
+}
+
 func (s *Store) ApproveSpecVersionAndMaterialize(ctx context.Context, taskID string, version int) ([]core.Task, error) {
 	ctx = dbmetrics.WithReadLabel(ctx, "ApproveSpecVersionAndMaterialize")
 	var children []core.Task
@@ -1352,10 +1392,11 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx *sql.Tx, taskID 
 		return nil, nil, err
 	}
 	var decompositionJSON []byte
-	if err = tx.QueryRowContext(ctx, `SELECT decomposition FROM task_specs
+	var wasApproved bool
+	if err = tx.QueryRowContext(ctx, `SELECT decomposition, approved FROM task_specs
 		WHERE task_id=? AND version=? AND workspace_id=?
 		  AND version=(SELECT MAX(version) FROM task_specs WHERE task_id=? AND workspace_id=?)
-		FOR UPDATE`, taskID, version, documentWorkspace(ctx), taskID, documentWorkspace(ctx)).Scan(&decompositionJSON); err != nil {
+		FOR UPDATE`, taskID, version, documentWorkspace(ctx), taskID, documentWorkspace(ctx)).Scan(&decompositionJSON, &wasApproved); err != nil {
 		return nil, nil, fmt.Errorf("spec version %d for task %s not found or superseded", version, taskID)
 	}
 	var decomposition []core.BlueprintDecompositionItem
@@ -1487,11 +1528,13 @@ func (s *Store) approveAndMaterializeTx(ctx context.Context, tx *sql.Tx, taskID 
 			}
 		}
 	}
-	if err = approveSpecTx(ctx, tx, taskID, version); err != nil {
-		return nil, nil, err
-	}
-	if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
-		return nil, nil, err
+	if !wasApproved {
+		if err = approveSpecTx(ctx, tx, taskID, version); err != nil {
+			return nil, nil, err
+		}
+		if err = taskEvent(ctx, tx, core.Event{TaskID: taskID, Kind: "spec.version_approved", Payload: core.JSONPayload(map[string]int{"version": version})}); err != nil {
+			return nil, nil, err
+		}
 	}
 	for _, item := range decomposition {
 		child := childrenBySub[item.ID]
@@ -1542,6 +1585,19 @@ func (s *Store) applyTaskCommandClaimedTx(ctx context.Context, tx *sql.Tx, id st
 		before, err := lockedTaskRow(ctx, tx, id)
 		if err != nil {
 			return notFound(err, "task %s", id)
+		}
+		if command.ApprovedPlanVersion > 0 {
+			var latestVersion int
+			var latestApproved bool
+			specErr := tx.QueryRowContext(ctx, `SELECT version, approved FROM task_specs WHERE task_id=? AND workspace_id=? ORDER BY version DESC LIMIT 1`, id, documentWorkspace(ctx)).Scan(&latestVersion, &latestApproved)
+			if errors.Is(specErr, sql.ErrNoRows) || (specErr == nil && (before.State != core.TaskAwaiting || before.GateKind != core.GateKindPlanApproval || latestVersion != command.ApprovedPlanVersion || !latestApproved)) {
+				taskops.NoteNoOpCommand(ctx)
+				result = before
+				return nil
+			}
+			if specErr != nil {
+				return specErr
+			}
 		}
 		if command, err = store.PrepareTaskCommand(command, core.TaskState(before.State), before.GateKind, before.PlanState); err != nil {
 			return err
